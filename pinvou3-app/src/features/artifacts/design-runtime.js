@@ -1,3 +1,7 @@
+// 协议字符串在这份源码里出现两次:主世界的这份 const(派发/校验用)与下方
+// 内联运行时里的字面量(脚本模板经 toString 注入页面,拿不到主世界变量,
+// 也不再吃 IIFE 实参——round-9 审清掉了那个被静默丢弃的实参)。两份拷贝由
+// tests/design_runtime_logic.test.js 双侧钉住,单侧改名必红。
 const DESIGN_MESSAGE_TYPES = {
   READY: 'pinvou:design-runtime-ready',
   ELEMENT_SELECTED: 'pinvou:design-element-selected',
@@ -10,11 +14,17 @@ const DESIGN_MESSAGE_TYPES = {
 };
 
 function buildDesignRuntimeScript() {
-  // Message types are injected verbatim from DESIGN_MESSAGE_TYPES as the IIFE
-  // argument (the function body is itself a template interpolation, so a
-  // nested ${...} would not parse) and the 8 'pinvou:design-*' strings exist
-  // only once in the source tree.
-  return `(${function designRuntime(TYPES) {
+  return `(${function designRuntime() {
+    const TYPES = {
+      READY: 'pinvou:design-runtime-ready',
+      ELEMENT_SELECTED: 'pinvou:design-element-selected',
+      APPLY_CHANGE: 'pinvou:design-apply-change',
+      CHANGE_APPLIED: 'pinvou:design-change-applied',
+      ELEMENT_MUTATED: 'pinvou:design-element-mutated',
+      CLEAR_CHANGES: 'pinvou:design-clear-changes',
+      ERROR: 'pinvou:design-runtime-error',
+      DESTROY: 'pinvou:design-runtime-destroy',
+    };
     const STYLE_FIELDS = ['color','backgroundColor','fontSize','fontWeight','width','height','minWidth','maxWidth','minHeight','maxHeight','display','position','top','right','bottom','left','zIndex','opacity','lineHeight','letterSpacing','textAlign','fontFamily','backgroundImage','backgroundSize','backgroundPosition','backgroundRepeat','marginTop','marginRight','marginBottom','marginLeft','paddingTop','paddingRight','paddingBottom','paddingLeft','gap','rowGap','columnGap','flexDirection','justifyContent','alignItems','overflow','borderTopColor','borderTopLeftRadius','borderRadius','visibility','cursor'];
     const DATA_ID = 'data-pinvou-design-id';
     let nextId = 1;
@@ -350,8 +360,11 @@ function buildDesignRuntimeScript() {
 
     function rememberOriginal(selector, element, type, property, originalValue, hasOriginalValue) {
       if (!selector || !element) return;
-      if (!originals[selector]) originals[selector] = { text: null, styles: Object.create(null) };
-      const bucket = originals[selector];
+      let bucket = originals[selector];
+      if (!bucket) {
+        bucket = { text: null, styles: Object.create(null) };
+        originals[selector] = bucket;
+      }
       if (type === 'text' && bucket.text == null) {
         bucket.text = hasOriginalValue ? String(originalValue == null ? '' : originalValue) : (element.textContent || '');
       }
@@ -696,7 +709,7 @@ function buildDesignRuntimeScript() {
     } catch (error) {
       post(TYPES.ERROR, { error: String(error && error.message || error) });
     }
-  }.toString()})(${JSON.stringify(DESIGN_MESSAGE_TYPES)});`;
+  }.toString()})();`;
 }
 
 export {

@@ -259,7 +259,19 @@ pub async fn accept_plan(
         accept_plan_instruction(&plan_markdown),
         super::multiagent::MatchSource(&plan_markdown),
     );
-    crate::features::assistant::timing::start_turn(&session_id);
+    // 接受计划是一条追加发送的用户消息:落在会话记录末尾,该下标作为在飞轮次的锚点。
+    // round-7 审 P-1:同 chat 发送路径，锚点=messages.len() 走计数变体。
+    let timing_turn_id = super::sessions::start_turn_anchored_count_async(
+        store.inner().clone(),
+        session_id.clone(),
+        false,
+        Some(reservation.generation()),
+    )
+    .await;
+    // 预约 epoch 冻结在 reserve 时刻(reserve 在登记之前,见上方 reserve_turn
+    // 早退),随登记在同一次加锁内绑定:未提交认领按同一 epoch 精确收口本条目,
+    // 提交令牌也按同一 epoch 反向绑定(与 chat.rs / memory.rs 同一口径,
+    // 2026-11-26 review 指控 3 二轮:接受计划的路径此前漏绑,收口只能落队尾)。
     if let Err(error) = pool
         .send_reserved_user_message(
             &session_id,
@@ -273,8 +285,9 @@ pub async fn accept_plan(
         )
         .await
     {
-        crate::features::assistant::timing::finish_turn(
+        crate::features::assistant::timing::finish_turn_by_id(
             &session_id,
+            &timing_turn_id,
             "send_error",
             Some(&format!("{error:#}")),
         );
@@ -373,6 +386,54 @@ pub async fn set_super_permission(
 // 修法 D 删除了 revise_plan 命令.
 // 用户点 [✏️ 改改] 时前端走 CodeWhale 底座做法:不切 phase, 仅 input 预填"修订方案:"前缀.
 // phase 保持 Ready, 下一条 chat 触发的 Ready reminder 已包含"用户发新消息=隐式修订"语义.
+
+#[cfg(test)]
+mod accept_plan_timing_tests {
+    /// 接受计划的登记必须带上预约 epoch(2026-11-26 review 指控 3 二轮):
+    /// 该路径此前漏绑,未提交认领与提交令牌都只能落队尾——并发登记窗口里
+    /// 队尾可能属于别的轮次。epoch 随登记在同一次加锁内绑定,登记必须位于
+    /// 发送 await 之前。
+    #[test]
+    fn accept_plan_binds_the_reservation_epoch_right_after_registration() {
+        let source = include_str!("interaction.rs");
+        let start = source
+            .find("pub async fn accept_plan(")
+            .expect("accept_plan must exist");
+        let body = &source[start..];
+        let end = [
+            "\n#[tauri::command]",
+            "\n#[cfg(test)]",
+            "\npub async fn ",
+            "\npub fn ",
+        ]
+        .iter()
+        .filter_map(|delimiter| body.find(delimiter))
+        .min()
+        .map_or(body.len(), |offset| offset);
+        let counted = crate::platform::test_support::comment_filtered(&body[..end]);
+        // round-7 审 P-1:计划接受与聊天发送同为追加发送（锚点 = messages
+        // .len()），改走元数据投影的计数变体 start_turn_anchored_count_async
+        // ——注册时序不变，这里钉的「登记→绑 epoch→submit」次序照旧成立。
+        let register_at = counted
+            .find("super::sessions::start_turn_anchored_count_async(")
+            .expect("accept_plan must register through start_turn_anchored");
+        let bind_at = counted[register_at..]
+            .find("Some(reservation.generation())")
+            .expect("accept_plan must register with the frozen reservation epoch");
+        // Both offsets absolute: the register call spans several lines (the
+        // async variant awaits the blocking-pool transcript read), so a
+        // relative comparison would degenerate.
+        let bind_abs = register_at + bind_at;
+        let send_abs = bind_abs
+            + counted[bind_abs..]
+                .find(".send_reserved_user_message(")
+                .expect("accept_plan must submit through the reserved send");
+        assert!(
+            register_at < bind_abs && bind_abs < send_abs,
+            "the epoch binding must precede the reserved send (no await in between)"
+        );
+    }
+}
 
 /// 用户点 plan_card [🚪 算了]：放弃这个方案,但**留在当前模式**(Plan 不踢回 Yolo)。
 /// "算了"= 这个方案不要了,不等于退出规划态;要换模式用户自己点 chip。

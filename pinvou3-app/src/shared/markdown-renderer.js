@@ -8,8 +8,8 @@ const DANGEROUS_TAGS_RE = /<(\/?(?:script|style|iframe|object|embed|link|meta)\b
 // 不要各自再抄一份(此前 pet 副本漏了 u 标志,就是双写的实际事故面)。
 export const MARKDOWN_FORBID_TAGS = ['style', 'iframe', 'object', 'embed', 'link', 'meta'];
 export const MARKDOWN_FORBID_ATTR = ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur'];
-// 消毒配置单一来源:pet 窗口等其它 DOMPurify 消费方直接复用,
-// 不要各自再拼一份(否则 USE_PROFILES 之类的限制会静默漂移)。
+// SANITIZE_OPTIONS 单一来源警告（round-12 L21-5 恢复）：pet 窗口等其它
+// DOMPurify 消费方直接复用本表，不要各自再拼一份。
 export const SANITIZE_OPTIONS = {
   USE_PROFILES: { html: true },
   FORBID_TAGS: MARKDOWN_FORBID_TAGS,
@@ -106,10 +106,18 @@ export function renderMarkdownSourceProbe(tokens, decorate) {
 
 export function renderMarkdown(text) {
   const source = String(text || '');
-  const html = renderMarkdownMarkup(source);
-  const domPurify = getPurifier();
-  const result = domPurify && typeof domPurify.sanitize === 'function'
-    ? domPurify.sanitize(html, SANITIZE_OPTIONS) : escapeCodeHtml(source);
+  let result;
+  try {
+    const html = renderMarkdownMarkup(source);
+    const domPurify = getPurifier();
+    if (domPurify && typeof domPurify.sanitize === 'function') {
+      result = domPurify.sanitize(html, SANITIZE_OPTIONS);
+    }
+  } catch {
+    // Rendering untrusted Markdown must not interrupt turn cleanup. Discard
+    // partial HTML and use the same escaped-text fallback as a missing purifier.
+  }
+  if (result === undefined) result = escapeCodeHtml(source);
   recentMarkdown = { html: result, source };
   return result;
 }

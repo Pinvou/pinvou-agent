@@ -101,10 +101,10 @@ for (const [host, source] of [
     `${host} must stamp the rebind mark exactly once inside the session:list_changed listener`,
   );
 }
-// The lane-merge residual waves relocated the save transform and BOTH
-// wholesale saves (persistMessagesFor + reconcileArtifacts) into the shared
-// base; each host executes the same body through its cluster instance, so
-// the pins follow the bodies instead of the web lane source.
+// The lane-merge residual waves relocated the save transform into the shared
+// base and reconcileArtifacts executes it there; persistMessagesFor kept its
+// T4 lane bodies (the stale shared duplicate was deleted in the round-4
+// fixwave), so each lane file must carry the transformed save itself.
 assert.match(
   sharedSource,
   /function rebaseArtifactPathsForRebind\(sid, paths\)/,
@@ -113,9 +113,21 @@ assert.match(
 const sharedSaveSites = sharedSource.match(/save_session_artifacts", \{ id: sid, paths: rebaseArtifactPathsForRebind\(/g) || [];
 assert.equal(
   sharedSaveSites.length,
-  2,
-  'both shared wholesale saves (persistMessagesFor + reconcile) must transform their paths',
+  1,
+  'the shared reconcile wholesale save must transform its paths',
 );
+for (const laneFile of [
+  '../src/platform/tauri/bridge.js',
+  '../src/platform/web/bridge.js',
+]) {
+  const laneSource = read(laneFile).replace(/\r\n/g, '\n');
+  const laneSaveSites = laneSource.match(/save_session_artifacts", \{ id: sid, paths: rebaseArtifactPathsForRebind\(/g) || [];
+  assert.equal(
+    laneSaveSites.length,
+    1,
+    `${laneFile}: persistMessagesFor's wholesale save must transform its paths`,
+  );
+}
 // The backend emit site must carry the geometry, cover all three lists, and
 // also fire on the roots-commit error path (round-C minor 1) — otherwise the
 // documented retry, which cannot re-admit metadata-synced sessions, leaves

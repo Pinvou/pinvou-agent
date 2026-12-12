@@ -255,7 +255,7 @@ const jaBase = {
         kbImportProgress: 'ファイル進捗', kbCurrentFile: '現在のファイル：', kbChunkProgress: 'ブロック進捗', kbFailedFiles: '失敗したファイル', kbRetryFile: '再試行', kbImportErrors: '失敗', kbImportDoneWithErrors: '一部のファイルでインポート失敗',
         kbResumeImportFailed: 'インポートの再開に失敗しました', kbCancelImportFailed: 'インポートのキャンセルに失敗しました', kbRetryImportFailed: 'ファイルの再試行に失敗しました',
         kbLoadMoreFailedFiles: '失敗したファイルをさらに読み込む', kbLoadingFailedFiles: '読み込み中…', kbLoadFailedFilesFailed: '失敗したファイルの読み込みに失敗しました',
-        kbDeleteColl: 'コレクション削除', kbRemove: '削除', kbCollEmpty: '文書がありません。「ファイル追加」で追加。', kbNoCollFiles: 'ナレッジにファイルがありません', kbAllColls: 'すべて', kbDelCollConfirm: 'コレクション「{n}」を削除しますか？', kbDelCollWarn: 'このコレクションの索引（{c} 件の文書）のみ削除します。ディスク上の元ファイルは削除されません。', kbDelete: '削除', kbRemoveDocConfirm: 'ナレッジから「{n}」を削除しますか？', kbRemoveDocWarn: 'ナレッジ内の索引のみ削除します。ディスク上の元ファイルは影響を受けません。', kbRemoveFailed: '文書を削除できませんでした', 
+        kbDeleteColl: 'コレクション削除', kbRemove: '削除', kbCollEmpty: '文書がありません。「ファイル追加」で追加。', kbNoCollFiles: 'ナレッジにファイルがありません', kbAllColls: 'すべて', kbDelCollConfirm: 'コレクション「{n}」を削除しますか？', kbDelCollWarn: 'このコレクションの索引（{c} 件の文書）のみ削除します。ディスク上の元ファイルは削除されません。', kbDelete: '削除', kbRemoveDocConfirm: 'ナレッジから「{n}」を削除しますか？', kbRemoveDocWarn: 'ナレッジ内の索引のみ削除します。ディスク上の元ファイルは影響を受けません。', kbRemoveFailed: '文書を削除できませんでした', kbCollSaveFailed: 'コレクションを保存できませんでした', kbCollDeleteFailed: 'コレクションを削除できませんでした',
                   kbCollNamePh: 'コレクション名', kbCollCatPh: 'カテゴリ（任意）', kbCancel: 'キャンセル', kbCreate: '作成',
         sysStatus: 'システム状態',  gpu: 'GPU', gpuUnavail: '状態を取得できません', 
         vram: 'VRAM 使用量', core: 'コア使用率', temp: '温度', power: '消費電力', unifiedMem: 'ユニファイドメモリ',
@@ -333,7 +333,7 @@ const jaBase = {
           ima:{ title:'Tencent ima', subtitle:'OpenAPI で ima のノートとナレッジベースを操作', latency:'クラウド', desc:'Tencent ima OpenAPI Skill に接続し、ノートの検索、閲覧、作成、追記や、ナレッジベースの検索、閲覧、Web ページとコンテンツの追加ができます。認証情報はこの端末だけに保存されます。', configTitle:'Tencent ima に接続', configDescription:'認証情報はこの端末だけに保存され、IMA OpenAPI Skill の有効化にのみ使用されます。', configDocLabel:'Client ID / API Key を取得', welcomeQueries:['ima のナレッジベースを検索','ima のノート一覧を表示','この内容から ima ノートを作成','ima のナレッジベースで製品案を検索'] },
           tmeet:{ title:'Tencent Meeting', subtitle:'本人として会議、録画、議事録、参加レポートを管理', type:'CLI + 公式 Skill', latency:'クラウド', desc:'Tencent Meeting 公式 CLI と Skill に接続し、会議の作成、検索、変更、キャンセルや、参加レポート、録画、文字起こし、AI 議事録の取得ができます。接続すると認証ページが開き、QR コードでログインします。', welcomeQueries:['Tencent Meeting を作成','Tencent Meeting の録画を検索','最近の会議の AI 議事録を表示','Tencent Meeting の参加者を確認'] },
         } },
-        uiPet: { waiting:'入力が必要', failed:'問題が発生', review:'確認できます', running:'処理中', sendFailed:'送信失敗', noMain:'メインウィンドウに接続できません', scheduledDone:'定期タスク完了', done:'完了', reply:'返信', collapseReply:'返信を閉じる', expandReply:'返信を展開', collapse:'閉じる', expand:'展開', replyPlaceholder:'返信を入力…', sendReply:'返信を送信', back:'PINVOU に戻る', ready:n=>`${n} の準備ができました`, backHint:'クリックして PINVOU に戻る', drag:n=>`クリックして PINVOU に戻る、${n} をドラッグして移動`, openScheduled:n=>`定期タスク「${n}」の今回の実行を開く`, closeScheduled:'定期タスク完了通知を閉じる', openChat:n=>`${n} の会話を開く`, closeNotice:n=>`${n} の通知を閉じる`, replyTo:n=>`${n} に返信`, expandActivities:n=>`${n} 件のアクティビティを展開`, collapseActivities:'アクティビティカードを閉じる', expandActivity:'アクティビティを展開', collapseActivity:'アクティビティを閉じる', loadFailed:'コンパニオンの読み込みに失敗', retry:'クリックして再試行', hide:'コンパニオンを非表示' },
+        uiPet: { waiting:'入力が必要', failed:'問題が発生', review:'確認できます', running:'処理中', sendFailed:'送信失敗', noMain:'メインウィンドウに接続できません', scheduledDone:'定期タスク完了', done:'完了', reply:'返信', collapseReply:'返信を閉じる', expandReply:'返信を展開', collapse:'閉じる', expand:'展開', replyPlaceholder:'返信を入力…', sendReply:'返信を送信', back:'PINVOU に戻る', ready:n=>`${n} の準備ができました`, backHint:'クリックして PINVOU に戻る', drag:n=>`クリックして PINVOU に戻る、${n} をドラッグして移動`, openScheduled:n=>`定期タスク「${n}」の今回の実行を開く`, closeScheduled:'定期タスク完了通知を閉じる', openChat:n=>`${n} の会話を開く`, closeNotice:n=>`${n} の通知を閉じる`, replyTo:n=>`${n} に返信`, expandActivities:n=>`${n} 件のアクティビティを展開`, collapseActivities:'アクティビティカードを閉じる', expandActivity:'アクティビティを展開', collapseActivity:'アクティビティを閉じる', loadFailed:'コンパニオンの読み込みに失敗', retry:'クリックして再試行', hide:'コンパニオンを非表示', resize:'コンパニオンのサイズを変更', resizeTitle:'ドラッグしてコンパニオンのサイズを変更' },
         uiWebConnection: { idle:['遠隔操作を準備中','ブラウザー接続を初期化中…'], connecting:['デスクトップに接続中','中断時は自動再接続し、未確認の操作は重複実行しません。'], desktop_offline:['デスクトップはオフラインです','このページを開いたままにすると、復帰後に自動再接続します。'], credentials_missing:['リンクが不完全です','デスクトップで遠隔操作を有効にし、完全なリンクを貼り付けてください。'], denied:['アクセスできません','リンクが無効または更新済みです。デスクトップから新しいリンクをコピーしてください。'], revoked:['アクセス停止','デスクトップがこの遠隔操作リンクを停止しました。'], replaced:['別のブラウザーが引き継ぎました','同時に利用できるブラウザーは 1 つです。再取得するにはページを更新してください。'], incompatible_desktop:['デスクトップのバージョンが非互換','デスクトップアプリを更新してからリンクを開き直してください。'], error:['接続エラー','遠隔操作は再接続を続けます。'] },
         uiConversation: conversationJa,
         uiComputerUse: {
@@ -806,7 +806,7 @@ dictJa.uiKnowledge = {
 
 Object.assign(dictJa.uiConversation, {
   retryReply: '再生成',
-  forkTurn: 'このターンから分岐', forkTurnTip: 'このターンを終点として、会話内容を損なわない新規セッション分岐を作成します', forkFailed: 'セッションの分岐に失敗しました', forkSwitchFailed: '分岐は保存されましたが、切り替えに失敗しました', unknownError: '不明なエラー',
+  forkTurn: 'このターンから分岐', forkTurnTip: 'このターンを終点として、会話内容を損なわない新規セッション分岐を作成します', forkFailed: 'セッションの分岐に失敗しました', forkSwitchFailed: '分岐は保存されましたが、切り替えに失敗しました', forkRejectTurnActive: 'ターン実行中です。終了してから分岐してください', forkRejectCompacting: 'コンテキスト圧縮中です。終了してから分岐してください', forkRejectBusy: 'セッションがビジーです（ターン予約を確保できません）。しばらくしてから再試行してください', forkRejectScheduled: '定時タスク実行セッションは分岐できません', forkRejectAux: '補助会話は分岐できません', forkRejectCode: 'ネイティブコードセッションは分岐できません（プロジェクトバインディングとワークツリー状態は分岐に引き継がれません）', forkRejectBinding: 'ソースセッションのワークスペースバインディングを読み取れませんでした（ファイル破損または新バージョンによる書き込み）。バインディングの無音脱落を避けるため分岐を拒否しました', forkRejectNoTurns: '分岐可能なユーザーターンがまだありません', forkRejectKeepTooLarge: 'セッションのターンは {total} 件のみです。ターン {keep} まで分岐できません', unknownError: '不明なエラー',
   callingTool: name => `${name} を呼び出し中`,
   copyCode: 'コードをコピー',
   inputPlaceholder: '入力してください',
@@ -937,7 +937,7 @@ Object.assign(dictJa.uiToolStore, {
   connected:'接続済み', installed:'インストール済み', keyRequired:'キーが必要', localLatency:'ローカル',
   cancel:'キャンセル', ok:'了解', newChat:'新しいチャット',
   installHint:'ツールスイッチはデフォルトでオフです。新しいツールは入力欄のツールリストでオンにしてから利用してください', removeHint:'削除しました。新しい会話ではこのツールは読み込まれません', firstUseOnlineInstall:'初回接続時に公式 CLI をダウンロードして検証します',
-  configTitle:name=>`「${name}」の設定`, configConnect:'接続', configDocDefault:'設定ガイドを見る',
+  configTitle:name=>`「${name}」の設定`, configConnect:'接続', configInstall:'インストール', configDocDefault:'設定ガイドを見る',
   obsidianGuide:{
 not_installed:{ title:'Obsidian のインストールが必要です', body:'「Obsidian ナレッジベース」は Obsidian と併用します。まだインストールされていません。インストールして保管庫を作成すると接続できます。', primary:'Obsidian をダウンロード', retry:'インストールしました。再検出' },
 no_vault:{ title:'保管庫がまだありません', body:'Obsidian は検出されましたが、保管庫がまだ作成されていません。Obsidian で保管庫を作成してから接続してください。', primary:null, retry:'作成しました。再検出' },
@@ -1332,3 +1332,10 @@ Object.assign(dictJa.uiChat, {
 Object.assign(dictJa.uiChat, { modelRecoveryAgent: 'サブタスク {agent}：' });
 
 Object.assign(dictJa.uiChat, { modelRecoveryChildStopped: 'レート制限の待機が終了しました。', modelRecoveryCancelled: 'レート制限の待機を取り消しました。', modelRecoveryStopped: 'レート制限の待機が終了しました。このターンの結果を確認してください。' });
+
+// 2026-12-01 closed-align merge: A-only keys adopted after closed-domain strip (this file).
+Object.assign(dictJa, { steerFailedLost: "割り込みに失敗しました（ターン中断）。メッセージは未達のまま復元できません。もう一度送信してください", cpu: "CPU", used: "使用中", total: "合計", swap: "スワップ領域", vllm: "推論エンジン", kv: "KV ヒット率", tokTotal: "累計トークン・生成/入力", normal: "正常", appearance: "外観と言語", lang: "表示言語", theme: "テーマ", themeDesc: "お好みの配色を選択", notifications: "通知", taskCompletedNotif: "タスク完了通知", modelMaxOutput: "最大出力（tokens）", addModel: "＋ モデルを追加", editModel: "編集", modelEnvLocked: f => `環境変数でロック中：${f}（設定は反映されません）`, feedbackTitle: "ヘルプとフィードバック", feedbackOpen: "フィードバック", voiceTaskSent: "音声タスクを送信しました", voiceStructuredPostprocessing: "リストに整理中…", voiceEditPreviewReady: "音声編集を確認してください", voiceEditNoChange: "音声編集で変更はありません", apMdExternalReloadFailed: "ファイルの読み取りに失敗し、外部の更新を反映できませんでした。現在の内容と未保存の編集はそのままです。", apMdReloadRetry: "再試行" });
+Object.assign(dictJa.uiSettingsDetail, { modelSwitchFailed: "モデルを切り替えられませんでした。もう一度お試しください。", modelDeleteFailed: "モデルの削除に失敗しました" });
+Object.assign(dictJa.artifactPreview, { artifactTooLarge: "この成果物はリモートコントロールのプレビュー上限を超えています。代わりに保存済みのバージョンを開いてください。", artifactPreviewTooLarge: "レンダリングされたプレビューがリモートコントロールの応答上限を超えました。保存済みのバージョンを開いてください。", artifactEditTooLarge: "この Markdown はリモートコントロールで編集できる上限を超えています。代わりに保存済みのバージョンを開いてください。", artifactEditTooLargeSave: "この Markdown は保存できるサイズ上限を超えています。代わりに保存済みのバージョンを開いてください。", artifactReadFailed: "デスクトップで成果物を読み取れませんでした。" });
+
+

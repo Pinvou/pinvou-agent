@@ -185,6 +185,11 @@ const desktopOnlyWebAccessCommands = [
   'web_access_bridge_ready',
   'web_access_rpc_begin',
   'web_access_rpc_respond',
+  // 同步合并（D1 3921 采纳 A 的 remote_control.rs web_access_* 共享加固）带入了
+  // saved-model 路由命令：官方侧由 web bridge 的 modelRef 选择路由消费并列入
+  // 官方 policy；开源 web 桥维持 B 形态（无 modelRef 路由消费方），policy 剥离
+  // （D2 4934）即防线——反钉为桌面专属，防止未来静默进入 web 面。
+  'web_access_create_session_and_chat_with_model',
 ];
 
 for (const command of [
@@ -800,7 +805,7 @@ assert.match(webBridge, /web_access_abort_attachment_upload/,
   'cancelled or failed uploads must release the desktop buffer');
 assert.match(webBridge, /web_access_discard_attachment/,
   'removed or late-cancelled attachments must release their opaque desktop handle');
-assert.match(remoteControlCommands, /stage_uploaded_attachments\(attachments, session_id, &?store\)/,
+assert.match(remoteControlCommands, /stage_uploaded_attachments\(attachments, &?session_id, &?store\)/,
   'uploaded attachments must be staged into the Session workspace before the engine sees their paths');
 // Agent install command lines/output may contain internal mirror sources or
 // host paths; the Web status projection must strip them. The install-outcome
@@ -829,7 +834,7 @@ assert.match(webBridge,
   /invoke\("web_access_list_sessions"\)[\s\S]*?"web_access_list_archived_sessions"/,
   'Web history refreshes must use path-redacted session list commands');
 assert.match(remoteControlCommands,
-  /fn web_operation_result[\s\S]*?format!\("\{prefix\}_\{operation\}_failed"\)[\s\S]*?fn web_workspace_result[\s\S]*?web_operation_result\([\s\S]*?"web_workspace"[\s\S]*?web_access_list_codex_workspace[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Listing, result\)[\s\S]*?web_access_search_codex_workspace[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Search, result\)[\s\S]*?web_access_preview_codex_workspace_file[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Preview, result\)[\s\S]*?web_access_get_codex_workspace_changes[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Changes, result\)[\s\S]*?web_access_get_codex_workspace_diff[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Diff, result\)/,
+  /fn web_operation_result[\s\S]*?format!\("\{prefix\}_\{operation\}_failed"\)[\s\S]*?fn web_workspace_result[\s\S]*?web_operation_result\(\s*"Web code workspace",\s*"web_workspace",\s*operation\.as_str\(\),\s*result,?\s*\)[\s\S]*?web_access_list_codex_workspace[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Listing, result\)[\s\S]*?web_access_search_codex_workspace[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Search, result\)[\s\S]*?web_access_preview_codex_workspace_file[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Preview, result\)[\s\S]*?web_access_get_codex_workspace_changes[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Changes, result\)[\s\S]*?web_access_get_codex_workspace_diff[\s\S]*?web_workspace_result\(WebWorkspaceOperation::Diff, result\)/,
   'Web workspace RPC failures must not return host paths embedded in native errors');
 assert.match(remoteControlCommands,
   /web_access_get_codex_acp_timeline[\s\S]*?web_acp_result\(WebAcpOperation::Timeline/,
@@ -1170,8 +1175,15 @@ assert.doesNotMatch(webBridge, /async function saveSearchSettingsAndRestart/,
   'the desktop-only restart wrapper must stay off the web bridge');
 assert.match(main, /const saved = isWeb[\s\S]{0,180}saveSearchSettings\(search\)[\s\S]{0,180}saveSearchSettingsAndRestart\(search\)/,
   'the shared UI must save without requesting a desktop restart in WebUI');
-assert.match(webBridge, /state\.settings = await invoke\("web_access_update_settings"/,
+// The write paths publish through the shared publishSettings instead of
+// assigning state.settings inline: it applies the backend's canonical settings
+// AND invalidates in-flight get_settings read tokens, so a slow background
+// loadSettings can no longer overwrite a just-saved snapshot.
+assert.match(webBridge,
+  /const settings = await invoke\("web_access_update_settings", \{ patch \}\)[\s\S]{0,400}publishSettings\(state, settings\)/,
   'WebUI must keep the canonical settings returned by the desktop backend');
+assert.equal((webBridge.match(/publishSettings\(state, settings\)/g) || []).length, 2,
+  'both web settings write paths (saveSettings / saveSearchSettings) must publish the canonical backend settings');
 assert.match(webBridge, /web_access_update_settings", \{ patch: \{ (?:search: search|search) \} \}/,
   'WebUI search saves must send a narrow patch instead of a full settings snapshot');
 assert.match(remoteControlCommands, /web_access_update_settings\([\s\S]{0,120}patch: super::settings::WebSettingsPatch,[\s\S]{0,80}\) -> Result<UserPrefs, String>/,
@@ -1520,6 +1532,18 @@ assert.match(bridge, /if \(client && !client\.stateReady\) \{[\s\S]{0,120}initPr
 assert.match(settingsView, /const canManageModels = can\('modelManagement'\);/);
 const composerShared = readSource(path.join(root, 'src', 'features', 'settings', 'composer-shared.jsx'), 'utf8');
 assert.match(composerShared, /const canSwitchModels = can\('sessionModelSwitch'\);/);
+// Model-switch failures must re-open the picker: the alert renders inside
+// ComposerPopover's children, which return null while closed — an error set
+// without setOpen(true) is unreachable (round-10 review M-9; the effort-save
+// path above documents the same constraint for effortSaveError).
+const pickTail = composerShared.slice(
+  composerShared.indexOf('modelSwitchPending.current = true;'),
+  composerShared.indexOf('modelSwitchPending.current = false;'),
+);
+assert.ok(
+  /} catch \{[\s\S]*?setModelSwitchError\(true\);\s*\n\s*setOpen\(true\);\s*\n\s*\}\s*\n\s*\} finally \{/.test(pickTail),
+  'the model-switch failure path must set the error and re-open the picker together (the alert renders inside ComposerPopover children, unreachable while closed)',
+);
 assert.match(composerShared, /const canMutateToolStore = can\('toolStoreMutations'\);/);
 assert.match(composerShared, /const toolSwitchDisabled = !canMutateToolStore;/);
 // Add-only plus revocable-before-commit: while a session is active, switching
@@ -1576,7 +1600,7 @@ assert.ok(
 );
 const toolEvents = readSource(path.join(root, 'src', 'features', 'tools', 'tool-events.js'), 'utf8');
 assert.match(toolEvents, /export \{ notifyComposerToolsChanged, notifyChatRoundCommitted \};/);
-assert.match(composerShared, /bridge\.models\.switchModel\(activeSessionId, id\)/);
+assert.match(composerShared, /bridge\.models\.switchModel\(activeSessionId, modelRef\.saved_model_id\)/);
 assert.match(settingsView, /\{canManageModels && editingModel && \(/);
 assert.match(toolStoreView, /if \(!can\('toolStoreMutations'\)\) \{/);
 assert.match(toolStoreView, /const canMutateToolStore = can\('toolStoreMutations'\);/);

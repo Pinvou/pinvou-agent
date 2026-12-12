@@ -401,7 +401,7 @@ pub async fn rewind_to_turn(
         // 下抢占新分支同号 turn 的对齐锚（再次回退静默恢复出被弃分支的代码）。
         // sidecar 备份先于截断落盘，其记录是可靠凭据：`turn > kept_turns` 且
         // 创建于该次回退之前的快照必属被弃分支（新分支同号快照创建于回退后）。
-        // best-effort：和解失败不阻塞回退，如实记日志（与即时作废同级语义）。
+        // Windows 锁冲突必须重试，避免用尚未清理的旧锚；其他失败沿用日志降级。
         match store_snapshot.rewound_turns_records(&session_id_snapshot) {
             Ok(records) => {
                 for record in records {
@@ -420,6 +420,9 @@ pub async fn rewind_to_turn(
                         record.kept_turns,
                         cutoff,
                     ) {
+                        if error.is::<checkpoints::CheckpointWorkspaceBusy>() {
+                            return Err("检查点正在更新，请稍后再回退".to_string());
+                        }
                         eprintln!("[checkpoints] 陈旧 checkpoint 和解失败（仅清理未做）: {error:#}");
                     }
                 }
@@ -449,13 +452,24 @@ pub async fn rewind_to_turn(
     if let Some(checkpoint) = plan.checkpoint {
         let ledger_restore = ledger.clone();
         let execution_restore = execution.clone();
-        let undo = tauri::async_runtime::spawn_blocking(move || {
+        let outcome = tauri::async_runtime::spawn_blocking(move || {
             checkpoints::restore_checkpoint(&ledger_restore, &execution_restore, &checkpoint.id)
                 .map_err(|error| format!("回滚检查点失败: {error:#}"))
         })
         .await
         .map_err(|error| format!("回滚检查点任务失败: {error}"))??;
-        restored_checkpoint = Some(undo);
+        // 恢复回执的保留清单：clean 曾会物理删除这类文件（CR 指控 A），
+        // 现已暂存后放回。日志只记数量——逐路径打印会把密钥文件的存放位置
+        // 明文带进 stderr 日志（CodeQL rust/cleartext-logging）；完整清单
+        // 可从该 checkpoint 的 staged 清单按需重建（check-ignore 判定在
+        // restore 时重跑），前端 wire 形状不变。
+        if !outcome.preserved_secrets.is_empty() {
+            eprintln!(
+                "[checkpoints] 本次回退保留了 {} 个被排除的敏感文件（已原样放回）",
+                outcome.preserved_secrets.len()
+            );
+        }
+        restored_checkpoint = Some(outcome.undo);
     }
     // 2) 截断对话（被截段落先备份进 `_rewound_turns.json`，备份失败则中止；
     //    记录绑定步骤 1 的 PreRestore id，供 undo 精确配对）。阻塞 IO 移出
@@ -660,12 +674,22 @@ pub async fn undo_last_rewind(
     if let Some(checkpoint_id) = undo_info.checkpoint_id.clone() {
         let ledger_restore = ledger.clone();
         let execution_restore = execution.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        let outcome = tauri::async_runtime::spawn_blocking(move || {
             checkpoints::restore_checkpoint(&ledger_restore, &execution_restore, &checkpoint_id)
                 .map_err(|error| format!("恢复回滚点失败: {error:#}"))
         })
         .await
         .map_err(|error| format!("恢复回滚点任务失败: {error}"))??;
+        // 反悔同样会把 clean 波及的敏感文件原样放回,披露不能只存在于
+        // rewind 一条路径(round-6 审;与 CLI 侧 preserved_secrets_note 的
+        // 修复同理由)。日志记数量即可——逐路径打印是 rewind 侧已按 CodeQL
+        // cleartext-logging 收掉的模式,完整清单可从 staged 清单按需重建。
+        if !outcome.preserved_secrets.is_empty() {
+            eprintln!(
+                "[checkpoints] 本次反悔保留了 {} 个被排除的敏感文件(已原样放回)",
+                outcome.preserved_secrets.len()
+            );
+        }
     }
     // 2) 恢复对话：被截消息追加回 transcript 尾部并删 sidecar 记录（阻塞 IO
     //    移出 async worker）。此步失败 = 代码已反悔而对话未反悔——如实报错
@@ -715,9 +739,47 @@ pub async fn undo_last_rewind(
 mod tests {
     use super::*;
     use std::sync::Arc;
-    // Message came from the commands prelude while save_session_messages was
-    // alive; the prelude re-export died with it, so the test helpers import
-    // it directly.
+
+    /// 保留敏感文件的披露在 app 两侧都是 count-only(与 CLI 侧
+    /// preserved_secrets_note 同理,CodeQL cleartext-logging):rewind 与
+    /// undo 两个调用点各恰好一次,且格式串只嵌数量、不嵌路径。CLI 侧已有
+    /// 同形针(code.rs 6418+),这里补 app 侧——回归成逐路径打印必须红。
+    #[test]
+    fn preserved_secrets_disclosures_are_count_only_and_on_both_paths() {
+        let source = include_str!("checkpoints.rs");
+        // concat! 拆词防 include_str 自匹配(CLI 侧同款手法)。
+        let rewind_text = concat!("本次回退保留了 {} 个被排除的敏感", "文件");
+        let undo_text = concat!("本次反悔保留了 {} 个被排除的敏感", "文件");
+        // 两个调用点各恰好一次:恢复(rewind)与撤销(undo)。
+        assert_eq!(
+            source.matches(rewind_text).count(),
+            1,
+            "rewind disclosure must stay a single count-only site"
+        );
+        assert_eq!(
+            source.matches(undo_text).count(),
+            1,
+            "undo disclosure must stay a single count-only site"
+        );
+        // count-only:全文件恰好两处插值 len()(两条路径各一),回归成逐路径
+        // 打印或整清单插值必然改变计数。
+        assert_eq!(
+            source
+                .matches(concat!("preserved_secrets", ".len()"))
+                .count(),
+            2,
+            "exactly the two disclosure sites may interpolate the count"
+        );
+        assert!(
+            !source.contains(concat!("preserved_secrets", ":?"))
+                && !source.contains(concat!("{preserved_", "secrets}")),
+            "path-level or whole-list logging must not return"
+        );
+    }
+
+    // Message 由 commands prelude 重导出提供（round-11 minor 集群为
+    // save_session_messages 的 `Vec<Message>` 形参重新加回了该 re-export，
+    // 生产路径 sessions.rs 也在消费）；测试助手为与生产同源而走同一入口。
     use deepseek_tui::models::Message;
     // git 可用性探测与 feature 层测试共用（features/code_checkpoints 内唯一实现）。
     use checkpoints::git_available;

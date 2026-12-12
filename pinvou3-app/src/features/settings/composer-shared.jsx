@@ -9,7 +9,8 @@ import { Check, ChevronDown, Cpu, Plus, Store, Users, Wrench, X } from '../../co
 import { ComposerPopover } from '../../components/ComposerPopover.jsx';
 import { Toggle } from '../../components/Toggle.jsx';
 import { bridge, useBridgeState } from '../../hooks/useBridge.js';
-import { visibleUserModels } from '../../shared/model-options.js';
+import { selectableModels } from '../../shared/model-options.js';
+import { LOCAL_CONFIG_SOURCE, sameModelSelectionRef } from './model-catalog-selection.js';
 import { can } from '../../shared/platform.js';
 import { buildComposerToolMenuState, createToggleWriteGate, TOGGLE_WRITE_KEY_PROJECT_SKILLS } from './composer-tool-menu-logic.js';
 import { invokeTauri } from '../../platform/tauri/client.js';
@@ -64,17 +65,25 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       compact,
       sessionId: sessionIdProp,
       sessionModelId: sessionModelIdProp,
+      sessionModelRef: sessionModelRefProp,
       busy: busyProp,
       onSwitchModel,
+      onSwitchModelRef,
       multiAgentEnabled: multiAgentEnabledProp,
       multiAgentAvailable: multiAgentAvailableProp,
       onToggleMultiAgent,
       // eslint-disable-next-line sonarjs/cognitive-complexity -- the composer selector aggregates model/menu/multi-agent branches; splitting needs a dedicated design like the SettingsView suppression
     }) => {
       const [open, setOpen] = useState(false);
+      const [modelSwitchError, setModelSwitchError] = useState(false);
+      const modelSwitchPending = useRef(false);
       const triggerRef = useRef(null);
       const canManageModels = can('modelManagement');
       const canSwitchModels = can('sessionModelSwitch');
+      const activeSessionId = sessionIdProp === undefined ? (bs ? bs.activeSessionId : null) : sessionIdProp;
+      const modelSelectionOwner = useRef(activeSessionId);
+      // eslint-disable-next-line react-hooks/refs -- latest-ref sync: read only in the async pick() flow to detect session switches; render output does not depend on it
+      modelSelectionOwner.current = activeSessionId;
       // 多智能体模式 = 模型列表下方的会话级开关（ADR-0006）。状态权威在
       // 后端 mode_state，这里只读 bs 镜像；翻转后 bridge 回写权威状态。
       // 可用性由调用方以 multiAgentAvailable 显式传入（定时会话在后端被
@@ -109,13 +118,22 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
           setMultiAgentBusy(false);
         }
       }
-      const savedModels = visibleUserModels((bs && bs.savedModels) || []);
-      const activeSessionId = sessionIdProp === undefined ? (bs ? bs.activeSessionId : null) : sessionIdProp;
+      const savedModels = selectableModels((bs && bs.savedModels) || []);
+
       const activeModelId = bs && bs.activeModelId;
       const currentSessionModelId = sessionModelIdProp === undefined ? (bs && bs.currentSessionModelId) : sessionModelIdProp;
       const busy = busyProp === undefined ? (bs ? bs.busy : false) : busyProp;
-      const effectiveId = currentSessionModelId || activeModelId;
-      const current = savedModels.find(m => m.id === effectiveId);
+      const legacyRef = { source: LOCAL_CONFIG_SOURCE, saved_model_id: currentSessionModelId || activeModelId };
+      // Explicit host bindings (e.g. Code mode) must not borrow the chat session's model.
+      const effectiveRef = sessionModelRefProp === undefined
+        ? ((sessionModelIdProp === undefined ? null : legacyRef)
+          || bs?.currentSessionModelRef
+          || bs?.defaultModelRef
+          || legacyRef)
+        : (sessionModelRefProp || legacyRef);
+      const effectiveLocalId = effectiveRef?.source === LOCAL_CONFIG_SOURCE ? effectiveRef.saved_model_id : null;
+      const current = savedModels.find(m => m.id === effectiveLocalId);
+      const currentLabel = current ? selectorMainLabel(current, t) : t.modelNonePick;
       // 本地/私网 openai_compatible 端点：探测服务类型，按探测结果下发真实档位
       // (vllm → four tiers, ollama → off/high, lmstudio/generic → unsupported hint). Credentials are saved values
       // that do not change per keystroke, so no debounce is needed (only the form entry needs 400ms, see the hook comment).
@@ -141,7 +159,9 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         if (!current) return;
         if (tier === reasoningEffortValue) return;
         setEffortSaveError('');
-        const next = { ...current, reasoning_effort: tier };
+        // The bridge may await telemetry while another editor or store refresh
+        // updates this row. Commit only this field against the latest settings.
+        const next = { ...current, reasoning_effort: tier, reasoning_effort_only: true };
         if (!bridge.available) { setOpen(false); return; }
         // 保存成功才收弹层；失败保留弹层以便展示 effortSaveError（否则错误渲染
         // 在已关闭的 popover 内不可达）。
@@ -152,18 +172,49 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             setEffortSaveError(message);
           });
       }
-      if (!savedModels.length) return null;
-      function pick(id) {
+      async function pick(modelRef) {
+        // 基线口径：点击行先关弹层、清掉上一条模型留下的分层保存错误——busy
+        // 翻转后点击不能把过期列表留在屏幕上，失败的 effort 保存错误也不能
+        // 渗到下一个模型的分层选择器下面。
         setOpen(false);
         setEffortSaveError('');
-        if (id === effectiveId) return;
-        if (onSwitchModel) { onSwitchModel(activeSessionId, id); return; }
-        if (bridge.available) bridge.models.switchModel(activeSessionId, id);
+        if (busy || !canSwitchModels || modelSwitchPending.current) return;
+        const owner = activeSessionId;
+        setModelSwitchError(false);
+        const alreadySelected = sameModelSelectionRef(modelRef, effectiveRef);
+        if (alreadySelected) return;
+        modelSwitchPending.current = true;
+        try {
+          if (onSwitchModelRef) {
+            await onSwitchModelRef(activeSessionId, modelRef);
+          } else if (onSwitchModel && modelRef.source === LOCAL_CONFIG_SOURCE) {
+            await onSwitchModel(activeSessionId, modelRef.saved_model_id);
+          } else if (bridge.available) {
+            // 默认 bridge 路径（B 形 facade 调用，A 弹层结构的兜底臂）：闭源 A 版
+            // 此处走 switchModelRef（闭源模型商店的 ref 面，开源剥离），开源按
+            // B 形的 switchModel(id) 兜底，行参 modelRef 携带 saved_model_id。
+            await bridge.models.switchModel(activeSessionId, modelRef.saved_model_id);
+          }
+          if (owner === modelSelectionOwner.current) setOpen(false);
+        } catch {
+          // 失败时重新展开弹层：modelSwitchError 的 alert 渲染在
+          // ComposerPopover 的 children 里，弹层关闭时整棵子树不渲染——
+          // 不重开的话用户只会看到弹层收起、模型没换、没有任何报错
+          // （与上方 effortSaveError「失败保留弹层」的注释同一约束，
+          // round-10 审 M-9）。模型未换成，列表仍是当前数据，重开无
+          // stale 风险。
+          if (owner === modelSelectionOwner.current) {
+            setModelSwitchError(true);
+            setOpen(true);
+          }
+        } finally {
+          modelSwitchPending.current = false;
+        }
       }
       return (
         <div className="relative min-w-0">
           <button type="button" ref={triggerRef} onClick={() => { if (!busy && canSwitchModels) setOpen(o => !o); }} disabled={busy || !canSwitchModels}
-            title={(current ? selectorMainLabel(current, t) : t.modelNonePick) + (busy ? ' · ' + t.modelSwitchBusy : '')}
+            title={currentLabel + (busy ? ' · ' + t.modelSwitchBusy : '')}
             className={`relative shrink-0 flex items-center justify-center ${multiAgentOn ? 'text-[#6d28d9] dark:text-[#c4b5fd]' : 'text-gray-700 dark:text-gray-200'} transition-colors border disabled:opacity-50 ${compact ? 'w-9 h-9 rounded-full bg-transparent hover:bg-black/5 dark:hover:bg-white/10 border-transparent' : 'h-8 gap-1.5 rounded-[12px] px-2.5 text-[12px] font-semibold min-w-0 max-w-full bg-black/[0.045] dark:bg-white/[0.055] hover:bg-black/[0.07] dark:hover:bg-white/[0.09] border-black/[0.045] dark:border-white/[0.06]'}`}>
             {compact ? (
               <>
@@ -173,7 +224,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             ) : (
               <>
                 <span className="w-1.5 h-1.5 shrink-0 rounded-full bg-[#34C759]"></span>
-                <span className="max-w-[116px] truncate">{t.composerModelLabel(current ? selectorMainLabel(current, t) : t.modelNonePick)}</span>
+                <span className="max-w-[116px] truncate">{t.composerModelLabel(currentLabel)}</span>
                 <ChevronDown size={13} className="opacity-50 shrink-0" />
               </>
             )}
@@ -187,7 +238,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
                       {withDivider && <div className="h-px bg-black/5 dark:bg-white/10 my-1.5 mx-2" />}
                       <div className="px-3 pt-1.5 pb-1 text-[11px] font-semibold text-gray-400 dark:text-gray-500">{label}</div>
                       {items.map(m => (
-                        <button type="button" key={m.id} onClick={() => pick(m.id)}
+                        <button type="button" key={m.id} onClick={() => pick({ source: LOCAL_CONFIG_SOURCE, saved_model_id: m.id })}
                           className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left rounded-xl transition-colors group hover:bg-[#007AFF] hover:text-white">
                           <span className="flex items-center gap-2.5 min-w-0">
                             <Cpu size={15} className="shrink-0 text-gray-400 group-hover:text-white/90" />
@@ -196,7 +247,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
                               <span className="block text-[11px] truncate text-gray-400 dark:text-gray-500 group-hover:text-white/80">{selectorSubLabel(m, t)}</span>
                             </span>
                           </span>
-                          {m.id === effectiveId && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}
+                          {m.id === effectiveLocalId && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}
                         </button>
                       ))}
                     </>
@@ -205,6 +256,8 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
                     <>
                       {renderGroup(t.modelGroupPreset, preset, false)}
                       {renderGroup(t.modelGroupCustom, custom, preset.length > 0)}
+
+                      {modelSwitchError && <div role="alert" className="px-3 py-2 text-[12px] text-[#FF3B30]">{t.uiSettingsDetail.modelSwitchFailed}</div>}
                     </>
                   );
                 })()}
@@ -321,15 +374,9 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
               : nextBox
           ));
           if (onScaleChange) onScaleChange(scale);
-        } catch { /* not ready/cross-origin; ignore */ }
+        } catch { /* 未就绪/跨域，忽略 */ }
       }, [managedZoom, canvasW, zoomMode, customScale, onScaleChange]);
       useEffect(() => { setReady(false); setBox(null); naturalRef.current = null; }, [html]); // eslint-disable-line react-hooks/set-state-in-effect -- an html switch means a different artifact; synchronously clear measurement state
-      // 这两个 effect 刻意沿用参数列表而不是 measure 身份：今天唯一的
-      // onScaleChange 是稳定 setter（ArtifactsPanel 的 setHtmlScale），identity
-      // 驱动并不会多跑；真正每渲染换身份的是 onCustomScaleChange（不进 measure
-      // 依赖）。若将来调用方改传 inline onScaleChange，identity 驱动会让它们
-      // 每渲染重跑（重挂 observer/re-measure），churn 大于收益。消息监听器
-      // 一侧才需要 identity 驱动（见下）。
       // eslint-disable-next-line react-hooks/exhaustive-deps -- measure is an in-component closure; re-measure only when the zoom parameters change
       useEffect(() => { measure(); }, [zoomMode, customScale]);
       useEffect(() => {
@@ -498,8 +545,9 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       if (writeGateRef.current === null) writeGateRef.current = createToggleWriteGate();
       // init-once above guarantees non-null; the alias cast only restores that for tsc.
       const writeGate = /** @type {ReturnType<typeof createToggleWriteGate>} */ (writeGateRef.current);
-      // CLI 连接器连接/技能状态：key → { on: 是否已连接, enabled: 技能是否启用(未手动停用) }。
+      // CLI 连接器连接/技能状态：key → { on: 是否已连接(CLI 路线), enabled: 技能是否启用(未手动停用) }。
       const [connectorStates, setConnectorStates] = useState(initialConnectorStates);
+      // 启动时加载已装工具 + 全局持久的禁用列表(持久语义:新窗口/新对话都继承)
       // Round-38 刷新序号门（round-2 review m9）：连接/开关会在授权写入落定后
       // 触发工具刷新，快速连续操作可能背靠背发起多次读取。桌面端 invoke 应答
       // 有序，按 key 的 setState 本就按服务次序落盘；此序号门额外覆盖不保序

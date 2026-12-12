@@ -630,7 +630,7 @@ impl Drop for InstallOutputReaders {
 }
 
 /// Differences injected by `run_official_install_script`, `run_npm_global_upgrade` and
-/// `run_brew_install` into [`run_managed_install`]; the rest of the skeleton (register pid → post-spawn
+/// `run_brew_install` into [`run_managed_install`]; the rest of the skeleton (register tree → post-spawn
 /// cancel recheck → progress → streaming output → 600s timeout → diagnostics to disk → idempotent
 /// early success → cancel rewrite → failure bail) is owned by `run_managed_install`.
 struct ManagedInstallStage {
@@ -638,12 +638,6 @@ struct ManagedInstallStage {
     diag_stage: &'static str,
     /// Command line shown in progress events.
     command_line: String,
-    /// Whether to make the child a process-group leader at this layer (npm and
-    /// brew need it; the script channel instead gets its group from
-    /// `install_script_command`'s unix branch, which sets one itself). Every
-    /// installer channel ends up a group leader either way — the armed guard's
-    /// group kill relies on that invariant.
-    process_group: bool,
     spawn_context: String,
     stdout_context: &'static str,
     stderr_context: &'static str,
@@ -686,45 +680,40 @@ fn brew_install_failure(
 /// Shared execution skeleton for managed installs. Differences are injected only via [`ManagedInstallStage`]:
 /// InstallChildGuard::register → post-spawn cancel recheck → emit_install_progress →
 /// InstallOutputReaders::spawn → 600s tokio timeout (diagnostics `<stage>:timeout`, tree kill,
-/// guard settled after the reap) → finish → diagnostics `<stage>:output` (output tail) →
-/// idempotent early success (guard disarmed) → guard settled after the reap → cancel rewrite
-/// and the [`ManagedInstallStage::failure_detail`] bail on the failure exits.
+/// guard disarmed after the reap) → finish → diagnostics `<stage>:output` (output tail) →
+/// idempotent early success → cancel rewrite and the
+/// [`ManagedInstallStage::failure_detail`] bail on the failure exits.
+/// Every *reaped* wait-exit arm disarms the child guard at the reap site,
+/// before the output tail: the tail is the only remaining await, and it can
+/// idle up to IDLE_TIMEOUT while an armed Drop would kill by a possibly
+/// recycled token. The wait-error arm exits earlier and keeps the guard
+/// armed on purpose — the child was never reaped, so a fail-closed reclaim
+/// is still what should happen.
 #[allow(clippy::too_many_arguments)]
 async fn run_managed_install(
     app: &AppHandle,
     backend: AgentBackend,
     operation_id: &str,
-    install_children: &Arc<parking_lot::Mutex<HashMap<AgentBackend, u32>>>,
-    install_cancelled: &Arc<parking_lot::Mutex<HashSet<AgentBackend>>>,
+    install_children: &Arc<
+        parking_lot::Mutex<HashMap<AgentBackend, crate::platform::process::ManagedProcessTree>>,
+    >,
+    install_operations: &InstallOperationStore,
     mut command: tokio::process::Command,
     stage: ManagedInstallStage,
 ) -> Result<()> {
-    if stage.process_group {
-        // Separate process group: killed as a group on cancel so npm-spawned postinstall
-        // scripts are not orphaned. (Platform details live in process.rs; this layer has no target-platform cfg.)
-        crate::platform::process::tokio_process_group_leader(&mut command);
-    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
+    let (mut child, process_tree) = crate::platform::process::spawn_managed_tokio(command)
+        .await
         .with_context(|| stage.spawn_context.clone())?;
-    // Register the pid after spawn so the cancel command can kill the tree; the
-    // guard unregisters on every exit of this function. While the direct child
-    // has not been reaped by a wait (panic, wait error, early error return) the
-    // armed Drop reclaims the whole tree by pid; once a wait reaps it, the
-    // guard settles at the wait site so the Drop never kills by the freed pid.
-    let mut child_guard = InstallChildGuard::register(install_children, backend, child.id());
-    // A cancel may land between spawn and pid registration: recheck once
-    // right after registering. The Windows tree kill is a bounded (2 s)
-    // taskkill; the blocking pool keeps it off the async worker (unix is a
-    // single kill(2) syscall either way).
-    if install_cancelled.lock().contains(&backend) {
-        if let Some(pid) = child.id() {
-            let _ = tokio::task::spawn_blocking(move || kill_install_process_tree(pid)).await;
-        }
+    // spawn 后登记进程树供取消命令终止；guard 在任意出口注销，异常出口回收整树。
+    let mut child_guard =
+        InstallChildGuard::register(install_children, backend, process_tree.clone());
+    // 取消可能发生在 spawn 与登记之间：登记后立即补检一次。
+    if install_operations.lock().is_cancelled(backend) {
+        let _ = process_tree.terminate();
     }
     emit_install_progress(app, backend, "command", &stage.command_line);
     let stdout = child.stdout.take().context(stage.stdout_context)?;
@@ -734,19 +723,28 @@ async fn run_managed_install(
     let status = match tokio::time::timeout(TIMEOUT, child.wait()).await {
         Ok(result) => {
             let status = result.context(stage.wait_context)?;
-            // Reaped: settle before any further await or fallible step, so
-            // a panic in between can never drop the guard armed on a pid
-            // the OS may already have handed to another process.
-            child_guard.settle_reaped();
+            // Reaped: settle before any further await or fallible step, so an
+            // abort of this future or a panic inside the output tail can never
+            // drop the guard armed on a token the OS may already have handed
+            // to an unrelated process group (the unix token is the leader's
+            // pid used as the pgid, and a reaped leader with an empty group
+            // frees it). The tail below idles up to IDLE_TIMEOUT exactly when
+            // a descendant still holds the pipes, which is what keeps that
+            // window open — every exit arm therefore disarms here, not after
+            // the tail.
+            child_guard.disarm();
             if !status.success() {
-                // A failed leader's group survivors are reclaimed here, not
-                // after the output tail: the tail idles up to IDLE_TIMEOUT
-                // when a descendant holds the pipes — exactly the case that
-                // has survivors — and a kill deferred behind it would fire on
-                // a pid the OS may meanwhile have handed to an unrelated
-                // group leader. An idempotent-ok run normally leaves an
-                // empty group, which the reclaim treats as ESRCH.
-                child_guard.reclaim_group_survivors();
+                // A failed leader's survivors are reclaimed here, not after
+                // the output tail: the tail idles up to IDLE_TIMEOUT when a
+                // descendant holds the pipes — exactly the case that has
+                // survivors — and a kill deferred behind it would fire on a
+                // token the OS may meanwhile have handed to an unrelated
+                // group (the unix token is the leader's pid). The managed
+                // tree keeps this kill inside its kernel-owned token, and the
+                // disarm above keeps the Drop from re-killing by the stale
+                // token. An idempotent-ok run normally leaves an empty group,
+                // which the reclaim treats as ESRCH.
+                let _ = process_tree.terminate();
             }
             status
         }
@@ -756,30 +754,12 @@ async fn run_managed_install(
                 &format!("{}:timeout", stage.diag_stage),
                 format!("timeout_seconds={}", TIMEOUT.as_secs()),
             );
-            // The direct kill would orphan npm/brew descendants; reclaim the
-            // whole tree while the pid is still live, then let the wait
-            // observe the exit. After that wait the pid is reaped: settle so
-            // the Drop never re-kills, then reclaim group survivors once for
-            // descendants that outlived the leader. Like the cancel recheck,
-            // the (Windows-bounded) tree kill runs on the blocking pool.
-            // The wait itself is unbounded by design, with one trigger per
-            // platform: a stalled taskkill may leave the direct child alive
-            // (Windows), and on unix a child in uninterruptible kernel sleep
-            // (D state, e.g. NFS/FUSE mid-download) never observes SIGKILL at
-            // all — either way this parks the install task, and the install
-            // mutex with it, until the child exits on its own or the app
-            // restarts. The codebase's bounded REAP_GRACE reap is not used
-            // here because abandoning the wait early would have to settle an
-            // unreaped child to make progress, re-arming exactly the
-            // recycled-pid hazard this order exists to avoid; user cancel
-            // still reaches the tree through the registry entry, which only
-            // the settle below removes.
-            if let Some(pid) = child.id() {
-                let _ = tokio::task::spawn_blocking(move || kill_install_process_tree(pid)).await;
-            }
+            let _ = process_tree.terminate();
             let _ = child.wait().await;
-            child_guard.settle_reaped();
-            child_guard.reclaim_group_survivors();
+            // The wait reaped the leader: disarm so the Drop never
+            // terminates by the now-stale token (the Windows Job Object
+            // handle stays valid, but the tree is already gone).
+            child_guard.disarm();
             bail!("{}", stage.timeout_message);
         }
     };
@@ -798,14 +778,14 @@ async fn run_managed_install(
             .idempotent_ok
             .is_some_and(|is_done| is_done(&stdout, &stderr))
     {
-        // An (idempotent) success needs no further reclaim: the guard
-        // settled at the wait site, and a nonzero exit already ran the
-        // group reclaim there — for a wound-down installer it found an
-        // empty group (ESRCH-safe).
+        // No disarm here: the guard already settled at the reap site above.
+        // Deferring it behind the output tail would leave the Drop armed on a
+        // possibly recycled token for the whole IDLE_TIMEOUT the tail can
+        // idle for.
         return Ok(());
     }
-    // The process was cancelled by the user (taskkill/kill) and reaches here with a failure status: rewrite to cancelled semantics.
-    if install_cancelled.lock().remove(&backend) {
+    // Managed-tree cancellation reaches here with a failure status: rewrite to cancelled semantics.
+    if install_operations.lock().take_cancelled(backend) {
         bail!(
             "{INSTALL_CANCELLED_MARKER}{} 安装已取消",
             backend.display_name()
@@ -840,8 +820,10 @@ pub(super) async fn run_official_install_script(
     app: &AppHandle,
     backend: AgentBackend,
     operation_id: &str,
-    install_children: &Arc<parking_lot::Mutex<HashMap<AgentBackend, u32>>>,
-    install_cancelled: &Arc<parking_lot::Mutex<HashSet<AgentBackend>>>,
+    install_children: &Arc<
+        parking_lot::Mutex<HashMap<AgentBackend, crate::platform::process::ManagedProcessTree>>,
+    >,
+    install_operations: &InstallOperationStore,
 ) -> Result<()> {
     let (unix_url, windows_url) = official_script_urls(backend);
     if unix_url.is_empty() {
@@ -862,12 +844,11 @@ pub(super) async fn run_official_install_script(
         backend,
         operation_id,
         install_children,
-        install_cancelled,
+        install_operations,
         command,
         ManagedInstallStage {
             diag_stage: "script",
             command_line,
-            process_group: false,
             spawn_context: format!("failed to spawn {} install script", backend.display_name()),
             stdout_context: "failed to read install script stdout",
             stderr_context: "failed to read install script stderr",
@@ -911,7 +892,6 @@ fn npm_upgrade_stage(backend: AgentBackend, mirror: bool) -> ManagedInstallStage
                 npm_package(backend).unwrap_or("")
             )
         },
-        process_group: true,
         spawn_context: format!("failed to spawn {upgrade_kind}"),
         stdout_context: if mirror {
             "failed to read npm mirror stdout"
@@ -952,8 +932,10 @@ pub(super) async fn run_npm_global_upgrade(
     app: &AppHandle,
     backend: AgentBackend,
     operation_id: &str,
-    install_children: &Arc<parking_lot::Mutex<HashMap<AgentBackend, u32>>>,
-    install_cancelled: &Arc<parking_lot::Mutex<HashSet<AgentBackend>>>,
+    install_children: &Arc<
+        parking_lot::Mutex<HashMap<AgentBackend, crate::platform::process::ManagedProcessTree>>,
+    >,
+    install_operations: &InstallOperationStore,
 ) -> Result<()> {
     let args = npm_upgrade_args(backend)
         .with_context(|| format!("{} 不支持 npm 全局升级", backend.display_name()))?;
@@ -965,7 +947,7 @@ pub(super) async fn run_npm_global_upgrade(
         backend,
         operation_id,
         install_children,
-        install_cancelled,
+        install_operations,
         command,
         npm_upgrade_stage(backend, false),
     )
@@ -992,7 +974,7 @@ pub(super) async fn run_npm_global_upgrade(
         backend,
         operation_id,
         install_children,
-        install_cancelled,
+        install_operations,
         mirror_command,
         npm_upgrade_stage(backend, true),
     )
@@ -1031,8 +1013,10 @@ pub(super) async fn run_brew_install(
     app: &AppHandle,
     backend: AgentBackend,
     operation_id: &str,
-    install_children: &Arc<parking_lot::Mutex<HashMap<AgentBackend, u32>>>,
-    install_cancelled: &Arc<parking_lot::Mutex<HashSet<AgentBackend>>>,
+    install_children: &Arc<
+        parking_lot::Mutex<HashMap<AgentBackend, crate::platform::process::ManagedProcessTree>>,
+    >,
+    install_operations: &InstallOperationStore,
     args: &[&str],
     command_description: &str,
 ) -> Result<()> {
@@ -1043,13 +1027,12 @@ pub(super) async fn run_brew_install(
         backend,
         operation_id,
         install_children,
-        install_cancelled,
+        install_operations,
         command,
         ManagedInstallStage {
             diag_stage: "homebrew",
             command_line: command_description.to_string(),
             // Separate process group: killed as a group on cancel so brew-spawned processes are not orphaned.
-            process_group: true,
             spawn_context: "failed to spawn Homebrew".to_string(),
             stdout_context: "failed to read Homebrew stdout",
             stderr_context: "failed to read Homebrew stderr",
@@ -1086,73 +1069,33 @@ pub(super) fn node_major_version(version: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
-    /// Plain long-lived fixture standing in for an installer (no real package
-    /// manager involved). Unix makes it its own process-group leader through
-    /// the platform primitive — the same contract the managed install channels
-    /// run under — so the pid-based group kill used by the guard reaches the
-    /// whole tree; Windows relies on `taskkill /T` tree semantics. Two
-    /// boundaries of what this fixture can prove: it is a single process (no
-    /// portable grandchild), so descendant-tree reach itself is delegated to
-    /// the platform kill tests; and the Windows arm executes only in the
-    /// native Windows regression filter — the Linux legs exercise the unix
-    /// arm.
-    fn spawn_install_fixture() -> (std::process::Child, u32) {
-        let (program, args): (&str, &[&str]) = if crate::platform::capabilities::is_windows() {
-            // `ping -n 30` idles ~30 seconds; there is no portable sleep.
-            ("ping", &["-n", "30", "-w", "1000", "127.0.0.1"])
-        } else {
-            ("sleep", &["30"])
-        };
-        let mut command = std::process::Command::new(program);
-        command.args(args);
-        crate::platform::process::std_process_group_leader(&mut command);
-        command.stdin(std::process::Stdio::null());
-        let child = command.spawn().expect("spawn install fixture");
-        let pid = child.id();
-        (child, pid)
-    }
-
-    /// Asserts the fixture survives a full observation window. The kills
-    /// this guards against run on detached threads, so a fixed short sleep
-    /// can false-pass a disarm regression under CI load; poll for the whole
-    /// window instead.
-    fn stay_alive(child: &mut std::process::Child, what: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            assert!(
-                child.try_wait().expect("poll install fixture").is_none(),
-                "{what} killed the install fixture"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-    }
-
-    fn wait_exited(child: &mut std::process::Child, what: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            if child.try_wait().expect("poll install fixture").is_some() {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{what} left the install fixture running"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-    }
-
-    /// The failure path must reclaim group survivors BEFORE the output tail:
-    /// the tail idles up to IDLE_TIMEOUT exactly when a descendant holds the
-    /// pipes — the case that has survivors — so a kill deferred behind it
-    /// fires on a pid the OS may have handed to an unrelated group leader.
-    /// `run_managed_install`'s failure arm needs a real installer process
-    /// tree, so pin the ordering in the source (mutation-verified: moving
-    /// the reclaim behind `finish().await` turns this red).
+    /// The failure arm must reclaim the leader's tree BEFORE the output
+    /// tail: the tail idles up to IDLE_TIMEOUT exactly when a descendant
+    /// holds the pipes — the case that has survivors — so a kill deferred
+    /// behind it fires on a token the OS may have handed to an unrelated
+    /// group. Every wait-exit arm must also disarm the guard at the reap
+    /// site, so the Drop never re-kills by a stale token while every
+    /// behavioral test stays green.
+    ///
+    /// Contract change (review lane L15): the Ok arm now disarms
+    /// unconditionally at the reap point instead of only on the failure
+    /// exit and again after the tail. That restores the baseline's
+    /// settle-before-any-further-await discipline — the success path used
+    /// to keep the guard armed for the whole output tail, which idles up to
+    /// IDLE_TIMEOUT while a descendant holds the pipes, and an abort or a
+    /// panic in that window would have killpg'd a process group the OS may
+    /// already have recycled (the unix token is the reaped leader's pid).
+    /// The `disarm()` count inside the wait window therefore stays 2, but
+    /// its meaning changes: one unconditional Ok-arm disarm plus the timeout
+    /// arm's, and none left behind the tail. The positional assertions below
+    /// are what actually pin the new contract.
     #[test]
-    fn failed_install_reclaims_group_before_the_output_tail() {
-        let src = include_str!("install.rs");
+    fn failed_and_timed_out_installs_terminate_before_the_output_tail() {
+        // include_str! embeds checkout bytes; Windows autocrlf must not change
+        // which production code the probe inspects (same normalization as
+        // mod.rs's production_source).
+        let src = include_str!("install.rs").replace("\r\n", "\n");
         let production = &src[..src
             .find("#[cfg(test)]\nmod tests {")
             .expect("the test module marker must exist")];
@@ -1160,112 +1103,53 @@ mod tests {
             .find("async fn run_managed_install")
             .expect("run_managed_install must exist");
         let body = &production[fn_start..];
+        let wait = body
+            .find("let status = match tokio::time::timeout")
+            .expect("the managed wait must exist");
         let tail = body
             .find("output_readers.finish().await")
             .expect("the output tail must exist");
-        // Both wait-exit arms (the failure arm and the timeout arm) reclaim
-        // before the tail; counting rather than slicing keeps the pin honest
-        // about the failure arm specifically, which a range check would
-        // otherwise satisfy via the timeout arm's own call.
+        // Counting rather than slicing keeps the pin honest about the
+        // failure arm specifically, which a range check would otherwise
+        // satisfy via the timeout arm's own call.
         assert_eq!(
-            body[..tail]
-                .matches("child_guard.reclaim_group_survivors()")
+            body[wait..tail].matches("process_tree.terminate()").count(),
+            2,
+            "the failure arm and the timeout arm must terminate the tree \
+             before the output tail; deferring it past the tail reclaims by \
+             a possibly recycled token"
+        );
+        assert_eq!(
+            body[wait..tail].matches("child_guard.disarm()").count(),
+            2,
+            "the Ok arm (unconditionally, at the reap) and the timeout arm \
+             must disarm the guard inside the wait window; a missing disarm \
+             leaves the Drop kill armed on a stale token"
+        );
+        // The success exit must not be the one that disarms: pin the Ok arm's
+        // disarm *before* the failure branch, so only the failure exit
+        // terminates the tree and both exits are already settled.
+        let window = &body[wait..tail];
+        let before_branch = window
+            .find("if !status.success()")
+            .expect("the failure branch must exist");
+        assert_eq!(
+            window[..before_branch]
+                .matches("child_guard.disarm()")
                 .count(),
-            2,
-            "the failure arm must reclaim group survivors before the output \
-             tail; deferring it kills by a possibly recycled pid"
+            1,
+            "the reap site must settle the guard for the success exit too, \
+             before the output tail"
+        );
+        assert!(
+            !body[tail..].contains("child_guard.disarm()"),
+            "no disarm may be deferred behind the output tail: the tail \
+             idles up to IDLE_TIMEOUT and an armed Drop would kill by a \
+             possibly recycled token"
         );
     }
 
-    /// Both wait-exit arms must settle the guard at the reap site: settling
-    /// disarms the Drop kill and unregisters the pid, so a settle that
-    /// silently disappears from either arm re-arms the recycled-pid hazard
-    /// on an already-reaped child while every behavioral test stays green
-    /// (the guard fixture settles explicitly, so it cannot observe the
-    /// production call sites).
-    #[test]
-    fn both_install_wait_arms_settle_the_guard_at_the_reap_site() {
-        let src = include_str!("install.rs");
-        let production = &src[..src
-            .find("#[cfg(test)]\nmod tests {")
-            .expect("the test module marker must exist")];
-        let fn_start = production
-            .find("async fn run_managed_install")
-            .expect("run_managed_install must exist");
-        let body = &production[fn_start..];
-        assert_eq!(
-            body.matches("child_guard.settle_reaped()").count(),
-            2,
-            "the Ok arm and the timeout arm must both settle the guard \
-             immediately after their wait; a missing settle leaves the Drop \
-             kill armed on a reaped (recyclable) pid"
-        );
-    }
-
-    #[test]
-    pub(super) fn install_child_guard_drop_reclaims_tree_and_settled_guards_never_rekill() {
-        let children: Arc<parking_lot::Mutex<HashMap<AgentBackend, u32>>> =
-            Arc::new(parking_lot::Mutex::new(HashMap::new()));
-        let backend = AgentBackend::ClaudeAcp;
-
-        // Armed Drop (any unsuccessful exit) terminates the fixture and
-        // unregisters the pid.
-        let (mut child, pid) = spawn_install_fixture();
-        let guard = InstallChildGuard::register(&children, backend, Some(pid));
-        assert_eq!(children.lock().get(&backend).copied(), Some(pid));
-        drop(guard);
-        wait_exited(&mut child, "armed guard Drop");
-        assert!(
-            children.lock().get(&backend).is_none(),
-            "guard Drop must unregister the pid"
-        );
-
-        // Settled Drop (the wait returned Ok, success shape): the pid is
-        // freed, so the Drop only unregisters — on either platform it must
-        // not kill. Cleanup is an explicit tree kill, exactly like the
-        // cancel command.
-        let (mut child, pid) = spawn_install_fixture();
-        let mut guard = InstallChildGuard::register(&children, backend, Some(pid));
-        guard.settle_reaped();
-        drop(guard);
-        assert!(
-            children.lock().get(&backend).is_none(),
-            "settled guard Drop must still unregister the pid"
-        );
-        stay_alive(&mut child, "settled guard Drop");
-        kill_install_process_tree(pid);
-        let _ = child.wait();
-
-        // Settled after a reap plus the failure-path reclaim: unix reclaims
-        // the group once (survivors of a failed leader are still members),
-        // Windows must not kill at all — the pid may already belong to
-        // another process. Either way the Drop that follows is disarmed and
-        // only unregisters.
-        let (mut child, pid) = spawn_install_fixture();
-        let mut guard = InstallChildGuard::register(&children, backend, Some(pid));
-        guard.settle_reaped();
-        guard.reclaim_group_survivors();
-        if crate::platform::capabilities::is_windows() {
-            stay_alive(&mut child, "windows post-reap reclaim");
-        } else {
-            wait_exited(&mut child, "unix post-reap group reclaim");
-        }
-        drop(guard);
-        assert!(
-            children.lock().get(&backend).is_none(),
-            "settled guard Drop must still unregister the pid"
-        );
-        if crate::platform::capabilities::is_windows() {
-            stay_alive(&mut child, "windows settled guard Drop");
-            kill_install_process_tree(pid);
-        }
-        let _ = child.wait();
-
-        // A spawn without a pid registers nothing and reclaims nothing.
-        let guard = InstallChildGuard::register(&children, backend, None);
-        drop(guard);
-        assert!(children.lock().get(&backend).is_none());
-    }
+    use super::*;
 
     #[test]
     pub(super) fn managed_path_is_versioned() {
@@ -1654,27 +1538,347 @@ mod tests {
 
     #[test]
     pub(super) fn installing_state_is_isolated_per_agent() {
-        let installing_agents = Arc::new(parking_lot::RwLock::new(HashSet::new()));
-        let claude = AgentInstallGuard::try_start(&installing_agents, AgentBackend::ClaudeAcp)
+        let operations = Arc::new(parking_lot::Mutex::new(InstallOperationState::default()));
+        let claude = AgentInstallGuard::try_start(&operations, AgentBackend::ClaudeAcp)
             .expect("Claude install should start");
 
-        assert!(installing_agents.read().contains(&AgentBackend::ClaudeAcp));
-        assert!(!installing_agents.read().contains(&AgentBackend::CodexAcp));
-        assert!(!installing_agents.read().contains(&AgentBackend::KimiAcp));
+        assert!(operations.lock().is_active(AgentBackend::ClaudeAcp));
+        assert!(!operations.lock().is_active(AgentBackend::CodexAcp));
+        assert!(!operations.lock().is_active(AgentBackend::KimiAcp));
         assert!(
-            AgentInstallGuard::try_start(&installing_agents, AgentBackend::ClaudeAcp).is_none(),
+            AgentInstallGuard::try_start(&operations, AgentBackend::ClaudeAcp).is_none(),
             "the same Agent must remain mutually exclusive"
         );
 
-        let codex = AgentInstallGuard::try_start(&installing_agents, AgentBackend::CodexAcp)
+        let codex = AgentInstallGuard::try_start(&operations, AgentBackend::CodexAcp)
             .expect("a different Agent should not share Claude's install lock");
-        assert!(installing_agents.read().contains(&AgentBackend::CodexAcp));
+        assert!(operations.lock().is_active(AgentBackend::CodexAcp));
 
         drop(claude);
-        assert!(!installing_agents.read().contains(&AgentBackend::ClaudeAcp));
-        assert!(installing_agents.read().contains(&AgentBackend::CodexAcp));
+        assert!(!operations.lock().is_active(AgentBackend::ClaudeAcp));
+        assert!(operations.lock().is_active(AgentBackend::CodexAcp));
         drop(codex);
-        assert!(installing_agents.read().is_empty());
+        assert!(!operations.lock().is_active(AgentBackend::CodexAcp));
+    }
+
+    #[test]
+    pub(super) fn cancellation_between_start_and_tree_registration_is_not_lost() {
+        let operations = Arc::new(parking_lot::Mutex::new(InstallOperationState::default()));
+        let backend = AgentBackend::ClaudeAcp;
+        // A marker left by an already-finished operation is consumed at the
+        // install_agent entry, before the active window opens — that is where
+        // stale markers are cleared, never inside begin().
+        operations.lock().arm_cancel(backend);
+        assert!(operations.lock().take_cancelled(backend));
+        assert!(!operations.lock().is_cancelled(backend));
+
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let (continue_tx, continue_rx) = std::sync::mpsc::sync_channel(0);
+        let worker_operations = operations.clone();
+        let worker = std::thread::spawn(move || {
+            let guard = AgentInstallGuard::try_start(&worker_operations, backend)
+                .expect("operation should start");
+            assert!(worker_operations.lock().is_active(backend));
+            started_tx.send(()).expect("publish start checkpoint");
+
+            // This checkpoint represents the gap before spawn/register. The
+            // cancelling thread must be able to mark this active operation
+            // even though there is not yet a managed process tree to kill.
+            continue_rx.recv().expect("resume installer");
+            assert!(
+                worker_operations.lock().is_cancelled(backend),
+                "a cancellation observed after start must never be cleared"
+            );
+            drop(guard);
+        });
+
+        started_rx
+            .recv()
+            .expect("installer reached start checkpoint");
+        assert!(operations.lock().request_cancel(backend));
+        continue_tx
+            .send(())
+            .expect("resume installer after cancellation");
+        worker.join().expect("installer thread should finish");
+
+        assert!(!operations.lock().is_active(backend));
+        assert!(!operations.lock().is_cancelled(backend));
+    }
+
+    /// A cancel armed in the preflight window — the active window is already
+    /// registered, the external command's guard has not started yet, and there
+    /// is no process tree to terminate — must survive the operation start. The
+    /// spawn-time recheck in run_managed_install and the record-time
+    /// consumption are the only places allowed to consume it; clearing it
+    /// while publishing active would silently drop the user's cancel and let
+    /// the install run to completion (review lane L15).
+    #[test]
+    pub(super) fn preflight_cancellation_survives_the_operation_start() {
+        let operations = Arc::new(parking_lot::Mutex::new(InstallOperationState::default()));
+        let backend = AgentBackend::ClaudeAcp;
+        // Preflight window: no external command is active, so
+        // cancel_agent_install arms the marker without a tree to kill.
+        assert!(!operations.lock().is_active(backend));
+        operations.lock().arm_cancel(backend);
+        assert!(operations.lock().is_cancelled(backend));
+
+        let guard = AgentInstallGuard::try_start(&operations, backend).expect("should start");
+        assert!(
+            operations.lock().is_cancelled(backend),
+            "a preflight-window cancel must still be visible to the spawn-time \
+             recheck after the operation starts"
+        );
+        // The spawn-time recheck consumes it and terminates the tree; the
+        // failure exit then rewrites the run to cancelled.
+        assert!(operations.lock().take_cancelled(backend));
+        drop(guard);
+        assert!(!operations.lock().is_active(backend));
+        assert!(!operations.lock().is_cancelled(backend));
+    }
+
+    #[test]
+    fn managed_install_cancel_fixture() {
+        if std::env::var_os("PINVOU_INSTALL_CANCEL_FIXTURE").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    }
+
+    fn owned_install_fixture() -> tokio::process::Command {
+        let mut command =
+            crate::platform::process::HiddenTokioCommand::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "features::codex_acp::install::tests::managed_install_cancel_fixture",
+                "--nocapture",
+            ])
+            .env("PINVOU_INSTALL_CANCEL_FIXTURE", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command
+    }
+
+    /// round-11 审：disarm 必须当场注销注册表条目（base `settle_reaped` 的
+    /// 纪律）。条目若存活到 output-tail（可空闲至 IDLE_TIMEOUT），tail 期间
+    /// 的取消命令会捕获过期 token，Unix 侧 `kill(-pgid)` 命中被操作系统
+    /// 重新分配的无关进程组。变异检测：把 disarm 改回只压 armed 旗标时，
+    /// disarm 后的捕获从 None 变回 Some，本钉变红。
+    #[test]
+    fn disarmed_guard_unregisters_so_late_cancel_captures_nothing() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let operations = Arc::new(parking_lot::Mutex::new(InstallOperationState::default()));
+            let children = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+            let backend = AgentBackend::ClaudeAcp;
+            let _operation = AgentInstallGuard::try_start(&operations, backend).unwrap();
+            let (mut child, tree) =
+                crate::platform::process::spawn_managed_tokio(owned_install_fixture())
+                    .await
+                    .unwrap();
+            let mut registration = InstallChildGuard::register(&children, backend, tree);
+            let before = capture_cancelled_install_tree(&operations, &children, backend)
+                .unwrap()
+                .expect("armed 注册期取消必须捕获到树");
+            registration.disarm();
+            drop(registration);
+            let after = capture_cancelled_install_tree(&operations, &children, backend).unwrap();
+            assert!(
+                after.is_none(),
+                "disarm 后 tail 窗口的取消不得再捕获过期 token"
+            );
+            // 与 late_cancel 同款收尾：captured 副本仍是第一终结者。
+            before.terminate().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn late_cancel_terminates_only_captured_old_install_tree() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let operations = Arc::new(parking_lot::Mutex::new(InstallOperationState::default()));
+            let children = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+            let backend = AgentBackend::ClaudeAcp;
+            let old_operation = AgentInstallGuard::try_start(&operations, backend).unwrap();
+            let (mut old_child, old_tree) =
+                crate::platform::process::spawn_managed_tokio(owned_install_fixture())
+                    .await
+                    .unwrap();
+            let mut old_registration = InstallChildGuard::register(&children, backend, old_tree);
+            let captured = capture_cancelled_install_tree(&operations, &children, backend)
+                .unwrap()
+                .unwrap();
+            // Keep the captured handle as the first terminator, after registry turnover.
+            old_registration.disarm();
+            drop(old_registration);
+            drop(old_operation);
+            let new_operation = AgentInstallGuard::try_start(&operations, backend).unwrap();
+            let (mut new_child, new_tree) =
+                crate::platform::process::spawn_managed_tokio(owned_install_fixture())
+                    .await
+                    .unwrap();
+            let new_registration =
+                InstallChildGuard::register(&children, backend, new_tree.clone());
+            captured.terminate().unwrap();
+            let old_status =
+                tokio::time::timeout(std::time::Duration::from_secs(5), old_child.wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(!old_status.success());
+            assert!(
+                new_child.try_wait().unwrap().is_none(),
+                "late old cancellation killed the successor"
+            );
+            assert!(!operations.lock().is_cancelled(backend));
+            new_tree.terminate().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), new_child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            drop(new_registration);
+            drop(new_operation);
+        });
+    }
+
+    #[test]
+    fn aborted_install_future_reclaims_orphans_but_success_disarm_preserves_them() {
+        use crate::platform::process::tests::{BoundFixtureProcess, consumer_orphan_fixture};
+        if !BoundFixtureProcess::supported() {
+            eprintln!("Windows native identity regression unsupported on this host");
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for normal_success in [false, true] {
+            runtime.block_on(async {
+                let directory = tempfile::tempdir().unwrap();
+                let marker = directory.path().join("consumer-orphan");
+                let operations =
+                    Arc::new(parking_lot::Mutex::new(InstallOperationState::default()));
+                let children = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+                let worker_ops = operations.clone();
+                let worker_children = children.clone();
+                let worker_marker = marker.clone();
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                let worker = tokio::spawn(async move {
+                    let _operation =
+                        AgentInstallGuard::try_start(&worker_ops, AgentBackend::ClaudeAcp).unwrap();
+                    let mode = if normal_success {
+                        "consumer_success_root"
+                    } else {
+                        "descendant_wait"
+                    };
+                    let (mut child, tree) = crate::platform::process::spawn_managed_tokio(
+                        consumer_orphan_fixture(mode, &worker_marker),
+                    )
+                    .await
+                    .unwrap();
+                    let mut guard = InstallChildGuard::register(
+                        &worker_children,
+                        AgentBackend::ClaudeAcp,
+                        tree,
+                    );
+                    if normal_success {
+                        assert!(child.wait().await.unwrap().success());
+                        guard.disarm();
+                    }
+                    ready_tx.send(()).unwrap();
+                    if normal_success {
+                        return;
+                    }
+                    // Real waiting consumer future: abort drops its armed
+                    // production guard, not an explicit terminate in the test.
+                    let _ = child.wait().await;
+                });
+                ready_rx.await.unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+                // running is written after the complete PID file, so identity
+                // binding never races file creation with its first write.
+                while !marker.with_extension("running").exists() {
+                    assert!(std::time::Instant::now() < deadline);
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let pid = std::fs::read_to_string(marker.with_extension("pid"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let identity = BoundFixtureProcess::bind(pid).unwrap().unwrap();
+                std::fs::write(marker.with_extension("identity-bound"), b"bound").unwrap();
+                if normal_success {
+                    worker.await.unwrap();
+                    assert!(
+                        !identity.exited(std::time::Duration::ZERO),
+                        "normal disarm killed a successful descendant"
+                    );
+                    // The pinned handle prevents PID reuse during isolated fixture cleanup.
+                    identity
+                        .terminate()
+                        .expect("terminate the successful install fixture");
+                    assert!(identity.exited(std::time::Duration::from_secs(5)));
+                } else {
+                    while !marker.with_extension("intermediary-exited").exists() {
+                        assert!(std::time::Instant::now() < deadline);
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    worker.abort();
+                    assert!(worker.await.unwrap_err().is_cancelled());
+                    assert!(
+                        identity.exited(std::time::Duration::from_secs(5)),
+                        "aborted consumer leaked an orphaned descendant"
+                    );
+                }
+                assert!(!operations.lock().is_active(AgentBackend::ClaudeAcp));
+                assert!(children.lock().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn cancel_holds_operation_ownership_until_tree_capture() {
+        let operations = Arc::new(parking_lot::Mutex::new(InstallOperationState::default()));
+        let children = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let backend = AgentBackend::ClaudeAcp;
+        let operation = AgentInstallGuard::try_start(&operations, backend).unwrap();
+        let children_lock = children.lock();
+        let worker_operations = operations.clone();
+        let worker_children = children.clone();
+        let (boundary_tx, boundary_rx) = std::sync::mpsc::sync_channel(0);
+        let (continue_tx, continue_rx) = std::sync::mpsc::sync_channel(0);
+        let worker = std::thread::spawn(move || {
+            capture_cancelled_install_tree_at_boundary(
+                &worker_operations,
+                &worker_children,
+                backend,
+                || {
+                    boundary_tx.send(()).unwrap();
+                    continue_rx.recv().unwrap();
+                },
+            )
+        });
+        boundary_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        // Finishing old work or starting its successor requires this same lock.
+        assert!(operations.try_lock().is_none());
+        drop(children_lock);
+        continue_tx.send(()).unwrap();
+        assert!(worker.join().unwrap().unwrap().is_none());
+        assert!(operations.lock().is_cancelled(backend));
+        drop(operation);
+        assert!(capture_cancelled_install_tree(&operations, &children, backend).is_err());
     }
 
     #[test]
@@ -2020,12 +2224,6 @@ pub(super) fn fill_install_progress(
             status.install_command = (!info.command.is_empty()).then(|| info.command.clone());
             status.install_latest_line = info.latest_line.clone();
         }
-    }
-}
-
-pub(super) fn kill_install_process_tree(pid: u32) {
-    if let Err(error) = crate::platform::process::kill_process_tree(pid) {
-        eprintln!("[pinvou3-app] failed to kill install process tree {pid}: {error:#}");
     }
 }
 

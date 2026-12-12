@@ -703,16 +703,15 @@ try {
   assert.ok(runtime.includes('NewSessionRequest::new(workspace)'));
   assert.ok(runtime.includes('会话绑定的项目目录已不可用'), 'missing projects must not silently fall back');
   assert.ok(runtime.includes('apply_saved_mode('), 'saved Full Access mode must be restored after new/load');
-  // Commit 22559510e extracted the repeated permission+elicitation settlement
-  // pair into cancel_runtime_pending_cards; account switching
-  // (restart_agent_sessions) must still settle through the REMOVED runtime's
-  // own bridge, and the helper must forward that bridge to BOTH cancellation
-  // paths so the cancelled outcomes stay persisted to the timeline.
-  assert.ok(runtime.includes('cancel_runtime_pending_cards(&session_id, Some(&runtime.bridge))')
-    && /async fn cancel_runtime_pending_cards\(&self, session_id: &str, bridge: Option<&EventBridge>\) \{\s*self\.cancel_pending_permissions_with_bridge\(session_id, bridge\)\s*\.await;\s*self\.cancel_pending_elicitations_with_bridge\(session_id, bridge\)\s*\.await;\s*\}/.test(runtime)
+  // 合并后（D4 4010：A 重构替代 B 的 cancel_runtime_pending_cards 抽取），
+  // account switching（restart_agent_sessions）改为内联结算对：仍必须经由
+  // REMOVED runtime 自己的 bridge 把 permissions 与 elicitations 两条取消路径
+  // 都送到（cancelled 结果落 timeline），语义与 B 的 helper 转发一致。
+  assert.ok(runtime.includes('cancel_pending_permissions_with_bridge(&session_id, Some(&runtime.bridge))')
+    && runtime.includes('cancel_pending_elicitations_with_bridge(&session_id, Some(&runtime.bridge))')
     && runtime.includes('"outcome": "cancelled"'),
   'account switching must persist permission cancellation through the removed runtime bridge');
-  assert.ok(runtime.includes('cancel_runtime_pending_cards(&session_id, Some(&runtime.bridge))')
+  assert.ok(runtime.includes('cancel_pending_elicitations_with_bridge(&session_id, Some(&runtime.bridge))')
     && runtime.includes('"action": "cancel"'),
   'account switching must persist elicitation cancellation through the removed runtime bridge');
   assert.ok(runtime.includes('AgentBackend::ClaudeAcp')
@@ -806,8 +805,11 @@ try {
     && runtimeNotices.includes('status.login_code')
     && runtimeNotices.includes('status.login_input_required')
     && !runtimeNotices.includes("status.agent_id === 'claude'")
-    && codexView.includes('authMissing: !isNativeAgent && (!activeStatus || !activeStatus.authenticated)')
-    && codexView.includes('composerSendBlockers.authMissing')
+    // 合并后（D2 4728：CodexAcpView 采纳 A 的 304+190 行加固）composerSendBlockers
+    // 聚合对象被内联门槛替代：canSend 的未认证返回 false 与 send() 的
+    // loginRequiredBeforeSend 报错分支承担同一拦截语义。
+    && codexView.includes('if (!isNativeAgent && !activeStatus?.authenticated) return false;')
+    && codexView.includes('if (!isNativeAgent && !activeStatus?.authenticated) {')
     && codexView.includes('isAcpAuthenticationFailure(latest)'),
   'the code page must host browser/device-code login, block unauthenticated prompts, and refresh after token expiry');
   assert.ok(codexView.includes('codexCopy.temporarySession'), 'temporary sessions must remain an explicit choice');
@@ -1066,8 +1068,14 @@ try {
   'Codex must show the shared composer timer only while the active turn is running');
   assert.ok(codexView.includes('data-testid="acp-session-loading"')
     && codexView.includes('const [sessionLoading, setSessionLoading] = useState(false)')
-    && codexView.includes('disabled={!!nativeVoice.editPreview || composerSendBlockers.sessionNotReady')
-    && codexView.includes('if (composerSendBlockers.sessionNotReady) return false;')
+    // 合并后（D2 4728 采纳 A 加固）：composerSendBlockers 聚合被内联的
+    // sessionReady/sessionSyncing 派生与各发送门槛替代，语义一致。
+    && codexView.includes('const sessionSyncing = Boolean(activeId && !sessionReady && sessionLoading);')
+    && codexView.includes('if (activeId && !sessionReady) return false;')
+    && codexView.includes('!sessionReady ||')
+    // round-7 审 T-6:disabled 的 editPreview 前缀合取项原先由基础钉携带,
+    // 重锚时被丢——去掉它,语音任务编辑预览期间发送按钮会重新可用。
+    && codexView.includes('disabled={!!nativeVoice.editPreview || !sessionReady ||')
     && !codexView.includes('setError(codexCopy.sessionSyncing)')
     && !codexView.includes('throw new Error(codexCopy.sessionSyncing)'),
   'ACP session restoration must show a loading state and suppress sending without reporting a red error');
@@ -1142,9 +1150,12 @@ try {
   assert.ok(codexView.includes('useComposerVoiceInput({')
     && codexView.includes('function canSendNativeVoiceTask(outgoing)')
     && codexView.includes("if (!String(outgoing || '').trim()) return false;")
-    && codexView.includes('composerSendBlockers.busy || composerSendBlockers.working')
-    && codexView.includes('composerSendBlockers.workspaceUnavailable || composerSendBlockers.sessionSyncing')
-    && codexView.includes('if (composerSendBlockers.noSendTarget) return false;')
+    // 合并后（D2 4728 采纳 A）：composerSendBlockers 聚合拆成内联门槛
+    // （busy/working/activeRuntimeBusy + workspaceUnavailable/sessionSyncing、
+    // noSendTarget → !activeId && !draftWorkspacePath），语义逐项等价。
+    && codexView.includes('if (busy || working || activeRuntimeBusy || workspaceUnavailable || sessionSyncing) return false;')
+    && codexView.includes('if (!activeId && !draftWorkspacePath) return false;')
+    && codexView.includes('if (activeId && !sessionReady) return false;')
     && !/pendingAttachment/.test((codexView.match(/function canSendNativeVoiceTask\(outgoing\) \{[\s\S]*?\n {2}\}/) || [''])[0])
     && codexView.includes("sendTask: async (outgoing, context) => send(outgoing, { voiceOperationId: context?.operationId })"),
   'Codex voice task mode must go through the shared hook, code-lane risk gate, and real send result before reporting success; pending attachments must reach send() so the failure is reported instead of faking success');
@@ -1155,21 +1166,33 @@ try {
     && codexView.includes('function CodexComposerConfigSelect')
     && codexView.includes('data-testid={testId || `codex-config-${id}`}'),
   'the plain lane must keep its self-drawn config select group while the shared config select keeps the ACP testid contract');
-  // switchNativeModel / mountNativeKb / unmountNativeKb share
-  // applyNativeControlChange, which routes every change through
-  // invoke(command, { sessionId, ...args }) — the per-session commands stay
-  // explicit as the helper's call-site arguments.
+  // switchNativeModel / mountNativeKb / unmountNativeKb share the
+  // per-session command routing: mount/unmount still go through
+  // applyNativeControlChange (invoke(command, { sessionId, ...args }) with the
+  // command as an explicit call-site argument), while the model switch now
+  // routes through persistNativeSessionModelRef（native-session-handoff.js 的
+  // ref 校验 + set_session_model 直调，与建会话 handoff 共用同一持久化入口;
+  // 修复合并损伤后切换路径改走该校验助手，命令不再是 helper 的字符串实参，
+  // 故锚点随之重锚到两处显式 sessionId 调用点）。
+  const nativeSessionHandoff = readFileSync(
+    path.join(root, 'src', 'features', 'codex', 'native-session-handoff.js'),
+    'utf8',
+  );
   assert.ok(codexView.includes("invoke('get_session_model_id'")
     && codexView.includes("invoke('set_session_model'")
     && codexView.includes("invoke('session_mounted_collection'")
-    && codexView.includes("command: 'set_session_model'")
+    && codexView.includes('persistNativeSessionModelRef(invoke, sessionId, staged.modelRef)')
+    && codexView.includes('persistNativeSessionModelRef(invoke, sessionId, modelRef)')
     && codexView.includes("command: 'session_mount_collection'")
     && codexView.includes("command: 'session_unmount_collection'")
     && codexView.includes('await invoke(command, { sessionId, ...args })')
     && codexView.includes("invoke('get_mode_state'")
     && codexView.includes("invoke('set_plan_mode_next'")
     && codexView.includes("invoke('exit_plan_to_yolo'")
-    && codexView.includes("invoke('set_multi_agent_mode'"),
+    && codexView.includes("invoke('set_multi_agent_mode'")
+    // 模型切换直调点移入助手后，set_session_model + 显式 sessionId 的契约
+    // 在助手体内锚定（LOCAL_CONFIG ref 校验通过后携带会话 id 直调）。
+    && nativeSessionHandoff.includes("invoke('set_session_model', { sessionId, modelId: ref.saved_model_id })"),
   'native composer controls must switch via per-session commands with an explicit sessionId');
   assert.ok(!codexView.includes('bridge.models.')
     && !codexView.includes('bridge.knowledge.')
@@ -1225,10 +1248,12 @@ try {
     && composerControls.includes('export { COMPOSER_ICON_BUTTON_CLASS, ComposerKbSelector, ComposerModeChip }'),
   'ChatView must consume the extracted composer controls module');
   assert.ok(composerControls.includes('mountedIdProp !== undefined')
-    && composerControls.includes('modeProp == null ?')
-    && composerControls.includes(': { mode: modeProp }')
-    && composerControls.includes('busyProp === undefined ?')
-    && composerControls.includes(': busyProp')
+    // 合并后 ComposerModeChip 的解构直接绑定 mode: modeProp / busy: busyProp；
+    // 修复合并损伤的 lint 清理又把两个三元翻回 fallback 在前的负形态
+    // （== null / === undefined，语义等价），锚点随之重锚。
+    && composerControls.includes('mode: modeProp, busy: busyProp, onSwitch }')
+    && composerControls.includes('const ms = modeProp == null ? ((bs && bs.modeState) || { mode: \'yolo\' }) : { mode: modeProp };')
+    && composerControls.includes('const busy = busyProp === undefined ? (bs && bs.busy) : busyProp;')
     && composerControls.includes('isTauriAvailable() && !explicitMountState')
     && composerControls.includes("if (collection.source === 'remote') {")
     && composerControls.includes('if (onMount) onMount(collection.id);')

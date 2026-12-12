@@ -25,7 +25,7 @@ use super::types::{
     PENDING_STATUS_IGNORED, PENDING_STATUS_PENDING, PROFILE_VERSION, PendingMemoryItem,
     PreferenceFile, ProfilePatch, RECENT_ACTIVITY_ACTIVE_MAX_STORED,
     RECENT_ACTIVITY_DEFAULT_TTL_DAYS, RECENT_WORK_ACTIVE_MAX_STORED,
-    RECENT_WORK_ARCHIVED_MAX_STORED, RECENT_WORK_DEFAULT_TTL_DAYS, RecentWorkItem,
+    RECENT_WORK_ARCHIVED_MAX_STORED, RECENT_WORK_DEFAULT_TTL_DAYS, RecentWorkItem, RecentWorkPatch,
     RuntimeMemorySnapshot, TIMED_MEMORY_ARCHIVED_MAX_STORED, TimedMemoryItem,
     TopicMigrationJournal, TopicMutation, TopicRead, TopicReconciliation, TurnMemoryCapture,
     WorkContextFile, looks_like_profile_preference_text, normalize_preference_topic,
@@ -33,10 +33,11 @@ use super::types::{
     normalize_work_context_topic,
 };
 use super::util::{
-    clean_candidate_sentence, clean_id, clean_scalar, clean_text, file_lifecycle_lock,
-    invalid_data, json_lines_are_valid, looks_sensitive, looks_sensitive_or_task_like, parse_time,
-    read_text_recovering, read_text_recovering_unlocked, recover_directory_json_files_unlocked,
-    stable_id_with_prefix, write_json_atomic, write_json_atomic_unlocked, write_text_atomic,
+    clean_candidate_sentence, clean_id, clean_scalar, clean_text, contains_memory_block_marker,
+    file_lifecycle_lock, invalid_data, json_lines_are_valid, looks_sensitive,
+    looks_sensitive_or_task_like, parse_time, read_text_recovering, read_text_recovering_unlocked,
+    recover_directory_json_files_unlocked, stable_id_from_text, stable_id_with_prefix,
+    write_json_atomic, write_json_atomic_unlocked, write_text_atomic,
 };
 
 pub(super) fn write_lock() -> &'static Mutex<()> {
@@ -335,26 +336,52 @@ pub fn load_profile() -> io::Result<MemoryProfile> {
     }
 }
 
+/// round-12 M-E：`<pinvou_user_memory>` 边界在**所有**内容写入位的统一
+/// 门。round-11 把门放在候选入口（`pending_item_from_suggestion`），但
+/// render.rs 会把下列字段的存储文本原样插进模型可见块——任何绕过 enqueue
+/// 的写入（老版本遗留队列行、非 Pinvou 进程直写、编辑 lane、confirm 物
+/// 化）都是持久化的跨会话注入。CLI 侧同名守卫（`memory_marker_refused`）
+/// 自 add/update/confirm 起就存在；这里让 app 侧的每条写入 lane 与之对齐。
+fn refuse_memory_block_marker(field: &'static str, content: &str) -> io::Result<()> {
+    if contains_memory_block_marker(content) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{field} contains a prompt-block marker"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn update_profile(patch: ProfilePatch) -> io::Result<MemoryProfile> {
     let _guard = write_lock().lock();
     let mut profile = load_profile()?;
     if let Some(value) = patch.call_name {
+        // 身份字段由 normalize 的 12 字符帽兜底（标记名 18 字符放不进），
+        // 仍显式拒绝以保持单一边界规则。
+        refuse_memory_block_marker("profile identity", &value)?;
         profile.identity.call_name = value;
     }
     if let Some(value) = patch.assistant_alias {
+        refuse_memory_block_marker("profile identity", &value)?;
         profile.identity.assistant_alias = value;
     }
     if let Some(value) = patch.language {
+        refuse_memory_block_marker("profile conventions", &value)?;
         profile.conventions.language = value;
     }
     if let Some(value) = patch.doc_standard {
+        refuse_memory_block_marker("profile conventions", &value)?;
         profile.conventions.doc_standard = value;
     }
     if let Some(value) = patch.number_usage {
+        refuse_memory_block_marker("profile conventions", &value)?;
         profile.conventions.number_usage = value;
     }
-    if let Some(value) = patch.style_notes {
-        profile.conventions.style_notes = value;
+    if let Some(values) = patch.style_notes {
+        for value in &values {
+            refuse_memory_block_marker("profile conventions", value)?;
+        }
+        profile.conventions.style_notes = values;
     }
     profile.updated_at = Utc::now().to_rfc3339();
     profile.normalize();
@@ -363,11 +390,108 @@ pub fn update_profile(patch: ProfilePatch) -> io::Result<MemoryProfile> {
     Ok(profile)
 }
 
+// round-13 F-51（B2 审）：改 pub(super)——全量写 profile 的入口此前在
+// facade 上裸露（无 marker 门），任何未来调用方都会继承旁路。树内唯一
+// 调用方是下方 clear_profile（写默认值），CLI 的 profile set 走的是
+// 带门的 update_profile。
+pub(super) fn save_profile(profile: &MemoryProfile) -> io::Result<()> {
+    let _guard = write_lock().lock();
+    let mut normalized = profile.clone();
+    normalized.normalize();
+    let path = profile_path();
+    write_json_atomic(&path, &normalized)
+}
+
+pub fn clear_profile() -> io::Result<MemoryProfile> {
+    let profile = MemoryProfile {
+        version: PROFILE_VERSION,
+        updated_at: Utc::now().to_rfc3339(),
+        ..MemoryProfile::default()
+    };
+    save_profile(&profile)?;
+    Ok(profile)
+}
+
 pub fn load_recent_work() -> io::Result<Vec<RecentWorkItem>> {
     load_jsonl_recovering(&recent_work_path(), |item| {
         normalize_recent_work(item);
         !item.id.is_empty() && !item.title.is_empty()
     })
+}
+
+pub fn upsert_recent_work(patch: RecentWorkPatch) -> io::Result<RecentWorkItem> {
+    let _guard = write_lock().lock();
+    upsert_recent_work_unlocked(patch)
+}
+
+pub(super) fn upsert_recent_work_unlocked(patch: RecentWorkPatch) -> io::Result<RecentWorkItem> {
+    let now = Utc::now();
+    let now_s = now.to_rfc3339();
+    let ttl_days = patch
+        .ttl_days
+        .unwrap_or(RECENT_WORK_DEFAULT_TTL_DAYS)
+        .clamp(1, 90);
+    let mut items = load_recent_work()?;
+    let title = clean_text(&patch.title, 50);
+    if title.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "recent work title is empty",
+        ));
+    }
+    refuse_memory_block_marker("recent work title", &title)?;
+    if let Some(summary) = patch.summary.as_deref() {
+        refuse_memory_block_marker("recent work summary", &clean_text(summary, 80))?;
+    }
+    let id = patch
+        .id
+        .map(|s| clean_id(&s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| stable_id_from_text(&title));
+
+    let mut item = if let Some(existing) = items.iter_mut().find(|item| item.id == id) {
+        existing.title = title;
+        existing.summary = patch
+            .summary
+            .as_deref()
+            .map(|s| clean_text(s, 80))
+            .unwrap_or_default();
+        existing.source = patch
+            .source
+            .as_deref()
+            .map(|s| clean_text(s, 40))
+            .unwrap_or_default();
+        existing.status = "active".to_string();
+        existing.updated_at = now_s.clone();
+        existing.last_hit = now_s.clone();
+        existing.expires_at = (now + Duration::days(ttl_days)).to_rfc3339();
+        existing.clone()
+    } else {
+        let item = RecentWorkItem {
+            id,
+            title,
+            summary: patch
+                .summary
+                .as_deref()
+                .map(|s| clean_text(s, 80))
+                .unwrap_or_default(),
+            status: "active".to_string(),
+            source: patch
+                .source
+                .as_deref()
+                .map(|s| clean_text(s, 40))
+                .unwrap_or_default(),
+            created_at: now_s.clone(),
+            updated_at: now_s.clone(),
+            last_hit: now_s.clone(),
+            expires_at: (now + Duration::days(ttl_days)).to_rfc3339(),
+        };
+        items.push(item.clone());
+        item
+    };
+    normalize_recent_work(&mut item);
+    write_recent_work_unlocked(&items)?;
+    Ok(item)
 }
 
 /// Archive `id` wherever it appears: the legacy recent-work store and both
@@ -395,6 +519,9 @@ pub fn archive_recent_work(id: &str) -> io::Result<bool> {
     if archived_work {
         write_recent_work_unlocked(&items)?;
     }
+    // Unconditional fan-out: a match in one store must not short-circuit the
+    // others, or an id shared by the legacy store and a timed store would
+    // stay active in the latter.
     let archived_focus = archive_timed_memory_unlocked("current_focus", &id)?;
     let archived_activity = archive_timed_memory_unlocked("recent_activity", &id)?;
     Ok(archived_work || archived_focus || archived_activity)
@@ -689,9 +816,10 @@ pub(super) fn reconcile_topic_migration_journals_unlocked<T: serde::de::Deserial
     })
 }
 
-/// Round-5 复审:移除动作注入缝(同 commit 车道的
-/// `commit_topic_migration_unlocked_with`),让 journal 移除失败这个脱敏点
-/// 能被跨平台确定性测试直接驱动,而不必依赖平台特定语义。
+/// 回流必要支撑（community #876）：移除动作注入缝（同 commit 车道的
+/// `commit_topic_migration_unlocked_with`），让 journal 移除失败这个脱敏点
+/// 能被跨平台确定性测试直接驱动，而不必依赖平台特定语义。函数体保持
+/// Official 现状的语义不变。
 pub(super) fn reconcile_topic_migration_journals_unlocked_with<T, F>(
     dir: &Path,
     remove_file: F,
@@ -895,6 +1023,7 @@ pub(super) fn update_work_context_unlocked(
         .as_deref()
         .map(|s| clean_candidate_sentence(s, WORK_CONTEXT_TEXT_MAX_CHARS))
         .unwrap_or_else(|| existing.text.clone());
+    refuse_memory_block_marker("work context", &text)?;
     if text.is_empty() || looks_sensitive(&text) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1109,6 +1238,7 @@ pub(super) fn update_timed_memory_unlocked(
     }
     if let Some(text) = patch.text.as_deref() {
         let text = clean_candidate_sentence(text, TIMED_TEXT_MAX_CHARS);
+        refuse_memory_block_marker("timed memory", &text)?;
         if text.is_empty() || looks_sensitive(&text) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1130,9 +1260,30 @@ pub fn delete_timed_memory(kind: &str, id: &str) -> io::Result<bool> {
     delete_timed_memory_unlocked(kind, id)
 }
 
-/// Caller must hold [`write_lock`]: archives every matching non-archived
-/// timed-memory item in place (status → "archived").
-fn archive_timed_memory_unlocked(kind: &str, id: &str) -> io::Result<bool> {
+/// Caller must hold [`write_lock`] (see [`update_timed_memory_unlocked`]).
+pub(super) fn delete_timed_memory_unlocked(kind: &str, id: &str) -> io::Result<bool> {
+    let kind = normalize_timed_memory_kind(kind);
+    let id = clean_id(id);
+    if id.is_empty() {
+        return Ok(false);
+    }
+    let path = timed_memory_path(&kind);
+    let mut items = load_timed_memory_file(&path, &kind)?;
+    let before = items.len();
+    items.retain(|item| clean_id(&item.id) != id);
+    if items.len() == before {
+        return Ok(false);
+    }
+    write_timed_memory_file(&path, &items, &kind)?;
+    Ok(true)
+}
+
+/// Archive every active row of one timed store (`current_focus` /
+/// `recent_activity`): the organize flow archives expired items while the
+/// legacy recent-work sweep archives an id across all stores at once.
+/// Caller must hold [`write_lock`] (same invariant as
+/// [`delete_timed_memory_unlocked`]).
+pub(super) fn archive_timed_memory_unlocked(kind: &str, id: &str) -> io::Result<bool> {
     let kind = normalize_timed_memory_kind(kind);
     let id = clean_id(id);
     let path = timed_memory_path(&kind);
@@ -1150,24 +1301,6 @@ fn archive_timed_memory_unlocked(kind: &str, id: &str) -> io::Result<bool> {
         write_timed_memory_file(&path, &items, &kind)?;
     }
     Ok(changed)
-}
-
-/// Caller must hold [`write_lock`] (see [`update_timed_memory_unlocked`]).
-pub(super) fn delete_timed_memory_unlocked(kind: &str, id: &str) -> io::Result<bool> {
-    let kind = normalize_timed_memory_kind(kind);
-    let id = clean_id(id);
-    if id.is_empty() {
-        return Ok(false);
-    }
-    let path = timed_memory_path(&kind);
-    let mut items = load_timed_memory_file(&path, &kind)?;
-    let before = items.len();
-    items.retain(|item| clean_id(&item.id) != id);
-    if items.len() == before {
-        return Ok(false);
-    }
-    write_timed_memory_file(&path, &items, &kind)?;
-    Ok(true)
 }
 
 fn load_timed_memory_file(path: &std::path::Path, kind: &str) -> io::Result<Vec<TimedMemoryItem>> {
@@ -1362,6 +1495,7 @@ pub fn enqueue_memory_candidate(suggestion: MemorySuggestion) -> io::Result<Pend
         if existing.status != PENDING_STATUS_CONFIRMED
             || !confirmed_pending_memory_is_materialized(existing)
         {
+            existing.seen_count = existing.seen_count.saturating_add(1);
             existing.status = PENDING_STATUS_PENDING.to_string();
             if !item.topic.is_empty() {
                 existing.topic = item.topic.clone();
@@ -1381,6 +1515,7 @@ pub fn enqueue_memory_candidate(suggestion: MemorySuggestion) -> io::Result<Pend
         existing.status == PENDING_STATUS_PENDING
             && pending_content_key(existing) == item_content_key
     }) {
+        existing.seen_count = existing.seen_count.saturating_add(1);
         existing.status = PENDING_STATUS_PENDING.to_string();
         if existing.topic.is_empty() && !item.topic.is_empty() {
             existing.topic = item.topic.clone();
@@ -1479,6 +1614,13 @@ pub fn confirm_pending_memory(id: &str) -> io::Result<Option<MemoryWriteEvent>> 
             text: item.content.clone(),
         }));
     }
+
+    // round-12 M-E：物化前重查标记边界。enqueue 门（round-11）只挡得住
+    // 走候选入口的新内容；队列文件是 JSONL，老版本 app、非 Pinvou 进程、
+    // 手工编辑都能塞入带标记的行——CLI 的 confirm 侧守卫
+    // （`memory_marker_refused`）为此存在，app 侧 confirm 必须同规则，
+    // 否则 GUI 确认就成了绕过 enqueue 门的后门。
+    refuse_memory_block_marker("pending memory candidate", &item.content)?;
 
     match item.kind.as_str() {
         "preference" => write_preference_unlocked(item)?,
@@ -1747,6 +1889,7 @@ pub(super) fn update_preference_unlocked(
         .as_deref()
         .map(|s| clean_candidate_sentence(s, PREFERENCE_TEXT_MAX_CHARS))
         .unwrap_or_else(|| existing.text.clone());
+    refuse_memory_block_marker("preference", &text)?;
     if text.is_empty()
         || looks_sensitive_or_task_like(&text)
         || looks_like_profile_preference_text(&text)
@@ -2216,6 +2359,17 @@ pub(super) fn pending_item_from_suggestion(
             "memory candidate content is empty",
         ));
     }
+    // round-11 审：suggest_memory 是内容入块的正式入口，必须与其他内容
+    // 通道（llm_review.rs / organize.rs / CLI memory add）执行同一条
+    // `<pinvou_user_memory>` 边界规则——含标记的候选一旦被用户确认落库，
+    // render 会原样插进模型可见块，等于持久化的跨会话注入。在候选入口
+    // 拒绝（单咽喉点），而不是在每个确认/写入分支各补一道。
+    if contains_memory_block_marker(&content) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "memory candidate contains a prompt-block marker",
+        ));
+    }
     let invalid = if matches!(
         kind.as_str(),
         "current_focus" | "recent_activity" | "work_context"
@@ -2239,6 +2393,7 @@ pub(super) fn pending_item_from_suggestion(
         content,
         source,
         status: PENDING_STATUS_PENDING.to_string(),
+        seen_count: 1,
         created_at: String::new(),
         updated_at: String::new(),
     })

@@ -28,6 +28,9 @@ import {
   buildSessionMessageBlock,
   splitSessionMessageBlock,
 } from '../src/features/chat/session-message-block.js';
+// 场景发送载荷的生产入口（2026-11-28 评审 P3 后半）：ChatView 发送路径经它写
+// 来源标记，行为沙箱注入真实现而不是 stub，标记/提示句契约随场景断言一并覆盖。
+import { markSceneComposerBody } from '../src/shared/scene-attachment-prompt-copy.js';
 
 // Windows-CRLF portability (round-20 zhuowp): multi-line extraction and
 // contract compares are LF-anchored; normalize at the read boundary so the
@@ -266,22 +269,28 @@ test('auto-title contract: both bridges name the session from the stripped body 
   // session "## Referenced chats". Presence-only source pins let an
   // applied-but-discarded split result through (round-12 R3): this drives
   // the real persistMessagesFor and asserts the actual rename_session
-  // invoke. The body moved into the shared base (the dead/duplicated sweep
-  // merged the web↔tauri persist pair), so the behavioral half now runs
-  // that single real body (with its `.value` state cells) and the
-  // "both bridges" leg is pinned structurally: each lane file must forward
-  // its cluster to the shared body.
+  // invoke. The stale shared-body duplicate was deleted in the round-4
+  // review (its header had drifted from the tauri lane, which carried three
+  // hardening rounds the shared copy lacked), so the behavioral half now
+  // runs the live tauri lane body (with its `.value` state cells); the
+  // "both bridges" leg now runs the web lane body behaviorally too, and the
+  // structural pins below keep each lane file's T4 body and its consumption
+  // of the published parsers.
   const BODY = '把配色用到 PPT 里';
+  const TAURI_LANE = '../src/platform/tauri/bridge.js';
+  const WEB_LANE = '../src/platform/web/bridge.js';
   const invokes = [];
-  const runTitle = async (firstUserText) => {
+  // `userTexts` is the whole user transcript (one text per user turn) so the
+  // carry-forward semantics below can be driven, not just single-message cases.
+  const runTitle = async (userTexts, lane = TAURI_LANE) => {
     invokes.length = 0;
-    const sharedSource = readFileSync(
-      new URL('../src/shared/bridge-shared-helpers.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-    const fn = extractNamedFunction(sharedSource, 'async function persistMessagesFor(sid)');
+    const laneSource = readFileSync(
+      new URL(lane, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+    const fn = extractNamedFunction(laneSource, 'async function persistMessagesFor(sid)');
     const state = {
       activeSessionId: 'sess-1',
       sessions: [{ id: 'sess-1', title: '新对话' }],
-      messages: [{ role: 'user', content: [{ type: 'text', text: firstUserText }] }],
+      messages: userTexts.map((text) => ({ role: 'user', content: [{ type: 'text', text }] })),
       artifacts: [],
     };
     const sandbox = {
@@ -310,37 +319,88 @@ test('auto-title contract: both bridges name the session from the stripped body 
     return invokes.filter(([name]) => name === 'rename_session').map(([, args]) => args.title);
   };
   assert.deepEqual(
-    await runTitle(buildSessionMentionBlock(REFS) + BODY),
+    await runTitle([buildSessionMentionBlock(REFS) + BODY]),
     [BODY],
     'the injection block never feeds auto-naming',
   );
   assert.deepEqual(
-    await runTitle(buildSessionMentionBlock(REFS)),
+    await runTitle([buildSessionMentionBlock(REFS)]),
     [],
     'a refs-only message never names the session',
   );
   assert.deepEqual(
-    await runTitle(buildSessionMessageBlock({ sessionId: 'src0001', title: '源会话' }, BODY)),
+    await runTitle([buildSessionMessageBlock({ sessionId: 'src0001', title: '源会话' }, BODY)]),
     [BODY],
     'the delivered-message sender header never feeds auto-naming (round-19 MAJOR-3: the strip must come off the message global, not the mention one)',
   );
   assert.deepEqual(
-    await runTitle(buildSessionMessageBlock({ sessionId: null, title: null }, BODY)),
+    await runTitle([buildSessionMessageBlock({ sessionId: null, title: null }, BODY)]),
     [BODY],
     'the unattributed sender header never feeds auto-naming either',
   );
-  assert.deepEqual(await runTitle(BODY), [BODY], 'plain bodies pass through');
-  // Both bridges reach the shared body: each lane forwards its persist
-  // entrypoint through the shared cluster, so the behavior above covers
-  // both lanes by construction.
-  for (const [rel, forwarder] of [
-    ['../src/platform/tauri/bridge.js', 'async function persistMessagesFor(sid) { return pinvouSharedtauriMain().persistMessagesFor(sid); }'],
-    ['../src/platform/web/bridge.js', 'async function persistMessagesFor(sid) { return pinvouSharedweb().persistMessagesFor(sid); }'],
+  assert.deepEqual(await runTitle([BODY]), [BODY], 'plain bodies pass through');
+  // 顺延语义（两个 lane 本体都有，之前完全没有行为覆盖）：剥离后为空的首条 user
+  // 轮次不得终止搜索——下一条可展示的 user 消息命名会话。改成「只取首条 user」
+  // 或「遇到空轮次即 return」都会让这条变红。
+  assert.deepEqual(
+    await runTitle([buildSessionMentionBlock(REFS), BODY]),
+    [BODY],
+    'a user turn that strips to nothing must not stop the search: the next displayable user turn names the session',
+  );
+
+  // ── web lane 行为级覆盖（恢复）──────────────────────────────────────────────
+  // 本 PR 把 web lane 的 persistMessagesFor 从转发壳换成了完整本体；只剩存在性
+  // 检查时，「web 本体丢弃 split 结果」「web 本体不再剥离题名」「web 本体把引用
+  // 块写进标题」这些漂移都不会变红，所以这里按 web 自己的语义跑真本体。
+  // 注意两个 lane 的分歧登记（fork-modifications §12）是「官方 lane 本体 vs
+  // helpers/upstream 版」——两个 lane 本体自身在本 PR 之后逐字一致（仅注释不
+  // 同），因此 web 同样是「落空顺延」而不是「只取首条 user」。
+  assert.deepEqual(
+    await runTitle([buildSessionMentionBlock(REFS) + BODY], WEB_LANE),
+    [BODY],
+    'web lane: the injection block never feeds auto-naming',
+  );
+  assert.deepEqual(
+    await runTitle([buildSessionMentionBlock(REFS)], WEB_LANE),
+    [],
+    'web lane: a refs-only message never names the session',
+  );
+  assert.deepEqual(
+    await runTitle([buildSessionMessageBlock({ sessionId: 'src0001', title: '源会话' }, BODY)], WEB_LANE),
+    [BODY],
+    'web lane: the delivered-message sender header never feeds auto-naming',
+  );
+  assert.deepEqual(
+    await runTitle([buildSessionMessageBlock({ sessionId: null, title: null }, BODY)], WEB_LANE),
+    [BODY],
+    'web lane: the unattributed sender header never feeds auto-naming either',
+  );
+  assert.deepEqual(await runTitle([BODY], WEB_LANE), [BODY], 'web lane: plain bodies pass through');
+  assert.deepEqual(
+    await runTitle([buildSessionMentionBlock(REFS), BODY], WEB_LANE),
+    [BODY],
+    'web lane: a stripped-empty user turn carries forward to the next displayable user turn',
+  );
+  // 移植版处置（T4a/T4b，fork-modifications §12 登记的分歧）：persistMessagesFor
+  // 的 lane 本体不再壳化转发共享基座——官方 lane 本体的自动标题按 user 轮次
+  // 落空顺延，helpers/upstream 版只取首条 user，上游采纳前两侧 lane 各自保留
+  // 本体。单一来源契约因此收敛到发布到 window 全局的解析器上：两个 lane 本体
+  // 都必须消费 __PINVOU_SCENE_PAYLOAD__.sceneTitleSource 与
+  // __PINVOU_SESSION_MESSAGE__.splitSessionMessageBlock（上方行为测试钉住的
+  // 正是这两个解析器），题名剥离仍只有一处真相。
+  for (const rel of [
+    '../src/platform/tauri/bridge.js',
+    '../src/platform/web/bridge.js',
   ]) {
     const laneSource = readFileSync(new URL(rel, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
     assert.ok(
-      laneSource.includes(forwarder),
-      `${rel}: persistMessagesFor must forward to the shared body`,
+      laneSource.includes('async function persistMessagesFor(sid) {'),
+      `${rel}: persistMessagesFor must keep the T4 lane body`,
+    );
+    assert.ok(
+      laneSource.includes('window.__PINVOU_SCENE_PAYLOAD__.sceneTitleSource')
+        && laneSource.includes('window.__PINVOU_SESSION_MESSAGE__.splitSessionMessageBlock'),
+      `${rel}: the lane title path must consume the published parsers`,
     );
   }
   // The global publishes exactly this pair of contract functions (bridges
@@ -3302,6 +3362,7 @@ test('the plain send lane carries a real meta object through the whole funnel: t
       // dispatchChatMessage's plain-path surface
       sceneStatusKey: () => 'scene-status-key',
       setSceneCapabilityStatus: () => {},
+      markSceneComposerBody,
       t: { uiChatScenes: { attachmentPrompt: '(附件)' }, uiChat: {} },
       welcomeOptInAttemptRef: { current: null },
       runSharedWelcomeOptIn: async () => ({}),
@@ -3604,6 +3665,7 @@ test('an accepted send settling while unmounted keeps the carry in the stash (ro
     setPersonalWorkbenchTemplateId: () => {},
     sceneStatusKey: () => 'scene-status-key',
     setSceneCapabilityStatus: () => {},
+    markSceneComposerBody,
     welcomeOptInAttemptRef: { current: null },
     runSharedWelcomeOptIn: async () => ({}),
     welcomeToolIdRef: { current: null },
@@ -3895,6 +3957,7 @@ test('mid-await navigation then a committed create re-records the ledger target;
     setPersonalWorkbenchTemplateId: () => {},
     sceneStatusKey: () => 'scene-status-key',
     setSceneCapabilityStatus: () => {},
+    markSceneComposerBody,
     welcomeOptInAttemptRef: { current: null },
     runSharedWelcomeOptIn: async () => ({}),
     welcomeToolIdRef: { current: null },
@@ -4047,6 +4110,7 @@ test('a reported-less failure after mid-await navigation keeps the chips on the 
     setPersonalWorkbenchTemplateId: () => {},
     sceneStatusKey: () => 'scene-status-key',
     setSceneCapabilityStatus: () => {},
+    markSceneComposerBody,
     welcomeOptInAttemptRef: { current: null },
     runSharedWelcomeOptIn: async () => ({}),
     welcomeToolIdRef: { current: null },

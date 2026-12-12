@@ -9,6 +9,10 @@
 
 use std::path::Path;
 
+// 内容侧私钥检测用基座 `pinvou-knowledge` 的共享实现（同一套 marker / 8 KiB 头窗 /
+// 「证书不算」规则），不在本模块另抄一份 —— 安全原语双份会随基座演进静默漂移。
+use pinvou_knowledge::looks_like_secret_material;
+
 use super::{IngestResult, binary_placeholder, estimate_tokens, redacted_secret_placeholder};
 
 /// 已知文本扩展名（txt/md/json/csv/...）的摄入：读字节 → 私钥内容兜底 → 统一解码。
@@ -35,7 +39,7 @@ pub(super) fn ingest_text(
     };
     // 内容侧安全兜底:已知文本扩展名也可能被塞了私钥(如把 id_rsa 改名 id_rsa.txt),
     // 这种情况按 secret 拒绝读取,不进 markdown。
-    if pinvou_knowledge::looks_like_secret_material(&bytes) {
+    if looks_like_secret_material(&bytes) {
         return redacted_secret_placeholder(basename, path_str, byte_size);
     }
     let (content, warning) = decode_text_bytes(&bytes);
@@ -75,7 +79,7 @@ pub(super) fn sniff_text_or_binary(
         }
     };
     // 内容侧安全兜底:无扩展名 / 改名的私钥(id_rsa、server-key 等)在此拦截。
-    if pinvou_knowledge::looks_like_secret_material(&bytes) {
+    if looks_like_secret_material(&bytes) {
         return redacted_secret_placeholder(basename, path_str, byte_size);
     }
     // UTF-16 无 BOM 的 ASCII/混合文本含大量 NUL，本来会被二进制嗅探拒绝；先识别

@@ -115,11 +115,15 @@ function pinvouSharedtauriChatEvents() {
         } catch (error) {
           console.error("[chat] coalesced stream notify failed", error);
         }
+        // 可见发布已执行（React 状态已随之更新）。
+        try { window.RenderStageProbe.markDispatched(sid); } catch { /* render-stage probe is diagnostic-only */ }
       }
       if (typeof window.requestAnimationFrame === "function") {
         pending.frame = window.requestAnimationFrame(publish);
       }
       pending.timer = setTimeout(publish, STREAM_NOTIFY_MAX_WAIT_MS);
+      // 合并帧已排上（render-stage-probe 的 t_sched 兼作派发新鲜度参考点）。
+      try { window.RenderStageProbe.markScheduled(sid); } catch { /* render-stage probe is diagnostic-only */ }
     }
 
     function refreshEffectiveModelConfigAfterAuthError(error) {
@@ -179,6 +183,11 @@ function pinvouSharedtauriChatEvents() {
     // 权威时间线，避免明明已完成却漏掉状态徽标与耗时。读取失败时保留本地投影。
     function refreshAuthoritativeTurnTimeline(sessionId) {
       if (!sessionId) return Promise.resolve(false);
+      // 读取发起时刻:排队续发的本地 user_start 在读盘期间追加(chat 发送
+      // 先本地登记再等 IPC),其时间戳晚于本时刻且不在快照里 → 提交前让位,
+      // 避免整表替换吞掉新开轮的本地锚点直到该轮 done(round-8 审:对齐
+      // 原生 lane 的 epoch 纪律)。
+      const readStartedAt = Date.now();
       return invoke("get_session_timeline", { sessionId })
         .then(function (authoritative) {
           if (!Array.isArray(authoritative) || authoritative.length === 0) return false;
@@ -187,6 +196,16 @@ function pinvouSharedtauriChatEvents() {
             // 不允许一次短暂的旧磁盘快照把刚收到的本地终态倒退回“执行中”。
             // 正常后端已保证先落盘再发事件；这层同时保护旧版本和异常 I/O 时序。
             if (authoritativeTimelineMissesKnownCompletion(state.turnTimeline, authoritative)) return;
+            const authoritativeStarts = Object.create(null);
+            (Array.isArray(authoritative) ? authoritative : []).forEach(function (event) {
+              if (event && event.turn_id && event.event === "user_start") authoritativeStarts[event.turn_id] = true;
+            });
+            const freshLocalStart = (state.turnTimeline || []).some(function (event) {
+              return event && event.event === "user_start" && event.turn_id &&
+                !authoritativeStarts[event.turn_id] &&
+                Number(event.timestamp || 0) > readStartedAt;
+            });
+            if (freshLocalStart) return;
             const localLatest = latestTimelineCompletion(state.turnTimeline);
             const authoritativeLatest = latestTimelineCompletion(authoritative);
             // timing sidecar 是 best-effort；若权威快照明显旧于刚收到的本地终态，
@@ -293,6 +312,24 @@ function pinvouSharedtauriChatEvents() {
   // 只是包了一层路由,所以 active session 行为零变化。
   const isInternalRuntimeUserMessage = context.isInternalRuntimeUserMessage;
 
+  // 远端准入的场景气泡文本：剥掉载荷正文头部的来源标记（markSceneComposerBody
+  // 写入的机器契约，与历史重放同一发布器/同一顺序——提及块拼在场景包装之外，
+  // 标记剥在块之后）。未剥则气泡渲染出机器标记，用户编辑该气泡会逐字重发进
+  // 引擎。features 未装载发布器时按未剥处理（与重放一致）。
+  function remoteSceneBubbleText(sceneText) {
+    const trimmed = String(sceneText || "").trim();
+    if (!trimmed) return trimmed;
+    const scenePayload = window.__PINVOU_SCENE_PAYLOAD__;
+    const stripMark = scenePayload && scenePayload.stripSceneProvenanceMark;
+    const stripMentionBlock = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock || null;
+    const mentionSplit = stripMentionBlock ? stripMentionBlock(trimmed) : null;
+    if (mentionSplit && mentionSplit.matched) {
+      const rest = mentionSplit.text.trim();
+      const strippedRest = stripMark ? stripMark(rest) : rest;
+      return trimmed.slice(0, trimmed.length - mentionSplit.text.length) + strippedRest;
+    }
+    return stripMark ? stripMark(trimmed) : trimmed;
+  }
   function applyRemoteUserMessageEvent(e, force) {
     const payload = e && e.payload || {};
     const sid = payload.session_id || state.activeSessionId;
@@ -383,7 +420,7 @@ function pinvouSharedtauriChatEvents() {
         }
         const userItem = {
           type: "user",
-          text: sceneSplit ? sceneSplit.text : content,
+          text: sceneSplit ? remoteSceneBubbleText(sceneSplit.text) : content,
           time: timeStr(),
           runtimeContextUpdatesBefore: userBuffer.runtimeContextUpdatesPending || 0,
         };
@@ -709,8 +746,14 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
       if (rendered) {
         // Keep the visible preview's existing immediate publication after
         // parsing; only background render completions share a later frame.
-        if (sid === state.activeSessionId) notify();
-        else scheduleStreamNotify(sid, false);
+        if (sid === state.activeSessionId) {
+          notify();
+        } else {
+          // 后台渲染腿：recv→dispatch 间隔含应用自己的后台节流，打标后
+          // finalize 不上报（probe 的 snapshot 保留段差）。
+          try { window.RenderStageProbe.markThrottled(sid); } catch { /* render-stage probe is diagnostic-only */ }
+          scheduleStreamNotify(sid, false);
+        }
       }
     }, isNotifySuppressed() ? BACKGROUND_STREAM_RENDER_THROTTLE_MS : STREAM_RENDER_THROTTLE_MS);
   }
@@ -1461,6 +1504,10 @@ function normalizeMountedCollections(value) { return pinvouSharedtauriChatEvents
       // the pending trailing edge for that sid
       cancelStreamRenderTimers,
       refreshActiveStreamRender,
+      // Called from the chat lane's admission-reject reset: the surviving
+      // post-tool bubble must keep its full html before the stream state
+      // reset (mirrors the web bridge's explicit flush pairing).
+      flushPendingStreamRender,
     };
   };
 })();

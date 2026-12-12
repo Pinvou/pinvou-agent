@@ -1,3 +1,4 @@
+// architecture-guard: allow-target-cfg -- restore 清理失败回填密钥与模板符号链接夹具的 cfg(unix) 白盒测试留在 features 层：需就地断言影子 index 的 purge/放回行为并按平台 API 构造符号链接夹具，属测试宿主选择而非平台业务差异
 //! 代码会话 checkpoint：每轮用户消息（turn）开始时对执行根做快照，支持回滚。
 //!
 //! 移植自 fork 分支 `qiuYliangM/feat-full-code-mode` 提交 `32b5fdf9e` 的
@@ -41,9 +42,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::AtomicU64;
 
+mod platform;
 pub(crate) mod turns;
 
+pub use platform::CheckpointWorkspaceBusy;
 pub(crate) use turns::count_user_turns;
 pub use turns::count_user_turns_in_json;
 
@@ -80,7 +84,9 @@ const DIFF_PATCH_LIMIT: usize = 512 * 1024;
 /// Windows paths, about 786 KB. 1 MiB is above every representable record
 /// on every supported platform, so no admitted inventory can reach it;
 /// crossing it is corrupt or runaway git output and is reported as an
-/// error rather than parsed as a path.
+/// error rather than parsed as a path. The restore path's NUL-separated
+/// `ls-files` listing reader ([`for_each_listing_record`]) shares this
+/// bound for the same reason: a record is fixed fields plus one path.
 const RAW_STATUS_RECORD_LIMIT: usize = 1024 * 1024;
 /// 执行根体积门（对齐底座 snapshot 的 DEFAULT_MAX_WORKSPACE_BYTES_FOR_SNAPSHOT）：
 /// 超过 2GB 的目录不做快照——每轮全量 `add -A` 的 IO/CPU 与影子仓库存储都不
@@ -194,6 +200,9 @@ pub struct CheckpointMeta {
     /// 影子仓库中的 commit sha（orphan commit，互不为父子）。
     pub commit: String,
     pub created_at: i64,
+    // 注：`label` 一路经 normalize_checkpoint_label 持久化（见 create_checkpoint
+    // 与 create_checkpoint_preserving）；更早的索引缺 `label` 键时由字段上的
+    // serde(default) 兜底，无需迁移。
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +231,60 @@ pub struct CheckpointDiff {
     /// skip patch generation).
     pub patch: String,
     pub patch_truncated: bool,
+}
+
+/// `restore_checkpoint` 的结果：回滚点快照 + 本次恢复被保留（暂存后原样放回）
+/// 的敏感排除文件清单。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreOutcome {
+    /// 恢复前自动打的回滚点快照（可反悔），与既有返回语义一致。
+    pub undo: CheckpointMeta,
+    /// 恢复收尾的 clean 波及、已原样放回的工作区文件（相对执行根的路径）。
+    /// 空清单表示本次恢复没有文件需要保留；调用方应把清单如实列入恢复回执。
+    pub preserved_secrets: Vec<String>,
+}
+
+/// 一个待保留敏感文件的暂存条目：相对执行根的路径 + 源文件的 Unix 模式
+/// （放回时还原——暂存副本统一 0600，「原样放回」不能让文件静默变 0600，
+/// round-10 审）。非 Unix 平台无模式位，占位 0 且唯一读取侧本就 cfg(unix)，
+/// 放回保持 0600。字段不按平台裁剪：暂存路径在 Windows 构建同样要编译。
+#[derive(Debug, Clone)]
+pub(crate) struct StagedSecret {
+    relative: String,
+    original_mode: u32,
+}
+
+impl AsRef<str> for StagedSecret {
+    fn as_ref(&self) -> &str {
+        &self.relative
+    }
+}
+
+#[cfg(unix)]
+fn original_unix_mode(metadata: &std::fs::Metadata) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&metadata.permissions())
+}
+
+#[cfg(not(unix))]
+fn original_unix_mode(_metadata: &std::fs::Metadata) -> u32 {
+    0
+}
+
+/// `create_dir_all` + Unix 0700 收口：账本私有树内目录统一 0700（0600 文件
+/// 口径的目录侧对应）。只用于账本侧；工作区目录一律 `create_dir_all` 裸建，
+/// 不能动用户项目的权限面。
+fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 fn checkpoints_dir(ledger_root: &Path) -> PathBuf {
@@ -520,6 +583,7 @@ fn git_bounded(
     repo: &Path,
     work_tree: Option<&Path>,
     arguments: &[&str],
+    stdin_path: Option<&Path>,
     run_error: impl Fn(&str) -> anyhow::Error,
 ) -> Result<std::process::Output> {
     let run_bounded = || {
@@ -528,15 +592,29 @@ fn git_bounded(
         if let Some(work_tree) = work_tree {
             command.arg(format!("--work-tree={}", work_tree.display()));
         }
+        platform::constrain_git(&mut command);
         command.args(arguments);
-        crate::platform::process::output_with_timeout_and_kill_tree(command, GIT_COMMAND_TIMEOUT)
-            .map_err(|error| run_error(&error))
+        let output = match stdin_path {
+            Some(path) => match std::fs::File::open(path) {
+                Ok(file) => crate::platform::process::output_with_stdin_file_and_kill_tree(
+                    command,
+                    file,
+                    GIT_COMMAND_TIMEOUT,
+                ),
+                Err(error) => Err(format!("open stdin spill: {error}")),
+            },
+            None => crate::platform::process::output_with_timeout_and_kill_tree(
+                command,
+                GIT_COMMAND_TIMEOUT,
+            ),
+        };
+        output.map_err(|error| run_error(&error))
     };
     run_git_with_stale_lock_retry(run_bounded, repo)
 }
 
 fn git(repo: &Path, work_tree: &Path, arguments: &[&str]) -> Result<std::process::Output> {
-    git_bounded(repo, Some(work_tree), arguments, |error| {
+    git_bounded(repo, Some(work_tree), arguments, None, |error| {
         anyhow::anyhow!("failed to run git {}: {error}", arguments.join(" "))
     })
 }
@@ -553,41 +631,53 @@ fn git_ok(repo: &Path, work_tree: &Path, arguments: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// A `git diff --output` spill beside the shadow repo. Created here with
-/// private permissions, removed on drop, and swept by
-/// [`reap_stale_diff_spills`] when a crash leaves it behind.
+/// A spill file beside the shadow repo holding a git child's raw output.
+/// Created here with private permissions, removed on drop, and swept by
+/// [`reap_stale_checkpoint_spills`] when a crash leaves it behind.
 ///
 /// The spill lives beside the shadow repo, not in the shared temp
-/// directory. The git child writes the UNFILTERED diff here, so on a crash
+/// directory. A diff spill carries the UNFILTERED diff, so on a crash
 /// or SIGKILL between the write and this guard's drop the leftover is a full
 /// plaintext copy of the working tree's changes — including whatever the
-/// secret filter would have dropped. Under the ledger it is inside the same
-/// private tree as the snapshots themselves and goes away with the session;
-/// in `/tmp` it is a world-visible artifact with no reaper and an unbounded
-/// lifetime.
-struct DiffSpill {
+/// secret filter would have dropped. A listing spill (the restore path's
+/// `git ls-files` inventory) carries untracked path names. Both are
+/// artifacts of the user's own execution root; under the ledger they are
+/// inside the same private tree as the snapshots themselves and go away
+/// with the session; in `/tmp` they would be world-visible artifacts with
+/// no reaper and an unbounded lifetime.
+struct CheckpointSpill {
     path: PathBuf,
 }
 
-impl DiffSpill {
+/// Spill 名称的进程内序列号：同刻纳秒 + 同 pid 的两次创建不再同名
+/// （create+truncate 语义下同名即互相截断，见 [`CheckpointSpill::create`]）。
+static SPILL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+impl CheckpointSpill {
     fn create(repo: &Path) -> Result<Self> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        // round-12 审：纳秒时钟在并发创建时可能同刻（虚拟机/时钟回拨），
+        // 而 create_secret_file 是 create+truncate 非 O_EXCL——碰撞即互相
+        // 截断。进程内序列号补足唯一性（与 platform 的
+        // private_atomic_temp_name 同一理由同一形状）。
+        let sequence = SPILL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let spill_dir = repo.parent().unwrap_or(repo).to_path_buf();
         let path = spill_dir.join(format!(
-            ".checkpoint-diff-{}-{nanos}.tmp",
+            ".checkpoint-spill-{}-{nanos}-{sequence}.tmp",
             std::process::id()
         ));
-        let spill = DiffSpill { path };
+        let spill = CheckpointSpill { path };
         // Create the spill file ourselves with private permissions: a
         // child-created file would follow the process umask. `git diff --output`
         // truncates an existing file and keeps its mode, so pre-creating with
-        // 0600 is enough.
+        // 0600 is enough (the listing runner opens it write+truncate through
+        // the same private handle).
         crate::platform::filesystem::create_secret_file(&spill.path).with_context(|| {
             format!(
-                "create private checkpoint diff spill file {}",
+                "create private checkpoint spill file {}",
                 spill.path.display()
             )
         })?;
@@ -599,14 +689,14 @@ impl DiffSpill {
     }
 }
 
-impl Drop for DiffSpill {
+impl Drop for CheckpointSpill {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
 }
 
 /// Same bounded `git` invocation as [`git`], with the diff command's output
-/// redirected to a fresh [`DiffSpill`] via `diff --output`: git's stdout
+/// redirected to a fresh [`CheckpointSpill`] via `diff --output`: git's stdout
 /// stays empty, so the platform capture bound only ever meets its (small)
 /// stderr, and a listing or patch of any size costs disk in the git child,
 /// never RSS in this process. A non-zero exit is `failure` plus git's
@@ -619,8 +709,8 @@ fn git_diff_spilled(
     work_tree: &Path,
     arguments: &[&str],
     failure: &str,
-) -> Result<DiffSpill> {
-    let spill = DiffSpill::create(repo)?;
+) -> Result<CheckpointSpill> {
+    let spill = CheckpointSpill::create(repo)?;
     let mut arguments: Vec<String> = arguments
         .iter()
         .map(|argument| (*argument).to_string())
@@ -637,7 +727,48 @@ fn git_diff_spilled(
     Ok(spill)
 }
 
-/// The `diff --cached --raw` change list, streamed out of a [`DiffSpill`] by
+/// Same bounded, isolated `git` invocation as [`git_bounded`], with the
+/// child's stdout redirected into `spill.path()` instead of a captured
+/// stream: the restore path's `git ls-files` has no `--output` flag (unlike
+/// `git diff`), so the redirect is wired through the platform runner —
+/// timeout, kill-tree and the stderr capture bound are the captured
+/// variant's; stdout has no bound by contract because the platform layer
+/// only owns a memory bound, and this listing's aggregate size is
+/// admission-unbounded (see [`RAW_STATUS_RECORD_LIMIT`]). The file is
+/// reopened write+truncate per attempt so a stale-lock retry cannot append
+/// a second listing behind the first. A non-zero exit is `failure` plus
+/// git's stderr.
+fn git_listing_spilled(
+    repo: &Path,
+    work_tree: &Path,
+    arguments: &[&str],
+    spill: &CheckpointSpill,
+) -> Result<std::process::Output> {
+    let run_bounded = || {
+        // A fresh open of the spill path per attempt: each (retry) run
+        // starts from an empty file instead of appending behind the
+        // previous run's listing.
+        let stdout = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(spill.path())
+            .context("open private checkpoint spill")?;
+        let mut command = isolated_git_command();
+        command.arg(format!("--git-dir={}", repo.display()));
+        command.arg(format!("--work-tree={}", work_tree.display()));
+        platform::constrain_git(&mut command);
+        command.args(arguments);
+        crate::platform::process::output_with_stdout_redirect_and_kill_tree(
+            command,
+            stdout,
+            GIT_COMMAND_TIMEOUT,
+        )
+        .map_err(|error| anyhow::anyhow!("执行 git {} 失败: {error}", arguments.join(" ")))
+    };
+    run_git_with_stale_lock_retry(run_bounded, repo)
+}
+
+/// The `diff --cached --raw` change list, streamed out of a [`CheckpointSpill`] by
 /// [`read_raw_status_changes`]. This is the rollback confirmation's
 /// authoritative inventory, so it must come back complete or not at all:
 /// the spill has no aggregate bound to cross (see
@@ -779,36 +910,249 @@ fn purge_secret_patterns_from_index(repo: &Path, work_tree: &Path) -> Result<()>
     Ok(())
 }
 
-/// Crash-leftover reaper for diff spill files: `.checkpoint-diff-<pid>-<nanos>.tmp`
-/// holds the UNFILTERED diff until [`DiffSpill`] drops it, and a hard kill
-/// leaves it behind with no in-process owner. Age-gated far past the 120 s
-/// git command timeout so a concurrently running diff (this or another
-/// process) is never reaped mid-flight. Best-effort: sweep failures are
-/// silent, the next ensure_repo retries.
-fn reap_stale_diff_spills(checkpoints_dir: &Path) {
+/// Crash-leftover reaper for checkpoint spill files:
+/// `.checkpoint-spill-<pid>-<nanos>.tmp` holds raw git child output (the
+/// UNFILTERED diff or the restore path's untracked listing) until
+/// [`CheckpointSpill`] drops it, and a hard kill leaves it behind with no
+/// in-process owner. Spills left by pre-rename versions
+/// (`.checkpoint-diff-<pid>-<nanos>.tmp`) land in the same directory and are
+/// reaped by the same age rule. Age-gated far past the 120 s git command
+/// timeout so a concurrently running git child (this or another process) is
+/// never reaped mid-flight. Best-effort: sweep failures are silent, the next
+/// ensure_repo retries.
+///
+/// round-11 审：stale keep 目录（`restore-keeps/<undo.id>/`，崩溃滞留的
+/// 敏感明文副本）不再无条件删除——崩溃可能落在 clean -fd 之后、放回之前，
+/// 此刻副本是敏感文件的**仅存数据**（敏感文件从不进快照）。同一过期规则
+/// 先做安全对账（[`reconcile_keep_dir`]：目的地缺失的副本放回；仍在的逐
+/// 字节比对，相同才丢弃——round-12 审收窄 existence-only 启发），全部
+/// 成功才删目录；任一放回/比对失败则把整个目录改名进 preserved
+/// 区（[`RESTORE_KEEP_PRESERVED_DIR`]），等用户按错误回执手工取回——
+/// reaper 从此没有 destroying-only-copies 的路径。
+fn reap_stale_checkpoint_spills(ledger_root: &Path, execution_root: &Path) {
     const STALE_SPILL_AGE: Duration = Duration::from_secs(600);
-    let Ok(entries) = fs::read_dir(checkpoints_dir) else {
+    // 改名前（TempDiffFile 时代）的同类临时文件前缀：异常退出留下的旧前缀
+    // 残留与现名同处账本 checkpoints 目录，同一过期规则一并回收，不因升级
+    // 永久滞留（内含未过滤 diff 明文）。
+    const STALE_SPILL_PREFIXES: [&str; 2] = [".checkpoint-spill-", ".checkpoint-diff-"];
+    let checkpoints_dir = checkpoints_dir(ledger_root);
+    let Ok(entries) = fs::read_dir(&checkpoints_dir) else {
         return;
     };
     let now = SystemTime::now();
-    for entry in entries.flatten() {
-        if !entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".checkpoint-diff-")
-        {
-            continue;
-        }
-        let is_stale = entry
-            .metadata()
+    let is_stale = |path: &std::path::Path| -> bool {
+        path.metadata()
             .ok()
             .and_then(|metadata| metadata.modified().ok())
             .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age > STALE_SPILL_AGE);
-        if is_stale {
-            let _ = fs::remove_file(entry.path());
+            .is_some_and(|age| age > STALE_SPILL_AGE)
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if STALE_SPILL_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            if is_stale(&entry.path()) {
+                let _ = fs::remove_file(entry.path());
+            }
+            continue;
+        }
+        if name == RESTORE_KEEP_DIR {
+            let Ok(keeps) = fs::read_dir(entry.path()) else {
+                continue;
+            };
+            for keep in keeps.flatten() {
+                if !is_stale(&keep.path()) {
+                    continue;
+                }
+                if reconcile_keep_dir(execution_root, &keep.path()) {
+                    let _ = fs::remove_dir_all(keep.path());
+                } else {
+                    preserve_keep_dir(&keep.path(), ledger_root);
+                }
+            }
         }
     }
+}
+
+/// 对崩溃滞留的 keep 目录做安全对账：目录里的暂存副本按相对路径镜像
+/// 工作区位置。round-12 审收窄 round-11 的 existence-only 启发——目的地
+/// 缺失（clean 已跑、原件已不在）的副本放回工作区；目的地仍在时逐字节
+/// 比对：相同 = 可证明的冗余副本，丢弃；不同 = 原件位置被重建/改写，
+/// 副本可能是仅存的 pre-crash 明文，绝不可静默销毁，整目录送 preserved
+/// 区供人工取回；目的地是 symlink（含悬空）一律拒绝对账写入。全部处理
+/// 成功返回 true（调用方可安全删除目录）；任一放回/比对失败返回 false，
+/// 调用方必须把目录改名进 preserved 区——当场删除等于静默销毁仅存数据。
+/// 对账拿不到 [`StagedSecret`] 的源模式位，放回的副本按暂存口径 0600
+/// 原样落位（偏严不偏宽，round-11 审）。
+fn reconcile_keep_dir(execution_root: &Path, keep_dir: &Path) -> bool {
+    let mut relatives = Vec::new();
+    collect_keep_files(keep_dir, keep_dir, &mut relatives);
+    let mut reconciled = true;
+    for relative in &relatives {
+        let copy = keep_dir.join(relative);
+        let destination = execution_root.join(relative);
+        // round-12 审：destination 只用 symlink_metadata 分类——`exists()`
+        // 会跟随链接，悬空 symlink 会被误判「目的地缺失」而把明文穿链写到
+        // 任意目标（暂存侧在 round-10 就跳过 symlink，写回侧必须同口径）。
+        // round-13 F-29：分类还必须排除一切非普通文件——FIFO/套接字/设备
+        // 落进 `files_equal` 的 `File::open` 或 `fs::copy` 的写端打开都会
+        // **永久阻塞**（FIFO 无读者），把 reaper/reinstate 线程卡死（暂存
+        // 侧的同型风险 round-10 已修复并钉了行为测试
+        // rescue_staging_skips_fifo_candidates_without_blocking；本侧在
+        // round-12 重写时脱落）。非普通文件一律「不可调和」：整目录送
+        // preserved 区，绝不打开、绝不写穿。
+        match destination.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // 写回拒绝穿链：明文不得落在工作区外的任意路径。目录整体
+                // 进 preserved 区供人工比对。
+                reconciled = false;
+                continue;
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                reconciled = false;
+                continue;
+            }
+            Ok(_) => {
+                // 目的地仍在：逐字节比对收窄 round-11 的 existence-only 启发。
+                // 相同 = 可证明的冗余副本（原件活着、内容未变），丢弃；
+                // 不同 = clean 后原件位置被重建（或原件在崩溃间隙被改写），
+                // 副本可能是仅存的 pre-crash 明文，绝不可静默销毁——整目录
+                // 送 preserved 区供人工取回。代价：这类目录从此无人自动
+                // 清理（preserved 区 reaper 永不触碰），换取「不销毁仅存
+                // 数据」这条更强的承诺；比对失败（读不动）同向处理。
+                match files_equal(&copy, &destination) {
+                    Ok(true) => {
+                        let _ = fs::remove_file(&copy);
+                        continue;
+                    }
+                    Ok(false) | Err(_) => {
+                        reconciled = false;
+                        continue;
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        if let Some(parent) = destination.parent() {
+            // 工作区目录只建不改权（与放回路径同口径）。
+            if fs::create_dir_all(parent).is_err() {
+                reconciled = false;
+                continue;
+            }
+        }
+        // round-13 F-29：先写同名临时文件再原子改名——(a) 中断的
+        // fs::copy（ENOSPC/EIO）不会在工作区留半截明文（此前截断文件
+        // 静默顶掉原件位置）；(b) rename 是原子替换、不打开目标——分类
+        // 与落盘之间目标被换成的 FIFO/套接字不会被阻塞或写穿。
+        if copy_file_atomically(&copy, &destination).is_err() {
+            reconciled = false;
+        }
+    }
+    reconciled
+}
+
+/// round-13 F-29：写入侧统一走「同目录临时名 + 原子改名」。临时名带
+/// 进程 id 与短随机后缀，避免并发写同一目标的互踩；失败时清理临时文件。
+/// 目标存在时 rename 原子替换（Windows 为 MoveFileEx
+/// REPLACE_EXISTING）——不经过目标的打开操作，FIFO 等非普通文件既不
+/// 被阻塞也不被写穿。
+fn copy_file_atomically(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let temp_name = destination.file_name().map_or_else(
+        || {
+            std::path::PathBuf::from(format!(
+                ".pinvou-atomic-{}",
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ))
+        },
+        |name| {
+            std::path::PathBuf::from(format!(
+                ".{}.pinvou-atomic-{}",
+                name.to_string_lossy(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ))
+        },
+    );
+    let temp = destination
+        .parent()
+        .map_or_else(|| temp_name.clone(), |parent| parent.join(&temp_name));
+    let copy_result = fs::copy(source, &temp);
+    match copy_result {
+        Ok(_) => match fs::rename(&temp, destination) {
+            Ok(()) => Ok(()),
+            Err(rename_error) => {
+                let _ = fs::remove_file(&temp);
+                Err(rename_error)
+            }
+        },
+        Err(copy_error) => {
+            let _ = fs::remove_file(&temp);
+            Err(copy_error)
+        }
+    }
+}
+
+/// 流式逐字节比较（64 KiB 块，长度先行）：keep 副本与工作区原件都可能
+/// 很大，整读进内存不可取。读失败按「不等」由调用方保守处理。
+fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let mut left = fs::File::open(a)?;
+    let mut right = fs::File::open(b)?;
+    if left.metadata()?.len() != right.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let read_a = left.read(&mut buf_a)?;
+        let read_b = right.read(&mut buf_b)?;
+        if read_a != read_b {
+            return Ok(false);
+        }
+        if read_a == 0 {
+            return Ok(true);
+        }
+        if buf_a[..read_a] != buf_b[..read_b] {
+            return Ok(false);
+        }
+    }
+}
+
+/// 先序收集 keep 目录下的全部文件（keep 目录镜像敏感文件的相对路径，
+/// 可能带子目录；本特性只暂存 regular file——symlink/FIFO 等在暂存侧
+/// 已被跳过，不会出现在这里）。
+fn collect_keep_files(dir: &Path, keep_dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_keep_files(&path, keep_dir, out);
+        } else if let Ok(relative) = path.strip_prefix(keep_dir) {
+            out.push(relative.to_path_buf());
+        }
+    }
+}
+
+/// 把对账失败（或放回失败）的 keep 目录改名进 reaper 与后续恢复都永不
+/// 触碰的 preserved 区：错误回执承诺「副本保留」供手工取回，删除等于
+/// 静默销毁仅存数据（round-11 审）。改名成功返回新位置；失败（如跨设备、
+/// 占位冲突）返回 None，目录留在原地等下一轮 reaper 重试对账。
+fn preserve_keep_dir(keep_dir: &Path, ledger_root: &Path) -> Option<std::path::PathBuf> {
+    let name = keep_dir.file_name()?;
+    let preserved_root = checkpoints_dir(ledger_root).join(RESTORE_KEEP_PRESERVED_DIR);
+    // preserved 区与账本其他私有目录同口径 0700（round-12 审：此前裸
+    // create_dir_all，落在 0700 的账本根下虽然被父目录挡住，仍不应偏离
+    // 本模块自己的私有目录约定）。
+    ensure_private_dir(&preserved_root).ok()?;
+    let relocated = preserved_root.join(name);
+    fs::rename(keep_dir, &relocated).ok()?;
+    Some(relocated)
 }
 
 /// 初始化影子仓库（幂等）：git-dir 在账本根，work-tree 指向执行根。
@@ -827,7 +1171,7 @@ fn reap_stale_diff_spills(checkpoints_dir: &Path) {
 ///   闭合评审 B1 的事故链（`.ENV` 逃过 exclude 却被 icase purge 移出 index、
 ///   被 `clean -fd` 物理删除）。
 fn ensure_repo(ledger_root: &Path, execution_root: &Path) -> Result<PathBuf> {
-    reap_stale_diff_spills(&checkpoints_dir(ledger_root));
+    reap_stale_checkpoint_spills(ledger_root, execution_root);
     let repo = repo_dir(ledger_root);
     let fresh = !repo.join("HEAD").is_file();
     if fresh {
@@ -880,6 +1224,7 @@ fn ensure_repo(ledger_root: &Path, execution_root: &Path) -> Result<PathBuf> {
     let info_dir = repo.join("info");
     fs::create_dir_all(&info_dir)
         .with_context(|| format!("创建 checkpoint 仓库 info 目录失败: {}", info_dir.display()))?;
+    platform::constrain_attributes(&info_dir)?;
     fs::write(info_dir.join("exclude"), excludes.join("\n") + "\n")
         .with_context(|| "写入 checkpoint 仓库 exclude 失败".to_string())?;
     // 一次性迁移（存量仓库）：exclude 只挡 untracked 文件，升级前已 add -A 进
@@ -901,7 +1246,7 @@ fn ensure_repo(ledger_root: &Path, execution_root: &Path) -> Result<PathBuf> {
     Ok(repo)
 }
 
-fn load_index(ledger_root: &Path) -> Result<CheckpointIndex> {
+fn load_index(ledger_root: &Path, quarantine: bool) -> Result<CheckpointIndex> {
     let path = index_path(ledger_root);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -932,13 +1277,15 @@ fn load_index(ledger_root: &Path) -> Result<CheckpointIndex> {
             // sidecar persist logs. The ledger root in context already
             // identifies the write, and the evidence stays in the quarantined
             // file for inspection.
-            match crate::platform::filesystem::quarantine_corrupt_file(&path) {
-                Ok(_) => eprintln!(
-                    "[checkpoints] corrupt checkpoint index quarantined; rebuilt from an empty index"
-                ),
-                Err(_) => eprintln!(
-                    "[checkpoints] failed to quarantine the corrupt index (scene not preserved); rebuilt from an empty index"
-                ),
+            if quarantine {
+                match crate::platform::filesystem::quarantine_corrupt_file(&path) {
+                    Ok(_) => eprintln!(
+                        "[checkpoints] corrupt checkpoint index quarantined; rebuilt from an empty index"
+                    ),
+                    Err(_) => eprintln!(
+                        "[checkpoints] failed to quarantine the corrupt index (scene not preserved); rebuilt from an empty index"
+                    ),
+                }
             }
             Ok(CheckpointIndex {
                 version: 1,
@@ -979,8 +1326,13 @@ pub fn create_checkpoint(
     execution_root: &Path,
     turn: Option<u32>,
     kind: CheckpointKind,
+    // 标签经 normalize_checkpoint_label（trim + 80 字符截断）持久化进
+    // CheckpointMeta.label——与 open 快照行为一致；恢复路径
+    // （create_checkpoint_preserving）持久化的也是同一规范化形态。
     label: &str,
 ) -> Result<CheckpointMeta> {
+    let _workspace_lock = platform::lock_workspace(ledger_root)?;
+    let _metadata_lock = platform::lock_metadata(ledger_root, Duration::ZERO)?;
     create_checkpoint_preserving(ledger_root, execution_root, turn, kind, label, &[])
 }
 
@@ -1007,7 +1359,7 @@ fn create_checkpoint_preserving(
     let repo = ensure_repo(ledger_root, &execution_root)?;
     // add -A 全量暂存（影子 index），write-tree 取内容树；与上一条 commit 的树相同
     // 则复用（空 turn 不产生冗余快照内容，但 meta 仍按新 turn 登记，保持对齐）。
-    git_ok(&repo, &execution_root, &["add", "-A"])?;
+    platform::stage_workspace(&repo, &execution_root)?;
     // Round-12 复审 P2:每个快照在 add -A 之后重跑一次 purge。info/exclude
     // 只挡 untracked;工作树 .gitignore(含子目录)按 gitignore(5) 优先级
     // 压过 info/exclude,`!.env` 类否定规则会在每次 add -A 把敏感文件重新
@@ -1018,7 +1370,7 @@ fn create_checkpoint_preserving(
     let tree = git_ok(&repo, &execution_root, &["write-tree"])?
         .trim()
         .to_string();
-    let mut index = load_index(ledger_root)?;
+    let mut index = load_index(ledger_root, true)?;
     let previous = index.entries.last().cloned();
     let commit = match previous {
         Some(previous) => {
@@ -1139,12 +1491,16 @@ fn commit_tree(repo: &Path, work_tree: &Path, tree: &str, kind: CheckpointKind) 
 
 /// 列出会话的全部 checkpoint（按创建顺序升序，turn 对齐用）。
 pub fn list_checkpoints(ledger_root: &Path) -> Result<Vec<CheckpointMeta>> {
-    Ok(load_index(ledger_root)?.entries)
+    Ok(load_index(ledger_root, platform::list_can_quarantine())?.entries)
 }
 
-fn find_checkpoint(ledger_root: &Path, checkpoint_id: &str) -> Result<CheckpointMeta> {
+fn find_checkpoint(
+    ledger_root: &Path,
+    checkpoint_id: &str,
+    quarantine: bool,
+) -> Result<CheckpointMeta> {
     validate_checkpoint_id(checkpoint_id)?;
-    load_index(ledger_root)?
+    load_index(ledger_root, quarantine)?
         .entries
         .into_iter()
         .find(|entry| entry.id == checkpoint_id)
@@ -1375,11 +1731,12 @@ pub fn diff_checkpoint(
     checkpoint_id: &str,
     include_patch: bool,
 ) -> Result<CheckpointDiff> {
-    let meta = find_checkpoint(ledger_root, checkpoint_id)?;
+    let _workspace_lock = platform::lock_workspace(ledger_root)?;
+    let meta = find_checkpoint(ledger_root, checkpoint_id, platform::list_can_quarantine())?;
     let execution_root = canonical_execution_root(execution_root)?;
     let repo = ensure_repo(ledger_root, &execution_root)?;
     // add -A 让影子 index 反映当前执行根，diff --cached <commit> 即「快照→现在」。
-    git_ok(&repo, &execution_root, &["add", "-A"])?;
+    platform::stage_workspace(&repo, &execution_root)?;
     let listed = git_raw_status_changes(
         &repo,
         &execution_root,
@@ -1495,16 +1852,20 @@ pub fn diff_checkpoint(
 }
 
 /// 回滚执行根到指定 checkpoint。恢复前先自动打一个「回滚点」快照（失败则中止，
-/// 保证回滚永远可反悔），返回该回滚点供前端提示。
+/// 保证回滚永远可反悔），返回恢复结果（回滚点 + 被保留文件清单）供前端提示。
 ///
 /// 写操作只落在执行根内：read-tree/checkout-index/clean 都以执行根为 work-tree，
-/// 且不删 ignored 文件（不用 -x，node_modules 等不受波及）。
+/// 且不删 ignored 文件（不用 -x，node_modules 等不受波及）。敏感排除文件
+/// （.env 等）不在 ignored 覆盖内时（如 .gitignore 用 `!.env` 显式放行）会被
+/// `clean -fd` 波及，恢复流程在 clean 前后对其暂存/放回（见 [`RestoreOutcome`]）。
 pub fn restore_checkpoint(
     ledger_root: &Path,
     execution_root: &Path,
     checkpoint_id: &str,
-) -> Result<CheckpointMeta> {
-    let meta = find_checkpoint(ledger_root, checkpoint_id)?;
+) -> Result<RestoreOutcome> {
+    let _workspace_lock = platform::lock_workspace(ledger_root)?;
+    let _metadata_lock = platform::lock_metadata(ledger_root, Duration::ZERO)?;
+    let meta = find_checkpoint(ledger_root, checkpoint_id, true)?;
     let execution_root = canonical_execution_root(execution_root)?;
     // 回滚点快照失败必须中止：没有可反悔的兜底就不能动用户文件。
     // preserve 传入恢复目标：PreRestore 触发的 LRU/存储压力淘汰不得把目标
@@ -1530,10 +1891,130 @@ pub fn restore_checkpoint(
     // 迁移的效果被一次回滚复活）。恢复前按同一模式清影子 index（只动 index）。
     purge_secret_patterns_from_index(&repo, &execution_root)
         .context("清理快照中的敏感文件条目失败")?;
-    git_ok(&repo, &execution_root, &["checkout-index", "-f", "-a"])
-        .context("写回 checkpoint 文件失败")?;
-    git_ok(&repo, &execution_root, RESTORE_CLEAN_ARGS).context("清理快照后新建文件失败")?;
-    Ok(undo)
+    // 敏感排除文件不属于「快照往返」语义（从不进快照），但 clean -fd 会物理
+    // 删除它们中被 git 视为未 ignored 的那部分（.gitignore 的 `!.env` 否定规则
+    // 优先级高于 info/exclude 的敏感模式，check-ignore 据此判非 ignored）——
+    // CR 指控 A：一次回退把用户最新的 .env 连带清掉。clean 前择出暂存到
+    // ledger（命名带本次恢复回合的回滚点 id，与快照同处私有树），clean 后
+    // 原样放回，清单随结果返回供回执列出。
+    // 2026-11-27 评审 P2：暂存必须在 checkout-index **之前**完成——旧顺序先
+    // 改写工作区再暂存，大工作区的保留清单生成一旦失败（如进程输出上限），
+    // 回退已实际发生而调用方拿到的是错误（对话与撤销记录不更新），状态自相
+    // 矛盾。checkout-index 只改写已跟踪文件，暂存读到的未跟踪集合不受其影
+    // 响，前置等价；改写前的任何失败都保持「回退未发生」的语义。
+    let keep_dir = checkpoints_dir(ledger_root)
+        .join(RESTORE_KEEP_DIR)
+        .join(&undo.id);
+    ensure_private_dir(&keep_dir).context("创建恢复暂存目录失败（回退已中止，工作区未动）")?;
+    let staged_secrets =
+        stage_rescue_candidates(&repo, &execution_root, &keep_dir).map_err(|error| {
+            // 暂存中途失败：已落账本的明文副本此刻全是冗余（原件都还活着），
+            // 与 checkout 失败分支同向清理；清不掉就把目录位置写进错误
+            // （round-10 审：此前静默滞留到 600s reaper）。
+            let cleanup = fs::remove_dir_all(&keep_dir);
+            error.context(format!(
+                "暂存待保留的敏感文件失败（回退已中止，工作区未动；副本{}）",
+                if cleanup.is_ok() {
+                    "已清理"
+                } else {
+                    "清理失败，明文副本滞留"
+                }
+            ))
+        })?;
+    if let Err(checkout_error) = git_ok(&repo, &execution_root, &["checkout-index", "-f", "-a"]) {
+        // 原件仍在（clean 未执行），暂存副本是冗余明文：先尝试清理账本里的
+        // 副本；清不掉就把目录位置写进错误——绝不让明文副本无披露地滞留
+        // （round-9 审：此前的 `?` 直接返回，副本静默滞留到 600s reaper）。
+        // round-12 审：目录位置只在副本真的滞留时披露（round-10/11 的
+        // 「清不掉才写位置」设计意图在此落地——清理成功仍写路径，等于把
+        // 私有树布局无谓地交给 UI 气泡/日志）。checkout-index -f -a 不是
+        // 原子操作（实测会在部分文件已写回后才失败），错误措辞必须如实
+        // 说明「可能已部分写回」并指路撤销恢复，而不是声称「回退已中止」。
+        let cleanup = fs::remove_dir_all(&keep_dir);
+        let stranded = cleanup.is_err().then(|| keep_dir.display().to_string());
+        bail!(
+            "写回 checkpoint 文件失败（回退未完成，工作区可能已部分写回，可用撤销恢复回退前状态；敏感文件副本{}{}）: {checkout_error:#}{}",
+            if cleanup.is_ok() {
+                "已清理"
+            } else {
+                "清理失败，副本保留"
+            },
+            stranded
+                .map(|location| format!("，暂存目录 {location}"))
+                .unwrap_or_default(),
+            cleanup
+                .err()
+                .map(|error| format!("；清理错误 {error:#}"))
+                .unwrap_or_default(),
+        );
+    }
+    // 2026-11-27 评审 P2（保留判断两阶段统一）：checkout-index 会把快照跟踪
+    // 的 .gitignore 写回工作区，可能翻转未跟踪敏感文件的 ignored 状态——
+    // 写回前判「ignored」（clean 不波及、无需暂存）的文件，clean 眼里可能
+    // 已是非 ignored（曾被误删并报成功）。旧顺序的保留清单在写回前定死，
+    // 同一文件可能「未被暂存却被清理」。因此最终保留判断必须在 clean 所见
+    // 的同一状态（写回后、清理前）做出：check-ignore 与 clean 同引擎同时点，
+    // 判非 ignored 的进入放回清单，仍 ignored 的就地丢弃明文副本。本步不
+    // 引入新的可失败分支（check-ignore 失败按「会被清理」的保守方向处理），
+    // 「改写前失败 = 工作区不动」的语义保持不变。
+    let preserved = partition_staged_secrets(&repo, &execution_root, &staged_secrets, &keep_dir);
+    // 2026-11-27 评审 P2：清理成败都进恢复处置——clean 失败不再跳过放回。
+    // 暂存副本可能是仅存数据；失败路径仍尝试放回，并如实报告已完成的阶段
+    // （checkpoint 已写回、新建文件未清理、敏感文件去向）与暂存目录位置。
+    if let Err(clean_error) = git_ok(&repo, &execution_root, RESTORE_CLEAN_ARGS) {
+        let reinstated = reinstate_rescued_secret_files(&execution_root, &keep_dir, &preserved);
+        let kept = if preserved.is_empty() {
+            "无待放回文件"
+        } else if reinstated.is_ok() {
+            "已放回"
+        } else {
+            "放回失败，副本保留"
+        };
+        // round-11 审：放回失败时副本是仅存数据——目录必须改名进 preserved
+        // 区（reaper 的 600s 规则不再触碰），回执指向新位置；放回成功才删目录。
+        // round-12 审：目录位置只在副本真的滞留（放回失败且改名失败留原地）
+        // 时披露——放回成功后目录已删除，错误里再写位置等于指向一个不存在
+        // 的目录，也把私有树布局无谓地交给 UI/日志。
+        let relocated = if reinstated.is_ok() {
+            let _ = fs::remove_dir_all(&keep_dir);
+            None
+        } else {
+            preserve_keep_dir(&keep_dir, ledger_root)
+        };
+        let stranded_location =
+            (reinstated.is_err()).then(|| relocated.unwrap_or(keep_dir).display().to_string());
+        bail!(
+            "清理快照后新建文件失败（checkpoint 写回已完成，新建文件未清理；敏感文件{kept}{}）: {clean_error:#}{}",
+            stranded_location
+                .map(|location| format!("，暂存目录 {location}"))
+                .unwrap_or_default(),
+            reinstated
+                .err()
+                .map(|error| format!("；放回错误 {error:#}"))
+                .unwrap_or_default()
+        );
+    }
+    if let Err(error) = reinstate_rescued_secret_files(&execution_root, &keep_dir, &preserved) {
+        // clean 已执行：原件已不在，暂存副本是唯一数据。如实报错并保留暂存
+        // 目录供手工取回——静默吞掉等于数据丢失。目录改名进 preserved 区，
+        // reaper 的 600s 规则不再触碰（round-11 审：改名前的承诺会在用户
+        // 行动前被过期清扫无声撕毁）；改名失败目录留在原地等 reaper 重试。
+        let relocated = preserve_keep_dir(&keep_dir, ledger_root);
+        let keep_location = relocated.unwrap_or(keep_dir).display().to_string();
+        bail!("被保留的敏感文件放回失败（原件已被清理，副本保留在 {keep_location}）: {error:#}");
+    }
+    // 放回成功即不再保留明文副本；清理失败仅留冗余（私有树内，reaper 会在
+    // 过期后对账消化），不阻塞回执。
+    if let Err(error) = fs::remove_dir_all(&keep_dir) {
+        eprintln!("[checkpoints] 恢复暂存目录清理失败（留待随账本生命周期处理）: {error:#}");
+    }
+    Ok(RestoreOutcome {
+        undo,
+        preserved_secrets: preserved
+            .iter()
+            .map(|entry| entry.relative.clone())
+            .collect(),
+    })
 }
 
 /// 恢复收尾的 clean 参数。`-q` 是正确性而不是美观：clean 默认逐文件打印
@@ -1544,11 +2025,555 @@ pub fn restore_checkpoint(
 /// （含目录、不动 ignored）不变。
 const RESTORE_CLEAN_ARGS: &[&str] = &["clean", "-fd", "-q"];
 
+/// 恢复期间暂存「被 clean 波及的敏感排除文件」的目录名（ledger 下，按恢复
+/// 回合的回滚点 id 再分目录）。与影子仓库同处账本私有树——暂存副本是秘密
+/// 明文，不能落到 /tmp 等世界可读位置（与 [`CheckpointSpill`] 的选址理由
+/// 相同）。
+const RESTORE_KEEP_DIR: &str = "restore-keeps";
+
+/// 对账失败 / 放回失败时 keep 目录的改名去处（ledger 下，与
+/// [`RESTORE_KEEP_DIR`] 同级）：reaper 与恢复流程都不触碰这里，滞留的
+/// 明文副本等待用户按错误回执手工取回（round-11 审——错误回执承诺
+/// 「副本保留」，改名前 reaper 的 600s 规则会在用户行动前销毁它们，
+/// 而副本此刻是敏感文件的仅存数据）。
+const RESTORE_KEEP_PRESERVED_DIR: &str = "restore-keeps-kept";
+
+/// 恢复改写前，把「可能被 clean -fd 波及的敏感排除文件」择出暂存到
+/// `keep_dir`，返回已暂存候选的相对路径清单（最终保留判断在写回后由
+/// [`partition_staged_secrets`] 完成）。
+///
+/// 枚举用 `ls-files --others -z`（不带 `--exclude-standard`）：影子仓库的
+/// info/exclude 本身就命中全部敏感模式，`--exclude-standard` 会把它们全部
+/// 当成 ignored 漏掉，而这里要的正是 clean -fd 的删除全集。清单经
+/// [`git_listing_spilled`] 流出账本私有 spill 文件、由
+/// [`for_each_listing_record`] 逐记录读回：`ls-files` 没有 `diff --output`
+/// 那样的输出重定向旗标，而快照准入只限条目数与内容字节、不限路径总字节
+/// （见 [`RAW_STATUS_RECORD_LIMIT`]）——一次性捕获会在平台层 4 MiB 捕获
+/// 上限处把 git 连树杀掉，合法大工作区（准入 20 万条目、419 字节路径的
+/// 评审实锤约 72 MB 清单）从此无法回退或撤销。流读后清单规模只花 git
+/// 子进程的磁盘，不占本进程 RSS。
+///
+/// 「非 ignored」初判交给 `check-ignore`（clean 的同一套规则引擎）：
+/// .gitignore 的否定规则（`!.env`）优先级高于 info/exclude，被放行的
+/// `.env` 据此判非 ignored——这正是曾被误删的危险形态。初判 ignored 的
+/// 候选默认无需暂存（clean 不波及 ignored 文件），但若其所在目录链上有
+/// 快照跟踪的 `.gitignore` 与盘上内容不一致（[`snapshot_ignore_flip_dirs`]），
+/// 写回可能把它的 ignored 状态翻转为非 ignored——这类候选无论初判如何
+/// 一律暂存，交由写回后的最终判断裁决；check-ignore 自身失败按「需要
+/// 暂存」的保守方向处理（多暂存一份副本无害，漏暂存会丢数据）。
+/// 翻转集按需计算：只有初判 ignored 的候选会消费它——判非 ignored 的候选
+/// 无条件暂存，与翻转集无关，没有（ignored）候选时不为无影响的比较付恢复
+/// 路径的失败面（2026-11-28 评审 P2：无条件执行曾让没有任何待保留文件的
+/// 工作区也中止在规则对象比较上）。
+///
+/// 路径含非 UTF-8 字节的敏感文件（unpaired-surrogate 名称等）无法经
+/// String 寻址暂存——记录命中敏感模式时回退在改写工作区之前响亮中止
+/// （round-10 审 M-1：静默跳过会让 `clean -fd` 把原件连副本一起毁掉）。
+///
+/// 本函数的任何失败都发生在 checkout-index 之前，回退整体中止、工作区
+/// 未动（调用方给错误加上「工作区文件未动」语境）。
+fn stage_rescue_candidates(
+    repo: &Path,
+    execution_root: &Path,
+    keep_dir: &Path,
+) -> Result<Vec<StagedSecret>> {
+    // 翻转集惰性到「首个初判 ignored 的候选」才计算（见函数 doc）。
+    let mut flip_dirs: Option<Vec<String>> = None;
+    let spill = CheckpointSpill::create(repo)?;
+    let output = git_listing_spilled(
+        repo,
+        execution_root,
+        &["ls-files", "--others", "-z"],
+        &spill,
+    )?;
+    if !output.status.success() {
+        bail!(
+            "git ls-files --others 失败: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let file = fs::File::open(spill.path()).context("open checkpoint untracked listing spill")?;
+    // 第一遍（round-7 审 P-2）：先收集全部通过过滤的候选（敏感匹配、存在、
+    // 非符号链接），再用一次 `git check-ignore --pathspec-from-file` 批量判
+    // ignored——旧实现每候选起一个 git 进程（每个 5-15ms），大候选集上一
+    // 次回退要付 O(N) 次进程启动。
+    let mut candidates: Vec<StagedSecret> = Vec::new();
+    for_each_listing_record(std::io::BufReader::new(file), |record| {
+        // 敏感模式匹配对 lossy 形态做（invalid 字节只影响名称中段，`.pem`
+        // 类通配后缀匹配不受影响）；随后 raw 记录必须可解码，否则按上面
+        // 的函数级契约中止回退。
+        let lossy_path = String::from_utf8_lossy(record);
+        if lossy_path.is_empty() || !secret_path_matches(&lossy_path) {
+            return Ok(());
+        }
+        let Ok(path) = std::str::from_utf8(record) else {
+            bail!(
+                "待保留的敏感文件路径含非 UTF-8 字节；回退已在改写工作区前中止，原文件不会被波及"
+            );
+        };
+        let absolute = execution_root.join(path);
+        // 符号链接不暂存：fs::copy 会跟随链接，把目标（工作区外的任意文件）
+        // 的内容拷进账本反而扩大秘密暴露面；丢一个链接的代价远小于此
+        // （快照侧对符号链接同样按保守方向处理）。FIFO/套接字/设备文件
+        // 同样跳过：open() 会在 FIFO 上阻塞到有写入方出现，把整次回退
+        // 卡死在工作区锁内（round-10 审），且这类路径不在快照域内。枚举后
+        // 已消失的路径（并发删除竞态）按无需保留跳过；其余 lstat 失败如实
+        // 失败——clean 尚未执行，中止回退不丢任何文件。错误不携带路径：
+        // 敏感文件的位置不进错误链，与 count-only 披露同口径。
+        let metadata = match fs::symlink_metadata(&absolute) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("读取待保留文件元数据失败"),
+        };
+        if !metadata.is_file() {
+            return Ok(());
+        }
+        candidates.push(StagedSecret {
+            relative: path.to_string(),
+            original_mode: original_unix_mode(&metadata),
+        });
+        Ok(())
+    })?;
+    let ignored_set = batch_check_ignored(repo, execution_root, &candidates);
+    let mut staged = Vec::new();
+    for entry in &candidates {
+        let path = entry.relative.as_str();
+        let ignored = ignored_set.contains(path);
+        if ignored {
+            if flip_dirs.is_none() {
+                flip_dirs = Some(snapshot_ignore_flip_dirs(repo, execution_root)?);
+            }
+            // flip_dirs 刚在上方补齐，必然 Some；unwrap 是 clippy::unwrap_used
+            // 硬门（unwrap_used=warn + CI -D warnings），改 if let 收敛。不可达
+            // 的 None 分支跳过忽略恢复检查，与「不阻断回退」的函数主旨一致。
+            if let Some(flip_dirs) = flip_dirs.as_deref() {
+                if !ignore_flip_possible(path, flip_dirs) {
+                    continue;
+                }
+            }
+        }
+        let absolute = execution_root.join(path);
+        let destination = keep_dir.join(path);
+        if let Some(parent) = destination.parent() {
+            // 账本私有树内的暂存目录统一 0700（0600 文件口径的目录侧）。
+            // 错误同样不携带路径（round-11 审）：parent 里含敏感文件相对
+            // 目录结构，与下方同函数的 count-only 口径一致。
+            ensure_private_dir(parent).context("创建恢复暂存目录失败")?;
+        }
+        // fs::copy 会沿用源文件权限（工作区明文通常 0644）；账本里的副本与
+        // 其余明文暂存物统一 0600 口径——先建 0600 目标文件再流式拷内容
+        // （create_secret_file 的 cfg(unix) 留在 platform 层）。错误不携带
+        // 路径：敏感文件的位置不进错误链，与 count-only 披露同口径
+        // （round-10 审 M-12）。
+        let mut source = fs::File::open(&absolute).context("打开待保留的敏感文件失败")?;
+        let mut destination_file = crate::platform::filesystem::create_secret_file(&destination)
+            .context("创建待保留的敏感文件副本失败")?;
+        std::io::copy(&mut source, &mut destination_file).context("暂存待保留的敏感文件失败")?;
+        staged.push(entry.clone());
+    }
+    Ok(staged)
+}
+
+/// One-shot ignored set for the rescue candidates (round-7 review P-2): a
+/// single `git check-ignore -z --stdin` replaces one process spawn per
+/// candidate. Failure keeps the set empty — the conservative direction,
+/// identical to how the per-path probe treated a spawn failure (every
+/// candidate counts as not-ignored and gets staged for rescue).
+///
+/// `--stdin` 是 check-ignore 唯一支持的批量形态：`--pathspec-from-file`
+/// 旗标只属于 add/mv/rm/commit/reset/status，check-ignore 会以 exit 129
+/// 拒绝它们，本批量探针曾因此在所有 git 版本上退化为恒空集（每个候选被
+/// 当作未忽略而整体暂存，2026-12-09 评审亲证）。候选仍写 0600 暂存文件
+/// 作为子进程标准输入源（`Stdio::from(File)`，见 [`git_bounded`]），避
+/// 免管道写入与超时守护互锁。
+fn batch_check_ignored(
+    repo: &Path,
+    execution_root: &Path,
+    candidates: &[impl AsRef<str>],
+) -> std::collections::HashSet<String> {
+    if candidates.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    // 暂存/子进程的任何失败都按契约降级为空集（doc：「失败保持空集——
+    // 保守方向」，每个候选按未 ignored 处理：暂存侧全量暂存、partition
+    // 侧全量放回，多暂存/多放回无害，漏暂存会丢数据）。
+    let spill = match CheckpointSpill::create(repo) {
+        Ok(spill) => spill,
+        Err(error) => {
+            log::warn!("check-ignore pathspec 暂存创建失败，按空集处理: {error:#}");
+            return std::collections::HashSet::new();
+        }
+    };
+    let mut pathspec = candidates
+        .iter()
+        .map(|candidate| candidate.as_ref())
+        .collect::<Vec<_>>()
+        .join("\0");
+    pathspec.push('\0');
+    if let Err(error) = fs::write(spill.path(), pathspec.as_bytes()) {
+        log::warn!("check-ignore pathspec 暂存写入失败，按空集处理: {error:#}");
+        return std::collections::HashSet::new();
+    }
+    let output = match git_bounded(
+        repo,
+        Some(execution_root),
+        &["check-ignore", "-z", "--stdin"],
+        Some(spill.path()),
+        |error| anyhow::anyhow!("failed to run git check-ignore: {error}"),
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            log::warn!("git check-ignore 探针失败，按空集处理: {error:#}");
+            return std::collections::HashSet::new();
+        }
+    };
+    let mut ignored = std::collections::HashSet::new();
+    // git 语义：0 = 有 ignored 命中（stdout 列出），1 = 无一命中（空集）。
+    // round-13 F-82e：只有 0/1 两种出口码可信——其余一切（>1 的真实
+    // 失败、code()==None 的信号杀死，如被超时 kill 打断在 stdout 写入
+    // 中途）都按保守空集处理，绝不解析不完整输出：截断记录可能恰好是
+    // 某候选名的真前缀（规则匹配 .env.local 而非 .env），把未忽略文件
+    // 误判成 ignored 会让 rescue 跳过暂存、clean -fd 销毁明文。
+    match output.status.code() {
+        Some(0) | Some(1) => {}
+        _ => {
+            log::warn!(
+                "git check-ignore 探针异常退出（{:?}），按空集处理",
+                output.status.code()
+            );
+            return ignored;
+        }
+    }
+    for record in output.stdout.split(|byte| *byte == 0u8) {
+        if record.is_empty() {
+            continue;
+        }
+        ignored.insert(String::from_utf8_lossy(record).into_owned());
+    }
+    ignored
+}
+
+/// 快照跟踪的 `.gitignore` 中，与其写回前生效内容不一致的目录前缀集。这些
+/// 目录（含子树）的规则集在 checkout-index 写回后会变化，写回前的 ignore
+/// 初判对它们不再可靠。
+///
+/// 只检查 git 忽略引擎真正读取的规则文件：条目 basename 必须恰为
+/// `.gitignore`（恒大小写不敏感——大小写变体在大小写不敏感文件系统上同样
+/// 被读取；`templates.gitignore` 之类非规则命名的跟踪条目 git 从不打开，
+/// 参与判定只会虚增翻转面）。翻转源只有快照跟踪的 .gitignore：checkout-index
+/// 只写 index 条目，未跟踪的盘上 .gitignore 原样保留，影子仓库的
+/// info/exclude 与 core.excludesFile 不随写回变化。判定在读任何内容之前
+/// 先区分索引与工作区的文件类型（模板项目常把 `.gitignore` 做成指向目录
+/// 的符号链接——读目录必败，一律 `fs::read` 曾让整个回退在改写工作区前
+/// 被阻断，桌面与 CLI 同时不可回退）：
+///
+/// - 索引条目是常规 blob（100644/100755）：写回后规则 = blob 内容。盘上
+///   常规文件与 blob 按原始字节比较——经 `git hash-object --no-filters`
+///   有界指纹进行（git 流式读盘，blob/盘上内容均不进入本进程内存，>4 MiB
+///   的合法规则对象不再触碰共享捕获上限），读取失败（如权限）如实失败——
+///   clean 尚未执行，中止回退不丢任何文件；盘上是符号链接时 git 不读取
+///   链接形态的忽略规则（对链接字面 O_NOFOLLOW，check-ignore/status 均不
+///   读取其目标），写回的却是常规文件——「链接→常规文件」的转换必然让
+///   规则生效，与链接目标字节无关，保守按翻转，不阻断；盘上是目录、缺失，
+///   或目录位置被普通文件占住（NotADirectory，写回会按 leading path 规则
+///   清掉占位文件再建目录）同属「写回前无规则」，保守按翻转。
+/// - 索引条目是符号链接（120000）：写回内容是链接目标路径而非规则文本。
+///   盘上是同一目标路径的符号链接时写回前后形态完全一致，恒无翻转（模板
+///   链接的主路径）；其余形态（缺失、常规文件、目录、目标不同的链接）
+///   保守按翻转。
+/// - 其余索引形态（gitlink 等）不读盘，保守按翻转。
+fn snapshot_ignore_flip_dirs(repo: &Path, execution_root: &Path) -> Result<Vec<String>> {
+    let spill = CheckpointSpill::create(repo)?;
+    let output = git_listing_spilled(
+        repo,
+        execution_root,
+        &[
+            "ls-files",
+            "--cached",
+            "-s",
+            "-z",
+            "--",
+            ":(icase)*.gitignore",
+        ],
+        &spill,
+    )?;
+    if !output.status.success() {
+        bail!(
+            "git ls-files --cached 失败: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let file = fs::File::open(spill.path()).context("open checkpoint gitignore listing spill")?;
+    let mut flip_dirs: Vec<String> = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for_each_listing_record(std::io::BufReader::new(file), |raw_record| {
+        // lossy 解码即可：`.gitignore` 后缀是 ASCII，invalid 字节只出现在
+        // 名称中段（mangled 名与真实候选的 lossy 前缀比对只会多暂存，
+        // 保守方向）。
+        let record = String::from_utf8_lossy(raw_record);
+        let record = record.as_ref();
+        // `ls-files -s -z` 记录形如「<mode> <oid> <stage>\t<path>\0」；
+        // 无制表符的行按噪音跳过（读侧契约：坏记录报错而非猜）。
+        let Some((meta, path)) = record.split_once('\t') else {
+            return Ok(());
+        };
+        let mut meta_fields = meta.split(' ');
+        let Some(mode) = meta_fields.next() else {
+            return Ok(());
+        };
+        let Some(oid) = meta_fields.next() else {
+            return Ok(());
+        };
+        if path.is_empty() {
+            return Ok(());
+        }
+        // 只检查 git 忽略引擎真正读取的规则文件：basename 恰为 `.gitignore`。
+        let basename = path.rsplit_once('/').map(|(_, base)| base).unwrap_or(path);
+        if !basename.eq_ignore_ascii_case(".gitignore") {
+            return Ok(());
+        }
+        let path = path.to_string();
+        let oid = oid.to_string();
+        if seen.iter().any(|entry| entry.0 == oid && entry.1 == path) {
+            return Ok(());
+        }
+        seen.push((oid.clone(), path.clone()));
+        let on_disk = execution_root.join(&path);
+        // blob 字节只在符号链接分支读取：链接目标受 OS 路径长度限制（远小于
+        // 捕获上限），一次性捕获不会越界；常规 blob 的内容比较在下方走
+        // hash-object 有界指纹，不把内容拉进本进程（保守翻转分支无需读）。
+        let blob_bytes = || -> Result<Vec<u8>> {
+            let blob = git(repo, execution_root, &["cat-file", "blob", &oid])?;
+            if !blob.status.success() {
+                bail!(
+                    "git cat-file blob 失败: {}",
+                    String::from_utf8_lossy(&blob.stderr).trim()
+                );
+            }
+            Ok(blob.stdout)
+        };
+        let differs = if mode == "120000" {
+            // 索引是符号链接：写回的是链接目标路径本身而非规则文本。盘上
+            // 同一目标路径的符号链接写回前后形态一致，恒无翻转；其余形态
+            // 保守按翻转。
+            match fs::symlink_metadata(&on_disk) {
+                Ok(disk) if disk.is_symlink() => {
+                    let target = fs::read_link(&on_disk)
+                        .with_context(|| format!("读取工作区 .gitignore 链接目标失败: {path}"))?;
+                    target.as_os_str().as_encoded_bytes() != blob_bytes()?.as_slice()
+                }
+                _ => true,
+            }
+        } else if mode == "100644" || mode == "100755" {
+            // 索引是常规 blob：写回后规则 = blob 内容，按盘上生效形态分类。
+            match fs::symlink_metadata(&on_disk) {
+                // 盘上缺失：写回后规则凭空出现。路径形态导致的缺席（规则
+                // 目录的位置被普通文件占住，POSIX 报 NotADirectory）同属
+                // 「写回前读不到规则」——写回会按 leading path 规则清掉
+                // 占位文件再建目录，保守按翻转；权限等真实读取故障仍如实
+                // 失败。
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    true
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("读取工作区 .gitignore 元数据失败: {path}"));
+                }
+                // 目录：写回前 git 读不到规则（读目录必败），写回后规则出现。
+                Ok(disk) if disk.is_dir() => true,
+                // 符号链接：git 不读取链接形态的忽略规则（对链接字面
+                // O_NOFOLLOW，目标字节永远进不了规则引擎），写回的却是常规
+                // 文件——「链接→常规文件」的转换必然让规则生效，与链接目标
+                // 字节是否一致无关，恒按翻转且不读目标内容。
+                Ok(disk) if disk.is_symlink() => true,
+                // 常规文件：按原始字节与 blob 比较。比较必须有界——旧实现
+                // `cat-file blob` 一次性捕获再 `fs::read` 整读盘上文件，而
+                // 快照准入只限总字节：>4 MiB 的合法规则对象会在共享捕获
+                // 上限处报错，回退与绑定反悔在改写工作区前整体中止（2026-11-28
+                // 评审 P2）。改为 `git hash-object --no-filters` 有界指纹：
+                // git 流式读盘、只落 OID 不落内容，指纹与索引 OID 一致当且
+                // 仅当原始字节一致（同一影子仓库同一对象格式）；--no-filters
+                // 与「git 从盘上读规则」同用原始字节，不引入属性/CRLF 转换
+                // 差值。git 读不到盘上文件（权限等真实读取故障）仍如实报错；
+                // 指纹与索引 OID 不一致时写回内容必然不同，与逐字节比较同向。
+                Ok(_) => match on_disk.to_str() {
+                    Some(disk_path) => {
+                        let disk_oid = git_ok(
+                            repo,
+                            execution_root,
+                            &["hash-object", "--no-filters", "--", disk_path],
+                        )
+                        .with_context(|| format!("计算工作区 .gitignore 指纹失败: {path}"))?;
+                        disk_oid.trim() != oid
+                    }
+                    // 无损 UTF-8 才能到达本分支（元数据已按该路径 stat 成功）；
+                    // 极端环境下仍无法交给 git 时按「写回前规则不同」保守翻转。
+                    None => true,
+                },
+            }
+        } else {
+            // 其余索引形态（gitlink 等）不读盘，保守按翻转。
+            true
+        };
+        if differs {
+            let dir = match path.rsplit_once('/') {
+                Some((dir, _)) => dir.to_string(),
+                None => String::new(),
+            };
+            if !flip_dirs.contains(&dir) {
+                flip_dirs.push(dir);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(flip_dirs)
+}
+
+/// 候选路径是否落在会翻转 ignore 状态的目录链上（[`snapshot_ignore_flip_dirs`]
+/// 结果的命中判定）：目录前缀按 ASCII 折叠大小写比较，根目录差异（空串）
+/// 命中一切。折叠只在大小写敏感文件系统上对「仅大小写不同的同名目录」
+/// 多暂存副本——保守方向；大小写不敏感文件系统上大小写不同的目录名本就
+/// 共享同一物理目录，折叠是精确匹配。
+fn ignore_flip_possible(path: &str, flip_dirs: &[String]) -> bool {
+    let path = path.to_ascii_lowercase();
+    flip_dirs
+        .iter()
+        .any(|dir| dir.is_empty() || path.starts_with(&format!("{}/", dir.to_ascii_lowercase())))
+}
+
+/// 写回后、clean 前的最终保留判断：对每个已暂存候选询问 clean 的同一套
+/// 规则引擎（`check-ignore`，clean 起步时的同一工作区状态）——非 ignored
+/// 的必被 clean 物理删除，进入放回清单；仍 ignored 的不被 clean 波及，
+/// 其明文副本就地丢弃（原件持续存活，不制造多余副本）。check-ignore 自身
+/// 失败按「会被清理」的保守方向处理：多放回一次无害，漏放回丢数据。
+///
+/// 本步没有可失败分支：改写后的失败面保持在既有「如实报告已完成阶段」的
+/// 清理/放回路径内，不会制造「报错但回退已发生」的新状态。
+fn partition_staged_secrets(
+    repo: &Path,
+    execution_root: &Path,
+    staged: &[StagedSecret],
+    keep_dir: &Path,
+) -> Vec<StagedSecret> {
+    // 一次批量判链取代每候选一个 git 进程（与暂存侧同一引擎、同一工作区
+    // 状态，语义逐字节相同）；失败按「会被清理」的保守方向处理：多放回
+    // 一次无害，漏放回丢数据。
+    let ignored_set = batch_check_ignored(repo, execution_root, staged);
+    staged
+        .iter()
+        .filter(|entry| {
+            let ignored = ignored_set.contains(entry.relative.as_str());
+            if ignored {
+                // clean 不波及 ignored 文件，明文副本的使命在判断成立的
+                // 瞬间结束——立即丢弃，明文只在必要时进账本（尽力而为；
+                // 残留由 keep_dir 收尾统一清理）。
+                let _ = fs::remove_file(keep_dir.join(&entry.relative));
+            }
+            !ignored
+        })
+        .cloned()
+        .collect()
+}
+
+/// 逐记录流读 NUL 分隔的 `git ls-files -z` 清单 spill，对每条记录调用
+/// `visit`；任何一条失败即整体失败——清单必须完整读出或不出（与
+/// [`read_raw_status_changes`] 同一契约）。聚合规模无上界（与快照准入
+/// 一致：准入限条目数与内容字节、不限路径字节），只有单条记录驻留内存；
+/// 记录 = 一个路径（`-s` 变体另含固定字段），路径上限由操作系统给出
+/// （[`RAW_STATUS_RECORD_LIMIT`] 的同一论证），越界是报错而不是截断解析。
+fn for_each_listing_record(
+    mut reader: impl std::io::BufRead,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    use std::io::{BufRead as _, Read as _};
+
+    let mut record = Vec::new();
+    loop {
+        record.clear();
+        // `take` 限单条记录可拉入的字节；填满额度仍没读到分隔符即越界。
+        let read = (&mut reader)
+            .take(RAW_STATUS_RECORD_LIMIT as u64 + 1)
+            .read_until(0, &mut record)
+            .context("read checkpoint listing spill")?;
+        if read == 0 {
+            break;
+        }
+        if record.len() > RAW_STATUS_RECORD_LIMIT {
+            bail!("git 清单记录超过 {RAW_STATUS_RECORD_LIMIT} 字节");
+        }
+        // 记录以 NUL 结尾（read_until 连分隔符一起计入）；空记录按噪音跳过。
+        if record.last() == Some(&0) {
+            record.pop();
+        }
+        // raw 字节交回调用方：敏感路径过滤需要区分「可解码路径」与
+        // 「仅 lossy 可匹配的非 UTF-8 记录」（round-10 审 M-1）。
+        visit(&record)?;
+    }
+    Ok(())
+}
+
+/// clean 收尾后，把暂存的敏感文件原样放回执行根（clean 可能删掉了空目录，
+/// 放回前重建父目录）。
+fn reinstate_rescued_secret_files(
+    execution_root: &Path,
+    keep_dir: &Path,
+    preserved: &[StagedSecret],
+) -> Result<()> {
+    for entry in preserved {
+        let destination = execution_root.join(&entry.relative);
+        if let Some(parent) = destination.parent() {
+            // 工作区内的目标目录只建不改权——这些目录可能是用户项目的
+            // 既有目录（如 src/），0700 会破坏工作区权限面。错误同样不
+            // 携带路径：parent 就是敏感文件所在的工作区目录，位置不进
+            // 错误链（round-11 审，与 M-12 同口径）。
+            fs::create_dir_all(parent).context("重建目标目录失败")?;
+        }
+        // round-12 审：写回侧防穿链——destination 若是 symlink（含悬空，
+        // `exists()` 会误判缺失），fs::copy 会穿链把明文写进任意目标；
+        // 拒绝后走既有放回失败路径（目录进 preserved 区），明文绝不落到
+        // 工作区外的任意位置。错误不携带路径（round-10 审 M-12）。
+        // round-13 F-29：非普通文件同样拒绝——FIFO/套接字占位时
+        // fs::copy 的写端打开会永久阻塞（reaper/放回线程卡死）；与
+        // reconcile 侧同口径（暂存侧 round-10 已钉）。
+        match destination.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("放回目标位置被符号链接占用，拒绝穿链写入");
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                bail!("放回目标位置被非普通文件占用，拒绝写入");
+            }
+            _ => {}
+        }
+        // 错误不携带路径：敏感文件的位置不进错误链（round-10 审 M-12）。
+        // round-13 F-29：先写同名临时文件再原子改名——中断的拷贝不再在
+        // 工作区留半截明文，分类与落盘之间目标被换成 FIFO 也不会被阻塞
+        // 或写穿（rename 不打开目标）。
+        copy_file_atomically(&keep_dir.join(&entry.relative), &destination)
+            .context("放回被保留的敏感文件失败")?;
+        // 暂存副本统一 0600；「原样放回」要把源文件的 Unix 模式一并还原
+        // （round-10 审：fs::copy 沿副本权限，会让放回后的文件静默变
+        // 0600）。还原失败不致命——内容已归位，尽力而为。
+        #[cfg(unix)]
+        {
+            let _ = std::fs::set_permissions(
+                &destination,
+                std::os::unix::fs::PermissionsExt::from_mode(entry.original_mode),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// 只操作 refs 的 git 调用（update-ref/gc 不需要 work-tree）。
 /// 与写路径共用陈旧锁清扫重试：被超时 kill 的 git 会留下
 /// `refs/checkpoints/*.lock`，无清扫时删 ref 永久失败，ref 与其对象泄漏。
 fn git_ref(repo: &Path, arguments: &[&str]) -> Result<std::process::Output> {
-    git_bounded(repo, None, arguments, |error| {
+    git_bounded(repo, None, arguments, None, |error| {
         anyhow::anyhow!("执行 git {} 失败: {error}", arguments.join(" "))
     })
 }
@@ -1604,7 +2629,14 @@ fn invalidate_entries_if(
     ledger_root: &Path,
     matches: impl Fn(&CheckpointMeta) -> bool,
 ) -> Result<usize> {
-    let mut index = load_index(ledger_root)?;
+    let mut index = load_index(ledger_root, platform::list_can_quarantine())?;
+    let _lock = if !platform::list_can_quarantine() && index.entries.iter().any(&matches) {
+        let lock = platform::lock_metadata(ledger_root, Duration::from_secs(2))?;
+        index = load_index(ledger_root, true)?;
+        lock
+    } else {
+        None
+    };
     // partition 稳定保序：kept 即「原顺序去掉被作废条目」。
     let (kept, invalidated): (Vec<CheckpointMeta>, Vec<CheckpointMeta>) =
         index.entries.into_iter().partition(|entry| !matches(entry));
@@ -1660,12 +2692,32 @@ pub(crate) fn git_available() -> bool {
 mod tests {
     use super::*;
 
-    /// Round-12 复审 P2:快照路径的 add -A 之后必须紧跟 purge。工作树
+    /// round-12 审（B-2 回归修复）：回拨 mtime 的测试助手统一走
+    /// filetime——keep **目录**在 Windows 上无法用 std `File::open` 打开
+    /// （CreateFile 需要 FILE_FLAG_BACKUP_SEMANTICS，std 句柄也没有
+    /// FILE_WRITE_ATTRIBUTES 访问位；此前 Unix-only 写法让
+    /// stale_keep_dir_reconcile_failure_is_preserved_not_destroyed 在
+    /// windows-rust-test (regression) 上确定性崩溃）。文件与目录同入口，
+    /// 消灭「测试只在 Linux 跑得动」的写法漂移。
+    fn backdate_mtime(path: &Path, modified: SystemTime) {
+        // filetime 的 deprecation 指向 std 的 `File::set_times`——那正是
+        // Windows 上打不开目录的那条路（std `File::open` 目录需要
+        // FILE_FLAG_BACKUP_SEMANTICS，本仓库不该为测试手写裸 CreateFileW）。
+        // filetime 内部就是正确的跨平台实现，此处的 deprecated 噪声按
+        // 已证实的理由静默。
+        #[allow(deprecated)]
+        filetime::set_file_mtime(path, filetime::FileTime::from_system_time(modified)).unwrap();
+    }
+
+    /// Round-12 复审 P2:快照路径的暂存之后必须紧跟 purge。工作树
     /// `.gitignore` 的否定规则(`!.env`)按 gitignore(5) 优先级压过
     /// info/exclude,会在每个快照把敏感文件重新收进影子 index——一次性
     /// 迁移 purge 只在升级时清一次,挡不住下一轮重入。源码契约钉:删掉
     /// 快照流程里的 purge 调用必须在此变红(restore 路径的 read-tree 后
     /// purge 与 ensure_repo 的迁移 purge 是另两处独立防线,不受影响)。
+    /// 钉在 `platform::stage_workspace` 调用上:该封装在所有平台都以
+    /// add -A 收尾(Windows 仅在其前补 write-tree/read-tree 重哈希),
+    /// purge 紧跟它即紧跟 add -A。
     #[test]
     fn snapshot_purge_follows_the_add_in_the_capture_flow() {
         let source = include_str!("mod.rs");
@@ -1678,8 +2730,10 @@ mod tests {
             .next()
             .expect("capture body must be extractable");
         let add = capture_body
-            .find("&[\"add\", \"-A\"]")
-            .expect("capture must stage through add -A");
+            .find("platform::stage_workspace(&repo, &execution_root)")
+            .expect(
+                "capture must stage through platform::stage_workspace (add -A on every platform)",
+            );
         let purge = capture_body
             .find("purge_secret_patterns_from_index(&repo, &execution_root)")
             .expect("the snapshot-path purge must follow the add -A");
@@ -1714,7 +2768,7 @@ mod tests {
 }"#,
         )
         .unwrap();
-        let index = load_index(dir.path()).expect("a main-era index must deserialize");
+        let index = load_index(dir.path(), true).expect("a main-era index must deserialize");
         assert_eq!(index.entries.len(), 2, "both entries must survive the load");
         assert_eq!(
             index.entries[0].label, "",
@@ -1810,18 +2864,14 @@ mod tests {
         fn write(&self, relative: &str, content: &str) {
             let path = self.0.join(relative);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            // Write-then-rename over the target: the staging file is created
-            // while the target still exists, so its inode differs from the
-            // target's — and thus from the stat entry git cached at the
-            // previous `add`, provided each path is written at most once
-            // between index refreshes (every test here does). Rewriting in
-            // place or via remove-then-write is not safe: ext4 hands the
-            // just-freed inode right back, so a same-length rewrite landing
-            // inside one timestamp tick can match the cached entry exactly
-            // (same ino/mtime/size) and git trusts it without re-reading —
-            // `add -A` keeps the stale blob and diff/restore assertions fail
-            // intermittently (2026-09-18 flake, recurred on Linux in #576's
-            // CI).
+            // 先写暂存文件再 rename 覆盖目标：暂存文件创建时目标仍存在，其
+            // inode 必然不同于目标——也就是不同于 git 上次 `add` 缓存的索引
+            // 条目（前提：每条路径在两次索引刷新之间至多写一次，本模块各测试
+            // 均如此）。原地重写与「先删后写」都不安全：ext4 会把刚释放的
+            // inode 立刻发回，等长重写落进同一时间戳粒度时 stat（ino/mtime/
+            // size）可能与缓存条目完全一致，git 信任索引跳过内容重读——
+            // `add -A` 保留陈旧 blob，diff/restore 断言随机失败（2026-09-18
+            // `rust-test` flake 的根因，#576 的 CI 在 Linux 上复发过）。
             let mut staging = path.clone().into_os_string();
             staging.push(format!(".pinvou3-new-{}", now_nanos()));
             let staging = PathBuf::from(staging);
@@ -1838,6 +2888,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn git_available() -> bool {
+        let available = crate::platform::process::HiddenCommand::new("git")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        // A silent skip would let security/parity regressions pass a git-less CI
+        // lane invisibly; say so when the coverage is skipped.
+        if !available {
+            eprintln!("[checkpoints] skipping git-dependent test coverage: git is unavailable");
+        }
+        available
     }
 
     /// 敏感文件 exclude 语义：.env（任意深度，gitignore 语义的 exclude 文件
@@ -1993,10 +3057,7 @@ mod tests {
         fs::write(&lock, b"left by a killed git").unwrap();
         // 锁龄回拨到两个预算之外，跨过「确证陈旧」阈值。
         let stale = std::time::SystemTime::now() - 2 * GIT_COMMAND_TIMEOUT;
-        let file = fs::File::options().write(true).open(&lock).unwrap();
-        file.set_times(std::fs::FileTimes::new().set_modified(stale))
-            .unwrap();
-        drop(file);
+        backdate_mtime(&lock, stale);
 
         git_ref(&repo, &["update-ref", "-d", &ref_name]).expect("陈旧 ref 锁应被清扫并重试成功");
         assert!(!lock.exists(), "陈旧 ref 锁应被清扫");
@@ -2111,6 +3172,1405 @@ mod tests {
             Some("SECRET=after\n"),
             "大写秘密文件必须在 restore 后存活且内容不变"
         );
+    }
+
+    /// CR 指控 A 回归：工作区 .gitignore 用 `!.env` 否定规则放行敏感文件时，
+    /// .env 因 gitignore 优先级压过 info/exclude 而成为「untracked 且非
+    /// ignored」——restore 收尾的 clean -fd 曾把它物理删除（快照侧 per-snapshot
+    /// purge 保证它不进快照，但 clean 只看 ignored 与否）。修复后：clean 前
+    /// 择出暂存到 ledger、clean 后原样放回，回执（RestoreOutcome）列出被保留
+    /// 的文件清单；文件本身仍不进快照、暂存副本不残留明文。
+    #[test]
+    fn restore_preserves_gitignore_negated_secret_file() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-ledger");
+        let exec = TestDir::new("keep-exec");
+        exec.write("ok.txt", "v1\n");
+        // `!.env` 否定 info/exclude 的敏感模式：.env 落入 clean -fd 的删除射程。
+        exec.write(".gitignore", "!.env\n");
+        exec.write(".env", "TOKEN=before\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+
+        // turn 1 同时改了普通文件和敏感文件。
+        exec.write("ok.txt", "v2\n");
+        exec.write(".env", "TOKEN=after\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+
+        // 敏感文件从未进快照（per-snapshot purge 把 add -A 的重入清掉）。
+        let repo = repo_dir(ledger.path());
+        let tracked = git_ok(&repo, exec.path(), &["ls-files"]).unwrap();
+        assert!(
+            !tracked.lines().any(|line| line == ".env"),
+            ".env 不得进快照: {tracked}"
+        );
+
+        // 回退到 turn 1：普通文件恢复，.env 存活且保持用户最新内容，回执
+        // 列出被保留清单，暂存目录不残留明文副本。
+        let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap();
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v1\n"));
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=after\n"),
+            "被 .gitignore 否定规则放行的敏感文件必须在 restore 后存活且内容不变"
+        );
+        assert_eq!(
+            outcome.undo.kind,
+            CheckpointKind::PreRestore,
+            "返回值仍携带回滚点（可反悔语义不变）"
+        );
+        assert_eq!(
+            outcome.preserved_secrets,
+            vec![".env".to_string()],
+            "回执必须列出被保留的文件清单"
+        );
+        let keeps = checkpoints_dir(ledger.path()).join("restore-keeps");
+        let leftovers: Vec<String> = fs::read_dir(&keeps)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "放回成功后不得残留明文暂存副本: {leftovers:?}"
+        );
+    }
+
+    /// 非 UTF-8 字节命名的敏感文件（unpaired surrogate、二进制杂散字节）：
+    /// `ls-files -z` 的 raw 记录命中敏感模式却无法经 String 寻址暂存——
+    /// 静默跳过会让 `clean -fd` 毁掉原件（copy 阶段的 mangled NotFound
+    /// 跳过），restore 仍报成功（round-10 审 M-1）。修复后回退在改写
+    /// 工作区之前响亮中止：原文件与普通文件都保持回退前状态。把中止退回
+    /// 「按 mangled NotFound 跳过」本钉红（.env 消失且回退成功）。
+    #[test]
+    #[cfg(unix)]
+    fn non_utf8_secret_name_aborts_restore_before_rewrite() {
+        use std::os::unix::ffi::OsStrExt as _;
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("nonutf8-ledger");
+        let exec = TestDir::new("nonutf8-exec");
+        exec.write("ok.txt", "v1\n");
+        exec.write(".gitignore", "!*.pem\n");
+        let secret_name = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"na\xffve.pem"));
+        std::fs::write(exec.path().join(&secret_name), b"TOKEN=before\n").unwrap();
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        exec.write("ok.txt", "v2\n");
+        std::fs::write(exec.path().join(&secret_name), b"TOKEN=after\n").unwrap();
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+
+        let error = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("非 UTF-8"),
+            "错误必须如实说明中止原因: {rendered}"
+        );
+        // 中止发生在 checkout-index 之前：普通文件保持回退前状态。
+        assert_eq!(
+            exec.read("ok.txt").as_deref(),
+            Some("v2\n"),
+            "改写前的中止必须保持工作区未动"
+        );
+        // 敏感文件原件完好。
+        let after = std::fs::read(exec.path().join(&secret_name)).unwrap();
+        assert_eq!(
+            after, b"TOKEN=after\n",
+            "非 UTF-8 敏感文件必须在改写前中止的回退中原样存活"
+        );
+    }
+
+    /// 「原样放回」包括权限位：暂存副本统一 0600，fs::copy 会沿副本权限
+    /// ——放回后的文件曾静默从 0644 变 0600（round-10 审）。修复后暂存
+    /// 期捕获源模式、放回时还原。删除模式还原本钉红（.env 放回后 0600）。
+    #[test]
+    #[cfg(unix)]
+    fn reinstated_secret_keeps_its_original_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("mode-ledger");
+        let exec = TestDir::new("mode-exec");
+        exec.write("ok.txt", "v1\n");
+        exec.write(".gitignore", "!.env\n");
+        exec.write(".env", "TOKEN=before\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        exec.write("ok.txt", "v2\n");
+        exec.write(".env", "TOKEN=after\n");
+        // 显式钉 0644：umask 变体下 TestDir 默认写入可能是 0600/0660，
+        // 固定成「非 0600」才有判别力。
+        std::fs::set_permissions(
+            exec.path().join(".env"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+
+        let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap();
+        assert_eq!(outcome.preserved_secrets, vec![".env".to_string()]);
+        let mode = std::fs::metadata(exec.path().join(".env"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o644,
+            "放回的敏感文件必须还原源文件的 0644，而不是暂存副本的 0600"
+        );
+    }
+
+    /// 2026-11-27 评审 P2（保留判断两阶段统一）：checkout-index 写回快照跟踪
+    /// 的 .gitignore 会翻转未跟踪敏感文件的 ignored 状态。旧顺序在写回前定死
+    /// 保留清单——写回前判 ignored（无需暂存）的 .env，被快照里的 `!.env`
+    /// 否定规则翻转为非 ignored 后遭 clean -fd 物理删除，回退仍返回成功。
+    /// 修复后：写回前判 ignored、但所在目录链上有「快照 .gitignore ≠ 盘上
+    /// 内容」差异的候选一律预暂存，最终保留判断在 clean 所见的同一状态
+    /// （写回后、清理前）做出。把预暂存条件退回「仅非 ignored」（即删除
+    /// 翻转判定）本钉红——.env 消失且回退报成功。
+    #[test]
+    fn restore_rescues_secret_when_write_back_flips_ignore_state() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("flip-ledger");
+        let exec = TestDir::new("flip-exec");
+        // turn 1：.gitignore 带 `!.env` 否定规则——该快照稍后写回时会翻转
+        // .env 的 ignored 状态。
+        exec.write("ok.txt", "v1\n");
+        exec.write(".gitignore", "!.env\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        // turn 2：否定规则被移除，.env 落回 info/exclude 的敏感覆盖——
+        // 写回前初判 ignored（旧顺序不暂存）。
+        exec.write("ok.txt", "v2\n");
+        exec.write(".gitignore", "build/\n");
+        exec.write(".env", "TOKEN=latest\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+
+        // .env 从不进快照（per-snapshot purge）。
+        let repo = repo_dir(ledger.path());
+        let tracked = git_ok(&repo, exec.path(), &["ls-files"]).unwrap();
+        assert!(
+            !tracked
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case(".env")),
+            ".env 不得进快照: {tracked}"
+        );
+
+        // 回退到 turn 1：写回的 .gitignore 带 `!.env` → .env 变非 ignored →
+        // clean 的删除射程内；必须经写回后的分区保留并如实列入回执。
+        let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap();
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v1\n"));
+        assert_eq!(
+            exec.read(".gitignore").as_deref(),
+            Some("!.env\n"),
+            "写回本身必须完成（快照的 .gitignore 落盘）"
+        );
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=latest\n"),
+            "写回翻转 ignore 状态的敏感文件必须在回退后存活"
+        );
+        assert_eq!(
+            outcome.preserved_secrets,
+            vec![".env".to_string()],
+            "回执必须列出被放回的文件清单"
+        );
+    }
+
+    /// 2026-11-28 评审 P2（模板链接不阻断回退）：普通项目会把 `.gitignore`
+    /// 做成指向目录的符号链接（模板链接），索引条目是 120000。旧实现把所有
+    /// `.gitignore` 结尾条目当规则文本 `fs::read`——读目录必败（EISDIR），
+    /// 整个回退在改写工作区、更新对话前被阻断，即使没有任何待保留文件。
+    /// 修复后按索引与工作区两种文件类型分别判定：盘上与索引同一目标路径的
+    /// 符号链接写回前后形态一致，恒无翻转。回退完成：普通文件恢复、模板
+    /// 链接原样保留、回执无保留清单。回到「一律 `fs::read`」的旧实现本钉
+    /// 红——restore 报「读取工作区 .gitignore 失败」，回退中止。
+    #[test]
+    fn restore_survives_gitignore_symlinked_to_directory() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("link-ledger");
+        let exec = TestDir::new("link-exec");
+        // 模板链接形态：.gitignore → 目录。git add 按符号链接（120000）跟踪。
+        fs::create_dir_all(exec.path().join("templates")).unwrap();
+        let linked = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink("templates", exec.path().join(".gitignore"))
+            }
+            #[cfg(not(unix))]
+            {
+                std::os::windows::fs::symlink_dir("templates", exec.path().join(".gitignore"))
+            }
+        };
+        if let Err(error) = linked {
+            // 平台不支持符号链接（无开发者模式的 Windows）：显式说明后跳过，
+            // 不让覆盖静默蒸发。
+            eprintln!(
+                "[checkpoints] skipping symlinked-gitignore coverage: symlink unavailable: {error}"
+            );
+            return;
+        }
+        exec.write("ok.txt", "v1\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+
+        // 夹具锚定：`.gitignore` 以符号链接条目进快照。
+        let repo = repo_dir(ledger.path());
+        let tracked = git_ok(&repo, exec.path(), &["ls-files", "-s", ".gitignore"]).unwrap();
+        assert!(
+            tracked.starts_with("120000 "),
+            "fixture: .gitignore must be tracked as a symlink entry: {tracked:?}"
+        );
+
+        // turn 2：普通文件变化；工作区无任何敏感候选（评审场景的最小形）。
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+
+        let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap();
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v1\n"));
+        assert!(
+            fs::symlink_metadata(exec.path().join(".gitignore"))
+                .expect("模板链接必须在回退后存活")
+                .is_symlink(),
+            "模板链接不得被写回替换成常规文件或删除"
+        );
+        assert_eq!(
+            fs::read_link(exec.path().join(".gitignore"))
+                .unwrap()
+                .to_string_lossy(),
+            "templates",
+            "链接目标必须原样保留"
+        );
+        assert!(
+            outcome.preserved_secrets.is_empty(),
+            "无敏感候选时回执不得虚报保留清单: {:?}",
+            outcome.preserved_secrets
+        );
+    }
+
+    /// 2026-11-28 评审 P2（文件占据目标目录时，回退在写回前中止）：快照跟踪
+    /// `sub/.gitignore`（常规 blob），当前工作区 `sub` 的位置是普通文件——
+    /// `lstat(sub/.gitignore)` 报 `NotADirectory`（POSIX ENOTDIR），不是
+    /// `NotFound`。旧实现只把 `NotFound` 当规则缺席、其余元数据失败一律
+    /// 中止回退（「读取工作区 .gitignore 元数据失败」），发生在
+    /// checkout-index 之前，桌面与 CLI 同时不可回退。修复后路径形态导致的
+    /// 缺席按「写回前无规则」保守处理；git 写回本就按 leading path 规则清掉
+    /// 占位文件再建目录落盘，回退完成。回到只认 `NotFound` 的判断本钉红——
+    /// restore 报元数据读取失败，回退中止。
+    #[test]
+    fn restore_survives_rule_directory_occupied_by_a_plain_file() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("occupied-ledger");
+        let exec = TestDir::new("occupied-exec");
+        // turn 1：sub/.gitignore 以常规 blob 进快照。
+        exec.write("ok.txt", "v1\n");
+        exec.write("sub/.gitignore", "x\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        // turn 2：目录位置被普通文件占住（sub 从目录变成同名普通文件）。
+        fs::remove_dir_all(exec.path().join("sub")).unwrap();
+        exec.write("sub", "now a plain file\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+
+        let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap();
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v1\n"));
+        assert!(
+            exec.path().join("sub").is_dir(),
+            "占位文件必须让位给恢复出的规则目录"
+        );
+        assert_eq!(
+            exec.read("sub/.gitignore").as_deref(),
+            Some("x\n"),
+            "占位形态下的规则写回必须完成"
+        );
+        assert!(
+            outcome.preserved_secrets.is_empty(),
+            "无敏感候选时回执不得虚报保留清单: {:?}",
+            outcome.preserved_secrets
+        );
+    }
+
+    /// 生成超过平台层捕获上限（[`MAX_CAPTURE_BYTES`]，4 MiB 一次性输出即
+    /// 杀树报错）的合法 `.gitignore` 内容：行式窄模式，git 忽略引擎可正常
+    /// 解析，快照准入只限总字节（2 GiB），创建不受影响。
+    fn large_rules_over_capture_limit() -> String {
+        let mut rules = String::new();
+        let mut i = 0usize;
+        while rules.len() <= crate::platform::process::MAX_CAPTURE_BYTES as usize {
+            rules.push_str("build/generated/pattern-of-a-reasonable-length-");
+            rules.push_str(&i.to_string());
+            rules.push_str("/**\n");
+            i += 1;
+        }
+        rules
+    }
+
+    /// 2026-11-28 评审 P2（超捕获上限的常规规则对象不中止回退）：合法工作区
+    /// 能成功创建含 >4 MiB 常规 `.gitignore` 的检查点（规则内容不经一次性
+    /// 捕获），但恢复扫描曾用共享 git 捕获接口 `cat-file blob` 读取目标规则
+    /// 对象——越过平台层捕获上限即报错，回退在改写工作区前整体中止，且没有
+    /// 待保留文件时也无谓执行这项比较。桌面与 CLI 的回退及绑定反悔同时不可用。
+    /// 修复后回退与绑定反悔都必须完成；回到一次性捕获 `cat-file blob` 的旧
+    /// 链路本钉红——restore 报「output exceeded」捕获溢出，回退中止。
+    #[test]
+    fn restore_survives_gitignore_blob_over_capture_limit() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("big-rules-ledger");
+        let exec = TestDir::new("big-rules-exec");
+        let big_rules = large_rules_over_capture_limit();
+        exec.write("ok.txt", "v1\n");
+        exec.write(".gitignore", &big_rules);
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .expect("含超限规则对象的合法工作区必须能创建检查点");
+        // 夹具锚定：规则对象以常规 blob 进快照（比较分支读取的正是它）。
+        let repo = repo_dir(ledger.path());
+        let tracked = git_ok(&repo, exec.path(), &["ls-files", "-s", ".gitignore"]).unwrap();
+        assert!(
+            tracked.starts_with("100644 "),
+            "fixture: .gitignore must be tracked as a regular blob: {tracked:?}"
+        );
+        // turn 2：工作区无任何敏感候选——CR 场景最小形，比较结果不影响任何
+        // 动作也曾在旧链路执行并中止回退。
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+
+        let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id)
+            .expect("超捕获上限的常规规则对象不得中止回退");
+        assert_eq!(outcome.undo.kind, CheckpointKind::PreRestore);
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v1\n"));
+        assert_eq!(
+            exec.read(".gitignore").as_deref(),
+            Some(big_rules.as_str()),
+            "写回本身必须完成（超限规则对象原样落盘）"
+        );
+        assert!(
+            outcome.preserved_secrets.is_empty(),
+            "无敏感候选时回执不得虚报保留清单: {:?}",
+            outcome.preserved_secrets
+        );
+
+        // 绑定反悔：回到回退前状态，同一超限规则对象再次经过恢复扫描。
+        restore_checkpoint(ledger.path(), exec.path(), &outcome.undo.id)
+            .expect("绑定反悔不得被超捕获上限的规则对象中止");
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v2\n"));
+        assert_eq!(
+            exec.read(".gitignore").as_deref(),
+            Some(big_rules.as_str()),
+            "绑定反悔必须把规则对象一并还原"
+        );
+    }
+
+    /// 同上（超捕获上限的常规规则对象），但工作区有待保留候选且规则内容在
+    /// 两个快照间不同：写回会翻转 `.env` 的 ignored 状态（`!.env` 否定规则
+    /// 从无到有），恢复扫描必须完成「快照 blob vs 盘上文件」的有界比较并把
+    /// 候选交写回后的分区裁决；绑定反悔回到 turn 2 后 `.env` 原样存活。
+    /// 回到一次性捕获 `cat-file blob` 的旧链路本钉红——翻转判定读目标 blob
+    /// 即捕获溢出，回退在暂存/写回前中止。
+    #[test]
+    fn restore_rescues_secret_with_large_rules_object_flip() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("big-flip-ledger");
+        let exec = TestDir::new("big-flip-exec");
+        // turn 1：`!.env` 否定规则 + 超捕获上限的规则体，以常规 blob 进快照。
+        let negated_rules = format!("!.env\n{}", large_rules_over_capture_limit());
+        let plain_rules = large_rules_over_capture_limit();
+        exec.write("ok.txt", "v1\n");
+        exec.write(".gitignore", &negated_rules);
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        // turn 2：否定规则移除，.env 落回 info/exclude 的敏感覆盖——写回前
+        // 初判 ignored，正是旧链路读 blob 做翻转比较的分支。
+        exec.write("ok.txt", "v2\n");
+        exec.write(".gitignore", &plain_rules);
+        exec.write(".env", "TOKEN=latest\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+
+        let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id)
+            .expect("超捕获上限的规则对象翻转不得中止回退");
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v1\n"));
+        assert_eq!(
+            exec.read(".gitignore").as_deref(),
+            Some(negated_rules.as_str()),
+            "写回本身必须完成（超限规则对象落盘）"
+        );
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=latest\n"),
+            "写回翻转 ignore 状态的敏感文件必须在回退后存活"
+        );
+        assert_eq!(
+            outcome.preserved_secrets,
+            vec![".env".to_string()],
+            "回执必须列出被放回的文件清单"
+        );
+
+        // 绑定反悔：回到 turn 2，否定规则移除，.env 已被放回、必须原样存活。
+        restore_checkpoint(ledger.path(), exec.path(), &outcome.undo.id)
+            .expect("绑定反悔不得被超捕获上限的规则对象中止");
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v2\n"));
+        assert_eq!(
+            exec.read(".gitignore").as_deref(),
+            Some(plain_rules.as_str()),
+            "绑定反悔必须把规则对象一并还原"
+        );
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=latest\n"),
+            "绑定反悔不得丢掉已放回的敏感文件"
+        );
+    }
+
+    /// 2026-11-28 评审 P2（按 Git 的实际规则来源判断是否保留用户文件）：
+    /// 快照把 `.gitignore` 跟踪为常规 blob，当前工作区同一路径是指向普通
+    /// 文件的符号链接且目标字节与 blob 完全相同。git 不读取链接形态的忽略
+    /// 规则（对链接字面 O_NOFOLLOW，check-ignore/status 均不生效），写回的
+    /// 却是常规文件——「链接→常规文件」让 `!.env` 否定规则从无效变有效，
+    /// 字节相同也构成规则生效性翻转。旧实现按链接目标字节比较、字节相同判
+    /// 「无翻转」，敏感候选不被暂存：checkout 写回后 clean 眼里 `.env` 已是
+    /// 非 ignored，物理删除且回执报成功——数据静默丢失。修复后链接形态恒按
+    /// 翻转：候选先暂存、写回后分区保留并放回。回到字节比较的旧判断本钉红——
+    /// .env 消失。
+    #[test]
+    fn restore_rescues_secret_when_gitignore_link_becomes_plain_file() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("link-blob-ledger");
+        let exec = TestDir::new("link-blob-exec");
+        // turn 1：.gitignore 以常规 blob（含 `!.env` 否定规则）进快照。
+        exec.write("ok.txt", "v1\n");
+        exec.write(".gitignore", "!.env\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        // turn 2：.gitignore 换成指向同字节普通文件的符号链接（此时尚未重新
+        // add，索引条目仍是 t1 的 100644 blob，内容与链接目标逐字节相同）；
+        // .env 落回 info/exclude 的敏感覆盖——写回前初判 ignored（链接形态下
+        // 否定规则对 git 不生效）。
+        fs::remove_file(exec.path().join(".gitignore")).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink("rules", exec.path().join(".gitignore"));
+        #[cfg(not(unix))]
+        let linked = std::os::windows::fs::symlink_file("rules", exec.path().join(".gitignore"));
+        if let Err(error) = linked {
+            // 平台不支持符号链接（无开发者模式的 Windows）：显式说明后跳过，
+            // 不让覆盖静默蒸发。
+            eprintln!(
+                "[checkpoints] skipping gitignore-link coverage: symlink unavailable: {error}"
+            );
+            return;
+        }
+        exec.write("rules", "!.env\n");
+        exec.write(".env", "TOKEN=latest\n");
+
+        // 夹具锚定（必须在 t2 add 之前：add -A 会把链接按 120000 重新暂存，
+        // 而恢复目标 read-tree 回 t1 后扫描面对的正是这里的 100644 blob）。
+        let repo = repo_dir(ledger.path());
+        let tracked = git_ok(&repo, exec.path(), &["ls-files", "-s", ".gitignore"]).unwrap();
+        assert!(
+            tracked.starts_with("100644 "),
+            "fixture: .gitignore must stay a regular blob: {tracked:?}"
+        );
+        assert_eq!(
+            fs::read(exec.path().join(".gitignore")).unwrap(),
+            b"!.env\n".to_vec(),
+            "fixture: link target bytes must equal the tracked blob"
+        );
+
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+
+        // 回退到 turn 1：写回把链接替换成同字节的常规规则文件，`!.env` 开始
+        // 对 git 生效——clean 的删除射程内，必须经写回后的分区保留并放回。
+        let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap();
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=latest\n"),
+            "链接→常规文件的规则生效性翻转必须在回退后保住 .env"
+        );
+        assert_eq!(
+            outcome.preserved_secrets,
+            vec![".env".to_string()],
+            "回执必须列出被放回的文件清单"
+        );
+    }
+
+    /// 2026-11-27 评审 P2（恢复清单与快照准入范围一致）：快照准入只限条目数
+    /// 与内容字节、不限路径总字节；恢复路径的未跟踪清单曾一次性捕获，越过
+    /// 平台层 4 MiB 上限即整树被杀——准入允许的合法大工作区从此无法回退或
+    /// 撤销（与 raw_status_admitted_long_path_inventory 同一论证的 ls-files
+    /// 面）。清单现在流出账本私有 spill、逐记录读回：聚合规模无上界，只有
+    /// 单条记录驻留内存。夹具用 3 万个 ~172 字节路径（≈5 MiB 清单，显著
+    /// 越过 4 MiB 捕获上限），其中一枚被 `!.env` 放行的敏感文件必须随回退
+    /// 完整存活；回到旧的一次性捕获（例如给 ls-files 恢复 capture 路径）
+    /// 本钉红——restore 报捕获上限错误，回退中止。
+    #[test]
+    fn restore_untracked_listing_survives_past_any_capture_bound() {
+        if !git_available() {
+            return;
+        }
+        let entries = 30_000;
+        let ledger = TestDir::new("wide-restore-ledger");
+        let exec = TestDir::new("wide-restore-exec");
+        exec.write("ok.txt", "v1\n");
+        exec.write(".gitignore", "!.env\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        // 两个 75 字节目录分量 + 19 字节文件名 ≈ 172 字节路径（评审反例的
+        // 长路径形状）；快照后新建，restore 收尾的 clean 会逐个删除。
+        let dir_a = "a".repeat(75);
+        let dir_b = "b".repeat(75);
+        for index in 0..entries {
+            exec.write(&format!("{dir_a}/{dir_b}/generated-{index:06}.bin"), "n\n");
+        }
+        exec.write("ok.txt", "v2\n");
+        exec.write(".gitignore", "build/\n");
+        exec.write(".env", "TOKEN=latest\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+
+        // 清单地板：每条记录至少 路径+1 NUL ≈ 172 字节 → 3 万条 ≈ 5 MiB，
+        // 必须越过 4 MiB 捕获上限，夹具才对「一次性捕获」有区分度。
+        let listed_floor = entries * (dir_a.len() + dir_b.len() + "generated-000000.bin".len() + 3);
+        assert!(
+            listed_floor > 4 * 1024 * 1024,
+            "fixture must exceed the 4 MiB capture bound to prove anything: {listed_floor}"
+        );
+
+        let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap();
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v1\n"));
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=latest\n"),
+            "大清单中的敏感文件必须随回退完整存活"
+        );
+        assert_eq!(
+            outcome.preserved_secrets,
+            vec![".env".to_string()],
+            "回执必须列出被放回的文件清单"
+        );
+        assert!(
+            !exec.path().join(&dir_a).exists(),
+            "快照后新建的普通文件必须被 clean 收尾清掉"
+        );
+    }
+
+    /// 2026-11-27 评审 P2（①改写前中止）：暂存准备失败时回退必须尚未发生。
+    /// 旧顺序先 checkout-index 改写工作区再暂存，暂存失败会让调用方拿到错误
+    /// 而工作区已被改写（对话/撤销记录不更新）。负控：故意让恢复暂存目录的
+    /// 父路径被文件占位，create_dir_all 失败必须中止在改写之前——工作区保持
+    /// 用户当前内容（而非快照内容）。
+    #[test]
+    fn restore_aborts_before_workspace_rewrite_when_rescue_setup_fails() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("abort-ledger");
+        let exec = TestDir::new("abort-exec");
+        exec.write("ok.txt", "v1\n");
+        exec.write(".env", "TOKEN=before\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        exec.write("ok.txt", "v2\n");
+        exec.write(".env", "TOKEN=after\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        // 注入：restore-keeps 路径被文件占位 → keep_dir 的 create_dir_all 必败。
+        let keeps = checkpoints_dir(ledger.path()).join("restore-keeps");
+        fs::create_dir_all(keeps.parent().unwrap()).unwrap();
+        fs::write(&keeps, "not a directory").unwrap();
+
+        let error = restore_checkpoint(ledger.path(), exec.path(), &first.id)
+            .expect_err("暂存准备失败必须中止回退");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("创建恢复暂存目录失败") && message.contains("工作区未动"),
+            "错误必须说明中止阶段与工作区未动: {message}"
+        );
+        // 变异检测断言：旧顺序（先 checkout 后暂存）会让 ok.txt 变成快照的
+        // v1；新顺序中止在改写前，用户当前内容 v2 原样保留。
+        assert_eq!(
+            exec.read("ok.txt").as_deref(),
+            Some("v2\n"),
+            "暂存准备失败时工作区必须保持回退前的用户内容"
+        );
+    }
+
+    /// round-11 审（M-12 回归钉）：暂存与放回两侧「目录创建失败」的错误
+    /// 上下文不得携带路径——暂存侧 parent 含敏感文件相对目录结构，放回侧
+    /// parent 是敏感文件所在的工作区目录；位置一旦进错误链就会被前端
+    /// 「回滚检查点失败」气泡、会话日志与 CLI stderr 一起带走。源码契约
+    /// 钉：把 `parent.display()` 写回任一上下文必须在此变红。
+    #[test]
+    fn rescue_dir_error_contexts_are_path_free() {
+        let source = include_str!("mod.rs");
+        // concat! 分段拼针：needle 不能以完整形态出现在本文件源码里，
+        // 否则 contains 会钉到测试自身。
+        let leaked_staged = concat!("创建恢复暂存目录失败", ": {}");
+        let leaked_rebuilt = concat!("重建目标目录失败", ": {}");
+        assert!(
+            !source.contains(leaked_staged) && !source.contains(leaked_rebuilt),
+            "目录创建失败的错误上下文不得嵌入 parent 路径"
+        );
+        assert!(
+            source.contains("ensure_private_dir(parent).context(\"创建恢复暂存目录失败\")?"),
+            "暂存侧目录创建失败必须走无路径的 context 形态"
+        );
+        assert!(
+            source.contains("fs::create_dir_all(parent).context(\"重建目标目录失败\")?"),
+            "放回侧目录创建失败必须走无路径的 context 形态"
+        );
+    }
+
+    /// round-11 审：崩溃滞留的过期 keep 目录在 reaper 处必须做安全对账而
+    /// 不是删除——「暂存后 clean 已跑、放回前进程被杀」的窗口里副本是
+    /// 敏感文件的仅存数据（敏感文件从不进快照），对账把它放回工作区，
+    /// 目录随后删除。变异检测：reaper 回到无条件 `remove_dir_all` 时本钉
+    /// 变红（副本被销毁、工作区缺文件）。
+    #[test]
+    fn stale_keep_dir_with_missing_original_is_reinstated() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-reinstate-ledger");
+        let exec = TestDir::new("keep-reinstate-exec");
+        exec.write("ok.txt", "v1\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        // 模拟崩溃：keep 目录滞留副本，原件已被 clean 删除。
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("crash-undo");
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join(".env"), b"TOKEN=staged\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        backdate_mtime(&keep, old);
+        let _ = fs::remove_file(exec.path().join(".env"));
+        // 任一快照操作触发 ensure_repo → reaper 过期对账。
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=staged\n"),
+            "仅存副本必须被对账放回而不是被清扫销毁"
+        );
+        assert!(!keep.exists(), "对账成功后 keep 目录必须删除");
+    }
+
+    /// round-13 F-29：对账目的地被 FIFO 占用时必须按「不可调和」处理
+    /// （整目录进 preserved 区），绝不打开或写穿——旧实现把 FIFO 落进
+    /// `files_equal` 的 `File::open`/`fs::copy` 写端打开，无读者时永久
+    /// 阻塞（暂存侧同型风险 round-10 已修并钉：本测试删除该分类即红）。
+    /// FIFO 用 `File::open` 探测会阻塞，这里只用 `symlink_metadata` 断言
+    /// 分类结果，不验证阻塞本身。
+    #[test]
+    #[cfg(unix)]
+    fn stale_keep_dir_with_fifo_destination_is_preserved_not_opened() {
+        use std::os::unix::fs::FileTypeExt;
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-fifo-ledger");
+        let exec = TestDir::new("keep-fifo-exec");
+        exec.write("ok.txt", "v1\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("crash-undo");
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join(".env"), b"TOKEN=staged\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        backdate_mtime(&keep, old);
+        let _ = fs::remove_file(exec.path().join(".env"));
+        // 原件位置被重建为 FIFO（用户工具/脚本占位）。
+        let fifo = exec.path().join(".env");
+        nix_stub_create_fifo(&fifo);
+        // 任一快照操作触发 ensure_repo → reaper 对账。修复前此调用在
+        // reconcile 的 File::open(FIFO) 上永久阻塞；修复后立即返回。
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        // FIFO 原样保留（未被写穿/删除），副本目录进 preserved 区。
+        let meta = fs::symlink_metadata(&fifo).unwrap();
+        assert!(meta.file_type().is_fifo(), "FIFO 占位必须原样保留");
+        let _ = fs::remove_file(&fifo);
+        let preserved_root = checkpoints_dir(ledger.path()).join("restore-keeps-kept");
+        assert!(
+            preserved_root.exists(),
+            "不可调和的 keep 目录必须送 preserved 区"
+        );
+        assert!(!keep.exists(), "滞留目录不得留在原位");
+    }
+
+    /// unix 测试辅助：`mkfifo` 的最小封装（nix 不在依赖树内，直接调
+    /// libc 同语义的 `mkfifo(1)` 进程——测试专用，忽略退出码由后续
+    /// symlink_metadata 断言接手）。
+    #[cfg(unix)]
+    fn nix_stub_create_fifo(path: &Path) {
+        let _ = std::process::Command::new("mkfifo").arg(path).status();
+    }
+
+    /// round-12 审：clean 未跑但原件在崩溃间隙被改写（副本与目的地内容
+    /// 不同）时，滞留副本可能是仅存的 pre-crash 明文——绝不可静默销毁，
+    /// 整目录送 preserved 区；工作区原件不受任何影响。
+    #[test]
+    fn stale_keep_dir_with_rebuilt_destination_preserves_the_copy() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-preserve-ledger");
+        let exec = TestDir::new("keep-preserve-exec");
+        exec.write("ok.txt", "v1\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("crash-undo");
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join(".env"), b"TOKEN=stale\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        backdate_mtime(&keep, old);
+        // 原件活着（clean 未跑），且在崩溃间隙被用户更新。
+        exec.write(".env", "TOKEN=live\n");
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=live\n"),
+            "对账绝不能用陈旧副本覆盖活着的原件"
+        );
+        assert!(
+            !keep.exists(),
+            "差异副本必须整体改名进 preserved 区，原位置必须消失"
+        );
+        let relocated = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_PRESERVED_DIR)
+            .join("crash-undo");
+        assert_eq!(
+            fs::read(relocated.join(".env")).unwrap(),
+            b"TOKEN=stale\n".to_vec(),
+            "差异副本必须原样进入 preserved 区供人工比对"
+        );
+    }
+
+    /// round-12 审：目的地仍在且副本逐字节相同 = 可证明的冗余（原件活着、
+    /// 内容未变），对账丢弃副本并删除 keep 目录——existence-only 启发在
+    /// 「相同」分支上保持 round-11 行为。
+    #[test]
+    fn stale_keep_dir_with_identical_destination_discards_redundant_copy() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-identical-ledger");
+        let exec = TestDir::new("keep-identical-exec");
+        exec.write("ok.txt", "v1\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("crash-undo");
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join(".env"), b"TOKEN=same\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        backdate_mtime(&keep, old);
+        // 原件活着，且内容与滞留副本逐字节相同。
+        exec.write(".env", "TOKEN=same\n");
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=same\n"),
+            "原件内容必须保持不变"
+        );
+        assert!(
+            !keep.exists(),
+            "冗余副本（逐字节相同）丢弃后 keep 目录必须删除"
+        );
+        assert!(
+            !checkpoints_dir(ledger.path())
+                .join(RESTORE_KEEP_PRESERVED_DIR)
+                .join("crash-undo")
+                .exists(),
+            "冗余副本不得进入 preserved 区"
+        );
+    }
+
+    /// round-12 审：destination 是 symlink（fs::copy 会穿链写入任意目标）
+    /// 时对账必须拒绝写入——整目录送 preserved 区，链接目标不被创建。
+    #[test]
+    fn stale_keep_dir_symlink_destination_is_preserved_not_written_through() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-symlink-ledger");
+        let exec = TestDir::new("keep-symlink-exec");
+        exec.write("ok.txt", "v1\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("crash-undo");
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join(".env"), b"TOKEN=staged\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        backdate_mtime(&keep, old);
+        // 目的地是悬空 symlink：exists() 会误判「缺失」，只有
+        // symlink_metadata 能拦住穿链写入。
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            exec.path().join("escaped-target").join("inside.env"),
+            exec.path().join(".env"),
+        )
+        .unwrap();
+        #[cfg(not(unix))]
+        exec.write(".env", "TOKEN=live\n");
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            assert!(
+                !exec
+                    .path()
+                    .join("escaped-target")
+                    .join("inside.env")
+                    .exists(),
+                "明文不得穿链写入 symlink 目标"
+            );
+            assert!(
+                !exec.path().join(".env").exists(),
+                "悬空 symlink 必须原样保留"
+            );
+        }
+        assert!(!keep.exists(), "symlink 目的地必须触发整目录保护性改名");
+        assert!(
+            checkpoints_dir(ledger.path())
+                .join(RESTORE_KEEP_PRESERVED_DIR)
+                .join("crash-undo")
+                .join(".env")
+                .exists(),
+            "滞留副本必须进入 preserved 区"
+        );
+    }
+
+    /// 对账失败（目的地父路径被文件占位，放回无法落位）时目录必须改名进
+    /// preserved 区而不是删除——当场删除等于静默销毁仅存数据；preserved
+    /// 区在后续 reaper 与恢复流程中都永不触碰。
+    #[test]
+    fn stale_keep_dir_reconcile_failure_is_preserved_not_destroyed() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-preserve-ledger");
+        let exec = TestDir::new("keep-preserve-exec");
+        exec.write("ok.txt", "v1\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("crash-undo");
+        fs::create_dir_all(keep.join("subdir")).unwrap();
+        fs::write(keep.join("subdir/secrets.key"), b"KEY=staged\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        backdate_mtime(&keep, old);
+        // 目的地父路径被普通文件占位 → create_dir_all 必败 → 对账失败。
+        exec.write("subdir", "occupied\n");
+        exec.write("ok.txt", "v2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        let relocated = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_PRESERVED_DIR)
+            .join("crash-undo");
+        assert!(
+            relocated.join("subdir/secrets.key").exists(),
+            "对账失败的副本必须整体改名进 preserved 区"
+        );
+        assert!(!keep.exists(), "原 keep 目录必须已被改名挪走");
+        assert!(
+            !exec.path().join("subdir/secrets.key").exists(),
+            "放回失败的副本不得半途落位（要么完整放回要么整体保留）"
+        );
+    }
+
+    /// 放回失败（clean 已执行、原件已不在）的回执承诺「副本保留」：keep
+    /// 目录必须整体改名进 preserved 区——改名前 reaper 的 600s 规则会在
+    /// 用户行动前销毁仅存副本（round-11 审）。`preserve_keep_dir` 的端到
+    /// 端行为已由 reaper 侧的对账失败用例覆盖；这里钉改名语义本身。
+    #[test]
+    fn preserve_keep_dir_relocates_and_reports_new_location() {
+        let ledger = TestDir::new("preserve-ledger");
+        let keep = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("undo-1");
+        fs::create_dir_all(keep.join("sub")).unwrap();
+        fs::write(keep.join("sub/.env"), b"TOKEN=1\n").unwrap();
+        let relocated = preserve_keep_dir(&keep, ledger.path()).expect("改名必须成功");
+        assert_eq!(
+            relocated.file_name().unwrap(),
+            "undo-1",
+            "preserved 区内的目录名必须保留 undo id"
+        );
+        assert!(
+            relocated.join("sub").join(".env").exists(),
+            "副本必须原样随目录整体迁移"
+        );
+        assert!(!keep.exists(), "原 keep 目录必须已被挪走");
+    }
+
+    /// 接线钉：clean 失败分支与 clean 后放回失败分支两个 bail 点都必须
+    /// 先把 keep 目录改名进 preserved 区再报错——漏掉任意一个，该路径的
+    /// 「副本保留」承诺就会被 600s 过期清扫无声撕毁。
+    #[test]
+    fn reinstate_failure_bails_relocate_the_keep_dir() {
+        let source = include_str!("mod.rs");
+        let call = concat!("preserve_keep_dir(&keep_dir, ledger_root)");
+        assert!(
+            source.matches(call).count() >= 2,
+            "两个放回失败 bail 点都必须调用 preserve_keep_dir 改名进 preserved 区"
+        );
+    }
+
+    /// 2026-11-27 评审 P2（②清理成败都进恢复处置）：clean 失败不再跳过放回
+    /// ——暂存副本可能是仅存数据。失败回执必须如实报告已完成阶段（checkpoint
+    /// 已写回、新建文件未清理、敏感文件已放回）。
+    #[cfg(unix)]
+    #[test]
+    fn restore_clean_failure_reports_stage_and_reinstates_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("cleanfail-ledger");
+        let exec = TestDir::new("cleanfail-exec");
+        exec.write("ok.txt", "v1\n");
+        // `!.env` 否定 info/exclude 的敏感模式：.env 落入 clean -fd 的删除射程
+        // （必须经暂存+放回），与 preserve_gitignore_negated 用例同一夹具口径。
+        exec.write(".gitignore", "!.env\n");
+        exec.write(".env", "TOKEN=before\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        exec.write("ok.txt", "v2\n");
+        exec.write(".env", "TOKEN=after\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        // 注入：回退后产生的非敏感未跟踪文件放进只读目录，clean -fd 无法
+        // 删除其中内容 → clean 必败（Unix 目录写位）。
+        let sticky = exec.path().join("build-output");
+        std::fs::create_dir_all(sticky.join("nested")).unwrap();
+        std::fs::write(sticky.join("nested/artifact.o"), "object").unwrap();
+        std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let error = restore_checkpoint(ledger.path(), exec.path(), &first.id)
+            .expect_err("clean 失败必须如实报错");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("清理快照后新建文件失败")
+                && message.contains("checkpoint 写回已完成")
+                && message.contains("敏感文件已放回"),
+            "错误必须说明已完成阶段与敏感文件去向: {message}"
+        );
+        // 阶段事实：checkout 已写回（v1），clean 未完成（git 能删的先删、在
+        // 只读目录的移除上失败退出——目录本体仍在），敏感文件已放回（保持
+        // 用户最新内容）。
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v1\n"));
+        assert!(
+            sticky.exists(),
+            "clean 失败时只读目录必须仍在（清理未完成如实上报）"
+        );
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=after\n"),
+            "clean 失败路径仍必须完成敏感文件放回"
+        );
+        // 恢复目录写位，让 TestDir 清理可用。
+        std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// 保留边的对照腿：真正 ignored 的敏感文件（无否定规则、靠 info/exclude）
+    /// 不受 clean -fd（无 -x）波及，不需要暂存，回执清单为空——保留逻辑不得
+    /// 为安全文件制造多余副本。
+    #[test]
+    fn restore_does_not_stash_git_ignored_secret_files() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("ignored-ledger");
+        let exec = TestDir::new("ignored-exec");
+        exec.write("ok.txt", "v1\n");
+        exec.write(".env", "TOKEN=1\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        exec.write("ok.txt", "v2\n");
+        exec.write(".env", "TOKEN=2\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+
+        let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap();
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v1\n"));
+        assert_eq!(
+            exec.read(".env").as_deref(),
+            Some("TOKEN=2\n"),
+            "ignored 敏感文件不受 clean 波及，原样存活"
+        );
+        assert!(
+            outcome.preserved_secrets.is_empty(),
+            "ignored 文件无需暂存，回执清单应为空: {:?}",
+            outcome.preserved_secrets
+        );
+    }
+
+    /// 暂存批处理探针的直接钉：被 git 忽略的候选（无翻转场景）不得进入
+    /// 暂存。批次探针失效（如 `git check-ignore` 不支持的批量旗标导致恒
+    /// 空集）时，ignored 候选会被当作未忽略而整体暂存——端到端测试看不
+    /// 出来（下游 per-path 分区会在放回前丢弃仍 ignored 的副本），只有
+    /// 本函数的返回值与明文副本的落盘能区分两种实现。
+    #[test]
+    fn rescue_staging_skips_ignored_candidates_without_a_flip() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("rescue-batch-ledger");
+        let exec = TestDir::new("rescue-batch-exec");
+        // 工作区 `.gitignore` 的 `!.env` 否定规则覆盖 info/exclude 的敏感
+        // 模式：`.env` 命中敏感匹配但 git 视角**未忽略**（clean 会波及，
+        // 必须暂存）；`server.pem` 命中 `*.pem` 且仍被忽略（无需暂存）。
+        exec.write(".gitignore", "!.env\n");
+        exec.write(".env", "TOKEN=1\n");
+        exec.write("server.pem", "-----BEGIN CERTIFICATE-----\n");
+        let _first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+
+        let repo = repo_dir(ledger.path());
+        let keep = TestDir::new("rescue-batch-keep");
+        let staged = stage_rescue_candidates(&repo, exec.path(), keep.path()).unwrap();
+        let staged_paths: Vec<&str> = staged.iter().map(|entry| entry.relative.as_str()).collect();
+        assert_eq!(staged_paths, vec![".env"], "ignored 候选不得进入暂存清单");
+        assert!(keep.path().join(".env").is_file(), "未忽略候选应已落盘");
+        assert!(
+            !keep.path().join("server.pem").exists(),
+            "ignored 候选的明文副本不得落盘"
+        );
+    }
+
+    /// round-12 L3-5：非普通文件候选（FIFO/socket/device）必须在暂存侧
+    /// 被跳过——read_to_end/open 一个 FIFO 会阻塞在工作区锁内（round-10
+    /// 修复的行为），此前的跳过分支没有任何行为钉，改回 `is_file() ||
+    /// is_fifo()` 这类「宽放」不会红。变异检测：跳过分支删除后 open(FIFO)
+    /// 阻塞（测试超时自杀）或把 FIFO 内容当明文暂存。unix-gated：mkfifo
+    /// 是 POSIX 语义。
+    #[cfg(unix)]
+    #[test]
+    fn rescue_staging_skips_fifo_candidates_without_blocking() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("rescue-fifo-ledger");
+        let exec = TestDir::new("rescue-fifo-exec");
+        exec.write(".gitignore", "!.env\n");
+        exec.write(".env", "TOKEN=1\n");
+        // FIFO 命中敏感模式（.env 系）且被否定规则豁免——走到暂存判定。
+        let fifo = exec.path().join("payload.env");
+        libc_mknod_fifo(&fifo);
+        let _first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+
+        let repo = repo_dir(ledger.path());
+        let keep = TestDir::new("rescue-fifo-keep");
+        let staged = stage_rescue_candidates(&repo, exec.path(), keep.path()).unwrap();
+        let staged_paths: Vec<&str> = staged.iter().map(|entry| entry.relative.as_str()).collect();
+        assert_eq!(
+            staged_paths,
+            vec![".env"],
+            "FIFO 候选必须被跳过（既不阻塞也不入清单）"
+        );
+        assert!(
+            !keep.path().join("payload.env").exists(),
+            "FIFO 不得落盘暂存"
+        );
+        // FIFO 原样保留（未被消费/删除）。
+        assert!(
+            exec.path().join("payload.env").symlink_metadata().is_ok(),
+            "FIFO 本身不得被改动"
+        );
+    }
+
+    /// mkfifo 的 libc 细节收进一个小助手（tests 模块内）。
+    #[cfg(unix)]
+    fn libc_mknod_fifo(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` owns a valid NUL-terminated allocation for the duration
+        // of the call; mknod's mode/dev arguments are plain values.
+        let created = unsafe { libc::mknod(c.as_ptr(), libc::S_IFIFO | 0o600, 0) };
+        assert_eq!(created, 0);
     }
 
     /// 恢复收尾的 `clean` 必须静默（RESTORE_CLEAN_ARGS 带 -q）：clean 默认
@@ -2263,7 +4723,7 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(".checkpoint-diff-"))
+            .filter(|name| name.starts_with(".checkpoint-spill-"))
             .collect();
         assert!(
             spills.is_empty(),
@@ -2431,7 +4891,7 @@ mod tests {
             "a git failure must surface as the list error, got: {error}"
         );
         assert!(
-            !error.contains(".checkpoint-diff-") && !error.contains("--output"),
+            !error.contains(".checkpoint-spill-") && !error.contains("--output"),
             "the error must not name the spill path or argv, got: {error}"
         );
     }
@@ -2619,7 +5079,11 @@ mod tests {
         )
         .unwrap();
 
-        exec.write("ok.txt", "v2\n");
+        // Keep the ordinary-file change visible to Git on Windows as well.
+        let current_normal_file = "v2 changed\n";
+        assert_ne!(current_normal_file.len(), "v1\n".len());
+        exec.write("ok.txt", current_normal_file);
+        assert_eq!(exec.read("ok.txt").as_deref(), Some(current_normal_file));
         exec.write("my dir/.env", "SECRET=current\n");
         let diff = diff_checkpoint(ledger.path(), exec.path(), "c1-1", true).unwrap();
         assert!(
@@ -2636,6 +5100,7 @@ mod tests {
             "secret section with spaces must not enter the patch: {:?}",
             diff.patch
         );
+        assert!(diff.patch.contains("ok.txt"));
     }
 
     /// A binary file's diff section has no ---/+++ marker lines, so the
@@ -2791,7 +5256,9 @@ mod tests {
             .unwrap();
         }
         // restore 目标是最老条目：PreRestore 会触发淘汰，但 preserve 保住 target。
-        let undo = restore_checkpoint(ledger.path(), exec.path(), &target.id).unwrap();
+        let undo = restore_checkpoint(ledger.path(), exec.path(), &target.id)
+            .unwrap()
+            .undo;
         assert_eq!(undo.kind, CheckpointKind::PreRestore);
         assert_eq!(exec.read("a.txt").as_deref(), Some("0\n"));
         // 目标条目仍在 index（未被自己的 PreRestore 淘汰）。
@@ -2815,7 +5282,7 @@ mod tests {
         fs::create_dir_all(checkpoints_dir(ledger.path())).unwrap();
         fs::write(index_path(ledger.path()), b"{ not valid json !!!").unwrap();
 
-        let index = load_index(ledger.path()).expect("quarantined load");
+        let index = load_index(ledger.path(), true).expect("quarantined load");
         assert!(index.entries.is_empty());
         // 隔离文件带时间戳后缀（二次损坏不覆盖首次取证）。
         let quarantined = fs::read_dir(checkpoints_dir(ledger.path()))
@@ -2949,7 +5416,13 @@ mod tests {
 
         // 当前状态：ok.txt 改了，.env 也改了（purge 后不在 index，快照→当前
         // 的原始 diff 会显示 D .env）。
-        exec.write("ok.txt", "v2\n");
+        // This test exercises secret filtering, not Git's stat cache. On
+        // Windows a rapid equal-size replacement can keep the old index blob;
+        // make this ordinary-file change unambiguously visible by size.
+        let current_normal_file = "v2 changed\n";
+        assert_ne!(current_normal_file.len(), "v1\n".len());
+        exec.write("ok.txt", current_normal_file);
+        assert_eq!(exec.read("ok.txt").as_deref(), Some(current_normal_file));
         exec.write(".env", "SECRET=current\n");
         let diff = diff_checkpoint(ledger.path(), exec.path(), "c1-1", true).unwrap();
         assert!(
@@ -2957,7 +5430,37 @@ mod tests {
             "敏感条目不得出现在变更清单: {:?}",
             diff.changes
         );
-        assert!(diff.changes.iter().any(|change| change.path == "ok.txt"));
+        if !diff.changes.iter().any(|change| change.path == "ok.txt") {
+            // Diagnose this ordinary fixture only; never print secret paths or
+            // contents. A disk/index mismatch distinguishes Git stat caching
+            // from a path accidentally removed by the preview filter.
+            let disk = git_ok(
+                &repo,
+                exec.path(),
+                &[
+                    "hash-object",
+                    "--no-filters",
+                    exec.path().join("ok.txt").to_str().unwrap(),
+                ],
+            );
+            let index = git_ok(&repo, exec.path(), &["rev-parse", ":ok.txt"]);
+            let raw = git_ok(
+                &repo,
+                exec.path(),
+                &[
+                    "diff",
+                    "--cached",
+                    "--raw",
+                    "refs/checkpoints/c1-1",
+                    "--",
+                    "ok.txt",
+                ],
+            );
+            let stat = git_ok(&repo, exec.path(), &["ls-files", "--debug", "--", "ok.txt"]);
+            panic!(
+                "ordinary preview fixture missing: disk={disk:?}, index={index:?}, raw={raw:?}, stat={stat:?}"
+            );
+        }
         // The patch renders straight to the CLI: the secret section (path
         // and content) must be stripped wholesale, normal files kept.
         assert!(
@@ -3042,7 +5545,12 @@ mod tests {
             },
         )
         .unwrap();
-        exec.write("ok.txt", "v2\n");
+        // Secret-prefix hardening requires a real ordinary-file diff; avoid
+        // the confirmed equal-size Windows stat-cache fixture ambiguity.
+        let current_normal_file = "v2 changed\n";
+        assert_ne!(current_normal_file.len(), "v1\n".len());
+        exec.write("ok.txt", current_normal_file);
+        assert_eq!(exec.read("ok.txt").as_deref(), Some(current_normal_file));
         exec.write(".env", "SECRET=current\n");
         let diff = diff_checkpoint(ledger.path(), exec.path(), "np-1", true).unwrap();
         assert!(
@@ -3169,16 +5677,16 @@ mod tests {
             "the retained head must still carry the file header: {:?}",
             &diff.patch[..diff.patch.len().min(200)]
         );
-        // The spill file must not outlive the call: `.checkpoint-diff-*.tmp`
+        // The spill file must not outlive the call: `.checkpoint-spill-*.tmp`
         // holds the UNFILTERED diff (secret sections included), so a leftover
         // is plaintext residue beside the shadow repo. Guards both the
-        // DiffSpill drop and the spill's placement under the ledger (a
+        // CheckpointSpill drop and the spill's placement under the ledger (a
         // regression to a shared temp dir would also fail the read-dir here).
         let spills: Vec<String> = fs::read_dir(ledger.path().join("checkpoints"))
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(".checkpoint-diff-"))
+            .filter(|name| name.starts_with(".checkpoint-spill-"))
             .collect();
         assert!(
             spills.is_empty(),
@@ -3246,7 +5754,7 @@ mod tests {
     /// ensure_repo once it is older than the safety window; a recent one (a
     /// live diff in this or another process) must be left alone.
     #[test]
-    fn stale_diff_spill_files_are_reaped() {
+    fn stale_checkpoint_spill_files_are_reaped() {
         if !git_available() {
             return;
         }
@@ -3255,17 +5763,12 @@ mod tests {
         exec.write("a.txt", "v1\n");
         let dir = ledger.path().join("checkpoints");
         fs::create_dir_all(&dir).unwrap();
-        let stale = dir.join(".checkpoint-diff-1-100.tmp");
-        fs::write(&stale, b"stale unfiltered diff").unwrap();
-        let fresh = dir.join(".checkpoint-diff-1-200.tmp");
-        fs::write(&fresh, b"live diff").unwrap();
+        let stale = dir.join(".checkpoint-spill-1-100.tmp");
+        fs::write(&stale, b"stale unfiltered git output").unwrap();
+        let fresh = dir.join(".checkpoint-spill-1-200.tmp");
+        fs::write(&fresh, b"live git output").unwrap();
         let old = SystemTime::now() - Duration::from_secs(3600);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&stale)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(old))
-            .unwrap();
+        backdate_mtime(&stale, old);
         create_checkpoint(
             ledger.path(),
             exec.path(),
@@ -3276,6 +5779,41 @@ mod tests {
         .unwrap();
         assert!(!stale.exists(), "a stale spill must be reaped");
         assert!(fresh.exists(), "a recent spill must be kept");
+    }
+
+    /// 2026-11-28 评审 P3（升级后旧前缀临时文件跳过过期清理）：spill 改名前
+    /// （TempDiffFile 时代）异常退出留下的文件叫
+    /// `.checkpoint-diff-<pid>-<nanos>.tmp`，与现名同处账本 checkpoints 目录。
+    /// 旧实现只按新前缀匹配——升级后同一账本里的旧前缀残留即使越过原有清理
+    /// 期限也永久滞留（内含未过滤 diff 明文）。同一过期规则必须兼容旧命名；
+    /// 现名行为由 stale_checkpoint_spill_files_are_reaped 单独钉住。回到只认
+    /// 新前缀的匹配本钉红——旧前缀过期文件留存。
+    #[test]
+    fn stale_legacy_checkpoint_diff_files_are_reaped() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("spill-reap-legacy-ledger");
+        let exec = TestDir::new("spill-reap-legacy-exec");
+        exec.write("a.txt", "v1\n");
+        let dir = ledger.path().join("checkpoints");
+        fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join(".checkpoint-diff-1-100.tmp");
+        fs::write(&stale, b"stale unfiltered legacy diff").unwrap();
+        let fresh = dir.join(".checkpoint-diff-1-200.tmp");
+        fs::write(&fresh, b"live legacy diff").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        backdate_mtime(&stale, old);
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        assert!(!stale.exists(), "a stale legacy spill must be reaped");
+        assert!(fresh.exists(), "a recent legacy spill must be kept");
     }
 
     /// 按 id 作废「未成活」快照：条目与 ref 都移除；不存在幂等 false；
@@ -3416,7 +5954,9 @@ mod tests {
         );
 
         // 回滚到第一轮前：文件内容还原、新建文件被删除；返回回滚点可反悔。
-        let undo = restore_checkpoint(ledger.path(), exec.path(), &first.id).unwrap();
+        let undo = restore_checkpoint(ledger.path(), exec.path(), &first.id)
+            .unwrap()
+            .undo;
         assert_eq!(undo.kind, CheckpointKind::PreRestore);
         assert_eq!(exec.read("src/main.rs").as_deref(), Some("fn main() {}\n"));
         assert_eq!(exec.read("README.md").as_deref(), Some("v1\n"));

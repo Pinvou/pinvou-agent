@@ -564,9 +564,11 @@ try {
   // when a turn re-runs, a leftover userError card would show the previous
   // turn's "has stopped" wording while the turn claims to be running.
   const deepseekSource = readFileSync(path.join(root, 'src', 'features', 'conversation', 'deepseek-conversation.js'), 'utf8');
+  // 2026-11-27 review 指控 3:busy 改写按通道收窄(restoredBusy 时关闭),钉
+  // 随之对齐——锁步清 error/userError 的要求本身不变。
   const busyBlock = deepseekSource.slice(
-    deepseekSource.indexOf('if (activeTurn && busy) {'),
-    deepseekSource.indexOf('if (activeTurn && busy && tokens'),
+    deepseekSource.indexOf('if (activeTurn && busy && restoredBusy !== true) {'),
+    deepseekSource.indexOf('if (activeTurn && busy && restoredBusy !== true && tokens'),
   );
   assert.ok(
     busyBlock.includes('activeTurn.error = null') && busyBlock.includes('activeTurn.userError = null'),
@@ -600,9 +602,74 @@ try {
   assert.ok(chatView.includes('variant="timeline"'),
     'legacy DeepSeek tool details must use the shared timeline visual shell');
   assert.ok(toolRenderers.includes('data-tool-card-variant="timeline"')
-    && toolRenderers.includes('const displayExpanded = hasLiveShellOutput || expanded')
-    && conversationView.includes('const expanded = running || open;'),
-  'timeline tool cards must stay compact except while a live shell operation needs visible output and controls');
+    && toolRenderers.includes('const hasLiveShellOutput = isShellExecutionTool(item.name)')
+    && toolRenderers.includes('const shouldAutoExpand = hasLiveShellOutput || hasCard'),
+  'timeline tool cards must auto-expand live shell output while other status changes stay compact');
+  // 展开态派生腿（恢复）：本 PR 删掉了 `conversationView.includes('const expanded
+  // = running || open;')` 与 `displayExpanded = hasLiveShellOutput || expanded`
+  // 两条派生钉，且没有留下任何行为级替代——自动展开触发从 live-shell 放宽到
+  // 含 hasCard 之后，就再没有断言说明这个放宽是有意的。这里把真实派生源码
+  // （isRunning → hasCard / hasLiveShellOutput → shouldAutoExpand）整段切出来跑
+  // 真值表：把 `isRunning` 条件去掉、去掉 output 判空、或把 hasCard 的
+  // `state === 'done'` 放宽成任意状态，都会让下面的期望变红。
+  const deriveStart = toolRenderers.indexOf("const isRunning = item.state === 'running';");
+  const deriveEndMarker = 'const shouldAutoExpand = hasLiveShellOutput || hasCard;';
+  const deriveEnd = toolRenderers.indexOf(deriveEndMarker, deriveStart);
+  assert.ok(
+    deriveStart > 0 && deriveEnd > deriveStart,
+    'the tool-card expansion derivation must stay extractable from tool-renderers.jsx',
+  );
+  const deriveSource = toolRenderers.slice(deriveStart, deriveEnd + deriveEndMarker.length);
+  // The derived value must actually drive the expansion state (otherwise the
+  // derivation above could be computed and silently dropped).
+  assert.ok(
+    toolRenderers.includes('const [expanded, setExpanded] = useState(shouldAutoExpand);')
+      && toolRenderers.includes('if (shouldAutoExpand) {')
+      && toolRenderers.includes('}, [shouldAutoExpand]);'),
+    'the derived auto-expand signal must seed the card expansion state and re-expand once it turns true',
+  );
+  const { isShellExecutionTool } = await import(
+    pathToFileURL(path.join(root, 'src', 'shared', 'shell-tools.mjs')).href
+  );
+  const toolCommon = readFileSync(path.join(root, 'src', 'features', 'tools', 'tool-common.jsx'), 'utf8');
+  assert.ok(
+    toolCommon.includes("const isWeatherTool = (name) => name === 'mcp_weather_get_weather';")
+      && toolCommon.includes("const isStockQuoteTool = (name) => name === 'mcp_iwencai_hithink_market_query';"),
+    'the weather/stock card predicates must keep their single-source definitions',
+  );
+  const deriveAutoExpand = new Function('item', 'deps', `
+    const {
+      isWeatherTool, isStockQuoteTool, isShellExecutionTool,
+      computerUseScreenshotForItem, useShellTaskCancel,
+      useComputerUseToolCardEnabled, t,
+    } = deps;
+    ${deriveSource}
+    // hasLiveShellOutput is a truthy expression, not a boolean: the card only
+    // ever consumes its truthiness (useState(shouldAutoExpand) and
+    // if (shouldAutoExpand)), so the truth table below is about truthiness.
+    return Boolean(shouldAutoExpand);
+  `);
+  const autoExpand = (item, computerUseFeatureEnabled = true) => deriveAutoExpand(item, {
+    isWeatherTool: (name) => name === 'mcp_weather_get_weather',
+    isStockQuoteTool: (name) => name === 'mcp_iwencai_hithink_market_query',
+    isShellExecutionTool,
+    computerUseScreenshotForItem: (it, enabled) => (
+      it && it.name === 'computer_use' && it.state === 'done' && enabled ? '/tmp/shot.png' : null
+    ),
+    useShellTaskCancel: () => ({ cancelling: false, cancelError: null, cancel: () => {} }),
+    useComputerUseToolCardEnabled: () => computerUseFeatureEnabled,
+    t: {},
+  });
+  assert.equal(autoExpand({ name: 'bash', state: 'running', liveOutput: 'partial' }), true, 'a running shell tool with live output expands');
+  assert.equal(autoExpand({ name: 'bash', state: 'running', output: 'partial' }), true, 'a running shell tool with an output body expands');
+  assert.equal(autoExpand({ name: 'bash', state: 'running' }), false, 'a running shell tool with no output yet stays compact');
+  assert.equal(autoExpand({ name: 'bash', state: 'done', output: 'done' }), false, 'a finished shell tool must not auto-expand');
+  assert.equal(autoExpand({ name: 'read', state: 'running', liveOutput: 'x' }), false, 'non-shell tools never auto-expand on live output');
+  assert.equal(autoExpand({ name: 'mcp_weather_get_weather', state: 'done' }), true, 'a finished weather card expands directly');
+  assert.equal(autoExpand({ name: 'mcp_weather_get_weather', state: 'running' }), false, 'a weather card that is not done yet stays compact');
+  assert.equal(autoExpand({ name: 'mcp_iwencai_hithink_market_query', state: 'done' }), true, 'a finished stock card expands directly');
+  assert.equal(autoExpand({ name: 'computer_use', state: 'done', output: '{}' }), true, 'a finished computer_use screenshot card expands');
+  assert.equal(autoExpand({ name: 'computer_use', state: 'done', output: '{}' }, false), false, 'the screenshot card stays compact while the feature is disabled');
   assert.ok(toolRenderers.includes('<QuestionChoiceCard'),
     'DeepSeek request_user_input must use the shared Codex-style choice card');
   assert.ok(toolRenderers.includes('isFreeTextPlaceholderOption')
@@ -753,10 +820,14 @@ try {
   'search and fetch cards must preserve their actual tool names instead of translated titles');
   assert.ok(!conversationView.includes('`搜索“${query.length') && !conversationView.includes('`抓取 ${details.target}`'),
     'search and fetch tool names must not be replaced by Chinese action phrases');
-  assert.ok(conversationView.includes('const [open, setOpen] = useState(false)')
-    && !conversationView.includes('setOpen(autoOpen)')
-    && !chatView.includes('shouldAutoOpenToolGroup='),
-  'tool groups must keep a user-owned expansion state instead of opening and closing with execution status');
+  // ToolGroup 的运行契约（round-10 审）：mount 时以 running 初始化、运行
+  // 起步一次性自动展开（wasRunning 渲染期闩），此后尊重用户手动收起——
+  // 不再随 running 收尾自动收起。运行中的 auto-open 闩是 ToolGroup 独有
+  // 形态，pin 住它的存在；其余组仍用 useState(false) 的纯用户态。
+  assert.ok(conversationView.includes('const [open, setOpen] = useState(running);')
+    && conversationView.includes('const [wasRunning, setWasRunning] = useState(running);')
+    && conversationView.includes('if (running && !wasRunning) {'),
+  'tool groups must keep the one-shot running-onset auto-expand latch and honor user collapse afterwards');
   assert.ok(chatView.includes('const transition = transitionConversationScrollState({')
     && chatView.includes('autoScrollRef.current = transition.following'),
     'DeepSeek streaming must pause auto-follow while the user reads history');

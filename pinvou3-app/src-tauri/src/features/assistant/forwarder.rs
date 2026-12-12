@@ -457,6 +457,7 @@ pub(crate) fn spawn_event_forwarder(
             match event {
                 Event::TurnStarted {
                     turn_id,
+                    created_at,
                     submission_id,
                     ..
                 } => {
@@ -504,6 +505,10 @@ pub(crate) fn spawn_event_forwarder(
                     if !admitted {
                         continue;
                     }
+                    crate::features::assistant::timing::record_engine_turn_started_at(
+                        &session_id,
+                        created_at.timestamp_millis(),
+                    );
                     if let Some((_, mode)) = pending_cancel {
                         // Replay bound to the engine slot's turn identity
                         // (issue #254): by the time `TurnStarted` arrives the
@@ -551,10 +556,16 @@ pub(crate) fn spawn_event_forwarder(
                         crate::features::assistant::timing::record_engine_turn_started(&session_id);
                     }
                 }
+                Event::MessageStarted { index: _ } => {
+                    // No local projection needs the provider-response boundary:
+                    // the assistant text streams through MessageDelta below.
+                }
                 Event::MessageDelta { content, .. } => {
-                    if !content.is_empty() && !startup_first_output_recorded {
-                        crate::features::assistant::timing::record_first_output(&session_id);
-                        startup_first_output_recorded = true;
+                    if !content.is_empty() {
+                        if !startup_first_output_recorded {
+                            crate::features::assistant::timing::record_first_output(&session_id);
+                            startup_first_output_recorded = true;
+                        }
                     }
                     #[cfg(feature = "benchmark-hooks")]
                     if crate::features::assistant::timing::eval_observation_enabled(&session_id) {
@@ -588,8 +599,13 @@ pub(crate) fn spawn_event_forwarder(
                 Event::ThinkingDelta { index, content } => {
                     // 只转发底座已经识别为 ThinkingDelta 的独立思考内容。普通
                     // MessageDelta 不做启发式猜测，避免把最终回答误折叠成思考。
-                    let payload =
-                        json!({ "session_id": session_id, "index": index, "text": content });
+                    let generation = turn_lifecycle.current_turn_generation().unwrap_or(0);
+                    let payload = json!({
+                        "session_id": session_id,
+                        "generation": generation,
+                        "index": index,
+                        "text": content,
+                    });
                     let _ = app.emit("chat:reasoning_delta", payload.clone());
                     crate::features::remote_control::forward_app_event(
                         &app,
@@ -1230,7 +1246,7 @@ pub(crate) fn spawn_event_forwarder(
                     error,
                     tool_catalog,
                     turn_id: _,
-                    submission_id: _,
+                    submission_id: completed_submission_id,
                     compaction_id: _,
                     base_url: _,
                     // CodeWhale#142 adds the terminal error's producer
@@ -1528,6 +1544,11 @@ pub(crate) fn spawn_event_forwarder(
                     // 收尾只走 observation 版一次:tool_calls/catalog 摘要随
                     // assistant_done 落盘;若先前再用 usage 版收尾会先 pop 掉
                     // 队首活跃轮,排队双轮场景错配下一轮的时间线。
+                    // 终态按事件自带身份收口(2026-11-27 review 指控 6):
+                    // TurnComplete 原样回传提交令牌,未开始的拒绝没有
+                    // TurnStarted 回声(shell_turn_id 为 None),按令牌命中
+                    // submit 时绑定的登记;弃用令牌退回按队尾选择会把拒绝
+                    // 落到另一条登记上。
                     let status_text = format!("{terminal_status:?}");
                     let timing_usage = Some(crate::features::assistant::timing::TurnUsage {
                         input_tokens: u64::from(usage.input_tokens),
@@ -1549,16 +1570,18 @@ pub(crate) fn spawn_event_forwarder(
                             authorized_tool_catalog,
                         );
                     } else {
-                        crate::features::assistant::timing::finish_turn_with_usage(
+                        crate::features::assistant::timing::finish_turn_by_event(
                             &session_id,
+                            completed_submission_id.as_deref(),
                             &status_text,
                             terminal_error.as_deref(),
                             timing_usage,
                         );
                     }
                     #[cfg(not(feature = "benchmark-hooks"))]
-                    crate::features::assistant::timing::finish_turn_with_usage(
+                    crate::features::assistant::timing::finish_turn_by_event(
                         &session_id,
+                        completed_submission_id.as_deref(),
                         &status_text,
                         terminal_error.as_deref(),
                         timing_usage,
@@ -1938,8 +1961,7 @@ pub(crate) fn spawn_event_forwarder(
                 // v0.9.12 events with no Pinvou host projection. Keep these arms
                 // explicit: adding another foundation event must fail this match at
                 // compile time instead of disappearing into a catch-all.
-                Event::MessageStarted { .. }
-                | Event::MessageComplete { .. }
+                Event::MessageComplete { .. }
                 | Event::ToolCallHeartbeat
                 | Event::ToolRequestSnapshot { .. }
                 | Event::RouteDispatched { .. }
@@ -2115,6 +2137,26 @@ mod native_tests;
 
 #[cfg(test)]
 mod tests {
+    // round-7 审 T-10:TurnCompletionTracker 的接线是无行为测试可达的——
+    // 单元测试直接驱动 tracker,卸掉 spawn_event_forwarder 里这两处
+    // on_terminal/on_fatal_error 调用,全部 tracker 测试仍然全绿。用源码
+    // 针钉住接线本身。
+    #[test]
+    fn forwarder_wires_the_completion_tracker() {
+        let source = include_str!("forwarder.rs");
+        let on_terminal = concat!("turn_tracker.on_terminal(terminal_status, terminal_error)");
+        assert_eq!(
+            source.matches(on_terminal).count(),
+            2,
+            "both authoritative terminal arms must feed TurnCompletionTracker::on_terminal",
+        );
+        let on_fatal = "turn_tracker.on_fatal_error(";
+        assert!(
+            source.contains(on_fatal),
+            "advisory fatal errors must feed TurnCompletionTracker::on_fatal_error",
+        );
+    }
+
     use super::{memory_review_in_scope, should_spawn_memory_review};
 
     #[test]

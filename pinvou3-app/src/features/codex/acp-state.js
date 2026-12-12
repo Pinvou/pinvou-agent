@@ -67,6 +67,7 @@ function emptyTurn(id) {
     error: null,
     startedAt: null,
     completedAt: null,
+    lifecycleKnown: false,
     operationCount: 0,
     failedOperationCount: 0,
   };
@@ -162,7 +163,7 @@ function normalizeTurnItems(turn) {
  * 把不可变 ACP event log 投影成 Codex 的 Thread → Turn → Item 模型。
  * 原始 event log 仍是事实源；tool update 只更新同一个 tool_call_id。
  */
-// eslint-disable-next-line sonarjs/cognitive-complexity -- event log to Turn/Item projection: single-pass merge of many ACP event shapes; splitting would repeat the traversal
+// eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
 export function projectAcpTimeline(input, options = {}) {
   const language = options && options.language;
   const seen = new Set();
@@ -326,6 +327,7 @@ export function projectAcpTimeline(input, options = {}) {
       turn.startedAt = envelope.timestamp;
     } else if (type === 'turn_completed') {
       turn.status = data.status || 'completed';
+      turn.lifecycleKnown = true;
       // ACP-lane error text comes from agent CLIs (codex/claude/gemini)
       // and may carry gateway bodies or credentials verbatim; redact
       // unconditionally before the red-text display (classification may

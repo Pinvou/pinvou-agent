@@ -51,6 +51,7 @@ export function summarizeCheckpointChanges(changes) {
   for (const change of changes || []) {
     if (!change || typeof change !== 'object') continue;
     const status = typeof change.status === 'string' ? change.status : 'other';
+    // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
     if (Object.prototype.hasOwnProperty.call(summary, status) && status !== 'total') {
       summary[status] += 1;
     } else {

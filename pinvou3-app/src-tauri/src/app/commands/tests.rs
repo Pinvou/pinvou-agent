@@ -1,10 +1,10 @@
 // Command-layer tests borrow platform::paths::tests::ENV_LOCK (a std Mutex) to serialize global env; cargo test runs on multiple threads, but env-writing tests are serialized by the mutex, and within a current_thread runtime holding the lock across await has no reentrant path, so it cannot deadlock.
-// architecture-guard: allow-target-cfg -- artifact 调用链回归需用 Windows 独占句柄模拟 ReplaceFileW 1177 布局
+// architecture-guard: allow-target-cfg -- artifact 调用链需 Windows 独占句柄；Unix 文件权限断言按平台原生语义跑
 
 use super::prelude::*;
 use super::{
-    artifacts::*, attachments::*, interaction::*, knowledge::*, marketplace::*, personas::*,
-    sessions::*, voice::*,
+    artifacts::*, attachments::*, files::*, interaction::*, knowledge::*, marketplace::*,
+    personas::*, sessions::*, voice::*,
 };
 use crate::platform::filesystem::tests::{remove_dir_link, try_link_dir, try_link_file};
 use crate::platform::path_policy::validate_user_path;
@@ -516,6 +516,128 @@ fn uninstall_refuses_a_claimed_companion_name() {
         std::fs::remove_dir_all(nested).unwrap();
         uninstall_marketplace_skill_sync("weather").unwrap();
     });
+}
+
+struct TestPinvouHome {
+    root: std::path::PathBuf,
+    previous: Option<String>,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for TestPinvouHome {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            // SAFETY: holding platform::paths::tests::ENV_LOCK; env writes serialized in-process.
+            Some(value) => unsafe { std::env::set_var("PINVOU3_HOME", value) },
+            // SAFETY: holding platform::paths::tests::ENV_LOCK; env writes serialized in-process.
+            None => unsafe { std::env::remove_var("PINVOU3_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn test_pinvou_home(tag: &str) -> TestPinvouHome {
+    let guard = crate::platform::paths::tests::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let root = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+    let previous = std::env::var("PINVOU3_HOME").ok();
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // SAFETY: holding platform::paths::tests::ENV_LOCK; env writes serialized in-process.
+    unsafe { std::env::set_var("PINVOU3_HOME", &root) };
+    TestPinvouHome {
+        root,
+        previous,
+        _guard: guard,
+    }
+}
+
+struct TestE2EFlag {
+    previous: Option<String>,
+}
+
+impl TestE2EFlag {
+    fn enable() -> Self {
+        let previous = std::env::var("PINVOU3_E2E").ok();
+        // SAFETY: every caller holds the crate-wide ENV_LOCK through TestPinvouHome.
+        unsafe { std::env::set_var("PINVOU3_E2E", "1") };
+        Self { previous }
+    }
+}
+
+impl Drop for TestE2EFlag {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            // SAFETY: the owning test still holds the crate-wide ENV_LOCK while guards drop.
+            Some(value) => unsafe { std::env::set_var("PINVOU3_E2E", value) },
+            // SAFETY: same lock serializes restoration by removal.
+            None => unsafe { std::env::remove_var("PINVOU3_E2E") },
+        }
+    }
+}
+
+struct RemoveE2EOnDrop {
+    previous: Option<String>,
+}
+
+impl RemoveE2EOnDrop {
+    fn clear() -> Self {
+        let previous = std::env::var("PINVOU3_E2E").ok();
+        // SAFETY: every caller acquires the crate-wide ENV_LOCK before constructing this guard.
+        unsafe { std::env::remove_var("PINVOU3_E2E") };
+        Self { previous }
+    }
+}
+
+impl Drop for RemoveE2EOnDrop {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            // SAFETY: the owning test still holds the crate-wide ENV_LOCK while guards drop.
+            Some(value) => unsafe { std::env::set_var("PINVOU3_E2E", value) },
+            // SAFETY: same lock serializes restoration by removal.
+            None => unsafe { std::env::remove_var("PINVOU3_E2E") },
+        }
+    }
+}
+
+#[tokio::test]
+async fn verify_upload_refuses_in_production_env() {
+    let _guard = crate::platform::paths::tests::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _restore = RemoveE2EOnDrop::clear();
+    let error = verify_upload("up_testprod".to_string()).await.unwrap_err();
+    assert!(!error.contains(".pinvou3") && !error.contains('/') && !error.contains('\\'));
+    assert!(error.contains("e2e") || error.contains("E2E") || error.contains("disabled"));
+}
+
+#[tokio::test]
+async fn verify_upload_returns_sha256_when_e2e_enabled_and_not_leak_path() {
+    let _home = test_pinvou_home("verify-upload-e2e");
+    let _e2e = TestE2EFlag::enable();
+    let upload_dir = crate::platform::paths::pinvou3_home()
+        .join("uploads")
+        .join("up_ok1");
+    std::fs::create_dir_all(&upload_dir).unwrap();
+    let data = b"hello verify_upload";
+    std::fs::write(upload_dir.join("data.bin"), data).unwrap();
+    let output = verify_upload("up_ok1".to_string()).await.unwrap();
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let expected = crate::platform::encoding::hex_lower(&hasher.finalize());
+    assert_eq!(output.sha256, expected);
+    assert_eq!(output.byte_size, data.len() as u64);
+}
+
+#[tokio::test]
+async fn verify_upload_missing_file_does_not_leak_path_or_distinguish_errors() {
+    let _home = test_pinvou_home("verify-upload-missing");
+    let _e2e = TestE2EFlag::enable();
+    let error = verify_upload("up_missing1".to_string()).await.unwrap_err();
+    assert!(!error.contains(".pinvou3") && !error.contains('/') && !error.contains('\\'));
+    assert!(!error.contains("No such file") && !error.to_lowercase().contains("not found"));
 }
 
 #[test]
@@ -1601,59 +1723,101 @@ fn user_clicked_external_urls_allow_http_https_only() {
 /// 扩 EXTERNAL_URL_ALLOWLIST 必须加测试:目标域名放行,仿冒/非 https 拒绝。
 #[test]
 fn external_allowlist_allows_known_targets_rejects_lookalikes() {
-    let allowed = [
-        "https://obsidian.md/download",
-        "https://metaso.cn/",
-        "https://console.amap.com/dev/key/app",
-        "https://ima.qq.com/agent-interface",
-        "https://open.zhihuiya.com/dashboard/api-keys",
-        "https://www.canva.cn/api/action?token=abc",
-        "https://export-download.canva.cn/example/preview.png",
-        "https://meeting.tencent.com/qrcode-login.html?code=abc",
-        "https://docs.qq.com/scenario/open-claw.html?nlc=1",
-        // WeCom scan-to-authorize page (wecom-cli auth init landing page)
-        "https://work.weixin.qq.com/ai/qc/gen?source=wecom_cli_external&scode=abc",
-        "https://work.weixin.qq.com/ai/qc/c?s=abc&for_native=true",
-        // WeCom developer docs site (the wecom-bot config dialog "view docs" button)
-        "https://developer.work.weixin.qq.com/document/path/91770",
-        // DingTalk device authorization login page (printed by `dws auth login --device`, carries user_code)
-        "https://login.dingtalk.com/device?user_code=ABCDEF",
-        "http://localhost:8080/",
-        "https://127.0.0.1:8443/preview",
-        "http://[::1]:3000/",
-    ];
-    for url in allowed {
-        assert!(url_in_external_allowlist(url), "must allow {url}");
-    }
-    let rejected = [
-        "https://open.chineselaw.com/oauth/authorize",
-        "https://passport.legalmind.cn/ssologin?appId=apiplatform",
-        "https://obsidian.md.evil.com/",
-        "https://console.amap.com.evil.com/dev/key/app",
-        "https://ima.qq.com.evil.com/",
-        "https://open.zhihuiya.com.evil.com/dashboard/api-keys",
-        "https://www.canva.cn.evil.com/api/action?token=abc",
-        "https://export-download.canva.cn.evil.com/example/preview.png",
-        "https://meeting.tencent.com.evil.com/qrcode-login.html",
-        "https://work.weixin.qq.com.evil.com/ai/qc/gen",
-        "https://developer.work.weixin.qq.com.evil.com/document/path/91770",
-        "https://login.dingtalk.com.evil.com/device",
-        "https://dingtalk.com.evil.com/device",
-        "https://docs.qq.com.evil.com/scenario/open-claw.html?nlc=1",
-        "https://docs.qq.com.evil.com/openapi/mcp",
-        "http://docs.qq.com/",
-        "http://obsidian.md/",
-        "http://meeting.tencent.com/",
-        "http://open.zhihuiya.com/",
-        "http://www.canva.cn/api/action?token=abc",
-        "https://evil.example.com/",
-        "http://localhost.evil.com:8080/",
-        "http://192.168.1.10:8080/",
-        "file://localhost/tmp/demo.html",
-    ];
-    for url in rejected {
-        assert!(!url_in_external_allowlist(url), "must reject {url}");
-    }
+    assert!(url_in_external_allowlist("https://obsidian.md/download"));
+    assert!(url_in_external_allowlist("https://metaso.cn/"));
+    assert!(url_in_external_allowlist(
+        "https://console.amap.com/dev/key/app"
+    ));
+    assert!(url_in_external_allowlist(
+        "https://ima.qq.com/agent-interface"
+    ));
+    assert!(!url_in_external_allowlist(
+        "https://open.chineselaw.com/oauth/authorize"
+    ));
+    assert!(!url_in_external_allowlist(
+        "https://passport.legalmind.cn/ssologin?appId=apiplatform"
+    ));
+    assert!(url_in_external_allowlist(
+        "https://open.zhihuiya.com/dashboard/api-keys"
+    ));
+    assert!(url_in_external_allowlist(
+        "https://www.canva.cn/api/action?token=abc"
+    ));
+    assert!(url_in_external_allowlist(
+        "https://export-download.canva.cn/example/preview.png"
+    ));
+    assert!(url_in_external_allowlist(
+        "https://meeting.tencent.com/qrcode-login.html?code=abc"
+    ));
+    assert!(url_in_external_allowlist(
+        "https://docs.qq.com/scenario/open-claw.html?nlc=1"
+    ));
+    // WeCom scan-to-authorize page (wecom-cli auth init landing page)
+    assert!(url_in_external_allowlist(
+        "https://work.weixin.qq.com/ai/qc/gen?source=wecom_cli_external&scode=abc"
+    ));
+    assert!(url_in_external_allowlist(
+        "https://work.weixin.qq.com/ai/qc/c?s=abc&for_native=true"
+    ));
+    // WeCom developer docs site (the wecom-bot config dialog "view docs" button)
+    assert!(url_in_external_allowlist(
+        "https://developer.work.weixin.qq.com/document/path/91770"
+    ));
+    // DingTalk device authorization login page (printed by `dws auth login --device`, carries user_code)
+    assert!(url_in_external_allowlist(
+        "https://login.dingtalk.com/device?user_code=ABCDEF"
+    ));
+    assert!(url_in_external_allowlist("http://localhost:8080/"));
+    assert!(url_in_external_allowlist("https://127.0.0.1:8443/preview"));
+    assert!(url_in_external_allowlist("http://[::1]:3000/"));
+    assert!(!url_in_external_allowlist("https://obsidian.md.evil.com/"));
+    assert!(!url_in_external_allowlist(
+        "https://console.amap.com.evil.com/dev/key/app"
+    ));
+    assert!(!url_in_external_allowlist("https://ima.qq.com.evil.com/"));
+    assert!(!url_in_external_allowlist(
+        "https://open.zhihuiya.com.evil.com/dashboard/api-keys"
+    ));
+    assert!(!url_in_external_allowlist(
+        "https://www.canva.cn.evil.com/api/action?token=abc"
+    ));
+    assert!(!url_in_external_allowlist(
+        "https://export-download.canva.cn.evil.com/example/preview.png"
+    ));
+    assert!(!url_in_external_allowlist(
+        "https://meeting.tencent.com.evil.com/qrcode-login.html"
+    ));
+    assert!(!url_in_external_allowlist(
+        "https://work.weixin.qq.com.evil.com/ai/qc/gen"
+    ));
+    assert!(!url_in_external_allowlist(
+        "https://developer.work.weixin.qq.com.evil.com/document/path/91770"
+    ));
+    assert!(!url_in_external_allowlist(
+        "https://login.dingtalk.com.evil.com/device"
+    ));
+    assert!(!url_in_external_allowlist(
+        "https://dingtalk.com.evil.com/device"
+    ));
+    assert!(!url_in_external_allowlist(
+        "https://docs.qq.com.evil.com/scenario/open-claw.html?nlc=1"
+    ));
+    assert!(!url_in_external_allowlist(
+        "https://docs.qq.com.evil.com/openapi/mcp"
+    ));
+    assert!(!url_in_external_allowlist("http://docs.qq.com/"));
+    assert!(!url_in_external_allowlist("http://obsidian.md/"));
+    assert!(!url_in_external_allowlist("http://meeting.tencent.com/"));
+    assert!(!url_in_external_allowlist("http://open.zhihuiya.com/"));
+    assert!(!url_in_external_allowlist(
+        "http://www.canva.cn/api/action?token=abc"
+    ));
+    assert!(!url_in_external_allowlist("https://evil.example.com/"));
+    assert!(!url_in_external_allowlist(
+        "http://localhost.evil.com:8080/"
+    ));
+    assert!(!url_in_external_allowlist("http://192.168.1.10:8080/"));
+    assert!(!url_in_external_allowlist("file://localhost/tmp/demo.html"));
 }
 
 /// detect_obsidian 选库规则:open:true 优先,否则 ts 最大;空/无 vaults → None;容忍 BOM。
@@ -2812,6 +2976,35 @@ fn delete_model_persists_prefs_before_touching_the_keyring() {
 }
 
 #[test]
+fn delete_model_rejects_the_last_model_without_touching_the_keyring() {
+    crate::platform::test_support::with_temp_home("delete-model-last", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-only", true)]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        // The guard lives inside the prefs transaction (round-5 review minor:
+        // restored after the 8fd3f3f57 restructure dropped it), so refusing
+        // the last model must leave the persisted prefs untouched and never
+        // reach the deferred keyring delete.
+        let error = super::settings::delete_model_inner("m-only", &store)
+            .expect_err("the last model must be refused");
+        assert!(
+            error.contains("至少保留一个模型"),
+            "curated refusal: {error}"
+        );
+
+        assert!(
+            UserPrefs::load().model_by_id("m-only").is_some(),
+            "the refused model must stay configured"
+        );
+        assert!(
+            store.ops().is_empty(),
+            "no keyring call may happen on refusal: {:?}",
+            store.ops()
+        );
+    });
+}
+
+#[test]
 fn delete_model_keyring_success_removes_the_secret() {
     crate::platform::test_support::with_temp_home("delete-model-ok", || {
         seed_model_deletion_prefs(&[
@@ -2828,25 +3021,6 @@ fn delete_model_keyring_success_removes_the_secret() {
             "the deferred keyring delete must target the removed model's credential"
         );
         assert!(UserPrefs::load().model_by_id("m-drop").is_none());
-    });
-}
-
-#[test]
-fn delete_model_rejects_the_last_model_without_touching_the_keyring() {
-    crate::platform::test_support::with_temp_home("delete-model-last", || {
-        seed_model_deletion_prefs(&[model_deletion_test_model("m-only", true)]);
-        let store = crate::platform::credential_store::RecordingCredentialStore::new();
-
-        let error = super::settings::delete_model_inner("m-only", &store)
-            .expect_err("the last model must not be deletable");
-
-        assert!(error.contains("delete_model"));
-        assert!(
-            store.ops().is_empty(),
-            "a rejected deletion must not reach the keyring: {:?}",
-            store.ops()
-        );
-        assert!(UserPrefs::load().model_by_id("m-only").is_some());
     });
 }
 
@@ -2912,6 +3086,144 @@ fn save_model_inner_commits_prefs_before_the_deferred_delete() {
             store.ops(),
             vec!["delete:pinvou3-model-api-key:model:m-edit".to_string()],
             "exactly one deferred keyring delete, attempted after the commit"
+        );
+    });
+}
+
+#[test]
+fn explicit_context_edit_records_a_choice_without_claiming_untouched_or_machine_saves() {
+    for (case, requested, preserve, reasoning_only, expected) in [
+        ("explicit", true, false, false, true),
+        ("untouched-wins", true, true, false, false),
+        ("composer-wins", true, false, true, false),
+        ("legacy-machine", false, false, false, false),
+        ("alias-only", false, true, false, false),
+    ] {
+        crate::platform::test_support::with_temp_home(case, || {
+            // No card association yet: the first store sync may already be
+            // probing a preview in which this legacy route has been associated.
+            let mut original = model_deletion_test_model("context-choice", false);
+            original.context_window_tokens = Some(32768);
+            seed_model_deletion_prefs(&[original.clone()]);
+            let mut request = original.clone();
+            request.context_window_edit_requested = requested;
+            request.preserve_context_window_tokens = preserve;
+            request.reasoning_effort_only = reasoning_only;
+            request.reasoning_effort = Some("high".into());
+            let store = crate::platform::credential_store::RecordingCredentialStore::new();
+            super::settings::save_model_inner(request, &store).unwrap();
+            let prefs = UserPrefs::load();
+            assert_eq!(
+                prefs.has_explicit_model_context_selection("context-choice"),
+                expected,
+                "{case} must retain its actual edit intent"
+            );
+            let saved = prefs.model_by_id("context-choice").unwrap();
+            assert_eq!(saved.context_window_tokens, Some(32768));
+            assert!(!saved.context_window_edit_requested);
+            assert!(
+                serde_json::to_value(saved)
+                    .unwrap()
+                    .get("context_window_edit_requested")
+                    .is_none(),
+                "the incoming edit signal must never return with settings"
+            );
+            if expected {
+                UserPrefs::update_transaction(|prefs| {
+                    prefs.upsert_model(model_deletion_test_model("spare", false));
+                    Ok(())
+                })
+                .unwrap();
+                super::settings::delete_model_inner("context-choice", &store).unwrap();
+                super::settings::save_model_inner(original, &store).unwrap();
+                assert!(
+                    !UserPrefs::load().has_explicit_model_context_selection("context-choice"),
+                    "deleting and recreating an id must not inherit its old choice receipt"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn reasoning_effort_only_intent_is_incoming_only_and_legacy_defaults_to_full_save() {
+    let legacy = model_deletion_test_model("reasoning-intent", false);
+    assert!(!legacy.reasoning_effort_only);
+    let mut request = serde_json::to_value(&legacy).unwrap();
+    request["reasoning_effort_only"] = serde_json::json!(true);
+    let incoming: SavedModel = serde_json::from_value(request).unwrap();
+    assert!(incoming.reasoning_effort_only);
+    let serialized = serde_json::to_value(&incoming).unwrap();
+    assert!(serialized.get("reasoning_effort_only").is_none());
+    let reloaded: SavedModel = serde_json::from_value(serialized).unwrap();
+    assert!(!reloaded.reasoning_effort_only);
+}
+
+#[test]
+fn delete_model_deferred_delete_serializes_with_a_concurrent_replacement() {
+    crate::platform::test_support::with_temp_home("delete-model-replace-race", || {
+        // Same reviewer interleaving as the search/web barrier tests, on the
+        // model path: A deletes model m-race (its post-commit keyring delete
+        // parks at the gate), B saves a replacement for the same model id,
+        // whose keyring write runs inside B's transaction. Without the
+        // prefs-lock serialization B's set would land in the commit→delete
+        // window and A's stale delete would destroy B's fresh secret.
+        seed_model_deletion_prefs(&[
+            model_deletion_test_model("m-keep", false),
+            model_deletion_test_model("m-race", true),
+        ]);
+        let reference = model_deletion_test_model("m-race", true).credential_reference();
+        let inner = MemoryCredentialStore::default();
+        inner
+            .set(&reference, BARRIER_ORIGINAL_KEY)
+            .expect("seed the original model keyring secret");
+        let (delete_started, delete_started_rx) = std::sync::mpsc::channel();
+        let gate = DeleteGate::default();
+        let store = std::sync::Arc::new(GatedDeleteStore {
+            inner,
+            delete_started,
+            gate: gate.clone(),
+        });
+        let a_store = store.clone();
+        let b_store = store.clone();
+        let mut replacement = model_deletion_test_model("m-race", true);
+        replacement.api_key = BARRIER_REPLACEMENT_KEY.to_string();
+        replacement.credential_action = Some(CredentialEditAction::Replace);
+
+        run_delete_replacement_barrier(
+            "delete_model",
+            |store, label| {
+                let secret = store.inner.get(&reference).unwrap();
+                assert_eq!(
+                    secret.as_deref(),
+                    Some(BARRIER_REPLACEMENT_KEY),
+                    "{label}: B's committed secret must survive A's deferred delete"
+                );
+                let prefs = UserPrefs::load();
+                let saved = prefs
+                    .model_by_id("m-race")
+                    .expect("the replacement must re-add the model");
+                assert_eq!(
+                    saved.credential_state,
+                    CredentialState::Configured,
+                    "{label}: the replacement must leave the model configured in prefs"
+                );
+                assert!(
+                    saved.credential_ref.is_some(),
+                    "{label}: the replacement must keep the credential reference"
+                );
+            },
+            move || {
+                super::settings::delete_model_inner("m-race", a_store.as_ref())
+                    .map(|()| UserPrefs::load())
+            },
+            move || {
+                super::settings::save_model_inner(replacement, b_store.as_ref())
+                    .map(|()| UserPrefs::load())
+            },
+            store,
+            gate,
+            delete_started_rx,
         );
     });
 }
@@ -3224,21 +3536,23 @@ fn barrier_store() -> (
 }
 
 /// Drives the reviewer's interleaving deterministically: A's deferred delete
-/// is observed paused after its save committed, B's replacement of the same
-/// provider reference then runs, and the gate is released in the order each
-/// ordering allows — replacement first on the racy ordering (which must fail
-/// the final assertions red), delete first under the fixed serialization.
-/// Channel signal + gate, no timing: whichever branch runs, the interleaving
-/// is forced, not raced.
+/// is observed paused after its save committed, the prefs lock is probed at
+/// that exact moment (before B exists, so A is the only thread that can hold
+/// it), and B's replacement of the same provider reference then runs with the
+/// gate released in the order each ordering allows — replacement first on the
+/// racy ordering (which must fail the final assertions red), delete first
+/// under the fixed serialization. Channel signal + gate + a lock probe that
+/// cannot be confused by B: whichever branch runs, the interleaving is
+/// forced, not raced.
 fn run_delete_replacement_barrier(
     label: &str,
+    verify: impl FnOnce(&GatedDeleteStore, &str),
     save_a_delete: impl FnOnce() -> Result<UserPrefs, String> + Send + 'static,
     save_b_replace: impl FnOnce() -> Result<UserPrefs, String> + Send + 'static,
     store: std::sync::Arc<GatedDeleteStore>,
     gate: DeleteGate,
     delete_started: std::sync::mpsc::Receiver<()>,
 ) {
-    let reference = SearchProvider::Tavily.credential_reference();
     let a = std::thread::spawn(save_a_delete);
     // Deterministic pause: this returns only once A's save committed and its
     // deferred delete is blocked before the keyring removal.
@@ -3246,8 +3560,17 @@ fn run_delete_replacement_barrier(
         .recv()
         .expect("the deferred delete must start once A's save committed");
 
+    // Branch on the lock state while A is parked at the gate and B does not
+    // exist yet, so A is the only possible holder of USER_PREFS_LOCK: "held"
+    // proves the deferred delete runs inside the transaction's critical
+    // section, "free" proves the commit released the lock before the delete
+    // started. Probing after B was spawned would be ambiguous — under the
+    // racy ordering B could win the lock first, and "held" would then
+    // misroute the run down the fixed branch, where the old
+    // delete-after-release implementation passes all the same assertions.
+    let prefs_lock_free = crate::platform::prefs::UserPrefs::user_prefs_lock_free_for_test();
     let b = std::thread::spawn(save_b_replace);
-    if crate::platform::prefs::UserPrefs::user_prefs_lock_free_for_test() {
+    if prefs_lock_free {
         // Racy ordering: the deferred delete runs OUTSIDE the prefs lock, so
         // B's replacement commits first; resuming A's delete afterwards then
         // destroys B's fresh secret and the final assertions fail red.
@@ -3267,22 +3590,7 @@ fn run_delete_replacement_barrier(
     }
     a.join().unwrap().expect("A's delete save must succeed");
 
-    let secret = store.inner.get(&reference).unwrap();
-    let configured = UserPrefs::load()
-        .search
-        .credentials
-        .get(&SearchProvider::Tavily)
-        .map(|credential| credential.credential_state == CredentialState::Configured)
-        .unwrap_or(false);
-    assert_eq!(
-        secret.as_deref(),
-        Some(BARRIER_REPLACEMENT_KEY),
-        "{label}: B's committed secret must survive A's deferred delete"
-    );
-    assert!(
-        configured,
-        "{label}: the replacement must leave the provider configured in prefs"
-    );
+    verify(&store, label);
 }
 
 #[test]
@@ -3295,6 +3603,27 @@ fn search_settings_deferred_delete_serializes_with_a_concurrent_replacement() {
 
         run_delete_replacement_barrier(
             "save_search_settings",
+            |store, label| {
+                let secret = store
+                    .inner
+                    .get(&SearchProvider::Tavily.credential_reference())
+                    .unwrap();
+                let configured = UserPrefs::load()
+                    .search
+                    .credentials
+                    .get(&SearchProvider::Tavily)
+                    .map(|credential| credential.credential_state == CredentialState::Configured)
+                    .unwrap_or(false);
+                assert_eq!(
+                    secret.as_deref(),
+                    Some(BARRIER_REPLACEMENT_KEY),
+                    "{label}: B's committed secret must survive A's deferred delete"
+                );
+                assert!(
+                    configured,
+                    "{label}: the replacement must leave the provider configured in prefs"
+                );
+            },
             move || {
                 super::settings::persist_search_settings_inner(
                     search_deletion_payload(Some(CredentialEditAction::Delete)),
@@ -3324,6 +3653,27 @@ fn web_settings_deferred_delete_serializes_with_a_concurrent_replacement() {
 
         run_delete_replacement_barrier(
             "save_web_settings",
+            |store, label| {
+                let secret = store
+                    .inner
+                    .get(&SearchProvider::Tavily.credential_reference())
+                    .unwrap();
+                let configured = UserPrefs::load()
+                    .search
+                    .credentials
+                    .get(&SearchProvider::Tavily)
+                    .map(|credential| credential.credential_state == CredentialState::Configured)
+                    .unwrap_or(false);
+                assert_eq!(
+                    secret.as_deref(),
+                    Some(BARRIER_REPLACEMENT_KEY),
+                    "{label}: B's committed secret must survive A's deferred delete"
+                );
+                assert!(
+                    configured,
+                    "{label}: the replacement must leave the provider configured in prefs"
+                );
+            },
             move || {
                 super::settings::persist_web_settings_inner(
                     web_patch(search_deletion_payload(Some(CredentialEditAction::Delete))),

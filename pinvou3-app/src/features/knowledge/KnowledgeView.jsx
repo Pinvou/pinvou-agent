@@ -4,7 +4,7 @@ import { AlertTriangle, AppWindow, Archive, BookOpen, Check, ChevronDown, Databa
 import { IosSearchField, IosSegmentedControl } from '../../components/IosControls.jsx';
 import { bridge, useBridgeState } from '../../hooks/useBridge.js';
 import { useIntervalWhen } from '../../hooks/useIntervalWhen.js';
-import { OFFICE_HTML_STYLE } from '../../shared/artifact-utils.js';
+import { artifactErrorCode, OFFICE_HTML_STYLE } from '../../shared/artifact-utils.js';
 import { FilePreviewModal } from '../artifacts/FilePreviewModal.jsx';
 import { RemoteKnowledgeView } from '../remote-knowledge/RemoteKnowledgeView.jsx';
 import { invokeTauri } from '../../platform/tauri/client.js';
@@ -40,6 +40,8 @@ import { useOutsidePointerClose } from '../../components/ComposerPopover.jsx';
  * @property {string} [html] - HTML document body for web/office previews.
  * @property {string} [text] - Plain text excerpt for text previews.
  * @property {string} [error] - Failure message for fallback previews.
+ * @property {string} [errorCode] - Shared i18n `artifactPreview.*` key mapped from a
+ *   Web stable code (see shared/artifact-utils.js); undefined for raw desktop chains.
  */
 
 const kbCache = { scan: null, stats: null, types: [], loaded: false, colls: [], allDocs: [], embedInfo: null, model: null, outputs: [], outputsLoaded: false, outputsSkipped: [] };
@@ -53,6 +55,7 @@ const capCachedAllDocs = (docs) => (docs.length > KB_ALL_DOCS_CACHE_CAP ? docs.s
 
 const MODEL_PROGRESS_RADIUS = 31;
 const MODEL_PROGRESS_CIRCUMFERENCE = 2 * Math.PI * MODEL_PROGRESS_RADIUS;
+
 
 function ModelProgressIndicator({ downloading, percent, label, onCancel, cancelLabel, cancelPending }) {
   if (!downloading) {
@@ -329,7 +332,10 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               rememberOutPreview(cacheKey, next);
               return next;
             } catch (e) {
-              const next = /** @type {OutputPreview} */ ({ kind: 'fallback', error: String(e) });
+              // Web 稳定码映射(见 shared/artifact-utils.js);未知码/桌面
+              // 原文 errorCode 为 undefined。本贴片不渲染错误文本(维持
+              // 图标兜底),errorCode 随对象缓存供契约与后续渲染使用。
+              const next = /** @type {OutputPreview} */ ({ kind: 'fallback', error: String(e), errorCode: artifactErrorCode(e) });
               rememberOutPreview(cacheKey, next);
               return next;
             }
@@ -397,6 +403,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       const outputsOnly = mode === 'outputs';
       const isDark = theme === 'dark';
       const bs = useBridgeState(['knowledge', 'chat', 'platform']); // 取知识模型进度、当前产物与平台能力快照
+      const inv = invokeTauri;
       const canDownloadArtifacts = !isWeb || can('artifactDownload');
       const canPickHostFiles = !isWeb || can('hostFilePicker');
       const canOpenSystemFiles = !isWeb && can('externalSystemOpen');
@@ -557,11 +564,16 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         // and raises the scan-error banner with a retry action instead of
         // silently degrading to an empty/partial list.
         const scanFailed = !res;
-        // The command returns { rows, skipped }: rows are the listable
+        // The v2 command returns { rows, skipped }: rows are the listable
         // deliverables, skipped names the session records the scan could not
         // read — the "incomplete ≠ empty" disclosure the panel renders.
-        const nextList = scanFailed ? kbCache.outputs : (res && Array.isArray(res.rows) ? res.rows : []);
-        const nextSkipped = scanFailed ? kbCache.outputsSkipped : (res && Array.isArray(res.skipped) ? res.skipped : []);
+        // Accept both wire shapes: a bridge facade predating the v2
+        // negotiation still answers the legacy bare merged array (skipped
+        // degrades to [] there until the facade negotiates v2).
+        const rows = Array.isArray(res) ? res : (res && Array.isArray(res.rows) ? res.rows : []);
+        const skipped = (!Array.isArray(res) && res && Array.isArray(res.skipped)) ? res.skipped : [];
+        const nextList = scanFailed ? kbCache.outputs : rows;
+        const nextSkipped = scanFailed ? kbCache.outputsSkipped : skipped;
         const nextSig = outputListSig(nextList);
         if (nextSig !== outputsSigRef.current) {
           outputsSigRef.current = nextSig;
@@ -639,10 +651,9 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               rows: [],
             });
           }
-          const monthRows = byMonth.get(key).rows;
-          monthRows[monthRows.length] = o;
+          byMonth.get(key).rows.push(o);
         });
-        for (const g of byMonth.values()) groups.push(g);
+        byMonth.forEach((g) => { groups.push(g); });
         return groups.filter((g) => g.rows.length > 0);
       };
       const openOutputChat = async (o) => {
@@ -718,25 +729,25 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       // eslint-disable-next-line react-hooks/immutability -- pre-declaration access is a same-module function reference, already initialized at runtime
         const id = setInterval(() => { refreshL0(); runSearch(cat, query); }, 1500);
         return () => clearInterval(id);
-      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: this effect only needs the listed deps; completing it would cause duplicate requests or polling loops
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: subscribe only to the running-edge boolean (the full scan object would re-arm the interval on every poll tick); refreshL0/runSearch are plain per-render closures invoked via the stable cat/query values
       }, [outputsOnly, scan ? scan.running : false, cat, query]);
 
       const runSearch = async (catKey, text) => {
         const c = CATS.find((x) => x.key === catKey) || CATS[0];
         const q = { text: text || null, limit: 200 };
         if (c.exts) q.exts = c.exts;
-        try { setResults(await invokeTauri('kb_search', { query: q }) || []); }
+        try { setResults(await inv('kb_search', { query: q }) || []); }
         catch { setResults([]); }
         setSearched(true);
       };
-      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: this effect only needs the listed deps; completing it would cause duplicate requests or polling loops
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: query is deliberately excluded (re-run on every keystroke would spam kb_search); the search input triggers runSearch directly
       useEffect(() => { if (sub === 'files') runSearch(cat, query); }, [cat, sub]);
 
-      const startScan = async () => { try { setScan(await invokeTauri('kb_start_scan', { roots: null })); } catch { /* silently degrade */ } };
+      const startScan = async () => { try { setScan(await inv('kb_start_scan', { roots: null })); } catch { /* no-op by design; see surrounding context */ } };
       useEffect(() => {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronous setState in this effect is intentional: mirrors into local state right after reading the backend snapshot, avoiding first-frame flicker
         if (!outputsOnly && scan && !scan.running && scan.phase === 'done') { refreshL0(); runSearch(cat, query); }
-      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: this effect only needs the listed deps; completing it would cause duplicate requests or polling loops
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: scan-done edge trigger only; completing deps would re-refresh on every poll render
       }, [outputsOnly, scan ? scan.running : false]);
 
       const scanning = !!(scan && scan.running);
@@ -754,7 +765,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         const last = scan && scan.finishedAt ? scan.finishedAt : 0;
       // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronous setState in this effect is intentional: mirrors into local state right after reading the backend snapshot, avoiding first-frame flicker
         if (Math.floor(Date.now() / 1000) - last > AUTOSCAN_COOLDOWN) startScan();
-      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: this effect only needs the listed deps; completing it would cause duplicate requests or polling loops
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: page-enter edge only; AUTOSCAN_COOLDOWN is a render-scope constant and scan/scanning/total changes must not retrigger the auto scan
       }, [loaded, sub]);
 
       // ================= 知识库 (L1) =================
@@ -793,29 +804,33 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       const [delColl, setDelColl] = useState(null); // 待删除知识集(二次确认),null=无
       const [confirmDoc, setConfirmDoc] = useState(null); // 待从知识库移除的文档,null=无
       const [removeDocError, setRemoveDocError] = useState('');
+      const [collError, setCollError] = useState(''); // 知识集创建/更新/删除失败提示(round-4 m-4)
+      // round-7 审 B-5:创建/更新在飞标志,双击防重。
+      const [collSaving, setCollSaving] = useState(false);
       const [embedInfo, setEmbedInfo] = useState(kbCache.embedInfo);
       const [kbModel, setKbModel] = useState(kbCache.model); // embedding 模型部署状态(null=未知)
       const [kbCat, setKbCat] = useState('all'); // 知识库分类筛选 tab
 
-      const loadDocs = async (cid) => { try { setDocs(await invokeTauri('kb_documents', { collectionId: cid, limit: 0 }) || []); } catch { /* silently degrade */ } };
+      const loadDocs = async (cid) => { try { setDocs(await inv('kb_documents', { collectionId: cid, limit: 0 }) || []); } catch { /* no-op by design; see surrounding context */ } };
       const loadColls = useCallback(async () => {
         try {
           const c = await invokeTauri('kb_collection_list') || [];
           setColls(c);
           setActiveColl((current) => (current ? c.find((item) => item.id === current.id) || null : null));
           kbCache.colls = c;
-        } catch { /* silently degrade */ }
-        try { const d = await invokeTauri('kb_documents', { collectionId: 0, limit: 0 }) || []; setAllDocs(d); kbCache.allDocs = capCachedAllDocs(d); } catch { /* silently degrade */ }
-        try { const ei = await invokeTauri('kb_embed_info'); setEmbedInfo(ei); kbCache.embedInfo = ei; } catch { /* silently degrade */ }
-        try { const m = await invokeTauri('kb_model_status'); setKbModel(m); kbCache.model = m; } catch { /* silently degrade */ }
-        try { replaceIndexState(await invokeTauri('kb_index_status')); } catch { /* silently degrade */ }
+        } catch { /* no-op by design; see surrounding context */ }
+        try { const d = await inv('kb_documents', { collectionId: 0, limit: 0 }) || []; setAllDocs(d); kbCache.allDocs = capCachedAllDocs(d); } catch { /* no-op by design; see surrounding context */ }
+        try { const ei = await inv('kb_embed_info'); setEmbedInfo(ei); kbCache.embedInfo = ei; } catch { /* no-op by design; see surrounding context */ }
+        try { const m = await inv('kb_model_status'); setKbModel(m); kbCache.model = m; } catch { /* no-op by design; see surrounding context */ }
+        try { replaceIndexState(await inv('kb_index_status')); } catch { /* no-op by design; see surrounding context */ }
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- dependency list manually reviewed: this effect only needs the listed deps; completing it would cause duplicate requests or polling loops
       }, [replaceIndexState]);
       // 本地文件与本地知识库两个分区依赖本机知识集数据；远程分区自行加载服务器数据。
       // 一级「产出物」只读产出物索引，不应触发任何知识库查询。
       useEffect(() => {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronous setState in this effect is intentional: mirrors into local state right after reading the backend snapshot, avoiding first-frame flicker
-        if (sub === 'files' || sub === 'kb') loadColls();
-      }, [sub, loadColls]);
+        // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronous setState in this effect is intentional: mirrors into local state right after reading the backend snapshot, avoiding first-frame flicker
+        if (!outputsOnly && (sub === 'files' || sub === 'kb')) loadColls();
+      }, [outputsOnly, sub, loadColls]);
 
       const kbm = (bs && bs.kbModelSetup) || {};
       // ── embedding 模型 gate：区分磁盘文件与当前进程真实可用状态。旧后端未返回
@@ -861,7 +876,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           const st = await bridge.knowledge.downloadKbModel(repair);
           if (st) { setKbModel(st); kbCache.model = st; }
           loadColls(); // 模型就绪后刷新语义徽标/列表
-        } catch { /* silently degrade */ }
+        } catch { /* no-op by design; see surrounding context */ }
       };
       // 取消进行中的模型下载：后端在下一个数据块/校验边界生效，下载 promise 以
       // "cancelled" 拒绝后由 bridge 记为中性 cancelled 态（UI 随 downloading=false 收起）。
@@ -899,7 +914,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           replaceIndexState(await invokeTauri('kb_index_resume', { jobId: idx.jobId }));
         } catch (e) {
           setImportError(`${t.kbResumeImportFailed}: ${String((e && e.message) || e)}`);
-          try { replaceIndexState(await invokeTauri('kb_index_status')); } catch { /* silently degrade */ }
+          try { replaceIndexState(await inv('kb_index_status')); } catch { /* no-op by design; see surrounding context */ }
         }
       };
       const cancelImport = async () => {
@@ -912,7 +927,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           loadColls();
         } catch (e) {
           setImportError(`${t.kbCancelImportFailed}: ${String((e && e.message) || e)}`);
-          try { replaceIndexState(await invokeTauri('kb_index_status')); } catch { /* silently degrade */ }
+          try { replaceIndexState(await inv('kb_index_status')); } catch { /* no-op by design; see surrounding context */ }
         }
       };
       const retryImportFile = async (itemId) => {
@@ -923,7 +938,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           replaceIndexState(await invokeTauri('kb_index_retry_file', { jobId: idx.jobId, itemId }));
         } catch (e) {
           setImportError(`${t.kbRetryImportFailed}: ${String((e && e.message) || e)}`);
-          try { replaceIndexState(await invokeTauri('kb_index_status')); } catch { /* silently degrade */ }
+          try { replaceIndexState(await inv('kb_index_status')); } catch { /* no-op by design; see surrounding context */ }
         }
       };
       const loadMoreFailedFiles = async () => {
@@ -971,21 +986,37 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       };
 
       // newColl 带 id=编辑(改名/改分类),否则新建。编辑时透传原 description(后端 UPDATE 会覆盖该列)。
+      // 创建/删除失败必须显式告警并停在原状态(round-4 m-4)：静默吞掉后关弹窗/清选中
+      // + 重载,失败与成功不可分辨——破坏性操作静默失败是最危险的交互。
       const createColl = async () => {
-        if (!newColl || !newColl.name.trim()) return;
+        if (!newColl || !newColl.name.trim() || collSaving) return;
+        // round-7 审 B-5:创建/更新期间禁用提交（RemoteKnowledgeView 同位
+        // 面板以 isBusy 守卫）——后端无名称唯一性约束，双击会建出同名重复。
+        setCollSaving(true);
         const name = newColl.name.trim(), category = (newColl.category || '').trim() || null;
         try {
           if (newColl.id) {
             await invokeTauri('kb_collection_update', { id: newColl.id, name, category, description: newColl.description ?? null });
-            if (activeColl && activeColl.id === newColl.id) setActiveColl({ ...activeColl, name, category });
           } else {
             await invokeTauri('kb_collection_create', { name, category, description: null });
           }
-        } catch { /* silently degrade */ }
-        setNewColl(null); loadColls();
+        } catch (error) {
+          setCollError(`${t.kbCollSaveFailed}: ${String((error && error.message) || error)}`);
+          setCollSaving(false);
+          return;
+        }
+        setCollSaving(false);
+        setCollError(''); setNewColl(null); loadColls();
+        if (newColl.id && activeColl && activeColl.id === newColl.id) setActiveColl({ ...activeColl, name, category });
       };
       const deleteColl = async (id) => {
-        try { await invokeTauri('kb_collection_delete', { id }); } catch { /* silently degrade */ }
+        try {
+          await inv('kb_collection_delete', { id });
+        } catch (error) {
+          setCollError(`${t.kbCollDeleteFailed}: ${String((error && error.message) || error)}`);
+          return;
+        }
+        setCollError('');
         if (activeColl && activeColl.id === id) setActiveColl(null);
         loadColls();
       };
@@ -1019,6 +1050,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       // Pick files/folders to add to a collection (merges the old doAdd/dzPick): kind='files' opens the file multi-select; kind='folders' opens directory selection,
       // expanded recursively by the backend WalkDir. singleCollectionShortcut = the bottom entry on the KB page: with exactly one collection add directly; with several or none go through
       // the add-to-collection popover; otherwise collectionId is the target collection chosen by the focused-state toolbar.
+      // 多集浮层记住 sourceType 供确认时使用。
       const pickAndAdd = async (kind, { collectionId, singleCollectionShortcut } = {}) => {
         if (!canPickHostFiles || indexing) return;
         const picker = bridge && bridge.files && (kind === 'folders' ? bridge.files.pickFolders : bridge.files.pickFiles);
@@ -1027,11 +1059,11 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         try { paths = await picker(); } catch { paths = []; }
         if (!paths || !paths.length) return;
         if (singleCollectionShortcut) {
-          if (colls.length === 1) { try { replaceIndexState(await invokeTauri('kb_collection_add_sources', { collectionId: colls[0].id, paths })); } catch { /* silently degrade */ } }
-          else { setAddToKb(paths); }
+          if (colls.length === 1) { try { replaceIndexState(await inv('kb_collection_add_sources', { collectionId: colls[0].id, paths })); } catch { /* silently degrade */ } }
+          else { setAddToKb(paths); } // 0 或多个知识集：走「加入知识集」弹层选择目标（round-4 m-3：此前直接 return，选中的路径被静默丢弃）
           return;
         }
-        try { replaceIndexState(await invokeTauri('kb_collection_add_sources', { collectionId, paths })); } catch { /* silently degrade */ }
+        try { replaceIndexState(await inv('kb_collection_add_sources', { collectionId, paths })); } catch { /* silently degrade */ }
       };
       // 「+ 添加 ▾」下拉菜单：文件 / 文件夹。portal 到 body 以免被 overflow-y-auto 裁剪。
       const [addMenu, setAddMenu] = useState(null); // null | {left,top,width,src}
@@ -1149,8 +1181,8 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                               <span className="text-center">{t.kbOutColActions}</span>
                             </div>
                             {sortedResults.map((f) => { const e = extOf(f); return (
-                              // biome-ignore lint/a11y/useKeyWithClickEvents: list-row click is a shortcut; keyboard path handled by the in-row action buttons
-                              // biome-ignore lint/a11y/noStaticElementInteractions: list-row click hot zone; not a standalone interactive control
+                              // biome-ignore lint/a11y/noStaticElementInteractions: whole-row preview shortcut; the accessible controls are the row's own buttons, row keyboard support needs a dedicated design
+                              // biome-ignore lint/a11y/useKeyWithClickEvents: same row shortcut (see above)
                               <div key={f.path} onClick={() => setOutputPreview({ path: f.path, sessionId: null })}
                                 className={TABLE_ROW_CLASS}>
                                   <div className="grid grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(0,1fr)_100px_132px_132px] items-center gap-4">
@@ -1166,7 +1198,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                                   <span className={`hidden md:block text-right text-[12px] ${muted}`}>{fmtSize(f.size)}</span>
                                   <span className={`hidden md:block text-[12px] font-medium tabular-nums ${muted}`}>{fmtDate(f.mtime)}</span>
                                   <div className="flex shrink-0 items-center justify-end gap-1">
-                                    <button type="button" title={t.kbAddToKb} onClick={(e2) => { e2.stopPropagation(); setAddToKb(f.path); }}
+                                    <button type="button" title={t.kbAddToKb} onClick={(e2) => { e2.stopPropagation(); setAddToKb(f.path); if (outputsOnly) loadColls(); }}
                                       className={`grid h-8 w-8 place-items-center rounded-[9px] transition-colors active:opacity-70 text-[#3A3A3C] hover:bg-[#F2F2F7] dark:text-[#C7C7CC] dark:hover:bg-white/[0.08]`}>
                                       <Plus size={15} />
                                     </button>
@@ -1267,7 +1299,8 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                                 <span className="h-px flex-1 bg-gradient-to-r from-gray-400/20 to-transparent" />
                               </div>
                               <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-[18px]">
-                                {rows.map((o) => (
+                                {rows.map((o) => {
+                                  return (
                                     <article key={o.path} className={`group min-h-[286px] rounded-[22px] overflow-hidden border transition-all duration-200 bg-white border-black/[0.045] hover:border-black/[0.075] dark:bg-[#1C1C1E] dark:border-white/[0.055] dark:hover:bg-[#202124] dark:hover:border-white/[0.09]`}
                                       style={isDark ? { boxShadow: '0 14px 36px rgba(0,0,0,.24)' } : { boxShadow: '0 1px 2px rgba(0,0,0,.035), 0 10px 24px rgba(0,0,0,.05)' }}>{/* isDark dynamic-value: 保留 (multi-stop boxShadow) */}
                                       <OutputLivePreview o={o} onOpen={() => setOutputPreview({ path: o.path, sessionId: o.sessionId || null })} outPreviewCache={outPreviewCache} runQueuedPreview={runQueuedPreview} rememberOutPreview={rememberOutPreview} outCatMeta={outCatMeta} />
@@ -1280,7 +1313,8 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                                         <OutputActions o={o} t={t} continueOutput={continueOutput} newOutputProject={newOutputProject} openFolder={openFolder} canOpenSystemFiles={canOpenSystemFiles} canDownloadArtifacts={canDownloadArtifacts} />
                                       </div>
                                     </article>
-                                  ))}
+                                  );
+                                })}
                               </div>
                             </div>
                           ))}
@@ -1380,8 +1414,8 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                   </div>
                   <div className="flex flex-wrap gap-2 mt-3.5">
                     {[
-                      t.kbModelChipDownload.replace('{n}', () => String(mb(kbModel && kbModel.sizeBytes) || 545)),
-                      t.kbModelChipInstalled.replace('{n}', () => String(mb(kbModel && kbModel.installedBytes) || 560)),
+                      t.kbModelChipDownload.replace('{n}', () => mb(kbModel && kbModel.sizeBytes) || 545),
+                      t.kbModelChipInstalled.replace('{n}', () => mb(kbModel && kbModel.installedBytes) || 560),
                       t.kbModelChipOffline, t.kbModelChipLang,
                     ].map((c, i) => (
                       <span key={i} className={`text-[11.5px] px-2.5 py-1 rounded-lg bg-[#f4f5f8] text-[#5a5a66] dark:bg-white/5 dark:text-[#C4C7C5]`}>{c}</span>
@@ -1439,7 +1473,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                 <div className={`rounded-3xl p-7 mb-6 flex items-center gap-6 bg-gradient-to-br from-[#ece8fc] to-[#dcebfb] dark:bg-gradient-to-br dark:from-[#2A2440] dark:to-[#1E2438]`}>
                   <div className="flex-1 min-w-0">
                     <h2 className={`text-[20px] font-bold mb-3 text-[#211f33] dark:text-[#E3E3E3]`}>{t.kbBannerTitle}</h2>
-                    <button type="button" onClick={() => setNewColl({ name: '', category: '' })} className="px-5 py-2.5 rounded-xl text-[14px] font-bold text-white" style={{ background: 'linear-gradient(135deg,#6f5cf0,#5b6cf2)' }}>{t.kbNewColl} →</button>
+                    <button type="button" onClick={() => { setCollError(''); setNewColl({ name: '', category: '' }); }} className="px-5 py-2.5 rounded-xl text-[14px] font-bold text-white" style={{ background: 'linear-gradient(135deg,#6f5cf0,#5b6cf2)' }}>{t.kbNewColl} →</button>
                     <div className="flex gap-2 mt-4 flex-wrap">
                       {[t.kbStep1, t.kbStep2, t.kbStep3].map((s, i) => (
                         <span key={i} className={`text-[12px] px-3 py-1.5 rounded-full bg-white/70 text-[#54506b] dark:bg-white/10 dark:text-[#C4C7C5]`}><b className="text-[#6c5ce7]">{i + 1}</b> {s}</span>
@@ -1636,8 +1670,8 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                           {!indexing && <ChevronDown size={13} className="opacity-70" />}
                           {indexing ? `${t.kbIndexing} ${idx.done}/${idx.total}` : t.kbAdd}
                         </button>
-                        <button type="button" title={t.kbEditColl} onClick={() => setNewColl({ id: activeColl.id, name: activeColl.name, category: activeColl.category || '', description: activeColl.description ?? null })} className={`p-2 rounded-full ${iconHover}`}><Edit2 size={15} /></button>
-                        <button type="button" title={t.kbDeleteColl} onClick={() => setDelColl(activeColl)} className={`p-2 rounded-full ${iconHover}`}><Trash2 size={15} /></button>
+                        <button type="button" title={t.kbEditColl} onClick={() => { setCollError(''); setNewColl({ id: activeColl.id, name: activeColl.name, category: activeColl.category || '', description: activeColl.description ?? null }); }} className={`p-2 rounded-full ${iconHover}`}><Edit2 size={15} /></button>
+                        <button type="button" title={t.kbDeleteColl} onClick={() => { setCollError(''); setDelColl(activeColl); }} className={`p-2 rounded-full ${iconHover}`}><Trash2 size={15} /></button>
                       </div>}
                     </div>
                     {(() => {
@@ -1672,6 +1706,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                       );
                     })()}
                     {removeDocError && <div role="alert" className="mt-3 rounded-xl bg-[#d63a3a]/[0.08] px-3 py-2 text-[12px] text-[#b72f2f] dark:text-[#ff8a80]">{removeDocError}</div>}
+                    {collError && <div role="alert" className="mt-3 rounded-xl bg-[#d63a3a]/[0.08] px-3 py-2 text-[12px] text-[#b72f2f] dark:text-[#ff8a80]">{collError}</div>}
                   </div>
                 )}
 
@@ -1728,9 +1763,12 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                 className={`w-full px-4 py-2.5 rounded-xl mb-3 text-[14px] outline-none bg-[#F0F4F9] text-[#1F1F1F] dark:bg-[#2A2B2D] dark:text-[#E3E3E3]`} />
               <input value={newColl.category} placeholder={t.kbCollCatPh} onChange={(e) => setNewColl({ ...newColl, category: e.target.value })}
                 className={`w-full px-4 py-2.5 rounded-xl mb-4 text-[14px] outline-none bg-[#F0F4F9] text-[#1F1F1F] dark:bg-[#2A2B2D] dark:text-[#E3E3E3]`} />
+              {/* 创建/更新失败时对话框保留输入,提示必须渲染在浮层之内(round-5 审
+                minor:面板层的 collError 会被 z-50 浮层盖住,用户看不到)。 */}
+              {collError && <div role="alert" className="mb-3 rounded-xl bg-[#d63a3a]/[0.08] px-3 py-2 text-[12px] text-[#b72f2f] dark:text-[#ff8a80]">{collError}</div>}
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setNewColl(null)} className={`px-4 py-2 rounded-full text-[13px] ${card} ${muted}`}>{t.kbCancel}</button>
-                <button type="button" onClick={createColl} className={`px-4 py-2 rounded-full text-[13px] font-medium ${accent}`}>{newColl.id ? t.kbSave : t.kbCreate}</button>
+                <button type="button" disabled={collSaving} onClick={createColl} className={`px-4 py-2 rounded-full text-[13px] font-medium ${accent}`}>{newColl.id ? t.kbSave : t.kbCreate}</button>
               </div>
             </KbDialog>
           )}
@@ -1745,12 +1783,13 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               ) : (
                 <div className="flex flex-col gap-1 mb-4 max-h-[240px] overflow-y-auto">
                   {colls.map((c) => (
-                    <button type="button" key={c.id} onClick={async () => { try { replaceIndexState(await invokeTauri('kb_collection_add_sources', { collectionId: c.id, paths: Array.isArray(addToKb) ? addToKb : [addToKb] })); } catch { /* silently degrade */ } setAddToKb(null); setSub('kb'); }}
+                    <button type="button" key={c.id} onClick={async () => { try { replaceIndexState(await inv('kb_collection_add_sources', { collectionId: c.id, paths: Array.isArray(addToKb) ? addToKb : [addToKb] })); } catch { /* silently degrade */ } setAddToKb(null); if (!outputsOnly) setSub('kb'); }}
                       className={`text-left px-4 py-2.5 rounded-xl text-[14px] ${card} ${iconHover} ${ink}`}>{c.name}</button>
                   ))}
                 </div>
               )}
-              <button type="button" onClick={() => { setAddToKb(null); setSub('kb'); setNewColl({ name: '', category: '' }); }} className={`w-full px-4 py-2.5 rounded-xl text-[13px] font-medium ${soft}`}>+ {t.kbNewColl}</button>
+      {/* eslint-disable-next-line sonarjs/no-unenclosed-multiline-block -- single-line blocks are this file's existing style; bulk re-wrapping would flood the diff */}
+              <button type="button" onClick={() => { setAddToKb(null); if (!outputsOnly) setSub('kb'); setNewColl({ name: '', category: '' }); setCollError(''); }} className={`w-full px-4 py-2.5 rounded-xl text-[13px] font-medium ${soft}`}>+ {t.kbNewColl}</button>
             </KbDialog>
           )}
 
@@ -1766,9 +1805,8 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
     };
 
 
-
-// Document header for the Output card's iframe preview (single module-level implementation): uniformly hides scrollbars and disables animations;
-// office documents (white background, light typography) additionally pin the background and text color to avoid rendering glitches in dark theme.
+// 产出物卡片 iframe 预览的文档头（单一模块级实现）：统一隐藏滚动条并关闭动画；
+// office 文档（白底浅色排版）额外钉住背景与文字颜色，避免深色主题下渲染错乱。
 const outputPreviewDoc = (html, office) => '<style>html,body{overflow:hidden!important;'
   + (office ? 'background:#fff!important;margin:0;color:#111!important;' : '')
   + '}*{animation-duration:.001s!important;scrollbar-width:none!important;}*::-webkit-scrollbar{display:none!important;}</style>' + (html || '');

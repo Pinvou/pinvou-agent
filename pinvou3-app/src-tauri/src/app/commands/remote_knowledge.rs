@@ -409,15 +409,17 @@ fn publish_remote_kb_mount_change(
     session_id: &str,
     remote_collections: &[MountedRemoteCollection],
 ) {
-    // Shared builder with the local mount commands (see knowledge.rs): same
-    // enabled-collection pick, emit, forward, and warn tail. The
-    // `remote_collections` field is the only remote-specific drift — older
-    // clients re-read the local snapshot; newer ones update remote chips
-    // immediately without another IPC round trip.
+    // 共享 builder（knowledge.rs 的 publish_kb_mount_change_with_remote）：
+    // enabled-collection 选取、emit、forward、warn 尾完全一致；远端专属的
+    // remote_collections 字段由它按「序列化失败则省键」的口径附加——旧客户端
+    // 重读本地快照，新客户端即时更新远端 chips，无需再来一次 IPC。
+    // （round-9 审：内联副本曾在 json! 里硬插该字段——序列化失败会 panic，
+    // emit 失败退化为无 revision 的 eprintln。）
+    let snapshot = sessions.mounted_collections_snapshot(session_id);
     super::knowledge::publish_kb_mount_change_with_remote(
         app,
         session_id,
-        &sessions.mounted_collections_snapshot(session_id),
+        &snapshot,
         Some(remote_collections),
     );
 }

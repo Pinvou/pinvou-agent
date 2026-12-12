@@ -202,6 +202,12 @@
       this.stateReady = false;
       this.desktopCapabilitiesReady = false;
       this.awaitingCapabilitySnapshot = false;
+      // Policy capability sets: populated asynchronously once the policy fetch
+      // resolves and renegotiated on capability snapshots. Declared
+      // uninitialized so pre-policy reads keep seeing the undefined that the
+      // optional-chaining / explicit guards already handle.
+      this.allowedCommands = undefined;
+      this.allowedEvents = undefined;
       // Capability compatibility and transport availability are deliberately
       // separate. A transient disconnect must pause RPC without unmounting
       // feature UI (and losing local drafts) after this endpoint has already
@@ -211,10 +217,6 @@
       this.negotiatedEvents = new Set();
       this.webAllowedCommands = new Set();
       this.webAllowedEvents = new Set();
-      // allowedCommands/allowedEvents are only assigned after policy/capability negotiation; declared null first
-      // (same falsy as the previously dynamic undefined; the consumer existence checks are unchanged).
-      this.allowedCommands = null;
-      this.allowedEvents = null;
       this.pendingListenerRegistrations = 0;
       this.connectionListeners = new Set();
       this.eventDispatch = Promise.resolve();
@@ -239,7 +241,7 @@
       this.cursorKey = endpointId ? `pinvou.web.cursor.${endpointId}` : "";
       let cursor = {};
       if (this.cursorKey) {
-        try { cursor = JSON.parse(sessionStorage.getItem(this.cursorKey) || "{}"); } catch { /* treat a corrupted cursor as empty */ }
+        try { cursor = JSON.parse(sessionStorage.getItem(this.cursorKey) || "{}"); } catch { /* no-op by design; see surrounding context */ }
       }
       this.streamEpoch = typeof cursor.stream_epoch === "string" ? cursor.stream_epoch : "";
       this.lastSeq = Number.isFinite(Number(cursor.after_seq)) ? Number(cursor.after_seq) : 0;
@@ -267,7 +269,7 @@
       this.connectionState = detail;
       window.dispatchEvent(new CustomEvent("pinvou:web-connection", { detail }));
       this.connectionListeners.forEach((listener) => {
-        try { listener(detail); } catch { /* a failing listener must not block the broadcast */ }
+        try { listener(detail); } catch { /* no-op by design; see surrounding context */ }
       });
     }
 
@@ -367,38 +369,6 @@
           this.setConnection("connecting", "连接异常，正在重试…");
         }
       });
-    }
-
-    scheduleReconnect(message) {
-      if (this.closedPermanently || this.reconnectTimer) return;
-      // The dedicated desktop_offline copy ("desktop offline, keep this page
-      // open") would otherwise be overwritten by the connecting state from the
-      // immediately following close→scheduleReconnect, leaving the user with
-      // nothing but "connecting" for the entire up-to-60s backoff window.
-      // Desktop-offline failures keep that status through the whole backoff
-      // window; only a reconnect attempt (connect) or the join ack advances it.
-      if (!this.speculativeReconnect && this.connectionState.status !== "desktop_offline") {
-        this.setConnection("connecting", message);
-      }
-      // Desktop-gone failures keep the fast pace only for the first attempts;
-      // any other failure class resets the streak (a successful join resets it
-      // in the join handler).
-      this.desktopGoneRetries = this.reconnectForDesktopGone ? this.desktopGoneRetries + 1 : 0;
-      this.reconnectForDesktopGone = false;
-      let base = Math.min(10_000, 500 * (2 ** Math.min(this.reconnectAttempt, 5)));
-      if (this.desktopGoneRetries > DESKTOP_GONE_FAST_RETRIES) {
-        base = Math.min(
-          DESKTOP_GONE_MAX_DELAY_MS,
-          10_000 * 2 ** (this.desktopGoneRetries - DESKTOP_GONE_FAST_RETRIES),
-        );
-      }
-      // eslint-disable-next-line sonarjs/pseudo-random -- not security-sensitive: reconnect backoff jitter (±20%); only affects retry pacing
-      const delay = Math.round(base * (0.8 + Math.random() * 0.4));
-      this.reconnectAttempt += 1;
-      this.reconnectTimer = window.setTimeout(() => {
-        this.reconnectTimer = null;
-        this.connect();
-      }, delay);
     }
 
     clearSpeculativeReconnect() {
@@ -625,6 +595,35 @@
       });
     }
 
+    scheduleReconnect(message) {
+      if (this.closedPermanently || this.reconnectTimer) return;
+      // desktop_offline 的专属文案(「桌面端离线,保持页面打开」)会被紧随
+      // 其后的 close→scheduleReconnect 的 connecting 覆盖,用户在最长 60s
+      // 的退避窗口里只看得到「连接中」。桌面离线类失败保持该状态度过整个
+      // 退避窗口,由重连发起(connect)或 join ack 推进。
+      if (!this.speculativeReconnect && this.connectionState.status !== "desktop_offline") {
+        this.setConnection("connecting", message);
+      }
+      // Desktop-gone failures keep the fast pace only for the first attempts;
+      // any other failure class resets the streak (a successful join resets it
+      // in the join handler).
+      this.desktopGoneRetries = this.reconnectForDesktopGone ? this.desktopGoneRetries + 1 : 0;
+      this.reconnectForDesktopGone = false;
+      let base = Math.min(10_000, 500 * (2 ** Math.min(this.reconnectAttempt, 5)));
+      if (this.desktopGoneRetries > DESKTOP_GONE_FAST_RETRIES) {
+        base = Math.min(
+          DESKTOP_GONE_MAX_DELAY_MS,
+          10_000 * 2 ** (this.desktopGoneRetries - DESKTOP_GONE_FAST_RETRIES),
+        );
+      }
+      const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+      this.reconnectAttempt += 1;
+      this.reconnectTimer = window.setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect();
+      }, delay);
+    }
+
     sendRaw(value) {
       if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
       this.socket.send(JSON.stringify(value));
@@ -793,7 +792,7 @@
             this.desktopOnline = false;
             this.reconnectForDesktopGone = true;
             this.setConnection("desktop_offline", "等待桌面端重新连接…");
-            try { this.socket && this.socket.close(); } catch { /* socket already closed */ }
+            try { this.socket && this.socket.close(); } catch { /* no-op by design; see surrounding context */ }
           } else {
             this.setConnection("error", message.message || "远程控制连接异常。");
           }
@@ -818,7 +817,7 @@
         window.clearInterval(this.livenessTimer);
         this.livenessTimer = null;
       }
-      try { this.socket && this.socket.close(); } catch { /* socket already closed */ }
+      try { this.socket && this.socket.close(); } catch { /* no-op by design; see surrounding context */ }
       this.socket = null;
       const error = new Error(message);
       this.pending.forEach((entry) => {
@@ -839,7 +838,7 @@
           stream_epoch: this.streamEpoch,
           after_seq: this.lastSeq,
         }));
-      } catch { /* keep the cursor in memory only when sessionStorage is unavailable */ }
+      } catch { /* no-op by design; see surrounding context */ }
     }
 
     handleRemoteEvent(message, sourceSocket = this.socket) {

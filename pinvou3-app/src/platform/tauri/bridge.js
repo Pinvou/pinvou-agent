@@ -2,10 +2,11 @@
  * tauri-bridge.js — Tauri 后端通信桥
  *
  * 封装所有 invoke/listen，维护前端状态，通过 pub/sub 推给 React。
- * window.__TAURI__ 由先加载的 platform/web/bootstrap.js 保证存在（桌面为原生注入，Web 为客户端 shim），不再保留无 Tauri 的降级桩。
+ * 桌面由原生注入 window.__TAURI__；Web 由 platform/web/bootstrap.js 和独立 web bridge 承担。
+ * 缺少原生注入的独立预览仅导出 available:false 和安全渲染器，不提供后端能力。
  */
 (function () {
-  // biome-ignore lint/suspicious/noRedundantUseStrict: verbatim copy of a classic-script artifact; strict mode is part of the payload
+  // biome-ignore lint/suspicious/noRedundantUseStrict: verbatim classic-script artifact; strict mode is part of the payload (round-7 review: a lint-cleanup pass stripped this directive from every classic script it touched; the sessions lane was restored alone)
   "use strict";
 
 let pinvouSharedtauriMainCache = null;
@@ -13,7 +14,7 @@ let pinvouSharedtauriMainCache = null;
 // 共享 saveWorkingSetTo/loadWorkingSetFrom 经这两个可选钩子挂接（web 不传即跳过），
 // tauriMain 的 commitReconciledWorkingSet reconcile 落盘走的就是共享 saveWorkingSetTo。
 function pinvouSharedtauriMain() {
-  if (!pinvouSharedtauriMainCache) pinvouSharedtauriMainCache = window.PinvouBridgeShared.create("tauriMain", { state, BT_TABLE, PINVOU_SCENE_EVENTS_STORAGE_PREFIX, invoke, startThinking, recordAuthoritySyncDiagnostic, getBuffer, runSyncOnSession, notify, addChatItem, extractArtifactPaths, scheduledRunSessionOwners, sessionStates, isDeliverable, personaPlaceholderTitles, rerenderFromMessages, resetPendingAssistant, mergeHydratedChatItems, restoreSteeredWorkingSet: function (buf) { state.steeredMessages = buf.steeredMessages || []; }, saveSteeredWorkingSet: function (buf) { buf.steeredMessages = state.steeredMessages; }, itemIdSeq: { get value() { return itemIdSeq; }, set value(v) { itemIdSeq = v; } }, toolMeta: { get value() { return toolMeta; }, set value(v) { toolMeta = v; } }, currentStreamId: { get value() { return currentStreamId; }, set value(v) { currentStreamId = v; } }, currentStreamText: { get value() { return currentStreamText; }, set value(v) { currentStreamText = v; } }, pendingAssistantText: { get value() { return pendingAssistantText; }, set value(v) { pendingAssistantText = v; } }, pendingAssistantBlocks: { get value() { return pendingAssistantBlocks; }, set value(v) { pendingAssistantBlocks = v; } } });
+  if (!pinvouSharedtauriMainCache) pinvouSharedtauriMainCache = window.PinvouBridgeShared.create("tauriMain", { state, BT_TABLE, PINVOU_SCENE_EVENTS_STORAGE_PREFIX, invoke, startThinking, recordAuthoritySyncDiagnostic, getBuffer, runSyncOnSession, notify, addChatItem, reportSidecarReadFailure, extractArtifactPaths, scheduledRunSessionOwners, sessionStates, isDeliverable, personaPlaceholderTitles, rerenderFromMessages, resetPendingAssistant, mergeHydratedChatItems, restoreSteeredWorkingSet: function (buf) { state.steeredMessages = buf.steeredMessages || []; }, saveSteeredWorkingSet: function (buf) { buf.steeredMessages = state.steeredMessages; }, itemIdSeq: { get value() { return itemIdSeq; }, set value(v) { itemIdSeq = v; } }, toolMeta: { get value() { return toolMeta; }, set value(v) { toolMeta = v; } }, currentStreamId: { get value() { return currentStreamId; }, set value(v) { currentStreamId = v; } }, currentStreamText: { get value() { return currentStreamText; }, set value(v) { currentStreamText = v; } }, pendingAssistantText: { get value() { return pendingAssistantText; }, set value(v) { pendingAssistantText = v; } }, pendingAssistantBlocks: { get value() { return pendingAssistantBlocks; }, set value(v) { pendingAssistantBlocks = v; } } });
   return pinvouSharedtauriMainCache;
 }
 
@@ -21,7 +22,37 @@ function pinvouSharedtauriMain() {
   if (window.PinvouPlatform && (window.PinvouPlatform.kind === "web" || window.PinvouPlatform.isWeb === true)) return;
 
   const TAURI = window.__TAURI__;
-  const { invoke } = TAURI.core;
+  if (!TAURI) {
+    console.warn("[TauriBridge] Tauri not available — browser preview mode");
+    // 独立预览不经共享核：壳化的 renderMarkdown 依赖 index.html 先载的
+    // PinvouBridgeShared，且早退分支之后声明的桥内常量处于 TDZ——本地保底
+    // 渲染链（权威渲染器 → 共享 fallback → 内联转义）保持预览自包含且安全。
+    function standaloneSafeRenderMarkdown(text) {
+      if (window.PinvouMarkdownRenderer && typeof window.PinvouMarkdownRenderer.renderMarkdown === "function") {
+        return window.PinvouMarkdownRenderer.renderMarkdown(text);
+      }
+      if (window.PinvouMarkdownBridgeFallback && typeof window.PinvouMarkdownBridgeFallback.renderMarkdown === "function") {
+        return window.PinvouMarkdownBridgeFallback.renderMarkdown(text);
+      }
+      return String(text == null ? "" : text).replaceAll(/[&<>"']/g, function (c) {
+        return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+      });
+    }
+    window.TauriBridge = {
+      available: false,
+      lifecycle: { init: function () { return Promise.resolve(); } },
+      state: {
+        get: function () { return {}; },
+        getMany: function () { return {}; },
+        subscribe: function () { return function () {}; },
+        subscribeMany: function () { return function () {}; },
+      },
+      rendering: { renderMarkdown: standaloneSafeRenderMarkdown },
+    };
+    return;
+  }
+
+  const invoke = TAURI.core.invoke;
   const { listen } = TAURI.event;
   const dialogOpen = TAURI.dialog?.open;
   function startupMark(stage, detail) {
@@ -58,13 +89,19 @@ function pinvouSharedtauriMain() {
 
   async function loadPlatformCapabilities() {
     try {
+      const detected = await invoke("get_platform_capabilities");
       state.platformCapabilities = Object.assign(
         {},
         state.platformCapabilities,
-        await invoke("get_platform_capabilities"),
-        { loaded: true }
+        detected,
+        {
+          loaded: true,
+        }
       );
     } catch (error) {
+      state.platformCapabilities = Object.assign({}, state.platformCapabilities, {
+        loaded: false,
+      });
       console.warn("[platform] capability detection failed", error);
     }
     notify();
@@ -126,6 +163,7 @@ function pinvouSharedtauriMain() {
   // 的 renderMarkdown 里；本文件只剩转发 —— 共享基座未加载时这里直接抛错（加载期即暴露），
   // 而不是静默 fail-open（round-9 review：原文注释仍声称 escapeHtml 保留在本文件）。
 function renderMarkdown(text) { return pinvouSharedtauriMain().renderMarkdown(text); }
+
 
 
   // The pet is a separate WebView and must not own a second copy of the main
@@ -250,8 +288,11 @@ function renderMarkdown(text) { return pinvouSharedtauriMain().renderMarkdown(te
     },
     // 「添加模型」方案:已保存模型列表 + 全局默认 id + 当前会话绑定的模型 id
     savedModels: [],
+    modelsLoaded: false,
     activeModelId: null,
+    defaultModelRef: null,
     currentSessionModelId: null, // 当前 active session 显式绑定的模型;null=跟随全局默认
+    currentSessionModelRef: null,
     superPermEnabled: false,
     // Computer use (screenshot + keyboard/mouse control) authorization state. enabled is
     // the global switch (off by default);
@@ -278,15 +319,13 @@ function renderMarkdown(text) { return pinvouSharedtauriMain().renderMarkdown(te
       confirmRequest: null,
     },
     modeState: { mode: "yolo" },
-    // Per-lane (work/code) global default modes (null = the lane was never
-    // explicitly chosen; defaults code→plan, work→yolo). Source of truth for
-    // the draft-state chip display and switches: fetched at startup via
-    // get_mode_defaults, written back on draft switches via set_mode_default.
+    // 两个工作区 lane（work/code，design 并入 work）的全局默认 mode（null=该
+    // lane 未显式选过；缺省 code→plan、work→yolo）。草稿态 chip 显示与切换的
+    // 事实源，启动时经 get_mode_defaults 拉取；草稿切换经 set_mode_default 写回。
     modeDefaults: { work: null, code: null },
-    // The lane the current chat page is in (work; the code page lane has its
-    // own draft-control logic). The lane is a pure frontend concept, passed
-    // in explicitly by ChatView with pinvouMode; the bridge never reads
-    // localStorage.
+    // 当前聊天页所处 lane（work；code 页车道有自己的草稿控件逻辑）。
+    // lane 是纯前端概念，由 ChatView 随 pinvouMode 显式传入，bridge 不读
+    // localStorage。
     modeLane: "work",
     // 草稿态寄存的多智能体开关意图：不物化会话，首条消息创建会话时落后端。
     pendingDraftMultiAgent: false,
@@ -410,6 +449,8 @@ function renderMarkdown(text) { return pinvouSharedtauriMain().renderMarkdown(te
     scheduledTaskPendingGuide: null,
   };
   let initPromise = null;
+  let uiDictionary = null;
+
   // 卡片池 1078 张卡的前端缓存。只读,通过 getPersonas() 取引用,不走 notify 快照。
 
   // internal streaming state
@@ -435,13 +476,13 @@ function renderMarkdown(text) { return pinvouSharedtauriMain().renderMarkdown(te
       if (diagnostics && typeof diagnostics.record === "function") {
         diagnostics.record(event, details || {});
       }
-    } catch { /* diagnostics reporting failure must degrade silently */ }
+    } catch { /* no-op by design; see surrounding context */ }
   }
 function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().authoritySyncBufferSnapshot(sid, buf); }
 
   // ── bridge 层 UI 文案（系统消息/状态标签）──────────────────────
   // bridge 在事件回调里生成文案,拿不到 React 的 t;按 state.settings.language 取词,中文兜底。
-  // 注意:发给 LLM 的指令不在此表,保持中文。
+  // 发给 LLM 的检阅/计划补充指令也按界面语言取词。
   const BT_TABLE = {
     en: {
       newChatFailed: "⚠️ Failed to create chat: ", loadChatFailed: "⚠️ Failed to load chat: ", deleteFailed: "⚠️ Delete failed: ",
@@ -459,23 +500,25 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       imageUnsupported: "The current model does not support images. Switch to an image-capable model, or configure a vision model in model settings.",
       imageUnknown: "Image input capability of the current model is unknown. If it supports images, set image input to “Supports images” in model settings; you can also configure a vision model.",
       sessionModelStale: id => `The model selected for this conversation is no longer available (missing saved model: ${id}). Please pick a model again in this conversation.`,
+      modelSelectionRequired: "No model is selected yet. Pick a model in model settings before sending.",
       turnAlreadyInProgress: "⚠️ This chat is already processing a turn. The duplicate send was not executed.",
       steerDropped: "Queued message was not delivered (turn interrupted); your text was restored to the input",
       steerFailedTimedOut: "Interrupt failed (engine did not answer in time); your text was restored to the input",
       steerFailedQueuedTimedOut: "Interrupt failed (engine did not answer in time); the message stayed queued and will be sent in order",
       steerDroppedQueued: "Queued message was not delivered (turn interrupted); it stayed queued and will be sent in order",
-      steerFailed: "Interrupt failed (session unavailable or engine not running); your text was restored to the input",
       steerFailedLost: "Interrupt failed (turn interrupted); the message was not delivered and could not be restored — send it again",
       steerFailedQueued: "Interrupt failed (session unavailable or engine not running); the message stayed queued and will be sent in order",
       steerDroppedDuringEdit: "The edit could not be applied (turn interrupted); the queued message stayed unchanged and will be sent in order",
       steerEditRestored: "The edit could not be applied (turn interrupted); the original message was not delivered and its text was restored to the input — retry the edit",
       steerFailedUnconfirmed: "Interrupt failed (delivery could not be confirmed); the queued message was not re-queued — check the transcript before sending it again",
+      steerFailed: "Interrupt failed (session unavailable or engine not running); your text was restored to the input",
       interruptQueuedFailed: "Interrupt & send failed; the message was restored to the queue",
       interruptBusy: "Another interrupt is already in progress; the message stays queued — retry in a moment",
-      compactStart: "⏳ Compacting context", compactDone: "✓ Context compacted", compactFail: "⚠️ Compaction failed", compactCancel: "Context compaction canceled", compactAuto: " (auto)",
+      compactStart: "⏳ Compacting context", compactDone: "✓ Context compacted", compactFail: "⚠️ Compaction failed", compactInactive: "session engine is not running", compactCancel: "Context compaction canceled", compactAuto: " (auto)",
       toolGateDecision: "Permission gate", toolGateAllowed: "allowed", toolGateDenied: "denied", toolGateUnavailable: "could not review and denied", toolGateAgent: "agent", toolGateRisk: "risk",
       compactPruneMerged: "Auto-compaction: tool-result cleanup, messages unchanged",
       gpuUnavailable: "GPU info unavailable",
+      betaVersionSuffix: "",
       superOn: "⚠️ Super permission enabled", superOff: "Super permission disabled",
       approved: "✅ Approved", echoGo: "✅ Do it",
       acceptPlanFailed: "⚠️ accept_plan failed: ",
@@ -567,23 +610,25 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       imageUnsupported: "現在のモデルは画像に対応していません。画像対応モデルに切り替えるか、モデル設定でビジョンモデルを構成してください。",
       imageUnknown: "現在のモデルの画像入力能力は不明です。画像に対応している場合は、モデル設定で画像入力能力を「画像対応」に設定してください。ビジョンモデルを構成することもできます。",
       sessionModelStale: id => `この会話で選択したモデルの設定は無効になりました（見つからない設定: ${id}）。会話でモデルを選び直してください。`,
+      modelSelectionRequired: "モデルがまだ選択されていません。送信する前にモデル設定でモデルを選んでください。",
       turnAlreadyInProgress: "⚠️ このチャットでは別のターンを処理中です。重複した送信は実行されませんでした。",
       steerDropped: "キューしたメッセージが未達（ターン中断）のため、内容は入力欄に復元しました",
       steerFailedTimedOut: "割り込みに失敗しました（エンジンが時間内に応答しませんでした）。内容は入力欄に復元しました",
       steerFailedQueuedTimedOut: "割り込みに失敗しました（エンジンが時間内に応答しませんでした）。内容はキューに残り、順に送信されます",
       steerDroppedQueued: "キューしたメッセージが未達（ターン中断）のため、キューに残り、順に送信されます",
-      steerFailed: "割り込みに失敗しました（セッション無効またはエンジン未起動）。内容は入力欄に復元しました",
       steerFailedLost: "割り込みに失敗しました（ターン中断）。メッセージは未達のまま復元できません。もう一度送信してください",
       steerFailedQueued: "割り込みに失敗しました（セッション無効またはエンジン未起動）。内容はキューに残り、順に送信されます",
       steerDroppedDuringEdit: "編集は適用できませんでした（ターン中断）。キューしたメッセージは変更されず、順に送信されます",
       steerEditRestored: "編集は適用できませんでした（ターン中断）。元のメッセージは未達のため、内容を入力欄に復元しました。編集をやり直してください",
       steerFailedUnconfirmed: "割り込みに失敗しました（配信結果を確認できません）。キューのメッセージは元に戻していません。履歴を確認してから再送を判断してください",
+      steerFailed: "割り込みに失敗しました（セッション無効またはエンジン未起動）。内容は入力欄に復元しました",
       interruptQueuedFailed: "割り込み送信に失敗しました。メッセージはキューに復元しました",
       interruptBusy: "別の割り込みが進行中のため実行できません。メッセージはキューに残ります。しばらくしてから再試行してください",
-      compactStart: "⏳ コンテキストを圧縮中", compactDone: "✓ コンテキスト圧縮完了", compactFail: "⚠️ 圧縮に失敗", compactCancel: "コンテキストの圧縮をキャンセルしました", compactAuto: "（自動）",
+      compactStart: "⏳ コンテキストを圧縮中", compactDone: "✓ コンテキスト圧縮完了", compactFail: "⚠️ 圧縮に失敗", compactInactive: "セッションエンジンが起動していません", compactCancel: "コンテキストの圧縮をキャンセルしました", compactAuto: "（自動）",
       toolGateDecision: "権限ゲート", toolGateAllowed: "許可", toolGateDenied: "拒否", toolGateUnavailable: "レビュー不能のため拒否", toolGateAgent: "エージェント", toolGateRisk: "リスク",
       compactPruneMerged: "自動圧縮: ツール結果を整理、メッセージ数は不変",
       gpuUnavailable: "GPU 情報を取得できません",
+      betaVersionSuffix: "",
       superOn: "⚠️ スーパー権限が有効になりました", superOff: "スーパー権限が無効になりました",
       approved: "✅ 承認済み", echoGo: "✅ これでいく",
       acceptPlanFailed: "⚠️ accept_plan に失敗: ",
@@ -675,23 +720,25 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       imageUnsupported: "当前模型不支持图片。请切换到支持图片的模型，或在模型设置中配置视觉模型。",
       imageUnknown: "当前模型的图片输入能力未知。如果它支持图片，请在模型设置中将图片输入能力设为“支持图片”后重试；也可以配置视觉模型。",
       sessionModelStale: id => `当前会话选择的模型配置已失效（缺失配置：${id}），请在对话中重新选择模型。`,
+      modelSelectionRequired: "尚未选择模型。请先在模型设置中选择模型后再发送。",
       turnAlreadyInProgress: "⚠️ 当前会话已有一轮正在处理，本次重复发送未执行。",
       steerDropped: "排队消息未送达（回合中断），内容已恢复到输入框",
       steerFailedTimedOut: "插队失败（引擎未及时响应），内容已恢复到输入框",
       steerFailedQueuedTimedOut: "插队失败（引擎未及时响应），内容保留在队列中，将按顺序发送",
       steerDroppedQueued: "排队消息未送达（回合中断），已保留在队列中，将按顺序发送",
-      steerFailed: "插队失败（会话不可用或引擎未运行），内容已恢复到输入框",
       steerFailedLost: "插队失败（回合中断），消息未送达且无法恢复；请重新发送",
       steerFailedQueued: "插队失败（会话不可用或引擎未运行），内容保留在队列中，将按顺序发送",
       steerDroppedDuringEdit: "编辑未能应用（回合中断），排队消息保持不变，将按顺序发送",
       steerEditRestored: "编辑未能应用（回合中断），原消息未送达，内容已恢复到输入框；请重新编辑",
       steerFailedUnconfirmed: "插队失败（送达结果未能确认），队列消息未重新排队；请查看会话记录后再决定是否重发",
+      steerFailed: "插队失败（会话不可用或引擎未运行），内容已恢复到输入框",
       interruptQueuedFailed: "插队发送失败，消息已恢复到排队区",
       interruptBusy: "已有打断正在进行，消息保留在排队区，请稍后重试",
-      compactStart: "⏳ 正在压缩上下文", compactDone: "✓ 上下文压缩完成", compactFail: "⚠️ 压缩失败", compactCancel: "已取消上下文压缩", compactAuto: "（自动）",
+      compactStart: "⏳ 正在压缩上下文", compactDone: "✓ 上下文压缩完成", compactFail: "⚠️ 压缩失败", compactInactive: "会话引擎未在运行", compactCancel: "已取消上下文压缩", compactAuto: "（自动）",
       toolGateDecision: "权限闸门", toolGateAllowed: "允许", toolGateDenied: "拒绝", toolGateUnavailable: "无法审查并拒绝", toolGateAgent: "子智能体", toolGateRisk: "风险",
       compactPruneMerged: "自动压缩：已整理工具结果，消息数不变",
       gpuUnavailable: "GPU 信息不可用",
+      betaVersionSuffix: "",
       superOn: "⚠️ 超级权限已开启", superOff: "超级权限已关闭",
       approved: "✅ 已批准", echoGo: "✅ 就这么干",
       acceptPlanFailed: "⚠️ accept_plan 失败: ",
@@ -768,10 +815,26 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       newChatFallbackTitle: "新对话",
     },
   };
-function bt(key) { return pinvouSharedtauriMain().bt(key); }
-  // Transfer badges are restored from message text, but messages persist in the
-  // UI language used at send time; replay must match all three variants instead
-  // of only the current language. Used for the review/plan wording keys.
+  // T4b 保留 lane 本体（不壳化）：官方 bt 在 BT_TABLE 之外叠加 uiDictionary
+  // 兜底——后端语言 chunk 懒载窗口内 steerFailedLost 仍按当前语言出文案
+  // （zap_withdraw_window 钉住）。本树的两个 init 调用方（useBridge/main.jsx）
+  // 均未传注入参数，uiDictionary 恒为 null，该臂当前是休眠面：产品文案实际
+  // 全部来自下方硬编码 BT_TABLE（三语齐备）；字典里的 steerFailedLost 同名键
+  // 同样无人消费（round-9 审），留作未来接线时的既定形状。
+  // 上游 bt 为纯簇转发、无此分支，上游采纳前不回退。
+  function bt(key) {
+    const lang = state.settings && state.settings.language;
+    // Shared UI copy is loaded before render; normalize the backend Chinese tag too.
+    if (key === "steerFailedLost" && uiDictionary) {
+      const copy = uiDictionary[lang === "en" ? "en" : lang === "ja" ? "ja" : "zh"];
+      if (copy && copy[key] !== undefined) return copy[key];
+    }
+    const m = lang === "en" ? BT_TABLE.en : lang === "ja" ? BT_TABLE.ja : BT_TABLE.zh;
+    return m[key] === undefined ? BT_TABLE.zh[key] : m[key];
+  }
+
+  // 转交徽标从已持久化的消息正文恢复；消息沿用发送时的界面语言，
+  // 因此回放必须同时匹配三语，而不能只匹配当前语言。
   // 默认会话标题哨兵:三语兜底标题都视为占位(自动改名/显示映射的依据),
   // 与 web 桥和 main.jsx 的同款判断保持一致。
 function isDefaultChatTitle(title) { return pinvouSharedtauriMain().isDefaultChatTitle(title); }
@@ -804,7 +867,6 @@ function isDefaultChatTitle(title) { return pinvouSharedtauriMain().isDefaultCha
 function pinvouSceneStorageKey(sid) { return pinvouSharedtauriMain().pinvouSceneStorageKey(sid); }
 function normalizePinvouSceneEvents(events) { return pinvouSharedtauriMain().normalizePinvouSceneEvents(events); }
 function loadPinvouSceneEventsForSession(sid) { return pinvouSharedtauriMain().loadPinvouSceneEventsForSession(sid); }
-
   // A missing sidecar is a normal empty result (the backend returns []); only
   // unreadable/malformed/schema-invalid durable data reaches the catch. Scene tags
   // are decorative metadata, so a bad sidecar must not make the session unopenable —
@@ -951,6 +1013,10 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
   const normalizedPath = artifactTrackerFeature.normalizedPath;
   const noteArtifactChange = artifactTrackerFeature.noteArtifactChange;
   const filterSessionArtifacts = artifactTrackerFeature.filterSessionArtifacts;
+  // Wholesale artifact saves rebase from→to while a workspace_rebound mark
+  // exists (round-B Major 1): a chat turn's buffer save must not durably
+  // revert the backend lane's rebase of the persisted artifact paths.
+  const rebaseArtifactPathsForRebind = artifactTrackerFeature.rebaseArtifactPathsForRebind;
   const isDeliverable = artifactTrackerFeature.isDeliverable;
   const trackArtifact = artifactTrackerFeature.trackArtifact;
   const markTurnDirtyArtifact = artifactTrackerFeature.markTurnDirtyArtifact;
@@ -966,25 +1032,34 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
   const presentArtifactAbsPath = artifactTrackerFeature.presentArtifactAbsPath;
 
   const chatFeature = installBridgeFeature("chat", {
+    refreshAuthoritativeTurnTimeline: function (sid) {
+      return chatEventsFeature.refreshAuthoritativeTurnTimeline(sid);
+    },
+    voice: function () { return voiceFeature; },
     state, invoke, TAURI,
-    sessionStates, turnUsageDirty,
+    // sessionStates（B/A 共有字段）：chat.js 的后台工作集/队列读它；A 版与
+    // 独立常量（旧 remoteProxyDrafts 概念已随闭源链剥离），剥离远控键时勿随行丢失（sync 修复）。
+    sessionStates,
+    turnUsageDirty,
     personaPlaceholderTitles,
     renderMarkdown, safeConsoleInfo,
     recordAuthoritySyncDiagnostic,
     authoritySyncBufferSnapshot, bt,
     isDefaultChatTitle,
     notify,
-    // Lazy accessor: chat is installed before the voice feature below, so the
-    // function resolves the voice feature lazily; it is only ever called at
-    // runtime, well after both features exist.
-    voice: function () { return voiceFeature; },
     runSyncOnSession: function (...args) { return runSyncOnSession(...args); },
+    // 惰性转发（chat-events 在其后安装）：准入拒绝在重置流状态前同步冲刷幸存
+    // post-tool 气泡的 html，与 web 桥同形；chat lane 不直接依赖 chat-events
+    // 内部表，经宿主转交。
+    flushPendingStreamRender: function () { return chatEventsFeature && chatEventsFeature.flushPendingStreamRender(); },
+    // 壳化（#701 T0-c）：chat 域 sendMessageToSession 委托 helpers 后，共享实现
+    // 需要触碰 LRU 时钟；惰性转发（sessionsFeature 在其后安装）。
+    touchSessionBuffer: function (...args) { return touchSessionBuffer(...args); },
     startThinking: function (...args) { return startThinking(...args); },
     stopThinking: function (...args) { return stopThinking(...args); },
     ensureSessionBufferLoaded: function (...args) { return ensureSessionBufferLoaded(...args); },
     ensureSession: function (...args) { return ensureSession(...args); },
     getBuffer: function (...args) { return getBuffer(...args); },
-    touchSessionBuffer: function (...args) { return touchSessionBuffer(...args); },
     recordPinvouSceneForMessage,
     recordSteeredMessages,
     reconcileRemoteTurn: function (...args) { return reconcileRemoteTurn(...args); },
@@ -1032,6 +1107,8 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
   const removeQueued = chatFeature.removeQueued;
   const prioritizeQueued = chatFeature.prioritizeQueued;
   const editQueued = chatFeature.editQueued;
+  const steer = chatFeature.steer;
+  const interruptAndSend = chatFeature.interruptAndSend;
   const interruptAndSendQueued = chatFeature.interruptAndSendQueued;
   const settleSteerCommitted = chatFeature.settleSteerCommitted;
   const settleSteerDropped = chatFeature.settleSteerDropped;
@@ -1044,13 +1121,11 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
 
   const sessionsFeature = installBridgeFeature("sessions", {
     state, invoke, listen, notify,
-    // The draft workspace picker (pickDraftWorkspace) uses the system directory
-    // dialog, injected through the same channel as the artifacts feature; the
-    // React side only calls sessions-feature methods. pickDirectory is the
-    // shared normalized directory-picker scaffold (hoisted function declaration).
+    // The draft workspace picker uses the system directory dialog through the
+    // bridge; React never touches Tauri globals directly.
     dialogOpen,
-    pickDirectory,
-    sessionStates, scheduledRunSessionOwners,
+    sessionStates,
+    scheduledRunSessionOwners,
     personaPlaceholderTitles, turnUsageDirty,
     // Clean host-side per-session side tables when a session buffer is
     // deleted/evicted (modeStateEpochs is defined later in this file, so
@@ -1069,7 +1144,9 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
       // unbounded accumulation across historical sessions (~5MB shared
       // quota).
       if (id && reason === "delete" && window.localStorage) {
-        try { window.localStorage.removeItem(PINVOU_SCENE_EVENTS_STORAGE_PREFIX + id); } catch { /* localStorage may be unavailable or full; the key is a cache and its loss is non-fatal */ }
+        // 移除失败非致命：存储键只是场景事件的去重缓存，丢失只会退回事件
+        // 重放（round-12 L20-3 恢复丢失的理由）。
+        try { window.localStorage.removeItem(PINVOU_SCENE_EVENTS_STORAGE_PREFIX + id); } catch { /* 缓存清理失败不致命 */ }
       }
       // Steer intermediates (stashed events / withdrawn texts / the
       // in-flight interrupt flag) are cleared together with the session: on
@@ -1145,6 +1222,7 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
   const refreshHistoryList = sessionsFeature.refreshHistoryList;
   const enterDraft = sessionsFeature.enterDraft;
   const createNewSession = sessionsFeature.createNewSession;
+  const materializeSession = sessionsFeature.materializeSession;
   const setDraftWorkspace = sessionsFeature.setDraftWorkspace;
   const pickDraftWorkspace = sessionsFeature.pickDraftWorkspace;
   const rememberDraftWorkspaceRecent = sessionsFeature.rememberDraftWorkspaceRecent;
@@ -1196,7 +1274,6 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
     touchSessionBuffer,
     isBusyFor,
   });
-
   // ── modeState 权威写回收敛点（评审 P1）────────────────────────────
   // 任何「invoke 返回 / 事件负载」带来的权威 modeState 更新都必须走
   // applyAuthoritativeModeState：内部统一 bump per-session epoch（作废
@@ -1244,12 +1321,151 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
 
   // 事件监听器统一入口:按 payload.session_id 路由同步逻辑;后台变更后补一次 notify 刷新列表。
 function markRemoteTurn(sid, buf, preserveCommittedRevision, cause) { return pinvouSharedtauriMain().markRemoteTurn(sid, buf, preserveCommittedRevision, cause); }
-function onSessionEvent(e, fn, options) { return pinvouSharedtauriMain().onSessionEvent(e, fn, options); }
+function onSessionEvent(e, fn, options) {
+  // 流式热路径打分段探针（接收→调度→派发→下一帧），只在段间隔超阈值时
+  // 上报一条无内容记录；失败路径见 shared/render-stage-probe.js。实现在共享
+  // 模块（评审 rebase 指示），这里在委托外面包一层，不侵入其内部结构。
+  const eventNameForProbe = String((e && e.event) || "");
+  // r9 P1 旁支1：空文本 reasoning_delta 的监听器会提前 return（chat-events
+  // 的 if (!text) return），此后无人调度发布——begin 了就成滞留条目，下一个
+  // 无关事件把它盖章成活跃会话上的假 stall（受控时钟 200ms 实测）。空文本
+  // 根本不是渲染事件，跳过 begin。
+  const emptyReasoningDelta =
+    eventNameForProbe === "chat:reasoning_delta" && !(e && e.payload && e.payload.text);
+  if (
+    /^chat:(delta|reasoning_delta)$/.test(eventNameForProbe) &&
+    !emptyReasoningDelta &&
+    window.RenderStageProbe
+  ) {
+    try { window.RenderStageProbe.begin(e && e.payload && e.payload.session_id); } catch { /* no-op by design; see surrounding context */ }
+  }
+  return pinvouSharedtauriMain().onSessionEvent(e, fn, options);
+}
+
 function isScheduledRunSession(sid) { return pinvouSharedtauriMain().isScheduledRunSession(sid); }
 
   // Transcript persistence is authoritative in Rust. The UI only persists the
   // presentation-side artifact index and derives the optional auto-title.
-  async function persistMessagesFor(sid) { return pinvouSharedtauriMain().persistMessagesFor(sid); }
+  // T4b 保留 lane 本体（不壳化）：官方 persistMessagesFor 自动标题按 user 轮次
+  // 落空即顺延到下一条可展示 user 消息（scheduled_tasks_unit 场景 1b 钉住），
+  // helpers/upstream 版只取首条 user——上游采纳前 tauri lane 不回退；与 T4a
+  // 保留的 web lane 本体同判，fork-modifications §12 分歧登记随迁。
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
+  async function persistMessagesFor(sid) {
+    if (!sid) return;
+    if (isScheduledRunSession(sid)) return;
+    // 代码会话（品悟原生/ACP）不在 list_sessions 里：它不是桥接聊天会话——
+    // 消息由后端 persist_chat_engine_state 持久化、标题由后端自动命名管理。
+    // 跳过产物索引与自动重命名：meta 缺失时 msgs 会错读 active 聊天 state 的
+    // 首条用户消息，把别的会话文本命名到代码会话上。正常聊天会话经
+    // ensureSession 创建后即 refreshHistoryList 入列，!meta 只会命中非桥接会话。
+    const meta = state.sessions.find(function (s) { return s.id === sid; });
+    if (!meta) return;
+    const buf = sid === state.activeSessionId ? null : sessionStates[sid];
+    const msgs = buf ? buf.messages : state.messages;
+    const arts = filterSessionArtifacts(buf ? buf.artifacts : state.artifacts, sid);
+    if (buf) buf.artifacts = arts;
+    else state.artifacts = arts;
+    try {
+      try { await invoke("save_session_artifacts", { id: sid, paths: rebaseArtifactPathsForRebind(sid, arts.map(function (a) { return a.path; })) }); } catch { /* no-op by design; see surrounding context */ }
+      if (isDefaultChatTitle(meta.title) || personaPlaceholderTitles[sid] === meta.title) {
+        // 自动命名以持久状态为准（round-14 评审 P2）：缓存 meta 可能落后——
+        // 另一端已保存 composer 题名（或用户手工改名）而本端列表未刷新时，
+        // 按缓存默认名推导的标题会把已保存的正确题名覆盖回去（rename_session
+        // 会真正写回）。落笔前重读持久标题：权威非默认即同步缓存并跳过。
+        //
+        // 资格通过即固定比较基线（2026-11-28 评审 P2）：meta 与列表缓存是同一
+        // 对象——refreshHistoryList 失败时 catch 分支保留原数组（同一批对象），
+        // 等待窗口内落下的手工改名会把它原地更新（renameSession 直接写
+        // s.title）。收养判定与 CAS 期望值若继续读 meta.title，读到的是改名后
+        // 的新值：两边相等让自动命名继续，且新手工标题恰好成为条件写的期望
+        // 值，写入成功即覆盖用户刚保存的标题。改为快照资格检查时的标题，刷新
+        // 后按快照复核：快照≠刷新值即收养跳过；刷新失败退回快照做期望值，后
+        // 端已落下的改名必然让 CAS 失配，自动命名放弃并收养持久真值。
+        const cachedTitle = meta.title;
+        let persistedTitle = null;
+        try {
+          await refreshHistoryList();
+          const freshMeta = (state.sessions || []).find(function (s) { return s.id === sid; });
+          if (freshMeta) persistedTitle = freshMeta.title;
+        } catch { /* no-op by design; see surrounding context */ }
+        // 占位名（卡牌/人格占位）本身要被首发正文替换（2026-11-27 评审 P2）：
+        // 持久标题若仍是本端占位名（无他端落笔），继续走占位转换；仅当持久
+        // 标题是另一端已保存的非占位题名（≠资格检查时的本地缓存）时才收养并
+        // 跳过。
+        if (persistedTitle != null && !isDefaultChatTitle(persistedTitle) && persistedTitle !== cachedTitle) {
+          meta.title = persistedTitle;
+          delete personaPlaceholderTitles[sid];
+          return;
+        }
+        // 自动标题复用展示层过滤（与 web 侧一致）：内部信封/子智能体交接不参与
+        // 命名；hideInternalEnvelope=true 同时剥离 turn_meta/system-reminder 元数据
+        // 块，避免 XML 痕迹进 sidebar 标题。
+        let titleText = "";
+        msgs.some(function (message) {
+          if (!message || message.role !== "user") return false;
+          // The session-mention injection block (the ## Referenced chats contract
+          // at the head of a message) is not user body text and never feeds
+          // auto-titling; the single source of the contract parsing is
+          // features/chat/session-mention.js (published via the window global —
+          // classic-script bridges do not import features back).
+          // The received cross-session message block (features/messaging
+          // delivery of send_message_to_session) is stripped OUTERMOST first —
+          // the sender block wraps the body and the body may itself start with
+          // a mention block; the order matches chat.rs's
+          // first_send_title_source and UserBubble's parse order.
+          titleText = userMessageDisplayText(message.content || [], true);
+          // 场景路由载荷是最外层包装（场景生产者包裹 composer 原文）：跨端占位
+          // 转换消费的持久消息是包装后的路由载荷，先解包取回 composer 原文，
+          // 否则提示词片段会进侧栏标题（2026-11-27 评审 P2，与 chat.rs
+          // auto_title_source 消费 title_text 同语义）。题名源解析同时剥掉
+          // 权威转写末尾的附件 JSON 行（载荷以其结尾会让逐字节互逆失败），
+          // 并带回首附件名：正文为空（纯附件/仅引用+附件）时标题取首附件名，
+          // 与 chat.rs 的 fallback 同语义（2026-11-27 评审 P2）。识别为场景
+          // 包装但解不开（旧版本文案、无场景提示）时本条不参与命名并停止
+          // 搜索——保留原标题，分隔线与指引残段不得存成标题。
+          let titleAttachmentName = "";
+          const sceneTitleParser = window.__PINVOU_SCENE_PAYLOAD__ && window.__PINVOU_SCENE_PAYLOAD__.sceneTitleSource;
+          if (sceneTitleParser) {
+            const sceneTitle = sceneTitleParser(titleText);
+            if (!sceneTitle) { titleText = ""; return true; }
+            titleAttachmentName = sceneTitle.attachmentNames[0] || "";
+            titleText = sceneTitle.text;
+          }
+          const splitMessage = window.__PINVOU_SESSION_MESSAGE__ && window.__PINVOU_SESSION_MESSAGE__.splitSessionMessageBlock;
+          if (splitMessage) titleText = splitMessage(titleText).text.trim();
+          const splitMention = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock;
+          if (splitMention) titleText = splitMention(titleText).text.trim();
+          if (!titleText && titleAttachmentName) titleText = titleAttachmentName;
+          return !!titleText;
+        });
+        if (titleText) {
+          const newTitle = titleText.slice(0, 20);
+          // 自动落笔走条件写（2026-11-27 评审 P2）：以最近读到的持久标题为期望值
+          // 做 CAS——列表刷新失败时退回资格检查时的快照名（2026-11-28 评审 P2：
+          // meta.title 可能已被等待窗口内的手工改名原地更新，不得作为期望值），
+          // 读取与落笔之间落下的手工改名/另一端题名不会被无条件覆盖；CAS 失败
+          // 即放弃本次写入并收养持久真值。
+          const landed = await invoke("rename_session", {
+            id: sid,
+            title: newTitle,
+            expectedTitle: persistedTitle == null ? cachedTitle : persistedTitle,
+          });
+          if (landed === false) {
+            delete personaPlaceholderTitles[sid];
+            try {
+              await refreshHistoryList();
+              const fresh = (state.sessions || []).find(function (s) { return s.id === sid; });
+              if (fresh) meta.title = fresh.title;
+            } catch { /* no-op by design; see surrounding context */ }
+          } else {
+            meta.title = newTitle;
+            delete personaPlaceholderTitles[sid]; // 已被对话内容命名,卸下占位标记
+          }
+        }
+      }
+    } catch (e) { console.warn("persist failed", e); }
+  }
 
 // 权威 reconcile 成功后的工作集落盘 + buffer 终态复位在 shared base（web 车道同段逐字一致）
 function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriMain().commitReconciledWorkingSet(sid, buf, saved); }
@@ -1400,7 +1616,6 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
   }
 
   // ── Pub/Sub ──────────────────────────────────────────────────────
-  // let (not const): unsubscribe removes a subscriber by replacing the whole array.
   let subscribers = [];
   // FE14 wave 5：切片字段注册表统一在 shared/bridge-shared-helpers.js（两 lane 一份）；
   // 与 main.jsx 的 APP_BRIDGE_STATE_DOMAINS 的同步由 tests/bridge_state_domains.test.mjs 锁定。
@@ -1411,7 +1626,7 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
     const slice = {};
     for (let i = 0; i < fields.length; i++) slice[fields[i]] = state[fields[i]];
     if (typeof structuredClone === "function") {
-      try { return structuredClone(slice); } catch { /* silent JSON fallback */ } // safari14-ok: typeof-guarded with JSON fallback
+      try { return structuredClone(slice); } catch { /* no-op by design; see surrounding context */ } // safari14-ok: typeof-guarded with JSON fallback
     }
     return JSON.parse(JSON.stringify(slice));
   }
@@ -1429,19 +1644,24 @@ function commitReconciledWorkingSet(sid, buf, saved) { return pinvouSharedtauriM
   // between snapshots while an in-place streaming item mutation still produces
   // a stable new item for subscribers. get/getMany retain their deep-copy API.
 function subscriptionStateValue(value, previous, ancestors) { return pinvouSharedtauriMain().subscriptionStateValue(value, previous, ancestors); }
-  let subscriptionSliceRevision = 0;
+
+  // Slice caches are invalidated by the single publication revision: #727
+  // replaced per-domain precise publication with one host-snapshot publish
+  // per notify, so every domain advances together.
   const subscriptionSliceCache = Object.create(null);
+  let subscriptionSliceRevision = 0;
   function subscriptionStateSlice(domain) {
     const fields = STATE_SLICE_FIELDS[domain];
     if (!fields) throw new Error("Unknown Tauri bridge state slice: " + domain);
     const cached = subscriptionSliceCache[domain];
-    if (cached && cached.revision === subscriptionSliceRevision) return cached.snapshot;
+    const revision = subscriptionSliceRevision;
+    if (cached && cached.revision === revision) return cached.snapshot;
     const current = {};
     for (let i = 0; i < fields.length; i++) {
       current[fields[i]] = state[fields[i]];
     }
     const snapshot = subscriptionStateValue(current, cached && cached.snapshot);
-    subscriptionSliceCache[domain] = { revision: subscriptionSliceRevision, snapshot };
+    subscriptionSliceCache[domain] = { revision, snapshot };
     return snapshot;
   }
   // Multi-domain reads go through the same per-domain slice cache as
@@ -1519,19 +1739,16 @@ function subscriptionStateValue(value, previous, ancestors) { return pinvouShare
   }
   function subscribeStateSlices(domains, fn) {
     subscriptionStateSlices(domains);
-    // Re-read every domain slice on each round: subscriptionStateValue's
-    // structural comparison guarantees slice identity (same content <=> same
-    // reference), so the combined object only needs rebuilding when one of the
-    // subscribed slices changes identity. Publications for unrelated domains
-    // reuse the previous combined object so React's Object.is check skips the
-    // render; the callback still fires on every notification, matching the
-    // single-domain subscription contract. Mirrors the web domain adapter's
-    // stablePick semantics.
-    let lastSlices = [];
+    // 每轮都重新取各域切片:切片身份由 subscriptionStateValue 的结构化
+    // 比较保证(内容不变 ⟺ 引用不变),因此组合对象只在任一订阅域切片
+    // 身份变化时才需要重建。无关域的 publication 复用上次组合对象,让
+    // React 借 Object.is 跳过无关渲染;回调仍每轮通知都触发,与单域订
+    // 阅的契约一致。与 web 端 domain-adapter 的 stablePick 语义互为镜像。
+    let lastSlices = Array.from({ length: domains.length });
     let lastResult = null;
     return subscribe(function () {
       let changed = !lastResult;
-      const slices = [];
+      const slices = Array.from({ length: domains.length });
       for (let i = 0; i < domains.length; i++) {
         slices[i] = subscriptionStateSlice(domains[i]);
         if (slices[i] !== lastSlices[i]) changed = true;
@@ -1587,15 +1804,45 @@ function toolResultDisplayContent(content) { return pinvouSharedtauriMain().tool
   // careful hook 拦截结果(shell.rs BLOCKED 固定格式)→ 反解出 careful_blocked 卡所需 metadata。
   // metadata 不进持久化 messages,session 重载只能从 tool_result 文本识别,否则 🛑 红卡重启即丢。
 
+  function isInternalUserMessage(blocks) {
+    return window.PinvouBridgeMessages.isInternalUserMessage(blocks);
+  }
+
   function isInternalRuntimeEnvelopeText(value) {
     return window.PinvouBridgeMessages.isInternalRuntimeUserMessage(value);
+  }
+
+  function isKnownInternalMetadataBlock(value) {
+    return window.PinvouBridgeMessages.isKnownInternalMetadataBlock(value);
   }
 
   // Engine 的运行时恢复提示为了兼容模型协议会以 role=user 持久化，但它不是用户输入。
   // 子智能体完成交接同理：结果必须留在父模型上下文，但不能冒充用户消息上屏。
   // 原始 blocks 必须保留给模型续聊；展示层只隐藏该内部消息，避免伪装成用户气泡/新 Turn。
   // 定时会话还会过滤送模 envelope，只投影真实任务正文。
-  function userMessageDisplayText(blocks, hideInternalEnvelope) { return pinvouSharedtauriMain().userMessageDisplayText(blocks, hideInternalEnvelope); }
+  // T4b 保留 lane 本体（不壳化）：官方版以 isInternalUserMessage(blocks) +
+  // isKnownInternalMetadataBlock（bridge-messages F 谓词）判定并就地过滤元数据块，
+  // helpers/upstream 版走 isInternalRuntimeUserMessage/provenance 且不滤
+  // isKnownInternalMetadataBlock——桥消息 F 面（t4-ledger），上游采纳前不回退。
+  function userMessageDisplayText(blocks, hideInternalEnvelope) {
+    let textParts = (Array.isArray(blocks) ? blocks : [])
+      .filter(function (block) { return block && block.type === "text"; })
+      .map(function (block) { return String(block.text || ""); });
+    if (isInternalUserMessage(blocks)) return "";
+    textParts = textParts.filter(function (text) { return !isKnownInternalMetadataBlock(text); });
+    if (!hideInternalEnvelope) return textParts.join("");
+
+    return textParts.filter(function (text) {
+      const trimmed = text.trim();
+      return !(
+        (trimmed.indexOf("<turn_meta>") === 0 && trimmed.endsWith("</turn_meta>")) ||
+        trimmed === "<turn_meta_unchanged />"
+      );
+    }).map(function (text) {
+      return text.replace(/^\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*/, "");
+    }).join("");
+  }
+
 
   // ── Rerender from messages (session restore) ─────────────────────
   // opts.keepLiveToolMeta: passed when hydrating a live session
@@ -1642,7 +1889,7 @@ function emitPersonaAt(atOrAfter, isTail) { return pinvouSharedtauriMainN99856()
         const buffer = getBuffer(state.activeSessionId);
         if (buffer) buffer.runtimeContextUpdatesPending = count;
       },
-      carefulBlockedItem: function (c, tm, blockedMd) {
+      carefulBlockedItem: function (_c, tm, blockedMd) {
         return { type: "careful_blocked", args: tm.args, metadata: blockedMd, time: "" };
       },
       // Delete after backfill: the meta serves exactly this one
@@ -1686,7 +1933,6 @@ function emitPersonaAt(atOrAfter, isTail) { return pinvouSharedtauriMainN99856()
       },
     }, opts);
   }
-
   const terminalFeature = installBridgeFeature("terminal", { state, notify, invoke, bt, runSyncOnSession, addChatItem });
   const updateToolItem = terminalFeature.updateToolItem;
   const isShellExecutionTool = terminalFeature.isShellExecutionTool;
@@ -1709,31 +1955,42 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     try {
       await invoke("cancel_shell_task", { sessionId, taskId });
     } finally {
+      // 取消成功与否都要拉一次 shell 轮询：后台任务的轮询循环可能已因预算
+      // 耗尽而停摆，shell 管理器不发事件，没有这次主动 poll 卡片会一直停在
+      // "运行中"（web 双子保持同一形态）。
       scheduleShellPoll(sessionId, true);
     }
   }
 
   const chatEventsFeature = installBridgeFeature("chat-events", {
+    onSessionDeleted,
     state, listen, invoke, turnUsageDirty,
     sessionStates, renderMarkdown, bt,
     notify, onSessionEvent, runSyncOnSession,
     // Live suppression probe for scheduleStreamNotify: inside a background
     // working set the immediate first-delta notify is suppressed, so the
     // stream scheduler must fall through to its bounded frame instead.
-    isNotifySuppressed: function () { return suppressNotify; },
+    // r12 P2-2：谓词必须与 notify() 的真实短路条件一致（suppressNotify ||
+    // startupNotificationBatching）——启动批处理窗内 notify 不发布。
+    // r13 P2-2 更正：合并帧 publish() 腿的盖章也按发射时刻本谓词分流
+    // （抑制→markThrottled / 否则→markDispatched），不是「批处理结束后
+    // 随首次真实发布落章」——窗内每个周期的 publish 腿在 immediateNotify
+    // 丢弃后自行分流，与直发臂同构。
+    isNotifySuppressed: function () { return suppressNotify || startupNotificationBatching; },
     recordAuthoritySyncDiagnostic,
     authoritySyncBufferSnapshot,
     // 与历史重载路径共用同一信封判定（userMessageDisplayText 的 isInternalRuntimeEnvelopeText），
     // 避免 live/restore 两处守卫实现漂移。
     isInternalRuntimeUserMessage: isInternalRuntimeEnvelopeText,
     applyAuthoritativeModeState,
-    autoCreateScheduledTaskDraft: function (...args) { return autoCreateScheduledTaskDraft(...args); },
     addChatItem, addSystemItem,
     addAuthoritySyncNotice, timeStr,
     toolCallAlreadyStarted,
     toolCallAlreadyFinished,
     hasChatItemForTool,
     flushPendingTextBlock,
+    // 壳化（#701 T0-c）：chat-events 域流式通知簇委托 helpers 后的共享依赖。
+    autoCreateScheduledTaskDraft: function (...args) { return autoCreateScheduledTaskDraft(...args); },
     flushAssistantMessageToHistory,
     resetPendingAssistant, flushQueued,
     isBusyFor, doSendFor,
@@ -1830,10 +2087,8 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   // Dedicated global-shortcut command (update_settings is never used);
   // Rust exclusively owns persistence and registration.
   const setGlobalShortcutConfig = settingsFeature.setGlobalShortcutConfig;
-  // Builtin feature switches (contract hook point): desktop Rust command
-  // channel only — the web lane has no such backend.
-  const listBuiltinFeatures = settingsFeature.listBuiltinFeatures;
   const setBuiltinFeatureEnabled = settingsFeature.setBuiltinFeatureEnabled;
+  const listBuiltinFeatures = settingsFeature.listBuiltinFeatures;
 
   const interactionFeature = installBridgeFeature("interaction", {
     state, invoke, notify, bt,
@@ -1853,9 +2108,9 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     reconcileRemoteTurn,
     isBusyFor,
     markRemoteTurn,
-    userMessageDisplayText,
     recordAuthoritySyncDiagnostic,
     authoritySyncBufferSnapshot,
+    userMessageDisplayText,
     get currentStreamText() { return currentStreamText; },
     set currentStreamText(value) { currentStreamText = value; },
     get currentStreamId() { return currentStreamId; },
@@ -1877,6 +2132,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   const discardPlan = interactionFeature.discardPlan;
   const exitPlanToYolo = interactionFeature.exitPlanToYolo;
   const setPlanModeNext = interactionFeature.setPlanModeNext;
+  const setDraftMode = interactionFeature.setDraftMode;
   const setModeLane = interactionFeature.setModeLane;
   const refreshModeDefaults = interactionFeature.refreshModeDefaults;
   const getCodePermissionPrefs = interactionFeature.getCodePermissionPrefs;
@@ -1887,8 +2143,9 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   const submitUserInput = interactionFeature.submitUserInput;
   const cancelUserInput = interactionFeature.cancelUserInput;
   const editLastTurn = interactionFeature.editLastTurn;
+  const compactNow = interactionFeature.compactNow;
 
-  const memoryFeature = installBridgeFeature("memory", { state, notify, invoke, bt, addSystemItem, runSyncOnSession, patchItemById, patchItemByIdFor, runOnSession, addChatItem, timeStr, get itemIdSeq() { return itemIdSeq; }, set itemIdSeq(value) { itemIdSeq = value; } });
+  const memoryFeature = installBridgeFeature("memory", { state, notify, invoke, bt, addSystemItem, runSyncOnSession, patchItemById, patchItemByIdFor, runOnSession, addChatItem, timeStr , get itemIdSeq() { return itemIdSeq; }, set itemIdSeq(value) { itemIdSeq = value; } });
   const handleMemoryWrite = memoryFeature.handleMemoryWrite;
   const loadMemoryOverview = memoryFeature.loadMemoryOverview;
   const saveMemoryProfilePatch = memoryFeature.saveMemoryProfilePatch;
@@ -1923,7 +2180,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   const resolveConversationAttachment = artifactsFeature.resolveConversationAttachment;
   const openConversationAttachment = artifactsFeature.openConversationAttachment;
   const revealConversationAttachment = artifactsFeature.revealConversationAttachment;
-  const personasFeature = installBridgeFeature("personas", { state, sessionStates, notify, invoke, listen, bt, isDefaultChatTitle, addSystemItem, addChatItem, timeStr, ensureSession, runOnSession, personaPlaceholderTitles, get itemIdSeq() { return itemIdSeq; }, set itemIdSeq(value) { itemIdSeq = value; } });
+  const personasFeature = installBridgeFeature("personas", { state, sessionStates, notify, invoke, listen, bt, isDefaultChatTitle, addSystemItem, addChatItem, timeStr, ensureSession, runOnSession, personaPlaceholderTitles , get itemIdSeq() { return itemIdSeq; }, set itemIdSeq(value) { itemIdSeq = value; } });
   const loadPersonas = personasFeature.loadPersonas;
   const getPersonas = personasFeature.getPersonas;
   const createPersona = personasFeature.createPersona;
@@ -1979,6 +2236,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   const clearVoiceInput = voiceFeature.clearVoiceInput;
   const setVoiceShortcutEnabled = voiceFeature.setVoiceShortcutEnabled;
   const syncVoiceShortcutRecording = voiceFeature.syncVoiceShortcutRecording;
+  const abandonVoiceResult = voiceFeature.abandonVoiceResult;
   const appendVoiceText = voiceFeature.appendVoiceText;
   const knowledgeModelFeature = installBridgeFeature("knowledge-model", { state, notify, invoke, listen });
   const downloadKbModel = knowledgeModelFeature.downloadKbModel;
@@ -2007,17 +2265,15 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     if (!selected) return [];
     return Array.isArray(selected) ? selected : [selected];
   }
-  // Shared system directory-picker scaffold for pickFolders /
-  // sessions.pickDraftWorkspace: returns null when the dialog is unavailable
-  // or the user cancels, otherwise the normalized array of selected paths.
-  async function pickDirectory(options) {
-    if (!dialogOpen) return null;
-    const selected = await dialogOpen(options);
-    if (!selected) return null;
-    return Array.isArray(selected) ? selected : [selected];
-  }
+  // Every directory channel below owns its own dialog options (multiplicity +
+  // channel-matching title) and its own return shape, so there is no shared
+  // scaffold to hoist: pickFolders is the knowledge-base multi-select that
+  // normalizes to an array, the single-select channels return one path or null.
   async function pickFolders() {
-    return (await pickDirectory({ directory: true, multiple: true, title: bt("kbPickFolderTitle") })) || [];
+    if (!dialogOpen) return [];
+    const selected = await dialogOpen({ directory: true, multiple: true, title: bt("kbPickFolderTitle") });
+    if (!selected) return [];
+    return Array.isArray(selected) ? selected : [selected];
   }
   // Dedicated picker for directory rebind (broken-link repair): single
   // selection with a title that matches the rebind semantics — it used to
@@ -2056,7 +2312,8 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     return Array.isArray(selected) ? selected : [selected];
   }
   // ── Init ─────────────────────────────────────────────────────────
-  async function init() {
+  async function init(options) {
+    if (options && options.uiDictionary) uiDictionary = options.uiDictionary;
     if (initPromise) return initPromise;
     initPromise = (async function () {
     startupMark("bridge:init_start");
@@ -2100,8 +2357,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       startupMark("bridge:draft_entered");
     }
     if (needsSessionRuntime) {
-      // The per-lane global defaults (work/code) are the source of truth
-      // for the draft-state mode chip; fetched at startup.
+      // lane 全局默认（work/code）是草稿态 mode chip 的事实源，启动即拉取。
       startupAwait("bridge:refresh_mode_defaults", refreshModeDefaults);
     }
     if (!isDetachedWindow || detachedWindowKind === "session" || detachedWindowKind === "cardpool") {
@@ -2123,12 +2379,10 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     } finally {
       startupNotificationBatching = false;
     }
-    // Publish the coherent startup snapshot outside the finally: notify()
-    // rethrows subscriber-callback errors, and a throw from inside a finally
-    // would replace the in-flight init error. The failure path still gets its
-    // publish, but only the real init error propagates; on the success path a
-    // publish failure fails init exactly as before. This sync section cannot
-    // interleave with other notifies between the flag reset and the publish.
+    // 连贯快照在 finally 之外发布:notify() 会原样上抛订阅者回调的异常,
+    // 而 finally 内抛出的异常会顶替进行中的 init 错误。失败路径照常发布,
+    // 但只让真正的 init 错误向外传播;成功路径上发布失败仍按原样使 init
+    // 失败。此段同步执行,标志复位与发布之间不会插入其他通知。
     try {
       notify();
     } catch (notifyError) {
@@ -2140,6 +2394,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     })();
     return initPromise;
   }
+
 
   // ── Expose API ───────────────────────────────────────────────────
   window.TauriBridge = {
@@ -2153,6 +2408,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     },
     platform: {
       refreshConnectorAuthGates,
+      loadPlatformCapabilities,
     },
     chat: {
       sendMessage,
@@ -2165,6 +2421,8 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       removeQueued,
       prioritizeQueued,
       editQueued,
+      steer,
+      interruptAndSend,
       interruptAndSendQueued,
       cancelGeneration,
       cancelShellTask,
@@ -2182,14 +2440,14 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       closeVoiceAsrSetup,
       cancelVoiceInput,
       clearVoiceInput,
-      abandonVoiceResult: voiceFeature.abandonVoiceResult,
+      setVoiceShortcutEnabled,
+      syncVoiceShortcutRecording,
+      abandonVoiceResult,
       getVoiceOperationId: voiceFeature.getVoiceOperationId,
+      hasVoiceSubmissionPending: voiceFeature.hasVoiceSubmissionPending,
       beginVoiceSubmission: voiceFeature.beginVoiceSubmission,
       completeVoiceSubmission: voiceFeature.completeVoiceSubmission,
       dismissVoiceInput: voiceFeature.dismissVoiceInput,
-      hasVoiceSubmissionPending: voiceFeature.hasVoiceSubmissionPending,
-      setVoiceShortcutEnabled,
-      syncVoiceShortcutRecording,
       appendVoiceText,
     },
     knowledge: {
@@ -2224,6 +2482,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     },
     sessions: {
       createNewSession,
+      materializeSession,
       switchToSession,
       deleteSession,
       renameSession,
@@ -2279,7 +2538,9 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       listBuiltinFeatures,
       setBuiltinFeatureEnabled,
     },
-    feedback: { submitFeedback },
+    feedback: {
+      submitFeedback,
+    },
     vllm: {
       discoverLocalVllm,
     },
@@ -2298,18 +2559,18 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       probeLocalServerKind,
     },
     interaction: { toggleSuperPerm,
-      // Authoritative modeState read (exposed after review P1: main.jsx
-      // pulls a fresh value when switching back from the code page to work,
-      // so ChatView does not mount with a stale modeState)
+      // modeState 权威读取（评审 P1 后纳入公开面：main.jsx 从 code 页切回
+      // 工作/设计时拉一次实测值，避免 ChatView 挂载后显示旧 modeState）
     syncModeState,
       // Plan/YOLO
     acceptPlan,
     discardPlan,
     exitPlanToYolo,
     setPlanModeNext,
+    setDraftMode,
     setModeLane,
-      // One-shot YOLO confirmation gate for bound-workspace sessions (same
-      // source of truth as the code mode)
+    refreshModeDefaults,
+      // One-shot YOLO confirmation gate for bound-workspace sessions.
     getCodePermissionPrefs,
     confirmCodeYolo,
     setMultiAgentMode,
@@ -2324,12 +2585,14 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     dismissPinvouReview,
     // 编辑/压缩
     editLastTurn,
+    compactNow,
     },
     rendering: { renderMarkdown },
     remoteControl: {
       startRemoteControl,
       stopRemoteControl,
       refreshRemoteControlQr,
+      refreshRemoteControlStatus,
       revokeRemoteHostWorkspace,
     },
     artifacts: {

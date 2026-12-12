@@ -157,27 +157,13 @@ fn linux_session_allows_global_shortcuts(env: &dyn Fn(&str) -> Option<String>) -
 /// only available-resolution where a registration can be partially dead
 /// (X11 grabs fire only while an X11 window has focus). Pure, so tests can
 /// pin it.
-fn global_shortcut_session_is_ambiguous(env: &dyn Fn(&str) -> Option<String>, os: &str) -> bool {
+pub(crate) fn global_shortcut_session_is_ambiguous(
+    env: &dyn Fn(&str) -> Option<String>,
+    os: &str,
+) -> bool {
     os == "linux"
         && global_shortcuts_available_with(env, os)
         && session_env(env, "WAYLAND_DISPLAY").is_some()
-}
-
-/// Warn once when the session resolves available-but-degraded (X11 session
-/// type with a Wayland socket: grabs fire only while an X11 window has
-/// focus). Called from `lib.rs` setup AFTER the log plugin attaches — the
-/// first `current()` call happens during builder construction, before any
-/// logger exists, so warning there would burn the once-guard into the void.
-pub(crate) fn warn_if_global_shortcut_session_is_ambiguous() {
-    static AMBIGUOUS_SESSION_WARNED: std::sync::Once = std::sync::Once::new();
-    if global_shortcut_session_is_ambiguous(&|key| std::env::var(key).ok(), std::env::consts::OS) {
-        AMBIGUOUS_SESSION_WARNED.call_once(|| {
-            log::warn!(
-                "XDG_SESSION_TYPE=x11 with WAYLAND_DISPLAY set: global shortcuts will \
-                 only fire while an X11 window has focus"
-            );
-        });
-    }
 }
 
 pub(crate) const fn is_windows() -> bool {

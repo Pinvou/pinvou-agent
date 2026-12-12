@@ -827,7 +827,11 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     if !url_in_external_allowlist(&url) {
         return Err(format!("URL not in allowlist: {url}"));
     }
-    crate::platform::os::open_target(&url, "外部链接")
+    // open_target 在 Windows 上同步跑 ShellExecuteW，且要求 CoInitializeEx /
+    // CoUninitialize 与调用同线程配对 → 必须离开 tokio worker 线程。
+    tokio::task::spawn_blocking(move || crate::platform::os::open_target(&url, "外部链接"))
+        .await
+        .map_err(|error| format!("打开外部链接任务失败: {error}"))?
 }
 
 /// 打开用户亲自点击的 ACP / 产物 HTTP(S) 外链。
@@ -835,6 +839,7 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
 #[tauri::command]
 pub fn open_user_external_url(url: String) -> Result<(), String> {
     let parsed = user_external_url(&url).ok_or_else(|| "invalid_user_external_url".to_string())?;
+    // 同步命令由 Tauri 派发到主线程，主线程自带消息泵，可直接同步派发。
     crate::platform::os::open_target(parsed.as_str(), "用户点击的外部链接")
 }
 
@@ -946,7 +951,10 @@ pub async fn open_in_system(
     if crate::platform::os::libreoffice_open_fallback_needed(&p) {
         return open_with_libreoffice(&p);
     }
-    crate::platform::os::open_target(crate::platform::os::external_application_path(&p), "产物")
+    let target = crate::platform::os::external_application_path(&p);
+    tokio::task::spawn_blocking(move || crate::platform::os::open_target(target, "产物"))
+        .await
+        .map_err(|error| format!("打开产物任务失败: {error}"))?
 }
 
 /// 用文件管理器打开**所在目录**（不是文件本身）。
@@ -961,10 +969,10 @@ pub async fn open_containing_folder(
     let dir = p
         .parent()
         .ok_or_else(|| format!("no parent dir for {}", p.display()))?;
-    crate::platform::os::open_target(
-        crate::platform::os::external_application_path(dir),
-        "产物所在目录",
-    )
+    let target = crate::platform::os::external_application_path(dir);
+    tokio::task::spawn_blocking(move || crate::platform::os::open_target(target, "产物所在目录"))
+        .await
+        .map_err(|error| format!("打开产物所在目录任务失败: {error}"))?
 }
 
 /// 在文件管理器里定位 session 文件夹。对标 WorkBuddy:打开所有任务文件夹的上级目录,
@@ -987,10 +995,12 @@ pub async fn reveal_session_folder(
             .map_err(|e| format!("reveal_session_folder({session_id}): {e:#}"))?;
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("create scheduled task workspace {}: {e}", dir.display()))?;
-        return crate::platform::os::open_target(
-            crate::platform::os::external_application_path(&dir),
-            "定时任务工作区",
-        );
+        let target = crate::platform::os::external_application_path(&dir);
+        return tokio::task::spawn_blocking(move || {
+            crate::platform::os::open_target(target, "定时任务工作区")
+        })
+        .await
+        .map_err(|error| format!("打开定时任务工作区任务失败: {error}"))?;
     }
     let dir = crate::platform::paths::sessions_root().join(&session_id);
     if !dir.is_dir() {
@@ -1009,10 +1019,10 @@ pub async fn open_scheduled_task_folder(automation_id: String) -> Result<(), Str
     let dir = crate::platform::paths::scheduled_task_workspace_dir(&automation_id);
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("create scheduled task workspace {}: {e}", dir.display()))?;
-    crate::platform::os::open_target(
-        crate::platform::os::external_application_path(&dir),
-        "定时任务工作区",
-    )
+    let target = crate::platform::os::external_application_path(&dir);
+    tokio::task::spawn_blocking(move || crate::platform::os::open_target(target, "定时任务工作区"))
+        .await
+        .map_err(|error| format!("打开定时任务工作区任务失败: {error}"))?
 }
 
 /// 在 Tauri 新窗口里加载 HTML 产物。绕过 snap 浏览器对 `~/.xxx/` 隐藏目录的沙箱限制。
@@ -1032,10 +1042,12 @@ pub async fn open_artifact_window(
         return Err(format!("not a file: {}", p.display()));
     }
     if crate::platform::os::system_default_open_supported(&p) {
-        return crate::platform::os::open_target(
-            crate::platform::os::external_application_path(&p),
-            "产物",
-        );
+        let target = crate::platform::os::external_application_path(&p);
+        return tokio::task::spawn_blocking(move || {
+            crate::platform::os::open_target(target, "产物")
+        })
+        .await
+        .map_err(|error| format!("打开产物任务失败: {error}"))?;
     }
     if crate::platform::os::libreoffice_open_fallback_needed(&p) {
         return open_with_libreoffice(&p);

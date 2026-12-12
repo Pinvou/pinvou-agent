@@ -24,6 +24,7 @@ use deepseek_tui::session_manager::{
 use parking_lot::{Mutex, RwLock};
 
 use crate::platform::paths;
+use crate::platform::prefs::ModelSelectionRef;
 
 use super::scheduled::ChatEngineState;
 use super::transcript::{looks_like_truncating_overwrite, transcript_revision};
@@ -202,7 +203,11 @@ impl SessionStore {
     }
 
     fn boot_inner(recover_interrupted_tools: bool) -> Result<Self> {
-        Self::boot_inner_with(paths::scheduled_tasks_root(), recover_interrupted_tools)
+        Self::boot_inner_with(
+            paths::scheduled_tasks_root(),
+            recover_interrupted_tools,
+            false,
+        )
     }
 
     /// Test-only boot over an isolated root; production boot paths are
@@ -217,13 +222,16 @@ impl SessionStore {
     }
 
     /// Test-only boot over an isolated scheduled root (all callers are
-    /// `cfg(test)`). Mirrors [`Self::boot_for_process_startup`] by converging
-    /// the legacy binding table explicitly after the shared boot sequence.
+    /// `cfg(test)`). NOTE the deliberate divergence from
+    /// [`Self::boot_for_process_startup`]: the test path converges the
+    /// legacy binding table inside `boot_inner_with` (before retention);
+    /// the production path runs retention inside the shared boot and only
+    /// migrates after it returns (self-healing — the migration skips ids
+    /// whose record is gone and keeps the legacy file). The round-7 "this
+    /// mirrors production" claim was wrong about the production side.
     #[cfg(test)]
     pub(crate) fn boot_with_scheduled_root(scheduled_root: PathBuf) -> Result<Self> {
-        let store = Self::boot_inner_with(scheduled_root, false)?;
-        store.migrate_legacy_session_workspaces();
-        Ok(store)
+        Self::boot_inner_with(scheduled_root, false, true)
     }
 
     /// Shared boot sequence: open the store over the ordinary sessions root
@@ -231,14 +239,18 @@ impl SessionStore {
     /// optionally after repairing interrupted tool histories — enforce
     /// retention and purge scheduled side maps.
     ///
-    /// The legacy binding-table migration is NOT part of this sequence: it is
-    /// the "next boot" half of the rebind crash-window contract (the legacy
-    /// table is rewritten before the sidecars move, so a boot heals forward —
-    /// review #464 round-6 finding 5) and is owned by the explicit boot
-    /// callers ([`Self::boot_for_process_startup`], and the test-only
-    /// [`Self::boot_with_scheduled_root`]). Plain [`Self::boot`] must not
-    /// repeat the migration.
-    fn boot_inner_with(scheduled_root: PathBuf, recover_interrupted_tools: bool) -> Result<Self> {
+    /// `migrate_legacy` converges the intermediate legacy global binding table
+    /// before any consumer reads a binding: this is the "next boot" half of
+    /// the rebind crash-window contract (the legacy table is rewritten before
+    /// the sidecars move, so a boot heals forward — review #464 round-6
+    /// finding 5). Only boot paths that may run before the startup migration
+    /// in [`Self::boot_for_process_startup`] set it; plain [`Self::boot`]
+    /// must not repeat the migration.
+    fn boot_inner_with(
+        scheduled_root: PathBuf,
+        recover_interrupted_tools: bool,
+        migrate_legacy: bool,
+    ) -> Result<Self> {
         let store = Self::from_paths(
             paths::sessions_root(),
             paths::scheduled_run_profiles_path(),
@@ -253,10 +265,14 @@ impl SessionStore {
         store.load_pinned_sessions();
         store.load_hidden_sessions();
         store.load_session_mode_states();
-        // Legacy of the pre-redesign aux mapping (round-30 B8): the main→aux
-        // association is now derived from the id itself (`aux-{parent_id}`),
-        // so the sidecar is dead state — remove it instead of leaving it
-        // behind forever. Best-effort; a leftover file is inert either way.
+        // Converge the intermediate legacy global binding table before any
+        // consumer reads a binding: this is the "next boot" half of the rebind
+        // crash-window contract (the legacy table is rewritten before the
+        // sidecars move, so a boot heals forward — review #464 round-6
+        // finding 5).
+        if migrate_legacy {
+            store.migrate_legacy_session_workspaces();
+        }
         store.remove_legacy_aux_sessions_sidecar();
         {
             let _mutation = store.scheduled_mutation.lock();
@@ -462,6 +478,17 @@ impl SessionStore {
     }
 
     pub fn load(&self, id: &str) -> Result<SavedSession> {
+        self.load_with_context(id)
+    }
+
+    /// Engine replacement must observe every already-admitted writer from
+    /// the retired incarnation, including its commit notification.
+    pub(crate) fn load_for_engine_spawn(&self, id: &str) -> Result<SavedSession> {
+        let _mutation = self.scheduled_mutation.lock();
+        self.load(id)
+    }
+
+    fn load_with_context(&self, id: &str) -> Result<SavedSession> {
         let session = self
             .manager
             .load_session_snapshot(id)
@@ -486,13 +513,6 @@ impl SessionStore {
             );
         }
         Ok(session)
-    }
-
-    /// Engine replacement must observe every already-admitted writer from
-    /// the retired incarnation, including its commit notification.
-    pub(crate) fn load_for_engine_spawn(&self, id: &str) -> Result<SavedSession> {
-        let _mutation = self.scheduled_mutation.lock();
-        self.load(id)
     }
 
     /// Pack one session into a full-fidelity `.tar.xz` archive, reusing the
@@ -591,6 +611,8 @@ impl SessionStore {
     /// for the store's own create/recovery paths.
     pub(crate) fn save(&self, session: &SavedSession) -> Result<PathBuf> {
         let _mutation = self.scheduled_mutation.lock();
+        // 两分支曾按 scheduled/chat 分流（闭源侧事件串不同）；本树两条腿的
+        // 实际行为完全一致，收敛为单一调用（round-9 审）。
         self.persist_then_reconcile(session, "session save")
     }
 
@@ -861,10 +883,77 @@ impl SessionStore {
         }
     }
 
+    /// Cheap durable message count for the send-path anchor (round-7 review
+    /// P-1): deserializes only the metadata projection of the record — serde
+    /// skips the messages array without building `Message` values, so a
+    /// multi-megabyte transcript costs a byte scan instead of a full parse.
+    /// Every in-repo writer maintains
+    /// `metadata.message_count == messages.len()` (update_messages, engine
+    /// persist, admitted display, fork, import all set it), so this matches
+    /// what `load` would count. `None` = record absent/unreadable/zero —
+    /// the caller falls back to the full load (a zero count is
+    /// indistinguishable from a legacy record without the field, and the
+    /// full load is trivial for an empty transcript).
+    pub fn durable_message_count(&self, id: &str) -> Option<usize> {
+        if validate_session_id(id).is_err() {
+            return None;
+        }
+        let path = self.manager.sessions_dir().join(format!("{id}.json"));
+        let bytes = std::fs::read(path).ok()?;
+        #[derive(serde::Deserialize)]
+        struct RecordProjection {
+            metadata: RecordMetadataProjection,
+        }
+        #[derive(serde::Deserialize)]
+        struct RecordMetadataProjection {
+            #[serde(default)]
+            message_count: usize,
+        }
+        let projection: RecordProjection = serde_json::from_slice(&bytes).ok()?;
+        let count = projection.metadata.message_count;
+        (count > 0).then_some(count)
+    }
+
+    /// Distinguish "no record on disk" from a real classification failure.
+    /// A missing record makes delete idempotent (see `delete`'s
+    /// NotFound-tolerant contract above); a directory at the record path or
+    /// an inaccessible parent must still fail loudly, so only a clean
+    /// NotFound counts as missing. Scheduled runs carry their own on-disk
+    /// store and are never "missing" here.
+    pub fn session_record_missing(&self, id: &str) -> Result<bool> {
+        validate_session_id(id)?;
+        if self.is_scheduled_session(id)? {
+            return Ok(false);
+        }
+        let path = self.manager.sessions_dir().join(format!("{id}.json"));
+        match std::fs::metadata(&path) {
+            // 只有"干净不存在"才算 missing;目录/悬链占据记录路径时按
+            // 本函数 doc 的承诺如实报错(与 session_kind 的非文件口径
+            // 一致)——下游 delete_session 依赖这个响亮失败,静默判缺失
+            // 会让清理类调用绕过守护。
+            Ok(metadata) if metadata.is_file() => Ok(false),
+            Ok(_) => Err(anyhow::Error::msg(format!(
+                "session record path is not a regular file: {id}"
+            ))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => {
+                Err(anyhow::Error::new(error).context(format!("classify local Session {id}")))
+            }
+        }
+    }
+
     pub fn session_kind(&self, id: &str) -> Result<SessionKind> {
+        validate_session_id(id)?;
         if self.is_scheduled_session(id)? {
             Ok(SessionKind::ScheduledRun)
         } else {
+            let path = self.manager.sessions_dir().join(format!("{id}.json"));
+            if !std::fs::metadata(&path)
+                .with_context(|| format!("classify local Session {id}"))?
+                .is_file()
+            {
+                bail!("local Session record is not a file");
+            }
             Ok(SessionKind::Chat)
         }
     }
@@ -1000,6 +1089,34 @@ impl SessionStore {
         session.metadata.title = title;
         self.persist_then_reconcile(&session, "title update")?;
         Ok(())
+    }
+
+    /// Conditional (compare-and-set) title write: persists `title` only while
+    /// the persisted title still equals `expected_title`, under the same
+    /// mutation lock as [`Self::set_title`]. Returns whether the write landed.
+    /// Auto-titlers (the native default naming and the bridge persist lanes)
+    /// use this so a manual rename from any end that lands between their read
+    /// and their write is never clobbered (2026-11-27 review P2): the check and
+    /// the write share one lock window, unlike the previous
+    /// load-then-check-then-set_title sequence whose default-value look at the
+    /// title sat outside the write lock.
+    pub fn set_title_if_current(
+        &self,
+        id: &str,
+        expected_title: &str,
+        title: String,
+    ) -> Result<bool> {
+        let _mutation = self.scheduled_mutation.lock();
+        let mut session = self
+            .manager
+            .load_session_snapshot(id)
+            .with_context(|| format!("load_session({id}) for conditional title update"))?;
+        if session.metadata.title != expected_title {
+            return Ok(false);
+        }
+        session.metadata.title = title;
+        self.persist_then_reconcile(&session, "conditional title update")?;
+        Ok(true)
     }
 
     /// Metadata write for directory rebind (same load→patch→persist pattern
@@ -1142,6 +1259,16 @@ impl SessionStore {
         model_id: Option<String>,
         workspace: PathBuf,
     ) -> Result<SavedSession> {
+        self.create_new_inheriting_default(model, model_id, workspace, None)
+    }
+
+    pub(crate) fn create_new_inheriting_default(
+        &self,
+        model: String,
+        model_id: Option<String>,
+        workspace: PathBuf,
+        inherited_default_revision: Option<String>,
+    ) -> Result<SavedSession> {
         // Probe→persist is not one atomic step here: `save` re-takes the
         // non-reentrant scheduled_mutation, so the lock cannot simply span
         // both. Two concurrent create_new calls landing on the same clock
@@ -1169,7 +1296,12 @@ impl SessionStore {
         // appears created successfully yet falls back to another model after
         // restart.
         if let Some(mid) = model_id {
-            self.set_session_model_id(&id, Some(mid))?;
+            // 开源侧无账户平台目录默认：`default_model_for_new_session_with_origin`
+            // 的继承出处恒为 None，参数仅维持命令层契约；本地模型一律按
+            // local 引用绑定。
+            let _ = inherited_default_revision;
+            let selection = ModelSelectionRef::local(mid);
+            self.set_session_model_ref(&id, Some(selection))?;
         }
         if let Err(error) = self.save(&session) {
             return Err(self.rollback_created_session(
@@ -1287,8 +1419,8 @@ impl SessionStore {
             }
             Err(_) => {}
         }
-        if let Some(model_id) = self.session_model_override(parent_id) {
-            self.set_session_model_id(&id, Some(model_id))?;
+        if let Some(selection) = self.session_model_ref_override(parent_id) {
+            self.set_session_model_ref(&id, Some(selection))?;
         }
         if let Err(error) = self.save(&session) {
             return Err(self.rollback_created_session(
@@ -1366,16 +1498,11 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Revision-guarded transcript replacement: the write lands only when
-    /// `expected_revision` still matches the durable content, and a
-    /// truncating overwrite is refused outright. Keeps a stale writer from
-    /// clobbering a newer transcript between its read and its write.
-    ///
-    /// Test-only on this repo: the engine-recycle regression tests use it to
-    /// play the replacement engine's turn. Its production callers live in the
-    /// official fork's controller lane, which was intentionally not ported.
+    // 本树仅测试调用（forwarder 的调用点全在 #[cfg(test)]）；生产写入走
+    // update_messages/transcript 主路径。闭源 fork 控制器 lane 的存活面按
+    // 测试门保留（round-9 审）。
     #[cfg(test)]
-    pub(crate) fn compare_and_swap_messages(
+    pub fn compare_and_swap_messages(
         &self,
         id: &str,
         expected_revision: &str,
@@ -1391,7 +1518,11 @@ impl SessionStore {
             .with_context(|| format!("load_session({id}) for transcript CAS"))?;
         let current_revision = transcript_revision(&session.messages)?;
         if current_revision != expected_revision {
-            bail!("session_revision_conflict: session content changed since the expected revision");
+            // 裸错误码,不加人类可读后缀:web 桥按精确文本匹配
+            // WEB_TURN_ERROR_KEYS 映射本地化文案(bridge.js),带后缀的字符串
+            // 会静默脱靶、把原文直接渲染进 en/ja 界面;人读细节走 log。
+            log::warn!("transcript CAS 拒绝过期修订: 会话内容已在远程控制编辑期间发生变化");
+            bail!("session_revision_conflict");
         }
         if looks_like_truncating_overwrite(&session.messages, &messages) {
             bail!(
@@ -1445,7 +1576,19 @@ impl SessionStore {
     /// snapshot alive in an `Arc` for the terminal path without a second deep
     /// copy; the transcript clone into the durable record happens here, once
     /// per persist.
-    ///
+    // 生产面只有 persist_chat_engine_state_with_commit（forwarder.rs）；本
+    // 无 admit 豁免的便捷形仅测试使用（round-9 审），按兄弟分类助手的口径
+    // 挂测试门。
+    #[cfg(test)]
+    pub fn persist_chat_engine_state(
+        &self,
+        id: &str,
+        state: &ChatEngineState,
+    ) -> Result<SavedSession> {
+        self.persist_chat_engine_state_with_commit(id, state, || true, |_| {})?
+            .context("chat engine persistence was retired")
+    }
+
     /// The notification runs in the same blocking transaction as the write.
     /// Aborting its async waiter cannot abandon a durable commit's marker.
     /// `admit` is checked under the mutation gate: queued writers from a
@@ -1586,7 +1729,8 @@ impl SessionStore {
         // three per-language sentinels to the current UI language.
         session.metadata.title = NEW_CHAT_TITLE.to_string();
         if let Some(model_id) = model_id {
-            self.set_session_model_id(&id, Some(model_id))?;
+            let selection = ModelSelectionRef::local(model_id);
+            self.set_session_model_ref(&id, Some(selection))?;
         }
         if let Err(error) = self.save(&session) {
             return Err(self.rollback_created_session(

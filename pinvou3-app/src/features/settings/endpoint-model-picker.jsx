@@ -139,7 +139,6 @@ const EndpointModelPicker = ({ open, onClose, listing, loading, onPick, filterab
   return (
     <div data-testid="endpoint-model-picker" className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 px-4 animate-in fade-in duration-150">
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: click-bubbling stop layer; keyboard events need no bubbling; close button in the modal header */}
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: click-bubbling stop layer */}
       <div data-testid="endpoint-model-picker-dialog" role="dialog" aria-modal="true" aria-labelledby="endpoint-model-picker-title" onClick={e => e.stopPropagation()}
         className={`w-[440px] max-w-[90vw] flex flex-col overflow-hidden rounded-[22px] shadow-2xl max-h-[76vh] bg-white text-[#1C1C1E] dark:bg-[#1C1C1E] dark:text-[#F2F2F7]`}>
         {/* Scroll收敛在内层 min-h-0 容器(与 model-form-scroll 同款,WebKit 兼容见 SettingsView 注释)。 */}

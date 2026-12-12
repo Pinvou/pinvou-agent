@@ -245,7 +245,7 @@ export const dictZh = {
         kbImportProgress: '文件进度', kbCurrentFile: '当前文件：', kbChunkProgress: '分块进度', kbFailedFiles: '失败文件', kbRetryFile: '重试', kbImportErrors: '失败', kbImportDoneWithErrors: '导入完成，部分文件失败',
         kbResumeImportFailed: '继续导入失败', kbCancelImportFailed: '取消导入失败', kbRetryImportFailed: '重试文件失败',
         kbLoadMoreFailedFiles: '加载更多失败文件', kbLoadingFailedFiles: '加载中…', kbLoadFailedFilesFailed: '加载失败文件失败',
-        kbDeleteColl: '删除知识集', kbRemove: '移除', kbCollEmpty: '还没有文档，点「添加文件」加入。', kbNoCollFiles: '知识库里还没有文件', kbAllColls: '全部', kbDelCollConfirm: '确定删除知识集「{n}」？', kbDelCollWarn: '仅移除该知识集的索引（{c} 个文档的解析数据）；你磁盘上的原文件不会被删除。', kbDelete: '删除', kbRemoveDocConfirm: '从知识库移除「{n}」？', kbRemoveDocWarn: '仅删除该文件在知识库中的索引；磁盘上的原文件不受影响。', kbRemoveFailed: '移除失败', 
+        kbDeleteColl: '删除知识集', kbRemove: '移除', kbCollEmpty: '还没有文档，点「添加文件」加入。', kbNoCollFiles: '知识库里还没有文件', kbAllColls: '全部', kbDelCollConfirm: '确定删除知识集「{n}」？', kbDelCollWarn: '仅移除该知识集的索引（{c} 个文档的解析数据）；你磁盘上的原文件不会被删除。', kbDelete: '删除', kbRemoveDocConfirm: '从知识库移除「{n}」？', kbRemoveDocWarn: '仅删除该文件在知识库中的索引；磁盘上的原文件不受影响。', kbRemoveFailed: '移除失败', kbCollSaveFailed: '知识集保存失败', kbCollDeleteFailed: '知识集删除失败',
           kbCollNamePh: '知识集名称', kbCollCatPh: '分类（可选）', kbCancel: '取消', kbCreate: '创建',
         kbEmbedOn: '语义检索已启用', kbEmbedOff: '语义检索未配置 · 全文模式', kbEmbedUnsupported: '当前平台暂不支持本地向量嵌入模型',
         kbEmbedWebTitle: '本地向量嵌入模型需在桌面端安装', kbEmbedWebDesc: '网页端无法下载或部署本地模型；请在配套的桌面应用中完成安装，随后即可在此使用语义检索。',
@@ -336,7 +336,7 @@ export const dictZh = {
           ima:{ title:'腾讯 ima', subtitle:'用 OpenAPI 操作 ima 笔记与知识库', latency:'云端', desc:'接入腾讯 ima OpenAPI Skill，可搜索、读取、创建和追加笔记，也可搜索、浏览知识库并导入网页或内容。凭据只保存在本机。', configTitle:'连接腾讯 ima', configDescription:'凭据只保存在本机，用于启用 IMA OpenAPI Skill。', configDocLabel:'获取 Client ID / API Key', welcomeQueries:['搜索我的 ima 知识库','列出我有哪些 ima 笔记','把这段内容新建为 ima 笔记','在 ima 知识库里查产品方案'] },
           tmeet:{ title:'腾讯会议', subtitle:'以本人身份管理会议、录制、纪要和参会报告', type:'CLI + 官方技能', latency:'云端', desc:'接入腾讯会议官方 CLI 和技能，可创建、查询、修改和取消会议，查询参会报告、录制、转写与智能纪要。连接时会打开授权页扫码登录。', welcomeQueries:['帮我创建一个腾讯会议','查一下我的腾讯会议录制','看看最近会议的智能纪要','查询这场腾讯会议的参会人'] },
         } },
-        uiPet: { waiting:'需要输入', failed:'遇到问题', review:'可以查看', running:'处理中', sendFailed:'发送失败', noMain:'无法连接主窗口', scheduledDone:'定时任务已完成', done:'已完成', reply:'回复', collapseReply:'收起回复', expandReply:'展开回复', collapse:'收起', expand:'展开', replyPlaceholder:'输入回复…', sendReply:'发送回复', back:'回到品悟', ready:n=>`${n}已就绪`, backHint:'点击回到品悟', drag:n=>`点击回到品悟，拖动${n}`, openScheduled:n=>`打开定时任务${n}的本次运行`, closeScheduled:'关闭定时任务完成提醒', openChat:n=>`打开${n}对话`, closeNotice:n=>`关闭${n}提醒`, replyTo:n=>`回复${n}`, expandActivities:n=>`展开 ${n} 条活动`, collapseActivities:'收起活动卡片', expandActivity:'展开活动', collapseActivity:'收起活动', loadFailed:'公仔加载失败', retry:'点击重试', hide:'隐藏公仔' },
+        uiPet: { waiting:'需要输入', failed:'遇到问题', review:'可以查看', running:'处理中', sendFailed:'发送失败', noMain:'无法连接主窗口', scheduledDone:'定时任务已完成', done:'已完成', reply:'回复', collapseReply:'收起回复', expandReply:'展开回复', collapse:'收起', expand:'展开', replyPlaceholder:'输入回复…', sendReply:'发送回复', back:'回到品悟', ready:n=>`${n}已就绪`, backHint:'点击回到品悟', drag:n=>`点击回到品悟，拖动${n}`, openScheduled:n=>`打开定时任务${n}的本次运行`, closeScheduled:'关闭定时任务完成提醒', openChat:n=>`打开${n}对话`, closeNotice:n=>`关闭${n}提醒`, replyTo:n=>`回复${n}`, expandActivities:n=>`展开 ${n} 条活动`, collapseActivities:'收起活动卡片', expandActivity:'展开活动', collapseActivity:'收起活动', loadFailed:'公仔加载失败', retry:'点击重试', hide:'隐藏公仔', resize:'调整公仔大小', resizeTitle:'拖动调整公仔大小' },
         uiWebConnection: { idle:['正在准备远程控制','正在初始化浏览器连接…'], connecting:['正在连接桌面端','连接中断时会自动重试，尚未确认的操作不会重复执行。'], desktop_offline:['桌面端当前离线','保持此页面打开；桌面端恢复运行后会自动续接。'], credentials_missing:['链接不完整','请在桌面端启用远程控制，然后粘贴生成的完整链接。'], denied:['无法访问','链接无效或已被刷新，请从桌面端复制新链接。'], revoked:['访问已停止','桌面端已停止此远程控制链接。'], replaced:['已在另一浏览器接管','同一远程控制链接只保留一个活动浏览器；刷新本页可重新接管。'], incompatible_desktop:['桌面端版本不兼容','当前远程控制功能需要更新的桌面端，请先升级桌面端后再重新打开链接。'], error:['连接异常','远程控制会继续尝试恢复连接。'] },
         uiConversation: conversationZh,
         uiComputerUse: {
@@ -830,7 +830,7 @@ dictZh.uiKnowledge = {
 // features/conversation 追加词条（uiConversation 已存在，合并而非覆盖）
 Object.assign(dictZh.uiConversation, {
   retryReply: '重新生成',
-  forkTurn: '从此轮分叉', forkTurnTip: '以这一轮为终点，创建一个无损的新会话分支', forkFailed: '分叉会话失败', forkSwitchFailed: '分支已保存，但切换到新分支失败', unknownError: '未知错误',
+  forkTurn: '从此轮分叉', forkTurnTip: '以这一轮为终点，创建一个无损的新会话分支', forkFailed: '分叉会话失败', forkSwitchFailed: '分支已保存，但切换到新分支失败', forkRejectTurnActive: '会话正在执行，请等当前轮结束再分叉', forkRejectCompacting: '会话正在压缩上下文，请等压缩结束再分叉', forkRejectBusy: '会话正忙（回合预约未就绪），请稍后重试分叉', forkRejectScheduled: '定时任务运行会话不支持分叉', forkRejectAux: '辅助对话不支持分叉', forkRejectCode: '原生代码会话不支持分叉（项目绑定与工作树状态不随分支走）', forkRejectBinding: '无法读取源会话的工作区绑定（文件损坏或由更新版本写入），已拒绝分叉以避免分支静默降级', forkRejectNoTurns: '会话还没有可分叉的用户轮次', forkRejectKeepTooLarge: '会话当前只有 {total} 轮，无法分叉到第 {keep} 轮末尾', unknownError: '未知错误',
   callingTool: name => `正在调用 ${name}`,
   copyCode: '复制代码',
   inputPlaceholder: '请输入',
@@ -971,7 +971,7 @@ Object.assign(dictZh.uiToolStore, {
   connected:'已连接', installed:'已安装', keyRequired:'需密钥', localLatency:'本地',
   cancel:'取消', ok:'知道了', newChat:'新建会话',
   installHint:'新工具开关默认关闭，请在输入框工具列表中开启后使用', removeHint:'已移除，新会话将不再加载该工具', firstUseOnlineInstall:'首次连接会联网下载并校验官方 CLI',
-  configTitle:name=>`配置「${name}」`, configConnect:'连接', configDocDefault:'查看配置说明',
+  configTitle:name=>`配置「${name}」`, configConnect:'连接', configInstall:'安装', configDocDefault:'查看配置说明',
   obsidianGuide:{
 not_installed:{ title:'需要先安装 Obsidian', body:'「Obsidian 知识库」需配合 Obsidian 使用。检测到你尚未安装，安装并创建一个库后即可连接。', primary:'下载 Obsidian', retry:'我已安装，重新检测' },
 no_vault:{ title:'还没有笔记库', body:'已检测到 Obsidian，但你还没创建过笔记库。请在 Obsidian 里新建一个库后再连接。', primary:null, retry:'我已新建，重新检测' },
@@ -1182,6 +1182,12 @@ Object.assign(dictZh.uiChat, {
   bgTasks: '后台任务',
   bgTasksRunning: n => `${n} 个后台任务运行中`,
 });
+
+// 2026-12-01 closed-align merge: A-only keys adopted after closed-domain strip (this file).
+Object.assign(dictZh, { steerFailedLost: "插队失败（回合中断），消息未送达且无法恢复；请重新发送", cpu: "处理器 (CPU)", used: "已用", total: "总计", swap: "交换空间", vllm: "推理引擎", kv: "KV 命中率", tokTotal: "累计 tokens·生成/输入", normal: "正常", appearance: "外观与语言", lang: "界面语言", theme: "主题模式", themeDesc: "选择适合你的色彩风格", notifications: "通知", taskCompletedNotif: "任务完成提醒", modelMaxOutput: "最大输出（tokens）", addModel: "＋ 添加模型", editModel: "编辑", modelEnvLocked: f => `环境变量已锁定：${f}，设置页改动不生效`, feedbackTitle: "帮助与反馈", feedbackOpen: "我要反馈", voiceTaskSent: "语音任务已发送", voiceStructuredPostprocessing: "正在整理成条目…", voiceEditPreviewReady: "语音编辑待确认", voiceEditNoChange: "语音编辑未产生修改", apMdExternalReloadFailed: "文件读取失败，未能加载外部更新。当前内容与未保存编辑保持不变。", apMdReloadRetry: "重试" });
+Object.assign(dictZh.uiSettingsDetail, { modelSwitchFailed: "模型切换失败，请重试。", modelDeleteFailed: "删除模型失败" });
+Object.assign(dictZh.artifactPreview, { artifactTooLarge: "产物过大，无法在远程控制中预览，请改为打开已保存的版本。", artifactPreviewTooLarge: "产物预览超过远程控制响应上限，请改为打开已保存的版本。", artifactEditTooLarge: "Markdown 过大，无法在远程控制中编辑，请改为打开已保存的版本。", artifactEditTooLargeSave: "Markdown 超过可保存的大小上限，请改为打开已保存的版本。", artifactReadFailed: "桌面端无法读取该产物。" });
+
 
 // 端点模型自动发现(规格 §2.6/§2.9):「获取模型列表」按钮与候选面板、
 // maxOutput 字段、测试连接自动填入的一次性提示;ACP 线复用键进 uiAcpProviders。

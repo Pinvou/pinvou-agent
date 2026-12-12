@@ -20,7 +20,7 @@
         if (root.crypto && typeof root.crypto.randomUUID === "function") {
           return "webview_" + root.crypto.randomUUID().replaceAll('-', "_"); // safari14-ok: guarded above
         }
-      } catch { /* fall through to the fallback below when UUID generation throws */ }
+      } catch { /* no-op by design; see surrounding context */ }
       // eslint-disable-next-line sonarjs/pseudo-random -- non-security use: webview dedup ID; the timestamp prefix already guarantees basic uniqueness
       return "webview_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2);
     })();
@@ -156,8 +156,11 @@
       // Keep the desktop indicator in sync with the actual browser connection.
       // The access endpoint is intentionally persistent, so `active` only means
       // that the QR/link remains valid; it does not mean a phone is connected.
+      // 事件载荷是全量状态视图：配对 URL/QR 等 token 载体键随活动端点携带
+      // 真值（载荷由后端 emit_to("main") 定向主窗口），mergeWebAccessEventStatus
+      // 直接合并即可保持指示同步，无需再走 invoke 拉全量。
       const statusListenerReady = listen("web_access:status", function (event) {
-        state.webAccess = Object.assign({}, state.webAccess, eventPayload(event));
+        state.webAccess = mergeWebAccessEventStatus(state.webAccess, eventPayload(event));
         notify();
       });
 
@@ -183,6 +186,37 @@
     let webAccessIntentSeq = 0;
     let webAccessStatusSeq = 0;
 
+    // web_access:status 载荷里的 token 载体键（配对 URL/QR/endpoint、relay 地址）。
+    const WEB_ACCESS_TOKEN_KEYS = ["url", "qr_data_url", "endpoint_id", "relay_url"];
+
+    // web_access:status 事件合并：事件载荷是全量状态视图——活动端点时四个
+    // token 载体键携带真值，端点移除的终态载荷四键为显式无值且 active=false。
+    // 合并时四个键只在真值（非 undefined/null/空串）时覆盖，防止防御性/旧
+    // 格式载荷把占位值盖进 state；其余非敏感字段照常合并。全量查询路径
+    // 不走此守卫——那里键值总是完整。
+    //
+    // 终止态区分（评审③ P2）：这套保留策略只服务「仍活动的断连」——手机
+    // 断开时 Rust 侧 endpoint 仍在（active 保持 true），QR/链接继续有效，
+    // 旧配对卡必须留住。而 revoked/stopped/idle 是端点已移除的终态：Rust
+    // 的状态载荷恒返回无值四键、active 恒为 false；此时继续保留旧卡，
+    // 设置页会在「已撤销」状态章旁边同屏渲染已失效的配对信息，且状态查询
+    // 的 IPC 窗口内（延迟或失败）没有更正来源。合并按 active === false 判定
+    // 端点已移除，把四个保留键落为显式无值；active 缺失（防御/旧载荷）或
+    // true 时维持既有保留。受保护的 web_access_status 查询与刷新失败分支
+    // 不动——失败按上次已确认终态展示，而终态本身已经先于查询在本合并
+    // 落地，失败不可能把旧卡复活。
+    function mergeWebAccessEventStatus(current, payload) {
+      const merged = Object.assign({}, current, payload || {});
+      const endpointGone = !!payload && payload.active === false;
+      WEB_ACCESS_TOKEN_KEYS.forEach(function (key) {
+        const value = payload ? payload[key] : undefined;
+        if (value == null || value === "") {
+          merged[key] = endpointGone ? null : (current ? current[key] : null);
+        }
+      });
+      return merged;
+    }
+
     async function refreshRemoteControlStatus(expectedIntentSeq) {
       const intentSeq = expectedIntentSeq === undefined ? webAccessIntentSeq : expectedIntentSeq;
       const statusSeq = ++webAccessStatusSeq;
@@ -192,7 +226,7 @@
         state.webAccess = Object.assign({}, state.webAccess, status || {});
       } catch (error) {
         if (intentSeq !== webAccessIntentSeq || statusSeq !== webAccessStatusSeq) return;
-        // Round-6 复审:错误写入与码清理必须成对——刷新失败也要清掉旧恢复
+        // 错误写入与码清理必须成对——刷新失败也要清掉旧恢复
         // 码,否则 registerHint 优先级会让旧的三语提示盖住本次真实错误。
         state.webAccess = Object.assign({}, state.webAccess, { last_error: String(error), last_error_code: null });
       }
@@ -202,7 +236,7 @@
     async function startRemoteControl(options) {
       const seq = ++webAccessIntentSeq;
       const wasActive = !!state.webAccess.active;
-      // Round-6 复审:乐观开始同样清掉旧恢复码(last_error 清理与码清理
+      // 乐观开始同样清掉旧恢复码(last_error 清理与码清理
       // 成对),否则新尝试期间横幅仍显示上一轮的旧恢复提示。
       state.webAccess = Object.assign({}, state.webAccess, { starting: true, last_error: null, last_error_code: null });
       notify();
@@ -213,7 +247,7 @@
         // A newer user action owns the state now; discard this stale result.
         if (seq !== webAccessIntentSeq) return info;
         state.webAccess = Object.assign({}, state.webAccess, info || {}, {
-          // Round-5 复审:乐观合并同时清掉旧恢复码,避免状态刷新落地的
+          // 乐观合并同时清掉旧恢复码,避免状态刷新落地的
           // 一个 IPC 窗口里,新近的成功动作之上仍显示旧的三语恢复横幅。
           active: true, starting: false, last_error: null, last_error_code: null,
         });
@@ -241,7 +275,7 @@
         outcome = await invoke("web_access_disable");
       } catch (error) {
         if (seq !== webAccessIntentSeq) return; // 陈旧失败不向调用者抛错：已有更新的用户操作接管状态（审计补充）
-        // Round-6 复审:停用失败的错误写入同样必须清掉旧恢复码,与
+        // 停用失败的错误写入同样必须清掉旧恢复码,与
         // start/rotate/revoke 的失败分支同口径。
         state.webAccess = Object.assign({}, state.webAccess, { status: "error", last_error: String(error), last_error_code: null, starting: false });
         notify();
@@ -326,7 +360,7 @@
       try {
         const info = await invoke("web_access_revoke_host_workspace");
         if (seq !== webAccessIntentSeq) return info;
-        // Round-5 复审:endpoint 未激活时桌面端返回携带空 url 的非活跃
+        // endpoint 未激活时桌面端返回携带空 url 的非活跃
         // 信息(撤权仍已持久化成功,不再按失败上报);乐观合并按 url
         // 有无推导 active,不把非活跃状态标成在线。同时清掉旧恢复码。
         state.webAccess = Object.assign({}, state.webAccess, info || {}, {
@@ -343,6 +377,8 @@
         throw error;
       }
     }
+
+
 
     return {
       startDesktopProxy,

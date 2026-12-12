@@ -115,6 +115,15 @@ pub struct ProfilePatch {
     pub style_notes: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecentWorkPatch {
+    pub id: Option<String>,
+    pub title: String,
+    pub summary: Option<String>,
+    pub source: Option<String>,
+    pub ttl_days: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecentWorkItem {
     pub id: String,
@@ -210,6 +219,8 @@ pub struct PendingMemoryItem {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
     pub status: String,
+    #[serde(default)]
+    pub seen_count: u32,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -242,6 +253,8 @@ pub(super) struct LlmMemoryItem {
     pub(super) confidence: f32,
     #[serde(default)]
     pub(super) ttl_days: Option<i64>,
+    #[serde(default)]
+    pub(super) reason: String,
 }
 
 #[derive(Debug, Clone)]
