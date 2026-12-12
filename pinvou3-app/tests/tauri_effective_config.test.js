@@ -609,6 +609,110 @@ assert.throws(
   /serves only the `tauri bundle` flow \(subcommand: dev\)/u,
   "a staging config in dev's own flag region loads upstream and must refuse, naming dev",
 );
+// Round-10: the multi-value families do NOT all continue their value run —
+// only the space-run spellings do. An inline-value spelling (`--bundles=x`,
+// `--features=x`, the attached shorts `-bx`, `-b=nsis`) ends at its own
+// token: upstream reads the NEXT bare token as dev's first runner positional
+// (probed on the pinned CLI: `bundle --bundles=nsis msi` and `bundle -bnsis
+// msi` both die on "unexpected argument 'msi'", while `-db nsis msi` and
+// `--bundles nsis msi` read msi as a SECOND value). The pre-fix boundary
+// consumed the run after the inline spellings too, so the runner positional
+// (and everything streamed behind it) was swallowed into dev's flag region
+// and `dev --features=x build -c <staging>` false-red'd on config dev never
+// loads. Every inline row below is RED against that pre-fix shape; the
+// space-run control rows keep the bare/group contract pinned.
+assert.deepEqual(
+  configSpecs(["dev", "--features=x", "build", "-c", devStagingSpec]),
+  [],
+  "an inline = form ends the value — build is dev's runner positional, the streamed config is invisible",
+);
+assert.deepEqual(
+  configSpecs(["dev", "--bundles=nsis", "build", "-c", devStagingSpec]),
+  [],
+  "the same inline end-of-value for the bundles = form",
+);
+assert.deepEqual(
+  configSpecs(["dev", "-bx", "build", "-c", devStagingSpec]),
+  [],
+  "an attached short carries its value inline and ends there",
+);
+assert.deepEqual(
+  configSpecs(["dev", "-b=nsis", "build", "-c", devStagingSpec]),
+  [],
+  "the attached = short ends the value like the long = form",
+);
+assert.deepEqual(
+  configSpecs(["dev", "--features=x", "--no-watch", "build"]),
+  [],
+  "after an inline spelling, dev's own flags still parse before the runner positional",
+);
+assert.deepEqual(
+  configSpecs(["dev", "--features", "x", "build", "-c", devStagingSpec]),
+  [devStagingSpec],
+  "the bare long spelling still owns a space run — build behind it is a feature value",
+);
+assert.deepEqual(
+  configSpecs(["dev", "--bundles", "nsis", "msi", "build", "-c", devStagingSpec]),
+  [devStagingSpec],
+  "the bare long spelling's run is multi-value like the short form",
+);
+assert.deepEqual(
+  configSpecs(["dev", "-db", "nsis", "build", "-c", devStagingSpec]),
+  [devStagingSpec],
+  "the group-space spelling continues the run like its bare flag",
+);
+assert.deepEqual(
+  configSpecs(["dev", "-db", "-c", devStagingSpec, "build"]),
+  [devStagingSpec],
+  "a dangling group takes zero values — the dash token behind it is dev's own flag",
+);
+assert.equal(
+  usesValidatedNsisStaging(["dev", "--features=x", "build", "-c", devStagingSpec]),
+  false,
+  "the staging gate must not false-red a dev run whose runner positional follows an inline spelling (round-10)",
+);
+assert.equal(
+  usesValidatedNsisStaging(["dev", "-bx", "build", "-c", devStagingSpec]),
+  false,
+  "same for the attached-short inline spelling",
+);
+// Round-10: the space-run and inline spellings can sit in ONE argv, and the
+// run must stop where the CLI's value ends — a second `--bundles` spelling
+// behind a group run carries a real type that must keep the exactly-nsis
+// gate from engaging (`bundle -db nsis --bundles msi -c <staging>` resolves
+// targets [nsis, msi], and the skip path would ship an msi without the
+// runtime; the group-run off-by-one mutant resolves [nsis] and walked
+// straight through).
+assert.throws(
+  () =>
+    usesValidatedNsisStaging(["bundle", "-db", "nsis", "--bundles", "msi", "-c", devStagingSpec]),
+  /resolved targets: nsis, msi/u,
+  "a real type behind a group run must refuse the exactly-nsis skip (multi-spelling interaction)",
+);
+// Round-10: an attached group member carrying a config (`-dcx`) must not
+// occupy or shadow the subcommand slot — the CLI applies config x and binds
+// `build`; the wrapper must inject the build overlays there (the attached-
+// group slot mutant left a real build without overlays).
+assert.equal(
+  tauriCommandIndex(["-dcx", "build"]),
+  1,
+  "an attached group member carrying a config leaves the next bare token in the subcommand slot",
+);
+assert.deepEqual(
+  configSpecs(["-dcx", "build"]),
+  ["x"],
+  "the attached group's value reaches the config scanners like -c x",
+);
+assert.deepEqual(
+  configSpecs(prepareTauriArgs(["-dcx", "build"], { platform: "linux", stageRuntime: noRuntime })),
+  [
+    "x",
+    platformConfigPath("linux"),
+    linuxStartupOverlay,
+    platformArchitectureConfigPath("linux", process.arch),
+  ],
+  "a build behind an attached config group still gets the full build overlay set",
+);
 // Round-9: dev overlays inject at the subcommand slot — right after `dev`,
 // inside dev's own flag region (upstream still parses flags there) — and
 // never after a runner positional (`dev -f a build` used to splice the
@@ -1812,6 +1916,33 @@ const stagingMutations = [
   ["the staging manifest is missing", () => fs.rmSync(
     path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "manifest.json"),
   )],
+  // Round 10: the required-path checklist has one row per file — deleting
+  // the release executable or the installer hooks file used to escape the
+  // mutation matrix (nothing else stats those two), so a refactor that
+  // dropped a required-path entry shipped the skip path with the file gone.
+  ["the release executable is missing", () => fs.rmSync(
+    path.join(NSIS_TAURI_ROOT, "target", "release", "pinvou3-tauri.exe"),
+  )],
+  ["the installer hooks file is missing", () => fs.rmSync(
+    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "installer-hooks.nsh"),
+  )],
+  // Round 10: the parse-refusal branches were never executed (the deletion
+  // rows above hit the presence check first) — a refactor of the JSON catch
+  // legs to a silent fallback would have stayed green.
+  ["the staging manifest is corrupt JSON", () => fs.writeFileSync(
+    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "manifest.json"),
+    "{not json",
+  )],
+  ["the staging config is corrupt JSON", () => fs.writeFileSync(
+    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json"),
+    "{not json",
+  )],
+  // Round 10: the config's resource-key set must exactly match the manifest's
+  // mapping sources — the overrides knob existed but no row ever varied it,
+  // so the declaredSources≠mappedSources refusal leg never executed.
+  ["the staging config nulls a source the manifest never mapped", () => writeNsisStaging({
+    resources: { "other/": null },
+  })],
   ["the staged file set no longer matches the manifest", () => fs.writeFileSync(
     path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "extra.dll"),
     "staged",
@@ -1853,6 +1984,16 @@ const stagingMutations = [
     path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "node.exe"),
     path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "link.dll"),
   ), { needsSymlinkPrivilege: true }],
+  // Round 10: the six required-path presence checks must follow no symlinks
+  // — a symlinked hooks file passed the presence probe (stat follows) while
+  // the reads below it went outside the staging tree. lstat fails both the
+  // isFile/isDirectory probes for a link, so the refusal fires.
+  ["a required staging path is a symlink", () => {
+    const hooksPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "installer-hooks.nsh");
+    fs.rmSync(hooksPath);
+    fs.symlinkSync(path.join(NSIS_TAURI_ROOT, "outside-hooks.nsh"), hooksPath, "file");
+    fs.writeFileSync(path.join(NSIS_TAURI_ROOT, "outside-hooks.nsh"), "; outside");
+  }, { needsSymlinkPrivilege: true }],
 ];
 // Privilege probe for the symlink mutation leg.
 let symlinkPrivilege = true;
