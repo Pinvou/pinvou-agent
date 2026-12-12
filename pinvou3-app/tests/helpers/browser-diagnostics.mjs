@@ -128,16 +128,19 @@ export function snapshotDocument({ maxCharacters, secretPattern, maskForScreensh
     }
     if (element.matches('textarea, [contenteditable], [data-sensitive], [data-private]')) element.textContent = '[redacted]';
   }
-  // Stamp this exact document so the later screenshot can be bound back to
-  // the snapshot that was validated and masked: the screenshot is a separate
-  // asynchronous operation, and only the id surviving in the live document
-  // proves it belongs to the same document (review P2). Set after the clone,
-  // so the DOM artifact carries no capture bookkeeping.
-  const captureId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  document.documentElement.setAttribute('data-pinvou-capture', captureId);
   // Mask the real page only after assertions have finished, for the bounded
   // last-state screenshot. A failed mask means no screenshot is taken.
   if (maskForScreenshot) {
+    // Stamp this exact document so the later screenshot can be bound back to
+    // the snapshot that was validated and masked: the screenshot is a
+    // separate asynchronous operation, and only the id surviving in the live
+    // document proves it belongs to the same document (review P2). Stamping
+    // stays inside the masking path — rejected-wait snapshots
+    // (maskForScreenshot=false) return without an image and must not mutate
+    // the retriable page. Set after the clone, so the DOM artifact carries
+    // no capture bookkeeping.
+    const captureId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    document.documentElement.setAttribute('data-pinvou-capture', captureId);
     const style = document.createElement('style');
     style.textContent = 'input,textarea,iframe,object,embed,[contenteditable],[data-sensitive],[data-private]{visibility:hidden!important}';
     document.head?.appendChild(style);
@@ -146,7 +149,7 @@ export function snapshotDocument({ maxCharacters, secretPattern, maskForScreensh
     while ((node = walker.nextNode()) && count++ < 5000) node.data = node.data.replace(new RegExp(secretPattern, 'gi'), '[redacted]');
   }
   return {
-    captureId,
+    captureId: maskForScreenshot ? captureId : null,
     url: location.href, title: document.title, readyState: document.readyState,
     elements: document.body?.querySelectorAll('*').length || 0,
     scripts: [...document.scripts].slice(-12).map(node => ({ src: node.src, type: node.type })),
