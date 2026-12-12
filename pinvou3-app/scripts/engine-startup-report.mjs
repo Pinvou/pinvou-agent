@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { open, readFile, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -40,12 +40,39 @@ function distribution(values, invertedCount = 0) {
 }
 
 function optionalNumber(value) {
-  // Strict: the sidecar is app-written i64 epoch milliseconds, so anything
-  // that is not a finite JSON number is corrupt input, not a coerceable
-  // value. `Number(true)`/`Number([])` used to fabricate 1/0 ms samples
-  // (probed); those now degrade to a null pair, which surfaces as a legacy
-  // row (`-`, smaller n) — the same fail-visible direction as the clamps.
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  // Strict: the sidecar is app-written i64 epoch milliseconds and u64
+  // durations, so anything that is not a finite, non-negative JSON number is
+  // corrupt input, not a coerceable value. `Number(true)`/`Number([])` used
+  // to fabricate 1/0 ms samples (probed), and a negative value from a
+  // hand-edited sidecar biased the verdict toward "no issue" (probed round
+  // 10) — corrupt values now degrade to a null pair, which surfaces as a
+  // legacy row (`-`, smaller n) — the same fail-visible direction as the
+  // clamps.
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+// The Rust reader caps a sidecar read at 32 MiB (timing.rs); the append-only
+// sidecar is never rotated, so a long-lived install can exceed what a
+// diagnostic sweep should load at once. Mirroring the cap keeps a huge
+// sidecar from OOM-ing the report; the truncated tail degrades exactly like
+// a torn final line (the JSON.parse catch skips it) and the notice says why.
+const SIDECAR_READ_CAP = 32 * 1024 * 1024;
+
+async function readSidecar(file) {
+  const info = await stat(file);
+  if (info.size <= SIDECAR_READ_CAP) return readFile(file, 'utf8');
+  const handle = await open(file, 'r');
+  try {
+    const { buffer } = await handle.read(Buffer.alloc(SIDECAR_READ_CAP), 0, SIDECAR_READ_CAP, 0);
+    console.error(
+      `engine startup report: ${file} is ${info.size} bytes, over the`
+        + ` ${SIDECAR_READ_CAP}-byte reader cap; only the first cap-sized prefix is read`
+        + ' (trim or rotate the sidecar)',
+    );
+    return buffer.toString('utf8');
+  } finally {
+    await handle.close();
+  }
 }
 
 async function timingFiles(input) {
@@ -54,6 +81,14 @@ async function timingFiles(input) {
   const entries = await readdir(input, { withFileTypes: true });
   const direct = entries.find(entry => entry.isFile() && entry.name === 'timing_events.jsonl');
   if (direct) return [path.join(input, direct.name)];
+  for (const entry of entries) {
+    // A symlinked session directory would be silently dropped by the
+    // isDirectory() filter below (both isFile and isDirectory are false for
+    // a symlink), skewing the very sample counts the report prints. Say so.
+    if (entry.isSymbolicLink()) {
+      console.error(`engine startup report: skipping symlinked session directory ${entry.name}`);
+    }
+  }
   return entries
     .filter(entry => entry.isDirectory())
     .map(entry => path.join(input, entry.name, 'timing_events.jsonl'));
@@ -103,7 +138,7 @@ export async function collectEngineStartupSamples(input) {
   const files = await existingTimingFiles(input);
   const turns = new Map();
   await Promise.all(files.map(async (file, index) => {
-    ingestFile(await readFile(file, 'utf8'), index, turns);
+    ingestFile(await readSidecar(file), index, turns);
   }));
   const samples = [];
   for (const turn of turns.values()) {
