@@ -1367,6 +1367,11 @@ if (process.platform === "win32") {
   } finally {
     fs.rmSync(smokeRoot, { recursive: true, force: true });
   }
+} else {
+  // Loud skip, matching the house style of registering platform-gated
+  // legs instead of bypassing them silently on Linux (the leg can only
+  // ever run on the Windows CI lane, which does execute it).
+  console.log("    # skipped: the vcredist preflight smoke runs only on win32");
 }
 for (const [name, version] of [
   ["MAJOR", vcMajor],

@@ -200,9 +200,16 @@ test("the Windows build entry checks the toolchain before building", () => {
   // single result (`? (validatedNsisStaging ? describeWindowsRuntime()
   // : stageWindowsRuntime())`), so the ordering anchor points at the
   // hoisted detector call instead of the ternary expression.
+  // Both anchors must EXIST before they can be ordered: a deleted/renamed
+  // antecedent would make indexOf return -1 and `-1 < N` pass vacuously
+  // (the same hazard nsis_resource_staging_contract.test.js documents), so
+  // each leg carries its own presence assertion.
+  const toolchainAt = buildScript.indexOf("await ensureWindowsRustToolchain();");
+  const stagingAt = buildScript.indexOf("const validatedNsisStaging = usesValidatedNsisStaging(args);");
+  assert.ok(toolchainAt !== -1, "the hoisted toolchain call anchor must exist in build.js");
+  assert.ok(stagingAt !== -1, "the validated-staging const anchor must exist in build.js");
   assert.ok(
-    buildScript.indexOf("await ensureWindowsRustToolchain();") <
-      buildScript.indexOf("const validatedNsisStaging = usesValidatedNsisStaging(args);"),
+    toolchainAt < stagingAt,
     "the toolchain must be ready before the runtime is staged and Tauri starts",
   );
 });
