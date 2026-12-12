@@ -249,6 +249,52 @@ test('a stalled DOM capture still emits the triggering module error', async t =>
   await f.diagnostics.close();
 });
 
+// Runs the real snapshotDocument body against a minimal document stub: the
+// fake Page.evaluate in setup() fabricates the returned metadata and never
+// evaluates this function body, so the stamp/return contract needs its own
+// coverage (review follow-up P2).
+function runSnapshotDocument(maskForScreenshot, documentStub) {
+  const previous = ['document', 'location', 'NodeFilter'].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: documentStub });
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { hostname: '127.0.0.1', protocol: 'http:', href: 'http://127.0.0.1/fixture' } });
+  Object.defineProperty(globalThis, 'NodeFilter', { configurable: true, value: { SHOW_TEXT: 4 } });
+  try {
+    return snapshotDocument({ maxCharacters: 64, secretPattern: '', maskForScreenshot });
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+}
+
+function minimalDocumentStub({ onSetAttribute }) {
+  const clone = { attributes: [], querySelectorAll: () => [], matches: () => false, outerHTML: '<body></body>' };
+  return {
+    documentElement: { cloneNode: () => clone, setAttribute: onSetAttribute },
+    head: { appendChild: () => {} },
+    body: { querySelectorAll: () => ({ length: 0 }) },
+    createElement: () => ({ textContent: '' }),
+    createTreeWalker: () => ({ nextNode: () => null }),
+    scripts: [],
+  };
+}
+
+test('the screenshot path stamps the live document and returns the matching id', () => {
+  const stamps = [];
+  const document = minimalDocumentStub({ onSetAttribute: (name, value) => stamps.push([name, value]) });
+  const snapshot = runSnapshotDocument(true, document);
+  assert.equal(typeof snapshot.captureId, 'string', 'the screenshot path must return a capture id');
+  assert.deepEqual(stamps.map(([name]) => name), ['data-pinvou-capture']);
+  assert.equal(stamps[0][1], snapshot.captureId, 'the stamped attribute must equal the returned id');
+});
+
+test('rejected-wait snapshots return no id and never stamp the page', () => {
+  const document = minimalDocumentStub({ onSetAttribute: () => { throw new Error('must not stamp outside the masking path'); } });
+  const snapshot = runSnapshotDocument(false, document);
+  assert.equal(snapshot.captureId, null);
+});
+
 test('the document-side origin check runs before accessing or masking a remote document', () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: { hostname: 'example.invalid', protocol: 'https:' } });
