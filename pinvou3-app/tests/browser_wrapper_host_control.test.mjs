@@ -43,6 +43,10 @@ async function closeOwned(root, scope) {
 
 // A teardown failure is surfaced only when the primary run was green; it can
 // never mask the original failure.
+// Not cleanupBrowserFixture on purpose: closeOwned returns the raw teardown
+// error list for the caller to compose (surfaceTeardown decides
+// primary-preserving rethrow vs aggregate, and fixture() needs the list for
+// setup-failure cleanup), while the helper owns its own throw.
 function surfaceTeardown(primary, teardownErrors) {
   if (primary) {
     for (const error of teardownErrors) console.error('host control teardown failed after a primary failure', error);
