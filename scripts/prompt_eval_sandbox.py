@@ -14,6 +14,23 @@ import tempfile
 VISIBLE_ROOT = "/work/trial"
 VISIBLE_AGENT = "/opt/pinvou-eval/agent"
 
+# bwrap 常驻沙箱成为 PID 1 且保留其继承环境；--clearenv 只净化 exec 出来的
+# 子进程。若以控制器进程的完整环境启动 bwrap，沙箱内的同 uid 代码可经
+# /proc/1/environ 原样读出全部宿主变量——宿主环境中的任何凭据都会泄漏。
+# bwrap 自身由绝对路径调用、不需要宿主环境；沙箱内环境完全由 --setenv
+# 提供。因此所有 bwrap 生成必须经 run_isolated() 以这份最小宿主环境启动。
+HOST_SPAWN_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+
+
+def run_isolated(argv, **kwargs):
+    """以净化后的最小宿主环境运行 bwrap（沙箱内 env 由 --setenv 全量提供）。
+
+    调用方传入的 ``env`` 会被这份最小环境整体覆盖而非合并（round-7 评审
+    nit）：沙箱内进程环境只由 ``--setenv`` 提供，宿主侧自定义 env 没有
+    消费者——需要透传时经显式参数走，不要依赖 kwargs["env"]。"""
+    kwargs["env"] = HOST_SPAWN_ENV
+    return subprocess.run(argv, **kwargs)
+
 
 @lru_cache(maxsize=1)
 def identity_files():
@@ -42,6 +59,50 @@ def normalize_event_paths(events, root):
     return events
 
 
+def _trial_file_path(root, relative):
+    path = Path(root) / relative
+    if Path(relative).is_absolute() or ".." in Path(relative).parts:
+        # 显式拒绝绝对路径与 .. 组件：绝对 relative 会让「realpath(root)/relative」
+        # 的词法拼接自洽地指向沙箱外（如 /etc/hostname），仅靠字符串等值检查
+        # 挡不住。拒绝语义与符号链接一致：按缺失文件处理（None）。
+        return None
+    if not path.is_file():
+        return None
+    real = Path(os.path.realpath(path))
+    if real != Path(os.path.realpath(root)) / Path(relative):
+        return None
+    return path
+
+
+def trial_file_text(root, relative):
+    """Read root/relative only when the file is exactly where the trusted
+    trial layout puts it. The namespace has ended by the time the host reads
+    model-produced files, so an is_file()/read_text() pair would follow a
+    symlink planted inside the model-modifiable workspace against the host
+    filesystem and leak host content into artifacts or scoring text (round-2
+    review P2). Any symlinked component (including the file itself) changes
+    the realpath and is rejected; a genuinely absent file reads as None. The
+    root is anchored through its own realpath, so non-canonical ancestor
+    mounts like macOS /var -> /private/var do not disqualify honest files."""
+    path = _trial_file_path(root, relative)
+    if path is None:
+        return None
+    # 模型可写判分文件的父端读取固定 UTF-8 并容忍坏字节（round-g 复审
+    # P2-1）：locale 严格解码会让混入非 UTF-8 字节的工件在回执追加前
+    # 抛 UnicodeDecodeError 崩掉整个评测，resume 重耗模型调用。坏字节
+    # 以 U+FFFD 原地保留，判负语义不随 locale 漂移。
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def trial_file_bytes(root, relative):
+    """Bytes twin of trial_file_text for readers that must salvage raw lines
+    from a torn runtime write under the same trusted-root constraint."""
+    path = _trial_file_path(root, relative)
+    if path is None:
+        return None
+    return path.read_bytes()
+
+
 def base_args():
     bwrap = shutil.which("bwrap")
     if bwrap is None or os.name != "posix":
@@ -56,7 +117,12 @@ def base_args():
     # Keep the host's loader view without exposing any mutable host data.
     if Path("/lib64").exists():
         args += ["--ro-bind", "/lib64", "/lib64"]
-    for path in ["/etc/ssl", "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/localtime", "/etc/fonts"]:
+    # /etc/ssl 逐项绑定而非整目录：整目录会把宿主 private/（含私钥）带进
+    # 沙箱宇宙，root 运行的控制器场景下沙箱内同 uid 代码即可读，与下方
+    # 「无凭据」声明冲突；TLS 客户端只需信任库与 OpenSSL 配置
+    # （round-h 评审 P3，本机实测非 root 时 private/ 权限拒绝、root 时可读）。
+    for path in ["/etc/ssl/certs", "/etc/ssl/openssl.cnf", "/etc/hosts",
+                 "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/localtime", "/etc/fonts"]:
         if Path(path).exists():
             args += ["--ro-bind", path, path]
     identity = identity_files()
@@ -104,7 +170,9 @@ def workspace_mounts(request, root):
 
 def command(binary, request_file, root, home, program=None, proxy_socket=None, xvfb=None):
     args = base_args()
-    request = json.loads(request_file.read_text())
+    # 请求文件由驱动以 ensure_ascii=False 写入中文提示词：读取端与回执/
+    # manifest 读取端同族钉 UTF-8，不再随 locale 漂移（round-h 评审 P3）。
+    request = json.loads(request_file.read_text(encoding="utf-8"))
     for path, visible in workspace_mounts(request, root):
         args += ["--bind", str(path), visible]
     args += ["--bind", str(home), f"{VISIBLE_ROOT}/home",
@@ -146,6 +214,11 @@ class VerifierSubprocess:
 
     @staticmethod
     def run(argv, **kwargs):
+        # trusted_host_tool 在进分支前先摘除：沙箱分支不得把它转发进底层
+        # subprocess（未消费的关键字会 TypeError），受信分支独占消费该标记。
+        trusted = kwargs.pop("trusted_host_tool", False)
+        if not argv:
+            raise ValueError("generated-code verifier requires a non-empty argv")
         if argv[0] == sys.executable:
             project = kwargs.pop("cwd", None)
             if project is None and str(argv[-1]).endswith(".py"):
@@ -157,13 +230,97 @@ class VerifierSubprocess:
             args = base_args()
             args += ["--ro-bind", str(project), "/work/project", "--chdir", "/work/project",
                      "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
-                     "--setenv", "LANG", "C.UTF-8", "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
-                     "/usr/bin/python3", *translated]
-            return subprocess.run(args, **kwargs)
+                     "--setenv", "LANG", "C.UTF-8", "--setenv", "PYTHONDONTWRITEBYTECODE", "1"]
+            args += ["/usr/bin/python3", *translated]
+            return run_isolated(args, **kwargs)
+        # 受信宿主工具回退（如 git）：不经沙箱且继承完整宿主环境。必须显式
+        # trusted_host_tool=True 才允许走此分支——受信调用点只限 eval-prompt-suite
+        # 的 run_trusted()（git 初始化与冻结评估宿主二进制）；缺省一律失败关闭，
+        # 杜绝未来调用点把模型生成的代码静默路由进无沙箱全环境执行。
+        if not trusted:
+            raise RuntimeError(
+                "unsandboxed host execution requires trusted_host_tool=True; "
+                "model-generated code must go through the sandboxed sys.executable branch")
         return subprocess.run(argv, **kwargs)
 
 
+@lru_cache(maxsize=1)
+def isolation_status():
+    """三态探测当前环境的非特权挂载命名空间能力（结果缓存一次）。
+
+    返回 "available" / "unsupported" / "probe_failed"：
+    - "unsupported"：bwrap 缺失、非 POSIX，或探针正常退出且命中“环境不支持”
+      一类报错（EPERM / mount namespace 关键词，匹配口径保持不变）——按现状
+      响亮跳过；
+    - "probe_failed"：探测自身启动失败（OSError / 超时）——这是探测基础设施
+      故障而非环境不支持，不得归入“不支持”静默跳过；上层按 probe-failed
+      独立分类并以 ::error:: 注解响亮上报（round-i 评审）；
+    - 其余探针失败仍视为 “available”，由 self_test 继续 fail-closed 上报，
+      避免把被破坏的沙箱误判为环境不支持。
+
+    探测参数与 base_args() 保持同一风格（--unshare-all 加 proc/dev/tmpfs），
+    只做最小启动并执行 /usr/bin/true，不挂载任何宿主可写数据。
+    """
+    if os.name != "posix":
+        return "unsupported"
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        return "unsupported"
+    probe = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+             "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib",
+             "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
+             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    # 与 base_args() 相同：usr-merged 之外的发行版加载器位于 /lib64。
+    if Path("/lib64").exists():
+        probe += ["--ro-bind", "/lib64", "/lib64"]
+    probe += ["/usr/bin/true"]
+    try:
+        result = run_isolated(probe, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return "probe_failed"
+    if result.returncode == 0:
+        return "available"
+    lowered = (result.stderr or "").lower()
+    markers = ("operation not permitted", "mount namespace", "failed to make / slave",
+               "setting up uid map", "newuidmap", "unshare")
+    # 命中“环境不支持”一类报错 → unsupported；其余失败仍视为可用，
+    # 交给 self_test 按 fail-closed 上报真实缺陷。
+    return "unsupported" if any(marker in lowered for marker in markers) else "available"
+
+
+@lru_cache(maxsize=1)
+def isolation_available():
+    """兼容旧布尔口径：只有探测确认“可用”才为 True；不支持与探测故障均
+    按 fail-closed 处理（live 驱动一律拒绝启动）。"""
+    return isolation_status() == "available"
+
+
+def warn_isolation_skipped():
+    """隔离能力缺失时给出显式、响亮的跳过说明，而不是静默放行。"""
+    notice = "[eval-ns] runner 不支持非特权挂载命名空间（bwrap），隔离自测显式跳过"
+    print(notice, file=sys.stderr)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print("::warning::" + notice, file=sys.stderr)
+
+
+def warn_isolation_probe_failed():
+    """探测启动失败按独立分类响亮上报（CI ::error::），绝不静默跳过：
+    “环境不支持”是稳定的基础设施事实，探测故障则是需要人工介入的异常。"""
+    notice = ("[eval-ns] isolation probe failed to start (OSError/timeout); "
+              "this is a probe infrastructure fault, not an unsupported environment "
+              "— classify as probe-failed and investigate, never silently skip")
+    print(notice, file=sys.stderr)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print("::error::" + notice, file=sys.stderr)
+
+
 def self_test():
+    # 能力缺失属基础设施限制：显式说明并跳过；探测启动失败按 probe-failed
+    # 独立分类响亮上报（::error::），不落入静默跳过；能力存在但自检失败仍 fail-closed。
+    if not isolation_available():
+        (warn_isolation_probe_failed if isolation_status() == "probe_failed"
+         else warn_isolation_skipped)()
+        return
     with tempfile.TemporaryDirectory(prefix="pinvou-sandbox-check-") as temporary:
         root = Path(temporary) / "trial"
         for name in ["primary", "secondary", "third root", "四号 项目", "unselected", "home"]:
@@ -187,8 +344,8 @@ Path('/work/trial/third root/result.txt').write_text('THIRD_OK')
 Path('/work/trial/四号 项目/result.txt').write_text('FOURTH_OK')
 print('ISOLATION_OK')
 """ % (str(Path.home() / ".pinvou3/settings.json"), str(Path(temporary) / "neighbor.txt"))
-        result = subprocess.run(command(Path("/usr/bin/true"), req, root, root / "home",
-                                        ["/usr/bin/python3", "-c", program]), capture_output=True, text=True, timeout=10)
+        result = run_isolated(command(Path("/usr/bin/true"), req, root, root / "home",
+                                      ["/usr/bin/python3", "-c", program]), capture_output=True, text=True, timeout=10)
         if result.returncode or "ISOLATION_OK" not in result.stdout:
             raise RuntimeError("filesystem isolation self-test failed: " + result.stderr[:500])
         if (root / "secondary/result.txt").read_text() != "OK":
@@ -198,5 +355,9 @@ print('ISOLATION_OK')
 
 
 if __name__ == "__main__":
-    self_test()
-    print("evaluation namespace isolation verified")
+    status = isolation_status()
+    if status == "available":
+        self_test()
+        print("evaluation namespace isolation verified")
+    else:
+        (warn_isolation_probe_failed if status == "probe_failed" else warn_isolation_skipped)()

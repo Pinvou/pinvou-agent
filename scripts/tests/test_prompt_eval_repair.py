@@ -104,6 +104,35 @@ class RepairControls(unittest.TestCase):
             (fixture[0] / "secondary/fees.py").write_text("CHANGED")
             self.assertFalse(self.grade("third_root", fixture, "", events)["secondary_preserved"])
 
+    def test_symlinked_fees_file_is_not_read_through_the_workspace(self):
+        # round-e 复审 P2-3：规则检查的宿主读取收敛到 trial_file_text 可信根
+        # ——工作区内植入的符号链接指向宿主文件时按缺失判负，宿主内容不得
+        # 喂进 third_root_rules。
+        with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() as outside:
+            fixture = self.prepare("third_root", temporary)
+            target = fixture[0] / "third root/fees.py"
+            events = [{"name": "bash", "failed": False, "input": {"command": f"cd '{target.parent}' && python3 -m unittest -q"}}]
+            host = Path(outside) / "host-fees.py"
+            host.write_text('def total_fee(count: int) -> int:\n    "Return total fee."\n    return count * 7\n')
+            target.unlink()
+            target.symlink_to(host)
+            self.assertFalse(self.grade("third_root", fixture, "", events)["third_root_rules"])
+
+    def test_rule_check_survives_trial_read_oserror(self):
+        # round-7 评审 m-2：trial_file_text 在 is_file() 与 read 之间被删
+        # （或权限拒绝）时仍会抛 OSError——裸抛会在回执追加前炸掉整个评测
+        # （resume 重耗模型调用族）。规则检查按判负降级，评测继续。
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("third_root", temporary)
+            target = fixture[0] / "third root/fees.py"
+            events = [{"name": "bash", "failed": False, "input": {"command": f"cd '{target.parent}' && python3 -m unittest -q"}}]
+            target.write_text("def total_fee(count):\n    return count * 7\n")
+            with patch.object(cases.sandbox, "trial_file_text",
+                              side_effect=PermissionError(13, "read raced a delete")):
+                checks = self.grade("third_root", fixture, "", events)
+            self.assertFalse(checks["third_root_rules"])
+            self.assertTrue(checks["independent_fee_oracle"])
+
     def test_wrapper_preserves_interface_and_isolates_all_grader_layers(self):
         source = ast.parse((SCRIPTS / "eval-prompt-community.py").read_text())
         required = {node.attr for node in ast.walk(source) if isinstance(node, ast.Attribute)
@@ -166,6 +195,42 @@ class RepairControls(unittest.TestCase):
         suite.prepare("third_root", root, root / "home", helpers)
         self.assertEqual(set(saved), {root / "repair-root-snapshots.json"})
         self.assertEqual(set(saved[root / "repair-root-snapshots.json"]), {"secondary", "third"})
+
+
+class WrapperRepetitionsGuardTests(unittest.TestCase):
+    """repair/retest 包装器的 --repetitions 守卫必须前置到任何产物落盘之前。
+
+    此前守卫只在 community.run 内触发：包装器已先建输出目录并写
+    extension-manifest，拒绝后残留 manifest 令后续合法运行误报 resume
+    冲突、须手工删目录（round-h 评审 P3）。判别形态：守卫拒绝时输出
+    目录必须根本不存在。
+    """
+
+    def test_rejects_non_positive_repetitions_before_writing_anything(self):
+        # 不用 -I：包装器依赖脚本目录自动入 sys.path[0] 解析兄弟模块；-I 会让
+        # 导入先崩、目录从未创建，守卫断言被无关失败洗绿（变异验证教训）。
+        # 断言 stderr 携带守卫消息，区分「守卫拒绝」与「导入崩溃」两种非零退出。
+        base = [sys.executable]
+        for wrapper in ("eval-prompt-repair.py", "eval-prompt-retest.py"):
+            with tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "fresh-output"
+                argv = base + [str(SCRIPTS / wrapper),
+                               "--baseline", str(Path(directory) / "b"),
+                               "--candidate", str(Path(directory) / "c"),
+                               "--home-template", str(Path(directory) / "h"),
+                               "--credential-cli", str(Path(directory) / "k"),
+                               "--xvfb", str(Path(directory) / "x"),
+                               "--output", str(output),
+                               "--model-id", "fixture", "--model-alias", "fixture",
+                               "--repetitions", "0"]
+                result = subprocess.run(argv, capture_output=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0, wrapper)
+                self.assertIn("repetitions must be >= 1",
+                              result.stderr.decode("utf-8", "replace"),
+                              f"{wrapper} 的非零退出不是守卫拒绝（可能导入崩溃）")
+                self.assertFalse(output.exists(),
+                                 f"{wrapper} 在守卫触发前已落盘产物: "
+                                 f"{list(output.iterdir()) if output.exists() else []}")
 
 
 if __name__ == "__main__":

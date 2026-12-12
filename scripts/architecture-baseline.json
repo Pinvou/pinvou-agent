@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_from": "cc600dc0072809415236b0deb2247d1adac6119c",
+  "generated_from": "389c8e8c06f7e78e227852ab9ce2b06a5f36d4a2",
   "rules": {
     "common_platform_binaries": {},
     "frontend_feature_imports_app": {},
@@ -8,13 +8,41 @@
       "pinvou3-app/src/index.html": 3
     },
     "frontend_user_agent_platform_detection": {},
-    "rust_cyclic_feature_dependencies": {},
+    "rust_cli_reaches_past_pinvou3_lib": {},
+    "rust_crate_root_alias_ambiguous": {},
+    "rust_crate_root_glob_imports": {},
+    "rust_cyclic_feature_dependencies": {
+      "assistant->connectors": 2,
+      "assistant->knowledge": 1,
+      "assistant->marketplace": 77,
+      "assistant->remote_control": 24,
+      "assistant->runtime_bundle": 1,
+      "connectors->marketplace": 116,
+      "connectors->runtime_bundle": 4,
+      "knowledge->assistant": 9,
+      "marketplace->assistant": 1,
+      "remote_control->connectors": 2,
+      "runtime_bundle->marketplace": 79
+    },
+    "rust_external_group_kill_spawn": {},
     "rust_feature_depends_on_app": {},
-    "rust_platform_depends_on_upper_layer": {},
+    "rust_module_path_ambiguous": {},
+    "rust_platform_depends_on_upper_layer": {
+      "pinvou3-app/src-tauri/src/platform/notifications.rs->features::assistant": 1
+    },
     "rust_platform_details_outside_adapter": {},
     "rust_target_cfg_outside_adapter": {},
     "rust_tauri_commands_outside_app": {},
     "rust_tauri_handler_outside_app": {}
   },
-  "rust_feature_cycles": []
+  "rust_feature_cycles": [
+    [
+      "assistant",
+      "connectors",
+      "knowledge",
+      "marketplace",
+      "remote_control",
+      "runtime_bundle"
+    ]
+  ]
 }

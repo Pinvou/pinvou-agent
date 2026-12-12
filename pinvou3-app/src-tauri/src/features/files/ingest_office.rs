@@ -421,8 +421,11 @@ mod tests {
 
     #[test]
     fn distant_formula_span_sheet_keeps_values_without_formulas() {
-        // 若跨度守卫被移除，calamine 会对该 fixture 触发数百 GB 级稠密分配并
-        // abort 整个测试进程（红=进程崩溃），而非普通断言失败。
+        // 规范内极限跨度（row 1048576 × XFD）必须被跨度守卫拦截：值路径
+        // 不受影响，公式注记整段跳过。守卫被移除时 calamine 0.39 自带的
+        // 1e8 格上限会把公式物化 fail-closed（Err → warn），输出相同——
+        // 守卫是不依赖上游限额的先行防线；守卫本身的探测算术由
+        // spreadsheet_structure 的 xlsx_formula_span_limits 钉测试守护。
         let bytes = super::super::spreadsheet_structure::distant_formula_fixture();
         let txt = spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
         assert!(txt.contains("## 工作表：Map"), "值路径不受守卫影响");
@@ -430,6 +433,18 @@ mod tests {
             !txt.contains("### 工作表公式"),
             "超限公式的注记应整段跳过: {txt}"
         );
+    }
+
+    #[test]
+    fn overspec_row_sheet_is_skipped_not_crashing() {
+        // 行号越出 XLSX 规范上限（2^32-1）：calamine 0.39 对整张表
+        // fail-closed（"row number overflow"）。抽取器必须安全跳过该表
+        // 并继续（warn 日志，见 spreadsheet_text_from_bytes 的 skip 分支
+        // "never drop one silently"），绝不 panic——0.38 会尝试物化而
+        // 守卫拦截公式路径后值路径仍可用，0.39 起整表跳过是既定语义。
+        let bytes = super::super::spreadsheet_structure::overspec_row_fixture();
+        let txt = spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
+        assert!(!txt.contains("## 工作表"), "越规行的表应被整表跳过: {txt}");
     }
 
     #[test]

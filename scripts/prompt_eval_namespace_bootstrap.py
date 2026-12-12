@@ -9,10 +9,10 @@ import sys
 import time
 
 
-def main():
-    runtime = Path("/tmp/runtime")
+def main(runtime_root=Path("/tmp")):
+    runtime = runtime_root / "runtime"
     runtime.mkdir(mode=0o700)
-    Path("/tmp/.X11-unix").mkdir(mode=0o1777)
+    (runtime_root / ".X11-unix").mkdir(mode=0o1777)
     env = dict(os.environ, DISPLAY=":99", GDK_BACKEND="x11", GSETTINGS_BACKEND="memory",
                XDG_RUNTIME_DIR=str(runtime), LIBGL_ALWAYS_SOFTWARE="1")
     children = []
@@ -29,7 +29,7 @@ def main():
         for _ in range(100):
             if display.poll() is not None or relay.poll() is not None:
                 break
-            if Path("/tmp/.X11-unix/X99").exists():
+            if (runtime_root / ".X11-unix" / "X99").exists():
                 try:
                     with socket.create_connection(("127.0.0.1", 18000), timeout=.1):
                         ready = True

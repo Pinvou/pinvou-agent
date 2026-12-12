@@ -9,10 +9,44 @@ import argparse
 import copy
 import json
 import importlib.util
+def _reject_json_constant(value):
+    # 回执行里的 NaN/Infinity/-Infinity 不是运行器能产出的值（elapsed 是
+    # round 过的浮点）：按不可读行处理而不是流入统计（round-9 评审——
+    # NaN 经 median 传成 verdict=complete，且 json.dumps 落盘裸 NaN，
+    # 破坏下游严格 JSON 重读）。
+    raise ValueError(f"non-finite JSON constant {value}")
+
+def _reject_nonfinite_float(text):
+    # 1e400 形状的合法 JSON 数字词法不触发 parse_constant（json 只对
+    # NaN/Infinity/-Infinity 字面量调用它），却解析成 inf 流入统计、再以
+    # 裸 Infinity 落进汇总输出（round-10 评审）。逐 float 词法拒绝非有限
+    # 值，让溢出行走与 NaN 同一条「不可读行」收口。
+    value = float(text)
+    if value != value or value == float("inf") or value == float("-inf"):
+        raise ValueError(f"non-finite JSON number {text}")
+    return value
+
+
+
+import sys
 from pathlib import Path
 
 
 KEY_FIELDS = ("model_id", "variant", "repetition", "scenario", "turn")
+# 本工具输出的全部裁决标记 + 兄弟工具写入行内的判定标记：重复应用守卫按此
+# 集合拒绝，避免「守卫集合」与「输出标记」两张字面表漂移。兄弟标记
+# （lexical_equivalence_calibration，校准工具写入）不加入的话，携带它的行
+# 会绕过守卫并把 automatic_passed 重新基线到非原始值（评审 P2）。
+# 审计兄弟（audit-prompt-eval）同属此列：audit 从会话记录重算 passed/checks
+# 并写入 automated_passed/audit_version/tool_accounting_changed，携带这些
+# 标记的行若绕过守卫，automatic_passed 会被重基线到 audit 重算值而非原始
+# 自动记录（round-h 评审 P2，live 复现）。
+OUTPUT_MARKERS = frozenset({
+    "adjudication", "automatic_passed", "automatic_checks",
+    "semantic_review", "semantic_checks_applied", "adjudication_version",
+    "lexical_equivalence_calibration",
+    "automated_passed", "audit_version", "tool_accounting_changed",
+})
 
 _spec = importlib.util.spec_from_file_location(
     "adjudication_provenance", Path(__file__).with_name("prompt_eval_provenance.py"))
@@ -31,7 +65,7 @@ def boolean(annotation, name):
     return value
 
 
-def apply(rows, annotations, include_semantic_checks=False):
+def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None):
     provenance.validate_revisions(rows)
     indexed = {}
     for annotation in annotations:
@@ -43,6 +77,50 @@ def apply(rows, annotations, include_semantic_checks=False):
         raise ValueError("duplicate automatic receipt")
     if set(indexed) != {key(row) for row in rows}:
         raise ValueError("adjudication must cover exactly all automatic receipts")
+    if any(OUTPUT_MARKERS & set(row) for row in rows):
+        # 裁决输入必须是原始自动回执。对已裁决输出重复应用会把 automatic_passed
+        # /automatic_checks 重新基线到裁决后的值（False→True 被静默改写），
+        # 原始自动记录从此不可考。
+        raise ValueError("input rows already carry adjudication markers; "
+                         "adjudication applies to raw automatic receipts only "
+                         "(re-application would silently re-baseline the automatic record)")
+    # 运行绑定（round-i 评审）：注与回执必须同属一次运行。run_id 是运行器
+    # 铸造并贯穿 manifest/回执/注的单次运行标识（uuid；prompt_eval_provenance
+    # .run_id 只是可重算的协议指纹，不是运行身份）；跨运行的注-回执误配会把
+    # A 运行的裁决写到 B 运行的原始记录上，而逐行 KEY_FIELDS 相等在两次独立
+    # 运行间完全可能成立，拦不住。
+    receipt_runs = {row.get("run_id") for row in rows}
+    note_runs = {annotation.get("run_id") for annotation in indexed.values()}
+    if archive_run_id is not None:
+        # 固定档案回放（round-14 评审）：仓库留存的原始回执/标注对早于 run 绑定
+        # 机制，缺 run_id 列。--archive-run-id 把这一对输入声明式绑定到命令行
+        # 给定的档案身份——回放者复现文档同一命令即得到同一身份，输出行携带
+        # 该 run_id 供下游汇总。只接受完全无绑定的遗留输入；混入任何带 run_id
+        # 的行都拒绝（声明身份不得与既有绑定混用，否则等于绕过跨运行守卫）。
+        if receipt_runs - {None} or note_runs - {None}:
+            raise ValueError("--archive-run-id applies to legacy archives without run_id; "
+                             "rows already carrying run_id cannot be re-bound")
+        receipt_runs = {archive_run_id}
+        note_runs = {archive_run_id}
+    if len(receipt_runs) != 1 or None in receipt_runs:
+        raise ValueError("receipts must carry exactly one run_id; legacy receipts "
+                         "without run binding cannot be adjudicated (use "
+                         "--archive-run-id for the frozen in-tree archives)")
+    if len(note_runs) != 1 or None in note_runs:
+        raise ValueError("adjudication note must carry exactly one run_id "
+                         "(the run identity stamped on the receipts' manifest; use "
+                         "--archive-run-id for the frozen in-tree archives)")
+    # 空串不是合法运行身份：单值集合检查拦不住它，而空串绑定的注会在下游
+    # 汇总的真值判断里静默关掉 run_mismatch 复核（round-5 评审 minor 9）。
+    if not next(iter(receipt_runs)):
+        raise ValueError("receipts carry an empty run_id; the run binding is the "
+                         "runner-minted uuid, not an empty placeholder")
+    if not next(iter(note_runs)):
+        raise ValueError("adjudication note carries an empty run_id; the run binding "
+                         "is the runner-minted uuid, not an empty placeholder")
+    if note_runs != receipt_runs:
+        raise ValueError(f"cross-run adjudication rejected: note run_id {next(iter(note_runs))!r} "
+                         f"does not match receipt run_id {next(iter(receipt_runs))!r}")
     result = []
     for original in rows:
         row = copy.deepcopy(original)
@@ -75,11 +153,55 @@ def apply(rows, annotations, include_semantic_checks=False):
             dimensions["outcome"]["factual_fidelity"] = semantic["factual_fidelity"]
             dimensions["workflow"]["explicit_instruction_fidelity"] = semantic["explicit_instruction_fidelity"]
         row["passed"] = all(checks.values())
-        row["adjudication"] = {name: annotation[name] for name in ("packet_id", "note", "reviewer")}
+        if archive_run_id is not None:
+            # 输出行携带声明的档案身份：下游汇总/配对按 run_id 归属。
+            row["run_id"] = archive_run_id
+        adjudication_names = ("packet_id", "note", "reviewer", "run_id")
+        # 出处字段缺一即失败（与 boolean 同风格响亮拒绝）：packet_id/note/
+        # reviewer 是裁决的溯源身份，静默回填 archive_run_id 会让下游无法
+        # 区分「真字段」与「档案绑定兜底」。
+        # None 与缺字段同判（r2 评审 minor）：显式 null 会静默落进输出
+        # 裁决身份，下游无从分辨「真字段」与「占位空值」。
+        missing = [name for name in ("packet_id", "note", "reviewer")
+                   if annotation.get(name) is None]
+        if missing:
+            raise ValueError(f"adjudication is missing provenance fields: {missing}")
+        row["adjudication"] = {name: annotation.get(name, archive_run_id)
+                               for name in adjudication_names}
         row["adjudication_version"] = ("uniform-corrections-plus-semantic-v1" if include_semantic_checks
                                        else "uniform-objective-corrections-v1")
         result.append(row)
     return result
+
+
+def read_jsonl_named(path):
+    """回执/标注读取端统一点名（round-7 评审 M-2）：read_text 解码整份文件，
+    坏字节在逐行 json.loads 之前抛出且不带路径；逐行解析失败点名文件与行号。
+    与 summarize/audit 的收口同口径。"""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as error:
+        raise ValueError(f"{path}: unreadable receipts ({error})") from error
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: undecodable receipts ({error})") from error
+    rows = []
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line, parse_constant=_reject_json_constant,
+                            parse_float=_reject_nonfinite_float)
+        except ValueError as error:
+            raise ValueError(f"{path}:{number}: unreadable line ({error})") from error
+        try:
+            key(row)
+        except KeyError as error:
+            # round-8 评审 minor：JSON 合法但缺 KEY_FIELD 的行原先要到 apply
+            # 的 key(row) 才裸 KeyError 出局且不带路径。读取端即按
+            # {path}:{number} 口径点名（与 summarize 缺字段收口同口径）。
+            raise ValueError(f"{path}:{number}: receipt row missing field {error}") from error
+        rows.append(row)
+    return rows
 
 
 if __name__ == "__main__":
@@ -88,8 +210,16 @@ if __name__ == "__main__":
     parser.add_argument("--annotations", type=Path, required=True)
     parser.add_argument("--include-semantic-checks", action="store_true",
                         help="also apply assistant-reviewed prose checks; keep this secondary to objective metrics")
+    parser.add_argument("--archive-run-id", metavar="IDENTITY", default=None,
+                        help="bind legacy in-tree archives (rows without run_id) to a declared identity")
     args = parser.parse_args()
-    rows = [json.loads(line) for p in args.receipts for line in p.read_text().splitlines() if line.strip()]
-    annotations = [json.loads(line) for line in args.annotations.read_text().splitlines() if line.strip()]
-    for row in apply(rows, annotations, args.include_semantic_checks):
+    # 回执/标注为 UTF-8 写出物：读取端同钉 UTF-8，保证非 UTF-8 locale 下
+    # 判定输入不漂移（round-g P3，与 round-f「读取端钉 UTF-8」同一收口类）。
+    rows = [row for p in args.receipts for row in read_jsonl_named(p)]
+    annotations = read_jsonl_named(args.annotations)
+    # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：裁决行含非 ASCII 备注，
+    # stdout 编码跟随 locale 时 C locale 下会 UnicodeEncodeError（或被环境
+    # 转写成替换符），下游汇总固定按 UTF-8 读回即漂移。交接两端同码。
+    sys.stdout.reconfigure(encoding="utf-8")
+    for row in apply(rows, annotations, args.include_semantic_checks, archive_run_id=args.archive_run_id):
         print(json.dumps(row, ensure_ascii=False))
