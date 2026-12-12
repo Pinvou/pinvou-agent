@@ -1270,6 +1270,25 @@ function bundlesNoneCommandError() {
 }
 
 /**
+ * Whether a continuation token next to an absorbed `none` carries a
+ * conflicting request: a real bundle type OR a repeated `none`, in the bare
+ * or comma-joined form (`--bundles none deb,rpm` is ONE multi-value option
+ * upstream; `--bundles none none` is a repeated request). Without the
+ * comma/none awareness the wrapper absorbed only `none` and let `deb,rpm`
+ * ride as a bare positional, losing the arg-parse error that names
+ * --bundles for an error that never mentions it.
+ *
+ * @param {string|undefined} token The continuation candidate token.
+ * @returns {boolean} Whether the token carries a conflicting segment.
+ */
+function bundlesNoneConflictContinuation(token) {
+  if (typeof token !== "string" || !token) return false;
+  return token
+    .split(",")
+    .some((segment) => CLI_BUNDLE_TYPES.has(segment) || segment === "none");
+}
+
+/**
  * The wrapper-owned error for a real bundle type requested next to an
  * absorbed `--bundles none`. Shared by both conflict shapes (a second
  * `--bundles` spelling, a space-separated continuation of the absorbed one)
@@ -1416,13 +1435,13 @@ function bundlesNonePlan(args) {
           if (
             (args[index] === "--bundles" || args[index] === "-b")
             && args[index + 1] === "none"
-            && CLI_BUNDLE_TYPES.has(args[index + 2])
+            && bundlesNoneConflictContinuation(args[index + 2])
           ) {
             throw bundlesNoneConflictError();
           }
           if (
             (args[index] === "--bundles=none" || args[index] === "-b=none")
-            && CLI_BUNDLE_TYPES.has(args[index + 1])
+            && bundlesNoneConflictContinuation(args[index + 1])
           ) {
             throw bundlesNoneConflictError();
           }
@@ -1431,7 +1450,7 @@ function bundlesNonePlan(args) {
               args[index] === "-bnone"
               || shortGroupValue(args, index, "b")?.value === "none"
             )
-            && CLI_BUNDLE_TYPES.has(
+            && bundlesNoneConflictContinuation(
               // `-bnone deb`/`-dbnone deb` take the continuation from the
               // next token; the group-space form `-db none deb` takes it
               // from the one after (the group consumed `none`).
