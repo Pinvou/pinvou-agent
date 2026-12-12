@@ -139,7 +139,7 @@ function runColdDiskHydration(runtime) {
 // The web legs of the following cases were absent from this tree when the
 // corpus was ported. Ledger status against the current tree (verified at the
 // 2026-12-11 review): of the four hydration defects the corpus originally
-// disclosed for web, three were fixed in the base (0c06ab52a "dedupe bridge
+// disclosed for web, three were fixed in the base (0ca9fb425 "dedupe bridge
 // forwarding and dead state") and only ONE remains live — so the loop below
 // now runs BOTH lanes and only the ordering legs stay desktop-exclusive.
 //
@@ -275,7 +275,7 @@ for (const runtime of ['tauri', 'web']) {
     assert.ok(!state.chatItems.some(item => item.text === 'old answer' && item.interruptedDisplayOnly === true));
   });
 
-  test(`${runtime}: index reoccupied by another round's bubble is turnover, not drift (r3 counterexample 1)`, () => {
+  test(`${runtime}: index reoccupied by another round's bubble is turnover, not drift`, () => {
     const { state, merge } = loadLaneMerge(runtime);
     // 反例①：重放后原下标 0 被第一轮气泡（不同文本）占用，
     // 保存的锚文本指向第二轮（ordinal 1 + 文本在第二轮双校验均成立——正是
@@ -299,7 +299,7 @@ for (const runtime of ['tauri', 'web']) {
     assert.ok(!state.chatItems.some(item => item.text === 'round-two interrupted tail'));
   });
 
-  test(`${runtime}: text-only unique match must not anchor a vanished round into an older same-text round (r3 counterexample 2)`, () => {
+  test(`${runtime}: text-only unique match must not anchor a vanished round into an older same-text round`, () => {
     const { state, merge } = loadLaneMerge(runtime);
     // 反例②：中断时锚定的轮已从重放消失（编辑/分叉/压缩），
     // 只剩更早的一条同文历史消息。无数字锚（-1）、无可信序号（局部缓冲 -1），

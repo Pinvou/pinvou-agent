@@ -751,7 +751,7 @@ test('web approval replay：正常顺序（无终态介入）保持既有补读�
 //
 // Disclosure (updated 2026-12-11 against the current tree): the two race
 // guards this file's earlier disclosure called "KNOWN, UNFIXED" on web now
-// EXIST — the base commit 0c06ab52a landed them. web `ensureSessionBufferLoaded`
+// EXIST — the base commit 0ca9fb425 landed them. web `ensureSessionBufferLoaded`
 // (bridge.js:1336) takes a batch sequence (`buf.backgroundLoadSeq`, :1351-1352)
 // and gates both commit doors on it (the saved-count early exit at :1356 and
 // the slow path at :1382), re-checking foreground ownership at each:
