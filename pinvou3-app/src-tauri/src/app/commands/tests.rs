@@ -3635,10 +3635,9 @@ fn delete_model_deferred_delete_serializes_with_a_concurrent_replacement() {
         // whose keyring write runs inside B's transaction. Without the
         // prefs-lock serialization B's set would land in the commit→delete
         // window and A's stale delete would destroy B's fresh secret.
-        seed_model_deletion_prefs(&[
-            model_deletion_test_model("m-keep", false),
-            model_deletion_test_model("m-race", true),
-        ]);
+        let mut keep = model_deletion_test_model("m-keep", false);
+        keep.base_url = "https://keep.example/v1".to_string();
+        seed_model_deletion_prefs(&[keep, model_deletion_test_model("m-race", true)]);
         let reference = model_deletion_test_model("m-race", true).credential_reference();
         let inner = MemoryCredentialStore::default();
         inner
