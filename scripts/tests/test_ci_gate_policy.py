@@ -5831,6 +5831,243 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             "checkedSpawn must re-label spawn errors — a budget expiry surfaces as a bare ETIMEDOUT with a null exit code, never reaching the labeled status branch (r13 review)",
         )
 
+    def test_npm_ci_lanes_carry_a_portable_fetch_bound(self):
+        # The `timeout` prefix only exists where GNU coreutils is on PATH; on
+        # the macOS images and the Windows lanes every helper degrades to a
+        # bare `npm ci`, so the per-leg total bound silently disappears and a
+        # wedged registry burns the whole job window — the exact failure this
+        # discipline exists to prevent. npm's own --fetch-timeout /
+        # --fetch-retries bound that hang class portably, so every npm ci lane
+        # must carry them. Full-line comments are stripped first: moving a flag
+        # into a full-line comment must not keep this green with an unbounded
+        # lane. Every site is pinned per LANE, not by whole-file presence: the
+        # bridge-prep sites used to satisfy a whole-file grep from a dead
+        # function or an unused variable while the actual lane ran unflagged
+        # (round-2 review mutations), so the assertions below target the
+        # invocation lines themselves. An unused variable, a full-line
+        # comment, an inline trailing comment, or a ${VAR:+…} conditional on
+        # a pinned lane cannot satisfy the gate while the lane runs unflagged.
+        # Known textual limit (documented, accepted): a conditional that still
+        # calls npmFetchFlags() on the lane path keeps the bound and passes —
+        # these are text pins, not a shell/js interpreter. Backslash
+        # continuations are joined first (the helper's exec lanes legitimately
+        # carry the flags on a continuation line), then full-line comment
+        # logical lines are dropped.
+        def _logical_code_lines(path, marker):
+            logical = []
+            buffer = None
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if buffer is not None:
+                    line = buffer + line.lstrip()
+                    buffer = None
+                stripped = line.rstrip()
+                if stripped.endswith("\\"):
+                    buffer = stripped[:-1]
+                    continue
+                if line.lstrip().startswith(marker):
+                    continue
+                logical.append(line)
+            if buffer is not None:
+                logical.append(buffer)
+            return logical
+
+        def _shell_code_portion(line):
+            # Cut an inline trailing shell comment so flag-shaped text in it
+            # cannot satisfy the shape assertion (these lane lines carry no
+            # quoted '#', so a naive cut is exact here).
+            return line.split(" #")[0]
+
+        def _assert_unconditional(code, line):
+            # A ${VAR:+…} conditional expansion can suppress the flags at
+            # runtime while the literal flag text stays on the line, so the
+            # pinned lanes must apply the bound unconditionally.
+            self.assertNotIn(
+                ":+",
+                code,
+                "fetch-bound lanes must apply the bound unconditionally — a "
+                f"${{VAR:+…}} conditional can suppress it invisibly: {line!r}",
+            )
+
+        helper = "\n".join(
+            _logical_code_lines(ROOT / "scripts/ci/npm-ci-bounded.sh", "#")
+        )
+        # Both branches of the helper: the bounded one and the degrade one.
+        exec_lines = [
+            line for line in helper.splitlines() if line.lstrip().startswith("exec ")
+        ]
+        self.assertEqual(
+            len(exec_lines),
+            2,
+            "npm-ci-bounded.sh must keep exactly its two exec lanes (the "
+            "timeout branch and the degrade branch); extend this pin when a "
+            "branch is added",
+        )
+        for line in exec_lines:
+            code = _shell_code_portion(line)
+            _assert_unconditional(code, line)
+            self.assertIn(
+                "--fetch-timeout=",
+                code,
+                "npm-ci-bounded.sh must apply --fetch-timeout on BOTH exec "
+                f"lanes (the degrade branch is the unbounded one): {line!r}",
+            )
+            self.assertIn(
+                "--fetch-retries=",
+                code,
+                f"npm-ci-bounded.sh must apply --fetch-retries on BOTH exec "
+                f"lanes: {line!r}",
+            )
+
+        prepare = "\n".join(
+            _logical_code_lines(
+                ROOT / "pinvou3-app/scripts/prepare-codex-bridge-runtime.sh", "#"
+            )
+        )
+        prepare_lines = prepare.splitlines()
+        # The flags must be standalone npm_args array elements on their own
+        # logical lines — whole-file presence let an unused variable keep a
+        # green test while npm_args ran unflagged (round-2 review mutation).
+        timeout_flag_lines = [
+            line for line in prepare_lines if '"--fetch-timeout=' in line
+        ]
+        retries_flag_lines = [
+            line for line in prepare_lines if '"--fetch-retries=' in line
+        ]
+        self.assertEqual(
+            len(timeout_flag_lines),
+            1,
+            "prepare-codex-bridge-runtime.sh must carry --fetch-timeout as a "
+            f"standalone npm_args element exactly once: {timeout_flag_lines!r}",
+        )
+        self.assertEqual(
+            len(retries_flag_lines),
+            1,
+            "prepare-codex-bridge-runtime.sh must carry --fetch-retries as a "
+            f"standalone npm_args element exactly once: {retries_flag_lines!r}",
+        )
+        # Both branches (the timeout branch and the degrade one) must consume
+        # the flagged array: exactly one array definition, exactly two npm
+        # invocations, each carrying the array — and no bare `npm ci` lane
+        # outside it (the ::warning:: echo legitimately names "npm ci").
+        self.assertEqual(
+            len([line for line in prepare_lines if "npm_args=(" in line]),
+            1,
+            "prepare-codex-bridge-runtime.sh must keep exactly one npm_args "
+            "array definition; extend this pin when a lane is added",
+        )
+        npm_invocations = [
+            line
+            for line in prepare_lines
+            if "NPM_NODE_ROOT/bin/npm" in line
+        ]
+        self.assertEqual(
+            len(npm_invocations),
+            2,
+            "prepare-codex-bridge-runtime.sh must keep exactly its two npm "
+            f"invocations (timeout branch + degrade branch): {npm_invocations!r}",
+        )
+        for line in npm_invocations:
+            self.assertIn(
+                '"${npm_args[@]}"',
+                line,
+                "prepare-codex-bridge-runtime.sh must invoke npm through the "
+                f"flagged npm_args array on both branches: {line!r}",
+            )
+        bare_ci = [
+            line
+            for line in prepare_lines
+            if re.search(r"\bnpm\s+ci\b", line) and "::warning::" not in line
+        ]
+        self.assertFalse(
+            bare_ci,
+            "prepare-codex-bridge-runtime.sh must not add bare `npm ci` lanes "
+            f"outside the flagged npm_args array: {bare_ci!r}",
+        )
+
+        bridge_lines = _logical_code_lines(
+            ROOT / "pinvou3-app/scripts/tauri/codex-bridge.js", "//"
+        )
+
+        def _js_code_portion(line):
+            # Cut an inline trailing // comment on the asserted lines (these
+            # lines carry no `//` inside strings, so a naive cut is exact).
+            return line.split("//")[0]
+
+        # The spawn must construct its npmArgs THROUGH npmFetchFlags() — a
+        # spawn stripped of the spread while a dead function keeps the flag
+        # literals stayed green under the old whole-file grep (round-2 review
+        # mutation) — and the flag literals must exist only on
+        # npmFetchFlags()'s return line, so stashing them in an unused
+        # variable or a second definition fails instead.
+        npm_args_lines = [
+            line for line in bridge_lines if "npmArgs:" in _js_code_portion(line)
+        ]
+        self.assertEqual(
+            len(npm_args_lines),
+            1,
+            "codex-bridge.js must keep exactly one npmArgs spawn construction; "
+            "extend this pin when a lane is added",
+        )
+        self.assertIn(
+            "...npmFetchFlags()",
+            _js_code_portion(npm_args_lines[0]),
+            "the spawnSync npm ci lane must spread npmFetchFlags() into its "
+            "npmArgs — the spawn itself must be pinned, not the whole file: "
+            f"{npm_args_lines[0]!r}",
+        )
+        flag_literal_lines = [
+            line
+            for line in bridge_lines
+            if "--fetch-timeout=" in _js_code_portion(line)
+        ]
+        self.assertEqual(
+            len(flag_literal_lines),
+            1,
+            "the --fetch-timeout literal must exist only on npmFetchFlags()'s "
+            "return line (a stash in an unused variable or a second "
+            f"definition must fail here): {flag_literal_lines!r}",
+        )
+        self.assertIn(
+            "--fetch-retries=",
+            _js_code_portion(flag_literal_lines[0]),
+            "npmFetchFlags() must return both portable fetch bounds on the "
+            f"same return line: {flag_literal_lines[0]!r}",
+        )
+
+        # The journey lanes ride run_with_timeout, whose degrade branch is the
+        # same unbounded bare exec on hosts without GNU timeout — the same
+        # class this test exists to close, one helper over from
+        # npm-ci-bounded.sh.
+        journey = "\n".join(
+            _logical_code_lines(ROOT / "scripts/run-user-journey-tests.sh", "#")
+        )
+        journey_ci_lines = [
+            line for line in journey.splitlines() if re.search(r"\bci\b", line)
+        ]
+        self.assertEqual(
+            len(journey_ci_lines),
+            2,
+            "run-user-journey-tests.sh must keep exactly its two npm ci lanes "
+            "(pinvou3-app and remote-control-relay); extend this pin when a "
+            "lane is added",
+        )
+        for line in journey_ci_lines:
+            code = _shell_code_portion(line)
+            _assert_unconditional(code, line)
+            self.assertIn(
+                "--fetch-timeout=",
+                code,
+                "run-user-journey-tests.sh npm ci lanes must carry the "
+                f"portable fetch bound (run_with_timeout degrades without a "
+                f"total per-leg bound without GNU timeout): {line!r}",
+            )
+            self.assertIn(
+                "--fetch-retries=",
+                code,
+                "run-user-journey-tests.sh npm ci lanes must carry the "
+                f"portable fetch-retries bound: {line!r}",
+            )
+
     def test_journey_timeout_helper_body_is_bounded(self):
         # The lane pins above only see `run_with_timeout <secs>` at the CALL
         # sites; the bound itself lives in the helper body (r13 review). A

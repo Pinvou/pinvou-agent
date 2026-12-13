@@ -28,7 +28,7 @@ run_with_timeout() {
   if timeout --version >/dev/null 2>&1; then
     timeout --kill-after=15 "$secs" "$@"
   else
-    echo "warning: GNU timeout not found; running unbounded: $*" >&2
+    echo "warning: GNU timeout not found; running without a total per-leg bound (registry fetches stay bounded by npm's own fetch-timeout): $*" >&2
     "$@"
   fi
 }
@@ -77,6 +77,28 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
   return 0
 fi
 
+# Portable fetch bound for the npm ci lanes below (the npm-ci-bounded.sh
+# rationale): on hosts without GNU timeout run_with_timeout runs without a
+# total per-leg bound, so npm's own --fetch-timeout/--fetch-retries must ride
+# every lane. A 0-valued NPM_FETCH_TIMEOUT_MS reaches npm verbatim and
+# npm-registry-fetch coerces it (`timeout: opts.timeout || 30 * 1000`) to a
+# 30s idle bound — silently replacing the intended bound with an arbitrary
+# tighter one; leading zero forms (00, 000) are numeric-cased by npm to the
+# same 0, so they are refused too (NPM_FETCH_RETRIES=0 is a legitimate "no
+# retries, one bounded attempt" and stays allowed). The block sits below the
+# source guard so sourcing this file for the helper contract neither runs it
+# nor leaks the variables into the sourcing shell.
+NPM_FETCH_TIMEOUT_MS="${NPM_FETCH_TIMEOUT_MS:-120000}"
+NPM_FETCH_RETRIES="${NPM_FETCH_RETRIES:-2}"
+case "$NPM_FETCH_TIMEOUT_MS" in *[!0-9]*|0*)
+  echo "error: NPM_FETCH_TIMEOUT_MS must be a positive integer (ms) without leading zeros; got: ${NPM_FETCH_TIMEOUT_MS%%$'\n'*}" >&2
+  exit 2 ;;
+esac
+case "$NPM_FETCH_RETRIES" in *[!0-9]*)
+  echo "error: NPM_FETCH_RETRIES must be a non-negative integer; got: ${NPM_FETCH_RETRIES%%$'\n'*}" >&2
+  exit 2 ;;
+esac
+
 run_required node pinvou3-app/tests/markdown_syntax_highlight.test.mjs
 run_required node pinvou3-app/tests/windows_runtime_packaging_contract.test.js
 run_required python3 -m unittest discover -s scripts/tests -p 'test_*.py'
@@ -87,10 +109,10 @@ run_required python3 scripts/mcp-server-contract-smoke.py
 if [ ! -x "$ROOT/pinvou3-app/node_modules/.bin/vite" ]; then
   # Bounded like the pip lane above (r4 review): a wedged npm registry must
   # fail the leg, not eat the session.
-  run_required run_with_timeout 1800 npm --prefix pinvou3-app ci --prefer-offline --no-audit
+  run_required run_with_timeout 1800 npm --prefix pinvou3-app ci --prefer-offline --no-audit --fetch-timeout="$NPM_FETCH_TIMEOUT_MS" --fetch-retries="$NPM_FETCH_RETRIES"
 fi
 if [ ! -d "$ROOT/remote-control-relay/node_modules/ws" ]; then
-  run_required run_with_timeout 1800 npm --prefix remote-control-relay ci --prefer-offline --no-audit
+  run_required run_with_timeout 1800 npm --prefix remote-control-relay ci --prefer-offline --no-audit --fetch-timeout="$NPM_FETCH_TIMEOUT_MS" --fetch-retries="$NPM_FETCH_RETRIES"
 fi
 run_required npm --prefix pinvou3-app run build:ui
 run_required npm --prefix remote-control-relay test
