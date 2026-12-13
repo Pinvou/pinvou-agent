@@ -67,13 +67,15 @@ const ORGANIZE_REMOVAL_BUDGET_RATIO: u32 = 4;
 /// above. This is the destructive bound's own constant and is deliberately
 /// NOT tied to `PENDING_MEMORY_ACTIVE_MAX_STORED`: the storage cap governs
 /// how many candidates a store may hold, the removal budget governs how much
-/// one unattended pass may destroy, and a limits audit that raises the former
-/// must not silently raise the latter (raising the pending cap 20 → 200 moved
-/// the per-run removal ceiling of a realistic full store from 16 to 61 without
-/// any review of this bound). Pending rows beyond this count still organize
-/// and can still be removed — they just no longer inflate the ceiling. Keep
-/// the value at the pre-raise pending cap unless a reviewer deliberately
-/// re-approves a higher unattended removal ceiling.
+/// one unattended pass may destroy, and the #847 limits audit (f104b86e3)
+/// raised the former without reviewing the latter — at a full bucket that
+/// raise adds +45 to the per-run ceiling, composition-independently
+/// (`ceil((basis + 180) / 4) = ceil(basis / 4) + 45`; e.g. an active-only
+/// full store of focus 8 + activity 20 moves from 12 to 57, and including
+/// the archived overflow from 32 to 77). Pending rows beyond this count
+/// still organize and can still be removed — they just no longer inflate
+/// the ceiling. Keep the value at the pre-raise pending cap unless a
+/// reviewer deliberately re-approves a higher unattended removal ceiling.
 const ORGANIZE_REMOVAL_BUDGET_PENDING_BASIS_MAX: usize = 20;
 
 /// Process-wide single-flight guard: the manual button and the scheduled task can
