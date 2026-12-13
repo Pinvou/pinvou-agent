@@ -67,9 +67,7 @@ use pinvou3_lib::features::codex_acp::{
     acp_session_model_name, version_at_least,
 };
 use pinvou3_lib::features::sessions::{SessionKind, SessionStore, is_aux_session_id};
-use pinvou3_lib::platform::credential_store::{
-    CredentialEditAction, CredentialStore, SystemCredentialStore,
-};
+use pinvou3_lib::platform::credential_store::{CredentialEditAction, SystemCredentialStore};
 use pinvou3_lib::platform::paths;
 use wait_timeout::ChildExt;
 
@@ -3474,7 +3472,12 @@ fn providers_switch(
                 agent,
                 provider_id,
             );
-        if SystemCredentialStore::new().os_keyring_unreachable(&reference) {
+        // Round-51 follow-up: the classification must come from the store
+        // INSTANCE that answered `api_key` above — `SystemCredentialStore`
+        // records a failed OS-keyring probe per instance, so a freshly
+        // constructed store always reports `false` and this guard could
+        // never fire.
+        if manager.credential_os_keyring_unreachable(&reference) {
             return Err(CliError::failed(format!(
                 "credential_unavailable: the OS keyring holding the stored API key for \
                  provider '{provider_id}' (agent {agent}) is unreachable from this \

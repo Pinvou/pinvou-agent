@@ -1034,6 +1034,19 @@ impl ProviderManager {
         &self.store
     }
 
+    /// Whether `reference`'s reads are currently served by the file-backed
+    /// fallback because THIS manager's OS keyring probe failed.
+    ///
+    /// The classification lives on the store INSTANCE that performed the
+    /// read: `SystemCredentialStore` records a failed probe per instance and
+    /// never shares it, so a caller that classifies an `api_key` miss through
+    /// a freshly constructed store always reads `false` and silently
+    /// downgrades "the key cannot be verified" to "no key stored". Ask the
+    /// instance that answered [`Self::api_key`].
+    pub fn credential_os_keyring_unreachable(&self, reference: &CredentialReference) -> bool {
+        self.credentials.os_keyring_unreachable(reference)
+    }
+
     fn env_conflicts(&self, agent: &str) -> Vec<String> {
         env_var_specs(agent)
             .iter()
@@ -1128,6 +1141,13 @@ impl ProviderManager {
     /// rotation landing in the window replaced that value and owns the entry
     /// now, so it is left alone.
     ///
+    /// The value check reads the BACKEND (`get_authoritative`), never the
+    /// plain `get`: this call's own `set` populated the process
+    /// VALUE_CACHE, so a cached read always answers `wrote_value` and the
+    /// guard could never fire — the take-back would then silently delete a
+    /// peer process's committed secret. A read error keeps the safe
+    /// direction (no delete: an unverifiable entry is never reclaimed).
+    ///
     /// `surviving_owner` gates record OWNERSHIP, which the value check alone
     /// cannot see: the reference is deterministic, so replacing the key of an
     /// already-keyed provider overwrites the very slot its persisted record
@@ -1150,7 +1170,14 @@ impl ProviderManager {
             if surviving_owner == Some(wrote) {
                 return;
             }
-            if self.credentials.get(wrote).ok().flatten().as_deref() == Some(wrote_value) {
+            if self
+                .credentials
+                .get_authoritative(wrote)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(wrote_value)
+            {
                 self.credentials.delete(wrote).ok();
             }
         }
@@ -2906,6 +2933,41 @@ mod tests {
             Some("sk-peer"),
         );
         manager.credentials.delete(&reference).ok();
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The take-back's peer guard must read the BACKEND
+    /// (`get_authoritative`), never the plain `get`: this call's own `set`
+    /// populated the process VALUE_CACHE, so a cached read always answers
+    /// `wrote_value`, the guard can never fire, and the take-back would
+    /// silently delete a peer process's committed secret. The peer commit
+    /// here lands in the shared backend only — the shape another process's
+    /// write has, which no in-process `set` can imitate (an in-process
+    /// `set` refreshes the cache and keeps the old guard looking correct).
+    #[test]
+    fn take_back_untouched_key_leaves_a_peer_committed_secret_alone() {
+        let (_lock, _env, home) = locked_provider_env("take-back-peer");
+        let manager = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let reference = CredentialReference::for_acp_provider("codex", "unit-take-back-peer");
+
+        // This call writes its own value: the process cache now answers it.
+        manager.credentials.set(&reference, "sk-mine").expect("set");
+        // A peer process commits a newer secret straight into the shared
+        // backend; this process's cache keeps answering "sk-mine".
+        codewhale_secrets::Secrets::file_backed()
+            .set(&reference.account, "sk-peer")
+            .expect("peer commit");
+
+        manager.take_back_untouched_key(Some(&reference), Some("sk-mine"), None);
+
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&reference)
+                .expect("backend read")
+                .as_deref(),
+            Some("sk-peer"),
+            "a peer's committed secret must survive the take-back"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 
