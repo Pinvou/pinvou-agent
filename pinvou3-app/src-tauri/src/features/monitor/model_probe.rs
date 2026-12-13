@@ -1196,11 +1196,8 @@ mod tests {
         let half = (MAX_PROBE_BODY_BYTES / 2) as usize;
         let mut padded = b"{\"pad\":\"".to_vec();
         padded.resize(padded.len() + half, b'a');
-        let over: Vec<Result<Vec<u8>, ()>> = vec![
-            Ok(padded),
-            Ok(vec![b'a'; half]),
-            Ok(b"\"}".to_vec()),
-        ];
+        let over: Vec<Result<Vec<u8>, ()>> =
+            vec![Ok(padded), Ok(vec![b'a'; half]), Ok(b"\"}".to_vec())];
         assert_eq!(
             read_bounded_models_chunks(futures_util::stream::iter(over), MAX_PROBE_BODY_BYTES)
                 .await,
@@ -1222,8 +1219,7 @@ mod tests {
         // `json()` path was: a lossy decode would accept a corrupted listing.
         let bad: Vec<Result<Vec<u8>, ()>> = vec![Ok(b"{\"id\":\"\xff\"}".to_vec())];
         assert_eq!(
-            read_bounded_models_chunks(futures_util::stream::iter(bad), MAX_PROBE_BODY_BYTES)
-                .await,
+            read_bounded_models_chunks(futures_util::stream::iter(bad), MAX_PROBE_BODY_BYTES).await,
             None
         );
     }
@@ -1633,6 +1629,43 @@ mod tests {
             "keyless servers must not receive an Authorization header"
         );
         assert_eq!(snap.status, VllmStatus::Busy);
+    }
+
+    /// models 腿的 Content-Length 预检钉(round-1 review M3):声明长度超过
+    /// MAX_PROBE_BODY_BYTES 的 /models 应答必须在读 body 前被拒——served
+    /// model 落 None,snapshot 照常返回不 panic。预检位于 reqwest Response
+    /// 之上,通用流 seam 的超帽测试(bounded_models_read_rejects_an_over_cap_
+    /// stream)够不到它;mock 的「声明长度大于 body」变体是唯一能驱动真实
+    /// Response 的入口,与 metrics 腿预检同样的覆盖位形。
+    #[tokio::test]
+    async fn models_probe_refuses_a_declared_over_cap_body_before_reading() {
+        use crate::core::model_endpoint::models_mock;
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mock = models_mock::spawn_truncated(
+            "/models",
+            200,
+            r#"{"data":[{"id":"served-model","max_model_len":131072}]}"#,
+            MAX_PROBE_BODY_BYTES as usize + 1,
+        );
+        let snap = snapshot_for_model_config(
+            &mock.base_url,
+            Some("served-model".to_string()),
+            ModelPreset::LocalVllm,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("snapshot completes despite the over-cap listing");
+        assert_eq!(
+            mock.hits_for("/models"),
+            1,
+            "the probe must reach the models endpoint exactly once"
+        );
+        assert_eq!(
+            snap.model, None,
+            "a declared over-cap listing must be refused before its body is read"
+        );
     }
 
     /// The happy-path snapshot surfaces the parsed queue gauges under the

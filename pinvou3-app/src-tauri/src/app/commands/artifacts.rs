@@ -496,25 +496,33 @@ pub async fn read_artifact_thumbnail(path: String) -> Result<Option<String>, Str
 
 /// Bounded read of one zip thumbnail entry. `declared_size` is only the
 /// zip header's claim: a crafted archive can declare a small size and still
-/// inflate past it, so the read itself goes through the shared
-/// `read_capped` (`Take(cap + 1)`) instead of an unbounded `read_to_end`
-/// (r18 limits audit follow-up — the same "declared size then unbounded
-/// read" shape the text and image lanes in this file already closed).
-/// `Ok(None)` = over cap, declared or actual → the caller falls back to the
-/// compact card, the outcome the declared-size guard already had; `Err` = a
-/// read failure, which keeps trying the next thumbnail name.
+/// inflate past it, so the read itself goes through `Take(cap + 1)` with a
+/// local length check — the same shape the text and image lanes in this
+/// file already use — instead of an unbounded `read_to_end` (r18 limits
+/// audit follow-up). `Ok(None)` = over cap, declared or actual → the
+/// caller falls back to the compact card, the outcome the declared-size
+/// guard already had; `Err` = a read failure, which keeps trying the next
+/// thumbnail name. The reader's own errors propagate unchanged on purpose:
+/// zip reports a corrupt entry's CRC mismatch as `InvalidData` — exactly
+/// the kind an over-cap read used to produce — so classification must stay
+/// length-based and never kind-based, or a corrupt entry would be
+/// indistinguishable from an over-cap refusal.
 fn read_thumbnail_entry_bounded<R: std::io::Read>(
     entry: &mut R,
     declared_size: u64,
 ) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
     if declared_size > MAX_ARTIFACT_IMAGE_BYTES {
         return Ok(None);
     }
-    match crate::platform::filesystem::read_capped(entry, MAX_ARTIFACT_IMAGE_BYTES) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Ok(None),
-        Err(error) => Err(error),
+    let mut bytes = Vec::new();
+    entry
+        .take(MAX_ARTIFACT_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ARTIFACT_IMAGE_BYTES {
+        return Ok(None);
     }
+    Ok(Some(bytes))
 }
 
 pub(crate) fn artifact_info_impl(path: &str) -> Result<ArtifactInfo, String> {
@@ -1395,7 +1403,10 @@ mod thumbnail_read_tests {
             Ok(None) => {}
             other => panic!("a declared size over the cap must be refused, got {other:?}"),
         }
-        assert_eq!(entry.consumed, 0, "the declared-size guard must not read a byte");
+        assert_eq!(
+            entry.consumed, 0,
+            "the declared-size guard must not read a byte"
+        );
     }
 
     #[test]
@@ -1421,6 +1432,41 @@ mod thumbnail_read_tests {
             "a read failure must stay an error so the caller tries the next \
              thumbnail name instead of treating it as an over-cap entry"
         );
+    }
+
+    /// zip reports a corrupt entry's CRC mismatch at stream end as
+    /// `InvalidData` — the same error kind an over-cap read produces. A
+    /// corrupt entry must stay an `Err` so the caller keeps trying the next
+    /// thumbnail name instead of treating it as an over-cap refusal; the
+    /// helper therefore classifies by length only, never by error kind.
+    #[test]
+    fn thumbnail_entry_corrupt_crc_keeps_the_next_name_fallthrough() {
+        struct CorruptTail {
+            yielded: bool,
+        }
+        impl std::io::Read for CorruptTail {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                // Yield a few payload bytes once, then fail with the kind
+                // zip's CRC check raises at stream end.
+                if std::mem::replace(&mut self.yielded, true) {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Invalid checksum",
+                    ))
+                } else {
+                    // read_to_end may probe with a tiny buffer first; write
+                    // whatever fits rather than assuming a minimum size.
+                    let n = buf.len().min(3);
+                    buf[..n].copy_from_slice(&b"jpe"[..n]);
+                    Ok(n)
+                }
+            }
+        }
+        let mut entry = CorruptTail { yielded: false };
+        match read_thumbnail_entry_bounded(&mut entry, 10) {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::InvalidData),
+            other => panic!("a corrupt entry must stay a read failure, got {other:?}"),
+        }
     }
 
     /// The command must keep routing the entry through the bounded helper and
