@@ -1422,6 +1422,19 @@ fn add<S: CredentialStore>(
     // reported without side effects.
     let secret = resolve_secret(&api_key_env, api_key_stdin)?;
     let stores_secret = secret.is_some();
+    // The EXACT string the keyring write stores (the trimmed secret), kept
+    // for the commit-failure rollback: the shared restore's peer guard
+    // compares the backend against what THIS call wrote, so it must be the
+    // stored bytes. The snapshot is taken before the transaction owns
+    // `saved` (the api_key is fixed at setup — only the id mutates inside
+    // the conversion branch); `resolve_secret` already trims and
+    // `apply_new_model_credential` trims again through `secret_for_storage`,
+    // so the two agree byte for byte.
+    let written_secret = secret
+        .as_deref()
+        .map(secret_for_storage)
+        .unwrap_or_default()
+        .to_owned();
     let id = new_model_id();
     let saved = SavedModel {
         id: id.clone(),
@@ -1455,11 +1468,6 @@ fn add<S: CredentialStore>(
     // retains the stock id, because the reference the write creates then
     // differs from the fresh id's (round-36 review J P2, round five).
     let rollback_reference = std::cell::RefCell::new(saved.credential_reference());
-    // The secret value THIS transaction will write, snapshotted before the
-    // transaction owns `saved`: the rollback's peer guard compares the
-    // backend against exactly what the write put there (the api_key is fixed
-    // at setup — only the id mutates inside the conversion branch).
-    let rollback_written = secret_for_storage(&saved.api_key).to_owned();
     // Whether the keyring write actually happened inside the closure: a
     // failure BEFORE it (the vision-model gate below) must not delete a
     // reference nothing was stored under — a never-written reference errors
@@ -1597,29 +1605,56 @@ fn add<S: CredentialStore>(
         || {
             // In-lock rollback (runs while BOTH prefs guards are still held):
             // the closure may have stored the keyring secret before the save
-            // failed — delete it so no orphaned entry outlives the model.
-            // `rollback_reference` names the reference the write actually
-            // created (the conversion branch repoints it at the retained
-            // stock id), covering both the fresh and the collision paths.
-            // REVIEW round-8 (review MAJOR follow-up): the peer guard used to
-            // be re-implemented inline (get_authoritative → compare →
-            // delete), the third copy of `rollback_keyring_write`'s flow and
-            // clause text in this file; the helper now carries it — same
-            // authoritative (cache-bypassing) comparison, same
-            // skip-if-peer-moved, same surfaced clauses, verified by the add
-            // lane's peer pin (`add_commit_failure_leaves_a_peer_
-            // committed_secret_alone`). Residual (disclosed in the helper's
-            // doc): a NON-flock writer can still commit inside the guard→
-            // delete sub-window — the settings flock serializes only app
-            // writers.
+            // failed — undo that write so no orphaned entry outlives the
+            // model. `rollback_reference` names the reference the write
+            // actually created (the conversion branch repoints it at the
+            // retained stock id), covering both the fresh and the collision
+            // paths.
+            //
+            // The undo runs through the shared peer-guarded restore: a
+            // concurrent writer that committed ITS OWN secret for the same
+            // reference inside the window must keep it. The unconditional
+            // delete this replaced erased that secret — on the stock
+            // conversion path the rollback reference is the RETAINED stock
+            // id, a reference another process can legitimately own. The
+            // guard compares the BACKEND against the value THIS call wrote
+            // (`written_secret`), so a reference that moved is left alone
+            // and only this lane's own write is removed. Residual (the
+            // same unclosable sub-window the shared restore's doc and
+            // `rollback_keyring_write`'s doc disclose): a NON-flock writer
+            // can still commit between the guard read and the restoring
+            // delete — the settings flock serializes only app writers.
             if stores_secret && credential_written.load(std::sync::atomic::Ordering::Acquire) {
                 let reference = rollback_reference.borrow().clone();
-                rollback_keyring_write(
+                restore_credential_after_failed_commit(
                     store,
-                    &reference,
-                    Some(rollback_written.clone()),
-                    Some(Ok(None)),
+                    &CredentialRestore::Absent {
+                        reference,
+                        written: written_secret.clone(),
+                    },
                 )
+                // The failure clauses keep the lane's own wording (round-6
+                // review copy harmonization): a guard read that fails must
+                // say the rollback was SKIPPED — the keyring may still hold
+                // the failed save's secret — and a failed delete must name
+                // itself, the same clauses the inline
+                // `rollback_keyring_write` arms return. The shared restore
+                // already reduces every store error to its user message, so
+                // the wrapped strings are byte-identical to the inline
+                // guard this lane adopts its clauses from.
+                .map_err(|failure| match failure {
+                    CredentialRestoreFailure::PeerCheck(error) => format!(
+                        "verifying the failed save's credential also failed ({error}); \
+                         the rollback was skipped and the keyring may still hold \
+                         the failed save's secret"
+                    ),
+                    // Unreachable on the `Absent` arm (there is no previous
+                    // secret to restore), so it keeps the bare message.
+                    CredentialRestoreFailure::Restore(message) => message,
+                    CredentialRestoreFailure::Delete(error) => format!(
+                        "removing the failed save's credential failed: {error}"
+                    ),
+                })
             } else {
                 Ok(())
             }
@@ -12355,6 +12390,98 @@ mod tests {
             store.entries().is_empty(),
             "no credential may outlive the failed add: {:?}",
             store.entries()
+        );
+    }
+
+    /// The `add` lane's commit-failure rollback is PEER-GUARDED: a
+    /// concurrent writer that committed ITS OWN secret for the same
+    /// reference inside the window must keep it. The unconditional delete
+    /// this replaced erased that secret — most visibly on the stock
+    /// conversion path, where the rollback reference is the RETAINED stock
+    /// id ("default"), a reference another process can legitimately own.
+    ///
+    /// The fixture converts the synthesized stock row, so the written
+    /// reference is the deterministic `model:default` (a fresh add mints a
+    /// random id, which no peer commit could be armed against), and the
+    /// commit is broken the way the sibling `add` rollback fixture breaks
+    /// it: a read-only data dir, with the lock file pre-created so the
+    /// failure lands on the COMMIT and not on the lock acquisition.
+    #[test]
+    #[cfg(unix)]
+    fn add_rollback_leaves_a_peer_committed_secret_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("add-rollback-peer-guard");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-writer-a");
+        let store = RecordingStore::new();
+        let settings = home.join("settings.json");
+        std::fs::write(&settings, "{}").expect("seed an authoritative settings file");
+        // The lock file must exist BEFORE the commit is broken: on unix a
+        // non-writable data dir would fail the lock ACQUISITION instead —
+        // before the closure, with nothing stored and nothing to roll back.
+        std::fs::File::create(home.join("settings.json.lock"))
+            .expect("pre-create the settings lock file");
+
+        // The synthesized stock row is active, so the add below CONVERTS it
+        // and retains its id "default" — the deterministic reference the
+        // rollback addresses.
+        let preset = ModelPreset::default();
+        UserPrefs::load();
+        let _earlier = add_model(
+            &store,
+            "Earlier",
+            "earlier-model",
+            "http://127.0.0.1:9/v1",
+            None,
+        );
+        assert_eq!(
+            UserPrefs::load().advanced.active_model_id.as_deref(),
+            Some("default"),
+            "fixture: the synthesized stock row starts active"
+        );
+
+        // A concurrent writer commits its own secret for the same reference
+        // right after this transaction's write, before the commit fails.
+        store.arm_peer_commit_after_set(&CredentialReference::for_model("default"), "sk-peer");
+
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let result = add(
+            &store,
+            AddModel {
+                preset,
+                name: "Writer A".to_owned(),
+                model: preset.default_model().to_owned(),
+                base_url: preset.default_base_url().to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        );
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert_eq!(
+            store.entries(),
+            vec!["sk-peer".to_owned()],
+            "the peer's committed secret must survive the failed add's rollback, \
+             and this lane's own write must not survive it either"
+        );
+        assert!(
+            store
+                .operations()
+                .iter()
+                .all(|op| !op.starts_with("delete:")),
+            "the peer-guarded rollback must not delete a reference a peer owns: {:?}",
+            store.operations()
         );
     }
 
