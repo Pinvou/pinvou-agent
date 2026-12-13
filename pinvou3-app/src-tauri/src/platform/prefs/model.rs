@@ -137,6 +137,35 @@ pub(crate) fn identity_ids_conflict(
         && ollama_canonical_name(a_model.trim()) == ollama_canonical_name(b_model.trim())
 }
 
+/// The four dimensions of one configuration's persisted identity slot: the
+/// wire id, the preset lane, the endpoint (canonicalized by
+/// [`canonical_url_key`]) and the effective WIRE route. Borrowed, so the
+/// record-less gate (resolve_model_identity, which receives an incoming
+/// edit as loose fields) compares against stored records through the same
+/// definition as the record-shaped gates.
+pub(super) struct IdentityKey<'a> {
+    pub(super) model: &'a str,
+    pub(super) preset: ModelPreset,
+    pub(super) base_url: &'a str,
+    pub(super) route: &'a str,
+}
+
+/// ONE definition of "these two configurations occupy the same identity
+/// slot" - the admission rule every duplicate-save gate shares
+/// (upsert_model, resolve_model_identity, identity_occupied,
+/// destination_conflicts). A gate that needs more than the slot relation
+/// (which row it excludes, whether an edit INTRODUCES a conflict) layers
+/// that on top of this predicate instead of re-spelling the three
+/// dimensions - re-spelling them is what let the copies drift apart.
+///
+/// The route is part of the slot: a gateway can serve one model at one base
+/// URL under Chat and Responses wires, and both rows are legitimate.
+pub(super) fn same_identity_slot(a: &IdentityKey<'_>, b: &IdentityKey<'_>) -> bool {
+    identity_ids_conflict(a.model, a.preset, a.base_url, b.model, b.preset, b.base_url)
+        && canonical_url_key(a.base_url) == canonical_url_key(b.base_url)
+        && a.route == b.route
+}
+
 pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
     // 幂等折叠（review P2，三重后缀证人）：归一化在多个阶段各跑一次
     // （save_model_inner 的 normalize_model_record、upsert_model 的记录
@@ -427,15 +456,7 @@ pub(crate) fn canonical_route_key(
     match mode {
         "openai_responses" => Some("openai_responses".to_string()),
         "chat" | "full_chat_completions" | "anthropic" | "anthropic_messages" => {
-            let lowered = vendor
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(|value| value.to_ascii_lowercase());
-            Some(match lowered.as_deref().and_then(vendor_provider) {
-                Some("anthropic") => "anthropic_messages".to_string(),
-                Some(_) => String::new(),
-                None => preset_route_key(preset),
-            })
+            Some(vendor_first_route_key(preset, vendor))
         }
         _ => None,
     }
@@ -448,6 +469,24 @@ fn preset_route_key(preset: ModelPreset) -> String {
         "anthropic_messages".to_string()
     } else {
         String::new()
+    }
+}
+
+/// ONE definition of the vendor-before-preset tail of the route ladder,
+/// shared by the explicit-mode arm ([`canonical_route_key`]) and the
+/// implicit arm (SavedModel::effective_route): a recognized vendor claims
+/// the wire (`anthropic` -> Messages, every other mapped vendor -> Chat), and
+/// an empty/unrecognized vendor falls back to the preset's own route. Both
+/// arms previously wrote this ladder out separately.
+pub(super) fn vendor_first_route_key(preset: ModelPreset, vendor: Option<&str>) -> String {
+    let lowered = vendor
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase());
+    match lowered.as_deref().and_then(vendor_provider) {
+        Some("anthropic") => "anthropic_messages".to_string(),
+        Some(_) => String::new(),
+        None => preset_route_key(preset),
     }
 }
 
