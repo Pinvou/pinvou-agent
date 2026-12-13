@@ -283,9 +283,11 @@ pub fn voice_postprocess_max_tokens(mode: &str, retry: bool) -> u32 {
 /// near-cap draft must finish its rewrite in the same 12s edit window, so
 /// oversized inputs usually end in a timeout error (safe: no write-back)
 /// rather than a completed rewrite; and the output budget is not scaled with
-/// it either, so raising the cap widens the range of inputs that are refused
-/// visibly instead of extending the length of draft the edit lane can
-/// rewrite. Scaling the output budget and the wall clock with the cap (cost
+/// it either: a draft becomes editable exactly when its whole rewrite fits
+/// that unchanged budget — tokenization decides where that boundary sits
+/// (dense ASCII carries roughly four characters per token, CJK roughly one)
+/// — and drafts whose rewrite exceeds the budget are still refused visibly.
+/// Scaling the output budget and the wall clock with the cap (cost
 /// and latency) or lowering the cap to what the edit budget can honor is a
 /// product trade-off, not a constant choice.
 pub const VOICE_POSTPROCESS_MAX_INPUT_CHARS: usize = 16000;

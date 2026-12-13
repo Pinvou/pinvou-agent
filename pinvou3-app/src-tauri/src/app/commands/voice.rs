@@ -1,10 +1,9 @@
 use super::prelude::*;
 use crate::features::voice::contract::{
     VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS, normalize_voice_postprocess_mode,
-    sanitize_voice_postprocess_output,
-    truncate_voice_postprocess_input, voice_postprocess_input_clipped,
-    voice_postprocess_max_tokens, voice_postprocess_prompt, voice_postprocess_retry_prompt,
-    voice_postprocess_timeout, voice_postprocess_user_content,
+    sanitize_voice_postprocess_output, truncate_voice_postprocess_input,
+    voice_postprocess_input_clipped, voice_postprocess_max_tokens, voice_postprocess_prompt,
+    voice_postprocess_retry_prompt, voice_postprocess_timeout, voice_postprocess_user_content,
 };
 use anyhow::{Context, Result as AnyResult, anyhow};
 use base64::Engine as _;
@@ -1150,8 +1149,12 @@ mod voice_postprocess_tests {
     /// GUI/CLI parity pin for the external-CLI ASR lane: the default wait
     /// budget must be the shared contract constant (300 s, the value the CLI
     /// lane and the native lane already use), and the env override must keep
-    /// winning over it on both variables. A silent revert to the previous
-    /// GUI-only 60 s default must turn this red.
+    /// winning over it on both variables — including the two-variable
+    /// precedence rows: the first variable wins when both are valid, and a
+    /// set-but-invalid first variable shadows a valid second one (the value
+    /// the operator set is the one that is judged; there is no fall-through
+    /// to the second variable). A silent revert to the previous GUI-only
+    /// 60 s default must turn this red.
     #[test]
     fn local_asr_timeout_defaults_to_shared_external_cli_budget() {
         use crate::features::voice::contract::VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS;
@@ -1181,6 +1184,31 @@ mod voice_postprocess_tests {
             std::env::set_var("PINVOU3_DEEPSPEECH2_TIMEOUT_SECS", "77");
         }
         assert_eq!(local_asr_timeout(), Duration::from_secs(77));
+        // Precedence rows, all with the second variable validly set to 77:
+        // an unparsable first variable is judged as set and lands on the
+        // shared default — it must NOT fall through to the second variable
+        // (`or_else` consults the fallback variable only when the first is
+        // unset), otherwise a refactor that re-ordered the chain would
+        // silently flip the budget from 300 to 77 with no red test.
+        // SAFETY: ENV_LOCK held.
+        unsafe { std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "abc") };
+        assert_eq!(local_asr_timeout(), Duration::from_secs(300));
+        // A non-positive first variable shadows the second the same way.
+        // SAFETY: ENV_LOCK held.
+        unsafe { std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "0") };
+        assert_eq!(local_asr_timeout(), Duration::from_secs(300));
+        // When both parse, the first variable wins.
+        // SAFETY: ENV_LOCK held.
+        unsafe { std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "45") };
+        assert_eq!(local_asr_timeout(), Duration::from_secs(45));
+        // An unparsable first variable alone is invalid, not absent: shared
+        // default rather than a disable.
+        // SAFETY: ENV_LOCK held.
+        unsafe {
+            std::env::remove_var("PINVOU3_DEEPSPEECH2_TIMEOUT_SECS");
+            std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "abc");
+        }
+        assert_eq!(local_asr_timeout(), Duration::from_secs(300));
     }
 
     #[test]
