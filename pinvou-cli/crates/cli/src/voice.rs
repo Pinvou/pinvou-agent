@@ -3068,6 +3068,31 @@ content-length: {}\r\n\r\n{}",
         }
     }
 
+    /// The external-CLI lane's budget must DERIVE from the shared contract
+    /// constant, not restate a value. A `= NATIVE_ENGINE_TIMEOUT_SECS` (or
+    /// any same-value literal) revert compiles, passes every value pin, and
+    /// silently severs GUI/CLI parity the next time the contract moves — a
+    /// value assert cannot see it (both spellings are 300), so the
+    /// derivation itself is pinned at the source level. The check is
+    /// line-anchored (`contains` over the whole file would find its own
+    /// needle literal inside this test and can never fail), and the
+    /// constant must stay on one line for it to read (rustfmt keeps a
+    /// 59-char const unwrapped).
+    #[test]
+    fn external_cli_budget_derives_from_the_shared_contract_constant() {
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/voice.rs"));
+        let line = source
+            .lines()
+            .find(|l| l.starts_with("const EXTERNAL_CLI_TIMEOUT_SECS:"))
+            .expect("the external-CLI lane's wait-budget constant must exist");
+        assert!(
+            line.trim_end()
+                .ends_with("= VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS;"),
+            "the external-CLI lane's wait budget must derive from the shared \
+             contract constant, not from a same-value restate: {line}",
+        );
+    }
+
     /// The band arithmetic must be the app twin's exact formula
     /// (`spec.expected_size.max(16 * 1024 * 1024) * 2`, voice_asr.rs): the
     /// 16 MiB floor applies before doubling, and the shipped specs' bands
