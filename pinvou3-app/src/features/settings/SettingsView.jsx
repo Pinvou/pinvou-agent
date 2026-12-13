@@ -320,6 +320,51 @@ function imageCapabilityForCatalogModel(model) {
 /** @type {SettingsModelEntry[]} */
 const EMPTY_MODELS = [];
 
+// A refused model save comes back from the backend with a stable
+// machine-readable class as a `[refusal:<code>]` token prefixed to the
+// (English, log-facing) message — see src-tauri/src/app/commands/settings.rs.
+// The tri-lingual UI must not print that English sentence, so the token
+// selects localized copy and is stripped from anything still shown raw.
+const SAVE_REFUSAL_TOKEN = /\[refusal:([a-z0-9_]+)\]\s*/;
+
+// Message extraction reuses normalizeSaveError (round-11): a plain string or
+// a string `.message` is taken verbatim and trimmed, everything else — a
+// null/undefined bridge rejection included — degrades to the empty string,
+// so no "[object Object]"/"null" literal ever reaches the token parse.
+const parseSaveRefusal = raw => {
+  const text = normalizeSaveError(raw);
+  const match = text.match(SAVE_REFUSAL_TOKEN);
+  return { code: match ? match[1] : null, message: text.replace(SAVE_REFUSAL_TOKEN, '') };
+};
+
+const refusalCopyFor = (copy, code) => (code && copy && copy.modelSaveRefusals
+  ? copy.modelSaveRefusals[code]
+  : null);
+
+// Full localized text for a save failure: a classified refusal speaks for
+// itself (the save was blocked and nothing was written), anything else keeps
+// the generic renderer with its raw detail — already floored to the
+// localized generic reason by the normalizeSaveError setters upstream.
+const saveFailureText = (copy, raw) => {
+  const { code, message } = parseSaveRefusal(raw);
+  return refusalCopyFor(copy, code)
+    || (typeof copy?.imageCapabilitySaveFailed === 'function'
+      ? copy.imageCapabilitySaveFailed(message)
+      : message);
+};
+
+// Body-only twin for the endpoint-add notices, whose renderer is pinned to
+// the generic wrapper by tests/settings_ui_smoke.js. These notices read the
+// rejection directly (no normalized setter upstream), so the same floor the
+// sibling catches use applies here: an empty or unclassifiable body falls
+// back to the localized generic reason instead of a dangling colon or a
+// blank " · " suffix.
+const saveFailureBody = (copy, raw) => {
+  const { code, message } = parseSaveRefusal(raw);
+  return refusalCopyFor(copy, code) || message
+    || (copy && copy.saveModelUnknownError) || '';
+};
+
 /**
  * @param {MemoryItem} item - Memory item with timestamps.
  * @param {MemoryCardCopy} copy - Localized memory card copy.
@@ -1269,7 +1314,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(1) });
         } catch (e) {
           // 失败:picker 保持打开供重试,提示以 addNotice 就地透传(复审 M4)。
-          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(normalizeSaveError(e, settingsCopy.saveModelUnknownError)) });
+          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(saveFailureBody(settingsCopy, e)) });
         }
         finally {
           releaseInFlightKeys(pickKeys);
@@ -1519,12 +1564,15 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // A closing-reload failure after a mid-batch refusal is folded
             // into the same partial reasons instead of aborting to the
             // generic catch (the landed count would otherwise be lost).
-            // Null-safe like every sibling catch in this file: a bridge
-            // rejection carrying null/undefined must degrade to String(e),
-            // not throw inside the formatting and lose both the refusal
-            // reasons and the landed count.
+            // Each reason keeps its refusal-class localization (round-37),
+            // and the mapping is null-safe like every sibling catch in this
+            // file (round-5): a bridge rejection carrying null/undefined
+            // floors to the localized generic reason inside saveFailureBody
+            // (the same normalizeSaveError fallback the sibling catches
+            // apply) instead of throwing and losing the reasons and the
+            // landed count.
             const failures = reloadFailure == null ? rowFailures : [...rowFailures, reloadFailure];
-            const reason = [...new Set(failures.map((e) => normalizeSaveError(e, settingsCopy.saveModelUnknownError)))].join(' · ');
+            const reason = [...new Set(failures.map((e) => saveFailureBody(settingsCopy, e)))].join(' · ');
             setEndpointAddResult({
               ok: false,
               text: settingsCopy.addedCountPartial(added, reason),
@@ -1562,7 +1610,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
           // 中途失败:已落库的前缀行保留,picker 保持打开并就地透传失败原因
           // (表单状态行在遮罩下方不可见,复审 M4)。
-          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(normalizeSaveError(e, settingsCopy.saveModelUnknownError)) });
+          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(saveFailureBody(settingsCopy, e)) });
         }
         finally {
           for (const booking of batchBookings) releaseInFlightKeys(booking.keys);
@@ -2296,7 +2344,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                 {localAddError && (
                   // Failure of the last row add, on the view where it happened
                   // (role=alert: an async failure announced without focus).
-                  <div data-testid="local-model-add-error" role="alert" className={`px-3.5 py-3 text-[12px] leading-5 border-b last:border-b-0 border-black/[0.10] text-[#C5221F] dark:border-white/[0.10] dark:text-[#F28B82]`}>{settingsCopy.imageCapabilitySaveFailed(localAddError)}</div>
+                  <div data-testid="local-model-add-error" role="alert" className={`px-3.5 py-3 text-[12px] leading-5 border-b last:border-b-0 border-black/[0.10] text-[#C5221F] dark:border-white/[0.10] dark:text-[#F28B82]`}>{saveFailureText(settingsCopy, localAddError)}</div>
                 )}
               </div>
             </section>
@@ -2826,7 +2874,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             {saveError && (
               <div data-testid="model-form-save-error" className={`px-5 py-3 border-t ${formDivider}`}>
                 <div className={`text-[13px] leading-5 ${isDark ? 'text-[#FF453A]' : 'text-[#D70015]'}`}>
-                  {settingsCopy.imageCapabilitySaveFailed(saveError)}
+                  {saveFailureText(settingsCopy, saveError)}
                 </div>
               </div>
             )}
