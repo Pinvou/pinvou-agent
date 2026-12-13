@@ -1351,7 +1351,7 @@ mod tests {
         );
 
         let client =
-            crate::client::KnowledgeClient::new(&format!("http://{address}"), owner_token).unwrap();
+            crate::client::KnowledgeClient::new(format!("http://{address}"), owner_token).unwrap();
         let listed = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             client.trashed_collections(),
@@ -1426,7 +1426,7 @@ mod tests {
         );
 
         let client =
-            crate::client::KnowledgeClient::new(&format!("http://{address}"), owner_token).unwrap();
+            crate::client::KnowledgeClient::new(format!("http://{address}"), owner_token).unwrap();
         let listed = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             client.trashed_collections(),
@@ -1475,7 +1475,7 @@ mod tests {
         );
 
         let client = crate::client::KnowledgeClient::new(
-            &format!("http://{address}"),
+            format!("http://{address}"),
             "stub-token-not-checked-by-the-fixtures",
         )
         .unwrap();
@@ -1546,7 +1546,7 @@ mod tests {
         );
 
         let client = crate::client::KnowledgeClient::new(
-            &format!("http://{address}"),
+            format!("http://{address}"),
             "stub-token-not-checked-by-the-fixtures",
         )
         .unwrap();
