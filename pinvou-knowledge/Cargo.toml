@@ -91,7 +91,7 @@ rand = "0.10"
 # rusqlite 0.43 与底座 cc2adf8 对齐：libsqlite3-sys links="sqlite3" 全图唯一，
 # 必须与 pinvou3-tauri 同窗口跟进（CodeWhale#170 下游契约）；0.44 需与
 # CodeWhale 同窗口，本仓不可单动。
-rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
+rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", optional = true }
 sha2 = "0.11"
