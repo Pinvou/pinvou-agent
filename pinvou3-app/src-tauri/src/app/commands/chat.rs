@@ -466,13 +466,20 @@ const STEER_NOT_ENQUEUED: &str = "steer_chat_not_enqueued:";
 ///   turn changes while waiting, it reports "steer target changed". A wedged
 ///   engine task that never drains is now bounded server-side too
 ///   (STEER_CHAT_TIMEOUT): the command settles Err with the specific
-///   nothing-enqueued diagnosis before the frontend's own 25s fallback has
+///   nothing-enqueued diagnosis (the `steer_chat_not_enqueued:` prefix,
+///   `STEER_NOT_ENQUEUED` below) before the frontend's own 25s fallback has
 ///   given up. The timeout
 ///   cancels the future at the `reserve_owned()` await, i.e. BEFORE a permit
 ///   or registration exists — nothing was enqueued, so no `chat:steer_dropped`
-///   event is owed and the plain failure-recovery path (remove chip, restore
-///   composer) is the correct frontend reaction, same as the engine-absent
-///   Err.
+///   event is owed. Because non-delivery is PROVEN, the frontend's shipped
+///   reaction for this verdict (`classifySteerFailure` →
+///   `backend_not_enqueued`) degrades the chip back to a queued entry and
+///   auto-resends it — unlike the 25s transport timeout, whose delivery
+///   state is unproven and which must NOT resend. (The older wording of this
+///   note prescribed the plain failure-recovery path for this verdict; that
+///   contradicted the shipped frontend and the const doc below.)
+///
+/// Returns the opaque steer id — the engine-generated ordinal, stamped by the
 ///
 /// Returns the opaque steer id — the engine-generated ordinal, stamped by the
 /// pool with the engine generation (`e{gen}-steer-{n}`) so ids stay
