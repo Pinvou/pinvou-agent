@@ -2192,9 +2192,11 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 //    and is_exact_*_base_url). For compatible gateways / same-model
 //    misconfigurations the base fails closed (no injection), and the frontend
 //    falls back to generic tiers, aligned with the base behavior.
-// 对齐 bridge.rs `is_official_deepseek_base_url`：官方 DeepSeek 端点判定
-// (trim the trailing slash plus repeated /beta, /v1 suffixes, matching Rust
-// trim_end_matches' repeated-strip semantics, lowercased comparison).
+// 对齐 prefs/model.rs `is_official_deepseek_base_url`（option B 后的现行语义）：
+// 官方 DeepSeek 端点判定。先 lowercase（/V1、/BETA 拼写随之折叠），再裁掉
+// 结尾斜杠与重复的 /beta、/v1 后缀（对应 Rust trim_end_matches 的重复裁剪
+// 语义），最后剥掉显式默认端口 :443——与 Rust 谓词的归一化顺序逐步一致，
+// 保证 GUI 推理档位面与后端 dispatch 对同一拼写的判定不分裂。
 // api.deepseeki.com is an unofficial domain (never listed in the official
 // documentation; the community reports it does not resolve,
 // deepseek-ai/awesome-deepseek-agent#311, checked 2026-09-11) and has been
@@ -2202,10 +2204,11 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 function isOfficialDeepseekBaseUrl(baseUrl) {
   const normalized = String(baseUrl || '')
     .trim()
+    .toLowerCase()
     .replace(/\/+$/, '') // eslint-disable-line sonarjs/super-linear-regex -- trailing-slash normalization; input is a user-entered URL of bounded length
     .replace(/(?:\/beta)+$/, '')
     .replace(/(?:\/v1)+$/, '')
-    .toLowerCase();
+    .replace(/:443$/, '');
   return normalized === 'https://api.deepseek.com';
 }
 
