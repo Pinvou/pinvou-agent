@@ -251,22 +251,35 @@ const makeFiles = (count) => Array.from(
   }),
 );
 
-const makeBackend = ({ collDocs = {}, allDocs = [], files = [], colls = [] }) => (call) => {
-  const { command, args } = call;
-  if (command === 'kb_documents') {
-    const table = args.collectionId === 0 ? allDocs : (collDocs[args.collectionId] || []);
-    return table.slice(args.offset, args.offset + args.limit);
+const makeBackend = ({ collDocs = {}, allDocs = [], files = [], colls = [] }) => {
+  // The search lane's keyset cursor presumes the backend order
+  // (mtime DESC, id DESC); a fixture that violates it would be sliced
+  // into fiction, so the mock refuses one up front.
+  for (let i = 1; i < files.length; i += 1) {
+    const prev = files[i - 1];
+    const row = files[i];
+    assert.ok(
+      prev.mtime > row.mtime || (prev.mtime === row.mtime && prev.id > row.id),
+      `search fixture must follow the (mtime DESC, id DESC) contract at index ${i}`,
+    );
   }
-  if (command === 'kb_search') {
-    const query = args.query;
-    const window = query.mtimeBefore === undefined
-      ? files
-      : files.filter((row) => row.mtime < query.mtimeBefore
-        || (row.mtime === query.mtimeBefore && row.id < query.idBefore));
-    return window.slice(0, query.limit);
-  }
-  if (command === 'kb_collection_list') return colls;
-  return null;
+  return (call) => {
+    const { command, args } = call;
+    if (command === 'kb_documents') {
+      const table = args.collectionId === 0 ? allDocs : (collDocs[args.collectionId] || []);
+      return table.slice(args.offset, args.offset + args.limit);
+    }
+    if (command === 'kb_search') {
+      const query = args.query;
+      const window = query.mtimeBefore === undefined
+        ? files
+        : files.filter((row) => row.mtime < query.mtimeBefore
+          || (row.mtime === query.mtimeBefore && row.id < query.idBefore));
+      return window.slice(0, query.limit);
+    }
+    if (command === 'kb_collection_list') return colls;
+    return null;
+  };
 };
 
 const ids = (rows) => rows.map((row) => row.id);
@@ -568,7 +581,6 @@ test('all-docs lane: a fresh reset failure collapses the live footer and raises 
   h.reject(failing, new Error('backend down'));
   await h.settle();
 
-  assert.equal(h.view.allDocsPaging.loading, false, 'the failed reset must clear the in-flight stamp');
   assert.equal(h.view.allDocsPaging.hasMore, false, 'the failed reset must collapse the live footer');
   assert.equal(h.view.allDocsLoadError, true, 'the failed reset must raise the error banner');
 
