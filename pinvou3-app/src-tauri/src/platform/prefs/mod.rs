@@ -3800,12 +3800,32 @@ mod tests {
             prefs.upsert_model(exact_b).is_err(),
             "an exact-id gateway on :11434 gets the alias fold (documented port trade-off)"
         );
+
+        // The gap direction (deliberate, #992): a CUSTOM-port Ollama
+        // endpoint (e.g. OLLAMA_HOST=:11500) has no explicit-:11434 save-time
+        // signal, so the tagless/tagged pair stays two admissible rows.
+        // Pinning the Ok keeps an accidental widening of the gate red.
+        let mut custom_bare = saved_record("custom-bare", "llama3", "http://127.0.0.1:11500/v1");
+        custom_bare.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(custom_bare)
+            .expect("custom-port Ollama row persists");
+        let mut custom_tagged = saved_record(
+            "custom-tagged",
+            "llama3:latest",
+            "http://127.0.0.1:11500/v1",
+        );
+        custom_tagged.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(custom_tagged)
+            .expect("a custom-port Ollama endpoint keeps the two-rows gap (#992)");
     }
 
     /// Review follow-up: the endpoint key must fold exactly where the route
-    /// predicate folds. `is_official_deepseek_base_url` (and its OpenAI twin)
-    /// treat the bare host, `/v1` and `/beta` as one endpoint, and
-    /// `effective_route` folds all three to one Chat route — keeping the path
+    /// predicate folds. `is_official_deepseek_base_url` treats the bare
+    /// host, `/v1` and `/beta` as one endpoint (its OpenAI twin folds the
+    /// bare host and `/v1`; `/beta` is a deepseek-only alias), and
+    /// `effective_route` folds those spellings to one Chat route — keeping the path
     /// in the identity key let those spellings persist as separate rows that
     /// all ride one runtime route.
     #[test]
@@ -4214,6 +4234,13 @@ mod tests {
                 "{ not valid json",
                 "the quarantined bytes must be preserved verbatim"
             );
+            // Round-3 review: the truthful-path claim needs its own witness —
+            // the refusal must name the REAL quarantine target, not the
+            // generic fix-or-remove wording.
+            assert!(
+                error.contains("moved aside to") && error.contains(&quarantined[0]),
+                "the refusal must name the real quarantine target: {error}"
+            );
 
             // The recovery the gate used to lack: saving works again.
             UserPrefs::update_transaction(|prefs| {
@@ -4222,6 +4249,96 @@ mod tests {
             })
             .expect("the next transaction must be able to save again");
         });
+    }
+
+    /// Round-3 review REQUIRED: the plain-load arm of the quarantine — the
+    /// path every boot-time `load()` takes — had no coverage: all quarantine
+    /// tests flowed through `update_transaction` (settings_lock_held = true),
+    /// so the bounded try-lock branch was never exercised. A syntax-corrupt
+    /// file under a plain load must be quarantined exactly like the
+    /// transaction arm (bounded lock, bytes preserved verbatim) and the next
+    /// transaction must save cleanly.
+    #[test]
+    fn plain_load_quarantines_a_syntax_corrupt_file_and_recovers() {
+        with_temp_home("prefs-plain-load-quarantine", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, "{ definitely not json").unwrap();
+
+            // Boot-shaped read: the plain load takes the bounded try-lock arm
+            // (settings_lock_held = false) and must move the file aside.
+            let prefs = UserPrefs::load();
+            assert!(
+                !path.exists(),
+                "the plain-load arm must quarantine the unparseable file"
+            );
+            // The degraded read returns fallback defaults — which synthesize
+            // the first-run deepseek-flash row; the honest claim is that no
+            // USER row survived a file that could not be parsed.
+            assert!(
+                prefs
+                    .advanced
+                    .saved_models
+                    .iter()
+                    .all(|model| model.first_run_synthesized),
+                "the degraded read returns only the synthesized first-run \
+                 default, no user rows: {:?}",
+                prefs.advanced.saved_models
+            );
+            let quarantined: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("settings.json.corrupt-"))
+                .collect();
+            assert_eq!(
+                quarantined.len(),
+                1,
+                "exactly one quarantine file must exist: {quarantined:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join(&quarantined[0])).unwrap(),
+                "{ definitely not json",
+                "the quarantined bytes must be preserved verbatim"
+            );
+
+            // Recovery: the next transaction must be able to save.
+            UserPrefs::update_transaction(|prefs| {
+                prefs.advanced.saved_models.clear();
+                Ok(())
+            })
+            .expect("the next transaction must save after the plain-load quarantine");
+        });
+    }
+
+    /// Round-3 review REQUIRED: the quarantine's byte re-verification call
+    /// site — the property that stops a concurrent writer's fresh commit
+    /// from being displaced — has no behavioral witness (a deterministic
+    /// concurrent commit inside the load window is not injectable), so the
+    /// call site is pinned in source. Deleting the re-verify executed GREEN
+    /// across the whole prefs suite before this pin existed (round-3
+    /// survivor proof), so the needle is the only guard.
+    #[test]
+    fn quarantine_reverify_stays_wired() {
+        // 只扫生产区（tests module 之前）——include_str 全文含本测试自身的
+        // needle 字面量，删调用点也恒绿（r9 突变复核抓出的自反引坑）。
+        let source = include_str!("mod.rs");
+        let prod_end = source.find("mod tests {").expect("tests module present");
+        let region = &source[..prod_end];
+        // The `if ` prefix is load-bearing: neutralizing the check (e.g.
+        // `if false && !disk_still_holds...`) must break the needle, so the
+        // pin anchors the unconditional guard, not the bare call text. The
+        // persist path's own re-verify reads `(&path, &raw)` without the
+        // negation, so the needle matches exactly the quarantine arm.
+        assert!(
+            region.contains(
+                "if !disk_still_holds_the_loaded_snapshot(path, &Some(raw_at_load.to_owned())) {"
+            ),
+            "quarantine_unparseable_settings must re-verify the on-disk bytes \
+             before renaming; deleting or neutralizing the re-verify lets a \
+             concurrent writer's fresh commit be displaced"
+        );
     }
 
     /// In-lock recovery (review P2): the on_commit_failure hook must run
