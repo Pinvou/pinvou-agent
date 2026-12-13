@@ -3149,7 +3149,7 @@ fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
 }
 
 #[test]
-fn official_deepseek_endpoint_folds_keyless_protocol_metadata_into_one_identity() {
+fn official_deepseek_spellings_refuse_a_keyless_occupied_add() {
     crate::platform::test_support::with_temp_home("save-official-deepseek-converge", || {
         seed_model_deletion_prefs(&[model_deletion_test_model("m-chat", true)]);
         // The official DeepSeek endpoint dispatches Chat Completions no
@@ -3338,6 +3338,104 @@ fn commit_failure_deletes_the_new_secret_after_verified_absence() {
         assert!(
             ops.contains(&"delete:pinvou3-model-api-key:model:m-r".to_string()),
             "verified prior absence requires deleting the failed save's secret: {ops:?}"
+        );
+    });
+}
+
+// ---- the peer guards (REVIEW fixwave REQUIRED: the GUI guard's TRUE branch
+// was unpinned — with the guard switched back to a cache-served plain `get`,
+// the cache answers this transaction's own write, the guard can never fire,
+// and the restore would silently clobber a peer's committed secret; these
+// pins arm a peer commit BETWEEN the transaction's `set` and the recovery
+// hook, which no externally-timed call can hit) ----
+
+#[cfg(unix)]
+#[test]
+fn commit_failure_restore_leaves_a_peer_committed_secret_alone() {
+    use crate::platform::credential_store::CredentialStore as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("save-model-peer-guard", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-r", true)]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.seed("pinvou3-model-api-key:model:m-r", "sk-old");
+        // A concurrent writer commits its own secret for the same reference
+        // right after this save's write, before the commit fails.
+        store.arm_peer_commit_after_set("pinvou3-model-api-key:model:m-r", "sk-peer");
+
+        let mut model = model_deletion_test_model("m-r", true);
+        model.api_key = "sk-new".to_string();
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make PINVOU3_HOME read-only");
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("the failing disk write must fail the save");
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore PINVOU3_HOME permissions");
+
+        assert!(error.contains("save settings failed"), "{error}");
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"set:pinvou3-model-api-key:model:m-r=sk-new".to_string()),
+            "the replacement must have been written before the commit failed: {ops:?}"
+        );
+        assert!(
+            !ops.contains(&"set:pinvou3-model-api-key:model:m-r=sk-old".to_string()),
+            "the peer guard must skip the stale restore: {ops:?}"
+        );
+        let reference = crate::platform::credential_store::CredentialReference::for_model("m-r");
+        assert_eq!(
+            store.get_authoritative(&reference).expect("backend read"),
+            Some("sk-peer".to_string()),
+            "the peer's committed secret must survive the failed save"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_failure_absent_arm_leaves_a_peer_committed_secret_alone() {
+    use crate::platform::credential_store::CredentialStore as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("save-model-peer-guard-absent", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-r", true)]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.arm_peer_commit_after_set("pinvou3-model-api-key:model:m-r", "sk-peer");
+
+        let mut model = model_deletion_test_model("m-r", true);
+        model.api_key = "sk-new".to_string();
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make PINVOU3_HOME read-only");
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("the failing disk write must fail the save");
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore PINVOU3_HOME permissions");
+
+        assert!(error.contains("save settings failed"), "{error}");
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"set:pinvou3-model-api-key:model:m-r=sk-new".to_string()),
+            "the replacement must have been written before the commit failed: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op.starts_with("delete:")),
+            "the Absent arm's guard must skip the delete once a peer has committed: {ops:?}"
+        );
+        let reference = crate::platform::credential_store::CredentialReference::for_model("m-r");
+        assert_eq!(
+            store.get_authoritative(&reference).expect("backend read"),
+            Some("sk-peer".to_string()),
+            "the peer's committed secret must survive the failed save"
         );
     });
 }

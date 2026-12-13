@@ -1627,6 +1627,14 @@ pub struct RecordingCredentialStore {
     /// double could not tell a cached read from an authoritative one, and
     /// a peer guard that calls `get` would look correct while being inert.
     cache: std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+    /// A peer commit armed for the NEXT successful `set` on a given label:
+    /// it lands in the shared backend right after this call's own write,
+    /// exactly where a concurrent writer's commit lands before the
+    /// commit-failure recovery hook runs. The GUI peer-guard pins need the
+    /// arming because no externally-timed `peer_commit` call can land
+    /// between the transaction's `set` and the recovery hook (mirrors the
+    /// CLI double's `arm_peer_commit_after_set`).
+    armed_peer: std::sync::Mutex<Option<(String, String)>>,
 }
 
 #[cfg(test)]
@@ -1640,6 +1648,7 @@ impl RecordingCredentialStore {
             keyring_unreachable: std::sync::Mutex::new(false),
             backend: std::sync::Mutex::new(Vec::new()),
             cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            armed_peer: std::sync::Mutex::new(None),
         }
     }
 
@@ -1659,6 +1668,18 @@ impl RecordingCredentialStore {
     /// the locally cached value while `get_authoritative` reads the commit.
     pub fn peer_commit(&self, label: &str, value: &str) {
         self.write_backend(label, Some(value));
+    }
+
+    /// Arms a peer commit for `label`: the next successful `set` on it is
+    /// immediately followed by a backend-only write of `value` — another
+    /// process committing a newer secret for the same reference while THIS
+    /// process's cache keeps answering its own write. This is the shape the
+    /// peer guards exist for (the commit-failure recovery hook reads the
+    /// backend right after this transaction's write), so the regression
+    /// pins arm the peer instead of racing a timed external call.
+    pub fn arm_peer_commit_after_set(&self, label: &str, value: &str) {
+        *self.armed_peer.lock().expect("recording armed lock") =
+            Some((label.to_string(), value.to_string()));
     }
 
     fn write_backend(&self, label: &str, value: Option<&str>) {
@@ -1775,7 +1796,17 @@ impl CredentialStore for RecordingCredentialStore {
         self.cache
             .lock()
             .expect("recording cache lock")
-            .insert(label, Some(value.to_string()));
+            .insert(label.clone(), Some(value.to_string()));
+        // An armed peer commits straight into the shared backend: this
+        // process's cache keeps answering its own write, exactly like the
+        // real store under a concurrent writer (the cache is deliberately
+        // NOT updated with the peer's value).
+        let armed = self.armed_peer.lock().expect("recording armed lock").take();
+        if let Some((armed_label, peer_value)) = armed
+            && armed_label == label
+        {
+            self.write_backend(&label, Some(&peer_value));
+        }
         Ok(())
     }
 
