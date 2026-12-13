@@ -247,4 +247,16 @@ test('the backend rejection keeps the machine token the frontend classifies on',
     /const STEER_NOT_ENQUEUED_PREFIX = "steer_chat_not_enqueued:";/,
     'the frontend classifier must consume the same token',
   );
+  // Collision pin (review round-2): the transport verdict wins on an exact
+  // literal match and the backend verdict on the token prefix. If the
+  // transport literal ever grew the token prefix, a proven non-delivery
+  // could classify as transport_timeout and suppress the safe auto-resend.
+  // With the prefix kept off the transport literal, no backend rewording
+  // that keeps the token can collide with it.
+  const transport = bridge.match(/const STEER_TRANSPORT_TIMEOUT = "([^"]+)";/);
+  assert.ok(transport, 'the transport timeout constant must exist');
+  assert.ok(
+    !transport[1].startsWith('steer_chat_not_enqueued:'),
+    'the transport literal must never collide with the backend token prefix',
+  );
 });
