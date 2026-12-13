@@ -1173,6 +1173,19 @@ Object.assign(dictEn.uiSettingsDetail, {
   imageCapabilityTestReply:summary=>`Model reply: ${summary}`,
   imageCapabilityTestEnableHint:'You can set image input to “Supports images” above',
   imageCapabilitySaveFailed:error=>`Save failed: ${error}`,
+  // Machine-readable refusal classes the backend tags onto a refused save
+  // ([refusal:<code>] token, see src-tauri/src/app/commands/settings.rs).
+  // The keys are the contract: renaming one means renaming
+  // SettingsRefusal::as_str in the same change.
+  modelSaveRefusals:{
+    settings_read_degraded:'The settings file could not be read or parsed, so this save was refused and your settings are unchanged. Fix or remove settings.json, then retry.',
+    duplicate_identity:'A model with the same name and endpoint already exists. Edit that record, or pick a different model name or endpoint.',
+    credential_read_failed:'The previous credential could not be read from the system keychain, so the replacement was refused and the saved configuration is unchanged.',
+    keyring_unreachable:'The system keychain is unreachable, so the previous credential could not be verified. The replacement was refused and the saved configuration is unchanged.',
+    record_removed_during_edit:'The model you were editing was removed. Reopen the model list and edit the current record.',
+    converted_stock_identity_occupied:'Another model already occupies the default model’s identity after normalization. Pick a different endpoint or model name.',
+    destination_identity_occupied:'Another model already occupies the target identity after normalization. Pick a different endpoint or model name.',
+  },
   visionModelProbing:'Testing image input…',
   visionModelProbeError:summary=>`This model failed the image recognition probe and cannot be used as a vision model. Check its configuration and retry${summary ? `: ${summary}` : ''}`,
 });
