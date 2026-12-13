@@ -186,6 +186,47 @@ test('the settlement verdict marks only the transport timeout as unproven', () =
   );
 });
 
+// The classifier anchors the backend verdict with indexOf === 0 (startsWith),
+// not includes: a message that merely CONTAINS the token (e.g. a proxy wrapping
+// the backend text) must keep the generic `rejected` verdict, not inherit the
+// proven non-delivery branch.
+test('a message that merely contains the token is not the backend verdict', async () => {
+  const harness = makeHarness();
+  const item = degradeRefsOnlyChip(harness);
+  harness.api.onSteerFailure(
+    item,
+    'A',
+    { snapshot: null },
+    REFS_ONLY_BLOCK,
+    'wrapped context: steer_chat_not_enqueued: timed out after 20s (from a proxy)',
+  );
+  await new Promise((resolve) => { setTimeout(resolve, 0); });
+  assert.ok(harness.notices().includes('⚠️ steerFailedQueued'), `got: ${JSON.stringify(harness.notices())}`);
+  assert.equal(harness.chats(), 1, 'an unclassified rejection keeps the deterministic-resend path');
+});
+
+// STEER_TRANSPORT_TIMEOUT and the timer's reject literal are two copies of one
+// string; nothing structural ties them. Drift would silently demote transport
+// timeouts to the generic verdict (unproven-delivery suppression lost). This
+// ties the constant to the literal AT THE STEER INVOKE SITE (anchored, not
+// first-match — chat.js has five reject sites).
+test('the transport constant is tied to the steer timer reject literal', () => {
+  const source = readNormalized('src', 'platform', 'tauri', 'bridge', 'chat.js');
+  const constMatch = source.match(/const STEER_TRANSPORT_TIMEOUT = "([^"]+)";/);
+  assert.ok(constMatch, 'the classifier constant must exist');
+  const anchor = source.indexOf('invoke("steer_chat"');
+  assert.notEqual(anchor, -1, 'the steer invoke site must exist');
+  const rejectMatch = source
+    .slice(anchor, anchor + 600)
+    .match(/reject\(new Error\("([^"]+)"\)\)/);
+  assert.ok(rejectMatch, 'the steer transport timer must reject with an Error literal');
+  assert.equal(
+    constMatch[1],
+    rejectMatch[1],
+    'the classifier constant must stay the steer timer reject message — drift silently demotes transport timeouts to the generic verdict',
+  );
+});
+
 // The backend token is the other half of the contract: a renamed prefix would
 // silently restore the old misattribution.
 test('the backend rejection keeps the machine token the frontend classifies on', () => {
