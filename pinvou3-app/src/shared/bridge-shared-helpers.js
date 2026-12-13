@@ -5333,8 +5333,8 @@
   }
 
   // web+tauriMonitor 共享
-// biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
-  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
+  /* eslint-disable sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch) */
+  // biome-ignore lint/suspicious/noFunctionAssign: late-binding forwarder wiring reassigns the shared impl after lane wiring
   async function pollMonitor() {
     if (monitorPollInFlight.value) return;
     monitorPollInFlight.value = true;
