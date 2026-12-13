@@ -502,11 +502,17 @@ pub async fn read_artifact_thumbnail(path: String) -> Result<Option<String>, Str
 /// audit follow-up). `Ok(None)` = over cap, declared or actual → the
 /// caller falls back to the compact card, the outcome the declared-size
 /// guard already had; `Err` = a read failure, which keeps trying the next
-/// thumbnail name. The reader's own errors propagate unchanged on purpose:
-/// zip reports a corrupt entry's CRC mismatch as `InvalidData` — exactly
-/// the kind an over-cap read used to produce — so classification must stay
-/// length-based and never kind-based, or a corrupt entry would be
-/// indistinguishable from an over-cap refusal.
+/// thumbnail name. Layering note: on the real `archive.by_name` path zip's
+/// own bound (it wires the declared size into its reader and errors at
+/// declared+1) fires before this app cap can — with `declared_size` already
+/// pre-checked ≤ cap, an actually-inflated entry surfaces as `Err` (zip's
+/// `InvalidData`), not as the `Ok(None)` arm; that arm is the app-level
+/// bound exercised standalone (the LyingEntry tests) and defense-in-depth
+/// for readers without zip's internal limit. The reader's own errors
+/// propagate unchanged on purpose: zip reports a corrupt entry's CRC
+/// mismatch as `InvalidData` — exactly the kind an over-cap read used to
+/// produce — so classification must stay length-based and never kind-based,
+/// or a corrupt entry would be indistinguishable from an over-cap refusal.
 fn read_thumbnail_entry_bounded<R: std::io::Read>(
     entry: &mut R,
     declared_size: u64,

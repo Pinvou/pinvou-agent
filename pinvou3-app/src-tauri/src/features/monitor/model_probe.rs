@@ -1631,14 +1631,16 @@ mod tests {
         assert_eq!(snap.status, VllmStatus::Busy);
     }
 
-    /// models 腿的 Content-Length 预检钉(round-1 review M3):声明长度超过
-    /// MAX_PROBE_BODY_BYTES 的 /models 应答必须在读 body 前被拒——served
-    /// model 落 None,snapshot 照常返回不 panic。预检位于 reqwest Response
-    /// 之上,通用流 seam 的超帽测试(bounded_models_read_rejects_an_over_cap_
-    /// stream)够不到它;mock 的「声明长度大于 body」变体是唯一能驱动真实
-    /// Response 的入口,与 metrics 腿预检同样的覆盖位形。
+    /// models 腿对「声明长度超帽」应答的优雅降级钉(round-3 review 改名与
+    /// 改述,原 M3):声明 Content-Length 超过 MAX_PROBE_BODY_BYTES 的
+    /// /models 应答不得 panic、不得污染 snapshot——served model 落 None,
+    /// snapshot 照常返回,端点只被打一次。注:这不是预检与流式帽的判别钉
+    /// ——mock 在 body 中途断开,即使删掉 Content-Length 预检,截断错误
+    /// 经流式帽同样落到 None,黑盒 seam 观察不到「读 body 前」被拒(两者
+    /// 对外结果冗余,只差实际消耗的字节);预检只是免去每次 ~1Hz 轮询缓冲
+    /// 最多 16 MiB。metrics 腿的预检在 Response seam 上仍无测试。
     #[tokio::test]
-    async fn models_probe_refuses_a_declared_over_cap_body_before_reading() {
+    async fn models_probe_degrades_a_hostile_declared_length_body() {
         use crate::core::model_endpoint::models_mock;
         let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mock = models_mock::spawn_truncated(
@@ -1664,7 +1666,7 @@ mod tests {
         );
         assert_eq!(
             snap.model, None,
-            "a declared over-cap listing must be refused before its body is read"
+            "a hostile declared-length listing must degrade to no served model, not panic"
         );
     }
 
