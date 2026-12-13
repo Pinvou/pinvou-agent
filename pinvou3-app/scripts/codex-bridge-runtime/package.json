@@ -6,7 +6,7 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@agentclientprotocol/claude-agent-acp": "0.116.0",
+    "@agentclientprotocol/claude-agent-acp": "0.117.0",
     "@agentclientprotocol/codex-acp": "2.13.0"
   }
 }
