@@ -99,7 +99,7 @@ uuid = { version = "1.11", features = ["v4", "v5"] }
 # 钉死 =2.2.0：协议 schema crate，wire 兼容由锁文件可复现；浮动的 "2.2"
 # 会允许 cargo update 静默漂到未评审的 2.x minor（本块旧注释对 2.0.0 的
 # 论证同样适用于 2.2.x）。
-agent-client-protocol = { version = "=2.2.0" }
+agent-client-protocol = { version = "=5.8.0" }
 
 # 底层 Agent —— CodeWhale 提供 LLM 调用 + 工具循环 + 流式事件。
 # 上游 v0.8.45 起 rebrand：库 crate 改名 codewhale-tui。用 Cargo 的 `package`
