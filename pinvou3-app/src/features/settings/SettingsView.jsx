@@ -1345,9 +1345,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           if (rowFailure) {
             // Partial success: the prefix that landed stays, the picker stays
             // open, and the reason is surfaced where the click happened.
+            // `rowFailure` is already known truthy here, so the reason is
+            // read straight off it (a thrown string has no `.message`).
+            const reason = rowFailure.message ? String(rowFailure.message) : String(rowFailure);
             setEndpointAddResult({
               ok: false,
-              text: settingsCopy.addedCountPartial(added, String(rowFailure && rowFailure.message ? rowFailure.message : rowFailure)),
+              text: settingsCopy.addedCountPartial(added, reason),
             });
             return;
           }
