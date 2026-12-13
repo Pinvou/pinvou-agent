@@ -428,9 +428,10 @@ pub struct SessionStore {
     /// would linger until the next write). See store.rs.
     pub(crate) list_cache_generation: Arc<AtomicU64>,
     /// Start instant of the last retention sweep this store started from the
-    /// save path, used to throttle it to [`RETENTION_SWEEP_MIN_INTERVAL`].
-    /// `None` = no save-path sweep has run yet in this process; the boot sweep
-    /// and the explicit `reconcile_retention` calls do not stamp it.
+    /// save path, used to throttle it to
+    /// `retention::RETENTION_SWEEP_MIN_INTERVAL`. `None` = no save-path sweep
+    /// has run yet in this process; the boot sweep and the explicit
+    /// `reconcile_retention` calls do not stamp it.
     pub(crate) last_retention_sweep_at: Arc<Mutex<Option<std::time::Instant>>>,
     /// Session-purged hook (dependency inversion): see
     /// [`SessionPurgedHook`]. None = nobody registered (tests/early

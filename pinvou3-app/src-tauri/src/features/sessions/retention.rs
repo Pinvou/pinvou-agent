@@ -60,6 +60,12 @@ use std::path::PathBuf;
 /// "more sessions on disk than the caps allow" can still only be entered
 /// through a path that sweeps immediately. Same shape as the fork-side
 /// save-path janitor throttle (see `docs/fork-modifications.md`).
+///
+/// The window is measured in awake time: `Instant` excludes system suspend on
+/// macOS/Linux, so a suspended machine stretches the wall-clock gap before
+/// the next update-persist sweep. The direction is conservative — only
+/// population-neutral persists are delayed, and every add-record persist,
+/// the boot sweep, and every explicit reconcile stay immediate.
 pub(crate) const RETENTION_SWEEP_MIN_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(60);
 
@@ -691,7 +697,10 @@ impl SessionStore {
         // session population the retention budgets count, so it must always
         // sweep; only an update of an existing record may be throttled. An
         // unreadable path reads as "new" — the safe direction, since it only
-        // costs one extra sweep.
+        // costs one extra sweep. Validation runs first so a record with an
+        // invalid id fails here rather than statting a record path built
+        // from an unvalidated id (save_session_atomic validates again).
+        validate_session_id(&session.metadata.id)?;
         let record_is_new = !self.session_record_path(&session.metadata.id).exists();
         let path = self
             .save_session_atomic(session)
@@ -714,14 +723,14 @@ impl SessionStore {
     /// record (`record_is_new`) always passes and re-stamps: it is the only
     /// save-path event that can push the store over a cap, so it never waits.
     /// The stamp is taken whether or not the sweep itself then succeeds, so a
-    /// sweep that fails on a broken pin file cannot turn every persist into a
-    /// full-directory rescan.
+    /// sweep that fails on a listing or delete fault cannot turn every persist
+    /// into a full-directory rescan (a broken/unknown pin file is a no-op
+    /// `Ok`, not a sweep failure).
     fn claim_save_path_retention_sweep(&self, record_is_new: bool) -> bool {
         let mut last = self.last_retention_sweep_at.lock();
         let now = std::time::Instant::now();
-        let throttled = last.is_some_and(|at| {
-            now.saturating_duration_since(at) < RETENTION_SWEEP_MIN_INTERVAL
-        });
+        let throttled =
+            last.is_some_and(|at| now.saturating_duration_since(at) < RETENTION_SWEEP_MIN_INTERVAL);
         if throttled && !record_is_new {
             return false;
         }
@@ -742,6 +751,15 @@ impl SessionStore {
     #[cfg(test)]
     pub(crate) fn clear_last_retention_sweep_for_test(&self) {
         *self.last_retention_sweep_at.lock() = None;
+    }
+
+    /// Stamp the last save-path sweep at an exact hardcoded age, so a test
+    /// can pin the interval's VALUE behaviorally (`backdate_last_retention_
+    /// sweep_for_test` derives its offset from the constant, which lets a
+    /// value change pass every behavioral test).
+    #[cfg(test)]
+    pub(crate) fn stamp_last_retention_sweep_for_test(&self, age: std::time::Duration) {
+        *self.last_retention_sweep_at.lock() = std::time::Instant::now().checked_sub(age);
     }
 
     pub(crate) fn reconcile_retention(&self, event: &'static str) {

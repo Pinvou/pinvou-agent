@@ -12580,4 +12580,28 @@ fn retention_sweep_min_interval_stays_at_60s() {
         super::retention::RETENTION_SWEEP_MIN_INTERVAL,
         std::time::Duration::from_secs(60)
     );
+
+    // The value is also pinned behaviorally: an update persist whose last
+    // sweep is a HARDCODED 61 s old must rescan, so raising the constant
+    // (e.g. 60 -> 600) turns this red even though the behavioral tests
+    // above derive their offsets from the constant itself.
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = store.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    store.clear_last_retention_sweep_for_test();
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist"); // stamps the throttle with a real sweep
+    store.stamp_last_retention_sweep_for_test(std::time::Duration::from_secs(61));
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(
+        !probe.exists(),
+        "an update persist 61s past the last sweep must sweep while the interval is 60s"
+    );
 }
