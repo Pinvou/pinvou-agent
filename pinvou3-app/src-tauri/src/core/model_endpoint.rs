@@ -1567,6 +1567,17 @@ fn is_docker_model_runner_port(base_url: &str) -> bool {
 /// signal available; it is deliberately the same signal the probe uses, so
 /// the two cannot drift.
 ///
+/// Scope (REVIEW fixwave, stated precisely): this predicate matches ONLY an
+/// explicit `:11434`. The probe ladder itself classifies Ollama on ANY port
+/// (kind-keyed `probe_ollama_tags`: 200 + non-empty `/api/tags`), so a
+/// custom-port (`OLLAMA_HOST=:11500`), default-port, or https-proxy Ollama
+/// endpoint still resolves the tagless alias at PROBE time but keeps two
+/// admissible rows at save time — the alias fold this predicate feeds does
+/// not reach those shapes. Conversely, a non-Ollama exact-id gateway
+/// deliberately served on `:11434` gets the alias fold (both directions
+/// pinned in the prefs identity test). Widening the gate needs a save-time
+/// kind probe, which is a product decision, not a constant edit.
+///
 /// Shared by [`ollama_canonical_name`] consumers: the Ollama naming
 /// convention (`llama3` ≡ `llama3:latest`) is a property of the ENDPOINT,
 /// not of the preset a record happens to carry.

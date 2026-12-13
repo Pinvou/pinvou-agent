@@ -3711,6 +3711,24 @@ mod tests {
         prefs
             .upsert_model(gateway_tagged)
             .expect("a non-Ollama gateway keeps exact ids");
+
+        // The port heuristic's trade-off (deliberate, documented on
+        // `is_ollama_endpoint`): the :11434 port is the only save-time
+        // Ollama signal, so a NON-Ollama exact-id gateway deliberately
+        // served on that port gets the alias fold too — `x` and
+        // `x:latest` collide there. Pinning it keeps the trade-off visible
+        // instead of silently drifting with the port convention.
+        let mut exact_a = saved_record("exact-a", "fastchat", "http://exact-gw.test:11434");
+        exact_a.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(exact_a)
+            .expect("the exact-id gateway row persists");
+        let mut exact_b = saved_record("exact-b", "fastchat:latest", "http://exact-gw.test:11434");
+        exact_b.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(exact_b).is_err(),
+            "an exact-id gateway on :11434 gets the alias fold (documented port trade-off)"
+        );
     }
 
     /// Review follow-up: the endpoint key must fold exactly where the route
@@ -3748,6 +3766,44 @@ mod tests {
         prefs
             .upsert_model(tenant_b)
             .expect("a distinct path on a non-official host stays a distinct identity");
+
+        // REVIEW fixwave boundary pins: the fold fires on the form the route
+        // predicates see, so an explicit default port does NOT fold (the
+        // route predicate answers false for the :443 spelling — both layers
+        // must agree, or identity and dispatch drift apart). Pre-fix these
+        // legs were refused: the fold probed the port-stripped key.
+        let mut openai_origin = saved_record("openai-origin", "m", "https://api.openai.com/v1");
+        openai_origin.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(openai_origin)
+            .expect("the official openai endpoint persists");
+        let mut openai_fold = saved_record("openai-fold-check", "m", "https://api.openai.com");
+        openai_fold.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(openai_fold).is_err(),
+            "the openai origin and /v1 spellings fold to one identity"
+        );
+        let mut openai_default_port =
+            saved_record("openai-443", "m", "https://api.openai.com:443/v1");
+        openai_default_port.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(openai_default_port)
+            .expect("an explicit default port keeps its distinct identity — the route predicate does not fold :443 either");
+        let mut openai_other_port =
+            saved_record("openai-8443", "m", "https://api.openai.com:8443/v1");
+        openai_other_port.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(openai_other_port)
+            .expect("a non-default port is a different endpoint in key and route");
+        let mut deepseek_default_port = saved_record(
+            "deepseek-443",
+            "deepseek-chat",
+            "https://api.deepseek.com:443/v1",
+        );
+        deepseek_default_port.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(deepseek_default_port)
+            .expect("a :443 spelling of the official deepseek host keeps its distinct identity — dispatch genuinely differs from the official arm");
     }
 
     /// 生效路由按 preset 推导（review P2 r10 的实钉）：目录里两个自定义

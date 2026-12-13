@@ -1481,4 +1481,26 @@ test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => 
     false,
     'a non-official host keeps its path — a path segment may be a tenant id',
   );
+  // REVIEW fixwave boundary pins: the fold fires on the form the route
+  // predicates see, so an explicit default port does NOT fold — the route
+  // predicate answers false for the :443 spelling, and both layers must
+  // agree or identity and dispatch drift apart.
+  const openaiSaved = savedModelKeys([{ model: 'm', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible' }]);
+  assert.equal(
+    keysHit(modelDuplicationKeys('m', 'https://api.openai.com', '', 'openai_compatible'), openaiSaved),
+    true,
+    'the openai origin and /v1 spellings fold to one identity',
+  );
+  for (const url of ['https://api.openai.com:443/v1', 'https://api.openai.com:8443/v1']) {
+    assert.equal(
+      keysHit(modelDuplicationKeys('m', url, '', 'openai_compatible'), openaiSaved),
+      false,
+      `${url} keeps its distinct identity — the route predicate does not fold port spellings`,
+    );
+  }
+  assert.equal(
+    keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com:443/v1', '', 'deepseek'), saved),
+    false,
+    'a :443 spelling of the official deepseek host keeps its distinct identity',
+  );
 });

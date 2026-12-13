@@ -172,12 +172,28 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// exact "two rows, one route" shape this identity contract exists to
 /// prevent. Official hosts therefore collapse to their canonical origin;
 /// every other host keeps its path.
+///
+/// The fold decision probes the form `effective_route`'s predicates actually
+/// see — the persistence-normalized stored `base_url` (suffix stripped,
+/// explicit default port KEPT), not the port-stripped canonical key. Probing
+/// the key folded `:443` spellings the route predicate does NOT fold
+/// (`is_official_openai_base_url("https://api.openai.com:443/v1")` is false):
+/// identity merged origin and `:443` while dispatch genuinely differs — the
+/// very identity-vs-route drift this fold exists to prevent (REVIEW fixwave
+/// REQUIRED). Each predicate keeps its own normalization order (the deepseek
+/// arm is deliberately case-sensitive in its suffix strips), so the probe
+/// passes the suffix-stripped shape straight through, mirroring
+/// `effective_route` exactly. Post-fix boundaries (pinned in the prefs
+/// tests): origin/`/v1`/`/beta` fold for deepseek and origin/`/v1` for
+/// openai; an explicit default port (`:443`) or a non-default port
+/// (`:8443`) keeps its distinct key in BOTH layers.
 pub(crate) fn canonical_url_key(value: &str) -> String {
     let key = canonical_url_key_raw(value);
-    if is_official_openai_base_url(&key) {
+    let route_probe = strip_chat_completions_suffix(value);
+    if is_official_openai_base_url(&route_probe) {
         return "https://api.openai.com".to_string();
     }
-    if is_official_deepseek_base_url(&key) {
+    if is_official_deepseek_base_url(&route_probe) {
         return "https://api.deepseek.com".to_string();
     }
     key

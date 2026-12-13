@@ -144,11 +144,24 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
  * folds all three to one wire). Keeping the path in the identity key let
  * those spellings persist as separate rows that all ride one runtime route,
  * so official hosts collapse to their canonical origin here too.
+ *
+ * The fold decision probes the form the route predicates actually see — the
+ * raw input (these JS predicates strip the completion suffix themselves),
+ * NOT the port-stripped canonical key. Probing the key folded `:443`
+ * spellings the route predicate does not fold (`isOfficialOpenaiBaseUrl`
+ * answers false for `https://api.openai.com:443/v1`): identity merged origin
+ * and `:443` while dispatch genuinely differs — the identity-vs-route drift
+ * this fold exists to prevent (REVIEW fixwave REQUIRED). Post-fix
+ * boundaries: origin//`/v1` fold for openai and origin//`/v1`//`/beta` for
+ * deepseek; an explicit default port (`:443`) or a non-default port
+ * (`:8443`) keeps its distinct key in both layers (the raw key still omits
+ * the redundant default port, but the fold no longer fires over it).
  */
 const normalizeBaseUrlKey = baseUrl => {
   const key = normalizeBaseUrlKeyRaw(baseUrl);
-  if (isOfficialOpenaiBaseUrl(key)) return 'https://api.openai.com';
-  if (isOfficialDeepSeekBaseUrl(key)) return 'https://api.deepseek.com';
+  const routeProbe = String(baseUrl || '').trim();
+  if (isOfficialOpenaiBaseUrl(routeProbe)) return 'https://api.openai.com';
+  if (isOfficialDeepSeekBaseUrl(routeProbe)) return 'https://api.deepseek.com';
   return key;
 };
 
