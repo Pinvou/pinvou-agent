@@ -102,13 +102,16 @@ const _: () = assert!(DEFAULT_TIMEOUT.as_secs() == 180);
 ///
 /// Composition (L08 review): this cap governs the TRANSCRIPT lane only —
 /// 96000 chars or fewer feed whole, beyond that `project` degrades (§6).
-/// `build_context` then appends the artifact lane ON TOP of it, so one
-/// request can carry `FULL_FEED_CHAR_LIMIT + ARTIFACT_CHAR_LIMIT` chars, not
-/// either cap alone. Any statement of the form "artifact + transcript ≤
-/// 96000" does not describe this code; the compile-time pin below holds the
-/// real worst case inside the budget instead of a combined clamp, because the
-/// artifact is the non-degradable truth and the transcript is the lane that
-/// already has a projection fallback.
+/// `build_context` then appends the artifact lane ON TOP of it, so in the
+/// full-feed branch one request can carry `FULL_FEED_CHAR_LIMIT +
+/// ARTIFACT_CHAR_LIMIT` chars, not either cap alone. Any statement of the
+/// form "artifact + transcript ≤ 96000" does not describe this code; the
+/// compile-time pin below holds THAT BRANCH's worst case inside the budget
+/// instead of a combined clamp, because the artifact is the non-degradable
+/// truth and the transcript is the lane that already has a projection
+/// fallback. The degraded `project` branch is NOT covered by the pin: it
+/// passes Boss text through verbatim with no per-message or per-session cap
+/// (see the pin comment).
 const FULL_FEED_CHAR_LIMIT: usize = 96_000;
 
 /// 产物上限（字符）。产物真相在 workspace 文件，整篇读、整篇喂——本地 256k 扛得住
@@ -116,11 +119,19 @@ const FULL_FEED_CHAR_LIMIT: usize = 96_000;
 /// 真超大产物的「不漏」解是 P1 map-reduce 分块全审。
 const ARTIFACT_CHAR_LIMIT: usize = 100_000;
 
-/// Compile-time pin on the additive composition above: the worst case one
-/// summon request can carry is the SUM of the two lane caps, and at the ÷1.7
-/// chars-per-token ratio quoted there it must stay inside the 256k context
-/// budget this module targets (L08 review). Raising either cap past the
+/// Compile-time pin on the additive composition above (L08 review): in the
+/// FULL-FEED branch, one request can carry the SUM of the two lane caps, and
+/// at the ÷1.7 chars-per-token ratio quoted there that sum must stay inside
+/// the 256k context budget this module targets — raising either cap past the
 /// budget must go red at compile time rather than at the provider.
+///
+/// Scope (REVIEW fixwave): the pin covers ONLY the full-feed composition.
+/// The degraded `project` branch passes Boss text through verbatim with no
+/// cap (input allows 100k-char messages, and `summon_pinvou` feeds session
+/// messages uncapped), and the reconcile lane (ledger + artifact) has no
+/// ledger length bound — neither branch's worst case is pinned by, or
+/// derivable from, this assert. Bounding them is a product decision (§6),
+/// not a constant edit.
 const _: () = assert!((FULL_FEED_CHAR_LIMIT + ARTIFACT_CHAR_LIMIT) * 10 / 17 < 256_000);
 
 /// 降级投影保留的 web_search 事实条数。超出部分不静默丢弃，在投影尾部
@@ -286,10 +297,20 @@ fn build_context(messages: &[Message], workspace: &Path) -> String {
     } else {
         project(messages)
     };
-    if let Some((path, content)) = latest_artifact_file(messages, workspace) {
-        ctx.push_str(&format!(
-            "\n\n【AI 应对·最新产物 `{path}` 的当前完整内容（以此为准）】\n{content}"
-        ));
+    match latest_artifact_file(messages, workspace) {
+        Some(LatestArtifact::Content(path, content)) => {
+            ctx.push_str(&format!(
+                "\n\n【AI 应对·最新产物 `{path}` 的当前完整内容（以此为准）】\n{content}"
+            ));
+        }
+        // 拒读也要按「partial + explicit」同一纪律说出：静默跳过会让评审模型把
+        // 「产物超帽未读」误读成「没有产物」，coverage 提示词明说以产物为审阅
+        // 对象，会把存在的产物判成全缺（REVIEW fixwave REQUIRED）。显式要求把
+        // 「未能读入」如实入 findings，而不是静默当无。
+        Some(LatestArtifact::Refused(path)) => ctx.push_str(&format!(
+            "\n\n【AI 应对·最新产物 `{path}` 已超过硬读界，未读入：不得当作已看到产物内容；相关缺失类 findings 如实报「产物未能读入」，并建议 Boss 拆分产物后再审】"
+        )),
+        None => {}
     }
     ctx
 }
@@ -364,19 +385,45 @@ fn last_artifact_path(messages: &[Message]) -> Option<String> {
     last
 }
 
-/// Cheap metadata pre-check for the artifact read: an artifact already over
-/// the hard read cap on disk is refused before a single byte is materialized.
-/// Returns false when the size cannot be read at all (the same fail-closed
-/// direction the read itself takes).
-fn artifact_within_read_cap(abs: &std::path::Path, cap: u64) -> bool {
-    std::fs::metadata(abs)
-        .map(|meta| meta.len() <= cap)
-        .unwrap_or(false)
+/// Outcome of sizing the artifact file before touching it (the metadata
+/// pre-check, L20 review). Three cases, deliberately distinct:
+/// - `Within`: at or under the cap — proceed to the (still Take-limited) read.
+/// - `OverCap`: already over the hard read cap on disk — refused before a
+///   single byte is materialized, but SURFACED (see `LatestArtifact::Refused`):
+///   a silent drop would read as "no artifact", the exact silent-truncation
+///   反模式 this lane's annotation discipline exists to prevent.
+/// - `Unreadable`: size unreadable — fail closed in the same direction the
+///   read itself takes (an unreadable artifact does not enter the context);
+///   this must stay silent-but-absent rather than report "over cap", which
+///   would be a claim we cannot verify.
+enum ArtifactSizeCheck {
+    Within,
+    OverCap,
+    Unreadable,
+}
+
+fn artifact_size_check(abs: &std::path::Path, cap: u64) -> ArtifactSizeCheck {
+    match std::fs::metadata(abs) {
+        Ok(meta) if meta.len() <= cap => ArtifactSizeCheck::Within,
+        Ok(_) => ArtifactSizeCheck::OverCap,
+        Err(_) => ArtifactSizeCheck::Unreadable,
+    }
+}
+
+/// 产物读取的结果分类：`Content` 走既有「截断+标注」披露；`Refused` 表示产物
+/// 在读取前即被拒（磁盘上已超硬读界）——调用方必须向模型声明「产物存在但未
+/// 读入」，静默 None 会变成「没有产物」的假象，coverage 提示词明说以产物为
+/// 审阅对象，会把存在的产物判成全缺（REVIEW fixwave REQUIRED）。
+#[derive(Debug)]
+enum LatestArtifact {
+    Content(String, String),
+    Refused(String),
 }
 
 /// 读最新产物的 workspace 文件当前内容（bounded）。超 ARTIFACT_CHAR_LIMIT 截断+标注，
-/// 让 pinvou 知道没看全、不对截断部分误报遗漏（silent truncation 反模式）。
-fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<(String, String)> {
+/// 让 pinvou 知道没看全、不对截断部分误报遗漏（silent truncation 反模式）；
+/// 磁盘上已超硬读界的产物按 `LatestArtifact::Refused` 呈现（存在但未读入）。
+fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<LatestArtifact> {
     let path = last_artifact_path(messages)?;
     let abs = if Path::new(&path).is_absolute() {
         std::path::PathBuf::from(&path)
@@ -398,22 +445,24 @@ fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<(Strin
     // 如此(2026-11-09 审:把已知限制写进代码,别只活在 PR 描述里)。
     // Two bounds on the read side (mirroring read_artifact_text's read bound):
     // 1. metadata pre-check — an artifact already over the hard read cap on
-    //    disk is refused without materializing a single byte. With the Take
-    //    alone, exactly the input class this bound exists for (an oversize
-    //    artifact) costs a full cap-sized allocation instead of zero (L20
-    //    review: dropping the stat gate regressed the memory bound).
+    //    disk is refused without materializing a single byte, and the refusal
+    //    is surfaced as `Refused` so the model is told the artifact exists
+    //    but was not read. With the Take alone, exactly the input class this
+    //    bound exists for (an oversize artifact) costs a full cap-sized
+    //    allocation instead of zero (L20 review: dropping the stat gate
+    //    regressed the memory bound).
     // 2. Take = cap + 1 — closes the stat→read TOCTOU window (a concurrent
     //    writer can grow the file past the cap after the pre-check). It can
     //    only trip when the pre-check passed, and then truncates and
     //    annotates per the lane's "partial + explicit" policy instead of
     //    killing the whole summon.
     // The summon lane reads any named file inside the workspace, so reading a
-    // multi-GiB file whole is a pure memory spike (r4 review). An artifact the
-    // pre-check refuses takes the same path as an unreadable one: it does not
-    // enter the context.
+    // multi-GiB file whole is a pure memory spike (r4 review). An artifact
+    // whose size cannot even be read stays on the unreadable path (None,
+    // fail-closed) — refusing to claim "over cap" without evidence.
     let hard_cap = crate::features::files::MAX_ARTIFACT_TEXT_BYTES;
-    if !artifact_within_read_cap(&abs, hard_cap) {
-        return None;
+    if let ArtifactSizeCheck::OverCap = artifact_size_check(&abs, hard_cap) {
+        return Some(LatestArtifact::Refused(path));
     }
     let mut bytes = Vec::new();
     {
@@ -457,7 +506,7 @@ fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<(Strin
     } else {
         content
     };
-    Some((path, bounded))
+    Some(LatestArtifact::Content(path, bounded))
 }
 
 /// 判断损字解码结果是否以替换符为主，即源字节本就是二进制（.docx/.pdf），
@@ -641,7 +690,14 @@ fn build_reconcile_context(
         out.push_str(&format!("{i}. [{}] {}\n", it.severity, it.text));
     }
     match latest_artifact_file(messages, workspace) {
-        Some((path, content)) => out.push_str(&format!("\n【当前产物 `{path}`】\n{content}")),
+        Some(LatestArtifact::Content(path, content)) => {
+            out.push_str(&format!("\n【当前产物 `{path}`】\n{content}"))
+        }
+        // 超帽拒读与读不到分流：读不到按既定口径退账目对照；超帽是「产物存在
+        // 但无法对照」，账目里必须写明未读入，不能让 Boss 以为核过产物。
+        Some(LatestArtifact::Refused(path)) => out.push_str(&format!(
+            "\n（产物 `{path}` 超过硬读界未读入，无法对照产物核账：按账目对照 Boss 需求核账，并在账目里写明「产物未能读入」）"
+        )),
         None => out.push_str("\n（产物文件读不到，按账目对照 Boss 需求核账）"),
     }
     out
@@ -4832,13 +4888,18 @@ mod tests {
         assert!(p.contains("transport=火车"), "Boss 选择要进需求: {p}");
     }
 
-    /// L20 review: an artifact already over the hard read cap must be refused
-    /// by the metadata pre-check, without materializing it. The oversize
-    /// fixture is a sparse file (set_len allocates no data blocks), so the
-    /// >50 MiB case costs no disk and no memory while the gate holds — and
-    /// reading it whole is exactly what a regressed gate would do.
+    /// L20 review + fixwave: an artifact already over the hard read cap must
+    /// be refused by the metadata pre-check AND surfaced as a refusal — a
+    /// silent drop would read as "no artifact" (the silent-truncation 反模式;
+    /// a coverage review whose prompt promises the artifact would flag every
+    /// dimension missing for an artifact that exists). The oversize fixture
+    /// is a sparse file (set_len allocates no data blocks), so the >50 MiB
+    /// case costs no disk and no memory while the gate holds. The assertions
+    /// pin the OUTCOME (Refused verdict, no content): deleting the pre-check
+    /// routes the file into the Take-limited read, whose Content verdict and
+    /// NUL-bearing text fail both legs.
     #[test]
-    fn oversize_artifact_is_refused_without_reading_it() {
+    fn oversize_artifact_is_surfaced_as_refused_without_reading_it() {
         let dir = std::env::temp_dir().join(format!(
             "pinvou-review-read-cap-{}-oversize",
             std::process::id()
@@ -4857,27 +4918,33 @@ mod tests {
             "File",
             json!({"action": "write", "path": "big.txt"}),
         )];
-        assert!(
-            latest_artifact_file(&over, &dir).is_none(),
-            "an artifact already over the hard read cap must be refused before any read"
-        );
+        match latest_artifact_file(&over, &dir) {
+            Some(LatestArtifact::Refused(path)) => assert_eq!(path, "big.txt"),
+            other => panic!(
+                "an artifact already over the hard read cap must be surfaced as refused, got {other:?}"
+            ),
+        }
 
         let within = vec![assistant_tool(
             "w2",
             "File",
             json!({"action": "write", "path": "small.txt"}),
         )];
-        let (path, content) =
-            latest_artifact_file(&within, &dir).expect("an in-range artifact still feeds");
-        assert_eq!(path, "small.txt");
-        assert_eq!(content, "正文", "in-range behaviour must stay as shipped");
+        match latest_artifact_file(&within, &dir) {
+            Some(LatestArtifact::Content(path, content)) => {
+                assert_eq!(path, "small.txt");
+                assert_eq!(content, "正文", "in-range behaviour must stay as shipped");
+            }
+            other => panic!("an in-range artifact still feeds as content, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The pre-check's boundary: exactly at the cap is in range (matching the
     /// Take's cap+1 semantics), one byte past it is refused, and a size that
-    /// cannot be read at all refuses.
+    /// cannot be read at all stays on the unreadable path (not reported as
+    /// "over cap" — a claim we cannot verify).
     #[test]
     fn read_cap_precheck_boundary_is_at_cap_inclusive() {
         let dir = std::env::temp_dir().join(format!(
@@ -4890,16 +4957,67 @@ mod tests {
         std::fs::write(&p, "0123456789").expect("fixture");
 
         assert!(
-            artifact_within_read_cap(&p, 10),
+            matches!(artifact_size_check(&p, 10), ArtifactSizeCheck::Within),
             "exactly at the cap must stay in range"
         );
         assert!(
-            !artifact_within_read_cap(&p, 9),
+            matches!(artifact_size_check(&p, 9), ArtifactSizeCheck::OverCap),
             "one byte past the cap must be refused"
         );
         assert!(
-            !artifact_within_read_cap(&dir.join("missing.txt"), u64::MAX),
+            matches!(
+                artifact_size_check(&dir.join("missing.txt"), u64::MAX),
+                ArtifactSizeCheck::Unreadable
+            ),
             "unreadable metadata must refuse, not admit"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// REVIEW fixwave: the composition §6 documents — transcript lane and
+    /// artifact lane BOTH present with the artifact appended after the
+    /// transcript — plus the refusal leg: an over-cap artifact yields the
+    /// refusal block, not silence and not content.
+    #[test]
+    fn build_context_appends_the_artifact_lane_after_the_transcript() {
+        let dir =
+            std::env::temp_dir().join(format!("pinvou-review-compose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp workspace");
+        std::fs::write(dir.join("plan.md"), "正文内容").expect("artifact fixture");
+
+        let messages = vec![
+            user_text("一句短需求"),
+            assistant_tool("w1", "File", json!({"action": "write", "path": "plan.md"})),
+        ];
+        let ctx = build_context(&messages, &dir);
+        let transcript_at = ctx.find("完整对话记录").expect("transcript lane present");
+        let artifact_at = ctx.find("最新产物").expect("artifact lane present");
+        assert!(
+            transcript_at < artifact_at,
+            "the artifact lane is appended on top of the transcript"
+        );
+        assert!(ctx.contains("正文内容"), "the artifact content feeds whole");
+
+        // Refusal leg: an over-cap artifact is surfaced, not silently dropped,
+        // and no byte of it enters the context.
+        let big = dir.join("big.txt");
+        std::fs::File::create(&big)
+            .and_then(|f| f.set_len(crate::features::files::MAX_ARTIFACT_TEXT_BYTES + 1))
+            .expect("sparse oversize fixture");
+        let messages = vec![
+            user_text("一句短需求"),
+            assistant_tool("w2", "File", json!({"action": "write", "path": "big.txt"})),
+        ];
+        let ctx = build_context(&messages, &dir);
+        assert!(
+            ctx.contains("未读入"),
+            "the refusal must be surfaced to the model: {ctx}"
+        );
+        assert!(
+            !ctx.contains('\0'),
+            "no byte of the oversize artifact may enter the context"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
