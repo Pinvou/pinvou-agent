@@ -427,7 +427,10 @@ effect(
 );
 this.result = { calls };
 `);
-  const genuineCalls = result.calls.filter(ids => !ids.includes('s1'));
+  // Exact id-membership, not a substring probe: ids join with ',' so a
+  // hypothetical id CONTAINING "s1" (e.g. "res1") must not classify a
+  // genuine call as synthesized.
+  const genuineCalls = result.calls.filter(ids => ids.split(',').every(id => id !== 's1'));
   assert.equal(genuineCalls.length, 1, `the genuine twin must be derived once per pass (saw ${genuineCalls.length} provenance-filtered derivations)`);
 });
 
@@ -659,14 +662,25 @@ test('add-all loop: a refused row must not abort the batch, and the partial resu
   const end = settingsViewSource.indexOf(endMarker, tailStart);
   assert.ok(end > tailStart, 'the batch tail must stay extractable');
   const tailSrc = settingsViewSource.slice(tailStart, end + 'setEndpointPickerOpen(false);'.length);
+  // The loop localizes each refusal through the shipped helpers before the
+  // distinct-reason aggregation, so the harness executes the real helper
+  // block (not a stub): a tokened refusal must surface the localized copy
+  // while a plain error keeps its raw message.
+  const helperStart = settingsViewSource.indexOf('const SAVE_REFUSAL_TOKEN');
+  assert.ok(helperStart > 0, 'the refusal classification helpers must exist');
+  const helperEnd = settingsViewSource.indexOf('const formatMemoryTime', helperStart);
+  assert.ok(helperEnd > helperStart, 'the refusal helper block must stay extractable');
+  const refusalHelpers = settingsViewSource.slice(helperStart, helperEnd);
   const result = runWithPickerLogic(`
 ${REGISTRY_SRC}
+${refusalHelpers}
 const settingsCopy = {
   addedCount: (n) => 'all-' + n,
   addedCountPartial: (n, reason) => 'partial-' + n + ':' + reason,
   addedCountReloadFailed: (n, reason) => 'reloadfailed-' + n + ':' + reason,
   modelsListRefreshDegraded: 'list-degraded',
   saveModelUnknownError: 'save-unknown',
+  modelSaveRefusals: { duplicate_identity: '该身份已存在' },
 };
 const normalizeSaveError = new Function(${JSON.stringify(normalizeSaveErrorSrc)} + '; return normalizeSaveError;')();
 const saveBatchRowsSrc = ${JSON.stringify(rowsSrc)};
@@ -696,7 +710,7 @@ function runBatch(mode) {
         throw new Error('occupied identity refusal');
       }
       if (mode === 'failBetaAndGamma') {
-        if (payload.model === 'beta') throw new Error('beta refusal R1');
+        if (payload.model === 'beta') throw new Error('[refusal:duplicate_identity] model identity already exists');
         if (payload.model === 'gamma') throw new Error('gamma refusal R2');
       }
       if (mode === 'failNull' && payload.model === 'beta') {
@@ -757,10 +771,11 @@ function runBatch(mode) {
     'registerInFlightKeys', 'batchBookings', 'onSave', 'buildEndpointModelPayload',
     'batchReloadAvailable', 'bridge', 'bookSaveOutcome', 'readPublishedEvidence',
     'readModelsReadGeneration', 'closing', 'grantBatchClosingFloor', 'settingsCopy',
-    'setEndpointAddResult', 'setEndpointPickerOpen',
+    'setEndpointAddResult', 'setEndpointPickerOpen', 'saveFailureBody',
   ];
   const loopFn = new Function(TAIL_PARAMS.join(','), 'return (async () => {\\n' + tailSrc + '\\n})();');
-  return loopFn(...TAIL_PARAMS.map((name) => (name === 'saveBatchRows' ? saveBatchRows : args[name]))).then(() => calls);
+  return loopFn(...TAIL_PARAMS.map((name) => (name === 'saveBatchRows' ? saveBatchRows
+    : name === 'saveFailureBody' ? saveFailureBody : args[name]))).then(() => calls);
 }
 this.result = {
   partial: runBatch('failBeta'),
@@ -801,14 +816,18 @@ this.result = {
   );
   assert.equal(
     dual.addResults[0].text,
-    'partial-1:beta refusal R1 · gamma refusal R2',
-    'EVERY distinct refusal reason must be surfaced (overwriting per row kept only the last)',
+    'partial-1:该身份已存在 · gamma refusal R2',
+    'EVERY distinct refusal reason must be surfaced, a classified one localized and the token stripped (overwriting per row kept only the last)',
   );
   assert.equal(dual.pickerCloses, 0, 'the picker stays open with two refusals too');
   // Round-6 review (updated in round-11): a null rejection has no usable
   // message, so it falls back to the localized generic reason instead of
   // rendering "null"/"undefined"/"[object Object]" — and must not throw
-  // inside the formatting and lose the landed count.
+  // inside the formatting and lose the landed count. Under the refusal
+  // helpers the same floor rides on saveFailureBody: the parse degrades the
+  // rejection to the empty message and the body twin applies the
+  // normalizeSaveError fallback, so the notice keeps the landed count and
+  // still surfaces a readable reason.
   const nullRejection = await result.nullRejection;
   assert.deepEqual([...nullRejection.saves], ['alpha', 'beta', 'gamma'], 'a null rejection must not abort the batch either');
   assert.equal(
