@@ -480,8 +480,6 @@ const STEER_NOT_ENQUEUED: &str = "steer_chat_not_enqueued:";
 ///   contradicted the shipped frontend and the const doc below.)
 ///
 /// Returns the opaque steer id — the engine-generated ordinal, stamped by the
-///
-/// Returns the opaque steer id — the engine-generated ordinal, stamped by the
 /// pool with the engine generation (`e{gen}-steer-{n}`) so ids stay
 /// unambiguous across engine rebuilds; the frontend uses it to correlate
 /// chat:steer_committed / chat:steer_dropped events (stamped identically by
@@ -515,8 +513,9 @@ pub async fn steer_chat(
         .map_err(|_| {
             // Same outcome style as the foundation's own bounded failure
             // ("steer target changed while waiting for channel capacity"):
-            // an Err the frontend maps to its failure-recovery path, prefixed
-            // with the machine token it classifies on.
+            // an Err the frontend's classifySteerFailure maps to
+            // backend_not_enqueued (degrade + auto-resend), prefixed with
+            // the machine token it classifies on.
             let secs = STEER_CHAT_TIMEOUT.as_secs();
             log::warn!("[pinvou3][chat] steer_chat timed out after {secs}s waiting for engine channel capacity sid={sid}");
             format!("{STEER_NOT_ENQUEUED} timed out after {secs}s waiting for engine channel capacity; nothing was enqueued")
