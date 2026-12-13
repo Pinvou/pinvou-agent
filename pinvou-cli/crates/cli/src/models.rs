@@ -12066,6 +12066,11 @@ mod tests {
     /// reference inside the window, or the rollback would erase the peer's
     /// credential.
     #[test]
+    // The commit failure is staged by making the data dir read-only, which
+    // needs std::os::unix. Without this gate the CLI test target does not
+    // compile on Windows (E0433: cannot find `unix` in `os`), and the
+    // sibling peer-guard test above is unix-only for the same reason.
+    #[cfg(unix)]
     fn commit_failure_absent_arm_leaves_a_peer_committed_secret_alone() {
         use std::os::unix::fs::PermissionsExt as _;
 
