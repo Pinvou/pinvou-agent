@@ -364,6 +364,47 @@ this.result = {
   assert.notDeepEqual(result.booked, result.liveDraft, 'the reservation must not key the live-draft identity the save never writes');
 });
 
+test('bookSaveOutcome books EVERY identity key, including the Ollama channel (review follow-up)', () => {
+  const start = settingsViewSource.indexOf('const bookSaveOutcome = (keys, outcome) => {');
+  assert.ok(start > 0, 'bookSaveOutcome must still exist');
+  const end = settingsViewSource.indexOf('\n      };\n', start);
+  assert.ok(end > start, 'bookSaveOutcome must stay extractable');
+  const src = settingsViewSource.slice(start, end + '\n      };'.length);
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const registry = makeRegistry();
+const booked = [];
+const onSaveCommitted = (key, opts) => {
+  booked.push({ key, exactKey: opts ? opts.exactKey : null });
+  // Mirror markSaveCommitted's book writes so the registry assertion below
+  // reads the same state the real call site would leave behind.
+  registry.committed.add(key);
+  if (opts && opts.exactKey) {
+    registry.committedExact.add(opts.exactKey);
+    registry.exactByKey.set(key, opts.exactKey);
+  }
+};
+const bookSaveOutcome = new Function(
+  'savedModelKeys', 'keysHit', 'inFlightModelCreates', 'onSaveCommitted',
+  ${JSON.stringify(src)} + String.fromCharCode(10) + 'return bookSaveOutcome;',
+)(savedModelKeys, keysHit, registry, onSaveCommitted);
+// A local-family record on an Ollama endpoint carries all three channels
+// (exact E:, local lane L:, Ollama alias O:).
+const keys = modelDuplicationKeys('llama3', 'http://127.0.0.1:11434', '', 'local_vllm');
+bookSaveOutcome(keys, { refresh: 'deferred' });
+this.result = {
+  keys: [...keys].sort(),
+  booked: booked.map(entry => entry.key).sort(),
+  committed: [...registry.committed].sort(),
+  companions: booked.filter(entry => entry.exactKey != null).length,
+};
+`);
+  assert.equal(result.keys.length, 3, 'the fixture must exercise all three identity channels');
+  assert.deepEqual(result.booked, result.keys, 'every identity key must be booked — dropping the O: channel let a colliding custom row dispatch a save the backend then refuses');
+  assert.deepEqual(result.committed, result.keys, 'the committed book must carry every channel');
+  assert.equal(result.companions, 1, 'the exact companion still travels with the primary booking only');
+});
+
 test('picker addableCount: the count IS the plan splitBatchAdd builds (round-37)', () => {
   const memo = endpointPickerSource.match(/const addableCount = useMemo\(\(\) => \{([\s\S]*?)\n {2}\}, \[[^\]]*\]\);/);
   assert.ok(memo, 'the addable count must stay a single memo');

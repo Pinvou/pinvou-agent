@@ -275,10 +275,9 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
 
 /**
  * Official-DeepSeek endpoint check — the JS mirror of the Rust
- * `prefs::model::is_official_deepseek_base_url` (verbatim normalization
- * order: trailing slashes, then the case-sensitive `/beta` and `/v1`
- * strips, then lowercase). This is the bridge provider selection's FIRST
- * arm: on the official base the provider is pinned to deepseek before any
+ * `prefs::model::is_official_deepseek_base_url` (same normalization order:
+ * lowercase, trailing slashes, then the `/beta` and `/v1` strips). This is
+ * the bridge provider selection's FIRST arm: on the official base the provider is pinned to deepseek before any
  * vendor metadata is read and the Responses remap stays suppressed, so
  * the identity fold must converge `vendor = claude`
  * `openai_compatible` records and Deepseek-preset records on the same
@@ -291,15 +290,20 @@ export function isOfficialDeepSeekBaseUrl(baseUrl) {
   // Loop form, not regex: trim_end_matches strips the suffix REPEATEDLY
   // (Rust semantics), and the sonar super-linear guard rejects the
   // equivalent quantified pattern.
-  let normalized = String(baseUrl || '').trim();
+  // Lowercase FIRST, like the Rust arm (and its OpenAI twin): stripping
+  // `/beta`/`/v1` case-sensitively before folding case left
+  // `https://api.deepseek.com/V1` outside this predicate, so the URL key kept
+  // its path while the route still folded onto one Chat route — two rows for
+  // one runtime route.
+  let normalized = String(baseUrl || '').trim().toLowerCase();
   while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
-  while (normalized.toLowerCase().endsWith('/chat/completions')) {
+  while (normalized.endsWith('/chat/completions')) {
     normalized = normalized.slice(0, -'/chat/completions'.length);
     while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
   }
   while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
   while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
-  return normalized.toLowerCase() === 'https://api.deepseek.com';
+  return normalized === 'https://api.deepseek.com';
 }
 
 /**
@@ -523,16 +527,29 @@ export function isOllamaEndpoint(baseUrl) {
   const text = String(baseUrl || '').trim();
   const schemeEnd = text.indexOf('://');
   if (schemeEnd === -1) return false;
-  const authorityStart = schemeEnd + 3;
-  const slash = text.indexOf('/', authorityStart);
-  const authority = text.slice(authorityStart, slash === -1 ? text.length : slash);
+  // The authority ends at the first `/`, `?` or `#` — WHATWG, like the url
+  // crate Rust parses with. A query or fragment used to be swallowed into the
+  // port text and made the gate disagree with Rust.
+  const rest = text.slice(schemeEnd + 3);
+  const end = rest.search(/[/?#]/);
+  const authority = end === -1 ? rest : rest.slice(0, end);
   const hostPort = authority.slice(authority.lastIndexOf('@') + 1);
+  let portText;
   if (hostPort.startsWith('[')) {
     const bracket = hostPort.indexOf(']');
-    return bracket !== -1 && hostPort.slice(bracket + 1) === ':11434';
+    if (bracket === -1) return false;
+    portText = hostPort.slice(bracket + 1);
+  } else {
+    const colon = hostPort.lastIndexOf(':');
+    if (colon === -1) return false;
+    portText = hostPort.slice(colon);
   }
-  const colon = hostPort.lastIndexOf(':');
-  return colon !== -1 && hostPort.slice(colon + 1) === '11434';
+  if (!portText.startsWith(':')) return false;
+  const port = portText.slice(1);
+  // Numeric compare, mirroring Rust's `port_or_known_default() == Some(11434)`.
+  // A string compare disagreed on leading zeros (`:011434` parses to 11434 in
+  // the url crate) and on a port followed by a query or fragment.
+  return /^\d+$/.test(port) && Number(port) === 11434;
 }
 
 /**

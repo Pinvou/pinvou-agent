@@ -801,15 +801,14 @@ pub(super) fn save_model_inner(
                     }
                     (hit.clone(), None)
                 } else {
-                    // Review (follow-up): BOTH shapes of an Add onto an
-                    // occupied identity are refusals, surfaced through the
-                    // same sanitize_command_error path. A keyless Add used
-                    // to report the retained id and return Ok(()) while
-                    // persisting NOTHING: save_model returns (), so the UI
-                    // closed with success and the whole form payload (name,
-                    // limits, vision model, ...) was silently discarded. A
-                    // success-shaped no-op is not an option — the user must
-                    // be told a record already owns that identity.
+                    // BOTH shapes of an Add onto an occupied identity are
+                    // refusals, surfaced through the same sanitize_command_error
+                    // path. A keyless Add used to report the retained id and
+                    // return Ok(()) while persisting NOTHING: save_model returns
+                    // (), so the UI closed with success and the whole form
+                    // payload (name, limits, vision model, ...) was silently
+                    // discarded. A success-shaped no-op is not an option — the
+                    // user must be told a record already owns that identity.
                     return Err(sanitize_command_error(
                         "save_model",
                         format!(

@@ -5401,7 +5401,11 @@ fn search_set<S: CredentialStore>(
             }
             if let Some(key) = &stored {
                 let reference = provider.credential_reference();
-                previous_secret = Some(store.get(&reference));
+                // The capture must read the BACKEND, like `edit`'s: a plain
+                // `get` is served by the process VALUE_CACHE and can answer a
+                // stale secret this process wrote earlier, so a failed commit
+                // would restore that instead of the peer's current value.
+                previous_secret = Some(store.get_authoritative(&reference));
                 // Normalized exactly like `models add` and the GUI
                 // (`platform/prefs` `apply_model_credential`). This call site
                 // used to pass `key` verbatim, so a `--api-key-env` secret with
@@ -12922,6 +12926,57 @@ mod tests {
             store.entries().contains(&"sk-search-defer".to_owned()),
             "the secret must survive the failed clear: {:?}",
             store.entries()
+        );
+    }
+
+    /// The search lane's previous-secret capture must read the BACKEND, not
+    /// this process's cache (review follow-up): the restore writes whatever
+    /// the capture saw, so a stale cached value rolls a peer's rotation back
+    /// to a secret that no longer exists anywhere. Regression pin: with the
+    /// capture switched back to `get`, the failed commit below restores the
+    /// stale `sk-stale` over the peer's `sk-peer`.
+    #[cfg(unix)]
+    #[test]
+    fn search_set_captures_the_previous_secret_from_the_backend() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("search-capture-backend");
+        let _old = TempEnv::set("METASO_API_KEY", "sk-stale");
+        let store = RecordingStore::new();
+
+        // A peer rotates the same reference right after this process's own
+        // write: the shared backend moves to `sk-peer` while this process's
+        // cache keeps answering `sk-stale`.
+        store.arm_peer_commit_after_set(&SearchProvider::Metaso.credential_reference(), "sk-peer");
+        search_set_key(&store, Some("METASO_API_KEY"), false).expect("first set succeeds");
+        assert_eq!(
+            store.entries(),
+            vec!["sk-peer".to_owned()],
+            "the peer's rotation must land in the shared backend"
+        );
+
+        let _new = TempEnv::set("METASO_API_KEY", "sk-new");
+        std::fs::set_permissions(&*_home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let result = search_set_key(&store, Some("METASO_API_KEY"), false);
+        std::fs::set_permissions(&*_home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            store
+                .operations()
+                .iter()
+                .any(|op| op.starts_with("get_authoritative:")),
+            "the capture must read the backend, not this process's cache: {:?}",
+            store.operations()
+        );
+        assert_eq!(
+            store.entries(),
+            vec!["sk-peer".to_owned()],
+            "the restore must put back what the backend actually held, not this process's stale cache"
         );
     }
 

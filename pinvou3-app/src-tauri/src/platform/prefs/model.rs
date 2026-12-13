@@ -265,13 +265,17 @@ pub(crate) fn is_official_deepseek_base_url(base_url: &str) -> bool {
     // community reported it as a non-resolvable unofficial domain
     // (deepseek-ai/awesome-deepseek-agent#311), so it must not trigger the
     // official DeepSeek provider/model-name rewriting.
-    let normalized = base_url
-        .trim()
+    // Lowercase BEFORE the case-sensitive suffix strips — the same order
+    // the OpenAI twin uses. Stripping first left `https://api.deepseek.com/V1`
+    // (a legitimate spelling of the official host) outside this predicate, so
+    // its identity key kept the path while `effective_route` still folded it
+    // onto the same Chat route: two rows for one runtime route.
+    let normalized = base_url.trim().to_ascii_lowercase();
+    let normalized = normalized
         .trim_end_matches('/')
         .trim_end_matches("/beta")
-        .trim_end_matches("/v1")
-        .to_ascii_lowercase();
-    matches!(normalized.as_str(), "https://api.deepseek.com")
+        .trim_end_matches("/v1");
+    matches!(normalized, "https://api.deepseek.com")
 }
 
 /// Maps a recognized explicit mode to the wire selected by the engine.
