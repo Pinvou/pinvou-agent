@@ -3771,7 +3771,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // mirror effect below must not certify absence with a publication that
       // belongs to a later read than the list it is walking. Captured during
       // render — same synchronous snapshot as `bs`/`userModels` — so the
-      // effect's list and seq can never describe two different worlds.
+      // effect's list and seq can never describe two different worlds. (A
+      // publication landing between the state dispatch and this capture can
+      // still pair a newer seq with an older list; the harmful wrong-retire
+      // direction is fenced and self-heals on the next render.)
       const renderModelsEvidence = typeof bridge.models?.readPublishedModelsEvidence === 'function'
         ? bridge.models.readPublishedModelsEvidence()
         : null;

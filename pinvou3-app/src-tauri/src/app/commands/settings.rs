@@ -742,11 +742,11 @@ pub(super) fn save_model_inner(
             // the unselected record's name/limits/options were replaced by
             // the form's fresh defaults) is an ADD onto an occupied
             // identity, never an edit of a record the user selected:
-            // keyless is idempotent — report the existing id and touch
-            // nothing; a key is a conflict surfaced BEFORE any credential
-            // effect (silently reporting success with the key unused would
-            // leave the user believing they configured a credential that
-            // was never stored).
+            // BOTH shapes are refusals surfaced BEFORE any credential
+            // effect (the follow-up that removed the keyless idempotent
+            // no-op: silently reporting success while persisting nothing
+            // closed the form over a payload that was never stored —
+            // --name, the limits and every other flag were discarded).
             let (target_id, old) = if prefs.model_by_id(&model.id).is_some() {
                 let retained = prefs.model_by_id(&model.id).cloned();
                 (model.id.clone(), retained)

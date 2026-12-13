@@ -1492,12 +1492,14 @@ fn add<S: CredentialStore>(
             prefs.normalize_model_record(&mut saved);
             // Occupied-identity collision (review P2): an Add to an identity a
             // user did not select for editing must NOT replace that record.
-            // Resolve BEFORE any credential effect. A keyless add is idempotent:
-            // the retained record already carries its configuration, so report
-            // its id and touch nothing. An add with an explicit key is a
-            // conflict surfaced BEFORE any credential effect — silently
-            // reporting success with the key unused would leave the user
-            // believing they (re)configured a credential that was never stored.
+            // Resolve BEFORE any credential effect. BOTH shapes are refusals
+            // (the follow-up that removed the keyless idempotent no-op — its
+            // exit-0 silently discarded --name and every limit; activating the
+            // existing record is `models use <id>`). An add with an explicit
+            // key is a conflict surfaced BEFORE any credential effect —
+            // silently reporting success with the key unused would leave the
+            // user believing they (re)configured a credential that was never
+            // stored.
             if let Some(hit) = prefs.resolve_model_identity(
                 &saved.model,
                 saved.preset,
