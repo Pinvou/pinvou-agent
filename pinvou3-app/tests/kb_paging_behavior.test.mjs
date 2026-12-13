@@ -140,7 +140,7 @@ const createHarness = ({ backend } = {}) => {
   const slots = [];
   const calls = [];
   let hookIndex = 0;
-  let pending = [];
+  const pending = [];
   let effects = [];
   let view = null;
   let hold = 0;
@@ -472,6 +472,36 @@ test('docs lane: a failed reset collapses the footer and a newer success is not 
   assert.equal(h.view.docsLoadError, false, 'a superseded failure must not raise the error banner');
 });
 
+test('docs lane: a fresh reset failure collapses the footer and raises the error banner', async () => {
+  const coll = makeDocs(250);
+  const h = createHarness({ backend: makeBackend({ collDocs: { 1: coll } }) });
+
+  h.view.setActiveColl({ id: 1, name: 'A' });
+  h.holdNext(1);
+  h.click('loadDocs', 1); // the first refresh, will fail
+  await h.settle();
+  assert.equal(h.view.docsPaging.loading, true, 'precondition: the failed refresh is stamped in flight');
+
+  h.reject(h.calls[h.calls.length - 1], new Error('backend down'));
+  await h.settle();
+
+  assert.deepEqual(
+    h.view.docsPaging,
+    { gen: 1, collId: 1, offset: 0, hasMore: false, loading: false },
+    'the failed reset must collapse the footer and keep the stamped identity',
+  );
+  assert.equal(h.view.docsLoadError, true, 'the failed reset must raise the error banner');
+
+  h.click('loadDocs', 1); // the retry affordance re-enters through loadDocs
+  await h.settle();
+  assert.equal(h.view.docsLoadError, false, 'a retry clears the error banner');
+  assert.deepEqual(
+    h.view.docsPaging,
+    { gen: 2, collId: 1, offset: h.mod.KB_DOCS_PAGE_SIZE, hasMore: true, loading: false },
+    'the retry publishes a live footer again',
+  );
+});
+
 // ── all-documents lane ──────────────────────────────────────────────────────
 
 test('all-docs lane: pages the same way and drops a continuation that lands after a newer reset', async () => {
@@ -512,6 +542,43 @@ test('all-docs lane: pages the same way and drops a continuation that lands afte
     h.view.allDocsPaging,
     { gen: 2, offset: pageSize, hasMore: true, loading: false },
     'the stale landing leaves the newer paging state untouched',
+  );
+});
+
+test('all-docs lane: a fresh reset failure collapses the live footer and raises the error banner', async () => {
+  const all = makeDocs(450, { collectionId: 0 });
+  const h = createHarness({ backend: makeBackend({ allDocs: all }) });
+
+  h.click('loadColls'); // the first reset succeeds and the footer is live
+  await h.settle();
+  assert.equal(h.view.allDocsPaging.hasMore, true, 'precondition: the footer is live');
+
+  // loadColls resolves the collection list BEFORE the reset request, so both
+  // transport legs must be held to keep the reset in flight.
+  h.holdNext(2);
+  h.click('loadColls'); // the refresh that will fail
+  await h.settle();
+  const listCall = h.calls[h.calls.length - 1];
+  assert.equal(listCall.command, 'kb_collection_list', 'precondition: the held call is the collection list');
+  h.release(listCall, [{ id: 1, name: 'A' }]); // list resolves; the reset fires (still held)
+  await h.settle();
+  const failing = h.calls[h.calls.length - 1];
+  assert.equal(failing.command, 'kb_documents', 'precondition: the held call is the all-docs reset');
+
+  h.reject(failing, new Error('backend down'));
+  await h.settle();
+
+  assert.equal(h.view.allDocsPaging.loading, false, 'the failed reset must clear the in-flight stamp');
+  assert.equal(h.view.allDocsPaging.hasMore, false, 'the failed reset must collapse the live footer');
+  assert.equal(h.view.allDocsLoadError, true, 'the failed reset must raise the error banner');
+
+  h.click('loadColls'); // the retry affordance re-enters through loadColls
+  await h.settle();
+  assert.equal(h.view.allDocsLoadError, false, 'a retry clears the error banner');
+  assert.deepEqual(
+    h.view.allDocsPaging,
+    { gen: 3, offset: h.mod.KB_DOCS_PAGE_SIZE, hasMore: true, loading: false },
+    'the retry publishes a live footer again',
   );
 });
 
@@ -577,4 +644,29 @@ test('search lane: a continuation landing after a newer search is dropped whole'
 
   assert.deepEqual(paths(h.view.results), paths(files.slice(0, 200)), 'the superseded page must not be appended');
   assert.equal(h.view.searchPaging.gen, 2, 'the stale landing must not restamp the newer paging state');
+});
+
+test('search lane: a continuation across an mtime tie keeps every row exactly once', async () => {
+  // A real backend orders (mtime DESC, id DESC) and continues with the
+  // `(mtime, id) <` keyset — a page boundary can fall INSIDE a group of rows
+  // sharing one mtime, where the id tie-break alone decides the split.
+  const files = Array.from({ length: 450 }, (_, i) => ({
+    id: 450 - i, // ids strictly decrease as the index grows, so a tied mtime keeps the order valid
+    path: `/files/${String(i).padStart(5, '0')}.md`,
+    name: `file-${i}.md`,
+    mtime: 2000000 - i,
+  }));
+  files[200] = { ...files[200], mtime: files[199].mtime }; // tie across the page boundary
+  const h = createHarness({ backend: makeBackend({ files }) });
+  const pageSize = h.mod.KB_SEARCH_PAGE_SIZE;
+
+  h.click('runSearch', 'all', 'alpha');
+  await h.settle();
+  assert.equal(paths(h.view.results)[pageSize - 1], files[199].path, 'the page ends on the higher-id side of the tie');
+
+  h.click('loadMoreSearch');
+  await h.settle();
+
+  assert.equal(paths(h.view.results)[pageSize], files[200].path, 'the continuation resumes with the tied row, not the row after it');
+  assert.deepEqual(paths(h.view.results), paths(files.slice(0, 400)), 'no row skipped or duplicated across the tie');
 });
