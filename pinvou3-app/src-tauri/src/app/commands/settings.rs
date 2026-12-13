@@ -2,7 +2,11 @@ use super::prelude::*;
 use crate::platform::credential_store::{
     CREDENTIAL_STORE_UNAVAILABLE_ERROR, CredentialReference, CredentialStore,
 };
-use crate::platform::prefs::{MODEL_API_KEY_ENV_OVERRIDE, SettingsRefusal};
+use crate::platform::prefs::{
+    CredentialRestore, CredentialRestoreFailure, MODEL_API_KEY_ENV_OVERRIDE,
+    PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE, PreviousCredential, SettingsRefusal,
+    capture_previous_credential, restore_credential_after_failed_commit,
+};
 
 /// Round-51 review: the settings transaction holds the cross-process
 /// settings.json.lock across keychain I/O (the CLI's models family writes
@@ -235,31 +239,25 @@ pub(super) fn apply_model_credential_with_refusal(
                     // observed value over the last committed one on
                     // rollback.
                     let previous = if old.is_some() {
-                        match store.get_authoritative(&reference) {
-                            Ok(value) => value,
-                            Err(e) => {
+                        match capture_previous_credential(store, &reference) {
+                            PreviousCredential::Present(value) => Some(value),
+                            PreviousCredential::Absent => None,
+                            PreviousCredential::Unreachable => {
+                                *refusal = Some(SettingsRefusal::KeyringUnreachable);
+                                return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
+                            }
+                            PreviousCredential::ReadFailed(message) => {
                                 *refusal = Some(SettingsRefusal::CredentialReadFailed);
                                 return Err(format!(
                                     "the previous credential could not be read from the keyring ({}); \
                                      refusing to replace it — the saved configuration is left unchanged",
-                                    e.user_message()
+                                    message
                                 ));
                             }
                         }
                     } else {
                         None
                     };
-                    if previous.is_none()
-                        && old.is_some()
-                        && store.os_keyring_unreachable(&reference)
-                    {
-                        *refusal = Some(SettingsRefusal::KeyringUnreachable);
-                        return Err(
-                            "the previous credential could not be verified because the OS keyring is unreachable; \
-                             refusing to replace it — the saved configuration is left unchanged"
-                                .to_string(),
-                        );
-                    }
                     store.set(&reference, &key).map_err(|e| e.user_message())?;
                     // Round-36 review (zhuowp P2 / J P2): a VERIFIED prior
                     // absence is recovery-relevant too — a failed commit
@@ -269,17 +267,11 @@ pub(super) fn apply_model_credential_with_refusal(
                     // `written` is what THIS save stored, so the
                     // commit-failure restore can tell its own write from a
                     // peer process's committed secret (review follow-up).
-                    credential_restore = Some(match previous {
-                        Some(previous) => CredentialRestore::Previous {
-                            reference: reference.clone(),
-                            previous,
-                            written: key.clone(),
-                        },
-                        None => CredentialRestore::Absent {
-                            reference: reference.clone(),
-                            written: key.clone(),
-                        },
-                    });
+                    credential_restore = Some(CredentialRestore::for_write(
+                        reference.clone(),
+                        previous,
+                        key.clone(),
+                    ));
                     model.mark_configured(reference);
                 }
             }
@@ -296,39 +288,6 @@ pub(super) fn apply_model_credential_with_refusal(
     }
     model.clear_plaintext_key();
     Ok((model, deferred_delete, credential_restore))
-}
-
-/// A captured working secret to restore when the preferences commit fails
-/// after a Replace overwrote it (review P2): restoring keeps the saved
-/// model's credential working instead of silently switching it to the key
-/// the failed save wrote.
-pub(super) enum CredentialRestore {
-    /// A Replace overwrote a working secret — restore the previous value.
-    Previous {
-        reference: CredentialReference,
-        previous: String,
-        /// The value this save wrote under `reference`; the restore only
-        /// undoes OUR write.
-        written: String,
-    },
-    /// Round-36 review (zhuowp P2 / J P2): when the previous-secret read
-    /// RAN (the `old.is_some()` shapes), the reference was verified ABSENT
-    /// before the save wrote it — a failed commit must DELETE the newly
-    /// written entry, or the reported failure still leaves the resolved
-    /// credential working (the prior absence, including the
-    /// empty-prior-configuration case, is preserved by the rollback).
-    /// Scope, stated honestly (review round-5): for the `old = None` shapes
-    /// (a fresh id, a stock-row conversion) NO read ran and absence is
-    /// assumed — the peer guard below still deletes only what this save
-    /// wrote, but an orphaned pre-existing secret sitting at the reference
-    /// is overwritten without capture (the same uncaptured-orphan residual
-    /// the CLI add lane carries; tracked in #992).
-    Absent {
-        reference: CredentialReference,
-        /// The value this save wrote under `reference`; the restore only
-        /// undoes OUR write.
-        written: String,
-    },
 }
 
 /// 探测用凭据解析的模型选择规则:指定了 id 却查不到(如前端即时生成、
@@ -728,33 +687,6 @@ fn with_refusal_tag(message: String, refusal: Option<SettingsRefusal>) -> String
     }
 }
 
-/// Whether a concurrent writer committed a different secret for
-/// `reference` after this transaction wrote `written` — in which case the
-/// commit-failure restore must leave the reference alone.
-///
-/// The comparison reads the BACKEND (`get_authoritative`), never the plain
-/// `get`: this process's VALUE_CACHE was populated by this very
-/// transaction's `set`, so a cached read always answers `written` and the
-/// guard could never fire in production — the restore would then silently
-/// clobber a peer process's committed secret. A read error propagates, so
-/// an unverifiable reference is never overwritten.
-///
-/// Residual, the same unclosable sub-window the CLI's
-/// `rollback_keyring_write` doc discloses: the guard read and the restoring
-/// set/delete are two separate per-key acquisitions, so a NON-flock writer
-/// (Keychain Access, a direct codewhale-secrets client) can still commit in
-/// between — the settings flock serializes only app writers (GUI, CLI).
-fn peer_moved_our_reference(
-    store: &dyn CredentialStore,
-    reference: &CredentialReference,
-    written: &str,
-) -> Result<bool, String> {
-    let current = store
-        .get_authoritative(reference)
-        .map_err(|e| e.user_message())?;
-    Ok(current.as_deref() != Some(written))
-}
-
 /// Testable core of [`save_model`]: the engine-pool notification stays with
 /// the command, mirroring [`delete_model_inner`].
 pub(super) fn save_model_inner(
@@ -984,27 +916,18 @@ pub(super) fn save_model_inner(
         || {
             match credential_restore.borrow_mut().take() {
                 None => Ok(()),
-                Some(CredentialRestore::Previous {
-                    reference,
-                    previous,
-                    written,
-                }) => {
-                    if peer_moved_our_reference(store, &reference, &written)? {
-                        return Ok(());
-                    }
-                    store
-                        .set(&reference, &previous)
-                        .map_err(|e| e.user_message())
-                }
-                Some(CredentialRestore::Absent { reference, written }) => {
-                    // Round-36 review (zhuowp P2 / J P2): the prior absence
-                    // was VERIFIED before the save wrote the new entry — a
-                    // failed commit must delete it, or the reported failure
-                    // still leaves the resolved credential working.
-                    if peer_moved_our_reference(store, &reference, &written)? {
-                        return Ok(());
-                    }
-                    store.delete(&reference).map_err(|e| e.user_message())
+                // The shared restore owns the peer guard (the BACKEND read
+                // compared against the value THIS save wrote) and the
+                // verified-absence delete — the same rules the CLI runs.
+                // Every failure is reported with the store's own message.
+                Some(restore) => {
+                    restore_credential_after_failed_commit(store, &restore).map_err(|failure| {
+                        match failure {
+                            CredentialRestoreFailure::PeerCheck(message)
+                            | CredentialRestoreFailure::Restore(message)
+                            | CredentialRestoreFailure::Delete(message) => message,
+                        }
+                    })
                 }
             }
         },

@@ -19,9 +19,16 @@ const settingsViewSource = fs.readFileSync(
   'utf8',
 );
 // Rust-side save_model rollback lives in the Tauri command, not in the JSX —
-// pins asserting CredentialRestore arms must target this source.
+// pins asserting the save logic must target this source.
 const tauriSaveCommandSource = fs.readFileSync(
   path.join(__dirname, '..', 'src-tauri', 'src', 'app', 'commands', 'settings.rs'),
+  'utf8',
+);
+// The commit-failure RESTORE itself moved into the shared platform module
+// the GUI command and the CLI both run — the restore pins target that
+// source, not the command that calls it.
+const sharedCredentialSource = fs.readFileSync(
+  path.join(__dirname, '..', 'src-tauri', 'src', 'platform', 'prefs', 'credential.rs'),
   'utf8',
 );
 const localServerTiersSource = fs.readFileSync(
@@ -780,8 +787,8 @@ assert.match(
   'registration of a NEW deliberate write invalidates recorded absence tombstones (round-36 review J+zhuowp P2-3 write-generation scoping: a fresh re-add books normally even with a failed tail; a late OLD completion stays tombstone-blocked)',
 );
 assert.match(
-  tauriSaveCommandSource,
-  /Some\(CredentialRestore::Absent \{ reference, written \}\) => \{[\s\S]{0,400}if peer_moved_our_reference\(store, &reference, &written\)\? \{[\s\S]{0,160}return Ok\(\(\)\);[\s\S]{0,160}store\.delete\(&reference\)\.map_err\(\|e\| e\.user_message\(\)\)/,
+  sharedCredentialSource,
+  /CredentialRestore::Absent \{ reference, written \} => \(reference, None, written\.clone\(\)\),[\s\S]{0,900}let current = store\s*\n\s*\.get_authoritative\(reference\)[\s\S]{0,300}if current\.as_deref\(\) != Some\(written\.as_str\(\)\) \{[\s\S]{0,200}return Ok\(\(\)\);[\s\S]{0,800}None => store\s*\n\s*\.delete\(reference\)/,
   'the rollback must DELETE the newly written entry when the prior absence was verified (round-36 zhuowp P2 / J P2: a failed commit otherwise leaves the resolved credential working despite the reported failure, including the prior-empty-configuration case) — and must NOT delete when a peer moved the reference meanwhile (review follow-up: a cache-served `get` made that guard inert in production, so the restore could clobber a peer\'s committed secret)',
 );
 assert.match(

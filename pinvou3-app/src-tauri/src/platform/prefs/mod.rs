@@ -13,6 +13,11 @@ use crate::platform::credential_store::{
     CredentialReference, CredentialState, CredentialStore, SystemCredentialStore,
 };
 
+mod credential;
+pub use credential::{
+    CredentialRestore, CredentialRestoreFailure, PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE,
+    PreviousCredential, capture_previous_credential, restore_credential_after_failed_commit,
+};
 mod search;
 pub use search::{SearchCredential, SearchPrefs, SearchProvider};
 

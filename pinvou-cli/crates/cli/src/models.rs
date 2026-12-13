@@ -61,9 +61,11 @@ use pinvou3_lib::platform::credential_store::{
     CredentialReference, CredentialState, CredentialStore, SystemCredentialStore, redact_secret,
 };
 use pinvou3_lib::platform::prefs::{
-    ColorScheme, CredentialStateOps, Language, MODEL_API_KEY_ENV_OVERRIDE,
-    MODEL_PROVIDER_KIND_CODING_PLAN, MODEL_PROVIDER_KIND_CUSTOM, MODEL_PROVIDER_KIND_OFFICIAL_API,
-    ModelPreset, SavedModel, SearchProvider, Theme, UserPrefs,
+    ColorScheme, CredentialRestore, CredentialRestoreFailure, CredentialStateOps, Language,
+    MODEL_API_KEY_ENV_OVERRIDE, MODEL_PROVIDER_KIND_CODING_PLAN, MODEL_PROVIDER_KIND_CUSTOM,
+    MODEL_PROVIDER_KIND_OFFICIAL_API, ModelPreset, PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE,
+    PreviousCredential, SavedModel, SearchProvider, Theme, UserPrefs, capture_previous_credential,
+    restore_credential_after_failed_commit,
 };
 
 use crate::support::{
@@ -1723,8 +1725,9 @@ fn apply_model_edit(model: &mut SavedModel, changes: &ModelEdit) {
 /// still discarding that failure). A failed GUARD read is surfaced too, not
 /// silently skipped: the skip leaves the keyring possibly holding the
 /// failed save's secret, and a clean save error would hide that (round-6
-/// review; the GUI's `peer_moved_our_reference` already propagates the same
-/// condition).
+/// review; the shared `restore_credential_after_failed_commit`'s peer check
+/// already propagates the same condition — the GUI recovery hook maps its
+/// `PeerCheck` failure to the store's own message).
 fn rollback_keyring_write<S: CredentialStore>(
     store: &S,
     reference: &CredentialReference,
@@ -1940,7 +1943,7 @@ fn edit<S: CredentialStore>(
     // P2), so the stored previous state is always authoritative: Some =
     // a value that must come back on rollback, None = verified absent
     // (the failed save's key may be deleted outright).
-    let written = std::cell::RefCell::new(Option::<(CredentialReference, Option<String>)>::None);
+    let written = std::cell::RefCell::new(Option::<CredentialRestore>::None);
     // A clone of the replacement key for the in-lock rollback paths: both
     // the mutate-error rollback and the commit-failure recovery hook need
     // what the failed lane wrote, and the mutate closure still borrows
@@ -2025,18 +2028,22 @@ fn edit<S: CredentialStore>(
                     // reference, so a cached capture would restore a stale
                     // locally observed value over the last committed one on
                     // rollback.
-                    let previous = store
-                        .get_authoritative(&reference)
-                        .map_err(|error| error.user_message())?;
-                    let previous = honest_reference_get(store, &reference, previous, || {
-                        "the previous credential could not be verified because the OS keyring is unreachable; \
-                         refusing to replace it — the saved configuration is left unchanged"
-                            .to_string()
-                    })?;
+                    let previous = match capture_previous_credential(store, &reference) {
+                        PreviousCredential::Present(value) => Some(value),
+                        PreviousCredential::Absent => None,
+                        PreviousCredential::Unreachable => {
+                            return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
+                        }
+                        PreviousCredential::ReadFailed(message) => return Err(message),
+                    };
                     store
                         .set(&reference, key)
                         .map_err(|error| format!("credential store unavailable: {error}"))?;
-                    *written.borrow_mut() = Some((reference.clone(), previous));
+                    *written.borrow_mut() = Some(CredentialRestore::for_write(
+                        reference.clone(),
+                        previous,
+                        key.clone(),
+                    ));
                     updated.mark_configured(reference);
                 }
                 // Delete: the record is cleared now, the keyring entry in the
@@ -2076,18 +2083,31 @@ fn edit<S: CredentialStore>(
             // previous one.
             let upsert_result = prefs.upsert_model(updated);
             if let Err(upsert_error) = upsert_result {
-                if let Some((reference, previous)) = written.borrow_mut().take()
-                    && let Err(restore_error) = rollback_keyring_write(
-                        store,
-                        &reference,
-                        rollback_replacement.clone(),
-                        Some(Ok(previous)),
-                    )
-                {
+                if let Some(restore) = written.borrow_mut().take() {
+                    let rollback = match restore {
+                        CredentialRestore::Previous {
+                            reference,
+                            previous,
+                            ..
+                        } => rollback_keyring_write(
+                            store,
+                            &reference,
+                            rollback_replacement.clone(),
+                            Some(Ok(Some(previous))),
+                        ),
+                        CredentialRestore::Absent { reference, .. } => rollback_keyring_write(
+                            store,
+                            &reference,
+                            rollback_replacement.clone(),
+                            Some(Ok(None)),
+                        ),
+                    };
                     // The clause names its arm (restore / remove / skipped
                     // guard); appending it keeps the combined shape the
                     // other rollback lanes use.
-                    return Err(format!("{upsert_error}; {restore_error}"));
+                    if let Err(restore_error) = rollback {
+                        return Err(format!("{upsert_error}; {restore_error}"));
+                    }
                 }
                 return Err(upsert_error);
             }
@@ -2123,25 +2143,27 @@ fn edit<S: CredentialStore>(
         // write — a reference that no longer holds what this transaction
         // stored was moved by a concurrent writer and must stay untouched.
         || {
-            let Some((reference, previous)) = written.borrow_mut().take() else {
+            let Some(restore) = written.borrow_mut().take() else {
                 return Ok(());
             };
-            // REVIEW round-8 (review MAJOR follow-up): the guard used to be
-            // re-implemented inline (get_authoritative → compare vs
-            // `rollback_replacement` → set/delete), the second copy of
-            // `rollback_keyring_write`'s flow and clause text in this file;
-            // the helper now carries it — same authoritative
-            // (cache-bypassing) comparison, same skip-if-peer-moved, same
-            // surfaced clauses, verified by this lane's pins. The restore
-            // clause gains the helper's "also failed" wording (the former
-            // inline copy dropped it — round-6's copy harmonization missed
-            // this site).
-            rollback_keyring_write(
-                store,
-                &reference,
-                rollback_replacement.clone(),
-                Some(Ok(previous)),
-            )
+            // The shared restore owns the peer guard (the BACKEND read
+            // compared against the value THIS call wrote) and the
+            // verified-absence delete — the same rules the GUI runs. The
+            // wording stays the CLI's own: a restore that cannot run must
+            // name itself in the save error.
+            restore_credential_after_failed_commit(store, &restore).map_err(|failure| match failure
+            {
+                CredentialRestoreFailure::PeerCheck(message) => format!(
+                    "verifying the failed save's credential also failed ({message}); \
+                     the rollback was skipped and the keyring may still hold the failed save's secret"
+                ),
+                CredentialRestoreFailure::Restore(message) => {
+                    format!("restoring the previous credential failed: {message}")
+                }
+                CredentialRestoreFailure::Delete(message) => {
+                    format!("removing the failed save's credential failed: {message}")
+                }
+            })
         },
     );
     if let Err(error) = transaction {
@@ -13764,8 +13786,9 @@ mod tests {
     /// must be surfaced too, not silently skipped. The silent skip
     /// (`_ => true`) answered a backend read failure with a clean save
     /// error while the keyring may still hold the failed save's secret —
-    /// the same condition the GUI's `peer_moved_our_reference` propagates
-    /// and the edit lane's commit-failure hook propagates. Staged on the
+    /// the same condition the shared `restore_credential_after_failed_commit`'s
+    /// peer check propagates (the GUI recovery hook and the edit lane's
+    /// commit-failure hook both run it). Staged on the
     /// `search set` lane (the caller that hands its COMMIT failure to
     /// `rollback_keyring_write`): the Metaso key is seeded with a first
     /// set, the second set's commit fails (read-only data dir), and the
