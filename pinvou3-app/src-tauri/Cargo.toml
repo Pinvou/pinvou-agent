@@ -360,7 +360,7 @@ msg_parser = "0.3.0"
 # enigo 0.6.1（0.6 线暂无更新；sysinfo 0.38 实际要求 windows 0.62，与本直接依赖
 # 同线收敛，并非第二份 0.61 来源——2026-12-11 评审订正），该拷贝保留到 enigo 发版；
 # 不跳 0.100——那会新增第三份拷贝。
-windows-core = "0.62"
+windows-core = "0.101"
 # Computer Use accessibility tree (features/computer_use): Windows UI Automation.
 uiautomation = "0.25"
 # The same `windows` release uiautomation builds against, so it is already in
