@@ -2022,34 +2022,13 @@ mod tests {
     }
 
     /// 穿越面等价性钉：`checked_zip_entry_path` 的穿越判定保留 zip crate 的
-    /// `enclosed_name` sanitizer 而非底座 `is_safe_path` 拒绝谓词——sanitizer
-    /// 的归一化输出喂给 `skill_md_rank` 等下游布局逻辑（`./SKILL.md` 今日归一
-    /// 成 `SKILL.md` 后才参与 rank），且其对根前缀/中段 `..` 的「净化放行」
-    /// 语义是既有放行面。本钉把底座谓词在这些输入上的 verdict 差异登记为刻意
-    /// 选择，防止后续无意识互换（zip crate 的归一化器不可独立复用，只能经
-    /// `ZipFile::enclosed_name` 触达）。
-    /// sanitizer 侧 verdict 由下方内存 zip 断言直接 executable 化，不依赖
-    /// 端到端导入测试的间接覆盖。
+    /// `enclosed_name` sanitizer。其归一化输出喂给 `skill_md_rank` 等下游布局
+    /// 逻辑（`./SKILL.md` 归一成 `SKILL.md` 后才参与 rank），根前缀与中段
+    /// `..` 的「净化放行」语义也是既有放行面。当前公共底座的 `is_safe_path`
+    /// 仍是 `pub(crate)`，父仓不消费该私有面；本钉直接验证 sanitizer 与生产闸
+    /// 的真实 verdict，防止后续无意识替换路径判定。
     #[test]
-    fn forkguard_zip_gate_keeps_zip_sanitizer_verdicts_over_engine_reject_predicate() {
-        use deepseek_tui::skills::install::is_safe_path;
-        // 逃逸面：底座谓词拒绝（zip sanitizer 同样拒绝，端到端由导入测试覆盖）。
-        assert!(!is_safe_path(Path::new("../x")));
-        assert!(!is_safe_path(Path::new("a/../../x")));
-        // 正常面：两边都放行。
-        assert!(is_safe_path(Path::new("skills/x/SKILL.md")));
-        assert!(is_safe_path(Path::new("plugin.json")));
-        // 刻意登记的 verdict 差异：sanitizer 归一化放行、底座拒绝谓词会拒绝
-        // 的输入（`a/../b`、根前缀；Windows 驱动器前缀）。
-        assert!(!is_safe_path(Path::new("a/../b")));
-        assert!(!is_safe_path(Path::new("/abs/x")));
-        if cfg!(windows) {
-            assert!(!is_safe_path(Path::new("C:/x")));
-        }
-        // 两边都放行但输出不同：sanitizer 把 `./b` 塌缩成 `b`，底座谓词放行
-        // 原串——归一化输出承重，是保留 sanitizer 的另一原因。
-        assert!(is_safe_path(Path::new("./b")));
-
+    fn forkguard_zip_gate_keeps_zip_sanitizer_verdicts() {
         // 内存 zip executable 钉：把登记的 sanitizer 语义（depth-0 前缀剥离
         // 放行、`./`/中段 `..` 塌缩、前置 `..` 逃逸拒绝、Windows 驱动器前缀
         // 剥离——zip 8.x 在所有平台经 Utf8WindowsPath 解析条目名，Unix 上
@@ -3804,7 +3783,7 @@ mod tests {
     /// `abs/evil.txt` — it is NOT itself a rejection. The traversal entry is
     /// written first, so pass1 aborts on it before the absolute entry is
     /// even reached; the executable per-entry verdicts live in
-    /// `forkguard_zip_gate_keeps_zip_sanitizer_verdicts_over_engine_reject_predicate`.)
+    /// `forkguard_zip_gate_keeps_zip_sanitizer_verdicts`.)
     /// The guard existed since the unified pipeline landed; this test pins it
     /// so refactors cannot silently drop the enforcement.
     #[test]
