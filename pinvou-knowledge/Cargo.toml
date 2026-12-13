@@ -110,7 +110,7 @@ mdns-sd = { version = "0.22", optional = true }
 # 0.15 collapses with mdns-sd's transitive if-addrs into a single version (the former =0.14.0 pin forced two).
 # Only the server-gated tls.rs uses this crate directly; mdns-sd reads
 # interfaces at runtime through its own transitive if-addrs copy.
-if-addrs = { version = "0.15", optional = true }
+if-addrs = { version = "0.16", optional = true }
 rcgen = { version = "0.14", features = ["x509-parser"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "multipart", "stream"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
