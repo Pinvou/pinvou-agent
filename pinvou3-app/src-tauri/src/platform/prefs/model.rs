@@ -176,17 +176,19 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// The fold decision probes the form `effective_route`'s predicates actually
 /// see — the persistence-normalized stored `base_url` (suffix stripped,
 /// explicit default port KEPT), not the port-stripped canonical key. Probing
-/// the key folded `:443` spellings the route predicate does NOT fold
-/// (`is_official_openai_base_url("https://api.openai.com:443/v1")` is false):
-/// identity merged origin and `:443` while dispatch genuinely differs — the
-/// very identity-vs-route drift this fold exists to prevent (REVIEW fixwave
-/// REQUIRED). Each predicate keeps its own normalization order (the deepseek
-/// arm is deliberately case-sensitive in its suffix strips), so the probe
-/// passes the suffix-stripped shape straight through, mirroring
-/// `effective_route` exactly. Post-fix boundaries (pinned in the prefs
-/// tests): origin/`/v1`/`/beta` fold for deepseek and origin/`/v1` for
-/// openai; an explicit default port (`:443`) or a non-default port
-/// (`:8443`) keeps its distinct key in BOTH layers.
+/// the key merged spellings the route predicates did not treat as one
+/// endpoint (REVIEW fixwave REQUIRED); the predicates themselves normalize
+/// the explicit default port since the round-2 fixwave (option B: identity
+/// must follow the route OUTCOME — the transport already folds `:443` into
+/// the default port, and a pure-URL key cannot match a record-class-dependent
+/// route unless the route stops depending on the port spelling). Each
+/// predicate keeps its own normalization order (the deepseek arm went
+/// lowercase-first so both layers fold `/BETA`-style spellings the same
+/// way), so the probe passes the suffix-stripped shape straight through,
+/// mirroring `effective_route` exactly. Post-fix boundaries (pinned in the prefs tests): origin,
+/// `:443`, `/v1`, `/beta` and their `:443`+path combinations ALL fold to the
+/// canonical origin for both official hosts — in BOTH layers; a non-default
+/// port (`:8443`) keeps its distinct key.
 pub(crate) fn canonical_url_key(value: &str) -> String {
     let key = canonical_url_key_raw(value);
     let route_probe = strip_chat_completions_suffix(value);
@@ -237,13 +239,23 @@ pub(crate) fn is_official_openai_base_url(base_url: &str) -> bool {
     // case-sensitive, so `https://api.openai.com/V1` (an odd-but-legitimate
     // spelling of the official host) must normalize to the official form
     // rather than silently keep the Chat wire for a GPT id.
-    let normalized = base_url
-        .trim()
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
-        .trim_end_matches("/v1")
-        .to_string();
-    matches!(normalized.as_str(), "https://api.openai.com")
+    let lowered = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let normalized = lowered.trim_end_matches("/v1");
+    // REVIEW round-2 (option B): fold the explicit default port where the
+    // transport already does — `https://api.openai.com:443` IS
+    // `https://api.openai.com` on the wire. The route OUTCOME must not
+    // depend on a redundant port spelling, because the identity key follows
+    // the route outcome: without this strip the key cannot match dispatch
+    // in every cell (a `:443` spelling of a GPT entry kept a distinct
+    // identity while riding the same wire, and an `openai_compatible` one
+    // could not be saved next to an official-preset origin record even
+    // though dispatch genuinely differs between the two record classes).
+    // A non-default port (`:8443`) is a different service and stays
+    // distinct; the strip only fires on an exact trailing `:443`, so a host
+    // whose userinfo happens to end in 443 or a port like `:4431` never
+    // matches by accident.
+    let normalized = normalized.strip_suffix(":443").unwrap_or(normalized);
+    matches!(normalized, "https://api.openai.com")
 }
 
 /// Official-DeepSeek endpoint check — the provider-selection FIRST arm
@@ -258,8 +270,9 @@ pub(crate) fn is_official_openai_base_url(base_url: &str) -> bool {
 /// both down the same DeepSeek Chat wire (two selectable rows for one
 /// runtime route).
 pub(crate) fn is_official_deepseek_base_url(base_url: &str) -> bool {
-    // Verbatim move from bridge.rs (normalization order preserved: the
-    // suffix strips stay case-sensitive and lowercase runs last).
+    // Verbatim move from bridge.rs; the strips later went lowercase-first
+    // (the same order the OpenAI twin uses — REVIEW fixwave), so the suffix
+    // strips are now case-INSENSITIVE in both layers.
     // api.deepseeki.com used to be in this list; removed on 2026-09-11:
     // the official documentation never listed the domain, and the
     // community reported it as a non-resolvable unofficial domain
@@ -275,6 +288,10 @@ pub(crate) fn is_official_deepseek_base_url(base_url: &str) -> bool {
         .trim_end_matches('/')
         .trim_end_matches("/beta")
         .trim_end_matches("/v1");
+    // REVIEW round-2 (option B): same explicit-default-port normalization as
+    // the OpenAI twin — see that arm's comment for the identity-follows-route
+    // rationale and the near-miss guards.
+    let normalized = normalized.strip_suffix(":443").unwrap_or(&normalized);
     matches!(normalized, "https://api.deepseek.com")
 }
 

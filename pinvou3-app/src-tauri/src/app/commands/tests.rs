@@ -2948,7 +2948,7 @@ fn save_model_inner_commits_prefs_before_the_deferred_delete() {
 
 #[test]
 fn keyless_add_to_an_occupied_identity_is_refused() {
-    crate::platform::test_support::with_temp_home("save-add-keyless-idempotent", || {
+    crate::platform::test_support::with_temp_home("save-add-keyless-refused", || {
         seed_model_deletion_prefs(&[model_deletion_test_model("m-a", true)]);
         // The fixture's fixed identity (deepseek-v4-pro @ api.deepseek.com)
         // collides with m-a's; the fresh id is not in prefs, so this is the
@@ -3116,8 +3116,10 @@ fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
             "the two protocols must carry distinct route keys"
         );
 
-        // The same protocol again IS one identity: the second keyless
-        // Messages add folds idempotently onto m-messages.
+        // The same protocol again is one OCCUPIED identity: the second
+        // keyless Messages add is refused instead of folding (round-2 review
+        // — this comment used to claim the old idempotent fold the fix
+        // above removed).
         let again: SavedModel = serde_json::from_value(serde_json::json!({
             "id": "m-again",
             "name": "Model m-again",

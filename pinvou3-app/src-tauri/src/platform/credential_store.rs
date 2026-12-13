@@ -1632,7 +1632,7 @@ pub struct RecordingCredentialStore {
     /// The PROCESS-LOCAL cache `get` serves from, mirroring
     /// `SystemCredentialStore`'s `VALUE_CACHE`: `set`/`delete` and a
     /// cache-missing `get` populate it, while a peer process's committed
-    /// write (see `peer_commit`) does not. Without this boundary the
+    /// write (see `arm_peer_commit_after_set`) does not. Without this boundary the
     /// double could not tell a cached read from an authoritative one, and
     /// a peer guard that calls `get` would look correct while being inert.
     cache: std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
@@ -1640,9 +1640,9 @@ pub struct RecordingCredentialStore {
     /// it lands in the shared backend right after this call's own write,
     /// exactly where a concurrent writer's commit lands before the
     /// commit-failure recovery hook runs. The GUI peer-guard pins need the
-    /// arming because no externally-timed `peer_commit` call can land
-    /// between the transaction's `set` and the recovery hook (mirrors the
-    /// CLI double's `arm_peer_commit_after_set`).
+    /// arming because no externally-timed call can land between the
+    /// transaction's `set` and the recovery hook (mirrors the CLI double's
+    /// `arm_peer_commit_after_set`).
     armed_peer: std::sync::Mutex<Option<(String, String)>>,
 }
 
@@ -1668,14 +1668,6 @@ impl RecordingCredentialStore {
     /// Seeds an existing keyring entry in the SHARED backend so a later
     /// read observes it (the Replace arm's previous-secret capture lane).
     pub fn seed(&self, label: &str, value: &str) {
-        self.write_backend(label, Some(value));
-    }
-
-    /// Commits a value straight into the SHARED backend, the way another
-    /// process (the CLI writing the same reference) does: this process's
-    /// cache is deliberately left stale, so a plain `get` keeps answering
-    /// the locally cached value while `get_authoritative` reads the commit.
-    pub fn peer_commit(&self, label: &str, value: &str) {
         self.write_backend(label, Some(value));
     }
 

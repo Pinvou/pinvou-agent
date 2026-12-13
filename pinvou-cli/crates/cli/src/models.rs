@@ -12059,6 +12059,49 @@ mod tests {
         );
     }
 
+    /// The CLI Absent arm's peer guard (review round-2: the GUI pinned both
+    /// arms, the CLI only the Replace shape): a save whose previous secret
+    /// is verified-absent rolls back by DELETING its write — and that
+    /// delete must be skipped when a peer committed its own secret for the
+    /// reference inside the window, or the rollback would erase the peer's
+    /// credential.
+    #[test]
+    fn commit_failure_absent_arm_leaves_a_peer_committed_secret_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("edit-peer-guard-absent");
+        let store = RecordingStore::new();
+        // The reference starts ABSENT (no stored secret), so the failed
+        // save's rollback is the delete arm, not a restore.
+        let id = add_model(
+            &store,
+            "Unconfigured",
+            "M",
+            "https://api.deepseek.com",
+            None,
+        );
+        let _new = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-new");
+
+        // A concurrent writer commits its own secret for the same reference
+        // right after this transaction's write, before the commit fails.
+        store.arm_peer_commit_after_set(&CredentialReference::for_model(&id), "sk-peer");
+
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let result = edit_credential(&store, &id, Some("MODELS_UNIT_TEST_KEY"), false);
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert_eq!(
+            store.entries(),
+            vec!["sk-peer".to_owned()],
+            "the peer's committed secret must survive the failed save's delete"
+        );
+    }
+
     /// A keyless `add` onto an occupied identity must be a REFUSAL, not an
     /// exit-0 no-op: the old shape persisted nothing and silently discarded
     /// `--name` and every limit (review follow-up).

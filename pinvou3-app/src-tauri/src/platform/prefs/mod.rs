@@ -3332,7 +3332,7 @@ mod tests {
         assert_eq!(
             hit.as_deref(),
             Some("custom-b"),
-            "the :latest add resolves onto its own exact record (keyless idempotence)"
+            "the :latest add resolves onto its own exact record (exact-case bytes kept)"
         );
 
         // The local family keeps its fold: the same pair under local_vllm
@@ -3838,11 +3838,17 @@ mod tests {
             .upsert_model(tenant_b)
             .expect("a distinct path on a non-official host stays a distinct identity");
 
-        // REVIEW fixwave boundary pins: the fold fires on the form the route
-        // predicates see, so an explicit default port does NOT fold (the
-        // route predicate answers false for the :443 spelling — both layers
-        // must agree, or identity and dispatch drift apart). Pre-fix these
-        // legs were refused: the fold probed the port-stripped key.
+        // REVIEW round-2 boundary pins (option B): identity follows the route
+        // OUTCOME. The predicates normalize the explicit default port, so a
+        // `:443` spelling IS the official endpoint in BOTH layers — identity
+        // folds it and dispatch genuinely rides the official arm. This
+        // closes both round-1 drift directions at once: a pure-URL key
+        // cannot match a record-class-dependent route unless the route stops
+        // depending on the port spelling. History: the first fixwave let
+        // these legs persist as distinct identities while dispatching the
+        // same wire (two rows, one runtime route — the exact #909 shape,
+        // pinned with a false "dispatch genuinely differs" justification);
+        // before that, the key alone folded them while dispatch differed.
         let mut openai_origin = saved_record("openai-origin", "m", "https://api.openai.com/v1");
         openai_origin.preset = ModelPreset::OpenaiCompatible;
         prefs
@@ -3857,9 +3863,36 @@ mod tests {
         let mut openai_default_port =
             saved_record("openai-443", "m", "https://api.openai.com:443/v1");
         openai_default_port.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(openai_default_port).is_err(),
+            "the :443/v1 spelling folds onto the official openai identity — same transport endpoint, same route"
+        );
+        let mut openai_bare_default_port =
+            saved_record("openai-443-bare", "m", "https://api.openai.com:443");
+        openai_bare_default_port.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(openai_bare_default_port).is_err(),
+            "the bare :443 spelling folds onto the official openai identity too (the raw key used to leak it past the fold)"
+        );
+        // The round-1 harm cell: an Openai-preset GPT entry at a :443
+        // spelling used to keep a distinct identity while riding the SAME
+        // official Responses wire — now one identity and one route.
+        let mut gpt_origin =
+            saved_record("openai-gpt-origin", "gpt-6.1-sol", "https://api.openai.com");
+        gpt_origin.preset = ModelPreset::Openai;
         prefs
-            .upsert_model(openai_default_port)
-            .expect("an explicit default port keeps its distinct identity — the route predicate does not fold :443 either");
+            .upsert_model(gpt_origin)
+            .expect("the official openai GPT entry persists");
+        let mut gpt_default_port = saved_record(
+            "openai-gpt-443",
+            "gpt-6.1-sol",
+            "https://api.openai.com:443/v1",
+        );
+        gpt_default_port.preset = ModelPreset::Openai;
+        assert!(
+            prefs.upsert_model(gpt_default_port).is_err(),
+            "a GPT id at :443 rides the same official Responses wire as the origin — one identity, one route"
+        );
         let mut openai_other_port =
             saved_record("openai-8443", "m", "https://api.openai.com:8443/v1");
         openai_other_port.preset = ModelPreset::OpenaiCompatible;
@@ -3872,9 +3905,30 @@ mod tests {
             "https://api.deepseek.com:443/v1",
         );
         deepseek_default_port.preset = ModelPreset::Deepseek;
-        prefs
-            .upsert_model(deepseek_default_port)
-            .expect("a :443 spelling of the official deepseek host keeps its distinct identity — dispatch genuinely differs from the official arm");
+        assert!(
+            prefs.upsert_model(deepseek_default_port).is_err(),
+            "a :443 spelling of the official deepseek host folds onto the bare origin — dispatch is the same deepseek Chat wire"
+        );
+        let mut deepseek_bare_default_port = saved_record(
+            "deepseek-443-bare",
+            "deepseek-chat",
+            "https://api.deepseek.com:443",
+        );
+        deepseek_bare_default_port.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(deepseek_bare_default_port).is_err(),
+            "the bare :443 spelling folds onto the official deepseek identity too"
+        );
+        let mut deepseek_default_port_beta = saved_record(
+            "deepseek-443-beta",
+            "deepseek-chat",
+            "https://api.deepseek.com:443/beta",
+        );
+        deepseek_default_port_beta.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(deepseek_default_port_beta).is_err(),
+            ":443 composes with the /beta fold — one official endpoint"
+        );
     }
 
     /// Review follow-up: the official-host collapse must fold the CASE variants

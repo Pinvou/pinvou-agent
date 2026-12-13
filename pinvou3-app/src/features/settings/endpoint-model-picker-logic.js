@@ -147,15 +147,16 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
  *
  * The fold decision probes the form the route predicates actually see — the
  * raw input (these JS predicates strip the completion suffix themselves),
- * NOT the port-stripped canonical key. Probing the key folded `:443`
- * spellings the route predicate does not fold (`isOfficialOpenaiBaseUrl`
- * answers false for `https://api.openai.com:443/v1`): identity merged origin
- * and `:443` while dispatch genuinely differs — the identity-vs-route drift
- * this fold exists to prevent (REVIEW fixwave REQUIRED). Post-fix
- * boundaries: origin//`/v1` fold for openai and origin//`/v1`//`/beta` for
- * deepseek; an explicit default port (`:443`) or a non-default port
- * (`:8443`) keeps its distinct key in both layers (the raw key still omits
- * the redundant default port, but the fold no longer fires over it).
+ * NOT the port-stripped canonical key. Probing the key merged spellings the
+ * route predicates did not treat as one endpoint (REVIEW fixwave
+ * REQUIRED); the predicates themselves normalize the explicit default port
+ * since the round-2 fixwave (option B: identity must follow the route
+ * OUTCOME — the transport already folds `:443` into the default port, and a
+ * pure-URL key cannot match a record-class-dependent route unless the route
+ * stops depending on the port spelling). Post-fix boundaries: origin,
+ * `:443`, `/v1`, `/beta` and their `:443`+path combinations ALL fold to the
+ * canonical origin for both official hosts — in BOTH layers; a non-default
+ * port (`:8443`) keeps its distinct key.
  */
 const normalizeBaseUrlKey = baseUrl => {
   const key = normalizeBaseUrlKeyRaw(baseUrl);
@@ -270,6 +271,13 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
   }
   normalized = normalized.toLowerCase();
   while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -3);
+  // REVIEW round-2 (option B): fold the explicit default port where the
+  // transport already does — `https://api.openai.com:443` IS
+  // `https://api.openai.com` on the wire, so the route must not depend on
+  // the port spelling (the identity key follows the route outcome; see the
+  // Rust arm for the near-miss guards). A non-default port (`:8443`) stays
+  // distinct.
+  if (normalized.endsWith(':443')) normalized = normalized.slice(0, -':443'.length);
   return normalized === 'https://api.openai.com';
 }
 
@@ -303,6 +311,9 @@ export function isOfficialDeepSeekBaseUrl(baseUrl) {
   }
   while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
   while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
+  // REVIEW round-2 (option B): same explicit-default-port normalization as
+  // the OpenAI twin — see that arm's comment.
+  if (normalized.endsWith(':443')) normalized = normalized.slice(0, -':443'.length);
   return normalized === 'https://api.deepseek.com';
 }
 
@@ -493,22 +504,6 @@ export function draftEffectiveRoute(endpointMode, preset, modelId, baseUrl, vend
  *   caller passes its own record's/selection's preset.
  */
 /**
- * Scope the Ollama `:latest` alias to the lane that defines the
- * equivalence (review P2): the local family (`local_vllm` — the only lane
- * whose probe enricher resolves a bare name to the canonical
- * `{name}:latest`, matching `ollama_canonical_name`). Custom/cloud
- * gateways define their own ID semantics — a registry proxy can serve `x`
- * and `x:latest` as two different models, and exact-match gateways (e.g.
- * FastChat) register `Foo` and `foo` as distinct ids and validate exact —
- * so custom IDs keep their exact case bytes (round-34 review P2); only
- * the local family folds.
- * @param {string} modelId Wire model id.
- * @param {string|null|undefined} preset SavedModel preset id.
- * @returns {string} Canonical id: trimmed; the local family additionally
- *   lowercases and strips one trailing `:latest`; custom/cloud keep exact
- *   case.
- */
-/**
  * Ollama endpoint gate — the JS mirror of `is_ollama_endpoint`
  * (src-tauri/src/core/model_endpoint.rs): the same default management port
  * the discovery ladder probes.
@@ -581,6 +576,22 @@ export function ollamaModelKey(modelId, baseUrl, route) {
   return `O:${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
 }
 
+/**
+ * Scope the Ollama `:latest` alias to the lane that defines the
+ * equivalence (review P2): the local family (`local_vllm` — the only lane
+ * whose probe enricher resolves a bare name to the canonical
+ * `{name}:latest`, matching `ollama_canonical_name`). Custom/cloud
+ * gateways define their own ID semantics — a registry proxy can serve `x`
+ * and `x:latest` as two different models, and exact-match gateways (e.g.
+ * FastChat) register `Foo` and `foo` as distinct ids and validate exact —
+ * so custom IDs keep their exact case bytes (round-34 review P2); only
+ * the local family folds.
+ * @param {string} modelId Wire model id.
+ * @param {string|null|undefined} preset SavedModel preset id.
+ * @returns {string} Canonical id: trimmed; the local family additionally
+ *   lowercases and strips one trailing `:latest`; custom/cloud keep exact
+ *   case.
+ */
 export function foldLatestForPreset(modelId, preset) {
   const raw = (modelId || '').trim();
   if (preset !== 'local_vllm') return raw;
@@ -597,7 +608,6 @@ export function modelDuplicationKey(modelId, baseUrl, route, preset) {
   return `${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
 }
 
-/**
 /**
  * EXACT key: byte-equal wire id at the same endpoint and route. Cross-form
  * guarantee (round-35 review P2): the SAME wire id spelled identically is

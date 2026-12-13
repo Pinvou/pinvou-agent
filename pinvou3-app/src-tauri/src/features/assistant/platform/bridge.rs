@@ -12500,6 +12500,25 @@ mod tests {
                 base_url_uses_local_or_private(url),
                 "local-route snapshot diverged for {url}"
             );
+            // Conscious drift (REVIEW round-2, option B): the live
+            // predicate now folds the explicit default port for the official
+            // hosts, so `https://api.deepseek.com:443` is official today.
+            // The frozen snapshot keeps the pre-#622 answer (false — the
+            // port spelling was not the official endpoint then); the one-time
+            // machine-written-thinking-off migration must reproduce what the
+            // OLD build decided, not today's routing. Both sides stay
+            // individually pinned.
+            if url == "https://api.deepseek.com:443" {
+                assert!(
+                    !crate::platform::prefs::legacy_official_deepseek_base_url(url),
+                    "the frozen snapshot must keep the pre-#622 :443 answer"
+                );
+                assert!(
+                    is_official_deepseek_base_url(url),
+                    "the live predicate folds the default port (option B)"
+                );
+                continue;
+            }
             assert_eq!(
                 crate::platform::prefs::legacy_official_deepseek_base_url(url),
                 is_official_deepseek_base_url(url),
