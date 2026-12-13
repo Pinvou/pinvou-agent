@@ -111,7 +111,10 @@ const _: () = assert!(DEFAULT_TIMEOUT.as_secs() == 180);
 /// truth and the transcript is the lane that already has a projection
 /// fallback. The degraded `project` branch is NOT covered by the pin: it
 /// passes Boss text through verbatim with no per-message or per-session cap
-/// (see the pin comment).
+/// (see the pin comment). The reconcile lane's ledger is likewise unbounded
+/// of its own — the upstream sidecar read caps at 16 MiB
+/// (`platform::filesystem`), far above any usable context budget, so that is
+/// a file-size bound, not a per-request bound (see the pin comment).
 const FULL_FEED_CHAR_LIMIT: usize = 96_000;
 
 /// 产物上限（字符）。产物真相在 workspace 文件，整篇读、整篇喂——本地 256k 扛得住
@@ -127,11 +130,13 @@ const ARTIFACT_CHAR_LIMIT: usize = 100_000;
 ///
 /// Scope (REVIEW fixwave): the pin covers ONLY the full-feed composition.
 /// The degraded `project` branch passes Boss text through verbatim with no
-/// cap (input allows 100k-char messages, and `summon_pinvou` feeds session
-/// messages uncapped), and the reconcile lane (ledger + artifact) has no
-/// ledger length bound — neither branch's worst case is pinned by, or
-/// derivable from, this assert. Bounding them is a product decision (§6),
-/// not a constant edit.
+/// cap (input allows 100k-char messages, `summon_pinvou` feeds session
+/// messages uncapped, and `request_user_input` answer labels also pass
+/// through verbatim), and the reconcile lane's ledger has no length bound of
+/// its own (the upstream sidecar read caps at 16 MiB — useless for a 256k
+/// token budget) — neither branch's worst case is pinned by, or derivable
+/// from, this assert. Bounding them is a product decision (§6), not a
+/// constant edit.
 const _: () = assert!((FULL_FEED_CHAR_LIMIT + ARTIFACT_CHAR_LIMIT) * 10 / 17 < 256_000);
 
 /// 降级投影保留的 web_search 事实条数。超出部分不静默丢弃，在投影尾部
@@ -307,9 +312,13 @@ fn build_context(messages: &[Message], workspace: &Path) -> String {
         // 「产物超帽未读」误读成「没有产物」，coverage 提示词明说以产物为审阅
         // 对象，会把存在的产物判成全缺（REVIEW fixwave REQUIRED）。显式要求把
         // 「未能读入」如实入 findings，而不是静默当无。
-        Some(LatestArtifact::Refused(path)) => ctx.push_str(&format!(
-            "\n\n【AI 应对·最新产物 `{path}` 已超过硬读界，未读入：不得当作已看到产物内容；相关缺失类 findings 如实报「产物未能读入」，并建议 Boss 拆分产物后再审】"
-        )),
+        Some(LatestArtifact::Refused(path, size)) => {
+            let cap_mib = crate::features::files::MAX_ARTIFACT_TEXT_BYTES / 1048576;
+            let size_mib = (size + 1048575) / 1048576;
+            ctx.push_str(&format!(
+                "\n\n【AI 应对·最新产物 `{path}`（约 {size_mib} MiB）已超过硬读界（{cap_mib} MiB），未读入：不得当作已看到产物内容；相关缺失类 findings 如实报「产物未能读入」，并建议 Boss 拆分产物后再审】"
+            ))
+        }
         None => {}
     }
     ctx
@@ -388,8 +397,10 @@ fn last_artifact_path(messages: &[Message]) -> Option<String> {
 /// Outcome of sizing the artifact file before touching it (the metadata
 /// pre-check, L20 review). Three cases, deliberately distinct:
 /// - `Within`: at or under the cap — proceed to the (still Take-limited) read.
-/// - `OverCap`: already over the hard read cap on disk — refused before a
-///   single byte is materialized, but SURFACED (see `LatestArtifact::Refused`):
+/// - `OverCap(size)`: already over the hard read cap on disk — refused before a
+///   single byte is materialized, but SURFACED (see `LatestArtifact::Refused`);
+///   the stat'd size rides along (zero-cost, already in hand) so the annotation
+///   can state the actual bulk instead of a bare "too big":
 ///   a silent drop would read as "no artifact", the exact silent-truncation
 ///   反模式 this lane's annotation discipline exists to prevent.
 /// - `Unreadable`: size unreadable — fail closed in the same direction the
@@ -398,26 +409,27 @@ fn last_artifact_path(messages: &[Message]) -> Option<String> {
 ///   would be a claim we cannot verify.
 enum ArtifactSizeCheck {
     Within,
-    OverCap,
+    OverCap(u64),
     Unreadable,
 }
 
 fn artifact_size_check(abs: &std::path::Path, cap: u64) -> ArtifactSizeCheck {
     match std::fs::metadata(abs) {
         Ok(meta) if meta.len() <= cap => ArtifactSizeCheck::Within,
-        Ok(_) => ArtifactSizeCheck::OverCap,
+        Ok(meta) => ArtifactSizeCheck::OverCap(meta.len()),
         Err(_) => ArtifactSizeCheck::Unreadable,
     }
 }
 
-/// 产物读取的结果分类：`Content` 走既有「截断+标注」披露；`Refused` 表示产物
-/// 在读取前即被拒（磁盘上已超硬读界）——调用方必须向模型声明「产物存在但未
-/// 读入」，静默 None 会变成「没有产物」的假象，coverage 提示词明说以产物为
-/// 审阅对象，会把存在的产物判成全缺（REVIEW fixwave REQUIRED）。
+/// 产物读取的结果分类：`Content` 走既有「截断+标注」披露；`Refused(path, size)`
+/// 表示产物在读取前即被拒（磁盘上已超硬读界），并携带 stat 已在手的大小（零字
+/// 节读）——调用方必须向模型声明「产物存在但未读入」并给出实际体量（模型据此
+/// 才能给出可执行的拆分建议），静默 None 会变成「没有产物」的假象，coverage
+/// 提示词明说以产物为审阅对象，会把存在的产物判成全缺（REVIEW fixwave REQUIRED）。
 #[derive(Debug)]
 enum LatestArtifact {
     Content(String, String),
-    Refused(String),
+    Refused(String, u64),
 }
 
 /// 读最新产物的 workspace 文件当前内容（bounded）。超 ARTIFACT_CHAR_LIMIT 截断+标注，
@@ -458,11 +470,17 @@ fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<Latest
     //    killing the whole summon.
     // The summon lane reads any named file inside the workspace, so reading a
     // multi-GiB file whole is a pure memory spike (r4 review). An artifact
-    // whose size cannot even be read stays on the unreadable path (None,
-    // fail-closed) — refusing to claim "over cap" without evidence.
+    // whose size cannot even be read now returns None STRUCTURALLY (REVIEW
+    // round-2: it used to fall through to File::open, so the documented
+    // fail-closed path was only the steady state, not a coded guarantee) —
+    // refusing to claim "over cap" without evidence.
     let hard_cap = crate::features::files::MAX_ARTIFACT_TEXT_BYTES;
-    if let ArtifactSizeCheck::OverCap = artifact_size_check(&abs, hard_cap) {
-        return Some(LatestArtifact::Refused(path));
+    match artifact_size_check(&abs, hard_cap) {
+        ArtifactSizeCheck::OverCap(size) => {
+            return Some(LatestArtifact::Refused(path, size));
+        }
+        ArtifactSizeCheck::Unreadable => return None,
+        ArtifactSizeCheck::Within => {}
     }
     let mut bytes = Vec::new();
     {
@@ -693,12 +711,20 @@ fn build_reconcile_context(
         Some(LatestArtifact::Content(path, content)) => {
             out.push_str(&format!("\n【当前产物 `{path}`】\n{content}"))
         }
-        // 超帽拒读与读不到分流：读不到按既定口径退账目对照；超帽是「产物存在
-        // 但无法对照」，账目里必须写明未读入，不能让 Boss 以为核过产物。
-        Some(LatestArtifact::Refused(path)) => out.push_str(&format!(
-            "\n（产物 `{path}` 超过硬读界未读入，无法对照产物核账：按账目对照 Boss 需求核账，并在账目里写明「产物未能读入」）"
-        )),
-        None => out.push_str("\n（产物文件读不到，按账目对照 Boss 需求核账）"),
+        // 超帽拒读与读不到分流：两条都「无法对照产物核账」，但都必须显式告知——
+        // 不得让模型凭空判闭合，也不得让 Boss 以为核过产物；「如实交代核对条件」
+        // 显式豁免于核账 prompt 规则 2 的「禁止新增问题」（REVIEW round-2：原句
+        // 「按账目对照 Boss 需求核账」引用了上下文里不存在的 Boss 需求段）。
+        Some(LatestArtifact::Refused(path, size)) => {
+            let cap_mib = crate::features::files::MAX_ARTIFACT_TEXT_BYTES / 1048576;
+            let size_mib = (size + 1048575) / 1048576;
+            out.push_str(&format!(
+                "\n（产物 `{path}`（约 {size_mib} MiB）超过硬读界（{cap_mib} MiB）未读入，无法对照产物核账：只按【上轮账目】逐条核对，需要产物对照才能判闭合的不得凭空判闭合（verdict=\"continue\"），并在 trace 里如实写明「产物未能读入」及原因——如实交代核对条件不算新增问题）"
+            ))
+        }
+        None => out.push_str(
+            "\n（产物文件读不到，无法对照产物核账：只按【上轮账目】逐条核对，需要产物对照才能判闭合的不得凭空判闭合（verdict=\"continue\"），并在 trace 里如实写明产物不可读——如实交代核对条件不算新增问题）",
+        ),
     }
     out
 }
@@ -4765,6 +4791,60 @@ mod tests {
         assert!(ctx.contains("预算自相矛盾"), "账目内容在: {ctx}");
     }
 
+    /// REVIEW round-2 REQUIRED: the reconcile lane's `Refused` wording is a
+    /// fixwave deliverable and must carry its own behavioral pin (the module
+    /// doctrine: 修好的行没有自己的钉 = a fixed line without its own pin).
+    /// Folding the `Refused` arm into the `None` arm's text must go red — the
+    /// model would then be told "file unreadable" about an artifact that very
+    /// much exists, the exact false claim the fixwave exists to prevent.
+    #[test]
+    fn reconcile_context_surfaces_a_refused_artifact_and_stays_ledger_only() {
+        let dir =
+            std::env::temp_dir().join(format!("pinvou-review-reconcile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp workspace");
+        let big = dir.join("big.txt");
+        std::fs::File::create(&big)
+            .and_then(|f| f.set_len(crate::features::files::MAX_ARTIFACT_TEXT_BYTES + 1))
+            .expect("sparse oversize fixture");
+
+        let prior = vec![PinvouIssue {
+            severity: "high".into(),
+            kind: "quality".into(),
+            persona: "travel".into(),
+            text: "预算自相矛盾".into(),
+            suggestion: "对齐".into(),
+        }];
+        let messages = vec![
+            user_text("规划行程"),
+            assistant_tool("w1", "File", json!({"action": "write", "path": "big.txt"})),
+        ];
+        let ctx = build_reconcile_context(&prior, &messages, &dir);
+        assert!(ctx.contains("预算自相矛盾"), "ledger injected: {ctx}");
+        assert!(
+            ctx.contains("超过硬读界"),
+            "the Refused leg must name the over-cap refusal (not the None leg's wording): {ctx}"
+        );
+        assert!(
+            ctx.contains("产物未能读入"),
+            "the model must be told to record the refusal honestly: {ctx}"
+        );
+        assert!(
+            ctx.contains("无法对照产物核账"),
+            "the reconcile-only consequence must be stated: {ctx}"
+        );
+        assert!(
+            !ctx.contains('\0'),
+            "no byte of the oversize artifact may enter the reconcile context"
+        );
+        assert!(
+            !ctx.contains("【当前产物"),
+            "a refused artifact must not be presented as current-artifact content: {ctx}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn project_excludes_b1_transfer_messages() {
         // Both frontend bridges (tauri/chat.js, web/bridge.js) compose
@@ -4919,7 +4999,7 @@ mod tests {
             json!({"action": "write", "path": "big.txt"}),
         )];
         match latest_artifact_file(&over, &dir) {
-            Some(LatestArtifact::Refused(path)) => assert_eq!(path, "big.txt"),
+            Some(LatestArtifact::Refused(path, _)) => assert_eq!(path, "big.txt"),
             other => panic!(
                 "an artifact already over the hard read cap must be surfaced as refused, got {other:?}"
             ),
@@ -4961,7 +5041,7 @@ mod tests {
             "exactly at the cap must stay in range"
         );
         assert!(
-            matches!(artifact_size_check(&p, 9), ArtifactSizeCheck::OverCap),
+            matches!(artifact_size_check(&p, 9), ArtifactSizeCheck::OverCap(_)),
             "one byte past the cap must be refused"
         );
         assert!(
