@@ -13,8 +13,8 @@ use base64::Engine as _;
 
 use super::IngestResult;
 use super::ingest_deps::{
-    add_ocr_tessdata_arg, ocr_lang_arg, ocr_tool_command, pdf_tool_command, read_capped_text,
-    system_tools,
+    EXTRACTED_TEXT_READ_CAP, add_ocr_tessdata_arg, ocr_lang_arg, ocr_tool_command,
+    pdf_tool_command, read_capped_text, system_tools,
 };
 
 // ============== 产物可视化预览助手（commands::render_artifact_visual 复用）==============
@@ -126,9 +126,17 @@ fn inline_html_images(html: &str, dir: &Path) -> String {
 /// conversion's kill-tree window, so it goes through the module's capped text
 /// read — the same bound every other soffice/pdftotext product read-back uses
 /// — instead of an unbounded `read_to_string`: an over-cap product is refused
-/// with this lane's error shape, never truncated.
+/// with this lane's error shape, never truncated. The post-decode check keeps
+/// the lossy-decode amplification (`from_utf8_lossy` turns each invalid byte
+/// into a 3-byte U+FFFD) under the same cap.
 fn read_converted_html(pick: &Path, tmpdir: &Path) -> Result<String, String> {
     let html = read_capped_text(pick).map_err(|e| format!("读取转换 HTML 失败: {e}"))?;
+    if html.len() as u64 > EXTRACTED_TEXT_READ_CAP {
+        return Err(format!(
+            "读取转换 HTML 失败: 解码后超过 {} MB 读回上限",
+            EXTRACTED_TEXT_READ_CAP / (1024 * 1024)
+        ));
+    }
     Ok(inline_html_images(&html, tmpdir))
 }
 
@@ -475,11 +483,11 @@ mod tests {
         assert_eq!(MAX_PREVIEW_IMAGE_BYTES, 64 * 1024 * 1024);
     }
 
-    /// Wiring pin for the read-side bound: the memory property ("never read
-    /// past `cap + 1` bytes") is not observable from a unit test — a mutant
-    /// that drops the `Take` but keeps the post-read length check still
-    /// refuses over-cap files — so the `Take` itself is pinned. Scanned over
-    /// the production region only, so the needle cannot self-match.
+    /// Wiring pin complementing the byte-count test below: the `Take` is the
+    /// mechanism that bounds the read, and this source pin survives an
+    /// error-wording change that would break the byte-count assertion. Same
+    /// shape as the artifacts.rs / review-ledger Take pins. Scanned over the
+    /// production region only, so the needle cannot self-match.
     #[test]
     fn read_image_capped_take_limited_read_stays_wired() {
         let source = include_str!("visual_preview.rs");
@@ -492,9 +500,11 @@ mod tests {
     }
 
     /// The read side must refuse an over-cap file on its own: the metadata
-    /// pre-check is advisory only (TOCTOU), so restoring an unbounded
-    /// `std::fs::read` must turn this red even while the pre-check stays.
-    /// The fixture is sparse (`set_len`), so it costs no real disk blocks.
+    /// pre-check is advisory only (TOCTOU), so restoring a fully unbounded
+    /// `std::fs::read` (no `Take`, no post-read length check) must turn this
+    /// red even while the pre-check stays. Dropping only the `Take` while
+    /// keeping the check is caught by the byte-count test below. The fixture
+    /// is sparse (`set_len`), so it costs no real disk blocks.
     #[test]
     fn read_image_capped_refuses_over_cap_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -505,6 +515,28 @@ mod tests {
             .unwrap();
         let error = read_image_capped(&path).unwrap_err();
         assert!(error.contains("预览上限"), "{error}");
+    }
+
+    /// Behavioural pin for the read-side bound's byte count: the over-cap
+    /// error embeds the buffered byte count, so with the `Take` a file
+    /// larger than the cap still reports exactly `cap + 1` bytes read — a
+    /// mutant that drops the `Take` but keeps the post-read length check
+    /// buffers the whole file and reports its full size instead, turning
+    /// this red. The fixture is sparse (`set_len`), so it costs no real
+    /// disk blocks.
+    #[test]
+    fn read_image_capped_reports_the_take_capped_byte_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("over-cap-larger.png");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_PREVIEW_IMAGE_BYTES + 4096)
+            .unwrap();
+        let error = read_image_capped(&path).unwrap_err();
+        assert!(
+            error.contains(&(MAX_PREVIEW_IMAGE_BYTES + 1).to_string()),
+            "{error}"
+        );
     }
 
     /// Exactly at the cap is allowed; only "cap or more" is refused.
@@ -557,6 +589,25 @@ mod tests {
         let error = read_converted_html(&pick, dir.path()).unwrap_err();
         assert!(error.contains("读取转换 HTML 失败"), "{error}");
         assert!(error.contains("读回上限"), "{error}");
+    }
+
+    /// `from_utf8_lossy` amplifies (each invalid byte decodes to a 3-byte
+    /// U+FFFD), so a raw product at the cap can decode to ~3x; the decoded
+    /// HTML is held to the same cap instead of handing the amplifier through.
+    #[test]
+    fn read_converted_html_refuses_amplified_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let pick = dir.path().join("converted.html");
+        // More than cap/3 invalid bytes decode past the cap; well under the
+        // raw-read cap, so only the post-decode check can refuse this.
+        std::fs::write(
+            &pick,
+            vec![0xff_u8; EXTRACTED_TEXT_READ_CAP as usize / 3 + 1],
+        )
+        .unwrap();
+        let error = read_converted_html(&pick, dir.path()).unwrap_err();
+        assert!(error.contains("读取转换 HTML 失败"), "{error}");
+        assert!(error.contains("解码后超过"), "{error}");
     }
 
     #[test]
