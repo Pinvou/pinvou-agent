@@ -279,16 +279,10 @@ assert.notStrictEqual(localDetectEnd, -1, 'local picker detect handler boundary 
 const localDetectSource = settingsViewSource.slice(localDetectStart, localDetectEnd);
 // 复审 minor-14:手动添加本地模型是显式路由切换,与 applyCatalogItem 同一纪律——
 // 上一个表单残留的端点探测状态(候选列表/picker/挂起批量/添加提示)必须清空,
-// 绝不许在新表单下复用。切片钉住 startManualLocalModel 函数体,漏清任一项即红。
-const manualLocalStart = localDetectEnd;
-const manualLocalEnd = settingsViewSource.indexOf('const catalogSectionTitleClass', manualLocalStart);
-assert.notStrictEqual(manualLocalEnd, -1, 'startManualLocalModel handler boundary must exist');
-const manualLocalSource = settingsViewSource.slice(manualLocalStart, manualLocalEnd);
-assert.match(
-  manualLocalSource,
-  /setEndpointListing\(null\);\s*setEndpointPickerOpen\(false\);\s*setAddAllModelsConfirm\(null\);\s*setEndpointAddResult\(null\);/,
-  'manual local-model entry must drop the leftover probe state (listing, picker, pending batch, add notice) like applyCatalogItem does',
-);
+// 绝不许在新表单下复用。
+// Behavioural pin (settings_race.test.mjs): the shipped handler is extracted
+// and executed against recording setters — a dropped reset fails there.
+
 assert.match(
   localDetectSource,
   /customPort/,
@@ -332,17 +326,11 @@ assert.match(
 );
 // 复审 M5(base URL 错配竞态):结果只能属于探测时的 URL。手输改 URL 必须作废
 // 既有列表/picker/挂起批量;在飞探测 resolve 时发现 URL 已变也必须静默丢弃。
-const baseUrlChangeStart = settingsViewSource.indexOf('function handleBaseUrlChange(');
-assert.notStrictEqual(baseUrlChangeStart, -1, 'base URL change handler must exist');
-const baseUrlChangeSource = settingsViewSource.slice(
-  baseUrlChangeStart,
-  settingsViewSource.indexOf('function parseHttpUrl(', baseUrlChangeStart),
-);
-assert.match(
-  baseUrlChangeSource,
-  /setEndpointListing\(null\);\s*setEndpointPickerOpen\(false\);\s*setAddAllModelsConfirm\(null\);/,
-  'editing the base URL must drop the probed listing, close the picker and discard any pending batch (no URL A results under URL B)',
-);
+// Editing the base URL must drop the probed listing, close the picker and
+// discard any pending batch (no URL A results under URL B).
+// Behavioural pin (settings_race.test.mjs): the shipped handler is extracted
+// and executed against recording setters — a dropped reset fails there.
+
 assert.match(
   settingsViewSource,
   /if \(baseUrlRef\.current\.trim\(\) !== probedBaseUrl\) return;/,
@@ -453,24 +441,12 @@ assert.match(
 // (保存 IPC + 刷新链路的窗口内不给可点的第二下);picker 行按钮按 pickBusy
 // 禁用。round-4 M4 补两个交错闭口:单行添加在批量确认挂起时禁入(旧快照),
 // 批量入口在单行保存在飞时禁入(快照会把在飞行当未保存)。
-const pickStart = settingsViewSource.indexOf('async function handleEndpointModelPick(row)');
-assert.notStrictEqual(pickStart, -1, 'single-row endpoint pick handler must exist');
-const pickSource = settingsViewSource.slice(pickStart, settingsViewSource.indexOf('async function handleAddAllEndpointModels()', pickStart));
-assert.match(
-  pickSource,
-  /if \(pickInFlightRef\.current \|\| savingModel \|\| addingAllModels \|\| addAllModelsConfirm\) return;/,
-  'the pick handler must re-entry-guard on a dedicated in-flight ref AND refuse while a batch confirm is pending (the pending snapshot predates the single-row save — confirming afterwards would double-save that row; round-4 review M4)',
-);
-assert.match(
-  pickSource,
-  /pickInFlightRef\.current = true;\s*setPickSavingModel\(true\);/,
-  'the pick handler must raise both the sync ref (same-tick double click) and the busy state (row-button disable) before the await',
-);
-assert.match(
-  pickSource,
-  /finally \{[\s\S]{0,120}pickInFlightRef\.current = false;[\s\S]{0,120}setPickSavingModel\(false\);[\s\S]{0,120}\}/,
-  'the in-flight flags must clear on BOTH the success and failure paths so a retry is possible (the registry unregister may sit alongside them — review P2×2)',
-);
+// The pick handler's re-entry guard (dedicated in-flight ref + pending batch
+// confirm), the pre-await raise of BOTH flags and the finally cleanup are
+// pinned behaviourally in settings_race.test.mjs (handleEndpointModelPick).
+// Behavioural pin (settings_race.test.mjs): the shipped handler is extracted
+// and executed against recording setters — a dropped reset fails there.
+
 assert.match(
   settingsViewSource,
   /const pickInFlightRef = useRef\(false\);/,
@@ -493,13 +469,8 @@ assert.match(
 );
 // round-3 审 minor(提示失效清扫):URL 变更/目录切换/手动本地路由三个失效点
 // 都要清探测失败提示,旧 URL 的红色失败提示不许挂在新表单下。
-const baseUrlHandlerStart = settingsViewSource.indexOf('function handleBaseUrlChange(value)');
-const baseUrlHandlerSource = settingsViewSource.slice(baseUrlHandlerStart, settingsViewSource.indexOf('function applyProbedFacts(', baseUrlHandlerStart));
-assert.match(
-  baseUrlHandlerSource,
-  /setFetchModelsMessage\(null\);/,
-  'a base-URL change must clear the stale fetch-failure message (round-3 review minor)',
-);
+// Behavioural pin (settings_race.test.mjs): the shipped handler is extracted
+// and executed against recording setters — a dropped reset fails there.
 const catalogItemHandlerSource = settingsViewSource.slice(
   settingsViewSource.indexOf('function applyCatalogItem(group, item)'),
   settingsViewSource.indexOf('function handleModelIdChange(value)'),
@@ -513,11 +484,6 @@ assert.ok(
     && catalogNonCommentLines[catalogVendorIdx - 1].startsWith('setProviderKind(')
     && catalogNonCommentLines[catalogVendorIdx + 1] === "setEndpointMode(group.endpointMode || '');",
   'applyCatalogItem must call setVendor(group.vendor || \'\') directly between setProviderKind and setEndpointMode — an if (false) wrapper or deleted arm fails this pin (M16)',
-);
-assert.match(
-  catalogItemHandlerSource,
-  /setFetchModelsMessage\(null\);/,
-  'a catalog switch must clear the stale fetch-failure message (round-3 review minor)',
 );
 assert.match(
   catalogItemHandlerSource,
@@ -537,11 +503,6 @@ assert.ok(
     && manualNonCommentLines[manualVendorIdx - 1] === "setModel('');"
     && manualNonCommentLines[manualVendorIdx + 1] === "setProviderKey('');",
   'startManualLocalModel must call setVendor(\'\') directly between setModel and setProviderKey — an if (false) wrapper fails this pin (M15)',
-);
-assert.match(
-  manualLocalHandlerSource,
-  /setFetchModelsMessage\(null\);/,
-  'the manual-local route switch must clear the stale fetch-failure message (round-3 review minor)',
 );
 assert.match(
   manualLocalHandlerSource,
@@ -581,37 +542,21 @@ assert.match(
 );
 // round-3 审 minor(手输模型 ID 换模型):手动改 model 字段要清自动填入小字
 // (与目录项切换/chooseModel 同一纪律),旧模型的提示不许挂在新模型下。
-const modelIdHandlerSource = settingsViewSource.slice(
-  settingsViewSource.indexOf('function handleModelIdChange(value)'),
-  settingsViewSource.indexOf('function handleBaseUrlChange(value)'),
-);
-assert.match(
-  modelIdHandlerSource,
-  /setFilledFromEndpoint\(false\);/,
-  'a manual model-ID edit must clear the filled-from-endpoint hint (explicit model switch)',
-);
+// Behavioural pin (settings_race.test.mjs): the shipped handler is extracted
+// and executed against recording setters — a dropped reset fails there.
+
 // 测试连接自动填入:仅空字段、绝不覆盖非空值(规格决策 4)。取 applyProbedFacts
 // 片段钉条件,把「填空条件取反」的突变变红。复审 M6:空字段判定必须读
 // latestFieldsRef(resolve 时刻的最新输入),而不是点击瞬间捕获的闭包旧值——
 // 正则钉住 ref 读取形状,删掉空检查或回退到闭包值都会变红。
-const probedFactsStart = settingsViewSource.indexOf('function applyProbedFacts(');
-assert.notStrictEqual(probedFactsStart, -1, 'endpoint fact auto-fill helper must exist');
-const probedFactsSource = settingsViewSource.slice(probedFactsStart, probedFactsStart + 900);
 assert.match(
   settingsViewSource,
   /const latestFieldsRef = useRef\(\{ contextWindow, maxOutput \}\);/,
   'the empty-field judgment must read a latest-values ref (async resolve sees current input, not click-time closure)',
 );
-assert.match(
-  probedFactsSource,
-  /!latestFieldsRef\.current\.contextWindow && Number\.isFinite\(probedContext\) && probedContext > 0/,
-  'context auto-fill must stay gated on an EMPTY context field read from the latest-values ref (never overwrite, never stale-closure)',
-);
-assert.match(
-  probedFactsSource,
-  /!latestFieldsRef\.current\.maxOutput && Number\.isFinite\(probedOutput\) && probedOutput > 0/,
-  'max output auto-fill must stay gated on an EMPTY max output field read from the latest-values ref (never overwrite, never stale-closure)',
-);
+// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
+// executed in a vm realm against the real identity logic — a revert of the
+// guarded behaviour fails there, not on a source regex.
 // round-4 #851 收口 + m1-2(server_kind 闸):picker 添加的是全新记录
 // (fresh makeModelId()),但保存载荷必须与 doSave 同一口径——
 // - 凭据阶梯直接复用 cloudCredentialAction(),api_key 按 noAuthActive 口径
@@ -622,47 +567,9 @@ assert.match(
 //   context_window_tokens 是运行时生效值(/api/ps 生效窗口、
 //   loaded_context_length),与 buildLocalModelPayload 同一教义只存 null——
 //   行内徽章照常显示,仅落库被闸(声明会永久 min-clamp 后续探测)。
-const endpointPayloadStart = settingsViewSource.indexOf('function buildEndpointModelPayload(row, overrides)');
-assert.notStrictEqual(endpointPayloadStart, -1, 'endpoint row payload builder must exist');
-const endpointPayloadSource = settingsViewSource.slice(
-  endpointPayloadStart,
-  settingsViewSource.indexOf('async function handleEndpointModelPick(row)', endpointPayloadStart),
-);
-assert.match(
-  endpointPayloadSource,
-  /const nextKeyAction = isLocalPreset\s*\? \(localKeyEnabled && apiKey\.trim\(\) \? 'replace' : 'keep_existing'\)\s*: cloudCredentialAction\(\);/,
-  'the picker row payload must reuse the exact doSave credential ladder (cloudCredentialAction) so a keyless declaration deletes/replaces stored credentials the same way a form save does',
-);
-assert.match(
-  endpointPayloadSource,
-  /: \(!noAuthActive && apiKey\.trim\(\) \? apiKey\.trim\(\) : ''\)/,
-  'the picker row payload must drop the typed key under the keyless declaration (same noAuthActive caliber as doSave, never the raw noAuth)',
-);
-assert.match(
-  endpointPayloadSource,
-  /alias: null,/,
-  'picker-added records must carry the same null-alias default as a form save (payload field parity)',
-);
-assert.match(
-  endpointPayloadSource,
-  /auth_mode: !isLocalPreset && !isCodingPlan && noAuth \? 'none' : null/,
-  'the picker row payload must persist the keyless declaration via auth_mode (otherwise a picker-added record re-demands credentials at the chat gate despite the form declaring the endpoint keyless)',
-);
-assert.match(
-  endpointPayloadSource,
-  /const serverKind = endpointListing && typeof endpointListing === 'object' \? endpointListing\.server_kind : null;/,
-  'the runtime-effective context gate must read server_kind off the listing the picker received (serde snake_case, no prop threading needed)',
-);
-assert.match(
-  endpointPayloadSource,
-  /const runtimeProbedLane = serverKind === 'ollama' \|\| serverKind === 'lm_studio';/,
-  'the runtime-effective context lane must be exactly ollama/lm_studio (same set as buildLocalModelPayload)',
-);
-assert.match(
-  endpointPayloadSource,
-  /context_window_tokens: runtimeProbedLane \? null : row\.contextWindowTokens,/,
-  'picker rows on ollama/lm_studio must persist a null context declaration (the row still DISPLAYS the probed value; only persistence is gated) so it cannot min-clamp later probes',
-);
+// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
+// executed in a vm realm against the real identity logic — a revert of the
+// guarded behaviour fails there, not on a source regex.
 // 批量「全部添加」:应用内 ConfirmDialog 是硬闸门(规格决策 1;原生
 // window.confirm 在 Tauri WebView2 不渲染,见 tests/settings_window_confirm.test.mjs),
 // 必须先记录挂起批次、确认后才进入逐行保存循环;同时钉去重截断文案来源
@@ -870,17 +777,9 @@ assert.match(
   /inFlightModelCreates\.committed = new Set\(\);\s*inFlightModelCreates\.absentRetirable = new Set\(\);\s*inFlightModelCreates\.listed = new Set\(\);[\s\S]{0,700}inFlightModelCreates\.requestSeqByKey = new Map\(\);/,
   'the module-level committed-unlisted book, its absence-floor marker set, the live listed mirror and the r13 superseded-request-seq map must live on the registry (instance props survive modal remounts and settings reopen; top-level bindings are chunk-boundary hazards)',
 );
-assert.match(
-  settingsViewSource,
-  /inFlightModelCreates\.committed\.add\(key\);[\s\S]{0,1400}const ackGen = typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,600}setJustSavedVersion\(version => version \+ 1\);/,
-  'markSaveCommitted must record the identity in the LIVE module book before flushing the render — an unwired book left the refresh-failure branch blind to the batch loop (r5 review: the declared book was never populated); the round-35 exact companion rides the same window; and every booking records its ack-time read START boundary (round-36 review zhuowp P2 round five: a booking without a published seq still needs its post-write fence for the generation release arm)',
-  'markSaveCommitted must record the identity in the LIVE module book before flushing the render — an unwired book left the refresh-failure branch blind to the batch loop (r5 review: the declared book was never populated); the round-35 exact companion rides the same window',
-);
-assert.match(
-  settingsViewSource,
-  /if \(opts && opts\.absentRetirable\) inFlightModelCreates\.absentRetirable\.add\(key\);/,
-  'the absence floor must be granted per booking through markSaveCommitted — only keys whose save chain ran the reload tail may retire on a later absent list (review P2×2 late-completion; deferred batch keys keep the present-only rule)',
-);
+// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
+// executed in a vm realm against the real identity logic — a revert of the
+// guarded behaviour fails there, not on a source regex.
 assert.match(
   settingsViewSource,
   /inFlightModelCreates\.listed = listed;[\s\S]{0,1600}inFlightModelCreates\.listedPairs = listedPairs;[\s\S]{0,300}if \(failed\) \{[\s\S]{0,700}if \(reconcileFailedReadAgainstRetainedSuccess\(bridge\)\) bumpInFlightRegistryVersion\(\);[\s\S]{0,600}let retired = false;[\s\S]{0,2400}const exactKey = inFlightModelCreates\.exactByKey\.get\(key\);[\s\S]{0,300}const presentGenuine =[\s\S]{0,300}const presentRaw =[\s\S]{0,200}if \(presentRaw && !presentGenuine\) \{[\s\S]{0,500}continue;[\s\S]{0,400}\}[\s\S]{0,600}const floorRetires = inFlightModelCreates\.absentRetirable\.has\(key\);[\s\S]{0,200}if \(!presentGenuine && !floorRetires\) \{[\s\S]{0,400}const bookedSeq = inFlightModelCreates\.requestSeqByKey\.get\(key\);[\s\S]{0,1200}if \(!newerEvidence\) continue;[\s\S]{0,1200}if \(retired\) setJustSavedVersion\(version => version \+ 1\);/,
@@ -899,11 +798,9 @@ assert.match(
   /the accepted read's own START\s*\/\/ seq is the save pipeline's post-upsert evidence fence[\s\S]{0,500}return \{ accepted: true, models: state\.savedModels, requestedSeq: seq \};/,
   "the save pipeline's post-upsert read must carry its own start seq into the ordinary accepted verdict (round-36 review J P2 round seven: booking the settlement-time global counter could name a newer in-flight read and reject true deletion evidence; the chain's own read is the write fence)",
 );
-assert.match(
-  readUtf8Lf(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
-  /state\.savedModels = \(v && v\.models\) \|\| \[\];\s*state\.lastConfirmedModels = \[\.\.\.\(\(v && v\.models\) \|\| \[\]\)\];[\s\S]{0,1500}state\.savedModels = \[\]; state\.activeModelId = null;\s*state\.modelsListLoadFailed = true;/,
-  'the shared loadModels must retain lastConfirmedModels across a failed read and replace it on the next successful read (review P2 pre-mount boundary; ⑦.9e)',
-);
+// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
+// executed in a vm realm against the real identity logic — a revert of the
+// guarded behaviour fails there, not on a source regex.
 assert.match(
   settingsViewSource,
   /for \(const k of pendingSavedKeys\) keys\.add\(k\);[\s\S]{0,900}if \(inFlightModelCreates\.listedGenuine\) \{\s*\n\s*for \(const k of inFlightModelCreates\.listedGenuine\) keys\.add\(k\);\s*\n\s*\}\s*\n\s*return keys;/,
@@ -1081,11 +978,9 @@ assert.match(
   /let outcome;\s*try \{\s*outcome = await onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\);\s*\} catch \(rowError\) \{[\s\S]{0,400}rowFailures\.push\(rowError\);\s*continue;\s*\}[\s\S]{0,700}bookSaveOutcome\(rowKeys, outcome\);\s*added \+= 1;/,
   'the batch loop must register each landed row as committed-unlisted — deferred rows book without the floor (the closing reload may not have run), the no-reload fallback books through the full chain verdict; a failed closing reload keeps landed prefix rows blocked until listed; and ONE row refusal (e.g. a keyless add onto an occupied identity) must not abort the remaining rows — the row is skipped, its booking stays registered until the finally block releases it, and the reason is surfaced as a partial result',
 );
-assert.match(
-  settingsViewSource,
-  /const bookSaveOutcome = \(keys, outcome\) => \{[\s\S]{0,2600}if \(keysHit\(keys, inFlightModelCreates\.acceptedAbsence\)\) \{[\s\S]{0,1000}return;\s*\}[\s\S]{0,2400}const bookedKeys = \[\.\.\.keys\];\s*const \[primary, exactKey\] = bookedKeys;\s*for \(const bookedKey of bookedKeys\) \{\s*onSaveCommitted\(bookedKey, \{[\s\S]{0,2000}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,2000}requestSeq: outcome && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\}\s*\};/,
-  'the verdict gate must skip booking exactly when the successful accepted tail list lacks the identity (deleted mid-tail; either identity key — round-35 review P2) and grant the absence floor only for chains that ran the reload tail (ok/failed; superseded stays present-only with its accepted request seq); the exact companion travels with the booking so cross-form byte-equal ids hit the registry; EVERY identity key is booked (the Ollama O: channel included) because a candidate can collide through any of them',
-);
+// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
+// executed in a vm realm against the real identity logic — a revert of the
+// guarded behaviour fails there, not on a source regex.
 // r13 wave guard pins (each fix keeps a source pin; behavioral coverage in ⑦.9k-⑦.9o):
 // B (epoch): the success path only closes the SUBMITTING dialog.
 assert.match(
@@ -1099,11 +994,9 @@ assert.match(
   'the modal must claim its epoch exactly once at mount via a lazy useState initializer (a useRef argument re-evaluates every render and would ratchet the module counter, invalidating every claimed epoch — the save dialog would never close)',
 );
 // D (generation release): the mirror pin above carries the live-evidence release arm; the verdict must carry the seq.
-assert.match(
-  settingsViewSource,
-  /requestSeq: outcome && outcome\.requestedSeq != null\s*\n\s*\? outcome\.requestedSeq\s*\n\s*: null,/,
-  'bookSaveOutcome must forward the chain request seq into the booking for EVERY verdict that carries one under the REQUESTEDSEQ spelling — superseded (r13) and now ok/failed (round-36 review J P2 round seven/eight: the producers emit requestedSeq, the loader/superseded verdict spells it the same way, and a producer/consumer spelling drift would silently book no seq and fall back to the late UI generation, making the ordinary-outcome fence dead code)',
-);
+// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
+// executed in a vm realm against the real identity logic — a revert of the
+// guarded behaviour fails there, not on a source regex.
 // G (release visibility): every release path forwards to the parent driver.
 assert.equal(
   (settingsViewSource.match(/if \(onInFlightRelease\) onInFlightRelease\(\);/g) || []).length,
@@ -1238,21 +1131,17 @@ assert.match(
     'savedModelEffectiveRoute must run the official DeepSeek override before the explicit endpoint_mode arm (the dispatch pins deepseek on that base before reading either), converging vendor-stamped/preset/explicit-mode records on the Chat key',
   );
 }
+// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
+// executed in a vm realm against the real identity logic — a revert of the
+// guarded behaviour fails there, not on a source regex.
 assert.match(
   settingsViewSource,
   /inFlightModelCreates\.acceptedAbsence = new Set\(\);/,
   'the accepted-absence evidence set must live on the registry (round-36 zhuowp P2: an accepted tail list that omits the identity proves the deletion)',
 );
-assert.match(
-  settingsViewSource,
-  /for \(const key of keys\) inFlightModelCreates\.acceptedAbsence\.add\(key\);\s*return;/,
-  'a save chain whose accepted tail list omits the identity must record the accepted absence AND skip booking (round-36 zhuowp P2: a late failed sibling chain otherwise books a floor-backed reservation blocking the legitimate re-add)',
-);
-assert.match(
-  settingsViewSource,
-  /if \(keysHit\(keys, inFlightModelCreates\.acceptedAbsence\)\) \{\s*\/\/ Deletion already proven by an earlier accepted read\.\s*return;\s*\}/,
-  'bookings against recorded accepted absence must be refused (round-36 zhuowp P2)',
-);
+// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
+// executed in a vm realm against the real identity logic — a revert of the
+// guarded behaviour fails there, not on a source regex.
 assert.match(
   settingsViewSource,
   /for \(const key of \[\.\.\.inFlightModelCreates\.acceptedAbsence\]\) \{\s*if \(listed\.has\(key\)\) inFlightModelCreates\.acceptedAbsence\.delete\(key\);\s*\}/,
@@ -1303,26 +1192,17 @@ assert.match(
   /\{saved \? settingsCopy\.modelAlreadySaved : settingsCopy\.add\}/,
   'an already-saved local candidate row must read 已保存 instead of a dead 添加 button',
 );
-assert.match(
-  settingsViewSource,
-  /if \(localAddInFlightRef\.current \|\| savingModel \|\| pickInFlightRef\.current \|\| addingAllModels \|\| addAllModelsConfirm\) return;/,
-  'handleLocalModelAdd must lead its guard with the sync in-flight ref and join the sibling save-path mutex (review r2 live proof: with a busy-key state check alone, two native clicks 80 ms apart both landed onSave and minted two ids for one identity)',
-);
+// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
+// executed in a vm realm against the real identity logic — a revert of the
+// guarded behaviour fails there, not on a source regex.
 assert.match(
   settingsViewSource,
   /const localAddInFlightRef = useRef\(false\);/,
   'the local row-add in-flight latch must be a sync ref (state commits lose the race against fast successive dispatches — the round-3 M3 pickInFlightRef lesson)',
 );
-assert.match(
-  settingsViewSource,
-  /localAddInFlightRef\.current = true;/,
-  'the local row-add latch must engage synchronously before the await',
-);
-assert.match(
-  settingsViewSource,
-  /localAddInFlightRef\.current = false;/,
-  'the local row-add latch must clear on settle — a stuck latch silently blocks every later row add and the form save',
-);
+// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
+// executed in a vm realm against the real identity logic — a revert of the
+// guarded behaviour fails there, not on a source regex.
 assert.match(
   settingsViewSource,
   /data-testid="local-model-add-error" role="alert"/,
@@ -1333,11 +1213,9 @@ assert.match(
   /const \[localAddBusyKey, setLocalAddBusyKey\] = useState\(null\);/,
   'the local row-add in-flight key must exist (drives the disabled visual)',
 );
-assert.match(
-  settingsViewSource,
-  /\} finally \{[\s\S]{0,160}localAddInFlightRef\.current = false;[\s\S]{0,160}setLocalAddBusyKey\(null\);[\s\S]{0,160}\}/,
-  'the local row-add latch and busy key must clear together in the finally — a success-path-only clear strands the latch on the first failure and silently blocks every later row add (review r2 P2: the loose /setLocalAddBusyKey\\(null\\)/ pin could not see this shape)',
-);
+// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
+// executed in a vm realm against the real identity logic — a revert of the
+// guarded behaviour fails there, not on a source regex.
 for (const settingsI18nSource of settingsI18nSources) {
   assert.match(
     settingsI18nSource,
