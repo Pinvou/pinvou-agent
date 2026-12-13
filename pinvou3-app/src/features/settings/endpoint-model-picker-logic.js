@@ -139,9 +139,10 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
  * Identity endpoint key — mirrors the Rust `canonical_url_key`: the raw
  * canonical line above is path-preserving (a path segment may be a tenant
  * id), but the two OFFICIAL endpoints are already folded by their route
- * predicates (`isOfficialOpenaiBaseUrl` / `isOfficialDeepSeekBaseUrl` treat
- * the bare host, `/v1` and `/beta` as one endpoint, and the effective route
- * folds all three to one wire). Keeping the path in the identity key let
+ * predicates (`isOfficialDeepSeekBaseUrl` treats the bare host, `/v1` and
+ * `/beta` as one endpoint; `isOfficialOpenaiBaseUrl` folds the bare host
+ * and `/v1` — `/beta` is a deepseek-only alias — and the effective route
+ * folds those spellings to one wire). Keeping the path in the identity key let
  * those spellings persist as separate rows that all ride one runtime route,
  * so official hosts collapse to their canonical origin here too.
  *
@@ -153,10 +154,11 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
  * since the round-2 fixwave (option B: identity must follow the route
  * OUTCOME — the transport already folds `:443` into the default port, and a
  * pure-URL key cannot match a record-class-dependent route unless the route
- * stops depending on the port spelling). Post-fix boundaries: origin,
- * `:443`, `/v1`, `/beta` and their `:443`+path combinations ALL fold to the
- * canonical origin for both official hosts — in BOTH layers; a non-default
- * port (`:8443`) keeps its distinct key.
+ * stops depending on the port spelling). Post-fix boundaries: on the
+ * deepseek host origin, `:443`, `/v1`, `/beta` and their `:443`+path
+ * combinations ALL fold to the canonical origin; the OpenAI host folds
+ * origin/`:443`/`/v1` (case variants included) and keeps `/beta` and
+ * non-default ports (`:8443`) distinct — all in BOTH layers.
  */
 const normalizeBaseUrlKey = baseUrl => {
   const key = normalizeBaseUrlKeyRaw(baseUrl);
