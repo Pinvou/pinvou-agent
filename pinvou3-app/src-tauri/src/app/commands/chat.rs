@@ -431,8 +431,11 @@ pub(crate) async fn chat_with_reservation(
 /// against the frontend's generic timeout instead of being masked by it
 /// (r4 review: two equal budgets launch ~simultaneously, so the backend's
 /// error was mostly unreachable). Whichever side settles first, the
-/// frontend's failure recovery and its late-success compensating withdrawal
-/// are both correct (see `steer_chat`'s failure-modes note).
+/// frontend's handling stays correct: the transport timeout keeps its
+/// unproven-delivery recovery (degrade, no auto-resend, late-success
+/// compensating withdrawal), while the backend's proven non-delivery
+/// verdict degrades and auto-resends (see `steer_chat`'s failure-modes
+/// note).
 const STEER_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Machine-readable prefix of the `steer_chat` timeout rejection. The frontend

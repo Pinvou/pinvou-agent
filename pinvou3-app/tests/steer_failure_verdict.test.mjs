@@ -172,6 +172,16 @@ test('the settlement verdict marks only the transport timeout as unproven', () =
     /timedOut: classifySteerFailure\(err\) === "transport_timeout",/,
     'the settlement handle must classify through the shared helper, transport-only',
   );
+  // Round-3 review: the flag above is only half of the settlement wiring.
+  // The catch must also hand the RAW rejection value to onSteerFailure —
+  // re-wrapping it (e.g. new Error(String(err))) would demote the raw-string
+  // backend verdict to the generic rejected verdict in production while
+  // every direct-call test stays green.
+  assert.match(
+    source,
+    /function \(err\) \{\s*onSteerFailure\(queuedItem, sid, steerPreparation, steerInputText, err\);/,
+    'the settlement catch must pass the raw err through to onSteerFailure (arg order and identity pinned)',
+  );
   // The transport timer must keep rejecting with the exact literal the
   // classifier matches (added_time_bounds_source.test.mjs pins the same shape).
   assert.match(
@@ -230,7 +240,10 @@ test('the transport constant is tied to the steer timer reject literal', () => {
 // The backend token is the other half of the contract: a renamed prefix would
 // silently restore the old misattribution.
 test('the backend rejection keeps the machine token the frontend classifies on', () => {
-  const chatRs = readNormalized('src-tauri', 'src', 'app', 'commands', 'chat.rs');
+  // rustfmt may reflow these constructions; match on the whitespace-squeezed
+  // text (the added_time_bounds_source precedent) so a re-layout cannot
+  // silence the contract pins with a false red.
+  const chatRs = readNormalized('src-tauri', 'src', 'app', 'commands', 'chat.rs').replace(/\s+/g, ' ');
   assert.match(
     chatRs,
     /const STEER_NOT_ENQUEUED: &str = "steer_chat_not_enqueued:";/,
