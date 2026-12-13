@@ -4018,6 +4018,38 @@ mod tests {
         );
     }
 
+    /// REVIEW round-3: the oversize refusal's zero-read property is a
+    /// structural claim — the metadata pre-check must run BEFORE `File::open`,
+    /// otherwise an already-oversize artifact costs a cap-sized read before
+    /// the refusal (the exact L20 regression the gate exists to prevent).
+    /// std::fs cannot be intercepted behaviorally (a read-then-refuse mutant
+    /// is invisible to the outcome pins), so the ordering is pinned in
+    /// source: moving the read ahead of the pre-check = red.
+    #[test]
+    fn artifact_size_precheck_precedes_the_read() {
+        // 只扫 `fn latest_artifact_file` 起的生产区片段——`artifact_size_check`
+        // 的定义体与其它 `File::open` 调用都在它之前，全文扫描会锚错对象。
+        let source = include_str!("mod.rs");
+        let prod_end = source.find("mod tests {").expect("tests module present");
+        let region = &source[..prod_end];
+        let fn_start = region
+            .find("fn latest_artifact_file")
+            .expect("latest_artifact_file definition present");
+        let body = &region[fn_start..];
+        let check_at = body
+            .find("artifact_size_check(&abs")
+            .expect("pre-check call site present");
+        let open_at = body
+            .find("std::fs::File::open(&abs)")
+            .expect("Take-limited read site present");
+        assert!(
+            check_at < open_at,
+            "the metadata pre-check must sit ahead of File::open in \
+             latest_artifact_file; reading first re-opens the cap-sized \
+             allocation for an already-oversize artifact (L20)"
+        );
+    }
+
     /// r17 审：召唤 lane 的账目 sidecar 读取必须有界（`pinvou_reviews.json`
     /// 每 settle 增一条、前端写入侧不裁剪——本模块最后一个无界读）。钉在
     /// 生产区的硬化读取调用上（删调用=红），与上一钉同一形态。
@@ -4789,6 +4821,24 @@ mod tests {
         let ctx = build_reconcile_context(&prior, &messages, std::path::Path::new("/tmp"));
         assert!(ctx.starts_with("【上轮账目】"), "核账注入账目: {ctx}");
         assert!(ctx.contains("预算自相矛盾"), "账目内容在: {ctx}");
+        // REVIEW round-3 REQUIRED: the `None` arm's ledger-only directive is a
+        // fixed model-facing line and carries its own pin — the same doctrine
+        // as the `Refused` leg below. Reverting the arm to the pre-fixwave
+        // text (which told the model to check against a Boss-需求 section
+        // this context never carries) kept all 44 tests green when executed,
+        // so the distinctive content is asserted here.
+        assert!(
+            ctx.contains("产物不可读"),
+            "the None leg must state the artifact was unreadable: {ctx}"
+        );
+        assert!(
+            ctx.contains("凭空判闭合"),
+            "the None leg must forbid pass-through closures: {ctx}"
+        );
+        assert!(
+            ctx.contains("verdict=\"continue\""),
+            "the None leg must direct the continue verdict: {ctx}"
+        );
     }
 
     /// REVIEW round-2 REQUIRED: the reconcile lane's `Refused` wording is a
@@ -4832,6 +4882,22 @@ mod tests {
         assert!(
             ctx.contains("无法对照产物核账"),
             "the reconcile-only consequence must be stated: {ctx}"
+        );
+        // REVIEW round-3: the directive the two arms share, the stat'd bulk
+        // and the cap all ride in the annotation — dropping any of them must
+        // go red here.
+        assert!(
+            ctx.contains("凭空判闭合") && ctx.contains("verdict=\"continue\""),
+            "the Refused leg must forbid pass-through closures and direct the \
+             continue verdict: {ctx}"
+        );
+        assert!(
+            ctx.contains("约 51 MiB"),
+            "the refusal must state the actual bulk (ceil of MAX+1 = 51): {ctx}"
+        );
+        assert!(
+            ctx.contains("硬读界（50 MiB）"),
+            "the refusal must state the cap (derived, no hardcoded drift): {ctx}"
         );
         assert!(
             !ctx.contains('\0'),
@@ -4974,10 +5040,14 @@ mod tests {
     /// a coverage review whose prompt promises the artifact would flag every
     /// dimension missing for an artifact that exists). The oversize fixture
     /// is a sparse file (set_len allocates no data blocks), so the >50 MiB
-    /// case costs no disk and no memory while the gate holds. The assertions
-    /// pin the OUTCOME (Refused verdict, no content): deleting the pre-check
-    /// routes the file into the Take-limited read, whose Content verdict and
-    /// NUL-bearing text fail both legs.
+    /// case costs no disk while the gate holds. The assertions pin the
+    /// OUTCOME (Refused verdict, the stat'd size payload, no content):
+    /// deleting the pre-check routes the file into the Take-limited read,
+    /// whose Content verdict and NUL-bearing text fail both legs. The
+    /// zero-read property itself is structural, not behavioral — std::fs
+    /// cannot be intercepted, so a read-then-refuse mutant is out of scope
+    /// here; it is pinned in source by
+    /// `artifact_size_precheck_precedes_the_read` below.
     #[test]
     fn oversize_artifact_is_surfaced_as_refused_without_reading_it() {
         let dir = std::env::temp_dir().join(format!(
@@ -4999,7 +5069,15 @@ mod tests {
             json!({"action": "write", "path": "big.txt"}),
         )];
         match latest_artifact_file(&over, &dir) {
-            Some(LatestArtifact::Refused(path, _)) => assert_eq!(path, "big.txt"),
+            Some(LatestArtifact::Refused(path, size)) => {
+                assert_eq!(path, "big.txt");
+                assert_eq!(
+                    size,
+                    crate::features::files::MAX_ARTIFACT_TEXT_BYTES + 1,
+                    "the stat'd size rides the payload at zero cost and feeds \
+                     the 约 N MiB annotation"
+                );
+            }
             other => panic!(
                 "an artifact already over the hard read cap must be surfaced as refused, got {other:?}"
             ),
@@ -5095,6 +5173,30 @@ mod tests {
             ctx.contains("未读入"),
             "the refusal must be surfaced to the model: {ctx}"
         );
+        // REVIEW round-3: the summon-lane refusal's distinctive content rides
+        // in one fixed line — the cause, the stat'd bulk, the cap, the split
+        // suggestion and its placement after the transcript are all pinned,
+        // so a weakened annotation or a Refused-block-only reorder goes red.
+        assert!(
+            ctx.contains("超过硬读界"),
+            "the refusal must name the over-cap cause: {ctx}"
+        );
+        assert!(
+            ctx.contains("约 51 MiB") && ctx.contains("硬读界（50 MiB）"),
+            "the refusal must state the actual bulk and the cap: {ctx}"
+        );
+        assert!(
+            ctx.contains("拆分"),
+            "the refusal must suggest splitting for Boss: {ctx}"
+        );
+        let ref_transcript_at = ctx.find("完整对话记录").expect("transcript lane present");
+        let refusal_at = ctx
+            .find("【AI 应对·最新产物")
+            .expect("refusal block present");
+        assert!(
+            ref_transcript_at < refusal_at,
+            "the refusal block is also appended after the transcript"
+        );
         assert!(
             !ctx.contains('\0'),
             "no byte of the oversize artifact may enter the context"
@@ -5113,7 +5215,9 @@ mod tests {
 
     #[test]
     fn build_context_projects_when_over_limit() {
-        let big = "约束".repeat(FULL_FEED_CHAR_LIMIT); // 远超阈值
+        // 恰好压线（96000 字）：越限靠的是投影行自带的「[Boss] 」前缀——
+        // 这个 fixture 只离边界 7 字符，改 ≤/＜ 或改前缀都会翻分支。
+        let big = "约束".repeat(FULL_FEED_CHAR_LIMIT);
         let messages = vec![user_text(&big)];
         let ctx = build_context(&messages, std::path::Path::new("/tmp"));
         assert!(
