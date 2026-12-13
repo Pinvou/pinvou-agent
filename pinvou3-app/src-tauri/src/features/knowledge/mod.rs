@@ -629,7 +629,8 @@ impl KnowledgeService {
                     };
                     let (files, skipped_by_excluder) =
                         expand_import_roots(&roots, &cancel, &heartbeat);
-                    // r6 review MAJOR: write the disclosure BEFORE staging
+                    // #847 follow-up (this closes the residual #847 itself
+                    // disclosed at r14): write the disclosure BEFORE staging
                     // items. `prepare_items` commits them and `index resume`
                     // short-circuits on `item_count > 0`, so a count write that
                     // fails AFTER staging leaves the job permanently reporting
@@ -938,13 +939,17 @@ fn expand_import_roots(
     let ex = Excluder::default();
     let mut files = Vec::new();
     let mut skipped_by_excluder: u64 = 0;
-    // r6 review MAJOR: survivors are deduplicated across roots by
+    // #847 follow-up (self-identified while re-checking the skip counter
+    // against the survivor dedup): survivors are deduplicated across roots by
     // `filesystem_path_identity_key`, so overlapping roots (`/docs` and
     // `/docs/sub`) must not count the SAME rejected path twice — the
     // disclosure is the number the GUI and CLI print, not a per-root tally.
     // One root cannot double-count (walkdir yields each entry once), so the
-    // key set is only maintained for multi-root walks: a huge flat directory
-    // of rejected files must not pay a key per entry on the common path.
+    // key set is only maintained for multi-root walks, which spares the
+    // common single-root path a key per rejected entry; a rejected-heavy
+    // multi-root walk transiently holds one such key per distinct rejected
+    // entry (same order as the survivor set `unique_existing_files` already
+    // builds), freed at walk end.
     let dedup_skips = roots.len() > 1;
     let mut counted_skips: HashSet<String> = HashSet::new();
     // Round-37 review MAJOR: tick the job row while the walk runs. Nothing
@@ -2434,7 +2439,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// r6 review MAJOR: overlapping roots walk the same entries twice.
+    /// Overlapping roots walk the same entries twice (#847 follow-up).
     /// Survivors are deduplicated by path identity, so the rejected-entry
     /// disclosure must be deduplicated the same way — otherwise
     /// `skippedByExcluder` reports a per-root tally instead of the number of
@@ -2464,7 +2469,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// r6 review MAJOR shape pin: the disclosure write must be ordered BEFORE
+    /// Shape pin (#847 follow-up): the disclosure write must be ordered BEFORE
     /// `prepare_items` stages items. `index resume` short-circuits on
     /// `item_count > 0`, so a count write failing after staging leaves the
     /// job permanently reporting 0 with no walk left to re-derive it;
