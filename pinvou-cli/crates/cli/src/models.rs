@@ -12231,24 +12231,125 @@ mod tests {
     /// (`require_known_vision_model`, the store write itself) all run BEFORE
     /// `apply_new_model_credential` stores, so the only reachable
     /// "stored, then failed" ordering is a COMMIT failure in
-    /// `UserPrefs::update_transaction`'s `save_unlocked`. Forced
-    /// deterministically here: a directory named `settings.json` makes the
-    /// atomic write's rename fail (EISDIR/enotempty) while the closure —
-    /// which loads from a missing file into defaults — still succeeds and
-    /// stores the secret.
+    /// `UserPrefs::update_transaction`'s `save_unlocked`.
+    ///
+    /// Only the commit is broken; the READ stays authoritative (a parseable
+    /// settings.json), so the degraded-read gate lets the closure run and
+    /// store the secret first:
+    ///  - unix: a read-only data dir fails the atomic write's staging
+    ///    (`create_new` tmp file) while settings.json stays readable;
+    ///  - windows: `ReplaceFileW` refuses to replace a read-only target
+    ///    (ERROR_ACCESS_DENIED), the replace state machine converges back to
+    ///    the old file and `atomic_write` reports the failure.
+    /// Both arms therefore pin the headline path on Windows too, where the
+    /// chmod-only rotation/conversion fixtures below cannot run.
     #[test]
     fn add_rollback_deletes_the_orphaned_secret() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let home = TempHome::new("add-rollback");
         let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-rollback");
         let store = RecordingStore::new();
-        // settings.json as a DIRECTORY: the read is degraded (the path
-        // exists but holds no parseable file), and since the degraded-read
-        // gate the transaction now aborts BEFORE the closure runs — no
-        // store.set ever happens, so there is no orphaned secret to roll
-        // back. The secret-storage-then-failed-save ordering is covered by
-        // the edit-rotation rollback fixture (a read-only home dir fails
-        // the commit after the closure's store.set).
+        let settings = home.join("settings.json");
+        std::fs::write(&settings, "{}").expect("seed an authoritative settings file");
+        // The lock file must exist BEFORE the commit is broken: on unix a
+        // non-writable data dir would fail the lock ACQUISITION instead —
+        // before the closure, with nothing stored and nothing to roll back.
+        std::fs::File::create(home.join("settings.json.lock"))
+            .expect("pre-create the settings lock file");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+                .expect("make the data dir read-only");
+        }
+        // The original permissions are kept so the cleanup can restore them: a
+        // read-only file cannot be deleted on Windows (ERROR_ACCESS_DENIED),
+        // and the scratch cleanup would fail on it as well.
+        #[cfg(not(unix))]
+        let original_permissions = std::fs::metadata(&settings)
+            .expect("settings metadata")
+            .permissions();
+        #[cfg(not(unix))]
+        {
+            let mut permissions = original_permissions.clone();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&settings, permissions).expect("make settings.json read-only");
+        }
+
+        let result = add(
+            &store,
+            AddModel {
+                preset: ModelPreset::Deepseek,
+                name: "Roll".to_owned(),
+                model: "M".to_owned(),
+                base_url: "https://api.deepseek.com".to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        );
+
+        // Restore write access first so `TempHome`'s cleanup can delete.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+                .expect("restore the data dir");
+        }
+        // Nothing reads settings.json after the failed add, and a read-only
+        // file cannot be deleted on Windows - restore the original
+        // permissions before dropping it, or the scratch cleanup fails too.
+        #[cfg(not(unix))]
+        {
+            std::fs::set_permissions(&settings, original_permissions)
+                .expect("restore the settings file permissions");
+            std::fs::remove_file(&settings).expect("drop the settings file");
+        }
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            error.message.contains("save settings failed"),
+            "the failure must be the prefs COMMIT, not a pre-write refusal: {}",
+            error.message
+        );
+        let operations = store.operations();
+        assert!(
+            operations.iter().any(|op| op.starts_with("set:")),
+            "the fixture must store the secret BEFORE the commit fails, or the \
+             rollback below is never exercised: {operations:?}"
+        );
+        assert!(
+            operations.iter().any(|op| op.starts_with("delete:")),
+            "the failed commit must delete the secret this call wrote: {operations:?}"
+        );
+        assert!(
+            store.entries().is_empty(),
+            "no credential may outlive the failed add: {:?}",
+            store.entries()
+        );
+    }
+
+    /// A degraded settings read is not an authoritative observation, so the
+    /// transaction refuses BEFORE the closure runs and the keyring is never
+    /// touched — there is nothing to roll back. This is the gate that made a
+    /// directory-shaped `settings.json` unusable as a commit-failure
+    /// fixture, so it keeps its own coverage instead of standing in for the
+    /// rollback pin above.
+    #[test]
+    fn add_refuses_a_degraded_settings_read_before_any_credential_write() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("add-degraded-read");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-rollback");
+        let store = RecordingStore::new();
+        // settings.json as a DIRECTORY: the path exists but holds no
+        // parseable file, so the read is degraded.
         std::fs::create_dir_all(home.join("settings.json")).expect("place the degraded read");
 
         let error = add(
@@ -12783,9 +12884,9 @@ mod tests {
     /// here by making the product data dir non-writable: the closure still
     /// reads settings.json fine, while the commit's `create_new` tmp write
     /// fails. Unix-only (chmod), the same pattern as the code family's
-    /// undiffable-file test; the portable variant of commit failure is pinned
-    /// by `add_rollback_deletes_the_orphaned_secret` (EISDIR needs no
-    /// permissions).
+    /// undiffable-file test; the Windows-reachable variant of commit failure
+    /// is pinned by `add_rollback_deletes_the_orphaned_secret` (a read-only
+    /// settings.json target makes `ReplaceFileW` refuse the replace).
     /// Round-36 review (J P2, round five): a stock conversion carrying an
     /// explicit key writes the credential under the CONVERTED id's
     /// reference; a failed prefs commit must roll that reference back, not
