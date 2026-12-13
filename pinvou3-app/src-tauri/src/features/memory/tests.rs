@@ -3260,6 +3260,125 @@ async fn organize_caps_removals_per_run_and_reports_the_overflow() {
     );
 }
 
+/// The per-run removal ceiling must stay pinned when the pending storage cap
+/// moves. The pending bucket contributes at most
+/// `ORGANIZE_REMOVAL_BUDGET_PENDING_BASIS_MAX` (20) rows to the budget basis,
+/// so a bucket at the pre-raise cap and a bucket at `PENDING_MEMORY_ACTIVE_MAX_STORED`
+/// yield the same cap — raising the storage cap (20 → 200 in the limits audit)
+/// must not raise how much a single unattended organize pass may destroy.
+#[tokio::test]
+async fn organize_removal_budget_does_not_scale_with_the_pending_storage_cap() {
+    /// One organize pass over a store with 20 recent_activity rows plus
+    /// `pending_rows` undecided candidates; returns the removal cap the prompt
+    /// stated plus the scanned counts it was derived from.
+    async fn prompt_cap(name: &str, pending_rows: usize) -> (u32, BTreeMap<String, u32>) {
+        let _home = IsolatedPinvouHome::new(name);
+        enable_memory_for_tests();
+        let now = Utc::now();
+        // 20 recent_activity rows keep the budget above
+        // ORGANIZE_REMOVAL_BUDGET_MIN, so the basis arithmetic is observable
+        // instead of saturating at the floor. They are written as archived:
+        // the store's load-time dedupe collapses same-topic ACTIVE rows whose
+        // texts are related, while the archived bucket (cap 40) keeps every row
+        // and is still scanned and organizable.
+        let recent: Vec<TimedMemoryItem> = (0..20)
+            .map(|index| TimedMemoryItem {
+                id: format!("activity_{index}"),
+                kind: "recent_activity".to_string(),
+                topic: "completed_work".to_string(),
+                text: format!("近期动态条目 {index}：完成阶段汇报"),
+                source: "test".to_string(),
+                created_at: (now - Duration::minutes(index)).to_rfc3339(),
+                updated_at: (now - Duration::minutes(index)).to_rfc3339(),
+                last_hit: (now - Duration::minutes(index)).to_rfc3339(),
+                ttl_days: 14,
+                status: "archived".to_string(),
+            })
+            .collect();
+        write_timed_memory_file(&recent_activity_path(), &recent, "recent_activity").unwrap();
+        // Distinct contents so no dedupe collapses the bucket; newest-first
+        // timestamps so all rows survive the active capacity cap.
+        let pending: Vec<PendingMemoryItem> = (0..pending_rows)
+            .map(|index| {
+                let ts = (now - Duration::minutes(index as i64)).to_rfc3339();
+                PendingMemoryItem {
+                    id: format!("pending_budget_{index}"),
+                    kind: "preference".to_string(),
+                    topic: "answer_style".to_string(),
+                    content: format!("待确认偏好条目 {index}：回答保持简洁"),
+                    source: "test".to_string(),
+                    status: PENDING_STATUS_PENDING.to_string(),
+                    created_at: ts.clone(),
+                    updated_at: ts,
+                }
+            })
+            .collect();
+        {
+            let _guard = write_lock().lock();
+            write_pending_memory_unlocked(&pending).unwrap();
+        }
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_for_hook = captured.clone();
+        let bridge = FakeOrganizeModel {
+            base_url: spawn_chat_completions_stub_with_hook(
+                json!({ "actions": [] }).to_string(),
+                Some(Box::new(move |body| {
+                    *captured_for_hook.lock().unwrap() = body.to_string();
+                })),
+            ),
+        };
+        let report = organize_memory_with_llm(&bridge, None).await.unwrap();
+
+        let body = captured.lock().unwrap().clone();
+        let stated = body
+            .split("最多移除 ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|digits| digits.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("prompt must state the per-run removal cap, got {body}"));
+        (stated, report.scanned)
+    }
+
+    let (cap_pre_raise, scanned_pre_raise) = prompt_cap("organize-budget-pending-20", 20).await;
+    let (cap_full_bucket, scanned_full) = prompt_cap(
+        "organize-budget-pending-full",
+        PENDING_MEMORY_ACTIVE_MAX_STORED,
+    )
+    .await;
+
+    // The pinned basis: the non-pending stores plus at most 20 pending rows.
+    for (cap, scanned) in [
+        (cap_pre_raise, &scanned_pre_raise),
+        (cap_full_bucket, &scanned_full),
+    ] {
+        let basis = scanned["preference"]
+            + scanned["work_context"]
+            + scanned["current_focus"]
+            + scanned["recent_activity"]
+            + scanned["pending"].min(20);
+        assert_eq!(
+            cap,
+            8u32.max(basis.div_ceil(4)),
+            "removal cap must follow the pinned pending basis, scanned={scanned:?}"
+        );
+        // Above the floor, so the assertion pins the basis arithmetic and not
+        // just ORGANIZE_REMOVAL_BUDGET_MIN.
+        assert!(
+            cap > 8,
+            "the fixture must exercise the ratio branch, scanned={scanned:?}"
+        );
+    }
+    assert_eq!(
+        cap_pre_raise, cap_full_bucket,
+        "a full pending bucket must not raise the per-run removal ceiling"
+    );
+    assert_eq!(
+        scanned_full["pending"] as usize, PENDING_MEMORY_ACTIVE_MAX_STORED,
+        "the full-bucket fixture must actually reach the pending storage cap"
+    );
+}
+
 #[tokio::test]
 async fn organize_update_ignores_model_topic_and_never_migrates_buckets() {
     let _home = IsolatedPinvouHome::new("organize-update-topic-locked");

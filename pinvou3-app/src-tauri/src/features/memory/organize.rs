@@ -53,7 +53,9 @@ const LLM_ORGANIZE_TIMEOUT: StdDuration = StdDuration::from_secs(75);
 pub(crate) const ORGANIZE_HISTORY_MAX_REPORTS: usize = 200;
 
 /// Per-run cap on item removals (delete targets plus merge-absorbed sources):
-/// `max(ORGANIZE_REMOVAL_BUDGET_MIN, ceil(organizable_items / ORGANIZE_REMOVAL_BUDGET_RATIO))`.
+/// `max(ORGANIZE_REMOVAL_BUDGET_MIN, ceil(organizable_items / ORGANIZE_REMOVAL_BUDGET_RATIO))`,
+/// where `organizable_items` counts at most
+/// `ORGANIZE_REMOVAL_BUDGET_PENDING_BASIS_MAX` undecided pending candidates.
 /// The organize prompt carries every stored item id and memory text is
 /// untrusted content, so prompt wording alone cannot be what stands between a
 /// poisoned memory and a wipe — and the scheduled trigger runs with no user in
@@ -61,6 +63,20 @@ pub(crate) const ORGANIZE_HISTORY_MAX_REPORTS: usize = 200;
 /// or the next scheduled fire) continues the cleanup.
 const ORGANIZE_REMOVAL_BUDGET_MIN: u32 = 8;
 const ORGANIZE_REMOVAL_BUDGET_RATIO: u32 = 4;
+/// Undecided pending candidates that count toward the removal-budget basis
+/// above. This is the destructive bound's own constant and is deliberately
+/// NOT tied to `PENDING_MEMORY_ACTIVE_MAX_STORED`: the storage cap governs
+/// how many candidates a store may hold, the removal budget governs how much
+/// one unattended pass may destroy, and the #847 limits audit (f104b86e3)
+/// raised the former without reviewing the latter — at a full bucket that
+/// raise adds +45 to the per-run ceiling, composition-independently
+/// (`ceil((basis + 180) / 4) = ceil(basis / 4) + 45`; e.g. an active-only
+/// full store of focus 8 + activity 20 moves from 12 to 57, and including
+/// the archived overflow from 32 to 77). Pending rows beyond this count
+/// still organize and can still be removed — they just no longer inflate
+/// the ceiling. Keep the value at the pre-raise pending cap unless a
+/// reviewer deliberately re-approves a higher unattended removal ceiling.
+const ORGANIZE_REMOVAL_BUDGET_PENDING_BASIS_MAX: usize = 20;
 
 /// Process-wide single-flight guard: the manual button and the scheduled task can
 /// trigger two organize runs concurrently. The io layer is concurrency-safe, but
@@ -466,13 +482,20 @@ impl OrganizeSnapshot {
 
     /// Removals (deletes plus merge-absorbed sources) this run may apply; see
     /// `ORGANIZE_REMOVAL_BUDGET_MIN`. Only the five organizable stores count —
-    /// profile is out of scope and never removed.
+    /// profile is out of scope and never removed. The pending bucket
+    /// contributes at most `ORGANIZE_REMOVAL_BUDGET_PENDING_BASIS_MAX` rows, so
+    /// the per-run destructive ceiling stays pinned when the pending storage
+    /// cap changes.
     fn removal_budget(&self) -> u32 {
+        let pending = self
+            .pending
+            .len()
+            .min(ORGANIZE_REMOVAL_BUDGET_PENDING_BASIS_MAX);
         let total = (self.preferences.len()
             + self.work_context.len()
             + self.current_focus.len()
             + self.recent_activity.len()
-            + self.pending.len()) as u32;
+            + pending) as u32;
         ORGANIZE_REMOVAL_BUDGET_MIN.max(total.div_ceil(ORGANIZE_REMOVAL_BUDGET_RATIO))
     }
 
