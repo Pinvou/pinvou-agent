@@ -378,7 +378,7 @@ uiautomation = "0.25"
 # (JobObjects + Threading + Security), the message-level input posts
 # (UI_Input_KeyboardAndMouse + UI_WindowsAndMessaging), and the cloaked-
 # window filter for the composite (Graphics_Dwm).
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_UI_Accessibility",
     "Win32_System_StationsAndDesktops",
     "Win32_Security",
