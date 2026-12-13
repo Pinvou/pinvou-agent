@@ -1177,6 +1177,18 @@ Object.assign(dictJa.uiSettingsDetail, {
   imageCapabilityTestReply:summary=>`モデルの回答：${summary}`,
   imageCapabilityTestEnableHint:'上の画像入力を「画像対応」に設定できます',
   imageCapabilitySaveFailed:error=>`保存に失敗しました：${error}`,
+  // 保存を拒否した理由を機械可読に分類したキー（[refusal:<code>] トークン、
+  // src-tauri/src/app/commands/settings.rs 参照）。キー名は契約であり、
+  // 変更時は Rust 側の SettingsRefusal::as_str も同時に変更すること。
+  modelSaveRefusals:{
+    settings_read_degraded:'設定ファイルを読み取れないか解析できないため、この保存は拒否され、設定は変更されていません。settings.json を修復または削除してから再試行してください。',
+    duplicate_identity:'同じ名前とエンドポイントのモデルがすでに存在します。そのレコードを編集するか、別のモデル名またはエンドポイントを選択してください。',
+    credential_read_failed:'システムキーチェーンから以前の認証情報を読み取れないため、上書きを拒否しました。保存済みの設定は変更されていません。',
+    keyring_unreachable:'システムキーチェーンを利用できないため、以前の認証情報を確認できませんでした。上書きを拒否し、保存済みの設定は変更されていません。',
+    record_removed_during_edit:'編集中のモデルが削除されました。モデル一覧を開き直して、現在のレコードを編集してください。',
+    converted_stock_identity_occupied:'正規化後、デフォルトモデルの識別子は別のモデルに使用されています。別のエンドポイントまたはモデル名を選択してください。',
+    destination_identity_occupied:'正規化後の対象の識別子は別のモデルに使用されています。別のエンドポイントまたはモデル名を選択してください。',
+  },
   visionModelProbing:'画像テスト中…',
   visionModelProbeError:summary=>`このモデルは画像認識テストに合格せず、ビジョンモデルとして使用できません。モデル設定を確認して再試行してください${summary ? `：${summary}` : ''}`,
 });

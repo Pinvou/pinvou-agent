@@ -596,11 +596,22 @@ test('add-all loop: a refused row must not abort the batch, and the partial resu
   const end = settingsViewSource.indexOf(endMarker, successTextAt);
   assert.ok(end > successTextAt, 'the batch tail must stay extractable');
   const slice = settingsViewSource.slice(start, end + endMarker.length);
+  // The loop localizes each refusal through the shipped helpers before the
+  // distinct-reason aggregation, so the harness executes the real helper
+  // block (not a stub): a tokened refusal must surface the localized copy
+  // while a plain error keeps its raw message.
+  const helperStart = settingsViewSource.indexOf('const SAVE_REFUSAL_TOKEN');
+  assert.ok(helperStart > 0, 'the refusal classification helpers must exist');
+  const helperEnd = settingsViewSource.indexOf('const formatMemoryTime', helperStart);
+  assert.ok(helperEnd > helperStart, 'the refusal helper block must stay extractable');
+  const refusalHelpers = settingsViewSource.slice(helperStart, helperEnd);
   const result = runWithPickerLogic(`
 ${REGISTRY_SRC}
+${refusalHelpers}
 const settingsCopy = {
   addedCount: (n) => 'all-' + n,
   addedCountPartial: (n, reason) => 'partial-' + n + ':' + reason,
+  modelSaveRefusals: { duplicate_identity: '该身份已存在' },
 };
 const BATCH_LOOP_PARAMS = [
   'addable', 'confirmBaseUrl', 'confirmPreset', 'endpointMode', 'vendor',
@@ -638,7 +649,7 @@ function runBatch(mode) {
         throw new Error('occupied identity refusal');
       }
       if (mode === 'failBetaAndGamma') {
-        if (payload.model === 'beta') throw new Error('beta refusal R1');
+        if (payload.model === 'beta') throw new Error('[refusal:duplicate_identity] model identity already exists');
         if (payload.model === 'gamma') throw new Error('gamma refusal R2');
       }
       if (mode === 'failNull' && payload.model === 'beta') {
@@ -687,8 +698,8 @@ this.result = { partial: runBatch('failBeta'), dual: runBatch('failBetaAndGamma'
   );
   assert.equal(
     dual.addResults[0].text,
-    'partial-1:beta refusal R1 · gamma refusal R2',
-    'EVERY distinct refusal reason must be surfaced (overwriting per row kept only the last)',
+    'partial-1:该身份已存在 · gamma refusal R2',
+    'EVERY distinct refusal reason must be surfaced, a classified one localized and the token stripped (overwriting per row kept only the last)',
   );
   assert.equal(dual.pickerCloses, 0, 'the picker stays open with two refusals too');
   // Round-6 review: the null-safe reason map must degrade a rejection

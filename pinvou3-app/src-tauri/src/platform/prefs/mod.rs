@@ -24,6 +24,63 @@ pub use search::{SearchCredential, SearchPrefs, SearchProvider};
 /// `models show --reveal-key` placeholder) cannot drift apart.
 pub const MODEL_API_KEY_ENV_OVERRIDE: &str = "DEEPSEEK_API_KEY";
 
+/// Stable, machine-readable classification of a REFUSED settings write.
+///
+/// The refusal sentences stay English prose — the CLI prints them verbatim
+/// and the logs keep them — while the tri-lingual Settings UI must never
+/// render that prose. This enum is the machine-readable twin: the GUI
+/// command layer prefixes `[refusal:<code>]` to the command error string
+/// (see `app::commands::settings`) and the frontend maps the code to
+/// localized copy. The wire spellings are part of the contract — the
+/// frontend dictionary keys on them exactly, so they must not be renamed
+/// without updating `src/shared/i18n/{zh,en,ja}.js` in the same change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsRefusal {
+    /// The existing settings file could not be read or parsed, so the
+    /// whole-document overwrite was refused (the file is left as it was).
+    SettingsReadDegraded,
+    /// A record with the same canonical identity already exists.
+    DuplicateModelIdentity,
+    /// The previous credential could not be read from the keyring, so the
+    /// replacement was refused before any keyring effect.
+    CredentialReadFailed,
+    /// The OS keyring is unreachable, so the previous credential could not
+    /// be verified and the replacement was refused.
+    KeyringUnreachable,
+    /// The record the editor had selected no longer exists.
+    RecordRemovedDuringEdit,
+    /// The converted stock record's normalized identity is already taken.
+    ConvertedStockIdentityOccupied,
+    /// The final normalized destination identity collides with another
+    /// record.
+    DestinationIdentityOccupied,
+}
+
+impl SettingsRefusal {
+    /// The wire spelling carried by the `[refusal:<code>]` token.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SettingsReadDegraded => "settings_read_degraded",
+            Self::DuplicateModelIdentity => "duplicate_identity",
+            Self::CredentialReadFailed => "credential_read_failed",
+            Self::KeyringUnreachable => "keyring_unreachable",
+            Self::RecordRemovedDuringEdit => "record_removed_during_edit",
+            Self::ConvertedStockIdentityOccupied => "converted_stock_identity_occupied",
+            Self::DestinationIdentityOccupied => "destination_identity_occupied",
+        }
+    }
+}
+
+/// A failed settings transaction: `message` is byte-identical to the string
+/// the unclassified entry points return (CLI and logs keep printing it),
+/// `refusal` names the classification when the write was refused instead of
+/// merely failing.
+#[derive(Debug, Clone)]
+pub struct TransactionError {
+    pub message: String,
+    pub refusal: Option<SettingsRefusal>,
+}
+
 /// 密封的凭据状态机字段访问:`SavedModel` 与 `SearchCredential` 的凭据字段
 /// 同构(`api_key` / `credential_ref` / `credential_state` / `has_secret` /
 /// `credential_action`),字段访问由各结构体提供,状态迁移逻辑见
@@ -2035,9 +2092,34 @@ impl UserPrefs {
         C: FnOnce(),
         R: FnOnce() -> Result<(), String>,
     {
+        Self::update_transaction_with_recovery_classified(mutate, post_commit, on_commit_failure)
+            .map_err(|error| error.message)
+    }
+
+    /// [`Self::update_transaction_with_recovery`] with the machine-readable
+    /// classification attached: `message` is exactly the string the
+    /// unclassified entry point returns, `refusal` names the classification
+    /// when the write was REFUSED before it could touch the document (the
+    /// degraded-read gate) instead of merely failing.
+    ///
+    /// Additive on purpose: the CLI calls the unclassified entry point and
+    /// prints its message verbatim, so nothing about the existing contract
+    /// changes.
+    pub fn update_transaction_with_recovery_classified<F, C, R>(
+        mutate: F,
+        post_commit: C,
+        on_commit_failure: R,
+    ) -> Result<Self, TransactionError>
+    where
+        F: FnOnce(&mut Self) -> Result<(), String>,
+        C: FnOnce(),
+        R: FnOnce() -> Result<(), String>,
+    {
         let _guard = lock_user_prefs();
-        let _file_lock = lock_settings_file()
-            .map_err(|error| format!("acquire settings lock failed: {error}"))?;
+        let _file_lock = lock_settings_file().map_err(|error| TransactionError {
+            message: format!("acquire settings lock failed: {error}"),
+            refusal: None,
+        })?;
         let (mut prefs, migration, read_degraded, quarantined) =
             Self::load_unlocked_with_migration(false, true);
         // round-41 review M1：迁移失败时明文 key 只存在于内存，而 save_unlocked
@@ -2045,7 +2127,10 @@ impl UserPrefs {
         // 还报成功。与 GUI `prepare_prefs_for_save` 同一闸门：拒绝整个事务，
         // settings.json 保持原样，等用户修复凭据存储（或切 file 后端）再写。
         if migration.has_failures() {
-            return Err(CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string());
+            return Err(TransactionError {
+                message: CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string(),
+                refusal: None,
+            });
         }
         // 读取降级闸门（review P2）：文件存在但读不出/不可解析 ≠ 首次运行的
         // 文件缺失——降级读返回回退默认值，此处直接 mutate + 整文档落盘会用
@@ -2055,12 +2140,15 @@ impl UserPrefs {
             // The quarantine arm already moved an unparseable file aside, so
             // "fix or remove settings.json" would be a lie: say what actually
             // happened and that the retry now applies.
-            return Err(match quarantined {
-                Some(target) => format!(
-                    "settings read degraded: settings.json could not be parsed and was moved aside to {} (the original content is preserved there); this read is not authoritative, so the save was refused — retry and it will apply",
-                    target.display()
-                ),
-                None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
+            return Err(TransactionError {
+                message: match quarantined {
+                    Some(target) => format!(
+                        "settings read degraded: settings.json could not be parsed and was moved aside to {} (the original content is preserved there); this read is not authoritative, so the save was refused — retry and it will apply",
+                        target.display()
+                    ),
+                    None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
+                },
+                refusal: Some(SettingsRefusal::SettingsReadDegraded),
             });
         }
         if let Err(error) = mutate(&mut prefs) {
@@ -2073,11 +2161,14 @@ impl UserPrefs {
             // Previously only save_unlocked failures reached the hook and a
             // rejected Add left its credential write behind.
             let recovery = on_commit_failure();
-            return Err(match recovery {
-                Ok(()) => error,
-                Err(recovery_error) => {
-                    format!("{error:#}; credential recovery failed: {recovery_error}")
-                }
+            return Err(TransactionError {
+                message: match recovery {
+                    Ok(()) => error,
+                    Err(recovery_error) => {
+                        format!("{error:#}; credential recovery failed: {recovery_error}")
+                    }
+                },
+                refusal: None,
             });
         }
         if let Err(error) = prefs.save_unlocked() {
@@ -2088,11 +2179,14 @@ impl UserPrefs {
             // would silently undo it. Recovery errors are appended to the
             // save error, never swallowed.
             let recovery = on_commit_failure();
-            return Err(match recovery {
-                Ok(()) => format!("save settings failed: {error:#}"),
-                Err(recovery_error) => format!(
-                    "save settings failed: {error:#}; credential recovery failed: {recovery_error}"
-                ),
+            return Err(TransactionError {
+                message: match recovery {
+                    Ok(()) => format!("save settings failed: {error:#}"),
+                    Err(recovery_error) => format!(
+                        "save settings failed: {error:#}; credential recovery failed: {recovery_error}"
+                    ),
+                },
+                refusal: None,
             });
         }
         post_commit();
