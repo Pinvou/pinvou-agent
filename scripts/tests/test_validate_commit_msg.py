@@ -41,14 +41,14 @@ class ValidateCommitTextTests(unittest.TestCase):
     def test_line_separator_bytes_do_not_truncate_the_subject(self) -> None:
         # Round-6 review m-9: str.splitlines() also breaks at U+001C/001D/001E,
         # U+0085, and U+2028/2029, so a subject embedding one of those bytes
-        # passed the 50-char gate on its short prefix while git sees one long
+        # passed the 72-char gate on its short prefix while git sees one long
         # line. The gate must measure the real first line.
         for separator in ("\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
             with self.subTest(separator=separator.encode("unicode_escape")):
                 subject = f"fix: {'a' * 40}{separator}{'b' * 40}"
                 errors = validate_commit_msg.validate_text(subject, "probe")
                 self.assertTrue(
-                    any("50 characters or fewer" in error for error in errors),
+                    any("72 characters or fewer" in error for error in errors),
                     (separator, errors),
                 )
 
@@ -416,7 +416,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
         must look like a full git object id; a non-hex hash must send the
         whole stream to the structural reader, where the overlong subject is
         still rejected."""
-        long_subject = "feat: " + "z" * 60
+        long_subject = "feat: " + "z" * 73
         raw_object = (
             "tree 0000000000000000000000000000000000000000\n"
             "author Test User <test@example.com> 0 +0000\n"
@@ -468,7 +468,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
         # The fabricated record must not be trusted: the structural fallback
         # re-reads the real object and the overlong subject is still named.
         self.assertTrue(
-            any("50 characters or fewer" in error for error in errors), errors
+            any("72 characters or fewer" in error for error in errors), errors
         )
 
     def test_hex_lead_fabricated_record_falls_back_to_structural_reads(self) -> None:
@@ -477,10 +477,10 @@ class ValidateCommitRangeTests(unittest.TestCase):
         message embedding `\\x1e <40-hex> \\0 \\0 \\0 \\0` fabricates a
         WELL-SHAPED record - hex lead, attacker-chosen merge parents, and the
         real commit's subject survives only as the truncated prefix, so the
-        >50-char gate passed on prose. The lead sequence must equal the
+        >72-char gate passed on prose. The lead sequence must equal the
         message-free commit list, in order, or the stream goes to the
         structural reader (where the overlong subject is still named)."""
-        long_subject = "feat: " + "z" * 60
+        long_subject = "feat: " + "z" * 73
         raw_object = (
             "tree 0000000000000000000000000000000000000000\n"
             "author Test User <test@example.com> 0 +0000\n"
@@ -535,7 +535,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             ]
             errors = validate_commit_msg.validate_range("base", "head")
         self.assertTrue(
-            any("50 characters or fewer" in error for error in errors), errors
+            any("72 characters or fewer" in error for error in errors), errors
         )
 
     @staticmethod
@@ -583,7 +583,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             subjects = [f"feat: step {index:03d} of the synthetic chain\n".encode()
                         for index in range(60)]
             subjects.append(
-                b"feat: " + b"a" * 60 + b"\x1eJUNK-TAIL\n"  # nonconforming + separator
+                b"feat: " + b"a" * 73 + b"\x1eJUNK-TAIL\n"  # nonconforming + separator
             )
             oids = self._plumb_history(repo, subjects)
             spawns: list[tuple[str, ...]] = []
@@ -610,7 +610,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             # commits), and the spawn count stays bounded — the old shape
             # paid 2 spawns x 61 commits on this exact history.
             self.assertTrue(
-                any("50 characters or fewer" in error for error in errors), errors
+                any("72 characters or fewer" in error for error in errors), errors
             )
             self.assertLessEqual(len(spawns), 10, spawns)
 
@@ -641,7 +641,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
                 b"author Test User <test@example.com> 0 +0000\n"
                 b"committer Test User <test@example.com> 0 +0000\n"
                 b"\n"
-                b"feat: " + b"x" * 60 + b"\xff\xfe\n"
+                b"feat: " + b"x" * 73 + b"\xff\xfe\n"
             )
             head = subprocess.check_output(
                 ("git", "hash-object", "-w", "-t", "commit", "--stdin"),
@@ -652,7 +652,7 @@ class ValidateCommitRangeTests(unittest.TestCase):
             # The overlong description is named with the raw byte decoded
             # through, not a decode crash.
             self.assertTrue(
-                any("50 characters or fewer" in error for error in errors), errors
+                any("72 characters or fewer" in error for error in errors), errors
             )
             self.assertTrue(errors[0].startswith(head[:12]), errors[0])
 
