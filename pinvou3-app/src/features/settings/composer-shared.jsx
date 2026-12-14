@@ -24,6 +24,7 @@ import {
   groupModelsForSelector, selectorMainLabel, selectorSubLabel,
   normalizeStoredReasoningEffort,
 } from './model-catalog.js';
+import { parseSaveRefusal, refusalCopyFor } from './save-refusal-logic.js';
 import { ReasoningTierPicker, useModelReasoningTierState } from './local-server-tiers.jsx';
 import { StatusChip } from './StatusChip.jsx';
 
@@ -161,8 +162,15 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         bridge.models.saveModel(next, { editIntent: true })
           .then(() => { setOpen(false); setEffortSaveError(''); })
           .catch((error) => {
-            const message = (error && error.message) ? error.message : t.saveModelFailed;
-            setEffortSaveError(message);
+            // The save_model command prefixes classified refusals with a
+            // `[refusal:<code>]` token (see save-refusal-logic.js): a
+            // web-lane rejection arrives as an Error whose message carries
+            // the token plus English log prose — localize the code instead
+            // of rendering that raw, and strip the token from anything
+            // still shown verbatim.
+            const { code, message } = parseSaveRefusal(error);
+            const refusalCopy = t.uiSettingsDetail && t.uiSettingsDetail.modelSaveRefusals;
+            setEffortSaveError(refusalCopyFor(refusalCopy, code) || message || t.saveModelFailed);
           });
       }
       if (!savedModels.length) return null;
