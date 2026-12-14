@@ -1453,6 +1453,11 @@ fn add<S: CredentialStore>(
     // retains the stock id, because the reference the write creates then
     // differs from the fresh id's (round-36 review J P2, round five).
     let rollback_reference = std::cell::RefCell::new(saved.credential_reference());
+    // The secret value THIS transaction will write, snapshotted before the
+    // transaction owns `saved`: the rollback's peer guard compares the
+    // backend against exactly what the write put there (the api_key is fixed
+    // at setup — only the id mutates inside the conversion branch).
+    let rollback_written = secret_for_storage(&saved.api_key).to_owned();
     // Whether the keyring write actually happened inside the closure: a
     // failure BEFORE it (the vision-model gate below) must not delete a
     // reference nothing was stored under — a never-written reference errors
@@ -1593,6 +1598,23 @@ fn add<S: CredentialStore>(
             // stock id), covering both the fresh and the collision paths.
             if stores_secret && credential_written.load(std::sync::atomic::Ordering::Acquire) {
                 let reference = rollback_reference.borrow().clone();
+                // Peer guard (review round-4): delete only if the backend
+                // still holds what THIS write put there — a peer process
+                // committing a different secret for the same reference
+                // inside the transaction window keeps its write (the same
+                // clobber class the edit/search rollback guards close; the
+                // conversion branch even repoints this reference at a
+                // retained record's id). The comparison must read the
+                // BACKEND (`get_authoritative`): the plain `get` is served
+                // from the process VALUE_CACHE this transaction's `set`
+                // just populated, so a cached comparison can never detect
+                // the peer.
+                let current = store.get_authoritative(&reference).map_err(|error| {
+                    format!("verifying the failed save's credential failed: {error}")
+                })?;
+                if current.as_deref() != Some(rollback_written.as_str()) {
+                    return Ok(());
+                }
                 store.delete(&reference).map_err(|error| error.to_string())
             } else {
                 Ok(())
@@ -11123,6 +11145,10 @@ mod tests {
         /// call's own write, exactly where a concurrent writer's commit
         /// lands before this transaction's recovery hook runs.
         peer_after_set: std::sync::Mutex<Option<((String, String), String)>>,
+        /// The same, but on ANY successful `set`: the add lane's rollback
+        /// guard cannot pre-arm a reference because the record's id (and
+        /// so its credential reference) is generated inside `add`.
+        peer_after_any_set: std::sync::Mutex<Option<String>>,
     }
 
     impl RecordingStore {
@@ -11136,6 +11162,7 @@ mod tests {
                 fail_deletes: false,
                 keyring_unreachable: false,
                 peer_after_set: std::sync::Mutex::new(None),
+                peer_after_any_set: std::sync::Mutex::new(None),
             }
         }
 
@@ -11157,6 +11184,19 @@ mod tests {
                 (reference.service.clone(), reference.account.clone()),
                 value.to_owned(),
             ));
+        }
+
+        /// Arms a peer commit for the NEXT successful `set` on ANY
+        /// reference — the add lane's rollback guard cannot pre-arm a
+        /// reference the test never learns (the id is generated inside
+        /// `add`); the peer landing after the add's own write is the same
+        /// window the reference-targeted helper models for edit.
+        #[cfg(unix)]
+        fn arm_peer_commit_after_any_set(&self, value: &str) {
+            *self
+                .peer_after_any_set
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(value.to_owned());
         }
 
         /// A `RecordingStore` whose `get` fails from the first `get` on. Used
@@ -11312,6 +11352,17 @@ mod tests {
             if let Some((peer_key, peer_value)) = armed
                 && peer_key == key
             {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key.clone(), peer_value);
+            }
+            let armed_any = self
+                .peer_after_any_set
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(peer_value) = armed_any {
                 self.state
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -12109,6 +12160,73 @@ mod tests {
             store.entries(),
             vec!["sk-peer".to_owned()],
             "the peer's committed secret must survive the failed save's delete"
+        );
+    }
+
+    /// The CLI add lane's rollback peer guard (review round-4): a failed
+    /// add's in-lock rollback deletes the secret it wrote — and that delete
+    /// must be skipped when a peer committed its own secret for the same
+    /// reference inside the transaction window, or the rollback erases the
+    /// peer's credential (the add conversion branch even repoints the
+    /// rollback at a retained record's id). The id is generated inside
+    /// `add`, so the double arms on ANY set: the peer lands right after
+    /// this transaction's own write, the same window the reference-targeted
+    /// helper models for edit.
+    #[test]
+    // The commit failure is staged by making the data dir read-only, which
+    // needs std::os::unix; without this gate the CLI test target does not
+    // compile on Windows, matching the sibling peer-guard tests above.
+    #[cfg(unix)]
+    fn add_commit_failure_leaves_a_peer_committed_secret_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("add-peer-guard");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-new");
+        let store = RecordingStore::new();
+        // A seed record first: it creates settings.json and the lock file
+        // the read-only staging below depends on (a fresh home cannot
+        // create the lock, and the transaction would fail before the
+        // keyring write — the same setup shape the edit-lane peer tests
+        // use). Distinct identity, so the add below is not an
+        // occupied-identity refusal.
+        let _seed = add_model(
+            &store,
+            "Seed",
+            "SeedModel",
+            "https://seed.example.com",
+            None,
+        );
+        store.arm_peer_commit_after_any_set("sk-peer");
+
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let result = add(
+            &store,
+            AddModel {
+                preset: ModelPreset::Deepseek,
+                name: "Fresh".to_owned(),
+                model: "M".to_owned(),
+                base_url: "https://api.deepseek.com".to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        );
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert_eq!(
+            store.entries(),
+            vec!["sk-peer".to_owned()],
+            "the peer's committed secret must survive the failed add's delete"
         );
     }
 
