@@ -1996,25 +1996,31 @@ fn a_failed_archive_of_the_oldest_session_reports_its_eviction() {
         !home.session_record(&protagonist).exists(),
         "fixture: the reconciliation must have evicted the oldest protagonist"
     );
+    // The assertion messages stay path-free: the raw error text embeds the
+    // sandbox home location, and echoing it here would write that path into
+    // the test log (CodeQL flags exactly that). The boolean results carry the
+    // diagnosis; the four `contains` probes below identify which leg failed
+    // without ever copying the message itself.
+    let message = error.to_string();
+    let reports_eviction = message.contains("retention removed the session");
+    let drops_retry = message.contains("nothing to retry");
+    let drops_visible = !message.contains("is still visible");
+    let keeps_root_cause = message.contains("did not persist");
     assert!(
-        error.to_string().contains("retention removed the session"),
-        "the error must report the committed eviction, got: {}",
-        error.to_string()
+        reports_eviction,
+        "the error must report the committed eviction (leg: reports_eviction)"
     );
     assert!(
-        error.to_string().contains("nothing to retry"),
-        "the error must not suggest retrying a record that is gone, got: {}",
-        error.to_string()
+        drops_retry,
+        "the error must not suggest retrying a record that is gone (leg: drops_retry)"
     );
     assert!(
-        !error.to_string().contains("is still visible"),
-        "the error must not claim the evicted session is still visible, got: {}",
-        error.to_string()
+        drops_visible,
+        "the error must not claim the evicted session is still visible (leg: drops_visible)"
     );
     assert!(
-        error.to_string().contains("did not persist"),
-        "the original hidden-registry root cause must stay in the message, got: {}",
-        error.to_string()
+        keeps_root_cause,
+        "the original hidden-registry root cause must stay in the message (leg: keeps_root_cause)"
     );
 }
 
