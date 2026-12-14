@@ -1382,12 +1382,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // A closing-reload failure after a mid-batch refusal is folded
             // into the same partial reasons instead of aborting to the
             // generic catch (the landed count would otherwise be lost).
-            // Each reason keeps its refusal-class localization (round-37),
-            // and the mapping is null-safe like every sibling catch in this
-            // file (round-5): a bridge rejection carrying null/undefined
-            // degrades to the empty message inside save-refusal-logic
-            // instead of throwing and losing the reasons and the landed
-            // count.
+            // Each reason keeps its refusal-class localization and the
+            // mapping is null-safe like every sibling catch (round-5).
             const failures = reloadFailure == null ? rowFailures : [...rowFailures, reloadFailure];
             const reason = [...new Set(failures.map((e) => saveFailureBody(settingsCopy, e)))].join(' · ');
             setEndpointAddResult({
