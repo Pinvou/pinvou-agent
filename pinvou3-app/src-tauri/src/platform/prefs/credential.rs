@@ -67,7 +67,7 @@ impl CredentialRestore {
 }
 
 /// The outcome of the authoritative previous-secret read.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PreviousCredential {
     /// A working secret was read.
     Present(String),
