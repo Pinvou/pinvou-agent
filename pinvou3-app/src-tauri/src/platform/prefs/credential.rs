@@ -5,7 +5,9 @@
 //! concurrent writer committed for the same reference in the meantime. The
 //! rules live here so the two copies cannot drift; the wording each lane
 //! reports stays at the call site (the GUI classifies its refusals, the CLI
-//! maps them onto exit codes).
+//! maps them onto exit codes). The peer guards these rules consolidate date
+//! to the round-36/37 review fixes; #993 made the GUI's own IMA guard
+//! reachable and this module is where the CLI lanes now share it.
 
 use crate::platform::credential_store::{CredentialReference, CredentialStore};
 
@@ -43,8 +45,11 @@ pub enum CredentialRestore {
 }
 
 impl CredentialRestore {
-    /// The restore record for a Replace that wrote `written` under
-    /// `reference`, having captured `previous` (None = verified absent).
+    /// The restore record for a save that wrote `written` under
+    /// `reference`, having captured `previous`. None means NO previous
+    /// secret was captured — the reference was verified absent, or the
+    /// lane never read it for a fresh record; either way there is nothing
+    /// to restore, only this save's own write to undo.
     pub fn for_write(
         reference: CredentialReference,
         previous: Option<String>,
@@ -137,19 +142,19 @@ pub fn restore_credential_after_failed_commit(
             reference,
             previous,
             written,
-        } => (reference, Some(previous.clone()), written.clone()),
-        CredentialRestore::Absent { reference, written } => (reference, None, written.clone()),
+        } => (reference, Some(previous.as_str()), written.as_str()),
+        CredentialRestore::Absent { reference, written } => (reference, None, written.as_str()),
     };
     let current = store
         .get_authoritative(reference)
         .map_err(|error| CredentialRestoreFailure::PeerCheck(error.user_message()))?;
-    if current.as_deref() != Some(written.as_str()) {
+    if current.as_deref() != Some(written) {
         // A concurrent writer moved the reference: leave it alone.
         return Ok(());
     }
     match previous {
         Some(previous) => store
-            .set(reference, &previous)
+            .set(reference, previous)
             .map_err(|error| CredentialRestoreFailure::Restore(error.user_message())),
         None => store
             .delete(reference)
