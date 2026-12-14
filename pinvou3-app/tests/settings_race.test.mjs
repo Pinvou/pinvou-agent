@@ -856,6 +856,7 @@ this.result = {
   unknownCodeBody: saveFailureBody(copy, 'save_model: [refusal:future_code] raw detail'),
   containerShape: refusalCopyFor({ modelSaveRefusals: { duplicate_identity: '容器形状' } }, 'duplicate_identity'),
   mapShape: refusalCopyFor({ duplicate_identity: '裸映射' }, 'duplicate_identity'),
+  noRendererCopy: saveFailureText({}, 'save_model: [refusal:future_code] raw detail'),
 };
 `);
   assert.equal(result.classified, '已存在副本', 'a classified refusal must render the localized copy verbatim');
@@ -868,4 +869,5 @@ this.result = {
   assert.equal(result.prototypeCode, null, 'a prototype key like constructor must not resolve as refusal copy');
   assert.equal(result.containerShape, '容器形状', 'refusalCopyFor takes the uiSettingsDetail CONTAINER (it reads .modelSaveRefusals off its argument)');
   assert.equal(result.mapShape, null, 'passing the bare modelSaveRefusals map resolves nothing — the composer regression this pins (round-37)');
+  assert.equal(result.noRendererCopy, 'save_model: raw detail', 'a copy object without the generic renderer must fall through to the raw detail instead of throwing — the defensive typeof branch in saveFailureText (round-38 review)');
 });
