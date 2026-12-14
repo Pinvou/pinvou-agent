@@ -169,7 +169,10 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             // of rendering that raw, and strip the token from anything
             // still shown verbatim.
             const { code, message } = parseSaveRefusal(error);
-            const refusalCopy = t.uiSettingsDetail && t.uiSettingsDetail.modelSaveRefusals;
+            // refusalCopyFor reads `.modelSaveRefusals` off its argument, so
+            // it takes the uiSettingsDetail CONTAINER, not the map itself
+            // (a bare map resolves nothing and silently renders English).
+            const refusalCopy = t.uiSettingsDetail;
             setEffortSaveError(refusalCopyFor(refusalCopy, code) || message || t.saveModelFailed);
           });
       }

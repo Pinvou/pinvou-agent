@@ -9,7 +9,10 @@
 const SAVE_REFUSAL_TOKEN = /\[refusal:([a-z0-9_]+)\]\s*/;
 
 export const parseSaveRefusal = raw => {
-  const text = String(raw && raw.message ? raw.message : (raw ?? ''));
+  // A string `.message` is taken verbatim (an Error('') therefore degrades
+  // to the empty message, so callers fall through to their generic copy
+  // instead of rendering the literal "Error"); anything else is String()-ed.
+  const text = raw && typeof raw.message === 'string' ? raw.message : String(raw ?? '');
   const match = text.match(SAVE_REFUSAL_TOKEN);
   return { code: match ? match[1] : null, message: text.replace(SAVE_REFUSAL_TOKEN, '') };
 };
