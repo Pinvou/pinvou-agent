@@ -1706,12 +1706,19 @@ fn apply_model_edit(model: &mut SavedModel, changes: &ModelEdit) {
 /// there is nothing to roll back. Residual (round-49 review): a peer write
 /// landing between this post-flock re-read and the restoring set/delete is
 /// the last unclosable sub-window without a keyring compare-and-swap.
+///
+/// A failed restore is RETURNED, never swallowed: a restore that cannot run
+/// leaves the keyring holding the failed save's secret while prefs
+/// references the previous one, and the caller must be told — both call
+/// sites append the error to the save error in the same combined shape the
+/// GUI recovery hook and the add arm use (review round-5: the `let _ =`
+/// here was the only rollback lane still discarding that failure).
 fn rollback_keyring_write<S: CredentialStore>(
     store: &S,
     reference: &CredentialReference,
     wrote: Option<String>,
     previous: Option<Result<Option<String>, ()>>,
-) {
+) -> Result<(), String> {
     // The comparison reads the BACKEND, not this process's cache: the
     // cache was populated by this call's own `set`, so a cached read would
     // always answer `wrote` and the guard would never fire (review
@@ -1728,22 +1735,20 @@ fn rollback_keyring_write<S: CredentialStore>(
     match previous {
         // A previous secret existed and the failed write destroyed it: put
         // it back — unless a peer moved the reference meanwhile.
-        Some(Ok(Some(old))) if !peer_moved => {
-            let _ = store.set(reference, old.as_str());
-        }
-        Some(Ok(Some(_))) => {}
+        Some(Ok(Some(old))) if !peer_moved => store
+            .set(reference, old.as_str())
+            .map_err(|e| e.user_message()),
+        Some(Ok(Some(_))) => Ok(()),
         // Nothing was there before: remove what was just stored — unless a
         // peer re-pointed/rewrote the reference meanwhile (deleting would
         // destroy the peer's secret).
-        Some(Ok(None)) if !peer_moved => {
-            let _ = store.delete(reference);
-        }
-        Some(Ok(None)) => {}
+        Some(Ok(None)) if !peer_moved => store.delete(reference).map_err(|e| e.user_message()),
+        Some(Ok(None)) => Ok(()),
         // Pre-transaction state unknown (keychain read failed): leave it
         // alone rather than delete a secret prefs may still reference.
-        Some(Err(_)) => {}
+        Some(Err(_)) => Ok(()),
         // No write happened (nothing to store), so no rollback.
-        None => {}
+        None => Ok(()),
     }
 }
 
@@ -1982,17 +1987,27 @@ fn edit<S: CredentialStore>(
             // the error leaves the critical section — a restore executed
             // after the locks released would race a concurrent writer that
             // committed a newer secret for the same reference (the same
-            // delayed-restore witness the GUI lane pins).
-            prefs.upsert_model(updated).inspect_err(|_| {
-                if let Some((reference, previous)) = written.borrow_mut().take() {
-                    rollback_keyring_write(
+            // delayed-restore witness the GUI lane pins). A restore that
+            // ITSELF fails is appended to the save error, never swallowed
+            // (review round-5): a silently failed restore leaves the keyring
+            // holding the failed save's secret while prefs references the
+            // previous one.
+            let upsert_result = prefs.upsert_model(updated);
+            if let Err(upsert_error) = upsert_result {
+                if let Some((reference, previous)) = written.borrow_mut().take()
+                    && let Err(restore_error) = rollback_keyring_write(
                         store,
                         &reference,
                         rollback_replacement.clone(),
                         Some(Ok(previous)),
-                    );
+                    )
+                {
+                    return Err(format!(
+                        "{upsert_error}; restoring the previous credential also failed: {restore_error}"
+                    ));
                 }
-            })?;
+                return Err(upsert_error);
+            }
             if set_active {
                 prefs.advanced.active_model_id = Some(id.to_owned());
             }
@@ -5479,16 +5494,23 @@ fn search_set<S: CredentialStore>(
             // outlives the prefs record (same standard as models add). An
             // overwrite restores the previous secret; a fresh store deletes.
             // (`stored` is storage-normalized exactly like the write above;
-            // `previous_secret` is None when nothing was stored.)
-            if let Some(reference) = stored_reference.as_ref() {
-                rollback_keyring_write(
+            // `previous_secret` is None when nothing was stored.) A restore
+            // that ITSELF fails is appended to the save error, never
+            // swallowed (review round-5) — same combined shape as the
+            // commit-failure recovery hooks.
+            if let Some(reference) = stored_reference.as_ref()
+                && let Err(restore_error) = rollback_keyring_write(
                     store,
                     reference,
                     stored
                         .as_ref()
                         .map(|key| secret_for_storage(key).to_owned()),
                     previous_secret.map(|previous| previous.map_err(|_| ())),
-                );
+                )
+            {
+                return Err(prefs_error(format!(
+                    "{error}; restoring the previous credential also failed: {restore_error}"
+                )));
             }
             return Err(prefs_error(error));
         }
@@ -13148,6 +13170,52 @@ mod tests {
             store.entries(),
             vec!["sk-peer".to_owned()],
             "the restore must put back what the backend actually held, not this process's stale cache"
+        );
+    }
+
+    /// A restore that ITSELF fails must be REPORTED, not swallowed (review
+    /// round-5): `rollback_keyring_write`'s `let _ =` used to discard the
+    /// restore failure, so the user saw only the commit error while the
+    /// keyring kept the failed save's secret and prefs referenced the old
+    /// one. Staged on the Absent arm: the Metaso reference is verified
+    /// absent, the save's write succeeds, the commit fails (read-only data
+    /// dir), and the rollback's delete then fails (`failing_deletes`) — the
+    /// combined error must name the restore failure next to the save error.
+    #[cfg(unix)]
+    #[test]
+    fn search_set_rollback_failure_is_surfaced_next_to_the_save_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("search-restore-failure-surfaced");
+        let store = RecordingStore::failing_deletes();
+        // A seed record first: it creates settings.json and the lock file
+        // the read-only staging below depends on (a fresh home cannot create
+        // the lock, and the transaction would fail before the keyring write
+        // — the same setup shape the peer-guard tests use). The Metaso
+        // reference itself stays ABSENT, so the rollback is the delete arm.
+        let _seed = add_model(
+            &store,
+            "Seed",
+            "SeedModel",
+            "https://seed.example.com",
+            None,
+        );
+        let _key = TempEnv::set("METASO_API_KEY", "sk-new");
+
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let result = search_set_key(&store, Some("METASO_API_KEY"), false);
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            error
+                .to_string()
+                .contains("restoring the previous credential also failed"),
+            "the rollback's failed delete must be REPORTED with the save error (the pre-fix path swallowed it): {error}"
         );
     }
 
