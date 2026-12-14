@@ -4050,10 +4050,12 @@ mod tests {
         prefs.advanced.saved_models.clear();
         let mut local_demo = saved_record("local-demo", "demo", "https://registry.test/v1");
         local_demo.preset = ModelPreset::LocalVllm;
-        let _ = prefs.upsert_model(local_demo);
+        prefs.upsert_model(local_demo).expect("local demo persists");
         let mut custom_demo = saved_record("custom-demo", "Demo", "https://registry.test/v1");
         custom_demo.preset = ModelPreset::OpenaiCompatible;
-        let _ = prefs.upsert_model(custom_demo);
+        prefs
+            .upsert_model(custom_demo)
+            .expect("custom case variant stays distinct");
 
         // The lane switch (custom Demo → local Demo, id unchanged) lands on
         // the Local demo slot — a NEW conflict the old identity did not
@@ -4072,11 +4074,28 @@ mod tests {
         // proceeds (the conflict relation to the twin is identical).
         let mut local_twin = saved_record("local-twin", "demo2", "https://registry.test/v1");
         local_twin.preset = ModelPreset::LocalVllm;
-        let _ = prefs.upsert_model(local_twin);
+        prefs.upsert_model(local_twin).expect("first twin persists");
+        // A legacy pair that already exists on disk. The admission check
+        // refuses to CREATE it — that is the contract — so the second half
+        // has to be planted directly. The previous `let _ = upsert_model(..)`
+        // swallowed that Err, so no twin existed and the identity-preserving
+        // assertion below was vacuous: it passed against a single record.
         let mut twin_b = saved_record("twin-b", "demo2", "https://registry.test/v1");
         twin_b.preset = ModelPreset::LocalVllm;
         twin_b.alias = Some("twin alias".into());
-        let _ = prefs.upsert_model(twin_b);
+        assert!(
+            prefs.upsert_model(twin_b.clone()).is_err(),
+            "the admission check refuses to create a second row for one identity"
+        );
+        prefs.advanced.saved_models.push(twin_b);
+        let planted_twin = prefs
+            .model_by_id("twin-b")
+            .expect("planted twin present")
+            .clone();
+        assert!(
+            prefs.identity_occupied("local-twin", &planted_twin),
+            "the planted pair really is a duplicate pair, so the edit below is under test"
+        );
         let old_twin = prefs.model_by_id("local-twin").expect("twin present");
         let mut renamed = old_twin.clone();
         renamed.name = "renamed twin".into();
