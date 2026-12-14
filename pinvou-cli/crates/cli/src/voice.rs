@@ -20,10 +20,11 @@
 //! - both engine lanes' wait budgets default to 300 s ("long recordings can
 //!   take minutes", voice_asr.rs): the native lane mirrors the app's
 //!   `features::voice::voice_asr::transcribe` GUI parity, and the external-CLI
-//!   protocol lane — which the app's `run_local_asr_cli` still scopes at
-//!   60 s — is deliberately raised to the same 300 s here so a legitimate
-//!   long-recording transcription cannot die as a spurious `asr_timeout`
-//!   on either lane; both honor the same `PINVOU3_ASR_TIMEOUT_SECS` /
+//!   protocol lane shares the contract's
+//!   `VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS` with the app's `run_local_asr_cli`
+//!   so a legitimate long-recording transcription cannot die as a spurious
+//!   `asr_timeout` on either surface; both honor the same
+//!   `PINVOU3_ASR_TIMEOUT_SECS` /
 //!   `PINVOU3_DEEPSPEECH2_TIMEOUT_SECS` override (round-50 review: the
 //!   native lane previously borrowed the external lane's 60 s default
 //!   without disclosure).
@@ -98,8 +99,8 @@ use std::time::{Duration, Instant};
 use crate::support::{family_lock, file_is_sha256, render, success};
 use crate::{CliError, CliOutcome, OutputMode};
 use pinvou3_lib::features::voice::contract::{
-    asr_dir, asr_download_max_bytes, current_model_spec, engine_binary_name,
-    kimi_supports_disabled_thinking, sanitize_voice_postprocess_output,
+    VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS, asr_dir, asr_download_max_bytes, current_model_spec,
+    engine_binary_name, kimi_supports_disabled_thinking, sanitize_voice_postprocess_output,
     truncate_voice_postprocess_input, voice_postprocess_input_clipped,
     voice_postprocess_max_tokens, voice_postprocess_prompt, voice_postprocess_retry_prompt,
     voice_postprocess_timeout, voice_postprocess_user_content,
@@ -1607,13 +1608,14 @@ fn asr_timeout_env_override_secs() -> Option<u64> {
         .filter(|secs| *secs > 0)
 }
 
-/// External-CLI protocol lane's wait budget. The module header scopes this
-/// lane as a mirror of the app's `run_local_asr_cli` (60 s under the same
-/// env override), but a wedged 60 s cut turns a legitimate long-recording
-/// transcription into a spurious `asr_timeout` — the same failure the
-/// native lane's round-50 raise fixed — so this lane aligns with the native
-/// engine budget instead. The env override still wins.
-const EXTERNAL_CLI_TIMEOUT_SECS: u64 = NATIVE_ENGINE_TIMEOUT_SECS;
+/// External-CLI protocol lane's wait budget, shared with the app: this lane
+/// and the app's `run_local_asr_cli` drive the same
+/// `asr --model --lang --input` protocol, so both default to the contract's
+/// [`VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS`] — a 60 s cut turns a legitimate
+/// long-recording transcription into a spurious `asr_timeout` on whichever
+/// surface still carries it (the same failure the native lane's round-50
+/// raise fixed). The env override still wins.
+const EXTERNAL_CLI_TIMEOUT_SECS: u64 = VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS;
 
 fn asr_timeout_secs() -> u64 {
     asr_timeout_env_override_secs().unwrap_or(EXTERNAL_CLI_TIMEOUT_SECS)
@@ -3064,6 +3066,31 @@ content-length: {}\r\n\r\n{}",
             );
             assert_eq!(asr_timeout_secs(), 300);
         }
+    }
+
+    /// The external-CLI lane's budget must DERIVE from the shared contract
+    /// constant, not restate a value. A `= NATIVE_ENGINE_TIMEOUT_SECS` (or
+    /// any same-value literal) revert compiles, passes every value pin, and
+    /// silently severs GUI/CLI parity the next time the contract moves — a
+    /// value assert cannot see it (both spellings are 300), so the
+    /// derivation itself is pinned at the source level. The check is
+    /// line-anchored (`contains` over the whole file would find its own
+    /// needle literal inside this test and can never fail), and the
+    /// constant must stay on one line for it to read (rustfmt keeps a
+    /// 59-char const unwrapped).
+    #[test]
+    fn external_cli_budget_derives_from_the_shared_contract_constant() {
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/voice.rs"));
+        let line = source
+            .lines()
+            .find(|l| l.starts_with("const EXTERNAL_CLI_TIMEOUT_SECS:"))
+            .expect("the external-CLI lane's wait-budget constant must exist");
+        assert!(
+            line.trim_end()
+                .ends_with("= VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS;"),
+            "the external-CLI lane's wait budget must derive from the shared \
+             contract constant, not from a same-value restate: {line}",
+        );
     }
 
     /// The band arithmetic must be the app twin's exact formula
