@@ -586,7 +586,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // custom `llama3:latest` at the same Ollama endpoint slipped past the
         // committed book and dispatched a save the backend then refuses. Each
         // key carries its own floor/seq bookkeeping; the exact companion below
-        // stays for the cross-channel retirement lookups.
+        // stays for the cross-channel retirement lookups. (ROUND-6 REVIEW
+        // wording fix: with the three-channel order the destructured second
+        // element is the `L:` key for local records but the `O:` key for
+        // custom records at Ollama endpoints — "exact companion" names its
+        // ROLE in `committedExact`, not a fixed channel.)
         const bookedKeys = [...keys];
         const [primary, exactKey] = bookedKeys;
         for (const bookedKey of bookedKeys) {
@@ -3769,6 +3773,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // modal 内的 effect 随弹窗实例死亡;旧批次的闭包正是旧实例,新弹窗
       // 在其等待期间落库的身份只有这一层能同时记账与出簿。Set 突变,
       // 无 setState——本组件渲染链实测脆弱(不做 setState-in-effect)。
+      // (ROUND-6 REVIEW 更正:该约束已按 effect 放宽——下方镜像 effect 的
+      // 刷新尾部 setJustSavedVersion 现在刻意不带 disable 直接调用
+      // setState,见那处的注释;此处保留的仅是这个较旧代码块自身的约定。)
       // While the models-list read is failed (the shared loadModels catch
       // sets bs.modelsListLoadFailed and empties the list) the empty list
       // is NOT an authoritative result: freeze the last successfully read

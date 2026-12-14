@@ -2114,7 +2114,7 @@ function isOpenaiReasoningFamilyModel(model) {
     || isOpenaiCodexModel(lower);
 }
 
-// Mirrors the model-id prefix half of bridge.rs `openai_responses_wire_model`:
+// Mirrors the model-id prefix half of `prefs::model::openai_responses_wire_model` (src-tauri/src/platform/prefs/model.rs):
 // GPT models for which the Responses API supports function calling under
 // OpenAI's official wording (Pinvou catalog ∩ Responses support, verified
 // 2026-09-29 against the per-model pages). A hit switches to the Responses
