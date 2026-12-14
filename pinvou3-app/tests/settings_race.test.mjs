@@ -596,3 +596,53 @@ this.result = { partial: runBatch('failBeta'), dual: runBatch('failBetaAndGamma'
   assert.equal(allOk.addResults[0].text, 'all-3', 'positive control: the full count is reported');
   assert.equal(allOk.pickerCloses, 1, 'positive control: the picker closes on full success');
 });
+
+test('add-all planner: committedExact joins the snapshot, so a committedExact-only hit is not advertised addable (round-5)', () => {
+  // The confirm dialog's count is built from the batchSavedKeys snapshot;
+  // the committedExact join (the exact-channel companion of `committed`) is
+  // the one snapshot input with no executing test before this pin — only a
+  // smoke source regex watched it. The shipped snapshot block is extracted
+  // and driven against the shipped key functions: a row whose keys sit in
+  // the committedExact book must not read back as addable, or Add All
+  // advertises a row the executor then skips.
+  const start = settingsViewSource.indexOf('const batchSavedKeys = new Set(endpointGenuineSavedKeys);');
+  assert.ok(start > 0, 'the planner snapshot must still start at batchSavedKeys');
+  const endMarker = 'if (addable.length === 0) return;';
+  const end = settingsViewSource.indexOf(endMarker, start);
+  assert.ok(end > start, 'the planner snapshot must stay extractable');
+  const slice = settingsViewSource.slice(start, end);
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const endpointGenuineSavedKeys = new Set();
+const pendingSavedKeys = new Set();
+const baseUrl = 'http://127.0.0.1:8000/v1';
+const endpointMode = '';
+const vendor = '';
+const preset = 'local_vllm';
+const endpointListing = { models: [{ id: 'fresh' }, { id: 'demo' }] };
+function runPlanner(withCommittedExactHit) {
+  const registry = makeRegistry();
+  if (withCommittedExactHit) {
+    const keys = modelDuplicationKeys('demo', baseUrl, draftEffectiveRoute(endpointMode, preset, 'demo', baseUrl, vendor), preset);
+    for (const key of keys) registry.committedExact.add(key);
+  }
+  const inFlightModelCreates = registry;
+  ${slice}
+  return addable.map((row) => row.id);
+}
+this.result = {
+  joined: runPlanner(true),
+  bare: runPlanner(false),
+};
+`);
+  assert.deepEqual(
+    [...result.joined],
+    ['fresh'],
+    'a row whose keys sit in the committedExact book must not be advertised addable by the confirm dialog',
+  );
+  assert.deepEqual(
+    [...result.bare],
+    ['fresh', 'demo'],
+    'positive control: without the committedExact hit both rows stay addable',
+  );
+});
