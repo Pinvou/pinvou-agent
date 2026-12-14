@@ -306,6 +306,55 @@ class OutputLockTests(unittest.TestCase):
             finally:
                 suite.fcntl = real_fcntl
 
+    def test_no_fcntl_release_closes_before_unlink_windows_order(self):
+        # round-101 评审 J P2：Windows 无法 unlink 处于打开状态的文件
+        # （WinError32 共享冲突）——release 必须先 close 旧 fd 再 unlink
+        # 锁文件；unlink-before-close 的旧序在原生 Windows 上留下 run.lock，
+        # 顺序的下一次运行被自锁拒绝。Unix 无法直接复现 WinError32，这里
+        # 以描述符生命周期锁钉顺序：unlink 执行时持有 fd 必须已经关闭
+        # （close 事件先于 unlink 事件，且关闭的就是登记的那个 fd）。
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            output.mkdir()
+            real_fcntl = suite.fcntl
+            real_unlink = os.unlink
+            real_close = os.close
+            order: list[tuple[str, int]] = []
+
+            def tracking_close(fd):
+                real_close(fd)
+                order.append(("close", fd))
+
+            def tracking_unlink(path):
+                order.append(("unlink", -1))
+                real_unlink(path)
+
+            suite.fcntl = None
+            try:
+                lock = suite.acquire_output_lock(output)
+                held_fd = suite._HELD_LOCKS[lock]
+                with unittest.mock.patch("os.close", tracking_close), \
+                        unittest.mock.patch("os.unlink", tracking_unlink):
+                    suite.release_output_lock(lock)
+            finally:
+                suite.fcntl = real_fcntl
+
+            close_index = next(
+                (i for i, (kind, fd) in enumerate(order) if kind == "close" and fd == held_fd),
+                None,
+            )
+            unlink_index = next(
+                (i for i, (kind, _) in enumerate(order) if kind == "unlink"),
+                None,
+            )
+            self.assertIsNotNone(close_index, "the held descriptor must be closed")
+            self.assertIsNotNone(unlink_index, "the owned lock must still be removed")
+            self.assertLess(
+                close_index,
+                unlink_index,
+                "close must precede unlink: Windows refuses to unlink an open file",
+            )
+
     def test_live_holder_with_stale_signature_is_never_stolen_from(self):
         # round-4 评审双持根窗口：签名探活把存活持有者误判为死时，unlink
         # 接管会删掉对方的锁并与之双持（确定性复现过）。flock 在内核仲裁：

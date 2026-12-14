@@ -789,9 +789,14 @@ def rust_root_macro_alias_risk(text: str) -> int:
 
     An uninvoked macro_rules definition is inert; its body must not be parsed
     as real root items. Without expansion, any top-level invocation is unknown.
+    Macros invoked INSIDE an attribute (`#![doc = concat!(...)]`,
+    `#[cfg_attr(...)]`, ...) are attribute payloads, not root items: crate
+    documentation routinely builds its text with such calls, and counting
+    them rejected documentation-only contributions as architecture debt.
     """
     tokens = rust_syntax_tokens(text)
     depths = rust_brace_depths(tokens)
+    excluded = attribute_payload_token_indexes(tokens)
     return sum(
         depths[index] == 0
         and token != "macro_rules"
@@ -799,7 +804,45 @@ def rust_root_macro_alias_risk(text: str) -> int:
         and tokens[index + 1 : index + 2] == ("!",)
         and tokens[index + 2 : index + 3] in {("(",), ("[",), ("{",)}
         for index, token in enumerate(tokens)
+        if index not in excluded
     )
+
+
+def attribute_payload_token_indexes(tokens: tuple[str, ...]) -> set[int]:
+    """Indexes of the tokens that live inside a `#[...]` / `#![...]` group.
+
+    An attribute opens as `#` (optionally `#` `!`) directly followed by `[`,
+    and closes at the matching `]`. String contents never produce tokens, so
+    the bracket matching sees only real expression brackets.
+    """
+    excluded: set[int] = set()
+    index = 0
+    total = len(tokens)
+    while index < total:
+        if (
+            tokens[index] == "["
+            and index >= 1
+            and (
+                tokens[index - 1] == "#"
+                or (index >= 2 and tokens[index - 1] == "!" and tokens[index - 2] == "#")
+            )
+        ):
+            depth = 0
+            cursor = index
+            while cursor < total:
+                if tokens[cursor] == "[":
+                    depth += 1
+                elif tokens[cursor] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                cursor += 1
+            for inner in range(index, min(cursor + 1, total)):
+                excluded.add(inner)
+            index = cursor + 1
+            continue
+        index += 1
+    return excluded
 
 
 def frontend_import_target(specifier: str, source: Path, src_root: Path) -> Path | None:

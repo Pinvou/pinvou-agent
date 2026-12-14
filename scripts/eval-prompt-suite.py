@@ -183,16 +183,24 @@ def release_output_lock(lock):
         return
     try:
         if fcntl is None:
+            # Windows 无法 unlink 处于打开状态的文件（WinError32，共享冲突）：
+            # 先取 inode 对照、关 fd、再移除锁文件——close 必须先于 unlink，
+            # 否则顺序的下一次运行会被残留锁拒绝（round-7 评审 J P2）。
             try:
                 same = os.stat(lock).st_ino == os.fstat(fd).st_ino
             except OSError:
                 same = False
+            os.close(fd)
+            fd = None
             if same:
                 os.unlink(lock)
         else:
             fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+            fd = None
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def run_trusted(argv, **kwargs):

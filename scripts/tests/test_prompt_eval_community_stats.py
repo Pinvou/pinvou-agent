@@ -311,6 +311,37 @@ class PlanCompletenessTests(PlanFixturesMixin, unittest.TestCase):
     判别形态：对账缺席时，中断夹具在通用入口 exit 0 且无 completeness
     字段、空回执夹具在社区入口 exit 0、异场景集夹具被并集核对拒绝。"""
 
+    def test_interrupted_pair_without_declared_variant_is_not_complete(self):
+        # round-101 评审 zhuowp P2：社区驱动布局（manifest 不声明 variant）
+        # 是 baseline/candidate 的 paired run——期望变体必须取自计划
+        # （PAIRED_VARIANTS），而不是在场回执。中断发生在 baseline 完成
+        # 之后时 rows 里没有 candidate 的任何行，从回执推导会把 expected
+        # 静默缩水成 baseline 单侧，completeness 误报 complete。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # 只有 baseline 侧的两条完整回执；candidate 从未启动。
+            rows = []
+            for rep in range(2):
+                rows.append(self.suite_row(scenario="consult", repetition=rep,
+                                           variant="baseline"))
+            manifest = {"binary_sha256": "x", "suite_sha256": "y",
+                        "model_ids": ["profile-a"], "grader_revision": "r" * 64,
+                        "scenarios": ["consult"], "repetitions": 2,
+                        "run_id": self.RUN}
+            self.write_run(root, manifest, rows)
+
+            gaps = stats.input_plan_gaps(root / "results.jsonl", rows)
+            self.assertFalse(
+                gaps["complete"],
+                "a pair missing its whole candidate side must not report complete",
+            )
+            missing_variants = {item[0] for item in gaps["missing"]}
+            self.assertIn("candidate", missing_variants,
+                          "the absent candidate side must be named as missing")
+            self.assertNotIn("baseline", missing_variants,
+                             "the completed baseline side must not be flagged missing")
+
+
     def test_input_plan_gaps_classify_missing_partial_unplanned_and_run_mismatch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

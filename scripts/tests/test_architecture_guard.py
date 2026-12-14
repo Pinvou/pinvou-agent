@@ -1344,6 +1344,43 @@ class ArchitectureGuardUnitTests(unittest.TestCase):
                 ],
             )
 
+    def test_root_macro_scan_ignores_attribute_payload_macros(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            rust_root = root / "pinvou3-app/src-tauri/src"
+            lib = rust_root / "lib.rs"
+            app = rust_root / "app/mod.rs"
+            feature = rust_root / "features/alpha/mod.rs"
+            for path in (lib, app, feature):
+                path.parent.mkdir(parents=True, exist_ok=True)
+            app.write_text("pub mod commands;\n", encoding="utf-8")
+            feature.write_text("fn run() { crate::host::commands::run(); }\n", encoding="utf-8")
+            lib.write_text(
+                '#[path = "app/mod.rs"] mod host;\n'
+                '#![doc = concat!("crate documentation ", env!("CARGO_PKG_NAME"))]\n'
+                '#[cfg_attr(feature = "extra", doc = include_str!("../docs/extra.md"))]\n'
+                'fn run() {}\n',
+                encoding="utf-8",
+            )
+            rules, cycles = self.guard.scan_rust(root)
+            self.assertFalse(
+                rules["rust_crate_root_alias_ambiguous"],
+                "macros inside attribute payloads are documentation, not root items",
+            )
+            self.assertFalse(cycles)
+
+            # A real root invocation is still counted: the same file with an
+            # actual item-position macro call reports the risk.
+            lib.write_text(
+                lib.read_text(encoding="utf-8") + "shadow!();\n",
+                encoding="utf-8",
+            )
+            rules, _ = self.guard.scan_rust(root)
+            self.assertTrue(
+                rules["rust_crate_root_alias_ambiguous"],
+                "an item-position macro invocation must stay flagged"
+            )
+
     def test_rust_lexer_keeps_character_and_raw_literal_delimiters_out_of_items(self):
         tokens = self.guard.rust_syntax_tokens(
             "const OPEN: char = '{'; const CLOSE: u8 = b'}'; "

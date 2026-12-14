@@ -169,7 +169,16 @@ def input_plan_gaps(path, rows, turn_counts=None):
     if not scenarios or not model_ids:
         return None
     declared = manifest.get("variant")
-    variants = [declared] if declared else sorted({row["variant"] for row in rows}) or [None]
+    if declared:
+        variants = [declared]
+    else:
+        # 社区驱动布局是 paired run：计划本身就声明 baseline/candidate 两侧
+        # （PAIRED_VARIANTS）。期望变体必须取自计划而不是在场回执——候选侧
+        # 完全缺席（中断发生在 baseline 完成之后）时 rows 里没有它的行，从
+        # 回执推导会让 expected 静默缩水成 baseline 单侧，completeness 把
+        # 只完成一半的配对误报成 complete（round-101 评审 zhuowp P2）。并集
+        # 保留在场自定义变体的原有对账。
+        variants = sorted(set(PAIRED_VARIANTS) | {row["variant"] for row in rows}) or [None]
     expected = {(variant, model, repetition, scenario)
                 for variant in variants
                 for model in model_ids
