@@ -12398,14 +12398,24 @@ mod tests {
             error.message
         );
         let operations = store.operations();
+        let set_index = operations
+            .iter()
+            .position(|op| op.starts_with("set:"))
+            .expect(
+                "the fixture must store the secret BEFORE the commit fails, \
+                 or the rollback below is never exercised",
+            );
+        // The delete must come AFTER the set it undoes: index order pins
+        // the documented store → commit-failure → recovery-hook sequence,
+        // not merely two unrelated operations somewhere in the log.
+        let delete_index = operations
+            .iter()
+            .position(|op| op.starts_with("delete:"))
+            .expect("the failed commit must delete the secret this call wrote");
         assert!(
-            operations.iter().any(|op| op.starts_with("set:")),
-            "the fixture must store the secret BEFORE the commit fails, or the \
-             rollback below is never exercised: {operations:?}"
-        );
-        assert!(
-            operations.iter().any(|op| op.starts_with("delete:")),
-            "the failed commit must delete the secret this call wrote: {operations:?}"
+            set_index < delete_index,
+            "the rollback delete must run after the store write it undoes: \
+             {operations:?}"
         );
         assert!(
             store.entries().is_empty(),
