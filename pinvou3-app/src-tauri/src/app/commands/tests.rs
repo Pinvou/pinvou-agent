@@ -2993,6 +2993,35 @@ fn keyless_add_to_an_occupied_identity_is_refused() {
     });
 }
 
+// ---- refusal token end to end (review follow-up) ----
+
+#[test]
+fn refused_save_carries_the_refusal_token_end_to_end() {
+    crate::platform::test_support::with_temp_home("save-add-refusal-token", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-a", true)]);
+        let model = model_deletion_test_model("m-fresh", false);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a keyless add onto an occupied identity must be refused");
+
+        // The classification -> token -> sanitize chain, exercised through the
+        // REAL save path: deleting the closure's refusal.set, the command
+        // layer's with_refusal_tag call, or the classification itself turns
+        // this prefix red — the Rust unit pin on with_refusal_tag alone
+        // cannot catch that. The frontend maps this exact spelling to the
+        // localized modelSaveRefusals copy.
+        assert!(
+            error.starts_with("save_model: [refusal:duplicate_identity] "),
+            "the refusal token must prefix the sanitized command error: {error}"
+        );
+        assert!(
+            error.contains("already exists"),
+            "the English body stays byte-identical after the token: {error}"
+        );
+    });
+}
+
 #[test]
 fn keyed_add_to_an_occupied_identity_conflicts_before_credentials() {
     crate::platform::test_support::with_temp_home("save-add-keyed-conflict", || {
