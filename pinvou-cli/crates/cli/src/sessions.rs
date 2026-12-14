@@ -725,9 +725,32 @@ fn set_pinned(id: &str, pinned: bool, output: OutputMode) -> Result<CliOutcome, 
     // command: the pin write above is already durable.
     if !pinned {
         store.reconcile_retention_with_fresh_metadata("sessions unpin");
+        // The reconciliation can evict the freshly unpinned session itself
+        // (at the cap it is the oldest counted record again the moment the
+        // pin clears). Report the actual outcome instead of a bare success:
+        // the record may no longer exist to inspect or restore.
+        let mut value = serde_json::json!({ "id": id, "action": action });
+        if record_is_gone(&store, id) {
+            value["retention_evicted"] = serde_json::json!(true);
+        }
+        return Ok(success(render(output, format!("{action} {id}"), &value)));
     }
     let value = serde_json::json!({ "id": id, "action": action });
     Ok(success(render(output, format!("{action} {id}"), &value)))
+}
+
+/// True when the session record for `id` is no longer on disk — the shape a
+/// retention eviction leaves behind. A read failure counts as present: an
+/// unreadable record is not proof of an eviction, and claiming one on a
+/// fault would misreport.
+fn record_is_gone(store: &SessionStore, id: &str) -> bool {
+    let _ = store;
+    let path = pinvou3_lib::platform::paths::sessions_root().join(format!("{id}.json"));
+    match std::fs::metadata(&path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
 }
 
 fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, CliError> {
@@ -826,10 +849,17 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
         // Reconcile the shared on-disk budget before returning, on fresh
         // metadata (see `set_pinned` for the cache rationale). A sweep fault
         // is reported to stderr and must not fail the command: both durable
-        // writes above have already landed.
+        // writes above have already landed. That reconciliation can evict
+        // the just-archived session itself (at the cap it is the oldest
+        // counted record the moment its pin clears), so the outcome states
+        // it — an `archived` report over a record that no longer exists to
+        // list or restore would be a lie by omission.
         store.reconcile_retention_with_fresh_metadata("sessions archive");
     }
-    let value = serde_json::json!({ "id": id, "action": action });
+    let mut value = serde_json::json!({ "id": id, "action": action });
+    if hidden && record_is_gone(&store, id) {
+        value["retention_evicted"] = serde_json::json!(true);
+    }
     Ok(success(render(output, format!("{action} {id}"), &value)))
 }
 

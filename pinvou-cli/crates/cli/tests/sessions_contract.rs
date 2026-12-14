@@ -1811,7 +1811,11 @@ fn archive_reconciles_the_shared_history_before_the_command_returns() {
 #[test]
 fn a_failed_archive_still_reconciles_a_committed_pin_removal() {
     let _env_guard = env_lock();
-    let home = HomeGuard::new("sessions", "archive-failed-reconcile", Isolation::ProductHome);
+    let home = HomeGuard::new(
+        "sessions",
+        "archive-failed-reconcile",
+        Isolation::ProductHome,
+    );
 
     // Fill the chat budget to exactly its cap with unpinned filler records.
     let filler = SessionStore::boot().expect("boot the filler store");
@@ -1867,9 +1871,80 @@ fn a_failed_archive_still_reconciles_a_committed_pin_removal() {
         "a failed archive must not delete the protagonist record"
     );
     let listed = run_json(&["pinvou", "sessions", "list"]);
+    let visible: Vec<&serde_json::Value> = listed["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .filter(|row| row["id"] == serde_json::json!(protagonist))
+        .collect();
     assert_eq!(
-        listed["sessions"][0]["id"], protagonist,
+        visible.len(),
+        1,
         "the failed archive left the session visible (hidden persist failed)"
+    );
+}
+
+/// Archiving the OLDEST pinned session at the cap must report the outcome
+/// truthfully: the archive's own reconciliation sorts the counted history
+/// and can evict the just-archived session itself (it is the oldest counted
+/// record the moment its pin clears). The command used to report a bare
+/// `archived` over a record that no longer existed to list or restore; the
+/// outcome now carries `retention_evicted: true` and the record is indeed
+/// gone. The other counted records are untouched (exactly the protagonist
+/// takes the reduction).
+#[test]
+fn archiving_the_oldest_pinned_session_at_the_cap_reports_its_eviction() {
+    let _env_guard = env_lock();
+    let home = HomeGuard::new("sessions", "archive-oldest-evicted", Isolation::ProductHome);
+
+    // The protagonist: created FIRST, so it is the oldest record.
+    let protagonist = create_session_fixture();
+    seed_transcript(&protagonist, "hello", "hi there");
+    // Make the protagonist deterministically the oldest record: the fixture
+    // creations below land inside one clock tick, and without this stamp the
+    // eviction would pick its victim from that tie group at random.
+    mutate_session_record(&protagonist, |value| {
+        value["metadata"]["created_at"] = serde_json::json!("2020-01-01T00:00:00Z");
+        value["metadata"]["updated_at"] = serde_json::json!("2020-01-01T00:00:00Z");
+    });
+    let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+
+    // 500 unpinned filler records bring the counted history to exactly the
+    // cap (500); the pinned protagonist is exempt from the count.
+    let filler = SessionStore::boot().expect("boot the filler store");
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = filler
+            .create_new("test-model".to_owned(), None, std::env::temp_dir())
+            .expect("create filler record");
+        filler_ids.push(session.metadata.id);
+    }
+    drop(filler);
+
+    // Archive the oldest pinned session at the cap: its pin clears, it
+    // re-enters the counted population (501 > cap), and the archive's own
+    // fresh-metadata reconciliation evicts it as the oldest counted record.
+    let value = run_json(&["pinvou", "sessions", "archive", &protagonist]);
+    assert_eq!(value["action"], "archived");
+    assert_eq!(
+        value["retention_evicted"], true,
+        "the outcome must state that retention removed the archived session"
+    );
+    assert!(
+        !home.session_record(&protagonist).exists(),
+        "the evicted protagonist record must actually be gone"
+    );
+
+    // Exactly the protagonist took the reduction: every filler record
+    // survives, and the durable pin registry no longer holds the id.
+    let survivors = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+    assert_eq!(
+        survivors, 500,
+        "the fillers must be untouched: the protagonist itself took the eviction"
     );
 }
 
