@@ -1608,7 +1608,11 @@ fn add<S: CredentialStore>(
                 // BACKEND (`get_authoritative`): the plain `get` is served
                 // from the process VALUE_CACHE this transaction's `set`
                 // just populated, so a cached comparison can never detect
-                // the peer.
+                // the peer. Residual (the same unclosable sub-window
+                // `rollback_keyring_write`'s doc discloses): a NON-flock
+                // writer can still commit between this read and the
+                // restoring delete — the settings flock serializes only
+                // app writers.
                 let current = store.get_authoritative(&reference).map_err(|error| {
                     format!("verifying the failed save's credential failed: {error}")
                 })?;
@@ -11193,11 +11197,9 @@ mod tests {
         /// `value` — another process committing a newer secret for the same
         /// reference while THIS process's cache keeps answering its own
         /// write.
-        // Every caller sits in a #[cfg(unix)] test (the commit-failure
-        // staging needs a read-only data dir); without this gate the helper
-        // is dead code on the Windows all-targets leg and would fail the
-        // planned [lints] deny gate.
-        #[cfg(unix)]
+        // NOT #[cfg(unix)]-gated: the armed-peer cache-boundary contract
+        // test below calls it on every target (the helper touches no unix
+        // API; only the commit-failure STAGING is unix-only).
         fn arm_peer_commit_after_set(&self, reference: &CredentialReference, value: &str) {
             *self
                 .peer_after_set
@@ -11283,7 +11285,13 @@ mod tests {
     impl CredentialStore for RecordingStore {
         /// Authoritative read: the SHARED backend, bypassing (and then
         /// refreshing) this process's cache — the lane the transactional
-        /// capture and the peer guards must use.
+        /// capture and the peer guards must use. Fidelity note: production
+        /// `SystemCredentialStore::get_authoritative` SKIPS the cache
+        /// write-back when a bypass read answers `Ok(None)` while the OS
+        /// keyring is unreachable (the preserve rule); this double always
+        /// refreshes. No current pin enters that state, and the
+        /// cache-boundary contract test below keeps the leak direction
+        /// observable.
         fn get_authoritative(
             &self,
             reference: &CredentialReference,
@@ -12295,6 +12303,41 @@ mod tests {
             store.operations().iter().all(|op| !op.starts_with("set:")),
             "the refusal must precede any credential effect: {:?}",
             store.operations()
+        );
+    }
+
+    /// The armed peer write must land in the SHARED backend only — the same
+    /// contract the GUI double pins
+    /// (`armed_peer_write_stays_out_of_the_process_cache`). If the CLI
+    /// double's `set` ever leaked the armed value into the process cache,
+    /// all three peer-guard pins would silently stop discriminating a plain
+    /// `get` from `get_authoritative` while staying green. Runs on every
+    /// target (no unix staging involved).
+    #[test]
+    fn armed_peer_write_stays_out_of_the_process_cache() {
+        let store = RecordingStore::new();
+        let reference = CredentialReference::for_model("m-r");
+        store.arm_peer_commit_after_set(&reference, "sk-peer");
+        store.set(&reference, "sk-new").expect("own write lands");
+        // Before any authoritative read could refresh the cache: the shared
+        // backend already holds the peer's value, while this process's cache
+        // must still answer its own write.
+        let key = (reference.service.clone(), reference.account.clone());
+        assert_eq!(
+            store
+                .cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+                .cloned()
+                .flatten(),
+            Some("sk-new".to_owned()),
+            "the armed peer commit must not touch the process cache"
+        );
+        assert_eq!(
+            store.get_authoritative(&reference).expect("backend read"),
+            Some("sk-peer".to_owned()),
+            "the backend must hold the peer's committed value"
         );
     }
 
