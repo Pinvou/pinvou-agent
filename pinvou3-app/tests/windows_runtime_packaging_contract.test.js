@@ -1401,7 +1401,7 @@ assert.match(
 // are built from. Pin its body, not just its presence, so voiding one
 // comparison leg (e.g. comparing the lock against a constant instead of the
 // requested commit) is caught rather than silently green.
-const bindingGateStart = releaseAssetsScript.indexOf("function Sync-RuntimeReleaseAssets");
+const bindingGateStart = releaseAssetsScript.indexOf("function Assert-RuntimeReleaseLockIdentity");
 const bindingGateIf = releaseAssetsScript.indexOf(
   "if ($Commit -cnotmatch '^[a-f0-9]{40}$'",
   bindingGateStart,
@@ -1411,11 +1411,15 @@ const bindingGateThrow = releaseAssetsScript.indexOf(
   bindingGateIf,
 );
 const bindingGateClose = releaseAssetsScript.indexOf("\n  }", bindingGateThrow);
+const bindingGateCall = releaseAssetsScript.indexOf(
+  "$repository = Assert-RuntimeReleaseLockIdentity -Lock $Lock -Commit $Commit",
+);
 assert.ok(
   bindingGateStart !== -1 &&
     bindingGateIf > bindingGateStart &&
     bindingGateThrow > bindingGateIf &&
-    bindingGateClose > bindingGateThrow,
+    bindingGateClose > bindingGateThrow &&
+    bindingGateCall !== -1,
   "the binding-gate anchors must resolve (a vacuous slice would pass on unrelated copies)",
 );
 // Scope the slice to the if-block itself, through its closing brace. Slicing to
