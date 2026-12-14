@@ -12663,6 +12663,126 @@ fn independently_booted_stores_keep_separate_throttle_stamps() {
 }
 
 #[test]
+fn external_unpin_reconciles_on_fresh_metadata_not_the_boot_snapshot() {
+    let (store, _g) = isolated_store();
+
+    let rewrite_updated_at = |store: &SessionStore, id: &str, age_minutes: i64| {
+        let path = store.manager.sessions_dir().join(format!("{id}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["metadata"]["updated_at"] = serde_json::json!(
+            (chrono::Utc::now() - chrono::Duration::minutes(age_minutes)).to_rfc3339()
+        );
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+
+    // Fill the budget to exactly the cap with 500 unpinned filler records,
+    // then stamp every one of them with a DISTINCT age (oldest first) —
+    // create-time `updated_at` values land inside the same clock tick, and
+    // without this the eviction order inside that tie group would be
+    // nondeterministic.
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = store
+            .create_new("test-model".into(), None, std::env::temp_dir())
+            .expect("create filler");
+        filler_ids.push(session.metadata.id);
+    }
+    for (index, id) in filler_ids.iter().enumerate() {
+        rewrite_updated_at(&store, id, 600 - index as i64);
+    }
+    // Store writes just bumped the generation: refill the cache from disk so
+    // the sorted order the cache holds is the one these timestamps define.
+    store.list_sessions_cached().expect("refill the cache");
+
+    // The protagonist: created last, so the create-time reconcile evicts
+    // exactly the oldest filler (filler#0 — deterministic now), the
+    // protagonist lands as the newest record, and pinning it frees its
+    // budget slot; one refill record brings the counted history back to
+    // exactly the cap (500 = MAX_SESSIONS_PER_KIND, no eviction).
+    let protagonist = store
+        .create_new("/protagonist".into(), None, std::env::temp_dir())
+        .expect("create protagonist");
+    assert!(
+        !store
+            .manager
+            .sessions_dir()
+            .join(format!("{}.json", filler_ids[0]))
+            .exists(),
+        "fixture setup: the create-time reconcile must evict filler#0"
+    );
+    store
+        .set_pinned(&protagonist.metadata.id, true)
+        .expect("pin the protagonist");
+    store
+        .create_new("test-model".into(), None, std::env::temp_dir())
+        .expect("create the refill record");
+
+    // The desktop's foreign activity save: filler#1 (the durable oldest
+    // survivor) is refreshed to the newest timestamp IN PLACE — no filename
+    // change, so no cache invalidation fires. The actual oldest counted
+    // record is now filler#2, and filler#1 is the most recently used one.
+    rewrite_updated_at(&store, &filler_ids[1], 0);
+    let refreshed = &filler_ids[1];
+    let actual_oldest = &filler_ids[2];
+    let record_path = |id: &str| store.manager.sessions_dir().join(format!("{id}.json"));
+
+    // Pin the store's cache to the PRE-rewrite snapshot: filler#1 sorts as
+    // the oldest there, exactly the stale view a CLI process holds when the
+    // desktop's save landed after its boot scan and the rewrite changed no
+    // filename. The slot's own (generation, token) pair is reused so the
+    // injected snapshot passes the hit check like a real stale snapshot.
+    {
+        let fresh = store.list_sessions_cached().expect("fill the cache");
+        let (generation, token, _) = store
+            .list_cache
+            .read()
+            .clone()
+            .expect("the fill above backfilled the slot");
+        let mut stale: Vec<deepseek_tui::session_manager::SessionMetadata> = fresh.as_ref().clone();
+        let oldest_name = filler_ids[1].clone();
+        for metadata in stale.iter_mut() {
+            if metadata.id == oldest_name {
+                metadata.updated_at = chrono::Utc::now() - chrono::Duration::minutes(600);
+            }
+        }
+        *store.list_cache.write() = Some((generation, token, std::sync::Arc::new(stale)));
+    }
+
+    // The external unpin must reconcile on FRESH metadata: filler#1 was just
+    // refreshed and must survive, while filler#2 (the actual oldest counted
+    // record) takes the eviction. Sweeping on the injected stale snapshot
+    // would sort filler#1 as the oldest and delete the wrong session.
+    store
+        .set_pinned(&protagonist.metadata.id, false)
+        .expect("unpin the protagonist");
+    store.reconcile_retention_with_fresh_metadata("test external unpin");
+
+    assert!(
+        record_path(&protagonist.metadata.id).exists(),
+        "the freshly unpinned protagonist must survive the reconciliation"
+    );
+    assert!(
+        record_path(refreshed).exists(),
+        "the record a foreign save just refreshed must survive: stale metadata \
+         would sort it as the oldest and delete the wrong session"
+    );
+    assert!(
+        !record_path(actual_oldest).exists(),
+        "the actual oldest counted record must take the eviction"
+    );
+    let survivors = filler_ids
+        .iter()
+        .filter(|id| record_path(id).exists())
+        .count();
+    assert_eq!(
+        survivors, 498,
+        "exactly one counted record takes the eviction: 500 filler minus the \
+         create-time eviction minus the unpin's fresh-metadata eviction"
+    );
+}
+
+#[test]
 fn explicit_retention_reconciliation_is_never_throttled() {
     let (store, _g) = isolated_store();
     let session = store

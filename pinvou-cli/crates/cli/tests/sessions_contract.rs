@@ -1734,6 +1734,68 @@ fn unpin_reconciles_the_shared_history_before_the_command_returns() {
     );
 }
 
+/// Archiving a pinned session at the cap must reconcile the shared budget
+/// before returning: `sessions archive` clears the durable pin (an archived
+/// record still counts toward the cap), which is the same exemption
+/// transition an unpin is. Same eviction observation as the unpin test: the
+/// CLI's boot sweep runs at exactly the cap (nothing to do) and the archive's
+/// own reconciliation must evict exactly one counted record.
+#[test]
+fn archive_reconciles_the_shared_history_before_the_command_returns() {
+    let _env_guard = env_lock();
+    let home = HomeGuard::new("sessions", "archive-reconcile", Isolation::ProductHome);
+
+    // Fill the chat budget to exactly its cap with unpinned filler records
+    // (MAX_SESSIONS_PER_KIND is 500 in store.rs).
+    let filler = SessionStore::boot().expect("boot the filler store");
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = filler
+            .create_new("test-model".to_owned(), None, std::env::temp_dir())
+            .expect("create filler record");
+        filler_ids.push(session.metadata.id);
+    }
+    drop(filler);
+
+    // The protagonist: created last (newest `updated_at`), pinned while one
+    // filler record refills the budget to exactly the cap.
+    let protagonist = create_session_fixture();
+    seed_transcript(&protagonist, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+    let refill = SessionStore::boot().expect("boot the refill store");
+    refill
+        .create_new("test-model".to_owned(), None, std::env::temp_dir())
+        .expect("create the refill record");
+    drop(refill);
+
+    // Archive: the durable pin-clear lands (the half-landed guard verifies
+    // it), the protagonist re-enters the counted population, and the
+    // archive's reconciliation must evict exactly one counted record before
+    // the command returns. The archived protagonist record itself survives —
+    // archiving hides, it does not delete.
+    let value = run_json(&["pinvou", "sessions", "archive", &protagonist]);
+    assert_eq!(value["action"], "archived");
+
+    assert!(
+        home.session_record(&protagonist).exists(),
+        "archiving hides the record; it must not be deleted by the reconciliation"
+    );
+    let alive = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+    // 500 filler records were created; the protagonist's create-time
+    // reconcile (it lands over the cap by one) evicted one of them, and the
+    // refill record that refilled the budget is not among these ids — so
+    // exactly 499 of the original filler ids survive at the cap. The
+    // archive's own reconciliation must then evict exactly one more.
+    assert_eq!(
+        alive, 498,
+        "the archive's reconciliation must evict exactly one counted record before returning"
+    );
+}
+
 /// The text between `marker` and the first `);` after it (a
 /// `matches!(…)`-style region).
 fn matches_region<'a>(source: &'a str, marker: &str) -> Option<&'a str> {

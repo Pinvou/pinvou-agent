@@ -717,10 +717,14 @@ fn set_pinned(id: &str, pinned: bool, output: OutputMode) -> Result<CliOutcome, 
     // ordinary save could skip reconciliation while the counted history
     // sits over a cap. Reconcile the shared on-disk budget before returning
     // instead — the GUI path keeps its stamp-driven sweep, this path cannot.
-    // A sweep fault is reported to stderr and must not fail the command:
-    // the pin write above is already durable.
+    // The sweep reads fresh metadata: a desktop activity save that landed
+    // between this process's boot and this reconciliation refreshes a
+    // record's `updated_at` on disk without changing the filename set, so
+    // the boot-time list cache would sort the eviction by stale activity
+    // times. A sweep fault is reported to stderr and must not fail the
+    // command: the pin write above is already durable.
     if !pinned {
-        store.reconcile_retention("sessions unpin");
+        store.reconcile_retention_with_fresh_metadata("sessions unpin");
     }
     let value = serde_json::json!({ "id": id, "action": action });
     Ok(success(render(output, format!("{action} {id}"), &value)))
@@ -794,6 +798,15 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
                 ));
             }
         }
+        // The verified pin-clear above is the same exemption transition an
+        // unpin is: an archived session still counts toward the retention
+        // cap, so a recently swept desktop store would otherwise skip its
+        // next reconciliation while the counted history sits over a cap.
+        // Reconcile the shared on-disk budget before returning, on fresh
+        // metadata (see `set_pinned` for the cache rationale). A sweep fault
+        // is reported to stderr and must not fail the command: both durable
+        // writes above have already landed.
+        store.reconcile_retention_with_fresh_metadata("sessions archive");
     }
     let value = serde_json::json!({ "id": id, "action": action });
     Ok(success(render(output, format!("{action} {id}"), &value)))

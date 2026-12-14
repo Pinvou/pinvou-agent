@@ -794,6 +794,24 @@ impl SessionStore {
         }
     }
 
+    /// Reconcile retention immediately on freshly read metadata, for
+    /// external-process callers (the CLI's `sessions unpin` and `sessions
+    /// archive`).
+    ///
+    /// The eviction order sorts by `updated_at`, and this store's list cache
+    /// can hold its boot-time snapshot: a desktop activity save for an
+    /// existing record between this process's boot and this reconciliation
+    /// refreshes that record's `updated_at` on disk while leaving the
+    /// filename set unchanged, so neither cache invalidation trigger (this
+    /// process's own writes; foreign creates/deletes) fires. Sweeping on the
+    /// stale snapshot would evict a recently active record instead of the
+    /// actual oldest one. Dropping the cache here forces one fresh scan for
+    /// this destructive pass; the save-path throttle is untouched.
+    pub fn reconcile_retention_with_fresh_metadata(&self, event: &'static str) {
+        self.invalidate_list_cache();
+        self.reconcile_retention(event);
+    }
+
     pub fn reconcile_scheduled_profiles(&self) -> Result<()> {
         let _mutation = self.scheduled_mutation.lock();
         self.reconcile_scheduled_profiles_locked()
