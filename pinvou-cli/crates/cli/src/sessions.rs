@@ -730,10 +730,16 @@ fn set_pinned(id: &str, pinned: bool, output: OutputMode) -> Result<CliOutcome, 
         // pin clears). Report the actual outcome instead of a bare success:
         // the record may no longer exist to inspect or restore.
         let mut value = serde_json::json!({ "id": id, "action": action });
-        if record_is_gone(&store, id) {
+        let evicted = record_is_gone(&store, id);
+        if evicted {
             value["retention_evicted"] = serde_json::json!(true);
         }
-        return Ok(success(render(output, format!("{action} {id}"), &value)));
+        let human = if evicted {
+            format!("{action} {id} (retention evicted this session)")
+        } else {
+            format!("{action} {id}")
+        };
+        return Ok(success(render(output, human, &value)));
     }
     let value = serde_json::json!({ "id": id, "action": action });
     Ok(success(render(output, format!("{action} {id}"), &value)))
@@ -857,10 +863,16 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
         store.reconcile_retention_with_fresh_metadata("sessions archive");
     }
     let mut value = serde_json::json!({ "id": id, "action": action });
-    if hidden && record_is_gone(&store, id) {
+    let evicted = hidden && record_is_gone(&store, id);
+    if evicted {
         value["retention_evicted"] = serde_json::json!(true);
     }
-    Ok(success(render(output, format!("{action} {id}"), &value)))
+    let human = if evicted {
+        format!("{action} {id} (retention evicted this session)")
+    } else {
+        format!("{action} {id}")
+    };
+    Ok(success(render(output, human, &value)))
 }
 
 fn delete(id: &str, yes: bool, output: OutputMode) -> Result<CliOutcome, CliError> {
