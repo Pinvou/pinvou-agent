@@ -431,3 +431,100 @@ this.result = {
   assert.equal(result.plan, 1, 'the plan would save exactly one legal row');
   assert.equal(result.count, result.plan, 'the Add All button count must equal what splitBatchAdd would actually return');
 });
+
+test('add-all loop: a refused row must not abort the batch, and the partial result keeps the picker open (round-4)', async () => {
+  // REVIEW round-4: the per-row catch partial-add fix was pinned only by two
+  // smoke source regexes, while this file's own convention (commit b124a45d2)
+  // is to execute the shipped source. The batch loop is extracted the same
+  // way as handleLocalModelAdd above and driven with a mid-batch refusal: the
+  // batch must CONTINUE (a later row still saves and counts), the partial
+  // text must carry the refusal, the picker must stay open, and the full
+  // success must still close it.
+  const start = settingsViewSource.indexOf('let rowFailure = null;');
+  assert.ok(start > 0, 'the batch loop must still latch rowFailure');
+  const successTextAt = settingsViewSource.indexOf('settingsCopy.addedCount(added)', start);
+  assert.ok(successTextAt > 0, 'the all-success branch must follow the loop');
+  const endMarker = 'setEndpointPickerOpen(false);';
+  const end = settingsViewSource.indexOf(endMarker, successTextAt);
+  assert.ok(end > successTextAt, 'the batch tail must stay extractable');
+  const slice = settingsViewSource.slice(start, end + endMarker.length);
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const settingsCopy = {
+  addedCount: (n) => 'all-' + n,
+  addedCountPartial: (n, reason) => 'partial-' + n + ':' + reason,
+};
+const BATCH_LOOP_PARAMS = [
+  'addable', 'confirmBaseUrl', 'confirmPreset', 'endpointMode', 'vendor',
+  'inFlightHits', 'keysHit', 'inFlightModelCreates', 'endpointGenuineSavedKeys',
+  'pendingSavedKeys', 'registerInFlightKeys', 'batchBookings', 'onSave',
+  'buildEndpointModelPayload', 'batchReloadAvailable', 'bridge', 'bookSaveOutcome',
+  'readPublishedEvidence', 'readModelsReadGeneration', 'closingSeqBefore',
+  'closingGenBefore', 'grantBatchClosingFloor', 'settingsCopy',
+  'setEndpointAddResult', 'setEndpointPickerOpen', 'added',
+];
+function runBatch(mode) {
+  const calls = { saves: [], addResults: [], pickerCloses: 0, floors: 0 };
+  const registry = makeRegistry();
+  const rows = [
+    { id: 'a', model: 'alpha', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
+    { id: 'b', model: 'beta', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
+    { id: 'c', model: 'gamma', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
+  ];
+  const args = {
+    addable: rows,
+    confirmBaseUrl: 'http://127.0.0.1:8000/v1',
+    confirmPreset: 'local_vllm',
+    endpointMode: '',
+    vendor: '',
+    inFlightHits: () => false,
+    keysHit,
+    inFlightModelCreates: registry,
+    endpointGenuineSavedKeys: new Set(),
+    pendingSavedKeys: new Set(),
+    registerInFlightKeys: (keys) => { for (const k of keys) registry.add(k); },
+    batchBookings: [],
+    onSave: async (payload) => {
+      calls.saves.push(payload.model);
+      if (mode === 'failBeta' && payload.model === 'beta') {
+        throw new Error('occupied identity refusal');
+      }
+      return { refresh: 'deferred' };
+    },
+    buildEndpointModelPayload: (row) => ({ id: row.id, model: row.model, base_url: row.base_url, preset: row.preset }),
+    batchReloadAvailable: false,
+    bridge: {},
+    bookSaveOutcome: () => {},
+    readPublishedEvidence: () => null,
+    readModelsReadGeneration: () => null,
+    closingSeqBefore: 0,
+    closingGenBefore: 0,
+    grantBatchClosingFloor: () => { calls.floors += 1; },
+    settingsCopy,
+    setEndpointAddResult: (r) => calls.addResults.push(r),
+    setEndpointPickerOpen: (open) => { if (open === false) calls.pickerCloses += 1; },
+    added: 0,
+  };
+  const loopFn = new Function(BATCH_LOOP_PARAMS.join(','), 'return (async () => {\\n' + ${JSON.stringify(slice)} + '\\n})();');
+  return loopFn(...BATCH_LOOP_PARAMS.map((name) => args[name])).then(() => calls);
+}
+this.result = { partial: runBatch('failBeta'), allOk: runBatch('allOk') };
+`);
+  const partial = await result.partial;
+  const allOk = await result.allOk;
+  assert.deepEqual(
+    [...partial.saves],
+    ['alpha', 'beta', 'gamma'],
+    'a refused row must not abort the batch: the row AFTER the refusal still saves',
+  );
+  assert.equal(
+    partial.addResults[0].text,
+    'partial-2:occupied identity refusal',
+    'the partial result must count only real successes and surface the refusal',
+  );
+  assert.equal(partial.pickerCloses, 0, 'the picker must stay open on the partial path');
+  assert.equal(partial.floors, 1, 'the closing floor must still be granted on the partial path');
+  assert.equal(allOk.saves.length, 3, 'positive control: every row saves when none refuses');
+  assert.equal(allOk.addResults[0].text, 'all-3', 'positive control: the full count is reported');
+  assert.equal(allOk.pickerCloses, 1, 'positive control: the picker closes on full success');
+});
