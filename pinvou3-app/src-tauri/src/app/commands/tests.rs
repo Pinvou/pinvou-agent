@@ -3126,6 +3126,10 @@ fn edit_intent_on_a_vanished_id_is_rejected_even_when_the_identity_is_occupied()
             .expect_err("an edit of a removed id must be rejected");
 
         assert!(
+            error.starts_with("save_model: [refusal:record_removed_during_edit] "),
+            "the stale-edit classification must ride the command error: {error}"
+        );
+        assert!(
             error.contains("removed while this editor was open"),
             "the error must name the stale edit: {error}"
         );
@@ -3157,6 +3161,10 @@ fn edit_intent_on_a_vanished_unoccupied_id_is_rejected_too() {
         let error = super::settings::save_model_inner(model, Some(true), &store)
             .expect_err("an edit intent on an absent id must be rejected");
 
+        assert!(
+            error.starts_with("save_model: [refusal:record_removed_during_edit] "),
+            "the stale-edit classification must ride the command error: {error}"
+        );
         assert!(
             error.contains("removed while this editor was open"),
             "the error must name the stale edit: {error}"
@@ -3318,6 +3326,10 @@ fn unreadable_previous_credential_refuses_the_replace() {
             .expect_err("an unreadable previous secret must refuse the replace");
 
         assert!(
+            error.starts_with("save_model: [refusal:credential_read_failed] "),
+            "the unreadable-capture classification must ride the command error: {error}"
+        );
+        assert!(
             error.contains("could not be read from the keyring"),
             "the error must name the unreadable capture: {error}"
         );
@@ -3355,6 +3367,10 @@ fn unreachable_previous_credential_refuses_the_replace() {
         let error = super::settings::save_model_inner(model, Some(true), &store)
             .expect_err("an ambiguous fallback miss must not count as verified absence");
 
+        assert!(
+            error.starts_with("save_model: [refusal:keyring_unreachable] "),
+            "the unreachable-keyring classification must ride the command error: {error}"
+        );
         assert!(error.contains("OS keyring is unreachable"), "{error}");
         assert!(
             store.ops().iter().all(|op| !op.starts_with("set:")),
@@ -3415,6 +3431,84 @@ fn fallback_some_on_unreachable_keyring_still_refuses_model_and_search_replace()
         assert_eq!(
             search_store.value(&search_ref).as_deref(),
             Some("sk-file-fallback-old-search")
+        );
+    });
+}
+
+#[test]
+fn converted_stock_identity_refusal_carries_the_token_end_to_end() {
+    crate::platform::test_support::with_temp_home("save-converted-stock-refusal-token", || {
+        // The synthesized stock row ("default", keyless) plus a surviving
+        // record that already owns the same identity: an add resolving onto
+        // the stock row CONVERTS it (the stock id is retained), and the
+        // retained id then exact-matches the surviving spelling — the
+        // save must refuse BEFORE any credential effect, with the
+        // classification riding the command error for the tri-lingual UI.
+        let stock_json = serde_json::json!({
+            "id": "default",
+            "name": "Model default",
+            "preset": "deepseek",
+            "model": "deepseek-v4-pro",
+            "base_url": "https://api.deepseek.com",
+            "first_run_synthesized": true
+        });
+        let stock: SavedModel =
+            serde_json::from_value(stock_json).expect("deserialize stock fixture");
+        seed_model_deletion_prefs(&[stock, model_deletion_test_model("m-twin", false)]);
+        let model = model_deletion_test_model("m-fresh", false);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(model, None, &store).expect_err(
+            "an add converting the stock row onto an occupied identity must be refused",
+        );
+
+        assert!(
+            error.starts_with("save_model: [refusal:converted_stock_identity_occupied] "),
+            "the converted-stock classification must ride the command error: {error}"
+        );
+        assert!(
+            error.contains("already exists at the converted stock identity"),
+            "the English body stays byte-identical after the token: {error}"
+        );
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "the refusal must precede any credential effect: {:?}",
+            store.ops()
+        );
+    });
+}
+
+#[test]
+fn destination_conflict_refusal_carries_the_token_end_to_end() {
+    crate::platform::test_support::with_temp_home("save-destination-refusal-token", || {
+        let mut m_a = model_deletion_test_model("m-a", false);
+        let mut m_b = model_deletion_test_model("m-b", false);
+        m_b.model = "other-model".to_string();
+        m_b.base_url = "https://other-gateway.test".to_string();
+        seed_model_deletion_prefs(&[m_a.clone(), m_b]);
+        // Editing m-a onto m-b's identity introduces a conflict the old
+        // identity did not have — refuse, and carry the classification on
+        // the command error (the frontend maps this exact spelling to the
+        // localized modelSaveRefusals copy).
+        m_a.model = "other-model".to_string();
+        m_a.base_url = "https://other-gateway.test".to_string();
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(m_a, Some(true), &store)
+            .expect_err("an edit introducing a destination conflict must be refused");
+
+        assert!(
+            error.starts_with("save_model: [refusal:destination_identity_occupied] "),
+            "the destination-conflict classification must ride the command error: {error}"
+        );
+        assert!(
+            error.contains("already exists at the target identity"),
+            "the English body stays byte-identical after the token: {error}"
+        );
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "the refusal must precede any credential effect: {:?}",
+            store.ops()
         );
     });
 }
