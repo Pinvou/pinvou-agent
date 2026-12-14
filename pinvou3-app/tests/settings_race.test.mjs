@@ -492,7 +492,7 @@ test('add-all loop: a refused row must not abort the batch, and the partial resu
   // batch must CONTINUE (a later row still saves and counts), the partial
   // text must carry the refusal, the picker must stay open, and the full
   // success must still close it.
-  const start = settingsViewSource.indexOf('let rowFailures = [];');
+  const start = settingsViewSource.indexOf('const rowFailures = [];');
   assert.ok(start > 0, 'the batch loop must still latch rowFailures');
   const successTextAt = settingsViewSource.indexOf('settingsCopy.addedCount(added)', start);
   assert.ok(successTextAt > 0, 'the all-success branch must follow the loop');

@@ -461,8 +461,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /pickBusy=\{pickSavingModel \|\| savingModel \|\| !!localAddBusyKey\}/,
-  'the chat-line picker must receive the pick-busy prop',
+  /pickBusy=\{pickSavingModel \|\| savingModel \|\| !!localAddBusyKey \|\| addingAllModels\}/,
+  'the chat-line picker must receive the pick-busy prop — including the add-all batch, whose Escape lane already refuses to close mid-batch (round-5 review: the X button must refuse too)',
 );
 assert.match(
   endpointPickerSource,

@@ -1289,7 +1289,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // silently to the existing record), so a row the stale list still
           // offered can be rejected by the backend mid-batch — the loop keeps
           // going and the result reports what actually landed.
-          let rowFailures = [];
+          const rowFailures = [];
           for (const row of addable) {
             // 快照 URL/preset(round-5 审 m1):循环期间改 URL 只影响下一轮,
             // 本批行永远落在确认时刻的端点上。
@@ -1348,7 +1348,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // review: overwriting per row dropped all but the last reason,
             // and the copy no longer claims the remaining rows went unsaved
             // -- later rows can still land after a mid-batch refusal).
-            const reason = [...new Set(rowFailures.map((e) => (e.message ? String(e.message) : String(e))))].join(' · ');
+            // Null-safe like every sibling catch in this file: a bridge
+            // rejection carrying null/undefined must degrade to String(e),
+            // not throw inside the formatting and lose both the refusal
+            // reasons and the landed count.
+            const reason = [...new Set(rowFailures.map((e) => String(e && e.message ? e.message : e)))].join(' · ');
             setEndpointAddResult({
               ok: false,
               text: settingsCopy.addedCountPartial(added, reason),
@@ -2671,7 +2675,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               return keys;
             })()}
             addNotice={endpointAddResult}
-            pickBusy={pickSavingModel || savingModel || !!localAddBusyKey}
+            pickBusy={pickSavingModel || savingModel || !!localAddBusyKey || addingAllModels}
             t={t}
           />
           {/* 「全部添加」应用内确认弹窗(Tauri WebView2 不渲染原生 confirm;与
@@ -3963,7 +3967,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 永久停在禁用态(absent+floor 路径首次触达即红,r10 诊断实证;
         // present 路径此前总能搭上 notify 渲染,故未暴露)。值不被读取,
         // 只求一次重渲。
-        // eslint-disable-next-line react-hooks/set-state-in-effect -- 有界退休冲刷:本次提交派生的 pendingSavedKeys 仍带退休前的簿,确有键退休时补一次重渲;后续 pass 不再退休,链路终止
+        // Round-5: the react-hooks/set-state-in-effect disable that used to
+        // sit here is gone — the current rule set no longer flags this
+        // call, and an unused directive fails lint with a warning.
         if (retired) setJustSavedVersion(version => version + 1);
       });
 
