@@ -2387,6 +2387,25 @@ impl UserPrefs {
                 continue;
             }
 
+            // A record that DECLARES keyless auth must not gain a stored
+            // credential: migrating its plaintext residue would recreate
+            // the declared+configured dual state the GUI's intercept and
+            // the CLI's keyless edit exist to dismantle — the declaration
+            // wins (round-51 review). The residue is dropped with the file
+            // sanitize and the record is marked missing; any keyring entry
+            // a pre-guard migration left under the record's reference is
+            // NOT deleted here — on the load path a delete cannot be
+            // ordered after a commit (the same benign-orphan direction as
+            // `deferred_search_deletes`), and the read-side guards keep
+            // such a stale entry inert until the next save/edit intercept
+            // removes it.
+            if model.declares_keyless_auth() {
+                model.mark_missing();
+                result.skipped_count += 1;
+                result.settings_sanitized = true;
+                continue;
+            }
+
             let reference = model.credential_reference();
             match store.set(&reference, &key) {
                 Ok(()) => {
@@ -7420,6 +7439,47 @@ mod tests {
         assert_eq!(
             store.get(&reference).unwrap().as_deref(),
             Some("sk-model-secret-1234567890")
+        );
+    }
+
+    /// The migration must not PRODUCE the declared+configured dual state
+    /// the GUI's intercept and the CLI's keyless edit exist to dismantle
+    /// (round-51 review): a record declaring `auth_mode: "none"` with a
+    /// plaintext residue keeps the declaration, drops the residue with the
+    /// file sanitize, and is marked missing — WITHOUT a keyring write, and
+    /// a stale entry a pre-guard migration already put under the record's
+    /// reference is left alone (the benign-orphan direction on the load
+    /// path; the next save/edit intercept removes it).
+    #[test]
+    fn migrate_declared_keyless_record_drops_the_residue_without_a_keyring_write() {
+        let store = MemoryCredentialStore::default();
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        let reference = prefs.advanced.saved_models[0].credential_reference();
+        store
+            .set(&reference, "sk-earlier-migration")
+            .expect("seed the stale dual-state entry");
+        prefs.advanced.saved_models[0].auth_mode = Some("none".to_owned());
+        prefs.advanced.saved_models[0].api_key = "sk-legacy-residue".to_owned();
+
+        let result = prefs.migrate_plaintext_api_keys_with_store(&store);
+
+        assert_eq!(result.migrated_count, 0);
+        assert_eq!(result.skipped_count, 1);
+        assert!(result.settings_sanitized);
+        assert!(result.failed_model_ids.is_empty());
+        let model = &prefs.advanced.saved_models[0];
+        assert!(
+            model.declares_keyless_auth(),
+            "the keyless declaration must be kept"
+        );
+        assert_eq!(model.credential_state, CredentialState::Missing);
+        assert!(model.credential_ref.is_none());
+        assert!(model.api_key.is_empty());
+        assert_eq!(
+            store.get(&reference).unwrap().as_deref(),
+            Some("sk-earlier-migration"),
+            "the stale entry must be left alone, not deleted on load"
         );
     }
 
