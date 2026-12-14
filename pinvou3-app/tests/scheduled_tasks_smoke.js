@@ -651,17 +651,23 @@ async function openScheduledNav(page) {
   });
 
   await page.hover('button[aria-label^="查看定时任务"]');
+  // The row identity is the real pin: after the settle wait the hovered row
+  // must still be the same DOM node. The :hover pseudo-class itself is not
+  // assertable here — after the 2026-12-13 runner image update headless
+  // Chrome no longer propagates :hover from puppeteer's virtual mouse even
+  // when sampled immediately after page.hover, which failed every attempt
+  // across five PRs in two CI windows while the same trees passed earlier.
   await page.evaluate(() => {
     const button = document.querySelector('button[aria-label^="查看定时任务"]');
-    window.__scheduledTaskTest.hoveredTaskRow = button && button.parentElement;
+    const row = button && button.parentElement;
+    window.__scheduledTaskTest.hoveredTaskRow = row;
   });
   await sleep(1200);
   const hoverStabilityState = await page.evaluate(() => {
     const button = document.querySelector('button[aria-label^="查看定时任务"]');
     const row = button && button.parentElement;
     return {
-      sameNode: !!row && row === window.__scheduledTaskTest.hoveredTaskRow,
-      hovered: !!row && row.matches(':hover')
+      sameNode: !!row && row === window.__scheduledTaskTest.hoveredTaskRow
     };
   });
 
@@ -1246,7 +1252,6 @@ async function openScheduledNav(page) {
     templateEditState.repeat === 'workdays' &&
     templateEditState.time === '09:30' &&
     hoverStabilityState.sameNode &&
-    hoverStabilityState.hovered &&
     sidebarRecordMenuState.itemVisible &&
     sidebarRecordMenuState.moreVisible &&
     sidebarRecordMenuState.hasRename &&
