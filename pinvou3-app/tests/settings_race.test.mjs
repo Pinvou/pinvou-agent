@@ -1049,17 +1049,23 @@ this.result = {
   classified: saveFailureText(copy, 'save_model: [refusal:duplicate_identity] model identity already exists'),
   unknownCode: saveFailureText(copy, 'save_model: [refusal:future_code] raw detail'),
   plainError: saveFailureText(copy, new Error('boom')),
+  emptyError: saveFailureText(copy, new Error('')),
   nonError: saveFailureText(copy, 'plain string failure'),
   bodyTwin: saveFailureBody(copy, 'save_model: [refusal:duplicate_identity] body text'),
   prototypeCode: refusalCopyFor(copy, 'constructor'),
   unknownCodeBody: saveFailureBody(copy, 'save_model: [refusal:future_code] raw detail'),
+  containerShape: refusalCopyFor({ modelSaveRefusals: { duplicate_identity: '容器形状' } }, 'duplicate_identity'),
+  mapShape: refusalCopyFor({ duplicate_identity: '裸映射' }, 'duplicate_identity'),
 };
 `);
   assert.equal(result.classified, '已存在副本', 'a classified refusal must render the localized copy verbatim');
   assert.equal(result.unknownCode, 'wrapped:save_model: raw detail', 'an unknown code must strip the token and keep the generic renderer (the command prefix stays, as today)');
   assert.equal(result.plainError, 'wrapped:boom', 'a plain Error must keep the generic renderer with its message');
+  assert.equal(result.emptyError, 'wrapped:', 'an Error with an empty message must degrade to the empty detail, not the literal "Error"');
   assert.equal(result.nonError, 'wrapped:plain string failure', 'a thrown string must render through the generic renderer');
   assert.equal(result.bodyTwin, '已存在副本', 'the body-only twin must localize a classified refusal');
   assert.equal(result.unknownCodeBody, 'save_model: raw detail', 'the body-only twin must strip an unknown token');
   assert.equal(result.prototypeCode, null, 'a prototype key like constructor must not resolve as refusal copy');
+  assert.equal(result.containerShape, '容器形状', 'refusalCopyFor takes the uiSettingsDetail CONTAINER (it reads .modelSaveRefusals off its argument)');
+  assert.equal(result.mapShape, null, 'passing the bare modelSaveRefusals map resolves nothing — the composer regression this pins (round-37)');
 });

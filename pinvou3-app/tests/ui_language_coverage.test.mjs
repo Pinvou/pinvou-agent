@@ -1006,6 +1006,8 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   const composerSource = source('features/settings/composer-shared.jsx');
   assert.match(composerSource, /import \{ parseSaveRefusal, refusalCopyFor \} from '\.\/save-refusal-logic\.js'/);
   assert.match(composerSource, /parseSaveRefusal\(error\)/, 'the composer must classify saveModel rejections through the shared parser');
+  assert.match(composerSource, /const refusalCopy = t\.uiSettingsDetail;/, 'the composer must hand refusalCopyFor the uiSettingsDetail CONTAINER — the selector reads .modelSaveRefusals off its argument, so passing the bare map resolves nothing (the round-37 regression this pins)');
+  assert.doesNotMatch(composerSource, /refusalCopyFor\(\s*t\.uiSettingsDetail\.modelSaveRefusals/, 'the bare map must never reach refusalCopyFor again');
   assert.match(composerSource, /refusalCopyFor\(refusalCopy, code\) \|\| message \|\| t\.saveModelFailed/, 'a classified refusal must render localized copy; the token must never survive raw');
 }
 
