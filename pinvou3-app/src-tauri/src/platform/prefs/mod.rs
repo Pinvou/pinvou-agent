@@ -1373,6 +1373,12 @@ impl UserPrefs {
     ///   DOWNGRADE, not corruption — quarantining it would reset the user's
     ///   settings on a version rollback. Only the `serde_json::from_str` arm
     ///   sets the flag this runs on.
+    /// - **Invalid UTF-8 never reaches this helper.** The load reads with
+    ///   `read_to_string`, so a non-UTF-8 file fails the read itself and
+    ///   never produces the parsed flag this runs on — that corruption class
+    ///   keeps the (safe) permanent lockout this helper exists to lift
+    ///   (review round-4 disclosure; lifting it needs a bytes-side read
+    ///   path, a deliberate change not smuggled in here).
     /// - **Cross-process lock + byte re-verification** (see the body).
     /// - **Shared primitive** for the destination name.
     fn quarantine_unparseable_settings(
@@ -4312,6 +4318,60 @@ mod tests {
         });
     }
 
+    /// Round-4 review: the lock-busy arm of the plain-load quarantine (the
+    /// bounded try-lock timing out → skip, file stays) had no coverage. It IS
+    /// injectable: holding `settings.json.lock` on a second handle makes the
+    /// load's bounded try-lock wait out its 2s deadline, and the load must
+    /// then leave the corrupt file in place (the safe, still-degraded
+    /// lockout) instead of displacing it blind. Releasing the lock lets the
+    /// next plain load quarantine normally.
+    #[test]
+    fn plain_load_with_a_busy_settings_lock_skips_the_quarantine() {
+        with_temp_home("prefs-plain-load-lock-busy", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, "{ definitely not json").unwrap();
+
+            // flock is per-open-file-description, so a lock held on this
+            // separate handle blocks the load's bounded try-lock (same
+            // process, different fd) until its deadline.
+            let held = lock_settings_file().expect("hold the settings lock");
+
+            let prefs = UserPrefs::load();
+            assert!(
+                path.exists(),
+                "a busy lock must skip the quarantine and leave the file in place"
+            );
+            let quarantined: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("settings.json.corrupt-"))
+                .collect();
+            assert!(
+                quarantined.is_empty(),
+                "no quarantine file may appear while the lock is held: {quarantined:?}"
+            );
+            assert!(
+                prefs
+                    .advanced
+                    .saved_models
+                    .iter()
+                    .all(|model| model.first_run_synthesized),
+                "the busy-lock read still reports the degraded fallback shape"
+            );
+
+            // Release; the next plain load quarantines normally.
+            drop(held);
+            let _ = UserPrefs::load();
+            assert!(
+                !path.exists(),
+                "after the lock is released the next plain load quarantines"
+            );
+        });
+    }
+
     /// Round-3 review REQUIRED: the quarantine's byte re-verification call
     /// site — the property that stops a concurrent writer's fresh commit
     /// from being displaced — has no behavioral witness (a deterministic
@@ -4331,13 +4391,28 @@ mod tests {
         // pin anchors the unconditional guard, not the bare call text. The
         // persist path's own re-verify reads `(&path, &raw)` without the
         // negation, so the needle matches exactly the quarantine arm.
+        let reverify_needle =
+            "if !disk_still_holds_the_loaded_snapshot(path, &Some(raw_at_load.to_owned())) {";
+        let reverify_at = region.find(reverify_needle).expect(
+            "quarantine_unparseable_settings must re-verify the on-disk \
+             bytes before renaming; deleting or neutralizing the re-verify \
+             lets a concurrent writer's fresh commit be displaced",
+        );
+        // REVIEW round-4: the needle anchors the CHECK but not its
+        // CONSEQUENCE — deleting only the `return None;` inside the block
+        // (keeping the guard and its eprintln as a warning-only stub)
+        // executed GREEN across the suite while resurrecting the hazard: the
+        // rename then proceeds after only a log line, displacing a
+        // concurrent writer's fresh commit. The consequence is anchored too:
+        // a `return None;` must sit between the re-verify and the rename.
+        let rename_at = region[reverify_at..]
+            .find("quarantine_corrupt_file(")
+            .expect("the quarantine rename site present");
         assert!(
-            region.contains(
-                "if !disk_still_holds_the_loaded_snapshot(path, &Some(raw_at_load.to_owned())) {"
-            ),
-            "quarantine_unparseable_settings must re-verify the on-disk bytes \
-             before renaming; deleting or neutralizing the re-verify lets a \
-             concurrent writer's fresh commit be displaced"
+            region[reverify_at..reverify_at + rename_at].contains("return None;"),
+            "a failed re-verification must SKIP the rename (return None), not \
+             just log it: a warning-only stub re-opens the concurrent-writer \
+             displacement the re-verify exists to prevent"
         );
     }
 
