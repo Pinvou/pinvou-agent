@@ -2583,6 +2583,19 @@ mod tests {
                 with_refusal_tag("message".to_string(), Some(code)),
                 format!("[refusal:{wire}] message")
             );
+            // The token must survive credential redaction: redact_secret
+            // blank-caps long tokens containing a digit, so a future
+            // digit-bearing wire code would render as
+            // `[refusal:[REDACTED]]` and silently lose localization. The
+            // spellings contract is therefore digit-free — keep it so.
+            let sanitized = sanitize_command_error(
+                "save_model",
+                with_refusal_tag("message".to_string(), Some(code)),
+            );
+            assert!(
+                sanitized.contains(&format!("[refusal:{wire}]")),
+                "the token must survive sanitize_command_error redaction: {sanitized}"
+            );
         }
     }
 
