@@ -431,9 +431,21 @@ pub(crate) async fn chat_with_reservation(
 /// against the frontend's generic timeout instead of being masked by it
 /// (r4 review: two equal budgets launch ~simultaneously, so the backend's
 /// error was mostly unreachable). Whichever side settles first, the
-/// frontend's failure recovery and its late-success compensating withdrawal
-/// are both correct (see `steer_chat`'s failure-modes note).
+/// frontend's handling stays correct: the transport timeout keeps its
+/// unproven-delivery recovery (degrade, no auto-resend, late-success
+/// compensating withdrawal), while the backend's proven non-delivery
+/// verdict degrades and auto-resends (see `steer_chat`'s failure-modes
+/// note).
 const STEER_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Machine-readable prefix of the `steer_chat` timeout rejection. The frontend
+/// classifies on it (`platform/tauri/bridge/chat.js` `classifySteerFailure`):
+/// this verdict is PROVEN non-delivery — the timeout cancels the future at the
+/// foundation's `reserve_owned()` await, before any permit or registration
+/// exists — so the chip may degrade to a queued entry and auto-resend, unlike
+/// the frontend's own transport timeout whose delivery state is unproven.
+/// Keep the prefix and the classifier in step.
+const STEER_NOT_ENQUEUED: &str = "steer_chat_not_enqueued:";
 
 /// Mid-turn inject: while the current turn is still running, deliver a
 /// user message to the next step boundary. The foundation's
@@ -457,13 +469,18 @@ const STEER_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2
 ///   turn changes while waiting, it reports "steer target changed". A wedged
 ///   engine task that never drains is now bounded server-side too
 ///   (STEER_CHAT_TIMEOUT): the command settles Err with the specific
-///   nothing-enqueued diagnosis before the frontend's own 25s fallback has
+///   nothing-enqueued diagnosis (the `steer_chat_not_enqueued:` prefix,
+///   `STEER_NOT_ENQUEUED` below) before the frontend's own 25s fallback has
 ///   given up. The timeout
 ///   cancels the future at the `reserve_owned()` await, i.e. BEFORE a permit
 ///   or registration exists — nothing was enqueued, so no `chat:steer_dropped`
-///   event is owed and the plain failure-recovery path (remove chip, restore
-///   composer) is the correct frontend reaction, same as the engine-absent
-///   Err.
+///   event is owed. Because non-delivery is PROVEN, the frontend's shipped
+///   reaction for this verdict (`classifySteerFailure` →
+///   `backend_not_enqueued`) degrades the chip back to a queued entry and
+///   auto-resends it — unlike the 25s transport timeout, whose delivery
+///   state is unproven and which must NOT resend. (The older wording of this
+///   note prescribed the plain failure-recovery path for this verdict; that
+///   contradicted the shipped frontend and the const doc below.)
 ///
 /// Returns the opaque steer id — the engine-generated ordinal, stamped by the
 /// pool with the engine generation (`e{gen}-steer-{n}`) so ids stay
@@ -499,9 +516,12 @@ pub async fn steer_chat(
         .map_err(|_| {
             // Same outcome style as the foundation's own bounded failure
             // ("steer target changed while waiting for channel capacity"):
-            // an Err the frontend maps to its failure-recovery path.
-            log::warn!("[pinvou3][chat] steer_chat timed out after 20s waiting for engine channel capacity sid={sid}");
-            "steer_chat timed out waiting for engine channel capacity; nothing was enqueued".to_string()
+            // an Err the frontend's classifySteerFailure maps to
+            // backend_not_enqueued (degrade + auto-resend), prefixed with
+            // the machine token it classifies on.
+            let secs = STEER_CHAT_TIMEOUT.as_secs();
+            log::warn!("[pinvou3][chat] steer_chat timed out after {secs}s waiting for engine channel capacity sid={sid}");
+            format!("{STEER_NOT_ENQUEUED} timed out after {secs}s waiting for engine channel capacity; nothing was enqueued")
         })?
         .map_err(|e| format!("steer_chat: {e:#}"))
 }
