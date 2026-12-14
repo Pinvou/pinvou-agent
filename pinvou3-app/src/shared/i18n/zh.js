@@ -1192,12 +1192,13 @@ Object.assign(dictZh.uiSettingsDetail, {
   // Rust 侧 SettingsRefusal::as_str。
   modelSaveRefusals:{
     settings_read_degraded:'设置文件无法读取或解析，本次保存已被拒绝，原设置保持不变。请修复或移除 settings.json 后重试。',
+    settings_read_quarantined:'设置文件无法解析，已在别处保留其隔离副本（原位置的文件内容保持不变），本次保存已被拒绝，原设置保持不变。直接重试即可成功保存。',
     duplicate_identity:'已存在名称和服务地址相同的模型。请编辑那条记录，或改用不同的模型名称或服务地址。',
-    credential_read_failed:'无法从系统密钥串读取原有凭据，已拒绝覆盖，已保存的配置保持不变。',
-    keyring_unreachable:'系统密钥串不可用，无法确认原有凭据，已拒绝覆盖，已保存的配置保持不变。',
+    credential_read_failed:'无法从系统钥匙串读取原有凭据，已拒绝覆盖，已保存的配置保持不变。',
+    keyring_unreachable:'系统钥匙串不可用，无法确认原有凭据，已拒绝覆盖，已保存的配置保持不变。',
     record_removed_during_edit:'正在编辑的模型已被删除。请重新打开模型列表并编辑当前记录。',
-    converted_stock_identity_occupied:'规范化后，默认模型的身份已被另一条模型占用。请改用不同的服务地址或模型名称。',
-    destination_identity_occupied:'规范化后的目标身份已被另一条模型占用。请改用不同的服务地址或模型名称。',
+    converted_stock_identity_occupied:'规范化后，默认模型的身份已被另一个模型占用。请改用不同的服务地址或模型名称。',
+    destination_identity_occupied:'规范化后的目标身份已被另一个模型占用。请改用不同的服务地址或模型名称。',
   },
   visionModelProbing:'正在测试图片能力…',
   visionModelProbeError:summary=>`该模型未能通过图片识别探测，无法作为视觉模型，请检查模型配置后重试${summary ? `：${summary}` : ''}`,
