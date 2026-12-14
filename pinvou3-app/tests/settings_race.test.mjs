@@ -262,6 +262,58 @@ this.result = {
   assert.equal(result.freshPairing.survived, false, 'positive control: a post-write paired read that lacks the identity still retires it');
 });
 
+test('mirror effect: a failed evidence read must not walk its empty list as absence (round-4)', () => {
+  // The props flag lags the publication by up to one commit. A failed read
+  // EMPTIES models and ADVANCES seq, so in that window the effect used to
+  // walk a ∅ list under a not-yet-failed props flag: floor-backed bookings
+  // retired unconditionally and floor-less ones via the advanced seq — the
+  // wrong-retire direction the failed path exists to prevent. The failure
+  // decision now reads the evidence's own failed flag (the same read the
+  // walk's list comes from), so this pairing takes the failed path.
+  const body = extractMirrorEffectBody();
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const effect = new Function(${JSON.stringify(MIRROR_EFFECT_PARAMS.join(','))}, ${JSON.stringify(body)});
+const keys = modelDuplicationKeys('demo', 'http://127.0.0.1:8000/v1', draftEffectiveRoute('', 'local_vllm', 'demo', 'http://127.0.0.1:8000/v1', ''), 'local_vllm');
+const primary = [...keys][0];
+function runPass(deps) {
+  const registry = makeRegistry();
+  registry.committed.add(primary);
+  registry.requestSeqByKey.set(primary, 2);
+  registry.requestGenByKey.set(primary, 2);
+  let reconciled = 0;
+  let retiredBumps = 0;
+  effect(
+    deps.bs,
+    [],
+    savedModelKeys,
+    savedIdentityPairs,
+    registry,
+    { models: { readPublishedModelsEvidence: () => deps.evidence } },
+    () => { reconciled += 1; return false; },
+    () => {},
+    () => { retiredBumps += 1; },
+    deps.evidence,
+  );
+  return { survived: registry.committed.has(primary), reconciled, retiredBumps };
+}
+this.result = {
+  lagWindow: runPass({
+    bs: { modelsListLoadFailed: false },
+    evidence: { seq: 5, models: [], failed: true },
+  }),
+  honestEmpty: runPass({
+    bs: { modelsListLoadFailed: false },
+    evidence: { seq: 5, models: [], failed: false },
+  }),
+};
+`);
+  assert.equal(result.lagWindow.survived, true, 'a failed read observed nothing: its empty list must not retire the booking');
+  assert.equal(result.lagWindow.reconciled, 1, 'the lag window must take the failed-read reconcile path, not the retirement walk');
+  assert.equal(result.lagWindow.retiredBumps, 0, 'no retirement flush may run for a failed read');
+  assert.equal(result.honestEmpty.survived, false, 'positive control: an honest empty list at a newer seq still retires the floor-less booking');
+});
+
 test('local row add: the sibling committed/listed guards block the dispatch before the re-render (round-37)', async () => {
   const start = settingsViewSource.indexOf('async function handleLocalModelAdd(row) {');
   assert.ok(start > 0, 'handleLocalModelAdd must still exist');

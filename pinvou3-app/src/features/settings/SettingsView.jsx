@@ -3816,7 +3816,15 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         : null;
       // eslint-disable-next-line react-hooks/exhaustive-deps -- 依赖清单人工审阅:effect 消费 bs/userModels 派生 listed,并在有键退休时补一次渲染驱动(有界:退休后不再 setState,链路终止);补全依赖会造成渲染循环
       useEffect(() => {
-        const failed = !!(bs && bs.modelsListLoadFailed);
+        // The failure decision reads the SAME read the walk's list comes
+        // from: a failed published read empties `models` and advances `seq`,
+        // so in the publication→commit window (props not yet caught up)
+        // pairing that empty list with a not-yet-failed props flag walked a
+        // ∅ list as absence evidence and retired bookings on a read that
+        // observed nothing (round-4 review). The evidence's own failed flag
+        // keeps list, failure flag and seq describing ONE read even there.
+        const failed = !!(bs && bs.modelsListLoadFailed)
+          || !!(renderModelsEvidence && renderModelsEvidence.failed);
         // Walk the evidence object's own list (same `id` filter `userModels`
         // applies) so list, failure flag and seq describe ONE read. Walking
         // the committed props instead let a render inside the
