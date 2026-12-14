@@ -24,6 +24,7 @@ import {
   groupModelsForSelector, selectorMainLabel, selectorSubLabel,
   normalizeStoredReasoningEffort,
 } from './model-catalog.js';
+import { parseSaveRefusal, refusalCopyFor } from './save-refusal-logic.js';
 import { ReasoningTierPicker, useModelReasoningTierState } from './local-server-tiers.jsx';
 import { StatusChip } from './StatusChip.jsx';
 
@@ -173,9 +174,32 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             // rejections without a usable message keep the localized
             // generic floor (stringifying the object would render
             // '[object Object]'/'undefined' garbage the old floor avoided).
+            // Normalize FIRST, null-safe like the SettingsView siblings
+            // (`String(e && e.message ? e.message : e)`, with the fallback
+            // arm kept floor-true): the Tauri lane rejects with a plain
+            // STRING (the Rust command returns Result<(), String>), so
+            // probing error.message saw undefined and the backend's real
+            // refusal text (e.g. the occupied-identity "already exists"
+            // message the edit-intent lane surfaces) could never render —
+            // only the generic floor did. A truthy non-string message is
+            // stringified instead of throwing on .trim(); object/absent
+            // rejections without a usable message keep the localized
+            // generic floor (stringifying the object would render
+            // '[object Object]'/'undefined' garbage the old floor avoided).
+            // The save_model command then prefixes classified refusals with
+            // a `[refusal:<code>]` token (see save-refusal-logic.js): a
+            // web-lane rejection arrives as an Error whose message carries
+            // the token plus English log prose — localize the code instead
+            // of rendering that raw, and strip the token from anything
+            // still shown verbatim.
             const message = error && typeof error === 'object' ? error.message : error;
             const raw = typeof message === 'string' ? message.trim() : '';
-            setEffortSaveError(raw || t.saveModelFailed);
+            const { code, message: body } = parseSaveRefusal(raw);
+            const refusalCopy = t.uiSettingsDetail && t.uiSettingsDetail.modelSaveRefusals;
+            setEffortSaveError(
+              refusalCopyFor(refusalCopy, code)
+                || (body ? body : t.saveModelFailed),
+            );
           });
       }
       if (!savedModels.length) return null;
