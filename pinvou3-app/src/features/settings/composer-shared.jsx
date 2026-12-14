@@ -24,6 +24,7 @@ import {
   groupModelsForSelector, selectorMainLabel, selectorSubLabel,
   normalizeStoredReasoningEffort,
 } from './model-catalog.js';
+import { parseSaveRefusal, refusalCopyFor } from './save-refusal-logic.js';
 import { ReasoningTierPicker, useModelReasoningTierState } from './local-server-tiers.jsx';
 import { StatusChip } from './StatusChip.jsx';
 
@@ -173,9 +174,20 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             // without a usable string message floor to the localized generic
             // copy (stringifying them would render '[object Object]' /
             // 'undefined' garbage).
+            // The save_model command then prefixes classified refusals with
+            // a `[refusal:<code>]` token (see save-refusal-logic.js): a
+            // web-lane rejection arrives as an Error whose message carries
+            // the token plus English log prose — localize the code instead
+            // of rendering that raw, and strip the token from anything
+            // still shown verbatim.
             const message = error && typeof error === 'object' ? error.message : error;
             const raw = typeof message === 'string' ? message.trim() : '';
-            setEffortSaveError(raw || t.saveModelFailed);
+            const { code, message: body } = parseSaveRefusal(raw);
+            const refusalCopy = t.uiSettingsDetail && t.uiSettingsDetail.modelSaveRefusals;
+            setEffortSaveError(
+              refusalCopyFor(refusalCopy, code)
+                || (body ? body : t.saveModelFailed),
+            );
           });
       }
       if (!savedModels.length) return null;
