@@ -1182,6 +1182,7 @@ Object.assign(dictJa.uiSettingsDetail, {
   // 変更時は Rust 側の SettingsRefusal::as_str も同時に変更すること。
   modelSaveRefusals:{
     settings_read_degraded:'設定ファイルを読み取れないか解析できないため、この保存は拒否され、設定は変更されていません。settings.json を修復または削除してから再試行してください。',
+    settings_read_quarantined:'設定ファイルを解析できず、別の場所に退避しました（元の内容はそのまま保持されています）。この保存は拒否され、設定は変更されていません。再試行すると保存が適用されます。',
     duplicate_identity:'同じ名前とエンドポイントのモデルがすでに存在します。そのレコードを編集するか、別のモデル名またはエンドポイントを選択してください。',
     credential_read_failed:'システムキーチェーンから以前の認証情報を読み取れないため、上書きを拒否しました。保存済みの設定は変更されていません。',
     keyring_unreachable:'システムキーチェーンを利用できないため、以前の認証情報を確認できませんでした。上書きを拒否し、保存済みの設定は変更されていません。',

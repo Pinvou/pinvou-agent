@@ -39,6 +39,13 @@ pub enum SettingsRefusal {
     /// The existing settings file could not be read or parsed, so the
     /// whole-document overwrite was refused (the file is left as it was).
     SettingsReadDegraded,
+    /// The settings file could not be parsed and this load's quarantine
+    /// already moved it aside, so the whole-document overwrite was refused.
+    /// Distinct from [`SettingsRefusal::SettingsReadDegraded`] because the
+    /// remediation differs: the unparseable file is gone (preserved next to
+    /// where it was), so "fix or remove settings.json" would be a lie — the
+    /// retry simply applies.
+    SettingsReadQuarantined,
     /// A record with the same canonical identity already exists.
     DuplicateModelIdentity,
     /// The previous credential could not be read from the keyring, so the
@@ -61,6 +68,7 @@ impl SettingsRefusal {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SettingsReadDegraded => "settings_read_degraded",
+            Self::SettingsReadQuarantined => "settings_read_quarantined",
             Self::DuplicateModelIdentity => "duplicate_identity",
             Self::CredentialReadFailed => "credential_read_failed",
             Self::KeyringUnreachable => "keyring_unreachable",
@@ -2139,16 +2147,22 @@ impl UserPrefs {
         if read_degraded {
             // The quarantine arm already moved an unparseable file aside, so
             // "fix or remove settings.json" would be a lie: say what actually
-            // happened and that the retry now applies.
+            // happened and that the retry now applies. The two arms carry
+            // DIFFERENT refusal codes so the localized copy can match the
+            // remediation each arm actually needs.
             return Err(TransactionError {
                 message: match quarantined {
-                    Some(target) => format!(
+                    // Borrow: the same value classifies the refusal below.
+                    Some(ref target) => format!(
                         "settings read degraded: settings.json could not be parsed and was moved aside to {} (the original content is preserved there); this read is not authoritative, so the save was refused — retry and it will apply",
                         target.display()
                     ),
                     None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
                 },
-                refusal: Some(SettingsRefusal::SettingsReadDegraded),
+                refusal: Some(match quarantined {
+                    Some(_) => SettingsRefusal::SettingsReadQuarantined,
+                    None => SettingsRefusal::SettingsReadDegraded,
+                }),
             });
         }
         if let Err(error) = mutate(&mut prefs) {
@@ -3998,8 +4012,12 @@ mod tests {
             .model_by_id("twin-b")
             .expect("planted twin present")
             .clone();
+        // Exclude the planted twin ITSELF: identity_occupied skips rows by
+        // id, so excluding "local-twin" would let twin-b self-match and pass
+        // even with the first twin absent. Excluding "twin-b" forces the
+        // scan onto the OTHER half — the pair-ness this test relies on.
         assert!(
-            prefs.identity_occupied("local-twin", &planted_twin),
+            prefs.identity_occupied("twin-b", &planted_twin),
             "the planted pair really is a duplicate pair, so the edit below is under test"
         );
         let old_twin = prefs.model_by_id("local-twin").expect("twin present");
@@ -4411,6 +4429,88 @@ mod tests {
             assert!(
                 quarantined.is_empty(),
                 "a downgrade must not be quarantined: {quarantined:?}"
+            );
+        });
+    }
+
+    /// Glue pin for the classified transaction: the degraded-read gate must
+    /// attach the refusal CLASS to the error, not merely refuse — the GUI
+    /// token (`[refusal:<code>]`, see app::commands::settings) is built from
+    /// exactly this field, so a gate that stops attaching it degrades every
+    /// save to raw English silently. The two degraded arms carry DIFFERENT
+    /// codes because their remediations differ (review follow-up).
+    #[test]
+    fn classified_transaction_names_the_degraded_refusal() {
+        with_temp_home("prefs-classified-degraded", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            // Valid JSON this build cannot decode: degraded WITHOUT quarantine.
+            std::fs::write(&path, r#"{"theme":"liquid-aurora"}"#).unwrap();
+
+            let error = UserPrefs::update_transaction_with_recovery_classified(
+                |_prefs| unreachable!("mutate must not run on a degraded read"),
+                || {},
+                || Ok(()),
+            )
+            .expect_err("a degraded read must abort the classified transaction");
+
+            assert_eq!(
+                error.refusal,
+                Some(SettingsRefusal::SettingsReadDegraded),
+                "the unquarantined degraded arm must carry its own code: {:?}",
+                error.refusal
+            );
+            assert!(
+                error.message.contains("settings read degraded"),
+                "the message body stays byte-identical to the CLI shape: {error:#?}"
+            );
+            assert!(
+                path.exists(),
+                "the unquarantined arm must leave the file in place"
+            );
+        });
+    }
+
+    #[test]
+    fn classified_transaction_names_the_quarantined_refusal() {
+        with_temp_home("prefs-classified-quarantined", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, "{ definitely not json").unwrap();
+
+            let error = UserPrefs::update_transaction_with_recovery_classified(
+                |_prefs| unreachable!("mutate must not run on a degraded read"),
+                || {},
+                || Ok(()),
+            )
+            .expect_err("a quarantined read must abort the classified transaction");
+
+            assert_eq!(
+                error.refusal,
+                Some(SettingsRefusal::SettingsReadQuarantined),
+                "the quarantined arm must carry its own code so the localized copy can say the retry applies: {:?}",
+                error.refusal
+            );
+            assert!(
+                error.message.contains("moved aside"),
+                "the quarantined message must say what actually happened: {error:#?}"
+            );
+            assert!(
+                !path.exists(),
+                "the transaction-path quarantine must have moved the unparseable file aside"
+            );
+            let quarantined: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("settings.json.corrupt-"))
+                .collect();
+            assert_eq!(
+                quarantined.len(),
+                1,
+                "exactly one quarantine file must exist: {quarantined:?}"
             );
         });
     }
