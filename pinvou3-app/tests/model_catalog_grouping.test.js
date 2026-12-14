@@ -1778,6 +1778,8 @@ test('reasoningProviderForModel folds official deepseek spellings like the backe
     'https://api.deepseek.com/V1',
     'https://api.deepseek.com/BETA',
     'https://api.deepseek.com:443/beta',
+    'https://api.deepseek.com/v1/chat/completions',
+    'https://api.deepseek.com:443/v1/chat/completions',
   ]) {
     assert.equal(
       reasoningProviderForModel({ base_url: url, preset: 'openai_compatible' }),

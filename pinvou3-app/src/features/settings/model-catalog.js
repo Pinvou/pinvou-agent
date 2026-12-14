@@ -2194,21 +2194,28 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 //    falls back to generic tiers, aligned with the base behavior.
 // 对齐 prefs/model.rs `is_official_deepseek_base_url`（option B 后的现行语义）：
 // 官方 DeepSeek 端点判定。先 lowercase（/V1、/BETA 拼写随之折叠），再裁掉
-// 结尾斜杠与重复的 /beta、/v1 后缀（对应 Rust trim_end_matches 的重复裁剪
-// 语义），最后剥掉显式默认端口 :443——与 Rust 谓词的归一化顺序逐步一致，
-// 保证 GUI 推理档位面与后端 dispatch 对同一拼写的判定不分裂。
+// 结尾斜杠、重复的 /chat/completions 后缀（Rust 持久化层 normalize_provider_metadata
+// 先剥该后缀、identity 探针探的也是剥后形状——本函数的消费方吃 raw 表单输入，
+// 故此处必须同样折叠该拼写，REVIEW round-4）、重复的 /beta、/v1 后缀
+// （对应 Rust trim_end_matches 的重复裁剪语义），最后剥掉显式默认端口 :443
+// ——与 Rust 谓词的归一化顺序逐步一致，保证 GUI 推理档位面与后端 dispatch
+// 对同一拼写的判定不分裂。循环形态与 endpoint-model-picker-logic.js 的
+// isOfficialDeepSeekBaseUrl 逐步相同（那边有跨语言机械钉，这边有
+// model_catalog_grouping 的行为钉）。
 // api.deepseeki.com is an unofficial domain (never listed in the official
 // documentation; the community reports it does not resolve,
 // deepseek-ai/awesome-deepseek-agent#311, checked 2026-09-11) and has been
 // removed.
 function isOfficialDeepseekBaseUrl(baseUrl) {
-  const normalized = String(baseUrl || '')
-    .trim()
-    .toLowerCase()
-    .replace(/\/+$/, '') // eslint-disable-line sonarjs/super-linear-regex -- trailing-slash normalization; input is a user-entered URL of bounded length
-    .replace(/(?:\/beta)+$/, '')
-    .replace(/(?:\/v1)+$/, '')
-    .replace(/:443$/, '');
+  let normalized = String(baseUrl || '').trim().toLowerCase();
+  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  while (normalized.endsWith('/chat/completions')) {
+    normalized = normalized.slice(0, -'/chat/completions'.length);
+    while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  }
+  while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
+  while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
+  if (normalized.endsWith(':443')) normalized = normalized.slice(0, -':443'.length);
   return normalized === 'https://api.deepseek.com';
 }
 
