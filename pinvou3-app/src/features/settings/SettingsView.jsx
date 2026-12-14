@@ -1289,7 +1289,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // silently to the existing record), so a row the stale list still
           // offered can be rejected by the backend mid-batch — the loop keeps
           // going and the result reports what actually landed.
-          let rowFailure = null;
+          let rowFailures = [];
           for (const row of addable) {
             // 快照 URL/preset(round-5 审 m1):循环期间改 URL 只影响下一轮,
             // 本批行永远落在确认时刻的端点上。
@@ -1319,7 +1319,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             } catch (rowError) {
               // The booking stays registered until the batch's finally block
               // releases it; the row simply contributes no write.
-              rowFailure = rowError;
+              rowFailures.push(rowError);
               continue;
             }
             // 已落库:进父层「已提交未确认」簿——若收尾的统一刷新失败,身份仍被拦。
@@ -1342,12 +1342,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
           if (batchReloadAvailable) await bridge.models.reloadSavedModels();
           grantBatchClosingFloor(closingSeqBefore);
-          if (rowFailure) {
+          if (rowFailures.length > 0) {
             // Partial success: the prefix that landed stays, the picker stays
-            // open, and the reason is surfaced where the click happened.
-            // `rowFailure` is already known truthy here, so the reason is
-            // read straight off it (a thrown string has no `.message`).
-            const reason = rowFailure.message ? String(rowFailure.message) : String(rowFailure);
+            // open, and EVERY distinct refusal reason is surfaced (round-4
+            // review: overwriting per row dropped all but the last reason,
+            // and the copy no longer claims the remaining rows went unsaved
+            // -- later rows can still land after a mid-batch refusal).
+            const reason = [...new Set(rowFailures.map((e) => (e.message ? String(e.message) : String(e))))].join(' · ');
             setEndpointAddResult({
               ok: false,
               text: settingsCopy.addedCountPartial(added, reason),

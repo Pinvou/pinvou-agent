@@ -492,8 +492,8 @@ test('add-all loop: a refused row must not abort the batch, and the partial resu
   // batch must CONTINUE (a later row still saves and counts), the partial
   // text must carry the refusal, the picker must stay open, and the full
   // success must still close it.
-  const start = settingsViewSource.indexOf('let rowFailure = null;');
-  assert.ok(start > 0, 'the batch loop must still latch rowFailure');
+  const start = settingsViewSource.indexOf('let rowFailures = [];');
+  assert.ok(start > 0, 'the batch loop must still latch rowFailures');
   const successTextAt = settingsViewSource.indexOf('settingsCopy.addedCount(added)', start);
   assert.ok(successTextAt > 0, 'the all-success branch must follow the loop');
   const endMarker = 'setEndpointPickerOpen(false);';
@@ -541,6 +541,10 @@ function runBatch(mode) {
       if (mode === 'failBeta' && payload.model === 'beta') {
         throw new Error('occupied identity refusal');
       }
+      if (mode === 'failBetaAndGamma') {
+        if (payload.model === 'beta') throw new Error('beta refusal R1');
+        if (payload.model === 'gamma') throw new Error('gamma refusal R2');
+      }
       return { refresh: 'deferred' };
     },
     buildEndpointModelPayload: (row) => ({ id: row.id, model: row.model, base_url: row.base_url, preset: row.preset }),
@@ -560,9 +564,10 @@ function runBatch(mode) {
   const loopFn = new Function(BATCH_LOOP_PARAMS.join(','), 'return (async () => {\\n' + ${JSON.stringify(slice)} + '\\n})();');
   return loopFn(...BATCH_LOOP_PARAMS.map((name) => args[name])).then(() => calls);
 }
-this.result = { partial: runBatch('failBeta'), allOk: runBatch('allOk') };
+this.result = { partial: runBatch('failBeta'), dual: runBatch('failBetaAndGamma'), allOk: runBatch('allOk') };
 `);
   const partial = await result.partial;
+  const dual = await result.dual;
   const allOk = await result.allOk;
   assert.deepEqual(
     [...partial.saves],
@@ -576,6 +581,17 @@ this.result = { partial: runBatch('failBeta'), allOk: runBatch('allOk') };
   );
   assert.equal(partial.pickerCloses, 0, 'the picker must stay open on the partial path');
   assert.equal(partial.floors, 1, 'the closing floor must still be granted on the partial path');
+  assert.deepEqual(
+    [...dual.saves],
+    ['alpha', 'beta', 'gamma'],
+    'the dual-refusal batch must still run to its end',
+  );
+  assert.equal(
+    dual.addResults[0].text,
+    'partial-1:beta refusal R1 · gamma refusal R2',
+    'EVERY distinct refusal reason must be surfaced (overwriting per row kept only the last)',
+  );
+  assert.equal(dual.pickerCloses, 0, 'the picker stays open with two refusals too');
   assert.equal(allOk.saves.length, 3, 'positive control: every row saves when none refuses');
   assert.equal(allOk.addResults[0].text, 'all-3', 'positive control: the full count is reported');
   assert.equal(allOk.pickerCloses, 1, 'positive control: the picker closes on full success');
