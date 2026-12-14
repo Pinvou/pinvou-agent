@@ -14790,8 +14790,14 @@ mod tests {
     /// record shape the GUI can never produce). An explicit replacement is
     /// the caller deliberately re-authenticating the endpoint, so the stale
     /// declaration yields (the same explicit-key-outranks-declaration
-    /// precedence the probe lanes document); keep-existing edits must not
-    /// silently mutate the posture.
+    /// precedence the probe lanes document). Round-51 review: a
+    /// keep-existing edit follows the GUI's intercept instead — with NO
+    /// explicit replacement the declaration WINS: the record is marked
+    /// missing and a stored credential is removed post-commit
+    /// (`edit_of_a_keyless_record_clears_the_stored_credential`). This
+    /// test's keep-existing segment still exercises the plain carry-over:
+    /// phase 1's explicit replacement already cleared the declaration, so
+    /// this record no longer declares keyless auth.
     #[test]
     fn models_edit_yields_keyless_declaration_to_explicit_key() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -14842,10 +14848,13 @@ mod tests {
             record.credential_state
         );
 
-        // Keep-existing edit (no key flags): the posture is untouched — an
-        // unrelated field edit must not silently rewrite the declaration or
-        // the bookkeeping. (The residual dual state stays inert under the
-        // read-side guards, exactly as the probe lanes neutralize it.)
+        // Keep-existing edit (no key flags) on this NO-LONGER-declared
+        // record: the posture is untouched — the keyless arm fires only for
+        // records that still DECLARE `auth_mode: "none"`, so a plain edit
+        // must carry the stored credential over unchanged. (The keyless
+        // declaration's own arm is pinned by
+        // `edit_of_a_keyless_record_clears_the_stored_credential` and its
+        // no-reference sibling.)
         let outcome = edit_credential(&store, &id, None, false).expect("keep-existing edit");
         assert!(
             outcome.stdout.contains("credential: unchanged"),
