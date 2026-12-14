@@ -34,6 +34,15 @@ pub const MODEL_API_KEY_ENV_OVERRIDE: &str = "DEEPSEEK_API_KEY";
 /// localized copy. The wire spellings are part of the contract — the
 /// frontend dictionary keys on them exactly, so they must not be renamed
 /// without updating `src/shared/i18n/{zh,en,ja}.js` in the same change.
+///
+/// Two standing contracts beyond renames: every wire spelling must stay
+/// digit-free — the command layer's `redact_secret` blank-caps long
+/// digit-bearing tokens, so a digit-bearing code would render as
+/// `[refusal:[REDACTED]]` and the frontend parser would never match it
+/// (the census in `pinvou3-app/tests/ui_language_coverage.test.mjs`
+/// enforces this for future variants) — and new refusal surfaces should
+/// extend this enum instead of minting new marker formats, so the
+/// frontend keeps one parser and one dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsRefusal {
     /// The existing settings file could not be read or parsed, so the
