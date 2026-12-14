@@ -402,6 +402,35 @@ this.result = {
   assert.equal(result.honestEmpty.survived, false, 'positive control: an honest empty list at a newer seq still retires the floor-less booking');
 });
 
+test('mirror effect: the provenance-filtered twin is computed once per pass (round-37)', () => {
+  const body = extractMirrorEffectBody();
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const effect = new Function(${JSON.stringify(MIRROR_EFFECT_PARAMS.join(','))}, ${JSON.stringify(body)});
+const source = [
+  { id: 's1', model: 'stock', base_url: 'https://x/v1', first_run_synthesized: true },
+  { id: 'o1', model: 'other', base_url: 'https://x/v1' },
+];
+const calls = [];
+const spy = models => { calls.push(models.map(m => m.id).join(',')); return savedModelKeys(models); };
+effect(
+  { modelsListLoadFailed: false },
+  source,
+  spy,
+  savedIdentityPairs,
+  makeRegistry(),
+  { models: {} },
+  () => false,
+  () => {},
+  () => {},
+  { seq: 1, models: source, failed: false },
+);
+this.result = { calls };
+`);
+  const genuineCalls = result.calls.filter(ids => !ids.includes('s1'));
+  assert.equal(genuineCalls.length, 1, `the genuine twin must be derived once per pass (saw ${genuineCalls.length} provenance-filtered derivations)`);
+});
+
 test('local row add: the sibling committed/listed guards block the dispatch before the re-render (round-37)', async () => {
   const start = settingsViewSource.indexOf('async function handleLocalModelAdd(row) {');
   assert.ok(start > 0, 'handleLocalModelAdd must still exist');
