@@ -778,12 +778,15 @@ mod tests {
 
     /// A write of this connect that never landed leaves nothing of ours in
     /// the slot, so the rollback must not touch whatever is there now.
+    /// The seed deliberately EQUALS `written`: only the `wrote` flag can
+    /// then prevent the delete — any other seed lets the value-mismatch
+    /// guard absorb the case and this pin could never fail (review r2).
     #[test]
     fn rollback_skips_a_reference_this_call_never_wrote() {
         let store = RecordingCredentialStore::new();
         let reference = api_key_ref();
         let label = format!("{}:{}", reference.service, reference.account);
-        store.seed(&label, "key-peer");
+        store.seed(&label, "key-v2");
 
         rollback_secret(&store, &reference, None, false, "key-v2").unwrap();
 
@@ -792,12 +795,12 @@ mod tests {
                 .ops()
                 .iter()
                 .any(|op| op.starts_with("set:") || op.starts_with("delete:")),
-            "a reference this call never wrote must be left alone: {:?}",
+            "a reference this call never wrote must be left alone even when the slot holds exactly what this call would have written: {:?}",
             store.ops()
         );
         assert_eq!(
             store.get_authoritative(&reference).unwrap().as_deref(),
-            Some("key-peer")
+            Some("key-v2")
         );
     }
 
