@@ -6001,9 +6001,11 @@ mod tests {
     /// `/chat/completions` suffix and stamps the coding-plan vendor
     /// BEFORE `normalize_route_limits` reads `vendor`/`base_url` for the
     /// K3.1 contract. Running the limits first would let an unstamped,
-    /// suffixed record keep a stored `off` on a K3.1 id `- ` the illegal
+    /// suffixed record keep a stored `off` on a K3.1 id — the illegal
     /// disable shape that arm exists to prevent. Red on: swapping the two
-    /// calls inside `normalize_record` (or routing a site around it).
+    /// calls inside `normalize_record`. (A call site routed AROUND
+    /// `normalize_record` — like the deliberate `migrate_models` site — is
+    /// held by that site's own comment, not by this pin.)
     #[test]
     fn normalize_record_runs_provider_metadata_before_route_limits() {
         let mut record = SavedModel {

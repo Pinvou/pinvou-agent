@@ -1733,8 +1733,12 @@ fn apply_model_edit(model: &mut SavedModel, changes: &ModelEdit) {
     }
 }
 
-/// Single home for the failed-write keyring rollback `edit` and
-/// `settings search set` share. The restore is narrowed to the value THIS
+/// Single home for the BEST-EFFORT mutate-error keyring rollback the
+/// `edit` Replace lane and `settings search set` share. (The edit lane's
+/// COMMIT-failure restore does not live here anymore: it goes through the
+/// shared peer-guarded `restore_credential_after_failed_commit`, which
+/// reports a failed peer check instead of swallowing it — round-51
+/// review.) The restore is narrowed to the value THIS
 /// call wrote (`wrote`) — a peer rotation landing in the post-flock window
 /// must not be rolled back to a stale secret, so if the reference no longer
 /// holds what this call wrote (or the check cannot be done) the keyring is
