@@ -990,6 +990,26 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
     wireCodes.length >= 8,
     `the wire-code census must find every SettingsRefusal variant (found ${wireCodes.length})`,
   );
+  // The census regex only sees standard `=> "snake_case"` arms. A variant
+  // declared outside that shape (block arm, concat!, non-snake spelling)
+  // would silently drop out of wireCodes and out of the dictionary equality
+  // below while still riding the wire as a token no dictionary covers —
+  // the exact silent-English degradation this census exists to prevent.
+  // The variant census closes that bypass: every declared variant must
+  // yield exactly one census-visible wire code.
+  const enumAt = prefsSource.indexOf('pub enum SettingsRefusal');
+  assert.ok(enumAt > 0, 'SettingsRefusal must exist');
+  const enumBody = prefsSource.slice(enumAt, prefsSource.indexOf('\n}', enumAt));
+  const variants = [...enumBody.matchAll(/^ {4}([A-Z][A-Za-z0-9]+),\s*$/gm)].map(m => m[1]);
+  assert.ok(
+    variants.length >= 8,
+    `the variant census must find every declared variant (found ${variants.length})`,
+  );
+  assert.equal(
+    variants.length,
+    wireCodes.length,
+    'every declared SettingsRefusal variant must yield exactly one census-visible wire code — a variant outside the standard `=> "snake_case"` arm shape would bypass this census and the dictionaries silently',
+  );
   // The spellings contract is digit-free, on purpose and for every FUTURE
   // code too: redact_secret blank-caps long tokens containing a digit, so a
   // digit-bearing wire code would render as [refusal:[REDACTED]] and the
@@ -1012,12 +1032,19 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   // The composer's reasoning-effort save consumes the SAME save_model
   // command and its web-lane rejections arrive as Error objects carrying
   // the raw token — pin the localization wiring so the machine token can
-  // never leak back into the composer UI (review follow-up).
-  const composerSource = source('features/settings/composer-shared.jsx');
+  // never leak back into the composer UI (review follow-up). The positive
+  // pins run on STRIPPED source (round-26 M9 doctrine, top of this file):
+  // a commented-out live wiring would otherwise satisfy every match while
+  // the composer renders raw error.message — the exact round-37 regression
+  // this census exists to catch (mutation-verified round-38). The negative
+  // bare-map anchor keeps its RAW twin: stripping could silently satisfy a
+  // doesNotMatch.
+  const composerSource = stripComments(source('features/settings/composer-shared.jsx'));
+  const composerRaw = source('features/settings/composer-shared.jsx');
   assert.match(composerSource, /import \{ parseSaveRefusal, refusalCopyFor \} from '\.\/save-refusal-logic\.js'/);
   assert.match(composerSource, /parseSaveRefusal\(error\)/, 'the composer must classify saveModel rejections through the shared parser');
   assert.match(composerSource, /const refusalCopy = t\.uiSettingsDetail;/, 'the composer must hand refusalCopyFor the uiSettingsDetail CONTAINER — the selector reads .modelSaveRefusals off its argument, so passing the bare map resolves nothing (the round-37 regression this pins)');
-  assert.doesNotMatch(composerSource, /refusalCopyFor\(\s*t\.uiSettingsDetail\.modelSaveRefusals/, 'the bare map must never reach refusalCopyFor again');
+  assert.doesNotMatch(composerRaw, /refusalCopyFor\(\s*t\.uiSettingsDetail\.modelSaveRefusals/, 'the bare map must never reach refusalCopyFor again');
   assert.match(composerSource, /refusalCopyFor\(refusalCopy, code\) \|\| message \|\| t\.saveModelFailed/, 'a classified refusal must render localized copy; the token must never survive raw');
 }
 
