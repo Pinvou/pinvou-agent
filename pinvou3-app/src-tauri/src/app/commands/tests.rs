@@ -3023,6 +3023,65 @@ fn refused_save_carries_the_refusal_token_end_to_end() {
 }
 
 #[test]
+fn quarantined_read_refusal_carries_the_token_end_to_end() {
+    crate::platform::test_support::with_temp_home("save-quarantined-refusal-token", || {
+        let path = crate::platform::paths::settings_path();
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "{ definitely not json").unwrap();
+        let model = model_deletion_test_model("m-fresh", false);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a quarantined read must abort the save");
+
+        // The `.or(error.refusal)` join is the one line between the gate's
+        // TransactionError and the command token; dropping that half degrades
+        // every blocked save on an unparseable file to raw English and no
+        // other test sees it — only a real save_model_inner over a real
+        // corrupt file can pin it (review r2).
+        assert!(
+            error.starts_with("save_model: [refusal:settings_read_quarantined] "),
+            "the quarantined gate code must ride the command error: {error}"
+        );
+        assert!(
+            error.contains("moved aside"),
+            "the English body stays byte-identical after the token: {error}"
+        );
+    });
+}
+
+#[test]
+fn degraded_read_refusal_carries_the_token_end_to_end() {
+    crate::platform::test_support::with_temp_home("save-degraded-refusal-token", || {
+        let path = crate::platform::paths::settings_path();
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        // Valid JSON this build cannot decode: degraded WITHOUT quarantine,
+        // the same fixture contract the prefs-layer gate pins use.
+        std::fs::write(&path, r#"{"theme":"liquid-aurora"}"#).unwrap();
+        let model = model_deletion_test_model("m-fresh", false);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a degraded read must abort the save");
+
+        assert!(
+            error.starts_with("save_model: [refusal:settings_read_degraded] "),
+            "the degraded gate code must ride the command error: {error}"
+        );
+        assert!(
+            error.contains("settings read degraded"),
+            "the English body stays byte-identical after the token: {error}"
+        );
+        assert!(
+            path.exists(),
+            "the unquarantined arm must leave the file in place"
+        );
+    });
+}
+
+#[test]
 fn keyed_add_to_an_occupied_identity_conflicts_before_credentials() {
     crate::platform::test_support::with_temp_home("save-add-keyed-conflict", || {
         seed_model_deletion_prefs(&[model_deletion_test_model("m-a", true)]);
