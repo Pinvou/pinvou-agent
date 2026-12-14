@@ -1796,6 +1796,83 @@ fn archive_reconciles_the_shared_history_before_the_command_returns() {
     );
 }
 
+/// A FAILED archive must still reconcile a committed pin removal.
+///
+/// `set_hidden` clears the durable pin BEFORE the hidden persist; a failure
+/// confined to the hidden registry keeps that removal and surfaces only the
+/// hidden error, and the CLI used to return without reconciling — at the
+/// cap, the counted history would sit over capacity with only the CLI's
+/// disposable stamp cleared. The observation is the same eviction as in the
+/// successful-archive test, driven through a corrupted hidden registry that
+/// makes the hidden persist fail after the pin removal has landed. The
+/// original archive error must surface, the protagonist record must survive
+/// (a failed archive neither hides nor deletes it), and the reconciliation
+/// must evict exactly one counted record.
+#[test]
+fn a_failed_archive_still_reconciles_a_committed_pin_removal() {
+    let _env_guard = env_lock();
+    let home = HomeGuard::new("sessions", "archive-failed-reconcile", Isolation::ProductHome);
+
+    // Fill the chat budget to exactly its cap with unpinned filler records.
+    let filler = SessionStore::boot().expect("boot the filler store");
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = filler
+            .create_new("test-model".to_owned(), None, std::env::temp_dir())
+            .expect("create filler record");
+        filler_ids.push(session.metadata.id);
+    }
+    drop(filler);
+
+    // The protagonist: created last (newest `updated_at`), pinned while one
+    // filler record refills the budget to exactly the cap.
+    let protagonist = create_session_fixture();
+    seed_transcript(&protagonist, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+    let refill = SessionStore::boot().expect("boot the refill store");
+    refill
+        .create_new("test-model".to_owned(), None, std::env::temp_dir())
+        .expect("create the refill record");
+    drop(refill);
+    let alive_before = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+
+    // Corrupt the hidden registry: the archive's pin-clear half lands, then
+    // the hidden persist fails to parse and the command reports failure.
+    let hidden_registry = home.sessions_root().join("_hidden_sessions.json");
+    std::fs::write(&hidden_registry, b"{ not json").unwrap();
+
+    let error = expect_failed(&["pinvou", "sessions", "archive", &protagonist]);
+    let _ = error;
+
+    // The pin removal committed (the durable registry no longer holds the
+    // protagonist), so the error path must have reconciled before returning:
+    // exactly one more counted record is evicted than in the successful
+    // run-up.
+    let alive_after = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+    assert_eq!(
+        alive_after,
+        alive_before - 1,
+        "the error path must reconcile a committed pin removal: exactly one \
+         counted record is evicted even though the archive reports failure"
+    );
+    assert!(
+        home.session_record(&protagonist).exists(),
+        "a failed archive must not delete the protagonist record"
+    );
+    let listed = run_json(&["pinvou", "sessions", "list"]);
+    assert_eq!(
+        listed["sessions"][0]["id"], protagonist,
+        "the failed archive left the session visible (hidden persist failed)"
+    );
+}
+
 /// The text between `marker` and the first `);` after it (a
 /// `matches!(…)`-style region).
 fn matches_region<'a>(source: &'a str, marker: &str) -> Option<&'a str> {

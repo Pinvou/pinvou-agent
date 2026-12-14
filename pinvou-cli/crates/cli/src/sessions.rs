@@ -746,6 +746,27 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
     }
     require_existing(&store, id, verb)?;
     if let Err(error) = store.set_hidden(id, hidden) {
+        // An archive failure is not necessarily a no-op: `set_hidden` clears
+        // the durable pin BEFORE the hidden persist, and a failure confined
+        // to the hidden registry keeps that committed pin removal and
+        // surfaces only the hidden error. This process is about to exit, so
+        // the throttle stamp it cleared dies with it — before returning the
+        // error, re-consult the durable registry (the same fail-closed
+        // source the half-landed guard below uses): when it is readable and
+        // no longer holds the id, the pin removal has landed and the shared
+        // budget must be reconciled here, on fresh metadata. An unreadable
+        // registry or a surviving pin stays fail-closed: no reconciliation
+        // without a verified removal. The original archive error is returned
+        // either way; the reconciliation is best-effort (stderr on fault).
+        if hidden {
+            if let Some(pins) = store.durable_pinned_sessions() {
+                if !pins.contains(id) {
+                    store.reconcile_retention_with_fresh_metadata(
+                        "sessions archive (pin cleared, hidden persist failed)",
+                    );
+                }
+            }
+        }
         return Err(sidecar_not_persisted(
             verb,
             id,
