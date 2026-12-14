@@ -2977,7 +2977,7 @@ fn keyless_add_to_an_occupied_identity_is_refused() {
         );
         assert!(
             store.ops().iter().all(|op| !op.starts_with("set:")),
-            "no keyring write may run for an idempotent add: {:?}",
+            "no keyring write may run for the refused add: {:?}",
             store.ops()
         );
     });
