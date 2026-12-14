@@ -711,6 +711,17 @@ fn set_pinned(id: &str, pinned: bool, output: OutputMode) -> Result<CliOutcome, 
             &error,
         ));
     }
+    // This process boots its own store, so the throttle stamp the unpin
+    // cleared (`mark_retention_reconciliation_due`) dies with it: a
+    // concurrently running desktop store's stamp is untouched and its next
+    // ordinary save could skip reconciliation while the counted history
+    // sits over a cap. Reconcile the shared on-disk budget before returning
+    // instead — the GUI path keeps its stamp-driven sweep, this path cannot.
+    // A sweep fault is reported to stderr and must not fail the command:
+    // the pin write above is already durable.
+    if !pinned {
+        store.reconcile_retention("sessions unpin");
+    }
     let value = serde_json::json!({ "id": id, "action": action });
     Ok(success(render(output, format!("{action} {id}"), &value)))
 }

@@ -777,7 +777,18 @@ impl SessionStore {
         *self.last_retention_sweep_at.lock() = std::time::Instant::now().checked_sub(age);
     }
 
-    pub(crate) fn reconcile_retention(&self, event: &'static str) {
+    /// Reconcile retention immediately, bypassing the save-path throttle.
+    ///
+    /// Public for the CLI's `sessions unpin`: the CLI process boots its own
+    /// [`SessionStore`], so the store-local throttle stamp it clears on an
+    /// unpin (`mark_retention_reconciliation_due`) cannot inform a
+    /// concurrently running desktop store. Reconciling before the command
+    /// returns is what keeps the shared on-disk budget correct for every
+    /// other store; the GUI host instead relies on the cleared stamp so its
+    /// next ordinary save sweeps (the same-store path, still throttled).
+    /// Failures are reported to stderr and do not fail the caller: the
+    /// caller's own mutation is already durable at this point.
+    pub fn reconcile_retention(&self, event: &'static str) {
         if let Err(error) = self.enforce_session_retention_locked() {
             eprintln!("[sessions] retention reconciliation failed after {event}: {error:#}");
         }

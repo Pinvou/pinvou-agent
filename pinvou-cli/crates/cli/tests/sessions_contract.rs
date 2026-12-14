@@ -1652,6 +1652,88 @@ fn timeline_event_whitelist_equals_the_foundation_set() {
     );
 }
 
+/// A CLI unpin must reconcile the shared retention budget before it returns.
+///
+/// The CLI process boots its own [`SessionStore`], so the throttle stamp its
+/// unpin clears cannot inform a concurrently running desktop store (each
+/// independently booted store keeps its own stamp). With the counted history
+/// at the cap, the unpin puts the session back into the counted population
+/// and the shared on-disk budget is over capacity the moment the pin write
+/// lands — so the only correct time to sweep is inside this command.
+///
+/// The observation is an eviction, and the sequence keeps the CLI's own boot
+/// sweep from shadowing it: filler records are created BEFORE the
+/// protagonist, so the protagonist (created last, newest `updated_at`)
+/// triggers the store's normal create-time reconcile to evict exactly one
+/// filler (over the cap by one) and is then pinned while one more filler
+/// refills the budget to exactly the cap. The unpin command's boot sweep
+/// runs at exactly the cap — nothing to do — and the reconciliation after
+/// its pin write must then evict exactly one more counted record.
+#[test]
+fn unpin_reconciles_the_shared_history_before_the_command_returns() {
+    let _env_guard = env_lock();
+    let home = HomeGuard::new("sessions", "unpin-reconcile", Isolation::ProductHome);
+
+    // Fill the chat budget to exactly its cap with unpinned filler records
+    // (MAX_SESSIONS_PER_KIND is 500 in store.rs). The 500th create lands at
+    // exactly the cap, which evicts nothing.
+    let filler = SessionStore::boot().expect("boot the filler store");
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = filler
+            .create_new("test-model".to_owned(), None, std::env::temp_dir())
+            .expect("create filler record");
+        filler_ids.push(session.metadata.id);
+    }
+    drop(filler);
+
+    // The protagonist: created last, so its `updated_at` is the newest and
+    // the create-time reconcile above this comment evicts exactly one
+    // oldest filler (the counted history is over the cap by one here).
+    let protagonist = create_session_fixture();
+    seed_transcript(&protagonist, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+
+    let alive_before = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+    assert_eq!(
+        alive_before, 499,
+        "fixture setup: 500 filler minus the create-time eviction, protagonist pinned"
+    );
+
+    // Refill the budget to exactly the cap while the protagonist stays
+    // pinned (exempt from the count).
+    let refill = SessionStore::boot().expect("boot the refill store");
+    refill
+        .create_new("test-model".to_owned(), None, std::env::temp_dir())
+        .expect("create the refill record");
+    drop(refill);
+
+    // Unpin: the counted history goes one over the cap. The command's boot
+    // sweep runs at exactly the cap (nothing to do), so the eviction below
+    // can only come from the reconciliation the unpin runs before returning.
+    // Without it, nothing would sweep here at all.
+    let value = run_json(&["pinvou", "sessions", "unpin", &protagonist]);
+    assert_eq!(value["action"], "unpinned");
+
+    assert!(
+        home.session_record(&protagonist).exists(),
+        "the freshly unpinned protagonist must survive the reconciliation"
+    );
+    let alive_after = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+    assert_eq!(
+        alive_after,
+        alive_before - 1,
+        "the unpin's reconciliation must evict exactly one counted record before returning"
+    );
+}
+
 /// The text between `marker` and the first `);` after it (a
 /// `matches!(…)`-style region).
 fn matches_region<'a>(source: &'a str, marker: &str) -> Option<&'a str> {

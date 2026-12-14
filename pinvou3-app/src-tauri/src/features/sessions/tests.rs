@@ -12621,6 +12621,48 @@ fn pinning_does_not_force_the_throttled_sweep() {
 }
 
 #[test]
+fn independently_booted_stores_keep_separate_throttle_stamps() {
+    let (desktop, g) = isolated_store();
+    let session = desktop
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = desktop.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    // Stamp the desktop store's throttle with a real update-persist sweep.
+    desktop.clear_last_retention_sweep_for_test();
+    seed_orphan_aux_record(&desktop, "aux-sweepprobe");
+    desktop
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(!probe.exists(), "the stamping sweep must run");
+
+    // A second, independently booted store over the same home (the CLI's
+    // shape: `SessionStore::boot` in its own process) unpinning the session
+    // clears only ITS OWN stamp. The desktop store's throttle therefore
+    // still skips its next update persist inside the interval — which is
+    // exactly why the CLI command layer must reconcile the shared on-disk
+    // budget before its unpin returns: this store-level independence is
+    // the gap the command-level reconcile covers.
+    let cli_shaped = SessionStore::boot_with_scheduled_root(g.home.join("scheduled"))
+        .expect("boot the CLI-shaped store");
+    cli_shaped
+        .set_pinned(&session.metadata.id, true)
+        .expect("pin via the second store");
+    cli_shaped
+        .set_pinned(&session.metadata.id, false)
+        .expect("unpin via the second store");
+
+    seed_orphan_aux_record(&desktop, "aux-sweepprobe");
+    desktop
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(
+        probe.exists(),
+        "the desktop store's stamp must be untouched by another store's unpin"
+    );
+}
+
+#[test]
 fn explicit_retention_reconciliation_is_never_throttled() {
     let (store, _g) = isolated_store();
     let session = store
