@@ -997,6 +997,16 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
     wireCodes.length >= 8,
     `the wire-code census must find every SettingsRefusal variant (found ${wireCodes.length})`,
   );
+  // The spellings contract is digit-free, on purpose and for every FUTURE
+  // code too: redact_secret blank-caps long tokens containing a digit, so a
+  // digit-bearing wire code would render as [refusal:[REDACTED]] and the
+  // frontend parser would never match it. Enforced here (not only in the
+  // Rust pin, which enumerates the current eight by hand) so a ninth
+  // variant cannot reintroduce the failure silently.
+  assert.ok(
+    wireCodes.every((code) => !/[0-9]/.test(code)),
+    `refusal wire codes must be digit-free: redact_secret blank-caps long digit-bearing tokens (${wireCodes.join(', ')})`,
+  );
   for (const lang of ['en', 'zh', 'ja']) {
     const map = dict[lang].uiSettingsDetail && dict[lang].uiSettingsDetail.modelSaveRefusals;
     assert.ok(map && typeof map === 'object' && !Array.isArray(map), `${lang} must carry uiSettingsDetail.modelSaveRefusals`);
