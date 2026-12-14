@@ -15,12 +15,21 @@ const SAVE_REFUSAL_TOKEN = /\[refusal:([a-z0-9_]+)\]\s*/;
 // token parse. The module stays import-free (SettingsView imports FROM it),
 // so the shape is duplicated here on purpose and pinned by settings_race.
 export const parseSaveRefusal = raw => {
-  const text = typeof raw === 'string'
+  // A string `.message` is taken verbatim (an Error('') therefore degrades
+  // to the empty message, so callers fall through to their generic copy
+  // instead of rendering the literal "Error"); a plain string is taken
+  // verbatim too, and everything else — a null/undefined bridge rejection
+  // or an object without a usable message included — degrades to the empty
+  // string, never a "[object Object]"/"undefined" literal: the same
+  // null-safe shape as SettingsView's normalizeSaveError (round-11),
+  // trimmed so no blank detail can render. The module stays import-free
+  // (SettingsView imports FROM it), so the shape is duplicated here on
+  // purpose and pinned by settings_race.
+  const text = (typeof raw === 'string'
     ? raw
-    : (raw && typeof raw.message === 'string' ? raw.message : '');
-  const trimmed = text.trim();
-  const match = trimmed.match(SAVE_REFUSAL_TOKEN);
-  return { code: match ? match[1] : null, message: trimmed.replace(SAVE_REFUSAL_TOKEN, '') };
+    : (raw && typeof raw.message === 'string' ? raw.message : '')).trim();
+  const match = text.match(SAVE_REFUSAL_TOKEN);
+  return { code: match ? match[1] : null, message: text.replace(SAVE_REFUSAL_TOKEN, '') };
 };
 
 export const refusalCopyFor = (copy, code) => (code && copy && copy.modelSaveRefusals
