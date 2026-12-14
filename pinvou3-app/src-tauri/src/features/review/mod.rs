@@ -698,6 +698,15 @@ fn ledger_from_entries(
 }
 
 /// 核账上下文：上轮账目 + 当前产物文件真实内容（§5）。核账只对账，不喂全会话。
+///
+/// Pairing note (REVIEW round-4): the ledger above is selected by the review
+/// focus path, while the artifact below re-derives from the messages' last
+/// write — a focus whose path differs from the last-written file pairs that
+/// ledger with a different artifact under one 【当前产物】 header. The
+/// failure direction is conservative (a mismatched pairing can only yield
+/// `verdict="continue"`, never a fabricated pass), so this is a disclosure
+/// rather than a guard; coupling or bounding the two paths is a product
+/// decision, not a constant edit.
 fn build_reconcile_context(
     prior: &[PinvouIssue],
     messages: &[Message],
@@ -4050,6 +4059,26 @@ mod tests {
         );
     }
 
+    /// REVIEW round-4: the compile pin is itself a fixed line of this module
+    /// and had no own witness — deleting the `const _: () = assert!(...)`
+    /// kept the whole suite green (修好的行没有自己的钉). The needle is the
+    /// full expression, so loosening the budget constant, dropping a lane
+    /// cap from the sum, or removing the assert entirely all go red; the
+    /// production-region truncation keeps the test's own needle literal from
+    /// self-matching.
+    #[test]
+    fn the_feed_budget_compile_pin_stays_wired() {
+        let source = include_str!("mod.rs");
+        let prod_end = source.find("mod tests {").expect("tests module present");
+        assert!(
+            source[..prod_end]
+                .contains("(FULL_FEED_CHAR_LIMIT + ARTIFACT_CHAR_LIMIT) * 10 / 17 < 256_000"),
+            "the additive worst case must stay compile-pinned inside the 256k \
+             budget; deleting or loosening the const assert re-opens the \
+             silent over-budget composition"
+        );
+    }
+
     /// r17 审：召唤 lane 的账目 sidecar 读取必须有界（`pinvou_reviews.json`
     /// 每 settle 增一条、前端写入侧不裁剪——本模块最后一个无界读）。钉在
     /// 生产区的硬化读取调用上（删调用=红），与上一钉同一形态。
@@ -4839,6 +4868,19 @@ mod tests {
             ctx.contains("verdict=\"continue\""),
             "the None leg must direct the continue verdict: {ctx}"
         );
+        // REVIEW round-4: the three needles above survive a PARTIAL revert
+        // that restores the phantom directive clause while keeping them, so
+        // the two clauses that were the fixwave's core are asserted too — the
+        // ledger-only directive and the rule-2 exemption (RECONCILE_PROMPT's
+        // 禁止新增问题 does not govern trace recording).
+        assert!(
+            ctx.contains("只按【上轮账目】逐条核对"),
+            "the None leg must direct ledger-only checking: {ctx}"
+        );
+        assert!(
+            ctx.contains("如实交代核对条件不算新增问题"),
+            "the None leg must carry the record-is-not-a-new-issue exemption: {ctx}"
+        );
     }
 
     /// REVIEW round-2 REQUIRED: the reconcile lane's `Refused` wording is a
@@ -4906,6 +4948,52 @@ mod tests {
         assert!(
             !ctx.contains("【当前产物"),
             "a refused artifact must not be presented as current-artifact content: {ctx}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// REVIEW round-4: the reconcile Content arm (a readable artifact) had no
+    /// positive behavioral pin — the only Content-arm assertion in the file
+    /// was the Refused test's negative `!contains("【当前产物")`, so a
+    /// mutation of the header or the content injection stayed green. This
+    /// test drives the arm and pins header, verbatim content, and the
+    /// absence of refusal wording.
+    #[test]
+    fn reconcile_context_presents_a_readable_artifact_for_checking() {
+        let dir =
+            std::env::temp_dir().join(format!("pinvou-review-reconcile-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp workspace");
+        std::fs::write(dir.join("plan.md"), "正文片段XYZQ").expect("artifact fixture");
+
+        let prior = vec![PinvouIssue {
+            severity: "high".into(),
+            kind: "quality".into(),
+            persona: "travel".into(),
+            text: "预算自相矛盾".into(),
+            suggestion: "对齐".into(),
+        }];
+        let messages = vec![
+            user_text("规划行程"),
+            assistant_tool("w1", "File", json!({"action": "write", "path": "plan.md"})),
+        ];
+        let ctx = build_reconcile_context(&prior, &messages, &dir);
+        assert!(
+            ctx.starts_with("【上轮账目】"),
+            "ledger injected first: {ctx}"
+        );
+        assert!(
+            ctx.contains("【当前产物 `plan.md`】"),
+            "the artifact header must name the path: {ctx}"
+        );
+        assert!(
+            ctx.contains("正文片段XYZQ"),
+            "artifact content must be injected verbatim: {ctx}"
+        );
+        assert!(
+            !ctx.contains("产物未能读入") && !ctx.contains("超过硬读界"),
+            "a readable artifact must not carry refusal wording: {ctx}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -5215,8 +5303,11 @@ mod tests {
 
     #[test]
     fn build_context_projects_when_over_limit() {
-        // 恰好压线（96000 字）：越限靠的是投影行自带的「[Boss] 」前缀——
-        // 这个 fixture 只离边界 7 字符，改 ≤/＜ 或改前缀都会翻分支。
+        // Far over the limit: the fixture is twice FULL_FEED_CHAR_LIMIT
+        // ("约束" is two chars per repeat), plus full_transcript's "[Boss] "
+        // prefix — so this leg proves the degraded branch in the aggregate,
+        // not the exact boundary. The <=/< boundary itself is pinned by
+        // build_context_full_feeds_a_transcript_exactly_at_the_limit below.
         let big = "约束".repeat(FULL_FEED_CHAR_LIMIT);
         let messages = vec![user_text(&big)];
         let ctx = build_context(&messages, std::path::Path::new("/tmp"));
@@ -5224,6 +5315,35 @@ mod tests {
             ctx.starts_with("【Boss 需求】"),
             "超长应投影: 头部={}",
             &ctx[..30.min(ctx.len())]
+        );
+    }
+
+    #[test]
+    fn build_context_full_feeds_a_transcript_exactly_at_the_limit() {
+        // The `<=` in the lane decision is load-bearing: a transcript of
+        // exactly FULL_FEED_CHAR_LIMIT chars — including full_transcript's
+        // 7-char "[Boss] " prefix — must take the full-feed branch, and a
+        // single char more must project. The far-over fixture above cannot
+        // distinguish `<=` from `<`, so this test is the boundary's pin.
+        let body_len = FULL_FEED_CHAR_LIMIT - "[Boss] ".chars().count();
+        let messages = vec![user_text(&"A".repeat(body_len))];
+        let ctx = build_context(&messages, std::path::Path::new("/tmp"));
+        assert!(
+            ctx.contains("完整对话记录"),
+            "exactly-at-limit must full-feed: head={}",
+            &ctx[..40.min(ctx.len())]
+        );
+        assert!(
+            !ctx.starts_with("【Boss 需求】"),
+            "at-limit must not project"
+        );
+
+        let over = vec![user_text(&"A".repeat(body_len + 1))];
+        let ctx = build_context(&over, std::path::Path::new("/tmp"));
+        assert!(
+            ctx.starts_with("【Boss 需求】"),
+            "one-past-limit must project: head={}",
+            &ctx[..40.min(ctx.len())]
         );
     }
 
