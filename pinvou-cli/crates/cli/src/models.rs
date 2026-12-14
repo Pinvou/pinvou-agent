@@ -12830,6 +12830,90 @@ mod tests {
             "the stored credential reference must be dropped: {:?}",
             record.credential_ref
 
+    /// The keyless edit's NO-FALLBACK arm: a record that declares keyless
+    /// auth and has NO stored credential reference must stay a pure
+    /// mark-missing no-op — synthesizing `model:{id}` in this arm would
+    /// fire a spurious keyring delete against a reference this lane never
+    /// wrote (the round-20-M1 spurious-delete class this fixture family
+    /// exists to prevent) and flip the receipt to `cleared`. The receipt
+    /// must say `unchanged` and the store must not be touched at all.
+    #[test]
+    fn edit_of_a_keyless_record_without_a_stored_reference_never_touches_the_keyring() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("edit-keyless-no-ref");
+        let store = RecordingStore::new();
+        let id = "keyless-bare-model";
+        UserPrefs::update_transaction(|prefs| {
+            prefs.advanced.saved_models.push(SavedModel {
+                auth_mode: Some("none".to_owned()),
+                id: id.to_owned(),
+                name: "Keyless bare".to_owned(),
+                alias: None,
+                preset: ModelPreset::OpenaiCompatible,
+                context_window_tokens: None,
+                max_output_tokens: None,
+                reasoning_effort: None,
+                model: "keyless-bare-model".to_owned(),
+                base_url: "https://gateway.example.test/v1".to_owned(),
+                provider_kind: None,
+                vendor: None,
+                endpoint_mode: None,
+                image_capability_override: Default::default(),
+                vision_model_id: None,
+                api_key: String::new(),
+                credential_ref: None,
+                credential_state: CredentialState::Missing,
+                has_secret: false,
+                credential_action: None,
+                first_run_synthesized: false,
+            });
+            Ok(())
+        })
+        .expect("the bare keyless record is planted");
+
+        // An unrelated field lane with no credential flag and nothing
+        // stored: the declaration alone must not invent a reference to
+        // delete.
+        let outcome = edit_credential(&store, id, None, false).expect("the edit succeeds");
+
+        assert!(
+            outcome.stdout.contains("credential: unchanged"),
+            "the receipt must report `unchanged` when there was nothing to \
+             remove, not a success-shaped `cleared`: {}",
+            outcome.stdout
+        );
+        assert!(
+            store
+                .operations()
+                .iter()
+                .all(|op| !op.starts_with("set:") && !op.starts_with("delete:")),
+            "the keyring must not be touched when no reference is stored: {:?}",
+            store.operations()
+        );
+        assert!(
+            store.entries().is_empty(),
+            "no credential may appear: {:?}",
+            store.entries()
+        );
+        let prefs = UserPrefs::load();
+        let record = prefs.model_by_id(id).expect("the record survives the edit");
+        assert_eq!(
+            record.auth_mode.as_deref(),
+            Some("none"),
+            "the keyless declaration must be kept"
+        );
+        assert_eq!(
+            record.credential_state,
+            CredentialState::Missing,
+            "the record stays missing (idempotent mark-missing)"
+        );
+        assert!(
+            record.credential_ref.is_none(),
+            "no reference may be synthesized: {:?}",
+            record.credential_ref
+        );
+    }
+
     /// A keyless `add` onto an occupied identity must be a REFUSAL, not an
     /// exit-0 no-op: the old shape persisted nothing and silently discarded
     /// `--name` and every limit (review follow-up).
