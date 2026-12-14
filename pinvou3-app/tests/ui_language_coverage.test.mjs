@@ -1011,8 +1011,8 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
     const map = dict[lang].uiSettingsDetail && dict[lang].uiSettingsDetail.modelSaveRefusals;
     assert.ok(map && typeof map === 'object' && !Array.isArray(map), `${lang} must carry uiSettingsDetail.modelSaveRefusals`);
     assert.deepEqual(
-      Object.keys(map).sort(),
-      [...new Set(wireCodes)].sort(),
+      Object.keys(map).sort((a, b) => a.localeCompare(b)),
+      [...new Set(wireCodes)].sort((a, b) => a.localeCompare(b)),
       `${lang} modelSaveRefusals must equal the Rust wire codes exactly (no key dropped, none invented)`,
     );
   }
