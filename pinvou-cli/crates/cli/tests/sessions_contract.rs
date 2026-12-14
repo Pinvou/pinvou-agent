@@ -1948,6 +1948,76 @@ fn archiving_the_oldest_pinned_session_at_the_cap_reports_its_eviction() {
     );
 }
 
+/// A FAILED archive of the OLDEST pinned session at the cap must report the
+/// eviction truthfully on the error path too: the pin-clear commits, the
+/// reconciliation evicts the just-archived oldest record, and the stock
+/// sidecar error would still claim the session is visible and retryable —
+/// both false once the record is gone. The original hidden-registry error
+/// must stay in the message; what must go is the visible/retry claim.
+#[test]
+fn a_failed_archive_of_the_oldest_session_reports_its_eviction() {
+    let _env_guard = env_lock();
+    let home = HomeGuard::new("sessions", "archive-failed-oldest", Isolation::ProductHome);
+
+    // The protagonist: created FIRST and stamped deterministically oldest
+    // (the fixture creations below land inside one clock tick).
+    let protagonist = create_session_fixture();
+    seed_transcript(&protagonist, "hello", "hi there");
+    mutate_session_record(&protagonist, |value| {
+        value["metadata"]["created_at"] = serde_json::json!("2020-01-01T00:00:00Z");
+        value["metadata"]["updated_at"] = serde_json::json!("2020-01-01T00:00:00Z");
+    });
+    let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+
+    // 500 unpinned filler records bring the counted history to exactly the
+    // cap; the pinned protagonist is exempt.
+    let filler = SessionStore::boot().expect("boot the filler store");
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = filler
+            .create_new("test-model".to_owned(), None, std::env::temp_dir())
+            .expect("create filler record");
+        filler_ids.push(session.metadata.id);
+    }
+    drop(filler);
+
+    // Corrupt the hidden registry: the archive's pin-clear half lands, the
+    // hidden persist fails to parse, and the command reports failure.
+    let hidden_registry = home.sessions_root().join("_hidden_sessions.json");
+    std::fs::write(&hidden_registry, b"{ not json").unwrap();
+
+    let error = expect_failed(&["pinvou", "sessions", "archive", &protagonist]);
+
+    // The reconciliation evicted the protagonist (confirmed by the record
+    // being gone); the error must state that instead of claiming the session
+    // is still visible and retryable, while keeping the root cause visible.
+    assert!(
+        !home.session_record(&protagonist).exists(),
+        "fixture: the reconciliation must have evicted the oldest protagonist"
+    );
+    assert!(
+        error.to_string().contains("retention removed the session"),
+        "the error must report the committed eviction, got: {}",
+        error.to_string()
+    );
+    assert!(
+        error.to_string().contains("nothing to retry"),
+        "the error must not suggest retrying a record that is gone, got: {}",
+        error.to_string()
+    );
+    assert!(
+        !error.to_string().contains("is still visible"),
+        "the error must not claim the evicted session is still visible, got: {}",
+        error.to_string()
+    );
+    assert!(
+        error.to_string().contains("did not persist"),
+        "the original hidden-registry root cause must stay in the message, got: {}",
+        error.to_string()
+    );
+}
+
 /// The text between `marker` and the first `);` after it (a
 /// `matches!(…)`-style region).
 fn matches_region<'a>(source: &'a str, marker: &str) -> Option<&'a str> {

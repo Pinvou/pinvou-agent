@@ -793,6 +793,22 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
                     store.reconcile_retention_with_fresh_metadata(
                         "sessions archive (pin cleared, hidden persist failed)",
                     );
+                    // That reconciliation can evict the just-archived session
+                    // itself (at the cap it is the oldest counted record the
+                    // moment its pin clears). The stock sidecar error then
+                    // lies twice: it claims the session is still visible and
+                    // tells the user to retry an operation whose record no
+                    // longer exists. When the absence is CONFIRMED (metadata
+                    // NotFound), report it truthfully instead; an unreadable
+                    // record stays with the stock error, because a read
+                    // failure is not proof of an eviction.
+                    if record_is_gone(&store, id) {
+                        return Err(CliError::failed(format!(
+                            "sessions {verb}({id}): the hidden-sessions sidecar did not persist \
+                             the change and retention removed the session (root cause: {error:#}); \
+                             the record no longer exists, so there is nothing to retry"
+                        )));
+                    }
                 }
             }
         }
