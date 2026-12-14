@@ -1179,6 +1179,7 @@ Object.assign(dictEn.uiSettingsDetail, {
   // SettingsRefusal::as_str in the same change.
   modelSaveRefusals:{
     settings_read_degraded:'The settings file could not be read or parsed, so this save was refused and your settings are unchanged. Fix or remove settings.json, then retry.',
+    settings_read_quarantined:'The settings file could not be parsed; a quarantine copy has been preserved elsewhere (the original file is kept in place), so this save was refused and your settings are unchanged. Retry and this save will apply.',
     duplicate_identity:'A model with the same name and endpoint already exists. Edit that record, or pick a different model name or endpoint.',
     credential_read_failed:'The previous credential could not be read from the system keychain, so the replacement was refused and the saved configuration is unchanged.',
     keyring_unreachable:'The system keychain is unreachable, so the previous credential could not be verified. The replacement was refused and the saved configuration is unchanged.',
