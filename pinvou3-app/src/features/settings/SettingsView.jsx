@@ -1475,12 +1475,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // into the same partial reasons instead of aborting to the
             // generic catch (the landed count would otherwise be lost).
             // Each reason keeps its refusal-class localization (round-37),
-            // and the mapping is null-safe like every sibling catch in this
-            // file (round-5): a bridge rejection carrying null/undefined
-            // floors to the localized generic reason inside saveFailureBody
-            // (the same normalizeSaveError fallback the sibling catches
-            // apply) instead of throwing and losing the reasons and the
-            // landed count.
+            // and the mapping floors to the localized generic reason
+            // null-safely like every sibling catch (round-5).
             const failures = reloadFailure == null ? rowFailures : [...rowFailures, reloadFailure];
             const reason = [...new Set(failures.map((e) => saveFailureBody(settingsCopy, e)))].join(' · ');
             setEndpointAddResult({
