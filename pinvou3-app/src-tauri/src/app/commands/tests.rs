@@ -2962,7 +2962,7 @@ fn keyless_add_to_an_occupied_identity_is_refused() {
             .expect_err("a keyless add onto an occupied identity must be refused");
 
         assert!(
-            error.contains("already exists"),
+            error.contains("already exists (id "),
             "the refusal must name the occupied identity: {error}"
         );
         let prefs = UserPrefs::load();
@@ -2995,7 +2995,7 @@ fn keyed_add_to_an_occupied_identity_conflicts_before_credentials() {
             .expect_err("a keyed add onto an occupied identity must conflict");
 
         assert!(
-            error.contains("already exists"),
+            error.contains("already exists (id "),
             "the error must name the conflict: {error}"
         );
         let prefs = UserPrefs::load();
@@ -3133,7 +3133,7 @@ fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
         let error = super::settings::save_model_inner(again, None, &store)
             .expect_err("a repeated keyless Messages add must be refused");
         assert!(
-            error.contains("already exists"),
+            error.contains("already exists (id "),
             "the refusal must name the occupied identity: {error}"
         );
         let prefs = UserPrefs::load();
@@ -3175,7 +3175,7 @@ fn official_deepseek_spellings_refuse_a_keyless_occupied_add() {
             .expect_err("a keyless add at the converged identity must be refused");
 
         assert!(
-            error.contains("already exists"),
+            error.contains("already exists (id "),
             "the refusal must name the occupied identity: {error}"
         );
         let prefs = UserPrefs::load();

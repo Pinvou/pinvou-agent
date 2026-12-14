@@ -1398,17 +1398,39 @@ impl UserPrefs {
         } else {
             match try_lock_settings_file_bounded() {
                 Ok(Some(lock)) => Some(lock),
-                _ => {
+                // Distinguish the two failure shapes (round-6 review): a
+                // genuinely BUSY lock means a writer is active and the next
+                // load will retry, while a lock FILE error (permissions,
+                // create failure) means the quarantine cannot run at all in
+                // this environment — both leave the file in place (the safe
+                // direction), but the reader deserves the true reason.
+                Ok(None) => {
                     eprintln!(
                         "[pinvou3-app] settings.json could not be parsed and the settings lock is busy; \
-                         leaving the file in place (saving stays blocked until it is fixed or removed)"
+                         leaving the file in place (saving stays blocked until it is fixed or removed; \
+                         the next load retries)"
+                    );
+                    return None;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[pinvou3-app] settings.json could not be parsed and the settings lock \
+                         could not be acquired ({error}); leaving the file in place \
+                         (saving stays blocked until it is fixed or removed)"
                     );
                     return None;
                 }
             }
         };
-        // ...and only displace the bytes this load actually parsed: a
-        // concurrent writer's freshly committed file is never moved aside.
+        // ...and only displace the bytes this load actually parsed. For
+        // in-app writers — the only kind that hold the settings flock —
+        // this closes the read→rename window completely; an EXTERNAL writer
+        // that ignores the flock (a hand editor, a sync tool) can still
+        // commit in the microseconds between this check and the rename, and
+        // its fresh file would be displaced (bytes preserved at the
+        // quarantine target, but no longer live) — the same non-flock
+        // sub-window the keyring peer guards disclose. Closing it needs a
+        // rename-level guard the platform does not offer.
         if !disk_still_holds_the_loaded_snapshot(path, &Some(raw_at_load.to_owned())) {
             eprintln!(
                 "[pinvou3-app] settings.json changed on disk while this load was parsing it; \
@@ -3958,11 +3980,13 @@ mod tests {
     }
 
     /// Review follow-up: the official-host collapse must fold the CASE variants
-    /// of the same path too. `is_official_deepseek_base_url` strips `/beta`
-    /// and `/v1` case-sensitively and only lowercases afterwards, so
+    /// of the same path too. The pre-fixwave predicate lowercased only AFTER
+    /// the case-sensitive `/beta`+`/v1` strips, so
     /// `https://api.deepseek.com/V1` kept its path in the identity key while
     /// `effective_route` still folded it onto the same Chat route — two rows for
     /// one runtime route, the exact shape this contract exists to prevent.
+    /// The predicate now lowercases FIRST (round-2 fixwave), and this test
+    /// pins the folded outcome.
     #[test]
     fn official_endpoint_path_case_variants_fold_to_one_identity() {
         let mut prefs = UserPrefs::default();
@@ -4035,6 +4059,15 @@ mod tests {
                 "{url} must fold onto the bare official endpoint: two rows would ride one runtime route"
             );
         }
+        // The boundary cell `canonical_url_key`'s doc promises for the
+        // identity layer (round-6 review): `/beta` is a DEEPSEEK-only alias —
+        // the OpenAI predicate strips `/v1` only, so the spelling keeps a
+        // path-bearing key and persists as its own row in BOTH layers.
+        let mut openai_beta = saved_record("openai-beta", "gpt-5.6", "https://api.openai.com/beta");
+        openai_beta.preset = ModelPreset::Openai;
+        prefs
+            .upsert_model(openai_beta)
+            .expect("/beta keeps a distinct identity on the OpenAI official host");
     }
 
     /// Review follow-up: a file that is VALID JSON this build cannot decode is
@@ -4386,6 +4419,11 @@ mod tests {
             assert!(
                 quarantined.is_empty(),
                 "no quarantine file may appear while the lock is held: {quarantined:?}"
+            );
+            assert!(
+                !prefs.advanced.saved_models.is_empty(),
+                "the fallback list must be non-empty or the .all walk below is vacuous \
+                 (the guard its sibling got in the round-5 fixwave)"
             );
             assert!(
                 prefs
