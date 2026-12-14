@@ -179,6 +179,10 @@ const settingsViewSource = fs.readFileSync(path.join(here, '..', 'src', 'feature
 const endpointPickerSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'endpoint-model-picker.jsx'), 'utf8');
 const pickerLogicSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
 const pickerLogicCode = pickerLogicSource.replace(/\bexport\s+\{[^}]+\};?/g, '').replace(/\bexport\s+/g, '');
+// The model-save refusal helpers live in their own shared module (SettingsView
+// and the composer both consume it); the harness executes it the same way.
+const refusalLogicSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'save-refusal-logic.js'), 'utf8');
+const REFUSAL_LOGIC_SRC = refusalLogicSource.replace(/\bexport\s+\{[^}]+\};?/g, '').replace(/\bexport\s+/g, '');
 
 /** Run a program in a fresh realm that already has the identity logic loaded. */
 function runWithPickerLogic(program) {
@@ -597,17 +601,12 @@ test('add-all loop: a refused row must not abort the batch, and the partial resu
   assert.ok(end > successTextAt, 'the batch tail must stay extractable');
   const slice = settingsViewSource.slice(start, end + endMarker.length);
   // The loop localizes each refusal through the shipped helpers before the
-  // distinct-reason aggregation, so the harness executes the real helper
-  // block (not a stub): a tokened refusal must surface the localized copy
+  // distinct-reason aggregation, so the harness executes the real shared
+  // module (not a stub): a tokened refusal must surface the localized copy
   // while a plain error keeps its raw message.
-  const helperStart = settingsViewSource.indexOf('const SAVE_REFUSAL_TOKEN');
-  assert.ok(helperStart > 0, 'the refusal classification helpers must exist');
-  const helperEnd = settingsViewSource.indexOf('const formatMemoryTime', helperStart);
-  assert.ok(helperEnd > helperStart, 'the refusal helper block must stay extractable');
-  const refusalHelpers = settingsViewSource.slice(helperStart, helperEnd);
   const result = runWithPickerLogic(`
 ${REGISTRY_SRC}
-${refusalHelpers}
+${REFUSAL_LOGIC_SRC}
 const settingsCopy = {
   addedCount: (n) => 'all-' + n,
   addedCountPartial: (n, reason) => 'partial-' + n + ':' + reason,
@@ -629,6 +628,7 @@ function runBatch(mode) {
     { id: 'a', model: 'alpha', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
     { id: 'b', model: 'beta', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
     { id: 'c', model: 'gamma', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
+    { id: 'd', model: 'delta', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
   ];
   const args = {
     addable: rows,
@@ -651,6 +651,11 @@ function runBatch(mode) {
       if (mode === 'failBetaAndGamma') {
         if (payload.model === 'beta') throw new Error('[refusal:duplicate_identity] model identity already exists');
         if (payload.model === 'gamma') throw new Error('gamma refusal R2');
+        // Same CLASS as beta but a different English detail: localizing
+        // BEFORE the distinct-reason dedupe must collapse the two into one
+        // localized entry; deduping the raw messages first would print the
+        // localized copy twice. This pins the localize-then-dedupe order.
+        if (payload.model === 'delta') throw new Error('[refusal:duplicate_identity] identity occupied by another record at this endpoint');
       }
       if (mode === 'failNull' && payload.model === 'beta') {
         throw null; // a bridge rejection carrying no error object at all
@@ -681,41 +686,44 @@ this.result = { partial: runBatch('failBeta'), dual: runBatch('failBetaAndGamma'
   const allOk = await result.allOk;
   assert.deepEqual(
     [...partial.saves],
-    ['alpha', 'beta', 'gamma'],
-    'a refused row must not abort the batch: the row AFTER the refusal still saves',
+    ['alpha', 'beta', 'gamma', 'delta'],
+    'a refused row must not abort the batch: the rows AFTER the refusal still save',
   );
   assert.equal(
     partial.addResults[0].text,
-    'partial-2:occupied identity refusal',
+    'partial-3:occupied identity refusal',
     'the partial result must count only real successes and surface the refusal',
   );
   assert.equal(partial.pickerCloses, 0, 'the picker must stay open on the partial path');
   assert.equal(partial.floors, 1, 'the closing floor must still be granted on the partial path');
   assert.deepEqual(
     [...dual.saves],
-    ['alpha', 'beta', 'gamma'],
+    ['alpha', 'beta', 'gamma', 'delta'],
     'the dual-refusal batch must still run to its end',
   );
   assert.equal(
     dual.addResults[0].text,
     'partial-1:该身份已存在 · gamma refusal R2',
-    'EVERY distinct refusal reason must be surfaced, a classified one localized and the token stripped (overwriting per row kept only the last)',
+    'EVERY distinct refusal reason must be surfaced ONCE: a classified one localized and the token stripped, and two same-code refusals with different raw details collapse into one localized entry (localize-then-dedupe; raw-dedupe-first would print the copy twice)',
   );
   assert.equal(dual.pickerCloses, 0, 'the picker stays open with two refusals too');
   // Round-6 review: the null-safe reason map must degrade a rejection
-  // carrying null (no message to read) to the String form instead of
-  // throwing inside the formatting — a `String(e.message)` revert throws
-  // here and loses both the refusal reasons and the landed count.
+  // carrying null (no message to read) instead of throwing inside the
+  // formatting — a `String(e.message)` revert throws here and loses both
+  // the refusal reasons and the landed count. Under the shared helper the
+  // degradation is the EMPTY message (parseSaveRefusal String()-es its
+  // fallback with ?? ''), so the notice keeps the landed count and the
+  // reason slot stays empty.
   const nullRejection = await result.nullRejection;
-  assert.deepEqual([...nullRejection.saves], ['alpha', 'beta', 'gamma'], 'a null rejection must not abort the batch either');
+  assert.deepEqual([...nullRejection.saves], ['alpha', 'beta', 'gamma', 'delta'], 'a null rejection must not abort the batch either');
   assert.equal(
     nullRejection.addResults[0].text,
-    'partial-2:null',
-    'a null rejection degrades to its String form; the landed count still surfaces',
+    'partial-3:',
+    'a null rejection degrades to the empty message without throwing; the landed count still surfaces',
   );
   assert.equal(nullRejection.pickerCloses, 0, 'the picker stays open on the null-rejection path');
-  assert.equal(allOk.saves.length, 3, 'positive control: every row saves when none refuses');
-  assert.equal(allOk.addResults[0].text, 'all-3', 'positive control: the full count is reported');
+  assert.equal(allOk.saves.length, 4, 'positive control: every row saves when none refuses');
+  assert.equal(allOk.addResults[0].text, 'all-4', 'positive control: the full count is reported');
   assert.equal(allOk.pickerCloses, 1, 'positive control: the picker closes on full success');
 });
 
@@ -828,4 +836,30 @@ this.result = {
     [...result.keys].sort(),
     'a present booking grants the absence floor to every identity key of the booking',
   );
+});
+
+test('save refusal helpers: the full renderer localizes and falls back correctly', () => {
+  const result = runWithPickerLogic(`
+${REFUSAL_LOGIC_SRC}
+const copy = {
+  imageCapabilitySaveFailed: (m) => 'wrapped:' + m,
+  modelSaveRefusals: { duplicate_identity: '已存在副本' },
+};
+this.result = {
+  classified: saveFailureText(copy, 'save_model: [refusal:duplicate_identity] model identity already exists'),
+  unknownCode: saveFailureText(copy, 'save_model: [refusal:future_code] raw detail'),
+  plainError: saveFailureText(copy, new Error('boom')),
+  nonError: saveFailureText(copy, 'plain string failure'),
+  bodyTwin: saveFailureBody(copy, 'save_model: [refusal:duplicate_identity] body text'),
+  prototypeCode: refusalCopyFor(copy, 'constructor'),
+  unknownCodeBody: saveFailureBody(copy, 'save_model: [refusal:future_code] raw detail'),
+};
+`);
+  assert.equal(result.classified, '已存在副本', 'a classified refusal must render the localized copy verbatim');
+  assert.equal(result.unknownCode, 'wrapped:save_model: raw detail', 'an unknown code must strip the token and keep the generic renderer (the command prefix stays, as today)');
+  assert.equal(result.plainError, 'wrapped:boom', 'a plain Error must keep the generic renderer with its message');
+  assert.equal(result.nonError, 'wrapped:plain string failure', 'a thrown string must render through the generic renderer');
+  assert.equal(result.bodyTwin, '已存在副本', 'the body-only twin must localize a classified refusal');
+  assert.equal(result.unknownCodeBody, 'save_model: raw detail', 'the body-only twin must strip an unknown token');
+  assert.equal(result.prototypeCode, null, 'a prototype key like constructor must not resolve as refusal copy');
 });
