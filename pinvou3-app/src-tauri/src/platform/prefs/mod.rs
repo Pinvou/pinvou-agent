@@ -3986,6 +3986,33 @@ mod tests {
         }
     }
 
+    /// REVIEW round-5: the MODEL-dimension drift on the official host is a
+    /// CONSCIOUS residual, not an oversight. `official_deepseek_model_name`
+    /// (bridge.rs) case-folds the canonical deepseek names when rewriting,
+    /// while `identity_ids_conflict` keeps exact bytes outside the
+    /// local_vllm lane and the Ollama `:latest` alias — so `deepseek-v4-pro`
+    /// and `DEEPSEEK-V4-PRO` at the official host persist as two rows riding
+    /// one identical wire request. Folding case here would invent an alias
+    /// the contract grants to no other lane (exact-match gateways register
+    /// `Foo` and `foo` as distinct ids), so this pin keeps the two-rows
+    /// answer visible: widening the fold is a deliberate product decision
+    /// (tracked in #992), not something that can drift in silently.
+    #[test]
+    fn official_deepseek_host_keeps_name_case_variants_distinct() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut lower = saved_record("lower", "deepseek-v4-pro", "https://api.deepseek.com");
+        lower.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(lower)
+            .expect("the lowercase canonical name persists");
+        let mut upper = saved_record("upper", "DEEPSEEK-V4-PRO", "https://api.deepseek.com");
+        upper.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(upper)
+            .expect("the case variant stays a distinct identity on the official host (conscious residual: the wire folds what the identity does not)");
+    }
+
     /// Review follow-up: the OpenAI arm of the collapse had no pin at all
     /// (the existing official-endpoint test only exercises DeepSeek).
     #[test]
@@ -4281,7 +4308,14 @@ mod tests {
             );
             // The degraded read returns fallback defaults — which synthesize
             // the first-run deepseek-flash row; the honest claim is that no
-            // USER row survived a file that could not be parsed.
+            // USER row survived a file that could not be parsed. The
+            // non-empty guard keeps the `.all` below from passing vacuously
+            // if the fallback ever returns an empty list (review round-5).
+            assert!(
+                !prefs.advanced.saved_models.is_empty(),
+                "fixture contract: the degraded fallback must synthesize at \
+                 least the first-run row, else the `.all` below is vacuous"
+            );
             assert!(
                 prefs
                     .advanced
