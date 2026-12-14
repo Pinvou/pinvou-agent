@@ -457,6 +457,48 @@ test('durable receipts contain the lifecycle state without callbacks or environm
   } finally { fs.rmSync(directory, { recursive: true }); }
 });
 
+test('a retained owned directory is filed as retained, not released', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-ledger-test-'));
+  try {
+    const scope = new FixtureScope({ ledger: directory });
+    // A sentinel read that stays transient keeps the directory on disk by
+    // design; the durable receipt must say so instead of claiming released
+    // (review P2).
+    const owned = ownedDirectory('kept', { readFile: () => { const error = new Error('controlled transient'); error.code = 'EBUSY'; throw error; } });
+    const release = scope.register({ kind: 'probe', id: 'kept', close() {}, remove: owned.remove });
+    const payload = owned.path;
+    assert.equal(fs.existsSync(payload), true);
+    await release();
+    const receipt = JSON.parse(fs.readFileSync(path.join(directory, 'kept.json')));
+    assert.equal(receipt.state, 'retained');
+    assert.equal(fs.existsSync(payload), true, 'the unverified directory must stay in place');
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('a receipt write failure after a confirmed shutdown does not skip safe removal', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-ledger-test-'));
+  const payload = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-owned-test-'));
+  try {
+    const scope = new FixtureScope({ ledger: directory });
+    let closed = false;
+    const release = scope.register({
+      kind: 'probe', id: 'receipt-fail',
+      close() { closed = true; },
+      remove() { fs.rmSync(payload, { recursive: true, force: true }); },
+    });
+    // Remove the ledger after registration: the close itself is still
+    // confirmable, but neither receipt can be written (review P2). The
+    // vanished directory makes every later record() throw ENOENT.
+    fs.rmSync(directory, { recursive: true, force: true });
+    await assert.rejects(release(), /removal and receipt recording failed/);
+    assert.equal(closed, true, 'the close ran and was confirmed');
+    assert.equal(fs.existsSync(payload), false, 'the confirmed shutdown still allowed safe removal');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(payload, { recursive: true, force: true });
+  }
+});
+
 test('the ambient CI ledger receives receipts from the shared scope', { skip: process.env.PINVOU_CI_RESOURCE_LEDGER ? false : 'PINVOU_CI_RESOURCE_LEDGER is only configured in CI' }, async () => {
   // The CI job asserts its ledger is non-empty after the suite; this leg pins
   // the other half of that contract: when the variable is configured, the
@@ -476,18 +518,21 @@ test('the ambient CI ledger receives receipts from the shared scope', { skip: pr
   assert.equal(JSON.parse(fs.readFileSync(receipt, 'utf8')).state, 'released');
 });
 
-test('a vanishing ledger turns a receipt-recording failure into an AggregateError', async () => {
+test('a vanishing ledger surfaces the removal receipt failure after safe cleanup', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-ledger-vanish-'));
   try {
     const scope = new FixtureScope({ ledger: directory });
     const release = scope.register({ kind: 'probe', id: 'vanish', close() {} });
     fs.rmSync(directory, { recursive: true, force: true });
-    // Both the verdict report and the receipt write now fail with ENOENT; the
-    // close failure must survive as an AggregateError carrying both, not as a
-    // bare crash, a swallowed receipt failure, or a memoised success.
+    // Both the verdict report and the receipt writes now fail with ENOENT.
+    // The no-op close is still confirmed, so safe removal proceeds first and
+    // the removal receipt failure is surfaced afterwards as an
+    // AggregateError — not as a bare crash, a swallowed receipt failure, or
+    // a memoised success (review P2: a receipt failure after a confirmed
+    // shutdown must not demote that shutdown and skip removal).
     await assert.rejects(release(), error => {
       assert.equal(error.name, 'AggregateError');
-      assert.match(error.message, /fixture close and receipt recording failed/u);
+      assert.match(error.message, /fixture removal and receipt recording failed/u);
       assert.equal(error.errors.length, 2);
       for (const inner of error.errors) assert.match(inner.message, /ENOENT/u);
       return true;

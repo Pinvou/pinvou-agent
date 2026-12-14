@@ -35,7 +35,7 @@ export async function launchBrowser(launchNative, options = {}, { scope = fixtur
     remove: () => {
       if (childHandleMissing) {
         console.warn('Browser fixture could not close a handle-less browser; retaining the profile directory for the outer supervisor to retire');
-        return;
+        return 'retained';
       }
       return directory?.remove();
     },

@@ -141,7 +141,7 @@ export function snapshotDocument({ maxCharacters, secretPattern, maskForScreensh
   // Mask the real page only after assertions have finished, for the bounded
   // last-state screenshot. A failed mask means no screenshot is taken.
   if (maskForScreenshot) {
-    captureId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    captureId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     document.documentElement.setAttribute('data-pinvou-capture', captureId);
     const style = document.createElement('style');
     style.textContent = 'input,textarea,iframe,object,embed,[contenteditable],[data-sensitive],[data-private]{visibility:hidden!important}';

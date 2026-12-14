@@ -65,7 +65,16 @@ export class FixtureScope {
           })]);
         } finally { clearTimeout(timer); }
         resource.state = 'closed';
-        record();
+        try {
+          record();
+        } catch (receiptError) {
+          // The close and its verification are already confirmed: a receipt
+          // persistence failure is reported on its own channel and must not
+          // demote the confirmed shutdown — demoting it would also skip the
+          // safe removal that follows (review P2). The removal phase still
+          // fails loudly if its own receipt cannot be written.
+          console.error(`fixture ${kind} ${id} closed and verified, but its receipt write failed: ${receiptError?.message}`);
+        }
       } catch (error) {
         resource.state = 'unconfirmed';
         try { record(); } catch (receiptError) {
@@ -77,7 +86,16 @@ export class FixtureScope {
     const destroy = () => removing ||= (async () => {
       await closeOnly();
       try {
-        await remove();
+        const outcome = await remove();
+        if (outcome === 'retained') {
+          // A removal helper that deliberately kept its resource (identity
+          // could not be re-verified) must not be filed as released: the
+          // durable receipt distinguishes retained from fully released so
+          // the operator sees what is still on disk (review P2).
+          resource.state = 'retained';
+          record();
+          return;
+        }
         resource.state = 'released';
         record();
       } catch (error) {
@@ -232,9 +250,11 @@ export function ownedDirectory(label, { readFile = p => fs.readFileSync(p, 'utf8
         // Deleting a directory whose identity could not be re-verified is
         // exactly what this guard exists to prevent, so a persistent transient
         // leaves the files in place and stays visible instead of failing the
-        // whole scope close for an environmental hiccup.
+        // whole scope close for an environmental hiccup. The caller learns the
+        // directory was kept so the durable receipt can distinguish retained
+        // from fully released (review P2).
         console.error(`owned fixture directory ${label} left in place: sentinel read stayed ${lastTransient?.code} after ${SENTINEL_READ_ATTEMPTS} attempts`);
-        return;
+        return 'retained';
       }
       if (sentinelToken !== token) {
         throw new Error('owned fixture directory identity changed');
@@ -242,6 +262,7 @@ export function ownedDirectory(label, { readFile = p => fs.readFileSync(p, 'utf8
       // force only tolerates an already-gone path; the identity guard above
       // still refuses anything unexpected.
       fs.rmSync(root, OWNED_DIRECTORY_REMOVAL);
+      return 'removed';
     },
   };
 }
