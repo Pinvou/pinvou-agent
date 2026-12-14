@@ -713,6 +713,21 @@ impl SessionStore {
         Ok(path)
     }
 
+    /// Mark the next ordinary save-path persist as due to reconcile
+    /// retention, discarding the throttle stamp.
+    ///
+    /// Unpinning a session puts it back into the population the retention
+    /// budgets count (pinned records are exempted before counting), which
+    /// can push the counted history over a cap without any record being
+    /// added. The save-path gate's fast path only knows about record
+    /// additions, so it would otherwise skip the sweep inside
+    /// [`RETENTION_SWEEP_MIN_INTERVAL`]. Called after a durable, successful
+    /// unpin; a failed pin persist rolls back and must not touch the
+    /// throttle.
+    pub(crate) fn mark_retention_reconciliation_due(&self) {
+        *self.last_retention_sweep_at.lock() = None;
+    }
+
     /// Claim the save-path retention sweep: `true` when the caller must run
     /// [`Self::enforce_session_retention_locked`] now, `false` when the
     /// previous save-path sweep started less than [`RETENTION_SWEEP_MIN_INTERVAL`]

@@ -12552,6 +12552,75 @@ fn a_persist_that_adds_a_record_sweeps_even_inside_the_interval() {
 }
 
 #[test]
+fn unpinning_makes_the_next_update_persist_sweep_inside_the_interval() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = store.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    // Stamp the throttle with a real update-persist sweep.
+    store.clear_last_retention_sweep_for_test();
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(!probe.exists(), "the stamping sweep must run");
+
+    // Pin, then unpin: the unpin puts the session back into the population
+    // the retention budgets count (pinned records are exempted before
+    // counting), which is an over-cap transition the gate's fast path
+    // cannot see. The next ordinary update persist must reconcile even
+    // inside the interval, or an at-cap history stays over capacity with
+    // activity reshaping the eventual eviction order.
+    store
+        .set_pinned(&session.metadata.id, true)
+        .expect("pin the session");
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .set_pinned(&session.metadata.id, false)
+        .expect("unpin the session");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(
+        !probe.exists(),
+        "an update persist after a successful unpin must sweep even inside the interval"
+    );
+}
+
+#[test]
+fn pinning_does_not_force_the_throttled_sweep() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = store.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    // Stamp the throttle with a real update-persist sweep.
+    store.clear_last_retention_sweep_for_test();
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(!probe.exists(), "the stamping sweep must run");
+
+    // Pinning only shrinks the counted population, so it must not defeat
+    // the throttle: the next update persist inside the interval still skips.
+    store
+        .set_pinned(&session.metadata.id, true)
+        .expect("pin the session");
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(
+        probe.exists(),
+        "an update persist after a pin must stay throttled inside the interval"
+    );
+}
+
+#[test]
 fn explicit_retention_reconciliation_is_never_throttled() {
     let (store, _g) = isolated_store();
     let session = store
