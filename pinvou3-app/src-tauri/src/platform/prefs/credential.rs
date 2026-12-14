@@ -161,3 +161,228 @@ pub fn restore_credential_after_failed_commit(
 /// because the OS keyring is unreachable — byte-identical on both sides, so
 /// the existing substring assertions hold wherever it is reported.
 pub const PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE: &str = "the previous credential could not be verified because the OS keyring is unreachable; refusing to replace it — the saved configuration is left unchanged";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::credential_store::RecordingCredentialStore;
+
+    /// The four capture lanes: present, verified-absent, honest-miss
+    /// (unreachable keyring), and a read failure that must NOT collapse
+    /// into "no previous secret".
+    #[test]
+    fn capture_reports_present_absent_unreachable_and_read_failures() {
+        let reference = CredentialReference::for_model("capture-lanes");
+        let label = format!("{}:{}", reference.service, reference.account);
+
+        // Absent: an authoritative miss on a reachable keyring.
+        let store = RecordingCredentialStore::new();
+        assert_eq!(
+            capture_previous_credential(&store, &reference),
+            PreviousCredential::Absent
+        );
+
+        // Present: an existing working secret is read authoritatively.
+        let store = RecordingCredentialStore::new();
+        store.seed(&label, "sk-live");
+        assert_eq!(
+            capture_previous_credential(&store, &reference),
+            PreviousCredential::Present("sk-live".to_owned())
+        );
+
+        // Unreachable: a miss cannot be trusted when the OS keyring is
+        // down (the honest-miss rule).
+        let store = RecordingCredentialStore::new();
+        store.set_keyring_unreachable();
+        assert_eq!(
+            capture_previous_credential(&store, &reference),
+            PreviousCredential::Unreachable
+        );
+
+        // ReadFailed: a read error never means "absent".
+        let store = RecordingCredentialStore::new();
+        store.fail_get();
+        assert_eq!(
+            capture_previous_credential(&store, &reference),
+            PreviousCredential::ReadFailed("injected get failure".to_owned())
+        );
+    }
+
+    /// The absent arm on a matching backend: the failed commit's own write
+    /// is deleted, through the BACKEND read (a plain cache-served `get`
+    /// would answer this call's own write and make the guard unfalsifiable).
+    #[test]
+    fn restore_deletes_what_the_failed_commit_wrote_when_absent_before() {
+        let reference = CredentialReference::for_model("restore-absent");
+        let store = RecordingCredentialStore::new();
+        let restore = CredentialRestore::for_write(reference.clone(), None, "sk-ours".to_owned());
+        store.set(&reference, "sk-ours").expect("seed the lane's write");
+
+        restore_credential_after_failed_commit(&store, &restore)
+            .expect("the restore deletes this call's own write");
+
+        let ops = store.ops();
+        assert!(
+            ops.iter().any(|op| op == "get_authoritative"),
+            "the guard must read the BACKEND, not the cache: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| op.starts_with("delete:")),
+            "the absent arm must DELETE this call's write: {ops:?}"
+        );
+        assert_eq!(
+            store.get(&reference).unwrap(),
+            None,
+            "the failed save's entry must be gone"
+        );
+    }
+
+    /// The previous arm on a matching backend: the working secret the
+    /// failed Replace overwrote is put back.
+    #[test]
+    fn restore_restores_the_previous_secret_when_it_still_matches() {
+        let reference = CredentialReference::for_model("restore-previous");
+        let store = RecordingCredentialStore::new();
+        let restore = CredentialRestore::for_write(
+            reference.clone(),
+            Some("sk-previous".to_owned()),
+            "sk-ours".to_owned(),
+        );
+        store.set(&reference, "sk-ours").expect("seed the lane's write");
+
+        restore_credential_after_failed_commit(&store, &restore)
+            .expect("the restore puts the previous secret back");
+
+        assert_eq!(
+            store.get(&reference).unwrap().as_deref(),
+            Some("sk-previous"),
+            "the previous secret must be restored"
+        );
+    }
+
+    /// The peer guard: a reference a concurrent writer moved must be left
+    /// alone — not deleted, not reverted to the stale capture. The peer
+    /// lands backend-only right after this call's own `set`, so a guard
+    /// reading the plain cache-served `get` would answer `sk-ours`,
+    /// wrongly match, and delete the peer's secret — which turns this pin
+    /// red.
+    #[test]
+    fn restore_leaves_a_peer_committed_secret_alone() {
+        let reference = CredentialReference::for_model("restore-peer");
+        let label = format!("{}:{}", reference.service, reference.account);
+        let store = RecordingCredentialStore::new();
+        let restore = CredentialRestore::for_write(reference.clone(), None, "sk-ours".to_owned());
+        store.arm_peer_commit_after_set(&label, "sk-peer");
+        store.set(&reference, "sk-ours").expect("seed the lane's write");
+
+        restore_credential_after_failed_commit(&store, &restore)
+            .expect("leaving a peer's secret alone is not an error");
+
+        assert_eq!(
+            store.get(&reference).unwrap().as_deref(),
+            Some("sk-peer"),
+            "the peer's committed secret must survive the restore"
+        );
+    }
+
+    /// A backend read failure aborts the restore: an unverifiable
+    /// reference is never overwritten or deleted.
+    #[test]
+    fn restore_reports_a_peer_check_read_failure_instead_of_restoring() {
+        let reference = CredentialReference::for_model("restore-peercheck");
+        let store = RecordingCredentialStore::new();
+        let restore = CredentialRestore::for_write(reference.clone(), None, "sk-ours".to_owned());
+        store.set(&reference, "sk-ours").expect("seed the lane's write");
+        store.fail_get();
+
+        match restore_credential_after_failed_commit(&store, &restore) {
+            Err(CredentialRestoreFailure::PeerCheck(message)) => {
+                assert_eq!(message, "injected get failure");
+            }
+            other => panic!("expected a PeerCheck failure, got {other:?}"),
+        }
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("delete:")),
+            "an unverifiable reference must not be deleted: {:?}",
+            store.ops()
+        );
+    }
+
+    /// A failed delete is reported as the `Delete` variant, not swallowed.
+    #[test]
+    fn restore_reports_a_failed_delete() {
+        let reference = CredentialReference::for_model("restore-delete-failure");
+        let store = RecordingCredentialStore::new();
+        let restore = CredentialRestore::for_write(reference.clone(), None, "sk-ours".to_owned());
+        store.set(&reference, "sk-ours").expect("seed the lane's write");
+        store.fail_delete();
+
+        match restore_credential_after_failed_commit(&store, &restore) {
+            Err(CredentialRestoreFailure::Delete(message)) => {
+                assert_eq!(message, "injected delete failure");
+            }
+            other => panic!("expected a Delete failure, got {other:?}"),
+        }
+    }
+
+    /// A failed previous-secret restore is reported as the `Restore`
+    /// variant, not swallowed.
+    #[test]
+    fn restore_reports_a_failed_previous_restore() {
+        let reference = CredentialReference::for_model("restore-failure");
+        let store = RecordingCredentialStore::new();
+        let restore = CredentialRestore::for_write(
+            reference.clone(),
+            Some("sk-previous".to_owned()),
+            "sk-ours".to_owned(),
+        );
+        store.set(&reference, "sk-ours").expect("seed the lane's write");
+        store.fail_set();
+
+        match restore_credential_after_failed_commit(&store, &restore) {
+            Err(CredentialRestoreFailure::Restore(message)) => {
+                assert_eq!(message, "injected set failure");
+            }
+            other => panic!("expected a Restore failure, got {other:?}"),
+        }
+    }
+
+    /// The capture-to-arm mapping: a captured previous selects the
+    /// `Previous` arm, a miss selects `Absent` — the shape both call sites
+    /// build through this constructor.
+    #[test]
+    fn for_write_maps_the_capture_to_the_restore_arms() {
+        let reference = CredentialReference::for_model("for-write");
+
+        match CredentialRestore::for_write(reference.clone(), Some("p".to_owned()), "w".to_owned())
+        {
+            CredentialRestore::Previous {
+                reference: restored,
+                previous,
+                written,
+            } => {
+                assert_eq!(
+                    (restored.service, restored.account),
+                    (reference.service.clone(), reference.account.clone())
+                );
+                assert_eq!(previous, "p");
+                assert_eq!(written, "w");
+            }
+            other => panic!("expected the Previous arm, got {other:?}"),
+        }
+
+        match CredentialRestore::for_write(reference.clone(), None, "w".to_owned()) {
+            CredentialRestore::Absent {
+                reference: restored,
+                written,
+            } => {
+                assert_eq!(
+                    (restored.service, restored.account),
+                    (reference.service.clone(), reference.account.clone())
+                );
+                assert_eq!(written, "w");
+            }
+            other => panic!("expected the Absent arm, got {other:?}"),
+        }
+    }
+}
