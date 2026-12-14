@@ -979,6 +979,41 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
     assert.match(src, /kill_pid_tree\(pid\)/, `${connector} connect_begin must tree-kill the stale child`);
   }
   assert.match(source('features/settings/SettingsView.jsx'), /item\.title \|\| presetProviderLabel\(p, t\)/);
+
+  // The model-save refusal keys ARE the SettingsRefusal wire contract: the
+  // GUI maps the `[refusal:<code>]` token (app/commands/settings.rs) to
+  // localized copy through exactly these keys. A Rust-side rename, a
+  // dropped key in one language, or an extra dead key must fail HERE, not
+  // silently degrade every save to raw English under the generic renderer
+  // (frontend twin of the Rust refusal_token_carries_the_stable_code pin;
+  // same dual-pin doctrine as the memory refusal surface and the deepseek
+  // fold twins).
+  const prefsSource = tauriSource('platform/prefs/mod.rs');
+  const asStrAt = prefsSource.indexOf('pub const fn as_str');
+  assert.ok(asStrAt > 0, 'SettingsRefusal::as_str must exist');
+  const asStrBody = prefsSource.slice(asStrAt, prefsSource.indexOf('\n    }\n', asStrAt));
+  const wireCodes = [...asStrBody.matchAll(/=> "([a-z0-9_]+)"/g)].map(m => m[1]);
+  assert.ok(
+    wireCodes.length >= 8,
+    `the wire-code census must find every SettingsRefusal variant (found ${wireCodes.length})`,
+  );
+  for (const lang of ['en', 'zh', 'ja']) {
+    const map = dict[lang].uiSettingsDetail && dict[lang].uiSettingsDetail.modelSaveRefusals;
+    assert.ok(map && typeof map === 'object' && !Array.isArray(map), `${lang} must carry uiSettingsDetail.modelSaveRefusals`);
+    assert.deepEqual(
+      Object.keys(map).sort(),
+      [...new Set(wireCodes)].sort(),
+      `${lang} modelSaveRefusals must equal the Rust wire codes exactly (no key dropped, none invented)`,
+    );
+  }
+  // The composer's reasoning-effort save consumes the SAME save_model
+  // command and its web-lane rejections arrive as Error objects carrying
+  // the raw token — pin the localization wiring so the machine token can
+  // never leak back into the composer UI (review follow-up).
+  const composerSource = source('features/settings/composer-shared.jsx');
+  assert.match(composerSource, /import \{ parseSaveRefusal, refusalCopyFor \} from '\.\/save-refusal-logic\.js'/);
+  assert.match(composerSource, /parseSaveRefusal\(error\)/, 'the composer must classify saveModel rejections through the shared parser');
+  assert.match(composerSource, /refusalCopyFor\(refusalCopy, code\) \|\| message \|\| t\.saveModelFailed/, 'a classified refusal must render localized copy; the token must never survive raw');
 }
 
 console.log('UI language coverage tests passed');
