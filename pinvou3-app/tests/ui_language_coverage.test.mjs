@@ -1028,6 +1028,15 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
     wireCodes.length,
     'every declared SettingsRefusal variant must yield exactly one census-visible wire code — a variant outside the standard `=> "snake_case"` arm shape would bypass this census and the dictionaries silently',
   );
+  // Round-6 review: two variants spelling the SAME wire code used to pass the
+  // count assert above while the `new Set(wireCodes)` dictionary comparison
+  // collapsed them to one key — the two refusals would silently share one
+  // localized string. Require the wire codes themselves to be distinct.
+  assert.equal(
+    new Set(wireCodes).size,
+    wireCodes.length,
+    'every SettingsRefusal wire code must be distinct — two variants sharing one spelling would pass the variant count and the dictionary equality while degrading one refusal to another code copy',
+  );
   // The spellings contract is digit-free, on purpose and for every FUTURE
   // code too: redact_secret blank-caps long tokens containing a digit, so a
   // digit-bearing wire code would render as [refusal:[REDACTED]] and the
@@ -1104,6 +1113,22 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
     textWiring,
     2,
     'the form-save and local-row-add error banners must render through saveFailureText with the uiSettingsDetail container',
+  );
+  // Round-6 review R1 (composed on the round-11 base): an Error('')/null
+  // rejection must never render as the literal "Error"/"null" or vanish —
+  // on this base the FLOOR lives in the setters (normalizeSaveError with the
+  // saveModelUnknownError fallback), so the state a banner gates on is
+  // always the floored, non-empty copy. Pin the setter floors: storing a raw
+  // rejection would re-open the dangling-colon/literal-"Error" degradation.
+  assert.match(
+    settingsViewWiring,
+    /setSaveError\(normalizeSaveError\(e, settingsCopy\.saveModelUnknownError\)\)/,
+    'the form-save setter must floor the rejection through normalizeSaveError with the saveModelUnknownError fallback — a raw or non-floored value would render a dangling wrapper or the literal "Error"/"null" (round-6 review)',
+  );
+  assert.match(
+    settingsViewWiring,
+    /setLocalAddError\(normalizeSaveError\(error, settingsCopy\.saveModelUnknownError\)\)/,
+    'the local-row-add setter must floor the rejection through normalizeSaveError with the saveModelUnknownError fallback — a raw or non-floored value would render a dangling wrapper or the literal "Error"/"null" (round-6 review)',
   );
 }
 
