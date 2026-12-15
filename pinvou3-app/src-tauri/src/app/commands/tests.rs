@@ -2348,6 +2348,32 @@ fn small_attachment_stays_inline() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+/// markdown+warning 并存（诊断注记/部分抽取）的小附件：不得宣称「完整内容、
+/// 无需再读」，抽取警告必须保留（round-25 review P2——短诊断会被贴上完整
+/// 内容标签、警告被 else 分支吞掉）。
+#[test]
+fn diagnostic_only_attachment_keeps_warning_and_allows_reread() {
+    let ws = mk_test_ws("diag-warn");
+    let mut a = mk_attachment("xlsx", "broken.xlsx", 2, 50);
+    a.warning = Some("全部工作表的值读取失败: row number overflow".into());
+    let prompt = build_message_with_attachments("看下这个".into(), vec![a], &ws);
+
+    assert!(
+        prompt.contains("⚠️ 全部工作表的值读取失败"),
+        "抽取警告必须出现在渲染结果里"
+    );
+    assert!(
+        prompt.contains("不是该文件的完整内容"),
+        "诊断内容不得被贴上完整内容标签"
+    );
+    assert!(prompt.contains("重新读取"), "必须允许引擎再读取原文件");
+    assert!(
+        !prompt.contains("不需要再调 `read` 或 `file_search`"),
+        "不得宣称无需再读"
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
 /// 大表格 → 落盘 CSV + 预览 + 工具引导,完整内容不进 prompt。
 #[test]
 fn large_spreadsheet_goes_path_mode() {
