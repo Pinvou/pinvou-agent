@@ -16,12 +16,13 @@ const SAVE_REFUSAL_TOKEN = /\[refusal:([a-z0-9_]+)\]\s*/;
 // so the shape is duplicated here on purpose and pinned by settings_race.
 export const parseSaveRefusal = raw => {
   // A string `.message` is taken verbatim (an Error('') therefore degrades
-  // to the empty message, so callers fall through to their generic copy
-  // instead of rendering the literal "Error"); a plain string is taken
-  // verbatim too, and everything else — a null/undefined bridge rejection
-  // or an object without a usable message included — degrades to the empty
-  // string, never a "[object Object]"/"undefined" literal: the same
-  // null-safe shape as SettingsView's normalizeSaveError (round-11),
+  // to the empty message: the full renderer falls through to its generic
+  // wrapper and the body twin floors to the localized generic reason —
+  // either way the literal "Error" is never rendered); a plain string is
+  // taken verbatim too, and everything else — a null/undefined bridge
+  // rejection or an object without a usable message included — degrades to
+  // the empty string, never a "[object Object]"/"undefined" literal: the
+  // same null-safe shape as SettingsView's normalizeSaveError (round-11),
   // trimmed so no blank detail can render. The module stays import-free
   // (SettingsView imports FROM it), so the shape is duplicated here on
   // purpose and pinned by settings_race.
@@ -51,10 +52,13 @@ export const saveFailureText = (copy, raw) => {
 
 // Body-only twin for the endpoint-add notices, whose renderer is pinned to
 // the generic wrapper by tests/settings_ui_smoke.js. These notices read the
-// rejection directly (no normalized setter upstream), so the same floor the
-// sibling catches use applies here: an empty or unclassifiable body falls
-// back to the localized generic reason instead of a dangling colon or a
-// blank " · " suffix.
+// rejection directly (no normalized setter upstream), so an empty result (a
+// bridge rejection carrying null/undefined, or an Error('')) floors to the
+// localized generic reason (round-11's saveModelUnknownError, the same
+// fallback the sibling catches apply): the partial template renders the
+// reason after a trailing colon (addedCountPartial), so an empty body would
+// show a dangling colon (or a dangling ' · ' in the batch's distinct-reason
+// join) instead of a readable fallback (round-4-4 review).
 export const saveFailureBody = (copy, raw) => {
   const { code, message } = parseSaveRefusal(raw);
   return refusalCopyFor(copy, code) || message
