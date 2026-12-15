@@ -221,7 +221,9 @@ mod tests {
         let reference = CredentialReference::for_model("restore-absent");
         let store = RecordingCredentialStore::new();
         let restore = CredentialRestore::for_write(reference.clone(), None, "sk-ours".to_owned());
-        store.set(&reference, "sk-ours").expect("seed the lane's write");
+        store
+            .set(&reference, "sk-ours")
+            .expect("seed the lane's write");
 
         restore_credential_after_failed_commit(&store, &restore)
             .expect("the restore deletes this call's own write");
@@ -253,7 +255,9 @@ mod tests {
             Some("sk-previous".to_owned()),
             "sk-ours".to_owned(),
         );
-        store.set(&reference, "sk-ours").expect("seed the lane's write");
+        store
+            .set(&reference, "sk-ours")
+            .expect("seed the lane's write");
 
         restore_credential_after_failed_commit(&store, &restore)
             .expect("the restore puts the previous secret back");
@@ -278,7 +282,9 @@ mod tests {
         let store = RecordingCredentialStore::new();
         let restore = CredentialRestore::for_write(reference.clone(), None, "sk-ours".to_owned());
         store.arm_peer_commit_after_set(&label, "sk-peer");
-        store.set(&reference, "sk-ours").expect("seed the lane's write");
+        store
+            .set(&reference, "sk-ours")
+            .expect("seed the lane's write");
 
         restore_credential_after_failed_commit(&store, &restore)
             .expect("leaving a peer's secret alone is not an error");
@@ -297,7 +303,9 @@ mod tests {
         let reference = CredentialReference::for_model("restore-peercheck");
         let store = RecordingCredentialStore::new();
         let restore = CredentialRestore::for_write(reference.clone(), None, "sk-ours".to_owned());
-        store.set(&reference, "sk-ours").expect("seed the lane's write");
+        store
+            .set(&reference, "sk-ours")
+            .expect("seed the lane's write");
         store.fail_get();
 
         match restore_credential_after_failed_commit(&store, &restore) {
@@ -319,7 +327,9 @@ mod tests {
         let reference = CredentialReference::for_model("restore-delete-failure");
         let store = RecordingCredentialStore::new();
         let restore = CredentialRestore::for_write(reference.clone(), None, "sk-ours".to_owned());
-        store.set(&reference, "sk-ours").expect("seed the lane's write");
+        store
+            .set(&reference, "sk-ours")
+            .expect("seed the lane's write");
         store.fail_delete();
 
         match restore_credential_after_failed_commit(&store, &restore) {
@@ -341,7 +351,9 @@ mod tests {
             Some("sk-previous".to_owned()),
             "sk-ours".to_owned(),
         );
-        store.set(&reference, "sk-ours").expect("seed the lane's write");
+        store
+            .set(&reference, "sk-ours")
+            .expect("seed the lane's write");
         store.fail_set();
 
         match restore_credential_after_failed_commit(&store, &restore) {

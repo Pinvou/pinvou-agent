@@ -788,7 +788,7 @@ assert.match(
 );
 assert.match(
   sharedCredentialSource,
-  /CredentialRestore::Absent \{ reference, written \} => \(reference, None, written\.clone\(\)\),[\s\S]{0,900}let current = store\s*\n\s*\.get_authoritative\(reference\)[\s\S]{0,300}if current\.as_deref\(\) != Some\(written\.as_str\(\)\) \{[\s\S]{0,200}return Ok\(\(\)\);[\s\S]{0,800}None => store\s*\n\s*\.delete\(reference\)/,
+  /CredentialRestore::Absent \{ reference, written \} => \(reference, None, written\.as_str\(\)\),[\s\S]{0,900}let current = store\s*\n\s*\.get_authoritative\(reference\)[\s\S]{0,300}if current\.as_deref\(\) != Some\(written\) \{[\s\S]{0,200}return Ok\(\(\)\);[\s\S]{0,800}None => store\s*\n\s*\.delete\(reference\)/,
   'the rollback must DELETE the newly written entry when the prior absence was verified (round-36 zhuowp P2 / J P2: a failed commit otherwise leaves the resolved credential working despite the reported failure, including the prior-empty-configuration case) — and must NOT delete when a peer moved the reference meanwhile (review follow-up: a cache-served `get` made that guard inert in production, so the restore could clobber a peer\'s committed secret)',
 );
 assert.match(
