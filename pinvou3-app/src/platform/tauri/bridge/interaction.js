@@ -151,6 +151,36 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
   // explicit choice in pendingDraftMode to be applied per session at
   // materialization (the backend resolves only the code lane default for bound
   // sessions, never the work one).
+  // Shared authoritative reconcile read (both setDraftMode arms): the issue
+  // order counter, write-ownership epoch capture and receipts-landed capture
+  // must ALL still be current when the read lands (JensenChen28 13:24Z P2
+  // split), and the booking syncs the bound draft's staged choice with the
+  // displayed one (zhuowp 6321027233 P2, second finding). Extracted verbatim
+  // from the two arms to keep setDraftMode under the complexity gate; the
+  // receipts-landed bump stays at each arm (receipt semantics, not read
+  // semantics).
+  async function reconcileModeDefaultsFromStorage(boundDraft) {
+    const reconcileSeqAtRead = ++modeDefaultsReconcileSeq;
+    const epochAtReconcile = modeDefaultsEpoch;
+    const receiptsAtRead = modeDefaultsReceiptsLanded;
+    try {
+      const defaults = await invoke("get_mode_defaults");
+      if (defaults && reconcileSeqAtRead === modeDefaultsReconcileSeq &&
+          epochAtReconcile === modeDefaultsEpoch &&
+          receiptsAtRead === modeDefaultsReceiptsLanded) {
+        state.modeDefaults = defaults;
+        if (!state.activeSessionId) state.modeState = currentDraftModeState();
+        // Staged and displayed update together (zhuowp 6321027233 P2,
+        // second finding): a booked reconcile must not leave the bound
+        // draft's staged choice at an older value while the selector
+        // shows the confirmed stored one — materialization consumes the
+        // staged choice. Unbound drafts have no staged state; the web
+        // lane has none either (it materializes from modeDefaults).
+        if (boundDraft) state.pendingDraftMode = currentDraftModeState().mode;
+      }
+    } catch { /* keep the current mirror; a later refresh reconciles */ }
+  }
+
   async function setDraftMode(target) {
     // Any draft-default WRITE invalidates in-flight defaults reads (round-8
     // L7-2 staleness discipline).
@@ -209,25 +239,7 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
         // the receipts-landed capture drops this read if any pending write's
         // receipt lands inside the read window (its commit then postdates
         // this read's backend snapshot).
-        const reconcileSeqAtRead = ++modeDefaultsReconcileSeq;
-        const epochAtReconcile = modeDefaultsEpoch;
-        const receiptsAtRead = modeDefaultsReceiptsLanded;
-        try {
-          const defaults = await invoke("get_mode_defaults");
-          if (defaults && reconcileSeqAtRead === modeDefaultsReconcileSeq &&
-              epochAtReconcile === modeDefaultsEpoch &&
-              receiptsAtRead === modeDefaultsReceiptsLanded) {
-            state.modeDefaults = defaults;
-            if (!state.activeSessionId) state.modeState = currentDraftModeState();
-            // Staged and displayed update together (zhuowp 6321027233 P2,
-            // second finding): a booked reconcile must not leave the bound
-            // draft's staged choice at an older value while the selector
-            // shows the confirmed stored one — materialization consumes the
-            // staged choice. Unbound drafts have no staged state; the web
-            // lane has none either (it materializes from modeDefaults).
-            if (boundDraft) state.pendingDraftMode = currentDraftModeState().mode;
-          }
-        } catch { /* keep the current mirror; a later refresh reconciles */ }
+        await reconcileModeDefaultsFromStorage(boundDraft);
       }
     } catch (e) {
       addSystemItem(bt("switchModeFailed") + e);
@@ -258,22 +270,7 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
       // earlier in-flight one (11:51Z P2, reversed reread responses), and
       // the receipts-landed capture drops this read if any pending write's
       // receipt lands inside the read window.
-      const reconcileSeqAtRead = ++modeDefaultsReconcileSeq;
-      const epochAtReconcile = modeDefaultsEpoch;
-      const receiptsAtRead = modeDefaultsReceiptsLanded;
-      try {
-        const defaults = await invoke("get_mode_defaults");
-        if (defaults && reconcileSeqAtRead === modeDefaultsReconcileSeq &&
-            epochAtReconcile === modeDefaultsEpoch &&
-            receiptsAtRead === modeDefaultsReceiptsLanded) {
-          state.modeDefaults = defaults;
-          if (!state.activeSessionId) state.modeState = currentDraftModeState();
-          // Same staged/displayed sync as the stale-receipt arm above
-          // (zhuowp 6321027233 P2): the failure path books the authoritative
-          // stored value and the bound draft's staged choice follows it.
-          if (boundDraft) state.pendingDraftMode = currentDraftModeState().mode;
-        }
-      } catch { /* keep the current mirror; the notice above covers the failure */ }
+      await reconcileModeDefaultsFromStorage(boundDraft);
     }
     notify();
   }

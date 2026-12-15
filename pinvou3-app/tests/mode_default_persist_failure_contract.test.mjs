@@ -586,7 +586,12 @@ test('tauri: 绑定草稿——对账落镜把已确认存储值同时落暂存�
 // 对应物。
 {
   const tauriSource = readApp('src', 'platform', 'tauri', 'bridge', 'interaction.js');
+  // 对账读已抽取为共享 helper（复杂度门）：暂存同步必须恰在 helper 内一处，
+  // 且两个对账臂（陈旧回执/失败）都必须经 helper 对账。
   const syncs = (tauriSource.match(/if \(boundDraft\) state\.pendingDraftMode = currentDraftModeState\(\)\.mode;/g) || []).length;
-  assert.equal(syncs, 2,
-    `tauri interaction: 两个对账臂（陈旧回执/失败）都必须同步绑定草稿的暂存选择（实得 ${syncs}）`);
+  assert.equal(syncs, 1,
+    `tauri interaction: 暂存同步必须恰在共享对账 helper 内一处（实得 ${syncs}）`);
+  const calls = (tauriSource.match(/await reconcileModeDefaultsFromStorage\(boundDraft\);/g) || []).length;
+  assert.equal(calls, 2,
+    `tauri interaction: 两个对账臂（陈旧回执/失败）都必须经共享 helper 对账（实得 ${calls}）`);
 }
