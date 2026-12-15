@@ -219,6 +219,13 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
               receiptsAtRead === modeDefaultsReceiptsLanded) {
             state.modeDefaults = defaults;
             if (!state.activeSessionId) state.modeState = currentDraftModeState();
+            // Staged and displayed update together (zhuowp 6321027233 P2,
+            // second finding): a booked reconcile must not leave the bound
+            // draft's staged choice at an older value while the selector
+            // shows the confirmed stored one — materialization consumes the
+            // staged choice. Unbound drafts have no staged state; the web
+            // lane has none either (it materializes from modeDefaults).
+            if (boundDraft) state.pendingDraftMode = currentDraftModeState().mode;
           }
         } catch { /* keep the current mirror; a later refresh reconciles */ }
       }
@@ -261,6 +268,10 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
             receiptsAtRead === modeDefaultsReceiptsLanded) {
           state.modeDefaults = defaults;
           if (!state.activeSessionId) state.modeState = currentDraftModeState();
+          // Same staged/displayed sync as the stale-receipt arm above
+          // (zhuowp 6321027233 P2): the failure path books the authoritative
+          // stored value and the bound draft's staged choice follows it.
+          if (boundDraft) state.pendingDraftMode = currentDraftModeState().mode;
         }
       } catch { /* keep the current mirror; the notice above covers the failure */ }
     }

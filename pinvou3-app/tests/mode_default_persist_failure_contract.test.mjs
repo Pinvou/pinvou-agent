@@ -533,3 +533,60 @@ for (const [label, source] of [
   assert.ok(landings >= 3,
     `${label}: 写收据落定计数器必须至少在三处着陆点 bump（实得 ${landings}）`);
 }
+
+// ── zhuowp 6321027233 P2（第二条）：对账落镜必须同步绑定草稿的暂存选择 ──
+// 时序（绑定草稿恒写 code 档）：点击 yolo（提交、响应延迟）→ 响应到达前
+// 点击 plan（失败）。首写成功回执落陈旧臂、对账重读订正到已提交的
+// code=yolo——暂存 pendingDraftMode 必须与展示一起更新；旧代码只刷展示面，
+// 暂存停在旧值（或 null），物化新会话会消费陈旧暂存。变异判别：删掉对账
+// 臂内的暂存同步 → pendingDraftMode 停留 null → 本用例红。
+function boundStaleReceiptResponder() {
+  let setModeDefaultCalls = 0;
+  const invokeNames = [];
+  return {
+    invokeNames,
+    responder(name) {
+      invokeNames.push(name);
+      if (name === 'set_mode_default') {
+        setModeDefaultCalls += 1;
+        if (setModeDefaultCalls === 1) {
+          // 首写（code 档 yolo）：提交后响应延迟到二次失败臂结算完之后。
+          return new Promise(resolve => { setTimeout(() => resolve({ work: 'auto', code: 'yolo' }), 60); });
+        }
+        // 二次写（target plan，仍走 code 档）：首写事务在途时失败。
+        return new Promise((_, reject) => { setTimeout(() => reject(SECOND_REQUEST_FAILURE), 20); });
+      }
+      if (name === 'get_mode_defaults') {
+        // 对账重读（两臂同口径）：首写已提交，后端事实 code=yolo。
+        return Promise.resolve({ work: 'auto', code: 'yolo' });
+      }
+      return Promise.resolve({ mode: 'yolo', multi_agent: false });
+    },
+  };
+}
+
+test('tauri: 绑定草稿——对账落镜把已确认存储值同时落暂存与展示', async () => {
+  const bound = boundStaleReceiptResponder();
+  const rt = loadTauriInteraction(bound.responder);
+  rt.state.draftWorkspacePath = '/tmp/pinvou-ws';
+  const first = rt.api.setDraftMode('yolo');
+  const second = rt.api.setDraftMode('plan');
+  await Promise.allSettled([first, second]);
+  await new Promise((resolve) => { setTimeout(resolve, 100); });
+  assert.equal(rt.state.modeDefaults.code, 'yolo',
+    '对账把已确认存储值落镜像');
+  assert.equal(rt.state.modeState.mode, 'yolo',
+    '展示（草稿芯片）与存储一致');
+  assert.equal(rt.state.pendingDraftMode, 'yolo',
+    '同一草稿仍拥有结果时暂存与展示一起更新（物化不再消费陈旧暂存）');
+});
+
+// 源码 pin（仅 tauri 车道）：两个对账臂（陈旧回执/失败）落镜时都必须同步
+// 绑定草稿的暂存选择；web 车道无暂存态（物化直接消费 modeDefaults），无
+// 对应物。
+{
+  const tauriSource = readApp('src', 'platform', 'tauri', 'bridge', 'interaction.js');
+  const syncs = (tauriSource.match(/if \(boundDraft\) state\.pendingDraftMode = currentDraftModeState\(\)\.mode;/g) || []).length;
+  assert.equal(syncs, 2,
+    `tauri interaction: 两个对账臂（陈旧回执/失败）都必须同步绑定草稿的暂存选择（实得 ${syncs}）`);
+}
