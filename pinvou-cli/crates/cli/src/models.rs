@@ -12829,6 +12829,7 @@ mod tests {
             record.credential_ref.is_none(),
             "the stored credential reference must be dropped: {:?}",
             record.credential_ref
+        );
 
     /// The keyless edit's NO-FALLBACK arm: a record that declares keyless
     /// auth and has NO stored credential reference must stay a pure
