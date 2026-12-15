@@ -586,11 +586,25 @@ fn formula_span_fixture(last_row: u32) -> Vec<u8> {
         // 不依赖上游限额的存在与松紧（round-4 fixwave：0.38→0.39 随
         // RUSTSEC-2026-0628 bump；越规行号 2^32-1 在 0.39 会让整张表的
         // 值路径一起 Err "row number overflow"，故钉固定在规范内）。
-        (
-            "xl/worksheets/sheet1.xml",
-            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="1048576"><c r="XFD1048576"><f>SUM(1)</f></c></row></sheetData></worksheet>"#,
-        ),
+        // 值全部聚在 A1，对角公式格把公式格张成撑到 XLSX 规范上限
+        // （row 1048576 × col XFD = 16384 → 1.7e10 格 ≫ 4 MiB 跨度帽）：
+        // 必须被守卫拦截。calamine 0.39 起自带 1e8 格上限把公式物化
+        // fail-closed（Err 而非 0.38 的稠密分配），但守卫仍先行拦截——
+        // 不依赖上游限额的存在与松紧（round-4 fixwave：0.38→0.39 随
+        // RUSTSEC-2026-0628 bump；越规行号 2^32-1 在 0.39 会让整张表的
+        // 值路径一起 Err "row number overflow"，故钉固定在规范内）。
+        ("xl/worksheets/sheet1.xml", &worksheet),
     ])
+}
+
+#[cfg(test)]
+pub(super) fn distant_formula_fixture() -> Vec<u8> {
+    // 值全部聚在 A1，一个对角公式格把公式格张成撑到整表极限：
+    // 守卫若被移除，calamine 的稠密物化会请求 16384 × 1048576 × 24 字节，
+    // 必须被守卫拦截。极值取 Excel 规范上限行列（XFD1048576）——calamine
+    // 0.39 的值读取在 u32::MAX 行上会 RowNumberOverflow（行界 +1 溢出），
+    // 规范外的坐标进不了 0.39 的读取域，极限改取读取域内的真实最大。
+    formula_span_fixture(1_048_576)
 }
 
 #[cfg(test)]

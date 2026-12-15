@@ -1789,10 +1789,11 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
                         <div className="min-w-0">
                           <p className={`truncate text-[13px] font-medium ${ink}`} title={document.name}>{document.name}</p>
                           {document.error && <p className="mt-0.5 truncate text-[11px] group-hover:text-[#b72f2f] dark:group-hover:text-[#ff8a80] text-[#d63a3a] dark:text-[#ff8a80]" title={document.error}>{document.error}</p>}
+                          {document.status === 'ready' && Array.isArray(document.parseWarnings) && document.parseWarnings.length > 0 && <p className="mt-0.5 truncate text-[11px] text-[#b07514] group-hover:text-[#9c6a12] dark:text-[#f2c46d]" title={document.parseWarnings[0]}>{t.remoteKbUploadPartial}</p>}
                         </div>
                       </div>
-                      <span className={`flex w-auto items-center gap-1.5 text-[11.5px] md:w-28 ${document.status === 'ready' ? 'text-[#0F7A40] dark:text-[#7DD3A8]' : document.status === 'failed' ? 'group-hover:text-[#b72f2f] dark:group-hover:text-[#ff8a80] text-[#d63a3a] dark:text-[#ff8a80]' : muted}`}>
-                        <span className={`h-1.5 w-1.5 rounded-full ${document.status === 'ready' ? 'bg-[#18a957]' : document.status === 'failed' ? 'bg-[#d63a3a]' : 'bg-[#d6873e]'}`} />
+                      <span className={`flex w-auto items-center gap-1.5 text-[11.5px] md:w-28 ${document.status === 'ready' && Array.isArray(document.parseWarnings) && document.parseWarnings.length > 0 ? 'text-[#b07514] dark:text-[#f2c46d]' : document.status === 'ready' ? 'text-[#0F7A40] dark:text-[#7DD3A8]' : document.status === 'failed' ? 'group-hover:text-[#b72f2f] dark:group-hover:text-[#ff8a80] text-[#d63a3a] dark:text-[#ff8a80]' : muted}`}>
+                        <span className={`h-1.5 w-1.5 rounded-full ${document.status === 'ready' && Array.isArray(document.parseWarnings) && document.parseWarnings.length > 0 ? 'bg-[#d6873e]' : document.status === 'ready' ? 'bg-[#18a957]' : document.status === 'failed' ? 'bg-[#d63a3a]' : 'bg-[#d6873e]'}`} />
                         {documentStatusLabel(document.status)}
                       </span>
                       <span className={`w-auto text-right text-[11.5px] md:w-20 ${muted}`}>{document.nChunks}</span>
