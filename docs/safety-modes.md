@@ -98,8 +98,8 @@ OFF）」列描述的是这一新增面的 OFF 行为，不是 Auto 档的总体
   `settings set` / GUI 写）在保存时规范化折回伴随旗对（有效选择不变，
   字面量落盘即消除，`hand_edited_auto_literal_folds_into_the_companion_pair_on_save`）。
   唯一例外是 legacy `design` 折回源：它无伴随旗、丢弃会静默丢失显式默认，
-  故保持原样——手改文件含 `"design":"auto"` 时，仍需手动清除才能让
-  pre-tri-mode 二进制解析整文件。任一显式 Work 车道写入（桌面
+  故在用户未显式写入 Work 车道前保持原样——手改文件含 `"design":"auto"` 时，
+  仍需手动清除才能让 pre-tri-mode 二进制解析整文件。任一显式 Work 车道写入（桌面
   `set_mode_default` / CLI `settings set mode_defaults.work`，含 `none` 清除）
   会同时清空 `mode_defaults.design` 以退休该折回源，否则 CLI 清除后会留下
   `work=None` 且无伴随旗/侧车标记，下次桌面启动的 legacy 折回会把旧
