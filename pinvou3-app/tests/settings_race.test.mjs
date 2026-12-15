@@ -482,7 +482,12 @@ ${REGISTRY_SRC}
 const registry = makeRegistry();
 const booked = [];
 const onSaveCommitted = (key, opts) => {
-  booked.push({ key, exactKey: opts ? opts.exactKey : null });
+  booked.push({
+    key,
+    exactKey: opts ? opts.exactKey : null,
+    absentRetirable: !!(opts && opts.absentRetirable),
+    requestSeq: opts ? opts.requestSeq : null,
+  });
   // Mirror markSaveCommitted's book writes so the registry assertion below
   // reads the same state the real call site would leave behind.
   registry.committed.add(key);
@@ -498,18 +503,25 @@ const bookSaveOutcome = new Function(
 // A local-family record on an Ollama endpoint carries all three channels
 // (exact E:, local lane L:, Ollama alias O:).
 const keys = modelDuplicationKeys('llama3', 'http://127.0.0.1:11434', '', 'local_vllm');
-bookSaveOutcome(keys, { refresh: 'deferred' });
+bookSaveOutcome(keys, { refresh: 'failed', requestedSeq: 7 });
 this.result = {
   keys: [...keys].sort(),
   booked: booked.map(entry => entry.key).sort(),
   committed: [...registry.committed].sort(),
   companions: booked.filter(entry => entry.exactKey != null).length,
+  everyKeyFloor: booked.every(entry => entry.absentRetirable === true),
+  everyKeySeq: booked.every(entry => entry.requestSeq === 7),
+  primary: [...keys][0],
+  companionOfPrimary: booked.find(entry => entry.key === [...keys][0]).exactKey,
 };
 `);
   assert.equal(result.keys.length, 3, 'the fixture must exercise all three identity channels');
   assert.deepEqual(result.booked, result.keys, 'every identity key must be booked — dropping the O: channel let a colliding custom row dispatch a save the backend then refuses');
   assert.deepEqual(result.committed, result.keys, 'the committed book must carry every channel');
   assert.equal(result.companions, 1, 'the exact companion still travels with the primary booking only');
+  assert.equal(result.everyKeyFloor, true, 'each booked key carries its own absence floor when the chain ran ok/failed');
+  assert.equal(result.everyKeySeq, true, 'each booked key carries the chain requestSeq fence');
+  assert.notEqual(result.companionOfPrimary, result.primary, 'the companion is the companion key, not the primary key');
 });
 
 test('picker addableCount: the count IS the plan splitBatchAdd builds (round-37)', () => {
@@ -714,5 +726,66 @@ this.result = {
     [...result.bare],
     ['fresh', 'demo'],
     'positive control: without the committedExact hit both rows stay addable',
+  );
+});
+
+test('batch closing floor: the discarded-read max fence and every-key present floor execute (round-8/14)', () => {
+  const fenceStart = settingsViewSource.indexOf('const grantBatchClosingFloor = before => {');
+  assert.ok(fenceStart > 0, 'grantBatchClosingFloor must stay extractable');
+  const fenceEnd = settingsViewSource.indexOf('\n        };\n        try {', fenceStart);
+  assert.ok(fenceEnd > fenceStart, 'grantBatchClosingFloor must end before the batch try block');
+  const fenceSrc = settingsViewSource.slice(fenceStart, fenceEnd + '\n        };'.length);
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const fenceSrc = ${JSON.stringify(fenceSrc)};
+const baseUrl = 'http://127.0.0.1:11434/v1';
+const keys = [...modelDuplicationKeys('llama3', baseUrl, '', 'local_vllm')];
+const primary = keys[0];
+function makeGrant(readPublishedEvidence, closingGenBefore, batchBookings, registry) {
+  const factory = new Function(
+    'readPublishedEvidence', 'closingGenBefore', 'batchBookings', 'inFlightModelCreates', 'savedIdentityPairs',
+    fenceSrc + '; return grantBatchClosingFloor;',
+  );
+  return factory(readPublishedEvidence, closingGenBefore, batchBookings, registry, savedIdentityPairs);
+}
+function runDiscarded(existing, afterSeq, ackGen, closingGenBefore, before) {
+  const registry = makeRegistry();
+  registry.committed.add(primary);
+  if (existing != null) registry.requestSeqByKey.set(primary, existing);
+  if (ackGen != null) registry.requestGenByKey.set(primary, ackGen);
+  const booking = { keys: new Set(keys), primary };
+  const after = afterSeq == null ? null : { seq: afterSeq, models: [], failed: false };
+  makeGrant(() => after, closingGenBefore, [booking], registry)(before);
+  return registry.requestSeqByKey.get(primary);
+}
+function runPresent() {
+  const registry = makeRegistry();
+  for (const key of keys) registry.committed.add(key);
+  const booking = { keys: new Set(keys), primary };
+  const after = {
+    seq: 5,
+    failed: false,
+    models: [{ id: 'saved', model: 'llama3', base_url: baseUrl, preset: 'local_vllm' }],
+  };
+  makeGrant(() => after, 0, [booking], registry)(0);
+  return keys.filter((key) => registry.absentRetirable.has(key));
+}
+this.result = {
+  staleKeepsHigherExisting: runDiscarded(10, 5, 7, 10, 4),
+  neverBelowAckGen: runDiscarded(null, 5, 7, 10, 4),
+  allNull: runDiscarded(null, null, null, 5, 4),
+  zeroSeqWithAckGen: runDiscarded(null, 0, 3, 1, 0),
+  presentFloor: runPresent(),
+  keys,
+};
+`);
+  assert.equal(result.staleKeepsHigherExisting, 10, 'max(existing, after, ackGen) keeps a higher prior fence');
+  assert.equal(result.neverBelowAckGen, 7, 'the discarded arm never installs a fence below the ack generation');
+  assert.strictEqual(result.allNull, null, 'with no fence inputs the discarded arm writes null (not undefined/NaN)');
+  assert.equal(result.zeroSeqWithAckGen, 3, 'seq 0 is a real candidate; ackGen still wins when higher');
+  assert.deepEqual(
+    [...result.presentFloor].sort(),
+    [...result.keys].sort(),
+    'a present booking grants the absence floor to every identity key of the booking',
   );
 });

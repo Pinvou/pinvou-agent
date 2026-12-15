@@ -432,6 +432,12 @@ test('2026-11-03 catalog refresh lands in their provider groups (preset recognit
   // slip through (the Rust arm is pinned Rust-side; 2026-11-05 review).
   assert.strictEqual(reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: 'https://api.moonshot.cn/v1' }), null, 'cleared vendor on the official moonshot route attaches the no-control contract');
   assert.strictEqual(normalizeStoredReasoningEffort({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/v1' }, 'off'), null, 'cleared vendor on the official Kimi Code route normalizes the stored effort away');
+  assert.strictEqual(normalizeStoredReasoningEffort({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.ai/coding/v1' }, 'off'), null, 'the overseas api.kimi.ai alias is an official Kimi Code route too');
+  assert.strictEqual(reasoningEffortTiersForModel(k31('k3.1-pro', 'https://api.kimi.ai/coding/v1')), null, 'Kimi Code K3.1 overseas alias: no tier control');
+  // Unicode Kelvin homoglyph must not fold onto the K3.1 vendor/model contract
+  // (Rust to_ascii_lowercase keeps it distinct).
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31Relay('\u212Aimi'))], ['off', 'high'], 'Kelvin vendor homoglyph stays unrecognized');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel({ preset: 'kimi', vendor: 'kimi', model: '\u212Aimi-k3.1-pro', base_url: 'https://api.moonshot.cn/v1' })], ['off', 'high'], 'Kelvin model homoglyph stays outside the K3.1 contract');
   // The exact-K3 ladder itself is untouched.
   assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.cn/v1'))], ['low', 'high', 'max']);
   // MiniMax: the GA rename carries the retired Preview spelling as a
@@ -978,10 +984,9 @@ test('OpenAI 档位路由：Responses wire 家族切 openai_responses 表，Chat
 test('reasoningEffortTiersForModel：精确路由语义对齐底座 is_exact_https_route', () => {
   const tiers = model => [...reasoningEffortTiersForModel(model) || []];
   const mkZai = baseUrl => ({ preset: 'glm', vendor: 'glm', model: 'glm-5.2', base_url: baseUrl });
-  // 一个尾斜杠无意义（底座 strip_suffix('/')），仍为精确端点
+  // 尾斜杠全部无意义（底座 trim_end_matches('/')），仍为精确端点
   assert.deepStrictEqual(tiers(mkZai('https://api.z.ai/api/paas/v4/')), ['off', 'high', 'max']);
-  // 两个尾斜杠：底座只删一个，path 变成 api/paas/v4/，与官方 path 不等 → fail-closed
-  assert.strictEqual(reasoningEffortTiersForModel(mkZai('https://api.z.ai/api/paas/v4//')), null);
+  assert.deepStrictEqual(tiers(mkZai('https://api.z.ai/api/paas/v4//')), ['off', 'high', 'max']);
   // path 大小写敏感：API/paas/v4 是相邻路由，不是官方端点
   assert.strictEqual(reasoningEffortTiersForModel(mkZai('https://api.z.ai/API/paas/v4')), null);
   // host/scheme 大小写不敏感
