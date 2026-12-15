@@ -1170,15 +1170,27 @@ impl ProviderManager {
             if surviving_owner == Some(wrote) {
                 return;
             }
-            if self
-                .credentials
-                .get_authoritative(wrote)
-                .ok()
-                .flatten()
-                .as_deref()
-                == Some(wrote_value)
-            {
-                self.credentials.delete(wrote).ok();
+            // A skipped or failed take-back must be visible in the log: the
+            // guard read error leaves this call's just-written key orphaned,
+            // and a failed delete strands it — both are quieter than the
+            // peer-clobber they prevent, but the operator still needs to
+            // know the reference survived (round-4-4 review; the IMA
+            // rollback logs its failures the same way).
+            let current = match self.credentials.get_authoritative(wrote) {
+                Ok(current) => current,
+                Err(error) => {
+                    log::warn!(
+                        "credential take-back skipped after the failed save: the authoritative read of {wrote:?} failed: {error}"
+                    );
+                    return;
+                }
+            };
+            if current.as_deref() == Some(wrote_value) {
+                if let Err(error) = self.credentials.delete(wrote) {
+                    log::warn!(
+                        "credential take-back after the failed save could not delete {wrote:?}: {error}"
+                    );
+                }
             }
         }
     }
