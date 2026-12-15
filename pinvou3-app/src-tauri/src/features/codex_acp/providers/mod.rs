@@ -1224,7 +1224,16 @@ impl ProviderManager {
         // moves, so no divergence guard sees it); overwriting it with the
         // stale captured value would silently revert a completed key
         // rotation the surviving record still advertises.
-        match self.credentials.get(reference) {
+        // The read must be AUTHORITATIVE (round-5 review: same defect class
+        // the take-back fixed): this call's own delete emptied the process
+        // VALUE_CACHE entry, and the current arm's `api_key` probe between
+        // the delete and the failed persist re-caches `None` for the
+        // reference — a cache-served `get` would answer that stale `None`,
+        // always pass the guard, and restore the captured value over a
+        // peer's committed rotation. `get_authoritative` reads the backend
+        // and only then re-caches, so the peer's secret is seen and the
+        // restore skips.
+        match self.credentials.get_authoritative(reference) {
             Ok(None) => {}
             Ok(Some(_)) => return None,
             Err(error) => return Some(anyhow::Error::from(error)),
@@ -2979,6 +2988,57 @@ mod tests {
                 .as_deref(),
             Some("sk-peer"),
             "a peer's committed secret must survive the take-back"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-5 review: the delete-restore's peer check must read the
+    /// BACKEND, mirroring the take-back pin above. This replays the exact
+    /// cache-inertia sequence the current arm runs on a failed save: this
+    /// call sets the key (cache populated), deletes it (the delete REMOVES
+    /// the cache entry), then re-reads the reference (cache miss -> backend
+    /// None -> the plain get RE-CACHES None), and only then a peer commits
+    /// a newer secret backend-only. A cache-served guard `get` answers that
+    /// stale None, passes the "slot this call emptied" check, and restores
+    /// the stale captured value over the peer's rotation — the outcome the
+    /// restore's own round-2 M2 comment forbids. Reverting the guard to a
+    /// plain `get` turns this pin red.
+    #[test]
+    fn restore_deleted_key_leaves_a_peer_committed_secret_alone() {
+        let (_lock, _env, home) = locked_provider_env("restore-deleted-peer");
+        let manager = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let reference = CredentialReference::for_acp_provider("codex", "unit-restore-peer");
+
+        manager.credentials.set(&reference, "sk-mine").expect("set");
+        manager.credentials.delete(&reference).expect("delete");
+        // The current arm's api_key probe between delete and persist: this
+        // is the read that re-caches None for the reference.
+        let probed = manager.credentials.get(&reference).expect("probe");
+        assert_eq!(
+            probed, None,
+            "the slot reads empty right after this call's delete"
+        );
+
+        codewhale_secrets::Secrets::file_backed()
+            .set(&reference.account, "sk-peer")
+            .expect("peer commit");
+
+        let restore_error = manager.restore_deleted_key_after_failed_save(
+            &reference,
+            Some("sk-mine"),
+            Some(&reference),
+        );
+        assert!(
+            restore_error.is_none(),
+            "the restore must SKIP once a peer owns the slot: {restore_error:?}"
+        );
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&reference)
+                .expect("backend read")
+                .as_deref(),
+            Some("sk-peer"),
+            "a peer's committed rotation must survive the failed save's restore"
         );
         let _ = fs::remove_dir_all(&home);
     }
