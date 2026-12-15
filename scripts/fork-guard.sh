@@ -32,9 +32,11 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # 2026-12 fork-carried Bing search hardening batch
 # (rss-first dual channel, ensearch relevance retry, challenge short-circuit,
 # deadline-anchored retry cut, round-4 disclosure follow-up, domain-gated
-# batch acceptance/replacement and probe budget) reviewed on CodeWhale#192.
-EXPECTED_HEAD="8189446354db709583cfa36863dfc30ff9584750"
-EXPECTED_COMMITS=165
+# batch acceptance/replacement and probe budget) reviewed on CodeWhale#192,
+# and CodeWhale#209 (embed host config concentration and automation
+# reservation/receipt reuse) merged.
+EXPECTED_HEAD="d931822621731934a4ca516eb8a23326f49c7f35"
+EXPECTED_COMMITS=166
 # Published maintenance base of this integration.
 MAINTENANCE_BASE="11cba403dc6bd6ca5c4dca55042785b03449ac8e"
 # The immutable r1 closure must remain an ancestor of the registered head.
