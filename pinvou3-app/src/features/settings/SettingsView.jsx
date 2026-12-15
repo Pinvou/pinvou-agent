@@ -60,7 +60,7 @@ import {
   savedModelKeys,
   splitBatchAdd,
 } from './endpoint-model-picker-logic.js';
-import { saveFailureBody, saveFailureText } from './save-refusal-logic.js';
+import { rejectionMessage, saveFailureBody, saveFailureText } from './save-refusal-logic.js';
 
 // 在途的模型创建身份(modelDuplicationKey 字符串,模块级)。模块级是有意的:
 // 各入口的 ref/local state 都活在当前 ModelFormModal 实例上,关闭设置重开
@@ -169,14 +169,12 @@ const inFlightReleaseListeners = new Set();
 const notifyInFlightRelease = () => {
   for (const listener of [...inFlightReleaseListeners]) listener();
 };
-// 提交异常 → 渲染用消息(round-5 review):先取 `.message` 字符串(与
-// composer 的 parity 形态一致),Error('') 和 null 降级为空串,让
-// saveFailureText 的 unknown 兜底生效,而不是渲染字面 "Error"/"null";
-// 其余值保持旧的 String() 退化。模块级纯函数:两个 catch 体共用,不往
-// 保存函数的认知复杂度里加分支。
-const rejectionMessage = (e) => (e && typeof e.message === 'string'
-  ? e.message
-  : (e == null ? '' : String(e)));
+// round-6 review: `rejectionMessage` now lives in save-refusal-logic.js (no
+// local copy to drift). It extracts the thrown message before the setters
+// store it; Error('') and null/undefined degrade to the empty string, which
+// the renderer twins floor to the `unknownSaveFailure` copy — the banners
+// below gate on `!== null`, never truthiness, so a floored empty message
+// still renders the fallback instead of silently hiding the banner.
 // 表单弹窗代数(复审 P2 r13:完成的保存关闭新弹窗):每次挂载自增,提交时
 // 捕获,完成时比对——被作废/取消的保存链的迟到成功不得关闭**当前**弹窗
 // (模块计数跨实例存活,实例级 ref做不到)。
@@ -712,7 +710,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // saveError's only renderer sits in the form body, which the
       // initial.__new && pickerOpen early return never reaches, so a
       // picker-surface state is required for the failure to be visible.
-      const [localAddError, setLocalAddError] = useState('');
+      const [localAddError, setLocalAddError] = useState(null);
       // Optional custom port for local-model auto-detection (raw user input; empty = default ports only).
       const [localPortDraft, setLocalPortDraft] = useState('');
       // Inline validation message for the custom port. Kept separate from
@@ -785,7 +783,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const [savingModel, setSavingModel] = useState(false);
       // 保存失败(连接/写盘错误)行内提示:非空时弹窗保持,交用户修正后重试,
       // 不静默关闭丢弃表单输入。
-      const [saveError, setSaveError] = useState('');
+      const [saveError, setSaveError] = useState(null);
       // 视觉模型选择探测:选中模型必须先通过图片识别探测——探测中列表保持
       // 展开、该行右侧显示忙转圈;通过后收起列表选中,未通过则拒绝并提示排查。
       const [visionProbingKey, setVisionProbingKey] = useState(null);
@@ -1572,7 +1570,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // 不能既显示又被静默丢弃。
           : (!noAuthActive && apiKey.trim() ? apiKey.trim() : '');
         setSavingModel(true);
-        setSaveError('');
+        setSaveError(null);
         registerInFlightKeys(formKeys);
         try {
           // Edit intent rides with the save (review P2): `!initial.__new`
@@ -1741,7 +1739,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         localAddInFlightRef.current = true;
         registerInFlightKeys(rowKeys);
         setLocalAddBusyKey(row.key);
-        setLocalAddError('');
+        setLocalAddError(null);
         try {
           const outcome = await onSave(buildLocalModelPayload(row));
           // 已落库:进父层「已提交未确认」簿(r3 复审刷新失败分支);链尾裁定
@@ -2130,7 +2128,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                       onAdd={handleLocalModelAdd} />
                   );
                 })}
-                {localAddError && (
+                {localAddError !== null && (
                   // Failure of the last row add, on the view where it happened
                   // (role=alert: an async failure announced without focus).
                   <div data-testid="local-model-add-error" role="alert" className={`px-3.5 py-3 text-[12px] leading-5 border-b last:border-b-0 border-black/[0.10] text-[#C5221F] dark:border-white/[0.10] dark:text-[#F28B82]`}>{saveFailureText(settingsCopy, localAddError)}</div>
@@ -2648,7 +2646,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               )}
             </div>
             {/* 保存失败行内提示:弹窗保持,交用户修正后重试。 */}
-            {saveError && (
+            {saveError !== null && (
               <div data-testid="model-form-save-error" className={`px-5 py-3 border-t ${formDivider}`}>
                 <div className={`text-[13px] leading-5 ${isDark ? 'text-[#FF453A]' : 'text-[#D70015]'}`}>
                   {saveFailureText(settingsCopy, saveError)}

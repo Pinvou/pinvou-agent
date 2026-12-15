@@ -8,12 +8,18 @@
 // and is stripped from anything still shown raw.
 const SAVE_REFUSAL_TOKEN = /\[refusal:([a-z0-9_]+)\]\s*/;
 
+// Extract the renderable message from a rejection value: a string `.message`
+// is taken verbatim (an Error('') therefore degrades to the empty message:
+// both renderer twins floor the empty result to the generic unknown-failure
+// copy — the literal "Error" is never rendered); anything else is String()-ed.
+// Shared by parseSaveRefusal and by SettingsView's setters so the two cannot
+// drift (round-6 review: the local copy duplicated this extraction).
+export const rejectionMessage = raw => (raw && typeof raw.message === 'string'
+  ? raw.message
+  : String(raw ?? ''));
+
 export const parseSaveRefusal = raw => {
-  // A string `.message` is taken verbatim (an Error('') therefore degrades
-  // to the empty message: both renderer twins floor the empty result to the
-  // generic unknown-failure copy — the literal "Error" is never rendered);
-  // anything else is String()-ed.
-  const text = raw && typeof raw.message === 'string' ? raw.message : String(raw ?? '');
+  const text = rejectionMessage(raw);
   const match = text.match(SAVE_REFUSAL_TOKEN);
   return { code: match ? match[1] : null, message: text.replace(SAVE_REFUSAL_TOKEN, '') };
 };

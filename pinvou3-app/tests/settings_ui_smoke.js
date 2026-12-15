@@ -1792,6 +1792,9 @@ function injectSource() {
     var imageTestDelay = 0; // 模拟探测耗时,便于断言行内忙转态
     // save_model 失败注入:非 null 时 reject 该错误,模拟连接/写盘失败。
     var saveModelError = null;
+    // Round-6 review R1: raw rejection shapes (Error('') / bare null) so
+    // the banner-floor path is driven through the real setters.
+    var saveModelRejectRaw = null;
     // ⑦.9f 晚到完成旋钮:true 时 get_settings 挂起排队,releaseGetSettingsHold
     // 一并放行——制造「loadModels 已发布、刷新尾未落定」的窗口。
     var holdGetSettings = false;
@@ -1921,6 +1924,10 @@ function injectSource() {
           return Promise.resolve({ models: models.slice(), active_model_id: activeModelId });
         case 'reveal_model_api_key': return Promise.resolve(args.id === 'cloud-deepseek' ? 'sk-saved-deepseek' : null);
         case 'save_model':
+          // 裸 null / 空 Error 的拒绝形状(round-6 review R1):横幅兜底必须
+          // 经过真实 setter 渲染成 unknown 文案,不能被空串 state 的假值门吞掉。
+          if (saveModelRejectRaw === 'empty-error') return Promise.reject(new Error(''));
+          if (saveModelRejectRaw === 'null') return Promise.reject(null);
           // 延迟窗口内同样按 saveModelError 决定 resolve/reject:错误注入与
           // 在飞窗口两个旋钮可以正交组合(延迟成功 / 延迟失败)。无延迟时
           // 保持既有即时语义。
@@ -2202,6 +2209,7 @@ function injectSource() {
       setImageTestResponse: function (next) { imageTestResponse = Object.assign({}, next || {}); },
       setImageTestDelay: function (ms) { imageTestDelay = Number(ms) || 0; },
       setSaveModelError: function (message) { saveModelError = message || null; },
+      setSaveModelRejectRaw: function (mode) { saveModelRejectRaw = mode || null; },
       setSaveModelDelay: function (ms) { saveModelDelay = Number(ms) || 0; },
       armGetSettingsHold: function () { holdGetSettings = true; },
       heldGetSettingsCount: function () { return heldGetSettings.length; },
@@ -3189,6 +3197,30 @@ async function modalWidth(page, headingText) {
       && document.body.innerText.includes('⑥.5b4 连击守卫注入'),
     errorRoleAlert: document.querySelector('[data-testid="local-model-add-error"]')?.getAttribute('role') === 'alert',
   }));
+  // Round-6 review R1: the local-row-add banner has the same `!== null` gate
+  // requirement — a bare null rejection must render the unknown floor.
+  await page.evaluate(() => {
+    window.__SETTINGS_TEST__.setSaveModelError(null);
+    window.__SETTINGS_TEST__.setSaveModelRejectRaw('null');
+  });
+  const localAddNullFail = await page.evaluate(() => {
+    const dialog = document.querySelector('[data-testid="model-form-dialog"]');
+    const button = dialog && [...dialog.querySelectorAll('[data-testid="local-model-row-add"]')].find(button =>
+      (button.parentElement.textContent || '').includes('deepseek-r1:14b'));
+    if (!button || button.disabled) return { clicked: false };
+    button.click();
+    return { clicked: true };
+  });
+  await sleep(600);
+  const localAddNullState = await page.evaluate(() => {
+    const node = document.querySelector('[data-testid="local-model-add-error"]');
+    return { errorVisible: !!node, errorText: node ? (node.textContent || '') : null };
+  });
+  rec('⑥.5b3b 本地行裸 null 拒绝:错误横幅渲染 unknown 兜底而非静默消失',
+    localAddNullFail.clicked && localAddNullState.errorVisible
+      && !!localAddNullState.errorText && localAddNullState.errorText.includes('未知错误'),
+    JSON.stringify({ fail: localAddNullFail, state: localAddNullState }));
+  await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelRejectRaw(null));
   await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelError(null));
   const localAddRetry = await page.evaluate(() => {
     const dialog = document.querySelector('[data-testid="model-form-dialog"]');
@@ -6733,6 +6765,37 @@ async function modalWidth(page, headingText) {
   rec('⑦.img.13 保存失败:弹窗保持并显示行内错误',
     saveFailed.dialogOpen && saveFailed.errorShown,
     JSON.stringify(saveFailed));
+  // Round-6 review R1: an Error('') / bare null rejection must render the
+  // floored unknown-failure copy through the real setter + banner gate, not
+  // vanish (the setters collapse both to the empty string; a truthiness gate
+  // would hide the banner entirely).
+  await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelRejectRaw('empty-error'));
+  await page.click('[data-testid="model-form-save"]');
+  await sleep(400);
+  const emptyErrorRejection = await page.evaluate(() => {
+    const root = document.querySelector('[data-testid="model-form-dialog"]');
+    const error = root && root.querySelector('[data-testid="model-form-save-error"]');
+    return { dialogOpen: !!root, errorText: error ? (error.textContent || '') : null };
+  });
+  rec('⑦.img.13a 空 Error 拒绝:弹窗保持并渲染 unknown 兜底而非静默消失',
+    emptyErrorRejection.dialogOpen
+      && !!emptyErrorRejection.errorText
+      && emptyErrorRejection.errorText.includes('未知错误'),
+    JSON.stringify(emptyErrorRejection));
+  await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelRejectRaw('null'));
+  await page.click('[data-testid="model-form-save"]');
+  await sleep(400);
+  const nullErrorRejection = await page.evaluate(() => {
+    const root = document.querySelector('[data-testid="model-form-dialog"]');
+    const error = root && root.querySelector('[data-testid="model-form-save-error"]');
+    return { dialogOpen: !!root, errorText: error ? (error.textContent || '') : null };
+  });
+  rec('⑦.img.13a2 裸 null 拒绝:弹窗保持并渲染 unknown 兜底而非静默消失',
+    nullErrorRejection.dialogOpen
+      && !!nullErrorRejection.errorText
+      && nullErrorRejection.errorText.includes('未知错误'),
+    JSON.stringify(nullErrorRejection));
+  await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelRejectRaw(null));
   await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelError(null));
   await page.click('[data-testid="model-form-save"]');
   await sleep(400);

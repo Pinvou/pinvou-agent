@@ -866,6 +866,11 @@ this.result = {
   containerShape: refusalCopyFor({ modelSaveRefusals: { duplicate_identity: '容器形状' } }, 'duplicate_identity'),
   mapShape: refusalCopyFor({ duplicate_identity: '裸映射' }, 'duplicate_identity'),
   noRendererCopy: saveFailureText({}, 'save_model: [refusal:future_code] raw detail'),
+  emptyRejection: rejectionMessage(new Error('')),
+  nullRejection: rejectionMessage(null),
+  undefRejection: rejectionMessage(undefined),
+  blankMessageError: rejectionMessage({ message: '' }),
+  plainStringRejection: rejectionMessage('plain'),
 };
 `);
   assert.equal(result.classified, '已存在副本', 'a classified refusal must render the localized copy verbatim');
@@ -884,4 +889,12 @@ this.result = {
   assert.equal(result.containerShape, '容器形状', 'refusalCopyFor takes the uiSettingsDetail CONTAINER (it reads .modelSaveRefusals off its argument)');
   assert.equal(result.mapShape, null, 'passing the bare modelSaveRefusals map resolves nothing — the composer regression this pins (round-37)');
   assert.equal(result.noRendererCopy, 'save_model: raw detail', 'a copy object without the generic renderer must fall through to the raw detail instead of throwing — the defensive typeof branch in saveFailureText (round-38 review)');
+  // Round-6 review R1: the shared extraction collapses the degraded
+  // shapes to the empty string so the floored copy is what the live banner
+  // renders (the SettingsView gates test `!== null`, pinned in the census).
+  assert.equal(result.emptyRejection, '', 'Error(\'\') must degrade to the empty message string, not "Error"');
+  assert.equal(result.nullRejection, '', 'null must degrade to the empty message string, not "null"');
+  assert.equal(result.undefRejection, '', 'undefined must degrade to the empty message string');
+  assert.equal(result.blankMessageError, '', 'a message field that IS the empty string must degrade to empty');
+  assert.equal(result.plainStringRejection, 'plain', 'a thrown string stays the message itself');
 });
