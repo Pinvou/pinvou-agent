@@ -292,10 +292,13 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
 /**
  * Official-DeepSeek endpoint check — the JS mirror of the Rust
  * `prefs::model::is_official_deepseek_base_url`. The Rust arm runs
- * lowercase → trailing slashes → `/beta`+`/v1` strips; this mirror runs the
- * SAME order and then two EXTRA folds the Rust counterpart does not have
- * (round-6 review: the order claim used to omit them): the repeated
- * `/chat/completions` strip and the `:443` strip. Both are legitimate
+ * lowercase → trailing slashes → `/beta`+`/v1` strips → a single trailing
+ * `:443` strip; this mirror runs the SAME order and then one EXTRA fold
+ * the Rust counterpart does not have: the repeated `/chat/completions`
+ * strip. (Round-6 review: the order claim used to omit the extra fold.
+ * Round-7 review: this comment then wrongly listed the `:443` strip as a
+ * second Rust-missing fold — the Rust predicate strips `:443` itself;
+ * only the completion-suffix strip is JS-only.) It is legitimate
  * here, not drift — Rust's identity/dispatch only ever probes the
  * persistence-normalized stored `base_url` (suffix already stripped,
  * `prefs::model::normalize_provider_metadata`), while this mirror receives
@@ -529,10 +532,23 @@ export function draftEffectiveRoute(endpointMode, preset, modelId, baseUrl, vend
  * Parsed by hand rather than with `new URL`: this module must stay
  * import-free and vm-loadable (endpoint_model_picker.test.mjs evaluates it
  * in a bare `node:vm` context that has no Node globals), and a `URL`
- * reference would throw there — inside a try/catch that would silently
- * disable the gate in every test. Only an EXPLICIT `:11434` matches, which
- * is what Rust's `port_or_known_default()` yields for these URLs (a URL
- * without a spelled-out port resolves to the scheme default, never 11434).
+ * reference would throw there — so the natural try/catch-wrapped spelling
+ * would mask the missing global as a permanent `false`. Only an EXPLICIT
+ * `:11434` matches, which is what Rust's `port_or_known_default()` yields
+ * for these URLs (a URL without a spelled-out port resolves to the scheme
+ * default, never 11434).
+ *
+ * Disclosed drift (round-7 review): on MALFORMED authorities this
+ * hand-parser disagrees with the WHATWG url crate. Cells answering TRUE
+ * here and false in Rust — `a:b:11434` (port taken from the LAST colon),
+ * `11434:11434`, forbidden host code points (`<`, `|`, NUL),
+ * `%40`-encoded `@` in the host, IPv6 zones — over-block a save the
+ * backend would admit. The inverse cell `http:\\localhost:11434` (WHATWG
+ * treats `\` as an authority separator) answers FALSE here and true in
+ * Rust — the pre-block is missed and the backend refusal surfaces
+ * instead. Both directions are guard-level UX only (no identity or route
+ * hazard); the cells are pinned per layer and the family is registered
+ * in #992.
  * @param {string|null|undefined} baseUrl Endpoint base URL.
  * @returns {boolean} Whether the URL points at an Ollama endpoint.
  */

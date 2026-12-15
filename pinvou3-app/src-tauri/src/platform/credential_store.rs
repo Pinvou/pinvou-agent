@@ -470,7 +470,8 @@ impl SystemCredentialStore {
     /// lookups and reads the shared backend directly (the authoritative
     /// snapshot the transactional capture needs), while still taking the
     /// per-key lock and writing the observed value back so the cache ends
-    /// up coherent with the backend.
+    /// up coherent with the backend (except the authoritative arm's
+    /// ambiguous-miss preserve rule below).
     fn get_with_cache_policy(
         &self,
         reference: &CredentialReference,

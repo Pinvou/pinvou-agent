@@ -194,8 +194,10 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// host case fold keeps `MÜNCHEN`/`münchen` spellings of one punycode host
 /// as two rows in BOTH layers (a Unicode JS `toLowerCase` used to fold them
 /// and refuse a save this contract admits — round-6 review), and the
-/// JS-side WHATWG tab/newline input strip keeps interior-tab authorities on
-/// one key in BOTH layers. Closing the family needs a URL-parser-side
+/// JS-side WHATWG tab/newline input strip maps an interior-tab authority to
+/// its own distinct key in BOTH layers (the tab is KEPT in both key layers;
+/// only the Ollama gates fold it away before parsing — round-7 wording).
+/// Closing the family needs a URL-parser-side
 /// key — a deliberate change tracked in #992, not a fixwave smuggle.
 ///
 /// The fold decision probes the form `effective_route`'s predicates actually

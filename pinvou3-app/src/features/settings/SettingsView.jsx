@@ -3829,8 +3829,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // eslint-disable-next-line react-hooks/exhaustive-deps -- 依赖清单人工审阅:effect 消费 bs/userModels 派生 listed,并在有键退休时补一次渲染驱动(有界:退休后不再 setState,链路终止);补全依赖会造成渲染循环
       useEffect(() => {
         // The failure decision reads the SAME read the walk's list comes
-        // from: a failed published read empties `models` and advances `seq`,
-        // so in the publication→commit window (props not yet caught up)
+        // from: a failed published read empties `models` (the transport-
+        // failure catch arm advances `seq`; the backend-fallback degraded
+        // arm publishes failed WITHOUT advancing it — round-7 scoping), so
+        // in the publication→commit window (props not yet caught up)
         // pairing that empty list with a not-yet-failed props flag walked a
         // ∅ list as absence evidence and retired bookings on a read that
         // observed nothing (round-4 review). The evidence's own failed flag
