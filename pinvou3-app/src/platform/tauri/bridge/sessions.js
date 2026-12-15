@@ -435,6 +435,7 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
   // have; review #484 MINOR).
   function setDraftWorkspace(path, extras) {
     if (state.activeSessionId) return false;
+    const previousWorkspacePath = state.draftWorkspacePath || null;
     // Every accepted binding change is a new draft generation for staged-mode
     // ownership (JensenChen28 07:02Z P2): this call clears the staged mode on
     // unbind and re-picks the directory on bind, so an in-flight draft-era
@@ -447,10 +448,14 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
       ? extras.workspaceRoots
       : (path ? [String(path)] : []);
     // Binding/unbinding switches the draft mode display lane (bound → code lane,
-    // unbound → back to this lane's default); on unbind, the previous bound
-    // draft's staged explicit mode is invalidated and must not carry into an
-    // unbound draft.
-    if (!state.draftWorkspacePath) state.pendingDraftMode = null;
+    // unbound → back to this lane's default); any actual binding change — an
+    // unbind OR a direct workspace-to-workspace switch — invalidates the
+    // previous binding's staged explicit mode so it cannot carry into the new
+    // binding (zhuowp 6349551222 P2 #2). A same-path re-pick is not a new
+    // binding and keeps the draft's own staged choice.
+    if (!state.draftWorkspacePath || previousWorkspacePath !== state.draftWorkspacePath) {
+      state.pendingDraftMode = null;
+    }
     state.modeState = currentDraftModeState();
     notify();
     return true;

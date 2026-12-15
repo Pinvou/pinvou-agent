@@ -570,7 +570,7 @@ for (const [label, boot] of [
   const web = readApp('src', 'platform', 'web', 'bridge.js');
   assert.match(
     web,
-    /for \(let attempt = 0; attempt < 3; attempt \+= 1\) \{\s*\n\s*const reconcileSeqAtRead = \+\+modeDefaultsReconcileSeq;\s*\n\s*const epochAtReconcile = modeDefaultsEpoch;\s*\n\s*const receiptsAtRead = modeDefaultsReceiptsLanded;\s*\n\s*try \{\s*\n\s*const defaults = await invoke\("get_mode_defaults"\);\s*\n\s*if \(reconcileSeqAtRead !== modeDefaultsReconcileSeq \|\|\s*\n\s*epochAtReconcile !== modeDefaultsEpoch\) \{\s*\n\s*return;[\s\S]*?if \(receiptsAtRead !== modeDefaultsReceiptsLanded\) \{\s*\n\s*continue;/,
+    /for \(let attempt = 0; attempt < 3; attempt \+= 1\) \{\s*\n\s*const reconcileSeqAtRead = \+\+modeDefaultsReconcileSeq;\s*\n\s*const epochAtReconcile = modeDefaultsEpoch;\s*\n\s*const receiptsAtRead = modeDefaultsReceiptsLanded;\s*\n\s*try \{\s*\n\s*const defaults = await invoke\("get_mode_defaults"\);\s*\n\s*if \(reconcileSeqAtRead !== modeDefaultsReconcileSeq \|\|\s*\n\s*epochAtReconcile !== modeDefaultsEpoch\) \{\s*\n\s*return false;[\s\S]*?if \(receiptsAtRead !== modeDefaultsReceiptsLanded\) \{\s*\n\s*continue;/,
     'web bridge: 对账 helper 必须带 settle 重试（三捕获+窗内落地重读不弃读）',
   );
   // 读权威纪律（web 孪生）：响应载荷不得直订镜像。
@@ -592,7 +592,7 @@ for (const [label, boot] of [
   const tauri = readApp('src', 'platform', 'tauri', 'bridge', 'interaction.js');
   assert.match(
     tauri,
-    /for \(let attempt = 0; attempt < 3; attempt \+= 1\) \{\s*\n\s*const reconcileSeqAtRead = \+\+modeDefaultsReconcileSeq;\s*\n\s*const epochAtReconcile = modeDefaultsEpoch;\s*\n\s*const receiptsAtRead = modeDefaultsReceiptsLanded;\s*\n\s*try \{\s*\n\s*const defaults = await invoke\("get_mode_defaults"\);\s*\n\s*if \(reconcileSeqAtRead !== modeDefaultsReconcileSeq \|\|\s*\n\s*epochAtReconcile !== modeDefaultsEpoch\) \{\s*\n\s*return;[\s\S]*?if \(receiptsAtRead !== modeDefaultsReceiptsLanded\) \{\s*\n\s*continue;/,
+    /for \(let attempt = 0; attempt < 3; attempt \+= 1\) \{\s*\n\s*const reconcileSeqAtRead = \+\+modeDefaultsReconcileSeq;\s*\n\s*const epochAtReconcile = modeDefaultsEpoch;\s*\n\s*const receiptsAtRead = modeDefaultsReceiptsLanded;\s*\n\s*try \{\s*\n\s*const defaults = await invoke\("get_mode_defaults"\);\s*\n\s*if \(reconcileSeqAtRead !== modeDefaultsReconcileSeq \|\|\s*\n\s*epochAtReconcile !== modeDefaultsEpoch\) \{\s*\n\s*return false;[\s\S]*?if \(receiptsAtRead !== modeDefaultsReceiptsLanded\) \{\s*\n\s*continue;/,
     'tauri interaction: 对账 helper 必须带 settle 重试（三捕获+窗内落地重读不弃读）',
   );
   const landingsTauri = (tauri.match(/modeDefaultsReceiptsLanded \+= 1;/g) || []).length;
@@ -862,4 +862,178 @@ test('tauri: 物化消费走真实 ensureSession——迟到回包不得复活�
   const committedClear = sessionsSource.match(/const stagedDraftMode = state\.pendingDraftMode;\s*\n\s*state\.pendingDraftMode = null;[\s\S]*?state\.draftWorkspacePath = null;\s*\n\s*state\.draftWorkspaceRoots = \[\];\s*\n\s*state\.draftProjectId = null;/);
   assert.ok(committedClear,
     'sessions: ensureSession 提交腿必须消费并清空暂存与草稿绑定（归属门 live-owner 校验失效）');
+}
+
+// ── zhuowp 6349551222 P2 #1：成功保存 + 对账读失败不得让展示滞留旧值 ──
+// 单次成功保存后 get_mode_defaults 失败（如 Web 读超时）：读失败重试仍失败
+// 时，无竞争的成功回包就是安全的确认值——镜像与草稿展示必须落到新保存值。
+// 变异判别：退回「读失败直接 return、成功回包丢弃」→ 展示滞留旧 yolo、新
+// plan 从未上屏 → 双桥用例红；去掉失败重试则瞬态失败用例红。
+for (const [label, boot] of [
+  ['tauri', (responder) => { const rt = loadTauriInteraction(responder); return { rt, state: () => rt.state, run: (t) => rt.api.setDraftMode(t), read: () => rt.state.modeDefaults.work, mode: () => rt.state.modeState.mode }; }],
+  ['web', (responder) => { const rt = bootWebBridge(responder); return { rt, state: () => rt.view(), run: (t) => rt.flat.setDraftMode(t), read: () => rt.view().modeDefaults.work, mode: () => rt.view().modeState.mode }; }],
+]) {
+  test(`${label}: 单次成功保存且对账读持续失败 → 无竞争成功回包确认新值`, async () => {
+    let getCalls = 0;
+    const h = boot((name) => {
+      if (name === 'set_mode_default') return Promise.resolve({ work: 'plan', code: null });
+      if (name === 'get_mode_defaults') { getCalls += 1; return Promise.reject(new Error('read timed out')); }
+      return Promise.resolve(label === 'tauri' ? { mode: 'yolo', multi_agent: false } : null);
+    });
+    await h.run('plan');
+    assert.ok(getCalls >= 2, `${label}: 对账读失败必须重试（实得 ${getCalls} 次）`);
+    assert.equal(h.read(), 'plan', `${label}: 无竞争成功回包必须确认镜像到新值`);
+    assert.equal(h.mode(), 'plan', `${label}: 草稿芯片必须显示新保存值`);
+  });
+
+  test(`${label}: 单次成功保存且对账读瞬态失败 → 重试读订正展示`, async () => {
+    let getCalls = 0;
+    const h = boot((name) => {
+      if (name === 'set_mode_default') return Promise.resolve({ work: 'plan', code: null });
+      if (name === 'get_mode_defaults') {
+        getCalls += 1;
+        if (getCalls === 1) return Promise.reject(new Error('transient read failure'));
+        return Promise.resolve({ work: 'plan', code: null });
+      }
+      return Promise.resolve(label === 'tauri' ? { mode: 'yolo', multi_agent: false } : null);
+    });
+    await h.run('plan');
+    assert.equal(getCalls, 2, `${label}: 瞬态读失败后必须重试一次`);
+    assert.equal(h.read(), 'plan', `${label}: 重试读把镜像订正到存储值`);
+    assert.equal(h.mode(), 'plan', `${label}: 草稿芯片显示存储值`);
+  });
+}
+
+// 竞争保存的回包不是可确认终值：两次保存重叠、对账读失败时不得直订回包
+// （到达顺序≠提交顺序）。变异判别：删掉 in-flight/收据门 → 首个/迟到回包
+// 被直订 → 镜像停在与存储不一致的值 → 本用例红。
+test('tauri: 竞争保存且对账读失败 → 不得直订任一成功回包', async () => {
+  let setCalls = 0;
+  const rt = loadTauriInteraction((name) => {
+    if (name === 'set_mode_default') {
+      setCalls += 1;
+      if (setCalls === 1) {
+        return new Promise(resolve => { setTimeout(() => resolve({ work: 'plan', code: null }), 60); });
+      }
+      return new Promise(resolve => { setTimeout(() => resolve({ work: 'auto', code: null }), 20); });
+    }
+    if (name === 'get_mode_defaults') return Promise.reject(new Error('read timed out'));
+    return Promise.resolve({ mode: 'yolo', multi_agent: false });
+  });
+  const first = rt.api.setDraftMode('plan');
+  const second = rt.api.setDraftMode('auto');
+  await Promise.allSettled([first, second]);
+  await new Promise(resolve => { setTimeout(resolve, 120); });
+  assert.equal(rt.state.modeDefaults.work, 'yolo',
+    '竞争中的成功回包（auto/plan）都不得直订镜像：保持既有权威镜像 yolo');
+});
+
+// ── zhuowp 6349551222 P2 #2：直接换绑工作区不得把旧暂存带进新绑定 ──
+// 绑定草稿点击 yolo 成功回包把暂存置 yolo、对账读在途时直接 A→B 换绑
+// （不经解绑）：换绑必须清掉旧绑定的暂存，后续读落镜也不得把它复活；选择器
+// 与暂存都收敛到存储值。变异判别：只在解绑清暂存（旧代码）→ pendingDraftMode
+// 停留 yolo → 本用例红。
+test('tauri: 直接工作区 A→B 换绑——旧绑定暂存不得带入新绑定', async () => {
+  const pending = { set: [], get: [] };
+  const rt = loadTauriInteraction((name) => {
+    if (name === 'set_mode_default') return new Promise(resolve => { pending.set.push(resolve); });
+    if (name === 'get_mode_defaults') return new Promise(resolve => { pending.get.push(resolve); });
+    return Promise.resolve({ mode: 'plan', multi_agent: false });
+  });
+  assert.equal(await rt.api.sessions.setDraftWorkspace('/tmp/pinvou-ws-a'), true);
+  const write = rt.api.setDraftMode('yolo');
+  await new Promise(resolve => { setTimeout(resolve, 0); });
+  assert.equal(pending.set.length, 1, 'precondition: 绑定草稿写已发起');
+  pending.set[0]({ work: 'auto', code: 'yolo' });
+  await new Promise(resolve => { setTimeout(resolve, 0); });
+  assert.equal(rt.state.pendingDraftMode, 'yolo', 'precondition: 成功回包暂存 yolo，对账读在途');
+  assert.equal(await rt.api.sessions.setDraftWorkspace('/tmp/pinvou-ws-b'), true, '直接换绑 B 受理');
+  assert.equal(rt.state.pendingDraftMode, null, '直接换绑必须清掉旧绑定的暂存选择');
+  assert.equal(pending.get.length, 1, 'precondition: 旧绑定对账读仍在途');
+  pending.get[0]({ work: 'auto', code: 'yolo' });
+  await write;
+  assert.equal(rt.state.modeDefaults.code, 'yolo', '全局镜像照常收敛到存储值');
+  assert.equal(rt.state.modeState.mode, 'yolo', '选择器显示存储值');
+  assert.equal(rt.state.pendingDraftMode, null, '旧绑定暂存不得被迟到读回填进新绑定');
+});
+
+// 同路径重选不是新绑定：暂存保留且与读回收敛值一致（对照）。
+test('tauri: 同路径重选工作区——暂存保留并与展示收敛（对照）', async () => {
+  const pending = { set: [], get: [] };
+  const rt = loadTauriInteraction((name) => {
+    if (name === 'set_mode_default') return new Promise(resolve => { pending.set.push(resolve); });
+    if (name === 'get_mode_defaults') return new Promise(resolve => { pending.get.push(resolve); });
+    return Promise.resolve({ mode: 'plan', multi_agent: false });
+  });
+  assert.equal(await rt.api.sessions.setDraftWorkspace('/tmp/pinvou-ws-a'), true);
+  const write = rt.api.setDraftMode('yolo');
+  await new Promise(resolve => { setTimeout(resolve, 0); });
+  pending.set[0]({ work: 'auto', code: 'yolo' });
+  await new Promise(resolve => { setTimeout(resolve, 0); });
+  assert.equal(rt.state.pendingDraftMode, 'yolo', 'precondition: 成功回包暂存 yolo');
+  assert.equal(await rt.api.sessions.setDraftWorkspace('/tmp/pinvou-ws-a'), true, '同路径重选受理');
+  assert.equal(rt.state.pendingDraftMode, 'yolo', '同路径重选保留本草稿的暂存选择');
+  pending.get[0]({ work: 'auto', code: 'yolo' });
+  await write;
+  assert.equal(rt.state.modeState.mode, 'yolo', '选择器显示存储值 yolo');
+  assert.equal(rt.state.pendingDraftMode, 'yolo', '暂存与展示一致');
+});
+
+// ── zhuowp 6349551222 P2 #2（New Chat 重放）：替代草稿已暂存自己的选择，
+// 旧草稿的保存最后提交 → 全局存储/展示收敛到旧写终值，替代草稿的暂存必须
+// 随展示一起重新校验，不得停在旧选择 plan。变异判别：去掉 revalidateDraftStage
+// 的「非 owner 已有暂存」分支 → 展示 yolo、暂存 plan → 本用例红。
+test('tauri: New Chat 替代草稿自有暂存——旧写最后提交时暂存随展示收敛', async () => {
+  const pending = { set: [], get: [] };
+  const rt = loadTauriInteraction((name) => {
+    if (name === 'set_mode_default') return new Promise(resolve => { pending.set.push(resolve); });
+    if (name === 'get_mode_defaults') return new Promise(resolve => { pending.get.push(resolve); });
+    if (name === 'create_session') return Promise.resolve({ id: 'chat-new' });
+    return Promise.resolve({ mode: 'plan', multi_agent: false });
+  });
+  assert.equal(await rt.api.sessions.setDraftWorkspace('/tmp/pinvou-ws-a'), true);
+  const oldWrite = rt.api.setDraftMode('yolo');
+  await new Promise(resolve => { setTimeout(resolve, 0); });
+  assert.equal(pending.set.length, 1, 'precondition: 旧草稿写已发起');
+  rt.api.sessions.enterDraft();
+  assert.equal(await rt.api.sessions.setDraftWorkspace('/tmp/pinvou-ws-b'), true, '替代草稿绑定 B');
+  const newWrite = rt.api.setDraftMode('plan');
+  await new Promise(resolve => { setTimeout(resolve, 0); });
+  assert.equal(pending.set.length, 2, 'precondition: 替代草稿写已发起');
+  pending.set[1]({ work: 'auto', code: 'plan' });
+  await new Promise(resolve => { setTimeout(resolve, 0); });
+  assert.equal(pending.get.length, 1, 'precondition: 替代草稿对账读在途');
+  pending.get[0]({ work: 'auto', code: 'plan' });
+  await newWrite;
+  assert.equal(rt.state.modeState.mode, 'plan', 'precondition: 替代草稿展示 plan');
+  assert.equal(rt.state.pendingDraftMode, 'plan', 'precondition: 替代草稿暂存自己的选择 plan');
+  // 旧草稿的写最后提交：存储终值 code=yolo
+  pending.set[0]({ work: 'auto', code: 'yolo' });
+  await new Promise(resolve => { setTimeout(resolve, 0); });
+  assert.equal(pending.get.length, 2, 'precondition: 旧草稿对账读在途');
+  pending.get[1]({ work: 'auto', code: 'yolo' });
+  await oldWrite;
+  assert.equal(rt.state.modeDefaults.code, 'yolo', '存储权威读落定终值 yolo');
+  assert.equal(rt.state.modeState.mode, 'yolo', '选择器显示终值 yolo');
+  assert.equal(rt.state.pendingDraftMode, 'yolo', '替代草稿的暂存随展示收敛，不留陈旧 plan');
+});
+
+// 源码 pin（zhuowp 6349551222 P2 #2）：绑定变更清理必须覆盖直接换绑，
+// 不是仅解绑；成功回包/对账落镜必须带无竞争确认回退与读失败重试。
+{
+  const sessionsSource = readApp('src', 'platform', 'tauri', 'bridge', 'sessions.js');
+  const directSwitchClear = sessionsSource.match(/if \(!state\.draftWorkspacePath \|\| previousWorkspacePath !== state\.draftWorkspacePath\) \{\s*\n\s*state\.pendingDraftMode = null;\s*\n\s*\}/);
+  assert.ok(directSwitchClear,
+    'sessions: setDraftWorkspace 必须在解绑或直接换绑时都清空 pendingDraftMode（同路径重选保留）');
+  const tauri = readApp('src', 'platform', 'tauri', 'bridge', 'interaction.js');
+  const web = readApp('src', 'platform', 'web', 'bridge.js');
+  assert.ok(/function bookUncontestedResponse\(/.test(tauri) && /modeDefaultsWriteInFlight !== 1/.test(tauri),
+    'tauri interaction: 必须有无竞争成功回包确认回退（in-flight 门）');
+  assert.ok(/function bookUncontestedResponse\(/.test(web) && /modeDefaultsWriteInFlight !== 1/.test(web),
+    'web bridge: 必须有无竞争成功回包确认回退（in-flight 门）');
+  assert.ok(/if \(attempt < 2\) continue;/.test(tauri) && /if \(attempt < 2\) continue;/.test(web),
+    '双桥对账读失败必须重试');
+  assert.ok(/function revalidateDraftStage\(/.test(tauri) &&
+    /revalidateDraftStage\(\);/.test(tauri),
+    'tauri interaction: 非 owner 草稿已有暂存必须在权威落镜时重新校验');
 }

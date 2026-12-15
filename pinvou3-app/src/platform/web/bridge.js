@@ -5599,6 +5599,10 @@ async function refreshSuperPerm() { return pinvouSharedweb().refreshSuperPerm();
   // Reconcile-read issue sequence: orders reconciliation reads among
   // themselves independently from the write-ownership epoch (13:24Z P2).
   let modeDefaultsReconcileSeq = 0;
+  // Writes whose request promise is still unsettled: a successful response
+  // may back an uncontested confirmation only when no other write can still
+  // commit after it (zhuowp 6349551222 P2 #1).
+  let modeDefaultsWriteInFlight = 0;
   let modeDefaultsEpoch = 0;
   async function refreshModeDefaults() {
     const epochAtRead = ++modeDefaultsEpoch;
@@ -5635,8 +5639,10 @@ function setModeLane(lane) { return pinvouSharedweb().setModeLane(lane); }
   // while the read was in flight, so re-read after the window instead of
   // dropping the correction; three attempts bound the loop) and read-only
   // booking (response payloads are never booked directly: arrival order says
-  // nothing about commit order). The web lane has no staged state — the
-  // booking covers the mirror and the draft display only.
+  // nothing about commit order). Read failures retry and return false so an
+  // uncontested save can fall back to its response (zhuowp 6349551222 P2 #1).
+  // The web lane has no staged state — the booking covers the mirror and the
+  // draft display only.
   async function reconcileModeDefaultsFromStorage() {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const reconcileSeqAtRead = ++modeDefaultsReconcileSeq;
@@ -5646,16 +5652,35 @@ function setModeLane(lane) { return pinvouSharedweb().setModeLane(lane); }
         const defaults = await invoke("get_mode_defaults");
         if (reconcileSeqAtRead !== modeDefaultsReconcileSeq ||
             epochAtReconcile !== modeDefaultsEpoch) {
-          return; // a newer write or a newer read owns reconciliation now
+          return false; // a newer write or a newer read owns reconciliation now
         }
         if (receiptsAtRead !== modeDefaultsReceiptsLanded) {
           continue; // a receipt settled inside the window: re-read after it
         }
         state.modeDefaults = defaults;
         if (!state.activeSessionId) state.modeState = currentDraftModeState();
-        return;
-      } catch { return; /* keep the current mirror; a later refresh reconciles */ }
+        return true;
+      } catch {
+        if (attempt < 2) continue; // transient read failure: retry before giving up
+        return false; /* keep the current mirror; a later refresh reconciles */
+      }
     }
+    return false;
+  }
+
+  function bookUncontestedResponse(savedDefaults, epochAtWrite, receiptsAfterResponse) {
+    // Safe confirmation for an uncontested save (zhuowp 6349551222 P2 #1):
+    // the follow-up authoritative read failed after a settled successful
+    // write, and no other write can still commit after this one — no newer
+    // click, no other write in flight, no receipt landed during the read.
+    if (!savedDefaults || typeof savedDefaults !== "object" ||
+        epochAtWrite !== modeDefaultsEpoch ||
+        modeDefaultsWriteInFlight !== 1 ||
+        modeDefaultsReceiptsLanded !== receiptsAfterResponse) {
+      return;
+    }
+    state.modeDefaults = savedDefaults;
+    if (!state.activeSessionId) state.modeState = currentDraftModeState();
   }
 
   async function setDraftMode(target) {
@@ -5665,31 +5690,44 @@ function setModeLane(lane) { return pinvouSharedweb().setModeLane(lane); }
     // earlier write's response must not overwrite the fresher default or
     // flip the draft display back to its target.
     modeDefaultsEpoch += 1;
+    const epochAtWrite = modeDefaultsEpoch;
     const lane = state.modeLane === "code" ? "code" : "work";
+    modeDefaultsWriteInFlight += 1;
     try {
-      await invoke("set_mode_default", { lane, mode: target });
+      let savedDefaults;
+      try {
+        savedDefaults = await invoke("set_mode_default", { lane, mode: target });
+      } catch (e) {
+        addSystemItem(bt("switchModeFailed") + e);
+        modeDefaultsReceiptsLanded += 1;
+        // Reconcile the committed result (the failure arm): an earlier
+        // request that DID commit while a newer click was outstanding
+        // reconciles from storage through the shared settle-retry read
+        // (read-authority discipline, zhuowp 6345648131 P1).
+        await reconcileModeDefaultsFromStorage();
+        return;
+      }
       // Read-authority booking, the web twin (zhuowp 6345648131 P1): the
       // response payload describes this write's commit, but ARRIVAL order
-      // says nothing about COMMIT order — book nothing from it. Whether the
+      // says nothing about COMMIT order — book nothing from it unless it is
+      // an uncontested save whose authoritative read failed. Whether the
       // write epoch still matches (this is the live response) or a newer
       // click already bumped it (this response is a stale receipt for an
       // older commit — the stale-receipt arm, zhuowp 04:06Z P2 second
-      // finding), the booking is identical: the settle-retry read books the
-      // last committed value once every response settles; its bump-at-issue
-      // discipline (the refreshModeDefaults ordering, JensenChen28 11:51Z P2)
-      // keeps delayed older snapshots from reverting the mirror.
+      // finding), the settle-retry read books the last committed value once
+      // every response settles; its bump-at-issue discipline (the
+      // refreshModeDefaults ordering, JensenChen28 11:51Z P2) keeps delayed
+      // older snapshots from reverting the mirror.
       modeDefaultsReceiptsLanded += 1;
-      await reconcileModeDefaultsFromStorage();
-    } catch (e) {
-      addSystemItem(bt("switchModeFailed") + e);
-      modeDefaultsReceiptsLanded += 1;
-      // Reconcile the committed result (the failure arm): an earlier request
-      // that DID commit while a newer click was outstanding reconciles from
-      // storage through the shared settle-retry read (read-authority
-      // discipline, zhuowp 6345648131 P1).
-      await reconcileModeDefaultsFromStorage();
+      const receiptsAfterResponse = modeDefaultsReceiptsLanded;
+      const booked = await reconcileModeDefaultsFromStorage();
+      if (!booked) {
+        bookUncontestedResponse(savedDefaults, epochAtWrite, receiptsAfterResponse);
+      }
+    } finally {
+      modeDefaultsWriteInFlight -= 1;
+      notify();
     }
-    notify();
   }
 
   // ── 卡片动作辅助 ─────────────────────────────────────────────────
