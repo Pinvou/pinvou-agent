@@ -985,10 +985,14 @@ pub(super) fn save_model_inner(
     // precedence (round-5 review).
     if let Err(error) = transaction {
         let code = refusal.get().or(error.refusal);
-        return Err(sanitize_command_error(
-            "save_model",
-            with_refusal_tag(error.message, code),
-        ));
+        let sanitized = sanitize_command_error("save_model", with_refusal_tag(error.message, code));
+        // Round-6 review: the UI renders only the localized refusal copy for a
+        // classified code and drops the appended recovery clause, so a failed
+        // credential rollback would otherwise vanish everywhere. Log the
+        // sanitized failure (token + redacted English sentence) before it
+        // returns — logs stay the one place the rollback failure survives.
+        log::warn!("save_model failed: {sanitized}");
+        return Err(sanitized);
     }
     // The ACTUAL persisted id (review P2): identity reconciliation can keep
     // an existing record, and the pool notification must bump THAT record —
@@ -2652,9 +2656,10 @@ mod tests {
                 "save_model",
                 with_refusal_tag("message".to_string(), Some(code)),
             );
-            assert!(
-                sanitized.contains(&format!("[refusal:{wire}]")),
-                "the token must survive sanitize_command_error redaction: {sanitized}"
+            assert_eq!(
+                sanitized,
+                format!("save_model: [refusal:{wire}] message"),
+                "the single-wrap command shape (one save_model prefix, one refusal token, the verbatim message after it) must hold for every wire code: {sanitized}"
             );
         }
     }
