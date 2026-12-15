@@ -1651,9 +1651,9 @@ fn add<S: CredentialStore>(
                     // Unreachable on the `Absent` arm (there is no previous
                     // secret to restore), so it keeps the bare message.
                     CredentialRestoreFailure::Restore(message) => message,
-                    CredentialRestoreFailure::Delete(error) => format!(
-                        "removing the failed save's credential failed: {error}"
-                    ),
+                    CredentialRestoreFailure::Delete(error) => {
+                        format!("removing the failed save's credential failed: {error}")
+                    }
                 })
             } else {
                 Ok(())
@@ -12830,6 +12830,7 @@ mod tests {
             "the stored credential reference must be dropped: {:?}",
             record.credential_ref
         );
+    }
 
     /// The keyless edit's NO-FALLBACK arm: a record that declares keyless
     /// auth and has NO stored credential reference must stay a pure
