@@ -999,8 +999,15 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   // would silently drop out of wireCodes and out of the dictionary equality
   // below while still riding the wire as a token no dictionary covers —
   // the exact silent-English degradation this census exists to prevent.
-  // The variant census closes that bypass: every declared variant must
-  // yield exactly one census-visible wire code.
+  // The variant census closes that bypass for every variant DECLARED in the
+  // standard `    Name,` shape (the rustfmt norm): the count-equality below
+  // then forces any non-standard ARM back into the census first. Honest
+  // residual (round-5 review): a variant declared in a non-standard shape
+  // itself — a struct/tuple variant, two variants on one line, a
+  // single-letter name — is invisible to the enumeration too, and paired
+  // with a non-standard arm it bypasses both censuses and the digit-free
+  // contract; that needs two simultaneous departures from the rustfmt norm,
+  // so it stays a documented residual rather than a closed hole.
   const enumAt = prefsSource.indexOf('pub enum SettingsRefusal');
   assert.ok(enumAt > 0, 'SettingsRefusal must exist');
   const enumBody = prefsSource.slice(enumAt, prefsSource.indexOf('\n}', enumAt));
@@ -1020,10 +1027,13 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   // frontend parser would never match it. Enforced here (not only in the
   // Rust pin, which enumerates the current eight by hand) so a ninth
   // variant cannot reintroduce the failure silently. Scope note (round-4-4
-  // mutation-verified): the digit-free check only sees CENSUS-VISIBLE
-  // spellings — a block-brace or otherwise non-standard arm is invisible to
-  // the regex, and the count-equality assert above is the detector that
-  // forces such a variant back into the census first.
+  // mutation-verified; honestly scoped at the round-5 review): the digit-free
+  // check only sees CENSUS-VISIBLE spellings — a block-brace or otherwise
+  // non-standard arm is invisible to the regex, and for a variant declared in
+  // the standard shape the count-equality assert above is the detector that
+  // forces such a variant back into the census first (a non-standard
+  // DECLARATION plus a non-standard arm bypasses both — see the residual
+  // note on the variant census above).
   assert.ok(
     wireCodes.every((code) => !/[0-9]/.test(code)),
     `refusal wire codes must be digit-free: redact_secret blank-caps long digit-bearing tokens (${wireCodes.join(', ')})`,
@@ -1037,8 +1047,18 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
       `${lang} modelSaveRefusals must equal the Rust wire codes exactly (no key dropped, none invented)`,
     );
     assert.ok(
-      Object.values(map).every((value) => typeof value === 'string' && value.length > 0),
-      `${lang} modelSaveRefusals copy values must be non-empty — an empty value passes the key census but falls through to the raw English body, the exact silent degradation this census exists to catch`,
+      Object.values(map).every((value) => typeof value === 'string' && value.trim().length > 0),
+      `${lang} modelSaveRefusals copy values must be non-blank — an empty or whitespace-only value passes the key census but falls through to the raw English body, the exact silent degradation this census exists to catch`,
+    );
+    // The renderer twins' floor target: saveFailureText/saveFailureBody fall
+    // through to saveModelUnknownError (round-11) for an empty or
+    // whitespace-only detail. The behavioral tests feed harness-local copy,
+    // so deleting or blanking the key would silently re-open the
+    // dangling-colon degradation the floor guards against (round-5 review).
+    const unknownCopy = dict[lang].uiSettingsDetail.saveModelUnknownError;
+    assert.ok(
+      typeof unknownCopy === 'string' && unknownCopy.trim().length > 0,
+      `${lang} uiSettingsDetail.saveModelUnknownError must be non-blank — both renderer twins floor empty details to it`,
     );
   }
   // The composer's reasoning-effort save consumes the SAME save_model
