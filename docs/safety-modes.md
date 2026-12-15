@@ -89,7 +89,10 @@ OFF）」列描述的是这一新增面的 OFF 行为，不是 Auto 档的总体
   事务：侧车失败令整个事务失败（settings 不落、镜像不发布——与 settings
   半边同一 fail-consistent 契约）；侧车写入后、settings 落盘前的崩溃留下
   有界残窗（侧车持较新选择、settings 持较旧选择——新二进制读较新、旧二进
-  制读较旧，直到下一次显式切换）。
+  制读较旧，直到下一次显式切换）。CLI 的 `settings set mode_defaults.work`
+  / `settings set code_permission.last_mode` 走同一持久契约
+  （`apply_lane_mode_default`）：事务内同时更新 settings 伴随旗对与侧车键，
+  提交失败时回滚侧车，因此 CLI 写入不会被桌面启动时的侧车覆盖层改回旧值。
   **手改文件告警（round-34）**：一方 setter 永不写字面量，但手工编辑（或
   pre-fix 开发版）写入的 `"auto"` 残留会被任一次全文档保存（任意
   `settings set` / GUI 写）在保存时规范化折回伴随旗对（有效选择不变，

@@ -96,7 +96,10 @@ surface.
   whole transaction (settings unchanged, mirror unpublished — the same fail-consistent contract as the settings
   half), and a crash between the sidecar write and the settings save leaves a bounded window where the sidecar
   holds the newer choice and settings the older one (the new binary reads the newer, the old binary the older,
-  until the next explicit switch).
+  until the next explicit switch). The CLI's `settings set mode_defaults.work` / `settings set
+  code_permission.last_mode` follows the same durable contract (`apply_lane_mode_default`): it updates the
+  settings companion pair and the sidecar key in one transaction (rolling the sidecar back when the commit
+  fails), so a CLI write can no longer be overlaid back to an older Auto value by the desktop's boot overlay.
 - Write paths uniformly pass an existence gate (id shape + session existence, `ensure_mode_target_session`:
   the five commands `set_plan_mode_next`/`exit_plan_to_yolo`/`set_session_mode`/`set_ask_on_guardrail`/
   `discard_plan`), preventing direct IPC calls from minting entries/writing sidecars for arbitrary ids;

@@ -133,7 +133,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 pub use self::import::{SessionImportFailure, SessionImportSummary};
-pub use crate::core::mode_state::SerializableMode;
+pub use self::mode_state::{LaneModeDefaultJournal, apply_lane_mode_default};
+pub use crate::core::mode_state::{ModeLane, SerializableMode};
 use crate::platform::paths;
 use crate::platform::prefs::{CodePermissionPrefs, ModeDefaultPrefs};
 use parking_lot::{Mutex, RwLock};
