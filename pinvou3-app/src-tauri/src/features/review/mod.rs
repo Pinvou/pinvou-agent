@@ -313,8 +313,11 @@ fn build_context(messages: &[Message], workspace: &Path) -> String {
         // 对象，会把存在的产物判成全缺（REVIEW fixwave REQUIRED）。显式要求把
         // 「未能读入」如实入 findings，而不是静默当无。
         Some(LatestArtifact::Refused(path, size)) => {
-            let cap_mib = crate::features::files::MAX_ARTIFACT_TEXT_BYTES / 1048576;
-            let size_mib = (size + 1048575) / 1048576;
+            // MiB 恒用 1024*1024 表达（REVIEW round-5 统一，此前 1048576 与
+            // 1024*1024 两种写法并存），向上取整。
+            let mib = 1024 * 1024;
+            let cap_mib = crate::features::files::MAX_ARTIFACT_TEXT_BYTES / mib;
+            let size_mib = (size + mib - 1) / mib;
             ctx.push_str(&format!(
                 "\n\n【AI 应对·最新产物 `{path}`（约 {size_mib} MiB）已超过硬读界（{cap_mib} MiB），未读入：不得当作已看到产物内容；相关缺失类 findings 如实报「产物未能读入」，并建议 Boss 拆分产物后再审】"
             ))
@@ -492,12 +495,15 @@ fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<Latest
             return None;
         }
     }
-    let read_capped = bytes.len() as u64 > hard_cap;
+    // REVIEW round-5 改名：不与 platform::filesystem::read_capped（超帽即报
+    // 错的严格原语，见下方「为何不采用」注释）重名——这里观测的是 take(cap+1)
+    // 是否越线，语义是「读到了帽」而非「按帽读」。
+    let read_hit_cap = bytes.len() as u64 > hard_cap;
     // 未触线保持严格 UTF-8（与原 read_to_string 同语义，坏字节 → 跳过该
     // 产物）；仅当字节截断可能切在字符中间时才容忍尾部损字。
     let content = match String::from_utf8(bytes) {
         Ok(text) => text,
-        Err(e) if read_capped => {
+        Err(e) if read_hit_cap => {
             let lossy = String::from_utf8_lossy(e.as_bytes()).into_owned();
             if lossy_is_mostly_replacement(&lossy) {
                 return None;
@@ -507,7 +513,7 @@ fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<Latest
         Err(_) => return None,
     };
     let n = content.chars().count();
-    let bounded = if read_capped {
+    let bounded = if read_hit_cap {
         let head: String = content.chars().take(ARTIFACT_CHAR_LIMIT).collect();
         // 与下方未封顶分支同一披露纪律：字节硬读界与字符投影截取必须同时说明，
         // 否则评审模型会把「读了 50 MiB」误当成「看到了 50 MiB 的内容」。
@@ -699,14 +705,18 @@ fn ledger_from_entries(
 
 /// 核账上下文：上轮账目 + 当前产物文件真实内容（§5）。核账只对账，不喂全会话。
 ///
-/// Pairing note (REVIEW round-4): the ledger above is selected by the review
-/// focus path, while the artifact below re-derives from the messages' last
-/// write — a focus whose path differs from the last-written file pairs that
-/// ledger with a different artifact under one 【当前产物】 header. The
-/// failure direction is conservative (a mismatched pairing can only yield
-/// `verdict="continue"`, never a fabricated pass), so this is a disclosure
-/// rather than a guard; coupling or bounding the two paths is a product
-/// decision, not a constant edit.
+/// Pairing note (REVIEW round-4, wording corrected round-5): the ledger above
+/// is selected by the review focus path, while the artifact below re-derives
+/// from the messages' last write — a focus whose path differs from the
+/// last-written file pairs that ledger with a different artifact under one
+/// 【当前产物】 header. The failure direction is *usually* conservative — a
+/// mismatched pairing degrades to ledger-only checking (`verdict="continue"`)
+/// whenever the artifact fails to back the accounts — but it is a disclosure,
+/// not a guard: nothing tells the model the pairing is mismatched, so an
+/// artifact that happens to satisfy the accounts (topic overlap, successor
+/// document) can still earn a legitimate-looking `verdict="pass"`. A pass is
+/// therefore evidence, not proof, that the pairing was correct. Coupling or
+/// bounding the two paths is a product decision, not a constant edit.
 fn build_reconcile_context(
     prior: &[PinvouIssue],
     messages: &[Message],
@@ -725,8 +735,11 @@ fn build_reconcile_context(
         // 显式豁免于核账 prompt 规则 2 的「禁止新增问题」（REVIEW round-2：原句
         // 「按账目对照 Boss 需求核账」引用了上下文里不存在的 Boss 需求段）。
         Some(LatestArtifact::Refused(path, size)) => {
-            let cap_mib = crate::features::files::MAX_ARTIFACT_TEXT_BYTES / 1048576;
-            let size_mib = (size + 1048575) / 1048576;
+            // MiB 恒用 1024*1024 表达（REVIEW round-5 统一，此前 1048576 与
+            // 1024*1024 两种写法并存），向上取整。
+            let mib = 1024 * 1024;
+            let cap_mib = crate::features::files::MAX_ARTIFACT_TEXT_BYTES / mib;
+            let size_mib = (size + mib - 1) / mib;
             out.push_str(&format!(
                 "\n（产物 `{path}`（约 {size_mib} MiB）超过硬读界（{cap_mib} MiB）未读入，无法对照产物核账：只按【上轮账目】逐条核对，需要产物对照才能判闭合的不得凭空判闭合（verdict=\"continue\"），并在 trace 里如实写明「产物未能读入」及原因——如实交代核对条件不算新增问题）"
             ))
@@ -4933,6 +4946,19 @@ mod tests {
             "the Refused leg must forbid pass-through closures and direct the \
              continue verdict: {ctx}"
         );
+        // REVIEW round-5: the two ledger-only clauses are shared verbatim with
+        // the None arm, whose pins live in reconcile_context_injects_prior_
+        // ledger. Pinning them here too closes the partial-revert survivor
+        // class: folding this arm's copies away while keeping the None arm's
+        // used to stay green.
+        assert!(
+            ctx.contains("只按【上轮账目】逐条核对"),
+            "the Refused leg must carry the ledger-only directive: {ctx}"
+        );
+        assert!(
+            ctx.contains("如实交代核对条件不算新增问题"),
+            "the Refused leg must carry the rule-2 exemption: {ctx}"
+        );
         assert!(
             ctx.contains("约 51 MiB"),
             "the refusal must state the actual bulk (ceil of MAX+1 = 51): {ctx}"
@@ -4982,6 +5008,13 @@ mod tests {
         assert!(
             ctx.starts_with("【上轮账目】"),
             "ledger injected first: {ctx}"
+        );
+        // REVIEW round-5: the header assert alone would stay green if the
+        // ledger loop dropped items; re-guard the item text so this test
+        // independently pins the ledger injection on the Content path too.
+        assert!(
+            ctx.contains("预算自相矛盾"),
+            "ledger items must survive into the Content arm: {ctx}"
         );
         assert!(
             ctx.contains("【当前产物 `plan.md`】"),
