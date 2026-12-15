@@ -710,11 +710,17 @@ pub async fn save_model(
 /// Prefix the machine-readable refusal token onto a command-layer error
 /// message: `[refusal:<code>] <message>`.
 ///
-/// The English sentence stays verbatim after the token (logs, and any
-/// consumer that only reads the message, keep working), while the frontend
-/// strips the token and renders localized copy for the code. Only the GUI
-/// command layer emits it — the prefs entry points the CLI uses return the
-/// bare message.
+/// The English sentence stays verbatim after the token, modulo the
+/// command-layer redaction that runs over the whole assembled string
+/// (round-5 review scope note): the quarantined arm's evidence path
+/// (`settings.json.corrupt-<timestamp>`) is itself secret-shaped and
+/// blank-caps to `[REDACTED]` — acceptable, since the GUI renders
+/// localized copy for that code and the path is recoverable from the
+/// quarantine directory. Logs and any consumer that only reads the
+/// message keep working for every other arm. The frontend strips the
+/// token and renders localized copy for the code. Only the GUI command
+/// layer emits it — the prefs entry points the CLI uses return the bare
+/// message.
 fn with_refusal_tag(message: String, refusal: Option<SettingsRefusal>) -> String {
     match refusal {
         Some(code) => format!("[refusal:{}] {message}", code.as_str()),
@@ -1008,7 +1014,12 @@ pub(super) fn save_model_inner(
     // command error as a `[refusal:<code>]` token the frontend maps to
     // localized copy. The English sentence after it is unchanged (logs and
     // the CLI-facing prefs paths never see the token — only this GUI command
-    // layer emits it).
+    // layer emits it). The two sources are currently MUTUALLY EXCLUSIVE —
+    // the degraded-read gate returns before the closure runs, and the
+    // closure runs exactly once — so the `.or()` below never actually
+    // arbitrates; if the wrapper ever grows a refusal on the mutate-error
+    // path, revisit which source must win instead of relying on this
+    // precedence (round-5 review).
     if let Err(error) = transaction {
         let code = refusal.get().or(error.refusal);
         return Err(sanitize_command_error(
