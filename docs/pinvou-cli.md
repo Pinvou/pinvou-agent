@@ -498,14 +498,22 @@ super-permission pkexec toggle.
   verbatim), so the next load recovers and a retry succeeds (#982; the
   pre-#982 shape refused every write forever with no repair path —
   round-7 review trues this bullet up, which still described the
-  removed fails-open behavior). Three disclosed scope edges keep a
-  lockout: a file that is VALID JSON this build cannot decode (a schema
-  downgrade) is not displaced and the refusal stays; invalid-UTF-8 bytes
-  and read IO errors never reach the quarantine; and on Windows a
-  sharing violation on the rename keeps the lockout with only a stderr
-  note. Do not trust `settings get` right after a parse failure — until
-  the quarantine runs it renders the defaults, not the user's lost
-  values. Round-46 review correction: the `projects` store is the one
+  removed fails-open behavior). Round-8: the quarantine destination is
+  tightened to owner-only (`0600` on Unix) BEFORE the move — the corrupt
+  bytes may hold plaintext keys the JSON sanitizer never reached and the
+  retention is indefinite; Windows keeps the source ACL. Disclosed scope
+  edges keep a lockout: a file that is VALID JSON this build cannot decode
+  (a schema downgrade) is not displaced and the refusal stays; a UTF-8 BOM
+  prefix, invalid-UTF-8 bytes and read IO errors follow their own rules —
+  a BOM-led file is parser-rejected and IS displaced, while invalid-UTF-8
+  and IO errors never reach the quarantine; and on Windows a sharing
+  violation on the rename keeps the lockout with only a stderr note. One
+  more disclosed window (round-8): an EXTERNAL writer that ignores the
+  settings lock (a hand editor, a sync tool) can commit inside the
+  re-verify→rename sliver — its fresh bytes are displaced to the
+  quarantine target, never destroyed. `settings get` renders the defaults
+  whenever the stored values are unreadable — the lost values live only in
+  the quarantine copy. Round-46 review correction: the `projects` store is the one
   sibling that ALSO fails open the old way (`[projects] load ... failed`
   on stderr, then an empty table), so a CLI
   `projects create/update/move/rebind` over a corrupt `projects.json`
