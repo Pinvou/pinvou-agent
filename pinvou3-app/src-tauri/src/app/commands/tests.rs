@@ -3292,13 +3292,17 @@ fn commit_failure_restores_the_previous_secret() {
             std::fs::Permissions::from_mode(0o555),
         )
         .expect("make PINVOU3_HOME read-only");
-        let error = super::settings::save_model_inner(model, None, &store)
-            .expect_err("the failing disk write must fail the save");
+        // Round-7 review: restore BEFORE expect_err — a panic on the
+        // unexpected-success path used to leak the read-only data dir past
+        // with_temp_home's silent cleanup (the CLI twins already ordered it
+        // this way).
+        let result = super::settings::save_model_inner(model, None, &store);
         std::fs::set_permissions(
             crate::platform::paths::pinvou3_home(),
             std::fs::Permissions::from_mode(0o755),
         )
         .expect("restore PINVOU3_HOME permissions");
+        let error = result.expect_err("the failing disk write must fail the save");
 
         assert!(error.contains("save settings failed"), "{error}");
         let ops = store.ops();
@@ -3327,13 +3331,17 @@ fn commit_failure_deletes_the_new_secret_after_verified_absence() {
             std::fs::Permissions::from_mode(0o555),
         )
         .expect("make PINVOU3_HOME read-only");
-        let error = super::settings::save_model_inner(model, None, &store)
-            .expect_err("the failing disk write must fail the save");
+        // Round-7 review: restore BEFORE expect_err — a panic on the
+        // unexpected-success path used to leak the read-only data dir past
+        // with_temp_home's silent cleanup (the CLI twins already ordered it
+        // this way).
+        let result = super::settings::save_model_inner(model, None, &store);
         std::fs::set_permissions(
             crate::platform::paths::pinvou3_home(),
             std::fs::Permissions::from_mode(0o755),
         )
         .expect("restore PINVOU3_HOME permissions");
+        let error = result.expect_err("the failing disk write must fail the save");
 
         assert!(error.contains("save settings failed"), "{error}");
         let ops = store.ops();
@@ -3375,13 +3383,17 @@ fn commit_failure_restore_leaves_a_peer_committed_secret_alone() {
             std::fs::Permissions::from_mode(0o555),
         )
         .expect("make PINVOU3_HOME read-only");
-        let error = super::settings::save_model_inner(model, None, &store)
-            .expect_err("the failing disk write must fail the save");
+        // Round-7 review: restore BEFORE expect_err — a panic on the
+        // unexpected-success path used to leak the read-only data dir past
+        // with_temp_home's silent cleanup (the CLI twins already ordered it
+        // this way).
+        let result = super::settings::save_model_inner(model, None, &store);
         std::fs::set_permissions(
             crate::platform::paths::pinvou3_home(),
             std::fs::Permissions::from_mode(0o755),
         )
         .expect("restore PINVOU3_HOME permissions");
+        let error = result.expect_err("the failing disk write must fail the save");
 
         assert!(error.contains("save settings failed"), "{error}");
         let ops = store.ops();
@@ -3419,13 +3431,17 @@ fn commit_failure_absent_arm_leaves_a_peer_committed_secret_alone() {
             std::fs::Permissions::from_mode(0o555),
         )
         .expect("make PINVOU3_HOME read-only");
-        let error = super::settings::save_model_inner(model, None, &store)
-            .expect_err("the failing disk write must fail the save");
+        // Round-7 review: restore BEFORE expect_err — a panic on the
+        // unexpected-success path used to leak the read-only data dir past
+        // with_temp_home's silent cleanup (the CLI twins already ordered it
+        // this way).
+        let result = super::settings::save_model_inner(model, None, &store);
         std::fs::set_permissions(
             crate::platform::paths::pinvou3_home(),
             std::fs::Permissions::from_mode(0o755),
         )
         .expect("restore PINVOU3_HOME permissions");
+        let error = result.expect_err("the failing disk write must fail the save");
 
         assert!(error.contains("save settings failed"), "{error}");
         let ops = store.ops();
@@ -3623,13 +3639,15 @@ fn persist_search_settings_disk_failure_leaves_the_deferred_delete_unrun() {
             std::fs::Permissions::from_mode(0o555),
         )
         .expect("make PINVOU3_HOME read-only");
-        let error = super::settings::persist_search_settings_inner(search, &store)
-            .expect_err("the failing disk write must fail the save");
+        // Round-7 review: restore BEFORE expect_err (same panic-path
+        // ordering as the save_model_inner sites above).
+        let result = super::settings::persist_search_settings_inner(search, &store);
         std::fs::set_permissions(
             crate::platform::paths::pinvou3_home(),
             std::fs::Permissions::from_mode(0o755),
         )
         .expect("restore PINVOU3_HOME permissions");
+        let error = result.expect_err("the failing disk write must fail the save");
 
         assert!(error.contains("save settings failed"), "{error}");
         assert!(
