@@ -3052,6 +3052,22 @@ fn keyless_add_to_an_occupied_identity_is_refused() {
 
 // ---- refusal token end to end (review follow-up) ----
 
+/// Round-6 review S2: every e2e token pin must reject a degraded post-token
+/// shape. `starts_with` alone passes on a doubled inner `save_model: ` prefix
+/// or a duplicated token after the first one (the historical doubling bug sat
+/// after the token), so each arm also asserts the single-wrap shape.
+fn assert_single_refusal_wrap(error: &str) {
+    assert!(
+        !error.contains("save_model: save_model"),
+        "exactly one save_model prefix may ride a command error: {error}"
+    );
+    assert_eq!(
+        error.matches("[refusal:").count(),
+        1,
+        "exactly one refusal token may ride a command error: {error}"
+    );
+}
+
 #[test]
 fn refused_save_carries_the_refusal_token_end_to_end() {
     crate::platform::test_support::with_temp_home("save-add-refusal-token", || {
@@ -3072,6 +3088,7 @@ fn refused_save_carries_the_refusal_token_end_to_end() {
             error.starts_with("save_model: [refusal:duplicate_identity] "),
             "the refusal token must prefix the sanitized command error: {error}"
         );
+        assert_single_refusal_wrap(&error);
         assert!(
             error.contains("already exists"),
             "the English body stays byte-identical after the token: {error}"
@@ -3101,6 +3118,7 @@ fn quarantined_read_refusal_carries_the_token_end_to_end() {
             error.starts_with("save_model: [refusal:settings_read_quarantined] "),
             "the quarantined gate code must ride the command error: {error}"
         );
+        assert_single_refusal_wrap(&error);
         assert!(
             error.contains("moved aside"),
             "the English body stays byte-identical after the token: {error}"
@@ -3127,6 +3145,7 @@ fn degraded_read_refusal_carries_the_token_end_to_end() {
             error.starts_with("save_model: [refusal:settings_read_degraded] "),
             "the degraded gate code must ride the command error: {error}"
         );
+        assert_single_refusal_wrap(&error);
         assert!(
             error.contains("settings read degraded"),
             "the English body stays byte-identical after the token: {error}"
@@ -3186,6 +3205,7 @@ fn edit_intent_on_a_vanished_id_is_rejected_even_when_the_identity_is_occupied()
             error.starts_with("save_model: [refusal:record_removed_during_edit] "),
             "the stale-edit classification must ride the command error: {error}"
         );
+        assert_single_refusal_wrap(&error);
         assert!(
             error.contains("removed while this editor was open"),
             "the error must name the stale edit: {error}"
@@ -3234,6 +3254,7 @@ fn edit_intent_on_a_vanished_unoccupied_id_is_rejected_too() {
             error.starts_with("save_model: [refusal:record_removed_during_edit] "),
             "the stale-edit classification must ride the command error: {error}"
         );
+        assert_single_refusal_wrap(&error);
         assert!(
             error.contains("removed while this editor was open"),
             "the error must name the stale edit: {error}"
@@ -3398,6 +3419,7 @@ fn unreadable_previous_credential_refuses_the_replace() {
             error.starts_with("save_model: [refusal:credential_read_failed] "),
             "the unreadable-capture classification must ride the command error: {error}"
         );
+        assert_single_refusal_wrap(&error);
         assert!(
             error.contains("could not be read from the keyring"),
             "the error must name the unreadable capture: {error}"
@@ -3440,6 +3462,7 @@ fn unreachable_previous_credential_refuses_the_replace() {
             error.starts_with("save_model: [refusal:keyring_unreachable] "),
             "the unreachable-keyring classification must ride the command error: {error}"
         );
+        assert_single_refusal_wrap(&error);
         assert!(error.contains("OS keyring is unreachable"), "{error}");
         assert!(
             store.ops().iter().all(|op| !op.starts_with("set:")),
@@ -3535,6 +3558,7 @@ fn converted_stock_identity_refusal_carries_the_token_end_to_end() {
             error.starts_with("save_model: [refusal:converted_stock_identity_occupied] "),
             "the converted-stock classification must ride the command error: {error}"
         );
+        assert_single_refusal_wrap(&error);
         assert!(
             error.contains("already exists at the converted stock identity"),
             "the English body stays byte-identical after the token: {error}"
@@ -3570,6 +3594,7 @@ fn destination_conflict_refusal_carries_the_token_end_to_end() {
             error.starts_with("save_model: [refusal:destination_identity_occupied] "),
             "the destination-conflict classification must ride the command error: {error}"
         );
+        assert_single_refusal_wrap(&error);
         assert!(
             error.contains("already exists at the target identity"),
             "the English body stays byte-identical after the token: {error}"
