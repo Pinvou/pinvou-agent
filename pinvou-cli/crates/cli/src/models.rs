@@ -12131,7 +12131,10 @@ mod tests {
         );
         let error = outcome.expect_err("a keyed add onto an occupied identity must conflict");
         assert!(
-            error.message.contains("already exists (id "),
+            // Round-7 review: assert the EMBEDDED id, not just the prefix —
+            // a mutant substituting a constant wrong id stays green under a
+            // prefix-only assertion.
+            error.message.contains(&format!("already exists (id {id})")),
             "the error must name the conflict: {}",
             error.message
         );
@@ -12400,7 +12403,10 @@ mod tests {
 
         assert_eq!(error.exit_code(), ExitCode::Failed);
         assert!(
-            error.to_string().contains("already exists (id "),
+            // Round-7 review: the embedded id itself, not just the prefix.
+            error
+                .to_string()
+                .contains(&format!("already exists (id {id})")),
             "the refusal must name the occupied identity: {error}"
         );
         let prefs = UserPrefs::load();
