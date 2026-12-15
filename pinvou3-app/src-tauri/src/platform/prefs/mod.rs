@@ -2812,7 +2812,7 @@ mod tests {
     use super::*;
     use crate::platform::credential_store::MemoryCredentialStore;
     use crate::platform::paths::tests::ENV_LOCK;
-    use crate::platform::prefs::model::canonical_model_id;
+    use crate::platform::prefs::model::{canonical_model_id, canonical_url_key};
     use crate::platform::test_support::with_temp_home;
 
     /// Keyring stand-in shared by the fallback-miss pins below: `get` always
