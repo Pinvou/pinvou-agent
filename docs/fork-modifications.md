@@ -117,7 +117,7 @@
 
 ## T2 增补：Bing 搜索 RSS-first 双通道与 ensearch 定向相关性重试（随 2026-12-10 批次登记）
 
-- 状态：随本父仓 PR 把 gitlink 推进至 `7ae1f6545df0cf21d35d09418a39106344561453`，fork 线在 2026-12-11 公开维护头 `8f6cdac70f` 之上新增 16 个带 DCO 签署的 fork 携带提交（已随本 PR rebase 到该维护头之上；第 15/16 个为复审两轮，见本节末）；该批以 [CodeWhale #192](https://github.com/Pinvou/CodeWhale/pull/192) 为 CodeWhale 侧公开 PR 登记评审，fork-guard 登记的即评审头，其合入 `pinvou3-clean` 后恢复 gitlink = 公开维护分支头的过渡口径。行为归属既有 T2 主题，不新增主题。
+- 状态：随本父仓 PR 把 gitlink 推进至 `7ae1f6545df0cf21d35d09418a39106344561453`，fork 线在 2026-12-11 公开维护头 `8f6cdac70f` 之上新增 16 个带 DCO 签署的 fork 携带提交（已随本 PR rebase 到该维护头之上；第 15/16 个为复审两轮，见本节末）；**该批已于 2026-12-15 前经 CodeWhale 侧公开 PR 合入 `pinvou3-clean`，过渡窗口关闭**——父仓本批对齐按过渡规则恢复为公开维护头等式（现头 `8189446354`，见第 0 节）。该批以 [Code
 - 问题（大陆出口实测，2026-12-03）：大陆 cn edge 把多词中文查询按首词分段，只返回首字符的字典页（"三体 刘慈欣" → "三" 字字典页），HTML SERP 解析"成功"但内容与查询无关；`ensearch=1` 国际索引只在 RSS 通道可靠可达；零结果页会原样回显查询文本，查询含标记词（如"验证码 平台"）时旧挑战检测把自己的回显误读为挑战页。
 - 修复：
   - RSS-first 双通道：`format=rss` 首选（固定尺寸 item、直链、约百 KB 级 HTML 的替代），空结果/传输错/非 2xx 时静默回退请求形状不变的 HTML SERP——RSS 是优化不是要求。
@@ -134,8 +134,8 @@
 
 > 本轮收口（评审 P2 确认，r17 复核仍立）：`verify-public-submodule` 是失败关闭门——gitlink 必须等于公开维护分支头；审计分支头（`1668e914f`）在 CodeWhale#154 上游合并前不可作为父仓钉面。本 PR 因此按既有过渡规则跟随公开维护头为子仓钉面（本波 rebase 时该头为 `44142616a`，即 #926 对齐后的公共面，含晚到用量持久化修复；本节下方的历史快照节按其各自时点原样保留），子仓侧限制审计随上游 #154 合并后在后续消费批进入；父仓侧限制改动（本节及 §3 的父仓登记）不受影响。本 PR 随后的父仓钉同步提交按同一规则把该头跟随至 rebase 时点的公开维护头 `cf38ab2c8`（见下）。
 
-- 当前 fork 携带头与父仓 gitlink：`7ae1f6545df0cf21d35d09418a39106344561453`（2026-12-11）。在 2026-12-11 公开维护头 `8f6cdac70f52ca1f918f311bc4996dd05cdc8f93`（在 2026-12-10 头 `75b08f7e4379652b4b862ff7e40767ba082ccf15` 上消费的 [CodeWhale #205](https://github.com/Pinvou/CodeWhale/pull/205)，把上游已发布的 serde_json 1.0.157 回移到 fork 根 lockfile；[#207](https://github.com/Pinvou/CodeWhale/pull/207)，Windows 凭据目录在 AV 瞬态锁下的打开重试；[#206](https://github.com/Pinvou/CodeWhale/pull/206)，Windows 凭据目录 DACL 重开并以核验属主为前提再施加保护 ACL；随父仓依赖全面刷新批次 [pinvou-agent#973](https://github.com/Pinvou/pinvou-agent/pull/973)）之上新增 16 个带 DCO 签署的 fork 携带提交（Bing 搜索面硬化批次及其复审两轮，登记见「T2 增补」节、[CodeWhale #192](https://github.com/Pinvou/CodeWhale/pull/192) 与 §3 表；该批合入 `pinvou3-clean` 后恢复 gitlink = 公开维护分支头的过渡口径）；早前批次仍为其祖先。父仓只消费已公开提交，不推进维护分支、不移动标签。
-- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 161 个提交，r1 `1fafee7e2` 之上 146 个；158 个带 DCO sign-off。未签名的提交仍为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1` 与 [Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），2026-11-24 批的 21 个提交、2026-11-28 批的 7 个提交、2026-12-06 批的 6 个提交、2026-12-08 的兼容修复提交、2026-12-10 批的 7 个提交、2026-12-11 的消费提交与 fork 携带的 Bing 硬化批 16 个提交全部带签署，未签名集合不变；未签集合已不能由历史上两个提交所概括。保留已发布历史，不改写维护分支。
+- 当前 fork 携带头与父仓 gitlink：`8189446354db709583cfa36863dfc30ff9584750`（2026-12-15，过渡口径恢复：Bing 硬化批已经 CodeWhale 侧公开 PR 合入 `pinvou3-clean`，过渡窗口关闭；父仓随批消费其后并入公开维护分支的 4 个提交：[#126](https://github.com/Pinvou/CodeWhale/pull/126) shell 只读探测按操作数门收口、[#140](https://github.com/Pinvou/CodeWhale/pull/140) fleet 测试角色契约真话化、[#188](https://github.com/Pinvou/CodeWhale/pull/188) Moonshot 默认与别名迁移 kimi-k3、[#204](https://github.com/Pinvou/CodeWhale/pull/204) DeepSeek URL 检查自 canonical 清单派生）。此前口径见本节末过渡记录。
+- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 165 个提交，r1 `1fafee7e2` 之上 150 个；161 个带 DCO sign-off。未签名的提交仍为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1`、[Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e` 与 [Pinvou/CodeWhale#126](https://github.com/Pinvou/CodeWhale/pull/126) squash `302187fa4`（仓内 squash 合入未携带签署；父仓侧跟进提交带签署）；其余历史批次全部带签署，未签集合已不能由历史上两个提交所概括。保留已发布历史，不改写维护分支。
 - 不可变 tag `pinvou-v0.9.12-r3` 仍在 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`；r1 仍在 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。公开门禁仍要求 gitlink 等于维护头并验证 r3 标签，未放宽任何条件。
 - 实测 drift：635 files, +187914/-51389，净增 136525；395 个独立 `forkguard_*` 行为名（登记下限仍为 64）。原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
 
@@ -146,6 +146,11 @@
 - 依赖面披露：父仓三个 lockfile 的 `serde_json` 1.0.157、serde 家族去 yank（1.0.230）与 `syn` 重钉已由父仓 [pinvou-agent#968](https://github.com/Pinvou/pinvou-agent/pull/968) 先行落地，本 PR 不携带 lockfile 改动、无 `Cargo.toml` 变更；src-tauri 与 pinvou-cli 的 cargo-deny advisories 硬门在该树上为绿。
 - MCP 契约镜像重钉：`_PINNED_CODEWHALE_GITLINK` `75b08f7e4`→`285d1d99b` 并附对齐注记（#205 只动 fork 自身 lock、#207 只动 `xai_credentials.rs` 的 Windows 打开重试，工具 schema 面零变化）；fast-gate 内的 gitlink tripwire 保持可红。
 - 验证：`fork-guard.sh --fast`（388 个独立行为名）、`verify-public-submodule.sh` 过渡期断言、`architecture-guard.py`、`scripts/tests` 全量 python/mjs 电池（含 MCP schema 契约镜像 83/83）在重钉后的树上通过；src-tauri、pinvou-knowledge、pinvou-cli 三个 workspace 的 `cargo check --locked` 通过。
+
+### 2026-12-15 过渡口径恢复与公开维护头对齐（4 提交，`7ae1f6545d`→`8189446354`；本 PR 的 Bing 硬化批经 CodeWhale 侧公开 PR 合入维护分支后，父仓随批消费其后并入的公开提交）
+
+- 公开维护分支沿 4 个提交从 Bing 硬化批头 `7ae1f6545d` 推进到 `8189446354`：[Pinvou/CodeWhale#126](https://github.com/Pinvou/CodeWhale/pull/126) squash（shell 只读探测按操作数门收口；**未携带签署**）、[#140](https://github.com/Pinvou/CodeWhale/pull/140) squash（fleet 测试角色契约真话化）、[#188](https://github.com/Pinvou/CodeWhale/pull/188) squash（Moonshot 默认与别名迁移 kimi-k3）、[#204](https://github.com/Pinvou/CodeWhale/pull/204) squash（DeepSeek URL 检查自 canonical 清单派生）。基线 `7ae1f6545d`（即本 PR 钉定的 Bing 硬化批头）仍是新头祖先——过渡窗口关闭，gitlink 等于公开维护头的标准口径恢复。
+- guard 同步：登记头 `7ae1f6545d`→`8189446354`、提交数 161→165（r1 之上 146→150）、sign-off 158→161（#126 squash 未签，未签集合按实增记）、`forkguard_*` 行为名随新头复测；guard `EXPECTED_HEAD`/`EXPECTED_COMMITS`、两份 fork-policy 与两份修改清单、MCP schema 契约的钉定 gitlink 同步翻转。实测以 `scripts/fork-guard.sh --fast` 本地复跑为准（见本 PR 验证评论）。
 
 ### 2026-12-11b 公开维护头对齐（1 提交，`285d1d99bd`→`8f6cdac70f`；随父仓依赖全面刷新批次 [pinvou-agent#973](https://github.com/Pinvou/pinvou-agent/pull/973)）
 

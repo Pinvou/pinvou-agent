@@ -198,7 +198,7 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # answer domain gate (web_search.rs only) and a reshaped slow-channel
 # regression fixture — no MCP/MFJS face moves; only this gitlink pin
 # re-blesses.
-_PINNED_CODEWHALE_GITLINK = "7ae1f6545df0cf21d35d09418a39106344561453"
+_PINNED_CODEWHALE_GITLINK = "8189446354db709583cfa36863dfc30ff9584750"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 

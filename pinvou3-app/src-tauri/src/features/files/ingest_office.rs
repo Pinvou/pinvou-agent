@@ -520,8 +520,14 @@ mod tests {
             spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
         assert_eq!(unavailable, 1, "越规行表的值读取必须计数: {txt}");
         assert!(!values_sheets, "整表值读取溢出，不得标记有值: {txt}");
-        assert!(txt.contains("## 工作表：Map"), "标题与注记保留（不静默丢表）: {txt}");
-        assert!(txt.contains("(values unavailable: "), "值不可用注记必须在场: {txt}");
+        assert!(
+            txt.contains("## 工作表：Map"),
+            "标题与注记保留（不静默丢表）: {txt}"
+        );
+        assert!(
+            txt.contains("(values unavailable: "),
+            "值不可用注记必须在场: {txt}"
+        );
         assert!(!txt.contains("SUM(1)"), "越规表不得产出任何公式值: {txt}");
     }
 
