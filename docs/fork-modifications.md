@@ -156,6 +156,7 @@
 
 - 公开维护分支沿 1 个带 DCO 签署的提交从 `8189446354` 推进到 `d9318226`：[Pinvou/CodeWhale#209](https://github.com/Pinvou/CodeWhale/pull/209) squash（feat(embed): 集中宿主配置 `EngineHostOptions`，并复用自动化任务预留与变更锁、延迟回执/改约核对；基线 `8189446354` 仍是新头祖先）。本批按既定过渡规则只更新消费点，保留 r3 标签及全部门禁。
 - guard 同步：登记头 `8189446354`→`d9318226`、提交数 165→166（r1 之上 150→151）、sign-off 161→162、未签名集合不变（#107/#116/#157/#126）；guard `EXPECTED_HEAD`/`EXPECTED_COMMITS`、两份 fork-policy、两份修改清单与 MCP schema 契约钉定 gitlink 同步翻转；`_PINNED_CODEWHALE_GITLINK` 随钉（#209 为嵌入宿主配置/任务预留复用，工具 schema 契约面不变）。
+- 父仓适配（跟进 PR 补记）：`EngineConfig` 新增 `host: EngineHostOptions`；父仓 `pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs` 的 `build_engine_config` 故意全字段解构，故绑定 `host` 并按默认值透传（`EngineHostOptions::default()`，pinvou3 尚未消费任何 host-option 面，独立入口行为不变）；同批刷新 `platform/prefs/model.rs` 过期 Kimi 预设注释（#188 已把底座默认翻到 kimi-k3，与父仓预设行一致），并补齐 `THIRD_PARTY_NOTICES.md`、Windows 手册与 auto-compact 手册三处 gitlink 叙事钉点（原仍写旧头 `8f6cdac70f`）。
 
 ### 2026-12-11b 公开维护头对齐（1 提交，`285d1d99bd`→`8f6cdac70f`；随父仓依赖全面刷新批次 [pinvou-agent#973](https://github.com/Pinvou/pinvou-agent/pull/973)）
 
