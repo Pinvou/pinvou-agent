@@ -2246,11 +2246,16 @@ impl LaneModeDefaultJournal {
 /// cleared, companion false, sidecar key removed); `Some(Auto)` stores the
 /// `None` legacy value with the `*_auto` companion true and the sidecar key
 /// true; every other value stores the legacy field and clears both the
-/// companion and the sidecar key. This is the single durable preference
-/// contract shared by the desktop `set_mode_default` command and the CLI
-/// `settings set` family — both must run inside a `UserPrefs` transaction
-/// (the sidecar RMW relies on its process-local + cross-process flock), and
-/// callers must wire the returned journal into `update_transaction_with_recovery`.
+/// companion and the sidecar key. Any explicit Work-lane write also retires
+/// the legacy `mode_defaults.design` fold source: otherwise a clear would
+/// leave `work = None` (and no companion/sidecar marker) while the retained
+/// design value folds back into the work mirror on the next desktop boot,
+/// resurrecting the default the CLI just reported clear (round-51 review).
+/// This is the single durable preference contract shared by the desktop
+/// `set_mode_default` command and the CLI `settings set` family — both must
+/// run inside a `UserPrefs` transaction (the sidecar RMW relies on its
+/// process-local + cross-process flock), and callers must wire the returned
+/// journal into `update_transaction_with_recovery`.
 pub fn apply_lane_mode_default(
     prefs: &mut UserPrefs,
     lane: ModeLane,
@@ -2287,6 +2292,11 @@ pub fn apply_lane_mode_default(
         ModeLane::Work => {
             prefs.mode_defaults.work_auto = auto_flag;
             prefs.mode_defaults.work = legacy;
+            // An explicit work-lane write is the authoritative answer to the
+            // legacy design fold: retire the old fold source so a later
+            // clear/set cannot be resurrected by `from_paths` folding a
+            // retained `design` value back into an empty work slot.
+            prefs.mode_defaults.design = None;
         }
     }
     // Downgrade-durable sidecar (review item 1): settings.json's `*_auto`

@@ -1210,7 +1210,9 @@ pub struct ModeDefaultPrefs {
     /// design lane was merged into work): at startup, if work is empty this
     /// field backfills the work in-memory mirror (read fold, see
     /// `features/sessions/store.rs::from_paths`); it never receives a
-    /// semantic write.
+    /// semantic value. An explicit Work-lane default write retires it
+    /// (`apply_lane_mode_default` clears this field) so an explicit clear is
+    /// not folded back on the next boot (round-51 review).
     /// Must round-trip verbatim through whole-preferences writes (no
     /// skip_serializing): the fold is not written back to disk, so if an
     /// unrelated preferences write dropped this field, one write plus a

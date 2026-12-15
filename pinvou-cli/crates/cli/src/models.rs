@@ -11658,6 +11658,55 @@ mod tests {
         );
     }
 
+    /// zhuowp 20:06Z P2: a legacy `mode_defaults.design` value folds into the
+    /// work mirror at desktop startup when work is empty. A CLI clear of the
+    /// work default must retire that fold source (and keep it retired across
+    /// desktop reload), otherwise the desktop startup resurrects the legacy
+    /// Design value while the CLI reported the default clear.
+    #[test]
+    fn cli_work_clear_retires_legacy_design_default_across_desktop_reload() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("legacy-design-clear");
+        std::fs::write(
+            _home.join("settings.json"),
+            r#"{ "mode_defaults": { "design": "plan" } }"#,
+        )
+        .expect("seed legacy design settings");
+
+        // Precondition: desktop startup folds the legacy design value into
+        // the work mirror while work is empty.
+        let booted = pinvou3_lib::features::sessions::SessionStore::boot()
+            .expect("initial desktop boot folds legacy design");
+        assert_eq!(
+            booted.mode_defaults().work,
+            Some(SerializableMode::Plan),
+            "precondition: legacy design folds into work"
+        );
+        drop(booted);
+
+        settings_set(
+            SettingsKey::ModeDefaultsWork,
+            SettingsValue::Mode(None),
+            OutputMode::Human,
+        )
+        .expect("cli work none");
+        let prefs = UserPrefs::load();
+        assert_eq!(prefs.mode_defaults.work, None);
+        assert!(!prefs.mode_defaults.work_auto);
+        assert_eq!(
+            prefs.mode_defaults.design, None,
+            "explicit work write must retire the legacy design fold source"
+        );
+
+        let reloaded = pinvou3_lib::features::sessions::SessionStore::boot()
+            .expect("desktop reload after legacy-design clear");
+        assert_eq!(
+            reloaded.mode_defaults().work,
+            None,
+            "the explicit clear must survive desktop reload instead of folding legacy design back"
+        );
+    }
+
     /// Round-20 review finding (M1): the `--clear-api-key` deletion lane used
     /// to synthesize a `model:{id}` reference when the model had no stored
     /// `credential_ref` (`or_else(|| Some(updated.credential_reference()))`),

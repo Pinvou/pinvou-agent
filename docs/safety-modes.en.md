@@ -99,7 +99,7 @@ surface.
   until the next explicit switch). The CLI's `settings set mode_defaults.work` / `settings set
   code_permission.last_mode` follows the same durable contract (`apply_lane_mode_default`): it updates the
   settings companion pair and the sidecar key in one transaction (rolling the sidecar back when the commit
-  fails), so a CLI write can no longer be overlaid back to an older Auto value by the desktop's boot overlay.
+  fails), so a CLI write can no longer be overlaid back to an older Auto value by the desktop's boot overlay. Any explicit Work-lane write (desktop `set_mode_default` / CLI `settings set mode_defaults.work`, including the `none` clear) also clears the legacy `mode_defaults.design` fold source: otherwise the clear would leave `work = None` with no companion/sidecar marker, and the next desktop boot would fold the retained Design value back into the work mirror, resurrecting the default the CLI just reported clear.
 - Write paths uniformly pass an existence gate (id shape + session existence, `ensure_mode_target_session`:
   the five commands `set_plan_mode_next`/`exit_plan_to_yolo`/`set_session_mode`/`set_ask_on_guardrail`/
   `discard_plan`), preventing direct IPC calls from minting entries/writing sidecars for arbitrary ids;
