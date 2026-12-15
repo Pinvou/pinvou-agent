@@ -25,18 +25,23 @@ function loadTauriInteraction(invokeResponder) {
     removeItem(key) { storage.delete(key); },
   };
   const root = {};
-  const src = readApp('src', 'platform', 'tauri', 'bridge', 'interaction.js');
+  const src = readApp('src', 'platform', 'tauri', 'bridge', 'sessions.js') + '\n' +
+    readApp('src', 'platform', 'tauri', 'bridge', 'interaction.js');
   vm.runInNewContext(
     readApp('src', 'shared', 'bridge-shared-helpers.js') + '\n' + src,
     { window: root, globalThis: root, localStorage, setTimeout, clearTimeout },
   );
-  const factory = root.__PINVOU_TAURI_BRIDGE_FEATURES__.interaction;
+  // sessions 与 interaction 同 realm 同一份 state（生产 bridge.js 的组装
+  // 形状）：归属契约测试必须经真实的 sessions 生命周期 setter 驱动，不得
+  // 手动推进 draftEpoch 假设生命周期（JensenChen28 07:02Z spec）。
+  const registry = root.__PINVOU_TAURI_BRIDGE_FEATURES__;
   const state = {
     activeSessionId: null,
     messages: [], chatItems: [], artifacts: [], queued: [],
     sessions: [], archivedSessions: [],
     scheduledTaskRecentRuns: [], scheduledTaskRuns: [],
     modeState: { mode: 'yolo', multiAgent: false },
+    tokens: { input: 0, max: 32000 },
     modeDefaults: { work: 'yolo', design: 'yolo', code: null },
     modeLane: 'work',
     draftEpoch: 0,
@@ -47,7 +52,7 @@ function loadTauriInteraction(invokeResponder) {
     busy: false,
   };
   const calls = { invoke: [], notify: 0 };
-  const api = factory({
+  const api = Object.assign(registry.interaction({
     state,
     sessionStates: {},
     notify() { calls.notify += 1; },
@@ -103,7 +108,41 @@ function loadTauriInteraction(invokeResponder) {
     reconcileRemoteTurn: async () => true,
     isBusyFor() { return false; },
     markRemoteTurn() {},
-  });
+  }), { sessions: registry.sessions({
+    state,
+    sessionStates: {},
+    notify() { calls.notify += 1; },
+    listen: null,
+    bt(key) { return key; },
+    addSystemItem(text) { state.chatItems.push({ type: 'system', text, id: 'sys-' + (state.chatItems.length + 1) }); },
+    invoke(name, args) {
+      calls.invoke.push([name, args]);
+      if (invokeResponder) return invokeResponder(name, args);
+      if (name === 'set_mode_default') return Promise.resolve(state.modeDefaults);
+      if (name === 'get_mode_defaults') return Promise.resolve(state.modeDefaults);
+      return Promise.resolve({ mode: 'yolo', multi_agent: false });
+    },
+    currentDraftModeState() {
+      const boundDraft = !!state.draftWorkspacePath;
+      const lane = boundDraft || state.modeLane === 'code' ? 'code' : 'work';
+      const d = state.modeDefaults && state.modeDefaults[lane];
+      return { mode: d || (boundDraft ? 'plan' : 'auto'), multiAgent: false };
+    },
+    runSyncOnSession(sid, fn) { fn(); },
+    basename(p) { return String(p || '').split('/').pop(); },
+    refreshHistoryList: async () => {},
+    syncModeState: async () => {},
+    syncActivePersona: async () => {},
+    syncMountedCollection: async () => {},
+    getBuffer() { return null; },
+    addChatItem(item) { item.id = item.id || ('item-' + (state.chatItems.length + 1)); state.chatItems.push(item); },
+    rerenderFromMessages() {},
+    scheduleShellPoll() {},
+    loadSessionModel: async () => null,
+    addAuthoritySyncNotice() {},
+    filterSessionArtifacts(list) { return list; },
+    isScheduledRunSession(id) { return String(id || '').indexOf('sched-') === 0; },
+  }) });
   return {
     api, state, calls,
     invokeNames() { return calls.invoke.map(call => call[0]); },
@@ -538,9 +577,16 @@ for (const [label, boot] of [
   const directBookingWeb = (web.match(/if \(defaults\) state\.modeDefaults = defaults;/g) || []).length;
   assert.equal(directBookingWeb, 0,
     `web bridge: 成功臂不得直订响应载荷（读权威纪律；实得 ${directBookingWeb}）`);
+  // web 无草稿归属门/无暂存态，读权威重构后成功臂与陈旧回执臂的落镜
+  // 行为完全相同（只 bump 收据 + 共享 settle 重试读）——两臂合并为单臂
+  // （CI frontend-test 152328711230 sonarjs/no-all-duplicated-branches +
+  // unicorn/no-duplicate-if-branches），只剩 try 臂与 catch 臂两处落地。
   const landingsWeb = (web.match(/modeDefaultsReceiptsLanded \+= 1;/g) || []).length;
-  assert.ok(landingsWeb >= 3,
-    `web bridge: 写收据落定计数器必须至少在三处着陆点 bump（实得 ${landingsWeb}）`);
+  assert.equal(landingsWeb, 2,
+    `web bridge: 写收据落定计数器在两处着陆点 bump（try 合并臂 + catch；实得 ${landingsWeb}）`);
+  const dupArmsWeb = (web.match(/if \(epochAtWrite === modeDefaultsEpoch\) \{/g) || []).length;
+  assert.equal(dupArmsWeb, 0,
+    `web bridge: 重复臂已合并，不得回潮（实得 ${dupArmsWeb}）`);
 }
 {
   const tauri = readApp('src', 'platform', 'tauri', 'bridge', 'interaction.js');
@@ -673,20 +719,98 @@ function replacementDraftResponder() {
 
 test('tauri: 对账回包落进替代草稿——暂存不跨代，展示照常收敛', async () => {
   const rt = loadTauriInteraction(replacementDraftResponder().responder);
-  rt.state.draftWorkspacePath = '/tmp/pinvou-ws-a';
+  await rt.api.sessions.setDraftWorkspace('/tmp/pinvou-ws-a');
   const first = rt.api.setDraftMode('yolo');
   const second = rt.api.setDraftMode('plan');
-  // 对账读在途窗口内：替代草稿开始（New Chat 等价——draftEpoch 自增），
-  // 并换绑新工作区。
+  // 对账读在途窗口内：替代草稿的开始经真实生命周期驱动（解绑+换绑，
+  // setDraftWorkspace 每次受理都推进 draftEpoch——JensenChen28 07:02Z
+  // spec：不得手动推进 token 假设生命周期）。
   await new Promise(resolve => { setTimeout(resolve, 60); });
-  rt.state.draftEpoch = (Number(rt.state.draftEpoch || 0) + 1);
-  rt.state.draftWorkspacePath = '/tmp/pinvou-ws-b';
+  assert.equal(await rt.api.sessions.setDraftWorkspace(null), true);
+  assert.equal(await rt.api.sessions.setDraftWorkspace('/tmp/pinvou-ws-b'), true);
   await Promise.allSettled([first, second]);
   await new Promise(resolve => { setTimeout(resolve, 120); });
   assert.equal(rt.state.pendingDraftMode, null,
     '替代草稿不得继承原草稿的对账暂存（物化消费暂存，跨代写入=脱节）');
   assert.equal(rt.state.modeDefaults.code, 'plan',
     '展示面与存储照常收敛（该断言钉住「只门暂存、不门收敛」）');
+});
+
+// 解绑过渡本身（JensenChen28 07:02Z P2 的主攻窗口）：绑定草稿点击在途时
+// 经真实 setDraftWorkspace 解绑——解绑同步清掉暂存并把 draftEpoch 推进；
+// 迟到的绑定草稿回包落在解绑之后，其暂存门必须失效，不得把已清掉的
+// pendingDraftMode 复活进未绑定草稿。变异判别：去掉 setDraftWorkspace 的
+// epoch 推进 → 回包把暂存重新填上 → 本用例红。
+test('tauri: 解绑过渡走真实 setter——迟到回包不得复活已清暂存', async () => {
+  const rt = loadTauriInteraction(function responder(name) {
+    if (name === 'set_mode_default') {
+      return new Promise(resolve => { setTimeout(() => resolve({ work: 'plan', code: 'yolo' }), 40); });
+    }
+    if (name === 'get_mode_defaults') return Promise.resolve({ work: 'auto', code: 'plan' });
+    return Promise.resolve({ mode: 'yolo', multi_agent: false });
+  });
+  await rt.api.sessions.setDraftWorkspace('/tmp/pinvou-ws-a');
+  const write = rt.api.setDraftMode('yolo');
+  await new Promise(resolve => { setTimeout(resolve, 10); }); // 请求已发出
+  assert.equal(await rt.api.sessions.setDraftWorkspace(null), true, '解绑受理');
+  assert.equal(rt.state.pendingDraftMode, null, '解绑同步清暂存');
+  await write;
+  await new Promise(resolve => { setTimeout(resolve, 120); });
+  assert.equal(rt.state.pendingDraftMode, null,
+    '解绑后迟到的回包不得把已清掉的暂存复活进未绑定草稿');
+  assert.equal(rt.state.modeDefaults.code, 'plan', '全局镜像照常收敛');
+});
+
+// 解绑再绑（「后绑定把旧暂存留到物化」主攻窗口）：点击在途时解绑并绑到
+// 新目录 X2，迟到回包不得把原草稿的意图暂存进 X2 绑定——否则 X2 物化时
+// 会消费一个不是在 X2 上做出的选择。变异判别：去掉 epoch 推进 → 暂存被
+// 写进 X2 → 本用例红。
+test('tauri: 解绑再绑新目录——迟到回包不得把暂存带进新绑定', async () => {
+  const rt = loadTauriInteraction(function responder(name) {
+    if (name === 'set_mode_default') {
+      return new Promise(resolve => { setTimeout(() => resolve({ work: 'plan', code: 'yolo' }), 40); });
+    }
+    if (name === 'get_mode_defaults') return Promise.resolve({ work: 'auto', code: 'plan' });
+    return Promise.resolve({ mode: 'yolo', multi_agent: false });
+  });
+  await rt.api.sessions.setDraftWorkspace('/tmp/pinvou-ws-a');
+  const write = rt.api.setDraftMode('yolo');
+  await new Promise(resolve => { setTimeout(resolve, 10); });
+  assert.equal(await rt.api.sessions.setDraftWorkspace(null), true);
+  assert.equal(await rt.api.sessions.setDraftWorkspace('/tmp/pinvou-ws-x2'), true);
+  await write;
+  await new Promise(resolve => { setTimeout(resolve, 120); });
+  assert.equal(rt.state.pendingDraftMode, null,
+    '迟到回包不得把原草稿的意图暂存进 X2 绑定（物化会消费到跨绑定选择）');
+  assert.equal(rt.state.modeDefaults.code, 'plan', '全局镜像照常收敛');
+});
+
+// 物化过渡（JensenChen28 07:02Z P2 的消费窗口，真实 ensureSession 生命周期）：
+// 绑定草稿点击在途时首条消息触发物化——create_session 提交并消费清空暂存
+// 与草稿绑定；迟到回包落在物化之后，暂存不得复活进新会话/后续绑定。变异
+// 判别：去掉归属门的 live-owner 校验（只留 boundDraft + epoch，且物化
+// 不动 epoch）→ 回包把暂存重新填上 → 本用例红。
+test('tauri: 物化消费走真实 ensureSession——迟到回包不得复活暂存', async () => {
+  const rt = loadTauriInteraction(function responder(name) {
+    if (name === 'create_session') return Promise.resolve({ id: 'chat-new' });
+    if (name === 'set_mode_default') {
+      return new Promise(resolve => { setTimeout(() => resolve({ work: 'plan', code: 'yolo' }), 40); });
+    }
+    if (name === 'get_mode_defaults') return Promise.resolve({ work: 'auto', code: 'plan' });
+    return Promise.resolve({ mode: 'plan', multi_agent: false });
+  });
+  await rt.api.sessions.setDraftWorkspace('/tmp/pinvou-ws-a');
+  const write = rt.api.setDraftMode('yolo');
+  await new Promise(resolve => { setTimeout(resolve, 10); });
+  const sid = await rt.api.sessions.ensureSession();
+  assert.equal(sid, 'chat-new', 'precondition: 草稿物化提交');
+  assert.equal(rt.state.activeSessionId, 'chat-new', 'precondition: 物化切到活动会话');
+  assert.equal(rt.state.pendingDraftMode, null, 'precondition: 物化消费并清空暂存');
+  await write;
+  await new Promise(resolve => { setTimeout(resolve, 120); });
+  assert.equal(rt.state.pendingDraftMode, null,
+    '物化后迟到的绑定草稿回包不得把已消费清空的暂存复活（后续绑定/物化会消费它）');
+  assert.equal(rt.state.modeDefaults.code, 'plan', '全局镜像照常收敛');
 });
 
 // 源码 pin（仅 tauri 车道）：两个对账臂（陈旧回执/失败）落镜时都必须同步
@@ -697,10 +821,10 @@ test('tauri: 对账回包落进替代草稿——暂存不跨代，展示照常�
   // 对账读已抽取为共享 helper（复杂度门）：暂存同步必须恰在 helper 内一处
   // 且带草稿归属门；三个臂（陈旧回执/失败/快照门失败的成功臂）都必须经
   // helper 对账。
-  const syncs = (tauriSource.match(/if \(boundDraft && Number\(state\.draftEpoch \|\| 0\) === draftEpochAtWrite\) \{\s*\n\s*state\.pendingDraftMode = currentDraftModeState\(\)\.mode;/g) || []).length;
+  const syncs = (tauriSource.match(/if \(ownsDraftStage\(boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite\)\) \{\s*\n\s*state\.pendingDraftMode = currentDraftModeState\(\)\.mode;/g) || []).length;
   assert.equal(syncs, 1,
     `tauri interaction: 暂存同步必须恰在共享 helper 内一处且带草稿归属门（实得 ${syncs}）`);
-  const calls = (tauriSource.match(/await reconcileModeDefaultsFromStorage\(boundDraft, draftEpochAtWrite\);/g) || []).length;
+  const calls = (tauriSource.match(/await reconcileModeDefaultsFromStorage\(boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite\);/g) || []).length;
   assert.equal(calls, 3,
     `tauri interaction: 三个臂（陈旧回执/失败/快照门成功的回包）都必须经共享 helper 对账（实得 ${calls}）`);
   // 读权威纪律：成功臂不得直订响应载荷（到达顺序≠提交顺序）——入口后
@@ -708,7 +832,34 @@ test('tauri: 对账回包落进替代草稿——暂存不跨代，展示照常�
   const directBooking = (tauriSource.match(/if \(defaults\) state\.modeDefaults = defaults;/g) || []).length;
   assert.equal(directBooking, 0,
     `tauri interaction: 成功臂不得直订响应载荷（读权威纪律；实得 ${directBooking}）`);
-  const stageGate = (tauriSource.match(/if \(boundDraft && Number\(state\.draftEpoch \|\| 0\) === draftEpochAtWrite\) \{\s*\n\s*state\.pendingDraftMode = target;/g) || []).length;
+  const stageGate = (tauriSource.match(/if \(ownsDraftStage\(boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite\)\) \{\s*\n\s*state\.pendingDraftMode = target;/g) || []).length;
   assert.equal(stageGate, 1,
     `tauri interaction: 成功臂的立即暂存必须带草稿归属门（实得 ${stageGate}）`);
+  // 归属门必须校验当前 owner（代次 + 工作区身份 + 仍处草稿态），不得只凭
+  // 请求时布尔 + 代次（JensenChen28 07:02Z P2：物化消费清空暂存/解绑后旧
+  // 绑定操作不得回填暂存）。
+  const gateBody = tauriSource.match(/function ownsDraftStage\(boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite\) \{[\s\S]*?\n\s{2}\}/);
+  assert.ok(gateBody, 'tauri interaction: 归属门 helper 必须存在');
+  assert.ok(/Number\(state\.draftEpoch \|\| 0\) === draftEpochAtWrite/.test(gateBody[0]),
+    '归属门必须校验草稿代次');
+  assert.ok(/\(state\.draftWorkspacePath \|\| null\) === draftWorkspaceAtWrite/.test(gateBody[0]),
+    '归属门必须校验当前工作区绑定身份（解绑/换绑后旧回包失效）');
+  assert.ok(/!state\.activeSessionId/.test(gateBody[0]),
+    '归属门必须要求仍在草稿态（物化后 activeSessionId 非空，旧回包失效）');
+}
+
+// 源码 pin（sessions 生命周期，JensenChen28 07:02Z P2 的契约修复）：归属
+// 门只在真实生命周期在每个归属边界推进 draftEpoch 时才完整——绑定变更
+// 受理点与物化消费点都必须推进。
+{
+  const sessionsSource = readApp('src', 'platform', 'tauri', 'bridge', 'sessions.js');
+  const wsBump = (sessionsSource.match(/function setDraftWorkspace\(path, extras\) \{[\s\S]*?state\.draftEpoch \+= 1;/g) || []).length;
+  assert.equal(wsBump, 1,
+    `sessions: setDraftWorkspace 每次受理的绑定变更必须推进 draftEpoch（实得 ${wsBump}）`);
+  // ensureSession 提交腿消费暂存后会清空 draftWorkspacePath 并切到活动
+  // 会话——归属门的 live-owner 校验（工作区 + 草稿态）随之失效，不需要
+  // 在物化处再动 draftEpoch（该代次被 voice rollback 的 +1 邻接契约钉住）。
+  const committedClear = sessionsSource.match(/const stagedDraftMode = state\.pendingDraftMode;\s*\n\s*state\.pendingDraftMode = null;[\s\S]*?state\.draftWorkspacePath = null;\s*\n\s*state\.draftWorkspaceRoots = \[\];\s*\n\s*state\.draftProjectId = null;/);
+  assert.ok(committedClear,
+    'sessions: ensureSession 提交腿必须消费并清空暂存与草稿绑定（归属门 live-owner 校验失效）');
 }

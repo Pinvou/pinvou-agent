@@ -5665,36 +5665,21 @@ function setModeLane(lane) { return pinvouSharedweb().setModeLane(lane); }
     // earlier write's response must not overwrite the fresher default or
     // flip the draft display back to its target.
     modeDefaultsEpoch += 1;
-    const epochAtWrite = modeDefaultsEpoch;
     const lane = state.modeLane === "code" ? "code" : "work";
     try {
-      const defaults = await invoke("set_mode_default", { lane, mode: target });
-      if (epochAtWrite === modeDefaultsEpoch) {
-        // Read-authority booking, the web twin (zhuowp 6345648131 P1): the
-        // response payload describes this write's commit, but arrival order
-        // says nothing about commit order — book nothing from it; reconcile
-        // from storage with the settle-retry read instead.
-        modeDefaultsReceiptsLanded += 1;
-        await reconcileModeDefaultsFromStorage();
-      } else {
-        // Stale-receipt arm, the tauri lane's twin (zhuowp 04:06Z P2, second
-        // finding): THIS write committed while a newer click was still
-        // outstanding — the newer click bumped the epoch before this response
-        // landed, and if that newer request then FAILED, its reconcile re-read
-        // ran BEFORE this commit and booked a value NEITHER request committed
-        // while storage holds THIS target. Reconcile the same way the failure
-        // path below does — an epoch-guarded authoritative re-read; the read
-        // is issued after this commit, so it observes it unless an even newer
-        // write already re-committed (whose own outcome reconciles again); a
-        // failed re-read keeps the current mirror.
-        // Bump at issue (the refreshModeDefaults discipline): a reconcile read
-        // invalidates any earlier in-flight reconcile read, so a delayed older
-        // snapshot cannot land after a newer accepted read and revert the
-        // mirror behind the storage (JensenChen28 11:51Z P2, reversed
-        // reread-response order).
-        modeDefaultsReceiptsLanded += 1;
-        await reconcileModeDefaultsFromStorage();
-      }
+      await invoke("set_mode_default", { lane, mode: target });
+      // Read-authority booking, the web twin (zhuowp 6345648131 P1): the
+      // response payload describes this write's commit, but ARRIVAL order
+      // says nothing about COMMIT order — book nothing from it. Whether the
+      // write epoch still matches (this is the live response) or a newer
+      // click already bumped it (this response is a stale receipt for an
+      // older commit — the stale-receipt arm, zhuowp 04:06Z P2 second
+      // finding), the booking is identical: the settle-retry read books the
+      // last committed value once every response settles; its bump-at-issue
+      // discipline (the refreshModeDefaults ordering, JensenChen28 11:51Z P2)
+      // keeps delayed older snapshots from reverting the mirror.
+      modeDefaultsReceiptsLanded += 1;
+      await reconcileModeDefaultsFromStorage();
     } catch (e) {
       addSystemItem(bt("switchModeFailed") + e);
       modeDefaultsReceiptsLanded += 1;

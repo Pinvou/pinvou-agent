@@ -159,7 +159,21 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
   // from the two arms to keep setDraftMode under the complexity gate; the
   // receipts-landed bump stays at each arm (receipt semantics, not read
   // semantics).
-  async function reconcileModeDefaultsFromStorage(boundDraft, draftEpochAtWrite) {
+  // Draft-stage ownership gate (zhuowp 6345648131 second finding; JensenChen28
+  // 07:02Z P2): the staging write is bound to the draft generation (epoch)
+  // AND to the live owner it was made for — same workspace binding and still
+  // in draft state (no active session). An in-flight booking settling after
+  // unbind/rebind or after materialization (which consumes and clears the
+  // stage) therefore cannot repopulate it; global-default reconciliation
+  // stays separate and ungated.
+  function ownsDraftStage(boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite) {
+    return boundDraft
+      && Number(state.draftEpoch || 0) === draftEpochAtWrite
+      && (state.draftWorkspacePath || null) === draftWorkspaceAtWrite
+      && !state.activeSessionId;
+  }
+
+  async function reconcileModeDefaultsFromStorage(boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite) {
     // Settle-retry (zhuowp 6345648131 P1, first finding): a receipt landing
     // inside a read's window means another response settled while the read
     // was in flight, so the read cannot tell whether its snapshot predates
@@ -191,7 +205,7 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
         // draft (new chat / new workspace pick) keeps its own staged choice
         // instead of inheriting the stale readback. Unbound drafts have no
         // staged state; the web lane has none either.
-        if (boundDraft && Number(state.draftEpoch || 0) === draftEpochAtWrite) {
+        if (ownsDraftStage(boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite)) {
           state.pendingDraftMode = currentDraftModeState().mode;
         }
         return;
@@ -209,17 +223,24 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
     // epoch again, and this stale response must not overwrite the fresher
     // value that read lands (round-9).
     const epochAtWrite = modeDefaultsEpoch;
-    // Draft-generation token for the staged-choice ownership gate: New Chat /
-    // a new workspace pick bumps state.draftEpoch (sessions lifecycle), so a
-    // readback settling after the replacement draft started must not stage
-    // into it (zhuowp 6345648131 second finding).
+    // Draft-generation token for the staged-choice ownership gate: the real
+    // sessions lifecycle bumps state.draftEpoch at every ownership boundary —
+    // New Chat (enterDraft), workspace bind/unbind and re-pick
+    // (setDraftWorkspace), and materialization's consumption of the stage
+    // (ensureSession) — so a readback settling after any of those must not
+    // stage into the lifecycle that replaced it (zhuowp 6345648131 second
+    // finding; the workspace/materialization bumps are the contract repair
+    // for JensenChen28 07:02Z P2).
     const draftEpochAtWrite = Number(state.draftEpoch || 0);
     const boundDraft = !!state.draftWorkspacePath;
+    const draftWorkspaceAtWrite = state.draftWorkspacePath || null;
     // Bound drafts always write the code lane; unbound drafts follow the
     // current lane (two lanes, work/code; design was merged into work, #428).
     const lane = boundDraft || state.modeLane === "code" ? "code" : "work";
     try {
-      const defaults = await invoke("set_mode_default", { lane, mode: target });
+      // The response payload is booked from storage, not from itself
+      // (read-authority, below) — so nothing consumes it here.
+      await invoke("set_mode_default", { lane, mode: target });
       // The whole post-await body obeys the epoch, not just the defaults
       // write (round-10 review): an out-of-order earlier write's response
       // must not re-pin pendingDraftMode or flip the draft display back to
@@ -234,10 +255,10 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
         // (ownership-gated) and reconciles from storage instead; the
         // settle-retry read books the last committed value.
         modeDefaultsReceiptsLanded += 1;
-        if (boundDraft && Number(state.draftEpoch || 0) === draftEpochAtWrite) {
+        if (ownsDraftStage(boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite)) {
           state.pendingDraftMode = target;
         }
-        await reconcileModeDefaultsFromStorage(boundDraft, draftEpochAtWrite);
+        await reconcileModeDefaultsFromStorage(boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite);
       } else {
         // THIS write committed while a newer click was still outstanding —
         // the newer click bumped the epoch before this response landed, and
@@ -266,7 +287,7 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
         // the receipts-landed capture drops this read if any pending write's
         // receipt lands inside the read window (its commit then postdates
         // this read's backend snapshot).
-        await reconcileModeDefaultsFromStorage(boundDraft, draftEpochAtWrite);
+        await reconcileModeDefaultsFromStorage(boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite);
       }
     } catch (e) {
       addSystemItem(bt("switchModeFailed") + e);
@@ -297,7 +318,7 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
       // earlier in-flight one (11:51Z P2, reversed reread responses), and
       // the receipts-landed capture drops this read if any pending write's
       // receipt lands inside the read window.
-      await reconcileModeDefaultsFromStorage(boundDraft, draftEpochAtWrite);
+      await reconcileModeDefaultsFromStorage(boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite);
     }
     notify();
   }

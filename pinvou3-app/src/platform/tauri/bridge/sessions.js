@@ -435,6 +435,12 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
   // have; review #484 MINOR).
   function setDraftWorkspace(path, extras) {
     if (state.activeSessionId) return false;
+    // Every accepted binding change is a new draft generation for staged-mode
+    // ownership (JensenChen28 07:02Z P2): this call clears the staged mode on
+    // unbind and re-picks the directory on bind, so an in-flight draft-era
+    // booking whose write-time epoch capture predates it must not stage into
+    // the binding it did not make — bump the epoch like enterDraft does.
+    state.draftEpoch += 1;
     state.draftWorkspacePath = path || null;
     state.draftProjectId = (extras && extras.projectId) || null;
     state.draftWorkspaceRoots = (extras && Array.isArray(extras.workspaceRoots))
