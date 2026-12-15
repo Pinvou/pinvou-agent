@@ -1387,7 +1387,13 @@ impl ProviderManager {
                 },
             },
             CredentialEditAction::Delete => {
-                deleted_key_value = self.credentials.get(&reference)?;
+                // Round-6 review: capture the deleted value AUTHORITATIVELY.
+                // The plain `get` is served from the process VALUE_CACHE: a
+                // peer rotation landing after this process's last read stays
+                // invisible there, so a failed persist would restore the
+                // stale cached value over the real pre-delete secret. The
+                // delete itself clears backend+cache afterwards.
+                deleted_key_value = self.credentials.get_authoritative(&reference)?;
                 self.credentials.delete(&reference).ok();
                 None
             }
@@ -3039,6 +3045,93 @@ mod tests {
                 .as_deref(),
             Some("sk-peer"),
             "a peer's committed rotation must survive the failed save's restore"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-6 review R3: the Delete arm's captured value must come from an
+    /// AUTHORITATIVE read, not the cache-served `get`. The process cache still
+    /// holds the stale value from an earlier read; a peer rotates the shared
+    /// backend to a newer secret; a cache-served capture would save the stale
+    /// value, the delete would remove the peer's rotation, and the persist
+    /// failure's restore would write the stale value back. The authoritative
+    /// capture reads the backend and the restore puts back the secret the
+    /// delete actually removed. unix-only: the fault is the chmod-0555
+    /// providers home, self-skips when the mode is not enforced (root).
+    #[cfg(unix)]
+    #[test]
+    fn save_delete_persist_failure_restores_the_authoritative_deleted_value() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_lock, _env, home) = locked_provider_env("persist-fault-delete-capture");
+        let manager = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let created = manager
+            .save(
+                "codex",
+                None,
+                "Delete Capture Provider".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-delete-stale".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        let reference = CredentialReference::for_acp_provider("codex", &created.id);
+        // Warm the process cache with the stale value (the shape an earlier
+        // api_key read leaves behind).
+        assert_eq!(
+            manager
+                .api_key("codex", &created.id)
+                .expect("cache read")
+                .as_deref(),
+            Some("sk-delete-stale")
+        );
+        // A peer process rotates the shared backend to a newer secret; this
+        // process's cache keeps answering the stale value.
+        codewhale_secrets::Secrets::file_backed()
+            .set(&reference.account, "sk-delete-peer-rotation")
+            .expect("peer rotation");
+        assert_eq!(
+            manager
+                .credentials
+                .get(&reference)
+                .expect("cached read")
+                .as_deref(),
+            Some("sk-delete-stale"),
+            "the cache must still answer the stale value so the pin discriminates a cached capture"
+        );
+
+        let original_mode = fs::metadata(&home).unwrap().permissions().mode();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o555)).unwrap();
+        let fault_induced = fs::write(home.join(".persist-fault-probe"), b"x").is_err();
+        let result = manager.save(
+            "codex",
+            Some(&created.id),
+            "Delete Capture Provider".into(),
+            "https://api.example.com/v1".into(),
+            None,
+            None,
+            None,
+            ProviderWireApi::Openai,
+            None,
+            CredentialEditAction::Delete,
+        );
+        fs::set_permissions(&home, fs::Permissions::from_mode(original_mode)).unwrap();
+        if !fault_induced {
+            let _ = fs::remove_dir_all(&home);
+            return;
+        }
+
+        result.expect_err("the persist-faulted delete must fail");
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&reference)
+                .expect("backend read")
+                .as_deref(),
+            Some("sk-delete-peer-rotation"),
+            "the failed delete's restore must write the value the delete actually removed (authoritative capture), not the stale cached value"
         );
         let _ = fs::remove_dir_all(&home);
     }
