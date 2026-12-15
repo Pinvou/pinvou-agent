@@ -2468,6 +2468,11 @@ impl Pinvou3Bridge {
             // enumerates the default shape; the real per-session keychain is
             // assigned in `build_engine_config_for_session_roots`.
             workspace_roots: _,
+            // CodeWhale#209 embed-host options: pinvou3 sets none of the
+            // EngineHostOptions hooks (requests/history projection/tools/
+            // session resources), so the default standalone posture passes
+            // through unchanged.
+            host,
         } = EngineConfig::default();
 
         // Hooks have two consumption paths: turn_loop runs ToolCallBefore
@@ -2774,6 +2779,7 @@ impl Pinvou3Bridge {
             terminal_chrome_enabled,
             advisor_config,
             subagent_state_root,
+            host,
         }
     }
 
