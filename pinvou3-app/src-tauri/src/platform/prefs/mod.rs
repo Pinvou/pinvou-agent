@@ -816,6 +816,18 @@ impl SavedModel {
         codewhale_config::auth_mode_disables_api_key(self.auth_mode.as_deref())
     }
 
+    /// Plaintext-migration helper for a record that DECLARES keyless auth:
+    /// drop the plaintext residue and configured bookkeeping WITHOUT
+    /// clearing an existing tracked `credential_ref`. Keeping the reference
+    /// lets the explicit clear lane still find and delete the retained
+    /// keyring entry (and report `cleared` instead of `unchanged`); the
+    /// read-side keyless guards keep the record credential-free meanwhile.
+    fn mark_keyless_residue_missing(&mut self) {
+        self.credential_state = CredentialState::Missing;
+        self.has_secret = false;
+        self.clear_plaintext_key();
+    }
+
     /// ONE definition of "these two records occupy the same identity slot"
     /// for the record-shaped gates (`upsert_model`, `identity_occupied`,
     /// `destination_conflicts`); the primitive rule lives in
@@ -2392,15 +2404,15 @@ impl UserPrefs {
             // the declared+configured dual state the GUI's intercept and
             // the CLI's keyless edit exist to dismantle — the declaration
             // wins (round-51 review). The residue is dropped with the file
-            // sanitize and the record is marked missing; any keyring entry
-            // a pre-guard migration left under the record's reference is
-            // NOT deleted here — on the load path a delete cannot be
-            // ordered after a commit (the same benign-orphan direction as
-            // `deferred_search_deletes`), and the read-side guards keep
-            // such a stale entry inert until the next save/edit intercept
-            // removes it.
+            // sanitize and the record's configured state is cleared while
+            // an existing tracked `credential_ref` is preserved, so the
+            // explicit clear lane can still delete the retained keyring
+            // entry; that entry is NOT deleted here — on the load path a
+            // delete cannot be ordered after a commit (the same benign-
+            // orphan direction as `deferred_search_deletes`), and the
+            // read-side guards keep it inert meanwhile.
             if model.declares_keyless_auth() {
-                model.mark_missing();
+                model.mark_keyless_residue_missing();
                 result.skipped_count += 1;
                 result.settings_sanitized = true;
                 continue;
@@ -2442,22 +2454,35 @@ impl UserPrefs {
                 .or_else(|| (!self.advanced.saved_models.is_empty()).then_some(0));
             if let Some(index) = model_index {
                 let model = &mut self.advanced.saved_models[index];
-                let reference = model.credential_reference();
-                match store.set(&reference, &key) {
-                    Ok(()) => {
-                        model.mark_configured(reference);
-                        result.migrated_count += 1;
-                        result.settings_sanitized = true;
-                        self.advanced.custom_api_key = None;
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "[pinvou3-app] custom_api_key migration failed for model {}: {}",
-                            model.id,
-                            err.user_message()
-                        );
-                        model.credential_state = CredentialState::Unavailable;
-                        result.failed_model_ids.push(model.id.clone());
+                if model.declares_keyless_auth() {
+                    // The profile-level legacy credential obeys the same
+                    // declaration-wins rule as the per-model plaintext
+                    // field (round-51 review): no keyring write and no
+                    // configured stamp for a declared-keyless target, drop
+                    // the plaintext field with the sanitize, and keep any
+                    // tracked reference so explicit clear can delete it.
+                    model.mark_keyless_residue_missing();
+                    result.skipped_count += 1;
+                    result.settings_sanitized = true;
+                    self.advanced.custom_api_key = None;
+                } else {
+                    let reference = model.credential_reference();
+                    match store.set(&reference, &key) {
+                        Ok(()) => {
+                            model.mark_configured(reference);
+                            result.migrated_count += 1;
+                            result.settings_sanitized = true;
+                            self.advanced.custom_api_key = None;
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[pinvou3-app] custom_api_key migration failed for model {}: {}",
+                                model.id,
+                                err.user_message()
+                            );
+                            model.credential_state = CredentialState::Unavailable;
+                            result.failed_model_ids.push(model.id.clone());
+                        }
                     }
                 }
             }
@@ -7451,7 +7476,9 @@ mod tests {
     /// file sanitize, and is marked missing — WITHOUT a keyring write, and
     /// a stale entry a pre-guard migration already put under the record's
     /// reference is left alone (the benign-orphan direction on the load
-    /// path; the next save/edit intercept removes it).
+    /// path). This record has no tracked reference to carry; the sibling
+    /// test below pins that an ALREADY-TRACKED reference is preserved so
+    /// explicit clear can still remove its keyring entry.
     #[test]
     fn migrate_declared_keyless_record_drops_the_residue_without_a_keyring_write() {
         let store = MemoryCredentialStore::default();
@@ -7482,6 +7509,100 @@ mod tests {
             store.get(&reference).unwrap().as_deref(),
             Some("sk-earlier-migration"),
             "the stale entry must be left alone, not deleted on load"
+        );
+    }
+
+    /// Round-51 review: a declared-keyless record that already TRACKS a
+    /// credential reference must keep that reference through migration even
+    /// while its configured state is cleared — otherwise the retained
+    /// keyring entry becomes untracked and a later explicit clear reports
+    /// `unchanged` instead of deleting it. The migration still performs no
+    /// keyring write/delete and drops the plaintext residue.
+    #[test]
+    fn migrate_declared_keyless_record_preserves_tracked_reference_for_explicit_clear() {
+        let store = MemoryCredentialStore::default();
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        let tracked = CredentialReference::for_model(&prefs.advanced.saved_models[0].id);
+        store
+            .set(&tracked, "sk-tracked-before-migration")
+            .expect("seed the tracked entry");
+        let model = &mut prefs.advanced.saved_models[0];
+        model.auth_mode = Some("none".to_owned());
+        model.api_key = "sk-legacy-residue".to_owned();
+        model.credential_ref = Some(tracked.clone());
+        model.credential_state = CredentialState::Configured;
+        model.has_secret = true;
+
+        let result = prefs.migrate_plaintext_api_keys_with_store(&store);
+
+        assert_eq!(result.migrated_count, 0);
+        assert_eq!(result.skipped_count, 1);
+        assert!(result.settings_sanitized);
+        assert!(result.failed_model_ids.is_empty());
+        let model = &prefs.advanced.saved_models[0];
+        assert!(model.declares_keyless_auth());
+        assert_eq!(model.credential_state, CredentialState::Missing);
+        assert!(!model.has_secret);
+        assert!(model.api_key.is_empty());
+        assert_eq!(
+            model.credential_ref,
+            Some(tracked.clone()),
+            "the tracked reference must survive migration so explicit clear can delete it"
+        );
+        assert_eq!(
+            store.get(&tracked).unwrap().as_deref(),
+            Some("sk-tracked-before-migration"),
+            "the keyring entry is retained for the explicit clear lane"
+        );
+    }
+
+    /// Round-51 review: the legacy PROFILE-LEVEL credential
+    /// (`advanced.custom_api_key`) obeys the same declaration-wins rule as
+    /// the per-model plaintext field. When the selected target declares
+    /// keyless auth, migration must not write the keyring or stamp it
+    /// configured; it drops the plaintext field and preserves any tracked
+    /// reference for explicit cleanup.
+    #[test]
+    fn migrate_profile_level_custom_api_key_respects_declared_keyless_model() {
+        let store = MemoryCredentialStore::default();
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        let tracked = CredentialReference::for_model(&prefs.advanced.saved_models[0].id);
+        store
+            .set(&tracked, "sk-tracked-profile")
+            .expect("seed the tracked entry");
+        prefs.advanced.active_model_id = Some(prefs.advanced.saved_models[0].id.clone());
+        let model = &mut prefs.advanced.saved_models[0];
+        model.auth_mode = Some("none".to_owned());
+        model.credential_ref = Some(tracked.clone());
+        model.credential_state = CredentialState::Configured;
+        model.has_secret = true;
+        prefs.advanced.custom_api_key = Some("sk-legacy-profile-secret".into());
+
+        let result = prefs.migrate_plaintext_api_keys_with_store(&store);
+
+        assert_eq!(result.migrated_count, 0);
+        assert_eq!(result.skipped_count, 1);
+        assert!(result.settings_sanitized);
+        assert!(result.failed_model_ids.is_empty());
+        assert!(
+            prefs.advanced.custom_api_key.is_none(),
+            "the profile-level plaintext field must be dropped, not persisted"
+        );
+        let model = &prefs.advanced.saved_models[0];
+        assert!(model.declares_keyless_auth());
+        assert_eq!(model.credential_state, CredentialState::Missing);
+        assert!(!model.has_secret);
+        assert_eq!(
+            model.credential_ref,
+            Some(tracked.clone()),
+            "the tracked reference must survive migration for explicit clear"
+        );
+        assert_eq!(
+            store.get(&tracked).unwrap().as_deref(),
+            Some("sk-tracked-profile"),
+            "migration must not overwrite the keyring entry with the legacy profile key"
         );
     }
 
