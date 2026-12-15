@@ -89,6 +89,10 @@ const composerSharedSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'composer-shared.jsx'),
   'utf8',
 );
+const refusalLogicSource = readUtf8Lf(
+  path.join(__dirname, '..', 'src', 'features', 'settings', 'save-refusal-logic.js'),
+  'utf8',
+);
 assert.match(
   composerSharedSource,
   /bridge\.models\.saveModel\(next, \{ editIntent: true \}\)/,
@@ -532,9 +536,14 @@ assert.match(
   'the manual-local reasoning reset must pass the empty vendor explicitly, not reuse the stale closure value',
 );
 assert.match(
+  refusalLogicSource,
+  /typeof raw === 'string'[\s\S]*?raw\.message : ''\)\)\.trim\(\)/,
+  'the shared parser the composer feeds its rejections to must degrade non-string payloads to the empty string (floored to localized copy by the twins) instead of rendering [object Object]',
+);
+assert.match(
   composerSharedSource,
-  /typeof message === 'string' \? message\.trim\(\) : ''/,
-  'the composer effort editor must fall back to localized copy for non-string rejection payloads instead of rendering [object Object]',
+  /parseSaveRefusal\(error\)/,
+  'the composer effort editor must classify save rejections through the shared null-safe parser (non-string payloads degrade inside it, never render as [object Object])',
 );
 // round-3 审 minor(获取失败提示的 resolve 时刻守卫):handleFetchModels 的
 // catch 与 try 同一 URL 守卫——URL A 的探测失败不许在 URL B 下渲染。
@@ -1118,14 +1127,16 @@ assert.match(
   /const COMPLETIONS_SUFFIX = '\/chat\/completions';[\s\S]{0,120}while \(asciiLowercaseText\(text\.slice\(-COMPLETIONS_SUFFIX\.length\)\) === COMPLETIONS_SUFFIX\) \{\s*text = text\.slice\(0, -COMPLETIONS_SUFFIX\.length\);[\s\S]{0,520}?while \(tailEnd > 0 && text\.charAt\(tailEnd - 1\) === '\/'\) tailEnd -= 1;\s*text = text\.slice\(0, tailEnd\);\s*\}/,
   'normalizeBaseUrlKey must fold the /chat/completions suffix IDEMPOTENTLY like the Rust persistence arm (strip_chat_completions_suffix loops to the suffix-free form — a single strip judged an intermediate url on a triple-suffix edit, r9 review P2), ASCII-only like the Rust probe and with a linear tail-slash scan',
 );
-// The minimax-origin swap must sit AFTER the suffix arm and BEFORE the
-// return: asserted as ordered standalone shapes instead of one
+// The minimax-origin swap must fold through the shared
+// migrateMinimaxLegacyOrigin helper (the legacy origin literal lives there
+// since the minimax/UI-parity round) and sit AFTER the suffix arm and BEFORE
+// the scheme/host fold: asserted as ordered standalone shapes instead of one
 // source-distance window: comment growth between the blocks must not reject
 // a behaviorally correct helper.
 assert.match(
   readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
-  /const minimaxLegacyOrigin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,1700}const codingPlanProbe = asciiLowercaseText\(text\);[\s\S]{0,700}?const schemeEnd = text\.indexOf\(':\/\/'\);[\s\S]{0,600}const hostStart = authority\.lastIndexOf\('@'\) \+ 1;/,
-  'normalizeBaseUrlKey must fold the MiniMax legacy origin swap, then preserve userinfo/path case while folding scheme/host and default ports',
+  /const migrateMinimaxLegacyOrigin = text => \{[\s\S]{0,200}?const origin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,400}?return 'https:\/\/api\.minimaxi\.com'[\s\S]{0,5000}?text = migrateMinimaxLegacyOrigin\(text\);[\s\S]{0,2000}?const codingPlanProbe = asciiLowercaseText\(text\);[\s\S]{0,700}?const schemeEnd = text\.indexOf\(':\/\/'\);[\s\S]{0,600}const hostStart = authority\.lastIndexOf\('@'\) \+ 1;/,
+  'normalizeBaseUrlKey must fold the MiniMax legacy origin swap (shared migrateMinimaxLegacyOrigin helper), then preserve userinfo/path case while folding scheme/host and default ports',
 );
 // The minimax swap (review P2) must sit AFTER the suffix loop and
 // BEFORE the return: positioned by index, immune to comment size.
@@ -1133,7 +1144,7 @@ assert.match(
   const pickerSource = readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
   const suffixArm = pickerSource.indexOf("while (asciiLowercaseText(text.slice(-COMPLETIONS_SUFFIX.length)) === COMPLETIONS_SUFFIX) {");
   const reStrip = pickerSource.indexOf("while (tailEnd > 0 && text.charAt(tailEnd - 1) === '/') tailEnd -= 1;", suffixArm);
-  const minimax = pickerSource.indexOf("const minimaxLegacyOrigin = 'https://api.minimax.chat';");
+  const minimax = pickerSource.indexOf('text = migrateMinimaxLegacyOrigin(text);');
   const ret = pickerSource.indexOf('return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;');
   assert.ok(
     suffixArm >= 0 && reStrip > suffixArm && minimax > reStrip && ret > minimax,
@@ -1848,6 +1859,9 @@ function injectSource() {
     var imageTestDelay = 0; // 模拟探测耗时,便于断言行内忙转态
     // save_model 失败注入:非 null 时 reject 该错误,模拟连接/写盘失败。
     var saveModelError = null;
+    // Round-6 review R1: raw rejection shapes (Error('') / bare null) so
+    // the banner-floor path is driven through the real setters.
+    var saveModelRejectRaw = null;
     // ⑦.9f 晚到完成旋钮:true 时 get_settings 挂起排队,releaseGetSettingsHold
     // 一并放行——制造「loadModels 已发布、刷新尾未落定」的窗口。
     var holdGetSettings = false;
@@ -1977,6 +1991,10 @@ function injectSource() {
           return Promise.resolve({ models: models.slice(), active_model_id: activeModelId });
         case 'reveal_model_api_key': return Promise.resolve(args.id === 'cloud-deepseek' ? 'sk-saved-deepseek' : null);
         case 'save_model':
+          // 裸 null / 空 Error 的拒绝形状(round-6 review R1):横幅兜底必须
+          // 经过真实 setter 渲染成 unknown 文案,不能被空串 state 的假值门吞掉。
+          if (saveModelRejectRaw === 'empty-error') return Promise.reject(new Error(''));
+          if (saveModelRejectRaw === 'null') return Promise.reject(null);
           // 延迟窗口内同样按 saveModelError 决定 resolve/reject:错误注入与
           // 在飞窗口两个旋钮可以正交组合(延迟成功 / 延迟失败)。无延迟时
           // 保持既有即时语义。
@@ -2258,6 +2276,7 @@ function injectSource() {
       setImageTestResponse: function (next) { imageTestResponse = Object.assign({}, next || {}); },
       setImageTestDelay: function (ms) { imageTestDelay = Number(ms) || 0; },
       setSaveModelError: function (message) { saveModelError = message || null; },
+      setSaveModelRejectRaw: function (mode) { saveModelRejectRaw = mode || null; },
       setSaveModelDelay: function (ms) { saveModelDelay = Number(ms) || 0; },
       armGetSettingsHold: function () { holdGetSettings = true; },
       heldGetSettingsCount: function () { return heldGetSettings.length; },
@@ -3245,6 +3264,30 @@ async function modalWidth(page, headingText) {
       && document.body.innerText.includes('⑥.5b4 连击守卫注入'),
     errorRoleAlert: document.querySelector('[data-testid="local-model-add-error"]')?.getAttribute('role') === 'alert',
   }));
+  // Round-6 review R1: a bare null rejection must render the localized
+  // generic floor (the setter's normalizeSaveError fallback), never vanish.
+  await page.evaluate(() => {
+    window.__SETTINGS_TEST__.setSaveModelError(null);
+    window.__SETTINGS_TEST__.setSaveModelRejectRaw('null');
+  });
+  const localAddNullFail = await page.evaluate(() => {
+    const dialog = document.querySelector('[data-testid="model-form-dialog"]');
+    const button = dialog && [...dialog.querySelectorAll('[data-testid="local-model-row-add"]')].find(button =>
+      (button.parentElement.textContent || '').includes('deepseek-r1:14b'));
+    if (!button || button.disabled) return { clicked: false };
+    button.click();
+    return { clicked: true };
+  });
+  await sleep(600);
+  const localAddNullState = await page.evaluate(() => {
+    const node = document.querySelector('[data-testid="local-model-add-error"]');
+    return { errorVisible: !!node, errorText: node ? (node.textContent || '') : null };
+  });
+  rec('⑥.5b3b 本地行裸 null 拒绝:错误横幅渲染 unknown 兜底而非静默消失',
+    localAddNullFail.clicked && localAddNullState.errorVisible
+      && !!localAddNullState.errorText && localAddNullState.errorText.includes('保存模型失败，请重试'),
+    JSON.stringify({ fail: localAddNullFail, state: localAddNullState }));
+  await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelRejectRaw(null));
   await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelError(null));
   const localAddRetry = await page.evaluate(() => {
     const dialog = document.querySelector('[data-testid="model-form-dialog"]');
@@ -6789,6 +6832,37 @@ async function modalWidth(page, headingText) {
   rec('⑦.img.13 保存失败:弹窗保持并显示行内错误',
     saveFailed.dialogOpen && saveFailed.errorShown,
     JSON.stringify(saveFailed));
+  // Round-6 review R1: an Error('') / bare null rejection must render the
+  // floored generic copy through the real setter (normalizeSaveError with
+  // the saveModelUnknownError fallback), not the literal "Error"/"null" and
+  // not a vanished banner.
+  await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelRejectRaw('empty-error'));
+  await page.click('[data-testid="model-form-save"]');
+  await sleep(400);
+  const emptyErrorRejection = await page.evaluate(() => {
+    const root = document.querySelector('[data-testid="model-form-dialog"]');
+    const error = root && root.querySelector('[data-testid="model-form-save-error"]');
+    return { dialogOpen: !!root, errorText: error ? (error.textContent || '') : null };
+  });
+  rec('⑦.img.13a 空 Error 拒绝:弹窗保持并渲染 unknown 兜底而非静默消失',
+    emptyErrorRejection.dialogOpen
+      && !!emptyErrorRejection.errorText
+      && emptyErrorRejection.errorText.includes('保存模型失败，请重试'),
+    JSON.stringify(emptyErrorRejection));
+  await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelRejectRaw('null'));
+  await page.click('[data-testid="model-form-save"]');
+  await sleep(400);
+  const nullErrorRejection = await page.evaluate(() => {
+    const root = document.querySelector('[data-testid="model-form-dialog"]');
+    const error = root && root.querySelector('[data-testid="model-form-save-error"]');
+    return { dialogOpen: !!root, errorText: error ? (error.textContent || '') : null };
+  });
+  rec('⑦.img.13a2 裸 null 拒绝:弹窗保持并渲染 unknown 兜底而非静默消失',
+    nullErrorRejection.dialogOpen
+      && !!nullErrorRejection.errorText
+      && nullErrorRejection.errorText.includes('保存模型失败，请重试'),
+    JSON.stringify(nullErrorRejection));
+  await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelRejectRaw(null));
   await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelError(null));
   await page.click('[data-testid="model-form-save"]');
   await sleep(400);
