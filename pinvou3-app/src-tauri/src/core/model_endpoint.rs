@@ -1565,8 +1565,14 @@ fn is_docker_model_runner_port(base_url: &str) -> bool {
 /// `local_port_of` → `Some(11434) => probe_ollama_models`). Identity needs
 /// the predicate at
 /// save time, where no probe result exists yet, so the port is the only
-/// signal available; it is deliberately the same signal the probe uses, so
-/// the two cannot drift.
+/// signal available; it deliberately targets the same default-port signal
+/// as the probe. (REVIEW round-7 wording: the former "the two cannot drift"
+/// overclaimed — the probe ladder's `local_port_of` parses by string
+/// surgery while this predicate goes through `reqwest::Url::parse`, so the
+/// two agree on ordinary spellings but diverge on degenerate ones
+/// (`?query`/`#fragment` tails, `http://:11434`). Degenerate URLs cannot
+/// connect, so the probe's kind-keyed arm decides by server response
+/// anyway; the divergence is disclosed, not guaranteed away.)
 ///
 /// Scope (REVIEW fixwave, stated precisely): this predicate matches ONLY an
 /// explicit `:11434`. The probe ladder itself classifies Ollama on ANY port

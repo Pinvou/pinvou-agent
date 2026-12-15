@@ -1432,21 +1432,49 @@ impl UserPrefs {
         // sub-window the keyring peer guards disclose. Closing it needs a
         // rename-level guard the platform does not offer.
         if !disk_still_holds_the_loaded_snapshot(path, &Some(raw_at_load.to_owned())) {
+            // REVIEW round-7 (review L2): the former "(a concurrent writer
+            // committed in the meantime)" was one of two shapes and the
+            // common one is the other: a peer INSTANCE got here first and
+            // QUARANTINED the file, so nothing is "in place" and nobody
+            // committed. Name both shapes honestly.
             eprintln!(
                 "[pinvou3-app] settings.json changed on disk while this load was parsing it; \
-                 leaving it in place (a concurrent writer committed in the meantime)"
+                 leaving it alone (another settings-aware process got here first — a peer \
+                 instance's quarantine or a fresh committed write; the next load parses \
+                 whatever is on disk now)"
             );
             return None;
         }
         // Shared primitive: it owns the destination name (nanosecond-stamped,
-        // so two quarantines cannot overwrite each other's evidence) instead
-        // of a second hand-rolled naming scheme here.
+        // so two quarantines in the same instant are the only — practically
+        // unreachable — way one replaces the other's evidence) instead of a
+        // second hand-rolled naming scheme here.
         match crate::platform::filesystem::quarantine_corrupt_file(path) {
             Ok(target) => {
                 eprintln!(
                     "[pinvou3-app] settings.json could not be parsed; moved it to {} so saving can resume (the original content is preserved there)",
                     target.display()
                 );
+                // REVIEW round-7 (review, security): the corrupt bytes may
+                // hold plaintext keys a legacy build stored (the JSON never
+                // parsed, so sanitize_plaintext_api_keys never ran), and the
+                // rename preserves the source's mode — typically
+                // world-readable. The next successful save used to overwrite
+                // them; the quarantine makes the retention INDEFINITE, so
+                // tighten the destination to owner-only. Best-effort: a
+                // failed chmod is logged, not fatal (the bytes were already
+                // readable at the source's mode).
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(mode_error) =
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+                    {
+                        eprintln!(
+                            "[pinvou3-app] could not tighten the quarantine copy's permissions ({mode_error}); it keeps the original file's mode"
+                        );
+                    }
+                }
                 Some(target)
             }
             Err(error) => {
@@ -3977,6 +4005,42 @@ mod tests {
             prefs.upsert_model(deepseek_default_port_beta).is_err(),
             ":443 composes with the /beta fold — one official endpoint"
         );
+        // REVIEW round-7 (review REQUIRED-1): the suffix strips used to run
+        // as one fixed `/` → `/beta` → `/v1` pass, so alternating
+        // compositions folded in one order (`…/v1/beta`) but not the other —
+        // `…/beta/v1` kept a distinct identity key while the preset arm
+        // dispatched the same deepseek Chat wire: two rows, one wire. The
+        // strips now run to a fixpoint, so every composition folds.
+        let mut deepseek_v1_beta = saved_record(
+            "deepseek-v1-beta",
+            "deepseek-chat",
+            "https://api.deepseek.com/v1/beta",
+        );
+        deepseek_v1_beta.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(deepseek_v1_beta).is_err(),
+            "the /v1/beta composition keeps folding (control leg: it folded even before the fixpoint loop)"
+        );
+        let mut deepseek_beta_v1 = saved_record(
+            "deepseek-beta-v1",
+            "deepseek-chat",
+            "https://api.deepseek.com/beta/v1",
+        );
+        deepseek_beta_v1.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(deepseek_beta_v1).is_err(),
+            "the alternating /beta/v1 composition folds onto the origin — same deepseek wire, one identity (the former single-pass strip chain left this spelling as a second row)"
+        );
+        let mut deepseek_443_beta_v1 = saved_record(
+            "deepseek-443-beta-v1",
+            "deepseek-chat",
+            "https://api.deepseek.com:443/beta/v1",
+        );
+        deepseek_443_beta_v1.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(deepseek_443_beta_v1).is_err(),
+            ":443 composes with the alternating /beta/v1 fold — one official endpoint"
+        );
     }
 
     /// Review follow-up: the official-host collapse must fold the CASE variants
@@ -4409,6 +4473,24 @@ mod tests {
                 "{ definitely not json",
                 "the quarantined bytes must be preserved verbatim"
             );
+            // REVIEW round-7 (review, security): the corrupt bytes may hold
+            // plaintext keys the sanitizer never reached (the JSON never
+            // parsed) and the quarantine retention is indefinite — the
+            // destination must be owner-only, not the source's (typically
+            // world-readable) mode.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(dir.join(&quarantined[0]))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(
+                    mode & 0o777,
+                    0o600,
+                    "the quarantine copy must be owner-only (found {mode:o})"
+                );
+            }
 
             // Recovery: the next transaction must be able to save.
             UserPrefs::update_transaction(|prefs| {

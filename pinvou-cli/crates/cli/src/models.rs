@@ -1747,8 +1747,17 @@ fn rollback_keyring_write<S: CredentialStore>(
     store: &S,
     reference: &CredentialReference,
     wrote: Option<String>,
-    previous: Option<Result<Option<String>, ()>>,
+    previous: Option<Result<Option<String>, String>>,
 ) -> Result<(), String> {
+    // Nothing of ours is in the keyring: there is nothing to verify and
+    // nothing to roll back, so the backend is not touched at all (REVIEW
+    // round-7: the guard read used to run unconditionally and its result
+    // was discarded on this arm — a wasted keychain touch, potentially an
+    // ad-hoc authorization prompt, on every rollback where `wrote` is
+    // None).
+    let Some(written_value) = wrote.as_deref() else {
+        return finish_rollback(store, reference, previous, false);
+    };
     // The comparison reads the BACKEND, not this process's cache: the
     // cache was populated by this call's own `set`, so a cached read would
     // always answer `wrote` and the guard would never fire (review
@@ -1756,22 +1765,31 @@ fn rollback_keyring_write<S: CredentialStore>(
     let read_result = store
         .get_authoritative(reference)
         .map_err(|e| e.user_message());
-    let peer_moved = match (wrote.as_deref(), read_result) {
-        (Some(written_value), Ok(current)) => current.as_deref() != Some(written_value),
-        // Nothing of ours is in the keyring, so there is nothing to verify
-        // and nothing to roll back; the backend state does not matter.
-        (None, _) => false,
+    let peer_moved = match read_result {
+        Ok(current) => current.as_deref() != Some(written_value),
         // We WROTE a secret and cannot verify the reference's current
         // value: restoring/deleting blind could clobber a peer's committed
         // secret, so the keyring is left untouched — but the uncertainty is
         // surfaced (round-6 review).
-        (Some(_), Err(read_error)) => {
+        Err(read_error) => {
             return Err(format!(
                 "verifying the failed save's credential also failed ({read_error}); \
                  the rollback was skipped and the keyring may still hold the failed save's secret"
             ));
         }
     };
+    finish_rollback(store, reference, previous, peer_moved)
+}
+
+/// The restore/delete half of [`rollback_keyring_write`], after the peer
+/// guard settled (`peer_moved == false` means the keyring still holds
+/// exactly what the failed save wrote).
+fn finish_rollback<S: CredentialStore>(
+    store: &S,
+    reference: &CredentialReference,
+    previous: Option<Result<Option<String>, String>>,
+    peer_moved: bool,
+) -> Result<(), String> {
     match previous {
         // A previous secret existed and the failed write destroyed it: put
         // it back — unless a peer moved the reference meanwhile.
@@ -1792,9 +1810,17 @@ fn rollback_keyring_write<S: CredentialStore>(
             )
         }),
         Some(Ok(None)) => Ok(()),
-        // Pre-transaction state unknown (keychain read failed): leave it
-        // alone rather than delete a secret prefs may still reference.
-        Some(Err(_)) => Ok(()),
+        // Pre-transaction state unknown (the capture read failed): leave it
+        // alone rather than delete a secret prefs may still reference — but
+        // surface the uncertainty like the guard-read skip (REVIEW round-7:
+        // the error used to be erased to `()` at the search_set call site
+        // and this arm answered Ok(()), hiding that the keyring may still
+        // hold the failed save's secret).
+        Some(Err(read_error)) => Err(format!(
+            "reading the pre-transaction credential failed ({read_error}); \
+             the rollback was skipped and the keyring is left untouched — \
+             it may still hold the failed save's secret"
+        )),
         // No write happened (nothing to store), so no rollback.
         None => Ok(()),
     }
@@ -2098,6 +2124,10 @@ fn edit<S: CredentialStore>(
             // always answers what this call wrote, the guard could never
             // fire in production, and the restore silently clobbered a peer
             // process's committed secret (review follow-up).
+            // REVIEW round-7: the clause is harmonized with the other two
+            // rollback lanes — a failed guard read means the rollback was
+            // SKIPPED (nothing was restored), and the surfaced uncertainty
+            // is that the keyring may still hold the failed save's secret.
             let current = store.get_authoritative(&reference).map_err(|error| {
                 // The GUARD read failed, not a restore: say so, and that the
                 // rollback was skipped — the same clause
@@ -2123,7 +2153,7 @@ fn edit<S: CredentialStore>(
                 // Verified absent before the overwrite: remove our write.
                 None => store.delete(&reference).map_err(|error| {
                     format!(
-                        "removing the failed save's credential failed: {}",
+                        "removing the failed save's credential also failed: {}",
                         error.user_message()
                     )
                 }),
@@ -5560,7 +5590,7 @@ fn search_set<S: CredentialStore>(
                     stored
                         .as_ref()
                         .map(|key| secret_for_storage(key).to_owned()),
-                    previous_secret.map(|previous| previous.map_err(|_| ())),
+                    previous_secret.map(|previous| previous.map_err(|e| e.user_message())),
                 )
             {
                 // The clause names its arm (restore / remove / skipped
@@ -11328,6 +11358,10 @@ mod tests {
         /// transaction's own write succeed, the ROLLBACK's restore set
         /// fails (round-6 review — the edit lane's restore-arm surfacing
         /// pin).
+        // unix-gated like its callers (REVIEW round-7: ungated here meant a
+        // Windows dead-code warning; the sibling
+        // `arm_peer_commit_after_any_set` is gated the same way).
+        #[cfg(unix)]
         fn failing_sets_from_set(surviving: usize) -> Self {
             Self {
                 fail_sets_from_set: std::sync::Mutex::new(Some(surviving + 1)),
@@ -11340,6 +11374,13 @@ mod tests {
         /// capture read succeed, the failing transaction's own write
         /// succeeds, and the ROLLBACK's guard read fails (round-6 review —
         /// the skipped-guard surfacing pin).
+        /// `after_sets`, then fails: the seed add and the capture read
+        /// succeed, the failing transaction's own write succeeds, and the
+        /// ROLLBACK's guard read fails (round-6 review — the skipped-guard
+        /// surfacing pin).
+        // unix-gated like its callers (REVIEW round-7; see
+        // `failing_sets_from_set`).
+        #[cfg(unix)]
         fn failing_guard_reads_after_set(after_sets: usize) -> Self {
             Self {
                 fail_authoritative_from_set: std::sync::Mutex::new(Some(after_sets)),

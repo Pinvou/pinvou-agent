@@ -2208,14 +2208,27 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 // deepseek-ai/awesome-deepseek-agent#311, checked 2026-09-11) and has been
 // removed.
 function isOfficialDeepseekBaseUrl(baseUrl) {
-  let normalized = String(baseUrl || '').trim().toLowerCase();
+  // REVIEW round-7: ASCII-only fold, like the Rust arm's to_ascii_lowercase
+  // (Unicode toLowerCase folds the U+212A KELVIN homoglyph and over-folded
+  // here — api.deepsee<K-212A>.com/v1 answered deepseek while the backend
+  // kept the host distinct).
+  let normalized = String(baseUrl || '').trim().replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
   while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
   while (normalized.endsWith('/chat/completions')) {
     normalized = normalized.slice(0, -'/chat/completions'.length);
     while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
   }
-  while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
-  while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
+  // REVIEW round-7（评审 REQUIRED-1）：`/beta` 与 `/v1` 迭代到不动点，不是
+  // 两段顺序循环——固定「先 /beta 后 /v1」会折叠 `…/v1/beta` 却留下
+  // `…/beta/v1`（/v1 循环先跑,没人再回头试 /beta），该拼写在 GUI 侧保留
+  // 独立身份而后端同发 DeepSeek Chat 线：一行路由两行记录。交替剥离与
+  // Rust 谓词、picker 双胞胎逐步一致。
+  for (;;) {
+    const before = normalized;
+    while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
+    while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
+    if (normalized.length === before.length) break;
+  }
   if (normalized.endsWith(':443')) normalized = normalized.slice(0, -':443'.length);
   return normalized === 'https://api.deepseek.com';
 }

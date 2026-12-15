@@ -1614,4 +1614,36 @@ test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => 
       `${url} must fold onto the bare official endpoint (lowercase-first)`,
     );
   }
+  // REVIEW round-7: the fold is ASCII-only (Rust to_ascii_lowercase) — a
+  // U+212A KELVIN homoglyph in the host must NOT fold onto the official
+  // endpoint (Unicode toLowerCase used to fold it and over-merge here).
+  assert.equal(
+    keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepsee\u212A.com/v1', '', 'deepseek'), saved),
+    false,
+    'a U+212A homoglyph host stays distinct — the fold is ASCII-only',
+  );
+  // REVIEW round-7 (review REQUIRED-1): the suffix strips used to run as two
+  // sequential passes (/beta then /v1), so alternating compositions folded
+  // in one order (…/v1/beta) but not the other — …/beta/v1 kept a distinct
+  // identity key while the backend dispatched the same DeepSeek Chat wire:
+  // two rows, one runtime route. The strips now interleave to a fixpoint
+  // (mirroring the Rust predicate); every composition folds, and the
+  // boundary cells (tenant path, non-default port) stay distinct.
+  for (const url of ['https://api.deepseek.com/v1/beta', 'https://api.deepseek.com/beta/v1', 'https://api.deepseek.com:443/beta/v1']) {
+    assert.equal(
+      keysHit(modelDuplicationKeys('deepseek-chat', url, '', 'deepseek'), saved),
+      true,
+      `${url} must fold onto the bare official endpoint (fixpoint suffix strips)`,
+    );
+  }
+  assert.equal(
+    keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com/tenant/v1', '', 'deepseek'), saved),
+    false,
+    'a tenant path under the official host keeps its distinct identity',
+  );
+  assert.equal(
+    keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com:8443/beta/v1', '', 'deepseek'), saved),
+    false,
+    'a non-default port keeps its distinct identity even under the fixpoint strips',
+  );
 });
