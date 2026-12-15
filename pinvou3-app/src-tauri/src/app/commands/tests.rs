@@ -3133,6 +3133,18 @@ fn edit_intent_on_a_vanished_id_is_rejected_even_when_the_identity_is_occupied()
             error.contains("removed while this editor was open"),
             "the error must name the stale edit: {error}"
         );
+        // Exact-string twin of the prefix pin above (round-5 review): the
+        // starts_with/contains pair passes on degraded shapes — a doubled
+        // inner prefix ("save_model: [refusal:x] save_model: …", the exact
+        // bug this stack's base once carried) and a doubled token both slip
+        // through it. This byte-exact assert is the detector for the
+        // single-wrap contract: exactly one `save_model: ` prefix, exactly
+        // one token, the redacted English sentence unchanged.
+        assert_eq!(
+            error,
+            "save_model: [refusal:record_removed_during_edit] the selected model was removed while this editor was open; reopen the model list and edit the current record",
+            "the stale-edit refusal must keep its exact single-wrap command shape: {error}"
+        );
         let prefs = UserPrefs::load();
         assert_eq!(prefs.advanced.saved_models.len(), 1, "no second record");
         let kept = prefs
