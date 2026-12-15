@@ -5690,8 +5690,8 @@ function setModeLane(lane) { return pinvouSharedweb().setModeLane(lane); }
     // earlier write's response must not overwrite the fresher default or
     // flip the draft display back to its target.
     modeDefaultsEpoch += 1;
-    const epochAtWrite = modeDefaultsEpoch;
     const lane = state.modeLane === "code" ? "code" : "work";
+    const epochAtWrite = modeDefaultsEpoch;
     modeDefaultsWriteInFlight += 1;
     try {
       let savedDefaults;
