@@ -513,8 +513,16 @@ mod tests {
         // "never drop one silently"），绝不 panic——0.38 会尝试物化而
         // 守卫拦截公式路径后值路径仍可用，0.39 起整表跳过是既定语义。
         let bytes = super::super::spreadsheet_structure::overspec_row_fixture();
-        let txt = spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
-        assert!(!txt.contains("## 工作表"), "越规行的表应被整表跳过: {txt}");
+        // 本分支的抽取器返回 (正文, 有值表存在, 不可用表数)：越规行号让
+        // calamine 0.39 整表拒读——标题与「值不可用」注记保留（never drop
+        // one silently），计数进 unavailable，但整表的真实值不得出现。
+        let (txt, values_sheets, unavailable) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
+        assert_eq!(unavailable, 1, "越规行表的值读取必须计数: {txt}");
+        assert!(!values_sheets, "整表值读取溢出，不得标记有值: {txt}");
+        assert!(txt.contains("## 工作表：Map"), "标题与注记保留（不静默丢表）: {txt}");
+        assert!(txt.contains("(values unavailable: "), "值不可用注记必须在场: {txt}");
+        assert!(!txt.contains("SUM(1)"), "越规表不得产出任何公式值: {txt}");
     }
 
     #[test]
