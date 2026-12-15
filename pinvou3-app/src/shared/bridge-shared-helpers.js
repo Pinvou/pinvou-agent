@@ -5678,8 +5678,14 @@
       typeof hasCommand !== "function" || hasCommand("list_deliverable_index_v2");
     const raw = await invoke(wantsSkipped ? "list_deliverable_index_v2" : "list_deliverable_index");
     const legacyArray = Array.isArray(raw);
-    const disk = legacyArray ? raw : (raw && Array.isArray(raw.rows) ? raw.rows : []);
-    const skipped = legacyArray ? [] : (raw && Array.isArray(raw.skipped) ? raw.skipped : []);
+    let disk = [];
+    let skipped = [];
+    if (legacyArray) {
+      disk = raw;
+    } else if (raw) {
+      if (Array.isArray(raw.rows)) disk = raw.rows;
+      if (Array.isArray(raw.skipped)) skipped = raw.skipped;
+    }
     const byPath = {};
     disk.forEach(function (x) { if (x && x.path) byPath[x.path] = x; });
     const mem = currentMemoryArtifacts().filter(function (x) { return x.path && !byPath[x.path]; });

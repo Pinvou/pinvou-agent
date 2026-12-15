@@ -1378,18 +1378,42 @@ for (const settingsI18nSource of settingsI18nSources) {
   );
   // The keyless test-key posture exists at exactly three spellings now
   // (handleTest + handleImageCapabilityTest payloads, plus the fetch-models
-  // pre-flight capture): the old fourth spelling — the fetch-models render
-  // mirror — became a resolve-time ref comparison (probeAuthRef/probeNoAuthRef
-  // vs the values captured at send), pinned separately below. A plain
-  // assert.match would stay green when only ONE site regresses, so pin the
-  // count.
-  const keylessTestKeySites = settingsViewSource.match(
-    /!isLocalPreset && !isCodingPlan && noAuth\s*\?\s*''\s*:/g,
-  ) || [];
-  assert.strictEqual(
-    keylessTestKeySites.length,
-    3,
-    'connection test, image-capability test, AND the fetch-models pre-flight capture must all refuse to send a typed key while the keyless declaration is active (a single-site regression must fail here)',
+  // pre-flight capture and its render mirror): every keyless site is pinned
+  // by its own named assertion below — per-site coverage beats an aggregate
+  // count that can silently swap which sites it matches.
+  // Each keyless site is pinned INDEPENDENTLY (per-site coverage beats an
+  // aggregate count that can silently swap which sites it matches — the
+  // round-101/102 review caught exactly that swap): the three flattened
+  // boolean-form sites, plus the image-capability site whose inner ternary
+  // stayed a legal single-level expression after the cleanup. A regression
+  // at any one site fails its own named assertion.
+  assert.match(
+    settingsViewSource,
+    /const testKey = !isLocalPreset && !isCodingPlan && noAuth \|\| !useApiKey \? '' : apiKey\.trim\(\);/,
+    'connection test must refuse to send a typed key while the keyless declaration is active',
+  );
+  assert.match(
+    settingsViewSource,
+    /const probedAuth = probedNoAuth \|\| !useProbedApiKey \? '' : apiKey\.trim\(\);/,
+    'the fetch-models pre-flight capture must refuse to send a typed key while the keyless declaration is active',
+  );
+  assert.match(
+    settingsViewSource,
+    /probeAuthRef\.current = !isLocalPreset && !isCodingPlan && noAuth \|\| !useRefApiKey \? '' : apiKey\.trim\(\);/,
+    'the fetch-models render mirror must refuse to send a typed key while the keyless declaration is active',
+  );
+  // The image-capability site keeps its legal single-level shape (the key
+  // expression is named, the keyless short-circuit reads it); its two lines
+  // are pinned separately because a comment sits between them.
+  assert.match(
+    settingsViewSource,
+    /const enteredAuthKey = keyAction === 'replace' \|\| \(isLocalPreset && localKeyEnabled\) \? apiKey\.trim\(\) : '';/,
+    'the image-capability test must build its key payload from the effective auth decision',
+  );
+  assert.match(
+    settingsViewSource,
+    /const testKey = !isLocalPreset && !isCodingPlan && noAuth \? '' : enteredAuthKey;/,
+    'the image-capability test must refuse to send a typed key while the keyless declaration is active',
   );
   assert.match(
     settingsViewSource,
@@ -1691,7 +1715,7 @@ for (const settingsI18nSource of settingsI18nSources) {
 // (success and error) are pinned on both forms.
 assert.match(
   settingsViewSource,
-  /const probeAuthRef = useRef\(''\);\s*probeAuthRef\.current = !isLocalPreset && !isCodingPlan && noAuth/,
+  /const probeAuthRef = useRef\(''\);\s*(?:const useRefApiKey = keyAction === 'replace' \|\| \(isLocalPreset && localKeyEnabled\);\s*)?probeAuthRef\.current = !isLocalPreset && !isCodingPlan && noAuth \|\| !useRefApiKey/,
   'the chat lane must mirror the effective auth payload so an in-flight probe result can be discarded when the credentials moved on',
 );
 {

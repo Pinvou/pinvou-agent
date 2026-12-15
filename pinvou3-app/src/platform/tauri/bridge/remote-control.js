@@ -211,7 +211,16 @@
       WEB_ACCESS_TOKEN_KEYS.forEach(function (key) {
         const value = payload ? payload[key] : undefined;
         if (value == null || value === "") {
-          merged[key] = endpointGone ? null : (current ? current[key] : null);
+          // 三分支平铺（unicorn 拒绝嵌套三元；`?? null` 会把缺席写成显式
+          // null，改变 deepEqual 的键形状）：endpointGone → null，无 current
+          // → null，其余透传 current 的值（缺席保持 undefined，不落键）。
+          if (endpointGone) {
+            merged[key] = null;
+          } else if (current) {
+            merged[key] = current[key];
+          } else {
+            merged[key] = null;
+          }
         }
       });
       return merged;

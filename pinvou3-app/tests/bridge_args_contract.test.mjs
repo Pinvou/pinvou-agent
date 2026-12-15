@@ -388,12 +388,12 @@ test('every literal-payload bridge invoke resolves to a Rust command with matchi
   // vacuously. Bump these deliberately when the call surface really changes.
   assert.equal(
     commandKeys.size,
-    327,
+    331,
     `literal-payload invoke commands extracted: ${commandKeys.size}`,
   );
 
   // Dynamic calls cannot be resolved statically; pin the count so new ones
   // are reviewed and moved to the literal set (or the pin is consciously
   // bumped).
-  assert.equal(dynamicCalls, 62, 'dynamic (non-literal) invoke call count changed');
+  assert.equal(dynamicCalls, 64, 'dynamic (non-literal) invoke call count changed');
 });

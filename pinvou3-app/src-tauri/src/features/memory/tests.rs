@@ -4109,6 +4109,7 @@ async fn organize_removal_budget_does_not_scale_with_the_pending_storage_cap() {
                     content: format!("待确认偏好条目 {index}：回答保持简洁"),
                     source: "test".to_string(),
                     status: PENDING_STATUS_PENDING.to_string(),
+                    seen_count: 0,
                     created_at: ts.clone(),
                     updated_at: ts,
                 }
