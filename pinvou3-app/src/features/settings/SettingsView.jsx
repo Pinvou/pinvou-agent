@@ -1383,7 +1383,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // into the same partial reasons instead of aborting to the
             // generic catch (the landed count would otherwise be lost).
             // Each reason keeps its refusal-class localization and the
-            // mapping is null-safe like every sibling catch (round-5).
+            // mapping is null-safe like every sibling catch, and an empty
+            // body floors to the unknown-failure copy inside the helper.
             const failures = reloadFailure == null ? rowFailures : [...rowFailures, reloadFailure];
             const reason = [...new Set(failures.map((e) => saveFailureBody(settingsCopy, e)))].join(' · ');
             setEndpointAddResult({

@@ -10,8 +10,10 @@ const SAVE_REFUSAL_TOKEN = /\[refusal:([a-z0-9_]+)\]\s*/;
 
 export const parseSaveRefusal = raw => {
   // A string `.message` is taken verbatim (an Error('') therefore degrades
-  // to the empty message, so callers fall through to their generic copy
-  // instead of rendering the literal "Error"); anything else is String()-ed.
+  // to the empty message: the full renderer falls through to its generic
+  // wrapper and the body twin floors to the generic unknown-failure copy —
+  // either way the literal "Error" is never rendered); anything else is
+  // String()-ed.
   const text = raw && typeof raw.message === 'string' ? raw.message : String(raw ?? '');
   const match = text.match(SAVE_REFUSAL_TOKEN);
   return { code: match ? match[1] : null, message: text.replace(SAVE_REFUSAL_TOKEN, '') };
@@ -34,8 +36,13 @@ export const saveFailureText = (copy, raw) => {
 };
 
 // Body-only twin for the endpoint-add notices, whose renderer is pinned to
-// the generic wrapper by tests/settings_ui_smoke.js.
+// the generic wrapper by tests/settings_ui_smoke.js. An empty result (a
+// bridge rejection carrying null/undefined, or an Error('')) floors to the
+// generic unknown-failure copy: the localized partial template renders the
+// reason after a trailing colon (addedCountPartial), so an empty body would
+// show a dangling colon (or a dangling ' · ' in the batch's distinct-reason
+// join) instead of a readable fallback (round-4-4 review).
 export const saveFailureBody = (copy, raw) => {
   const { code, message } = parseSaveRefusal(raw);
-  return refusalCopyFor(copy, code) || message;
+  return refusalCopyFor(copy, code) || message || (copy && copy.unknownSaveFailure) || '';
 };

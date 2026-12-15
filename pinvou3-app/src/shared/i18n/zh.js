@@ -1194,6 +1194,7 @@ Object.assign(dictZh.uiSettingsDetail, {
     converted_stock_identity_occupied:'规范化后，默认模型的身份已被另一个模型占用。请改用不同的服务地址或模型名称。',
     destination_identity_occupied:'规范化后的目标身份已被另一个模型占用。请改用不同的服务地址或模型名称。',
   },
+  unknownSaveFailure: '未知错误',
   visionModelProbing:'正在测试图片能力…',
   visionModelProbeError:summary=>`该模型未能通过图片识别探测，无法作为视觉模型，请检查模型配置后重试${summary ? `：${summary}` : ''}`,
 });

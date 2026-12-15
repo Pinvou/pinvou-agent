@@ -611,6 +611,7 @@ const settingsCopy = {
   addedCount: (n) => 'all-' + n,
   addedCountPartial: (n, reason) => 'partial-' + n + ':' + reason,
   modelSaveRefusals: { duplicate_identity: '该身份已存在' },
+  unknownSaveFailure: 'an unknown row failure',
 };
 const BATCH_LOOP_PARAMS = [
   'addable', 'confirmBaseUrl', 'confirmPreset', 'endpointMode', 'vendor',
@@ -711,15 +712,17 @@ this.result = { partial: runBatch('failBeta'), dual: runBatch('failBetaAndGamma'
   // carrying null (no message to read) instead of throwing inside the
   // formatting — a `String(e.message)` revert throws here and loses both
   // the refusal reasons and the landed count. Under the shared helper the
-  // degradation is the EMPTY message (parseSaveRefusal String()-es its
-  // fallback with ?? ''), so the notice keeps the landed count and the
-  // reason slot stays empty.
+  // degradation floors to the generic unknown-failure copy
+  // (parseSaveRefusal String()-es its fallback with ?? '', and
+  // saveFailureBody floors the empty result), so the notice keeps the
+  // landed count AND a readable reason instead of a dangling template
+  // colon (round-4-4 review).
   const nullRejection = await result.nullRejection;
   assert.deepEqual([...nullRejection.saves], ['alpha', 'beta', 'gamma', 'delta'], 'a null rejection must not abort the batch either');
   assert.equal(
     nullRejection.addResults[0].text,
-    'partial-3:',
-    'a null rejection degrades to the empty message without throwing; the landed count still surfaces',
+    'partial-3:an unknown row failure',
+    'a null rejection floors to the generic unknown-failure copy without throwing; the landed count still surfaces',
   );
   assert.equal(nullRejection.pickerCloses, 0, 'the picker stays open on the null-rejection path');
   assert.equal(allOk.saves.length, 4, 'positive control: every row saves when none refuses');
@@ -844,6 +847,7 @@ ${REFUSAL_LOGIC_SRC}
 const copy = {
   imageCapabilitySaveFailed: (m) => 'wrapped:' + m,
   modelSaveRefusals: { duplicate_identity: '已存在副本' },
+  unknownSaveFailure: 'floored',
 };
 this.result = {
   classified: saveFailureText(copy, 'save_model: [refusal:duplicate_identity] model identity already exists'),
@@ -854,6 +858,8 @@ this.result = {
   bodyTwin: saveFailureBody(copy, 'save_model: [refusal:duplicate_identity] body text'),
   prototypeCode: refusalCopyFor(copy, 'constructor'),
   unknownCodeBody: saveFailureBody(copy, 'save_model: [refusal:future_code] raw detail'),
+  nullBody: saveFailureBody(copy, null),
+  emptyBody: saveFailureBody(copy, new Error('')),
   containerShape: refusalCopyFor({ modelSaveRefusals: { duplicate_identity: '容器形状' } }, 'duplicate_identity'),
   mapShape: refusalCopyFor({ duplicate_identity: '裸映射' }, 'duplicate_identity'),
   noRendererCopy: saveFailureText({}, 'save_model: [refusal:future_code] raw detail'),
@@ -866,6 +872,8 @@ this.result = {
   assert.equal(result.nonError, 'wrapped:plain string failure', 'a thrown string must render through the generic renderer');
   assert.equal(result.bodyTwin, '已存在副本', 'the body-only twin must localize a classified refusal');
   assert.equal(result.unknownCodeBody, 'save_model: raw detail', 'the body-only twin must strip an unknown token');
+  assert.equal(result.nullBody, 'floored', 'a rejection carrying null must floor to the generic unknown-failure copy — the localized partial template renders the reason after a trailing colon, so an empty body would show a dangling colon (round-4-4 review)');
+  assert.equal(result.emptyBody, 'floored', "an Error('') must floor the same way instead of rendering an empty detail under the generic wrapper");
   assert.equal(result.prototypeCode, null, 'a prototype key like constructor must not resolve as refusal copy');
   assert.equal(result.containerShape, '容器形状', 'refusalCopyFor takes the uiSettingsDetail CONTAINER (it reads .modelSaveRefusals off its argument)');
   assert.equal(result.mapShape, null, 'passing the bare modelSaveRefusals map resolves nothing — the composer regression this pins (round-37)');

@@ -1190,6 +1190,7 @@ Object.assign(dictJa.uiSettingsDetail, {
     converted_stock_identity_occupied:'正規化後、デフォルトモデルの識別子は別のモデルに使用されています。別のエンドポイントまたはモデル名を選択してください。',
     destination_identity_occupied:'正規化後の対象の識別子は別のモデルに使用されています。別のエンドポイントまたはモデル名を選択してください。',
   },
+  unknownSaveFailure: '不明なエラー',
   visionModelProbing:'画像テスト中…',
   visionModelProbeError:summary=>`このモデルは画像認識テストに合格せず、ビジョンモデルとして使用できません。モデル設定を確認して再試行してください${summary ? `：${summary}` : ''}`,
 });

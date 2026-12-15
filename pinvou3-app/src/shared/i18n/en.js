@@ -1187,6 +1187,7 @@ Object.assign(dictEn.uiSettingsDetail, {
     converted_stock_identity_occupied:'Another model already occupies the default model’s identity after normalization. Pick a different endpoint or model name.',
     destination_identity_occupied:'Another model already occupies the target identity after normalization. Pick a different endpoint or model name.',
   },
+  unknownSaveFailure: 'an unknown error',
   visionModelProbing:'Testing image input…',
   visionModelProbeError:summary=>`This model failed the image recognition probe and cannot be used as a vision model. Check its configuration and retry${summary ? `: ${summary}` : ''}`,
 });
