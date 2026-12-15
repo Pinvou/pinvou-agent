@@ -1442,6 +1442,23 @@ test('isOllamaEndpoint: only an explicit :11434 matches', () => {
   assert.equal(isOllamaEndpoint('http://localhost:\n11434'), true, 'interior LF is stripped too');
   assert.equal(isOllamaEndpoint('http://local\thost:11434'), true, 'a tab inside the host strips as well');
   assert.equal(isOllamaEndpoint('http://127.0.0.1:11434'), true, 'positive control stays green');
+  // Round-7 review: the MALFORMED-authority cells where this hand-parser
+  // answers TRUE while the WHATWG url crate answers false — a disclosed
+  // cross-layer drift family (see this function's JSDoc and #992): each
+  // over-blocks a save the backend would admit. Pinning the JS side's
+  // chosen answers here; the Rust side's cells are pinned by
+  // `ollama_gate_rejects_malformed_authorities` in model_endpoint.rs.
+  assert.equal(isOllamaEndpoint('http://a:b:11434'), true, 'port is taken from the LAST colon (drift: Rust parses the first)');
+  assert.equal(isOllamaEndpoint('http://localhost:11434:11434'), true, 'a repeated port text still ends in :11434 (drift)');
+  assert.equal(isOllamaEndpoint('http://local<host:11434'), true, '< is only rejected by the url crate (drift)');
+  assert.equal(isOllamaEndpoint('http://local|host:11434'), true, '| is only rejected by the url crate (drift)');
+  assert.equal(isOllamaEndpoint('http://user%40localhost:11434'), true, '%40 stays encoded here; the crate decodes it to a forbidden @ (drift)');
+  assert.equal(isOllamaEndpoint('http://[fe80::1%25eth0]:11434'), true, 'IPv6 zone ids parse here, not in the crate (drift)');
+  // The INVERSE cell: WHATWG treats a backslash as an authority separator
+  // for special schemes, so Rust answers TRUE while this parser (which
+  // requires ://) answers false — a missed pre-block whose backend refusal
+  // still surfaces.
+  assert.equal(isOllamaEndpoint('http:\\localhost:11434'), false, 'backslash separator: Rust answers true (disclosed drift)');
 });
 
 test('normalizeBaseUrlKey folds host case ASCII-only, like to_ascii_lowercase', () => {
@@ -1470,6 +1487,24 @@ test('normalizeBaseUrlKey folds host case ASCII-only, like to_ascii_lowercase', 
     normalizeBaseUrlKey('http://USER:PASS@EXAMPLE.COM/v1'),
     normalizeBaseUrlKey('http://USER:PASS@example.com/v1'),
     'userinfo stays case-sensitive while the host folds',
+  );
+});
+
+test('normalizeBaseUrlKey keeps the residual family cells distinct', () => {
+  // Round-7 review: the residual family's KEY-layer cells were
+  // disclosure-only — pin them so "all layers agree on every cell" stays
+  // execution-checked on the JS side too (the Rust side is pinned by
+  // `canonical_url_key_keeps_the_residual_family_cells_distinct` in
+  // prefs/mod.rs). These assert the DOCUMENTED agreement, not a desired
+  // fold: each spelling stays a distinct key in BOTH layers.
+  const base = normalizeBaseUrlKey('https://api.example.com/v1');
+  assert.notEqual(normalizeBaseUrlKey('https://api.example.com/v1?x=1'), base, '?query stays a distinct key (residual family)');
+  assert.notEqual(normalizeBaseUrlKey('https://api.example.com/v1#frag'), base, '#fragment stays a distinct key (residual family)');
+  assert.notEqual(normalizeBaseUrlKey('https://api.example.com:0443/v1'), base, ':0443 is not the literal :443 strip (residual family)');
+  assert.notEqual(
+    normalizeBaseUrlKey('https://api.example.com:0443/v1'),
+    normalizeBaseUrlKey('https://api.example.com:443/v1'),
+    ':0443 and :443 spellings stay distinct (residual family)',
   );
 });
 

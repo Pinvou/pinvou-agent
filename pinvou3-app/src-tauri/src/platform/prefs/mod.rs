@@ -4247,6 +4247,38 @@ mod tests {
         assert_eq!(prefs.advanced.saved_models.len(), 2);
     }
 
+    /// Round-7 review: the residual family's KEY-layer cells were
+    /// disclosure-only — pin them so "all layers agree on every cell"
+    /// stays execution-checked on the Rust side (the JS mirror carries the
+    /// same cells in endpoint_model_picker.test.mjs). These assert the
+    /// DOCUMENTED agreement, not a desired fold: each spelling stays a
+    /// distinct key while a preset-matching record may still ride the same
+    /// wire.
+    #[test]
+    fn canonical_url_key_keeps_the_residual_family_cells_distinct() {
+        let base = canonical_url_key("https://api.example.com/v1");
+        assert_ne!(
+            canonical_url_key("https://api.example.com/v1?x=1"),
+            base,
+            "?query stays a distinct key (residual family)"
+        );
+        assert_ne!(
+            canonical_url_key("https://api.example.com/v1#frag"),
+            base,
+            "#fragment stays a distinct key (residual family)"
+        );
+        assert_ne!(
+            canonical_url_key("https://api.example.com:0443/v1"),
+            base,
+            ":0443 is not the literal :443 strip (residual family)"
+        );
+        assert_ne!(
+            canonical_url_key("https://api.example.com:0443/v1"),
+            canonical_url_key("https://api.example.com:443/v1"),
+            ":0443 and :443 spellings stay distinct (residual family)"
+        );
+    }
+
     #[test]
     fn upsert_still_appends_a_genuinely_new_identity() {
         let mut prefs = UserPrefs::default();

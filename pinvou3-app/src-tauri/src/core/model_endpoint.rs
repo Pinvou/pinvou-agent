@@ -2277,6 +2277,45 @@ pub(crate) mod tests {
         );
     }
 
+    /// Round-7 review: the Ollama gate's malformed-authority boundary,
+    /// pinned on the RUST side (previously reasoned-only). Most of these
+    /// cells answer TRUE on the JS hand-parser — a disclosed cross-layer
+    /// drift family (see the predicate's doc comment and #992); the
+    /// backslash cell answers true here and FALSE in JS. If the url crate
+    /// ever changes any cell (e.g. gains IPv6-zone support), this pin is
+    /// the tripwire that forces the disclosure to be re-examined.
+    #[test]
+    fn ollama_gate_rejects_malformed_authorities() {
+        assert!(
+            !is_ollama_endpoint("http://a:b:11434"),
+            "port parses from the FIRST colon: b is not a port"
+        );
+        assert!(
+            !is_ollama_endpoint("http://localhost:11434:11434"),
+            "the second :11434 is part of an invalid port"
+        );
+        assert!(
+            !is_ollama_endpoint("http://local<host:11434"),
+            "< is a forbidden host code point"
+        );
+        assert!(
+            !is_ollama_endpoint("http://local|host:11434"),
+            "| is a forbidden host code point"
+        );
+        assert!(
+            !is_ollama_endpoint("http://user%40localhost:11434"),
+            "%40 decodes to @, forbidden in a host"
+        );
+        assert!(
+            !is_ollama_endpoint("http://[fe80::1%25eth0]:11434"),
+            "IPv6 zone ids are not supported by the url crate"
+        );
+        assert!(
+            is_ollama_endpoint("http:\\localhost:11434"),
+            "WHATWG treats \\ as an authority separator for special schemes"
+        );
+    }
+
     #[test]
     fn parse_models_response_list_keeps_all_model_ids() {
         let json: serde_json::Value = serde_json::from_str(
