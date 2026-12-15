@@ -230,7 +230,7 @@ invokeResponse = async () => null;
     /function applyModeFromState\(st\) \{[\s\S]{0,800}?askOnGuardrail: st\.ask_on_guardrail == null \? true : !!st\.ask_on_guardrail,/,
     /return \{ mode: d \|\| \(boundDraft \? "plan" : "auto"\), multiAgent: false, askOnGuardrail: true \};/,
     /catch \{[\s\S]{0,200}?state\.modeState = \{ mode: "auto", multiAgent: false, askOnGuardrail: true \};/,
-    /mode: target,\s*\n\s*multiAgent: !!\(state\.modeState && state\.modeState\.multiAgent\),\s*\n\s*\/\/ [^\n]*default_true[\s\S]{0,80}?askOnGuardrail: true,/,
+    /if \(!state\.activeSessionId\) state\.modeState = currentDraftModeState\(\);/,
   ]) {
     assert.match(source, anchor, `web mode mapper must keep the ask_on_guardrail projection: ${anchor}`);
   }

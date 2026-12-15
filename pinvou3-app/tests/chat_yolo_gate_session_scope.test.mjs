@@ -639,8 +639,8 @@ assert.match(
 //    and both epoch validations: defaults write + draft display arm.
 assert.match(
   fpWebBridge,
-  /async function setDraftMode\(target\) \{[\s\S]{0,600}?modeDefaultsEpoch \+= 1;\s*\n\s*const epochAtWrite = modeDefaultsEpoch;/,
-  'web setDraftMode must bump the epoch at entry and capture it before the await',
+  /async function setDraftMode\(target\) \{[\s\S]{0,600}?modeDefaultsEpoch \+= 1;\s*\n\s*const lane = state\.modeLane === "code" \? "code" : "work";[\s\S]{0,300}?await invoke\("set_mode_default", \{ lane, mode: target \}\);/,
+  'web setDraftMode must bump the epoch at entry before the write await (invalidates in-flight defaults reads)',
 );
 assert.match(
   fpWebBridge,

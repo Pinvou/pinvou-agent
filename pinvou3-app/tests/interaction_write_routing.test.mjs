@@ -134,6 +134,11 @@ function loadInteractionRuntime() {
       const q = runtime.invokeQueue && runtime.invokeQueue[name];
       if (q && q.length) return q.shift();
       if (deferred[name] && deferred[name].promise) return deferred[name].promise;
+      // Read-authority discipline (zhuowp 6345648131 P1): setDraftMode
+      // reconciles from storage after every receipt. These two cases' stored
+      // truth is the later committed write (plan); a stale response never
+      // seeds storage.
+      if (name === 'get_mode_defaults') return Promise.resolve({ work: 'plan', code: 'yolo' });
       return Promise.resolve({ mode: 'yolo', multi_agent: false });
     },
   });

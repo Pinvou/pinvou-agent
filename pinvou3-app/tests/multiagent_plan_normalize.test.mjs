@@ -1667,6 +1667,22 @@ function loadInteractionRuntime() {
       calls.push(name);
       runtime.invokeArgs = runtime.invokeArgs || {};
       runtime.invokeArgs[name] = args;
+      if (name === 'set_mode_default') {
+        const pending = deferred[name] && deferred[name].promise
+          ? deferred[name].promise
+          : Promise.resolve(state.modeDefaults || { work: null, code: null });
+        // Mock backend truth: a committed default write becomes what the
+        // authoritative get_mode_defaults read returns (read-authority
+        // discipline, zhuowp 6345648131 P1).
+        return pending.then((outcome) => {
+          if (outcome && typeof outcome === 'object') state.modeDefaults = outcome;
+          return outcome;
+        });
+      }
+      if (name === 'get_mode_defaults') {
+        if (deferred[name] && deferred[name].promise) return deferred[name].promise;
+        return Promise.resolve(state.modeDefaults || { work: null, code: null });
+      }
       if (deferred[name] && deferred[name].promise) return deferred[name].promise;
       return Promise.resolve({ mode: 'yolo', multi_agent: false });
     },
