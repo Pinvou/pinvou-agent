@@ -236,7 +236,7 @@ REQUIRED_PINS = [
     "features::sessions::tests::session_auto_mode_is_downgrade_parseable_via_companion_flag",
     "features::sessions::tests::claim_on_unknown_id_bails_before_minting_an_entry",
     "features::assistant::session_policy::tests::approval_params_follow_the_tri_mode_safety_postures",
-    "features::assistant::engine_pool::tests::safety_change_mode_op_arms_mirror_the_send_op_table",
+    "features::assistant::engine_pool::safety_change_mode_op_tests::safety_change_mode_op_arms_mirror_the_send_op_table",
 ]
 
 

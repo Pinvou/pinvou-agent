@@ -307,11 +307,13 @@ const expectedProtocolHashes = {
   // the captured sid instead of the live-active projection (same value
   // today — the re-check and the invoke sit in one synchronous block — but
   // robust against a future await inserted between them).
-  // Round-19 recompute (conscious): the failure reconcile in setDraftMode
-  // adds a get_mode_defaults invoke, and the decide-failure path adds a
-  // replayPendingApprovals invoke — the interaction domain's signature list
-  // grows by those two surfaces and nothing else.
-  interaction: 'f5db12929d2c0e7e0ac7ad9fe4d27d8e6d4c02f4df88caaa407a94d1796de813',
+  // r121 recompute (conscious, zhuowp 6345648133 P1 read-authority): the
+  // success arm no longer books the response payload — every arm routes
+  // through the shared settle-retry reconcile helper (get_mode_defaults),
+  // and the two approval-flow forwards move to the platform AppEventBus
+  // seam (JensenChen28 6345685640 decision) — the interaction domain's
+  // signature list changes accordingly.
+  interaction: 'bdc44fb99579980b4361be20af5e1d23652a5a620da820c72bda9dc19a7f9aa2',
   // Recomputed for the shared-helper dedup (see batch note above).
   knowledge: 'f9e241acb18d04c8d5d7d71b18d3d0350c3264bbc50e896b0f21b0e036286868',
   // memory recomputed for the memory-maintenance feature: organize_memory +
@@ -493,8 +495,11 @@ const expectedProtocolHashes = {
   // initially pinned the pre-twin file — the stale-receipt arm now actually
   // carries that reconcile, one get_mode_defaults invoke richer.)
   // Recomputed after the main rebase for the combined model-evidence and
-  // tri-mode invoke surface.
-  webWireSurface: 'f1e00c836734e57e126501f117d445f56f687d5620603b475d36ec57c706b6a7',
+    // r121 recompute (conscious, zhuowp 6345648133 P1 read-authority, the
+  // web twin): the web success arm no longer books the response payload —
+  // all arms route through the shared settle-retry reconcile helper
+  // (get_mode_defaults) exactly like the tauri lane.
+  webWireSurface: '8605b32773b521d741eebe92a15c0f3d01c5f70e1afc7a6a4c844f3e6b7b9ad0',
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {

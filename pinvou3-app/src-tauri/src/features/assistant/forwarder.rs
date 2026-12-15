@@ -1103,7 +1103,11 @@ pub(crate) fn spawn_event_forwarder(
                                     reason.reason_key(),
                                 );
                                 let _ = app.emit("chat:guardrail_denied", payload.clone());
-                                crate::features::remote_control::forward_app_event(
+                                // Platform app-event bus (JensenChen28 6345685640 decision): the
+                                // approval-flow forwards ride the generic publisher composed with
+                                // the remote transport at lib.rs, keeping delivery/allowlist policy
+                                // in features/remote_control instead of a new direct feature edge.
+                                crate::platform::app_events::forward_app_event(
                                     &app,
                                     "chat:guardrail_denied",
                                     payload,
@@ -1134,7 +1138,8 @@ pub(crate) fn spawn_event_forwarder(
                                 );
                                 let payload = crate::features::assistant::pending_approvals::approval_required_payload(&session_id, &pending);
                                 let _ = app.emit("chat:approval_required", payload.clone());
-                                crate::features::remote_control::forward_app_event(
+                                // Platform app-event bus — same seam as the guardrail-deny forward above.
+                                crate::platform::app_events::forward_app_event(
                                     &app,
                                     "chat:approval_required",
                                     payload,
