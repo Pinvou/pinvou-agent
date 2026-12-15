@@ -3457,11 +3457,16 @@ fn providers_switch(
     // `is_ascii` by tests). Same read the store's switch gate makes
     // (`api_key` folds a credential-read error into "absent"), so the two
     // cannot disagree; the store re-checks authoritatively under its lock.
-    // Round-51 review: a folded keyring-read error must not read as "no
-    // stored API key" — `os_keyring_unreachable` re-classifies that miss as
-    // the honest `credential_unavailable` (the same doctrine the models
-    // family's `resolve_saved_model_key_honest` applies), so a script cannot
-    // conclude the key is gone and overwrite it.
+    // Round-51 review: `api_key` folds every credential-read error into
+    // "absent". When THIS store instance sent its OS-keyring probe into the
+    // file fallback, `credential_os_keyring_unreachable` re-classifies that
+    // miss as the honest `credential_unavailable` (the same doctrine the
+    // models family's `resolve_saved_model_key_honest` applies), so a script
+    // cannot conclude the key is gone and overwrite it. Scope (round-6
+    // review): a probe that succeeded followed by a per-read keychain error
+    // still folds to `provider_api_key_missing`, and a headless fallback
+    // reports `credential_unavailable` even for a genuinely keyless
+    // provider — both are conservative error-code edges, not secret loss.
     if manager
         .api_key(agent, provider_id)
         .unwrap_or(None)

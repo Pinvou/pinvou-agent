@@ -46,7 +46,10 @@ pub const MODEL_API_KEY_ENV_OVERRIDE: &str = "DEEPSEEK_API_KEY";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsRefusal {
     /// The existing settings file could not be read or parsed, so the
-    /// whole-document overwrite was refused (the file is left as it was).
+    /// whole-document overwrite was refused. The file stays in place; the
+    /// only possible change is the quarantine path's pre-move permission
+    /// tightening to owner-only when an unparseable file's rename then
+    /// fails (round-8 parent behavior; tighter, never looser).
     SettingsReadDegraded,
     /// The settings file could not be parsed and this load's quarantine
     /// already moved it aside, so the whole-document overwrite was refused.
