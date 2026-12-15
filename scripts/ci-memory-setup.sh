@@ -148,7 +148,7 @@ if [[ ${RUNNER_ENVIRONMENT:-} == self-hosted ]]; then
 fi
 
 if [[ ${EUID} -ne 0 ]]; then
-  warn "must run as root (invoke as: sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash scripts/ci-memory-setup.sh)"
+  warn "must run as root (invoke as: sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash scripts/ci-memory-setup.sh)"
   exit 0
 fi
 

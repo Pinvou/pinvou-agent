@@ -2,52 +2,93 @@
 useDefault = true
 
 # Allowlists are scoped as tightly as possible: a specific file (or test-tree
-# path) AND a specific synthetic value pattern on the matched line. Each group
-# documents why the flagged content is not a real credential. The CI scan runs
-# with --log-opts starting at the same legacy cutoff as
+# path) AND a specific synthetic value. Every group matches against the
+# *extracted secret* (regexTarget = "secret") with a fully anchored regex
+# (^value$), so an allowlist can only ever exempt the exact registered value;
+# an extended value at an allowed path is reported whenever the extension
+# lands inside gitleaks' *extracted* secret (a longer value that shares a
+# registered prefix but stays outside the extraction is the residual shape —
+# round-10 review wording fix: the guarantee is about the extracted secret,
+# not the raw line). (2026-11-02 review closure: line-target prefixes could
+# swallow an unregistered extended value found on the same line). The only exception is
+# the private-key marker group below, whose findings extract a multi-line
+# blob that cannot be value-anchored; it intentionally KEEPS a line-target
+# matcher over main's exact path set (round-7 review: anchoring the secret's
+# start was measured to exempt every private-key finding in the scoped
+# files, including raw pasted keys — see the group's own comment for the
+# r2-M1 measurement).
+# Each group documents why the flagged content is not a real credential. The
+# CI scan runs with --log-opts starting at the same legacy cutoff as
 # scripts/validate-commit-msg.py (LEGACY_HISTORY_CUTOFF), so pre-baseline
 # history is out of scope here by design.
+#
+# Version coupling: the targetRules IDs below are calibrated against the
+# gitleaks release pinned in .github/workflows/secret-scan.yml; bumping that
+# version requires re-validating every group here (unknown IDs fail closed
+# with exit 1, but renamed default rules would silently stop matching).
 
 [[allowlists]]
 description = "Pinned upstream connector documentation uses synthetic IDs and tokens"
 targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
 paths = [
   '''^pinvou3-app/src-tauri/resources/common/bundle/dingtalk-skills/dws/references/products/doc(?:/doc-info)?\.md$''',
-  '''^pinvou3-app/src-tauri/resources/common/bundle/(?:lark-skills/lark-im|skills/lark-im)/references/lark-im-reactions\.md$''',
-  '''^pinvou3-app/src-tauri/resources/common/bundle/skills/lark-base/references/lark-base-app-block-data-config\.md$''',
+  '''^pinvou3-app/src-tauri/resources/common/bundle/(?:lark-skills|skills)/lark-im/references/lark-im-reactions\.md$''',
+  '''^pinvou3-app/src-tauri/resources/common/bundle/(?:lark-skills|skills)/lark-base/references/lark-base-app-block-data-config\.md$''',
+]
+# 值级收紧:仅豁免文档中逐一登记的合成示例值(dentryKey/docKey/page_token/
+# base_token 的固定字面量),并对提取出的 secret 全值锚定——登记值后追加
+# 任何字符都会得到一个不同的、不被豁免的新值,照常报出;这些文档路径上
+# 出现任何其他 key/token 形态的命中(例如真实凭据样式)同样不会被吞掉。
+regexes = [
+  '''^(?:wo1g3x54FzVEJ5yE|rBGBr2r1HmwanAGW)$''',
+  '''^Pd6l2Z7V8ZWydl7M$''',
+  '''^YhljsPiGfUgnVAg9urvRFd-BvSqRLxxxx$''',
+  '''^A2f5boKjfazMzesI9zKbmugTc4T$''',
 ]
 
 [[allowlists]]
 description = "Credential persistence tests use explicit non-production test keys"
 targetRules = ["generic-api-key"]
 condition = "AND"
-regexTarget = "line"
+regexTarget = "secret"
 paths = [
   '''^pinvou3-app/src-tauri/src/(?:platform/)?prefs(?:/.+)?\.rs$''',
   '''^pinvou3-app/src-tauri/src/app/commands/tests\.rs$''',
 ]
-regexes = ['''sk-(?:test|legacy|custom|once)-secret-1234567890''']
+regexes = ['''^sk-(?:test|legacy|custom|once)-secret-1234567890$''']
 
 [[allowlists]]
 description = "CLI provider-slot tests use an explicit non-production test key"
 targetRules = ["generic-api-key"]
 condition = "AND"
-regexTarget = "line"
+regexTarget = "secret"
 paths = ['''^pinvou-cli/crates/cli/tests/code_contract\.rs$''']
-regexes = ['''sk-test-slots-1234567890''']
+regexes = ['''^sk-test-slots-1234567890$''']
 
 [[allowlists]]
 description = "CLI models keyring rotation tests use explicit non-production test keys"
 targetRules = ["generic-api-key"]
 condition = "AND"
-regexTarget = "line"
+regexTarget = "secret"
 paths = ['''^pinvou-cli/crates/cli/tests/models_contract\.rs$''']
-regexes = ['''sk-rotate-(?:first|second)-1234567890''']
+regexes = ['''^sk-rotate-(?:first|second)-1234567890$''']
 
 [[allowlists]]
 description = "File-ingest tests and detectors intentionally contain private-key header literals"
 targetRules = ["private-key"]
 condition = "AND"
+# 例外组:r2 评审 M1 后保持 line 目标(不随本轮 shared 组转 secret 锚定)。
+# 实测(gitleaks 8.30.1)private-key 规则提取的 secret 是「BEGIN 标记 + 其后
+# ≥64 个任意源码字符」的多行上下文块,既无法按登记值锚定,secret 起点锚定
+# 又会把作用文件里一切 private-key 命中(含非字面量上下文里的真实密钥)全部
+# 豁免——比行匹配更宽(旧配置对此组本就如此,回归线在上游规则形态,不在本
+# 仓库)。行匹配 b?"-----BEGIN 只豁免 Rust 字节/字符串字面量形态的夹具行。
+# 三个路径都必须保留:text_decode.rs 的历史 diff(CI 全量窗内的 bb9561147665,
+# 2026-08)含与 lib.rs 同形的标记表,曾因本地浅窗(91/769 commits)误判为无
+# 夹具而剔除,CI 立即红(修复提交前车之鉴);本组对 main 的净效果 = 匹配器
+# 与路径集合同 main,零行为差。
 regexTarget = "line"
 paths = [
   '''^pinvou3-app/src-tauri/src/features/files/file_ingest\.rs$''',
@@ -60,61 +101,61 @@ regexes = ['''b?"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE K
 description = "Browser wrapper tests and browser-feature test constants use sequential hex tokens"
 targetRules = ["generic-api-key"]
 condition = "AND"
-regexTarget = "line"
+regexTarget = "secret"
 paths = [
   '''^pinvou3-app/src-tauri/src/features/browser/.*\.rs$''',
   '''^pinvou3-app/tests/browser_wrapper_.*\.test\.mjs$''',
 ]
-regexes = ['''(?:0123456789abcdef|fedcba9876543210)''']
+regexes = ['''^(?:0123456789abcdef|fedcba9876543210)$''']
 
 [[allowlists]]
 description = "Redaction unit-test corpus uses deliberately realistic but synthetic credential shapes"
 targetRules = ["generic-api-key", "jwt"]
 condition = "AND"
-regexTarget = "line"
+regexTarget = "secret"
 paths = ['''^pinvou3-app/tests/chat_turn_error_isolation\.test\.mjs$''']
 regexes = [
-  '''rt_live_abc123def456ghi789|pat_abcdefgh1234|GOCSPX-abcdef1234567890''',
-  '''AIzaSyB3dEfGhIjKlMnOpQrStUvWxYz012345|1234-5678-abcd-ef01''',
-  '''1a2b3c4d5e6f7g8h9i0j|abc123def456ghijkl|1//0abcDEFghiJKL''',
-  '''dXNlcjpwYXNz|sk-abcdef1234567890|sk-proj-secret123XYZ|sk-abcdefghijklmnopqrstuvwxyz''',
-  '''eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c''',
+  '''^(?:rt_live_abc123def456ghi789|pat_abcdefgh1234|GOCSPX-abcdef1234567890)$''',
+  '''^(?:AIzaSyB3dEfGhIjKlMnOpQrStUvWxYz012345|1234-5678-abcd-ef01)$''',
+  '''^(?:1a2b3c4d5e6f7g8h9i0j|abc123def456ghijkl|1//0abcDEFghiJKL)$''',
+  '''^(?:dXNlcjpwYXNz|sk-abcdef1234567890|sk-proj-secret123XYZ|sk-abcdefghijklmnopqrstuvwxyz)$''',
+  '''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c$''',
 ]
 
 [[allowlists]]
 description = "localStorage key name, not a credential"
 targetRules = ["generic-api-key"]
 condition = "AND"
-regexTarget = "line"
+regexTarget = "secret"
 paths = [
   '''^pinvou3-app/src/features/chat/ChatView\.jsx$''',
   '''^pinvou3-app/src/features/codex/CodexAcpView\.jsx$''',
 ]
-regexes = ['''pinvou_conversation_ui_v2''']
+regexes = ['''^pinvou_conversation_ui_v2$''']
 
 [[allowlists]]
 description = "Code comment documenting the redaction regex with an example value"
 targetRules = ["generic-api-key"]
 condition = "AND"
-regexTarget = "line"
+regexTarget = "secret"
 paths = ['''^pinvou3-app/src/shared/model-service-errors\.js$''']
-regexes = ['''abc123def456''']
+regexes = ['''^abc123def456$''']
 
 [[allowlists]]
 description = "Marketplace reconcile fixtures carry env-var NAME placeholders, not credentials"
 targetRules = ["generic-api-key"]
 condition = "AND"
-regexTarget = "line"
+regexTarget = "secret"
 paths = ['''^pinvou3-app/src-tauri/src/features/marketplace/mod\.rs$''']
-regexes = ['''PINVOU3_MCP_SECRET_PATSNAP_KEY''']
+regexes = ['''^PINVOU3_MCP_SECRET_PATSNAP_KEY$''']
 
 [[allowlists]]
 description = "Credential redaction unit-test corpus uses deliberately synthetic Slack token shapes"
 targetRules = ["slack-legacy-workspace-token"]
 condition = "AND"
-regexTarget = "line"
+regexTarget = "secret"
 paths = ['''^pinvou3-app/src-tauri/src/platform/credential_store\.rs$''']
-regexes = ['''xox[ar]-shortexample''']
+regexes = ['''^xox[ar]-shortexample$''']
 
 [[allowlists]]
 description = "Audited evaluation content digests, never arbitrary manifest values"

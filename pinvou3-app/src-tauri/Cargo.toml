@@ -212,6 +212,9 @@ walkdir = "2"
 # 把图中 range requirement 边（errno/tempfile/cssparser-macros 等对 windows-sys/
 # getrandom/syn 的 ">=x,<y" 需求）重 pick 到较旧版本——21 个条目共 22 条边随本
 # bump 移动,系 cargo 1.99 的规范输出（byte-reproducible）,非人工改动,勿手工回改。
+# 0.39：修 RUSTSEC 通告（calamine issue #818：.xls/.xlsb/.ods 旧式读取器对
+# 恶意输入的长度/偏移/计数不设界——panic/无界分配；xlsx 是通告的 fuzz 面，
+# 见 RustSec 数据库 2026-12 条目 RUSTSEC-2026-0628）；0.38 仅被本通告否定。
 # 0.40：ODS 错误单元格（如 #N/#REF!）从字符串改为 Data::Error 变体承载；本仓
 # 消费方（ingest_office.rs）只用 DataType::is_empty() + Display（不 match Data::）,
 # Error 单元格 is_empty()==false 且 Display 原样输出错误串,行为等价,无需补臂。
