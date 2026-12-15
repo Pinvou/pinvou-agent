@@ -96,7 +96,13 @@ impl SettingsRefusal {
 /// A failed settings transaction: `message` is byte-identical to the string
 /// the unclassified entry points return (CLI and logs keep printing it),
 /// `refusal` names the classification when the write was refused instead of
-/// merely failing.
+/// merely failing. Scope note (round-5 review): this field carries only the
+/// wrapper's own read-gate codes (`SettingsReadDegraded` /
+/// `SettingsReadQuarantined`) — in production no wrapper arm can refuse
+/// after the mutate closure has run, so closure-level classifications never
+/// appear here; the GUI command layer classifies its closure arms through
+/// its own side-channel instead, and a ninth closure-classified refusal
+/// will ride that side-channel, not this field.
 #[derive(Debug, Clone)]
 pub struct TransactionError {
     pub message: String,
