@@ -1811,11 +1811,16 @@ fn finish_rollback<S: CredentialStore>(
         // surface the uncertainty like the guard-read skip (REVIEW round-7:
         // the error used to be erased to `()` at the search_set call site
         // and this arm answered Ok(()), hiding that the keyring may still
-        // hold the failed save's secret).
+        // hold the failed save's secret). Round-8 wording: this arm is
+        // reachable in TWO sub-cases — the write landed and the save failed
+        // later (the keyring DOES hold the failed save's secret), and the
+        // write itself failed (nothing of ours landed). The clause cannot
+        // distinguish them, so it names both truthfully.
         Some(Err(read_error)) => Err(format!(
             "reading the pre-transaction credential failed ({read_error}); \
              the rollback was skipped and the keyring is left untouched — \
-             it may still hold the failed save's secret"
+             if this run's keyring write landed before the failure, it may \
+             still hold the failed save's secret"
         )),
         // No write happened (nothing to store), so no rollback.
         None => Ok(()),
