@@ -988,7 +988,11 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   // (frontend twin of the Rust refusal_token_carries_the_stable_code pin;
   // same dual-pin doctrine as the memory refusal surface and the deepseek
   // fold twins).
-  const prefsSource = tauriSource('platform/prefs/mod.rs');
+  // The Rust slices run on STRIPPED source too: a comment-shaped variant
+  // line (e.g. a variant temporarily commented out inside the enum) must
+  // not inflate the variant census into a false alarm — same doctrine as
+  // the composer positives below.
+  const prefsSource = stripComments(tauriSource('platform/prefs/mod.rs'));
   const asStrAt = prefsSource.indexOf('pub const fn as_str');
   assert.ok(asStrAt > 0, 'SettingsRefusal::as_str must exist');
   const asStrBody = prefsSource.slice(asStrAt, prefsSource.indexOf('\n    }\n', asStrAt));
@@ -1022,7 +1026,11 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   // digit-bearing wire code would render as [refusal:[REDACTED]] and the
   // frontend parser would never match it. Enforced here (not only in the
   // Rust pin, which enumerates the current eight by hand) so a ninth
-  // variant cannot reintroduce the failure silently.
+  // variant cannot reintroduce the failure silently. Scope note (round-4-4
+  // mutation-verified): the digit-free check only sees CENSUS-VISIBLE
+  // spellings — a block-brace or otherwise non-standard arm is invisible to
+  // the regex, and the count-equality assert above is the detector that
+  // forces such a variant back into the census first.
   assert.ok(
     wireCodes.every((code) => !/[0-9]/.test(code)),
     `refusal wire codes must be digit-free: redact_secret blank-caps long digit-bearing tokens (${wireCodes.join(', ')})`,
@@ -1034,6 +1042,10 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
       Object.keys(map).sort((a, b) => a.localeCompare(b)),
       [...new Set(wireCodes)].sort((a, b) => a.localeCompare(b)),
       `${lang} modelSaveRefusals must equal the Rust wire codes exactly (no key dropped, none invented)`,
+    );
+    assert.ok(
+      Object.values(map).every((value) => typeof value === 'string' && value.length > 0),
+      `${lang} modelSaveRefusals copy values must be non-empty — an empty value passes the key census but falls through to the raw English body, the exact silent degradation this census exists to catch`,
     );
   }
   // The composer's reasoning-effort save consumes the SAME save_model
@@ -1053,6 +1065,26 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   assert.match(composerSource, /const refusalCopy = t\.uiSettingsDetail;/, 'the composer must hand refusalCopyFor the uiSettingsDetail CONTAINER — the selector reads .modelSaveRefusals off its argument, so passing the bare map resolves nothing (the round-37 regression this pins)');
   assert.doesNotMatch(composerRaw, /refusalCopyFor\(\s*t\.uiSettingsDetail\.modelSaveRefusals/, 'the bare map must never reach refusalCopyFor again');
   assert.match(composerSource, /refusalCopyFor\(refusalCopy, code\) \|\| message \|\| t\.saveModelFailed/, 'a classified refusal must render localized copy; the token must never survive raw');
+
+  // The SettingsView side of the same wiring (round-4-4 review): the
+  // behavioral pins exercise the shared helpers and the executed batch
+  // driver runs the shipped join, but the FORM-SAVE and LOCAL-ROW-ADD
+  // call sites have no executing test — a revert of any of them to a raw
+  // `error.message` (or to the bare map) must fail here on STRIPPED
+  // source, same doctrine as the composer pins above.
+  const settingsViewWiring = stripComments(source('features/settings/SettingsView.jsx'));
+  const bodyWiring = [...settingsViewWiring.matchAll(/saveFailureBody\(settingsCopy, e\)/g)].length;
+  assert.equal(
+    bodyWiring,
+    3,
+    'all three endpoint-add body sites (batch reason join + two single-row notices) must classify through saveFailureBody with the uiSettingsDetail container — a raw e.message or bare-map revert would leak the machine token and English log prose into zh/ja',
+  );
+  const textWiring = [...settingsViewWiring.matchAll(/saveFailureText\(settingsCopy, /g)].length;
+  assert.equal(
+    textWiring,
+    2,
+    'the form-save and local-row-add error banners must render through saveFailureText with the uiSettingsDetail container',
+  );
 }
 
 console.log('UI language coverage tests passed');
