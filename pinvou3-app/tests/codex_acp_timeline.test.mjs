@@ -1299,8 +1299,8 @@ try {
     // 合并后 ComposerModeChip 的解构直接绑定 mode: modeProp / busy: busyProp；
     // 修复合并损伤的 lint 清理又把两个三元翻回 fallback 在前的负形态
     // （== null / === undefined，语义等价），锚点随之重锚。
-    && composerControls.includes('mode: modeProp, busy: busyProp, onSwitch }')
-    && composerControls.includes('const ms = modeProp == null ? ((bs && bs.modeState) || { mode: \'yolo\' }) : { mode: modeProp };')
+    && composerControls.includes('mode: modeProp, busy: busyProp, askOnGuardrail: askOnGuardrailProp')
+    && composerControls.includes('const ms = modeProp == null ? ((bs && bs.modeState) || { mode: \'auto\' }) : { mode: modeProp };')
     && composerControls.includes('const busy = busyProp === undefined ? (bs && bs.busy) : busyProp;')
     && composerControls.includes('isTauriAvailable() && !explicitMountState')
     && composerControls.includes("if (collection.source === 'remote') {")

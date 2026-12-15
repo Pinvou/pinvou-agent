@@ -1004,9 +1004,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       async function handleTest() {
         if (!bridge.available) return;
         setTesting(true); setTestResult(null);
-        const testKey = !isLocalPreset && !isCodingPlan && noAuth
-          ? ''
-          : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
+        const useApiKey = keyAction === 'replace' || (isLocalPreset && localKeyEnabled);
+        const testKey = !isLocalPreset && !isCodingPlan && noAuth || !useApiKey ? '' : apiKey.trim();
         // resolve 时刻守卫(复审 M5):点击瞬间快照 base URL,resolve 时发现
         // 表单已改走就整份丢弃——结果(含失败结果)属于旧端点,静默丢弃,
         // 不打扰用户。同 URL 的生效输入(r14 P3:pending 测试不得在凭据变化
@@ -1045,7 +1044,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const probedBaseUrl = baseUrl.trim();
         if (!probedBaseUrl) return;
         const probedNoAuth = !isLocalPreset && !isCodingPlan && noAuth;
-        const probedAuth = probedNoAuth ? '' : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : '';
+        const useProbedApiKey = keyAction === 'replace' || (isLocalPreset && localKeyEnabled);
+        const probedAuth = probedNoAuth || !useProbedApiKey ? '' : apiKey.trim();
         const probedPreset = preset;
         // 探测序号递增:picker 以此为 key 重挂,新列表的 filter/滚动干净复位。
         setEndpointFetchSeq(seq => seq + 1);
@@ -1428,7 +1428,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // (镜像必须位于 isLocalPreset/isCodingPlan 声明之后:render 路径在此处
       // 直读它们,声明前直读是 TDZ 崩溃——noInvalidUseBeforeDeclaration。)
       const probeAuthRef = useRef('');
-      probeAuthRef.current = !isLocalPreset && !isCodingPlan && noAuth ? '' : keyAction === 'replace' || (isLocalPreset && localKeyEnabled) ? apiKey.trim() : ''; // eslint-disable-line react-hooks/refs -- synchronously mirror the effective auth payload
+      const useRefApiKey = keyAction === 'replace' || (isLocalPreset && localKeyEnabled);
+      probeAuthRef.current = !isLocalPreset && !isCodingPlan && noAuth || !useRefApiKey ? '' : apiKey.trim(); // eslint-disable-line react-hooks/refs -- synchronously mirror the effective auth payload
       const probeNoAuthRef = useRef(false);
       probeNoAuthRef.current = !isLocalPreset && !isCodingPlan && noAuth; // eslint-disable-line react-hooks/refs -- mirror the effective keyless posture
       // 协议 preset 同款镜像:同 URL 同凭证但 preset 切换,列表语义同样属于旧协议。

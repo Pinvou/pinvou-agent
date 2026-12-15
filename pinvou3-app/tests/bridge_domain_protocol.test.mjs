@@ -301,7 +301,7 @@ const expectedProtocolHashes = {
   // now also carries the rate-limit recovery additions merged from main
   // (#830); the send payload surface itself is unchanged (titleText remains
   // the only payload delta vs main).
-  chat: '5359b40894737123d57768dd274ac050587a3bff883e91ddc18345f8364cb80d',
+  chat: '31152a04f93b7edb2885b05bdaf60b2dbcac6ae00e196c5897b830b08f457fe2',
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
   // Recomputed for #445 round-8: exitPlanToYolo accepts an explicit target
@@ -329,7 +329,7 @@ const expectedProtocolHashes = {
   // (the Rust command never had the parameter; no caller passed options and
   // the web lane never sent it) — captured invoke span shrinks, surface
   // unchanged.
-  interaction: '6ad49815631a3eb882ac45808768e07be213d37ce84f750ca863150f74a21c18',
+  interaction: '93a801ee1d7b080ccc9bcfd7988f2ff01d13416b0e7f399fd5103129074aea8b',
   // Recomputed for the shared-helper dedup (see batch note above).
   knowledge: 'f9e241acb18d04c8d5d7d71b18d3d0350c3264bbc50e896b0f21b0e036286868',
   // memory recomputed for the memory-maintenance feature: organize_memory +
@@ -431,7 +431,7 @@ const expectedProtocolHashes = {
   // The unreachable draft-model binding was deleted in the same wave, taking its
   // set_session_model invoke and one rollback delete_session duplicate with it.
   // Net 28 -> 21 signatures; no command left the runtime surface.
-  sessions: 'c15fe7e4be3e5d21277bb175258fe9c4fdf1acd182b548c9bcb376ebde0c2f82',
+  sessions: '0543327c69d34f9a60d416f3dda679b4250268ada9512de91d3fd96d2e420533',
   // Recomputed for the dead-code cleanup: the dead saveSettingsAndRestart
   // wrapper (save_settings_and_restart invoke) was removed — no production
   // caller; the plain saveSettings + restart_app path stays the update route.
@@ -540,7 +540,7 @@ const expectedProtocolHashes = {
   // web twin): the web success arm no longer books the response payload —
   // all arms route through the shared settle-retry reconcile helper
   // (get_mode_defaults) exactly like the tauri lane.
-  webWireSurface: '8605b32773b521d741eebe92a15c0f3d01c5f70e1afc7a6a4c844f3e6b7b9ad0',
+  webWireSurface: 'ee2ab2a8c4817c7d70bcfbb4584d4f682ccaadd8aea5876e25048b769fafa9be',
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {
@@ -615,7 +615,7 @@ for (const [domain, files] of Object.entries(protocolSources)) {
 // duplicate (header drift, superseded by the T4 lane bodies) was deleted —
 // its save_session_artifacts + rename_session call sites leave the shared
 // base; both live lane bodies keep them.
-const expectedSharedBaseHash = '81246f7cd006bb017597aa010338b706af33ab5f2035bb15bd319484af253288';
+const expectedSharedBaseHash = 'd24782165e05ef17661e17a0584afdd532a8fb65a7c7333e41ce50f853e204be';
 const sharedBaseSource = fs.readFileSync(path.join(root, 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
 const sharedBaseSignatures = [
   ...extractCalls(sharedBaseSource, 'invoke').map(call => `shared/bridge-shared-helpers.js:invoke:${call}`),
