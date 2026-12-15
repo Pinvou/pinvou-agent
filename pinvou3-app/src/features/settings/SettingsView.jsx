@@ -169,6 +169,14 @@ const inFlightReleaseListeners = new Set();
 const notifyInFlightRelease = () => {
   for (const listener of [...inFlightReleaseListeners]) listener();
 };
+// 提交异常 → 渲染用消息(round-5 review):先取 `.message` 字符串(与
+// composer 的 parity 形态一致),Error('') 和 null 降级为空串,让
+// saveFailureText 的 unknown 兜底生效,而不是渲染字面 "Error"/"null";
+// 其余值保持旧的 String() 退化。模块级纯函数:两个 catch 体共用,不往
+// 保存函数的认知复杂度里加分支。
+const rejectionMessage = (e) => (e && typeof e.message === 'string'
+  ? e.message
+  : (e == null ? '' : String(e)));
 // 表单弹窗代数(复审 P2 r13:完成的保存关闭新弹窗):每次挂载自增,提交时
 // 捕获,完成时比对——被作废/取消的保存链的迟到成功不得关闭**当前**弹窗
 // (模块计数跨实例存活,实例级 ref做不到)。
@@ -1604,7 +1612,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           if (formEpoch === modelFormEpoch) onCancel();
         } catch (e) {
           // 保存失败(连接/写盘错误):保持弹窗并给行内提示,不丢弃表单输入。
-          setSaveError(String(e && e.message ? e.message : e));
+          setSaveError(rejectionMessage(e));
         } finally {
           releaseInFlightKeys(formKeys);
           setSavingModel(false);
@@ -1744,7 +1752,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // message goes to THIS picker view: saveError renders only in the
           // form body, which the initial.__new && pickerOpen early return
           // never reaches — writing it there would hide the failure.
-          setLocalAddError(String(error && error.message ? error.message : error));
+          setLocalAddError(rejectionMessage(error));
         } finally {
           localAddInFlightRef.current = false;
           releaseInFlightKeys(rowKeys);

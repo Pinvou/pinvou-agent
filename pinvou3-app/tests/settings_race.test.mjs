@@ -854,12 +854,15 @@ this.result = {
   unknownCode: saveFailureText(copy, 'save_model: [refusal:future_code] raw detail'),
   plainError: saveFailureText(copy, new Error('boom')),
   emptyError: saveFailureText(copy, new Error('')),
+  whitespaceText: saveFailureText(copy, '   '),
   nonError: saveFailureText(copy, 'plain string failure'),
   bodyTwin: saveFailureBody(copy, 'save_model: [refusal:duplicate_identity] body text'),
   prototypeCode: refusalCopyFor(copy, 'constructor'),
+  functionValueCode: refusalCopyFor({ modelSaveRefusals: { trap: () => 'no' } }, 'trap'),
   unknownCodeBody: saveFailureBody(copy, 'save_model: [refusal:future_code] raw detail'),
   nullBody: saveFailureBody(copy, null),
   emptyBody: saveFailureBody(copy, new Error('')),
+  whitespaceBody: saveFailureBody(copy, '   '),
   containerShape: refusalCopyFor({ modelSaveRefusals: { duplicate_identity: '容器形状' } }, 'duplicate_identity'),
   mapShape: refusalCopyFor({ duplicate_identity: '裸映射' }, 'duplicate_identity'),
   noRendererCopy: saveFailureText({}, 'save_model: [refusal:future_code] raw detail'),
@@ -868,13 +871,16 @@ this.result = {
   assert.equal(result.classified, '已存在副本', 'a classified refusal must render the localized copy verbatim');
   assert.equal(result.unknownCode, 'wrapped:save_model: raw detail', 'an unknown code must strip the token and keep the generic renderer (the command prefix stays, as today)');
   assert.equal(result.plainError, 'wrapped:boom', 'a plain Error must keep the generic renderer with its message');
-  assert.equal(result.emptyError, 'wrapped:', 'an Error with an empty message must degrade to the empty detail, not the literal "Error"');
+  assert.equal(result.emptyError, 'wrapped:floored', 'an Error with an empty message must FLOOR to the generic unknown-failure copy under the banner wrapper too — the pre-stringifying setters turn an Error(\'\') into the empty string, and rendering "Save failed: " with a dangling colon or the literal "Error" is the exact degradation the floor exists to prevent (round-5 review)');
+  assert.equal(result.whitespaceText, 'wrapped:floored', 'a whitespace-only detail must floor the same way under the banner wrapper (a blank suffix is not a readable fallback)');
   assert.equal(result.nonError, 'wrapped:plain string failure', 'a thrown string must render through the generic renderer');
   assert.equal(result.bodyTwin, '已存在副本', 'the body-only twin must localize a classified refusal');
   assert.equal(result.unknownCodeBody, 'save_model: raw detail', 'the body-only twin must strip an unknown token');
   assert.equal(result.nullBody, 'floored', 'a rejection carrying null must floor to the generic unknown-failure copy — the localized partial template renders the reason after a trailing colon, so an empty body would show a dangling colon (round-4-4 review)');
   assert.equal(result.emptyBody, 'floored', "an Error('') must floor the same way instead of rendering an empty detail under the generic wrapper");
+  assert.equal(result.whitespaceBody, 'floored', 'a whitespace-only body must floor instead of rendering a blank reason in the batch join');
   assert.equal(result.prototypeCode, null, 'a prototype key like constructor must not resolve as refusal copy');
+  assert.equal(result.functionValueCode, null, 'a function-valued dictionary entry must not resolve as refusal copy — the same typeof guard the shared lookup copies carry (round-5 review drift fix)');
   assert.equal(result.containerShape, '容器形状', 'refusalCopyFor takes the uiSettingsDetail CONTAINER (it reads .modelSaveRefusals off its argument)');
   assert.equal(result.mapShape, null, 'passing the bare modelSaveRefusals map resolves nothing — the composer regression this pins (round-37)');
   assert.equal(result.noRendererCopy, 'save_model: raw detail', 'a copy object without the generic renderer must fall through to the raw detail instead of throwing — the defensive typeof branch in saveFailureText (round-38 review)');
