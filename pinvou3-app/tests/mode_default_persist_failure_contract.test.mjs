@@ -1037,3 +1037,87 @@ test('tauri: New Chat 替代草稿自有暂存——旧写最后提交时暂存�
     /revalidateDraftStage\(\);/.test(tauri),
     'tauri interaction: 非 owner 草稿已有暂存必须在权威落镜时重新校验');
 }
+
+// ── zhuowp 16:53Z P2 #1 / JensenChen28 16:23Z P2：迟到回包的「无竞争」必须
+// 看整个生命周期，而不是回退时刻的 in-flight 计数。旧写与最新写重叠：旧写
+// 最后提交并由成功对账刷新了展示后，延迟的最新写回包（其快照早于旧写提交）
+// 对账读失败不得覆盖已确认的新值。变异判别：去掉 lifetime-overlap 门 →
+// 回退时刻只剩最新写（in-flight=1）、epoch/收据都匹配 → 镜像被旧快照覆盖回
+// auto → 双桥用例红。
+for (const [label, boot] of [
+  ['tauri', (responder) => { const rt = loadTauriInteraction(responder); return { rt, state: () => rt.state, run: (t) => rt.api.setDraftMode(t), read: () => rt.state.modeDefaults.work, mode: () => rt.state.modeState.mode }; }],
+  ['web', (responder) => { const rt = bootWebBridge(responder); return { rt, state: () => rt.view(), run: (t) => rt.flat.setDraftMode(t), read: () => rt.view().modeDefaults.work, mode: () => rt.view().modeState.mode }; }],
+]) {
+  test(`${label}: 重叠旧写最后提交并由对账确认后，迟到回包读失败不得回退`, async () => {
+    const pendingSets = [];
+    const pendingGets = [];
+    let failGets = false;
+    const tick = () => new Promise(resolve => { setTimeout(resolve, 0); });
+    const h = boot((name) => {
+      if (name === 'set_mode_default') return new Promise(resolve => { pendingSets.push(resolve); });
+      if (name === 'get_mode_defaults') {
+        if (failGets) return Promise.reject(new Error('read timed out'));
+        return new Promise(resolve => { pendingGets.push(resolve); });
+      }
+      return Promise.resolve(label === 'tauri' ? { mode: 'yolo', multi_agent: false } : null);
+    });
+    const first = h.run('plan');
+    await tick();
+    const second = h.run('auto');
+    await tick();
+    assert.equal(pendingSets.length, 2, 'precondition: 两次保存重叠在途');
+    // 旧写（先发起）最后提交，其回包先到：epoch 过期臂走权威对账，存储终值 plan。
+    pendingSets[0]({ work: 'plan', code: null });
+    await tick();
+    assert.equal(pendingGets.length, 1, 'precondition: 旧写对账读在途');
+    pendingGets[0]({ work: 'plan', code: null });
+    await first;
+    assert.equal(h.read(), 'plan', 'precondition: 旧写最后提交经对账确认 plan');
+    assert.equal(h.mode(), 'plan', 'precondition: 展示已确认 plan');
+    // 最新写（后发起）的回包延迟到达，携带它较早提交时的快照 auto；其读失败。
+    failGets = true;
+    pendingSets[1]({ work: 'auto', code: null });
+    await second;
+    assert.equal(h.read(), 'plan', '重叠写回包不是可确认终值：不得覆盖已确认的 plan');
+    assert.equal(h.mode(), 'plan', '展示必须保持已对账确认的 plan');
+  });
+
+  test(`${label}: 被新读取代的失败读重试不得丢弃新写的成功权威读`, async () => {
+    const pendingSets = [];
+    const pendingGets = [];
+    const tick = () => new Promise(resolve => { setTimeout(resolve, 0); });
+    const h = boot((name) => {
+      if (name === 'set_mode_default') return new Promise(resolve => { pendingSets.push(resolve); });
+      if (name === 'get_mode_defaults') {
+        return new Promise((resolve, reject) => { pendingGets.push({ resolve, reject }); });
+      }
+      return Promise.resolve(label === 'tauri' ? { mode: 'yolo', multi_agent: false } : null);
+    });
+    const first = h.run('plan');
+    await tick();
+    assert.equal(pendingSets.length, 1, 'precondition: 首次保存在途');
+    pendingSets[0]({ work: 'plan', code: null });
+    await tick();
+    assert.equal(pendingGets.length, 1, 'precondition: 首次对账读在途');
+    const second = h.run('plan');
+    await tick();
+    assert.equal(pendingSets.length, 2, 'precondition: 第二次保存在途');
+    pendingSets[1]({ work: 'plan', code: null });
+    await tick();
+    assert.equal(pendingGets.length, 2, 'precondition: 第二次对账读已接管');
+    // 第一次读在第二次读接管之后失败。
+    pendingGets[0].reject(new Error('read timed out'));
+    await tick();
+    // 第二次读仍持有所有权：其成功结果不得被旧读的重试作废。
+    assert.equal(pendingGets.length, 2, '被取代的失败读不得再发起重试抢占序列');
+    pendingGets[1].resolve({ work: 'plan', code: null });
+    await Promise.allSettled([first, second]);
+    await tick();
+    assert.equal(h.read(), 'plan', '第二次成功保存的权威读必须落镜（不得滞留旧 yolo）');
+    assert.equal(h.mode(), 'plan', '展示必须收敛到新保存值 plan');
+    // 清理任何仍被旧实现发起的重试读，避免悬挂 promise。
+    for (const pending of pendingGets.slice(2)) pending.resolve({ work: 'plan', code: null });
+    await tick();
+    await Promise.allSettled([first, second]);
+  });
+}

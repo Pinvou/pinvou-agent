@@ -5603,6 +5603,10 @@ async function refreshSuperPerm() { return pinvouSharedweb().refreshSuperPerm();
   // may back an uncontested confirmation only when no other write can still
   // commit after it (zhuowp 6349551222 P2 #1).
   let modeDefaultsWriteInFlight = 0;
+  // Lifetime-overlap epoch for the uncontested response fallback (zhuowp
+  // 16:53Z P2 #1, JensenChen28 16:23Z P2): a write that ever overlapped
+  // another save cannot prove its snapshot is the last commit.
+  let modeDefaultsWriteOverlapSeq = 0;
   let modeDefaultsEpoch = 0;
   async function refreshModeDefaults() {
     const epochAtRead = ++modeDefaultsEpoch;
@@ -5661,6 +5665,13 @@ function setModeLane(lane) { return pinvouSharedweb().setModeLane(lane); }
         if (!state.activeSessionId) state.modeState = currentDraftModeState();
         return true;
       } catch {
+        // A newer write or newer reconciliation read owns the loop now:
+        // retrying would bump the sequence and discard that read's valid
+        // authoritative result (zhuowp 16:53Z P2 #2).
+        if (reconcileSeqAtRead !== modeDefaultsReconcileSeq ||
+            epochAtReconcile !== modeDefaultsEpoch) {
+          return false;
+        }
         if (attempt < 2) continue; // transient read failure: retry before giving up
         return false; /* keep the current mirror; a later refresh reconciles */
       }
@@ -5668,13 +5679,27 @@ function setModeLane(lane) { return pinvouSharedweb().setModeLane(lane); }
     return false;
   }
 
-  function bookUncontestedResponse(savedDefaults, epochAtWrite, receiptsAfterResponse) {
+  function beginModeDefaultsWrite() {
+    const overlappedAtIssue = modeDefaultsWriteInFlight > 0;
+    if (overlappedAtIssue) modeDefaultsWriteOverlapSeq += 1;
+    const overlapAtIssue = modeDefaultsWriteOverlapSeq;
+    modeDefaultsWriteInFlight += 1;
+    return { overlappedAtIssue, overlapAtIssue };
+  }
+
+  function bookUncontestedResponse(savedDefaults, epochAtWrite, receiptsAfterResponse, overlappedAtIssue, overlapAtIssue) {
     // Safe confirmation for an uncontested save (zhuowp 6349551222 P2 #1):
     // the follow-up authoritative read failed after a settled successful
     // write, and no other write can still commit after this one — no newer
-    // click, no other write in flight, no receipt landed during the read.
+    // click, no receipt landed during the read, and no lifetime overlap with
+    // another write (a competitor that already finished before this response
+    // settled may have committed LAST and refreshed the mirror with the newer
+    // value this stale response snapshot would overwrite; zhuowp 16:53Z P2
+    // #1, JensenChen28 16:23Z P2).
     if (!savedDefaults || typeof savedDefaults !== "object" ||
         epochAtWrite !== modeDefaultsEpoch ||
+        overlappedAtIssue ||
+        overlapAtIssue !== modeDefaultsWriteOverlapSeq ||
         modeDefaultsWriteInFlight !== 1 ||
         modeDefaultsReceiptsLanded !== receiptsAfterResponse) {
       return;
@@ -5692,7 +5717,7 @@ function setModeLane(lane) { return pinvouSharedweb().setModeLane(lane); }
     modeDefaultsEpoch += 1;
     const lane = state.modeLane === "code" ? "code" : "work";
     const epochAtWrite = modeDefaultsEpoch;
-    modeDefaultsWriteInFlight += 1;
+    const writeOverlap = beginModeDefaultsWrite();
     try {
       let savedDefaults;
       try {
@@ -5722,7 +5747,7 @@ function setModeLane(lane) { return pinvouSharedweb().setModeLane(lane); }
       const receiptsAfterResponse = modeDefaultsReceiptsLanded;
       const booked = await reconcileModeDefaultsFromStorage();
       if (!booked) {
-        bookUncontestedResponse(savedDefaults, epochAtWrite, receiptsAfterResponse);
+        bookUncontestedResponse(savedDefaults, epochAtWrite, receiptsAfterResponse, writeOverlap.overlappedAtIssue, writeOverlap.overlapAtIssue);
       }
     } finally {
       modeDefaultsWriteInFlight -= 1;

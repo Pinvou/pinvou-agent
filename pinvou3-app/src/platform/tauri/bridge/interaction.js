@@ -135,6 +135,12 @@ async function toggleSuperPerm() { return pinvouSharedtauriInteraction().toggleS
   // processing tail): a successful response may be used as an uncontested
   // confirmation only when no other write can still commit after it.
   let modeDefaultsWriteInFlight = 0;
+  // Lifetime-overlap epoch for the uncontested response fallback: a write
+  // that ever overlapped another save cannot prove its response snapshot is
+  // the last commit (the competitor may have committed after it and already
+  // refreshed the hub before this response settled) — zhuowp 16:53Z P2 #1,
+  // JensenChen28 16:23Z P2.
+  let modeDefaultsWriteOverlapSeq = 0;
   async function refreshModeDefaults() {
     const epochAtRead = ++modeDefaultsEpoch;
     try {
@@ -202,14 +208,28 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
     revalidateDraftStage();
   }
 
-  function bookUncontestedResponse(savedDefaults, epochAtWrite, receiptsAfterResponse, boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite) {
+  function beginModeDefaultsWrite() {
+    const overlappedAtIssue = modeDefaultsWriteInFlight > 0;
+    if (overlappedAtIssue) modeDefaultsWriteOverlapSeq += 1;
+    const overlapAtIssue = modeDefaultsWriteOverlapSeq;
+    modeDefaultsWriteInFlight += 1;
+    return { overlappedAtIssue, overlapAtIssue };
+  }
+
+  function bookUncontestedResponse(savedDefaults, epochAtWrite, receiptsAfterResponse, overlappedAtIssue, overlapAtIssue, boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite) {
     // Safe confirmation for an uncontested save (zhuowp 6349551222 P2 #1):
     // when the follow-up authoritative read fails (transient timeout after a
     // settled successful write), the write's own response is a sound final
     // value only if no other write can still commit after it — no newer
-    // click, no other write in flight, and no receipt landed during the read.
+    // click, no receipt landed during the read, and no lifetime overlap with
+    // another write (a competitor that already finished before this response
+    // settled may have committed LAST and refreshed the hub with the newer
+    // value this stale response snapshot would overwrite; zhuowp 16:53Z P2
+    // #1, JensenChen28 16:23Z P2).
     if (!savedDefaults || typeof savedDefaults !== "object" ||
         epochAtWrite !== modeDefaultsEpoch ||
+        overlappedAtIssue ||
+        overlapAtIssue !== modeDefaultsWriteOverlapSeq ||
         modeDefaultsWriteInFlight !== 1 ||
         modeDefaultsReceiptsLanded !== receiptsAfterResponse) {
       return;
@@ -245,6 +265,14 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
         bookConfirmedDefaults(defaults, boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite);
         return true;
       } catch {
+        // A newer write or a newer reconciliation read took ownership while
+        // this read was outstanding: retrying would bump the sequence and
+        // discard the newer owner's valid authoritative result (zhuowp
+        // 16:53Z P2 #2).
+        if (reconcileSeqAtRead !== modeDefaultsReconcileSeq ||
+            epochAtReconcile !== modeDefaultsEpoch) {
+          return false;
+        }
         if (attempt < 2) continue; // transient read failure: retry before giving up
         return false; /* keep the current mirror; a later refresh reconciles */
       }
@@ -276,7 +304,7 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
     // Bound drafts always write the code lane; unbound drafts follow the
     // current lane (two lanes, work/code; design was merged into work, #428).
     const lane = boundDraft || state.modeLane === "code" ? "code" : "work";
-    modeDefaultsWriteInFlight += 1;
+    const writeOverlap = beginModeDefaultsWrite();
     try {
       // The response payload is booked from storage, not from itself
       // (read-authority, below) — the saved copy only backs the uncontested
@@ -303,7 +331,7 @@ function setModeLane(lane) { return pinvouSharedtauriInteraction().setModeLane(l
         }
         const booked = await reconcileModeDefaultsFromStorage(boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite);
         if (!booked) {
-          bookUncontestedResponse(savedDefaults, epochAtWrite, receiptsAfterResponse, boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite);
+          bookUncontestedResponse(savedDefaults, epochAtWrite, receiptsAfterResponse, writeOverlap.overlappedAtIssue, writeOverlap.overlapAtIssue, boundDraft, draftEpochAtWrite, draftWorkspaceAtWrite);
         }
       } else {
         // THIS write committed while a newer click was still outstanding —
