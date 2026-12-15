@@ -1638,7 +1638,7 @@ test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => 
   // two rows, one runtime route. The strips now interleave to a fixpoint
   // (mirroring the Rust predicate); every composition folds, and the
   // boundary cells (tenant path, non-default port) stay distinct.
-  for (const url of ['https://api.deepseek.com/v1/beta', 'https://api.deepseek.com/beta/v1', 'https://api.deepseek.com:443/beta/v1']) {
+  for (const url of ['https://api.deepseek.com/v1/beta', 'https://api.deepseek.com/beta/v1', 'https://api.deepseek.com:443/beta/v1', 'https://api.deepseek.com/beta///v1']) {
     assert.equal(
       keysHit(modelDuplicationKeys('deepseek-chat', url, '', 'deepseek'), saved),
       true,

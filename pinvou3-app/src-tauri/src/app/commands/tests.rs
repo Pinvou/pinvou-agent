@@ -3163,7 +3163,7 @@ fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
 }
 
 #[test]
-fn official_deepseek_spellings_refuse_a_keyless_occupied_add() {
+fn official_deepseek_endpoint_refuses_a_keyless_occupied_add() {
     crate::platform::test_support::with_temp_home("save-official-deepseek-converge", || {
         seed_model_deletion_prefs(&[model_deletion_test_model("m-chat", true)]);
         // The official DeepSeek endpoint dispatches Chat Completions no

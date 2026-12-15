@@ -1793,6 +1793,10 @@ test('reasoningProviderForModel folds official deepseek spellings like the backe
     // to the origin, dropping deepseek tiers for those spellings.
     'https://api.deepseek.com/v1//beta',
     'https://api.deepseek.com:443//beta/v1',
+    // Round-8 (review P3): the run BETWEEN the two suffixes — the strip of
+    // one exposes a fresh run ahead of the other, the other direction of
+    // the same in-loop re-trim.
+    'https://api.deepseek.com/beta///v1',
   ]) {
     assert.equal(
       reasoningProviderForModel({ base_url: url, preset: 'openai_compatible' }),

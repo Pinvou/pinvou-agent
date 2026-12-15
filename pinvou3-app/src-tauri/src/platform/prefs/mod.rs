@@ -4076,6 +4076,19 @@ mod tests {
             prefs.upsert_model(deepseek_443_beta_v1).is_err(),
             ":443 composes with the alternating /beta/v1 fold — one official endpoint"
         );
+        // Round-8: the deepseek-face `:8443` boundary (its OpenAI-face twin
+        // `openai-8443` above was the only non-default-port leg until now) —
+        // a wrong fix that strips :8443 on this face too would conflict with
+        // the persisted bare origin and turn this Ok red.
+        let mut deepseek_other_port = saved_record(
+            "deepseek-8443",
+            "deepseek-chat",
+            "https://api.deepseek.com:8443/beta/v1",
+        );
+        deepseek_other_port.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(deepseek_other_port)
+            .expect("a non-default port keeps its distinct identity on the deepseek face too");
     }
 
     /// Review follow-up: the official-host collapse must fold the CASE variants
@@ -4464,6 +4477,19 @@ mod tests {
             let dir = path.parent().unwrap().to_path_buf();
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(&path, "{ definitely not json").unwrap();
+            // Round-8: pin the SOURCE mode looser than the assert below
+            // requires — the quarantine tightens the source to 0o600 before
+            // the rename (round-13), but under a `0o077` umask a bare write
+            // would already be 0o600 and the owner-only assert would pass
+            // vacuously anyway. 0o644 makes the tightening observable: a
+            // revert of the pre-rename chmod leaves the moved copy at 0o644
+            // and turns the assert red.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                    .expect("set the corrupt fixture's source mode");
+            }
 
             // Boot-shaped read: the plain load takes the bounded try-lock arm
             // (settings_lock_held = false) and must move the file aside.

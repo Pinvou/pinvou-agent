@@ -12496,7 +12496,7 @@ mod tests {
     /// this contract test turns any drift into a conscious decision.
     #[test]
     fn prefs_legacy_local_route_snapshot_matches_bridge_predicate() {
-        for url in [
+        const URLS: &[&str] = &[
             "http://127.0.0.1:8000/v1",
             "http://localhost:11434",
             "http://localhost.:11434/v1",
@@ -12543,7 +12543,30 @@ mod tests {
             "https://api.deepseek.com:443/beta/v1",
             "not a url",
             "",
-        ] {
+        ];
+        // Round-8: every DRIFTED entry must stay a member of this list — an
+        // entry dropped from it would die silently (its frozen-false/live-true
+        // asserts below would simply stop running). The list itself:
+        const DRIFTED: &[&str] = &[
+            "https://api.deepseek.com:443",
+            "https://api.deepseek.com/V1",
+            "https://api.deepseek.com/BETA",
+            "https://api.deepseek.com:443/v1",
+            "https://api.deepseek.com:443/beta",
+            "https://api.deepseek.com:443/",
+            // Round-8: the fixpoint strips (round-7 REQUIRED-1) — the
+            // frozen single-pass snapshot answers false for every
+            // alternating composition, the live predicate folds them.
+            "https://api.deepseek.com/beta/v1",
+            "https://api.deepseek.com:443/beta/v1",
+        ];
+        for drifted in DRIFTED {
+            assert!(
+                URLS.contains(drifted),
+                "a DRIFTED entry missing from the URL list is no longer exercised: {drifted}"
+            );
+        }
+        for url in URLS {
             assert_eq!(
                 crate::platform::prefs::legacy_local_route_base_url(url),
                 base_url_uses_local_or_private(url),
@@ -12557,20 +12580,8 @@ mod tests {
             // they were not the official endpoint then); the one-time
             // machine-written-thinking-off migration must reproduce what
             // the OLD build decided, not today's routing. Both sides stay
-            // individually pinned.
-            const DRIFTED: &[&str] = &[
-                "https://api.deepseek.com:443",
-                "https://api.deepseek.com/V1",
-                "https://api.deepseek.com/BETA",
-                "https://api.deepseek.com:443/v1",
-                "https://api.deepseek.com:443/beta",
-                "https://api.deepseek.com:443/",
-                // Round-8: the fixpoint strips (round-7 REQUIRED-1) — the
-                // frozen single-pass snapshot answers false for every
-                // alternating composition, the live predicate folds them.
-                "https://api.deepseek.com/beta/v1",
-                "https://api.deepseek.com:443/beta/v1",
-            ];
+            // individually pinned. (DRIFTED is hoisted above the loop,
+            // round-8, so the subset guard can see the const.)
             if DRIFTED.contains(&url) {
                 assert!(
                     !crate::platform::prefs::legacy_official_deepseek_base_url(url),

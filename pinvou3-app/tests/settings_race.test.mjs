@@ -218,7 +218,18 @@ function extractMirrorEffectBody() {
   const start = settingsViewSource.lastIndexOf(open, anchor);
   const end = settingsViewSource.indexOf('\n      });\n', anchor);
   assert.ok(start > 0 && end > start, 'the mirror effect body must stay extractable');
-  return settingsViewSource.slice(start + open.length, end);
+  const body = settingsViewSource.slice(start + open.length, end);
+  // Round-8 hardening: `lastIndexOf` picks whatever `useEffect(() => {`
+  // sits closest above the anchor, so an inserted earlier effect between
+  // the true open and the anchor would be sliced instead — the fragment
+  // then carries an unbalanced `}` and dies as a raw vm SyntaxError. The
+  // containment asserts localize that failure to THIS extraction instead
+  // of a confusing parser error (and can never pass vacuously: the anchor
+  // line itself is required to sit inside the sliced body).
+  assert.ok(body.includes('inFlightModelCreates.listed = listed;'), 'the extracted body must contain its own anchor line');
+  assert.ok(body.includes('const failed ='), 'the extracted body must be the mirror effect (reads the failed flag), not an earlier effect');
+  assert.ok(body.includes('const evidenceModels ='), 'the extracted body must be the round-37 mirror effect (walks the evidence list), not an earlier effect');
+  return body;
 }
 
 test('mirror effect: a floor-less booking survives a pass pairing a pre-write list with post-write evidence (round-37)', () => {
@@ -260,6 +271,50 @@ this.result = {
   assert.equal(result.stalePairing.survived, true, 'a pre-write list paired with post-write evidence must NOT retire the booking (the absence belongs to the older read)');
   assert.equal(result.stalePairing.retiredBumps, 0, 'the stale pairing must not even flush a retirement re-render');
   assert.equal(result.freshPairing.survived, false, 'positive control: a post-write paired read that lacks the identity still retires it');
+});
+
+test('mirror effect: the walk reads the paired evidence list, not the lagging props (round-8)', () => {
+  // Round-8 behavioral twin (the list-source revert was previously pinned
+  // only by the smoke source regex at settings_ui_smoke.js): the props lag
+  // the publication by up to one commit, so the published read can already
+  // CONTAIN a just-committed identity while `userModels` still lacks it.
+  // The observable is what the pass PUBLISHES into the module mirrors:
+  // shipped, `listed`/`listedGenuine` describe the paired evidence read
+  // (the identity present); the revert (walk the props under the captured
+  // seq) publishes a mirror built from the STALE props — the identity
+  // vanishes from the live mirror and a later false-absence pass can
+  // retire a booking for a record the newest read confirms.
+  const body = extractMirrorEffectBody();
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const effect = new Function(${JSON.stringify(MIRROR_EFFECT_PARAMS.join(','))}, ${JSON.stringify(body)});
+const demoRow = { id: 'demo', model: 'demo', base_url: 'http://127.0.0.1:8000/v1' };
+const keys = modelDuplicationKeys('demo', 'http://127.0.0.1:8000/v1', draftEffectiveRoute('', 'local_vllm', 'demo', 'http://127.0.0.1:8000/v1', ''), 'local_vllm');
+const primary = [...keys][0];
+const registry = makeRegistry();
+registry.committed.add(primary);
+registry.requestSeqByKey.set(primary, 2);
+registry.requestGenByKey.set(primary, 2);
+effect(
+  { modelsListLoadFailed: false },
+  [], // stale props: the publication has not committed into them yet
+  savedModelKeys,
+  savedIdentityPairs,
+  registry,
+  { models: { readPublishedModelsEvidence: () => ({ seq: 5, models: [demoRow], failed: false }) } },
+  () => false,
+  () => {},
+  () => {},
+  // The paired evidence (same read as the walk's list): CONTAINS the identity.
+  { seq: 5, models: [demoRow], failed: false },
+);
+this.result = {
+  listedHasIdentity: registry.listed.has(primary),
+  genuineHasIdentity: registry.listedGenuine.has(primary),
+};
+`);
+  assert.equal(result.listedHasIdentity, true, 'the published raw mirror must describe the PAIRED evidence read (identity present), not the lagging props list');
+  assert.equal(result.genuineHasIdentity, true, 'the published genuine mirror must describe the PAIRED evidence read too — a props-walk revert publishes a stale mirror and red here');
 });
 
 test('mirror effect: a failed evidence read must not walk its empty list as absence (round-4)', () => {
