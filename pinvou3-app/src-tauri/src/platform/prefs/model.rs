@@ -87,14 +87,17 @@ pub(crate) fn canonical_model_id(model: &str, preset: ModelPreset) -> String {
 ///    and must not persist a second row for one served model. Case is
 ///    preserved here because `ollama_canonical_name` preserves it — folding
 ///    case here would fold identities the ADJOINING layers treat as
-///    distinct. (REVIEW round-7 wording, round-8 symbol correction: the
-///    former "an alias the server does not honour" asserted an external
-///    fact this codebase itself does not uniformly rely on — three of the
-///    six usage sites pair the same canonicalizer with
-///    `eq_ignore_ascii_case` against the server's reported ids (`settings`
-///    match ladder, `model_probe` `parse_models_response` /
-///    `native_display_window_adoptable`), so a case-variant pair can both
-///    adopt the same served model's facts.
+///    distinct. (REVIEW round-7 wording, round-8 symbol correction, round-8
+///    count correction: the former "an alias the server does not honour"
+///    asserted an external fact this codebase itself does not uniformly
+///    rely on — of the canonicalizer's usage sites, only
+///    `model_probe::native_display_window_adoptable` pairs the
+///    canonicalizer's OUTPUT with `eq_ignore_ascii_case` against the
+///    server's reported ids; `model_probe::parse_models_response` and the
+///    `settings` match ladder apply `eq_ignore_ascii_case` to the RAW name
+///    and compare the canonical form exactly (the former "three of the six
+///    sites" miscounted), so a case-variant pair can both adopt the same
+///    served model's facts through that one gate.
 ///    That one-served-model-two-rows survivor through the case dimension is
 ///    pinned and deliberate (exact-match-gateway doctrine); state the
 ///    tension instead of asserting the server fact.)
