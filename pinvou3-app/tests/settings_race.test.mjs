@@ -831,8 +831,8 @@ this.result = {
   // inside the formatting and lose the landed count. Under the refusal
   // helpers the same floor rides on saveFailureBody: the parse degrades the
   // rejection to the empty message and the body twin applies the
-  // normalizeSaveError fallback, so the notice keeps the landed count and
-  // still surfaces a readable reason.
+  // normalizeSaveError fallback, so the notice keeps the landed count AND a
+  // readable reason instead of a dangling template colon (round-4-4 review).
   const nullRejection = await result.nullRejection;
   assert.deepEqual([...nullRejection.saves], ['alpha', 'beta', 'gamma', 'delta'], 'a null rejection must not abort the batch either');
   assert.equal(
@@ -1351,6 +1351,7 @@ ${REFUSAL_LOGIC_SRC}
 const copy = {
   imageCapabilitySaveFailed: (m) => 'wrapped:' + m,
   modelSaveRefusals: { duplicate_identity: '已存在副本' },
+  saveModelUnknownError: 'floored',
 };
 this.result = {
   classified: saveFailureText(copy, 'save_model: [refusal:duplicate_identity] model identity already exists'),
@@ -1361,6 +1362,8 @@ this.result = {
   bodyTwin: saveFailureBody(copy, 'save_model: [refusal:duplicate_identity] body text'),
   prototypeCode: refusalCopyFor(copy, 'constructor'),
   unknownCodeBody: saveFailureBody(copy, 'save_model: [refusal:future_code] raw detail'),
+  nullBody: saveFailureBody(copy, null),
+  emptyBody: saveFailureBody(copy, new Error('')),
   containerShape: refusalCopyFor({ modelSaveRefusals: { duplicate_identity: '容器形状' } }, 'duplicate_identity'),
   mapShape: refusalCopyFor({ duplicate_identity: '裸映射' }, 'duplicate_identity'),
   noRendererCopy: saveFailureText({}, 'save_model: [refusal:future_code] raw detail'),
@@ -1373,6 +1376,8 @@ this.result = {
   assert.equal(result.nonError, 'wrapped:plain string failure', 'a thrown string must render through the generic renderer');
   assert.equal(result.bodyTwin, '已存在副本', 'the body-only twin must localize a classified refusal');
   assert.equal(result.unknownCodeBody, 'save_model: raw detail', 'the body-only twin must strip an unknown token');
+  assert.equal(result.nullBody, 'floored', 'a rejection carrying null must floor to the generic unknown-failure copy — the localized partial template renders the reason after a trailing colon, so an empty body would show a dangling colon (round-4-4 review)');
+  assert.equal(result.emptyBody, 'floored', "an Error('') must floor the same way instead of rendering an empty detail under the generic wrapper");
   assert.equal(result.prototypeCode, null, 'a prototype key like constructor must not resolve as refusal copy');
   assert.equal(result.containerShape, '容器形状', 'refusalCopyFor takes the uiSettingsDetail CONTAINER (it reads .modelSaveRefusals off its argument)');
   assert.equal(result.mapShape, null, 'passing the bare modelSaveRefusals map resolves nothing — the composer regression this pins (round-37)');

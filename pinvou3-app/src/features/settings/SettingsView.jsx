@@ -1522,7 +1522,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // generic catch (the landed count would otherwise be lost).
             // Each reason keeps its refusal-class localization (round-37),
             // and the mapping floors to the localized generic reason
-            // null-safely like every sibling catch (round-5).
+            // null-safely like every sibling catch; an empty body floors
+            // inside the helper (round-4-4 review).
             const failures = reloadFailure == null ? rowFailures : [...rowFailures, reloadFailure];
             const reason = [...new Set(failures.map((e) => saveFailureBody(settingsCopy, e)))].join(' · ');
             setEndpointAddResult({
