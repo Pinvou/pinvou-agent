@@ -1897,12 +1897,13 @@ fn delete_after_commit<S: CredentialStore>(
 ///
 /// The credential lanes mirror the GUI's `apply_model_credential`:
 /// - no credential flag  -> `KeepExisting`: `credential_ref`,
-///   `credential_state` and `has_secret` are carried over untouched —
-///   UNLESS the record DECLARES keyless auth (`auth_mode = "none"`), where
-///   the GUI's `apply_model_credential_with_refusal` rule applies and the
-///   declaration wins: the record is marked missing and the live credential
-///   reference is scheduled for the same post-commit delete the explicit
-///   `--clear-api-key` arm uses;
+///   `credential_state` and `has_secret` are carried over untouched. A
+///   metadata edit takes no credential option and no `--yes` confirmation,
+///   so it never removes a stored credential — a record that DECLARES
+///   keyless auth (`auth_mode = "none"`) keeps any residual stored
+///   credential here (reads and probes already treat it credential-free);
+///   cleanup stays on the explicit `--clear-api-key --yes` lane or an
+///   explicit key replacement, which clears the stale declaration;
 /// - `--api-key-env` / `--api-key-stdin` -> `Replace`: `.set()` runs INSIDE
 ///   the transaction closure, so a save failure never leaves a model marked
 ///   configured against a secret that was never written;
@@ -1969,13 +1970,6 @@ fn edit<S: CredentialStore>(
     // receipt below reports (the hook consumes the reference itself).
     let deferred_delete = std::cell::RefCell::new(Option::<CredentialReference>::None);
     let cleared_stored_reference = std::cell::Cell::new(false);
-    // Whether the KEYLESS DECLARATION drove the credential removal: the
-    // record declares keyless auth and the client supplied no explicit
-    // replacement, so the GUI's `apply_model_credential_with_refusal` rule
-    // applies (the declaration wins). The receipt below must say the
-    // credential was cleared, not "unchanged" — the KeepExisting path
-    // reports "unchanged" for an edit that touched no credential.
-    let keyless_declared = std::cell::Cell::new(false);
     // What the closure actually wrote, and what was under that reference
     // before it did. Both are captured INSIDE the transaction rather than
     // read up front: `credential_reference()` prefers the model's stored
@@ -2052,13 +2046,12 @@ fn edit<S: CredentialStore>(
                     // the same precedence the GUI's form applies (its payload
                     // builder drops the typed key under a keyless
                     // declaration, so a typed key there means "not
-                    // keyless"). The KeepExisting arm below is where the
-                    // opposite rule applies: with NO explicit replacement the
-                    // declaration wins, so the declared+configured dual state
-                    // the GUI's `apply_model_credential` intercept exists to
-                    // prevent cannot persist through a CLI edit either
-                    // (`add` hardcodes `auth_mode: None`; a hand-edited
-                    // settings.json can carry the declaration).
+                    // keyless"). The KeepExisting arm below does NOT strip a
+                    // residual credential from a declared-keyless record: an
+                    // ordinary metadata edit takes no credential option or
+                    // `--yes` confirmation, so cleanup stays explicit (the
+                    // GUI intercept still prevents a new save from producing
+                    // the dual state).
                     if updated.declares_keyless_auth() {
                         updated.auth_mode = None;
                     }
@@ -2111,27 +2104,15 @@ fn edit<S: CredentialStore>(
                     updated.mark_missing();
                 }
                 // KeepExisting: the clone already carries the stored credential
-                // bookkeeping, so there is nothing to do — UNLESS the record
-                // DECLARES keyless auth. The GUI's
-                // `apply_model_credential_with_refusal` lets that
-                // declaration win over the client's action: the record is
-                // marked missing and the live credential reference is
-                // scheduled for the SAME post-commit delete the explicit
-                // Delete arm uses, so the declared+configured dual state can
-                // never persist. The CLI adopts the rule; the explicit
-                // replacement above stays the exception, because the GUI's
-                // own form never sends a key together with the declaration
-                // (its payload builder drops the typed key under the
-                // declaration), so a typed key means "not keyless" there too.
-                _ => {
-                    if updated.declares_keyless_auth() {
-                        let reference = updated.credential_ref.clone();
-                        cleared_stored_reference.set(reference.is_some());
-                        *deferred_delete.borrow_mut() = reference;
-                        keyless_declared.set(true);
-                        updated.mark_missing();
-                    }
-                }
+                // bookkeeping, so there is nothing to do. In particular an
+                // ordinary metadata edit on a declared-keyless record must
+                // NOT clear a residual stored credential (round-51 review):
+                // it has no credential option and no `--yes` confirmation,
+                // the explicit `--clear-api-key --yes` lane owns destructive
+                // cleanup, and the read/probe guards already keep a keyless
+                // declaration credential-free. The explicit replacement above
+                // remains the other cleanup path (it clears the declaration).
+                _ => {}
             }
             // The plaintext key never reaches settings.json.
             updated.api_key = String::new();
@@ -2187,21 +2168,14 @@ fn edit<S: CredentialStore>(
         // lock; a failed commit never reaches it, so the secret survives a
         // failed clear (the ordering the unit lane pins).
         || {
-            // The keyless-declaration removal and the explicit
-            // `--clear-api-key` removal both delete the keyring entry after
-            // the commit; the warning names which one ran, so a leftover
-            // entry is not read as "the typed key was cleared".
-            let warning = if keyless_declared.get() {
-                format!(
-                    "model {id} declares keyless auth, but its stored credential could \
-                     not be deleted from the keyring"
-                )
-            } else {
-                format!(
-                    "model {id} api key cleared from settings, but its keyring \
-                     entry could not be deleted"
-                )
-            };
+            // The explicit `--clear-api-key` removal deletes the keyring
+            // entry after the commit; the warning separates removal of the
+            // saved reference from successful keyring cleanup, so a leftover
+            // entry is not read as a clean delete.
+            let warning = format!(
+                "model {id} api key cleared from settings, but its keyring \
+                 entry could not be deleted"
+            );
             delete_after_commit(store, deferred_delete.borrow_mut().take(), &warning);
         },
         // Commit-failure rollback (review P2): runs INSIDE the transaction's
@@ -2247,14 +2221,14 @@ fn edit<S: CredentialStore>(
     let had_stored_reference = cleared_stored_reference.get();
     let credential = if replacement.is_some() {
         "replaced"
-    } else if clear_api_key || keyless_declared.get() {
+    } else if clear_api_key {
         // Round-42 review: mirror `settings search set --clear`'s doctrine —
         // a model with no stored credential reference has nothing to clear,
         // and reporting "cleared" was a success-shaped no-op. `cleared` now
-        // means the stored reference was actually removed. The keyless arm
-        // follows the same rule: the declaration removed a stored
-        // credential, so the receipt says "cleared" — reporting
-        // "unchanged" for a credential that is gone would be a lie.
+        // means the stored reference was actually removed from settings; the
+        // post-commit keyring delete can still fail with its own stderr
+        // warning (leaving an orphaned entry), so the receipt does not claim
+        // successful keyring cleanup.
         if had_stored_reference {
             "cleared"
         } else {
@@ -12733,16 +12707,16 @@ mod tests {
         );
     }
 
-    /// The CLI's `edit` adopts the GUI's keyless rule
-    /// (`apply_model_credential_with_refusal`): a record that DECLARES
-    /// keyless auth (`auth_mode = "none"`) must not keep a stored
-    /// credential. With no explicit replacement the declaration wins — the
-    /// record is marked missing, the live credential reference is deleted
-    /// after the commit, the declaration is KEPT, and the receipt says the
-    /// credential was CLEARED (the KeepExisting path reported "unchanged"
-    /// for a credential that was gone).
+    /// A record that DECLARES keyless auth (`auth_mode = "none"`) with a
+    /// residual stored credential must survive an ordinary metadata edit
+    /// with that credential intact (round-51 review). The edit carries no
+    /// credential option and no `--yes` confirmation, so it must not perform
+    /// destructive cleanup behind the caller's back — the explicit
+    /// `--clear-api-key --yes` lane (and an explicit replacement) own that.
+    /// The declaration itself is kept, and the explicit clear still deletes
+    /// the tracked entry and reports `credential: cleared`.
     #[test]
-    fn edit_of_a_keyless_record_clears_the_stored_credential() {
+    fn edit_of_a_keyless_record_preserves_the_stored_credential_until_explicit_clear() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _home = TempHome::new("edit-keyless-declaration");
         let store = RecordingStore::new();
@@ -12783,8 +12757,8 @@ mod tests {
         })
         .expect("the keyless record is planted");
 
-        // An unrelated field edit, no credential flag: the declaration alone
-        // must drive the credential removal.
+        // An unrelated field edit, no credential flag: nothing may be
+        // deleted, and the receipt must say so.
         let outcome = edit(
             &store,
             EditModel {
@@ -12804,13 +12778,14 @@ mod tests {
         .expect("the edit succeeds");
 
         assert!(
-            outcome.stdout.contains("credential: cleared"),
-            "the receipt must report the cleared credential, not \"unchanged\": {}",
+            outcome.stdout.contains("credential: unchanged"),
+            "the metadata edit must not claim a credential change: {}",
             outcome.stdout
         );
-        assert!(
-            store.entries().is_empty(),
-            "the declared-keyless record's stored credential must be deleted: {:?}",
+        assert_eq!(
+            store.entries(),
+            vec!["sk-stored".to_owned()],
+            "the declared-keyless record's stored credential must be preserved: {:?}",
             store.entries()
         );
         let prefs = UserPrefs::load();
@@ -12822,23 +12797,45 @@ mod tests {
         );
         assert_eq!(
             record.credential_state,
-            CredentialState::Missing,
-            "the record must be marked missing"
+            CredentialState::Configured,
+            "the stored credential bookkeeping must be carried over"
+        );
+        assert_eq!(
+            record.credential_ref,
+            Some(reference.clone()),
+            "the tracked credential reference must be kept"
+        );
+        assert!(record.has_secret);
+
+        // The explicit clear lane still owns cleanup: it deletes the tracked
+        // entry and reports `cleared`.
+        let outcome = edit_credential(&store, id, None, true).expect("the clear succeeds");
+        assert!(
+            outcome.stdout.contains("credential: cleared"),
+            "the explicit clear must report the cleared credential: {}",
+            outcome.stdout
         );
         assert!(
-            record.credential_ref.is_none(),
-            "the stored credential reference must be dropped: {:?}",
-            record.credential_ref
+            store.entries().is_empty(),
+            "the explicit clear must delete the tracked credential: {:?}",
+            store.entries()
         );
+        let prefs = UserPrefs::load();
+        let record = prefs
+            .model_by_id(id)
+            .expect("the record survives the clear");
+        assert_eq!(record.auth_mode.as_deref(), Some("none"));
+        assert_eq!(record.credential_state, CredentialState::Missing);
+        assert!(record.credential_ref.is_none());
     }
 
-    /// The keyless edit's NO-FALLBACK arm: a record that declares keyless
-    /// auth and has NO stored credential reference must stay a pure
-    /// mark-missing no-op — synthesizing `model:{id}` in this arm would
-    /// fire a spurious keyring delete against a reference this lane never
-    /// wrote (the round-20-M1 spurious-delete class this fixture family
-    /// exists to prevent) and flip the receipt to `cleared`. The receipt
-    /// must say `unchanged` and the store must not be touched at all.
+    /// A record that declares keyless auth and has NO stored credential
+    /// reference must stay a pure no-op on an ordinary metadata edit —
+    /// synthesizing `model:{id}` would fire a spurious keyring delete against
+    /// a reference this lane never wrote (the round-20-M1 spurious-delete
+    /// class this fixture family exists to prevent) and flip the receipt to
+    /// `cleared`. The receipt must say `unchanged` and the store must not be
+    /// touched at all.
     #[test]
     fn edit_of_a_keyless_record_without_a_stored_reference_never_touches_the_keyring() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -12874,8 +12871,8 @@ mod tests {
         .expect("the bare keyless record is planted");
 
         // An unrelated field lane with no credential flag and nothing
-        // stored: the declaration alone must not invent a reference to
-        // delete.
+        // stored: the ordinary edit must stay a no-op and must not invent a
+        // reference to delete.
         let outcome = edit_credential(&store, id, None, false).expect("the edit succeeds");
 
         assert!(
@@ -14792,14 +14789,11 @@ mod tests {
     /// record shape the GUI can never produce). An explicit replacement is
     /// the caller deliberately re-authenticating the endpoint, so the stale
     /// declaration yields (the same explicit-key-outranks-declaration
-    /// precedence the probe lanes document). Round-51 review: a
-    /// keep-existing edit follows the GUI's intercept instead — with NO
-    /// explicit replacement the declaration WINS: the record is marked
-    /// missing and a stored credential is removed post-commit
-    /// (`edit_of_a_keyless_record_clears_the_stored_credential`). This
-    /// test's keep-existing segment still exercises the plain carry-over:
-    /// phase 1's explicit replacement already cleared the declaration, so
-    /// this record no longer declares keyless auth.
+    /// precedence the probe lanes document). Round-51 review: an ordinary
+    /// keep-existing edit preserves any residual stored credential
+    /// (`edit_of_a_keyless_record_preserves_the_stored_credential_until_explicit_clear`);
+    /// this test's keep-existing segment exercises the plain carry-over
+    /// after phase 1's explicit replacement already cleared the declaration.
     #[test]
     fn models_edit_yields_keyless_declaration_to_explicit_key() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -14851,12 +14845,9 @@ mod tests {
         );
 
         // Keep-existing edit (no key flags) on this NO-LONGER-declared
-        // record: the posture is untouched — the keyless arm fires only for
-        // records that still DECLARE `auth_mode: "none"`, so a plain edit
-        // must carry the stored credential over unchanged. (The keyless
-        // declaration's own arm is pinned by
-        // `edit_of_a_keyless_record_clears_the_stored_credential` and its
-        // no-reference sibling.)
+        // record: the posture is untouched and the stored credential is
+        // carried over unchanged. (The declared-keyless preservation and its
+        // no-reference sibling are pinned by the dedicated tests above.)
         let outcome = edit_credential(&store, &id, None, false).expect("keep-existing edit");
         assert!(
             outcome.stdout.contains("credential: unchanged"),
