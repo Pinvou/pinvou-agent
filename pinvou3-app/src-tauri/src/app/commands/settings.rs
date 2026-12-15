@@ -758,15 +758,15 @@ pub(super) fn save_model_inner(
 ) -> Result<String, String> {
     let model_id = model.id.clone();
     // Same ordering contract as `delete_model`: the destructive keyring
-    // delete returned by `apply_model_credential` runs in the post-commit
-    // hook, still inside the prefs-lock critical section — after the prefs
+    // delete returned by `apply_model_credential_with_refusal` runs in the
+    // post-commit hook, still inside the prefs-lock critical section — after the prefs
     // save has committed (a failed delete then only leaves an orphaned
     // credential, the benign direction) and serialized against a concurrent
     // replacement of the same model credential, whose keyring write also
     // runs under the prefs lock.
     let deferred_delete = std::cell::RefCell::new(None);
     // A captured working secret for the commit-failure restore (review P2):
-    // see apply_model_credential's Replace arm.
+    // see apply_model_credential_with_refusal's Replace arm.
     let credential_restore = std::cell::RefCell::new(None);
     // Identity resolution BEFORE credential processing (review P2): the
     // upsert may reconcile a freshly allocated id onto an existing record
