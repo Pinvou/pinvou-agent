@@ -12843,6 +12843,88 @@ mod tests {
         assert!(record.credential_ref.is_none());
     }
 
+    /// Round-51 review (cross-lane): a declared-keyless record carrying a
+    /// legacy plaintext residue AND an already-tracked credential reference
+    /// must keep that reference through the load-time migration, or a later
+    /// explicit clear sees no tracked entry and reports `unchanged` while
+    /// the keyring entry survives. The explicit `--clear-api-key --yes`
+    /// lane here runs after `UserPrefs::load` migrates the residue and must
+    /// still delete the entry and report `cleared`.
+    #[test]
+    fn explicit_clear_removes_tracked_credential_after_keyless_plaintext_migration() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("edit-keyless-migrate-clear");
+        let store = RecordingStore::new();
+        let id = "keyless-migrated";
+        let reference = CredentialReference::for_model(id);
+        store
+            .set(&reference, "sk-tracked-migrated")
+            .expect("seed the tracked credential");
+        UserPrefs::update_transaction(|prefs| {
+            prefs.advanced.saved_models.push(SavedModel {
+                auth_mode: Some("none".to_owned()),
+                id: id.to_owned(),
+                name: "Keyless migrated".to_owned(),
+                alias: None,
+                preset: ModelPreset::OpenaiCompatible,
+                context_window_tokens: None,
+                max_output_tokens: None,
+                reasoning_effort: None,
+                model: "keyless-migrated".to_owned(),
+                base_url: "https://gateway.example.test/v1".to_owned(),
+                provider_kind: None,
+                vendor: None,
+                endpoint_mode: None,
+                image_capability_override: Default::default(),
+                vision_model_id: None,
+                api_key: String::new(),
+                credential_ref: Some(reference.clone()),
+                credential_state: CredentialState::Configured,
+                has_secret: true,
+                credential_action: None,
+                first_run_synthesized: false,
+            });
+            Ok(())
+        })
+        .expect("the tracked keyless record is planted");
+
+        // `SavedModel::api_key` is skip_serializing; inject the legacy
+        // plaintext residue as the on-disk value shape the migration scrubs.
+        let settings = home.join("settings.json");
+        let raw = std::fs::read_to_string(&settings).expect("read settings");
+        let mut document: serde_json::Value = serde_json::from_str(&raw).expect("parse settings");
+        let row = document["advanced"]["saved_models"]
+            .as_array_mut()
+            .expect("saved models array")
+            .iter_mut()
+            .find(|row| row["id"] == id)
+            .expect("planted row");
+        row["api_key"] = serde_json::json!("sk-legacy-residue");
+        std::fs::write(&settings, serde_json::to_string_pretty(&document).unwrap())
+            .expect("write settings with legacy residue");
+
+        // The edit pre-check loads prefs (running the migration), then the
+        // clear transaction must still see the tracked reference.
+        let outcome = edit_credential(&store, id, None, true).expect("the clear succeeds");
+        assert!(
+            outcome.stdout.contains("credential: cleared"),
+            "the explicit clear must report the cleared credential: {}",
+            outcome.stdout
+        );
+        assert!(
+            store.entries().is_empty(),
+            "the tracked keyring entry must be deleted after migration: {:?}",
+            store.entries()
+        );
+        let prefs = UserPrefs::load();
+        let record = prefs
+            .model_by_id(id)
+            .expect("the record survives the clear");
+        assert_eq!(record.auth_mode.as_deref(), Some("none"));
+        assert_eq!(record.credential_state, CredentialState::Missing);
+        assert!(record.credential_ref.is_none());
+    }
+
     /// A record that declares keyless auth and has NO stored credential
     /// reference must stay a pure no-op on an ordinary metadata edit —
     /// synthesizing `model:{id}` would fire a spurious keyring delete against
