@@ -1717,10 +1717,10 @@ fn apply_model_edit(model: &mut SavedModel, changes: &ModelEdit) {
 /// references the previous one, and the caller must be told — the returned
 /// string is the full clause naming the arm (round-6 review: the Absent arm
 /// deletes, it does not restore, so a blanket "restoring the previous
-/// credential" misdescribed it), and both call sites append it to the save
-/// error in the same combined shape the GUI recovery hook and the add arm
-/// use (review round-5: the `let _ =` here was the only rollback lane still
-/// discarding that failure). A failed GUARD read is surfaced too, not
+/// credential" misdescribed it), and all call sites (add/edit/search set)
+/// append it to the save error in the same combined shape the GUI recovery
+/// hook uses (review round-5: the `let _ =` here was the only rollback lane
+/// still discarding that failure). A failed GUARD read is surfaced too, not
 /// silently skipped: the skip leaves the keyring possibly holding the
 /// failed save's secret, and a clean save error would hide that (round-6
 /// review; the GUI's `peer_moved_our_reference` already propagates the same
@@ -1737,6 +1737,13 @@ fn rollback_keyring_write<S: CredentialStore>(
     // was discarded on this arm — a wasted keychain touch, potentially an
     // ad-hoc authorization prompt, on every rollback where `wrote` is
     // None).
+    if matches!(&previous, Some(Err(_))) {
+        // The capture read failed, so no restore/delete can run regardless
+        // of what the guard would say; do not spend an authoritative
+        // keychain read (which may prompt) just to reach the unknown-state
+        // clause.
+        return finish_rollback(store, reference, previous, true);
+    }
     let Some(written_value) = wrote.as_deref() else {
         // REVIEW round-8 (review P3): fail-safe skip, not `false` — with
         // `wrote = None` the guard's precondition ("the keyring still holds
@@ -1791,7 +1798,7 @@ fn finish_rollback<S: CredentialStore>(
         // it back — unless a peer moved the reference meanwhile.
         Some(Ok(Some(old))) if !peer_moved => store.set(reference, old.as_str()).map_err(|e| {
             format!(
-                "restoring the previous credential also failed: {}",
+                "restoring the previous credential failed: {}",
                 e.user_message()
             )
         }),
@@ -1801,7 +1808,7 @@ fn finish_rollback<S: CredentialStore>(
         // destroy the peer's secret).
         Some(Ok(None)) if !peer_moved => store.delete(reference).map_err(|e| {
             format!(
-                "removing the failed save's credential also failed: {}",
+                "removing the failed save's credential failed: {}",
                 e.user_message()
             )
         }),
@@ -1892,13 +1899,13 @@ fn edit<S: CredentialStore>(
     // The id is checked before any secret resolution: `--api-key-stdin`
     // BLOCKS on the pipe, and a mistyped id would consume the pasted key and
     // only then fail — the same pre-check ordering `code providers update`
-    // applies to its unknown-id refusal. An unreadable prefs store defers to
-    // the transaction below, which owns the real error surface for that.
-    // `UserPrefs::load` persists normalization migrations, so this
-    // pre-check can rewrite settings.json before the command fails — the
-    // same disclosed trade-off the `remove` lane carries (idempotent
-    // migrations only; round-40 review names it here too).
-    if UserPrefs::load().model_by_id(&id).is_none() {
+    // applies to its unknown-id refusal. The read-only probe never
+    // quarantines, persists normalization, or touches keyrings; a degraded
+    // store returns None and defers to the transaction below, which owns the
+    // quarantine and the refused-write error surface.
+    if let Some(prefs) = UserPrefs::load_for_validation()
+        && prefs.model_by_id(&id).is_none()
+    {
         return Err(CliError::failed(format!("model not found: {id}")));
     }
     // Resolved before any prefs mutation so a missing environment variable is
@@ -2026,10 +2033,10 @@ fn edit<S: CredentialStore>(
                          refusing to replace it — the saved configuration is left unchanged"
                             .to_string()
                     })?;
-                    *written.borrow_mut() = Some((reference.clone(), previous));
                     store
                         .set(&reference, key)
                         .map_err(|error| format!("credential store unavailable: {error}"))?;
+                    *written.borrow_mut() = Some((reference.clone(), previous));
                     updated.mark_configured(reference);
                 }
                 // Delete: the record is cleared now, the keyring entry in the
@@ -2193,19 +2200,16 @@ fn remove<S: CredentialStore>(
     output: OutputMode,
 ) -> Result<CliOutcome, CliError> {
     require_yes(yes)?;
-    // Structural min-1 classification: load the prefs through the same
-    // `UserPrefs::load` path the transaction uses and reject up front, so
-    // the usage exit code does not depend on string-matching the
-    // transaction error below (which stays as a backstop). A plain load —
-    // not `safe_prefs` — keeps the check free of credential-store refreshes.
-    // Disclosed side effect (same one the `settings set` comment at
-    // `settings_set` documents): `load()` is the persisting variant, so this
-    // read-classified classification can run the (idempotent) migrations and
-    // rewrite settings.json before its verdict. The prefs layer exposes no
-    // read-only load that skips the migrations, only one that skips the
-    // save — so the honest state is this disclosure, not a pretense.
-    let prefs = UserPrefs::load();
-    if prefs.model_by_id(id).is_some() && prefs.advanced.saved_models.len() <= 1 {
+    // Structural min-1 classification: probe the prefs read-only and reject
+    // up front, so the usage exit code does not depend on string-matching the
+    // transaction error below (which stays as a backstop). The probe never
+    // quarantines/persists/touches keyrings; a degraded store returns None
+    // and defers to the transaction, which owns the quarantine and the
+    // documented exit-1 degraded refusal.
+    if let Some(prefs) = UserPrefs::load_for_validation()
+        && prefs.model_by_id(id).is_some()
+        && prefs.advanced.saved_models.len() <= 1
+    {
         return Err(CliError::usage(REMOVE_LAST_MODEL_MESSAGE));
     }
     // The keyring delete runs in the post-commit hook, still inside the
@@ -5488,6 +5492,7 @@ fn search_set<S: CredentialStore>(
     // from "no previous secret": rolling back on unknown state must not
     // delete a key that may still exist and still be referenced by prefs.
     let mut previous_secret = None;
+    let credential_written = std::cell::Cell::new(false);
     let transaction = UserPrefs::update_transaction_with_post_commit(
         |prefs| {
             // Only a caller actually SELECTING a provider switches the active
@@ -5514,6 +5519,7 @@ fn search_set<S: CredentialStore>(
                 store
                     .set(&reference, secret_for_storage(key))
                     .map_err(|error| error.user_message())?;
+                credential_written.set(true);
                 prefs
                     .search
                     .credentials
@@ -5560,7 +5566,8 @@ fn search_set<S: CredentialStore>(
             // that ITSELF fails is appended to the save error, never
             // swallowed (review round-5) — same combined shape as the
             // commit-failure recovery hooks.
-            if let Some(reference) = stored_reference.as_ref()
+            if credential_written.get()
+                && let Some(reference) = stored_reference.as_ref()
                 && let Err(restore_error) = rollback_keyring_write(
                     store,
                     reference,
@@ -12482,6 +12489,183 @@ mod tests {
         );
     }
 
+    /// Corrupt settings must not be consumed by the edit pre-validation:
+    /// `models edit default` must report the documented degraded refusal
+    /// (exit 1) and quarantine the file, not let the pre-check's
+    /// persisting/quarantining load synthesize a default row and then write a
+    /// defaults-based settings.json over it.
+    #[test]
+    fn corrupt_settings_edit_precheck_defers_to_transaction_refusal() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("edit-corrupt-precheck");
+        let settings = home.join("settings.json");
+        let store = RecordingStore::new();
+        let edit_named = |id: &str| {
+            edit(
+                &store,
+                EditModel {
+                    id: id.to_owned(),
+                    changes: Box::new(ModelEdit {
+                        name: Some("Edited".to_owned()),
+                        ..ModelEdit::default()
+                    }),
+                    api_key_env: None,
+                    api_key_stdin: false,
+                    clear_api_key: false,
+                    yes: false,
+                    set_active: false,
+                },
+                OutputMode::Human,
+            )
+        };
+
+        std::fs::write(&settings, "{ bad").unwrap();
+        let error = edit_named("default").expect_err(
+            "a corrupt settings.json must refuse `models edit default` first (not write defaults)",
+        );
+        assert_eq!(error.exit_code(), ExitCode::Failed, "{error}");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "the refusal must be the documented degraded error: {error}"
+        );
+        assert!(!settings.exists(), "the corrupt file is quarantined");
+        let quarantined: Vec<_> = std::fs::read_dir(&*home)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("settings.json.corrupt-"))
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1, "one quarantine copy: {quarantined:?}");
+        assert_eq!(std::fs::read(&quarantined[0]).unwrap(), b"{ bad");
+
+        // A non-default id on a fresh corrupt store is likewise refused
+        // degraded (not "model not found"), and leaves a quarantine copy.
+        std::fs::write(&settings, "{ bad").unwrap();
+        let error = edit_named("missing-id").expect_err("corrupt store refusal");
+        assert_eq!(error.exit_code(), ExitCode::Failed, "{error}");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "non-default id must still surface the degraded refusal: {error}"
+        );
+        assert!(!settings.exists());
+
+        // Retry after quarantine: the file is missing (clean first-run) and
+        // the same edit now applies.
+        let outcome = edit_named("default").expect("retry succeeds after quarantine");
+        assert_eq!(outcome.exit_code, ExitCode::Success);
+        let prefs = UserPrefs::load();
+        assert_eq!(
+            prefs
+                .model_by_id("default")
+                .map(|model| model.name.as_str()),
+            Some("Edited")
+        );
+    }
+
+    /// A BOM-led valid settings file is valid input (Windows editors write
+    /// it); it must be parsed, not quarantined and reset to defaults.
+    #[test]
+    fn bom_settings_edit_preserves_stored_values() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("edit-bom-settings");
+        let settings = home.join("settings.json");
+        let store = RecordingStore::new();
+        std::fs::write(
+            &settings,
+            "\u{feff}{\"theme\":\"liquid-light\",\"language\":\"en\"}",
+        )
+        .unwrap();
+        let outcome = edit(
+            &store,
+            EditModel {
+                id: "default".to_owned(),
+                changes: Box::new(ModelEdit {
+                    name: Some("Edited".to_owned()),
+                    ..ModelEdit::default()
+                }),
+                api_key_env: None,
+                api_key_stdin: false,
+                clear_api_key: false,
+                yes: false,
+                set_active: false,
+            },
+            OutputMode::Human,
+        )
+        .expect("BOM-led valid settings must be editable, not reset");
+        assert_eq!(outcome.exit_code, ExitCode::Success);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(parsed["theme"], "liquid-light");
+        assert_eq!(parsed["language"], "en");
+        let quarantined = std::fs::read_dir(&*home)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt-")
+            });
+        assert!(!quarantined, "a valid BOM-led file must not be quarantined");
+    }
+
+    /// `models remove` must report the degraded refusal (exit 1) rather than
+    /// its min-1 usage error when settings is corrupt.
+    #[test]
+    fn corrupt_settings_remove_defers_to_transaction_refusal() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("remove-corrupt-precheck");
+        let settings = home.join("settings.json");
+        let store = RecordingStore::new();
+        std::fs::write(&settings, "{ bad").unwrap();
+        let error = remove(&store, "default", true, OutputMode::Human)
+            .expect_err("corrupt settings must refuse remove first");
+        assert_eq!(error.exit_code(), ExitCode::Failed, "{error}");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "the refusal must be degraded, not the min-1 usage error: {error}"
+        );
+        assert!(!settings.exists());
+    }
+
+    /// A transaction that aborts before the search-set mutate closure ran
+    /// (degraded settings) must not invoke the rollback guard: no keyring
+    /// read, no false "keyring may still hold the failed save's secret".
+    #[test]
+    fn corrupt_settings_search_set_skips_rollback_guard() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("search-set-corrupt-rollback-skip");
+        let settings = home.join("settings.json");
+        std::fs::write(&settings, "{ bad").unwrap();
+        let _key = TempEnv::set("METASO_API_KEY", "sk-new");
+        let store = RecordingStore::failing_gets();
+        let error = search_set_key(&store, Some("METASO_API_KEY"), false)
+            .expect_err("corrupt settings must abort the search-set transaction");
+        assert_eq!(error.exit_code(), ExitCode::Failed, "{error}");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "the degraded refusal must be reported: {error}"
+        );
+        assert!(
+            !error
+                .to_string()
+                .contains("verifying the failed save's credential"),
+            "nothing was written, so the rollback guard must not run: {error}"
+        );
+        assert!(
+            store
+                .operations()
+                .iter()
+                .all(|op| !op.starts_with("get_authoritative") && !op.starts_with("set:")),
+            "no keyring read/write may run when the closure never ran: {:?}",
+            store.operations()
+        );
+    }
+
     /// The armed peer write must land in the SHARED backend only — the same
     /// contract the GUI double pins
     /// (`armed_peer_write_stays_out_of_the_process_cache`). If the CLI
@@ -12778,9 +12962,9 @@ mod tests {
         let error = result.expect_err("must fail: the settings commit fails");
         assert_eq!(error.exit_code(), ExitCode::Failed);
         assert!(
-            error
-                .to_string()
-                .contains("restoring the previous credential also failed"),
+            error.to_string().contains(
+                "credential recovery failed: removing the failed save's credential failed"
+            ),
             "the in-lock cleanup failure must be REPORTED with the save error (the pre-fix path swallowed it): {error}"
         );
 
@@ -13469,7 +13653,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("removing the failed save's credential also failed"),
+                .contains("removing the failed save's credential failed"),
             "the rollback's failed delete must be REPORTED with the save error and named as a \
              removal (the Absent arm deletes; the pre-fix path swallowed it entirely): {error}"
         );
@@ -13631,7 +13815,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("restoring the previous credential also failed"),
+                .contains("credential recovery failed: restoring the previous credential failed"),
             "the hook's failed restore must reach the combined error (the hook's own clause \
              names the arm): {error}"
         );

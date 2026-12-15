@@ -3169,8 +3169,9 @@ fn official_deepseek_endpoint_refuses_a_keyless_occupied_add() {
         // The official DeepSeek endpoint dispatches Chat Completions no
         // matter what protocol metadata a client record carries, so the
         // identity must converge the same way: a keyless Messages add at
-        // that host folds onto the existing chat record instead of landing
-        // as a second record with a route nothing dispatches.
+        // that host resolves onto the existing chat record and is refused
+        // as an occupied identity instead of landing as a second record
+        // with a route nothing dispatches.
         let model: SavedModel = serde_json::from_value(serde_json::json!({
             "id": "m-messages",
             "name": "Model m-messages",
@@ -3205,7 +3206,7 @@ fn official_deepseek_endpoint_refuses_a_keyless_occupied_add() {
         );
         assert!(
             store.ops().iter().all(|op| !op.starts_with("set:")),
-            "no keyring write may run on the keyless fold lane: {:?}",
+            "no keyring write may run on the keyless occupied-identity refusal: {:?}",
             store.ops()
         );
     });

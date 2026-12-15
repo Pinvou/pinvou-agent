@@ -169,7 +169,7 @@ pub(crate) async fn set_global_shortcut_config(
                 // here on the blocking worker (never the async runtime), and
                 // a rollback failure is logged only — the persist error is
                 // the one worth surfacing.
-                let prefs = crate::platform::prefs::UserPrefs::load();
+                let prefs = crate::platform::prefs::UserPrefs::load_for_validation_or_defaults();
                 // apply_config is infallible in practice — every failure
                 // folds into an Ok outcome — so match the OUTCOME, not Err,
                 // or the only reachable rollback failures (a Conflict when

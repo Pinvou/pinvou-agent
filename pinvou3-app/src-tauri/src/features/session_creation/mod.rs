@@ -344,8 +344,9 @@ fn resolve_creation_model(
 ) -> std::result::Result<(String, Option<String>), String> {
     match model_id.map(str::trim) {
         Some(id) if !id.is_empty() => {
-            let prefs = UserPrefs::load();
-            let Some(saved) = prefs.model_by_id(id) else {
+            let Some(saved) =
+                UserPrefs::load_for_validation().and_then(|prefs| prefs.model_by_id(id).cloned())
+            else {
                 return Err(format!("model_id '{id}' does not match a saved model"));
             };
             Ok((saved.model.clone(), Some(saved.id.clone())))

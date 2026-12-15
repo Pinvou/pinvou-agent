@@ -1017,7 +1017,9 @@ pub async fn set_session_model(
         );
     }
     if let Some(mid) = &model_id {
-        if UserPrefs::load().model_by_id(mid).is_none() {
+        let found =
+            UserPrefs::load_for_validation().is_some_and(|prefs| prefs.model_by_id(mid).is_some());
+        if !found {
             return Err(format!("model not found: {mid}"));
         }
     }
