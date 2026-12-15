@@ -2099,8 +2099,14 @@ fn edit<S: CredentialStore>(
             // fire in production, and the restore silently clobbered a peer
             // process's committed secret (review follow-up).
             let current = store.get_authoritative(&reference).map_err(|error| {
+                // The GUARD read failed, not a restore: say so, and that the
+                // rollback was skipped — the same clause
+                // `rollback_keyring_write` surfaces (round-7 review: this
+                // arm reused the restore wording and misdescribed a skipped
+                // rollback as a failed restore).
                 format!(
-                    "restoring the previous credential failed: {}",
+                    "verifying the failed save's credential also failed ({}); \
+                     the rollback was skipped and the keyring may still hold the failed save's secret",
                     error.user_message()
                 )
             })?;
@@ -13470,6 +13476,69 @@ mod tests {
                 .contains("restoring the previous credential failed"),
             "the hook's failed restore must reach the combined error (the hook's own clause \
              names the arm): {error}"
+        );
+    }
+
+    /// Round-7 review: the edit lane's commit-failure HOOK must surface a
+    /// failed GUARD read as a SKIPPED rollback too — the arm reused the
+    /// restore wording and misdescribed a skipped rollback as a failed
+    /// restore. Staged like the propagation pin, but with
+    /// `failing_guard_reads_after_set`: the seed (set #1) and the
+    /// transaction's own replacement write (set #2) succeed, the commit
+    /// fails at the read-only data dir, and the hook's authoritative guard
+    /// read hits the opened gate — the combined error must say the
+    /// rollback was skipped (not "restoring ... failed") and the keyring
+    /// must still hold the failed save's secret.
+    #[cfg(unix)]
+    #[test]
+    fn edit_commit_failure_guard_read_failure_is_surfaced_not_skipped() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("edit-guard-read-failure-surfaced");
+        let _old = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-old");
+        // The seed's set (#1) and the failing transaction's own write (#2)
+        // must succeed; the hook's guard read then hits the opened gate.
+        let store = RecordingStore::failing_guard_reads_after_set(2);
+
+        let id = add_model(
+            &store,
+            "Rot",
+            "M",
+            "https://api.deepseek.com",
+            Some("MODELS_UNIT_TEST_KEY"),
+        );
+        let _new = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-new");
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+
+        let result = edit_credential(&store, &id, Some("MODELS_UNIT_TEST_KEY"), false);
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            error
+                .to_string()
+                .contains("verifying the failed save's credential also failed"),
+            "the failed guard read must be surfaced as a skipped rollback: {error}"
+        );
+        assert!(
+            error.to_string().contains("the rollback was skipped"),
+            "the message must say the rollback did not run, so the user knows the keyring may \
+             still hold the failed save's secret: {error}"
+        );
+        assert!(
+            !error
+                .to_string()
+                .contains("restoring the previous credential failed"),
+            "the guard arm must not masquerade as a restore failure: {error}"
+        );
+        assert_eq!(
+            store.entries(),
+            vec!["sk-new".to_owned()],
+            "the skipped rollback must leave the failed save's secret in place"
         );
     }
 
