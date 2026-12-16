@@ -872,8 +872,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /grantBatchClosingFloor\(closingSeqBefore\);\s*if \(rowFailures\.length > 0\) \{[\s\S]{0,700}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\) \}\);/,
-  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3), and a per-row refusal must surface a PARTIAL result (landed prefix kept, picker kept open) instead of aborting the batch or reporting full success',
+  /grantBatchClosingFloor\(closingSeqBefore\);\s*if \(rowFailures\.length > 0\) \{[\s\S]{0,900}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\) \}\);/,
+  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3), and a per-row refusal must surface a PARTIAL result (landed prefix kept, picker kept open) instead of aborting the batch or reporting full success. Window 900: the null-safe reason block (comment + const reason) measures 806 chars between the anchors — round-6 review',
 );
 assert.match(
   settingsViewSource,

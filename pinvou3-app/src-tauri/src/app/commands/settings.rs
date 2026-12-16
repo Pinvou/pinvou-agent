@@ -280,11 +280,18 @@ pub(super) enum CredentialRestore {
         /// undoes OUR write.
         written: String,
     },
-    /// Round-36 review (zhuowp P2 / J P2): the reference was verified
-    /// ABSENT before the save wrote it — a failed commit must DELETE the
-    /// newly written entry, or the reported failure still leaves the
-    /// resolved credential working (the prior absence, including the
+    /// Round-36 review (zhuowp P2 / J P2): when the previous-secret read
+    /// RAN (the `old.is_some()` shapes), the reference was verified ABSENT
+    /// before the save wrote it — a failed commit must DELETE the newly
+    /// written entry, or the reported failure still leaves the resolved
+    /// credential working (the prior absence, including the
     /// empty-prior-configuration case, is preserved by the rollback).
+    /// Scope, stated honestly (review round-5): for the `old = None` shapes
+    /// (a fresh id, a stock-row conversion) NO read ran and absence is
+    /// assumed — the peer guard below still deletes only what this save
+    /// wrote, but an orphaned pre-existing secret sitting at the reference
+    /// is overwritten without capture (the same uncaptured-orphan residual
+    /// the CLI add lane carries; tracked in #992).
     Absent {
         reference: CredentialReference,
         /// The value this save wrote under `reference`; the restore only
@@ -679,6 +686,12 @@ pub async fn save_model(
 /// guard could never fire in production — the restore would then silently
 /// clobber a peer process's committed secret. A read error propagates, so
 /// an unverifiable reference is never overwritten.
+///
+/// Residual, the same unclosable sub-window the CLI's
+/// `rollback_keyring_write` doc discloses: the guard read and the restoring
+/// set/delete are two separate per-key acquisitions, so a NON-flock writer
+/// (Keychain Access, a direct codewhale-secrets client) can still commit in
+/// between — the settings flock serializes only app writers (GUI, CLI).
 fn peer_moved_our_reference(
     store: &dyn CredentialStore,
     reference: &CredentialReference,

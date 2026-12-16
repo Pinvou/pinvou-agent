@@ -1764,7 +1764,6 @@ test('OpenAI Responses wire 谓词的前缀集跨语言一致（bridge.rs ↔ mo
   assert.deepStrictEqual(jsPrefixes, rustPrefixes);
 });
 
-console.log(`\nmodel_catalog_grouping: ${pass} passed, ${fail} failed`);
 // Round-3 review REQUIRED-1 receipt: isOfficialDeepseekBaseUrl (the twin
 // reasoningProviderForModel consumes) must fold the same spellings the
 // backend predicate folds — lowercase-first plus the :443 strip — or the
@@ -1794,4 +1793,7 @@ test('reasoningProviderForModel folds official deepseek spellings like the backe
   );
 });
 
+// The summary prints AFTER the last test (review round-5: it used to run
+// before the final pin, undercounting the total).
+console.log(`\nmodel_catalog_grouping: ${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

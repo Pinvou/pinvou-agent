@@ -90,6 +90,14 @@ pub(crate) fn canonical_model_id(model: &str, preset: ModelPreset) -> String {
 ///
 /// Custom/cloud ids outside those two lanes keep exact bytes: exact-match
 /// gateways register `Foo` and `foo` as distinct ids.
+///
+/// The relation is deliberately NOT transitive: at one Ollama endpoint,
+/// `llama3`/local ~ `LLAMA3`/local (lane 2) and `LLAMA3`/local ~
+/// `LLAMA3:latest`/custom (lane 3), while `llama3`/local ≁
+/// `LLAMA3:latest`/custom (lane 3 is endpoint-scoped, lane 2 is
+/// local-only). Admission only ever tests PAIRS, so nothing composes the
+/// arms transitively — but an editor adding a lane must not assume `~` is
+/// an equivalence (the concrete triple is registered in #992).
 pub(crate) fn identity_ids_conflict(
     a_model: &str,
     a_preset: ModelPreset,
@@ -182,7 +190,12 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// same provider wire — `?query` / `#fragment` tails, embedded userinfo,
 /// and leading-zero port spellings (`:0443`, `:011434`; the JS mirror
 /// compares the predicate port numerically, but this key layer strips only
-/// the literal `:443`/`:80`). Closing the family needs a URL-parser-side
+/// the literal `:443`/`:80`). Two more disclosed shapes: the ASCII-only
+/// host case fold keeps `MÜNCHEN`/`münchen` spellings of one punycode host
+/// as two rows in BOTH layers (a Unicode JS `toLowerCase` used to fold them
+/// and refuse a save this contract admits — round-6 review), and the
+/// JS-side WHATWG tab/newline input strip keeps interior-tab authorities on
+/// one key in BOTH layers. Closing the family needs a URL-parser-side
 /// key — a deliberate change tracked in #992, not a fixwave smuggle.
 ///
 /// The fold decision probes the form `effective_route`'s predicates actually

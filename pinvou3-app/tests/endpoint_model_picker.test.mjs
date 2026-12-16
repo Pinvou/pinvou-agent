@@ -39,6 +39,7 @@ vm.runInContext(
   `this.VENDOR_ROUTE_BY_PROVIDER_GROUP = VENDOR_ROUTE_BY_PROVIDER_GROUP;\n` +
   `this.isOllamaEndpoint = isOllamaEndpoint;\n` +
   `this.ollamaCanonicalName = ollamaCanonicalName;\n` +
+  `this.normalizeBaseUrlKey = normalizeBaseUrlKey;\n` +
   `this.ollamaModelKey = ollamaModelKey;\n` +
   `this.identityPair = identityPair;\n` +
   `this.pairConflict = pairConflict;\n`,
@@ -68,6 +69,7 @@ const {
   isOllamaEndpoint,
   ollamaCanonicalName,
   ollamaModelKey,
+  normalizeBaseUrlKey,
   identityPair,
   pairConflict,
 } = ctx;
@@ -1430,7 +1432,45 @@ test('isOllamaEndpoint: only an explicit :11434 matches', () => {
   assert.equal(isOllamaEndpoint('http://:11434'), false, 'an empty host fails url-crate parsing');
   assert.equal(isOllamaEndpoint('http://user@:11434/v1'), false, 'empty host behind a userinfo too');
   assert.equal(isOllamaEndpoint('http://host :11434'), false, 'whitespace fails url-crate parsing');
+  // Round-6 review: the url crate strips ASCII tab/LF/CR from the input
+  // BEFORE parsing (WHATWG input preprocessing), so `is_ollama_endpoint`
+  // answers TRUE for an interior tab/newline spelling — the JS gate used to
+  // answer false (under-blocking: the route folded what the gate kept
+  // apart). A `\s` strip must not widen to the space, which still fails
+  // url-crate parsing in both layers.
+  assert.equal(isOllamaEndpoint('http://localhost:\t11434'), true, 'interior tab is stripped before parsing (url-crate parity)');
+  assert.equal(isOllamaEndpoint('http://localhost:\n11434'), true, 'interior LF is stripped too');
+  assert.equal(isOllamaEndpoint('http://local\thost:11434'), true, 'a tab inside the host strips as well');
   assert.equal(isOllamaEndpoint('http://127.0.0.1:11434'), true, 'positive control stays green');
+});
+
+test('normalizeBaseUrlKey folds host case ASCII-only, like to_ascii_lowercase', () => {
+  // Round-6 review: the Rust key folds scheme+host with
+  // `to_ascii_lowercase`, so a non-ASCII (IDN) host keeps its case in the
+  // identity key in BOTH layers — a Unicode `toLowerCase` folded
+  // `MÜNCHEN`/`münchen` to one key in the JS mirror only and refused a save
+  // the backend contract admits (the residual that non-ASCII spellings of
+  // one punycode host stay two rows is disclosed in `canonical_url_key`).
+  assert.notEqual(
+    normalizeBaseUrlKey('http://MÜNCHEN.example/v1'),
+    normalizeBaseUrlKey('http://münchen.example/v1'),
+    'IDN host case stays distinct in the key, matching to_ascii_lowercase',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('http://MÜNCHEN.example/v1'),
+    'http://mÜnchen.example/v1',
+    'ASCII letters in the host still fold; only non-ASCII bytes pass through (to_ascii_lowercase parity)',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('HTTP://EXAMPLE.COM/v1'),
+    normalizeBaseUrlKey('http://example.com/v1'),
+    'ASCII scheme/host case still folds; the path is preserved (positive control)',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('http://USER:PASS@EXAMPLE.COM/v1'),
+    normalizeBaseUrlKey('http://USER:PASS@example.com/v1'),
+    'userinfo stays case-sensitive while the host folds',
+  );
 });
 
 test('ollamaCanonicalName mirrors the Rust tagless fold and preserves case', () => {

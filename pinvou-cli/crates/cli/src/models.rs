@@ -1485,11 +1485,14 @@ fn add<S: CredentialStore>(
         |prefs| {
             let mut saved = saved;
             require_known_vision_model(prefs, saved.vision_model_id.as_deref())?;
-            // Identity collision: an add with no key that lands on an already
-            // configured identity must not deconfigure it (review P2). Resolve
-            // the identity BEFORE credential processing and, on a hit, inherit
-            // the retained record's credential posture (the KeepExisting
-            // semantics the GUI uses) so upsert updates that record in place.
+            // Occupied-identity collision (review P2): an Add onto an identity
+            // a saved record already owns must NOT replace or deconfigure it.
+            // Resolve the identity BEFORE any credential processing; BOTH
+            // shapes are refusals (round-6 review: the older "inherit the
+            // retained record's KeepExisting posture" prose below described
+            // the removed keyless idempotent contract — both hit-shapes now
+            // refuse, and the check the next block implements is the only
+            // behavior).
             // Normalize the candidate FIRST (review P2 round 5): provider URL
             // migrations (the minimax legacy origin) happen inside upsert, so an
             // un-normalized candidate misses an existing record stored under the
@@ -1614,12 +1617,25 @@ fn add<S: CredentialStore>(
                 // restoring delete — the settings flock serializes only
                 // app writers.
                 let current = store.get_authoritative(&reference).map_err(|error| {
-                    format!("verifying the failed save's credential failed: {error}")
+                    // Same clause shape `rollback_keyring_write` returns
+                    // (round-6 review copy harmonization): the rollback was
+                    // skipped, and the user must know the keyring may still
+                    // hold the failed save's secret.
+                    format!(
+                        "verifying the failed save's credential also failed ({error}); \
+                         the rollback was skipped and the keyring may still hold \
+                         the failed save's secret"
+                    )
                 })?;
                 if current.as_deref() != Some(rollback_written.as_str()) {
                     return Ok(());
                 }
-                store.delete(&reference).map_err(|error| error.to_string())
+                store.delete(&reference).map_err(|error| {
+                    format!(
+                        "removing the failed save's credential also failed: {}",
+                        error.user_message()
+                    )
+                })
             } else {
                 Ok(())
             }
@@ -1708,15 +1724,25 @@ fn apply_model_edit(model: &mut SavedModel, changes: &ModelEdit) {
 /// secret prefs may still reference (a stale orphaned entry is the benign
 /// direction). `previous` being `None` means this call wrote nothing and
 /// there is nothing to roll back. Residual (round-49 review): a peer write
-/// landing between this post-flock re-read and the restoring set/delete is
-/// the last unclosable sub-window without a keyring compare-and-swap.
+/// landing between this re-read and the restoring set/delete is the last
+/// unclosable sub-window without a keyring compare-and-swap — for the
+/// `search set` caller the re-read runs post-flock (any writer can land
+/// there); for the in-transaction callers only writers that ignore the
+/// settings flock can land in it.
 ///
 /// A failed restore is RETURNED, never swallowed: a restore that cannot run
 /// leaves the keyring holding the failed save's secret while prefs
-/// references the previous one, and the caller must be told — both call
-/// sites append the error to the save error in the same combined shape the
-/// GUI recovery hook and the add arm use (review round-5: the `let _ =`
-/// here was the only rollback lane still discarding that failure).
+/// references the previous one, and the caller must be told — the returned
+/// string is the full clause naming the arm (round-6 review: the Absent arm
+/// deletes, it does not restore, so a blanket "restoring the previous
+/// credential" misdescribed it), and both call sites append it to the save
+/// error in the same combined shape the GUI recovery hook and the add arm
+/// use (review round-5: the `let _ =` here was the only rollback lane still
+/// discarding that failure). A failed GUARD read is surfaced too, not
+/// silently skipped: the skip leaves the keyring possibly holding the
+/// failed save's secret, and a clean save error would hide that (round-6
+/// review; the GUI's `peer_moved_our_reference` already propagates the same
+/// condition).
 fn rollback_keyring_write<S: CredentialStore>(
     store: &S,
     reference: &CredentialReference,
@@ -1727,26 +1753,44 @@ fn rollback_keyring_write<S: CredentialStore>(
     // cache was populated by this call's own `set`, so a cached read would
     // always answer `wrote` and the guard would never fire (review
     // follow-up).
-    let peer_moved = match (
-        wrote.as_deref(),
-        store
-            .get_authoritative(reference)
-            .map_err(|e| e.user_message()),
-    ) {
+    let read_result = store
+        .get_authoritative(reference)
+        .map_err(|e| e.user_message());
+    let peer_moved = match (wrote.as_deref(), read_result) {
         (Some(written_value), Ok(current)) => current.as_deref() != Some(written_value),
-        _ => true,
+        // Nothing of ours is in the keyring, so there is nothing to verify
+        // and nothing to roll back; the backend state does not matter.
+        (None, _) => false,
+        // We WROTE a secret and cannot verify the reference's current
+        // value: restoring/deleting blind could clobber a peer's committed
+        // secret, so the keyring is left untouched — but the uncertainty is
+        // surfaced (round-6 review).
+        (Some(_), Err(read_error)) => {
+            return Err(format!(
+                "verifying the failed save's credential also failed ({read_error}); \
+                 the rollback was skipped and the keyring may still hold the failed save's secret"
+            ));
+        }
     };
     match previous {
         // A previous secret existed and the failed write destroyed it: put
         // it back — unless a peer moved the reference meanwhile.
-        Some(Ok(Some(old))) if !peer_moved => store
-            .set(reference, old.as_str())
-            .map_err(|e| e.user_message()),
+        Some(Ok(Some(old))) if !peer_moved => store.set(reference, old.as_str()).map_err(|e| {
+            format!(
+                "restoring the previous credential also failed: {}",
+                e.user_message()
+            )
+        }),
         Some(Ok(Some(_))) => Ok(()),
         // Nothing was there before: remove what was just stored — unless a
         // peer re-pointed/rewrote the reference meanwhile (deleting would
         // destroy the peer's secret).
-        Some(Ok(None)) if !peer_moved => store.delete(reference).map_err(|e| e.user_message()),
+        Some(Ok(None)) if !peer_moved => store.delete(reference).map_err(|e| {
+            format!(
+                "removing the failed save's credential also failed: {}",
+                e.user_message()
+            )
+        }),
         Some(Ok(None)) => Ok(()),
         // Pre-transaction state unknown (keychain read failed): leave it
         // alone rather than delete a secret prefs may still reference.
@@ -2006,9 +2050,10 @@ fn edit<S: CredentialStore>(
                         Some(Ok(previous)),
                     )
                 {
-                    return Err(format!(
-                        "{upsert_error}; restoring the previous credential also failed: {restore_error}"
-                    ));
+                    // The clause names its arm (restore / remove / skipped
+                    // guard); appending it keeps the combined shape the
+                    // other rollback lanes use.
+                    return Err(format!("{upsert_error}; {restore_error}"));
                 }
                 return Err(upsert_error);
             }
@@ -5512,9 +5557,10 @@ fn search_set<S: CredentialStore>(
                     previous_secret.map(|previous| previous.map_err(|_| ())),
                 )
             {
-                return Err(prefs_error(format!(
-                    "{error}; restoring the previous credential also failed: {restore_error}"
-                )));
+                // The clause names its arm (restore / remove / skipped
+                // guard); appending it keeps the combined shape the other
+                // rollback lanes use.
+                return Err(prefs_error(format!("{error}; {restore_error}")));
             }
             return Err(prefs_error(error));
         }
@@ -11175,6 +11221,16 @@ mod tests {
         /// guard cannot pre-arm a reference because the record's id (and
         /// so its credential reference) is generated inside `add`.
         peer_after_any_set: std::sync::Mutex<Option<String>>,
+        /// Count-based failure gates for the rollback pins (round-6
+        /// review): the SEED `add` and the failing transaction's own write
+        /// must SUCCEED (the commit fails later at the read-only data
+        /// dir), and only the ROLLBACK's store op must fail — a plain
+        /// `fail_sets`/`fail_gets` flag trips the seed or the rotation
+        /// write first. The gate opens once `sets_done` has reached the
+        /// configured count.
+        fail_sets_from_set: std::sync::Mutex<Option<usize>>,
+        fail_authoritative_from_set: std::sync::Mutex<Option<usize>>,
+        sets_done: std::sync::Mutex<usize>,
     }
 
     impl RecordingStore {
@@ -11189,6 +11245,9 @@ mod tests {
                 keyring_unreachable: false,
                 peer_after_set: std::sync::Mutex::new(None),
                 peer_after_any_set: std::sync::Mutex::new(None),
+                fail_sets_from_set: std::sync::Mutex::new(None),
+                fail_authoritative_from_set: std::sync::Mutex::new(None),
+                sets_done: std::sync::Mutex::new(0),
             }
         }
 
@@ -11258,6 +11317,30 @@ mod tests {
             }
         }
 
+        /// `set` succeeds for the first `surviving` sets and fails from the
+        /// `surviving + 1`-th on: the seed add and the failing
+        /// transaction's own write succeed, the ROLLBACK's restore set
+        /// fails (round-6 review — the edit lane's restore-arm surfacing
+        /// pin).
+        fn failing_sets_from_set(surviving: usize) -> Self {
+            Self {
+                fail_sets_from_set: std::sync::Mutex::new(Some(surviving + 1)),
+                ..RecordingStore::new()
+            }
+        }
+
+        /// `get_authoritative` succeeds until `sets_done` reaches
+        /// `after_sets`, then fails: the seed add and the capture read
+        /// succeed, the failing transaction's own write succeeds, and the
+        /// ROLLBACK's guard read fails (round-6 review — the skipped-guard
+        /// surfacing pin).
+        fn failing_guard_reads_after_set(after_sets: usize) -> Self {
+            Self {
+                fail_authoritative_from_set: std::sync::Mutex::new(Some(after_sets)),
+                ..RecordingStore::new()
+            }
+        }
+
         /// A store in the state an unreachable OS keyring produces: reads MISS
         /// (the file fallback answers "absent" — the secret itself sits in the
         /// keyring this process cannot reach) while
@@ -11275,6 +11358,16 @@ mod tests {
         fn entries(&self) -> Vec<String> {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.values().cloned().collect()
+        }
+
+        /// Whether the count-based authoritative-read gate has opened (see
+        /// `failing_guard_reads_after_set`).
+        fn authoritative_gate_open(&self) -> bool {
+            let done = *self.sets_done.lock().unwrap_or_else(|p| p.into_inner());
+            self.fail_authoritative_from_set
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|after| done >= after)
         }
 
         fn operations(&self) -> Vec<String> {
@@ -11303,7 +11396,7 @@ mod tests {
                     "get_authoritative:{}/{}",
                     reference.service, reference.account
                 ));
-            if self.fail_gets {
+            if self.fail_gets || self.authoritative_gate_open() {
                 return Err(CredentialError::new("keyring unavailable".to_owned()));
             }
             let key = (reference.service.clone(), reference.account.clone());
@@ -11352,7 +11445,17 @@ mod tests {
         }
 
         fn set(&self, reference: &CredentialReference, value: &str) -> Result<(), CredentialError> {
-            if self.fail_sets {
+            let sets_done = {
+                let mut done = self.sets_done.lock().unwrap_or_else(|p| p.into_inner());
+                *done += 1;
+                *done
+            };
+            let gate_open = self
+                .fail_sets_from_set
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|from| sets_done >= from);
+            if self.fail_sets || gate_open {
                 return Err(CredentialError::new("keyring unavailable".to_owned()));
             }
             self.log
@@ -12022,7 +12125,7 @@ mod tests {
         );
         let error = outcome.expect_err("a keyed add onto an occupied identity must conflict");
         assert!(
-            error.message.contains("already exists"),
+            error.message.contains("already exists (id "),
             "the error must name the conflict: {}",
             error.message
         );
@@ -12291,7 +12394,7 @@ mod tests {
 
         assert_eq!(error.exit_code(), ExitCode::Failed);
         assert!(
-            error.to_string().contains("already exists"),
+            error.to_string().contains("already exists (id "),
             "the refusal must name the occupied identity: {error}"
         );
         let prefs = UserPrefs::load();
@@ -13223,7 +13326,9 @@ mod tests {
     /// one. Staged on the Absent arm: the Metaso reference is verified
     /// absent, the save's write succeeds, the commit fails (read-only data
     /// dir), and the rollback's delete then fails (`failing_deletes`) — the
-    /// combined error must name the restore failure next to the save error.
+    /// combined error must name the failure next to the save error, with
+    /// the arm named (round-6 review: the Absent arm DELETES, so the clause
+    /// must not claim a restore happened).
     #[cfg(unix)]
     #[test]
     fn search_set_rollback_failure_is_surfaced_next_to_the_save_error() {
@@ -13257,8 +13362,114 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("restoring the previous credential also failed"),
-            "the rollback's failed delete must be REPORTED with the save error (the pre-fix path swallowed it): {error}"
+                .contains("removing the failed save's credential also failed"),
+            "the rollback's failed delete must be REPORTED with the save error and named as a \
+             removal (the Absent arm deletes; the pre-fix path swallowed it entirely): {error}"
+        );
+    }
+
+    /// Round-6 review: a failed GUARD read inside `rollback_keyring_write`
+    /// must be surfaced too, not silently skipped. The silent skip
+    /// (`_ => true`) answered a backend read failure with a clean save
+    /// error while the keyring may still hold the failed save's secret —
+    /// the same condition the GUI's `peer_moved_our_reference` propagates
+    /// and the edit lane's commit-failure hook propagates. Staged on the
+    /// `search set` lane (the caller that hands its COMMIT failure to
+    /// `rollback_keyring_write`): the Metaso key is seeded with a first
+    /// set, the second set's commit fails (read-only data dir), and the
+    /// rollback's guard read then fails (`failing_guard_reads_after_set`,
+    /// opening after the 2nd set) — the combined error must say the
+    /// rollback was skipped, and no restore/delete may have touched the
+    /// keyring afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn search_set_rollback_guard_read_failure_is_surfaced_not_skipped() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("search-guard-read-failure");
+        let store = RecordingStore::failing_guard_reads_after_set(2);
+
+        // Phase 1 on a WRITABLE home: seeds settings.json + the lock file
+        // the read-only staging below depends on, and writes the Metaso
+        // secret (set #1).
+        let _first = TempEnv::set("METASO_API_KEY", "sk-m1");
+        search_set_key(&store, Some("METASO_API_KEY"), false)
+            .expect("the seeding search set must succeed");
+
+        // Phase 2 on a read-only home: set #2 lands, the commit fails, and
+        // the rollback's guard read hits the opened gate.
+        let _second = TempEnv::set("METASO_API_KEY", "sk-m2");
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let result = search_set_key(&store, Some("METASO_API_KEY"), false);
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            error
+                .to_string()
+                .contains("verifying the failed save's credential also failed"),
+            "the failed guard read must be surfaced, not silently skipped: {error}"
+        );
+        assert!(
+            error.to_string().contains("the rollback was skipped"),
+            "the message must say the rollback did not run, so the user knows the keyring may \
+             still hold the failed save's secret: {error}"
+        );
+        assert_eq!(
+            store.entries(),
+            vec!["sk-m2".to_owned()],
+            "the skipped rollback must not have restored or deleted anything: the keyring may \
+             still hold the failed save's secret"
+        );
+    }
+
+    /// Round-6 review: the edit lane's commit-failure hook must keep
+    /// PROPAGATING a failed restore (the lane-6 review found this lane's
+    /// two failure surfaces unpinned — reverting the hook's `?` to a
+    /// swallow kept every other pin green). Staged with
+    /// `failing_sets_from_set`: the seed and the transaction's own write
+    /// succeed, the commit fails at the read-only data dir, and the hook's
+    /// restore set fails — its error must reach the combined message the
+    /// prefs recovery wrapper produces.
+    #[cfg(unix)]
+    #[test]
+    fn edit_commit_failure_restore_propagation_is_pinned() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("edit-restore-failure-surfaced");
+        let _old = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-old");
+        // The seed's set and the failing transaction's own write must
+        // succeed; the hook's restore set (the 3rd) fails.
+        let store = RecordingStore::failing_sets_from_set(2);
+
+        let id = add_model(
+            &store,
+            "Rot",
+            "M",
+            "https://api.deepseek.com",
+            Some("MODELS_UNIT_TEST_KEY"),
+        );
+        let _new = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-new");
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+
+        let result = edit_credential(&store, &id, Some("MODELS_UNIT_TEST_KEY"), false);
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            error
+                .to_string()
+                .contains("restoring the previous credential failed"),
+            "the hook's failed restore must reach the combined error (the hook's own clause \
+             names the arm): {error}"
         );
     }
 
