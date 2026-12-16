@@ -80,7 +80,7 @@ function numOr0(x) { return pinvouSharedtauriMonitor().numOr0(x); }
   // toFixed/round and compare exactly. The page clock is driven by
   // MonitorView's local 1s timer and does not depend on any poll-tick marker.
 
-   
+
   async function pollMonitor() { return pinvouSharedtauriMonitor().pollMonitor(); }
 
 function startMonitorPolling() { return pinvouSharedtauriMonitor().startMonitorPolling(); }
