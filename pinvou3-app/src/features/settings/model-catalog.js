@@ -15,6 +15,12 @@ import qwenIcon from '../../brand-icons/qwen.svg';
 import tencentCloudIcon from '../../brand-icons/tencentcloud.svg';
 import xaiIcon from '../../brand-icons/xai.svg';
 
+// ASCII-only case fold, mirroring Rust `to_ascii_lowercase` / `eq_ignore_ascii_case`
+// at the provider-route and reasoning-contract gates below. A Unicode
+// `toLowerCase()` would fold the U+212A KELVIN homoglyph onto ASCII `k`
+// (e.g. `api.Kimi.com` / `Kimi-k3.1-pro`) while Rust keeps it distinct.
+const asciiLowercase = (text) => String(text).replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
+
 // ── 「添加模型」方案:模型快切 chip + 添加/编辑弹窗 ─────────────────
 // 各预设默认 baseUrl/model 模板(与 bridge/prefs.rs 对齐),添加模型时自动填充。
 // openai_compatible 为纯自定义模板,前端刻意不留默认地址/模型;Rust 侧的 OpenAI
@@ -425,11 +431,9 @@ const MODEL_CATALOG = {
       // refreshed 2026-11-06 — the bare kimi.com/code/docs host now 302s
       // to the chat homepage, the docs live at www.kimi.com/code/docs/
       // with content pages under /code/docs/kimi-code/);
-      // registered as an
-      // alias so saved configs classify into this group — note the alias
-      // only classifies; the exact-route K3 effort gate still pins
-      // api.kimi.com/coding/v1, so an overseas-host config gets no K3
-      // tiers until the base learns the new host.
+      // registered as an alias so saved configs classify into this group;
+      // the exact-route K3 effort gate accepts both api.kimi.com and the
+      // overseas api.kimi.ai alias (mirroring CodeWhale's exact route).
       endpointAliases: ['https://api.kimi.com/coding/v1/chat/completions', 'https://api.kimi.ai/coding/v1'],
       // kimi-for-coding is a stable alias whose underlying model rolls: it
       // became K2.8 Preview on 2026-09-11 (www.kimi.com/code/docs/kimi-code/models.html),
@@ -1841,9 +1845,9 @@ function findCloudProviderForModel(model) {
     const urls = [providerBaseUrl(provider), ...(provider.endpointAliases || [])]
       .map(url => {
         const normalized = provider.endpointMode === 'full_chat_completions' ? normalizeEndpointUrl(url) : normalizeOpenAiBaseUrl(url);
-        return normalized.toLowerCase();
+        return asciiLowercase(normalized);
       });
-    const compareBase = (provider.endpointMode === 'full_chat_completions' ? normalizeEndpointUrl(base) : normalizeOpenAiBaseUrl(base)).toLowerCase();
+    const compareBase = asciiLowercase(provider.endpointMode === 'full_chat_completions' ? normalizeEndpointUrl(base) : normalizeOpenAiBaseUrl(base));
     // Custom-kind groups are explicit opt-ins: a saved record only matches the
     // custom group whose preset it actually carries. URL-only matching would
     // re-route a record to a sibling custom group that happens to share the
@@ -2198,8 +2202,10 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 // 先剥该后缀、identity 探针探的也是剥后形状——本函数的消费方吃 raw 表单输入，
 // 故此处必须同样折叠该拼写，REVIEW round-4）、重复的 /beta、/v1 后缀
 // （对应 Rust trim_end_matches 的重复裁剪语义），最后剥掉显式默认端口 :443
-// ——与 Rust 谓词的归一化顺序逐步一致，保证 GUI 推理档位面与后端 dispatch
-// 对同一拼写的判定不分裂。循环形态与 endpoint-model-picker-logic.js 的
+// ——与 Rust 持久化归一化后的形状对齐（谓词本身额外折叠 raw 输入里的
+// `/chat/completions` 后缀，Rust 谓词由调用方预剥；其余步骤一致），保证 GUI
+// 推理档位面与后端 dispatch 对同一拼写的判定不分裂。循环形态与
+// endpoint-model-picker-logic.js 的
 // isOfficialDeepSeekBaseUrl 逐步相同（那边有行为钉；本文件的机械钉只覆盖
 // canonical_route_key / vendor_provider / openai_responses_wire_model，
 // 本函数由 model_catalog_grouping 的行为钉承载——round-7 勘误）。
@@ -2243,16 +2249,16 @@ function isOfficialDeepseekBaseUrl(baseUrl) {
 // CodeWhale config routes (is_exact_direct_moonshot_k3_route / is_exact_kimi_code_k3_route /
 // is_exact_zai_tiered_effort_route / is_exact_minimax_m3_route / is_exact_xai_grok_4_6_route).
 // replicates the base `is_exact_https_route` comparison semantics: scheme and
-// host are ASCII case-insensitive while the path is case-
-// sensitive, and only one trailing slash is tolerated — no extra slash
-// stripping and no whole-string lowercasing (paths differing only by case are
-// adjacent routes, not official endpoints). For compatible gateways
-// misconfigured with the same model the base fails closed (no injection), and
-// the frontend narrows its tier exposure accordingly.
+// host are ASCII case-insensitive while the path is case-sensitive, all
+// trailing slashes are insignificant (`trim_end_matches('/')`) and no
+// whole-string lowercasing runs (paths differing only by case are adjacent
+// routes, not official endpoints). For compatible gateways misconfigured with
+// the same model the base fails closed (no injection), and the frontend
+// narrows its tier exposure accordingly.
 function isExactHttpsRoute(baseUrl, expectedAuthority, expectedPath) {
-  const trimmed = String(baseUrl || '').trim();
-  // 对齐底座 strip_suffix('/')：只去掉一个尾斜杠，剩下的斜杠仍参与 path 比较。
-  const normalized = trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+  let normalized = String(baseUrl || '').trim();
+  // 对齐底座 trim_end_matches('/')：尾部斜杠全部不计入 path 比较。
+  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
   const schemeSep = normalized.indexOf('://');
   if (schemeSep === -1) return false;
   const scheme = normalized.slice(0, schemeSep);
@@ -2261,8 +2267,8 @@ function isExactHttpsRoute(baseUrl, expectedAuthority, expectedPath) {
   if (slash === -1) return false;
   const authority = authorityAndPath.slice(0, slash);
   const path = authorityAndPath.slice(slash + 1);
-  return scheme.toLowerCase() === 'https'
-    && authority.toLowerCase() === expectedAuthority.toLowerCase()
+  return asciiLowercase(scheme) === 'https'
+    && asciiLowercase(authority) === asciiLowercase(expectedAuthority)
     && path === expectedPath;
 }
 // Moonshot direct platform endpoint: the base provider.rs
@@ -2273,10 +2279,12 @@ function isExactMoonshotPlatformBaseUrl(baseUrl) {
   return isExactHttpsRoute(baseUrl, 'api.moonshot.ai', 'v1')
     || isExactHttpsRoute(baseUrl, 'api.moonshot.cn', 'v1');
 }
-// Kimi Code membership-plan endpoint: https://api.kimi.com/coding/v1 (bare
-// k3 / k3-256k)
+// Kimi Code membership-plan endpoint: https://api.kimi.com/coding/v1 or the
+// official overseas alias https://api.kimi.ai/coding/v1 (bare k3 / k3-256k;
+// mirrors CodeWhale is_exact_kimi_code_route).
 function isExactKimiCodeBaseUrl(baseUrl) {
-  return isExactHttpsRoute(baseUrl, 'api.kimi.com', 'coding/v1');
+  return isExactHttpsRoute(baseUrl, 'api.kimi.com', 'coding/v1')
+    || isExactHttpsRoute(baseUrl, 'api.kimi.ai', 'coding/v1');
 }
 // z.ai first-party Chat endpoint (Coding Plan / standard platform / the Zhipu
 // open platform's standard host).
@@ -2489,7 +2497,7 @@ function reasoningProviderForModel(model) {
 // route (z.ai first-party) deliberately keeps its own ['off','high','max'] tiers
 // from the hosted API contract.
 function alwaysThinkingSpecForModel(modelId) {
-  const normalized = String(modelId || '').trim().toLowerCase().replaceAll(/[\s_]+/g, '-');
+  const normalized = asciiLowercase(String(modelId || '').trim()).replaceAll(/[\s_]+/g, '-');
   if (!normalized) return null;
   if (normalized.includes('kimi-k3')) return { tiers: ['low', 'high'] };
   if (normalized.includes('glm-5.3') || normalized.includes('glm-4.7')) return { tiers: ['low', 'high'] };
@@ -2544,7 +2552,7 @@ function reasoningEffortTiersForModel(model) {
   if (!provider) return null;
   const tiers = REASONING_EFFORT_TIERS[provider];
   if (!tiers) return null;
-  const modelName = String((model && model.model) || '').trim().toLowerCase();
+  const modelName = asciiLowercase(String((model && model.model) || '').trim());
   const baseUrl = (model && model.base_url) || '';
   // Local routes (vllm preset / local loopback openai_compatible endpoint) that
   // hit the always-thinking knowledge table: noControl → null (reusing the
@@ -2612,7 +2620,7 @@ function isExactMoonshotK3Route(model, modelName) {
 // contract Rust treats — must never happen); a freshly picked tier
 // silently vanishing is the accepted cosmetic cost (round-9 review).
 function moonshotK31ContractAttaches(model) {
-  const vendor = String((model && model.vendor) || '').trim().toLowerCase();
+  const vendor = asciiLowercase(String((model && model.vendor) || '').trim());
   if (vendor === 'kimi' || vendor === 'moonshot') return true;
   const baseUrl = (model && (model.base_url || model.baseUrl)) || '';
   return isExactMoonshotPlatformBaseUrl(baseUrl) || isExactKimiCodeBaseUrl(baseUrl);
@@ -2653,7 +2661,7 @@ function moonshotReasoningLadder(model, modelName, genericTiers) {
 // spellings and keep their own contracts, mirroring prefs
 // is_moonshot_k31_route.
 function isMoonshotK31ModelName(modelName) {
-  const normalized = String(modelName || '').trim().toLowerCase();
+  const normalized = asciiLowercase(String(modelName || '').trim());
   const bare = normalized.endsWith('[1m]') ? normalized.slice(0, -4) : normalized;
   return ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'k3.1-pro', 'k3.1-pro-highspeed']
     .includes(bare);
@@ -2662,7 +2670,7 @@ function isMoonshotK31ModelName(modelName) {
 // 当前模型是否走底座 always-thinking K3 tiered 路由（档位表为 low/high/max）。
 function isAlwaysThinkingK3Route(model) {
   if (!model || reasoningProviderForModel(model) !== 'moonshot') return false;
-  const modelName = String((model && model.model) || '').trim().toLowerCase();
+  const modelName = asciiLowercase(String((model && model.model) || '').trim());
   return isExactMoonshotK3Route(model, modelName);
 }
 

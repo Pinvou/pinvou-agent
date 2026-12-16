@@ -1508,14 +1508,18 @@ mod tests {
     /// backend (the prompt regression #175 exists to avoid) and the process
     /// cache stops matching what plain-`get` callers observed.
     ///
-    /// Scope, stated honestly (review follow-up): this pins the cache-WRITE
-    /// rule, not a reachable production state. With `CODEWHALE_SECRET_BACKEND=file`
-    /// `secrets_for` returns before it ever consults `fallback_services`, so
-    /// the "unreachable OS keyring" the body hand-inserts cannot co-occur with
-    /// the file backend in production; the real ambiguous state (a genuine
-    /// keyring probe failure with the fallback answering) has no hermetic pin
-    /// here, because forcing it needs an unreachable keyring this host does
-    /// not provide.
+    /// Scope, stated honestly (review follow-up, round-8 correction): this
+    /// pins the cache-WRITE rule against a state the TEST HOST cannot force
+    /// hermetically — a genuine keyring probe failure with the fallback
+    /// answering is simulated here by inserting the service into
+    /// `fallback_services` directly, because no reachable keyring probe
+    /// failure exists on a dev box. The state itself IS production-reachable
+    /// (a headless Linux host with no Secret Service takes exactly this
+    /// shape); what the earlier wording got wrong was calling the state
+    /// unreachable — under `CODEWHALE_SECRET_BACKEND=file` `secrets_for`
+    /// returns before `fallback_services` is consulted, so only the
+    /// probe-failure shape, not the explicit file backend, reaches the
+    /// preserve arm in production.
     #[test]
     fn plain_get_caches_a_fallback_miss_while_the_authoritative_read_does_not() {
         let (_lock, _env) = crate::platform::test_support::locked_env(&[

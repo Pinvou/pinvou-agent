@@ -131,8 +131,8 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
   const asciiLowercase = asciiLowercaseText;
   const scheme = asciiLowercase(text.slice(0, schemeEnd));
   const authorityStart = schemeEnd + 3;
-  const slash = text.indexOf('/', authorityStart);
-  const authorityEnd = slash === -1 ? text.length : slash;
+  const authorityEndRel = text.slice(authorityStart).search(/[/?#]/);
+  const authorityEnd = authorityEndRel === -1 ? text.length : authorityStart + authorityEndRel;
   const authority = text.slice(authorityStart, authorityEnd);
   const hostStart = authority.lastIndexOf('@') + 1;
   let hostPort = asciiLowercase(authority.slice(hostStart));
@@ -483,8 +483,11 @@ export function savedModelEffectiveRoute(model) {
   // ('constructor'/'__proto__') unrecognized.
   if (record.preset === 'openai_responses') return 'openai_responses';
   // REVIEW round-8 (review MAJOR follow-up): ASCII-only fold — this mirrors
-  // effective_route's vendor fold (`to_ascii_lowercase`, prefs/mod.rs), and
-  // the explicit arm above already folds through `asciiLowercaseText`.
+  // effective_route's vendor fold (`to_ascii_lowercase`, prefs/mod.rs);
+  // `effectiveRouteKey`'s explicit arm also folds through
+  // `asciiLowercaseText`, while the record-level explicit-mode check above
+  // intentionally keeps Rust `effective_route`'s Unicode `mode.to_lowercase()`
+  // parity (recognized mode literals contain no homoglyph-foldable char).
   // Unicode toLowerCase folded a U+212A homoglyph ('ʞimi' → 'kimi') onto a
   // recognized vendor route here while the Rust record fold kept it
   // unrecognized and rode the preset fallback (pinned in the picker test).
@@ -547,14 +550,16 @@ export function draftEffectiveRoute(endpointMode, preset, modelId, baseUrl, vend
  * in-flight bookings, and the settled-book retirement all compare the same
  * identity space Rust persists.
  *
- * Ollama fold (round-2 review minor-17, scoped by review P2): the alias is
- * defined by the LOCAL lane only — its probe enricher resolves a bare name
- * to the canonical `{name}:latest` (ollama_canonical_name), so a saved
- * local `llama3` and a discovery row `llama3:latest` dedup as one. The
- * fold runs through `foldLatestForPreset` with the id's OWN preset:
- * custom/cloud gateways keep exact IDs (a registry proxy may serve `x`
- * and `x:latest` as two different models), and any other tag (`x:v1`) or
- * a deeper `:latest` never folds (a different tag is a different model).
+ * Preset-driven `:latest` fold (round-2 review minor-17, scoped by review
+ * P2): this key folds through `foldLatestForPreset` with the id's OWN
+ * preset — the local family's probe enricher resolves a bare name to the
+ * canonical `{name}:latest` (ollama_canonical_name), so a saved local
+ * `llama3` and a discovery row `llama3:latest` dedup as one. Custom/cloud
+ * gateways keep exact IDs here (a registry proxy may serve `x` and
+ * `x:latest` as two different models), and any other tag (`x:v1`) or a
+ * deeper `:latest` never folds (a different tag is a different model). The
+ * endpoint-scoped Ollama alias for custom presets at an Ollama endpoint is
+ * the separate `O:` channel (`ollamaModelKey` in modelDuplicationKeys).
  * @param {string} modelId Wire model id (folded here per the preset).
  * @param {string} baseUrl Endpoint base URL the model was found on / saved with.
  * @param {string} [route] Effective wire route (see effectiveRouteKey; ''
@@ -578,20 +583,23 @@ export function draftEffectiveRoute(endpointMode, preset, modelId, baseUrl, vend
  * for these URLs (a URL without a spelled-out port resolves to the scheme
  * default, never 11434).
  *
- * Disclosed drift (round-7 review): on MALFORMED authorities this
+ * Disclosed drift (round-7/round-8 reviews): on MALFORMED authorities this
  * hand-parser disagrees with the WHATWG url crate. Cells answering TRUE
  * here and false in Rust — `a:b:11434` (port taken from the LAST colon),
  * `11434:11434`, forbidden host code points (`<`, `|`, NUL),
- * `%40`-encoded `@` in the host, IPv6 zones — over-block a save the
- * backend would admit. The inverse cell `http:\\localhost:11434` (WHATWG
- * treats `\` as an authority separator) answers FALSE here and true in
- * Rust — the pre-block is missed and the backend refusal surfaces
- * instead. Both directions are guard-level UX only (no identity or route
- * hazard); the cells are pinned per layer and the family is registered
- * in #992.
- * The same under-booking covers the bare no-slash scheme forms
- * (`http:localhost:11434`, `http:/…`) — WHATWG's special-authority-slashes
- * state admits them where this gate requires `://`.
+ * `%40`-encoded `@` in the host, IPv6 zones, `host%20`, userinfo spaces,
+ * trailing C0 controls — over-block a save the backend would admit. The
+ * inverse cells answer FALSE here and true in Rust — the pre-block is
+ * missed and the backend refusal surfaces instead: backslash-authority
+ * paths (`http:\localhost:11434`, `http://localhost:11434\path`), extra-slash
+ * forms (`http:///…`), Unicode-trim-set shapes (`U+0085`/`U+FEFF`), and the
+ * bare no-slash scheme forms (`http:localhost:11434`, `http:/…`) —
+ * WHATWG's special-authority-slashes state admits them where this gate
+ * requires `://` followed by a valid scheme (`^[A-Za-z][A-Za-z0-9+.-]*$`;
+ * empty/invalid schemes are rejected to match the url crate). Both
+ * directions are guard-level UX only for valid endpoints; on malformed
+ * inputs the `O:` channel can also differ in `pairConflict`/`keySet`
+ * judgments, and the family is registered in #992.
  * @param {string|null|undefined} baseUrl Endpoint base URL.
  * @returns {boolean} Whether the URL points at an Ollama endpoint.
  */
@@ -604,6 +612,8 @@ export function isOllamaEndpoint(baseUrl) {
   const text = String(baseUrl || '').replaceAll(/[\t\n\r]/g, '').trim();
   const schemeEnd = text.indexOf('://');
   if (schemeEnd === -1) return false;
+  const scheme = text.slice(0, schemeEnd);
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*$/.test(scheme)) return false;
   // The authority ends at the first `/`, `?` or `#` — WHATWG, like the url
   // crate Rust parses with. A query or fragment used to be swallowed into the
   // port text and made the gate disagree with Rust.
@@ -658,12 +668,14 @@ export function ollamaCanonicalName(name) {
 
 /**
  * Ollama-endpoint identity key (own `O:` namespace, unreachable from raw id
- * bytes). Two records at the SAME Ollama endpoint and route collide when
+ * bytes). Two records at the SAME Ollama endpoint key and route collide when
  * their Ollama-canonical names are equal — a tagless `llama3` and
  * `llama3:latest` are one served model. This is endpoint-scoped, not
  * preset-scoped: the probe/adoption gates apply the same canonicalization
  * with no preset parameter, so a custom-preset record aimed at an Ollama
- * endpoint resolves identically and must not persist a second row.
+ * endpoint resolves identically and must not persist a second row AT THE
+ * SAME canonical base-URL key (path-differing spellings such as `/v1` vs
+ * the bare endpoint remain the disclosed path-blindness residual).
  */
 export function ollamaModelKey(modelId, baseUrl, route) {
   const id = ollamaCanonicalName((modelId || '').trim());
@@ -672,15 +684,15 @@ export function ollamaModelKey(modelId, baseUrl, route) {
 }
 
 /**
- * Scope the Ollama `:latest` alias to the lane that defines the
- * equivalence (review P2): the local family (`local_vllm` — the only lane
- * whose probe enricher resolves a bare name to the canonical
- * `{name}:latest`, matching `ollama_canonical_name`). Custom/cloud
- * gateways define their own ID semantics — a registry proxy can serve `x`
- * and `x:latest` as two different models, and exact-match gateways (e.g.
- * FastChat) register `Foo` and `foo` as distinct ids and validate exact —
- * so custom IDs keep their exact case bytes (round-34 review P2); only
- * the local family folds.
+ * Scope the preset-driven `:latest` alias fold to the local family
+ * (`local_vllm`, whose probe enricher resolves a bare name to the canonical
+ * `{name}:latest`). Custom/cloud gateways define their own ID semantics — a
+ * registry proxy can serve `x` and `x:latest` as two different models, and
+ * exact-match gateways (e.g. FastChat) register `Foo` and `foo` as distinct
+ * ids and validate exact — so this preset fold keeps custom IDs' exact case
+ * bytes (round-34 review P2). The separate endpoint-scoped Ollama alias
+ * (`O:` channel, `ollamaModelKey`) applies to custom presets at an Ollama
+ * endpoint via `modelDuplicationKeys`.
  * @param {string} modelId Wire model id.
  * @param {string|null|undefined} preset SavedModel preset id.
  * @returns {string} Canonical id: trimmed; the local family additionally

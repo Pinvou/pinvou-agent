@@ -1210,7 +1210,9 @@ fn ensure_stage_size(path: &std::path::Path, staged_total: u64) -> Result<u64> {
 /// the same `UserPrefs::model_by_id` check the GUI `set_session_model` command
 /// performs before switching a session's model.
 fn ensure_model_exists(model_id: &str) -> Result<()> {
-    if UserPrefs::load().model_by_id(model_id).is_none() {
+    let found =
+        UserPrefs::load_for_validation().is_some_and(|prefs| prefs.model_by_id(model_id).is_some());
+    if !found {
         anyhow::bail!("agent_model_not_found: model '{model_id}' is not configured");
     }
     Ok(())

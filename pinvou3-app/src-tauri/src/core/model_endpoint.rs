@@ -2292,9 +2292,12 @@ pub(crate) mod tests {
     /// pinned on the RUST side (previously reasoned-only). Most of these
     /// cells answer TRUE on the JS hand-parser — a disclosed cross-layer
     /// drift family (see the predicate's doc comment and #992); the
-    /// backslash cell answers true here and FALSE in JS. If the url crate
-    /// ever changes any cell (e.g. gains IPv6-zone support), this pin is
-    /// the tripwire that forces the disclosure to be re-examined.
+    /// backslash cell answers true here and FALSE in JS — so the test
+    /// name's "rejects" covers six of the seven cells and the seventh pins
+    /// the disclosed inverse (ACCEPT-side) drift rather than a rejection
+    /// (round-8 wording note). If the url crate ever changes any cell
+    /// (e.g. gains IPv6-zone support), this pin is the tripwire that forces
+    /// the disclosure to be re-examined.
     #[test]
     fn ollama_gate_rejects_malformed_authorities() {
         assert!(

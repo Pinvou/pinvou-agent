@@ -586,12 +586,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // destructuring `[primary, exactKey]` dropped the `O:` channel, so a
         // custom `llama3:latest` at the same Ollama endpoint slipped past the
         // committed book and dispatched a save the backend then refuses. Each
-        // key carries its own floor/seq bookkeeping. (REVIEW round-7: all
-        // keys land in `committed`, so `committedExact` is a strict SUBSET —
-        // the companion is for retirement lookups only, not a guard. ROUND-6:
-        // "exact companion" names its ROLE — the destructured second element
-        // is the `L:` key for local records, `O:` for custom records at
-        // Ollama endpoints.)
+        // key carries its own floor/seq bookkeeping. All keys land in
+        // `committed`, so `committedExact` is a strict SUBSET checked
+        // alongside `committed` as defense (retirement lookups use the
+        // companion mapping); the destructured second element is the `L:`
+        // key for local records, `O:` for custom records at Ollama endpoints.
         const bookedKeys = [...keys];
         const [primary, exactKey] = bookedKeys;
         for (const bookedKey of bookedKeys) {
@@ -1163,7 +1162,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // round-4 M4(批量×单行交错):单行添加在飞时(pickInFlightRef 同步挡
         // 同 tick、pickSavingModel/savingModel 盖保存 IPC+刷新窗口)禁入——
         // 此刻的去重快照会把正在保存的那一行当成未保存,确认后重复落库。
-        if (addingAllModels || pickInFlightRef.current || pickSavingModel || savingModel || !endpointListing) return;
+        if (addingAllModels || addAllInFlightRef.current || addAllModelsConfirm || pickInFlightRef.current || pickSavingModel || savingModel || !endpointListing) return;
         // 快照同样剔除在途身份(复审 P2×2):本地行/表单保存待定时打开批量
         // 确认,挂起批次不得把在途行当成未保存——确认后循环会再查一次册,
         // 这里先摘一行是一行。
@@ -1284,7 +1283,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           for (const booking of batchBookings) {
             if (!inFlightModelCreates.committed.has(booking.primary)) continue;
             if (closingExact.has(booking.primary)) {
-              inFlightModelCreates.absentRetirable.add(booking.primary);
+              for (const key of booking.keys) {
+                inFlightModelCreates.absentRetirable.add(key);
+              }
               continue;
             }
             // Round-36 review (J P2, round three): retire through the
@@ -1363,25 +1364,37 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             const genNow = readModelsReadGeneration();
             if (genNow != null) closingGenBefore = genNow;
           }
-          if (batchReloadAvailable) await bridge.models.reloadSavedModels();
-          grantBatchClosingFloor(closingSeqBefore);
+          let reloadFailure = null;
+          if (batchReloadAvailable) {
+            try {
+              await bridge.models.reloadSavedModels();
+            } catch (reloadError) {
+              reloadFailure = reloadError;
+            }
+          }
+          if (reloadFailure == null) grantBatchClosingFloor(closingSeqBefore);
           if (rowFailures.length > 0) {
             // Partial success: the prefix that landed stays, the picker stays
             // open, and EVERY distinct refusal reason is surfaced (round-4
             // review: overwriting per row dropped all but the last reason,
             // and the copy no longer claims the remaining rows went unsaved
             // -- later rows can still land after a mid-batch refusal).
+            // A closing-reload failure after a mid-batch refusal is folded
+            // into the same partial reasons instead of aborting to the
+            // generic catch (the landed count would otherwise be lost).
             // Null-safe like every sibling catch in this file: a bridge
             // rejection carrying null/undefined must degrade to String(e),
             // not throw inside the formatting and lose both the refusal
             // reasons and the landed count.
-            const reason = [...new Set(rowFailures.map((e) => String(e && e.message ? e.message : e)))].join(' · ');
+            const failures = reloadFailure == null ? rowFailures : [...rowFailures, reloadFailure];
+            const reason = [...new Set(failures.map((e) => String(e && e.message ? e.message : e)))].join(' · ');
             setEndpointAddResult({
               ok: false,
               text: settingsCopy.addedCountPartial(added, reason),
             });
             return;
           }
+          if (reloadFailure != null) throw reloadFailure;
           setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(added) });
           setEndpointPickerOpen(false);
         } catch (e) {
@@ -1561,10 +1574,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         try {
           // Edit intent rides with the save (review P2): `!initial.__new`
           // means the user is editing an explicitly selected existing
-          // record. The native writer uses it to tell a stale editor apart
-          // from a deliberate keyless re-Add — the former must be rejected
-          // when its selected id has vanished, not silently folded into an
-          // identity hit.
+          // record. The native writer uses it to reject a stale editor when
+          // its selected id has vanished (the removed-record refusal keeps
+          // the editor open) instead of treating it as an Add; both occupied
+          // identity shapes are refusals since #982.
           const outcome = await onSave({
             id, name: saveName, preset,
             alias: showAliasField ? (alias.trim() || null) : null,
@@ -3870,15 +3883,18 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // pairing that empty list with a not-yet-failed props flag walked a
         // ∅ list as absence evidence and retired bookings on a read that
         // observed nothing (round-4 review). The evidence's own failed flag
-        // keeps list, failure flag and seq describing ONE read even there.
+        // routes the backend-fallback degraded arm (which empties models and
+        // sets failed without advancing seq) to lastConfirmedModels instead
+        // of treating its empty list as absence evidence.
         const failed = !!(bs && bs.modelsListLoadFailed)
           || !!(renderModelsEvidence && renderModelsEvidence.failed);
         // Walk the evidence object's own list (same `id` filter `userModels`
-        // applies) so list, failure flag and seq describe ONE read. Walking
-        // the committed props instead let a render inside the
-        // publication→commit window pair an old list with a newer seq, whose
-        // absence is not deletion evidence — the hazard the capture exists to
-        // close, left open by a half-fix that only moved the read earlier.
+        // applies) so a normal accepted published read's list/failed/seq
+        // describe ONE read. Walking the committed props instead let a
+        // render inside the publication→commit window pair an old list with
+        // a newer seq, whose absence is not deletion evidence — the hazard
+        // the capture exists to close, left open by a half-fix that only
+        // moved the read earlier.
         const evidenceModels = renderModelsEvidence && Array.isArray(renderModelsEvidence.models)
           ? renderModelsEvidence.models.filter(model => model && model.id)
           : userModels;
@@ -3895,15 +3911,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           source.filter(model => model && !model.first_run_synthesized),
         );
         inFlightModelCreates.listedGenuine = listedGenuine;
-        // Round-36 review (zhuowp P2, round eleven): the DETECTOR mirror
-        // needs the same list filtered by provenance — a synthesized stock
-        // record in the retained confirmed list must not read as a saved
-        // identity there (the exemption keyed off `models` went empty on a
-        // failed refresh while this retained list still carried the stock).
-        // The save machinery keeps using the raw `listed`.
-        inFlightModelCreates.listedGenuine = savedModelKeys(
-          source.filter(model => model && !model.first_run_synthesized),
-        );
         // Round-36 review (J+zhuowp P2): the pairwise mirror arm reads
         // record pairs, not string keys — a flat set cannot tell WHICH
         // record a shared key belongs to (the legacy-pair allowance

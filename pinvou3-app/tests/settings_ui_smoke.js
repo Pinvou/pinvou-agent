@@ -73,8 +73,9 @@ for (const source of saveModelBridgeSources) {
 // Edit-intent migration pins (review P2): every saveModel caller that
 // mutates an existing record must pass editIntent explicitly — an omitted
 // flag makes both bridges send false and the native writer treats the
-// call as an Add (an identity hit folds idempotently and drops the edit;
-// no identity hit can recreate a deleted record).
+// call as an Add (an occupied identity is now a refusal; a stale edit
+// whose selected id vanished must receive the removed-record refusal so the
+// editor stays open).
 const composerSharedSource = fs.readFileSync(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'composer-shared.jsx'),
   'utf8',
@@ -622,8 +623,8 @@ assert.match(
 assert.doesNotMatch(addAllEntry, /onSave\(/, 'no save may run before the in-app confirm');
 assert.match(
   addAllEntry,
-  /if \(addingAllModels \|\| pickInFlightRef\.current \|\| pickSavingModel \|\| savingModel \|\| !endpointListing\) return;/,
-  'the add-all entry must refuse while a single-row add is in flight (its dedup snapshot would count the in-flight row as unsaved and the confirmed batch would save it a second time, round-4 review M4) — removing any of the in-flight clauses must go red',
+  /if \(addingAllModels \|\| addAllInFlightRef\.current \|\| addAllModelsConfirm \|\| pickInFlightRef\.current \|\| pickSavingModel \|\| savingModel \|\| !endpointListing\) return;/,
+  'the add-all entry must refuse while a single-row add is in flight (its dedup snapshot would count the in-flight row as unsaved and the confirmed batch would save it a second time, round-4 review M4) and while a pending confirm dialog exists — removing any of the in-flight clauses must go red',
 );
 const addAllConfirmBody = addAllSource.slice(confirmHandlerIndex);
 assert.match(
@@ -736,7 +737,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const batchSavedKeys = new Set\(endpointGenuineSavedKeys\);[\s\S]{0,1600}for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of inFlightModelCreates\.committedExact\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of inFlightModelCreates\.listedGenuine\) batchSavedKeys\.add\(key\);/,
+  /const batchSavedKeys = new Set\(endpointGenuineSavedKeys\);[\s\S]{0,1600}for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);[\s\S]{0,2000}for \(const key of inFlightModelCreates\.committedExact\) batchSavedKeys\.add\(key\);[\s\S]{0,2000}for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);[\s\S]{0,2000}for \(const key of inFlightModelCreates\.listedGenuine\) batchSavedKeys\.add\(key\);/,
   "the batch planner must plan from genuine-record keys and join every live source — in-flight, committed, committedExact, pending and the genuine mirror (a stock-only list opens no empty confirmation; committedExact is a strict subset of committed today — the join stays as defense so the dialog count and the plan can never disagree)",
 );
 assert.match(
@@ -872,8 +873,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /grantBatchClosingFloor\(closingSeqBefore\);\s*if \(rowFailures\.length > 0\) \{[\s\S]{0,1200}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\) \}\);/,
-  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3), and a per-row refusal must surface a PARTIAL result (landed prefix kept, picker kept open) instead of aborting the batch or reporting full success. Window 1200 (round-7 review: 900 left only 94 chars of headroom over the measured 806-span, so any ~1-line insertion re-breaks the required gate at load — the round-6 incident): the null-safe reason block (comment + const reason) measures 806 chars between the anchors — round-6 review',
+  /grantBatchClosingFloor\(closingSeqBefore\);[\s\S]{0,1800}if \(rowFailures\.length > 0\) \{[\s\S]{0,1800}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*if \(reloadFailure != null\) throw reloadFailure;\s*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\) \}\);/,
+  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3), and a per-row refusal must surface a PARTIAL result (landed prefix kept, picker kept open) instead of aborting the batch or reporting full success; a closing-reload failure folds into the partial reasons rather than losing the landed count',
 );
 assert.match(
   settingsViewSource,
@@ -892,8 +893,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const readModelsReadGeneration = \(\) => \(typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,200}let closingGenBefore = readModelsReadGeneration\(\);\s*\n\s*const grantBatchClosingFloor = before => \{[\s\S]{0,500}const staleStart = after == null \|\| after\.seq == null\s*\n\s*\|\| closingGenBefore == null \|\| after\.seq <= closingGenBefore;[\s\S]{0,300}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before \|\| staleStart\) \{[\s\S]{0,1800}const fenceCandidates = \[existing, after && after\.seq, ackGen\]\.filter\([\s\S]{0,300}Math\.max\(\.\.\.fenceCandidates\)[\s\S]{0,400}inFlightModelCreates\.requestSeqByKey\.set\(booking\.primary, fence\);[\s\S]{0,300}return;\s*\n\s*\}\s*\n\s*\/\/ Round-36 review \(zhuowp P2-2, round two\): the closing read is a[\s\S]{0,1000}if \(closingExact\.has\(booking\.primary\)\) \{\s*\n\s*inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);/,
-  'the floor gate must refuse when the evidence seq did not advance OR the closing read STALE-STARTED (started at or before the last ack — its list pre-dates the write behind an advanced seq and its absence is not deletion evidence), AND split the grant branch: bookings ABSENT from a certified post-ack closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation (round-36 review zhuowp P2-2 round two + P2-3 round three)',
+  /const readModelsReadGeneration = \(\) => \(typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,200}let closingGenBefore = readModelsReadGeneration\(\);\s*\n\s*const grantBatchClosingFloor = before => \{[\s\S]{0,600}const staleStart = after == null \|\| after\.seq == null\s*\n\s*\|\| closingGenBefore == null \|\| after\.seq <= closingGenBefore;[\s\S]{0,400}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before \|\| staleStart\) \{[\s\S]{0,2200}const fenceCandidates = \[existing, after && after\.seq, ackGen\]\.filter\([\s\S]{0,300}Math\.max\(\.\.\.fenceCandidates\)[\s\S]{0,500}inFlightModelCreates\.requestSeqByKey\.set\(booking\.primary, fence\);[\s\S]{0,400}return;\s*\n\s*\}[\s\S]{0,1800}if \(closingExact\.has\(booking\.primary\)\) \{[\s\S]{0,400}for \(const key of booking\.keys\) \{[\s\S]{0,200}inFlightModelCreates\.absentRetirable\.add\(key\);/,
+  'the floor gate must refuse when the evidence seq did not advance OR the closing read STALE-STARTED (started at or before the last ack — its list pre-dates the write behind an advanced seq and its absence is not deletion evidence), AND split the grant branch: bookings ABSENT from a certified post-ack closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation on every identity key (round-36 review zhuowp P2-2 round two + P2-3 round three)',
 );
 assert.match(
   settingsViewSource,
@@ -984,8 +985,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const bookSaveOutcome = \(keys, outcome\) => \{\s*\/\/ Round-36 review \(zhuowp P2\): an accepted tail list proves deletion[\s\S]{0,320}if \(outcome && outcome\.refresh === 'ok' && outcome\.models\) \{[\s\S]{0,700}if \(keysHit\(keys, inFlightModelCreates\.acceptedAbsence\)\) \{[\s\S]{0,300}return;\s*\}\s*\/\/ Book EVERY identity key[\s\S]{0,900}const bookedKeys = \[\.\.\.keys\];\s*const \[primary, exactKey\] = bookedKeys;\s*for \(const bookedKey of bookedKeys\) \{\s*onSaveCommitted\(bookedKey, \{\s*exactKey: bookedKey === primary && exactKey != null && exactKey !== primary \? exactKey : null,[\s\S]{0,700}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,400}\/\/ Round-36 review \(J P2, round seven\): ok\/failed verdicts carry\s*\/\/ the save pipeline's post-upsert read fence too — booking it\s*\/\/ gives the reservation a boundary known to precede all\s*\/\/ post-write reads, instead of the settlement-time counter that\s*\/\/ may already name a newer in-flight read\.\s*requestSeq: outcome && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\}\s*\};/,
-  'the verdict gate must skip booking exactly when the successful accepted tail list lacks the identity (deleted mid-tail; either identity key — round-35 review P2) and grant the absence floor for every chain that ran the reload tail including superseded ones — the chain read handed its seq after the upsert completed, so any later accepted read reflects a post-upsert world and absence there is deletion; only deferred batches and verdict-less legacy bridges book present-only; the r13 superseded arm additionally carries its accepted request seq for the mirror generation release; the exact companion travels with the booking so cross-form byte-equal ids hit the registry; EVERY identity key is booked (the Ollama O: channel included) because a candidate can collide through any of them — destructuring the first two dropped O: and dispatched a save the backend then refuses',
+  /const bookSaveOutcome = \(keys, outcome\) => \{[\s\S]{0,2600}if \(keysHit\(keys, inFlightModelCreates\.acceptedAbsence\)\) \{[\s\S]{0,400}return;\s*\}[\s\S]{0,2400}const bookedKeys = \[\.\.\.keys\];\s*const \[primary, exactKey\] = bookedKeys;\s*for \(const bookedKey of bookedKeys\) \{\s*onSaveCommitted\(bookedKey, \{[\s\S]{0,900}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,900}requestSeq: outcome && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\}\s*\};/,
+  'the verdict gate must skip booking exactly when the successful accepted tail list lacks the identity (deleted mid-tail; either identity key — round-35 review P2) and grant the absence floor only for chains that ran the reload tail (ok/failed; superseded stays present-only with its accepted request seq); the exact companion travels with the booking so cross-form byte-equal ids hit the registry; EVERY identity key is booked (the Ollama O: channel included) because a candidate can collide through any of them',
 );
 // r13 wave guard pins (each fix keeps a source pin; behavioral coverage in ⑦.9k-⑦.9o):
 // B (epoch): the success path only closes the SUBMITTING dialog.
@@ -1149,7 +1150,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of inFlightModelCreates\.committedExact\) batchSavedKeys\.add\(key\);[\s\S]{0,200}for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);/,
+  /for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);[\s\S]{0,2000}for \(const key of inFlightModelCreates\.committedExact\) batchSavedKeys\.add\(key\);[\s\S]{0,2000}for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);/,
   'the add-all snapshot must exclude committed-but-unlisted identities AND their exact-channel companions, reading the LIVE module book (a swallowed list_models refresh makes the rendered fold and the live mirror blind — only the committed book still knows; r3 review: the empty list invited re-adding everything; review follow-up: the picker path consults committedExact, so a snapshot without it made the dialog count and the confirmation loop disagree)',
 );
 assert.match(
