@@ -186,18 +186,21 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             // did.
             // The save_model command then prefixes classified refusals with
             // a `[refusal:<code>]` token (see save-refusal-logic.js): a
-            // web-lane rejection arrives as an Error whose message carries
-            // the token plus English log prose — localize the code instead
-            // of rendering that raw, and strip the token from anything
-            // still shown verbatim.
-            const { code, message } = parseSaveRefusal(error);
+            // rejection carries at most that token plus English log prose,
+            // and Tauri's invoke rejects PLAIN strings (documented in the
+            // web bridge), so an unclassified failure string like
+            // "save_model: save settings failed: …" would surface the
+            // internal command prefix verbatim in the composer. Only a
+            // classified code (via the localized copy it selects) drives
+            // this path; every unclassified rejection falls back to the
+            // localized generic copy, and the raw detail stays in the log
+            // where it belongs.
+            const { code } = parseSaveRefusal(error);
             // refusalCopyFor reads `.modelSaveRefusals` off its argument, so
             // it takes the uiSettingsDetail CONTAINER, not the map itself
             // (a bare map resolves nothing and silently renders English).
             const refusalCopy = t.uiSettingsDetail;
-            setEffortSaveError(
-              refusalCopyFor(refusalCopy, code) || message || t.saveModelFailed,
-            );
+            setEffortSaveError(refusalCopyFor(refusalCopy, code) || t.saveModelFailed);
           });
       }
       if (!savedModels.length) return null;
