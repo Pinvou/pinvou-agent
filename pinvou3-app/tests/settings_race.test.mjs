@@ -1468,7 +1468,13 @@ function extractShipped(signature, closeMarker) {
   return settingsViewSource.slice(start, end + closeMarker.length);
 }
 
-const ENV_PROXY = '{ has: (t, k) => k in t, get: (t, k) => t[k] }';
+// The `with`-scoped Proxy must answer `has` with OWN keys only: `k in t`
+// also answers true for inherited Object.prototype names (toString,
+// constructor, hasOwnProperty), so a handler referencing a dependency the
+// environment does not carry would silently RESOLVE that prototype function
+// instead of failing loudly with a ReferenceError — the exact silent
+// degradation the realm doctrine above promises against (round-39 review).
+const ENV_PROXY = '{ has: (t, k) => Object.hasOwn(t, k), get: (t, k) => t[k] }';
 
 /** Values built inside the vm realm must cross a JSON boundary on the HOST
  *  before deepStrictEqual (the realm has its own Array/Object prototypes). */
@@ -1566,7 +1572,11 @@ const envTarget = {
   savedModelKeys, keysHit,
   inFlightModelCreates: makeRegistry(),
   bridge: { models: { readModelsReadGeneration: () => 42 } },
-  setJustSavedVersion: () => {},
+  // Observed, not stubbed: markSaveCommitted bumps the just-saved version
+  // once per booked key so the disabled state re-renders — recording the
+  // calls keeps a deleted bump red (the removed smoke pin used to cover it).
+  justSavedBumps: [],
+  setJustSavedVersion: updater => { envTarget.justSavedBumps.push(updater); },
   onSaveCommitted: null,
 };
 const __env = new Proxy(envTarget, ${ENV_PROXY});
@@ -1580,7 +1590,11 @@ ${bookSrc}
     const booked = [];
     envTarget.inFlightModelCreates = registry;
     envTarget.onSaveCommitted = (key, opts) => { booked.push({ key, opts }); markSaveCommitted(key, opts); };
-    if (pre) pre();
+    // pre receives the FRESH registry so a case can seed prior state
+    // (tombstones, stale seqs) — otherwise the asserted invalidation or
+    // clear would pass vacuously against an always-empty book.
+    if (pre) pre(registry);
+    envTarget.justSavedBumps.length = 0;
     booked.length = 0;
     bookSaveOutcome(keys, outcome);
     return {
@@ -1588,7 +1602,10 @@ ${bookSrc}
       floors: booked.map(entry => entry.opts.absentRetirable),
       seqs: booked.map(entry => entry.opts.requestSeq),
       companions: booked.filter(entry => entry.opts.exactKey != null).map(entry => entry.opts.exactKey),
+      justSavedBumps: envTarget.justSavedBumps.length,
       committed: [...registry.committed].sort(),
+      committedExact: [...registry.committedExact].sort(),
+      exactByKey: [...registry.exactByKey.entries()].sort(),
       absentRetirable: [...registry.absentRetirable].sort(),
       requestSeqByKey: [...registry.requestSeqByKey.entries()].sort(),
       requestGenByKey: [...registry.requestGenByKey.entries()].sort(),
@@ -1602,10 +1619,19 @@ ${bookSrc}
     // A later sibling chain whose own verdict is 'failed' must still be refused
     // while the earlier accepted read proved the deletion.
     failedAfterAbsent: runCase({ refresh: 'failed', requestedSeq: 10 }, () => bookSaveOutcome(keys, { refresh: 'ok', models: [] })),
-    presentOk: runCase({ refresh: 'ok', models: [record], requestedSeq: 11 }),
+    // The tombstones are SEEDED, not assumed: the presentation arm must
+    // actively invalidate prior deletion evidence, so a deleted invalidation
+    // loop fails the tombstone assertion below instead of passing against a
+    // registry that never held any (round-39 review).
+    presentOk: runCase({ refresh: 'ok', models: [record], requestedSeq: 11 }, (registry) => {
+      for (const key of keys) registry.acceptedAbsence.add(key);
+    }),
     superseded: runCase({ refresh: 'superseded', requestedSeq: 12 }),
     deferred: runCase({ refresh: 'deferred' }),
-    legacy: runCase(null),
+    // A STALE seq is seeded so the no-seq booking must actively CLEAR it —
+    // asserting an empty seq map on a fresh registry passes even with the
+    // delete arm removed (round-39 review).
+    legacy: runCase(null, (registry) => { registry.requestSeqByKey.set([...keys][0], 99); }),
   };
   this.result = raw;
 }
@@ -1613,15 +1639,22 @@ ${bookSrc}
   assert.equal(result.keyCount, 3, 'the fixture must exercise all three identity channels');
   assert.deepEqual(result.absentOk.booked, [], 'an accepted tail list that LACKS the identity proves deletion — nothing may be booked');
   assert.deepEqual(result.absentOk.tombstone, result.keys, 'the accepted absence must be recorded for EVERY identity key');
+  assert.equal(result.absentOk.justSavedBumps, 0, 'a refused booking bumps nothing (no re-render was needed)');
   assert.deepEqual(result.failedAfterAbsent.booked, [], 'a later sibling chain must be refused while the deletion evidence stands');
   assert.deepEqual(result.failedAfterAbsent.absentRetirable, [], 'a refused booking must not grant the absence floor either');
   assert.deepEqual(result.presentOk.booked, result.keys, 'an accepted list presenting the identity invalidates the evidence and books every key');
-  assert.deepEqual(result.presentOk.tombstone, [], 'the presented identity clears its own tombstone');
+  // Non-vacuous since round-39: the registry was SEEDED with tombstones for
+  // all three keys, so this assertion fails if the invalidation loop is
+  // deleted (it previously passed against a registry that never held any).
+  assert.deepEqual(result.presentOk.tombstone, [], 'the presented identity clears its own (pre-seeded) tombstone');
   assert.deepEqual(result.presentOk.committed, result.keys, 'the live module book must carry every identity key');
   assert.deepEqual(result.presentOk.absentRetirable, result.keys, 'an ok verdict grants the absence floor to every booked key');
   assert.deepEqual(result.presentOk.requestSeqByKey.map(entry => entry[1]), [11, 11, 11], 'the ok verdict forwards its own requestedSeq into the booking');
   assert.deepEqual(result.presentOk.requestGenByKey.map(entry => entry[1]), [42, 42, 42], 'every booking records its ack-time read START boundary');
   assert.equal(result.presentOk.companions.length, 1, 'the exact companion still travels with the primary booking only');
+  assert.equal(result.presentOk.justSavedBumps, 3, 'every booked key bumps the just-saved version exactly once (a deleted bump call leaves the disabled state stale)');
+  assert.deepEqual(result.presentOk.committedExact, [result.presentOk.companions[0]], 'the traveling companion joins the committed-exact book');
+  assert.equal(result.presentOk.exactByKey.length, 1, 'exactByKey carries exactly the primary → companion mapping');
   assert.deepEqual(result.superseded.booked, result.keys, 'a superseded verdict still books');
   assert.deepEqual(result.superseded.floors, [false, false, false], 'a superseded verdict must stay present-only (no absence floor)');
   assert.deepEqual(result.superseded.seqs, [12, 12, 12], 'the superseded verdict carries its accepted request seq');
@@ -1630,7 +1663,18 @@ ${bookSrc}
   assert.deepEqual(result.deferred.seqs, [null, null, null], 'a deferred verdict books no request seq');
   assert.deepEqual(result.legacy.booked, result.keys, 'a verdict-less legacy bridge still books');
   assert.deepEqual(result.legacy.floors, [false, false, false], 'a verdict-less legacy bridge books present-only');
+  // Non-vacuous since round-39: a stale seq (99) was seeded on the primary
+  // key, so this fails if the no-seq delete arm is removed.
   assert.deepEqual(result.legacy.requestSeqByKey, [], 'a booking without a seq must CLEAR any previous seq for that key');
+  // The present-only registry sets, asserted directly: the floors arrays
+  // above only observe the CALLBACK opts — deleting the set write in
+  // markSaveCommitted left those green while the registry itself degraded.
+  assert.deepEqual(result.superseded.absentRetirable, [], 'the superseded registry set stays present-only');
+  assert.deepEqual(result.deferred.absentRetirable, [], 'the deferred registry set stays present-only');
+  assert.deepEqual(result.legacy.absentRetirable, [], 'the legacy registry set stays present-only');
+  assert.equal(result.superseded.committedExact.length, 1, 'the superseded arm records the exact companion');
+  assert.equal(result.deferred.committedExact.length, 1, 'the deferred arm records the exact companion');
+  assert.deepEqual(result.legacy.exactByKey, result.superseded.exactByKey, 'every booking arm maps the primary to the same companion');
 });
 
 test('handleLocalModelAdd: the sync latch and the sibling save mutex block the dispatch; the finally clears the latch', async () => {
@@ -1711,9 +1755,15 @@ ${src}
   assert.equal(result.clear.latchDuringSave, true, 'the sync latch must engage BEFORE the await (a state-only check loses the double-click race)');
   assert.deepEqual(result.clear.busyKeys, ['r1', null], 'the busy key must be raised for the row and cleared on settle');
   assert.equal(result.clear.latch, false, 'the latch must clear on settle');
+  // Observed since round-39 (the field was computed but never asserted):
+  // the finally must release the booked keys on BOTH settle paths, or the
+  // registry grows by the row's identity on every add and the in-flight
+  // guard blocks every later add of the same row.
+  assert.equal(result.clear.registrySize, 0, 'the finally must release the booked keys on settle');
   assert.equal(result.failure.saves, 1, 'the failure path still dispatched once');
   assert.equal(result.failure.latch, false, 'the latch must clear on the FAILURE path too — a stuck latch blocks every later row add');
   assert.deepEqual(result.failure.busyKeys, ['r1', null], 'the busy key must clear on the FAILURE path too (a success-only clear strands every later row add)');
+  assert.equal(result.failure.registrySize, 0, 'the finally must release the booked keys on the FAILURE path too');
 });
 
 test('handleEndpointModelPick: the re-entry guard, the registry belts and the finally cleanup', async () => {
@@ -1828,6 +1878,11 @@ ${src}
     notOk: runCase({ contextWindow: '', maxOutput: '' }, { ok: false, context_window_tokens: 4096 }),
     legacyBackend: runCase({ contextWindow: '', maxOutput: '' }, { ok: true }),
     zeroProbe: runCase({ contextWindow: '', maxOutput: '' }, { ok: true, context_window_tokens: 0, max_output_tokens: -1 }),
+    // Non-finite probes must be refused too: the '> 0' leg alone passes
+    // Infinity, and writing "Infinity" into the numeric fields is the exact
+    // degradation the Number.isFinite guard exists to prevent (round-39
+    // review — the guard lost its source pin in the behavioural rewrite).
+    infiniteProbe: runCase({ contextWindow: '', maxOutput: '' }, { ok: true, context_window_tokens: Infinity, max_output_tokens: Infinity }),
   };
   this.result = raw;
 }
@@ -1838,6 +1893,7 @@ ${src}
   assert.equal(result.notOk, '', 'a failed probe writes nothing');
   assert.equal(result.legacyBackend, '', 'an older backend without the fact fields writes nothing');
   assert.equal(result.zeroProbe, '', 'a non-positive probe writes nothing');
+  assert.equal(result.infiniteProbe, '', 'a non-finite probe writes nothing — Infinity passes `> 0` but must fail the Number.isFinite guard');
 });
 
 test('probe-state invalidation: base URL / model id / catalog / manual-local switches drop the stale probe state', () => {
