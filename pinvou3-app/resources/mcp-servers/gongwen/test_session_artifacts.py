@@ -262,6 +262,90 @@ class GongwenStagingGuardTest(unittest.TestCase):
             self.assertTrue(os.path.isdir(fresh), "新鲜 stage 目录不得被误删")
             self.assertTrue(os.path.isfile(keep), "非 stage 前缀的产物不得被动")
 
+    def test_trailing_separator_artifact_directory_is_rejected(self):
+        # 回归钉:os.lstat 对「path/」「path/.」会解析(跟随)末组件,dirname 又会
+        # 剥掉尾随分隔符 —— 不先做词法归一,符号链接重定向可借尾随分隔符绕过
+        # 守卫,产物被写进重定向目标。
+        for suffix in ("/", "/.", "/./", "//"):
+            with tempfile.TemporaryDirectory() as root:
+                target = os.path.join(root, "outside")
+                artifacts = os.path.join(root, "sessions", "controlled", "artifacts")
+                os.mkdir(target)
+                os.makedirs(os.path.dirname(artifacts))
+                _directory_redirect(artifacts, target)
+                with patch.object(server, "_session_artifacts_dir", artifacts + suffix):
+                    result = server.make_gongwen(**REQUEST["params"]["arguments"])
+                self.assertFalse(result["ok"], (suffix, result))
+                self.assertIn("产物目录", result["error"], (suffix, result))
+                self.assertEqual(
+                    os.listdir(target), [], "尾随分隔符不得绕过重定向守卫: %r" % suffix
+                )
+
+    def test_trailing_separator_session_directory_is_rejected(self):
+        # dirname 会剥掉尾随分隔符:带尾斜杠的会话目录让 dirname 指向产物目录
+        # 本身,父级(符号链接的会话目录)从未被 lstat 检查 —— 归一后必须原样拒绝。
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "other-session")
+            session = os.path.join(root, "sessions", "controlled")
+            os.mkdir(target)
+            os.makedirs(os.path.dirname(session))
+            _directory_redirect(session, target)
+            destination = os.path.join(session, "artifacts") + "/"
+            with patch.object(server, "_session_artifacts_dir", destination):
+                result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertFalse(result["ok"], result)
+            self.assertIn("产物目录", result["error"], result)
+            self.assertEqual(os.listdir(target), [], "尾随分隔符不得绕过会话目录守卫")
+
+    def test_publish_claim_takes_next_free_name(self):
+        # 撞名发布的原子占位:可见名已被占用(含并发进程抢先)时不得覆盖,
+        # 必须按 _unique_path 同一序列落到下一个空位。
+        with tempfile.TemporaryDirectory() as root:
+            existing = os.path.join(root, "result.docx")
+            with open(existing, "wb") as handle:
+                handle.write(b"previous artifact")
+            pending = os.path.join(root, ".gongwen-stage-pending")
+            with open(pending, "wb") as handle:
+                handle.write(b"new artifact")
+            out = server._publish_claim(pending, root, "result")
+            self.assertEqual(os.path.basename(out), "result (2).docx", out)
+            with open(existing, "rb") as handle:
+                self.assertEqual(
+                    handle.read(), b"previous artifact", "已发布产物不得被覆盖"
+                )
+
+    def test_sweep_does_not_follow_symlinked_artifacts_root(self):
+        # 启动清扫必须在根验证之后:符号链接的产物根会让扫描落进本会话并不
+        # 拥有的真实目录(链接 TARGET),把别人的 stage 残留当成自己的删掉。
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "outside")
+            os.mkdir(target)
+            stale = os.path.join(target, ".gongwen-stale")
+            os.mkdir(stale)
+            old = time.time() - 2 * 3600
+            os.utime(stale, (old, old))
+            link = os.path.join(root, "artifacts")
+            _directory_redirect(link, target)
+            server._sweep_stale_stage_dirs(link, now=time.time())
+            self.assertTrue(os.path.isdir(stale), "符号链接产物根不得被穿透清扫")
+            self.assertTrue(os.path.isdir(link), "符号链接本体不得被改动")
+
+    def test_sweep_skips_relative_artifacts_root(self):
+        # 相对路径根依赖未经守卫的启动 cwd,同样不得被启动清扫。
+        with tempfile.TemporaryDirectory() as root:
+            stale_root = os.path.join(root, "rel-artifacts")
+            stale = os.path.join(stale_root, ".gongwen-stale")
+            os.makedirs(stale)
+            old = time.time() - 2 * 3600
+            os.utime(stale, (old, old))
+            cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                server._sweep_stale_stage_dirs("rel-artifacts", now=time.time())
+            finally:
+                os.chdir(cwd)
+            self.assertTrue(os.path.isdir(stale), "相对路径产物根不得被启动清扫")
+
     def test_dangling_symlink_collision_takes_suffix(self):
         # Mirror of the pptx 3h pin for this server's own _unique_path
         # hardening: a dangling symlink occupying the output name must take

@@ -545,32 +545,43 @@ def _inject_thumbnail(pptx_path, jpeg_bytes):
     前端读不到缩略图即回退紧凑图标态。两种模式共用同一次包重写。"""
     import zipfile
     import re
-    tmp = pptx_path + ".tmp"
-    with zipfile.ZipFile(pptx_path, "r") as zin:
-        ct = zin.read("[Content_Types].xml").decode("utf-8")
-        rels = zin.read("_rels/.rels").decode("utf-8")
-        if jpeg_bytes:
-            if 'Extension="jpeg"' not in ct:
-                ct = ct.replace("</Types>", '<Default Extension="jpeg" ContentType="image/jpeg"/></Types>')
-            if "thumbnail.jpeg" not in rels:
-                rel = ('<Relationship Id="rIdThumb" '
-                       'Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail" '
-                       'Target="docProps/thumbnail.jpeg"/>')
-                rels = rels.replace("</Relationships>", rel + "</Relationships>")
-        else:
-            # 剥离模式:去掉 thumbnail 关系(属性顺序无关,单标签内匹配有界)。
-            rels = re.sub(r'<Relationship\b[^>]*\bTarget="docProps/thumbnail\.jpeg"[^>]*/>', "", rels)
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
-            for n in zin.namelist():
-                # 跳过这几个:Content_Types/.rels 改写后单独写;旧 thumbnail 用我们的替换/移除(避免重复名)
-                if n in ("[Content_Types].xml", "_rels/.rels", "docProps/thumbnail.jpeg"):
-                    continue
-                zout.writestr(n, zin.read(n))
-            zout.writestr("[Content_Types].xml", ct)
-            zout.writestr("_rels/.rels", rels)
+    # 重写走隐藏临时名(与会话清单/暂存目录的隐藏名约定一致):非会话模式下
+    # pptx_path 直接位于可见产物目录,半途失败不得留下可见的 .tmp 垃圾;finally
+    # 兜底删除,成功 replace 后临时名已不存在,清理是空操作。发布仍是原子
+    # os.replace(同一目录内)。
+    tmp = os.path.join(os.path.dirname(pptx_path), "." + os.path.basename(pptx_path) + ".tmp")
+    try:
+        with zipfile.ZipFile(pptx_path, "r") as zin:
+            ct = zin.read("[Content_Types].xml").decode("utf-8")
+            rels = zin.read("_rels/.rels").decode("utf-8")
             if jpeg_bytes:
-                zout.writestr("docProps/thumbnail.jpeg", jpeg_bytes)
-    os.replace(tmp, pptx_path)
+                if 'Extension="jpeg"' not in ct:
+                    ct = ct.replace("</Types>", '<Default Extension="jpeg" ContentType="image/jpeg"/></Types>')
+                if "thumbnail.jpeg" not in rels:
+                    rel = ('<Relationship Id="rIdThumb" '
+                           'Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail" '
+                           'Target="docProps/thumbnail.jpeg"/>')
+                    rels = rels.replace("</Relationships>", rel + "</Relationships>")
+            else:
+                # 剥离模式:去掉 thumbnail 关系(属性顺序无关,单标签内匹配有界)。
+                rels = re.sub(r'<Relationship\b[^>]*\bTarget="docProps/thumbnail\.jpeg"[^>]*/>', "", rels)
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+                for n in zin.namelist():
+                    # 跳过这几个:Content_Types/.rels 改写后单独写;旧 thumbnail 用我们的替换/移除(避免重复名)
+                    if n in ("[Content_Types].xml", "_rels/.rels", "docProps/thumbnail.jpeg"):
+                        continue
+                    zout.writestr(n, zin.read(n))
+                zout.writestr("[Content_Types].xml", ct)
+                zout.writestr("_rels/.rels", rels)
+                if jpeg_bytes:
+                    zout.writestr("docProps/thumbnail.jpeg", jpeg_bytes)
+        os.replace(tmp, pptx_path)
+    finally:
+        if os.path.lexists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def render(spec, out_path):
@@ -631,6 +642,33 @@ def _safe_join(base, name):
     return full
 
 
+def _publish_claim(pending, directory, stem, ext):
+    """Publish the staged deck to the first free visible name, atomically.
+
+    _safe_join probes for a free name with lexists, and the os.replace that
+    follows races with concurrent publishers: two processes can pick the same
+    free name and the last replace silently overwrites the first artifact,
+    both reporting the same path. os.link turns probe+claim into one atomic
+    step — an EEXIST (a dangling symlink occupying the name included) moves to
+    the next suffix in _safe_join's sequence instead of overwriting, and on a
+    filesystem without hard links it falls back to os.replace (availability
+    first, original behavior). Returns the published path.
+    """
+    n = 0
+    while True:
+        out = (os.path.join(directory, stem + ext) if n == 0
+               else "%s(%d)%s" % (os.path.join(directory, stem), n, ext))
+        n += 1
+        try:
+            os.link(pending, out)
+            return out
+        except FileExistsError:
+            continue
+        except OSError:
+            os.replace(pending, out)
+            return out
+
+
 def _coerce_slides(slides):
     """把模型传来的 slides 归一成 list[dict]。
     - list → 过滤出 dict;
@@ -685,6 +723,13 @@ _session_artifacts_dir = None
 
 
 def _prepare_session_artifacts_dir(directory):
+    # Normalize lexically before the guard: a trailing separator or "/." suffix
+    # is stripped by os.path.dirname and makes os.lstat resolve (follow) the
+    # final component, so a symlinked redirect could slip past the checks
+    # below. normpath does not resolve symlinks, which is exactly what lets
+    # lstat see the final component itself; ordinary paths normalize to
+    # themselves.
+    directory = os.path.normpath(directory)
     if not os.path.isabs(directory):
         raise OSError("Invalid session output directory")
     session = os.path.dirname(directory)
@@ -709,8 +754,30 @@ _STAGE_DIR_MAX_AGE_SECONDS = 3600
 
 def _sweep_stale_stage_dirs(artifacts_root, now=None):
     now = time.time() if now is None else now
+    # Validate the root before sweeping: a symlinked artifacts root makes the
+    # scan land inside a real directory this session does not own (the link
+    # TARGET), deleting someone else's staging leftovers; a relative root
+    # depends on the unvalidated startup cwd (the publish guard rejects
+    # relative session directories too). lstat each of dirname and the root
+    # itself (same idiom as the publish guard: relocation above the sessions
+    # root stays allowed); symlinked ancestor components (macOS /var →
+    # /private/var) resolve to the same directory publishing uses and are
+    # unaffected. Skip the sweep entirely when validation fails — it is
+    # opportunistic cleanup, never worth deleting in the wrong place.
+    root = os.path.normpath(artifacts_root)
+    if not os.path.isabs(root):
+        return
+    for path in (os.path.dirname(root), root):
+        try:
+            metadata = os.lstat(path)
+        except OSError:
+            return
+        if not stat.S_ISDIR(metadata.st_mode) or (
+            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            return
     try:
-        entries = list(os.scandir(artifacts_root))
+        entries = list(os.scandir(root))
     except OSError:
         return
     for entry in entries:
@@ -774,8 +841,13 @@ def make_pptx(theme="business-blue", slides=None, filename="演示文稿"):
                 with tempfile.TemporaryDirectory(prefix=".pptx-", dir=art) as stage:
                     pending = os.path.join(stage, "deck.tmp")
                     n = render(spec, pending)
-                    out = _safe_join(art, name)
-                    os.replace(pending, out)
+                    # _safe_join's free-name probe races with the os.replace
+                    # that follows: concurrent publishers can pick the same
+                    # free name and the last one silently overwrites the
+                    # first artifact. _publish_claim occupies the name
+                    # atomically instead (same suffix sequence).
+                    stem, ext = os.path.splitext(name)
+                    out = _publish_claim(pending, art, stem, ext)
                     published = True
             except Exception:
                 if not published:

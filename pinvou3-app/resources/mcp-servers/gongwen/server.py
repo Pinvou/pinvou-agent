@@ -175,23 +175,51 @@ def _unique_path(d, base, ext=".docx"):
     return p
 
 
+def _publish_claim(pending, directory, base, ext=".docx"):
+    """把隐藏 stage 里的 pending 发布成 directory 下第一个空位的可见名(原子占位)。
+
+    _unique_path 的 lexists 空位探测与随后的 os.replace 之间存在竞窗:两个并发
+    进程可能同选一个空位,后到者的 replace 静默覆盖先到者的成品,且双方都报告
+    同一路径。os.link 的 EEXIST 语义让“探测+占用”成为一步原子操作:名字被抢
+    (悬空符号链接也算占用)就按 _unique_path 同一序列换下一个空位,绝不覆盖
+    他人已发布的文件。硬链接不可用的文件系统退回 os.replace(可用性优先,维持
+    原行为)。返回实际发布的路径。"""
+    n = 1
+    while True:
+        out = (os.path.join(directory, base + ext) if n == 1
+               else os.path.join(directory, "%s (%d)%s" % (base, n, ext)))
+        n += 1
+        try:
+            os.link(pending, out)
+            return out
+        except FileExistsError:
+            continue
+        except OSError:
+            os.replace(pending, out)
+            return out
+
+
 _session_artifacts_dir = None
 
 
 def _artifacts_dir():
     if _session_artifacts_dir is not None:
-        if not os.path.isabs(_session_artifacts_dir):
+        # 先词法归一再守卫:尾随分隔符/「.」后缀会被 dirname 剥掉、并让 os.lstat
+        # 解析(跟随)末组件 —— 符号链接重定向会因此绕过下面的检查。normpath 不
+        # 解析符号链接,恰好让 lstat 看到末组件本体;普通路径归一后不变。
+        directory = os.path.normpath(_session_artifacts_dir)
+        if not os.path.isabs(directory):
             raise OSError("Invalid session output directory")
         # Match the bundled PPT writer. The sessions root may be relocated,
         # but redirects below it can send a document to the wrong session.
-        for path in (os.path.dirname(_session_artifacts_dir), _session_artifacts_dir):
+        for path in (os.path.dirname(directory), directory):
             os.makedirs(path, exist_ok=True)
             metadata = os.lstat(path)
             if not stat.S_ISDIR(metadata.st_mode) or (
                 getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             ):
                 raise OSError("Redirected session output directory")
-        return _session_artifacts_dir
+        return directory
     # 落盘:优先 app 注入的会话产物目录;否则 ~/.pinvou3 默认。绝不用 cwd(release 下是程序目录,不可写)。
     default = os.path.join(os.path.expanduser("~"), ".pinvou3", "sessions", "default", "artifacts")
     art = os.environ.get("PINVOU3_SESSION_ARTIFACTS") or default
@@ -213,8 +241,26 @@ _STAGE_DIR_MAX_AGE_SECONDS = 3600
 
 def _sweep_stale_stage_dirs(artifacts_root, now=None):
     now = time.time() if now is None else now
+    # 先验证根,再清扫:符号链接的产物根会让扫描落进本会话并不拥有的真实目录
+    # (链接 TARGET),把别人的 stage 残留当成自己的删掉;相对路径则依赖未经
+    # 验证的启动 cwd(发布侧守卫同样拒绝相对会话目录)。逐项用 lstat 检查
+    # dirname 与根本体(与发布守卫同口径:会话根之上的重定位仍放行);祖先
+    # 组件里的符号链接(macOS /var → /private/var)解析后就是发布用的同一
+    # 目录,不受影响。验证不过就放弃清扫(清扫只是机会性回收)。
+    root = os.path.normpath(artifacts_root)
+    if not os.path.isabs(root):
+        return
+    for path in (os.path.dirname(root), root):
+        try:
+            metadata = os.lstat(path)
+        except OSError:
+            return
+        if not stat.S_ISDIR(metadata.st_mode) or (
+            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            return
     try:
-        entries = list(os.scandir(artifacts_root))
+        entries = list(os.scandir(root))
     except OSError:
         return
     for entry in entries:
@@ -341,8 +387,7 @@ def make_gongwen(filename=None, **fields):
                 with tempfile.TemporaryDirectory(prefix=".gongwen-", dir=directory) as stage:
                     pending = os.path.join(stage, "document.docx")
                     gbt9704_styles.render_gongwen(d, pending)
-                    out = _unique_path(directory, fname)
-                    os.replace(pending, out)
+                    out = _publish_claim(pending, directory, fname)
                     published = True
             except Exception:
                 if not published:
