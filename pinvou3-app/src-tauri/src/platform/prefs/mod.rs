@@ -4038,7 +4038,9 @@ mod tests {
     }
 
     /// Review follow-up: the OpenAI arm of the collapse had no pin at all
-    /// (the existing official-endpoint test only exercises DeepSeek).
+    /// (when written, the sibling official-endpoint test only exercised
+    /// DeepSeek; it now covers the OpenAI :443 boundary too — round-7
+    /// wording).
     #[test]
     fn official_openai_paths_fold_to_one_identity() {
         let mut prefs = UserPrefs::default();

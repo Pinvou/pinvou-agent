@@ -587,7 +587,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // custom `llama3:latest` at the same Ollama endpoint slipped past the
         // committed book and dispatched a save the backend then refuses. Each
         // key carries its own floor/seq bookkeeping; the exact companion below
-        // stays for the cross-channel retirement lookups.
+        // stays for the cross-channel retirement lookups. (ROUND-6 REVIEW
+        // wording fix: with the three-channel order the destructured second
+        // element is the `L:` key for local records but the `O:` key for
+        // custom records at Ollama endpoints — "exact companion" names its
+        // ROLE in `committedExact`, not a fixed channel.)
         const bookedKeys = [...keys];
         const [primary, exactKey] = bookedKeys;
         for (const bookedKey of bookedKeys) {
@@ -3783,6 +3787,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // modal 内的 effect 随弹窗实例死亡;旧批次的闭包正是旧实例,新弹窗
       // 在其等待期间落库的身份只有这一层能同时记账与出簿。Set 突变,
       // 无 setState——本组件渲染链实测脆弱(不做 setState-in-effect)。
+      // (ROUND-6 REVIEW 更正:该约束已按 effect 放宽——下方镜像 effect 的
+      // 刷新尾部 setJustSavedVersion 现在刻意不带 disable 直接调用
+      // setState,见那处的注释;此处保留的仅是这个较旧代码块自身的约定。)
       // While the models-list read is failed (the shared loadModels catch
       // sets bs.modelsListLoadFailed and empties the list) the empty list
       // is NOT an authoritative result: freeze the last successfully read
@@ -3836,8 +3843,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // eslint-disable-next-line react-hooks/exhaustive-deps -- 依赖清单人工审阅:effect 消费 bs/userModels 派生 listed,并在有键退休时补一次渲染驱动(有界:退休后不再 setState,链路终止);补全依赖会造成渲染循环
       useEffect(() => {
         // The failure decision reads the SAME read the walk's list comes
-        // from: a failed published read empties `models` and advances `seq`,
-        // so in the publication→commit window (props not yet caught up)
+        // from: a failed published read empties `models` (the transport-
+        // failure catch arm advances `seq`; the backend-fallback degraded
+        // arm publishes failed WITHOUT advancing it — round-7 scoping), so
+        // in the publication→commit window (props not yet caught up)
         // pairing that empty list with a not-yet-failed props flag walked a
         // ∅ list as absence evidence and retired bookings on a read that
         // observed nothing (round-4 review). The evidence's own failed flag

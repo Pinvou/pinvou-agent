@@ -11330,10 +11330,10 @@ mod tests {
         }
 
         /// `get_authoritative` succeeds until `sets_done` reaches
-        /// `after_sets`, then fails: the seed add and the capture read
-        /// succeed, the failing transaction's own write succeeds, and the
-        /// ROLLBACK's guard read fails (round-6 review — the skipped-guard
-        /// surfacing pin).
+        /// `after_sets`, then fails: the seeding transaction and the
+        /// capture read succeed, the failing transaction's own write
+        /// succeeds, and the ROLLBACK's guard read fails (round-6 review —
+        /// the skipped-guard surfacing pin).
         fn failing_guard_reads_after_set(after_sets: usize) -> Self {
             Self {
                 fail_authoritative_from_set: std::sync::Mutex::new(Some(after_sets)),
