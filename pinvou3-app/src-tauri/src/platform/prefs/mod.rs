@@ -4870,6 +4870,13 @@ mod tests {
     /// then leave the corrupt file in place (the safe, still-degraded
     /// lockout) instead of displacing it blind. Releasing the lock lets the
     /// next plain load quarantine normally.
+    ///
+    /// unix-only: the leg rides flock's same-process, per-open-file-
+    /// description semantics (two fds in one process do conflict). Windows
+    /// LockFileEx conflict semantics for two handles in the same process
+    /// were not verified here, and a passing-by-accident Windows leg would
+    /// pin nothing (round-11 finding 11).
+    #[cfg(unix)]
     #[test]
     fn plain_load_with_a_busy_settings_lock_skips_the_quarantine() {
         with_temp_home("prefs-plain-load-lock-busy", || {

@@ -357,7 +357,20 @@ fn resolve_saved_model_key_with(
     store: &dyn CredentialStore,
     model_id: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let prefs = UserPrefs::load();
+    // Read-only pre-validation probe (round-11 finding 2): the persisting
+    // `load()` would quarantine a corrupt settings.json here — a nominally
+    // read-only probe consuming the quarantine lets the next save see a
+    // clean first-run state and commit defaults over the user's config.
+    // A degraded store surfaces a read failure instead (the same shape a
+    // keyring-read failure takes), which each probe caller already maps:
+    // the local-kind probe continues credential-less, the connection/image
+    // probes report `credential_unavailable`.
+    let Some(prefs) = UserPrefs::load_for_validation() else {
+        return Err(
+            "settings read degraded: the existing settings file could not be read or parsed; the saved credential cannot be resolved (fix or remove settings.json, then retry)"
+                .to_string(),
+        );
+    };
     let Some(model) = saved_model_for_probe(&prefs, model_id) else {
         return Ok(None);
     };
@@ -997,6 +1010,24 @@ pub async fn set_active_model(id: String) -> Result<(), String> {
     .await
 }
 
+/// Session-model existence gate shared by [`set_session_model`] (extracted
+/// so the degraded-vs-missing diagnosis is unit-testable without engine
+/// pool state). A degraded read is a different fault from a missing model
+/// (round-11 finding 9): "model not found" would send the user hunting for
+/// a model that may well exist while settings.json itself is unreadable.
+fn ensure_model_id_exists(model_id: &str) -> Result<(), String> {
+    let Some(prefs) = UserPrefs::load_for_validation() else {
+        return Err(
+            "settings read degraded: the existing settings file could not be read or parsed; the model list cannot be verified"
+                .to_string(),
+        );
+    };
+    if prefs.model_by_id(model_id).is_none() {
+        return Err(format!("model not found: {model_id}"));
+    }
+    Ok(())
+}
+
 /// 切某会话当前模型(聊天 chip 热切):写 per-session 绑定 + evict 该会话 engine,
 /// 下次发消息用新模型重建。`model_id = None` = 回退全局默认。
 /// 前端须保证非生成中调用(evict 会打断正在跑的 turn)。
@@ -1017,11 +1048,7 @@ pub async fn set_session_model(
         );
     }
     if let Some(mid) = &model_id {
-        let found =
-            UserPrefs::load_for_validation().is_some_and(|prefs| prefs.model_by_id(mid).is_some());
-        if !found {
-            return Err(format!("model not found: {mid}"));
-        }
+        ensure_model_id_exists(mid)?;
     }
     pool.switch_session_model(&session_id, model_id)
         .await
@@ -1401,7 +1428,13 @@ fn configured_model_name(model_id: Option<&str>) -> Option<String> {
     if id.is_empty() {
         return None;
     }
-    UserPrefs::load()
+    // Read-only pre-validation probe (round-11 finding 2): same reason as
+    // `resolve_saved_model_key_with` — the persisting `load()` would let
+    // this read-only fact-enrichment probe quarantine a corrupt file. A
+    // degraded read folds to None ("no configured name"), which only skips
+    // the best-effort body enrichment; the request itself already went out
+    // with caller-supplied credentials.
+    UserPrefs::load_for_validation()?
         .model_by_id(id)
         .map(|model| model.model.clone())
         // 与 connection_model_facts 的空白拒绝同口径前移(round-5 审 nit):
@@ -3358,6 +3391,145 @@ mod tests {
             unsafe { std::env::remove_var("PINVOU3_HOME") };
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Round-11 finding 2: the probe ladder is a read-only lane, so its
+    /// prefs read must be the non-persisting validation probe — a corrupt
+    /// settings.json must refuse with the degraded diagnosis (the
+    /// connection/image probes map it to `credential_unavailable`; the
+    /// local-kind probe swallows it and continues credential-less) instead
+    /// of quarantining the file, which would let the next save see a clean
+    /// first-run state and commit defaults over the user's config.
+    #[test]
+    fn probe_ladder_refuses_a_degraded_store_without_quarantining() {
+        use super::resolve_saved_model_key_with as ladder;
+        crate::platform::test_support::with_temp_home("probe-ladder-degraded-read", || {
+            let settings = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, "{ bad").unwrap();
+            let error = ladder(&SystemCredentialStore::new(), Some("m-probed")).unwrap_err();
+            assert!(
+                error.contains("settings read degraded"),
+                "the degraded read must surface its own diagnosis: {error}"
+            );
+            assert_eq!(
+                std::fs::read(&settings).unwrap(),
+                b"{ bad",
+                "the read-only probe must not touch the corrupt file"
+            );
+            assert!(
+                !std::fs::read_dir(settings.parent().unwrap())
+                    .unwrap()
+                    .filter_map(|entry| entry.ok())
+                    .any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("settings.json.corrupt-")
+                    }),
+                "no quarantine copy may appear"
+            );
+
+            // A missing file stays a clean first-run read (defaults, no
+            // saved model) — the fresh-install semantics are unchanged.
+            std::fs::remove_file(&settings).unwrap();
+            assert_eq!(
+                ladder(&SystemCredentialStore::new(), Some("m-probed")).unwrap(),
+                None,
+                "a missing settings.json is not degraded"
+            );
+        });
+    }
+
+    /// Round-11 finding 2: the connection-test fact-enrichment probe is also
+    /// a read-only lane — a degraded read folds to None (no configured
+    /// name, body enrichment skipped) without quarantining, while a valid
+    /// store still resolves the wire name.
+    #[test]
+    fn configured_model_name_folds_a_degraded_read_to_none_without_quarantining() {
+        use super::configured_model_name as name_of;
+        crate::platform::test_support::with_temp_home("configured-name-degraded-read", || {
+            let settings = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, "{ bad").unwrap();
+            assert_eq!(
+                name_of(Some("default")),
+                None,
+                "a degraded read folds to None (no facts, no quarantine)"
+            );
+            assert_eq!(
+                std::fs::read(&settings).unwrap(),
+                b"{ bad",
+                "the read-only probe must not touch the corrupt file"
+            );
+            assert!(
+                !std::fs::read_dir(settings.parent().unwrap())
+                    .unwrap()
+                    .filter_map(|entry| entry.ok())
+                    .any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("settings.json.corrupt-")
+                    }),
+                "no quarantine copy may appear"
+            );
+
+            // A valid store still resolves the stock row's wire name.
+            std::fs::write(&settings, "{}").unwrap();
+            UserPrefs::update_transaction(|prefs| {
+                prefs.migrate_models();
+                Ok(())
+            })
+            .expect("seed the stock first-run row");
+            let name = name_of(Some("default")).expect("a valid store resolves the name");
+            assert!(!name.is_empty(), "the stock row carries a wire name");
+            assert_eq!(name_of(Some("m-missing")), None);
+        });
+    }
+
+    /// Round-11 finding 9: the session-model switch gate must distinguish a
+    /// degraded read (settings.json unreadable — the model list cannot be
+    /// verified) from a genuinely missing model. Reporting both as
+    /// "model not found" would send the user hunting for a model that may
+    /// well exist.
+    #[test]
+    fn session_model_gate_distinguishes_a_degraded_read_from_a_missing_model() {
+        use super::ensure_model_id_exists as gate;
+        crate::platform::test_support::with_temp_home("session-model-gate-degraded", || {
+            let settings = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, "{ bad").unwrap();
+            let error = gate("m-x").unwrap_err();
+            assert!(
+                error.contains("settings read degraded") && !error.contains("model not found"),
+                "the degraded diagnosis must win: {error}"
+            );
+
+            // A valid store keeps the missing-model diagnosis.
+            std::fs::write(&settings, "{}").unwrap();
+            let error = gate("m-x").unwrap_err();
+            assert!(
+                error.contains("model not found: m-x"),
+                "a missing model keeps its own error: {error}"
+            );
+
+            // And a saved model passes.
+            let saved: SavedModel = serde_json::from_value(serde_json::json!({
+                "id": "m-x",
+                "name": "X",
+                "preset": "openai_compatible",
+                "model": "gpt-x",
+                "base_url": "https://x.example/v1"
+            }))
+            .unwrap();
+            UserPrefs::update_transaction(|prefs| {
+                prefs.advanced.saved_models.push(saved);
+                Ok(())
+            })
+            .expect("seed the saved model");
+            gate("m-x").expect("a saved model passes the gate");
+        });
     }
 
     #[test]

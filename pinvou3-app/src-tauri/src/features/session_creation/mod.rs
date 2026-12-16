@@ -344,9 +344,18 @@ fn resolve_creation_model(
 ) -> std::result::Result<(String, Option<String>), String> {
     match model_id.map(str::trim) {
         Some(id) if !id.is_empty() => {
-            let Some(saved) =
-                UserPrefs::load_for_validation().and_then(|prefs| prefs.model_by_id(id).cloned())
-            else {
+            // A degraded read is a different fault from a missing model
+            // (round-11 finding 9): "does not match a saved model" would
+            // misdirect the caller toward fixing the id when settings.json
+            // itself is unreadable. The refusal stays fail-loud either way;
+            // only the diagnosis differs.
+            let Some(prefs) = UserPrefs::load_for_validation() else {
+                return Err(
+                    "settings read degraded: the existing settings file could not be read or parsed; model_id cannot be verified against the saved models"
+                        .to_string(),
+                );
+            };
+            let Some(saved) = prefs.model_by_id(id).cloned() else {
                 return Err(format!("model_id '{id}' does not match a saved model"));
             };
             Ok((saved.model.clone(), Some(saved.id.clone())))
@@ -4999,6 +5008,51 @@ mod tests {
             assert_eq!(model, "app-default-model");
             assert!(model_id.is_none());
         }
+    }
+
+    /// Round-11 finding 9: a degraded read is a different fault from an
+    /// unknown model — "does not match a saved model" would misdirect the
+    /// caller toward fixing the id while settings.json itself is unreadable.
+    /// The degraded refusal must also leave the corrupt file untouched (the
+    /// validation probe never quarantines).
+    #[test]
+    fn resolve_creation_model_distinguishes_a_degraded_read_from_an_unknown_model() {
+        let _home = TempHome::new();
+        let settings = crate::platform::paths::settings_path();
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{ bad").unwrap();
+        let default = ("app-default-model".to_string(), None);
+        let error = resolve_creation_model(default.clone(), Some("no-such-model")).unwrap_err();
+        assert!(
+            error.contains("settings read degraded")
+                && !error.contains("does not match a saved model"),
+            "the degraded diagnosis must win over the unknown-model refusal: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{ bad",
+            "the validation probe must not touch the corrupt file"
+        );
+        assert!(
+            !std::fs::read_dir(settings.parent().unwrap())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("settings.json.corrupt-")
+                }),
+            "no quarantine copy may appear"
+        );
+
+        // A valid store keeps the unknown-model refusal.
+        std::fs::write(&settings, "{}").unwrap();
+        let error = resolve_creation_model(default, Some("no-such-model")).unwrap_err();
+        assert!(
+            error.contains("no-such-model") && error.contains("does not match a saved model"),
+            "{error}"
+        );
     }
 
     /// Round-23 M2: headless `agentic_` sessions are the fourth unattended
