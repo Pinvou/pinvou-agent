@@ -2114,7 +2114,7 @@ function isOpenaiReasoningFamilyModel(model) {
     || isOpenaiCodexModel(lower);
 }
 
-// Mirrors the model-id prefix half of bridge.rs `openai_responses_wire_model`:
+// Mirrors the model-id prefix half of `prefs::model::openai_responses_wire_model` (src-tauri/src/platform/prefs/model.rs):
 // GPT models for which the Responses API supports function calling under
 // OpenAI's official wording (Pinvou catalog ∩ Responses support, verified
 // 2026-09-29 against the per-model pages). A hit switches to the Responses
@@ -2200,8 +2200,9 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 // （对应 Rust trim_end_matches 的重复裁剪语义），最后剥掉显式默认端口 :443
 // ——与 Rust 谓词的归一化顺序逐步一致，保证 GUI 推理档位面与后端 dispatch
 // 对同一拼写的判定不分裂。循环形态与 endpoint-model-picker-logic.js 的
-// isOfficialDeepSeekBaseUrl 逐步相同（那边有跨语言机械钉，这边有
-// model_catalog_grouping 的行为钉）。
+// isOfficialDeepSeekBaseUrl 逐步相同（那边有行为钉；本文件的机械钉只覆盖
+// canonical_route_key / vendor_provider / openai_responses_wire_model，
+// 本函数由 model_catalog_grouping 的行为钉承载——round-7 勘误）。
 // api.deepseeki.com is an unofficial domain (never listed in the official
 // documentation; the community reports it does not resolve,
 // deepseek-ai/awesome-deepseek-agent#311, checked 2026-09-11) and has been
