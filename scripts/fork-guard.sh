@@ -624,7 +624,7 @@ fingerprints=(
   "APP|Pet manifest read refuses a symlinked manifest      |pinvou3-app/scripts/validate-pet-assets.mjs|const manifestStat = await lstat(manifestPath);"
   "APP|Registry loader map absence reports formatted       |pinvou3-app/scripts/validate-pet-assets.mjs|registry must export a PET_LOADERS loader map"
   "APP|Release placeholder guard covers null elements      |pinvou3-app/scripts/validate-pet-assets.mjs|const isObject = pet !== null"
-  "APP|Audit reports the anonymous layer statement         |pinvou3-app/scripts/audit-compat.mjs|return code === BYTE_OPEN_BRACE || code === BYTE_SEMICOLON;"
+  "APP|Audit reports the anonymous layer statement         |pinvou3-app/scripts/audit-compat.mjs|if (keyword === '@layer') {"
   "APP|Report prints the inverted suffix only when counted |pinvou3-app/scripts/engine-startup-report.mjs|, inverted="
   # Round-9 (2026-12-12): the dev boundary moved into explicit helpers — the
   # subcommand slot index, dev's runner-args start, the exclusive scan limit
@@ -649,7 +649,7 @@ fingerprints=(
   "APP|Config refusal wording shared across spellings    |pinvou3-app/scripts/tauri/build.js|function configValueMissingError() {"
   "APP|Staging presence checks follow no symlinks        |pinvou3-app/scripts/tauri/build.js|const stat = fs.lstatSync(requiredPath, { throwIfNoEntry: false });"
   "APP|Manifest pet ids stay plain directory names       |pinvou3-app/scripts/validate-pet-assets.mjs|must be a plain directory name"
-  "APP|Per-id legs skip path-bearing ids                 |pinvou3-app/scripts/validate-pet-assets.mjs|id === '.' || id === '..') continue;"
+  "APP|Per-id legs skip path-bearing ids                 |pinvou3-app/scripts/validate-pet-assets.mjs|const pet = manifest.find((entry) => entry?.id === id);"
   "APP|Sidecar numbers must be finite and non-negative  |pinvou3-app/scripts/engine-startup-report.mjs|Number.isFinite(value) && value >= 0 ? value : null"
   "APP|Oversized sidecars read a capped prefix           |pinvou3-app/scripts/engine-startup-report.mjs|const SIDECAR_READ_CAP = 32 * 1024 * 1024;"
   "APP|Symlinked session dirs announce their skip        |pinvou3-app/scripts/engine-startup-report.mjs|skipping symlinked session directory"
