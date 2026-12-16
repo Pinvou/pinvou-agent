@@ -1414,6 +1414,12 @@ test('isOllamaEndpoint: only an explicit :11434 matches', () => {
   assert.equal(isOllamaEndpoint('http://127.0.0.1:8000/v1'), false);
   assert.equal(isOllamaEndpoint('https://gateway.test/v1'), false);
   assert.equal(isOllamaEndpoint('http://127.0.0.1/v1'), false, 'no spelled-out port is the scheme default, never 11434');
+  // Round-3 review: the numeric compare exists for leading zeros (the url
+  // crate parses :011434 as 11434) — pin it, a string compare must go red.
+  assert.equal(isOllamaEndpoint('http://127.0.0.1:011434/v1'), true, 'leading zeros parse numerically to 11434 (url-crate parity)');
+  // The authority ends at /, ? and # (WHATWG, like the url crate).
+  assert.equal(isOllamaEndpoint('http://127.0.0.1:11434?q=1'), true, 'a query ends the authority');
+  assert.equal(isOllamaEndpoint('http://127.0.0.1:11434#f'), true, 'a fragment ends the authority');
   assert.equal(isOllamaEndpoint('not a url'), false);
   assert.equal(isOllamaEndpoint(''), false);
   assert.equal(isOllamaEndpoint(null), false);
@@ -1515,4 +1521,14 @@ test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => 
     true,
     ':443 composes with the /beta fold — one official endpoint',
   );
+  // Round-3 review: the deepseek predicate lowercases BEFORE the suffix
+  // strips, so /V1- and /BETA-style spellings fold like the OpenAI twin's
+  // /V1 pin above. A strip-then-lowercase revert must go red here.
+  for (const url of ['https://api.deepseek.com/V1', 'https://api.deepseek.com/BETA']) {
+    assert.equal(
+      keysHit(modelDuplicationKeys('deepseek-chat', url, '', 'deepseek'), saved),
+      true,
+      `${url} must fold onto the bare official endpoint (lowercase-first)`,
+    );
+  }
 });

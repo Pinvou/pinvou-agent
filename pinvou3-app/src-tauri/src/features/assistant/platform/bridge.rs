@@ -11140,6 +11140,16 @@ mod tests {
             "https://aggregator.example.test/v1"
         ));
         assert!(!is_official_openai_base_url("http://api.openai.com/v1"));
+        // Option B (round-2 fixwave): the explicit default port rides the
+        // official arm exactly like the origin; a non-default port and the
+        // deepseek-only /beta alias stay out (round-3 direct unit pins —
+        // previously only transitive via the key layer).
+        assert!(is_official_openai_base_url("https://api.openai.com:443"));
+        assert!(is_official_openai_base_url("https://api.openai.com:443/v1"));
+        assert!(!is_official_openai_base_url(
+            "https://api.openai.com:8443/v1"
+        ));
+        assert!(!is_official_openai_base_url("https://api.openai.com/beta"));
     }
 
     /// A chat-era stored `off` reaches the wire verbatim on the Responses

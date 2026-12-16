@@ -163,9 +163,11 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// Identity endpoint key. The raw canonical line above is path-preserving,
 /// which is right for arbitrary hosts (a path segment may be a tenant id)
 /// but wrong for the two OFFICIAL endpoints whose route predicate already
-/// folds their path: [`is_official_openai_base_url`] and
-/// [`is_official_deepseek_base_url`] treat `https://api.deepseek.com`,
-/// `…/v1` and `…/beta` as one endpoint, and
+/// folds their path: [`is_official_deepseek_base_url`] treats
+/// `https://api.deepseek.com`, `…/v1` and `…/beta` as one endpoint, and
+/// [`is_official_openai_base_url`] treats `https://api.openai.com` and
+/// `…/v1` the same way (`/beta` is a deepseek-only alias — the OpenAI
+/// predicate strips `/v1` only), and
 /// [`crate::platform::prefs::SavedModel::effective_route`] folds all three
 /// to one Chat route. Keeping the path in the identity key made those three
 /// spellings persist as separate rows that all ride one runtime route — the
@@ -185,10 +187,11 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// predicate keeps its own normalization order (the deepseek arm went
 /// lowercase-first so both layers fold `/BETA`-style spellings the same
 /// way), so the probe passes the suffix-stripped shape straight through,
-/// mirroring `effective_route` exactly. Post-fix boundaries (pinned in the prefs tests): origin,
-/// `:443`, `/v1`, `/beta` and their `:443`+path combinations ALL fold to the
-/// canonical origin for both official hosts — in BOTH layers; a non-default
-/// port (`:8443`) keeps its distinct key.
+/// mirroring `effective_route` exactly. Post-fix boundaries (pinned in the prefs tests): on the
+/// deepseek host origin, `:443`, `/v1`, `/beta` and their `:443`+path
+/// combinations ALL fold to the canonical origin; the OpenAI host folds
+/// origin/`:443`/`/v1` (case variants included) and keeps `/beta` and
+/// non-default ports (`:8443`) distinct — all in BOTH layers.
 pub(crate) fn canonical_url_key(value: &str) -> String {
     let key = canonical_url_key_raw(value);
     let route_probe = strip_chat_completions_suffix(value);
