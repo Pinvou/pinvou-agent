@@ -92,7 +92,7 @@ pub struct ImportJobState {
     /// item's `error` column by `L1Store::ingest_import_item` — `NULL`
     /// means a complete index — and aggregated here so a local partial import
     /// warns visibly like the remote-KB lane instead of reading as a clean
-    /// success. Kept bounded: at most [`PARTIAL_WARNINGS_KEEP`] named entries
+    /// success. Kept bounded: at most `PARTIAL_WARNINGS_KEEP` named entries
     /// plus a trailing "...and N more" summary entry when truncated.
     #[serde(default)]
     pub partial_warnings: Vec<String>,
