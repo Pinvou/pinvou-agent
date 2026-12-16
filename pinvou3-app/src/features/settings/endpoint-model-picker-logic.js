@@ -350,10 +350,18 @@ export function isOfficialDeepSeekBaseUrl(baseUrl) {
   // stripped first and nothing re-tried `/beta`), so that spelling kept a
   // distinct identity key while the backend dispatched the same DeepSeek
   // Chat wire: two rows for one runtime route. Looping until neither
-  // suffix applies folds every composition of the two, in any order;
-  // interleaving mirrors the Rust predicate exactly.
+  // suffix applies folds every composition of the two, in any order.
+  // REVIEW round-8 (review REQUIRED-1 follow-up): the exposed separator is
+  // re-trimmed at the head of EVERY iteration, like the Rust loop
+  // (`trim_end_matches('/')` is the first link of the per-iteration chain) —
+  // a `/beta` or `/v1` strip can EXPOSE a fresh trailing slash
+  // (`/v1//beta` → `/v1/`), and without the in-loop re-trim that spelling
+  // stalled at `…/v1/` in JS while Rust folded it to the origin (7
+  // divergence cells, all doubled-slash compositions; pinned in the picker
+  // test and the grouping harness).
   for (;;) {
     const before = normalized;
+    while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
     while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
     while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
     if (normalized.length === before.length) break;
@@ -474,7 +482,13 @@ export function savedModelEffectiveRoute(model) {
   // identity. Own-property membership keeps inherited names
   // ('constructor'/'__proto__') unrecognized.
   if (record.preset === 'openai_responses') return 'openai_responses';
-  const mappedVendor = (typeof record.vendor === 'string' ? record.vendor : '').trim().toLowerCase();
+  // REVIEW round-8 (review MAJOR follow-up): ASCII-only fold — this mirrors
+  // effective_route's vendor fold (`to_ascii_lowercase`, prefs/mod.rs), and
+  // the explicit arm above already folds through `asciiLowercaseText`.
+  // Unicode toLowerCase folded a U+212A homoglyph ('ʞimi' → 'kimi') onto a
+  // recognized vendor route here while the Rust record fold kept it
+  // unrecognized and rode the preset fallback (pinned in the picker test).
+  const mappedVendor = asciiLowercaseText(typeof record.vendor === 'string' ? record.vendor : '').trim();
   const vendorRoute = Object.prototype.hasOwnProperty.call(
     VENDOR_ROUTE_BY_PROVIDER_GROUP,
     mappedVendor,

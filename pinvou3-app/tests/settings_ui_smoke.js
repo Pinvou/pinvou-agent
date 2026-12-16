@@ -737,7 +737,7 @@ assert.match(
 assert.match(
   settingsViewSource,
   /const batchSavedKeys = new Set\(endpointGenuineSavedKeys\);[\s\S]{0,1600}for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of inFlightModelCreates\.committedExact\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of inFlightModelCreates\.listedGenuine\) batchSavedKeys\.add\(key\);/,
-  "the batch planner must plan from genuine-record keys and join every live source — in-flight, committed, committedExact, pending and the genuine mirror (a stock-only list opens no empty confirmation; a committedExact-only hit must not read as addable in the dialog while the confirmation loop skips it)",
+  "the batch planner must plan from genuine-record keys and join every live source — in-flight, committed, committedExact, pending and the genuine mirror (a stock-only list opens no empty confirmation; committedExact is a strict subset of committed today — the join stays as defense so the dialog count and the plan can never disagree)",
 );
 assert.match(
   settingsViewSource,
@@ -892,7 +892,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const readModelsReadGeneration = \(\) => \(typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,200}let closingGenBefore = readModelsReadGeneration\(\);\s*\n\s*const grantBatchClosingFloor = before => \{[\s\S]{0,500}const staleStart = after == null \|\| after\.seq == null\s*\n\s*\|\| closingGenBefore == null \|\| after\.seq <= closingGenBefore;[\s\S]{0,300}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before \|\| staleStart\) \{[\s\S]{0,900}return;\s*\n\s*\}\s*\n\s*\/\/ Round-36 review \(zhuowp P2-2, round two\): the closing read is a[\s\S]{0,1000}if \(closingExact\.has\(booking\.primary\)\) \{\s*\n\s*inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);/,
+  /const readModelsReadGeneration = \(\) => \(typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,200}let closingGenBefore = readModelsReadGeneration\(\);\s*\n\s*const grantBatchClosingFloor = before => \{[\s\S]{0,500}const staleStart = after == null \|\| after\.seq == null\s*\n\s*\|\| closingGenBefore == null \|\| after\.seq <= closingGenBefore;[\s\S]{0,300}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before \|\| staleStart\) \{[\s\S]{0,1800}const fenceCandidates = \[existing, after && after\.seq, ackGen\]\.filter\([\s\S]{0,300}Math\.max\(\.\.\.fenceCandidates\)[\s\S]{0,400}inFlightModelCreates\.requestSeqByKey\.set\(booking\.primary, fence\);[\s\S]{0,300}return;\s*\n\s*\}\s*\n\s*\/\/ Round-36 review \(zhuowp P2-2, round two\): the closing read is a[\s\S]{0,1000}if \(closingExact\.has\(booking\.primary\)\) \{\s*\n\s*inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);/,
   'the floor gate must refuse when the evidence seq did not advance OR the closing read STALE-STARTED (started at or before the last ack — its list pre-dates the write behind an advanced seq and its absence is not deletion evidence), AND split the grant branch: bookings ABSENT from a certified post-ack closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation (round-36 review zhuowp P2-2 round two + P2-3 round three)',
 );
 assert.match(
@@ -944,8 +944,8 @@ for (const source of saveModelBridgeSources) {
 }
 assert.match(
   settingsViewSource,
-  /const existing = inFlightModelCreates\.requestSeqByKey\.get\(booking\.primary\);\s*\n\s*if \(existing == null \|\| \(after && after\.seq != null && after\.seq > existing\)\) \{\s*\n\s*inFlightModelCreates\.requestSeqByKey\.set\(booking\.primary, after \? after\.seq : null\);/,
-  'a discarded closing read records the accepted seq as each booking generation boundary (round-36 review J P2-2: a later accepted list confirming the absence settles the reservation through the mirror generation-release arm instead of stranding it until reload)',
+  /const existing = inFlightModelCreates\.requestSeqByKey\.get\(booking\.primary\);\s*\n\s*const ackGen = inFlightModelCreates\.requestGenByKey\.get\(booking\.primary\);\s*\n\s*const fenceCandidates = \[existing, after && after\.seq, ackGen\]\.filter\([\s\S]{0,200}Math\.max\(\.\.\.fenceCandidates\)[\s\S]{0,200}inFlightModelCreates\.requestSeqByKey\.set\(booking\.primary, fence\);/,
+  'a discarded closing read records each booking generation boundary as the MAX of the prior fence, the closing read seq and the ack-generation fence (round-36 review J P2-2: a later accepted list confirming the absence settles the reservation through the mirror generation-release arm instead of stranding it until reload; round-8 review P3: never install a seq fence WEAKER than the sound ack fence — a pre-write discard read would otherwise shadow it and let a straggler retire a persisted booking)',
 );
 assert.match(
   settingsViewSource,

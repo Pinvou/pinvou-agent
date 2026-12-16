@@ -1622,6 +1622,15 @@ test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => 
     false,
     'a U+212A homoglyph host stays distinct — the fold is ASCII-only',
   );
+  // REVIEW round-8: same ASCII-only cell for the OpenAI twin — the
+  // Responses remap must not fire for a homoglyph spelling of the official
+  // host (a site-level Unicode revert of isOfficialOpenaiBaseUrl turns
+  // this into openai_responses and goes red here).
+  assert.equal(
+    effectiveRouteKey(null, 'openai', 'gpt-6.1-sol', 'https://api.opena\u212Ai.com/v1'),
+    '',
+    'a U+212A homoglyph host stays off the official OpenAI arm — the Responses remap must not fire',
+  );
   // REVIEW round-7 (review REQUIRED-1): the suffix strips used to run as two
   // sequential passes (/beta then /v1), so alternating compositions folded
   // in one order (…/v1/beta) but not the other — …/beta/v1 kept a distinct
@@ -1636,6 +1645,19 @@ test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => 
       `${url} must fold onto the bare official endpoint (fixpoint suffix strips)`,
     );
   }
+  // REVIEW round-8 (review REQUIRED-1 follow-up): the fixpoint re-trims the
+  // EXPOSED separator at the head of every iteration, like the Rust loop —
+  // a strip that exposes a fresh trailing slash (`/v1//beta` → `/v1/`)
+  // stalled in JS (no in-loop re-trim) while Rust folded it to the origin.
+  // The doubled-slash compositions below all die under a loop without the
+  // in-loop re-trim; the single-slash legs above are the surviving controls.
+  for (const url of ['https://api.deepseek.com/v1//beta', 'https://api.deepseek.com/beta//v1', 'https://api.deepseek.com:443//beta/v1']) {
+    assert.equal(
+      keysHit(modelDuplicationKeys('deepseek-chat', url, '', 'deepseek'), saved),
+      true,
+      `${url} must fold onto the bare official endpoint (in-loop exposed-separator re-trim)`,
+    );
+  }
   assert.equal(
     keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com/tenant/v1', '', 'deepseek'), saved),
     false,
@@ -1645,5 +1667,41 @@ test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => 
     keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com:8443/beta/v1', '', 'deepseek'), saved),
     false,
     'a non-default port keeps its distinct identity even under the fixpoint strips',
+  );
+});
+
+// REVIEW round-8 (review MAJOR follow-up): the vendor route folds are
+// ASCII-only in BOTH route lanes, like the Rust vendor fold
+// (`to_ascii_lowercase`) — Unicode toLowerCase folds a U+212A KELVIN
+// homoglyph onto a recognized vendor ('ʞimi' → 'kimi', 'groʞ' → 'grok')
+// and booked the vendor route while the backend kept the vendor
+// unrecognized and rode the preset fallback. Each lane carries its own
+// leg: a site-level Unicode revert of either fold (or of the shared
+// helper) turns its homoglyph leg red; the ASCII companions prove the
+// recognized path still answers.
+test('vendor route folds are ASCII-only in both route lanes (round-8 review MAJOR follow-up)', () => {
+  // savedModelEffectiveRoute lane (the record fold the identity keys book):
+  // an anthropic-preset record with a homoglyph kimi stamp must ride the
+  // preset's Messages wire, not the vendor's Chat route.
+  assert.equal(
+    savedModelEffectiveRoute({ preset: 'anthropic', vendor: '\u212Aimi', model: 'kimi-k2', base_url: 'https://relay.example.com/v1' }),
+    'anthropic_messages',
+    'a U+212A homoglyph vendor stays unrecognized — the anthropic preset fallback answers',
+  );
+  assert.equal(
+    savedModelEffectiveRoute({ preset: 'anthropic', vendor: 'kimi', model: 'kimi-k2', base_url: 'https://relay.example.com/v1' }),
+    '',
+    'the real kimi vendor still books the Chat route (positive control)',
+  );
+  // effectiveRouteKey explicit-arm lane (the declaration→vendor fold):
+  assert.equal(
+    effectiveRouteKey('chat', 'anthropic', '', '', '\u212Aimi'),
+    'anthropic_messages',
+    'the explicit-arm vendor fold is ASCII-only — the homoglyph falls through to the preset',
+  );
+  assert.equal(
+    effectiveRouteKey('chat', 'anthropic', '', '', 'kimi'),
+    '',
+    'the explicit arm still recognizes the real vendor (positive control)',
   );
 });

@@ -1372,14 +1372,24 @@ impl UserPrefs {
     /// - **Syntax corruption only.** Valid JSON this build cannot decode is a
     ///   DOWNGRADE, not corruption — quarantining it would reset the user's
     ///   settings on a version rollback. Only the `serde_json::from_str` arm
-    ///   sets the flag this runs on.
+    ///   sets the flag this runs on. "Syntax corruption" here means
+    ///   everything serde rejects at the BYTES level, disclosed per class
+    ///   (round-8): syntax errors, a UTF-8 BOM prefix (RFC 8259 lets parsers
+    ///   ignore it; serde_json rejects it, and a BOM-led file — a common
+    ///   Windows-editor artifact — is therefore displaced), deep-nesting
+    ///   beyond the recursion limit, and number-range overflow. A file this
+    ///   build cannot DECODE (schema downgrade) is not displaced.
     /// - **Invalid UTF-8 never reaches this helper.** The load reads with
     ///   `read_to_string`, so a non-UTF-8 file fails the read itself and
     ///   never produces the parsed flag this runs on — that corruption class
     ///   keeps the (safe) permanent lockout this helper exists to lift
     ///   (review round-4 disclosure; lifting it needs a bytes-side read
     ///   path, a deliberate change not smuggled in here).
-    /// - **Cross-process lock + byte re-verification** (see the body).
+    /// - **Cross-process lock + byte re-verification** (see the body). The
+    ///   re-verify→rename gap still admits an EXTERNAL non-flock writer
+    ///   (hand editor, sync tool): its fresh bytes can be displaced —
+    ///   preserved at the quarantine target, never destroyed (round-8: the
+    ///   same sub-window the keyring peer guards disclose).
     /// - **Shared primitive** for the destination name.
     fn quarantine_unparseable_settings(
         path: &std::path::Path,
@@ -1432,18 +1442,52 @@ impl UserPrefs {
         // sub-window the keyring peer guards disclose. Closing it needs a
         // rename-level guard the platform does not offer.
         if !disk_still_holds_the_loaded_snapshot(path, &Some(raw_at_load.to_owned())) {
-            // REVIEW round-7 (review L2): the former "(a concurrent writer
-            // committed in the meantime)" was one of two shapes and the
-            // common one is the other: a peer INSTANCE got here first and
-            // QUARANTINED the file, so nothing is "in place" and nobody
-            // committed. Name both shapes honestly.
+            // REVIEW round-7 (review L2), round-8 wording: the re-verify
+            // fails for THREE shapes — a peer INSTANCE quarantined the file
+            // (nothing is "in place", nobody committed), a peer
+            // transaction committed fresh bytes, or an external non-flock
+            // writer (hand editor, sync tool) changed the file between the
+            // read and this check. Name all three honestly; the consequence
+            // is the same (leave it alone, the next load parses whatever is
+            // on disk now).
             eprintln!(
                 "[pinvou3-app] settings.json changed on disk while this load was parsing it; \
                  leaving it alone (another settings-aware process got here first — a peer \
-                 instance's quarantine or a fresh committed write; the next load parses \
-                 whatever is on disk now)"
+                 instance's quarantine or a fresh committed write — or an external writer \
+                 changed the file; the next load parses whatever is on disk now)"
             );
             return None;
+        }
+        // REVIEW round-8 (review, security P3): the corrupt bytes may hold
+        // plaintext keys a legacy build stored (the JSON never parsed, so
+        // sanitize_plaintext_api_keys never ran), and settings.json is
+        // written through the non-private atomic_write leg — typically
+        // world-readable per umask. The quarantine makes the retention
+        // INDEFINITE, so tighten the file to owner-only BEFORE the rename:
+        // rename moves the inode, so the quarantined name then carries 0600
+        // with NO loose-bytes window (the round-7 fix chmod'ed the
+        // destination after the rename, leaving the moved evidence at the
+        // source's mode until the chmod ran — and a blocked stderr write in
+        // between extended that window arbitrarily). Best-effort and
+        // fail-safe: a failed chmod is logged, not fatal (the bytes were
+        // already readable at the source's mode), and if the rename then
+        // fails the file stays at origin — 0600 is tighter, never looser.
+        // set_permissions follows symlinks: a symlinked settings.json
+        // tightens the link TARGET's file (the actual data) while the rename
+        // moves the link — a tightening either way, never an exposure.
+        // Windows keeps the source ACL (user-profile ACLs are per-user by
+        // default; there are no Unix permission bits to tighten).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(mode_error) =
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            {
+                eprintln!(
+                    "[pinvou3-app] could not tighten settings.json's permissions before the \
+                     quarantine move ({mode_error}); the moved copy keeps the original file's mode"
+                );
+            }
         }
         // Shared primitive: it owns the destination name (nanosecond-stamped,
         // so two quarantines in the same instant are the only — practically
@@ -1455,26 +1499,6 @@ impl UserPrefs {
                     "[pinvou3-app] settings.json could not be parsed; moved it to {} so saving can resume (the original content is preserved there)",
                     target.display()
                 );
-                // REVIEW round-7 (review, security): the corrupt bytes may
-                // hold plaintext keys a legacy build stored (the JSON never
-                // parsed, so sanitize_plaintext_api_keys never ran), and the
-                // rename preserves the source's mode — typically
-                // world-readable. The next successful save used to overwrite
-                // them; the quarantine makes the retention INDEFINITE, so
-                // tighten the destination to owner-only. Best-effort: a
-                // failed chmod is logged, not fatal (the bytes were already
-                // readable at the source's mode).
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Err(mode_error) =
-                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
-                    {
-                        eprintln!(
-                            "[pinvou3-app] could not tighten the quarantine copy's permissions ({mode_error}); it keeps the original file's mode"
-                        );
-                    }
-                }
                 Some(target)
             }
             Err(error) => {
@@ -1540,7 +1564,13 @@ impl UserPrefs {
                     allow_normalization_persist: false,
                     color_scheme_derived: false,
                     degraded: true,
-                    // Not valid JSON at all: the only arm the quarantine runs on.
+                    // The only arm the quarantine runs on. The former "not
+                    // valid JSON at all" overclaimed: serde rejects this arm's
+                    // bytes for syntax errors AND for a UTF-8 BOM prefix (a
+                    // valid-JSON file serde refuses — round-8 disclosure),
+                    // recursion-limit nesting, and number-range overflow; all
+                    // of those quarantine. Valid JSON that fails DECODING
+                    // takes the later arm and never sets this flag.
                     syntax_corrupt: true,
                 };
             }
@@ -3819,7 +3849,12 @@ mod tests {
         );
 
         // Case is deliberately NOT folded: `ollama_canonical_name` preserves
-        // it, so folding here would invent an alias the server does not honour.
+        // it, and the adjoining layers (`settings` match ladder,
+        // `parse_models_response`) pair the canonicalizer with
+        // `eq_ignore_ascii_case` — folding HERE would keep this lane's
+        // distinctness contract out of step with those adoption sites (the
+        // tension is stated at the definition site; no server fact is
+        // asserted).
         let mut cased = saved_record("cased", "LLAMA3:latest", "http://127.0.0.1:11434/v1");
         cased.preset = ModelPreset::OpenaiCompatible;
         prefs

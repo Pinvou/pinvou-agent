@@ -87,13 +87,14 @@ pub(crate) fn canonical_model_id(model: &str, preset: ModelPreset) -> String {
 ///    and must not persist a second row for one served model. Case is
 ///    preserved here because `ollama_canonical_name` preserves it — folding
 ///    case here would fold identities the ADJOINING layers treat as
-///    distinct. (REVIEW round-7 wording: the former "an alias the server
-///    does not honour" asserted an external fact this codebase itself does
-///    not uniformly rely on — three of the six usage sites pair the same
-///    canonicalizer with `eq_ignore_ascii_case` against the server's
-///    reported ids (`settings` match ladder, `model_probe`
-///    `resolve_served_model_from_entries` / `native_display_window_adoptable`),
-///    so a case-variant pair can both adopt the same served model's facts.
+///    distinct. (REVIEW round-7 wording, round-8 symbol correction: the
+///    former "an alias the server does not honour" asserted an external
+///    fact this codebase itself does not uniformly rely on — three of the
+///    six usage sites pair the same canonicalizer with
+///    `eq_ignore_ascii_case` against the server's reported ids (`settings`
+///    match ladder, `model_probe` `parse_models_response` /
+///    `native_display_window_adoptable`), so a case-variant pair can both
+///    adopt the same served model's facts.
 ///    That one-served-model-two-rows survivor through the case dimension is
 ///    pinned and deliberate (exact-match-gateway doctrine); state the
 ///    tension instead of asserting the server fact.)
@@ -213,6 +214,23 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// JS-side WHATWG tab/newline input strip maps an interior-tab authority to
 /// its own distinct key in BOTH layers (the tab is KEPT in both key layers;
 /// only the Ollama gates fold it away before parsing — round-7 wording).
+/// Round-8 review adds one more transport-folds-but-key-keeps shape, in the
+/// same family: a backslash authority (`https:\api.deepseek.com`,
+/// `http:\localhost:11434`) is parsed by the url crate as host+port
+/// (WHATWG special-authority-slashes state — see `is_ollama_endpoint`'s
+/// doc) while both key layers keep the raw spelling, so a `\`-spelled
+/// record keeps a distinct key from its `/`-spelled twin while riding the
+/// same physical endpoint (a persistent duplicate row / provider-split, in
+/// both layers consistently). Reachable via hand-edit/CLI only.
+/// Round-8 review also scopes the Ollama alias arm to PATHLESS equality:
+/// `is_ollama_endpoint` ignores the path entirely, but this key keeps it —
+/// a tagless record at `http://127.0.0.1:11434/v1` and its tagged
+/// `:latest` twin at `http://127.0.0.1:11434` adopt the SAME served model
+/// (the alias arm fires on both) yet persist as two rows. Port scope and
+/// malformed authorities are disclosed at the gate; the URL-parser-side
+/// key remedy in #992 would close the port and malformed families but NOT
+/// this path-blindness (it needs path folding or a probe-shaped key —
+/// registered in #992 alongside).
 /// Round-7 review adds three more narrowly-scoped JS gate cells, all in the
 /// SAFE direction (the backend refusal surfaces, so no silent duplication)
 /// and all exotic-input: the JS `isOllamaEndpoint` gate requires a literal

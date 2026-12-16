@@ -1599,43 +1599,25 @@ fn add<S: CredentialStore>(
             // `rollback_reference` names the reference the write actually
             // created (the conversion branch repoints it at the retained
             // stock id), covering both the fresh and the collision paths.
+            // REVIEW round-8 (review MAJOR follow-up): the peer guard used to
+            // be re-implemented inline (get_authoritative → compare →
+            // delete), the third copy of `rollback_keyring_write`'s flow and
+            // clause text in this file; the helper now carries it — same
+            // authoritative (cache-bypassing) comparison, same
+            // skip-if-peer-moved, same surfaced clauses, verified by the add
+            // lane's peer pin (`add_commit_failure_leaves_a_peer_
+            // committed_secret_alone`). Residual (disclosed in the helper's
+            // doc): a NON-flock writer can still commit inside the guard→
+            // delete sub-window — the settings flock serializes only app
+            // writers.
             if stores_secret && credential_written.load(std::sync::atomic::Ordering::Acquire) {
                 let reference = rollback_reference.borrow().clone();
-                // Peer guard (review round-4): delete only if the backend
-                // still holds what THIS write put there — a peer process
-                // committing a different secret for the same reference
-                // inside the transaction window keeps its write (the same
-                // clobber class the edit/search rollback guards close; the
-                // conversion branch even repoints this reference at a
-                // retained record's id). The comparison must read the
-                // BACKEND (`get_authoritative`): the plain `get` is served
-                // from the process VALUE_CACHE this transaction's `set`
-                // just populated, so a cached comparison can never detect
-                // the peer. Residual (the same unclosable sub-window
-                // `rollback_keyring_write`'s doc discloses): a NON-flock
-                // writer can still commit between this read and the
-                // restoring delete — the settings flock serializes only
-                // app writers.
-                let current = store.get_authoritative(&reference).map_err(|error| {
-                    // Same clause shape `rollback_keyring_write` returns
-                    // (round-6 review copy harmonization): the rollback was
-                    // skipped, and the user must know the keyring may still
-                    // hold the failed save's secret.
-                    format!(
-                        "verifying the failed save's credential also failed ({error}); \
-                         the rollback was skipped and the keyring may still hold \
-                         the failed save's secret"
-                    )
-                })?;
-                if current.as_deref() != Some(rollback_written.as_str()) {
-                    return Ok(());
-                }
-                store.delete(&reference).map_err(|error| {
-                    format!(
-                        "removing the failed save's credential also failed: {}",
-                        error.user_message()
-                    )
-                })
+                rollback_keyring_write(
+                    store,
+                    &reference,
+                    Some(rollback_written.clone()),
+                    Some(Ok(None)),
+                )
             } else {
                 Ok(())
             }
@@ -1756,7 +1738,17 @@ fn rollback_keyring_write<S: CredentialStore>(
     // ad-hoc authorization prompt, on every rollback where `wrote` is
     // None).
     let Some(written_value) = wrote.as_deref() else {
-        return finish_rollback(store, reference, previous, false);
+        // REVIEW round-8 (review P3): fail-safe skip, not `false` — with
+        // `wrote = None` the guard's precondition ("the keyring still holds
+        // exactly what the failed save wrote") is unknowable, and
+        // `peer_moved = false` would let a future caller's
+        // `previous = Some(..)` RESTORE or DELETE blind: the exact
+        // clobber-a-peer shape this guard exists to prevent. Every current
+        // caller guarantees `wrote = None ⟹ previous = None` (a no-op
+        // either way — edit's arm is behind `written.borrow_mut().take()`,
+        // search set sets both in the same `if let Some(key)`); the flag
+        // keeps the contract honest if that invariant ever changes.
+        return finish_rollback(store, reference, previous, true);
     };
     // The comparison reads the BACKEND, not this process's cache: the
     // cache was populated by this call's own `set`, so a cached read would
@@ -1783,7 +1775,11 @@ fn rollback_keyring_write<S: CredentialStore>(
 
 /// The restore/delete half of [`rollback_keyring_write`], after the peer
 /// guard settled (`peer_moved == false` means the keyring still holds
-/// exactly what the failed save wrote).
+/// exactly what the failed save wrote). Callers that wrote nothing pass
+/// `true`: nothing of ours is verifiable, so nothing may be restored or
+/// deleted (round-8 review P3 — the lazy arm used to pass `false`, which
+/// left a blind restore/delete available to a future `previous = Some(..)`
+/// caller).
 fn finish_rollback<S: CredentialStore>(
     store: &S,
     reference: &CredentialReference,
@@ -2118,46 +2114,22 @@ fn edit<S: CredentialStore>(
             let Some((reference, previous)) = written.borrow_mut().take() else {
                 return Ok(());
             };
-            // The peer guard must read the BACKEND (`get_authoritative`),
-            // never the plain `get`: the process-local VALUE_CACHE was
-            // populated by this very transaction's `set`, so a cached read
-            // always answers what this call wrote, the guard could never
-            // fire in production, and the restore silently clobbered a peer
-            // process's committed secret (review follow-up).
-            // REVIEW round-7: the clause is harmonized with the other two
-            // rollback lanes — a failed guard read means the rollback was
-            // SKIPPED (nothing was restored), and the surfaced uncertainty
-            // is that the keyring may still hold the failed save's secret.
-            let current = store.get_authoritative(&reference).map_err(|error| {
-                // The GUARD read failed, not a restore: say so, and that the
-                // rollback was skipped — the same clause
-                // `rollback_keyring_write` surfaces (round-7 review: this
-                // arm reused the restore wording and misdescribed a skipped
-                // rollback as a failed restore).
-                format!(
-                    "verifying the failed save's credential also failed ({}); \
-                     the rollback was skipped and the keyring may still hold the failed save's secret",
-                    error.user_message()
-                )
-            })?;
-            if current.as_deref() != rollback_replacement.as_deref() {
-                return Ok(());
-            }
-            match previous {
-                Some(old_value) => store.set(&reference, &old_value).map_err(|error| {
-                    format!(
-                        "restoring the previous credential failed: {}",
-                        error.user_message()
-                    )
-                }),
-                // Verified absent before the overwrite: remove our write.
-                None => store.delete(&reference).map_err(|error| {
-                    format!(
-                        "removing the failed save's credential also failed: {}",
-                        error.user_message()
-                    )
-                }),
-            }
+            // REVIEW round-8 (review MAJOR follow-up): the guard used to be
+            // re-implemented inline (get_authoritative → compare vs
+            // `rollback_replacement` → set/delete), the second copy of
+            // `rollback_keyring_write`'s flow and clause text in this file;
+            // the helper now carries it — same authoritative
+            // (cache-bypassing) comparison, same skip-if-peer-moved, same
+            // surfaced clauses, verified by this lane's pins. The restore
+            // clause gains the helper's "also failed" wording (the former
+            // inline copy dropped it — round-6's copy harmonization missed
+            // this site).
+            rollback_keyring_write(
+                store,
+                &reference,
+                rollback_replacement.clone(),
+                Some(Ok(previous)),
+            )
         },
     );
     if let Err(error) = transaction {
@@ -11266,6 +11238,11 @@ mod tests {
         /// configured count.
         fail_sets_from_set: std::sync::Mutex<Option<usize>>,
         fail_authoritative_from_set: std::sync::Mutex<Option<usize>>,
+        /// One-shot variant (round-8 review P3): the FIRST authoritative read
+        /// at or after the armed count fails, later reads succeed — stages a
+        /// CAPTURE-read failure whose subsequent guard read succeeds, so
+        /// `finish_rollback`'s `Some(Err(..))` arm is reachable in a test.
+        fail_next_authoritative_from_set: std::sync::Mutex<Option<usize>>,
         sets_done: std::sync::Mutex<usize>,
     }
 
@@ -11283,7 +11260,27 @@ mod tests {
                 peer_after_any_set: std::sync::Mutex::new(None),
                 fail_sets_from_set: std::sync::Mutex::new(None),
                 fail_authoritative_from_set: std::sync::Mutex::new(None),
+                fail_next_authoritative_from_set: std::sync::Mutex::new(None),
                 sets_done: std::sync::Mutex::new(0),
+            }
+        }
+
+        /// One-shot authoritative-failure gate (round-8 review P3): true
+        /// exactly once — the first `get_authoritative` once `sets_done` has
+        /// reached the armed count — then disarms, so a later guard read
+        /// succeeds and `finish_rollback`'s capture-error arm is reachable.
+        fn take_one_shot_authoritative_failure(&self) -> bool {
+            let done = *self.sets_done.lock().unwrap_or_else(|p| p.into_inner());
+            let mut gate = self
+                .fail_next_authoritative_from_set
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match *gate {
+                Some(after) if done >= after => {
+                    *gate = None;
+                    true
+                }
+                _ => false,
             }
         }
 
@@ -11373,17 +11370,32 @@ mod tests {
         /// `after_sets`, then fails: the seeding transaction and the
         /// capture read succeed, the failing transaction's own write
         /// succeeds, and the ROLLBACK's guard read fails (round-6 review —
-        /// the skipped-guard surfacing pin).
-        /// `after_sets`, then fails: the seed add and the capture read
-        /// succeed, the failing transaction's own write succeeds, and the
-        /// ROLLBACK's guard read fails (round-6 review — the skipped-guard
-        /// surfacing pin).
+        /// the skipped-guard surfacing pin). (Round-8: a truncated duplicate
+        /// paragraph that used to follow this one was removed — an editing
+        /// leftover, not a second contract.)
         // unix-gated like its callers (REVIEW round-7; see
         // `failing_sets_from_set`).
         #[cfg(unix)]
         fn failing_guard_reads_after_set(after_sets: usize) -> Self {
             Self {
                 fail_authoritative_from_set: std::sync::Mutex::new(Some(after_sets)),
+                ..RecordingStore::new()
+            }
+        }
+
+        /// One-shot variant (round-8 review P3): the FIRST authoritative read
+        /// at or after the Nth `set` fails and later reads succeed — stages a
+        /// CAPTURE-read failure whose subsequent guard read succeeds, so
+        /// `finish_rollback`'s `Some(Err(..))` arm (the surfaced capture
+        /// clause) is reachable. The persistent
+        /// `failing_guard_reads_after_set` gate cannot stage it: its open
+        /// gate fails the guard read too, and the guard clause takes
+        /// precedence in `rollback_keyring_write`. unix-gated like its
+        /// callers (the staging needs a read-only data dir).
+        #[cfg(unix)]
+        fn failing_capture_read_after_set(after_sets: usize) -> Self {
+            Self {
+                fail_next_authoritative_from_set: std::sync::Mutex::new(Some(after_sets)),
                 ..RecordingStore::new()
             }
         }
@@ -11443,7 +11455,10 @@ mod tests {
                     "get_authoritative:{}/{}",
                     reference.service, reference.account
                 ));
-            if self.fail_gets || self.authoritative_gate_open() {
+            if self.fail_gets
+                || self.authoritative_gate_open()
+                || self.take_one_shot_authoritative_failure()
+            {
                 return Err(CredentialError::new("keyring unavailable".to_owned()));
             }
             let key = (reference.service.clone(), reference.account.clone());
@@ -12497,6 +12512,40 @@ mod tests {
         );
     }
 
+    /// Round-8 review P3: the same cache-boundary contract for the ADD lane's
+    /// arming path (`arm_peer_commit_after_any_set`) — the reference-targeted
+    /// witness above covers only `arm_peer_commit_after_set`, so a double
+    /// regression that leaked the any-set armed value into the process cache
+    /// would have vacated `add_commit_failure_leaves_a_peer_committed_
+    /// secret_alone` while that witness stayed green. Same assertion shape,
+    /// any-set arming, a generated-reference set. unix-gated like the arming
+    /// helper it exercises.
+    #[cfg(unix)]
+    #[test]
+    fn armed_peer_any_set_write_stays_out_of_the_process_cache() {
+        let store = RecordingStore::new();
+        let reference = CredentialReference::for_model("m-any");
+        store.arm_peer_commit_after_any_set("sk-peer-any");
+        store.set(&reference, "sk-new").expect("own write lands");
+        let key = (reference.service.clone(), reference.account.clone());
+        assert_eq!(
+            store
+                .cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+                .cloned()
+                .flatten(),
+            Some("sk-new".to_owned()),
+            "the any-set armed peer commit must not touch the process cache"
+        );
+        assert_eq!(
+            store.get_authoritative(&reference).expect("backend read"),
+            Some("sk-peer-any".to_owned()),
+            "the backend must hold the any-set armed peer's committed value"
+        );
+    }
+
     /// A `store.set` that fails mid-rotation must fail the command (exit 1)
     /// without rolling prefs back to a state that no longer matches the
     /// keyring, and without the rollback being able to write either — the
@@ -13480,6 +13529,63 @@ mod tests {
         );
     }
 
+    /// Round-8 review P3: `finish_rollback`'s `Some(Err(..))` arm — the
+    /// surfaced CAPTURE-read clause — had no pin (every sibling arm was
+    /// pinned; reverting the arm to the old silent `Ok(())` kept the whole
+    /// suite green). Staged on the `search set` lane with the one-shot
+    /// `failing_capture_read_after_set(1)`: the seed (set #1) arms the gate,
+    /// the second call's CAPTURE read fails (gate consumed), its own write
+    /// lands, the commit fails (read-only data dir), and the rollback's
+    /// guard read then SUCCEEDS — so the rollback reaches the capture-error
+    /// arm instead of the guard clause. The combined error must surface the
+    /// capture wording, and no restore/delete may have run.
+    #[cfg(unix)]
+    #[test]
+    fn search_set_capture_read_failure_is_surfaced_next_to_the_save_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("search-capture-read-failure");
+        let store = RecordingStore::failing_capture_read_after_set(1);
+
+        // Phase 1 on a WRITABLE home: seeds settings.json + the lock file
+        // the read-only staging below depends on, and writes the Metaso
+        // secret (set #1 arms the gate).
+        let _first = TempEnv::set("METASO_API_KEY", "sk-m1");
+        search_set_key(&store, Some("METASO_API_KEY"), false)
+            .expect("the seeding search set must succeed");
+
+        // Phase 2 on a read-only home: the capture read fails (one-shot gate
+        // consumed), set #2 lands, the commit fails, and the guard read
+        // succeeds — the rollback reaches the capture-error arm.
+        let _second = TempEnv::set("METASO_API_KEY", "sk-m2");
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let result = search_set_key(&store, Some("METASO_API_KEY"), false);
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            error
+                .to_string()
+                .contains("reading the pre-transaction credential failed"),
+            "the failed capture read must surface next to the save error, not be erased to a \
+             silent skip: {error}"
+        );
+        assert!(
+            error.to_string().contains("the rollback was skipped"),
+            "the message must say the rollback did not run, so the user knows the keyring is \
+             left untouched: {error}"
+        );
+        assert_eq!(
+            store.entries(),
+            vec!["sk-m2".to_owned()],
+            "the skipped rollback must not have restored or deleted anything"
+        );
+    }
+
     /// Round-6 review: the edit lane's commit-failure hook must keep
     /// PROPAGATING a failed restore (the lane-6 review found this lane's
     /// two failure surfaces unpinned — reverting the hook's `?` to a
@@ -13520,7 +13626,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("restoring the previous credential failed"),
+                .contains("restoring the previous credential also failed"),
             "the hook's failed restore must reach the combined error (the hook's own clause \
              names the arm): {error}"
         );
@@ -13580,7 +13686,9 @@ mod tests {
             !error
                 .to_string()
                 .contains("restoring the previous credential failed"),
-            "the guard arm must not masquerade as a restore failure: {error}"
+            "the guard arm must not masquerade as a restore failure (the unqualified wording; \
+             the transaction combinator's own 'also failed' prefix is a separate, disclosed \
+             composition artifact): {error}"
         );
         assert_eq!(
             store.entries(),

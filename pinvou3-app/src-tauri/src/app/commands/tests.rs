@@ -2966,6 +2966,15 @@ fn keyless_add_to_an_occupied_identity_is_refused() {
             error.contains("already exists (id m-a)"),
             "the refusal must name the occupied identity: {error}"
         );
+        assert!(
+            // Round-8 review P3: the refusal sites return bare messages and
+            // the single outer wrap adds the `save_model:` prefix + redaction
+            // exactly once — restoring any inner wrap would double the
+            // prefix ("save_model: save_model: …") and this pin is the one
+            // that catches it.
+            error.starts_with("save_model: ") && !error.contains("save_model: save_model"),
+            "the refusal must carry exactly one save_model prefix: {error}"
+        );
         let prefs = UserPrefs::load();
         assert_eq!(prefs.advanced.saved_models.len(), 1, "no second record");
         let kept = prefs
