@@ -1086,7 +1086,12 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   assert.match(composerSource, /parseSaveRefusal\(error\)/, 'the composer must classify saveModel rejections through the shared parser');
   assert.match(composerSource, /const refusalCopy = t\.uiSettingsDetail;/, 'the composer must hand refusalCopyFor the uiSettingsDetail CONTAINER — the selector reads .modelSaveRefusals off its argument, so passing the bare map resolves nothing (the round-37 regression this pins)');
   assert.doesNotMatch(composerRaw, /refusalCopyFor\(\s*t\.uiSettingsDetail\.modelSaveRefusals/, 'the bare map must never reach refusalCopyFor again');
-  assert.match(composerSource, /refusalCopyFor\(refusalCopy, code\) \|\| message \|\| t\.saveModelFailed/, 'a classified refusal must render localized copy; the token must never survive raw');
+  assert.match(composerSource, /refusalCopyFor\(refusalCopy, code\) \|\| t\.saveModelFailed/, 'a classified refusal must render localized copy; the token must never survive raw');
+  // The raw parsed detail must not rejoin the composer's fallback chain
+  // (round-39 review): Tauri's invoke rejects PLAIN strings, so an
+  // unclassified failure string like "save_model: save settings failed: …"
+  // would resurface the internal command prefix and English log prose.
+  assert.doesNotMatch(composerSource, /refusalCopyFor\(refusalCopy, code\) \|\| message/, 'the composer must fall back straight to the localized generic copy — a raw unclassified message must never render');
 
   // The SettingsView side of the same wiring (round-4-4 review): the
   // behavioral pins exercise the shared helpers and the executed batch

@@ -1082,6 +1082,66 @@ this.result = {
   assert.equal(result.mapShape, null, 'passing the bare modelSaveRefusals map resolves nothing — the composer regression this pins (round-37)');
   assert.equal(result.noRendererCopy, 'save_model: raw detail', 'a copy object without the generic renderer must fall through to the raw detail instead of throwing — the defensive typeof branch in saveFailureText (round-38 review)');
 });
+
+test('composer effort-save failure: only a classified refusal drives the error line (round-39)', async () => {
+  // The composer's catch renders `refusalCopyFor(refusalCopy, code) ||
+  // t.saveModelFailed` — an earlier revision also fell through to the raw
+  // parsed message, so a PLAIN-STRING rejection (Tauri's invoke rejects
+  // plain strings, documented in the web bridge) surfaced the internal
+  // "save_model: save settings failed: …" command prose verbatim. The
+  // shipped catch block is extracted from composer-shared.jsx and executed
+  // against recording setters: an unclassified rejection — plain string,
+  // Error, or null — must render the localized generic copy and never the
+  // command prefix.
+  const composerSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'composer-shared.jsx'), 'utf8');
+  const catchStart = composerSource.indexOf('bridge.models.saveModel(next, { editIntent: true })');
+  assert.ok(catchStart > 0, 'the composer effort-save save call must stay extractable');
+  const catchEndMarker = '|| t.saveModelFailed);\n          });';
+  const catchEnd = composerSource.indexOf(catchEndMarker, catchStart);
+  assert.ok(catchEnd > catchStart, 'the composer effort-save fallback must stay extractable');
+  const catchSrc = composerSource.slice(catchStart, catchEnd + catchEndMarker.length);
+  const result = runWithPickerLogic(`
+${REFUSAL_LOGIC_SRC}
+const catchSrc = ${JSON.stringify(catchSrc)};
+async function runCatch(rejection) {
+  const calls = { open: [], error: [] };
+  const bridge = { models: { saveModel: () => Promise.reject(rejection) } };
+  const t = {
+    uiSettingsDetail: { modelSaveRefusals: { duplicate_identity: '该身份已存在' } },
+    saveModelFailed: 'generic-failed',
+  };
+  const fn = new Function('bridge', 't', 'next', 'setOpen', 'setEffortSaveError', 'parseSaveRefusal', 'refusalCopyFor',
+    'return (async () => {\\n' + catchSrc + '\\n})();');
+  await fn(
+    bridge, t, { id: 'sentinel' },
+    (v) => calls.open.push(v),
+    (v) => calls.error.push(v),
+    parseSaveRefusal, refusalCopyFor,
+  );
+  return calls;
+}
+this.result = {
+  plainString: runCatch('save_model: save settings failed: boom'),
+  errorWithToken: runCatch(new Error('[refusal:duplicate_identity] model identity already exists')),
+  unknownCode: runCatch(new Error('[refusal:future_code] raw detail')),
+  nullRejection: runCatch(null),
+};
+`);
+  const plainString = await result.plainString;
+  assert.equal(
+    plainString.error[0],
+    'generic-failed',
+    'a PLAIN-STRING rejection (the Tauri lane) must fall back to the localized generic copy — the internal save_model: prefix must never surface',
+  );
+  assert.ok(!plainString.error[0].includes('save_model:'), 'the command prefix must not leak into the composer error line');
+  const errorWithToken = await result.errorWithToken;
+  assert.equal(errorWithToken.error[0], '该身份已存在', 'a classified refusal must render its localized copy');
+  assert.deepEqual([...errorWithToken.open], [], 'a failed save keeps the picker open (only the success then-branch closes it)');
+  const unknownCode = await result.unknownCode;
+  assert.equal(unknownCode.error[0], 'generic-failed', 'an unclassified token must also fall back to the localized generic copy');
+  const nullRejection = await result.nullRejection;
+  assert.equal(nullRejection.error[0], 'generic-failed', 'a null rejection degrades to the localized generic copy');
+});
 // ── Behavioural replacements for the SettingsView source-text pins ──────
 // Same technique as the block above (extract the shipped source of the unit
 // under test, execute it in a vm realm against the REAL identity logic), with
