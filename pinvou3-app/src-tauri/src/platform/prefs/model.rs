@@ -194,14 +194,32 @@ pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
     // 的是中间态 URL（`/v1/chat/completions`），漏判会在持久化终点与既有
     // `/v1` 身份相撞的编辑。循环剥到无后缀为止（每轮剥后重trim 尾斜杠，
     // 与多阶段持久化的实际折叠结果逐字节一致），身份在任一阶段都取终态。
+    //
+    // Linearized (round-11 finding 7): the loop used to lowercase the whole
+    // remaining string EVERY iteration — O(N²) on repeated suffixes
+    // (measured seconds on an 850KB spelling). One lowercase snapshot now
+    // drives every iteration: each strip only removes a suffix (and the
+    // re-trim only trims the tail), so the current `trimmed` is always a
+    // prefix of the snapshot's source and ASCII lowercasing maps bytes 1:1
+    // — `lower[..end]` stays byte-identical to
+    // `trimmed[..end].to_ascii_lowercase()`, outcomes unchanged.
     let mut trimmed = trim_url_tail(value);
+    let lower = trimmed.to_ascii_lowercase();
+    const SUFFIX: &[u8] = b"/chat/completions";
+    let lower_bytes = lower.as_bytes();
+    let mut end = lower_bytes.len();
     loop {
-        let lower = trimmed.to_ascii_lowercase();
-        if !lower.ends_with("/chat/completions") {
+        if end < SUFFIX.len() || &lower_bytes[end - SUFFIX.len()..end] != SUFFIX {
             break;
         }
-        trimmed = trim_url_tail(&trimmed[..trimmed.len() - "/chat/completions".len()]);
+        end -= SUFFIX.len();
+        // Same re-trim the per-iteration `trim_url_tail` call applied to the
+        // truncated string: a stripped suffix can expose trailing whitespace
+        // of the original (`trim()` first, then trailing slashes).
+        let rest = trimmed[..end].trim();
+        end = rest.trim_end_matches('/').len();
     }
+    trimmed.truncate(end);
     trimmed
 }
 
@@ -219,7 +237,11 @@ pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
 /// future caller passing a raw legacy-origin URL would silently diverge
 /// from the JS form-side booking.
 fn canonical_url_key_raw(value: &str) -> String {
-    let trimmed = trim_url_tail(&strip_chat_completions_suffix(value));
+    // Contract: `value` is ALREADY suffix-stripped and tail-trimmed — the
+    // only caller (`canonical_url_key`) passes its route probe straight
+    // through. The strip used to run a second time here (round-11 finding
+    // 7): every identity comparison paid the O(suffix) fold twice per key.
+    let trimmed = value;
     let Some(scheme_end) = trimmed.find("://") else {
         return trimmed.to_lowercase();
     };
@@ -244,33 +266,45 @@ fn canonical_url_key_raw(value: &str) -> String {
 
 /// Identity endpoint key. The raw canonical line above is path-preserving,
 /// which is right for arbitrary hosts (a path segment may be a tenant id)
-/// but wrong for the two OFFICIAL endpoints whose route predicate already
-/// folds their path: [`is_official_deepseek_base_url`] treats
-/// `https://api.deepseek.com`, `…/v1` and `…/beta` as one endpoint, and
-/// [`is_official_openai_base_url`] treats `https://api.openai.com` and
-/// `…/v1` the same way (`/beta` is a deepseek-only alias — the OpenAI
-/// predicate strips `/v1` only), and
-/// [`crate::platform::prefs::SavedModel::effective_route`] folds those
-/// official-host spellings to one route (`""` Chat for DeepSeek; GPT/OpenAI
-/// records at `api.openai.com` ride `openai_responses`). Keeping the path in
-/// the identity key made those three spellings persist as separate rows that
-/// all ride one runtime route — the exact "two rows, one route" shape this
-/// identity contract exists to prevent. Official hosts therefore collapse to
-/// their canonical origin; every other host keeps its path.
+/// but wrong for the OFFICIAL endpoint spellings whose route predicate
+/// already folds their path: the official DeepSeek NON-BETA spellings
+/// (`https://api.deepseek.com`, `…/v1`) fold to the canonical origin, the
+/// official DeepSeek `/beta` spelling folds to its own canonical key — it
+/// is a DISTINCT wire surface (`beta/chat/completions`, `function.strict`
+/// kept; the foundation's `DEEPSEEK_CANONICAL_BETA_URLS` vs
+/// `NON_BETA_URLS`), so folding it onto the origin merged two API surfaces
+/// into one row (round-11 finding 5) — and [`is_official_openai_base_url`]
+/// treats `https://api.openai.com` and `…/v1` the same way (`/beta` keeps
+/// a path-bearing key on the OpenAI host — that predicate strips `/v1`
+/// only), with [`crate::platform::prefs::SavedModel::effective_route`]
+/// folding the official-host spellings to their routes (`""` Chat for
+/// DeepSeek — both halves, since the beta surface is still the Deepseek
+/// Chat provider; GPT/OpenAI records at `api.openai.com` ride
+/// `openai_responses`). Keeping the path in the identity key made the
+/// non-beta spellings persist as separate rows that all ride one runtime
+/// route — the "two rows, one route" shape this identity contract exists
+/// to prevent. Official non-beta spellings therefore collapse to the
+/// canonical origin, `/beta` collapses to its own canonical key, and every
+/// other host or spelling keeps its path.
 ///
-/// Known residual family (the layers agree on the enumerated cells, so there
-/// is no cross-layer drift inside this list; malformed Ollama-gate cells are
-/// disclosed at `is_ollama_endpoint` and its JS twin, and the URL-parser-side
-/// key remedy is tracked in #992): spellings that defeat the suffix/port
-/// strips keep a path-bearing key while a preset-matching record still rides
-/// the same provider wire — `?query` / `#fragment` tails, embedded userinfo,
-/// leading-zero port spellings (`:0443`, `:011434`; the JS mirror compares
-/// the predicate port numerically, but this key layer strips only the literal
-/// `:443`/`:80`), dot-segment/percent-dot paths (`/v1/.`), empty explicit
-/// ports (`host:/v1`), IPv4/IPv6 shorthand spellings (`127.1`/`[0:0::1]` at
-/// `:11434`), trailing-dot hosts (`localhost.`), interior tabs in paths,
-/// and Unicode trim-set differences (`U+0085` NEL is Rust whitespace but not
-/// JS whitespace; `U+FEFF` BOM is JS whitespace but not Rust whitespace).
+/// Known residual family (most cells are agreed by both layers; the
+/// trim-set cells below are NOT — they are a genuine cross-layer
+/// divergence; malformed Ollama-gate cells are disclosed at
+/// `is_ollama_endpoint` and its JS twin, and the URL-parser-side key
+/// remedy is tracked in #992): spellings that defeat the suffix/port
+/// strips keep a path-bearing key while a preset-matching record still
+/// rides the same provider wire — `?query` / `#fragment` tails, embedded
+/// userinfo, leading-zero port spellings (`:0443`, `:011434`; the JS mirror
+/// compares the predicate port numerically, but this key layer strips only
+/// the literal `:443`/`:80`), dot-segment/percent-dot paths (`/v1/.`),
+/// empty explicit ports (`host:/v1`), IPv4/IPv6 shorthand spellings
+/// (`127.1`/`[0:0::1]` at `:11434`), trailing-dot hosts (`localhost.`), and
+/// interior tabs in paths. The two trim-set cells genuinely DIVERGE (round-11
+/// finding 5 doc true-up — the layers do not agree here): Rust `str::trim`
+/// strips U+0085 NEL but not U+FEFF, while JS `.trim()` strips U+FEFF but
+/// not U+0085 — a NEL-padded official URL is trimmed to the official fold
+/// in Rust while JS keeps a padded distinct key, and a BOM-padded one is
+/// the reverse.
 /// Two more disclosed shapes: the ASCII-only host case fold keeps
 /// `MÜNCHEN`/`münchen` spellings of one punycode host as two rows in BOTH
 /// layers (a Unicode JS `toLowerCase` used to fold them and refuse a save
@@ -303,7 +337,8 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// reimplementing WHATWG authority parsing in JS; the honest state is the
 /// disclosure. (`is_ollama_endpoint` is the port-only predicate: it matches
 /// any scheme carrying an explicit `:11434`, including `ftp://api.deepseek.com:11434`;
-/// `is_official_deepseek_base_url` itself only matches `https://api.deepseek.com`.)
+/// `is_official_deepseek_base_url` itself only matches the foundation's
+/// three canonical spellings — see its doc.)
 /// Closing the family needs a URL-parser-side
 /// key — a deliberate change tracked in #992, not a fixwave smuggle.
 ///
@@ -311,26 +346,38 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// see — the persistence-normalized stored `base_url` (suffix stripped,
 /// explicit default port KEPT), not the port-stripped canonical key. Probing
 /// the key merged spellings the route predicates did not treat as one
-/// endpoint (REVIEW fixwave REQUIRED); the predicates themselves normalize
-/// the explicit default port since the round-2 fixwave (option B: identity
-/// must follow the route OUTCOME — the transport already folds `:443` into
-/// the default port, and a pure-URL key cannot match a record-class-dependent
-/// route unless the route stops depending on the port spelling). Each
-/// predicate keeps its own normalization order (the deepseek arm went
-/// lowercase-first so both layers fold `/BETA`-style spellings the same
-/// way), so the probe passes the suffix-stripped shape straight through,
-/// mirroring `effective_route` exactly. Post-fix boundaries (pinned in the prefs tests): on the
-/// deepseek host origin, `:443`, `/v1`, `/beta` and every composition of
-/// those suffixes in any order (`/v1/beta`, `/beta/v1`, `:443/beta/v1` —
-/// the strips run to a fixpoint since the round-7 review; the former
-/// single-pass chain folded `/v1/beta` but left `/beta/v1` as a second row
-/// on one wire) ALL fold to the canonical origin; the OpenAI host folds
+/// endpoint (REVIEW fixwave REQUIRED). The deepseek predicate mirrors the
+/// foundation's normalization (round-11 finding 5): no whitespace trim, no
+/// `:443` strip, no suffix fixpoint — so `:443` and path-composed
+/// spellings are OUTSIDE the official family in both layers now, and the
+/// route for them falls to the preset arm. Residuals disclosed at
+/// [`deepseek_official_surface`]: the raw key still omits the default
+/// port (JS parity), so a bare `:443` spelling folds onto the origin KEY
+/// while `:443/v1` keeps a path-bearing key; the former option-B
+/// `:443`-folding rationale is rescinded with the alignment (the
+/// foundation never treated those spellings as official — the reopened
+/// duplicate-row cells are tracked in #992). Post-alignment boundaries
+/// (pinned in the prefs tests): the deepseek NON-BETA official spellings
+/// (origin, `/v1`, trailing-slash and case variants) fold to the canonical
+/// origin; `/beta` (case/trailing-slash variants included) folds to its
+/// own canonical key and never merges with the origin; `:443`, `/beta/v1`,
+/// `/v1/beta` and `:443/beta/v1` keep path-bearing keys (a bare `:443` and
+/// `:443/beta` still fold through the raw key's default-port omission —
+/// onto the origin and beta keys respectively); the OpenAI host folds
 /// origin/`:443`/`/v1` (case variants included) and keeps `/beta` and
-/// non-default ports (`:8443`) distinct — all in BOTH layers.
+/// non-default ports (`:8443`) distinct.
 pub(crate) fn canonical_url_key(value: &str) -> String {
     let route_probe = strip_chat_completions_suffix(value);
     if is_official_openai_base_url(&route_probe) {
         return "https://api.openai.com".to_string();
+    }
+    if is_official_deepseek_beta_base_url(&route_probe) {
+        // The beta surface is official but NOT the origin's wire: the
+        // foundation routes `beta/chat/completions` and keeps
+        // `function.strict` there, so it keeps its own identity key
+        // (round-11 finding 5 — folding it onto the origin merged two
+        // distinct API surfaces into one selectable row).
+        return "https://api.deepseek.com/beta".to_string();
     }
     if is_official_deepseek_base_url(&route_probe) {
         return "https://api.deepseek.com".to_string();
@@ -407,58 +454,61 @@ pub(crate) fn is_official_openai_base_url(base_url: &str) -> bool {
 /// both down the same DeepSeek Chat wire (two selectable rows for one
 /// runtime route).
 pub(crate) fn is_official_deepseek_base_url(base_url: &str) -> bool {
-    // Verbatim move from bridge.rs; the strips later went lowercase-first
-    // (the same order the OpenAI twin uses — REVIEW fixwave), so the suffix
-    // strips are now case-INSENSITIVE in both layers.
-    // api.deepseeki.com used to be in this list; removed on 2026-09-11:
-    // the official documentation never listed the domain, and the
-    // community reported it as a non-resolvable unofficial domain
-    // (deepseek-ai/awesome-deepseek-agent#311), so it must not trigger the
-    // official DeepSeek provider/model-name rewriting.
-    // Lowercase BEFORE the case-sensitive suffix strips — the same order
-    // the OpenAI twin uses. Stripping first left `https://api.deepseek.com/V1`
-    // (a legitimate spelling of the official host) outside this predicate, so
-    // its identity key kept the path while `effective_route` still folded it
-    // onto the same Chat route: two rows for one runtime route.
-    let mut normalized = base_url.trim().to_ascii_lowercase();
-    // REVIEW round-7 (review REQUIRED-1): the `/beta` and `/v1` strips run to
-    // a FIXPOINT, not as one fixed pass — the single `/` → `/beta` → `/v1`
-    // chain folded `…/v1/beta` but left `…/beta/v1` standing (the `/v1` trim
-    // ran first and nothing re-tried `/beta`), so that spelling kept a
-    // distinct identity key while `effective_route`'s preset arm dispatched
-    // it down the same DeepSeek Chat wire as the origin record: two rows for
-    // one runtime route. Iterating until neither trim applies folds every
-    // composition of the two suffixes in any order (`trim_end_matches`
-    // already collapses repeated runs within one pass; the loop adds the
-    // alternations). The host itself is never touched, so tenant paths
-    // (`…/tenant/v1`) still keep their path and stay outside the predicate.
-    // In-place length scan: each iteration trims trailing slashes then
-    // repeated `/beta`/`/v1` suffixes without reallocating the remaining
-    // string (a repeated-suffix URL used to be quadratic from
-    // `stripped.to_string()` per pass).
-    let bytes = normalized.as_bytes();
-    let mut end = bytes.len();
-    loop {
-        let before = end;
-        while end > 0 && bytes[end - 1] == b'/' {
-            end -= 1;
+    deepseek_official_surface(base_url).is_some()
+}
+
+/// The `/beta` half of the official DeepSeek family — the surface the
+/// foundation treats as a DISTINCT wire (`beta/chat/completions` with
+/// `function.strict` kept, `DEEPSEEK_CANONICAL_BETA_URLS`), so identity
+/// must never fold it onto the non-beta origin.
+pub(crate) fn is_official_deepseek_beta_base_url(base_url: &str) -> bool {
+    deepseek_official_surface(base_url) == Some(DeepseekSurface::Beta)
+}
+
+/// The official DeepSeek surface a base URL belongs to, mirroring the
+/// foundation's canonical tables (`CodeWhale/crates/config`:
+/// `DEEPSEEK_CANONICAL_BETA_URLS` vs `DEEPSEEK_CANONICAL_NON_BETA_URLS`,
+/// consumed by `provider_base_url_is_official`'s Deepseek arm and the TUI's
+/// strict-host gate). Round-11 finding 5: the former app predicate folded
+/// `/beta` onto the origin and accepted `:443`/interior-double-slash
+/// fixpoint spellings the foundation rejects, so app dispatch and identity
+/// disagreed with foundation routing/strict-tool classification.
+///
+/// Normalization is EXACTLY the foundation's: trailing `/` trimmed, ASCII
+/// case folded — no whitespace trim, no explicit-default-port strip, no
+/// suffix fixpoint — and membership is exactly three spellings per half:
+///
+/// - non-beta: `https://api.deepseek.com`, `https://api.deepseek.com/v1`
+/// - beta: `https://api.deepseek.com/beta`
+///
+/// Everything else — `:443` spellings, `/beta/v1`, `/v1/beta`, padded
+/// URLs, query/fragment tails, other paths — is outside the official
+/// family, like the foundation. The one residual the KEY layer still folds
+/// (disclosed, JS-parity): `canonical_url_key_raw` omits the default port,
+/// so a bare `:443` spelling keeps the origin's identity KEY even though
+/// this predicate answers false (its route falls to the preset arm, which
+/// for a Deepseek preset is the same Chat route).
+///
+/// Host-list history: `api.deepseeki.com` used to be in this list; removed
+/// on 2026-09-11 — the official documentation never listed the domain, and
+/// the community reported it as a non-resolvable unofficial domain
+/// (deepseek-ai/awesome-deepseek-agent#311), so it must not trigger the
+/// official DeepSeek provider/model-name rewriting.
+fn deepseek_official_surface(base_url: &str) -> Option<DeepseekSurface> {
+    let normalized = base_url.trim_end_matches('/').to_ascii_lowercase();
+    match normalized.as_str() {
+        "https://api.deepseek.com" | "https://api.deepseek.com/v1" => {
+            Some(DeepseekSurface::NonBeta)
         }
-        while end >= 5 && &bytes[end - 5..end] == b"/beta" {
-            end -= 5;
-        }
-        while end >= 3 && &bytes[end - 3..end] == b"/v1" {
-            end -= 3;
-        }
-        if end == before {
-            break;
-        }
+        "https://api.deepseek.com/beta" => Some(DeepseekSurface::Beta),
+        _ => None,
     }
-    normalized.truncate(end);
-    // REVIEW round-2 (option B): same explicit-default-port normalization as
-    // the OpenAI twin — see that arm's comment for the identity-follows-route
-    // rationale and the near-miss guards.
-    let normalized = normalized.strip_suffix(":443").unwrap_or(&normalized);
-    matches!(normalized, "https://api.deepseek.com")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeepseekSurface {
+    NonBeta,
+    Beta,
 }
 
 /// Maps a recognized explicit mode to the wire selected by the engine.
@@ -875,6 +925,43 @@ impl ModelPreset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round-11 finding 7: the suffix fold must stay linear (one lowercase
+    /// snapshot, not a full re-lowercase per iteration) AND byte-identical
+    /// to the per-iteration trim semantics — a stripped suffix can expose
+    /// trailing whitespace of the original, and repeated suffixes fold to
+    /// the same terminal form.
+    #[test]
+    fn strip_chat_completions_suffix_folds_repeated_suffixes_and_exposed_whitespace() {
+        assert_eq!(
+            strip_chat_completions_suffix("https://x/v1/chat/completions"),
+            "https://x/v1"
+        );
+        assert_eq!(
+            strip_chat_completions_suffix("https://x/v1/chat/completions/chat/completions"),
+            "https://x/v1",
+            "repeated suffixes fold to the same terminal form"
+        );
+        assert_eq!(
+            strip_chat_completions_suffix("https://x/v1\n/chat/completions"),
+            "https://x/v1",
+            "a stripped suffix exposes the original's trailing whitespace and it is re-trimmed"
+        );
+        assert_eq!(
+            strip_chat_completions_suffix("https://x/v1/chat/completions///"),
+            "https://x/v1",
+            "trailing slashes between suffix runs keep folding"
+        );
+        assert_eq!(
+            strip_chat_completions_suffix("https://x/v1"),
+            "https://x/v1"
+        );
+        assert_eq!(
+            strip_chat_completions_suffix("/chat/completions"),
+            "",
+            "a bare suffix strips to the empty line (and cannot underflow)"
+        );
+    }
 
     /// Per-preset default model assertions: this table is mirrored by the
     /// frontend model-catalog.js / main.jsx, so any change on either side must
