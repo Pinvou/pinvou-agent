@@ -190,7 +190,7 @@ fn spreadsheet_ingest_result(
         Ok((body, true, unavailable)) if !body.trim().is_empty() => (
             Some(body),
             Some(format!(
-                "部分工作表的值读取失败，{unavailable} 个工作表仅余注记；正文不是文件完整内容"
+                "部分工作表未进入正文，{unavailable} 个工作表被量程守卫拦下或值读取失败；正文不是文件完整内容"
             )),
         ),
         other => {
@@ -295,6 +295,10 @@ pub(super) fn spreadsheet_text_from_bytes(
         // values_extraction_allowed 的披露）。
         if !super::spreadsheet_structure::values_extraction_allowed(&formula_span_limits, &name) {
             log::warn!("spreadsheet sheet {name} skipped: cells span over the values policy cap");
+            // 守卫拦下的表同样计数进 partial 信号：该表没有进入正文，
+            // 消费者不得把产物当完整内容（复审 workbook-completeness P2
+            // 对量程类的延伸——仅 log 不计数时，混合工作簿会伪装完整）。
+            unavailable_sheets += 1;
             continue;
         }
         let range = match wb.worksheet_range(&name) {
@@ -548,26 +552,26 @@ mod tests {
 
     #[test]
     fn overspec_row_sheet_is_skipped_not_crashing() {
-        // 行号越出 XLSX 规范上限（2^32-1）：calamine 0.40（0.39 起加固）对
-        // 整张表 fail-closed（"row number overflow"）。抽取器必须安全跳过该表
-        // 并继续（warn 日志，见 spreadsheet_text_from_bytes 的 skip 分支
-        // "never drop one silently"），绝不 panic——0.38 会尝试物化而
-        // 守卫拦截公式路径后值路径仍可用，0.39 起整表跳过是既定语义。
+        // 行号越出 XLSX 规范上限（2^32-1）：round-12 M-B 起量程预扫描先于
+        // calamine 读取——Map 的声明跨度（2^32-1 × 16384）超过值策略上限，
+        // 值与公式路径同弃（整表降级，与 distant_formula_span 姊妹测试同一
+        // 语义）；calamine 0.40 的 "row number overflow" fail-closed 退居
+        // 第二道防线。抽取器绝不 panic，也绝不产出越规表的部分值。
         let bytes = super::super::spreadsheet_structure::overspec_row_fixture();
-        // 本分支的抽取器返回 (正文, 有值表存在, 不可用表数)：越规行号让
-        // calamine 0.40 整表拒读——标题与「值不可用」注记保留（never drop
-        // one silently），计数进 unavailable，但整表的真实值不得出现。
+        // 本分支的抽取器返回 (正文, 有值表存在, 不可用表数)：守卫在读取前
+        // 拦下该表，因此不进 calamine 的错误计数，也不走「值不可用」注记
+        // 分支——该表自正文整体降级消失。
         let (txt, values_sheets, unavailable) =
             spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
-        assert_eq!(unavailable, 1, "越规行表的值读取必须计数: {txt}");
-        assert!(!values_sheets, "整表值读取溢出，不得标记有值: {txt}");
+        assert_eq!(unavailable, 1, "守卫在读取前拦下，但 partial 信号必须覆盖该表: {txt}");
+        assert!(!values_sheets, "整表降级后不应报告值工作表: {txt}");
         assert!(
-            txt.contains("## 工作表：Map"),
-            "标题与注记保留（不静默丢表）: {txt}"
+            !txt.contains("## 工作表：Map"),
+            "超限量程的表整表降级（值与公式同弃）: {txt}"
         );
         assert!(
-            txt.contains("(values unavailable: "),
-            "值不可用注记必须在场: {txt}"
+            !txt.contains("(values unavailable: "),
+            "预扫描拦截走守卫分支：该表自正文降级，不走错误注记分支: {txt}"
         );
         assert!(!txt.contains("SUM(1)"), "越规表不得产出任何公式值: {txt}");
     }
@@ -584,8 +588,8 @@ mod tests {
         assert_eq!(unavailable, 1, "Map 表的值读取溢出必须计数: {txt}");
         assert!(txt.contains("cpu-a | 83.6"), "有值表的内容照常抽出: {txt}");
         assert!(
-            txt.contains("(values unavailable: "),
-            "溢出表仍以注记宣布: {txt}"
+            !txt.contains("## 工作表：Map") && !txt.contains("(values unavailable: "),
+            "Map 表由量程守卫在读取前拦下：整表降级，不走 calamine 错误注记分支: {txt}"
         );
 
         // 裁决层：混合工作簿按成功返回（保留值内容），但 warning 必须声明
@@ -596,8 +600,8 @@ mod tests {
             });
         assert_eq!(markdown.as_deref(), Some(txt.as_str()));
         let warning = warning.expect("混合工作簿必须携带不完整 warning");
-        assert!(warning.contains("部分工作表的值读取失败"), "{warning}");
-        assert!(warning.contains("1 个工作表仅余注记"), "{warning}");
+        assert!(warning.contains("部分工作表未进入正文"), "{warning}");
+        assert!(warning.contains("1 个工作表"), "{warning}");
         assert!(warning.contains("不是文件完整内容"), "{warning}");
     }
 
