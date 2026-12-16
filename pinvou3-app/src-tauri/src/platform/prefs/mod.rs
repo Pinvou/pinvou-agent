@@ -579,14 +579,41 @@ pub(crate) fn is_moonshot_k31_route(vendor: &Option<String>, base_url: &str, mod
 /// The vendor's own K3-family endpoints (mirrors the frontend
 /// `isExactMoonshotPlatformBaseUrl` / `isExactKimiCodeBaseUrl` and the
 /// foundation's exact-route gates, including the official overseas Kimi Code
-/// alias `api.kimi.ai/coding/v1`). All trailing slashes are stripped and the
-/// whole URL is ASCII-lowercased, like the frontend mirror.
+/// alias `api.kimi.ai/coding/v1`). Semantics are the foundation's
+/// `is_exact_https_route` (and the JS mirror's `isExactHttpsRoute`): scheme
+/// and authority compare ASCII case-insensitively, the PATH compares
+/// case-sensitively — a differently-cased path is a neighboring route, not
+/// the official endpoint — and ALL trailing slashes are insignificant (the
+/// transport trims them all before dialing). Round-11 finding 10: the
+/// former whole-URL ASCII lowercase claimed to mirror the frontend while
+/// the frontend and the foundation both keep path case — `/CODING/V1`
+/// attached the K3 contract here and nowhere else.
 fn is_official_kimi_route_base_url(base_url: &str) -> bool {
-    let normalized = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
-    normalized == "https://api.moonshot.ai/v1"
-        || normalized == "https://api.moonshot.cn/v1"
-        || normalized == "https://api.kimi.com/coding/v1"
-        || normalized == "https://api.kimi.ai/coding/v1"
+    is_exact_https_route_base_url(base_url, "api.moonshot.ai", "v1")
+        || is_exact_https_route_base_url(base_url, "api.moonshot.cn", "v1")
+        || is_exact_https_route_base_url(base_url, "api.kimi.com", "coding/v1")
+        || is_exact_https_route_base_url(base_url, "api.kimi.ai", "coding/v1")
+}
+
+/// The foundation `is_exact_https_route` comparison (CodeWhale
+/// crates/config/src/provider.rs), dependency-free like the review module's
+/// twin: scheme + authority ASCII case-insensitive, path case-sensitive,
+/// all trailing slashes insignificant.
+fn is_exact_https_route_base_url(
+    base_url: &str,
+    expected_authority: &str,
+    expected_path: &str,
+) -> bool {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let Some((scheme, authority_and_path)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let Some((authority, path)) = authority_and_path.split_once('/') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("https")
+        && authority.eq_ignore_ascii_case(expected_authority)
+        && path == expected_path
 }
 
 pub(crate) fn legacy_local_route_base_url(base_url: &str) -> bool {
@@ -1484,13 +1511,18 @@ impl UserPrefs {
         }
         // Shared primitive: it creates the quarantine copy owner-only at
         // creation time (0600 on Unix; the Windows copy carries the source
-        // ACL) and then unlinks the source. Unlike `set_permissions(path)` +
-        // rename, this never follows a symlink's target for chmod and never
-        // moves the link itself only; a symlinked settings.json's target
-        // bytes are copied and the link is removed (the target is left
-        // untouched). It also handles foreign-owned loose-mode sources: the
-        // app owns the copy and can tighten it even when it cannot chmod the
-        // source.
+        // ACL) and then unlinks the source — only after re-verifying the
+        // source still holds exactly the copied bytes (round-11 finding 3;
+        // on divergence the fresh file stays live, the copied bytes stay at
+        // the quarantine name, and the divergence is logged). Unlike
+        // `set_permissions(path)` + rename, this never follows a symlink's
+        // target for chmod and never moves the link itself only; a
+        // symlinked settings.json's target bytes are copied and the link is
+        // removed (the target is left untouched). It also handles
+        // foreign-owned loose-mode sources: the app owns the copy and can
+        // tighten it even when it cannot chmod the source (the rename
+        // fallback tightens best-effort — a foreign-owned source keeps its
+        // mode, logged).
         match crate::platform::filesystem::quarantine_secret_file(path) {
             Ok(target) => {
                 eprintln!(
@@ -2506,8 +2538,10 @@ impl UserPrefs {
     /// 冲突语义：incoming id 命中=原地更新（用户显式选择的记录）；否则若
     /// 规范化身份与其他 id 的记录一致 → Err 冲突（一个 Add 到达被占身份
     /// 不得替换用户未选择的记录）。身份与前端 `modelDuplicationKeys` 同一
-    /// 契约：端点键 `canonical_url_key`（官方宿主 origin/`:443`/`/v1`/
-    /// `/beta` 折叠；其他宿主保留 path）；model 精确字节相等跨表单，或两侧
+    /// 契约：端点键 `canonical_url_key`（官方 DeepSeek 非 beta 拼写
+    /// origin/`/v1` 折叠到 origin，`/beta` 折叠到自己的 canonical 键
+    /// ——独立 wire 面（round-11 finding 5）；OpenAI 官方宿主 origin/
+    /// `:443`/`/v1` 折叠；其他宿主保留 path）；model 精确字节相等跨表单，或两侧
     /// `local_vllm` 按 `canonical_model_id` 折叠，或两侧均为显式 `:11434`
     /// Ollama 端点按 `ollama_canonical_name` 折叠；生效路由
     /// （`effective_route`）也是身份的一部分——同一网关可在同一 base URL
@@ -3438,7 +3472,9 @@ mod tests {
             "an explicit mode yields to the dispatch override on the official base"
         );
         // Normalization mirrors the moved predicate: trailing slash, /beta
-        // and /v1 all fold; a non-official host keeps the old fold.
+        // and /v1 all fold to the shared Chat route (the route dimension;
+        // /beta keeps its own identity KEY since round-11 finding 5 — the
+        // surfaces are distinct rows even though both ride Chat).
         vendor_stamped.endpoint_mode = None;
         vendor_stamped.base_url = "https://api.deepseek.com/beta/".into();
         assert_eq!(vendor_stamped.effective_route(), "");
@@ -4002,12 +4038,15 @@ mod tests {
     }
 
     /// Review follow-up: the endpoint key must fold exactly where the route
-    /// predicate folds. `is_official_deepseek_base_url` treats the bare
-    /// host, `/v1` and `/beta` as one endpoint (its OpenAI twin folds the
-    /// bare host and `/v1`; `/beta` is a deepseek-only alias), and
-    /// `effective_route` folds those spellings to one Chat route — keeping the path
-    /// in the identity key let those spellings persist as separate rows that
-    /// all ride one runtime route.
+    /// predicate folds. Round-11 finding 5 (foundation alignment): the
+    /// official DeepSeek NON-BETA spellings (bare host, `/v1`) fold to the
+    /// canonical origin, while `/beta` is a DISTINCT official surface
+    /// (`beta/chat/completions` with `function.strict` kept — the
+    /// foundation's `DEEPSEEK_CANONICAL_BETA_URLS` vs `NON_BETA_URLS`) and
+    /// keeps its own canonical key; `:443` and path-composed spellings are
+    /// outside the official family in BOTH layers now (the foundation
+    /// rejects them), keeping path-bearing keys except where the raw key's
+    /// default-port omission still folds them (bare `:443`, `:443/beta`).
     #[test]
     fn official_endpoint_paths_fold_to_one_identity() {
         let mut prefs = UserPrefs::default();
@@ -4017,10 +4056,7 @@ mod tests {
         prefs
             .upsert_model(bare)
             .expect("the bare official endpoint persists");
-        for (id, url) in [
-            ("v1", "https://api.deepseek.com/v1"),
-            ("beta", "https://api.deepseek.com/beta"),
-        ] {
+        for (id, url) in [("v1", "https://api.deepseek.com/v1")] {
             let mut record = saved_record(id, "deepseek-chat", url);
             record.preset = ModelPreset::Deepseek;
             assert!(
@@ -4028,6 +4064,24 @@ mod tests {
                 "{url} must fold onto the bare official endpoint instead of persisting a second row for one runtime route"
             );
         }
+        // The beta surface is official but NOT the origin's wire: it
+        // persists as its own row, and its trailing-slash spelling folds
+        // onto IT (not onto the origin).
+        let mut beta = saved_record("beta", "deepseek-chat", "https://api.deepseek.com/beta");
+        beta.preset = ModelPreset::Deepseek;
+        prefs.upsert_model(beta).expect(
+            "the official /beta surface persists as its own identity — it is a distinct API surface (round-11 finding 5)",
+        );
+        let mut beta_slash = saved_record(
+            "beta-slash",
+            "deepseek-chat",
+            "https://api.deepseek.com/beta/",
+        );
+        beta_slash.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(beta_slash).is_err(),
+            "a trailing-slash /beta spelling folds onto the beta row, never onto the origin"
+        );
         // A non-official host keeps its path: a path segment may be a tenant id.
         let mut tenant_a = saved_record("tenant-a", "deepseek-chat", "https://gw.test/t-a/v1");
         tenant_a.preset = ModelPreset::Deepseek;
@@ -4038,17 +4092,10 @@ mod tests {
             .upsert_model(tenant_b)
             .expect("a distinct path on a non-official host stays a distinct identity");
 
-        // REVIEW round-2 boundary pins (option B): identity follows the route
-        // OUTCOME. The predicates normalize the explicit default port, so a
-        // `:443` spelling IS the official endpoint in BOTH layers — identity
-        // folds it and dispatch genuinely rides the official arm. This
-        // closes both round-1 drift directions at once: a pure-URL key
-        // cannot match a record-class-dependent route unless the route stops
-        // depending on the port spelling. History: the first fixwave let
-        // these legs persist as distinct identities while dispatching the
-        // same wire (two rows, one runtime route — the exact #909 shape,
-        // pinned with a false "dispatch genuinely differs" justification);
-        // before that, the key alone folded them while dispatch differed.
+        // OpenAI-face pins (unchanged by the deepseek alignment): identity
+        // follows the route OUTCOME, and the OpenAI predicate still
+        // normalizes the explicit default port — a `:443` spelling IS the
+        // official OpenAI endpoint in BOTH layers.
         let mut openai_origin = saved_record("openai-origin", "m", "https://api.openai.com/v1");
         openai_origin.preset = ModelPreset::OpenaiCompatible;
         prefs
@@ -4099,16 +4146,16 @@ mod tests {
         prefs
             .upsert_model(openai_other_port)
             .expect("a non-default port is a different endpoint in key and route");
-        let mut deepseek_default_port = saved_record(
-            "deepseek-443",
-            "deepseek-chat",
-            "https://api.deepseek.com:443/v1",
-        );
-        deepseek_default_port.preset = ModelPreset::Deepseek;
-        assert!(
-            prefs.upsert_model(deepseek_default_port).is_err(),
-            "a :443 spelling of the official deepseek host folds onto the bare origin — dispatch is the same deepseek Chat wire"
-        );
+
+        // Round-11 finding 5 deepseek-face boundaries (foundation-aligned):
+        // the predicate no longer strips `:443` or folds suffix
+        // compositions, so those spellings leave the official family —
+        // exactly like `codewhale_config`/`deepseek_tui::config`.
+        //
+        // Still folding: the bare `:443` spelling (raw key omits the
+        // default port → origin key; route falls to the preset arm, the
+        // same Chat route) and `:443/beta` (raw key → the beta key, same
+        // preset Chat route).
         let mut deepseek_bare_default_port = saved_record(
             "deepseek-443-bare",
             "deepseek-chat",
@@ -4117,7 +4164,7 @@ mod tests {
         deepseek_bare_default_port.preset = ModelPreset::Deepseek;
         assert!(
             prefs.upsert_model(deepseek_bare_default_port).is_err(),
-            "the bare :443 spelling folds onto the official deepseek identity too"
+            "the bare :443 spelling folds onto the origin through the raw key's default-port omission (JS parity residual)"
         );
         let mut deepseek_default_port_beta = saved_record(
             "deepseek-443-beta",
@@ -4127,34 +4174,27 @@ mod tests {
         deepseek_default_port_beta.preset = ModelPreset::Deepseek;
         assert!(
             prefs.upsert_model(deepseek_default_port_beta).is_err(),
-            ":443 composes with the /beta fold — one official endpoint"
+            ":443/beta folds onto the beta row through the raw key's default-port omission"
         );
-        // REVIEW round-7 (review REQUIRED-1): the suffix strips used to run
-        // as one fixed `/` → `/beta` → `/v1` pass, so alternating
-        // compositions folded in one order (`…/v1/beta`) but not the other —
-        // `…/beta/v1` kept a distinct identity key while the preset arm
-        // dispatched the same deepseek Chat wire: two rows, one wire. The
-        // strips now run to a fixpoint, so every composition folds.
-        let mut deepseek_v1_beta = saved_record(
-            "deepseek-v1-beta",
-            "deepseek-chat",
-            "https://api.deepseek.com/v1/beta",
-        );
-        deepseek_v1_beta.preset = ModelPreset::Deepseek;
-        assert!(
-            prefs.upsert_model(deepseek_v1_beta).is_err(),
-            "the /v1/beta composition keeps folding (control leg: it folded even before the fixpoint loop)"
-        );
-        let mut deepseek_beta_v1 = saved_record(
-            "deepseek-beta-v1",
-            "deepseek-chat",
-            "https://api.deepseek.com/beta/v1",
-        );
-        deepseek_beta_v1.preset = ModelPreset::Deepseek;
-        assert!(
-            prefs.upsert_model(deepseek_beta_v1).is_err(),
-            "the alternating /beta/v1 composition folds onto the origin — same deepseek wire, one identity (the former single-pass strip chain left this spelling as a second row)"
-        );
+        //
+        // Now distinct rows: the spellings the official family no longer
+        // covers keep path-bearing keys (the reopened duplicate-row cells
+        // are the disclosed #992 residual of the alignment) — except where
+        // the raw key's default-port omission still folds a spelling onto
+        // an already-persisted row.
+        for (id, url) in [
+            ("deepseek-443", "https://api.deepseek.com:443/v1"),
+            ("deepseek-v1-beta", "https://api.deepseek.com/v1/beta"),
+            ("deepseek-beta-v1", "https://api.deepseek.com/beta/v1"),
+        ] {
+            let mut record = saved_record(id, "deepseek-chat", url);
+            record.preset = ModelPreset::Deepseek;
+            if let Err(error) = prefs.upsert_model(record) {
+                panic!(
+                    "{url} is outside the foundation's official family and must keep its own identity: {error}"
+                );
+            }
+        }
         let mut deepseek_443_beta_v1 = saved_record(
             "deepseek-443-beta-v1",
             "deepseek-chat",
@@ -4163,7 +4203,7 @@ mod tests {
         deepseek_443_beta_v1.preset = ModelPreset::Deepseek;
         assert!(
             prefs.upsert_model(deepseek_443_beta_v1).is_err(),
-            ":443 composes with the alternating /beta/v1 fold — one official endpoint"
+            ":443/beta/v1 folds onto the beta/v1 row through the raw key's default-port omission"
         );
         // Round-8: the deepseek-face `:8443` boundary (its OpenAI-face twin
         // `openai-8443` above was the only non-default-port leg until now) —
@@ -4186,8 +4226,9 @@ mod tests {
     /// `https://api.deepseek.com/V1` kept its path in the identity key while
     /// `effective_route` still folded it onto the same Chat route — two rows for
     /// one runtime route, the exact shape this contract exists to prevent.
-    /// The predicate now lowercases FIRST (round-2 fixwave), and this test
-    /// pins the folded outcome.
+    /// The predicate still ASCII-lowercases first (now the foundation's own
+    /// normalization), and `/BETA` folds onto the BETA row (round-11 finding
+    /// 5: its own surface, not the origin).
     #[test]
     fn official_endpoint_path_case_variants_fold_to_one_identity() {
         let mut prefs = UserPrefs::default();
@@ -4197,18 +4238,27 @@ mod tests {
         prefs
             .upsert_model(bare)
             .expect("the bare official endpoint persists");
-        for (id, url) in [
-            ("v1", "https://api.deepseek.com/v1"),
-            ("upper-v1", "https://api.deepseek.com/V1"),
-            ("upper-beta", "https://api.deepseek.com/BETA"),
-        ] {
-            let mut record = saved_record(id, "deepseek-chat", url);
-            record.preset = ModelPreset::Deepseek;
-            assert!(
-                prefs.upsert_model(record).is_err(),
-                "{url} must fold onto the bare official endpoint instead of persisting a second row for one runtime route"
-            );
-        }
+        let mut beta = saved_record("beta", "deepseek-chat", "https://api.deepseek.com/beta");
+        beta.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(beta)
+            .expect("the beta surface persists as its own identity");
+        let mut upper_v1 = saved_record("upper-v1", "deepseek-chat", "https://api.deepseek.com/V1");
+        upper_v1.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(upper_v1).is_err(),
+            "an upper-case /v1 spelling folds onto the bare official endpoint"
+        );
+        let mut upper_beta = saved_record(
+            "upper-beta",
+            "deepseek-chat",
+            "https://api.deepseek.com/BETA",
+        );
+        upper_beta.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(upper_beta).is_err(),
+            "an upper-case /beta spelling folds onto the beta row, never onto the origin"
+        );
     }
 
     /// REVIEW round-5: the MODEL-dimension drift on the official host is a
@@ -5576,6 +5626,53 @@ mod tests {
         k3.reasoning_effort = Some("off".into());
         k3.normalize_route_limits();
         assert_eq!(k3.reasoning_effort, Some("off".into()));
+    }
+
+    /// Round-11 finding 10: the official Kimi route gate mirrors the
+    /// foundation's `is_exact_https_route` — the PATH is case-sensitive (a
+    /// differently-cased path is a neighboring relay route, not the official
+    /// endpoint; the former whole-URL ASCII lowercase attached it here and
+    /// nowhere else, while the frontend mirror and the foundation never
+    /// did), the authority folds ASCII case, ALL trailing slashes are
+    /// insignificant, and the overseas alias `api.kimi.ai/coding/v1` is an
+    /// official route like `api.kimi.com/coding/v1`.
+    #[test]
+    fn official_kimi_route_gate_keeps_path_case_sensitive() {
+        let unstamped: Option<String> = None;
+        for url in [
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.ai/coding/v1",
+            "https://api.moonshot.ai/v1",
+            "https://api.moonshot.cn/v1",
+            // Scheme and AUTHORITY fold; the path stays exact.
+            "HTTPS://API.KIMI.AI/coding/v1",
+            "https://api.moonshot.cn/v1//",
+            "https://api.kimi.com/coding/v1///",
+        ] {
+            assert!(
+                is_moonshot_k31_route(&unstamped, url, "k3.1-pro"),
+                "{url} must attach the K3.1 route contract"
+            );
+        }
+        for url in [
+            "https://api.kimi.com/CODING/V1",
+            "https://api.kimi.ai/CODING/v1",
+            "https://api.moonshot.cn/V1",
+            "https://api.kimi.com/coding/v1/extra",
+        ] {
+            assert!(
+                !is_moonshot_k31_route(&unstamped, url, "k3.1-pro"),
+                "{url} must not attach: the path is case-sensitive (foundation is_exact_https_route)"
+            );
+        }
+        // The vendor-stamp arm attaches regardless of the URL — the gate
+        // change must not narrow the documented widening.
+        let stamped = Some("kimi".to_string());
+        assert!(is_moonshot_k31_route(
+            &stamped,
+            "https://relay.example/v1",
+            "k3.1-pro"
+        ));
     }
 
     /// LocalVllm no longer forces a 24K output (stays None when not

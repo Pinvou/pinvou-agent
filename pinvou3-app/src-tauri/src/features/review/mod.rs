@@ -851,11 +851,14 @@ fn review_model_preset(bridge: &Pinvou3Bridge) -> ModelPreset {
 /// Behavior-equivalent mirror of the foundation's exact-route predicate
 /// `is_exact_https_route`（CodeWhale crates/config/src/provider.rs）: scheme
 /// and host compare ASCII case-insensitively, the path is case-sensitive, and
-/// exactly one trailing slash is insignificant（端口属于 authority，故
-/// `ollama.com:443` 是另一 authority）。
+/// ALL trailing slashes are insignificant — the transport trims them all
+/// before dialing (`trim_end_matches('/')`), so a repeated-trailing-slash
+/// spelling still reaches the exact endpoint. Round-11 finding 10: the
+/// former single-slash `strip_suffix('/')` drifted from that foundation
+/// semantics (and from the prefs twin). 端口属于 authority，故
+/// `ollama.com:443` 是另一 authority。
 fn is_exact_https_host_path(base_url: &str, host: &str, path: &str) -> bool {
-    let trimmed = base_url.trim();
-    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let trimmed = base_url.trim().trim_end_matches('/');
     trimmed
         .split_once("://")
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
@@ -864,9 +867,13 @@ fn is_exact_https_host_path(base_url: &str, host: &str, path: &str) -> bool {
 }
 
 /// Moonshot 的两个 K3 路由（底座 config.rs 守卫逐字镜像）：Kimi Code 会员端点
-/// 是精确 `api.kimi.com/coding/v1`；直连按量平台是精确 `api.moonshot.ai|cn /v1`。
+/// 是精确 `api.kimi.com/coding/v1` 或官方海外别名 `api.kimi.ai/coding/v1`
+/// （底座 `is_exact_kimi_code_route` 的双臂 — round-11 finding 10 完成
+/// df0357a83/5b74f0c5d 漏掉的 api.kimi.ai parity hunk）；直连按量平台是精确
+/// `api.moonshot.ai|cn /v1`。
 fn is_exact_kimi_code_route(base_url: &str) -> bool {
     is_exact_https_host_path(base_url, "api.kimi.com", "coding/v1")
+        || is_exact_https_host_path(base_url, "api.kimi.ai", "coding/v1")
 }
 
 fn is_exact_moonshot_platform_route(base_url: &str) -> bool {
@@ -1603,7 +1610,8 @@ fn apply_review_thinking_controls(
         || preset == ModelPreset::Kimi
         || base.contains("moonshot.cn")
         || base.contains("moonshot.ai")
-        || base.contains("api.kimi.com");
+        || base.contains("api.kimi.com")
+        || base.contains("api.kimi.ai");
     if kimi_family {
         // K3.1 家族：引擎刻意零字段（omission=文档有效形态，见 helper 注），
         // 先于一切 thinking 写入。
@@ -2905,6 +2913,40 @@ mod tests {
         );
     }
 
+    /// Round-11 finding 10: the exact-route helper mirrors the foundation's
+    /// `is_exact_https_route` — ALL trailing slashes are insignificant (the
+    /// transport trims them all; the former single-slash
+    /// `strip_suffix('/')` drifted), the path stays case-sensitive, and the
+    /// authority (including an explicit port) does not fold.
+    #[test]
+    fn review_exact_route_helper_folds_every_trailing_slash_keeps_path_case() {
+        assert!(is_exact_https_host_path(
+            "https://ollama.com/v1/",
+            "ollama.com",
+            "v1"
+        ));
+        assert!(is_exact_https_host_path(
+            "https://ollama.com/v1///",
+            "ollama.com",
+            "v1"
+        ));
+        assert!(!is_exact_https_host_path(
+            "https://ollama.com/V1",
+            "ollama.com",
+            "v1"
+        ));
+        assert!(!is_exact_https_host_path(
+            "http://ollama.com/v1",
+            "ollama.com",
+            "v1"
+        ));
+        assert!(!is_exact_https_host_path(
+            "https://ollama.com:443/v1",
+            "ollama.com",
+            "v1"
+        ));
+    }
+
     /// r3 审修复波新增的身份/路由钉：引擎同源 ApiProvider 归一（别名/大小写/
     /// 规范 slug）、K3.1 零字段、GLM forced-thinking 档位、Modelstudio shaper
     /// 镜像、聚合商四 slug、Inkling 例外、canonical env-pin 家族、Meta/Google、
@@ -2932,6 +2974,18 @@ mod tests {
                 "kimi-k3.1-pro-highspeed",
             ),
             ("moonshot", "https://api.kimi.com/coding/v1", "k3.1-pro"),
+            // Round-11 finding 10: the overseas alias is an official Kimi
+            // Code route (df0357a83/5b74f0c5d's parity hunk stopped at
+            // api.kimi.com; the foundation's is_exact_kimi_code_route has
+            // both arms) — the K3.1 zero-field contract attaches there,
+            // through the URL arm alone (an Openai identity) and with the
+            // authority case-folded plus every trailing slash trimmed.
+            ("openai", "https://api.kimi.ai/coding/v1", "k3.1-pro"),
+            (
+                "openai",
+                "https://API.KIMI.AI/coding/v1///",
+                "kimi-k3.1-pro",
+            ),
         ] {
             let mut k31 = json!({});
             apply_review_thinking_controls(
@@ -2958,6 +3012,30 @@ mod tests {
         assert!(
             k31_unattached.as_object().expect("body object").is_empty(),
             "非附加 K3.1 组合零字段: {k31_unattached}"
+        );
+
+        // Round-11 finding 10 negative leg: a mixed-case PATH is a
+        // neighboring relay route, not the official endpoint — the K3.1
+        // zero-field contract does NOT attach (the prefs gate keeps path
+        // case too). The record still family-classifies through the host
+        // sniff (the documented widening) and takes the generic moonshot
+        // arm, not the K3.1 omission.
+        let mut k31_path_case = json!({});
+        apply_review_thinking_controls(
+            &mut k31_path_case,
+            review_api("openai"),
+            ModelPreset::OpenaiCompatible,
+            "https://api.kimi.ai/CODING/v1",
+            "k3.1-pro",
+        );
+        assert_eq!(
+            k31_path_case["thinking"],
+            json!({ "type": "enabled" }),
+            "a mixed-case path keeps the generic family arm: {k31_path_case}"
+        );
+        assert!(
+            k31_path_case.get("reasoning_effort").is_none(),
+            "the generic arm does not add a tier: {k31_path_case}"
         );
 
         // GLM forced-thinking（r3 审 M1 头条钉）：GLM preset 默认路由
