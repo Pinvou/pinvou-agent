@@ -71,10 +71,10 @@ test('secret redaction stays linear on adversarial JWT-shaped input', () => {
 
 test('shared newPage captures browser errors and last DOM before close without reading headers or handles', async t => {
   const f = setup(t);const page = await f.browser.newPage();
-  page.emit('console', { type: () => 'error', text: () => 'module failed token=private', args() { throw new Error('must not evaluate arguments'); } });
+  page.emit('console', { type: () => 'error', text: () => 'module failed token=canaryvalue', args() { throw new Error('must not evaluate arguments'); } });
   page.emit('pageerror', new Error('controlled JavaScript failure'));
-  page.emit('requestfailed', { url: () => 'http://127.0.0.1/missing?secret=private', method: () => 'GET', resourceType: () => 'script', failure: () => ({ errorText: 'net::ERR_CONNECTION_RESET' }), headers() { throw new Error('must not read headers'); } });
-  page.emit('response', { status: () => 503, url: () => 'http://127.0.0.1/module?token=private' });
+  page.emit('requestfailed', { url: () => 'http://127.0.0.1/missing?secret=canaryvalue', method: () => 'GET', resourceType: () => 'script', failure: () => ({ errorText: 'net::ERR_CONNECTION_RESET' }), headers() { throw new Error('must not read headers'); } });
+  page.emit('response', { status: () => 503, url: () => 'http://127.0.0.1/module?token=canaryvalue' });
   assert.deepEqual(await page.close('original-argument'), ['original-argument']);
   await f.diagnostics.close();
   assert.ok(f.order.indexOf('snapshot') < f.order.indexOf('native-page-close'));
@@ -82,7 +82,7 @@ test('shared newPage captures browser errors and last DOM before close without r
   for (const kind of ['console', 'pageerror', 'requestfailed', 'http-error', 'page-state']) assert.ok(events.some(x => x.kind === kind), kind);
   assert.ok(f.files().some(x => x.name.endsWith('.dom.txt') && x.data.includes('controlled DOM')));
   assert.ok(f.files().some(x => x.name.endsWith('.jpg')));
-  assert.ok(!f.files().map(x => x.data).join('').includes('private'));
+  assert.ok(!f.files().map(x => x.data).join('').includes('canaryvalue'));
   assert.ok(!f.files().map(x => x.data).join('').includes('confidential'));
 });
 
@@ -240,12 +240,12 @@ test('a same-origin navigation racing the screenshot cannot persist the image', 
 
 test('a stalled DOM capture still emits the triggering module error', async t => {
   const f = setup(t);const page = await f.browser.newPage();
-  page.emit('pageerror', new Error('controlled failed module token=private'));
+  page.emit('pageerror', new Error('controlled failed module token=canaryvalue'));
   page.evaluate = () => new Promise(() => {});page.waitError = new Error('original wait failure');
   await assert.rejects(page.waitForSelector('#ready'), error => error === page.waitError);
   const value = JSON.parse(f.emitted[0].split('[browser-fixture-diagnostic] ')[1]);
   assert.equal(value.snapshot, 'unavailable');assert.equal(value.critical[0].kind, 'pageerror');
-  assert.match(value.critical[0].text, /controlled failed module/);assert.ok(!f.emitted[0].includes('private'));
+  assert.match(value.critical[0].text, /controlled failed module/);assert.ok(!f.emitted[0].includes('canaryvalue'));
   await f.diagnostics.close();
 });
 
