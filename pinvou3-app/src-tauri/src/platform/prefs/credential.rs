@@ -114,9 +114,15 @@ pub enum CredentialRestoreFailure {
 
 /// Undoes the write a failed preferences commit left behind.
 ///
-/// The restore is narrowed to the value THIS call wrote (`written`): a peer
-/// rotation landing in the window must not be rolled back to a stale secret,
-/// so a reference that no longer holds what this call wrote is left untouched.
+/// The two halves of the record have different owners. The prior-state half
+/// (`previous` / `Absent`) is a CALLER guarantee this function cannot
+/// re-establish: it must come from `capture_previous_credential`'s
+/// authoritative read taken BEFORE the failing write, because once the write
+/// has landed the overwritten state is gone and unverifiable here. The
+/// current-state half IS verified here: the restore is narrowed to the value
+/// THIS call wrote (`written`) — a peer rotation landing in the window must
+/// not be rolled back to a stale secret, so a reference that no longer holds
+/// what this call wrote is left untouched.
 /// The comparison reads the BACKEND (`get_authoritative`), never the plain
 /// `get`: this process's VALUE_CACHE was populated by this very write, so a
 /// cached read always answers `written` and the guard could never fire.
