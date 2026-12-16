@@ -525,10 +525,14 @@ assert.match(
 // Behavioural pin (settings_race.test.mjs): the shipped handler is extracted
 // and executed against recording setters — a dropped reset fails there.
 
-// 测试连接自动填入:仅空字段、绝不覆盖非空值(规格决策 4)。取 applyProbedFacts
-// 片段钉条件,把「填空条件取反」的突变变红。复审 M6:空字段判定必须读
-// latestFieldsRef(resolve 时刻的最新输入),而不是点击瞬间捕获的闭包旧值——
-// 正则钉住 ref 读取形状,删掉空检查或回退到闭包值都会变红。
+// 测试连接自动填入:仅空字段、绝不覆盖非空值(规格决策 4)。
+// Behavioural pin (settings_race.test.mjs): the shipped applyProbedFacts unit
+// is extracted and executed in a vm realm — the fill-empty-only condition and
+// the M6 latestFieldsRef read-at-resolve shape (the resolve-time input, not
+// the click-time closure value) both fail there on a revert. The declaration
+// pin below only keeps the ref surface from being renamed away (the
+// behavioral realm would then throw on the missing free variable — loudly,
+// not silently).
 assert.match(
   settingsViewSource,
   /const latestFieldsRef = useRef\(\{ contextWindow, maxOutput \}\);/,
@@ -1091,17 +1095,18 @@ assert.match(
     'savedModelEffectiveRoute must run the official DeepSeek override before the explicit endpoint_mode arm (the dispatch pins deepseek on that base before reading either), converging vendor-stamped/preset/explicit-mode records on the Chat key',
   );
 }
-// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
-// executed in a vm realm against the real identity logic — a revert of the
-// guarded behaviour fails there, not on a source regex.
+// The tombstone BEHAVIOUR (book on refused/absent rows, invalidate the
+// evidence when a later list presents the identity, retire on the floor) is
+// pinned behaviourally in settings_race.test.mjs (bookSaveOutcome +
+// markSaveCommitted). These two source pins stay for what a realm cannot
+// observe: the evidence set must live ON THE REGISTRY object (not a loose
+// variable) and the presentation-invalidations loop must read the live
+// listed set inside the shipped loop shape.
 assert.match(
   settingsViewSource,
   /inFlightModelCreates\.acceptedAbsence = new Set\(\);/,
   'the accepted-absence evidence set must live on the registry (round-36 zhuowp P2: an accepted tail list that omits the identity proves the deletion)',
 );
-// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
-// executed in a vm realm against the real identity logic — a revert of the
-// guarded behaviour fails there, not on a source regex.
 assert.match(
   settingsViewSource,
   /for \(const key of \[\.\.\.inFlightModelCreates\.acceptedAbsence\]\) \{\s*if \(listed\.has\(key\)\) inFlightModelCreates\.acceptedAbsence\.delete\(key\);\s*\}/,
