@@ -586,12 +586,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // destructuring `[primary, exactKey]` dropped the `O:` channel, so a
         // custom `llama3:latest` at the same Ollama endpoint slipped past the
         // committed book and dispatched a save the backend then refuses. Each
-        // key carries its own floor/seq bookkeeping; the exact companion below
-        // stays for the cross-channel retirement lookups. (ROUND-6 REVIEW
-        // wording fix: with the three-channel order the destructured second
-        // element is the `L:` key for local records but the `O:` key for
-        // custom records at Ollama endpoints — "exact companion" names its
-        // ROLE in `committedExact`, not a fixed channel.)
+        // key carries its own floor/seq bookkeeping. (REVIEW round-7: all
+        // keys land in `committed`, so `committedExact` is a strict SUBSET —
+        // the companion is for retirement lookups only, not a guard. ROUND-6:
+        // "exact companion" names its ROLE — the destructured second element
+        // is the `L:` key for local records, `O:` for custom records at
+        // Ollama endpoints.)
         const bookedKeys = [...keys];
         const [primary, exactKey] = bookedKeys;
         for (const bookedKey of bookedKeys) {
@@ -3834,9 +3834,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // LIVE module read while `bs`/`userModels` are the committed React
       // snapshot — so the effect walks this object's OWN list (see below)
       // rather than the props, which is what actually pairs list and seq. (A
-      // publication landing between the state dispatch and this capture can
-      // still pair a newer seq with an older list; the harmful wrong-retire
-      // direction is fenced and self-heals on the next render.)
+      // publication landing between the state dispatch and this capture
+      // could in principle pair a newer seq with an older list — unreachable
+      // with a shipped bridge, which always returns an array so the
+      // Array.isArray fallback never fires; kept conservative. The harmful
+      // wrong-retire direction is fenced and self-heals on the next render.)
       const renderModelsEvidence = typeof bridge.models?.readPublishedModelsEvidence === 'function'
         ? bridge.models.readPublishedModelsEvidence()
         : null;

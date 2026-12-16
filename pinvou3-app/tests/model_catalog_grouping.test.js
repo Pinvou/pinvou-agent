@@ -1779,6 +1779,13 @@ test('reasoningProviderForModel folds official deepseek spellings like the backe
     'https://api.deepseek.com:443/beta',
     'https://api.deepseek.com/v1/chat/completions',
     'https://api.deepseek.com:443/v1/chat/completions',
+    // REVIEW round-7 (review REQUIRED-1): alternating /v1·/beta compositions
+    // fold to a fixpoint now — the former sequential strip order left
+    // …/beta/v1 off the official arm in the twin while backend dispatch
+    // rode it (a reasoning-tier surface split).
+    'https://api.deepseek.com/beta/v1',
+    'https://api.deepseek.com/v1/beta',
+    'https://api.deepseek.com:443/beta/v1/chat/completions',
   ]) {
     assert.equal(
       reasoningProviderForModel({ base_url: url, preset: 'openai_compatible' }),
@@ -1790,6 +1797,15 @@ test('reasoningProviderForModel folds official deepseek spellings like the backe
     reasoningProviderForModel({ base_url: 'https://api.deepseek.com:8443', preset: 'openai_compatible' }),
     null,
     'a non-default port stays off the official arm in both layers',
+  );
+  // REVIEW round-7: the twin's fold is ASCII-only (Rust to_ascii_lowercase) —
+  // a U+212A KELVIN homoglyph host must not expose deepseek tiers (Unicode
+  // toLowerCase used to fold it onto the official arm while the backend
+  // kept the host distinct).
+  assert.equal(
+    reasoningProviderForModel({ base_url: 'https://api.deepsee\u212A.com/v1', preset: 'openai_compatible' }),
+    null,
+    'a U+212A homoglyph host stays off the official arm — the fold is ASCII-only',
   );
 });
 
