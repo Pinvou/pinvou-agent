@@ -40,6 +40,7 @@ vm.runInContext(
   `this.isOllamaEndpoint = isOllamaEndpoint;\n` +
   `this.ollamaCanonicalName = ollamaCanonicalName;\n` +
   `this.normalizeBaseUrlKey = normalizeBaseUrlKey;\n` +
+  `this.isOfficialDeepSeekBetaBaseUrl = isOfficialDeepSeekBetaBaseUrl;\n` +
   `this.ollamaModelKey = ollamaModelKey;\n` +
   `this.identityPair = identityPair;\n` +
   `this.pairConflict = pairConflict;\n`,
@@ -59,6 +60,7 @@ const {
   savedModelEffectiveRoute,
   isOpenaiResponsesWireModelId,
   isOfficialDeepSeekBaseUrl,
+  isOfficialDeepSeekBetaBaseUrl,
   isOfficialOpenaiBaseUrl,
   normalizeDiscoveredRows,
   filterModelRows,
@@ -273,10 +275,41 @@ test('isOfficialOpenaiBaseUrl folds the completion-URL suffix (round-16b zhuowp 
   );
 });
 test('isOfficialDeepSeekBaseUrl mirrors the moved Rust predicate', () => {
+  // Non-beta surface: origin + /v1 (the deepseek_official_surface union —
+  // the dispatch/provider shape, bridge.rs provider() first arm).
   assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com/v1'), true);
-  assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com/beta/'), true);
   assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com'), true);
   assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com/v1/chat/completions'), true);
+  // Beta surface (round-11 finding 5): a DISTINCT official wire — still in
+  // the official family (the union answers true, dispatch pins deepseek)
+  // but never folded onto the origin key.
+  assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com/beta/'), true);
+  assert.equal(isOfficialDeepSeekBetaBaseUrl('https://api.deepseek.com/beta/'), true);
+  assert.equal(
+    isOfficialDeepSeekBetaBaseUrl('https://api.deepseek.com/BETA'),
+    true,
+    'the ASCII case fold reads the beta surface',
+  );
+  assert.equal(
+    isOfficialDeepSeekBetaBaseUrl('https://api.deepseek.com/v1'),
+    false,
+    'the non-beta spellings are not the beta surface',
+  );
+  assert.equal(isOfficialDeepSeekBetaBaseUrl('https://api.deepseek.com'), false);
+  // Foundation alignment (round-11 finding 5): the /beta+/v1 fixpoint and
+  // the :443 strip are RESCINDED — the foundation's canonical tables never
+  // covered those spellings, so both predicates answer false (a bare :443
+  // still folds onto the origin KEY via the raw key's default-port
+  // omission; see the booking test below).
+  for (const url of [
+    'https://api.deepseek.com:443',
+    'https://api.deepseek.com:443/v1',
+    'https://api.deepseek.com/v1/beta',
+    'https://api.deepseek.com/beta/v1',
+  ]) {
+    assert.equal(isOfficialDeepSeekBaseUrl(url), false, `${url} left the official family with the foundation alignment`);
+    assert.equal(isOfficialDeepSeekBetaBaseUrl(url), false);
+  }
   assert.equal(
     isOfficialDeepSeekBaseUrl('https://api.deepseek.com.evil.test/v1'),
     false,
@@ -308,6 +341,34 @@ test('savedModelEffectiveRoute converges the official DeepSeek override (zhuowp 
     }),
     '',
     'the Deepseek-preset record keeps the Chat key',
+  );
+  // The route fold stays the UNION (prefs/mod.rs effective_route first arm):
+  // is_official_deepseek_base_url answers is_some() — the beta surface is a
+  // distinct wire but still the Deepseek Chat provider, so a vendor=claude
+  // record on /beta converges on the Chat key exactly like its /v1 twin.
+  assert.equal(
+    savedModelEffectiveRoute({
+      preset: 'openai_compatible',
+      vendor: 'claude',
+      model: 'deepseek-v4-pro',
+      base_url: 'https://api.deepseek.com/beta',
+    }),
+    '',
+    'the beta surface is a distinct KEY but the same Chat route (union fold)',
+  );
+  // Residual (round-11 finding 5, #992): a :443 spelling left the official
+  // family, so dispatch falls to the record's own arms — a vendor=claude
+  // record at :443 rides the vendor's Messages route while its origin twin
+  // rides the official Chat override.
+  assert.equal(
+    savedModelEffectiveRoute({
+      preset: 'openai_compatible',
+      vendor: 'claude',
+      model: 'deepseek-v4-pro',
+      base_url: 'https://api.deepseek.com:443',
+    }),
+    'anthropic_messages',
+    ':443 falls to the record preset/vendor arms — the official override no longer fires',
   );
   assert.equal(
     savedModelEffectiveRoute({
@@ -1466,6 +1527,127 @@ test('isOllamaEndpoint: only an explicit :11434 matches', () => {
   assert.equal(isOllamaEndpoint('http:\\localhost:11434'), false, 'backslash separator: Rust answers true (disclosed drift)');
 });
 
+test('isOllamaEndpoint pins EVERY cell the JSDoc enumerates, in the stated direction (round-38 finding 6d)', () => {
+  // The JSDoc's drift families were re-derived against the WHATWG oracle
+  // (the url crate is WHATWG — node:URL answers the same for these cells)
+  // and the misclassified entries dropped: `userinfo spaces` and `trailing
+  // C0 controls` were listed as over-blocks but actually answer FALSE here
+  // (the crate parses both) / agree, and `11434:11434` agrees too (the
+  // crate reads the first colon's port on the numeric host). Every cell
+  // below is one the JSDoc names; dropping the gate behavior behind any of
+  // them must go red.
+  // Over-block family (TRUE here, false in the crate).
+  assert.equal(isOllamaEndpoint('http://a:b:11434'), true, 'over-block: the non-numeric a:b host fails the crate, the last-colon port reads 11434 here');
+  assert.equal(isOllamaEndpoint('http://local<host:11434'), true, 'over-block: < is a forbidden host code point in the crate');
+  assert.equal(isOllamaEndpoint('http://local|host:11434'), true, 'over-block: | likewise');
+  assert.equal(isOllamaEndpoint('http://local%40host:11434'), true, 'over-block: %40 stays encoded here; the crate decodes it to a forbidden @');
+  assert.equal(isOllamaEndpoint('http://[fe80::1%25eth0]:11434'), true, 'over-block: IPv6 zone ids parse here, not in the crate');
+  assert.equal(isOllamaEndpoint('http://host%20:11434'), true, 'over-block: host%20 is a forbidden domain code point in the crate');
+  // Agreement cell the JSDoc names to keep it out of the drift families.
+  assert.equal(isOllamaEndpoint('http://11434:11434'), true, 'agreement: the crate reads the FIRST colon port on the numeric host — both answer true');
+  // Inverse family (FALSE here, true in the crate).
+  assert.equal(isOllamaEndpoint('http:\\localhost:11434'), false, 'inverse: WHATWG special-authority-slashes state admits the backslash form');
+  assert.equal(isOllamaEndpoint('http://localhost:11434\\path'), false, 'inverse: the backslash path parses in the crate, the port text here carries it');
+  assert.equal(isOllamaEndpoint('http:///localhost:11434'), false, 'inverse: the extra-slash form parses in the crate, the empty authority fails the host check here');
+  assert.equal(isOllamaEndpoint('http:localhost:11434'), false, 'inverse: the bare no-slash form parses in the crate');
+  assert.equal(isOllamaEndpoint('http:/localhost:11434'), false, 'inverse: the single-slash form parses in the crate');
+  assert.equal(isOllamaEndpoint('http://user name@localhost:11434'), false, 'inverse: the crate percent-encodes userinfo spaces and parses port 11434; the whitespace guard answers false here');
+  assert.equal(isOllamaEndpoint('http://loc\uFEFFalhost:11434'), false, 'inverse: the crate IDNA strips an interior U+FEFF inside domains; the whitespace guard answers false here');
+  // Trim-set agreement (round-38 finding 6c: the sequential edge strip
+  // mirrors base_url.trim() + the crate preprocessing exactly).
+  assert.equal(isOllamaEndpoint('\u0085http://localhost:11434'), true, 'agreement: Rust str::trim strips the leading NEL edge; the JS strip does too (JS .trim() used to keep it and answer false)');
+  assert.equal(isOllamaEndpoint('\uFEFFhttp://localhost:11434'), false, 'agreement: neither str::trim nor the JS strip removes U+FEFF — the scheme check fails in both layers (JS .trim() used to strip it and answer true)');
+  assert.equal(isOllamaEndpoint('http://localhost:11434\u0001'), true, 'agreement: str::trim keeps the trailing C0, the crate preprocessing strips it; the JS strip now does the same');
+  assert.equal(isOllamaEndpoint('\u0000\u0085http://localhost:11434'), false, 'agreement: the NUL-then-NEL edge stops after the NUL in BOTH layers (str::trim does not cross the NUL; the C0 strip does not cross the NEL) — a union-set strip would answer true');
+});
+
+test('normalizeBaseUrlKey trims URL edges with the exact Rust str::trim set (round-38 finding 6c)', () => {
+  // str::trim strips U+0085 (NEL) but not U+FEFF (BOM); JS .trim() was the
+  // reverse. The key chain must fold NEL edges like trim_url_tail does.
+  assert.equal(
+    normalizeBaseUrlKey('\u0085https://a.com/v1'),
+    normalizeBaseUrlKey('https://a.com/v1'),
+    'a NEL edge folds like Rust str::trim',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('https://a.com/v1\u0085'),
+    normalizeBaseUrlKey('https://a.com/v1'),
+    'a trailing NEL edge folds too',
+  );
+  assert.notEqual(
+    normalizeBaseUrlKey('\uFEFFhttps://a.com/v1'),
+    normalizeBaseUrlKey('https://a.com/v1'),
+    'a BOM edge stays in the key like Rust (str::trim does not strip U+FEFF)',
+  );
+  // Interior whitespace is not an edge and stays in both layers.
+  assert.notEqual(
+    normalizeBaseUrlKey('https://a\u0085.com/v1'),
+    normalizeBaseUrlKey('https://a.com/v1'),
+    'an interior NEL is not an edge in either layer',
+  );
+});
+
+test('normalizeBaseUrlKey folds the coding-plan canonical rewrite like normalize_provider_metadata (round-38 finding 6a)', () => {
+  // identify_coding_plan_endpoint ASCII-lowercases the suffix-stripped URL,
+  // matches the canonical literal exactly, and normalize_provider_metadata
+  // REPLACES the stored base_url with it — so a mixed-case path spelling
+  // persists as the canonical lowercase row in Rust. The form key must fold
+  // the same rewrite or the second mixed-case save passes the guard and the
+  // native writer lands both at one canonical identity.
+  assert.equal(
+    normalizeBaseUrlKey('https://open.bigmodel.cn/api/CODING/paas/v4'),
+    normalizeBaseUrlKey('https://open.bigmodel.cn/api/coding/paas/v4'),
+    'a mixed-case coding-plan path folds onto the canonical key',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('https://API.KIMI.AI/CODING/V1'),
+    normalizeBaseUrlKey('https://api.kimi.ai/coding/v1'),
+    'the overseas Kimi coding path folds case-insensitively like the Rust probe',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('https://open.bigmodel.cn/api/CODING/paas/v4/chat/completions/'),
+    normalizeBaseUrlKey('https://open.bigmodel.cn/api/coding/paas/v4'),
+    'a completion-suffixed mixed-case spelling folds after the suffix strip (the Rust identifier sees the stripped shape)',
+  );
+  assert.notEqual(
+    normalizeBaseUrlKey('https://open.bigmodel.cn/api/CODING/other'),
+    normalizeBaseUrlKey('https://open.bigmodel.cn/api/coding/paas/v4'),
+    'a non-canonical path never matches the identifier (exact-equality arms)',
+  );
+  assert.notEqual(
+    normalizeBaseUrlKey('https://gw.example.com/api/CODING/paas/v4'),
+    normalizeBaseUrlKey('https://gw.example.com/api/coding/paas/v4'),
+    'a non-listed host keeps its path case — the fold is scoped to the coding-plan hosts',
+  );
+});
+
+test('CODING_PLAN_CANONICAL_URLS stays mechanically equal to the Rust identify arms (round-38 finding 6a)', () => {
+  // Same mechanical-pin pattern as the vendor table above: a coding-plan
+  // endpoint added on one side would silently drift on the other, and the
+  // layers would disagree about which mixed-case spellings fold.
+  const rustSrc = fs.readFileSync(
+    path.join(root, 'src-tauri', 'src', 'platform', 'prefs', 'model.rs'),
+    'utf8',
+  );
+  const fnStart = rustSrc.indexOf('pub(super) fn identify_coding_plan_endpoint(');
+  assert.notStrictEqual(fnStart, -1, 'prefs/model.rs identify_coding_plan_endpoint moved — update this guard');
+  const fnBody = rustSrc.slice(fnStart, rustSrc.indexOf('\n}', fnStart));
+  const rustUrls = [];
+  for (const match of fnBody.matchAll(/"(https:\/\/[^"]+)"/g)) rustUrls.push(match[1]);
+  const jsSource = fs.readFileSync(srcPath, 'utf8');
+  const setStart = jsSource.indexOf('const CODING_PLAN_CANONICAL_URLS = new Set([');
+  assert.notStrictEqual(setStart, -1, 'CODING_PLAN_CANONICAL_URLS moved — update this guard');
+  const setEnd = jsSource.indexOf(']);', setStart);
+  const jsUrls = [];
+  for (const match of jsSource.slice(setStart, setEnd).matchAll(/'(https:\/\/[^']+)'/g)) jsUrls.push(match[1]);
+  assert.ok(rustUrls.length >= 10, `rust arms parsed: ${rustUrls.length}`);
+  assert.deepStrictEqual(
+    [...jsUrls].sort((a, b) => a.localeCompare(b)),
+    [...new Set(rustUrls)].sort((a, b) => a.localeCompare(b)),
+    'the coding-plan canonical set must match the Rust identify arms',
+  );
+});
+
 test('normalizeBaseUrlKey folds host case ASCII-only, like to_ascii_lowercase', () => {
   // Round-6 review: the Rust key folds scheme+host with
   // `to_ascii_lowercase`, so a non-ASCII (IDN) host keeps its case in the
@@ -1578,27 +1760,43 @@ test('pairConflict mirrors the native three-arm predicate', () => {
   assert.equal(ollamaModelKey('llama3', 'http://127.0.0.1:11434/v1', ''), ollamaModelKey('llama3:latest', 'http://127.0.0.1:11434/v1', ''));
 });
 
-test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => {
+test('official endpoint paths fold to one identity (bare / /v1; /beta keeps its own key)', () => {
   const saved = savedModelKeys([{ model: 'deepseek-chat', base_url: 'https://api.deepseek.com', preset: 'deepseek' }]);
-  for (const url of ['https://api.deepseek.com/v1', 'https://api.deepseek.com/beta', 'https://api.deepseek.com/v1/']) {
+  // Non-beta fold (round-11 finding 5): the origin and /v1 spellings are
+  // ONE booking key in both layers.
+  for (const url of ['https://api.deepseek.com/v1', 'https://api.deepseek.com/v1/']) {
     assert.equal(
       keysHit(modelDuplicationKeys('deepseek-chat', url, '', 'deepseek'), saved),
       true,
       `${url} must fold onto the bare official endpoint`,
     );
   }
+  // Beta is its OWN booking key (round-11 finding 5): the beta surface is a
+  // distinct wire (beta/chat/completions with function.strict kept), so the
+  // former fold onto the origin merged two API surfaces into one selectable
+  // row. Regression direction: dropping the beta arm from
+  // normalizeBaseUrlKey lets the union predicate fold /beta onto the origin
+  // key and turns BOTH asserts below red.
+  const savedBeta = savedModelKeys([{ model: 'deepseek-chat', base_url: 'https://api.deepseek.com/beta', preset: 'deepseek' }]);
+  assert.equal(
+    keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com/beta', '', 'deepseek'), saved),
+    false,
+    '/beta must NOT fold onto the origin key — two selectable rows for two official surfaces',
+  );
+  assert.equal(
+    keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com/beta/', '', 'deepseek'), savedBeta),
+    true,
+    'the beta surface books its own canonical key (origin vs /beta = two rows, one Chat route)',
+  );
   const tenant = savedModelKeys([{ model: 'deepseek-chat', base_url: 'https://gw.test/t-a/v1', preset: 'deepseek' }]);
   assert.equal(
     keysHit(modelDuplicationKeys('deepseek-chat', 'https://gw.test/t-b/v1', '', 'deepseek'), tenant),
     false,
     'a non-official host keeps its path — a path segment may be a tenant id',
   );
-  // REVIEW round-2 boundary pins (option B): the predicates normalize the
-  // explicit default port, so a :443 spelling IS the official endpoint in
-  // BOTH layers — identity folds it and dispatch rides the official arm.
-  // History: the first fixwave let these legs persist as distinct
-  // identities while dispatching the same wire; before that, the key alone
-  // folded them while dispatch differed.
+  // OpenAI boundary pins (option B kept for that host): the openai
+  // predicate still normalizes the explicit default port, so a :443
+  // spelling IS the official openai endpoint in BOTH layers.
   const openaiSaved = savedModelKeys([{ model: 'm', base_url: 'https://api.openai.com/v1', preset: 'openai_compatible' }]);
   assert.equal(
     keysHit(modelDuplicationKeys('m', 'https://api.openai.com', '', 'openai_compatible'), openaiSaved),
@@ -1617,26 +1815,44 @@ test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => 
     false,
     'a non-default port keeps its distinct identity in both layers',
   );
+  // DeepSeek residual family (round-11 finding 5; tracked in #992): the
+  // predicates no longer strip :443, but the raw key above still omits the
+  // default port — so a bare `:443` folds onto the origin KEY and
+  // `:443/beta` onto the beta KEY even though the predicates answer false
+  // and dispatch for those spellings falls to the record's preset arm.
+  assert.equal(
+    keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com:443', '', 'deepseek'), saved),
+    true,
+    'a bare :443 still folds onto the origin key via the raw key default-port omission',
+  );
+  assert.equal(
+    keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com:443/beta', '', 'deepseek'), savedBeta),
+    true,
+    ':443/beta folds onto the beta key via the same raw-key port omission',
+  );
   assert.equal(
     keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com:443/v1', '', 'deepseek'), saved),
+    false,
+    ':443/v1 keeps a path-bearing key — the port strip cannot remove the /v1 path',
+  );
+  // ASCII case: /V1 folds onto the origin (the surface predicate folds
+  // case); /BETA reads the beta surface and books the BETA key, not the
+  // origin. A strip-then-lowercase revert must go red here.
+  assert.equal(
+    keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com/V1', '', 'deepseek'), saved),
     true,
-    'a :443 spelling of the official deepseek host folds onto the bare origin',
+    '/V1 must fold onto the bare official endpoint (ASCII case fold)',
   );
   assert.equal(
-    keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com:443/beta', '', 'deepseek'), saved),
-    true,
-    ':443 composes with the /beta fold — one official endpoint',
+    keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com/BETA', '', 'deepseek'), saved),
+    false,
+    '/BETA must NOT fold onto the origin key (the beta surface is distinct)',
   );
-  // Round-3 review: the deepseek predicate lowercases BEFORE the suffix
-  // strips, so /V1- and /BETA-style spellings fold like the OpenAI twin's
-  // /V1 pin above. A strip-then-lowercase revert must go red here.
-  for (const url of ['https://api.deepseek.com/V1', 'https://api.deepseek.com/BETA']) {
-    assert.equal(
-      keysHit(modelDuplicationKeys('deepseek-chat', url, '', 'deepseek'), saved),
-      true,
-      `${url} must fold onto the bare official endpoint (lowercase-first)`,
-    );
-  }
+  assert.equal(
+    keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com/BETA', '', 'deepseek'), savedBeta),
+    true,
+    '/BETA books the beta key (ASCII case fold reads the beta surface)',
+  );
   // REVIEW round-7: the fold is ASCII-only (Rust to_ascii_lowercase) — a
   // U+212A KELVIN homoglyph in the host must NOT fold onto the official
   // endpoint (Unicode toLowerCase used to fold it and over-merge here).
@@ -1654,31 +1870,25 @@ test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => 
     '',
     'a U+212A homoglyph host stays off the official OpenAI arm — the Responses remap must not fire',
   );
-  // REVIEW round-7 (review REQUIRED-1): the suffix strips used to run as two
-  // sequential passes (/beta then /v1), so alternating compositions folded
-  // in one order (…/v1/beta) but not the other — …/beta/v1 kept a distinct
-  // identity key while the backend dispatched the same DeepSeek Chat wire:
-  // two rows, one runtime route. The strips now interleave to a fixpoint
-  // (mirroring the Rust predicate); every composition folds, and the
-  // boundary cells (tenant path, non-default port) stay distinct.
-  for (const url of ['https://api.deepseek.com/v1/beta', 'https://api.deepseek.com/beta/v1', 'https://api.deepseek.com:443/beta/v1', 'https://api.deepseek.com/beta///v1']) {
+  // RESCINDED compositions (round-11 finding 5; tracked in #992): the
+  // former /beta+/v1 fixpoint folded every composition onto the origin
+  // while the foundation's canonical tables never covered them. The
+  // aligned predicates leave ALL of these outside the official family, so
+  // each keeps a path-bearing key. Restoring the fixpoint loop (or the
+  // in-loop exposed-separator re-trim it needed) turns these red.
+  for (const url of [
+    'https://api.deepseek.com/v1/beta',
+    'https://api.deepseek.com/beta/v1',
+    'https://api.deepseek.com:443/beta/v1',
+    'https://api.deepseek.com/beta///v1',
+    'https://api.deepseek.com/v1//beta',
+    'https://api.deepseek.com/beta//v1',
+    'https://api.deepseek.com:443//beta/v1',
+  ]) {
     assert.equal(
       keysHit(modelDuplicationKeys('deepseek-chat', url, '', 'deepseek'), saved),
-      true,
-      `${url} must fold onto the bare official endpoint (fixpoint suffix strips)`,
-    );
-  }
-  // REVIEW round-8 (review REQUIRED-1 follow-up): the fixpoint re-trims the
-  // EXPOSED separator at the head of every iteration, like the Rust loop —
-  // a strip that exposes a fresh trailing slash (`/v1//beta` → `/v1/`)
-  // stalled in JS (no in-loop re-trim) while Rust folded it to the origin.
-  // The doubled-slash compositions below all die under a loop without the
-  // in-loop re-trim; the single-slash legs above are the surviving controls.
-  for (const url of ['https://api.deepseek.com/v1//beta', 'https://api.deepseek.com/beta//v1', 'https://api.deepseek.com:443//beta/v1']) {
-    assert.equal(
-      keysHit(modelDuplicationKeys('deepseek-chat', url, '', 'deepseek'), saved),
-      true,
-      `${url} must fold onto the bare official endpoint (in-loop exposed-separator re-trim)`,
+      false,
+      `${url} keeps a path-bearing key — the fixpoint strips are rescinded with the foundation alignment`,
     );
   }
   assert.equal(
@@ -1689,7 +1899,7 @@ test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => 
   assert.equal(
     keysHit(modelDuplicationKeys('deepseek-chat', 'https://api.deepseek.com:8443/beta/v1', '', 'deepseek'), saved),
     false,
-    'a non-default port keeps its distinct identity even under the fixpoint strips',
+    'a non-default port keeps its distinct identity outside the official family',
   );
 });
 
