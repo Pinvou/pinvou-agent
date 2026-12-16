@@ -368,6 +368,7 @@ pub async fn wecom_apply_skills(
     app: AppHandle,
     pool: State<'_, EnginePool>,
 ) -> Result<Value, String> {
+    let result = wecom_domain::wecom_apply_skills().await;
     // Round-9 review P2: connect enables skills, so an already-composed
     // session must receive them — the send path's ensure only rebuilds an
     // ABSENT dir, and the composer notify refreshes the menu only. Full
@@ -402,6 +403,7 @@ pub async fn dingtalk_apply_skills(
     app: AppHandle,
     pool: State<'_, EnginePool>,
 ) -> Result<Value, String> {
+    let result = dingtalk_domain::dingtalk_apply_skills().await;
     // Round-9 review P2: connect enables skills, so an already-composed
     // session must receive them — the send path's ensure only rebuilds an
     // ABSENT dir, and the composer notify refreshes the menu only. Full
@@ -436,6 +438,7 @@ pub async fn tmeet_apply_skills(
     app: AppHandle,
     pool: State<'_, EnginePool>,
 ) -> Result<Value, String> {
+    let result = tmeet_domain::tmeet_apply_skills().await;
     // Round-9 review P2: connect enables skills, so an already-composed
     // session must receive them — the send path's ensure only rebuilds an
     // ABSENT dir, and the composer notify refreshes the menu only. Full
