@@ -2947,8 +2947,8 @@ fn save_model_inner_commits_prefs_before_the_deferred_delete() {
 // into an edit of a record the user did not select) ----
 
 #[test]
-fn keyless_add_to_an_occupied_identity_is_idempotent() {
-    crate::platform::test_support::with_temp_home("save-add-keyless-idempotent", || {
+fn keyless_add_to_an_occupied_identity_is_refused() {
+    crate::platform::test_support::with_temp_home("save-add-keyless-refused", || {
         seed_model_deletion_prefs(&[model_deletion_test_model("m-a", true)]);
         // The fixture's fixed identity (deepseek-v4-pro @ api.deepseek.com)
         // collides with m-a's; the fresh id is not in prefs, so this is the
@@ -2956,12 +2956,14 @@ fn keyless_add_to_an_occupied_identity_is_idempotent() {
         let model = model_deletion_test_model("m-fresh", false);
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
 
-        let persisted = super::settings::save_model_inner(model, None, &store)
-            .expect("a keyless add onto an occupied identity must succeed idempotently");
+        // Review (follow-up): the keyless lane used to persist NOTHING and
+        // still report success, silently discarding the whole form payload.
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a keyless add onto an occupied identity must be refused");
 
-        assert_eq!(
-            persisted, "m-a",
-            "the existing id is reported, not the fresh one"
+        assert!(
+            error.contains("already exists"),
+            "the refusal must name the occupied identity: {error}"
         );
         let prefs = UserPrefs::load();
         assert_eq!(prefs.advanced.saved_models.len(), 1, "no second record");
@@ -3114,8 +3116,10 @@ fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
             "the two protocols must carry distinct route keys"
         );
 
-        // The same protocol again IS one identity: the second keyless
-        // Messages add folds idempotently onto m-messages.
+        // The same protocol again is one OCCUPIED identity: the second
+        // keyless Messages add is refused instead of folding (round-2 review
+        // — this comment used to claim the old idempotent fold the fix
+        // above removed).
         let again: SavedModel = serde_json::from_value(serde_json::json!({
             "id": "m-again",
             "name": "Model m-again",
@@ -3124,11 +3128,13 @@ fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
             "base_url": "https://gateway.test"
         }))
         .expect("deserialize second anthropic fixture");
-        let persisted_again = super::settings::save_model_inner(again, None, &store)
-            .expect("a repeated keyless Messages add must stay idempotent");
-        assert_eq!(
-            persisted_again, "m-messages",
-            "same protocol, same identity"
+        // Same protocol, same identity: an occupied identity is now a
+        // refusal rather than a success-shaped no-op (review follow-up).
+        let error = super::settings::save_model_inner(again, None, &store)
+            .expect_err("a repeated keyless Messages add must be refused");
+        assert!(
+            error.contains("already exists"),
+            "the refusal must name the occupied identity: {error}"
         );
         let prefs = UserPrefs::load();
         assert_eq!(
@@ -3145,7 +3151,7 @@ fn anthropic_and_chat_presets_are_distinct_identities_at_null_mode() {
 }
 
 #[test]
-fn official_deepseek_endpoint_folds_keyless_protocol_metadata_into_one_identity() {
+fn official_deepseek_spellings_refuse_a_keyless_occupied_add() {
     crate::platform::test_support::with_temp_home("save-official-deepseek-converge", || {
         seed_model_deletion_prefs(&[model_deletion_test_model("m-chat", true)]);
         // The official DeepSeek endpoint dispatches Chat Completions no
@@ -3163,12 +3169,14 @@ fn official_deepseek_endpoint_folds_keyless_protocol_metadata_into_one_identity(
         .expect("deserialize official-host messages fixture");
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
 
-        let persisted = super::settings::save_model_inner(model, None, &store)
-            .expect("a keyless Messages add at the official host must fold, not fail");
+        // The identity converges, so the add is an Add onto an occupied
+        // identity — refused, not silently folded (review follow-up).
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a keyless add at the converged identity must be refused");
 
-        assert_eq!(
-            persisted, "m-chat",
-            "the add folds onto the existing chat record's id"
+        assert!(
+            error.contains("already exists"),
+            "the refusal must name the occupied identity: {error}"
         );
         let prefs = UserPrefs::load();
         assert_eq!(
@@ -3332,6 +3340,104 @@ fn commit_failure_deletes_the_new_secret_after_verified_absence() {
         assert!(
             ops.contains(&"delete:pinvou3-model-api-key:model:m-r".to_string()),
             "verified prior absence requires deleting the failed save's secret: {ops:?}"
+        );
+    });
+}
+
+// ---- the peer guards (REVIEW fixwave REQUIRED: the GUI guard's TRUE branch
+// was unpinned — with the guard switched back to a cache-served plain `get`,
+// the cache answers this transaction's own write, the guard can never fire,
+// and the restore would silently clobber a peer's committed secret; these
+// pins arm a peer commit BETWEEN the transaction's `set` and the recovery
+// hook, which no externally-timed call can hit) ----
+
+#[cfg(unix)]
+#[test]
+fn commit_failure_restore_leaves_a_peer_committed_secret_alone() {
+    use crate::platform::credential_store::CredentialStore as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("save-model-peer-guard", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-r", true)]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.seed("pinvou3-model-api-key:model:m-r", "sk-old");
+        // A concurrent writer commits its own secret for the same reference
+        // right after this save's write, before the commit fails.
+        store.arm_peer_commit_after_set("pinvou3-model-api-key:model:m-r", "sk-peer");
+
+        let mut model = model_deletion_test_model("m-r", true);
+        model.api_key = "sk-new".to_string();
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make PINVOU3_HOME read-only");
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("the failing disk write must fail the save");
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore PINVOU3_HOME permissions");
+
+        assert!(error.contains("save settings failed"), "{error}");
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"set:pinvou3-model-api-key:model:m-r=sk-new".to_string()),
+            "the replacement must have been written before the commit failed: {ops:?}"
+        );
+        assert!(
+            !ops.contains(&"set:pinvou3-model-api-key:model:m-r=sk-old".to_string()),
+            "the peer guard must skip the stale restore: {ops:?}"
+        );
+        let reference = crate::platform::credential_store::CredentialReference::for_model("m-r");
+        assert_eq!(
+            store.get_authoritative(&reference).expect("backend read"),
+            Some("sk-peer".to_string()),
+            "the peer's committed secret must survive the failed save"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_failure_absent_arm_leaves_a_peer_committed_secret_alone() {
+    use crate::platform::credential_store::CredentialStore as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("save-model-peer-guard-absent", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-r", true)]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.arm_peer_commit_after_set("pinvou3-model-api-key:model:m-r", "sk-peer");
+
+        let mut model = model_deletion_test_model("m-r", true);
+        model.api_key = "sk-new".to_string();
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make PINVOU3_HOME read-only");
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("the failing disk write must fail the save");
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore PINVOU3_HOME permissions");
+
+        assert!(error.contains("save settings failed"), "{error}");
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"set:pinvou3-model-api-key:model:m-r=sk-new".to_string()),
+            "the replacement must have been written before the commit failed: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op.starts_with("delete:")),
+            "the Absent arm's guard must skip the delete once a peer has committed: {ops:?}"
+        );
+        let reference = crate::platform::credential_store::CredentialReference::for_model("m-r");
+        assert_eq!(
+            store.get_authoritative(&reference).expect("backend read"),
+            Some("sk-peer".to_string()),
+            "the peer's committed secret must survive the failed save"
         );
     });
 }
