@@ -2188,9 +2188,7 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
   const toggleSuperPerm = interactionFeature.toggleSuperPerm;
   const syncModeState = interactionFeature.syncModeState;
   const patchItemById = interactionFeature.patchItemById;
-  const pushUserEcho = interactionFeature.pushUserEcho;
   const runOnSession = interactionFeature.runOnSession;
-  const addSystemItemFor = interactionFeature.addSystemItemFor;
   const patchItemByIdFor = interactionFeature.patchItemByIdFor;
   const startThinking = interactionFeature.startThinking;
   const thinkingTool = interactionFeature.thinkingTool;
