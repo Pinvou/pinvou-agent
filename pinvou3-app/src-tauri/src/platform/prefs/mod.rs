@@ -50,18 +50,28 @@ pub const MODEL_API_KEY_ENV_OVERRIDE: &str = "DEEPSEEK_API_KEY";
 /// frontend keeps one parser and one dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsRefusal {
-    /// The existing settings file could not be read or parsed, so the
-    /// whole-document overwrite was refused. The file stays in place; the
-    /// only possible change is the quarantine path's pre-move permission
-    /// tightening to owner-only when an unparseable file's rename then
-    /// fails (round-8 parent behavior; tighter, never looser).
+    /// The existing settings file could not be read or parsed and the
+    /// load's quarantine did NOT displace it (the settings lock was
+    /// unavailable, the lock file could not be created, the on-disk bytes
+    /// diverged from the parsed snapshot, or the copy failed), so the
+    /// whole-document overwrite was refused. No permission change and no
+    /// other write happens on this arm: the file is left byte-for-byte in
+    /// place. When the quarantine DOES succeed, the file is moved aside by
+    /// the copy + unlink primitive (`quarantine_secret_file`: the
+    /// destination copy is created owner-only and the source is unlinked
+    /// only after re-verifying it still holds the copied bytes) and the
+    /// refusal for the next save is
+    /// [`SettingsRefusal::SettingsReadQuarantined`] instead.
     SettingsReadDegraded,
     /// The settings file could not be parsed and this load's quarantine
     /// already moved it aside, so the whole-document overwrite was refused.
     /// Distinct from [`SettingsRefusal::SettingsReadDegraded`] because the
     /// remediation differs: the unparseable file is gone (preserved next to
-    /// where it was), so "fix or remove settings.json" would be a lie — the
-    /// retry simply applies.
+    /// where it was), so "fix or remove settings.json" would be a lie —
+    /// after the quarantine a NEW record saves normally, while retrying an
+    /// edit of an existing record is refused again with
+    /// [`SettingsRefusal::RecordRemovedDuringEdit`] (the rebuilt table no
+    /// longer holds the edited record).
     SettingsReadQuarantined,
     /// A record with the same canonical identity already exists.
     DuplicateModelIdentity,
