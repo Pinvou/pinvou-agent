@@ -219,6 +219,24 @@ REQUIRED_PINS = [
     # an accidental re-gating cannot silently drop that Linux coverage.
     "features::scheduled::tasks::creation_requests::tests::non_utf8_squatters_do_not_starve_legitimate_records",
     "features::scheduled::tasks::creation_requests::tests::non_utf8_spool_names_are_quarantined",
+    # PR #809 tri-mode (round-24 review R-9): the consent-critical pins the
+    # mutation round proved load-bearing — the approval-surface decision
+    # truth table (force-card-beats-grant ladder), the cross-session
+    # grant/denial cache scoping (a session's grant must never serve
+    # another), the unattended engine lane's ruleset Full forcing (a stored
+    # Yolo scheduled run must never compose Floor or prompt), the Auto
+    # downgrade companion-flag recovery (an old binary rewriting the mode
+    # map must not lose explicit Auto), the claim-before-mint trio's claim
+    # half (a bogus plan id must not mint a phantom mode entry), and the two
+    # posture-mapping tables (static policy + the per-turn ChangeMode op
+    # arm: Yolo is (true, Bypass), Auto stays (false, Suggest)).
+    "features::assistant::pending_approvals::tests::forkguard_approval_surface_decision_truth_table",
+    "features::assistant::pending_approvals::tests::forkguard_approval_surface_grant_and_denial_scoping",
+    "features::assistant::safety_deny_rules::tests::forkguard_ruleset_profile_engine_lane_forces_full_for_unattended_runs",
+    "features::sessions::tests::session_auto_mode_is_downgrade_parseable_via_companion_flag",
+    "features::sessions::tests::claim_on_unknown_id_bails_before_minting_an_entry",
+    "features::assistant::session_policy::tests::approval_params_follow_the_tri_mode_safety_postures",
+    "features::assistant::engine_pool::safety_change_mode_op_tests::safety_change_mode_op_arms_mirror_the_send_op_table",
 ]
 
 

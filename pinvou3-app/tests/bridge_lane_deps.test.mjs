@@ -243,7 +243,23 @@ const EXPECTED_SURFACE = {
   // read START boundary for absence proofs) reads only the shared closure's
   // modelsLoadSeq counter — no invoke, no cluster-visible dependency. Count
   // only.
-  sharedFnCount: 333,
+  // handleModeSwitchFailure / editResendSyncBlocked / markModeSwitchSettled
+  // (#809 review P2, receipt-equals-effective) read invoke / bt /
+  // addSystemItemFor / applyAuthoritativeModeState / state — every dep the
+  // consuming clusters (web, tauriInteraction) already pass for
+  // setPlanModeNext; no cluster literal gains a dep — count only.
+  // bumpModeSyncAttempt (review P2 ordering fence) is a base-local helper
+  // over the same closure Maps — pure, count only.
+  // notifyContained + flushQueuedContainingThrow (round-34 review M2: the
+  // shared sendMessageToSession queued arms) read only `notify` and
+  // `flushQueued` — both already destructured deps the consuming clusters
+  // (web, tauriChat) pass for the arms' previous bare calls; no cluster
+  // literal gains a dep — count only (+2 → 340 after the main rebase).
+  sharedFnCount: 340,
+  // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
+  // discardPlan / exitPlanToYolo into the shared base (lane shells), and
+  // the shared exitPlanToYolo now carries the tri-mode settlement
+  // machinery; the exported names join the surfaces the shells consume.
 };
 
 assert.equal(
@@ -475,8 +491,18 @@ const EXPECTED_CLUSTER_KEYS = {
     'MAX_EVICTED_SESSION_DRAFT_CHARS',
     'MAX_SCHEDULED_RUN_SESSION_OWNERS',
     'addSystemItem',
+    // round-16 review: the materialization arms now run the shared switch
+    // machinery (attempt/settlement fences + failure convergence), which
+    // needs the lane's applyAuthoritativeModeState/runSyncOnSession.
+    'applyAuthoritativeModeState',
     'basename',
     'bt',
+    // round-4: shared leaveSessionView now overrides the fresh-buffer Yolo
+    // chip with the lane-resolved draft default after delete/archive, so the
+    // tauriSessions literal must forward the lane's currentDraftModeState
+    // (each lane passes its own; a missing key binds undefined in the shared
+    // body and crashes the delete/archive draft landing).
+    'currentDraftModeState',
     'currentStreamId',
     'currentStreamText',
     'enterDraft',
@@ -499,6 +525,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'reportSidecarReadFailure',
     'restoreEvictedSessionDraft',
     'restoreSteeredWorkingSet',
+    'runSyncOnSession',
     'saveSteeredWorkingSet',
     'scheduledRunOpenInFlight',
     'scheduledRunOwnerTouchClock',

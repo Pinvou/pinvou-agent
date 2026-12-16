@@ -144,8 +144,9 @@ class RequiredPinFloorTests(unittest.TestCase):
 
     def test_required_pin_fleet_size_holds_without_the_tree(self):
         # No tree access, no skip path: runs wherever the suite runs.
+        # The safety-mode pins in this branch raise the fleet from 63 to 70.
         self.assertEqual(
-            len(guard.REQUIRED_PINS), 63, "required-pin fleet size drifted"
+            len(guard.REQUIRED_PINS), 70, "required-pin fleet size drifted"
         )
 
 

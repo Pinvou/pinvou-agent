@@ -488,9 +488,12 @@ test('onSteerFailure: the timeout verdict suppresses the compensating auto-resen
   // buffer prevents the send itself from reaching invoke, so the gate line
   // is pinned at the source instead).
   const chatSource = readNormalized('src', 'platform', 'tauri', 'bridge', 'chat.js');
+  // Round-33 review M1: the compensation drain's rethrow is contained in
+  // the shared flushQueuedContainingThrow helper (the entry arm parks the
+  // head first) — the timeout gate itself is unchanged.
   assert.match(
     chatSource,
-    /if \(!steerTimedOut && !isBusyFor\(sid\)\) flushQueued\(sid\);/,
-    'the compensating flush stays gated on the timeout verdict',
+    /if \(!steerTimedOut && !isBusyFor\(sid\)\) \{[\s\S]{0,400}?flushQueuedContainingThrow\(sid\);/,
+    'the compensating flush stays gated on the timeout verdict (rethrow contained in place, round-33 M1)',
   );
 });

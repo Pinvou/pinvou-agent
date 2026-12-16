@@ -54,7 +54,9 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::time::Duration;
 
-use pinvou3_lib::features::sessions::SerializableMode;
+use pinvou3_lib::features::sessions::{
+    LaneModeDefaultJournal, ModeLane, SerializableMode, apply_lane_mode_default,
+};
 use pinvou3_lib::platform::credential_store::{
     CredentialReference, CredentialState, CredentialStore, SystemCredentialStore, redact_secret,
 };
@@ -274,7 +276,8 @@ pub enum SettingsValue {
     ColorScheme(ColorScheme),
     Language(Language),
     Bool(bool),
-    /// `plan | yolo | none` (`none` clears the Option).
+    /// `plan | yolo | auto | none` (`none` clears the Option; `auto` stores
+    /// as the `*_auto` companion flag, never the legacy literal).
     Mode(Option<SerializableMode>),
     /// `true | false | none` (only `advanced.allow_shell`).
     OptionalBool(Option<bool>),
@@ -360,10 +363,16 @@ fn parse_bool(raw: &str) -> Result<bool, CliError> {
 fn parse_mode(raw: &str) -> Result<Option<SerializableMode>, CliError> {
     match raw {
         "plan" => Ok(Some(SerializableMode::Plan)),
+        // `auto` is a value the desktop legitimately holds (tri-mode). It is
+        // only a SETTER marker here: the settings.json lane vocabulary never
+        // stores the `auto` literal - the setter below stores the explicit
+        // Auto choice as the `*_auto` companion flag with a None legacy
+        // value, mirroring the desktop's `set_mode_default` pair contract.
+        "auto" => Ok(Some(SerializableMode::Auto)),
         "yolo" => Ok(Some(SerializableMode::Yolo)),
         "none" => Ok(None),
         other => Err(CliError::usage(format!(
-            "expected plan, yolo or none, got {other:?}"
+            "expected plan, yolo, auto or none, got {other:?}"
         ))),
     }
 }
@@ -510,7 +519,7 @@ fn parse_settings_value(key: SettingsKey, raw: &str) -> Result<SettingsValue, Cl
             .map_err(|_| usage("true | false")),
         SettingsKey::ModeDefaultsWork | SettingsKey::CodePermissionLastMode => parse_mode(raw)
             .map(SettingsValue::Mode)
-            .map_err(|_| usage("plan | yolo | none")),
+            .map_err(|_| usage("plan | yolo | auto | none")),
         SettingsKey::AdvancedAllowShell => parse_optional_bool(raw)
             .map(SettingsValue::OptionalBool)
             .map_err(|_| usage("true | false | none")),
@@ -4983,6 +4992,13 @@ fn mode_str(mode: Option<SerializableMode>) -> String {
         || "none".to_owned(),
         |mode| match mode {
             SerializableMode::Plan => "plan".to_owned(),
+            // Reachable through the settings getters: a settings.json holding
+            // the legacy-field `"auto"` literal (a hand edit, or a file
+            // written by this PR's own dev builds) parses leniently to
+            // `Some(Auto)`, and reporting "auto" is the truth. First-party
+            // writers never store Auto in the legacy field (the effective
+            // getter reports the companion flag instead).
+            SerializableMode::Auto => "auto".to_owned(),
             SerializableMode::Yolo => "yolo".to_owned(),
         },
     )
@@ -5056,12 +5072,24 @@ fn settings_get<S: CredentialStore>(
             prefs.sidebar.date_grouping.to_string(),
             serde_json::json!(prefs.sidebar.date_grouping),
         ),
+        // Effective-mode contract: the companion `*_auto` flag wins over the
+        // legacy field (the desktop resolves the same pair the same way), so
+        // an explicit Auto choice reports `auto` instead of a stale legacy
+        // spelling.
         SettingsKey::ModeDefaultsWork => {
-            let value = mode_str(prefs.mode_defaults.work);
+            let value = if prefs.mode_defaults.work_auto {
+                "auto".to_owned()
+            } else {
+                mode_str(prefs.mode_defaults.work)
+            };
             (value.clone(), serde_json::json!(value))
         }
         SettingsKey::CodePermissionLastMode => {
-            let value = mode_str(prefs.code_permission.last_mode);
+            let value = if prefs.code_permission.last_mode_auto {
+                "auto".to_owned()
+            } else {
+                mode_str(prefs.code_permission.last_mode)
+            };
             (value.clone(), serde_json::json!(value))
         }
         SettingsKey::AdvancedAllowShell => (
@@ -5110,40 +5138,77 @@ fn settings_set(
     // `UserPrefs::load()` would be the persisting variant, the exact
     // keyring-write side effect this command's round-37 note rework removed.
     let mut memory_enabled_before = false;
-    let saved = UserPrefs::update_transaction(|prefs| {
-        memory_enabled_before = prefs.memory_enabled;
-        match (key, value.clone()) {
-            (SettingsKey::Theme, SettingsValue::Theme(v)) => prefs.theme = v,
-            (SettingsKey::ColorScheme, SettingsValue::ColorScheme(v)) => prefs.color_scheme = v,
-            (SettingsKey::Language, SettingsValue::Language(v)) => prefs.language = v,
-            (SettingsKey::MemoryEnabled, SettingsValue::Bool(v)) => prefs.memory_enabled = v,
-            (SettingsKey::NotificationsEnabled, SettingsValue::Bool(v)) => {
-                prefs.notifications.enabled = v;
-            }
-            (SettingsKey::NotificationsTaskCompleted, SettingsValue::Bool(v)) => {
-                prefs.notifications.task_completed = v;
-            }
-            (SettingsKey::SidebarDateGrouping, SettingsValue::Bool(v)) => {
-                prefs.sidebar.date_grouping = v;
-            }
-            (SettingsKey::ModeDefaultsWork, SettingsValue::Mode(v)) => {
-                prefs.mode_defaults.work = v;
-            }
-            (SettingsKey::CodePermissionLastMode, SettingsValue::Mode(v)) => {
-                prefs.code_permission.last_mode = v;
-            }
-            (SettingsKey::AdvancedAllowShell, SettingsValue::OptionalBool(v)) => {
-                prefs.advanced.allow_shell = v;
-            }
-            (SettingsKey::VoiceShortcutEnabled, SettingsValue::Bool(v)) => {
-                prefs.voice_shortcut_enabled = v;
-            }
-            (SettingsKey::PetEnabled, SettingsValue::Bool(v)) => prefs.pet.enabled = v,
-            _ => return Err("settings key/value type mismatch".to_owned()),
-        }
-        Ok(())
-    })
-    .map_err(prefs_error)?;
+    // Lane-default writes share the desktop's downgrade-durable sidecar
+    // contract, so a CLI choice must also update `_lane_mode_defaults.json`
+    // (a retained sidecar Auto bit would otherwise overlay back over this
+    // write on the next desktop boot). The sidecar RMW runs inside the same
+    // preferences transaction; its journal restores the prior entry when the
+    // settings commit fails (same recoverable boundary as the desktop path).
+    let lane_default_journal =
+        std::rc::Rc::new(std::cell::RefCell::new(None::<LaneModeDefaultJournal>));
+    let saved = {
+        let journal_for_mutate = std::rc::Rc::clone(&lane_default_journal);
+        UserPrefs::update_transaction_with_recovery(
+            |prefs| {
+                memory_enabled_before = prefs.memory_enabled;
+                match (key, value.clone()) {
+                    (SettingsKey::Theme, SettingsValue::Theme(v)) => prefs.theme = v,
+                    (SettingsKey::ColorScheme, SettingsValue::ColorScheme(v)) => {
+                        prefs.color_scheme = v;
+                    }
+                    (SettingsKey::Language, SettingsValue::Language(v)) => prefs.language = v,
+                    (SettingsKey::MemoryEnabled, SettingsValue::Bool(v)) => {
+                        prefs.memory_enabled = v;
+                    }
+                    (SettingsKey::NotificationsEnabled, SettingsValue::Bool(v)) => {
+                        prefs.notifications.enabled = v;
+                    }
+                    (SettingsKey::NotificationsTaskCompleted, SettingsValue::Bool(v)) => {
+                        prefs.notifications.task_completed = v;
+                    }
+                    (SettingsKey::SidebarDateGrouping, SettingsValue::Bool(v)) => {
+                        prefs.sidebar.date_grouping = v;
+                    }
+                    // Lane-default writes follow the shared desktop pair
+                    // contract (`apply_lane_mode_default`): the settings.json
+                    // lane vocabulary never stores the `auto` literal, an
+                    // explicit Auto choice stores the `*_auto` companion flag
+                    // with a None legacy value, and every other choice -
+                    // including the `none` clear - stores the legacy value,
+                    // CLEARS the companion, and removes the durable sidecar key.
+                    (SettingsKey::ModeDefaultsWork, SettingsValue::Mode(v)) => {
+                        *journal_for_mutate.borrow_mut() =
+                            Some(apply_lane_mode_default(prefs, ModeLane::Work, v)?);
+                    }
+                    (SettingsKey::CodePermissionLastMode, SettingsValue::Mode(v)) => {
+                        *journal_for_mutate.borrow_mut() =
+                            Some(apply_lane_mode_default(prefs, ModeLane::Code, v)?);
+                    }
+                    (SettingsKey::AdvancedAllowShell, SettingsValue::OptionalBool(v)) => {
+                        prefs.advanced.allow_shell = v;
+                    }
+                    (SettingsKey::VoiceShortcutEnabled, SettingsValue::Bool(v)) => {
+                        prefs.voice_shortcut_enabled = v;
+                    }
+                    (SettingsKey::PetEnabled, SettingsValue::Bool(v)) => prefs.pet.enabled = v,
+                    _ => return Err("settings key/value type mismatch".to_owned()),
+                }
+                Ok(())
+            },
+            || (),
+            || {
+                if let Some(journal) = lane_default_journal.borrow().as_ref() {
+                    if let Err(restore_error) = journal.restore() {
+                        eprintln!(
+                            "[pinvou-cli] restore lane-default sidecar after a failed save also failed: {restore_error}"
+                        );
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(prefs_error)?
+    };
     // The prefs layer may normalize a request back (the memory-locale policy
     // reverts `memory_enabled true` under a non-zh-Hans UI language); say so
     // instead of printing a plain success for a no-op.
@@ -11324,6 +11389,321 @@ mod tests {
                 .credential_state,
             CredentialState::Missing,
             "the cleared model must be marked missing, not configured"
+        );
+    }
+
+    /// Effective-mode contract (review P2): the desktop stores an explicit
+    /// Auto lane default as the `*_auto` companion flag with a None legacy
+    /// value. The CLI getter must report the effective value (not the stale
+    /// legacy spelling), and EVERY legacy write - including the `none` clear
+    /// - must clear the companion, so a retained stale flag can no longer
+    /// mask the CLI's choice when the desktop reloads and resolves the pair.
+    #[test]
+    fn mode_default_reads_and_writes_follow_the_effective_contract() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("mode-contract");
+
+        // Desktop-selected Auto on both lanes: the exact settings.json shape
+        // the desktop's `set_mode_default` pair contract produces.
+        UserPrefs::update_transaction(|prefs| {
+            prefs.code_permission.last_mode = None;
+            prefs.code_permission.last_mode_auto = true;
+            prefs.mode_defaults.work = None;
+            prefs.mode_defaults.work_auto = true;
+            Ok(())
+        })
+        .expect("seed desktop auto flags");
+
+        // Getter reports the effective value, not the stale legacy None.
+        let store = RecordingStore::new();
+        for key in [
+            SettingsKey::CodePermissionLastMode,
+            SettingsKey::ModeDefaultsWork,
+        ] {
+            let outcome =
+                settings_get(&store, Some(key), OutputMode::Human).expect("auto get succeeds");
+            assert!(
+                outcome.stdout.contains("auto"),
+                "{key:?} must report the companion Auto, got: {}",
+                outcome.stdout
+            );
+        }
+
+        // Desktop Auto -> CLI choice -> reload: a legacy write stores the
+        // value AND clears the companion, so the reloaded effective mode is
+        // the CLI's choice, not the seeded Auto.
+        settings_set(
+            SettingsKey::CodePermissionLastMode,
+            SettingsValue::Mode(Some(SerializableMode::Yolo)),
+            OutputMode::Human,
+        )
+        .expect("yolo set succeeds");
+        let prefs = UserPrefs::load();
+        assert_eq!(
+            prefs.code_permission.last_mode,
+            Some(SerializableMode::Yolo),
+            "the legacy value must carry the CLI choice"
+        );
+        assert!(
+            !prefs.code_permission.last_mode_auto,
+            "the companion flag must clear on a legacy choice - a retained flag would mask \
+             this write on the desktop"
+        );
+        let outcome = settings_get(
+            &store,
+            Some(SettingsKey::CodePermissionLastMode),
+            OutputMode::Human,
+        )
+        .expect("post-set get succeeds");
+        assert!(
+            outcome.stdout.contains("yolo") && !outcome.stdout.contains("auto"),
+            "the getter must report the CLI's choice after the write: {}",
+            outcome.stdout
+        );
+
+        // The `none` clear follows the same contract.
+        settings_set(
+            SettingsKey::ModeDefaultsWork,
+            SettingsValue::Mode(None),
+            OutputMode::Human,
+        )
+        .expect("none set succeeds");
+        let prefs = UserPrefs::load();
+        assert_eq!(prefs.mode_defaults.work, None);
+        assert!(
+            !prefs.mode_defaults.work_auto,
+            "the work companion must clear on the none clear too"
+        );
+
+        // `auto` itself stores as the pair (None legacy + companion), never
+        // the literal in the legacy field - the settings.json lane vocabulary
+        // must stay readable by pre-tri-mode binaries.
+        settings_set(
+            SettingsKey::ModeDefaultsWork,
+            SettingsValue::Mode(Some(SerializableMode::Auto)),
+            OutputMode::Human,
+        )
+        .expect("auto set succeeds");
+        let prefs = UserPrefs::load();
+        assert_eq!(prefs.mode_defaults.work, None, "legacy field stays None");
+        assert!(prefs.mode_defaults.work_auto, "the companion carries Auto");
+        let outcome = settings_get(
+            &store,
+            Some(SettingsKey::ModeDefaultsWork),
+            OutputMode::Human,
+        )
+        .expect("auto re-get succeeds");
+        assert!(
+            outcome.stdout.contains("auto"),
+            "the getter must report auto after an auto write: {}",
+            outcome.stdout
+        );
+    }
+
+    /// zhuowp 16:53Z P2 #3: the CLI `settings set` lane-default writes must
+    /// honor the same downgrade-durable contract as the desktop
+    /// `set_mode_default`: a desktop-created Auto choice lives in the
+    /// `_lane_mode_defaults.json` sidecar as well as the settings flag, and
+    /// `SessionStore::from_paths` overlays the sidecar at boot. A CLI write
+    /// that only touched settings.json left the sidecar Auto bit standing,
+    /// so the CLI reported Plan/Yolo while the restarted desktop still
+    /// resolved the old Auto default. Both lanes must now update the pair
+    /// inside one recoverable transaction.
+    #[test]
+    fn cli_lane_default_writes_update_the_durable_sidecar_and_desktop_reload() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("desktop-cli-sidecar");
+
+        // Desktop-created Auto default on both lanes: this drives the real
+        // desktop `SessionStore::set_mode_default` pair so the settings flags
+        // and the `_lane_mode_defaults.json` sidecar are exactly what a GUI
+        // Auto choice leaves behind.
+        let sidecar = _home.join("sessions").join("_lane_mode_defaults.json");
+        let desktop = pinvou3_lib::features::sessions::SessionStore::boot()
+            .expect("desktop boot for seeding");
+        desktop
+            .set_mode_default(ModeLane::Work, SerializableMode::Auto)
+            .expect("desktop work Auto");
+        desktop
+            .set_mode_default(ModeLane::Code, SerializableMode::Auto)
+            .expect("desktop code Auto");
+        assert_eq!(
+            desktop.mode_defaults().work,
+            Some(SerializableMode::Auto),
+            "precondition: the desktop saved work Auto"
+        );
+        assert_eq!(
+            desktop.mode_defaults().code,
+            Some(SerializableMode::Auto),
+            "precondition: the desktop saved code Auto"
+        );
+        let seeded_sidecar: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar).expect("seeded sidecar"))
+                .expect("seeded sidecar parses");
+        assert_eq!(
+            seeded_sidecar["work_auto"],
+            serde_json::json!(true),
+            "precondition: desktop Auto wrote the durable sidecar: {seeded_sidecar}"
+        );
+        assert_eq!(
+            seeded_sidecar["last_mode_auto"],
+            serde_json::json!(true),
+            "precondition: desktop Auto wrote the code durable sidecar: {seeded_sidecar}"
+        );
+        drop(desktop);
+
+        // CLI non-Auto choices must clear the sidecar keys as well as the
+        // settings companions; otherwise the desktop boot overlay resurrects
+        // Auto over the CLI's Plan/Yolo.
+        settings_set(
+            SettingsKey::ModeDefaultsWork,
+            SettingsValue::Mode(Some(SerializableMode::Plan)),
+            OutputMode::Human,
+        )
+        .expect("cli work plan");
+        settings_set(
+            SettingsKey::CodePermissionLastMode,
+            SettingsValue::Mode(Some(SerializableMode::Yolo)),
+            OutputMode::Human,
+        )
+        .expect("cli code yolo");
+        let overlay: serde_json::Value = if sidecar.exists() {
+            serde_json::from_str(&std::fs::read_to_string(&sidecar).expect("read sidecar"))
+                .expect("sidecar parses")
+        } else {
+            serde_json::json!({})
+        };
+        assert!(
+            overlay.get("work_auto").is_none() && overlay.get("last_mode_auto").is_none(),
+            "CLI non-Auto writes must remove both lane sidecar keys: {overlay}"
+        );
+        let reloaded = pinvou3_lib::features::sessions::SessionStore::boot()
+            .expect("desktop reload after cli non-Auto choices");
+        assert_eq!(
+            reloaded.mode_defaults().work,
+            Some(SerializableMode::Plan),
+            "desktop reload must see the CLI's work Plan, not the old Auto"
+        );
+        assert_eq!(
+            reloaded.mode_defaults().code,
+            Some(SerializableMode::Yolo),
+            "desktop reload must see the CLI's code Yolo, not the old Auto"
+        );
+        drop(reloaded);
+
+        // CLI Auto writes the durable sidecar key back so a later old-binary
+        // whole-document save cannot drop the choice, and desktop reload sees
+        // Auto while the other lane keeps its CLI value.
+        settings_set(
+            SettingsKey::ModeDefaultsWork,
+            SettingsValue::Mode(Some(SerializableMode::Auto)),
+            OutputMode::Human,
+        )
+        .expect("cli work auto");
+        let overlay: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar).expect("read sidecar"))
+                .expect("sidecar parses");
+        assert_eq!(
+            overlay["work_auto"],
+            serde_json::json!(true),
+            "CLI Auto work choice must write the durable sidecar key: {overlay}"
+        );
+        assert!(
+            overlay.get("last_mode_auto").is_none(),
+            "the code lane's sidecar key stays cleared: {overlay}"
+        );
+        let reloaded_auto = pinvou3_lib::features::sessions::SessionStore::boot()
+            .expect("desktop reload after cli Auto choice");
+        assert_eq!(
+            reloaded_auto.mode_defaults().work,
+            Some(SerializableMode::Auto),
+            "desktop reload must see the CLI's explicit Auto"
+        );
+        assert_eq!(
+            reloaded_auto.mode_defaults().code,
+            Some(SerializableMode::Yolo),
+            "the untouched code lane keeps Yolo"
+        );
+        drop(reloaded_auto);
+
+        // CLI `none` clear follows the same contract: no companion flag and no
+        // sidecar key, so a desktop reload resolves "never chosen" instead of
+        // resurrecting Auto.
+        settings_set(
+            SettingsKey::ModeDefaultsWork,
+            SettingsValue::Mode(None),
+            OutputMode::Human,
+        )
+        .expect("cli work none");
+        let overlay: serde_json::Value = if sidecar.exists() {
+            serde_json::from_str(&std::fs::read_to_string(&sidecar).expect("read sidecar"))
+                .expect("sidecar parses")
+        } else {
+            serde_json::json!({})
+        };
+        assert!(
+            overlay.get("work_auto").is_none(),
+            "CLI none clear must remove the work sidecar key: {overlay}"
+        );
+        assert!(
+            !UserPrefs::load().mode_defaults.work_auto,
+            "CLI none clear must also clear the settings companion"
+        );
+        let reloaded_clear = pinvou3_lib::features::sessions::SessionStore::boot()
+            .expect("desktop reload after cli none clear");
+        assert_eq!(
+            reloaded_clear.mode_defaults().work,
+            None,
+            "desktop reload must observe the cleared work default"
+        );
+    }
+
+    /// zhuowp 20:06Z P2: a legacy `mode_defaults.design` value folds into the
+    /// work mirror at desktop startup when work is empty. A CLI clear of the
+    /// work default must retire that fold source (and keep it retired across
+    /// desktop reload), otherwise the desktop startup resurrects the legacy
+    /// Design value while the CLI reported the default clear.
+    #[test]
+    fn cli_work_clear_retires_legacy_design_default_across_desktop_reload() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("legacy-design-clear");
+        std::fs::write(
+            _home.join("settings.json"),
+            r#"{ "mode_defaults": { "design": "plan" } }"#,
+        )
+        .expect("seed legacy design settings");
+
+        // Precondition: desktop startup folds the legacy design value into
+        // the work mirror while work is empty.
+        let booted = pinvou3_lib::features::sessions::SessionStore::boot()
+            .expect("initial desktop boot folds legacy design");
+        assert_eq!(
+            booted.mode_defaults().work,
+            Some(SerializableMode::Plan),
+            "precondition: legacy design folds into work"
+        );
+        drop(booted);
+
+        settings_set(
+            SettingsKey::ModeDefaultsWork,
+            SettingsValue::Mode(None),
+            OutputMode::Human,
+        )
+        .expect("cli work none");
+        let prefs = UserPrefs::load();
+        assert_eq!(prefs.mode_defaults.work, None);
+        assert!(!prefs.mode_defaults.work_auto);
+        assert_eq!(
+            prefs.mode_defaults.design, None,
+            "explicit work write must retire the legacy design fold source"
+        );
+
+        let reloaded = pinvou3_lib::features::sessions::SessionStore::boot()
+            .expect("desktop reload after legacy-design clear");
+        assert_eq!(
+            reloaded.mode_defaults().work,
+            None,
+            "the explicit clear must survive desktop reload instead of folding legacy design back"
         );
     }
 
