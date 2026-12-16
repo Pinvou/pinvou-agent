@@ -2223,8 +2223,14 @@ function isOfficialDeepseekBaseUrl(baseUrl) {
   // `…/beta/v1`（/v1 循环先跑,没人再回头试 /beta），该拼写在 GUI 侧保留
   // 独立身份而后端同发 DeepSeek Chat 线：一行路由两行记录。交替剥离与
   // Rust 谓词、picker 双胞胎逐步一致。
+  // REVIEW round-8（评审 REQUIRED-1 后续）：暴露的分隔符在「每一次」迭代的
+  // 开头重新裁剪，与 Rust 循环一致（trim_end_matches('/') 是 Rust 每次迭代
+  // 链的第一环）——`/beta`/`/v1` 的剥离会暴露新的结尾斜杠（`/v1//beta` →
+  // `/v1/`），缺这步时该拼写停在 `…/v1/` 而 Rust 已折叠到官方 origin
+  // （7 个分歧格，全部为双斜杠组合；行为钉见 grouping harness）。
   for (;;) {
     const before = normalized;
+    while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
     while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
     while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
     if (normalized.length === before.length) break;
@@ -2418,7 +2424,17 @@ function reasoningProviderForModel(model) {
   // 对齐 Rust provider() 优先级：官方 deepseek base_url 优先（即使 preset 是
   // openai_compatible 且无 vendor，只要指向官方 deepseek 端点即按 deepseek 暴露档位）。
   if (isOfficialDeepseekBaseUrl(model.base_url)) return 'deepseek';
-  const vendor = (model.vendor || '').trim().toLowerCase();
+  // REVIEW round-8 (review MAJOR follow-up): ASCII-only fold, like the Rust
+  // vendor route fold (prefs/mod.rs effective_route's to_ascii_lowercase and
+  // the picker twin's effectiveRouteKey vendor fold). Unicode toLowerCase
+  // turns a U+212A KELVIN homoglyph into 'k', so a `gro<K-212A>` vendor stamp
+  // exposed the xai tier table here while the backend kept the vendor
+  // unrecognized and rode the preset fallback — the same split class the
+  // round-7 ASCII fix closed one function away (pinned in
+  // model_catalog_grouping below). Inline copy, not the picker helper: this
+  // file must stay import-free for the vm harness (same constraint as the
+  // twin above).
+  const vendor = (model.vendor || '').trim().replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
   const preset = model.preset || '';
   if (preset === 'local_vllm') return 'vllm';
   if (vendor) {

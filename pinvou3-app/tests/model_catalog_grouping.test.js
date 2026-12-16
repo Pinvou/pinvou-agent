@@ -1786,6 +1786,13 @@ test('reasoningProviderForModel folds official deepseek spellings like the backe
     'https://api.deepseek.com/beta/v1',
     'https://api.deepseek.com/v1/beta',
     'https://api.deepseek.com:443/beta/v1/chat/completions',
+    // REVIEW round-8 (review REQUIRED-1 follow-up): the fixpoint re-trims
+    // the EXPOSED separator at the head of every iteration, like the Rust
+    // loop — a strip that exposes a fresh trailing slash (`/v1//beta` →
+    // `/v1/`) stalled in the twin (no in-loop re-trim) while Rust folded it
+    // to the origin, dropping deepseek tiers for those spellings.
+    'https://api.deepseek.com/v1//beta',
+    'https://api.deepseek.com:443//beta/v1',
   ]) {
     assert.equal(
       reasoningProviderForModel({ base_url: url, preset: 'openai_compatible' }),
@@ -1806,6 +1813,21 @@ test('reasoningProviderForModel folds official deepseek spellings like the backe
     reasoningProviderForModel({ base_url: 'https://api.deepsee\u212A.com/v1', preset: 'openai_compatible' }),
     null,
     'a U+212A homoglyph host stays off the official arm — the fold is ASCII-only',
+  );
+  // REVIEW round-8 (review MAJOR follow-up): the VENDOR fold is ASCII-only
+  // too — Unicode toLowerCase folded a `gro<K-212A>` stamp onto the grok
+  // vendor and exposed the xai tier table while the backend kept the vendor
+  // unrecognized and rode the preset fallback. The real vendor answers xai
+  // (positive control), the homoglyph answers nothing.
+  assert.equal(
+    reasoningProviderForModel({ base_url: 'https://api.x.ai/v1', vendor: 'grok', model: 'grok-4.7', preset: 'openai_compatible' }),
+    'xai',
+    'the real grok vendor still exposes the xai tiers (positive control)',
+  );
+  assert.equal(
+    reasoningProviderForModel({ base_url: 'https://api.x.ai/v1', vendor: 'gro\u212A', model: 'grok-4.7', preset: 'openai_compatible' }),
+    null,
+    'a U+212A homoglyph vendor stays unrecognized — the vendor fold is ASCII-only',
   );
 });
 
