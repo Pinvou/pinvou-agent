@@ -426,9 +426,9 @@ this.result = {
 });
 
 test('add-all loop: the reservation keys are the identity the save actually persists (round-37)', () => {
-  const confirmStart = settingsViewSource.indexOf('async function confirmAddAllEndpointModels() {');
-  assert.ok(confirmStart > 0, 'confirmAddAllEndpointModels must still exist');
-  const rowKeysMatch = settingsViewSource.slice(confirmStart).match(/const rowKeys = [^\n]*;/);
+  const helperStart = settingsViewSource.indexOf('async function saveBatchRows({');
+  assert.ok(helperStart > 0, 'the saveBatchRows helper must still exist');
+  const rowKeysMatch = settingsViewSource.slice(helperStart).match(/const rowKeys = [^\n]*;/);
   assert.ok(rowKeysMatch, 'the batch loop must still derive rowKeys');
   const payloadStart = settingsViewSource.indexOf('function buildEndpointModelPayload(row, overrides) {');
   const payloadEnd = settingsViewSource.indexOf('\n      }\n', payloadStart) + '\n      }'.length;
@@ -559,29 +559,36 @@ test('add-all loop: a refused row must not abort the batch, and the partial resu
   // batch must CONTINUE (a later row still saves and counts), the partial
   // text must carry the refusal, the picker must stay open, and the full
   // success must still close it.
-  const start = settingsViewSource.indexOf('const rowFailures = [];');
-  assert.ok(start > 0, 'the batch loop must still latch rowFailures');
-  const successTextAt = settingsViewSource.indexOf('settingsCopy.addedCount(added)', start);
-  assert.ok(successTextAt > 0, 'the all-success branch must follow the loop');
-  const endMarker = 'setEndpointPickerOpen(false);';
-  const end = settingsViewSource.indexOf(endMarker, successTextAt);
-  assert.ok(end > successTextAt, 'the batch tail must stay extractable');
-  const slice = settingsViewSource.slice(start, end + endMarker.length);
+  // Round-38 review P1: the loop now lives in the module-level saveBatchRows
+  // helper (confirm-entry cognitive-complexity lint), so the pin drives the
+  // helper's shipped source plus the confirm entry's tail — the
+  // saveBatchRows call, the closing-reload handling and the result branches —
+  // exactly as shipped.
+  const rowsStart = settingsViewSource.indexOf('async function saveBatchRows({');
+  assert.ok(rowsStart > 0, 'saveBatchRows must stay extractable');
+  const rowsReturnMarker = 'return { added, rowFailures };';
+  const rowsReturnAt = settingsViewSource.indexOf(rowsReturnMarker, rowsStart);
+  assert.ok(rowsReturnAt > rowsStart, 'the saveBatchRows aggregate must stay extractable');
+  const rowsSrc = settingsViewSource.slice(rowsStart, rowsReturnAt + rowsReturnMarker.length + '\n}'.length);
+  const tailStartMarker = 'const { added, rowFailures } = await saveBatchRows({';
+  const tailStart = settingsViewSource.indexOf(tailStartMarker, rowsReturnAt);
+  assert.ok(tailStart > rowsReturnAt, 'the batch tail must consume the saveBatchRows aggregate');
+  // The reload-only branch (round-38 finding 9) also closes the picker, so
+  // the success branch's close is anchored by its catch boundary, not by
+  // the first picker-close occurrence.
+  const endMarker = 'setEndpointPickerOpen(false);\n        } catch (e) {';
+  const end = settingsViewSource.indexOf(endMarker, tailStart);
+  assert.ok(end > tailStart, 'the batch tail must stay extractable');
+  const tailSrc = settingsViewSource.slice(tailStart, end + 'setEndpointPickerOpen(false);'.length);
   const result = runWithPickerLogic(`
 ${REGISTRY_SRC}
 const settingsCopy = {
   addedCount: (n) => 'all-' + n,
   addedCountPartial: (n, reason) => 'partial-' + n + ':' + reason,
+  addedCountReloadFailed: (n, reason) => 'reloadfailed-' + n + ':' + reason,
 };
-const BATCH_LOOP_PARAMS = [
-  'addable', 'confirmBaseUrl', 'confirmPreset', 'endpointMode', 'vendor',
-  'inFlightHits', 'keysHit', 'inFlightModelCreates', 'endpointGenuineSavedKeys',
-  'pendingSavedKeys', 'registerInFlightKeys', 'batchBookings', 'onSave',
-  'buildEndpointModelPayload', 'batchReloadAvailable', 'bridge', 'bookSaveOutcome',
-  'readPublishedEvidence', 'readModelsReadGeneration', 'closingSeqBefore',
-  'closingGenBefore', 'grantBatchClosingFloor', 'settingsCopy',
-  'setEndpointAddResult', 'setEndpointPickerOpen', 'added',
-];
+const saveBatchRowsSrc = ${JSON.stringify(rowsSrc)};
+const tailSrc = ${JSON.stringify(tailSrc)};
 function runBatch(mode) {
   const calls = { saves: [], addResults: [], pickerCloses: 0, floors: 0 };
   const registry = makeRegistry();
@@ -596,8 +603,6 @@ function runBatch(mode) {
     confirmPreset: 'local_vllm',
     endpointMode: '',
     vendor: '',
-    inFlightHits: () => false,
-    keysHit,
     inFlightModelCreates: registry,
     endpointGenuineSavedKeys: new Set(),
     pendingSavedKeys: new Set(),
@@ -618,23 +623,43 @@ function runBatch(mode) {
       return { refresh: 'deferred' };
     },
     buildEndpointModelPayload: (row) => ({ id: row.id, model: row.model, base_url: row.base_url, preset: row.preset }),
-    batchReloadAvailable: false,
-    bridge: {},
+    batchReloadAvailable: mode === 'reloadOnlyFailure' || mode === 'reloadOk',
+    bridge: {
+      models: {
+        reloadSavedModels: async () => {
+          if (mode === 'reloadOnlyFailure') throw new Error('reload boom');
+        },
+      },
+    },
     bookSaveOutcome: () => {},
     readPublishedEvidence: () => null,
     readModelsReadGeneration: () => null,
-    closingSeqBefore: 0,
-    closingGenBefore: 0,
+    closing: { seq: 0, gen: 0 },
     grantBatchClosingFloor: () => { calls.floors += 1; },
     settingsCopy,
     setEndpointAddResult: (r) => calls.addResults.push(r),
     setEndpointPickerOpen: (open) => { if (open === false) calls.pickerCloses += 1; },
-    added: 0,
   };
-  const loopFn = new Function(BATCH_LOOP_PARAMS.join(','), 'return (async () => {\\n' + ${JSON.stringify(slice)} + '\\n})();');
-  return loopFn(...BATCH_LOOP_PARAMS.map((name) => args[name])).then(() => calls);
+  const saveBatchRows = new Function('return ' + saveBatchRowsSrc + ';')();
+  const TAIL_PARAMS = [
+    'saveBatchRows', 'addable', 'confirmBaseUrl', 'confirmPreset', 'endpointMode', 'vendor',
+    'inFlightModelCreates', 'endpointGenuineSavedKeys', 'pendingSavedKeys',
+    'registerInFlightKeys', 'batchBookings', 'onSave', 'buildEndpointModelPayload',
+    'batchReloadAvailable', 'bridge', 'bookSaveOutcome', 'readPublishedEvidence',
+    'readModelsReadGeneration', 'closing', 'grantBatchClosingFloor', 'settingsCopy',
+    'setEndpointAddResult', 'setEndpointPickerOpen',
+  ];
+  const loopFn = new Function(TAIL_PARAMS.join(','), 'return (async () => {\\n' + tailSrc + '\\n})();');
+  return loopFn(...TAIL_PARAMS.map((name) => (name === 'saveBatchRows' ? saveBatchRows : args[name]))).then(() => calls);
 }
-this.result = { partial: runBatch('failBeta'), dual: runBatch('failBetaAndGamma'), nullRejection: runBatch('failNull'), allOk: runBatch('allOk') };
+this.result = {
+  partial: runBatch('failBeta'),
+  dual: runBatch('failBetaAndGamma'),
+  nullRejection: runBatch('failNull'),
+  allOk: runBatch('allOk'),
+  reloadOnlyFailure: runBatch('reloadOnlyFailure'),
+  reloadOk: runBatch('reloadOk'),
+};
 `);
   const partial = await result.partial;
   const dual = await result.dual;
@@ -677,6 +702,30 @@ this.result = { partial: runBatch('failBeta'), dual: runBatch('failBetaAndGamma'
   assert.equal(allOk.saves.length, 3, 'positive control: every row saves when none refuses');
   assert.equal(allOk.addResults[0].text, 'all-3', 'positive control: the full count is reported');
   assert.equal(allOk.pickerCloses, 1, 'positive control: the picker closes on full success');
+  // Round-38 review (finding 9): with every row landed, a FAILED closing
+  // reload must not rethrow into the generic catch — that discarded `added`
+  // behind a false generic "Save failed". The landed count stays visible
+  // and the refresh problem surfaces as its own distinct message.
+  const reloadOnlyFailure = await result.reloadOnlyFailure;
+  assert.deepEqual(
+    [...reloadOnlyFailure.saves],
+    ['alpha', 'beta', 'gamma'],
+    'the reload-only failure path still runs the full batch (all rows land)',
+  );
+  assert.equal(
+    reloadOnlyFailure.addResults[0].text,
+    'reloadfailed-3:reload boom',
+    'a reload-only failure keeps the landed count and reports the refresh problem as its own distinct message',
+  );
+  assert.equal(reloadOnlyFailure.addResults[0].ok, false, 'the mixed outcome (rows landed, refresh failed) renders red like the partial path');
+  assert.equal(reloadOnlyFailure.pickerCloses, 1, 'the picker closes: nothing is left to save (re-adds stay blocked by the committed book)');
+  assert.equal(reloadOnlyFailure.floors, 0, 'no absence floor is granted when the closing reload failed (like the partial path)');
+  // Control: a SUCCESSFUL closing reload on the same available-reload path
+  // must keep the full-success result and grant the floor.
+  const reloadOk = await result.reloadOk;
+  assert.equal(reloadOk.addResults[0].text, 'all-3', 'a successful closing reload keeps the full-success result');
+  assert.equal(reloadOk.pickerCloses, 1, 'the picker closes on the reload-ok success path');
+  assert.equal(reloadOk.floors, 1, 'the closing floor is granted through the evidence gate when the reload succeeded');
 });
 
 test('add-all planner: committedExact joins the snapshot, so a committedExact-only hit is not advertised addable (round-5)', () => {
@@ -741,22 +790,35 @@ const fenceSrc = ${JSON.stringify(fenceSrc)};
 const baseUrl = 'http://127.0.0.1:11434/v1';
 const keys = [...modelDuplicationKeys('llama3', baseUrl, '', 'local_vllm')];
 const primary = keys[0];
+// A booking's companion identity keys (exact E: / local L: / Ollama O:) are
+// booked and fenced per key, exactly like bookSaveOutcome books them.
+const companion = keys[1];
 function makeGrant(readPublishedEvidence, closingGenBefore, batchBookings, registry) {
   const factory = new Function(
-    'readPublishedEvidence', 'closingGenBefore', 'batchBookings', 'inFlightModelCreates', 'savedIdentityPairs',
+    'readPublishedEvidence', 'closing', 'batchBookings', 'inFlightModelCreates', 'savedIdentityPairs',
     fenceSrc + '; return grantBatchClosingFloor;',
   );
-  return factory(readPublishedEvidence, closingGenBefore, batchBookings, registry, savedIdentityPairs);
+  // The ack-generation boundary moved into the shared closing box
+  // (saveBatchRows back-fills it per write); the drive keeps passing the
+  // bare gen value and wraps it here.
+  return factory(readPublishedEvidence, { gen: closingGenBefore }, batchBookings, registry, savedIdentityPairs);
 }
-function runDiscarded(existing, afterSeq, ackGen, closingGenBefore, before) {
+function runDiscarded(existing, afterSeq, ackGen, closingGenBefore, before, companionExisting, companionAckGen) {
   const registry = makeRegistry();
-  registry.committed.add(primary);
+  // bookSaveOutcome books EVERY identity key of the row, so the whole
+  // booking's keys sit in committed when the closing read is discarded.
+  for (const key of keys) registry.committed.add(key);
   if (existing != null) registry.requestSeqByKey.set(primary, existing);
   if (ackGen != null) registry.requestGenByKey.set(primary, ackGen);
+  if (companionExisting != null) registry.requestSeqByKey.set(companion, companionExisting);
+  if (companionAckGen != null) registry.requestGenByKey.set(companion, companionAckGen);
   const booking = { keys: new Set(keys), primary };
   const after = afterSeq == null ? null : { seq: afterSeq, models: [], failed: false };
   makeGrant(() => after, closingGenBefore, [booking], registry)(before);
-  return registry.requestSeqByKey.get(primary);
+  return {
+    primary: registry.requestSeqByKey.get(primary),
+    companion: registry.requestSeqByKey.get(companion),
+  };
 }
 function runPresent() {
   const registry = makeRegistry();
@@ -772,6 +834,7 @@ function runPresent() {
 }
 this.result = {
   staleKeepsHigherExisting: runDiscarded(10, 5, 7, 10, 4),
+  companionKeepsOwnBooks: runDiscarded(1, 5, 1, 10, 4, 20, 2),
   neverBelowAckGen: runDiscarded(null, 5, 7, 10, 4),
   allNull: runDiscarded(null, null, null, 5, 4),
   zeroSeqWithAckGen: runDiscarded(null, 0, 3, 1, 0),
@@ -779,13 +842,29 @@ this.result = {
   keys,
 };
 `);
-  assert.equal(result.staleKeepsHigherExisting, 10, 'max(existing, after, ackGen) keeps a higher prior fence');
-  assert.equal(result.neverBelowAckGen, 7, 'the discarded arm never installs a fence below the ack generation');
-  assert.strictEqual(result.allNull, null, 'with no fence inputs the discarded arm writes null (not undefined/NaN)');
-  assert.equal(result.zeroSeqWithAckGen, 3, 'seq 0 is a real candidate; ackGen still wins when higher');
+  assert.ok(result.keys.length >= 2, 'the driven booking carries companion identity keys');
+  assert.equal(result.staleKeepsHigherExisting.primary, 10, 'max(existing, after, ackGen) keeps a higher prior fence');
+  assert.equal(
+    result.staleKeepsHigherExisting.companion, 5,
+    'the discarded arm fences the companion identity key too (round-38 finding 8)',
+  );
+  assert.equal(result.companionKeepsOwnBooks.primary, 5, 'the primary fence still derives from the primary books');
+  assert.equal(
+    result.companionKeepsOwnBooks.companion, 20,
+    'a companion key fences from its OWN books: its higher existing seq survives',
+  );
+  assert.equal(result.neverBelowAckGen.primary, 7, 'the discarded arm never installs a fence below the ack generation');
+  assert.equal(result.neverBelowAckGen.companion, 5, 'the companion floor falls back to the accepted seq like the primary');
+  assert.strictEqual(result.allNull.primary, null, 'with no fence inputs the discarded arm writes null (not undefined/NaN)');
+  assert.strictEqual(
+    result.allNull.companion, null,
+    'the null fence reaches every booked key (a dropped companion fence would read undefined)',
+  );
+  assert.equal(result.zeroSeqWithAckGen.primary, 3, 'seq 0 is a real candidate; ackGen still wins when higher');
+  assert.equal(result.zeroSeqWithAckGen.companion, 0, 'a bare after.seq of 0 still fences the companion key');
   assert.deepEqual(
-    [...result.presentFloor].sort(),
-    [...result.keys].sort(),
+    [...result.presentFloor].sort((left, right) => left.localeCompare(right)),
+    [...result.keys].sort((left, right) => left.localeCompare(right)),
     'a present booking grants the absence floor to every identity key of the booking',
   );
 });

@@ -1332,6 +1332,7 @@ Object.assign(dictJa.uiSettingsDetail, {
   addAllTruncated:n=>`件数が多いため、先頭の ${n} 件のみ追加します。`,
   addedCount:n=>`${n} 件のモデルを追加しました`,
   addedCountPartial:(n,error)=>`${n} 件のモデルを追加しました。一部のモデルは追加されませんでした：${error}`,
+  addedCountReloadFailed:(n,error)=>`${n} 件のモデルを追加しました。保存後の一覧更新に失敗しました：${error}。設定を開き直すか、一覧を更新して確認してください。`,
   noModelsFound:'エンドポイントはモデルを返しませんでした',
   authRequiredHint:'エンドポイントは有効な認証情報を要求しています（401/403）。API Key を入力して再試行してください',
   unsupportedHint:'このエンドポイントはモデル一覧に対応していません',
