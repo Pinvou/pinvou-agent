@@ -4988,7 +4988,7 @@ mod tests {
             .next()
             .expect("the production half of engine.rs present");
         let body = production
-            .split("pub(crate) async fn spawn_for_session(")
+            .split("pub(crate) fn spawn_for_session(")
             .nth(1)
             .expect("the spawn_for_session body present");
         let mode_read_at = body

@@ -3024,7 +3024,9 @@ mod transcript_persist_pins {
     #[test]
     fn spawn_site_captures_instance_identity_next_to_workspace_fixation() {
         let src = include_str!("engine.rs");
-        let signature = "pub(crate) async fn spawn_for_session(";
+        // The spawn is a sync fn since the port (the await-free snapshot block
+        // is the whole body); pin against the current signature shape.
+        let signature = "pub(crate) fn spawn_for_session(";
         let start = src.find(signature).expect("spawn_for_session must exist");
         let rest = &src[start + signature.len()..];
         let end = [
