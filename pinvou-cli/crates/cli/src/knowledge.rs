@@ -2325,6 +2325,9 @@ mod phase_tests {
             current_chunks_total: 0,
             updated_at: None,
             failed_files: Vec::new(),
+            // The partial-index warning tail is storage-side state; these
+            // phase-derivation fixtures exercise no surface that reads it.
+            partial_warnings: Vec::new(),
             // Timestamps nothing in these phase-derivation fixtures reads;
             // 0 keeps them a coherent "unset" epoch value.
             finished_at: 0,
