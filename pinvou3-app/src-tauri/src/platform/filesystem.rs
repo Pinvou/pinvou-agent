@@ -2636,9 +2636,13 @@ pub(crate) fn quarantine_corrupt_file_copy(path: &Path) -> io::Result<PathBuf> {
 /// [`quarantine_corrupt_file`]'s rename semantics; if the copy lands but
 /// the unlink fails, the returned error makes the caller log that the
 /// loose file stays in place (the 0600 copy still exists as evidence).
+/// A symlink pointing at a regular file follows the target for the copy and
+/// removes the symlink itself: the target's bytes are preserved in the
+/// owner-only quarantine copy and the target is left untouched (no chmod of
+/// the link target).
 pub(crate) fn quarantine_secret_file(path: &Path) -> io::Result<PathBuf> {
-    let is_regular = std::fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_file())
+    let is_regular = std::fs::metadata(path)
+        .map(|meta| meta.is_file())
         .unwrap_or(false);
     let quarantine = quarantine_destination(path);
     // Round-11 复审 minor:unix 腿改用 0600 create_new 直接创建副本再流
