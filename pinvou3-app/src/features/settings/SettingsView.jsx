@@ -1173,11 +1173,14 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 活册同样入快照(r5 复审补线):确认弹窗挂起期间另一入口落库的身份,
         // 即使刷新失败(.listed 与冻结快照都看不见)也绝不进批。
         for (const key of inFlightModelCreates.committed) batchSavedKeys.add(key);
-        // `committedExact` is the exact-channel companion of `committed`; the
-        // picker path consults it (and the batch loop's own row check does
-        // too), so leaving it out here let the confirm dialog's count and the
-        // plan disagree for a committedExact-only hit — Add All looked
-        // enabled for a row the loop then skips.
+        // `committedExact` joins too (round-5 review line, round-8 truth-up):
+        // every companion key is itself a booked lane key, so today this is
+        // a strict-SUBSET no-op (all keys land in `committed` — see
+        // bookSaveOutcome). It stays as defense for the count-agreement
+        // path: the picker consults `committedExact` directly, so if a
+        // companion-only key ever appeared (booking evolution), leaving it
+        // out here would let the confirm dialog's count and the plan
+        // disagree — Add All would look enabled for a row the loop skips.
         for (const key of inFlightModelCreates.committedExact) batchSavedKeys.add(key);
         for (const key of pendingSavedKeys) batchSavedKeys.add(key);
         // The frozen mirror joins the snapshot too (review P2): on a failed
@@ -1245,12 +1248,27 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // confirming the absence settles the reservation through the
             // mirror's generation-release arm instead of stranding it
             // until application reload.
+            // REVIEW round-8 (review P3): never install a seq fence WEAKER
+            // than the booking's ack-generation fence. In the
+            // discarded/failed-closing case `after` can be a pre-write read
+            // (seq ≤ closingGenBefore), and the mirror's newer-evidence
+            // gate consults `requestSeqByKey` FIRST — a weaker seq would
+            // shadow the sound gen fence and let a pre-write straggler
+            // retire the booking while the row is persisted. The installed
+            // fence is max(existing, after.seq, ack-gen): still advance-only
+            // against `existing`, never below the sound fence, and every
+            // post-write accepted read clears it (its seq postdates the
+            // ack). With all three null the fence stays null and the gen
+            // arm governs, exactly as before.
             for (const booking of batchBookings) {
               if (!inFlightModelCreates.committed.has(booking.primary)) continue;
               const existing = inFlightModelCreates.requestSeqByKey.get(booking.primary);
-              if (existing == null || (after && after.seq != null && after.seq > existing)) {
-                inFlightModelCreates.requestSeqByKey.set(booking.primary, after ? after.seq : null);
-              }
+              const ackGen = inFlightModelCreates.requestGenByKey.get(booking.primary);
+              const fenceCandidates = [existing, after && after.seq, ackGen].filter(
+                (value) => value != null,
+              );
+              const fence = fenceCandidates.length ? Math.max(...fenceCandidates) : null;
+              inFlightModelCreates.requestSeqByKey.set(booking.primary, fence);
             }
             return;
           }

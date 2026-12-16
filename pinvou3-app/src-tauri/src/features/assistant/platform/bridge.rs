@@ -12623,6 +12623,14 @@ mod tests {
             "https://api.deepseek.com:443/v1",
             "https://api.deepseek.com:443/beta",
             "https://api.deepseek.com:443/",
+            // Round-8: the live predicate's suffix strips run to a FIXPOINT
+            // (round-7 REQUIRED-1), so these alternating compositions fold
+            // live while the frozen single-pass snapshot keeps them
+            // distinct — drifted cells like the ones above, now enumerated
+            // instead of relying on the out-of-list scope note.
+            "https://api.deepseek.com/beta/v1",
+            "https://api.deepseek.com/v1/beta",
+            "https://api.deepseek.com:443/beta/v1",
             "not a url",
             "",
         ] {
@@ -12647,6 +12655,11 @@ mod tests {
                 "https://api.deepseek.com:443/v1",
                 "https://api.deepseek.com:443/beta",
                 "https://api.deepseek.com:443/",
+                // Round-8: the fixpoint strips (round-7 REQUIRED-1) — the
+                // frozen single-pass snapshot answers false for every
+                // alternating composition, the live predicate folds them.
+                "https://api.deepseek.com/beta/v1",
+                "https://api.deepseek.com:443/beta/v1",
             ];
             if DRIFTED.contains(&url) {
                 assert!(
