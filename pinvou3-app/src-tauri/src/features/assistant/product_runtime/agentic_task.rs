@@ -1210,9 +1210,19 @@ fn ensure_stage_size(path: &std::path::Path, staged_total: u64) -> Result<u64> {
 /// the same `UserPrefs::model_by_id` check the GUI `set_session_model` command
 /// performs before switching a session's model.
 fn ensure_model_exists(model_id: &str) -> Result<()> {
-    let found =
-        UserPrefs::load_for_validation().is_some_and(|prefs| prefs.model_by_id(model_id).is_some());
-    if !found {
+    // A degraded read is a different fault from a missing model (round-11
+    // finding 9): "agent_model_not_found" would misdirect the harness
+    // operator toward fixing the model id when settings.json itself is
+    // unreadable — the same distinction `ensure_existing_chat_session`
+    // draws between a missing and an unreadable session record. Both arms
+    // fail loud; only the diagnosis differs.
+    let Some(prefs) = UserPrefs::load_for_validation() else {
+        anyhow::bail!(
+            "agent_config_unreadable: settings.json could not be read or parsed; \
+             model '{model_id}' cannot be verified against the configured models"
+        );
+    };
+    if prefs.model_by_id(model_id).is_none() {
         anyhow::bail!("agent_model_not_found: model '{model_id}' is not configured");
     }
     Ok(())
@@ -2809,6 +2819,52 @@ mod tests {
         unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
         let error = ensure_model_exists("definitely-missing-model").unwrap_err();
         assert!(error.to_string().contains("agent_model_not_found"));
+        // `_tmp_cleanup` removes the scratch dir on return or panic;
+        // `_env` restores the captured PINVOU3_HOME.
+    }
+
+    /// Round-11 finding 9: a degraded settings read is a different fault
+    /// from a missing model — the harness operator must not be sent
+    /// chasing a model id while settings.json itself is unreadable (the
+    /// same distinction `ensure_existing_chat_session` draws for session
+    /// records). The validation probe must also leave the corrupt file
+    /// untouched (no quarantine from a read-only check).
+    #[test]
+    fn ensure_model_exists_distinguishes_a_degraded_read_from_a_missing_model() {
+        let (_lock, _env) = locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-agentic-model-degraded-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _tmp_cleanup = TempDirGuard::new(tmp.clone());
+        // SAFETY: ENV_LOCK held; env writes are serialized across tests.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+        let settings = crate::platform::paths::settings_path();
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{ bad").unwrap();
+
+        let error = ensure_model_exists("some-model").unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("agent_config_unreadable") && !error.contains("agent_model_not_found"),
+            "the degraded diagnosis must win over the missing-model refusal: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{ bad",
+            "the validation probe must not touch the corrupt file"
+        );
+
+        // A valid store keeps the missing-model diagnosis.
+        std::fs::write(&settings, "{}").unwrap();
+        let error = ensure_model_exists("some-model").unwrap_err().to_string();
+        assert!(
+            error.contains("agent_model_not_found"),
+            "a missing model keeps its own error: {error}"
+        );
         // `_tmp_cleanup` removes the scratch dir on return or panic;
         // `_env` restores the captured PINVOU3_HOME.
     }
