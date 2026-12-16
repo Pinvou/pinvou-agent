@@ -2858,7 +2858,6 @@ mod tests {
             map.formulas,
             map.values
         );
-        );
     }
 
     #[test]
