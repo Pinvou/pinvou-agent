@@ -954,13 +954,18 @@ impl KnowledgeService {
             Ok(value) => value,
             Err(error) => {
                 let _ = std::fs::remove_file(&absolute);
+                // 与下方其余失败分支一致：随机命名的暂存目录也必须清掉，
+                // 否则每次解析失败的替换都会在 documents_dir 里留一个空壳。
+                let _ = std::fs::remove_dir(absolute.parent().unwrap_or(&self.documents_dir));
                 return Err(error);
             }
         };
         // 替换完整性闸(fail closed):新文件只能部分解析、而旧文档携带的
         // 是完整索引时,拒绝用部分索引覆盖完整索引——那会让搜索可见范围
         // 静默退化。旧文档本就不存在索引(failed/pending)或同样是部分索引
-        // 时,部分新索引仍是改进,放行(告警随落库上浮)。
+        // 时,部分新索引仍是改进,放行(告警随落库上浮)。拒绝文案带上
+        // 解析告警本身(创建时已截断,规模有界)：它是用户修复文件的直接
+        // 证据，且该错误会原样透传到客户端 UI。
         if !warnings.is_empty()
             && current.document.status == "ready"
             && current.document.parse_warnings.is_empty()
@@ -968,8 +973,10 @@ impl KnowledgeService {
             let _ = std::fs::remove_file(&absolute);
             let _ = std::fs::remove_dir(absolute.parent().unwrap_or(&self.documents_dir));
             return Err(format!(
-                "新文件有 {} 张工作表无法读取，替换会把完整索引退化成部分索引，已保留原索引；请修复文件后重试",
-                warnings.len()
+                "the replacement file only partially parsed ({}) and would downgrade the \
+                 complete index to a partial one; the existing index was kept — fix the \
+                 file and retry",
+                warnings.join("; ")
             ));
         }
         let vectors = match self.embed_chunks(&chunks) {
@@ -1571,7 +1578,16 @@ fn prepare_chunks_from_file(path: &Path) -> Result<(Vec<String>, Vec<String>), S
     let parsed = parse_document(path)?;
     let chunks = prepare_chunks(&parsed.text)?;
     if chunks.is_empty() {
-        return Err("文档没有可索引文本".to_string());
+        // 正文为空 ≠ 原因也空:工作簿里每张表都被跳过时,告警正是用户
+        // 唯一能看到的证据,必须并入错误继续上浮,不能在空分块分支丢弃
+        // (否则"全部工作表被跳过"伪装成普通的不可解析失败)。
+        if parsed.warnings.is_empty() {
+            return Err("the document has no indexable text".to_string());
+        }
+        return Err(format!(
+            "the document has no indexable text ({})",
+            parsed.warnings.join("; ")
+        ));
     }
     Ok((chunks, parsed.warnings))
 }
@@ -2637,6 +2653,70 @@ mod tests {
         ])
     }
 
+    // 每张表都被跳过的工作簿:正文为空,告警是用户唯一能看到的原因。
+    fn all_skipped_xlsx_bytes() -> Vec<u8> {
+        use crate::parser::test_fixtures::{
+            OVERFLOW_SHEET_XML, ROOT_RELS, XLSX_CONTENT_TYPES, workbook_rels_xml, workbook_xml,
+            xlsx_bytes,
+        };
+        xlsx_bytes(&[
+            ("[Content_Types].xml", XLSX_CONTENT_TYPES),
+            ("_rels/.rels", ROOT_RELS),
+            ("xl/workbook.xml", workbook_xml(&[("broken", "rId1")]).as_str()),
+            (
+                "xl/_rels/workbook.xml.rels",
+                workbook_rels_xml(&[("rId1", "worksheets/sheet1.xml")]).as_str(),
+            ),
+            ("xl/worksheets/sheet1.xml", OVERFLOW_SHEET_XML),
+        ])
+    }
+
+    // 全部工作表被跳过:空分块分支必须把解析告警并入错误继续上浮,不得
+    // 伪装成普通的不可解析失败(告警是唯一的原因信号);解析失败的替换
+    // 分支与其它失败分支一致,必须连随机命名的暂存目录一起清掉。
+    #[test]
+    fn a_fully_skipped_workbook_reports_its_warnings_and_cleans_the_staging_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let service = KnowledgeService::boot(root.path().to_path_buf(), None)
+            .unwrap()
+            .service;
+        let collection = service
+            .create_collection(CreateCollectionRequest {
+                name: "tables".to_string(),
+                description: None,
+            })
+            .unwrap();
+        let document_id = seed_ready_document(
+            &service,
+            collection.id,
+            "full.xlsx",
+            Some("xlsx"),
+            "old-sha",
+            &[],
+        );
+
+        let error = service
+            .replace_document_blocking(document_id, "skipped.xlsx", all_skipped_xlsx_bytes())
+            .unwrap_err();
+        assert!(
+            error.contains("no indexable text"),
+            "the empty-body failure must still be named: {error}"
+        );
+        assert!(
+            error.contains("was skipped"),
+            "the skipped-sheet warnings must keep flowing on the empty-chunk path: {error}"
+        );
+        // 旧索引原封不动;暂存文件与目录都不残留。
+        let stored = service.store.document(document_id, false).unwrap().unwrap();
+        assert_eq!(stored.document.sha256, "old-sha");
+        assert_eq!(stored.document.status, "ready");
+        assert_eq!(
+            std::fs::read_dir(&service.documents_dir).unwrap().count(),
+            0,
+            "the parse-error branch must not leak the staging directory"
+        );
+    }
+
     #[test]
     fn replace_refuses_a_partial_file_over_a_complete_prior_index() {
         let root = tempfile::tempdir().unwrap();
@@ -2662,8 +2742,13 @@ mod tests {
             .replace_document_blocking(document_id, "partial.xlsx", partial_xlsx_bytes())
             .unwrap_err();
         assert!(
-            error.contains("部分索引") && error.contains("已保留原索引"),
+            error.contains("partially parsed") && error.contains("the existing index was kept"),
             "refusal must name the partial-over-complete regression: {error}"
+        );
+        // 拒绝文案必须带上解析告警本身——它们是用户修复文件的直接证据。
+        assert!(
+            error.contains("Worksheet broken was skipped"),
+            "the refusal must carry the parse warnings: {error}"
         );
 
         // 旧索引原封不动:记录、内容块与告警状态都没有被部分索引覆盖。
@@ -2700,7 +2785,7 @@ mod tests {
             "partial-old.xlsx",
             Some("xlsx"),
             "old-sha",
-            &["工作表 broken 已跳过: overflow"],
+            &["Worksheet broken was skipped: overflow"],
         );
 
         let error = service
@@ -2708,7 +2793,7 @@ mod tests {
             .unwrap_err();
         // 放行后的下一站是嵌入;无模型环境在此失败,证明拒绝没有提前触发。
         assert!(error.contains("embedding"), "{error}");
-        assert!(!error.contains("已保留原索引"), "{error}");
+        assert!(!error.contains("the existing index was kept"), "{error}");
         assert_eq!(
             std::fs::read_dir(&service.documents_dir).unwrap().count(),
             0,
@@ -2742,7 +2827,7 @@ mod tests {
             .replace_document_blocking(document_id, "fresh.md", b"# complete text".to_vec())
             .unwrap_err();
         assert!(error.contains("embedding"), "{error}");
-        assert!(!error.contains("已保留原索引"), "{error}");
+        assert!(!error.contains("the existing index was kept"), "{error}");
         assert_eq!(
             std::fs::read_dir(&service.documents_dir).unwrap().count(),
             0,

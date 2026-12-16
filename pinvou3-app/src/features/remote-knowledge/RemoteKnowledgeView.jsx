@@ -100,18 +100,21 @@ async function settleDocumentStatusBatches(documentIds, deadline, requestBatch) 
     : []));
 }
 
-// Page-level and owner panel share one success / error notice. Differences preserved as-is: page level pins
+// Page-level and owner panel share one success / warning / error notice. Differences preserved as-is: page level pins
 // role=status, a break-all body and a plain close button; the owner panel uses role=alert + a break-words body on errors,
-// and an icon close button with aria-label. role can be overridden explicitly; defaults are alert for errors, status for success.
+// and an icon close button with aria-label. role can be overridden explicitly; defaults are alert for errors, status for
+// success/warning. A partial-index result must not render as green success — type 'warning' gives it the amber style the
+// per-file partial rows already use.
 function NoticeBanner({ notice, onClose, role, owner = false, closeLabel }) {
   if (!notice) return null;
   const error = notice.type === 'error';
+  const warning = !error && notice.type === 'warning';
   return (
     <div
       role={role || (error ? 'alert' : 'status')}
-      className={`flex items-start gap-2 rounded-xl border px-3.5 py-3 text-[13px] ${error ? 'border-[#d63a3a]/20 bg-[#d63a3a]/[0.08] text-[#b72f2f] dark:text-[#ff8a80]' : 'border-[#18a957]/20 bg-[#18a957]/[0.08] text-[#0F7A40] dark:text-[#7DD3A8]'}`}
+      className={`flex items-start gap-2 rounded-xl border px-3.5 py-3 text-[13px] ${error ? 'border-[#d63a3a]/20 bg-[#d63a3a]/[0.08] text-[#b72f2f] dark:text-[#ff8a80]' : warning ? 'border-[#96600F]/25 bg-[#96600F]/[0.08] text-[#96600F] dark:text-[#eab66f]' : 'border-[#18a957]/20 bg-[#18a957]/[0.08] text-[#0F7A40] dark:text-[#7DD3A8]'}`}
     >
-      {error ? <AlertTriangle size={16} /> : <CheckCircle2 size={16} />}
+      {error || warning ? <AlertTriangle size={16} /> : <CheckCircle2 size={16} />}
       <span className={`min-w-0 flex-1 ${owner ? 'break-words' : 'break-all'}`}>{notice.text}</span>
       <button type="button" className={owner ? iconButton : 'opacity-70 hover:opacity-100'} onClick={onClose} aria-label={closeLabel}><X size={15} /></button>
     </div>
@@ -1334,8 +1337,11 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
       processing ? t.remoteKbUploadProcessingSummary.replace('{count}', () => String(processing)) : '',
       failed ? t.remoteKbUploadFailedSummary.replace('{count}', () => String(failed)) : '',
     ].filter(Boolean).join(' · ');
+    // A partial-only batch (nothing failed, nothing errored) is a real result —
+    // but it must not read as green success; the amber warning style matches the
+    // per-file partial rows above.
     setNotice({
-      type: failed || refreshError ? 'error' : 'success',
+      type: failed || refreshError ? 'error' : partial ? 'warning' : 'success',
       text: refreshError ? `${summary} ${t.remoteKbUploadRefreshFailed.replace('{error}', () => refreshError)}` : summary,
     });
   }
@@ -1404,7 +1410,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     }));
     if (!updated) return;
     const partial = Array.isArray(updated.parseWarnings) && updated.parseWarnings.length > 0;
-    setNotice({ type: 'success', text: partial ? t.remoteKbReplacedPartial : t.remoteKbReplaced });
+    setNotice({ type: partial ? 'warning' : 'success', text: partial ? t.remoteKbReplacedPartial : t.remoteKbReplaced });
     await Promise.all([
       loadCollections(selectedServerId),
       loadDocuments(selectedServerId, selectedCollectionId, true),

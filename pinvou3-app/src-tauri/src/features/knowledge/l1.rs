@@ -818,9 +818,14 @@ impl L1Store {
                 "UPDATE documents SET parse_status='parsed',n_chunks=?2,parsed_at=?3 WHERE id=?1",
                 params![doc_id, chunks.len() as i64, now()],
             )?;
+            // 解析器只部分读取文件(如混合工作簿里有跳过表)时仍算 completed,
+            // 但告警必须落库:写入该项的 error 列(NULL=完整索引),由
+            // ImportJobStore::read_state 汇入 IndexState 的 partialWarnings,
+            // 让本地部分导入在 UI 上与远程知识库一样可见地警示,而不是伪装
+            // 成无告警的完整成功。
             tx.execute(
-                "UPDATE knowledge_import_items SET state='completed',completed_chunks=total_chunks,error=NULL,updated_at=?2 WHERE id=?1",
-                params![item_id, now()],
+                "UPDATE knowledge_import_items SET state='completed',completed_chunks=total_chunks,error=?3,updated_at=?2 WHERE id=?1",
+                params![item_id, now(), warning],
             )?;
             tx.execute(
                 "DELETE FROM knowledge_import_staged_chunks WHERE job_id=?1 AND item_id=?2",

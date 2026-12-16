@@ -87,8 +87,22 @@ pub struct ImportJobState {
     /// the column existed (pre-v5 stores).
     #[serde(default)]
     pub skipped_by_excluder: u64,
+    /// Warnings from files that indexed but only PARTIALLY (the parser had to
+    /// skip parts, e.g. unreadable worksheets). Persisted on the completed
+    /// item's `error` column by `L1Store::ingest_import_item` — `NULL`
+    /// means a complete index — and aggregated here so a local partial import
+    /// warns visibly like the remote-KB lane instead of reading as a clean
+    /// success. Kept bounded: at most [`PARTIAL_WARNINGS_KEEP`] named entries
+    /// plus a trailing "...and N more" summary entry when truncated.
+    #[serde(default)]
+    pub partial_warnings: Vec<String>,
     pub failed_files: Vec<FailedImportFile>,
 }
+
+/// Named partial-index warnings kept per job before truncation (mirrors the
+/// parser-side cap in pinvou-knowledge; the UI surfaces the notice, not the
+/// full log).
+const PARTIAL_WARNINGS_KEEP: usize = 5;
 
 #[derive(Clone)]
 pub(super) struct ImportJobStore {
@@ -623,6 +637,34 @@ impl ImportJobStore {
             params![id],
             |r| r.get(0),
         )?;
+        // Completed items whose `error` column carries the parser's partial
+        // warning (see ImportJobState::partial_warnings). Counted first so a
+        // truncation can keep an honest "...and N more" tail instead of a
+        // silently dropped remainder.
+        let partial_warnings_total: i64 = c.query_row(
+            "SELECT COUNT(*) FROM knowledge_import_items \
+             WHERE job_id=?1 AND state='completed' AND COALESCE(error,'')<>''",
+            params![id],
+            |r| r.get(0),
+        )?;
+        let mut partial_warnings: Vec<String> = Vec::new();
+        if partial_warnings_total > 0 {
+            let mut stmt = c.prepare(
+                "SELECT COALESCE(error,'') FROM knowledge_import_items \
+                 WHERE job_id=?1 AND state='completed' AND COALESCE(error,'')<>'' \
+                 ORDER BY id LIMIT ?2",
+            )?;
+            partial_warnings = stmt
+                .query_map(params![id, PARTIAL_WARNINGS_KEEP as i64], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+        }
+        if let Some(remaining) =
+            usize::try_from(partial_warnings_total).ok().and_then(|total| {
+                total.checked_sub(partial_warnings.len()).filter(|more| *more > 0)
+            })
+        {
+            partial_warnings.push(format!("...and {remaining} more partially indexed file(s)"));
+        }
         Ok(Some(ImportJobState {
             job_id: Some(id),
             running: matches!(phase.as_str(), "preparing" | "running"),
@@ -637,6 +679,7 @@ impl ImportJobStore {
             current_chunks_total,
             updated_at,
             skipped_by_excluder: skipped_by_excluder.max(0) as u64,
+            partial_warnings,
             failed_files,
         }))
     }
@@ -1120,5 +1163,75 @@ mod tests {
         let cancelled = jobs.state(&job_id).unwrap();
         assert!(cancelled.cancelled);
         assert_eq!(cancelled.skipped_by_excluder, 4321);
+    }
+
+    /// A completed item whose `error` column carries the parser's partial
+    /// warning (see `L1Store::ingest_import_item`'s success path) must
+    /// aggregate into `ImportJobState::partial_warnings`, so a local partial
+    /// import warns visibly like the remote-KB lane instead of reading as a
+    /// clean success. Bounded like the finding asks: keep the first
+    /// [`PARTIAL_WARNINGS_KEEP`] named entries plus a "...and N more" tail.
+    /// Skipped/failed items have their own surfaces and never leak in here;
+    /// a completed item with `error=NULL` (complete index) stays silent.
+    #[test]
+    fn partial_warnings_aggregate_from_completed_items_with_a_cap() {
+        let (jobs, _l1, collection_id) = setup();
+        let roots = vec![PathBuf::from("/tmp")];
+        let job_id = jobs.create(collection_id, &roots).unwrap();
+        let files: Vec<PathBuf> = (0..10)
+            .map(|n| PathBuf::from(format!("/tmp/doc-{n}.md")))
+            .collect();
+        jobs.prepare_items(&job_id, &files).unwrap();
+        let mut ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&job_id).unwrap() {
+            ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            // 0: complete index (error stays NULL); 1..=8: partial warnings;
+            // 9: a failed item whose error must NOT enter the notice.
+            c.execute(
+                "UPDATE knowledge_import_items SET state='completed',error=NULL WHERE id=?1",
+                params![ids[0]],
+            )
+            .unwrap();
+            for id in &ids[1..9] {
+                c.execute(
+                    "UPDATE knowledge_import_items SET state='completed',error=?2 WHERE id=?1",
+                    params![id, "Worksheet broken was skipped: overflow"],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "UPDATE knowledge_import_items SET state='skipped',error='empty body' WHERE id=?1",
+                params![ids[9]],
+            )
+            .unwrap();
+        }
+
+        let state = jobs.state(&job_id).unwrap();
+        assert_eq!(
+            state.partial_warnings.len(),
+            PARTIAL_WARNINGS_KEEP + 1,
+            "the notice keeps the named cap plus a summary tail: {:?}",
+            state.partial_warnings
+        );
+        assert!(
+            state.partial_warnings[0].contains("Worksheet broken was skipped"),
+            "the named warnings come first: {:?}",
+            state.partial_warnings
+        );
+        assert!(
+            state.partial_warnings
+                .last()
+                .is_some_and(|entry| entry.contains("...and 3 more partially indexed file(s)")),
+            "the truncation must be disclosed, not silent: {:?}",
+            state.partial_warnings
+        );
+        assert!(
+            state.partial_warnings.iter().all(|entry| !entry.contains("empty body")),
+            "skipped items keep their own surface: {:?}",
+            state.partial_warnings
+        );
     }
 }
