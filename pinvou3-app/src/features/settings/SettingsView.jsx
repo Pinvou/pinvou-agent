@@ -1861,6 +1861,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const defs = MODEL_PRESET_DEFS.local_vllm;
         setPreset('local_vllm');
         setModel('');
+        // 显式切换到本地预设时一并清掉云端残留的 vendor 路由元数据(复审
+        // P2)：否则 reasoning 默认计算会在 local_vllm 回退之前解析出旧
+        // vendor 的档位（DeepSeek 草稿会保留 cloud High 而不是本地 Low），
+        // 表单后续的路由解析也会带着不可信的旧 vendor。
+        setVendor('');
         setBaseUrl(defs.baseUrl);
         setName(settingsCopy.localModelName(''));
         setContextWindow('');
@@ -1890,7 +1895,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // explicit reasoning_effort=high, bypassing the bridge's "vllm→low"
         // default constraint. Same switch semantics as applyCatalogItem /
         // chooseModel.
-        setReasoningEffort(reasoningEffortForModelSwitch({ preset: 'local_vllm', model: '', vendor, base_url: defs.baseUrl }));
+        setReasoningEffort(reasoningEffortForModelSwitch({ preset: 'local_vllm', model: '', vendor: '', base_url: defs.baseUrl }));
       }
       const catalogSectionTitleClass = `px-1 mb-2 text-[12px] leading-4 font-semibold text-[#8A8A8E] dark:text-[#8E8E93]`;
       const catalogGroupClass = `overflow-hidden rounded-[16px] bg-[#F2F2F7] dark:bg-[#2C2C2E]`;
