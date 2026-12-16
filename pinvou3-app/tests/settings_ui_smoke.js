@@ -736,8 +736,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const batchSavedKeys = new Set\(endpointGenuineSavedKeys\);[\s\S]{0,900}for \(const key of inFlightModelCreates\.listedGenuine\) batchSavedKeys\.add\(key\);/,
-  "the batch planner must plan from genuine-record keys and join the genuine mirror (a stock-only list opens no empty confirmation)",
+  /const batchSavedKeys = new Set\(endpointGenuineSavedKeys\);[\s\S]{0,1600}for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of inFlightModelCreates\.committedExact\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of inFlightModelCreates\.listedGenuine\) batchSavedKeys\.add\(key\);/,
+  "the batch planner must plan from genuine-record keys and join every live source — in-flight, committed, committedExact, pending and the genuine mirror (a stock-only list opens no empty confirmation; a committedExact-only hit must not read as addable in the dialog while the confirmation loop skips it)",
 );
 assert.match(
   settingsViewSource,
@@ -804,8 +804,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const failed = !!\(bs && bs\.modelsListLoadFailed\);\s*const source = failed\s*\? \(\(bs && bs\.lastConfirmedModels\) \|\| \[\]\)\.filter\(model => model && model\.id\)\s*: userModels;\s*const listed = savedModelKeys\(source\);/,
-  'the mirror effect must freeze while the models list read is failed AND seed that freeze from the shared last-confirmed snapshot (review P2: the shared catch clears the list, so refreshing the mirror from that empty list retracts confirmed identities; and a failure BEFORE the first Settings mount starts from a never-populated mirror — only the shared last-successful read can seed the first-open guards; ⑦.9/⑦.9e)',
+  /const failed = !!\(bs && bs\.modelsListLoadFailed\);[\s\S]{0,900}const evidenceModels = renderModelsEvidence && Array\.isArray\(renderModelsEvidence\.models\)\s*\?\s*renderModelsEvidence\.models\.filter\(model => model && model\.id\)\s*:\s*userModels;\s*const source = failed\s*\? \(\(bs && bs\.lastConfirmedModels\) \|\| \[\]\)\.filter\(model => model && model\.id\)\s*: evidenceModels;\s*const listed = savedModelKeys\(source\);/,
+  'the mirror effect must freeze while the models list read is failed AND seed that freeze from the shared last-confirmed snapshot (review P2: the shared catch clears the list, so refreshing the mirror from that empty list retracts confirmed identities; and a failure BEFORE the first Settings mount starts from a never-populated mirror — only the shared last-successful read can seed the first-open guards; ⑦.9/⑦.9e) — and the non-failed arm must walk the evidence object OWN list (same id filter, committed props only as the fallback) so list, failure flag and seq describe ONE read: walking the props let a render inside the publication→commit window pair an old list with a newer seq, whose absence is not deletion evidence',
 );
 // The shared loader must own the last-successful snapshot: success replaces
 // it (real deletion refresh keeps the deleted model re-addable) and failure
@@ -872,8 +872,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /grantBatchClosingFloor\(closingSeqBefore\);\s*setEndpointAddResult/,
-  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3)',
+  /grantBatchClosingFloor\(closingSeqBefore\);\s*if \(rowFailure\) \{[\s\S]{0,700}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\) \}\);/,
+  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3), and a per-row refusal must surface a PARTIAL result (landed prefix kept, picker kept open) instead of aborting the batch or reporting full success',
 );
 assert.match(
   settingsViewSource,
@@ -887,8 +887,8 @@ assert.match(
 );
 assert.match(
   tauriSaveCommandSource,
-  /Some\(CredentialRestore::Absent \{ reference \}\) => \{\s*\n\s*\/\/ Round-36 review \(zhuowp P2 \/ J P2\): the prior absence\s*\n\s*\/\/ was VERIFIED before the save wrote the new entry[\s\S]{0,300}store\.delete\(&reference\)\.map_err\(\|e\| e\.user_message\(\)\)/,
-  'the rollback must DELETE the newly written entry when the prior absence was verified (round-36 zhuowp P2 / J P2: a failed commit otherwise leaves the resolved credential working despite the reported failure, including the prior-empty-configuration case)',
+  /Some\(CredentialRestore::Absent \{ reference, written \}\) => \{[\s\S]{0,400}if peer_moved_our_reference\(store, &reference, &written\)\? \{[\s\S]{0,160}return Ok\(\(\)\);[\s\S]{0,160}store\.delete\(&reference\)\.map_err\(\|e\| e\.user_message\(\)\)/,
+  'the rollback must DELETE the newly written entry when the prior absence was verified (round-36 zhuowp P2 / J P2: a failed commit otherwise leaves the resolved credential working despite the reported failure, including the prior-empty-configuration case) — and must NOT delete when a peer moved the reference meanwhile (review follow-up: a cache-served `get` made that guard inert in production, so the restore could clobber a peer\'s committed secret)',
 );
 assert.match(
   settingsViewSource,
@@ -979,13 +979,13 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const outcome = await onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\);[\s\S]{0,300}bookSaveOutcome\(rowKeys, outcome\);\s*added \+= 1;/,
-  'the batch loop must register each landed row as committed-unlisted — deferred rows book without the floor (the closing reload may not have run), the no-reload fallback books through the full chain verdict; a failed closing reload keeps landed prefix rows blocked until listed',
+  /let outcome;\s*try \{\s*outcome = await onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\);\s*\} catch \(rowError\) \{[\s\S]{0,400}rowFailure = rowError;\s*continue;\s*\}[\s\S]{0,700}bookSaveOutcome\(rowKeys, outcome\);\s*added \+= 1;/,
+  'the batch loop must register each landed row as committed-unlisted — deferred rows book without the floor (the closing reload may not have run), the no-reload fallback books through the full chain verdict; a failed closing reload keeps landed prefix rows blocked until listed; and ONE row refusal (e.g. a keyless add onto an occupied identity) must not abort the remaining rows — the row is skipped, its booking stays registered until the finally block releases it, and the reason is surfaced as a partial result',
 );
 assert.match(
   settingsViewSource,
-  /const bookSaveOutcome = \(keys, outcome\) => \{\s*\/\/ Round-36 review \(zhuowp P2\): an accepted tail list proves deletion[\s\S]{0,320}if \(outcome && outcome\.refresh === 'ok' && outcome\.models\) \{[\s\S]{0,700}if \(keysHit\(keys, inFlightModelCreates\.acceptedAbsence\)\) \{[\s\S]{0,300}return;\s*\}\s*\/\/ Primary = the lane-canonical key[\s\S]{0,160}const \[primary, exactKey\] = \[\.\.\.keys\];\s*onSaveCommitted\(primary, \{\s*exactKey: exactKey != null && exactKey === primary \? null : exactKey,[\s\S]{0,700}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,400}\/\/ Round-36 review \(J P2, round seven\): ok\/failed verdicts carry\s*\/\/ the save pipeline's post-upsert read fence too — booking it\s*\/\/ gives the reservation a boundary known to precede all\s*\/\/ post-write reads, instead of the settlement-time counter that\s*\/\/ may already name a newer in-flight read\.\s*requestSeq: outcome && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\};/,
-  'the verdict gate must skip booking exactly when the successful accepted tail list lacks the identity (deleted mid-tail; either identity key — round-35 review P2) and grant the absence floor for every chain that ran the reload tail including superseded ones — the chain read handed its seq after the upsert completed, so any later accepted read reflects a post-upsert world and absence there is deletion; only deferred batches and verdict-less legacy bridges book present-only; the r13 superseded arm additionally carries its accepted request seq for the mirror generation release; the exact companion travels with the booking so cross-form byte-equal ids hit the registry',
+  /const bookSaveOutcome = \(keys, outcome\) => \{\s*\/\/ Round-36 review \(zhuowp P2\): an accepted tail list proves deletion[\s\S]{0,320}if \(outcome && outcome\.refresh === 'ok' && outcome\.models\) \{[\s\S]{0,700}if \(keysHit\(keys, inFlightModelCreates\.acceptedAbsence\)\) \{[\s\S]{0,300}return;\s*\}\s*\/\/ Book EVERY identity key[\s\S]{0,900}const bookedKeys = \[\.\.\.keys\];\s*const \[primary, exactKey\] = bookedKeys;\s*for \(const bookedKey of bookedKeys\) \{\s*onSaveCommitted\(bookedKey, \{\s*exactKey: bookedKey === primary && exactKey != null && exactKey !== primary \? exactKey : null,[\s\S]{0,700}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,400}\/\/ Round-36 review \(J P2, round seven\): ok\/failed verdicts carry\s*\/\/ the save pipeline's post-upsert read fence too — booking it\s*\/\/ gives the reservation a boundary known to precede all\s*\/\/ post-write reads, instead of the settlement-time counter that\s*\/\/ may already name a newer in-flight read\.\s*requestSeq: outcome && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\}\s*\};/,
+  'the verdict gate must skip booking exactly when the successful accepted tail list lacks the identity (deleted mid-tail; either identity key — round-35 review P2) and grant the absence floor for every chain that ran the reload tail including superseded ones — the chain read handed its seq after the upsert completed, so any later accepted read reflects a post-upsert world and absence there is deletion; only deferred batches and verdict-less legacy bridges book present-only; the r13 superseded arm additionally carries its accepted request seq for the mirror generation release; the exact companion travels with the booking so cross-form byte-equal ids hit the registry; EVERY identity key is booked (the Ollama O: channel included) because a candidate can collide through any of them — destructuring the first two dropped O: and dispatched a save the backend then refuses',
 );
 // r13 wave guard pins (each fix keeps a source pin; behavioral coverage in ⑦.9k-⑦.9o):
 // B (epoch): the success path only closes the SUBMITTING dialog.
@@ -1149,8 +1149,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);\s*for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);/,
-  'the add-all snapshot must exclude committed-but-unlisted identities, reading the LIVE module book (a swallowed list_models refresh makes the rendered fold and the live mirror blind — only the committed book still knows; r3 review: the empty list invited re-adding everything)',
+  /for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);[\s\S]{0,600}for \(const key of inFlightModelCreates\.committedExact\) batchSavedKeys\.add\(key\);[\s\S]{0,200}for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);/,
+  'the add-all snapshot must exclude committed-but-unlisted identities AND their exact-channel companions, reading the LIVE module book (a swallowed list_models refresh makes the rendered fold and the live mirror blind — only the committed book still knows; r3 review: the empty list invited re-adding everything; review follow-up: the picker path consults committedExact, so a snapshot without it made the dialog count and the confirmation loop disagree)',
 );
 assert.match(
   settingsViewSource,

@@ -1337,6 +1337,7 @@ Object.assign(dictJa.uiSettingsDetail, {
   addAllConfirm:n=>`${n} 件のモデルを追加します。同じモデル ID とサービスアドレスで保存済みのものは自動的にスキップされます。続行しますか？`,
   addAllTruncated:n=>`件数が多いため、先頭の ${n} 件のみ追加します。`,
   addedCount:n=>`${n} 件のモデルを追加しました`,
+  addedCountPartial:(n,error)=>`${n} 件のモデルを追加しました。残りは追加されませんでした：${error}`,
   noModelsFound:'エンドポイントはモデルを返しませんでした',
   authRequiredHint:'エンドポイントは有効な認証情報を要求しています（401/403）。API Key を入力して再試行してください',
   unsupportedHint:'このエンドポイントはモデル一覧に対応していません',

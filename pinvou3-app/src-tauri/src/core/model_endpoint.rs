@@ -1563,6 +1563,34 @@ fn is_docker_model_runner_port(base_url: &str) -> bool {
         == Some(12434)
 }
 
+/// Ollama endpoint gate by its default management port (11434) — the same
+/// port convention the discovery ladder probes (`monitor::local_port_of` →
+/// `Some(11434) => probe_ollama_models`). Identity needs the predicate at
+/// save time, where no probe result exists yet, so the port is the only
+/// signal available; it is deliberately the same signal the probe uses, so
+/// the two cannot drift.
+///
+/// Scope (REVIEW fixwave, stated precisely): this predicate matches ONLY an
+/// explicit `:11434`. The probe ladder itself classifies Ollama on ANY port
+/// (kind-keyed `probe_ollama_tags`: 200 + non-empty `/api/tags`), so a
+/// custom-port (`OLLAMA_HOST=:11500`), default-port, or https-proxy Ollama
+/// endpoint still resolves the tagless alias at PROBE time but keeps two
+/// admissible rows at save time — the alias fold this predicate feeds does
+/// not reach those shapes. Conversely, a non-Ollama exact-id gateway
+/// deliberately served on `:11434` gets the alias fold (both directions
+/// pinned in the prefs identity test). Widening the gate needs a save-time
+/// kind probe, which is a product decision, not a constant edit.
+///
+/// Shared by [`ollama_canonical_name`] consumers: the Ollama naming
+/// convention (`llama3` ≡ `llama3:latest`) is a property of the ENDPOINT,
+/// not of the preset a record happens to carry.
+pub(crate) fn is_ollama_endpoint(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|url| url.port_or_known_default())
+        == Some(11434)
+}
+
 /// Docker Model Runner management API root: the management endpoint lives at
 /// the host root (`/models`), not under the OpenAI-compatible prefix. Strip
 /// trailing prefixes in the order `/engines/v1` → `/engines` → `/v1`
