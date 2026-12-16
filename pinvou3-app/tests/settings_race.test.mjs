@@ -262,6 +262,58 @@ this.result = {
   assert.equal(result.freshPairing.survived, false, 'positive control: a post-write paired read that lacks the identity still retires it');
 });
 
+test('mirror effect: a failed evidence read must not walk its empty list as absence (round-4)', () => {
+  // The props flag lags the publication by up to one commit. A failed read
+  // EMPTIES models and ADVANCES seq, so in that window the effect used to
+  // walk a ∅ list under a not-yet-failed props flag: floor-backed bookings
+  // retired unconditionally and floor-less ones via the advanced seq — the
+  // wrong-retire direction the failed path exists to prevent. The failure
+  // decision now reads the evidence's own failed flag (the same read the
+  // walk's list comes from), so this pairing takes the failed path.
+  const body = extractMirrorEffectBody();
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const effect = new Function(${JSON.stringify(MIRROR_EFFECT_PARAMS.join(','))}, ${JSON.stringify(body)});
+const keys = modelDuplicationKeys('demo', 'http://127.0.0.1:8000/v1', draftEffectiveRoute('', 'local_vllm', 'demo', 'http://127.0.0.1:8000/v1', ''), 'local_vllm');
+const primary = [...keys][0];
+function runPass(deps) {
+  const registry = makeRegistry();
+  registry.committed.add(primary);
+  registry.requestSeqByKey.set(primary, 2);
+  registry.requestGenByKey.set(primary, 2);
+  let reconciled = 0;
+  let retiredBumps = 0;
+  effect(
+    deps.bs,
+    [],
+    savedModelKeys,
+    savedIdentityPairs,
+    registry,
+    { models: { readPublishedModelsEvidence: () => deps.evidence } },
+    () => { reconciled += 1; return false; },
+    () => {},
+    () => { retiredBumps += 1; },
+    deps.evidence,
+  );
+  return { survived: registry.committed.has(primary), reconciled, retiredBumps };
+}
+this.result = {
+  lagWindow: runPass({
+    bs: { modelsListLoadFailed: false },
+    evidence: { seq: 5, models: [], failed: true },
+  }),
+  honestEmpty: runPass({
+    bs: { modelsListLoadFailed: false },
+    evidence: { seq: 5, models: [], failed: false },
+  }),
+};
+`);
+  assert.equal(result.lagWindow.survived, true, 'a failed read observed nothing: its empty list must not retire the booking');
+  assert.equal(result.lagWindow.reconciled, 1, 'the lag window must take the failed-read reconcile path, not the retirement walk');
+  assert.equal(result.lagWindow.retiredBumps, 0, 'no retirement flush may run for a failed read');
+  assert.equal(result.honestEmpty.survived, false, 'positive control: an honest empty list at a newer seq still retires the floor-less booking');
+});
+
 test('local row add: the sibling committed/listed guards block the dispatch before the re-render (round-37)', async () => {
   const start = settingsViewSource.indexOf('async function handleLocalModelAdd(row) {');
   assert.ok(start > 0, 'handleLocalModelAdd must still exist');
@@ -430,4 +482,167 @@ this.result = {
 `);
   assert.equal(result.plan, 1, 'the plan would save exactly one legal row');
   assert.equal(result.count, result.plan, 'the Add All button count must equal what splitBatchAdd would actually return');
+});
+
+test('add-all loop: a refused row must not abort the batch, and the partial result keeps the picker open (round-4)', async () => {
+  // REVIEW round-4: the per-row catch partial-add fix was pinned only by two
+  // smoke source regexes, while this file's own convention (commit b124a45d2)
+  // is to execute the shipped source. The batch loop is extracted the same
+  // way as handleLocalModelAdd above and driven with a mid-batch refusal: the
+  // batch must CONTINUE (a later row still saves and counts), the partial
+  // text must carry the refusal, the picker must stay open, and the full
+  // success must still close it.
+  const start = settingsViewSource.indexOf('const rowFailures = [];');
+  assert.ok(start > 0, 'the batch loop must still latch rowFailures');
+  const successTextAt = settingsViewSource.indexOf('settingsCopy.addedCount(added)', start);
+  assert.ok(successTextAt > 0, 'the all-success branch must follow the loop');
+  const endMarker = 'setEndpointPickerOpen(false);';
+  const end = settingsViewSource.indexOf(endMarker, successTextAt);
+  assert.ok(end > successTextAt, 'the batch tail must stay extractable');
+  const slice = settingsViewSource.slice(start, end + endMarker.length);
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const settingsCopy = {
+  addedCount: (n) => 'all-' + n,
+  addedCountPartial: (n, reason) => 'partial-' + n + ':' + reason,
+};
+const BATCH_LOOP_PARAMS = [
+  'addable', 'confirmBaseUrl', 'confirmPreset', 'endpointMode', 'vendor',
+  'inFlightHits', 'keysHit', 'inFlightModelCreates', 'endpointGenuineSavedKeys',
+  'pendingSavedKeys', 'registerInFlightKeys', 'batchBookings', 'onSave',
+  'buildEndpointModelPayload', 'batchReloadAvailable', 'bridge', 'bookSaveOutcome',
+  'readPublishedEvidence', 'readModelsReadGeneration', 'closingSeqBefore',
+  'closingGenBefore', 'grantBatchClosingFloor', 'settingsCopy',
+  'setEndpointAddResult', 'setEndpointPickerOpen', 'added',
+];
+function runBatch(mode) {
+  const calls = { saves: [], addResults: [], pickerCloses: 0, floors: 0 };
+  const registry = makeRegistry();
+  const rows = [
+    { id: 'a', model: 'alpha', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
+    { id: 'b', model: 'beta', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
+    { id: 'c', model: 'gamma', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
+  ];
+  const args = {
+    addable: rows,
+    confirmBaseUrl: 'http://127.0.0.1:8000/v1',
+    confirmPreset: 'local_vllm',
+    endpointMode: '',
+    vendor: '',
+    inFlightHits: () => false,
+    keysHit,
+    inFlightModelCreates: registry,
+    endpointGenuineSavedKeys: new Set(),
+    pendingSavedKeys: new Set(),
+    registerInFlightKeys: (keys) => { for (const k of keys) registry.add(k); },
+    batchBookings: [],
+    onSave: async (payload) => {
+      calls.saves.push(payload.model);
+      if (mode === 'failBeta' && payload.model === 'beta') {
+        throw new Error('occupied identity refusal');
+      }
+      if (mode === 'failBetaAndGamma') {
+        if (payload.model === 'beta') throw new Error('beta refusal R1');
+        if (payload.model === 'gamma') throw new Error('gamma refusal R2');
+      }
+      return { refresh: 'deferred' };
+    },
+    buildEndpointModelPayload: (row) => ({ id: row.id, model: row.model, base_url: row.base_url, preset: row.preset }),
+    batchReloadAvailable: false,
+    bridge: {},
+    bookSaveOutcome: () => {},
+    readPublishedEvidence: () => null,
+    readModelsReadGeneration: () => null,
+    closingSeqBefore: 0,
+    closingGenBefore: 0,
+    grantBatchClosingFloor: () => { calls.floors += 1; },
+    settingsCopy,
+    setEndpointAddResult: (r) => calls.addResults.push(r),
+    setEndpointPickerOpen: (open) => { if (open === false) calls.pickerCloses += 1; },
+    added: 0,
+  };
+  const loopFn = new Function(BATCH_LOOP_PARAMS.join(','), 'return (async () => {\\n' + ${JSON.stringify(slice)} + '\\n})();');
+  return loopFn(...BATCH_LOOP_PARAMS.map((name) => args[name])).then(() => calls);
+}
+this.result = { partial: runBatch('failBeta'), dual: runBatch('failBetaAndGamma'), allOk: runBatch('allOk') };
+`);
+  const partial = await result.partial;
+  const dual = await result.dual;
+  const allOk = await result.allOk;
+  assert.deepEqual(
+    [...partial.saves],
+    ['alpha', 'beta', 'gamma'],
+    'a refused row must not abort the batch: the row AFTER the refusal still saves',
+  );
+  assert.equal(
+    partial.addResults[0].text,
+    'partial-2:occupied identity refusal',
+    'the partial result must count only real successes and surface the refusal',
+  );
+  assert.equal(partial.pickerCloses, 0, 'the picker must stay open on the partial path');
+  assert.equal(partial.floors, 1, 'the closing floor must still be granted on the partial path');
+  assert.deepEqual(
+    [...dual.saves],
+    ['alpha', 'beta', 'gamma'],
+    'the dual-refusal batch must still run to its end',
+  );
+  assert.equal(
+    dual.addResults[0].text,
+    'partial-1:beta refusal R1 · gamma refusal R2',
+    'EVERY distinct refusal reason must be surfaced (overwriting per row kept only the last)',
+  );
+  assert.equal(dual.pickerCloses, 0, 'the picker stays open with two refusals too');
+  assert.equal(allOk.saves.length, 3, 'positive control: every row saves when none refuses');
+  assert.equal(allOk.addResults[0].text, 'all-3', 'positive control: the full count is reported');
+  assert.equal(allOk.pickerCloses, 1, 'positive control: the picker closes on full success');
+});
+
+test('add-all planner: committedExact joins the snapshot, so a committedExact-only hit is not advertised addable (round-5)', () => {
+  // The confirm dialog's count is built from the batchSavedKeys snapshot;
+  // the committedExact join (the exact-channel companion of `committed`) is
+  // the one snapshot input with no executing test before this pin — only a
+  // smoke source regex watched it. The shipped snapshot block is extracted
+  // and driven against the shipped key functions: a row whose keys sit in
+  // the committedExact book must not read back as addable, or Add All
+  // advertises a row the executor then skips.
+  const start = settingsViewSource.indexOf('const batchSavedKeys = new Set(endpointGenuineSavedKeys);');
+  assert.ok(start > 0, 'the planner snapshot must still start at batchSavedKeys');
+  const endMarker = 'if (addable.length === 0) return;';
+  const end = settingsViewSource.indexOf(endMarker, start);
+  assert.ok(end > start, 'the planner snapshot must stay extractable');
+  const slice = settingsViewSource.slice(start, end);
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const endpointGenuineSavedKeys = new Set();
+const pendingSavedKeys = new Set();
+const baseUrl = 'http://127.0.0.1:8000/v1';
+const endpointMode = '';
+const vendor = '';
+const preset = 'local_vllm';
+const endpointListing = { models: [{ id: 'fresh' }, { id: 'demo' }] };
+function runPlanner(withCommittedExactHit) {
+  const registry = makeRegistry();
+  if (withCommittedExactHit) {
+    const keys = modelDuplicationKeys('demo', baseUrl, draftEffectiveRoute(endpointMode, preset, 'demo', baseUrl, vendor), preset);
+    for (const key of keys) registry.committedExact.add(key);
+  }
+  const inFlightModelCreates = registry;
+  ${slice}
+  return addable.map((row) => row.id);
+}
+this.result = {
+  joined: runPlanner(true),
+  bare: runPlanner(false),
+};
+`);
+  assert.deepEqual(
+    [...result.joined],
+    ['fresh'],
+    'a row whose keys sit in the committedExact book must not be advertised addable by the confirm dialog',
+  );
+  assert.deepEqual(
+    [...result.bare],
+    ['fresh', 'demo'],
+    'positive control: without the committedExact hit both rows stay addable',
+  );
 });

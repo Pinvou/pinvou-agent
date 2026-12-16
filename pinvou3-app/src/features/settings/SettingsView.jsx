@@ -1290,7 +1290,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // silently to the existing record), so a row the stale list still
           // offered can be rejected by the backend mid-batch — the loop keeps
           // going and the result reports what actually landed.
-          let rowFailure = null;
+          const rowFailures = [];
           for (const row of addable) {
             // 快照 URL/preset(round-5 审 m1):循环期间改 URL 只影响下一轮,
             // 本批行永远落在确认时刻的端点上。
@@ -1320,7 +1320,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             } catch (rowError) {
               // The booking stays registered until the batch's finally block
               // releases it; the row simply contributes no write.
-              rowFailure = rowError;
+              rowFailures.push(rowError);
               continue;
             }
             // 已落库:进父层「已提交未确认」簿——若收尾的统一刷新失败,身份仍被拦。
@@ -1343,12 +1343,17 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
           if (batchReloadAvailable) await bridge.models.reloadSavedModels();
           grantBatchClosingFloor(closingSeqBefore);
-          if (rowFailure) {
+          if (rowFailures.length > 0) {
             // Partial success: the prefix that landed stays, the picker stays
-            // open, and the reason is surfaced where the click happened.
-            // `rowFailure` is already known truthy here, so the reason is
-            // read straight off it (a thrown string has no `.message`).
-            const reason = rowFailure.message ? String(rowFailure.message) : String(rowFailure);
+            // open, and EVERY distinct refusal reason is surfaced (round-4
+            // review: overwriting per row dropped all but the last reason,
+            // and the copy no longer claims the remaining rows went unsaved
+            // -- later rows can still land after a mid-batch refusal).
+            // Null-safe like every sibling catch in this file: a bridge
+            // rejection carrying null/undefined must degrade to String(e),
+            // not throw inside the formatting and lose both the refusal
+            // reasons and the landed count.
+            const reason = [...new Set(rowFailures.map((e) => String(e && e.message ? e.message : e)))].join(' · ');
             setEndpointAddResult({
               ok: false,
               text: settingsCopy.addedCountPartial(added, reason),
@@ -2684,7 +2689,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               return keys;
             })()}
             addNotice={endpointAddResult}
-            pickBusy={pickSavingModel || savingModel || !!localAddBusyKey}
+            pickBusy={pickSavingModel || savingModel || !!localAddBusyKey || addingAllModels}
             t={t}
           />
           {/* 「全部添加」应用内确认弹窗(Tauri WebView2 不渲染原生 confirm;与
@@ -3830,7 +3835,15 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         : null;
       // eslint-disable-next-line react-hooks/exhaustive-deps -- 依赖清单人工审阅:effect 消费 bs/userModels 派生 listed,并在有键退休时补一次渲染驱动(有界:退休后不再 setState,链路终止);补全依赖会造成渲染循环
       useEffect(() => {
-        const failed = !!(bs && bs.modelsListLoadFailed);
+        // The failure decision reads the SAME read the walk's list comes
+        // from: a failed published read empties `models` and advances `seq`,
+        // so in the publication→commit window (props not yet caught up)
+        // pairing that empty list with a not-yet-failed props flag walked a
+        // ∅ list as absence evidence and retired bookings on a read that
+        // observed nothing (round-4 review). The evidence's own failed flag
+        // keeps list, failure flag and seq describing ONE read even there.
+        const failed = !!(bs && bs.modelsListLoadFailed)
+          || !!(renderModelsEvidence && renderModelsEvidence.failed);
         // Walk the evidence object's own list (same `id` filter `userModels`
         // applies) so list, failure flag and seq describe ONE read. Walking
         // the committed props instead let a render inside the
@@ -3968,7 +3981,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 永久停在禁用态(absent+floor 路径首次触达即红,r10 诊断实证;
         // present 路径此前总能搭上 notify 渲染,故未暴露)。值不被读取,
         // 只求一次重渲。
-        // eslint-disable-next-line react-hooks/set-state-in-effect -- 有界退休冲刷:本次提交派生的 pendingSavedKeys 仍带退休前的簿,确有键退休时补一次重渲;后续 pass 不再退休,链路终止
+        // Round-5: the react-hooks/set-state-in-effect disable that used to
+        // sit here is gone — the current rule set no longer flags this
+        // call, and an unused directive fails lint with a warning.
         if (retired) setJustSavedVersion(version => version + 1);
       });
 

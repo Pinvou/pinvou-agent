@@ -1423,6 +1423,14 @@ test('isOllamaEndpoint: only an explicit :11434 matches', () => {
   assert.equal(isOllamaEndpoint('not a url'), false);
   assert.equal(isOllamaEndpoint(''), false);
   assert.equal(isOllamaEndpoint(null), false);
+  // Round-5 review: the url crate FAILS to parse an authority with an empty
+  // host or whitespace, so `is_ollama_endpoint` answers false there — the
+  // JS gate must not admit those spellings either, or it books an `O:`
+  // channel the backend never has (over-blocking a save the backend admits).
+  assert.equal(isOllamaEndpoint('http://:11434'), false, 'an empty host fails url-crate parsing');
+  assert.equal(isOllamaEndpoint('http://user@:11434/v1'), false, 'empty host behind a userinfo too');
+  assert.equal(isOllamaEndpoint('http://host :11434'), false, 'whitespace fails url-crate parsing');
+  assert.equal(isOllamaEndpoint('http://127.0.0.1:11434'), true, 'positive control stays green');
 });
 
 test('ollamaCanonicalName mirrors the Rust tagless fold and preserves case', () => {

@@ -1226,7 +1226,7 @@ Object.assign(dictZh.uiSettingsDetail, {
   addAllConfirm:n=>`将添加 ${n} 个模型；与已保存模型重复（相同模型 ID 和服务地址）的会自动跳过。继续？`,
   addAllTruncated:n=>`模型较多，仅添加前 ${n} 个。`,
   addedCount:n=>`已添加 ${n} 个模型`,
-  addedCountPartial:(n,error)=>`已添加 ${n} 个模型，其余未添加：${error}`,
+  addedCountPartial:(n,error)=>`已添加 ${n} 个模型，部分行未添加：${error}`,
   noModelsFound:'端点未返回模型',
   authRequiredHint:'端点要求有效凭据（401/403），请填写 API Key 后重试',
   unsupportedHint:'该端点不支持模型列表查询',

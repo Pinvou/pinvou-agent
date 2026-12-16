@@ -531,6 +531,18 @@ export function isOllamaEndpoint(baseUrl) {
   const end = rest.search(/[/?#]/);
   const authority = end === -1 ? rest : rest.slice(0, end);
   const hostPort = authority.slice(authority.lastIndexOf('@') + 1);
+  // WHATWG parity (the url crate fails to parse these, so
+  // `is_ollama_endpoint` answers false): an authority carrying whitespace
+  // (`http://host :11434`) or an empty host (`http://:11434`) must not
+  // admit the gate either — the JS side used to book an `O:` channel the
+  // backend never has, over-blocking a save the backend admits.
+  if (/\s/.test(authority)) return false;
+  if (hostPort.startsWith('[')) {
+    const bracket = hostPort.indexOf(']');
+    if (bracket === -1 || !hostPort.slice(1, bracket)) return false;
+  } else if (!hostPort.slice(0, Math.max(hostPort.lastIndexOf(':'), 0))) {
+    return false;
+  }
   let portText;
   if (hostPort.startsWith('[')) {
     const bracket = hostPort.indexOf(']');
