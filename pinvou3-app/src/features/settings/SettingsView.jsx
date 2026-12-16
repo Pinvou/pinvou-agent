@@ -174,6 +174,80 @@ const notifyInFlightRelease = () => {
 // (模块计数跨实例存活,实例级 ref做不到)。
 let modelFormEpoch = 0;
 
+// 批量确认后的逐行落库聚合(复审 M9 / 复审 P2×2):从 confirmAddAllEndpointModels
+// 原样抽出(round-38 review P1:确认入口自身的分支 + 本循环的逐行分支超出
+// sonarjs cognitive-complexity 阈值 33 > 30),行为与原内联循环逐字节一致——
+// 循环内逐行查册+入册(复审 P2×2):确认弹窗挂着期间,另一入口(本地
+// 行/表单保存)可能已把快照里的某行落库——命中在途或已保存身份的行
+// 跳过,不重复落库;批量互查与单行入口共用同一册。
+// One row's refusal must not discard the rest of the batch: an occupied
+// identity is now a surfaced refusal (it used to resolve silently to the
+// existing record), so a row the stale list still offered can be rejected by
+// the backend mid-batch — the loop keeps going and the aggregate reports
+// what actually landed ({added, rowFailures} 返回;写后证据基线经共享的
+// closing 盒逐写回填,收尾刷新失败处理所需的输入由确认入口继续持有)。
+async function saveBatchRows({
+  addable, confirmBaseUrl, confirmPreset, endpointMode, vendor,
+  inFlightModelCreates, endpointGenuineSavedKeys, pendingSavedKeys,
+  registerInFlightKeys, batchBookings, onSave, buildEndpointModelPayload,
+  batchReloadAvailable, bookSaveOutcome, readPublishedEvidence, readModelsReadGeneration,
+  closing,
+}) {
+  let added = 0;
+  const rowFailures = [];
+  for (const row of addable) {
+    // 快照 URL/preset(round-5 审 m1):循环期间改 URL 只影响下一轮,
+    // 本批行永远落在确认时刻的端点上。
+    // Round-37 review: the booking keys derive from exactly the
+    // values the save below persists — the CONFIRMED preset (the
+    // payload override) with the mode/vendor/base URL the payload
+    // carries. Keying on the LIVE preset books an identity no record
+    // will carry: it neither blocks a real duplicate nor retires
+    // cleanly against the list that confirms the row.
+    const rowKeys = modelDuplicationKeys(row.id, confirmBaseUrl, draftEffectiveRoute(endpointMode, confirmPreset, row.id, confirmBaseUrl, vendor), confirmPreset);
+    // 复审 P2 r5:实时镜像(模块级 live listed set)是本行的权威——
+    // 闭包三源停在首次 await 前,重开弹窗在本行等待期间落库的同一
+    // 身份只出现在实时镜像里。双键查册(round-35 review P2):exact
+    // 与 lane-canonical 任一命中即跳过。
+    // Round-36 review (zhuowp P2, round twelve): the skip chain
+    // reads the genuine eligibility like the planner and the display
+    // — reservations (in-flight/committed/pending) stay
+    // unconditional.
+    if (keysHit(rowKeys, inFlightModelCreates) || keysHit(rowKeys, inFlightModelCreates.listedGenuine)
+      || keysHit(rowKeys, inFlightModelCreates.committed) || keysHit(rowKeys, inFlightModelCreates.committedExact)
+      || keysHit(rowKeys, endpointGenuineSavedKeys) || keysHit(rowKeys, pendingSavedKeys)) continue;
+    registerInFlightKeys(rowKeys);
+    batchBookings.push({ keys: rowKeys, primary: [...rowKeys][0] });
+    let outcome;
+    try {
+      outcome = await onSave(buildEndpointModelPayload(row, { baseUrl: confirmBaseUrl, preset: confirmPreset }), batchReloadAvailable ? { deferRefresh: true } : undefined);
+    } catch (rowError) {
+      // The booking stays registered until the batch's finally block
+      // releases it; the row simply contributes no write.
+      rowFailures.push(rowError);
+      continue;
+    }
+    // 已落库:进父层「已提交未确认」簿——若收尾的统一刷新失败,身份仍被拦。
+    // deferred 簿键无缺席地板只认 present;回退路径(老桥无统一刷新)
+    // 跑全链,裁定照常生效(复审 P2×2,见 bookSaveOutcome)。
+    bookSaveOutcome(rowKeys, outcome);
+    added += 1;
+    // 逐写基线(round-36 review J P2 + zhuowp P2-4):基线跟踪**最后
+    // 一次写入**之后的受理序号——批量中途的已受理发布(如 A 落库后
+    // 的 A-only 列表)对后续行 B 是"写入前"证据,不得作为 B 的缺席
+    // 地板凭据;被弃的收尾读取因此不再清掉 B 的预订。
+    const evidenceNow = readPublishedEvidence();
+    if (evidenceNow && evidenceNow.seq != null) closing.seq = evidenceNow.seq;
+    // Round-36 review (zhuowp P2-3, round three): the ack boundary
+    // tracks the LAST ack — any read that started at or before this
+    // moment can never prove this row's deletion, however late it
+    // publishes.
+    const genNow = readModelsReadGeneration();
+    if (genNow != null) closing.gen = genNow;
+  }
+  return { added, rowFailures };
+}
+
 function isReadonlyModel(model) {
   return !!(model && (model.readonly || model.system));
 }
@@ -1207,10 +1281,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const { addable, baseUrl: confirmBaseUrl, preset: confirmPreset } = addAllModelsConfirm;
         const batchReloadAvailable = bridge.available && typeof bridge.models.reloadSavedModels === 'function';
         setAddingAllModels(true);
-        let added = 0;
-        // 循环内逐行查册+入册(复审 P2×2):确认弹窗挂着期间,另一入口(本地
-        // 行/表单保存)可能已把快照里的某行落库——命中在途或已保存身份的行
-        // 跳过,不重复落库;批量互查与单行入口共用同一册。
         const batchBookings = [];
         // 收尾读取的证据序号基线(round-35 review J P3):reloadSavedModels
         // 以 void 结束,失败/作废读取无法从返回值区分。基线取自统一刷新前
@@ -1231,15 +1301,17 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const readModelsReadGeneration = () => (typeof bridge.models?.readModelsReadGeneration === 'function'
           ? bridge.models.readModelsReadGeneration()
           : null);
-        let closingSeqBefore = readPublishedEvidence()?.seq ?? null;
-        let closingGenBefore = readModelsReadGeneration();
+        // 基线收进同一只盒(saveBatchRows 逐写回填):盒引用共享,循环中途
+        // 同步抛出时 catch 里的收尾裁定仍看到已完成的行推进过的基线——与
+        // 原内联 let 双变量的语义逐字节一致。
+        const closing = { seq: readPublishedEvidence()?.seq ?? null, gen: readModelsReadGeneration() };
         const grantBatchClosingFloor = before => {
           const after = readPublishedEvidence();
           // A stale-started success (started before some ack, published after
           // it) carries a list that pre-dates the write behind an advanced
           // seq — its absence is NOT deletion evidence.
           const staleStart = after == null || after.seq == null
-            || closingGenBefore == null || after.seq <= closingGenBefore;
+            || closing.gen == null || after.seq <= closing.gen;
           if (!after || before == null || after.seq == null || after.seq <= before || staleStart) {
             // Discarded/superseded closing read (round-36 review J P2-2):
             // no floor — but record the current accepted seq as each
@@ -1250,7 +1322,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // REVIEW round-8 (review P3): never install a seq fence WEAKER
             // than the booking's ack-generation fence. In the
             // discarded/failed-closing case `after` can be a pre-write read
-            // (seq ≤ closingGenBefore), and the mirror's newer-evidence
+            // (seq ≤ closing.gen), and the mirror's newer-evidence
             // gate consults `requestSeqByKey` FIRST — a weaker seq would
             // shadow the sound gen fence and let a pre-write straggler
             // retire the booking while the row is persisted. The installed
@@ -1259,15 +1331,24 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // post-write accepted read clears it (its seq postdates the
             // ack). With all three null the fence stays null and the gen
             // arm governs, exactly as before.
+            // Round-38 review (P1 finding 8): bookSaveOutcome books EVERY
+            // identity key of the row (exact `E:`, local lane `L:`, Ollama
+            // `O:`) and markSaveCommitted keeps per-key seq/gen books, so
+            // fencing only `booking.primary` leaves the companion keys
+            // unprotected — a pre-write straggler could retire a companion
+            // book while the row stays persisted. Fence EVERY booked key
+            // from its OWN books (per-key max, same advance-only rule).
             for (const booking of batchBookings) {
               if (!inFlightModelCreates.committed.has(booking.primary)) continue;
-              const existing = inFlightModelCreates.requestSeqByKey.get(booking.primary);
-              const ackGen = inFlightModelCreates.requestGenByKey.get(booking.primary);
-              const fenceCandidates = [existing, after && after.seq, ackGen].filter(
-                (value) => value != null,
-              );
-              const fence = fenceCandidates.length ? Math.max(...fenceCandidates) : null;
-              inFlightModelCreates.requestSeqByKey.set(booking.primary, fence);
+              for (const bookedKey of booking.keys) {
+                const existing = inFlightModelCreates.requestSeqByKey.get(bookedKey);
+                const ackGen = inFlightModelCreates.requestGenByKey.get(bookedKey);
+                const fenceCandidates = [existing, after && after.seq, ackGen].filter(
+                  (value) => value != null,
+                );
+                const fence = fenceCandidates.length ? Math.max(...fenceCandidates) : null;
+                inFlightModelCreates.requestSeqByKey.set(bookedKey, fence);
+              }
             }
             return;
           }
@@ -1308,62 +1389,28 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
         };
         try {
-          // One row's refusal must not discard the rest of the batch. An
-          // occupied identity is now a surfaced refusal (it used to resolve
-          // silently to the existing record), so a row the stale list still
-          // offered can be rejected by the backend mid-batch — the loop keeps
-          // going and the result reports what actually landed.
-          const rowFailures = [];
-          for (const row of addable) {
-            // 快照 URL/preset(round-5 审 m1):循环期间改 URL 只影响下一轮,
-            // 本批行永远落在确认时刻的端点上。
-            // Round-37 review: the booking keys derive from exactly the
-            // values the save below persists — the CONFIRMED preset (the
-            // payload override) with the mode/vendor/base URL the payload
-            // carries. Keying on the LIVE preset books an identity no record
-            // will carry: it neither blocks a real duplicate nor retires
-            // cleanly against the list that confirms the row.
-            const rowKeys = modelDuplicationKeys(row.id, confirmBaseUrl, draftEffectiveRoute(endpointMode, confirmPreset, row.id, confirmBaseUrl, vendor), confirmPreset);
-            // 复审 P2 r5:实时镜像(模块级 live listed set)是本行的权威——
-            // 闭包三源停在首次 await 前,重开弹窗在本行等待期间落库的同一
-            // 身份只出现在实时镜像里。双键查册(round-35 review P2):exact
-            // 与 lane-canonical 任一命中即跳过。
-            // Round-36 review (zhuowp P2, round twelve): the skip chain
-            // reads the genuine eligibility like the planner and the display
-            // — reservations (in-flight/committed/pending) stay
-            // unconditional.
-            if (inFlightHits(rowKeys) || keysHit(rowKeys, inFlightModelCreates.listedGenuine)
-              || keysHit(rowKeys, inFlightModelCreates.committed) || keysHit(rowKeys, inFlightModelCreates.committedExact)
-              || keysHit(rowKeys, endpointGenuineSavedKeys) || keysHit(rowKeys, pendingSavedKeys)) continue;
-            registerInFlightKeys(rowKeys);
-            batchBookings.push({ keys: rowKeys, primary: [...rowKeys][0] });
-            let outcome;
-            try {
-              outcome = await onSave(buildEndpointModelPayload(row, { baseUrl: confirmBaseUrl, preset: confirmPreset }), batchReloadAvailable ? { deferRefresh: true } : undefined);
-            } catch (rowError) {
-              // The booking stays registered until the batch's finally block
-              // releases it; the row simply contributes no write.
-              rowFailures.push(rowError);
-              continue;
-            }
-            // 已落库:进父层「已提交未确认」簿——若收尾的统一刷新失败,身份仍被拦。
-            // deferred 簿键无缺席地板只认 present;回退路径(老桥无统一刷新)
-            // 跑全链,裁定照常生效(复审 P2×2,见 bookSaveOutcome)。
-            bookSaveOutcome(rowKeys, outcome);
-            added += 1;
-            // 逐写基线(round-36 review J P2 + zhuowp P2-4):基线跟踪**最后
-            // 一次写入**之后的受理序号——批量中途的已受理发布(如 A 落库后
-            // 的 A-only 列表)对后续行 B 是"写入前"证据,不得作为 B 的缺席
-            // 地板凭据;被弃的收尾读取因此不再清掉 B 的预订。
-            const evidenceNow = readPublishedEvidence();
-            if (evidenceNow && evidenceNow.seq != null) closingSeqBefore = evidenceNow.seq;
-            // Round-36 review (zhuowp P2-3, round three): the ack boundary
-            // tracks the LAST ack — any read that started at or before this
-            // moment can never prove this row's deletion, however late it
-            // publishes.
-            const genNow = readModelsReadGeneration();
-            if (genNow != null) closingGenBefore = genNow;
-          }
+          // 逐行落库聚合抽到模块级 saveBatchRows(round-38 review P1 lint):
+          // {added, rowFailures} 从此处拿回;写后证据基线经共享的 closing
+          // 盒逐写回填,行为与原内联循环逐字节一致(见 saveBatchRows 头注)。
+          const { added, rowFailures } = await saveBatchRows({
+            addable,
+            confirmBaseUrl,
+            confirmPreset,
+            endpointMode,
+            vendor,
+            inFlightModelCreates,
+            endpointGenuineSavedKeys,
+            pendingSavedKeys,
+            registerInFlightKeys,
+            batchBookings,
+            onSave,
+            buildEndpointModelPayload,
+            batchReloadAvailable,
+            bookSaveOutcome,
+            readPublishedEvidence,
+            readModelsReadGeneration,
+            closing,
+          });
           let reloadFailure = null;
           if (batchReloadAvailable) {
             try {
@@ -1372,7 +1419,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               reloadFailure = reloadError;
             }
           }
-          if (reloadFailure == null) grantBatchClosingFloor(closingSeqBefore);
+          if (reloadFailure == null) grantBatchClosingFloor(closing.seq);
           if (rowFailures.length > 0) {
             // Partial success: the prefix that landed stays, the picker stays
             // open, and EVERY distinct refusal reason is surfaced (round-4
@@ -1394,14 +1441,33 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             });
             return;
           }
-          if (reloadFailure != null) throw reloadFailure;
+          if (reloadFailure != null) {
+            // Reload-only failure (round-38 review P1 finding 9): every row
+            // landed — rethrowing here routes to the generic catch, discards
+            // `added` and reports a false generic "Save failed". Keep the
+            // landed count visible and surface the refresh problem as its
+            // own distinct message. The picker closes (nothing is left to
+            // save; the committed book keeps re-adds blocked), and no
+            // absence floor is granted — exactly like the partial path, the
+            // committed bookings retire through the present hit of the next
+            // successful refresh.
+            setEndpointAddResult({
+              ok: false,
+              text: settingsCopy.addedCountReloadFailed(
+                added,
+                String(reloadFailure && reloadFailure.message ? reloadFailure.message : reloadFailure),
+              ),
+            });
+            setEndpointPickerOpen(false);
+            return;
+          }
           setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(added) });
           setEndpointPickerOpen(false);
         } catch (e) {
           if (batchReloadAvailable) {
             try {
               await bridge.models.reloadSavedModels();
-              grantBatchClosingFloor(closingSeqBefore);
+              grantBatchClosingFloor(closing.seq);
             } catch { /* best-effort: keep the save error visible */ }
           }
           // 中途失败:已落库的前缀行保留,picker 保持打开并就地透传失败原因

@@ -626,17 +626,34 @@ assert.match(
   /if \(addingAllModels \|\| addAllInFlightRef\.current \|\| addAllModelsConfirm \|\| pickInFlightRef\.current \|\| pickSavingModel \|\| savingModel \|\| !endpointListing\) return;/,
   'the add-all entry must refuse while a single-row add is in flight (its dedup snapshot would count the in-flight row as unsaved and the confirmed batch would save it a second time, round-4 review M4) and while a pending confirm dialog exists — removing any of the in-flight clauses must go red',
 );
+// Round-38 review P1: the per-row save loop moved into the module-level
+// saveBatchRows helper (confirm-entry cognitive-complexity lint). The
+// confirmed handler holds its ONLY call site (settings_race.test.mjs
+// executes the helper's shipped source), so "confirm first, saves after"
+// is pinned by the awaited call inside the confirm body plus the
+// single-call-site guard here.
+const saveBatchRowsStart = settingsViewSource.indexOf('async function saveBatchRows({');
+assert.notStrictEqual(saveBatchRowsStart, -1, 'the module-level saveBatchRows helper must exist');
+const saveBatchRowsEndMarker = 'return { added, rowFailures };\n}';
+const saveBatchRowsEnd = settingsViewSource.indexOf(saveBatchRowsEndMarker, saveBatchRowsStart);
+assert.notStrictEqual(saveBatchRowsEnd, -1, 'the saveBatchRows helper boundary must exist');
+const saveBatchRowsSource = settingsViewSource.slice(saveBatchRowsStart, saveBatchRowsEnd + saveBatchRowsEndMarker.length);
+assert.equal(
+  settingsViewSource.slice(saveBatchRowsStart).split('await saveBatchRows(').length - 1,
+  1,
+  'saveBatchRows must have exactly one call site (the confirmed batch handler)',
+);
 const addAllConfirmBody = addAllSource.slice(confirmHandlerIndex);
 assert.match(
   addAllConfirmBody,
-  /for \(const row of addable\)/,
-  'the batch save loop must run only in the confirmed path (confirm first, saves after)',
+  /const \{ added, rowFailures \} = await saveBatchRows\(\{/,
+  'the batch save loop must run only in the confirmed path: the confirmed handler is the single caller of the module-level saveBatchRows helper (confirm first, saves after)',
 );
 // 复审 M9(批量 IPC 风暴):确认批量的逐行保存必须带 deferRefresh 跳过桥内
 // 逐行三连 reload,循环后(含失败路径)统一 reloadSavedModels 一次;旧行为
 // (逐行全量刷新)只允许在桥缺 reloadSavedModels 时作为回退出现。
 assert.match(
-  addAllConfirmBody,
+  saveBatchRowsSource,
   /onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\)/,
   'batch rows must save with deferRefresh against the confirmed snapshot URL so each row skips the three reloads (single reload after the loop; round-5 m1 snapshot)',
 );
@@ -770,7 +787,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /if \(inFlightHits\(rowKeys\) \|\| keysHit\(rowKeys, inFlightModelCreates\.listedGenuine\)\s*\n\s*\|\| keysHit\(rowKeys, inFlightModelCreates\.committed\) \|\| keysHit\(rowKeys, inFlightModelCreates\.committedExact\)\s*\n\s*\|\| keysHit\(rowKeys, endpointGenuineSavedKeys\) \|\| keysHit\(rowKeys, pendingSavedKeys\)\) continue;/,
+  /if \(keysHit\(rowKeys, inFlightModelCreates\) \|\| keysHit\(rowKeys, inFlightModelCreates\.listedGenuine\)\s*\n\s*\|\| keysHit\(rowKeys, inFlightModelCreates\.committed\) \|\| keysHit\(rowKeys, inFlightModelCreates\.committedExact\)\s*\n\s*\|\| keysHit\(rowKeys, endpointGenuineSavedKeys\) \|\| keysHit\(rowKeys, pendingSavedKeys\)\) continue;/,
   'the confirmed batch loop must skip rows whose identity another entry put in flight while the dialog was open (all six registries, both keys — round-35 review P2), reading the genuine eligibility for mirror and live records (round-12: reservations stay unconditional)',
 );
 // r3 复审补全(刷新失败分支 + 在飞禁关层 + PR 声明两钉):查册在落库落定时
@@ -873,12 +890,12 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /grantBatchClosingFloor\(closingSeqBefore\);[\s\S]{0,1800}if \(rowFailures\.length > 0\) \{[\s\S]{0,1800}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*if \(reloadFailure != null\) throw reloadFailure;\s*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\) \}\);/,
-  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3), and a per-row refusal must surface a PARTIAL result (landed prefix kept, picker kept open) instead of aborting the batch or reporting full success; a closing-reload failure folds into the partial reasons rather than losing the landed count',
+  /grantBatchClosingFloor\(closing\.seq\);[\s\S]{0,1800}if \(rowFailures\.length > 0\) \{[\s\S]{0,1800}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*if \(reloadFailure != null\) \{[\s\S]{0,800}addedCountReloadFailed\(\s*added,[\s\S]{0,300}\}\);\s*setEndpointPickerOpen\(false\);\s*return;\s*\}\s*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\) \}\);/,
+  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3), and a per-row refusal must surface a PARTIAL result (landed prefix kept, picker kept open) instead of aborting the batch or reporting full success; a closing-reload failure folds into the partial reasons rather than losing the landed count, and a RELOAD-ONLY failure (every row landed, closing refresh failed) must NOT rethrow into the generic catch — it keeps the landed count and reports the refresh problem as its own distinct message (round-38 finding 9)',
 );
 assert.match(
   settingsViewSource,
-  /const evidenceNow = readPublishedEvidence\(\);\s*\n\s*if \(evidenceNow && evidenceNow\.seq != null\) closingSeqBefore = evidenceNow\.seq;/,
+  /const evidenceNow = readPublishedEvidence\(\);\s*\n\s*if \(evidenceNow && evidenceNow\.seq != null\) closing\.seq = evidenceNow\.seq;/,
   'the batch baseline must track the LAST write accepted seq per row (round-36 review J P2-4: a mid-batch A-only publication is pre-write evidence for B and must not floor B when the closing read is discarded)',
 );
 assert.match(
@@ -893,12 +910,12 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const readModelsReadGeneration = \(\) => \(typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,200}let closingGenBefore = readModelsReadGeneration\(\);\s*\n\s*const grantBatchClosingFloor = before => \{[\s\S]{0,600}const staleStart = after == null \|\| after\.seq == null\s*\n\s*\|\| closingGenBefore == null \|\| after\.seq <= closingGenBefore;[\s\S]{0,400}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before \|\| staleStart\) \{[\s\S]{0,2200}const fenceCandidates = \[existing, after && after\.seq, ackGen\]\.filter\([\s\S]{0,300}Math\.max\(\.\.\.fenceCandidates\)[\s\S]{0,500}inFlightModelCreates\.requestSeqByKey\.set\(booking\.primary, fence\);[\s\S]{0,400}return;\s*\n\s*\}[\s\S]{0,1800}if \(closingExact\.has\(booking\.primary\)\) \{[\s\S]{0,400}for \(const key of booking\.keys\) \{[\s\S]{0,200}inFlightModelCreates\.absentRetirable\.add\(key\);/,
+  /const readModelsReadGeneration = \(\) => \(typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,400}const closing = \{ seq: readPublishedEvidence\(\)\?\.seq \?\? null, gen: readModelsReadGeneration\(\) \};\s*\n\s*const grantBatchClosingFloor = before => \{[\s\S]{0,600}const staleStart = after == null \|\| after\.seq == null\s*\n\s*\|\| closing\.gen == null \|\| after\.seq <= closing\.gen;[\s\S]{0,400}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before \|\| staleStart\) \{[\s\S]{0,2600}const fenceCandidates = \[existing, after && after\.seq, ackGen\]\.filter\([\s\S]{0,300}Math\.max\(\.\.\.fenceCandidates\)[\s\S]{0,500}inFlightModelCreates\.requestSeqByKey\.set\(bookedKey, fence\);[\s\S]{0,400}return;\s*\n\s*\}[\s\S]{0,1800}if \(closingExact\.has\(booking\.primary\)\) \{[\s\S]{0,400}for \(const key of booking\.keys\) \{[\s\S]{0,200}inFlightModelCreates\.absentRetirable\.add\(key\);/,
   'the floor gate must refuse when the evidence seq did not advance OR the closing read STALE-STARTED (started at or before the last ack — its list pre-dates the write behind an advanced seq and its absence is not deletion evidence), AND split the grant branch: bookings ABSENT from a certified post-ack closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation on every identity key (round-36 review zhuowp P2-2 round two + P2-3 round three)',
 );
 assert.match(
   settingsViewSource,
-  /const genNow = readModelsReadGeneration\(\);\s*\n\s*if \(genNow != null\) closingGenBefore = genNow;/,
+  /const genNow = readModelsReadGeneration\(\);\s*\n\s*if \(genNow != null\) closing\.gen = genNow;/,
   'the per-write baseline must advance the ack boundary to the live read counter at EACH ack (round-36 review zhuowp P2-3 round three: a read that started at or before any row ack can never prove that row deleted, however late it publishes)',
 );
 assert.match(
@@ -924,7 +941,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /await bridge\.models\.reloadSavedModels\(\);\s*grantBatchClosingFloor\(closingSeqBefore\);/,
+  /await bridge\.models\.reloadSavedModels\(\);\s*grantBatchClosingFloor\(closing\.seq\);/,
   'the failure path best-effort reload grants the floor through the same evidence gate (round-35 review J P3)',
 );
 // Round-36 review (zhuowp P2-3): BOTH bridge lanes snapshot the accepted
@@ -945,12 +962,12 @@ for (const source of saveModelBridgeSources) {
 }
 assert.match(
   settingsViewSource,
-  /const existing = inFlightModelCreates\.requestSeqByKey\.get\(booking\.primary\);\s*\n\s*const ackGen = inFlightModelCreates\.requestGenByKey\.get\(booking\.primary\);\s*\n\s*const fenceCandidates = \[existing, after && after\.seq, ackGen\]\.filter\([\s\S]{0,200}Math\.max\(\.\.\.fenceCandidates\)[\s\S]{0,200}inFlightModelCreates\.requestSeqByKey\.set\(booking\.primary, fence\);/,
-  'a discarded closing read records each booking generation boundary as the MAX of the prior fence, the closing read seq and the ack-generation fence (round-36 review J P2-2: a later accepted list confirming the absence settles the reservation through the mirror generation-release arm instead of stranding it until reload; round-8 review P3: never install a seq fence WEAKER than the sound ack fence — a pre-write discard read would otherwise shadow it and let a straggler retire a persisted booking)',
+  /for \(const bookedKey of booking\.keys\) \{\s*\n\s*const existing = inFlightModelCreates\.requestSeqByKey\.get\(bookedKey\);\s*\n\s*const ackGen = inFlightModelCreates\.requestGenByKey\.get\(bookedKey\);\s*\n\s*const fenceCandidates = \[existing, after && after\.seq, ackGen\]\.filter\([\s\S]{0,200}Math\.max\(\.\.\.fenceCandidates\)[\s\S]{0,200}inFlightModelCreates\.requestSeqByKey\.set\(bookedKey, fence\);/,
+  'a discarded closing read records EVERY booked key generation boundary as the MAX of the prior fence, the closing read seq and the ack-generation fence, each from its own books (round-36 review J P2-2: a later accepted list confirming the absence settles the reservation through the mirror generation-release arm instead of stranding it until reload; round-8 review P3: never install a seq fence WEAKER than the sound ack fence — a pre-write discard read would otherwise shadow it and let a straggler retire a persisted booking; round-38 finding 8: bookSaveOutcome books every identity key, so companion L:/O: keys need the fence too)',
 );
 assert.match(
   settingsViewSource,
-  /await bridge\.models\.reloadSavedModels\(\);\s*grantBatchClosingFloor\(closingSeqBefore\);/,
+  /await bridge\.models\.reloadSavedModels\(\);\s*grantBatchClosingFloor\(closing\.seq\);/,
   'the failure path best-effort reload grants the floor through the same evidence gate (round-35 review J P3)',
 );
 assert.match(
