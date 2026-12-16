@@ -861,18 +861,21 @@ test("web restore: a departed draft retains once, settles unparked, and consumes
 
 // ── Sent operations really end: the bridges settle acceptance at the point of truth ──
 test("sends: dispatched sends settle their voice operation as accepted in both lanes", () => {
-  // Port disposition: the desktop chat lane has no settleAcceptedVoiceSubmission
-  // wrapper — each dispatched exit settles inline through the guarded
-  // voice().completeVoiceSubmission(...) form. The sendMessage funnel's pair
-  // is pinned exactly (admission truth → accepted, send catch → rejected) and
-  // the lane's total settlement count is exact, so any added exit forces this
-  // pin to be revisited.
+  // Port disposition: the desktop chat lane now carries the same
+  // settleAcceptedVoiceSubmission wrapper as the web lane (the accepted
+  // queued-send exits route through it); its single guarded settlement lives
+  // inside the helper, and the six remaining dispatched exits settle inline
+  // through the voice().completeVoiceSubmission(...) form. The sendMessage
+  // funnel's pair is pinned exactly (admission truth → accepted, send catch
+  // → rejected) and the lane's total settlement count is exact (six inline
+  // exits + one inside the wrapper), so any added exit forces this pin to be
+  // revisited.
   const desktopAccepted = chatSource.match(/if \(meta && meta\.voiceOperationId\) voice\(\)\.completeVoiceSubmission\(meta\.voiceOperationId, sid, true\);/g) || [];
   assert.equal(desktopAccepted.length, 1, "the desktop sendMessage must settle its voice operation accepted at admission truth");
   const desktopRejected = chatSource.match(/if \(meta && meta\.voiceOperationId\) voice\(\)\.completeVoiceSubmission\(meta\.voiceOperationId, sid, false\);/g) || [];
   assert.equal(desktopRejected.length, 1, "the desktop sendMessage must un-park its voice operation on the send catch");
   const desktopSettles = chatSource.match(/voice\(\)\.completeVoiceSubmission\(/g) || [];
-  assert.equal(desktopSettles.length, 6, "every dispatched exit of the desktop chat lane must settle its voice operation (accepted/catch/steer-restore/departed-draft/draft-return/queued-withdraw)");
+  assert.equal(desktopSettles.length, 7, "every dispatched exit of the desktop chat lane must settle its voice operation: six inline (accepted/catch/steer-restore/departed-draft/draft-return/queued-withdraw) plus the one inside the settleAcceptedVoiceSubmission wrapper");
   const webSource = sources.web;
   const webSettles = webSource.match(/settleAcceptedVoiceSubmission\(meta, sid\);/g) || [];
   assert.equal(webSettles.length, 3, "every dispatched exit of the web sendMessage must settle its voice operation");
