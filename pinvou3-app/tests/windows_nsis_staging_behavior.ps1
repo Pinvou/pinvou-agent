@@ -5,7 +5,7 @@ $ErrorActionPreference = "Stop"
 # Clear-StagingTree against fixtures the old Remove-Item cleanup provably
 # cannot remove (deep past MAX_PATH, read-only, hidden, junctioned), twice in
 # a row, on the same Windows PowerShell the shipped pipeline entry points
-# spawn. Two consecutive collections must both succeed — the pre-fix failure
+# spawn. Two consecutive collections must both succeed -- the pre-fix failure
 # mode left the root behind and made the next collection abort at the
 # fail-closed root-exists check.
 
@@ -81,7 +81,7 @@ try {
   $stageThree = New-DeepStageFixture -Root $stageTwo.RootPath
   # The >MAX_PATH leaf must be probed through the extended namespace too:
   # a plain Test-Path is MAX_PATH-bound and reports the just-created leaf
-  # as missing on hosts without the long-path opt-in (round-9 review P2 —
+  # as missing on hosts without the long-path opt-in (round-9 review P2 --
   # the same host dependence the fixture creation had).
   Assert-True ([System.IO.File]::Exists((Get-StageExtendedPath $stageThree.LeafPath))) "the repeat collection must rebuild into the cleared root"
   Clear-StagingTree -Path $stageThree.RootPath

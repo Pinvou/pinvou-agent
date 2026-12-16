@@ -682,6 +682,11 @@ assert.match(
   /^[^\r\n#]*throw "Materializing pinned runtime Release asset '\$name' failed: \$\(\$_\.Exception\.Message\)"/mu,
   "the materialization step must wrap failures with the asset name like the download step (statement-anchored)",
 );
+assert.match(
+  syncAssetsFn,
+  /^[^\r\n#]*throw "Caching pinned runtime Release asset '\$name' failed: \$\(\$_\.Exception\.Message\)"/mu,
+  "the cache move must wrap failures with the asset name like the other per-asset steps (statement-anchored)",
+);
 // The per-asset verification is the transport's central integrity check: pin
 // its body so voiding the comparison (returning a constant) or dropping one
 // of its legs is caught, not just its call sites and throw message.
@@ -969,8 +974,8 @@ assert.match(
 // a stale decision.
 assert.match(
   downloadFn,
-  /\[string\]\$proxy\.Address\.Scheme -ceq 'https'/u,
-  "the tunnel branch must gate on the exact https proxy scheme so http proxies keep the HttpClient branch",
+  /if \(\$null -ne \$proxy -and -not \$bypassed -and \[string\]\$proxy\.Address\.Scheme -ceq 'https'\)/u,
+  "the tunnel branch must require a proxy, an unbypassed hop, and the exact https scheme together (a bypassed hop must never ride the tunnel)",
 );
 assert.match(
   downloadFn,
@@ -1071,6 +1076,19 @@ const tunnelSource = readApp(
   "runtime",
   "scripts",
   "RuntimeReleaseTunnel.cs",
+);
+// Per-leg control: each callback must validate exactly its own hop, so a
+// swap (or a shared blanket callback) cannot let a hostile proxy certificate
+// pass the target leg or vice versa.
+assert.match(
+  tunnelSource,
+  /new SslStream\(connection\.GetStream\(\), false, proxyValidation\)/u,
+  "the proxy TLS leg must validate with the proxy callback only",
+);
+assert.match(
+  tunnelSource,
+  /new SslStream\(proxyTls, false, targetValidation\)/u,
+  "the target TLS leg must validate with the target callback only, on top of the proxy stream",
 );
 assert.match(
   tunnelSource,
@@ -1315,6 +1333,20 @@ assert.doesNotMatch(
   vcRedistTempPreflight,
   /Write-Output "(?:Repaired|required|Created|Machine|\$Target)/iu,
   "preflight diagnostics must not contaminate PowerShell function return values",
+);
+// The PSModulePath rebuild must derive the system module directory from the
+// process system root, never from -WindowsRoot: the parameter (and the win32
+// smoke below) may point at a fake Windows tree for the directory repair,
+// while module loading still needs the host's real built-in module directory.
+assert.match(
+  vcRedistTempPreflight,
+  /\$systemModulePath = Join-Path \$env:SystemRoot "System32\\WindowsPowerShell\\v1\.0\\Modules"/u,
+  "the PSModulePath rebuild must use env:SystemRoot, not the injectable -WindowsRoot parameter",
+);
+assert.doesNotMatch(
+  vcRedistTempPreflight,
+  /Join-Path \$WindowsRoot "System32/u,
+  "-WindowsRoot must stay scoped to the Temp/Installer repair and never feed the module path rebuild",
 );
 if (process.platform === "win32") {
   // Run the real script twice against a fake Windows root: the first run

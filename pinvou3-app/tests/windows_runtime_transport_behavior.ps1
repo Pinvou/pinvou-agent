@@ -5,8 +5,8 @@ $ErrorActionPreference = "Stop"
 # (RuntimeReleaseTunnel.cs + release-assets.ps1 branch) against loopback
 # TLS fixtures under the same Windows PowerShell that the shipped entry
 # points spawn. The four-host allowlist in Assert-RuntimeReleaseUri stays
-# closed, so the fixtures drive Connect-RuntimeReleaseTunnel/SendRequest —
-# the production per-hop pieces — directly; the redirect loop and the throw
+# closed, so the fixtures drive Connect-RuntimeReleaseTunnel/SendRequest --
+# the production per-hop pieces -- directly; the redirect loop and the throw
 # statements that consume them are pinned in the contract suite.
 
 $appRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -404,7 +404,7 @@ try {
   Assert-True (Test-RuntimeReleaseProxyBypass -Patterns $bypassPatterns -Uri ([Uri]'https://example.com/locked.bin')) "the NO_PROXY verdict holds with no proxy override configured"
 
   # Round-9 review P2: absent/empty/all-ignored NO_PROXY must yield a
-  # NON-NULL empty bypass list — the bare pipeline expression collapses an
+  # NON-NULL empty bypass list -- the bare pipeline expression collapses an
   # empty output to $null and WebProxy.BypassList rejects null on the
   # shipped Framework host.
   foreach ($noProxyCase in @(@{ HTTPS_PROXY = "http://127.0.0.1:1" }, @{ HTTPS_PROXY = "http://127.0.0.1:1"; NO_PROXY = "" }, @{ HTTPS_PROXY = "http://127.0.0.1:1"; NO_PROXY = ",,," })) {
@@ -507,7 +507,7 @@ try {
 
     # Header-phase cancellation: a target that accepts the request but never
     # answers must be cut off by the per-hop deadline, not parked forever on
-    # a synchronous read (round-9 review P2 — Connect's registration has
+    # a synchronous read (round-9 review P2 -- Connect's registration has
     # ended and Body.Copy's has not started, so SendRequest owns this gap).
     $targetState.Mode = "silent"
     Start-Sleep -Milliseconds 300
