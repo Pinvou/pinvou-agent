@@ -2748,10 +2748,7 @@ fn copy_still_matches_source(source: &Path, copy: &Path) -> bool {
     else {
         return false;
     };
-    if !source_meta.is_file()
-        || !copy_meta.is_file()
-        || source_meta.len() != copy_meta.len()
-    {
+    if !source_meta.is_file() || !copy_meta.is_file() || source_meta.len() != copy_meta.len() {
         return false;
     }
     let (Ok(mut source_file), Ok(mut copy_file)) =
@@ -3933,8 +3930,7 @@ pub(crate) mod tests {
             .expect("quarantine_secret_file body must be terminated by the next fn")];
         let normalized = body.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            normalized
-                .contains("unlink_source_when_the_copy_still_matches(path, quarantine)"),
+            normalized.contains("unlink_source_when_the_copy_still_matches(path, quarantine)"),
             "the copy arm must verify the source bytes through the guard before unlinking: {normalized}"
         );
         assert!(

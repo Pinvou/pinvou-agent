@@ -5509,7 +5509,8 @@ fn search_set<S: CredentialStore>(
     // still distinct from a failed read: only the absent arm's rollback
     // deletes, and its peer guard compares against exactly what this
     // transaction wrote.)
-    let previous_secret = std::cell::RefCell::new(Option::<(CredentialReference, Option<String>)>::None);
+    let previous_secret =
+        std::cell::RefCell::new(Option::<(CredentialReference, Option<String>)>::None);
     // The storage-normalized value THIS transaction writes, snapshotted for
     // the in-lock rollback hook (`stored` itself is still borrowed by the
     // mutate closure's `if let Some(key) = &stored`).
@@ -12576,7 +12577,10 @@ mod tests {
                     .is_some_and(|name| name.starts_with("settings.json.corrupt-"))
             })
             .collect();
-        assert!(quarantined.is_empty(), "no quarantine copy: {quarantined:?}");
+        assert!(
+            quarantined.is_empty(),
+            "no quarantine copy: {quarantined:?}"
+        );
         assert!(
             store.operations().iter().all(|op| !op.starts_with("set:")),
             "the degraded refusal must precede any keyring effect: {:?}",
@@ -12752,7 +12756,10 @@ mod tests {
             !std::fs::read_dir(&*home)
                 .unwrap()
                 .filter_map(|entry| entry.ok())
-                .any(|entry| entry.file_name().to_string_lossy().starts_with("settings.json.corrupt-")),
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt-")),
             "no quarantine copy may appear next to the corrupt file"
         );
         assert!(
