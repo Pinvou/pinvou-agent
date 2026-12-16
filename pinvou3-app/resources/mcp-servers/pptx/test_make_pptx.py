@@ -198,8 +198,13 @@ def test_partial_scoped_output_is_not_published():
         def render_then_fail(_spec, path):
             with open(path, "wb") as f:
                 f.write(b"incomplete PPT package")
-            assert all(os.path.isdir(os.path.join(destination, name))
-                       for name in os.listdir(destination))
+            staged = os.listdir(destination)
+            assert staged and all(os.path.isdir(os.path.join(destination, name))
+                                  for name in staged)
+            # 会话清单按隐藏名约定跳过 stage 目录:渲染必须发生在 .pptx- 前缀
+            # 的隐藏 stage 目录里(与 gongwen 套件的同名断言同口径)。
+            assert all(name.startswith(".pptx-") for name in staged), \
+                "render must run inside the hidden stage directory: %r" % staged
             raise OSError("fixture write failure after partial output")
 
         with patch.object(server, "_session_artifacts_dir", destination):
@@ -339,6 +344,90 @@ def test_stale_stage_dir_sweep():
         assert not os.path.exists(stale), "超龄 stage 目录应被回收"
         assert os.path.isdir(fresh), "新鲜 stage 目录不得被误删"
         assert os.path.isfile(keep), "非 stage 前缀的产物不得被动"
+
+
+@case("3j. 尾随分隔符的产物目录同样拒绝重定向")
+def test_trailing_separator_artifact_directory_is_rejected():
+    # 回归钉:os.lstat 对「path/」「path/.」会解析(跟随)末组件,dirname 又会
+    # 剥掉尾随分隔符 —— 不先做词法归一,符号链接重定向可借尾随分隔符绕过
+    # 守卫,产物被写进重定向目标。
+    for suffix in ("/", "/.", "/./", "//"):
+        with tempfile.TemporaryDirectory(dir=_TMP) as root:
+            target = os.path.join(root, "outside")
+            destination = os.path.join(root, "sessions", "controlled-session", "artifacts")
+            os.mkdir(target)
+            os.makedirs(os.path.dirname(destination))
+            _directory_redirect(destination, target)
+            with patch.object(server, "_session_artifacts_dir", destination + suffix):
+                result = server.make_pptx(slides=[{"layout": "cover", "title": "尾随分隔符"}])
+            assert result.get("ok") is False and "产物目录" in result.get("error", ""), \
+                (suffix, result)
+            assert os.listdir(target) == [], "尾随分隔符不得绕过重定向守卫: %r" % suffix
+
+
+@case("3j-2. 尾随分隔符的会话目录同样拒绝重定向")
+def test_trailing_separator_session_directory_is_rejected():
+    # dirname 会剥掉尾随分隔符:带尾斜杠的会话目录让 dirname 指向产物目录
+    # 本身,父级(符号链接的会话目录)从未被 lstat 检查 —— 归一后必须原样拒绝。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        target = os.path.join(root, "other-session")
+        session = os.path.join(root, "sessions", "controlled-session")
+        os.mkdir(target)
+        os.makedirs(os.path.dirname(session))
+        _directory_redirect(session, target)
+        destination = os.path.join(session, "artifacts") + "/"
+        with patch.object(server, "_session_artifacts_dir", destination):
+            result = server.make_pptx(slides=[{"layout": "cover", "title": "会话目录"}])
+        assert result.get("ok") is False and "产物目录" in result.get("error", ""), result
+        assert os.listdir(target) == [], "尾随分隔符不得绕过会话目录守卫"
+
+
+@case("3k. 启动清扫不穿透符号链接/相对路径的产物根目录")
+def test_sweep_does_not_follow_symlinked_root():
+    # 启动清扫必须在根验证之后:符号链接的产物根会让扫描落进本会话并不拥有
+    # 的真实目录(链接 TARGET),把别人的 stage 残留当成自己的删掉;相对路径
+    # 根依赖未经守卫的启动 cwd,同样不得清扫。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        target = os.path.join(root, "outside")
+        os.mkdir(target)
+        stale = os.path.join(target, ".pptx-stale")
+        os.mkdir(stale)
+        old = time.time() - 2 * 3600
+        os.utime(stale, (old, old))
+        link = os.path.join(root, "artifacts")
+        _directory_redirect(link, target)
+        server._sweep_stale_stage_dirs(link, now=time.time())
+        assert os.path.isdir(stale), "符号链接产物根不得被穿透清扫"
+        assert os.path.isdir(link), "符号链接本体不得被改动"
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        stale_root = os.path.join(root, "rel-artifacts")
+        stale = os.path.join(stale_root, ".pptx-stale")
+        os.makedirs(stale)
+        os.utime(stale, (old, old))
+        cwd = os.getcwd()
+        os.chdir(root)
+        try:
+            server._sweep_stale_stage_dirs("rel-artifacts", now=time.time())
+        finally:
+            os.chdir(cwd)
+        assert os.path.isdir(stale), "相对路径产物根不得被启动清扫"
+
+
+@case("3l. 撞名发布原子占位:可见名被占时取后缀,不覆盖已有产物")
+def test_publish_claim_takes_next_free_name():
+    # 撞名发布的原子占位:可见名已被占用(含并发进程抢先)时不得覆盖,必须
+    # 按 _safe_join 同一序列落到下一个后缀。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        existing = os.path.join(root, "result.pptx")
+        with open(existing, "wb") as f:
+            f.write(b"previous artifact")
+        pending = os.path.join(root, ".pptx-stage-pending")
+        with open(pending, "wb") as f:
+            f.write(b"new artifact")
+        out = server._publish_claim(pending, root, "result", ".pptx")
+        assert os.path.basename(out) == "result(1).pptx", out
+        with open(existing, "rb") as f:
+            assert f.read() == b"previous artifact", "已发布产物不得被覆盖"
 
 
 # ── 4. 9 套主题全渲染 ────────────────────────────────────────────────────
