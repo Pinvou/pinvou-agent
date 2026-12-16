@@ -361,8 +361,8 @@ pub use model::{
 // pub(crate) 再导出（bridge 消费）：谓词本体 pub(crate)，挂进上面的 pub use
 // 会 E0364；此行同时把名字导入本模块作用域（effective_route 消费）。
 use model::{
-    canonical_route_key, canonical_url_key, identify_coding_plan_endpoint, identity_ids_conflict,
-    migrated_minimax_base_url, strip_chat_completions_suffix, vendor_provider,
+    IdentityKey, canonical_route_key, identify_coding_plan_endpoint, migrated_minimax_base_url,
+    same_identity_slot, strip_chat_completions_suffix, vendor_first_route_key,
 };
 pub(crate) use model::{
     is_official_deepseek_base_url, is_official_openai_base_url, openai_responses_wire_model,
@@ -698,23 +698,10 @@ impl SavedModel {
         {
             return "openai_responses".to_string();
         }
-        let lowered_vendor = self
-            .vendor
-            .as_deref()
-            .map(str::trim)
-            .filter(|vendor| !vendor.is_empty())
-            .map(|vendor| vendor.to_ascii_lowercase());
-        let vendor_route = lowered_vendor.as_deref().and_then(vendor_provider);
-        if vendor_route == Some("anthropic") {
-            return "anthropic_messages".to_string();
-        }
-        if vendor_route.is_some() {
-            return String::new();
-        }
-        match self.preset {
-            ModelPreset::Anthropic => "anthropic_messages".to_string(),
-            _ => String::new(),
-        }
+        // The vendor-before-preset tail is the SAME ladder the explicit
+        // mode arm applies through `canonical_route_key` - one definition
+        // (model.rs `vendor_first_route_key`) so the two arms cannot drift.
+        vendor_first_route_key(self.preset, self.vendor.as_deref())
     }
 
     /// Operator-owned endpoint: locally self-hosted (LocalVllm) or a
@@ -739,6 +726,44 @@ impl SavedModel {
     /// credential never rides a probe against a declared-keyless endpoint.
     pub fn declares_keyless_auth(&self) -> bool {
         codewhale_config::auth_mode_disables_api_key(self.auth_mode.as_deref())
+    }
+
+    /// ONE definition of "these two records occupy the same identity slot"
+    /// for the record-shaped gates (`upsert_model`, `identity_occupied`,
+    /// `destination_conflicts`); the primitive rule lives in
+    /// `model::same_identity_slot` and is shared with the record-less
+    /// `resolve_model_identity`. The routes ride the predicate's deferred
+    /// arguments, so an unrelated row pays only the cheap id gate - never
+    /// this record's or the row's effective route.
+    fn same_identity_slot_as(&self, other: &SavedModel) -> bool {
+        same_identity_slot(
+            &IdentityKey {
+                model: &self.model,
+                preset: self.preset,
+                base_url: &self.base_url,
+            },
+            &IdentityKey {
+                model: &other.model,
+                preset: other.preset,
+                base_url: &other.base_url,
+            },
+            || self.effective_route(),
+            || other.effective_route(),
+        )
+    }
+
+    /// ONE definition of the record normalizer trio, in the order every
+    /// caller that normalizes a record uses: alias -> provider metadata ->
+    /// route limits. The order is part of the contract:
+    /// `normalize_provider_metadata` rewrites `base_url`/`vendor` before
+    /// `normalize_route_limits` reads them (the K3.1 contract attaches
+    /// through the vendor stamp / official base URL). The freshly
+    /// synthesized migration row in `migrate_models` deliberately runs the
+    /// trio in the other order and is NOT routed through here.
+    fn normalize_record(&mut self) {
+        self.normalize_alias();
+        self.normalize_provider_metadata();
+        self.normalize_route_limits();
     }
 
     fn normalize_alias(&mut self) {
@@ -2114,9 +2139,7 @@ impl UserPrefs {
 
     pub fn normalize_saved_model_metadata(&mut self) {
         for model in &mut self.advanced.saved_models {
-            model.normalize_alias();
-            model.normalize_provider_metadata();
-            model.normalize_route_limits();
+            model.normalize_record();
         }
     }
 
@@ -2195,6 +2218,15 @@ impl UserPrefs {
             credential_action: None,
             first_run_synthesized: !legacy_custom,
         });
+        // Deliberately NOT `normalize_record()`: this freshly synthesized
+        // row runs route limits BEFORE provider metadata, so the limits see
+        // the pre-identification `vendor`/`base_url`. The two orders
+        // coincide today (the synthesized row carries
+        // `reasoning_effort: None`, and the only order-sensitive arm is
+        // the K3.1 drop, which needs a stored effort), but folding this
+        // site into the shared trio would silently switch the row to the
+        // other order the moment a synthesized row carries an effort, so
+        // the site keeps its own explicit order.
         self.advanced.saved_models[0].normalize_alias();
         self.advanced.saved_models[0].normalize_route_limits();
         self.advanced.saved_models[0].normalize_provider_metadata();
@@ -2482,9 +2514,7 @@ impl UserPrefs {
     /// 下以两种协议服务同一模型。与 `resolve_model_identity` /
     /// `destination_conflicts` 同一线。
     pub fn upsert_model(&mut self, mut m: SavedModel) -> Result<String, String> {
-        m.normalize_alias();
-        m.normalize_provider_metadata();
-        m.normalize_route_limits();
+        m.normalize_record();
         if let Some(existing) = self.advanced.saved_models.iter_mut().find(|x| x.id == m.id) {
             let id = m.id.clone();
             // Round-36 review (J P2-1, round three): an explicit update of an
@@ -2498,19 +2528,12 @@ impl UserPrefs {
             *existing = m;
             return Ok(id);
         }
-        let m_url = canonical_url_key(&m.base_url);
-        if self.advanced.saved_models.iter().any(|x| {
-            let x_url = canonical_url_key(&x.base_url);
-            identity_ids_conflict(
-                &m.model,
-                m.preset,
-                &m.base_url,
-                &x.model,
-                x.preset,
-                &x.base_url,
-            ) && x_url == m_url
-                && x.effective_route() == m.effective_route()
-        }) {
+        if self
+            .advanced
+            .saved_models
+            .iter()
+            .any(|x| m.same_identity_slot_as(x))
+        {
             return Err(format!(
                 "a model with the same name and endpoint already exists: {} at {}",
                 m.model, m.base_url
@@ -2574,22 +2597,36 @@ impl UserPrefs {
         base_url: &str,
         route: Option<&str>,
     ) -> Option<String> {
-        let m_url = canonical_url_key(base_url);
+        // The effective WIRE route is part of the identity (review P2;
+        // preset-derived since r10): a gateway can serve the same model at
+        // the same base URL under Chat and Responses wires, and both custom
+        // presets leave endpoint_mode empty, so the route derives from
+        // endpoint_mode else the preset. The id comparison is the round-35
+        // dual line: exact bytes across forms, lane fold within the local
+        // family. This gate receives the incoming edit as loose fields, so
+        // it calls the shared slot predicate directly; a `None` route still
+        // means the empty (Chat) key. The stored row's route rides the
+        // predicate's deferred argument, so rows the id gate rejects never
+        // pay an effective_route walk.
+        let incoming = IdentityKey {
+            model,
+            preset,
+            base_url,
+        };
         self.advanced
             .saved_models
             .iter()
             .find(|x| {
-                let x_url = canonical_url_key(&x.base_url);
-                // The effective WIRE route is part of the identity (review
-                // P2; preset-derived since r10): a gateway can serve the same
-                // model at the same base URL under Chat and Responses wires,
-                // and both custom presets leave endpoint_mode empty — the
-                // route derives from endpoint_mode else the preset. The id
-                // comparison is the round-35 dual line: exact bytes across
-                // forms, lane fold within the local family.
-                identity_ids_conflict(model, preset, base_url, &x.model, x.preset, &x.base_url)
-                    && x_url == m_url
-                    && x.effective_route().as_str() == route.unwrap_or("")
+                same_identity_slot(
+                    &incoming,
+                    &IdentityKey {
+                        model: &x.model,
+                        preset: x.preset,
+                        base_url: &x.base_url,
+                    },
+                    || route.unwrap_or("").to_string(),
+                    || x.effective_route(),
+                )
             })
             .map(|x| x.id.clone())
     }
@@ -2607,21 +2644,10 @@ impl UserPrefs {
     /// AFTER the credential write. Callers check BEFORE any side effect so
     /// a refused conversion is a total no-op.
     pub fn identity_occupied(&self, exclude_id: &str, record: &SavedModel) -> bool {
-        let record_url = canonical_url_key(&record.base_url);
-        self.advanced.saved_models.iter().any(|x| {
-            let x_url = canonical_url_key(&x.base_url);
-            x.id != exclude_id
-                && identity_ids_conflict(
-                    &record.model,
-                    record.preset,
-                    &record.base_url,
-                    &x.model,
-                    x.preset,
-                    &x.base_url,
-                )
-                && x_url == record_url
-                && x.effective_route() == record.effective_route()
-        })
+        self.advanced
+            .saved_models
+            .iter()
+            .any(|x| x.id != exclude_id && record.same_identity_slot_as(x))
     }
 
     pub fn destination_conflicts(
@@ -2638,29 +2664,21 @@ impl UserPrefs {
         // identical), while a lane switch that lands on a third record's
         // identity is refused instead of silently persisting two
         // conflicting rows.
-        let same_slot = |a: &SavedModel, b: &SavedModel| {
-            identity_ids_conflict(
-                &a.model,
-                a.preset,
-                &a.base_url,
-                &b.model,
-                b.preset,
-                &b.base_url,
-            ) && canonical_url_key(&a.base_url) == canonical_url_key(&b.base_url)
-                && a.effective_route().as_str() == b.effective_route().as_str()
-        };
-        self.advanced
-            .saved_models
-            .iter()
-            .any(|x| x.id != exclude_id && !same_slot(old_record, x) && same_slot(new_record, x))
+        // The slot relation itself is the shared definition
+        // (`SavedModel::same_identity_slot_as`); what stays specific to
+        // this gate is the INTRODUCES semantics: the proposed identity must
+        // collide with a row the OLD identity did not collide with.
+        self.advanced.saved_models.iter().any(|x| {
+            x.id != exclude_id
+                && !old_record.same_identity_slot_as(x)
+                && new_record.same_identity_slot_as(x)
+        })
     }
 
     /// 归一化一条模型记录（upsert 与凭据解析的调用方共用）：别名/提供方
     /// 元数据/路由限额。save pass 的整列表归一走 normalize_saved_model_metadata。
     pub fn normalize_model_record(&self, m: &mut SavedModel) {
-        m.normalize_alias();
-        m.normalize_provider_metadata();
-        m.normalize_route_limits();
+        m.normalize_record();
     }
 }
 
@@ -2669,7 +2687,7 @@ mod tests {
     use super::*;
     use crate::platform::credential_store::MemoryCredentialStore;
     use crate::platform::paths::tests::ENV_LOCK;
-    use crate::platform::prefs::model::canonical_model_id;
+    use crate::platform::prefs::model::{canonical_model_id, canonical_url_key};
     use crate::platform::test_support::with_temp_home;
 
     /// Keyring stand-in shared by the fallback-miss pins below: `get` always
@@ -5721,6 +5739,52 @@ mod tests {
                 "别名 {alias} 应规范化为 {canonical}"
             );
         }
+    }
+
+    /// The normalizer trio's ORDER is part of the contract now that
+    /// `normalize_record` is the single definition three call sites
+    /// share: `normalize_provider_metadata` strips the
+    /// `/chat/completions` suffix and stamps the coding-plan vendor
+    /// BEFORE `normalize_route_limits` reads `vendor`/`base_url` for the
+    /// K3.1 contract. Running the limits first would let an unstamped,
+    /// suffixed record keep a stored `off` on a K3.1 id `- ` the illegal
+    /// disable shape that arm exists to prevent. Red on: swapping the two
+    /// calls inside `normalize_record` (or routing a site around it).
+    #[test]
+    fn normalize_record_runs_provider_metadata_before_route_limits() {
+        let mut record = SavedModel {
+            auth_mode: None,
+            id: "m1".into(),
+            name: "m1".into(),
+            alias: None,
+            preset: ModelPreset::OpenaiCompatible,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: Some("off".into()),
+            model: "kimi-k3.1-pro".into(),
+            base_url: "https://api.kimi.com/coding/v1/chat/completions".into(),
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            image_capability_override: Default::default(),
+            vision_model_id: None,
+            api_key: String::new(),
+            credential_ref: None,
+            credential_state: CredentialState::Missing,
+            has_secret: false,
+            credential_action: None,
+            first_run_synthesized: false,
+        };
+        record.normalize_record();
+        assert_eq!(
+            record.vendor.as_deref(),
+            Some("kimi"),
+            "the coding-plan endpoint must be identified and vendor-stamped"
+        );
+        assert_eq!(
+            record.reasoning_effort, None,
+            "the K3.1 effort drop must see the metadata-stamped vendor/base_url"
+        );
     }
 
     /// 旧版 settings.json（无 reasoning_effort 字段）必须反序列化成功且字段为 None。
