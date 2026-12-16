@@ -835,8 +835,8 @@ this.result = {
   assert.strictEqual(result.allNull, null, 'with no fence inputs the discarded arm writes null (not undefined/NaN)');
   assert.equal(result.zeroSeqWithAckGen, 3, 'seq 0 is a real candidate; ackGen still wins when higher');
   assert.deepEqual(
-    [...result.presentFloor].sort(),
-    [...result.keys].sort(),
+    [...result.presentFloor].sort((left, right) => left.localeCompare(right)),
+    [...result.keys].sort((left, right) => left.localeCompare(right)),
     'a present booking grants the absence floor to every identity key of the booking',
   );
 });
