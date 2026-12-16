@@ -292,13 +292,19 @@ pub(super) fn spreadsheet_text_from_bytes(
         // Range 转换，<1KB 敌意文件可达）。超限表响亮跳过（与公式的
         // fail-closed 同向：该表值降级，其余表与 XLS/ODS 不受影响；
         // Xlsb 形仍由 calamine 自身 1e8 上限兜底——见
-        // values_extraction_allowed 的披露）。
+        // values_extraction_allowed 的披露）。「响亮」与 Err 分支同一契约：
+        // 计入不可用表数并留表头与注记（never drop one silently），守卫
+        // 重设计后超规行/超帽表在此分支缺席（unknown-span），不得静默。
         if !super::spreadsheet_structure::values_extraction_allowed(&formula_span_limits, &name) {
             log::warn!("spreadsheet sheet {name} skipped: cells span over the values policy cap");
-            // 守卫拦下的表同样计数进 partial 信号：该表没有进入正文，
+            // 守卫拦下的表同样计数进 partial 信号：该表没有进入值正文，
             // 消费者不得把产物当完整内容（复审 workbook-completeness P2
             // 对量程类的延伸——仅 log 不计数时，混合工作簿会伪装完整）。
             unavailable_sheets += 1;
+            out.push_str("## 工作表：");
+            out.push_str(&name);
+            out.push('\n');
+            out.push_str("(values unavailable: cells span over the values policy cap)\n\n");
             continue;
         }
         let range = match wb.worksheet_range(&name) {
