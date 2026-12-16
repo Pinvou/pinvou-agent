@@ -570,7 +570,10 @@ mod tests {
         // 分支——该表自正文整体降级消失。
         let (txt, values_sheets, unavailable) =
             spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
-        assert_eq!(unavailable, 1, "守卫在读取前拦下，partial 信号必须覆盖该表: {txt}");
+        assert_eq!(
+            unavailable, 1,
+            "守卫在读取前拦下，partial 信号必须覆盖该表: {txt}"
+        );
         assert!(!values_sheets, "整表降级后不应报告值工作表: {txt}");
         assert!(
             txt.contains("## 工作表：Map"),
