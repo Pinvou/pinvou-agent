@@ -1076,7 +1076,7 @@ assert.equal(
 // fold must loop to the suffix-free form, same as the Rust arm.
 assert.match(
   fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
-  /while \(text\.toLowerCase\(\)\.endsWith\('\/chat\/completions'\)\) \{\s*text = text\.slice\(0, -'\/chat\/completions'\.length\);[\s\S]{0,400}?while \(text\.endsWith\('\/'\)\) text = text\.slice\(0, -1\);\s*\}/,
+  /const COMPLETIONS_SUFFIX = '\/chat\/completions';[\s\S]{0,120}while \(text\.slice\(-COMPLETIONS_SUFFIX\.length\)\.toLowerCase\(\) === COMPLETIONS_SUFFIX\) \{\s*text = text\.slice\(0, -COMPLETIONS_SUFFIX\.length\);[\s\S]{0,400}?while \(text\.endsWith\('\/'\)\) text = text\.slice\(0, -1\);\s*\}/,
   'normalizeBaseUrlKey must fold the /chat/completions suffix IDEMPOTENTLY like the Rust persistence arm (strip_chat_completions_suffix loops to the suffix-free form — a single strip judged an intermediate url on a triple-suffix edit, r9 review P2)',
 );
 // The minimax-origin swap must sit AFTER the suffix arm and BEFORE the
@@ -1085,14 +1085,14 @@ assert.match(
 // a behaviorally correct helper.
 assert.match(
   fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
-  /const minimaxLegacyOrigin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,1600}const hostStart = authority\.lastIndexOf\('@'\) \+ 1;/,
+  /const minimaxLegacyOrigin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,1700}const codingPlanProbe = asciiLowercaseText\(text\);[\s\S]{0,700}?const schemeEnd = text\.indexOf\(':\/\/'\);[\s\S]{0,600}const hostStart = authority\.lastIndexOf\('@'\) \+ 1;/,
   'normalizeBaseUrlKey must fold the MiniMax legacy origin swap, then preserve userinfo/path case while folding scheme/host and default ports',
 );
 // The minimax swap (review P2) must sit AFTER the suffix loop and
 // BEFORE the return: positioned by index, immune to comment size.
 {
   const pickerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
-  const suffixArm = pickerSource.indexOf("while (text.toLowerCase().endsWith('/chat/completions')) {");
+  const suffixArm = pickerSource.indexOf("while (text.slice(-COMPLETIONS_SUFFIX.length).toLowerCase() === COMPLETIONS_SUFFIX) {");
   const reStrip = pickerSource.indexOf("while (text.endsWith('/')) text = text.slice(0, -1);", suffixArm);
   const minimax = pickerSource.indexOf("const minimaxLegacyOrigin = 'https://api.minimax.chat';");
   const ret = pickerSource.indexOf('return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;');
@@ -1139,7 +1139,7 @@ assert.match(
   const pickerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
   const fnAt = pickerSource.indexOf('export function savedModelEffectiveRoute(');
   const override = pickerSource.indexOf("if (isOfficialDeepSeekBaseUrl(record.base_url)) return '';", fnAt);
-  const explicitArm = pickerSource.indexOf("if ((record.endpoint_mode || '').trim()) {", fnAt);
+  const explicitArm = pickerSource.indexOf("if (rustTrimText(record.endpoint_mode || '')) {", fnAt);
   assert.ok(
     fnAt >= 0 && override > fnAt && explicitArm > override,
     'savedModelEffectiveRoute must run the official DeepSeek override before the explicit endpoint_mode arm (the dispatch pins deepseek on that base before reading either), converging vendor-stamped/preset/explicit-mode records on the Chat key',

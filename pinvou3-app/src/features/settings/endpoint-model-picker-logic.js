@@ -69,13 +69,60 @@ export function factSourceLabelKey(source) {
 // vendor route folds) must fold ASCII only.
 const asciiLowercaseText = (text) => String(text).replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
 
+// Exact Rust `str::trim` edge set (round-38 review finding 6c). Rust
+// `str::trim` removes chars with the Unicode White_Space property —
+// `char::is_whitespace`, the White_Space table in
+// library/core/src/unicode/unicode_data.rs: U+0009..U+000D, U+0020, U+0085,
+// U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000.
+// JS String.prototype.trim carries the REVERSE divergence on exactly two
+// cells: it strips U+FEFF (BOM) but NOT U+0085 (NEL). A `\s`-based strip
+// would silently keep the divergence (`\s` INCLUDES U+FEFF and EXCLUDES
+// U+0085), so the set is spelled out char by char — loop form like the
+// other Rust-shaped strips in this file (the sonar super-linear guard
+// rejects the equivalent quantified pattern).
+const RUST_TRIM_EDGE = '\t\n\u000B\u000C\r \u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000';
+// WHATWG input preprocessing ("C0 control or space"): U+0000..U+0020 — the
+// edge strip the url crate applies INSIDE Url::parse, after the caller's
+// str::trim. Kept separate from RUST_TRIM_EDGE: the two strips compose
+// sequentially in Rust, and a union set would strip past a boundary the
+// Rust pair stops at (a NUL-then-NEL edge parses empty in Rust).
+const WHATWG_C0_OR_SPACE_EDGE = Array.from({ length: 0x21 }, (_, index) => String.fromCodePoint(index)).join('');
+const stripEdgeChars = (value, edge) => {
+  const text = String(value ?? '');
+  let start = 0;
+  let end = text.length;
+  while (start < end && edge.includes(text.charAt(start))) start += 1;
+  while (end > start && edge.includes(text.charAt(end - 1))) end -= 1;
+  return text.slice(start, end);
+};
+const rustTrimText = (value) => stripEdgeChars(value, RUST_TRIM_EDGE);
+
+// The canonical coding-plan endpoints `identify_coding_plan_endpoint`
+// (src-tauri/src/platform/prefs/model.rs) rewrites a recognized base_url to
+// — spelled exactly as the Rust match arms (kept in sync mechanically by
+// endpoint_model_picker.test.mjs). Every spelling is already fully
+// lowercase, so the JS fold rewrites the probe (the ASCII-lowercased text)
+// back into the URL: the same replace normalize_provider_metadata applies.
+const CODING_PLAN_CANONICAL_URLS = new Set([
+  'https://open.bigmodel.cn/api/coding/paas/v4',
+  'https://api.z.ai/api/coding/paas/v4',
+  'https://api.kimi.com/coding/v1',
+  'https://api.lkeap.cloud.tencent.com/coding/v3',
+  'https://tokenhub.tencentmaas.com/plan/v3',
+  'https://api.lkeap.cloud.tencent.com/plan/v3',
+  'https://ark.cn-beijing.volces.com/api/coding/v3',
+  'https://coding.dashscope.aliyuncs.com/v1',
+  'https://api.kimi.ai/coding/v1',
+  'https://coding-intl.dashscope.aliyuncs.com/v1',
+]);
+
 const normalizeBaseUrlKeyRaw = baseUrl => {
   // while + endsWith instead of a /\/+$/ regex: sonarjs/super-linear-regex
   // flags the trailing-slash strip and the loop is just as clear. The
   // scheme+authority lowercases at the end of this function (hosts are
   // case-insensitive); the path keeps its case — see the fold at the
   // bottom for the RFC 3986 contract.
-  let text = String(baseUrl || '').trim();
+  let text = rustTrimText(String(baseUrl || ''));
   while (text.endsWith('/')) text = text.slice(0, -1);
   // Mirror the Rust persistence normalization (strip_chat_completions_suffix,
   // src-tauri/src/platform/prefs/model.rs): upsert_model rewrites a
@@ -92,8 +139,14 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
   // chat/completions` form key judge an INTERMEDIATE url while persistence
   // landed at the bare /v1 identity — loop to the suffix-free form, the same
   // contract as the Rust arm.
-  while (text.toLowerCase().endsWith('/chat/completions')) {
-    text = text.slice(0, -'/chat/completions'.length);
+  // Round-38 review (finding 7): the fold used to lowercase the FULL string
+  // on every iteration — O(N²) on repeated suffixes (an 850KB URL measured
+  // seconds). Only the 17-char tail decides the match: lowercase that slice
+  // per iteration (linear overall, byte-identical results — the comparison
+  // sees exactly the chars the full-string lowercase saw).
+  const COMPLETIONS_SUFFIX = '/chat/completions';
+  while (text.slice(-COMPLETIONS_SUFFIX.length).toLowerCase() === COMPLETIONS_SUFFIX) {
+    text = text.slice(0, -COMPLETIONS_SUFFIX.length);
     // The strip exposes a fresh trailing slash (a repeated separator before
     // the completion path, "/v1//chat/completions") — re-trim before the
     // next suffix check so the key matches the canonical listed identity.
@@ -118,6 +171,27 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
       && (text.length === minimaxLegacyOrigin.length || text.charAt(minimaxLegacyOrigin.length) === '/')) {
       text = 'https://api.minimaxi.com' + text.slice(minimaxLegacyOrigin.length);
     }
+  }
+  // Mirror the Rust persistence identification (identify_coding_plan_endpoint,
+  // src-tauri/src/platform/prefs/model.rs): a recognized coding-plan endpoint
+  // is REWRITTEN to its canonical spelling by normalize_provider_metadata —
+  // the identifier strips the completion suffix, ASCII-lowercases the WHOLE
+  // URL, matches the canonical literal exactly, and REPLACES the stored
+  // base_url with it. A mixed-case path spelling (`/api/CODING/paas/v4`)
+  // therefore persists as the canonical lowercase row in Rust, so the form
+  // key must fold the same rewrite or the mixed-case save passes the guard
+  // and the native writer lands both at one canonical identity — a duplicate
+  // the frontend booked as two distinct endpoints (round-38 review finding
+  // 6a: stale booking). The probe runs on the suffix-stripped `text`, the
+  // same shape the Rust identifier sees inside normalize_provider_metadata;
+  // the fold is exact-equality on the ASCII-lowercased WHOLE text (scheme,
+  // host AND path — the Rust probe lowercases everything), so non-canonical
+  // paths (`/api/CODING/other`) never match, mirroring the Rust match arms.
+  // Mechanically pinned against the Rust arms in
+  // endpoint_model_picker.test.mjs (the vendor-table pattern).
+  const codingPlanProbe = asciiLowercaseText(text);
+  if (CODING_PLAN_CANONICAL_URLS.has(codingPlanProbe)) {
+    text = codingPlanProbe;
   }
   // Preserve case-sensitive userinfo and paths. Only scheme/host are
   // case-folded, and ASCII-only like the Rust `to_ascii_lowercase` (a
@@ -154,32 +228,43 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
 /**
  * Identity endpoint key — mirrors the Rust `canonical_url_key`: the raw
  * canonical line above is path-preserving (a path segment may be a tenant
- * id), but the two OFFICIAL endpoints are already folded by their route
- * predicates (`isOfficialDeepSeekBaseUrl` treats the bare host, `/v1` and
- * `/beta` as one endpoint; `isOfficialOpenaiBaseUrl` folds the bare host
- * and `/v1` — `/beta` is a deepseek-only alias — and the effective route
- * folds those spellings to one wire). Keeping the path in the identity key let
- * those spellings persist as separate rows that all ride one runtime route,
- * so official hosts collapse to their canonical origin here too.
+ * id), but the OFFICIAL endpoints are already folded by their route
+ * predicates. Arm order mirrors the Rust fold exactly: the OpenAI host
+ * folds the bare host and `/v1` (`/beta` keeps a path-bearing key there —
+ * that predicate strips `/v1` only); the official DeepSeek `/beta` surface
+ * folds to its OWN canonical key (a distinct wire — `beta/chat/completions`
+ * with `function.strict` kept; folding it onto the origin merged two API
+ * surfaces into one selectable row, round-11 finding 5); the DeepSeek
+ * non-beta spellings (origin, `/v1`) fold to the canonical origin; and
+ * `SavedModel::effective_route` folds those spellings to their routes
+ * (`""` Chat for DeepSeek — both halves, since the beta surface is still
+ * the Deepseek Chat provider; GPT/OpenAI records at `api.openai.com` ride
+ * `openai_responses`). Keeping the path in the identity key let those
+ * spellings persist as separate rows that all ride one runtime route — the
+ * "two rows, one route" shape this identity contract exists to prevent.
  *
  * The fold decision probes the form the route predicates actually see — the
  * raw input (these JS predicates strip the completion suffix themselves),
  * NOT the port-stripped canonical key. Probing the key merged spellings the
  * route predicates did not treat as one endpoint (REVIEW fixwave
- * REQUIRED); the predicates themselves normalize the explicit default port
- * since the round-2 fixwave (option B: identity must follow the route
- * OUTCOME — the transport already folds `:443` into the default port, and a
- * pure-URL key cannot match a record-class-dependent route unless the route
- * stops depending on the port spelling). Post-fix boundaries: on the
- * deepseek host origin, `:443`, `/v1`, `/beta` and their `:443`+path
- * combinations ALL fold to the canonical origin; the OpenAI host folds
- * origin/`:443`/`/v1` (case variants included) and keeps `/beta` and
- * non-default ports (`:8443`) distinct — all in BOTH layers.
+ * REQUIRED). The DeepSeek predicates normalize EXACTLY like the foundation
+ * (`trim_end_matches('/')` + ASCII case): no whitespace trim, no `:443`
+ * strip, no suffix fixpoint — so `:443` and path-composed spellings are
+ * OUTSIDE the official family in both layers now, and their route falls to
+ * the record's preset arm. Residual family (round-11 finding 5 doc true-up;
+ * the reopened duplicate-row cells are tracked in #992): the raw key above
+ * still omits the default port, so a bare `:443` spelling folds onto the
+ * origin KEY and `:443/beta` onto the beta KEY even though the predicates
+ * answer false; `:443/v1`, `/v1/beta`, `/beta/v1` and `:443/beta/v1` keep
+ * path-bearing keys. The OpenAI host folds origin/`:443`/`/v1` (case
+ * variants included) and keeps `/beta` and non-default ports (`:8443`)
+ * distinct — all in BOTH layers.
  */
 const normalizeBaseUrlKey = baseUrl => {
   const key = normalizeBaseUrlKeyRaw(baseUrl);
-  const routeProbe = String(baseUrl || '').trim();
+  const routeProbe = rustTrimText(String(baseUrl || ''));
   if (isOfficialOpenaiBaseUrl(routeProbe)) return 'https://api.openai.com';
+  if (isOfficialDeepSeekBetaBaseUrl(routeProbe)) return 'https://api.deepseek.com/beta';
   if (isOfficialDeepSeekBaseUrl(routeProbe)) return 'https://api.deepseek.com';
   return key;
 };
@@ -246,7 +331,7 @@ const RECOGNIZED_EXPLICIT_MODES = new Set([
 ]);
 
 export function isOpenaiResponsesWireModelId(modelId) {
-  const lower = String(modelId || '').trim().toLowerCase();
+  const lower = rustTrimText(String(modelId || '')).toLowerCase();
   return lower.startsWith('gpt-6')
     || lower.startsWith('gpt-5.6')
     || lower.startsWith('gpt-5.5')
@@ -268,7 +353,7 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
   // Loop form, not regex: trim_end_matches strips the suffix REPEATEDLY
   // (Rust semantics — `…/v1/v1` folds to the official host), and the
   // sonar super-linear guard rejects the equivalent quantified pattern.
-  let normalized = String(baseUrl || '').trim();
+  let normalized = rustTrimText(String(baseUrl || ''));
   while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
   // Round-16b (zhuowp P2): the form side feeds this predicate the RAW
   // endpoint input, which may be the full completion URL
@@ -282,8 +367,10 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
   // identity splits around the same wire. The Rust arm needs no fold: it
   // only ever sees the persistence-normalized stored base_url. The loop
   // mirrors the Rust fold's shape: tail slashes first, then suffix strips
-  // that re-trim the exposed separator each round.
-  while (normalized.toLowerCase().endsWith('/chat/completions')) {
+  // that re-trim the exposed separator each round. Tail-slice lowercase per
+  // iteration (round-38 finding 7: the full-string lowercase per pass was
+  // O(N²); the 17-char tail decides the match, byte-identically).
+  while (normalized.slice(-'/chat/completions'.length).toLowerCase() === '/chat/completions') {
     normalized = normalized.slice(0, -'/chat/completions'.length);
     while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
   }
@@ -302,74 +389,115 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
 }
 
 /**
+ * The official DeepSeek surface a base URL belongs to — the JS mirror of the
+ * Rust `prefs::model::deepseek_official_surface`
+ * (src-tauri/src/platform/prefs/model.rs), the shared normalizer behind
+ * `isOfficialDeepSeekBaseUrl` / `isOfficialDeepSeekBetaBaseUrl`. The
+ * foundation's canonical tables (`DEEPSEEK_CANONICAL_BETA_URLS` vs
+ * `DEEPSEEK_CANONICAL_NON_BETA_URLS`) are mirrored exactly: normalization is
+ * `trim_end_matches('/')` + an ASCII-only case fold — NO whitespace trim, NO
+ * explicit-default-port strip, NO `/beta`+`/v1` suffix fixpoint (the former
+ * app predicate's extra folds were RESCINDED with the round-11 finding 5
+ * foundation alignment — the foundation never treated those spellings as
+ * official; the reopened duplicate-row cells are tracked in #992).
+ * Membership is exactly three spellings per surface, plus their
+ * trailing-slash and ASCII-case variants (the fold runs before the compare):
+ * - non-beta: `https://api.deepseek.com`, `https://api.deepseek.com/v1`
+ * - beta: `https://api.deepseek.com/beta` — a DISTINCT wire surface
+ *   (`beta/chat/completions`, `function.strict` kept), never folded onto
+ *   the origin.
+ * Everything else — `:443` spellings, `/beta/v1`, `/v1/beta`, padded URLs,
+ * query/fragment tails, other paths — is outside the official family, like
+ * the foundation. Residuals disclosed at the Rust gate's doc: the raw key's
+ * default-port omission still folds a bare `:443` (and `:443/beta`) onto
+ * the origin (beta) KEY while the predicate answers false and dispatch
+ * falls to the record's preset arm; `:443/v1`, `/v1/beta`, `/beta/v1` and
+ * `:443/beta/v1` keep path-bearing keys (#992).
+ *
+ * The one JS-only extra is the repeated `/chat/completions` pre-strip below.
+ * It is legitimate here, not drift — Rust's identity/dispatch only ever
+ * probes the persistence-normalized stored `base_url` (suffix already
+ * stripped, `prefs::model::strip_chat_completions_suffix` /
+ * `normalize_provider_metadata`), while this mirror receives the RAW form
+ * input, so it must normalize what Rust never sees (the catalog twin's
+ * comment in model-catalog.js documents the same rationale). The loop keeps
+ * the Rust strip's shape: entry `str::trim` + trailing slashes
+ * (trim_url_tail), then suffix strips that re-trim the exposed separator
+ * each round, each match decided by the ASCII-lowercased 17-char tail slice
+ * only (round-38 finding 7 linearization; byte-identical to a per-pass full
+ * lowercase). The predicate proper runs AFTER the strip and does NOT trim
+ * whitespace — exactly the Rust split (the strip layer trims, the surface
+ * predicate only folds case and trailing slashes).
+ * @param {string|null|undefined} baseUrl Endpoint base URL.
+ * @returns {'non-beta'|'beta'|null} The official surface, or null.
+ */
+function deepseekOfficialSurface(baseUrl) {
+  // JS-only extra vs the Rust predicate — see the JSDoc: a pasted
+  // `…/v1/chat/completions` must fold like its normalized form. The entry
+  // trim is the strip layer's trim_url_tail (str::trim + trailing
+  // slashes), the same first link as the Rust pipeline.
+  let routeProbe = rustTrimText(String(baseUrl || ''));
+  while (routeProbe.endsWith('/')) routeProbe = routeProbe.slice(0, -1);
+  // Loop form, not regex: the sonar super-linear guard rejects the
+  // equivalent quantified pattern. Tail-slice lowercase per iteration
+  // (round-38 finding 7: the full-string lowercase per pass was O(N²); the
+  // 17-char tail decides the match, byte-identically).
+  while (routeProbe.slice(-'/chat/completions'.length).toLowerCase() === '/chat/completions') {
+    routeProbe = routeProbe.slice(0, -'/chat/completions'.length);
+    // The strip exposes a fresh trailing slash (a repeated separator before
+    // the completion path, "/v1//chat/completions") — re-trim before the
+    // next suffix check, like the Rust per-iteration chain.
+    while (routeProbe.endsWith('/')) routeProbe = routeProbe.slice(0, -1);
+  }
+  // The Rust surface predicate itself (round-11 finding 5):
+  // trim_end_matches('/') + ASCII fold ONLY. No whitespace trim — the KEY
+  // chain's rustTrim is a separate concern and stays in normalizeBaseUrlKey;
+  // no `:443` strip; no `/beta`+`/v1` fixpoint (RESCINDED with the
+  // foundation alignment — see the JSDoc).
+  while (routeProbe.endsWith('/')) routeProbe = routeProbe.slice(0, -1);
+  // ASCII-only fold, like Rust to_ascii_lowercase (Unicode toLowerCase
+  // folds the U+212A KELVIN homoglyph and over-folded — the round-7 fix).
+  const normalized = asciiLowercaseText(routeProbe);
+  if (normalized === 'https://api.deepseek.com' || normalized === 'https://api.deepseek.com/v1') {
+    return 'non-beta';
+  }
+  if (normalized === 'https://api.deepseek.com/beta') return 'beta';
+  return null;
+}
+
+/**
  * Official-DeepSeek endpoint check — the JS mirror of the Rust
- * `prefs::model::is_official_deepseek_base_url`. The Rust arm runs
- * lowercase → trailing slashes → `/beta`+`/v1` strips → a single trailing
- * `:443` strip; this mirror runs the SAME order and then one EXTRA fold
- * the Rust counterpart does not have: the repeated `/chat/completions`
- * strip. (Round-6 review: the order claim used to omit the extra fold.
- * Round-7 review: this comment then wrongly listed the `:443` strip as a
- * second Rust-missing fold — the Rust predicate strips `:443` itself;
- * only the completion-suffix strip is JS-only.) It is legitimate
- * here, not drift — Rust's identity/dispatch only ever probes the
- * persistence-normalized stored `base_url` (suffix already stripped,
- * `prefs::model::normalize_provider_metadata`), while this mirror receives
- * the RAW form input, so it must normalize what Rust never sees (the
- * catalog twin's comment in model-catalog.js documents the same rationale).
- * This is the bridge provider selection's FIRST arm: on the official base
- * the provider is pinned to deepseek before any vendor metadata is read
- * and the Responses remap stays suppressed, so the identity fold must
- * converge `vendor = claude` `openai_compatible` records and
- * Deepseek-preset records on the same DeepSeek Chat key instead of growing
+ * `prefs::model::is_official_deepseek_base_url`: the UNION of BOTH official
+ * surfaces (non-beta origin//v1 AND `/beta`). This is the dispatch shape
+ * (`bridge::provider` returns `deepseek` before any vendor metadata is read
+ * and the Responses remap stays suppressed there; prefs
+ * `SavedModel::effective_route` folds every official-host spelling to the
+ * empty Chat key), so the identity fold must converge `vendor = claude`
+ * `openai_compatible` records and Deepseek-preset records — including ones
+ * on the beta surface — on the same DeepSeek Chat key instead of growing
  * two selectable rows for one runtime route.
  * @param {string|null|undefined} baseUrl Endpoint base URL.
- * @returns {boolean} Whether the URL is the official DeepSeek endpoint.
+ * @returns {boolean} Whether the URL is either official DeepSeek surface.
  */
 export function isOfficialDeepSeekBaseUrl(baseUrl) {
-  // Loop form, not regex: trim_end_matches strips the suffix REPEATEDLY
-  // (Rust semantics), and the sonar super-linear guard rejects the
-  // equivalent quantified pattern.
-  // Lowercase FIRST, like the Rust arm (and its OpenAI twin): stripping
-  // `/beta`/`/v1` case-sensitively before folding case left
-  // `https://api.deepseek.com/V1` outside this predicate, so the URL key kept
-  // its path while the route still folded onto one Chat route — two rows for
-  // one runtime route.
-  // REVIEW round-7: ASCII-only fold, like Rust to_ascii_lowercase (Unicode
-  // toLowerCase folds the U+212A homoglyph and over-folded here).
-  let normalized = asciiLowercaseText(String(baseUrl || '').trim());
-  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
-  // Extra vs the Rust arm — JS sees the RAW form input (see the JSDoc):
-  // a pasted `…/v1/chat/completions` must fold like its normalized form.
-  while (normalized.endsWith('/chat/completions')) {
-    normalized = normalized.slice(0, -'/chat/completions'.length);
-    while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
-  }
-  // REVIEW round-7 (review REQUIRED-1): `/beta` and `/v1` strip to a
-  // FIXPOINT, not as two sequential passes — a fixed `/beta`-then-`/v1`
-  // order folded `…/v1/beta` but left `…/beta/v1` standing (the `/v1` loop
-  // stripped first and nothing re-tried `/beta`), so that spelling kept a
-  // distinct identity key while the backend dispatched the same DeepSeek
-  // Chat wire: two rows for one runtime route. Looping until neither
-  // suffix applies folds every composition of the two, in any order.
-  // REVIEW round-8 (review REQUIRED-1 follow-up): the exposed separator is
-  // re-trimmed at the head of EVERY iteration, like the Rust loop
-  // (`trim_end_matches('/')` is the first link of the per-iteration chain) —
-  // a `/beta` or `/v1` strip can EXPOSE a fresh trailing slash
-  // (`/v1//beta` → `/v1/`), and without the in-loop re-trim that spelling
-  // stalled at `…/v1/` in JS while Rust folded it to the origin (7
-  // divergence cells, all doubled-slash compositions; pinned in the picker
-  // test and the grouping harness).
-  for (;;) {
-    const before = normalized;
-    while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
-    while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
-    while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
-    if (normalized.length === before.length) break;
-  }
-  // REVIEW round-2 (option B): same explicit-default-port normalization as
-  // the OpenAI twin — see that arm's comment.
-  if (normalized.endsWith(':443')) normalized = normalized.slice(0, -':443'.length);
-  return normalized === 'https://api.deepseek.com';
+  return deepseekOfficialSurface(baseUrl) !== null;
+}
+
+/**
+ * The `/beta` half of the official DeepSeek family — the JS mirror of the
+ * Rust `prefs::model::is_official_deepseek_beta_base_url`. The foundation
+ * treats `/beta` as a DISTINCT wire (`beta/chat/completions` with
+ * `function.strict` kept, `DEEPSEEK_CANONICAL_BETA_URLS`), so the identity
+ * key must never fold it onto the non-beta origin: the booking key
+ * (normalizeBaseUrlKey) checks this arm BEFORE the origin arm, mirroring
+ * the Rust canonical_url_key arm order, and `/beta` keeps its own
+ * canonical key (two selectable rows for origin vs `/beta`, each riding
+ * the Deepseek Chat route).
+ * @param {string|null|undefined} baseUrl Endpoint base URL.
+ * @returns {boolean} Whether the URL is the official DeepSeek beta surface.
+ */
+export function isOfficialDeepSeekBetaBaseUrl(baseUrl) {
+  return deepseekOfficialSurface(baseUrl) === 'beta';
 }
 
 /**
@@ -401,13 +529,13 @@ export function isOfficialDeepSeekBaseUrl(baseUrl) {
  * @returns {string} Route key ('' = default Chat Completions wire).
  */
 export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl, vendor) {
-  const explicit = asciiLowercaseText((endpointMode || '').trim());
+  const explicit = asciiLowercaseText(rustTrimText(endpointMode || ''));
   if (explicit) {
     // Recognized declarations map to the actual vendor/preset wire.
     // Unknown metadata falls through to the derived compatibility path.
     if (explicit === 'openai_responses') return 'openai_responses';
     if (RECOGNIZED_EXPLICIT_MODES.has(explicit)) {
-      const mapped = asciiLowercaseText((vendor || '').trim());
+      const mapped = asciiLowercaseText(rustTrimText(vendor || ''));
       const recognized = Object.prototype.hasOwnProperty.call(
         VENDOR_ROUTE_BY_PROVIDER_GROUP,
         mapped,
@@ -463,8 +591,8 @@ export function savedModelEffectiveRoute(model) {
   // empty Chat key regardless of a retained claude stamp, an
   // openai_responses preset, or an explicit mode spelling.
   if (isOfficialDeepSeekBaseUrl(record.base_url)) return '';
-  if ((record.endpoint_mode || '').trim()) {
-    const explicit = record.endpoint_mode.trim().toLowerCase();
+  if (rustTrimText(record.endpoint_mode || '')) {
+    const explicit = rustTrimText(record.endpoint_mode).toLowerCase();
     if (RECOGNIZED_EXPLICIT_MODES.has(explicit)) {
       return effectiveRouteKey(explicit, record.preset, record.model, record.base_url, record.vendor);
     }
@@ -491,7 +619,7 @@ export function savedModelEffectiveRoute(model) {
   // Unicode toLowerCase folded a U+212A homoglyph ('ʞimi' → 'kimi') onto a
   // recognized vendor route here while the Rust record fold kept it
   // unrecognized and rode the preset fallback (pinned in the picker test).
-  const mappedVendor = asciiLowercaseText(typeof record.vendor === 'string' ? record.vendor : '').trim();
+  const mappedVendor = asciiLowercaseText(rustTrimText(typeof record.vendor === 'string' ? record.vendor : ''));
   const vendorRoute = Object.prototype.hasOwnProperty.call(
     VENDOR_ROUTE_BY_PROVIDER_GROUP,
     mappedVendor,
@@ -583,33 +711,55 @@ export function draftEffectiveRoute(endpointMode, preset, modelId, baseUrl, vend
  * for these URLs (a URL without a spelled-out port resolves to the scheme
  * default, never 11434).
  *
- * Disclosed drift (round-7/round-8 reviews): on MALFORMED authorities this
- * hand-parser disagrees with the WHATWG url crate. Cells answering TRUE
- * here and false in Rust — `a:b:11434` (port taken from the LAST colon),
- * `11434:11434`, forbidden host code points (`<`, `|`, NUL),
- * `%40`-encoded `@` in the host, IPv6 zones, `host%20`, userinfo spaces,
- * trailing C0 controls — over-block a save the backend would admit. The
- * inverse cells answer FALSE here and true in Rust — the pre-block is
- * missed and the backend refusal surfaces instead: backslash-authority
- * paths (`http:\localhost:11434`, `http://localhost:11434\path`), extra-slash
- * forms (`http:///…`), Unicode-trim-set shapes (`U+0085`/`U+FEFF`), and the
- * bare no-slash scheme forms (`http:localhost:11434`, `http:/…`) —
+ * Disclosed drift (round-7/round-8 reviews; every cell below is pinned by
+ * endpoint_model_picker.test.mjs — round-38 review finding 6d re-derived the
+ * directions against the WHATWG oracle and dropped the misclassified ones):
+ * on MALFORMED authorities this hand-parser disagrees with the WHATWG url
+ * crate. Cells answering TRUE here and false in Rust — `a:b:11434` (the
+ * non-numeric `a:b` host fails the crate's host parse while the LAST-colon
+ * port reads 11434 here), forbidden host code points (`<`, `|`, NUL),
+ * `%40`-encoded `@` in the host, IPv6 zones, `host%20` — over-block a save
+ * the backend would admit. (`11434:11434` is NOT a drift cell: the crate
+ * reads the FIRST colon's port on the numeric host and answers true, the
+ * same as this gate. `userinfo spaces` is NOT an over-block either: the
+ * crate percent-encodes userinfo, `http://user name@localhost:11434` parses
+ * with port 11434 there, and the whitespace guard below answers FALSE — an
+ * inverse cell. Trailing C0 controls agree too: `str::trim` keeps them, the
+ * url crate's WHATWG preprocessing strips them, and the sequential edge
+ * strip below now does the same.) The inverse cells answer FALSE here and
+ * true in Rust — the pre-block is missed and the backend refusal surfaces
+ * instead: backslash-authority paths (`http:\localhost:11434`,
+ * `http://localhost:11434\path`), extra-slash forms (`http:///…`), userinfo
+ * spaces (`http://user name@localhost:11434`), interior U+FEFF in the
+ * authority (`http://loc\ufeffalhost:11434` — the crate's IDNA strips the
+ * ignorable BOM inside domains while the whitespace guard answers false),
+ * and the bare no-slash scheme forms (`http:localhost:11434`, `http:/…`) —
  * WHATWG's special-authority-slashes state admits them where this gate
  * requires `://` followed by a valid scheme (`^[A-Za-z][A-Za-z0-9+.-]*$`;
- * empty/invalid schemes are rejected to match the url crate). Both
- * directions are guard-level UX only for valid endpoints; on malformed
- * inputs the `O:` channel can also differ in `pairConflict`/`keySet`
- * judgments, and the family is registered in #992.
+ * empty/invalid schemes are rejected to match the url crate). The TRIM-SET
+ * cells used to sit in this inverse family (`U+0085`/`U+FEFF` edges), but
+ * the sequential edge strip below now mirrors `base_url.trim()` + the
+ * crate's preprocessing exactly, so edge NEL and edge BOM spellings agree
+ * with Rust on both sides. Both directions are guard-level UX only for
+ * valid endpoints; on malformed inputs the `O:` channel can also differ in
+ * `pairConflict`/`keySet` judgments, and the family is registered in #992.
  * @param {string|null|undefined} baseUrl Endpoint base URL.
  * @returns {boolean} Whether the URL points at an Ollama endpoint.
  */
 export function isOllamaEndpoint(baseUrl) {
-  // WHATWG input preprocessing, like the url crate: ASCII tab / LF / CR are
-  // removed from the whole input BEFORE parsing (`http://localhost:\t11434`
-  // parses with port 11434 in Rust, so the JS gate must admit it too — it
-  // used to answer false and under-block while the route folded the URL),
-  // and leading/trailing C0-control-or-space are trimmed.
-  const text = String(baseUrl || '').replaceAll(/[\t\n\r]/g, '').trim();
+  // Rust: Url::parse(base_url.trim()) — the caller's `str::trim` strips the
+  // Unicode White_Space edges FIRST (U+0085 in, U+FEFF out — rustTrimText),
+  // then the url crate's WHATWG preprocessing removes ASCII tab / LF / CR
+  // from the whole input (`http://localhost:\t11434` parses with port 11434
+  // in Rust, so the JS gate must admit it too) and trims the remaining
+  // leading/trailing C0-control-or-space edges (U+0000..U+0020). The three
+  // strips run SEQUENTIALLY in that order: a NUL-then-NEL edge must stop
+  // after the NUL in both layers (Rust's str::trim does not cross it, the
+  // C0 strip does not cross the NEL), so a union-set strip would answer
+  // true where Rust fails to parse.
+  let text = rustTrimText(String(baseUrl || ''));
+  text = text.replaceAll(/[\t\n\r]/g, '');
+  text = stripEdgeChars(text, WHATWG_C0_OR_SPACE_EDGE);
   const schemeEnd = text.indexOf('://');
   if (schemeEnd === -1) return false;
   const scheme = text.slice(0, schemeEnd);
@@ -678,8 +828,8 @@ export function ollamaCanonicalName(name) {
  * the bare endpoint remain the disclosed path-blindness residual).
  */
 export function ollamaModelKey(modelId, baseUrl, route) {
-  const id = ollamaCanonicalName((modelId || '').trim());
-  const routeKey = (route || '').trim().toLowerCase();
+  const id = ollamaCanonicalName(rustTrimText(modelId || ''));
+  const routeKey = rustTrimText(route || '').toLowerCase();
   return `O:${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
 }
 
@@ -700,7 +850,7 @@ export function ollamaModelKey(modelId, baseUrl, route) {
  *   case.
  */
 export function foldLatestForPreset(modelId, preset) {
-  const raw = (modelId || '').trim();
+  const raw = rustTrimText(modelId || '');
   if (preset !== 'local_vllm') return raw;
   const id = raw.toLowerCase();
   if (id.endsWith(':latest')) {
@@ -711,7 +861,7 @@ export function foldLatestForPreset(modelId, preset) {
 
 export function modelDuplicationKey(modelId, baseUrl, route, preset) {
   const id = foldLatestForPreset(modelId, preset);
-  const routeKey = (route || '').trim().toLowerCase();
+  const routeKey = rustTrimText(route || '').toLowerCase();
   return `${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
 }
 
@@ -729,8 +879,8 @@ export function exactModelKey(modelId, baseUrl, route) {
   // the byte-identical string as a saved local Foo's tagged canonical key
   // (zhuowp: the same witness with `L:mixer`). Both channels are
   // unreachable from raw id bytes.
-  const id = (modelId || '').trim();
-  const routeKey = (route || '').trim().toLowerCase();
+  const id = rustTrimText(modelId || '');
+  const routeKey = rustTrimText(route || '').toLowerCase();
   return `E:${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
 }
 
@@ -815,7 +965,7 @@ export function identityPair(modelId, baseUrl, route, preset) {
     ollama: isOllamaEndpoint(baseUrl),
     ollamaKey: ollamaModelKey(modelId, baseUrl, route),
     url: normalizeBaseUrlKey(baseUrl),
-    route: (route || '').trim().toLowerCase(),
+    route: rustTrimText(route || '').toLowerCase(),
   };
 }
 
