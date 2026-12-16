@@ -545,6 +545,9 @@ function runBatch(mode) {
         if (payload.model === 'beta') throw new Error('beta refusal R1');
         if (payload.model === 'gamma') throw new Error('gamma refusal R2');
       }
+      if (mode === 'failNull' && payload.model === 'beta') {
+        throw null; // a bridge rejection carrying no error object at all
+      }
       return { refresh: 'deferred' };
     },
     buildEndpointModelPayload: (row) => ({ id: row.id, model: row.model, base_url: row.base_url, preset: row.preset }),
@@ -564,7 +567,7 @@ function runBatch(mode) {
   const loopFn = new Function(BATCH_LOOP_PARAMS.join(','), 'return (async () => {\\n' + ${JSON.stringify(slice)} + '\\n})();');
   return loopFn(...BATCH_LOOP_PARAMS.map((name) => args[name])).then(() => calls);
 }
-this.result = { partial: runBatch('failBeta'), dual: runBatch('failBetaAndGamma'), allOk: runBatch('allOk') };
+this.result = { partial: runBatch('failBeta'), dual: runBatch('failBetaAndGamma'), nullRejection: runBatch('failNull'), allOk: runBatch('allOk') };
 `);
   const partial = await result.partial;
   const dual = await result.dual;
@@ -592,6 +595,18 @@ this.result = { partial: runBatch('failBeta'), dual: runBatch('failBetaAndGamma'
     'EVERY distinct refusal reason must be surfaced (overwriting per row kept only the last)',
   );
   assert.equal(dual.pickerCloses, 0, 'the picker stays open with two refusals too');
+  // Round-6 review: the null-safe reason map must degrade a rejection
+  // carrying null (no message to read) to the String form instead of
+  // throwing inside the formatting — a `String(e.message)` revert throws
+  // here and loses both the refusal reasons and the landed count.
+  const nullRejection = await result.nullRejection;
+  assert.deepEqual([...nullRejection.saves], ['alpha', 'beta', 'gamma'], 'a null rejection must not abort the batch either');
+  assert.equal(
+    nullRejection.addResults[0].text,
+    'partial-2:null',
+    'a null rejection degrades to its String form; the landed count still surfaces',
+  );
+  assert.equal(nullRejection.pickerCloses, 0, 'the picker stays open on the null-rejection path');
   assert.equal(allOk.saves.length, 3, 'positive control: every row saves when none refuses');
   assert.equal(allOk.addResults[0].text, 'all-3', 'positive control: the full count is reported');
   assert.equal(allOk.pickerCloses, 1, 'positive control: the picker closes on full success');

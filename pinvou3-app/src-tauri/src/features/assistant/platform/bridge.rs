@@ -12611,9 +12611,13 @@ mod tests {
             "https://api.deepseek.com:443",
             // Round-4: the lowercase-first reorder (round-3 fixwave) widened
             // the frozen-false/live-true drift beyond the bare :443 — every
-            // spelling the live predicate folds but the pre-#622 snapshot
-            // answered false for is enumerated here so the parity contract
-            // ("turns any drift into a conscious decision") covers them.
+            // drift cell this loop's URL list exercises is enumerated here so
+            // the parity contract ("turns any drift into a conscious
+            // decision") covers them. Scope, stated honestly (review
+            // round-5): spellings OUTSIDE this list drift the same way
+            // (`…/V1/`, `:443/V1`) but stay unpinned — the equality assert
+            // below still forces any newly listed drift to join DRIFTED
+            // consciously instead of silently passing.
             "https://api.deepseek.com/V1",
             "https://api.deepseek.com/BETA",
             "https://api.deepseek.com:443/v1",
