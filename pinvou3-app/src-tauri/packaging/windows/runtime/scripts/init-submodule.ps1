@@ -164,6 +164,13 @@ if ($CacheKeyOnly) {
 
 $resolverLock = Enter-RuntimeResolverLock
 try {
+  # Validate the lock identity BEFORE any submodule mutation: checkout/update
+  # moves the working tree, so a lock that disagrees with the gitlink or names
+  # a non-GitHub source must fail before Update-RuntimeSubmoduleWithoutLfsSmudge
+  # runs, not after it (the sync loop re-runs the same gate before fetching).
+  $runtimeLock = Get-Content -LiteralPath $runtimeLockPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $null = Assert-RuntimeReleaseLockIdentity -Lock $runtimeLock -Commit $expectedCommit
+
   $currentCommit = Get-CurrentRuntimeCommit
   if ($currentCommit -ne $expectedCommit) {
     Update-RuntimeSubmoduleWithoutLfsSmudge
@@ -177,7 +184,6 @@ try {
     Write-Host "Reused private Windows runtime submodule checkout: $expectedCommit"
   }
 
-  $runtimeLock = Get-Content -LiteralPath $runtimeLockPath -Raw -Encoding UTF8 | ConvertFrom-Json
   Sync-RuntimeReleaseAssets -RuntimeRoot $runtimeRoot -CacheRoot $releaseCacheRoot `
     -Lock $runtimeLock -Commit $expectedCommit -OnnxOnly:$OnnxOnly -ForceDownload:$ForceDownload
 

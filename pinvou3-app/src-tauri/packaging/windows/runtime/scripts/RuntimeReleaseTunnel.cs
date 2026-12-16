@@ -111,8 +111,11 @@ namespace Pinvou.RuntimeRelease
                 .Append((userAgent ?? "pinvou-windows-runtime/1").Replace("\r", "").Replace("\n", ""))
                 .Append("\r\n");
             // The locked byte count closes the read: Body.Copy requires
-            // exactly the locked bytes, so a server that closes early or sends
-            // extra bytes fails the transfer like it does on HttpClient.
+            // exactly the locked bytes, so a server that closes early fails
+            // the transfer like it does on HttpClient (an over-sending server
+            // is caught while the lock is still open; trailing bytes after it
+            // is satisfied are ignored so a keep-alive endpoint cannot park
+            // the copy on the probe).
             builder.Append("Connection: close\r\n");
             builder.Append("\r\n");
             // Round-9 review P2: Connect's cancellation registration has ended
@@ -193,6 +196,16 @@ namespace Pinvou.RuntimeRelease
                     }
                 }
             }
+            // The tunnel reads the body raw after the head: it cannot dechunk.
+            // A chunked response would otherwise be copied verbatim (chunk
+            // size lines corrupting the locked bytes) or, when the lock
+            // happens to be satisfied, mis-framed; fail closed instead of
+            // silently corrupting the transfer. Only the identity encoding
+            // (no framing change) is decodable by this transport.
+            string transferEncoding;
+            if (Headers.TryGetValue("Transfer-Encoding", out transferEncoding) &&
+                !transferEncoding.Equals("identity", StringComparison.OrdinalIgnoreCase))
+                throw new IOException("The Release response uses Transfer-Encoding (" + transferEncoding + "), which the manual tunnel cannot decode; the endpoint must return a plain Content-Length response.");
             ContentLength = parsedLength;
             return ParseStatusCode(head);
         }
@@ -221,7 +234,13 @@ namespace Pinvou.RuntimeRelease
                                                   string proxyUser, string proxySecret)
         {
             StringBuilder builder = new StringBuilder();
-            string authority = targetHost + ":" + targetPort.ToString(CultureInfo.InvariantCulture);
+            // Callers hand over the DnsSafeHost form (brackets stripped) so the
+            // TCP connect and the SNI name above stay valid for IPv6 literals;
+            // the CONNECT authority-form and the inner GET's Host header still
+            // require brackets for an IPv6 literal, so restore them here.
+            string host = targetHost.Trim('[', ']');
+            string authority = (host.IndexOf(':') >= 0 ? "[" + host + "]" : host)
+                + ":" + targetPort.ToString(CultureInfo.InvariantCulture);
             builder.Append("CONNECT ").Append(authority).Append(" HTTP/1.1\r\n");
             builder.Append("Host: ").Append(authority).Append("\r\n");
             if (!string.IsNullOrEmpty(proxyUser))
@@ -247,22 +266,37 @@ namespace Pinvou.RuntimeRelease
 
         // Reads one byte at a time up to the terminator: SslStream buffers the
         // record internally, so this stays off the socket while the head is
-        // bounded by the cap.
+        // bounded by the cap. Reading ahead in chunks would pull body bytes
+        // out of the SslStream with no way to push them back (BodyStream is
+        // this same stream), so the read pattern must stay byte-wise. The
+        // previous version also rebuilt and re-scanned the whole head string
+        // for every byte (builder.ToString() + EndsWith per byte: quadratic
+        // churn, ~4 GiB of cumulative copies for a 64 KiB head); a fixed
+        // buffer plus a rolling terminator match keeps the identical bound
+        // and read pattern at linear cost, and the string is built once.
         private static string ReadHead(Stream stream, CancellationToken cancellation)
         {
-            StringBuilder builder = new StringBuilder();
+            byte[] bytes = new byte[HeadLimitBytes];
+            int length = 0;
+            int matched = 0; // Trailing bytes of "\r\n\r\n" matched so far.
             while (true)
             {
                 cancellation.ThrowIfCancellationRequested();
+                if (length >= HeadLimitBytes)
+                    throw new IOException("The Release response head exceeds the " + HeadLimitBytes.ToString(CultureInfo.InvariantCulture) + "-byte bound.");
                 int value = stream.ReadByte();
                 if (value < 0)
                     throw new IOException("The Release endpoint closed the connection before the response head completed.");
-                builder.Append((char)value);
-                string head = builder.ToString();
-                if (head.Length > HeadLimitBytes)
-                    throw new IOException("The Release response head exceeds the " + HeadLimitBytes.ToString(CultureInfo.InvariantCulture) + "-byte bound.");
-                if (head.EndsWith("\r\n\r\n", StringComparison.Ordinal))
-                    return head;
+                bytes[length++] = (byte)value;
+                int expected = (matched == 0 || matched == 2) ? 13 : 10;
+                matched = (value == expected) ? matched + 1 : (value == 13 ? 1 : 0);
+                if (matched == 4)
+                {
+                    char[] chars = new char[length];
+                    for (int index = 0; index < length; index++)
+                        chars[index] = (char)bytes[index];
+                    return new string(chars);
+                }
             }
         }
 

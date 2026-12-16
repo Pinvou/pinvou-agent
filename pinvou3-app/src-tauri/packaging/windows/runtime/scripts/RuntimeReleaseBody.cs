@@ -22,7 +22,15 @@ namespace Pinvou.RuntimeRelease
             {
                 byte[] buffer = new byte[81920];
                 long total = 0;
-                while (true)
+                // The extra-byte probe runs only while the lock is still open:
+                // once every locked byte has arrived the transfer is complete,
+                // and probing would park the final one-byte read until the
+                // deadline on a server that ignores "Connection: close" and
+                // keeps the connection open. Mid-transfer overruns are still
+                // detected because the per-read limit below keeps the +1 while
+                // bytes remain, so an over-sending server fails the lock like
+                // a truncated one does.
+                while (total < expectedBytes)
                 {
                     cancellation.ThrowIfCancellationRequested();
                     // Probe one extra byte, but never write beyond the lock.

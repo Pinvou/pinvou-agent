@@ -35,7 +35,7 @@ function Get-RuntimeReleaseProxy {
   # @() guarantees a non-null empty collection: the builder emits nothing
   # for an absent/empty/all-ignored NO_PROXY, and the bare pipeline
   # expression collapses that to $null, which WebProxy.BypassList rejects
-  # on the shipped Framework host (round-9 review P2 — a valid
+  # on the shipped Framework host (round-9 review P2 -- a valid
   # HTTPS_PROXY-only configuration must not throw before any download).
   $bypass = @(Get-RuntimeReleaseBypassPatterns -Environment $Environment)
   $proxy.BypassList = [string[]]$bypass
@@ -45,7 +45,7 @@ function Get-RuntimeReleaseProxy {
 function Get-RuntimeReleaseBypassPatterns {
   # The NO_PROXY bypass patterns, evaluated INDEPENDENTLY of HTTPS_PROXY
   # (round-9 review P2): an operator who configured only NO_PROXY still
-  # asked those hosts to connect directly — a matching hop must bypass the
+  # asked those hosts to connect directly -- a matching hop must bypass the
   # Windows default proxy even when no explicit proxy override exists,
   # while an unmatched hop keeps the system default.
   param([System.Collections.IDictionary]$Environment = [Environment]::GetEnvironmentVariables())
@@ -101,7 +101,7 @@ function Test-RuntimeReleaseProxyBypass {
   # authority "<scheme>://<host>[:<port>]" (port omitted on the scheme
   # default) is matched against the NO_PROXY bypass patterns (built by
   # Get-RuntimeReleaseBypassPatterns). A matched pattern (or the '*'
-  # catch-all) means the target connects directly and never sees a proxy —
+  # catch-all) means the target connects directly and never sees a proxy --
   # configured or system default.
   param([string[]]$Patterns, [Uri]$Uri)
   $authority = '{0}://{1}' -f $Uri.Scheme, $Uri.Host
@@ -117,7 +117,7 @@ function New-RuntimeReleaseHttpClient {
   # The proxy is resolved once per download and handed in, so the redirect
   # loop can re-evaluate the bypass list per hop. Three modes (round-9
   # review P2): -Proxy set rides the explicit WebProxy; -Direct marks an
-  # explicit NO_PROXY bypass and must turn UseProxy OFF — Proxy=$null alone
+  # explicit NO_PROXY bypass and must turn UseProxy OFF -- Proxy=$null alone
   # leaves the handler's default UseProxy=$true, which hands the hop to the
   # process/system default proxy (the old explicit WebProxy carried its own
   # bypass decision; a null proxy does not); with no environment override at
@@ -258,8 +258,12 @@ function Connect-RuntimeReleaseTunnel {
     $Target.Port
   }
   return [Pinvou.RuntimeRelease.Tunnel]::Connect(
-    [string]$Proxy.Address.Host, [int]$Proxy.Address.Port,
-    [string]$Target.Host, [int]$targetPort,
+    # DnsSafeHost strips the brackets an IPv6 literal carries in a Uri; the
+    # TcpClient connect and the SNI name need the bare host, while the CONNECT
+    # authority and the inner GET's Host header re-bracket/spec-keep it inside
+    # the tunnel.
+    [string]$Proxy.Address.DnsSafeHost, [int]$Proxy.Address.Port,
+    [string]$Target.DnsSafeHost, [int]$targetPort,
     $userName, $secret, $Cancellation,
     $ProxyCertificateValidation, $TargetCertificateValidation)
 }
@@ -304,6 +308,26 @@ function Move-RuntimeReleaseFile {
   }
 }
 
+function Assert-RuntimeReleaseLockIdentity {
+  # Shared lock identity gate: the init entry point runs it BEFORE any
+  # submodule checkout/update mutation, and the sync loop re-runs it before
+  # any network request, so a lock that disagrees with the gitlink or names a
+  # non-GitHub source fails before either side mutates or fetches anything.
+  param($Lock, [string]$Commit)
+  if ($Commit -cnotmatch '^[a-f0-9]{40}$' -or [string]$Lock.source.commit -cne $Commit -or
+      [string]$Lock.source.url -cnotmatch '^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\.git$') {
+    throw 'Runtime Release must be bound to the locked GitHub repository and gitlink.'
+  }
+  # Capture the repository slug immediately: the manifest gate below runs
+  # another -cnotmatch whose (group-less) match would overwrite $Matches.
+  $repository = $Matches[1]
+  if ([string]$Lock.manifest.path -cne 'windows-runtime.manifest.json' -or
+      [string]$Lock.manifest.sha256 -cnotmatch '^[a-f0-9]{64}$') {
+    throw 'Invalid locked Windows runtime manifest identity.'
+  }
+  return $repository
+}
+
 function Sync-RuntimeReleaseAssets {
   param(
     [string]$RuntimeRoot, [string]$CacheRoot, $Lock, [string]$Commit,
@@ -313,15 +337,7 @@ function Sync-RuntimeReleaseAssets {
     # re-verified before it enters the cache or the payload tree.
     [scriptblock]$Download = { param($Uri, $Destination, $ExpectedBytes) Write-RuntimeReleaseDownload -Uri $Uri -Destination $Destination -ExpectedBytes $ExpectedBytes }
   )
-  if ($Commit -cnotmatch '^[a-f0-9]{40}$' -or [string]$Lock.source.commit -cne $Commit -or
-      [string]$Lock.source.url -cnotmatch '^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\.git$') {
-    throw 'Runtime Release must be bound to the locked GitHub repository and gitlink.'
-  }
-  $repository = $Matches[1]
-  if ([string]$Lock.manifest.path -cne 'windows-runtime.manifest.json' -or
-      [string]$Lock.manifest.sha256 -cnotmatch '^[a-f0-9]{64}$') {
-    throw 'Invalid locked Windows runtime manifest identity.'
-  }
+  $repository = Assert-RuntimeReleaseLockIdentity -Lock $Lock -Commit $Commit
   $manifestPath = Get-RuntimeReleaseChildPath -Root $RuntimeRoot -Relative 'windows-runtime.manifest.json'
   if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf) -or
       (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne [string]$Lock.manifest.sha256) {
@@ -382,7 +398,15 @@ function Sync-RuntimeReleaseAssets {
         if (-not (Test-RuntimeReleaseFile -Path $temporary -Entry $entry)) {
           throw "Pinned runtime Release asset size/SHA256 mismatch: $name"
         }
-        Move-RuntimeReleaseFile -Temporary $temporary -Destination $cached
+        try {
+          Move-RuntimeReleaseFile -Temporary $temporary -Destination $cached
+        } catch {
+          # Name the asset here too: the cache move can fail on its own
+          # (scanner lock on the cached file, cache drift) and a bare
+          # IOException cannot be attributed across the multi-GB assets this
+          # loop may fetch.
+          throw "Caching pinned runtime Release asset '$name' failed: $($_.Exception.Message)"
+        }
       } finally {
         # A temp held by a scanner must not replace the in-flight failure with
         # a cleanup error (same policy as resolve-runtime's cleanup paths).
