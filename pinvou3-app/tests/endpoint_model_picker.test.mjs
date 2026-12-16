@@ -274,6 +274,45 @@ test('isOfficialOpenaiBaseUrl folds the completion-URL suffix (round-16b zhuowp 
     'the fold never turns a foreign host official',
   );
 });
+test('identity fold trims whitespace exposed by each suffix strip (round-51 982 P2)', () => {
+  // A wrapped paste can leave whitespace BETWEEN repeated completion
+  // suffixes ("… /chat/completions /chat/completions"). The Rust identity
+  // loop re-runs its trim after every strip, so exposed whitespace never
+  // survives into the key; the JS mirrors must fold the same input to the
+  // same identity or the form key and the saved-record key split.
+  assert.equal(
+    normalizeBaseUrlKey('https://api.deepseek.com/v1/chat/completions /chat/completions'),
+    normalizeBaseUrlKey('https://api.deepseek.com/v1'),
+    'the key chain folds the wrapped paste to the bare /v1 identity',
+  );
+  assert.equal(
+    isOfficialOpenaiBaseUrl('https://api.openai.com/v1/chat/completions /chat/completions'),
+    true,
+    'the official fold rides the same per-iteration whitespace trim',
+  );
+  assert.equal(
+    isOfficialDeepSeekBaseUrl('https://api.deepseek.com/v1/chat/completions /chat/completions'),
+    true,
+    'the deepseek surface fold rides the same per-iteration whitespace trim',
+  );
+  assert.equal(
+    isOfficialDeepSeekBetaBaseUrl('https://api.deepseek.com/beta/chat/completions /chat/completions'),
+    true,
+    'the beta surface fold rides the same per-iteration whitespace trim',
+  );
+  // Documented set boundaries: the mirrors must use the Rust whitespace set
+  // (RUST_TRIM_EDGE), not ECMAScript \s — the two sets differ both ways.
+  assert.equal(
+    normalizeBaseUrlKey('https://api.deepseek.com/v1/chat/completions\u{85}/chat/completions'),
+    normalizeBaseUrlKey('https://api.deepseek.com/v1'),
+    'NEL (U+0085) is Rust whitespace: the fold trims it per iteration',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('https://api.deepseek.com/v1/chat/completions\u{FEFF}/chat/completions'),
+    'https://api.deepseek.com/v1/chat/completions\u{FEFF}',
+    'the BOM (U+FEFF) is not Rust whitespace: the fold must NOT trim it',
+  );
+});
 test('isOfficialDeepSeekBaseUrl mirrors the moved Rust predicate', () => {
   // Non-beta surface: origin + /v1 (the deepseek_official_surface union —
   // the dispatch/provider shape, bridge.rs provider() first arm).

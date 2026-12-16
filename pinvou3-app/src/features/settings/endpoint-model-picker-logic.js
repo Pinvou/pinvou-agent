@@ -96,6 +96,16 @@ const stripEdgeChars = (value, edge) => {
   return text.slice(start, end);
 };
 const rustTrimText = (value) => stripEdgeChars(value, RUST_TRIM_EDGE);
+// Tail-only half of the Rust trim (str::trim_end): the same RUST_TRIM_EDGE
+// set, applied after each suffix strip — NOT ECMAScript \s, whose set
+// differs both ways (U+0085 NEL is Rust whitespace but outside \s; the BOM
+// U+FEFF is \s but not Rust whitespace).
+const rustTrimEndText = (value) => {
+  const text = String(value ?? '');
+  let end = text.length;
+  while (end > 0 && RUST_TRIM_EDGE.includes(text.charAt(end - 1))) end -= 1;
+  return text.slice(0, end);
+};
 
 // The canonical coding-plan endpoints `identify_coding_plan_endpoint`
 // (src-tauri/src/platform/prefs/model.rs) rewrites a recognized base_url to
@@ -148,8 +158,11 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
   while (text.slice(-COMPLETIONS_SUFFIX.length).toLowerCase() === COMPLETIONS_SUFFIX) {
     text = text.slice(0, -COMPLETIONS_SUFFIX.length);
     // The strip exposes a fresh trailing slash (a repeated separator before
-    // the completion path, "/v1//chat/completions") — re-trim before the
-    // next suffix check so the key matches the canonical listed identity.
+    // the completion path, "/v1//chat/completions") and can expose trailing
+    // whitespace of the original (wrapped paste) — mirror the Rust
+    // per-iteration trim(): whitespace first, then the exposed slashes, so
+    // the key matches the canonical listed identity.
+    text = rustTrimEndText(text);
     while (text.endsWith('/')) text = text.slice(0, -1);
   }
   // Mirror the Rust persistence migration (migrated_minimax_base_url,
@@ -372,6 +385,9 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
   // O(N²); the 17-char tail decides the match, byte-identically).
   while (normalized.slice(-'/chat/completions'.length).toLowerCase() === '/chat/completions') {
     normalized = normalized.slice(0, -'/chat/completions'.length);
+    // Rust per-iteration trim(): exposed whitespace before the slash run
+    // (wrapped paste) is trimmed first, then the slashes.
+    normalized = rustTrimEndText(normalized);
     while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
   }
   // REVIEW round-7: ASCII-only fold, like Rust to_ascii_lowercase (Unicode
@@ -445,8 +461,11 @@ function deepseekOfficialSurface(baseUrl) {
   while (routeProbe.slice(-'/chat/completions'.length).toLowerCase() === '/chat/completions') {
     routeProbe = routeProbe.slice(0, -'/chat/completions'.length);
     // The strip exposes a fresh trailing slash (a repeated separator before
-    // the completion path, "/v1//chat/completions") — re-trim before the
-    // next suffix check, like the Rust per-iteration chain.
+    // the completion path, "/v1//chat/completions") and can expose trailing
+    // whitespace of the original (wrapped paste) — re-trim both before the
+    // next suffix check, like the Rust per-iteration chain (whitespace
+    // first, then the slashes).
+    routeProbe = rustTrimEndText(routeProbe);
     while (routeProbe.endsWith('/')) routeProbe = routeProbe.slice(0, -1);
   }
   // The Rust surface predicate itself (round-11 finding 5):
