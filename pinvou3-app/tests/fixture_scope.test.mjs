@@ -459,6 +459,10 @@ test('durable receipts contain the lifecycle state without callbacks or environm
 
 test('a retained owned directory is filed as retained, not released', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-ledger-test-'));
+  // The deliberately retained payload is test-owned: the assertions must
+  // observe it on disk, and this finally retires it afterwards so each run
+  // does not leave another directory behind (review P3).
+  let payload = null;
   try {
     const scope = new FixtureScope({ ledger: directory });
     // A sentinel read that stays transient keeps the directory on disk by
@@ -466,13 +470,16 @@ test('a retained owned directory is filed as retained, not released', async () =
     // (review P2).
     const owned = ownedDirectory('kept', { readFile: () => { const error = new Error('controlled transient'); error.code = 'EBUSY'; throw error; } });
     const release = scope.register({ kind: 'probe', id: 'kept', close() {}, remove: owned.remove });
-    const payload = owned.path;
+    payload = owned.path;
     assert.equal(fs.existsSync(payload), true);
     await release();
     const receipt = JSON.parse(fs.readFileSync(path.join(directory, 'kept.json')));
     assert.equal(receipt.state, 'retained');
     assert.equal(fs.existsSync(payload), true, 'the unverified directory must stay in place');
-  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  } finally {
+    if (payload) fs.rmSync(payload, { recursive: true, force: true });
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('a receipt write failure after a confirmed shutdown does not skip safe removal', async () => {
