@@ -39,12 +39,13 @@ vm.runInContext(
   `this.alwaysThinkingSpecForModel = alwaysThinkingSpecForModel;\n` +
   `this.localReasoningTiers = localReasoningTiers;\n` +
   `this.reasoningEffortDisplayForTiers = reasoningEffortDisplayForTiers;\n` +
+  `this.reasoningProviderForModel = reasoningProviderForModel;\n` +
   `this.catalogImageCapableForModel = catalogImageCapableForModel;\n`,
   ctx,
   { filename: srcPath },
 );
 
-const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers } = ctx;
+const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers, reasoningProviderForModel } = ctx;
 
 // i18n 测试替身:复刻实际字典里会用到的字段
 const t = {
@@ -1764,4 +1765,33 @@ test('OpenAI Responses wire 谓词的前缀集跨语言一致（bridge.rs ↔ mo
 });
 
 console.log(`\nmodel_catalog_grouping: ${pass} passed, ${fail} failed`);
+// Round-3 review REQUIRED-1 receipt: isOfficialDeepseekBaseUrl (the twin
+// reasoningProviderForModel consumes) must fold the same spellings the
+// backend predicate folds — lowercase-first plus the :443 strip — or the
+// GUI reasoning-tier surface splits from backend dispatch for :443 //
+// V1 // BETA spellings of the official host (an openai_compatible record
+// would show no deepseek tiers while dispatch rides the official wire).
+test('reasoningProviderForModel folds official deepseek spellings like the backend', () => {
+  for (const url of [
+    'https://api.deepseek.com',
+    'https://api.deepseek.com:443',
+    'https://api.deepseek.com/V1',
+    'https://api.deepseek.com/BETA',
+    'https://api.deepseek.com:443/beta',
+    'https://api.deepseek.com/v1/chat/completions',
+    'https://api.deepseek.com:443/v1/chat/completions',
+  ]) {
+    assert.equal(
+      reasoningProviderForModel({ base_url: url, preset: 'openai_compatible' }),
+      'deepseek',
+      `${url} must expose deepseek reasoning tiers (backend dispatch agrees)`,
+    );
+  }
+  assert.equal(
+    reasoningProviderForModel({ base_url: 'https://api.deepseek.com:8443', preset: 'openai_compatible' }),
+    null,
+    'a non-default port stays off the official arm in both layers',
+  );
+});
+
 if (fail > 0) process.exit(1);

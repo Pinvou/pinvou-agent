@@ -11144,6 +11144,11 @@ mod tests {
         /// `value` — another process committing a newer secret for the same
         /// reference while THIS process's cache keeps answering its own
         /// write.
+        // Every caller sits in a #[cfg(unix)] test (the commit-failure
+        // staging needs a read-only data dir); without this gate the helper
+        // is dead code on the Windows all-targets leg and would fail the
+        // planned [lints] deny gate.
+        #[cfg(unix)]
         fn arm_peer_commit_after_set(&self, reference: &CredentialReference, value: &str) {
             *self
                 .peer_after_set
