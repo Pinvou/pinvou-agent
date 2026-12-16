@@ -59,7 +59,7 @@ export function factSourceLabelKey(source) {
   return null;
 }
 
-const normalizeBaseUrlKey = baseUrl => {
+const normalizeBaseUrlKeyRaw = baseUrl => {
   // while + endsWith instead of a /\/+$/ regex: sonarjs/super-linear-regex
   // flags the trailing-slash strip and the loop is just as clear. The
   // scheme+authority lowercases at the end of this function (hosts are
@@ -133,6 +133,37 @@ const normalizeBaseUrlKey = baseUrl => {
     hostPort = hostPort.slice(0, hostLength);
   }
   return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;
+};
+
+/**
+ * Identity endpoint key — mirrors the Rust `canonical_url_key`: the raw
+ * canonical line above is path-preserving (a path segment may be a tenant
+ * id), but the two OFFICIAL endpoints are already folded by their route
+ * predicates (`isOfficialOpenaiBaseUrl` / `isOfficialDeepSeekBaseUrl` treat
+ * the bare host, `/v1` and `/beta` as one endpoint, and the effective route
+ * folds all three to one wire). Keeping the path in the identity key let
+ * those spellings persist as separate rows that all ride one runtime route,
+ * so official hosts collapse to their canonical origin here too.
+ *
+ * The fold decision probes the form the route predicates actually see — the
+ * raw input (these JS predicates strip the completion suffix themselves),
+ * NOT the port-stripped canonical key. Probing the key merged spellings the
+ * route predicates did not treat as one endpoint (REVIEW fixwave
+ * REQUIRED); the predicates themselves normalize the explicit default port
+ * since the round-2 fixwave (option B: identity must follow the route
+ * OUTCOME — the transport already folds `:443` into the default port, and a
+ * pure-URL key cannot match a record-class-dependent route unless the route
+ * stops depending on the port spelling). Post-fix boundaries: origin,
+ * `:443`, `/v1`, `/beta` and their `:443`+path combinations ALL fold to the
+ * canonical origin for both official hosts — in BOTH layers; a non-default
+ * port (`:8443`) keeps its distinct key.
+ */
+const normalizeBaseUrlKey = baseUrl => {
+  const key = normalizeBaseUrlKeyRaw(baseUrl);
+  const routeProbe = String(baseUrl || '').trim();
+  if (isOfficialOpenaiBaseUrl(routeProbe)) return 'https://api.openai.com';
+  if (isOfficialDeepSeekBaseUrl(routeProbe)) return 'https://api.deepseek.com';
+  return key;
 };
 
 /**
@@ -240,15 +271,21 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
   }
   normalized = normalized.toLowerCase();
   while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -3);
+  // REVIEW round-2 (option B): fold the explicit default port where the
+  // transport already does — `https://api.openai.com:443` IS
+  // `https://api.openai.com` on the wire, so the route must not depend on
+  // the port spelling (the identity key follows the route outcome; see the
+  // Rust arm for the near-miss guards). A non-default port (`:8443`) stays
+  // distinct.
+  if (normalized.endsWith(':443')) normalized = normalized.slice(0, -':443'.length);
   return normalized === 'https://api.openai.com';
 }
 
 /**
  * Official-DeepSeek endpoint check — the JS mirror of the Rust
- * `prefs::model::is_official_deepseek_base_url` (verbatim normalization
- * order: trailing slashes, then the case-sensitive `/beta` and `/v1`
- * strips, then lowercase). This is the bridge provider selection's FIRST
- * arm: on the official base the provider is pinned to deepseek before any
+ * `prefs::model::is_official_deepseek_base_url` (same normalization order:
+ * lowercase, trailing slashes, then the `/beta` and `/v1` strips). This is
+ * the bridge provider selection's FIRST arm: on the official base the provider is pinned to deepseek before any
  * vendor metadata is read and the Responses remap stays suppressed, so
  * the identity fold must converge `vendor = claude`
  * `openai_compatible` records and Deepseek-preset records on the same
@@ -261,15 +298,23 @@ export function isOfficialDeepSeekBaseUrl(baseUrl) {
   // Loop form, not regex: trim_end_matches strips the suffix REPEATEDLY
   // (Rust semantics), and the sonar super-linear guard rejects the
   // equivalent quantified pattern.
-  let normalized = String(baseUrl || '').trim();
+  // Lowercase FIRST, like the Rust arm (and its OpenAI twin): stripping
+  // `/beta`/`/v1` case-sensitively before folding case left
+  // `https://api.deepseek.com/V1` outside this predicate, so the URL key kept
+  // its path while the route still folded onto one Chat route — two rows for
+  // one runtime route.
+  let normalized = String(baseUrl || '').trim().toLowerCase();
   while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
-  while (normalized.toLowerCase().endsWith('/chat/completions')) {
+  while (normalized.endsWith('/chat/completions')) {
     normalized = normalized.slice(0, -'/chat/completions'.length);
     while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
   }
   while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
   while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
-  return normalized.toLowerCase() === 'https://api.deepseek.com';
+  // REVIEW round-2 (option B): same explicit-default-port normalization as
+  // the OpenAI twin — see that arm's comment.
+  if (normalized.endsWith(':443')) normalized = normalized.slice(0, -':443'.length);
+  return normalized === 'https://api.deepseek.com';
 }
 
 /**
@@ -459,6 +504,79 @@ export function draftEffectiveRoute(endpointMode, preset, modelId, baseUrl, vend
  *   caller passes its own record's/selection's preset.
  */
 /**
+ * Ollama endpoint gate — the JS mirror of `is_ollama_endpoint`
+ * (src-tauri/src/core/model_endpoint.rs): the same default management port
+ * the discovery ladder probes.
+ *
+ * Parsed by hand rather than with `new URL`: this module must stay
+ * import-free and vm-loadable (endpoint_model_picker.test.mjs evaluates it
+ * in a bare `node:vm` context that has no Node globals), and a `URL`
+ * reference would throw there — inside a try/catch that would silently
+ * disable the gate in every test. Only an EXPLICIT `:11434` matches, which
+ * is what Rust's `port_or_known_default()` yields for these URLs (a URL
+ * without a spelled-out port resolves to the scheme default, never 11434).
+ * @param {string|null|undefined} baseUrl Endpoint base URL.
+ * @returns {boolean} Whether the URL points at an Ollama endpoint.
+ */
+export function isOllamaEndpoint(baseUrl) {
+  const text = String(baseUrl || '').trim();
+  const schemeEnd = text.indexOf('://');
+  if (schemeEnd === -1) return false;
+  // The authority ends at the first `/`, `?` or `#` — WHATWG, like the url
+  // crate Rust parses with. A query or fragment used to be swallowed into the
+  // port text and made the gate disagree with Rust.
+  const rest = text.slice(schemeEnd + 3);
+  const end = rest.search(/[/?#]/);
+  const authority = end === -1 ? rest : rest.slice(0, end);
+  const hostPort = authority.slice(authority.lastIndexOf('@') + 1);
+  let portText;
+  if (hostPort.startsWith('[')) {
+    const bracket = hostPort.indexOf(']');
+    if (bracket === -1) return false;
+    portText = hostPort.slice(bracket + 1);
+  } else {
+    const colon = hostPort.lastIndexOf(':');
+    if (colon === -1) return false;
+    portText = hostPort.slice(colon);
+  }
+  if (!portText.startsWith(':')) return false;
+  const port = portText.slice(1);
+  // Numeric compare, mirroring Rust's `port_or_known_default() == Some(11434)`.
+  // A string compare disagreed on leading zeros (`:011434` parses to 11434 in
+  // the url crate) and on a port followed by a query or fragment.
+  return /^\d+$/.test(port) && Number(port) === 11434;
+}
+
+/**
+ * Ollama canonical name — the JS mirror of `ollama_canonical_name`
+ * (src-tauri/src/core/model_endpoint.rs): a tagless model segment resolves
+ * to `{name}:latest`; a name that already carries a tag is returned
+ * verbatim. Case is preserved: the server's canonical form does not fold it.
+ * @param {string|null|undefined} name Wire model id.
+ * @returns {string} Canonical Ollama name.
+ */
+export function ollamaCanonicalName(name) {
+  const raw = String(name || '');
+  const segment = raw.slice(raw.lastIndexOf('/') + 1);
+  return segment.includes(':') ? raw : `${raw}:latest`;
+}
+
+/**
+ * Ollama-endpoint identity key (own `O:` namespace, unreachable from raw id
+ * bytes). Two records at the SAME Ollama endpoint and route collide when
+ * their Ollama-canonical names are equal — a tagless `llama3` and
+ * `llama3:latest` are one served model. This is endpoint-scoped, not
+ * preset-scoped: the probe/adoption gates apply the same canonicalization
+ * with no preset parameter, so a custom-preset record aimed at an Ollama
+ * endpoint resolves identically and must not persist a second row.
+ */
+export function ollamaModelKey(modelId, baseUrl, route) {
+  const id = ollamaCanonicalName((modelId || '').trim());
+  const routeKey = (route || '').trim().toLowerCase();
+  return `O:${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
+}
+
+/**
  * Scope the Ollama `:latest` alias to the lane that defines the
  * equivalence (review P2): the local family (`local_vllm` — the only lane
  * whose probe enricher resolves a bare name to the canonical
@@ -490,7 +608,6 @@ export function modelDuplicationKey(modelId, baseUrl, route, preset) {
   return `${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
 }
 
-/**
 /**
  * EXACT key: byte-equal wire id at the same endpoint and route. Cross-form
  * guarantee (round-35 review P2): the SAME wire id spelled identically is
@@ -532,6 +649,11 @@ export function modelDuplicationKeys(modelId, baseUrl, route, preset) {
   const keys = new Set([exactModelKey(modelId, baseUrl, route)]);
   if (preset === 'local_vllm') {
     keys.add(`L:${modelDuplicationKey(modelId, baseUrl, route, preset)}`);
+  }
+  // Third channel: the Ollama endpoint alias (tagless ≡ `:latest`), scoped
+  // to the endpoint rather than the preset — see ollamaModelKey.
+  if (isOllamaEndpoint(baseUrl)) {
+    keys.add(ollamaModelKey(modelId, baseUrl, route));
   }
   return keys;
 }
@@ -583,6 +705,8 @@ export function identityPair(modelId, baseUrl, route, preset) {
     exact,
     canonical: modelDuplicationKey(modelId, baseUrl, route, preset),
     local: preset === 'local_vllm',
+    ollama: isOllamaEndpoint(baseUrl),
+    ollamaKey: ollamaModelKey(modelId, baseUrl, route),
     url: normalizeBaseUrlKey(baseUrl),
     route: (route || '').trim().toLowerCase(),
   };
@@ -595,7 +719,8 @@ export function identityPair(modelId, baseUrl, route, preset) {
  */
 export function pairConflict(a, b) {
   return (a.exact === b.exact)
-    || (a.local && b.local && a.canonical === b.canonical);
+    || (a.local && b.local && a.canonical === b.canonical)
+    || (a.ollama && b.ollama && a.ollamaKey === b.ollamaKey);
 }
 
 /**

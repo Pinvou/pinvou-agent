@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::model_endpoint::{is_ollama_endpoint, ollama_canonical_name};
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelPreset {
@@ -67,24 +69,47 @@ pub(crate) fn canonical_model_id(model: &str, preset: ModelPreset) -> String {
     trimmed.to_owned()
 }
 
-/// 双线身份比较（review P2 round-35，跨表单精确同一性）：端点+路由一致
-/// 的前提下，精确字节相等即同一配置——Local `MiXeD` 与 custom `MiXeD` 是
-/// 同一 wire ID 的同一落点（同 URL 同路由），无论表单都算一条；否则仅当
-/// 两侧都是本地家族时按 lane 规范线（大小写 + 一层 `:latest`）折叠——
-/// custom 的 `Foo`/`foo` 大小写变体与跨表单的 `llama3`(local)/`LLAMA3`
-/// (custom) 保持各自独立。
+/// Three-line identity comparison (review P2 round-35, cross-form exact
+/// identity). Callers have already established that endpoint and route
+/// match; this decides whether the two ids denote one configuration.
+///
+/// 1. Exact bytes across forms — a local `MiXeD` and a custom `MiXeD` at the
+///    same URL and route are one wire id and one destination.
+/// 2. The local-family lane fold (case + one trailing `:latest`) when BOTH
+///    sides carry the `local_vllm` preset.
+/// 3. The Ollama endpoint alias when BOTH sides point at an Ollama endpoint:
+///    a tagless name and its `{name}:latest` canonical form are one served
+///    model. This is deliberately endpoint-scoped, not preset-scoped —
+///    [`crate::core::model_endpoint::ollama_canonical_name`] is applied by
+///    the probe/adoption gates (`app::commands::settings`,
+///    `features::monitor::model_probe`) with NO preset parameter, so a
+///    custom-preset record aimed at an Ollama endpoint resolves the same way
+///    and must not persist a second row for one served model. Case is
+///    preserved here because `ollama_canonical_name` preserves it — folding
+///    case would invent an alias the server does not honour.
+///
+/// Custom/cloud ids outside those two lanes keep exact bytes: exact-match
+/// gateways register `Foo` and `foo` as distinct ids.
 pub(crate) fn identity_ids_conflict(
     a_model: &str,
     a_preset: ModelPreset,
+    a_base_url: &str,
     b_model: &str,
     b_preset: ModelPreset,
+    b_base_url: &str,
 ) -> bool {
     if a_model.trim() == b_model.trim() {
         return true;
     }
-    a_preset == ModelPreset::LocalVllm
+    if a_preset == ModelPreset::LocalVllm
         && b_preset == ModelPreset::LocalVllm
         && canonical_model_id(a_model, a_preset) == canonical_model_id(b_model, b_preset)
+    {
+        return true;
+    }
+    is_ollama_endpoint(a_base_url)
+        && is_ollama_endpoint(b_base_url)
+        && ollama_canonical_name(a_model.trim()) == ollama_canonical_name(b_model.trim())
 }
 
 pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
@@ -106,11 +131,12 @@ pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
     trimmed
 }
 
-/// 身份键的端点规范线：strip `/chat/completions` 后缀 → 去尾斜杠 →
-/// scheme+host 小写并省略默认端口。userinfo 与路径保持原始大小写：前者可能
-/// 是大小写敏感的凭据，后者可能是租户/资源 id。与前端 `normalizeBaseUrlKey`
-/// 使用同一契约。
-pub(crate) fn canonical_url_key(value: &str) -> String {
+/// Endpoint canonical line for the identity key: strip `/chat/completions`
+/// suffixes → drop the trailing slash → lowercase scheme+host and omit the
+/// default port. userinfo and path keep their original case: the former may
+/// be a case-sensitive credential, the latter a tenant/resource id. Same
+/// contract as the frontend `normalizeBaseUrlKey`.
+fn canonical_url_key_raw(value: &str) -> String {
     let trimmed = trim_url_tail(&strip_chat_completions_suffix(value));
     let Some(scheme_end) = trimmed.find("://") else {
         return trimmed.to_lowercase();
@@ -131,6 +157,47 @@ pub(crate) fn canonical_url_key(value: &str) -> String {
     key.push_str(&authority[..host_start]);
     key.push_str(host_port);
     key.push_str(&trimmed[authority_end..]);
+    key
+}
+
+/// Identity endpoint key. The raw canonical line above is path-preserving,
+/// which is right for arbitrary hosts (a path segment may be a tenant id)
+/// but wrong for the two OFFICIAL endpoints whose route predicate already
+/// folds their path: [`is_official_openai_base_url`] and
+/// [`is_official_deepseek_base_url`] treat `https://api.deepseek.com`,
+/// `…/v1` and `…/beta` as one endpoint, and
+/// [`crate::platform::prefs::SavedModel::effective_route`] folds all three
+/// to one Chat route. Keeping the path in the identity key made those three
+/// spellings persist as separate rows that all ride one runtime route — the
+/// exact "two rows, one route" shape this identity contract exists to
+/// prevent. Official hosts therefore collapse to their canonical origin;
+/// every other host keeps its path.
+///
+/// The fold decision probes the form `effective_route`'s predicates actually
+/// see — the persistence-normalized stored `base_url` (suffix stripped,
+/// explicit default port KEPT), not the port-stripped canonical key. Probing
+/// the key merged spellings the route predicates did not treat as one
+/// endpoint (REVIEW fixwave REQUIRED); the predicates themselves normalize
+/// the explicit default port since the round-2 fixwave (option B: identity
+/// must follow the route OUTCOME — the transport already folds `:443` into
+/// the default port, and a pure-URL key cannot match a record-class-dependent
+/// route unless the route stops depending on the port spelling). Each
+/// predicate keeps its own normalization order (the deepseek arm went
+/// lowercase-first so both layers fold `/BETA`-style spellings the same
+/// way), so the probe passes the suffix-stripped shape straight through,
+/// mirroring `effective_route` exactly. Post-fix boundaries (pinned in the prefs tests): origin,
+/// `:443`, `/v1`, `/beta` and their `:443`+path combinations ALL fold to the
+/// canonical origin for both official hosts — in BOTH layers; a non-default
+/// port (`:8443`) keeps its distinct key.
+pub(crate) fn canonical_url_key(value: &str) -> String {
+    let key = canonical_url_key_raw(value);
+    let route_probe = strip_chat_completions_suffix(value);
+    if is_official_openai_base_url(&route_probe) {
+        return "https://api.openai.com".to_string();
+    }
+    if is_official_deepseek_base_url(&route_probe) {
+        return "https://api.deepseek.com".to_string();
+    }
     key
 }
 
@@ -172,13 +239,23 @@ pub(crate) fn is_official_openai_base_url(base_url: &str) -> bool {
     // case-sensitive, so `https://api.openai.com/V1` (an odd-but-legitimate
     // spelling of the official host) must normalize to the official form
     // rather than silently keep the Chat wire for a GPT id.
-    let normalized = base_url
-        .trim()
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
-        .trim_end_matches("/v1")
-        .to_string();
-    matches!(normalized.as_str(), "https://api.openai.com")
+    let lowered = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let normalized = lowered.trim_end_matches("/v1");
+    // REVIEW round-2 (option B): fold the explicit default port where the
+    // transport already does — `https://api.openai.com:443` IS
+    // `https://api.openai.com` on the wire. The route OUTCOME must not
+    // depend on a redundant port spelling, because the identity key follows
+    // the route outcome: without this strip the key cannot match dispatch
+    // in every cell (a `:443` spelling of a GPT entry kept a distinct
+    // identity while riding the same wire, and an `openai_compatible` one
+    // could not be saved next to an official-preset origin record even
+    // though dispatch genuinely differs between the two record classes).
+    // A non-default port (`:8443`) is a different service and stays
+    // distinct; the strip only fires on an exact trailing `:443`, so a host
+    // whose userinfo happens to end in 443 or a port like `:4431` never
+    // matches by accident.
+    let normalized = normalized.strip_suffix(":443").unwrap_or(normalized);
+    matches!(normalized, "https://api.openai.com")
 }
 
 /// Official-DeepSeek endpoint check — the provider-selection FIRST arm
@@ -193,20 +270,29 @@ pub(crate) fn is_official_openai_base_url(base_url: &str) -> bool {
 /// both down the same DeepSeek Chat wire (two selectable rows for one
 /// runtime route).
 pub(crate) fn is_official_deepseek_base_url(base_url: &str) -> bool {
-    // Verbatim move from bridge.rs (normalization order preserved: the
-    // suffix strips stay case-sensitive and lowercase runs last).
+    // Verbatim move from bridge.rs; the strips later went lowercase-first
+    // (the same order the OpenAI twin uses — REVIEW fixwave), so the suffix
+    // strips are now case-INSENSITIVE in both layers.
     // api.deepseeki.com used to be in this list; removed on 2026-09-11:
     // the official documentation never listed the domain, and the
     // community reported it as a non-resolvable unofficial domain
     // (deepseek-ai/awesome-deepseek-agent#311), so it must not trigger the
     // official DeepSeek provider/model-name rewriting.
-    let normalized = base_url
-        .trim()
+    // Lowercase BEFORE the case-sensitive suffix strips — the same order
+    // the OpenAI twin uses. Stripping first left `https://api.deepseek.com/V1`
+    // (a legitimate spelling of the official host) outside this predicate, so
+    // its identity key kept the path while `effective_route` still folded it
+    // onto the same Chat route: two rows for one runtime route.
+    let normalized = base_url.trim().to_ascii_lowercase();
+    let normalized = normalized
         .trim_end_matches('/')
         .trim_end_matches("/beta")
-        .trim_end_matches("/v1")
-        .to_ascii_lowercase();
-    matches!(normalized.as_str(), "https://api.deepseek.com")
+        .trim_end_matches("/v1");
+    // REVIEW round-2 (option B): same explicit-default-port normalization as
+    // the OpenAI twin — see that arm's comment for the identity-follows-route
+    // rationale and the near-miss guards.
+    let normalized = normalized.strip_suffix(":443").unwrap_or(&normalized);
+    matches!(normalized, "https://api.deepseek.com")
 }
 
 /// Maps a recognized explicit mode to the wire selected by the engine.

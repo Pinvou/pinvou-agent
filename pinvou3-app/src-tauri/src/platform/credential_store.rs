@@ -530,12 +530,16 @@ impl SystemCredentialStore {
             started_at.elapsed().as_millis()
         );
         // 仅缓存 Ok 结果(含 Ok(None));Err 不缓存,允许下次重试自愈。
-        // 文件回退中的 None 可能只是 OS keyring 不可达,不能用它覆盖
-        // 进程里仍可用的旧凭据。
+        //
+        // "保留缓存中仍可用的旧凭据"这条规则只属于 AUTHORITATIVE(bypass)读取:
+        // 文件回退里的 None 可能只是 OS keyring 不可达,不能用它覆盖进程里仍可用的
+        // 旧凭据。普通 `get` 必须保持 PR 之前的缓存写入语义(Ok 结果一律回写,
+        // 含 Ok(None)):否则不可达期间的后端 None 不会写入缓存,缓存里陈旧的已删除/
+        // 已轮换凭据会继续被快路径服务,prefs 层的 `Unavailable` 分类也被击败。
         if let Ok(value) = &result {
-            if (value.is_some() || !self.os_keyring_unreachable(reference))
-                && let Ok(mut cache) = value_cache().lock()
-            {
+            let preserve_cached_secret =
+                bypass_cache && value.is_none() && self.os_keyring_unreachable(reference);
+            if !preserve_cached_secret && let Ok(mut cache) = value_cache().lock() {
                 cache.insert(cache_key, value.clone());
             }
         }
@@ -1486,6 +1490,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// The preserve-cached-secret rule belongs to the AUTHORITATIVE read
+    /// only. A plain `get` keeps its pre-PR cache-write semantics for every
+    /// other caller: an `Ok(None)` from a read it actually performed is
+    /// cached as "known absent" (the documented VALUE_CACHE contract), even
+    /// when the OS keyring is unreachable — otherwise the fallback path
+    /// silently stops caching misses, every later `get` re-touches the
+    /// backend (the prompt regression #175 exists to avoid) and the process
+    /// cache stops matching what plain-`get` callers observed.
+    ///
+    /// Scope, stated honestly (review follow-up): this pins the cache-WRITE
+    /// rule, not a reachable production state. With `CODEWHALE_SECRET_BACKEND=file`
+    /// `secrets_for` returns before it ever consults `fallback_services`, so
+    /// the "unreachable OS keyring" the body hand-inserts cannot co-occur with
+    /// the file backend in production; the real ambiguous state (a genuine
+    /// keyring probe failure with the fallback answering) has no hermetic pin
+    /// here, because forcing it needs an unreachable keyring this host does
+    /// not provide.
+    #[test]
+    fn plain_get_caches_a_fallback_miss_while_the_authoritative_read_does_not() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "CODEWHALE_SECRET_BACKEND",
+            "CODEWHALE_HOME",
+        ]);
+        let home = std::env::temp_dir().join(format!(
+            "pinvou3-plain-get-cache-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: locked_env holds platform::paths::tests::ENV_LOCK.
+        unsafe {
+            std::env::set_var("CODEWHALE_SECRET_BACKEND", "file");
+            std::env::set_var("CODEWHALE_HOME", &home);
+        }
+
+        let reference = CredentialReference::for_model("plain-get-fallback-cache");
+        let cache_key = (reference.service.clone(), reference.account.clone());
+        let store = SystemCredentialStore::new();
+        // The OS keyring is unreachable for this service: reads are served by
+        // the file fallback, so a miss is ambiguous.
+        store
+            .fallback_services
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(reference.service.clone(), ());
+        // The backend holds nothing, and the process cache is cold.
+        assert_eq!(
+            store.get(&reference).expect("fallback read succeeds"),
+            None,
+            "the backend miss is reported"
+        );
+        assert_eq!(
+            value_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&cache_key)
+                .cloned(),
+            Some(None),
+            "plain get must cache the Ok(None) it observed, even under an \
+             unreachable OS keyring (pre-PR semantics)"
+        );
+
+        // The authoritative arm keeps the preserve rule: its ambiguous miss
+        // must NOT overwrite a usable cached secret.
+        store.set(&reference, "working").expect("warm set succeeds");
+        codewhale_secrets::Secrets::file_backed()
+            .delete(&reference.account)
+            .expect("external delete succeeds");
+        assert_eq!(
+            store
+                .get_authoritative(&reference)
+                .expect("fallback read succeeds"),
+            None
+        );
+        assert_eq!(
+            store.get(&reference).expect("cached get succeeds"),
+            Some("working".to_string()),
+            "the authoritative arm still preserves the cached secret"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn ima_reference_uses_separate_service() {
         let reference = CredentialReference::for_ima_secret("api_key");
@@ -1540,10 +1627,23 @@ pub struct RecordingCredentialStore {
     fail_delete: std::sync::Mutex<bool>,
     fail_get: std::sync::Mutex<bool>,
     keyring_unreachable: std::sync::Mutex<bool>,
-    // Pre-existing keyring entries for `get` (label → value): lets a test
-    // exercise the Replace arm's previous-secret capture without a real
-    // keyring.
-    seeded: std::sync::Mutex<Vec<(String, String)>>,
+    /// The SHARED backend state (label → value): what every process sees.
+    backend: std::sync::Mutex<Vec<(String, String)>>,
+    /// The PROCESS-LOCAL cache `get` serves from, mirroring
+    /// `SystemCredentialStore`'s `VALUE_CACHE`: `set`/`delete` and a
+    /// cache-missing `get` populate it, while a peer process's committed
+    /// write (see `arm_peer_commit_after_set`) does not. Without this boundary the
+    /// double could not tell a cached read from an authoritative one, and
+    /// a peer guard that calls `get` would look correct while being inert.
+    cache: std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+    /// A peer commit armed for the NEXT successful `set` on a given label:
+    /// it lands in the shared backend right after this call's own write,
+    /// exactly where a concurrent writer's commit lands before the
+    /// commit-failure recovery hook runs. The GUI peer-guard pins need the
+    /// arming because no externally-timed call can land between the
+    /// transaction's `set` and the recovery hook (mirrors the CLI double's
+    /// `arm_peer_commit_after_set`).
+    armed_peer: std::sync::Mutex<Option<(String, String)>>,
 }
 
 #[cfg(test)]
@@ -1555,7 +1655,9 @@ impl RecordingCredentialStore {
             fail_delete: std::sync::Mutex::new(false),
             fail_get: std::sync::Mutex::new(false),
             keyring_unreachable: std::sync::Mutex::new(false),
-            seeded: std::sync::Mutex::new(Vec::new()),
+            backend: std::sync::Mutex::new(Vec::new()),
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            armed_peer: std::sync::Mutex::new(None),
         }
     }
 
@@ -1563,13 +1665,39 @@ impl RecordingCredentialStore {
         self.ops.lock().expect("recording ops lock").clone()
     }
 
-    /// Seeds an existing keyring entry so a later `get` observes it (the
-    /// Replace arm's previous-secret capture lane).
+    /// Seeds an existing keyring entry in the SHARED backend so a later
+    /// read observes it (the Replace arm's previous-secret capture lane).
     pub fn seed(&self, label: &str, value: &str) {
-        self.seeded
+        self.write_backend(label, Some(value));
+    }
+
+    /// Arms a peer commit for `label`: the next successful `set` on it is
+    /// immediately followed by a backend-only write of `value` — another
+    /// process committing a newer secret for the same reference while THIS
+    /// process's cache keeps answering its own write. This is the shape the
+    /// peer guards exist for (the commit-failure recovery hook reads the
+    /// backend right after this transaction's write), so the regression
+    /// pins arm the peer instead of racing a timed external call.
+    pub fn arm_peer_commit_after_set(&self, label: &str, value: &str) {
+        *self.armed_peer.lock().expect("recording armed lock") =
+            Some((label.to_string(), value.to_string()));
+    }
+
+    fn write_backend(&self, label: &str, value: Option<&str>) {
+        let mut backend = self.backend.lock().expect("recording backend lock");
+        backend.retain(|(existing, _)| existing != label);
+        if let Some(value) = value {
+            backend.push((label.to_string(), value.to_string()));
+        }
+    }
+
+    fn read_backend(&self, label: &str) -> Option<String> {
+        self.backend
             .lock()
-            .expect("recording seed lock")
-            .push((label.to_string(), value.to_string()));
+            .expect("recording backend lock")
+            .iter()
+            .find(|(existing, _)| existing == label)
+            .map(|(_, value)| value.clone())
     }
 
     /// Makes every `set` fail, so tests can force a mid-transaction failure
@@ -1605,7 +1733,10 @@ impl RecordingCredentialStore {
 #[cfg(test)]
 impl CredentialStore for RecordingCredentialStore {
     /// Records the authoritative lane separately so caller pins can assert
-    /// the transactional capture goes through it (the cache-bypass wiring).
+    /// the transactional capture goes through it (the cache-bypass wiring),
+    /// and reads the SHARED backend directly — the process cache is skipped
+    /// and then refreshed, exactly like
+    /// `SystemCredentialStore::get_authoritative`.
     fn get_authoritative(
         &self,
         reference: &CredentialReference,
@@ -1614,7 +1745,16 @@ impl CredentialStore for RecordingCredentialStore {
             .lock()
             .expect("recording ops lock")
             .push("get_authoritative".to_string());
-        self.get(reference)
+        if *self.fail_get.lock().expect("recording fail lock") {
+            return Err(CredentialError::new("injected get failure"));
+        }
+        let label = Self::label(reference);
+        let value = self.read_backend(&label);
+        self.cache
+            .lock()
+            .expect("recording cache lock")
+            .insert(label, value.clone());
+        Ok(value)
     }
 
     fn get(&self, reference: &CredentialReference) -> Result<Option<String>, CredentialError> {
@@ -1626,13 +1766,21 @@ impl CredentialStore for RecordingCredentialStore {
             return Err(CredentialError::new("injected get failure"));
         }
         let label = Self::label(reference);
-        Ok(self
-            .seeded
+        if let Some(cached) = self
+            .cache
             .lock()
-            .expect("recording seed lock")
-            .iter()
-            .find(|(seeded_label, _)| *seeded_label == label)
-            .map(|(_, value)| value.clone()))
+            .expect("recording cache lock")
+            .get(&label)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let value = self.read_backend(&label);
+        self.cache
+            .lock()
+            .expect("recording cache lock")
+            .insert(label, value.clone());
+        Ok(value)
     }
 
     fn set(&self, reference: &CredentialReference, value: &str) -> Result<(), CredentialError> {
@@ -1643,6 +1791,22 @@ impl CredentialStore for RecordingCredentialStore {
         ));
         if *self.fail_set.lock().expect("recording fail lock") {
             return Err(CredentialError::new("injected set failure"));
+        }
+        let label = Self::label(reference);
+        self.write_backend(&label, Some(value));
+        self.cache
+            .lock()
+            .expect("recording cache lock")
+            .insert(label.clone(), Some(value.to_string()));
+        // An armed peer commits straight into the shared backend: this
+        // process's cache keeps answering its own write, exactly like the
+        // real store under a concurrent writer (the cache is deliberately
+        // NOT updated with the peer's value).
+        let armed = self.armed_peer.lock().expect("recording armed lock").take();
+        if let Some((armed_label, peer_value)) = armed
+            && armed_label == label
+        {
+            self.write_backend(&label, Some(&peer_value));
         }
         Ok(())
     }
@@ -1655,6 +1819,12 @@ impl CredentialStore for RecordingCredentialStore {
         if *self.fail_delete.lock().expect("recording fail lock") {
             return Err(CredentialError::new("injected delete failure"));
         }
+        let label = Self::label(reference);
+        self.write_backend(&label, None);
+        self.cache
+            .lock()
+            .expect("recording cache lock")
+            .remove(&label);
         Ok(())
     }
 
