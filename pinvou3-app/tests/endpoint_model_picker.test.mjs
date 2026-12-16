@@ -1425,6 +1425,11 @@ test('isOllamaEndpoint: only an explicit :11434 matches', () => {
   assert.equal(isOllamaEndpoint('not a url'), false);
   assert.equal(isOllamaEndpoint(''), false);
   assert.equal(isOllamaEndpoint(null), false);
+  // Empty/invalid schemes fail url-crate parsing; the JS gate validates the
+  // scheme before accepting `://` instead of admitting them as Ollama.
+  assert.equal(isOllamaEndpoint('://localhost:11434'), false, 'empty scheme fails url-crate parsing');
+  assert.equal(isOllamaEndpoint('http ://localhost:11434'), false, 'invalid scheme fails url-crate parsing');
+  assert.equal(isOllamaEndpoint('1http://localhost:11434'), false, 'scheme must start with a letter');
   // Round-5 review: the url crate FAILS to parse an authority with an empty
   // host or whitespace, so `is_ollama_endpoint` answers false there — the
   // JS gate must not admit those spellings either, or it books an `O:`
@@ -1486,7 +1491,12 @@ test('normalizeBaseUrlKey folds host case ASCII-only, like to_ascii_lowercase', 
   assert.equal(
     normalizeBaseUrlKey('http://USER:PASS@EXAMPLE.COM/v1'),
     normalizeBaseUrlKey('http://USER:PASS@example.com/v1'),
-    'userinfo stays case-sensitive while the host folds',
+    'host case folds while identical userinfo stays verbatim',
+  );
+  assert.notEqual(
+    normalizeBaseUrlKey('http://USER:PASS@EXAMPLE.COM/v1'),
+    normalizeBaseUrlKey('http://user:pass@example.com/v1'),
+    'userinfo case is preserved (not case-folded with the host)',
   );
 });
 
@@ -1505,6 +1515,19 @@ test('normalizeBaseUrlKey keeps the residual family cells distinct', () => {
     normalizeBaseUrlKey('https://api.example.com:0443/v1'),
     normalizeBaseUrlKey('https://api.example.com:443/v1'),
     ':0443 and :443 spellings stay distinct (residual family)',
+  );
+  // Query/fragment case is preserved (the authority scan stops at ?/# and
+  // lowercases only scheme+host), and the default-port strip still applies
+  // when the query follows the port.
+  assert.notEqual(
+    normalizeBaseUrlKey('https://api.example.com/v1?Token=ABC'),
+    normalizeBaseUrlKey('https://api.example.com/v1?token=abc'),
+    'query case stays case-sensitive',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('https://api.example.com:443?x=1'),
+    normalizeBaseUrlKey('https://api.example.com?x=1'),
+    'default port folds before a query tail',
   );
 });
 
@@ -1638,7 +1661,7 @@ test('official endpoint paths fold to one identity (bare / /v1 / /beta)', () => 
   // two rows, one runtime route. The strips now interleave to a fixpoint
   // (mirroring the Rust predicate); every composition folds, and the
   // boundary cells (tenant path, non-default port) stay distinct.
-  for (const url of ['https://api.deepseek.com/v1/beta', 'https://api.deepseek.com/beta/v1', 'https://api.deepseek.com:443/beta/v1']) {
+  for (const url of ['https://api.deepseek.com/v1/beta', 'https://api.deepseek.com/beta/v1', 'https://api.deepseek.com:443/beta/v1', 'https://api.deepseek.com/beta///v1']) {
     assert.equal(
       keysHit(modelDuplicationKeys('deepseek-chat', url, '', 'deepseek'), saved),
       true,

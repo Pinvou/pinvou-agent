@@ -149,12 +149,15 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         // Explicit edit intent (review P2): this mutates the selected
         // EXISTING model — without editIntent both bridges send false and
         // the native writer treats it as an Add: when the selected A was
-        // removed and its identity recreated as B, an Add would drop the
-        // chosen tier (the keyless identity hit used to resolve onto B
-        // idempotently; #982 turned an occupied-identity keyless add into
-        // a surfaced refusal, so editIntent is what keeps the edit landing
-        // on B at all); with no identity match it can even recreate the
-        // deleted A.
+        // removed and its identity recreated as B, an Add would hit the
+        // occupied-identity refusal naming B (#982: the keyless add used to
+        // resolve onto B idempotently; it is now a surfaced refusal, and
+        // nothing lands on B either way — round-8 comment correction: the
+        // former "editIntent is what keeps the edit landing on B at all" was
+        // false, the edit lane refuses with the removed-record message and
+        // the editor stays open) — and with no identity match an Add can
+        // even recreate the deleted A. editIntent is what routes the save
+        // into that accurate refusal instead.
         bridge.models.saveModel(next, { editIntent: true })
           .then(() => { setOpen(false); setEffortSaveError(''); })
           .catch((error) => {
