@@ -175,6 +175,16 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// prevent. Official hosts therefore collapse to their canonical origin;
 /// every other host keeps its path.
 ///
+/// Known residual family (REVIEW round-4 disclosure — all layers agree on
+/// every cell, so there is no cross-layer drift, and the family is narrower
+/// than the #909 shape): spellings that defeat the suffix and port strips
+/// keep a path-bearing key while a preset-matching record still rides the
+/// same provider wire — `?query` / `#fragment` tails, embedded userinfo,
+/// and leading-zero port spellings (`:0443`, `:011434`; the JS mirror
+/// compares the predicate port numerically, but this key layer strips only
+/// the literal `:443`/`:80`). Closing the family needs a URL-parser-side
+/// key — a deliberate change tracked in #992, not a fixwave smuggle.
+///
 /// The fold decision probes the form `effective_route`'s predicates actually
 /// see — the persistence-normalized stored `base_url` (suffix stripped,
 /// explicit default port KEPT), not the port-stripped canonical key. Probing

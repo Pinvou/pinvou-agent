@@ -10928,6 +10928,23 @@ mod tests {
         assert!(b.uses_responses_wire());
         assert_eq!(b.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
 
+        // C. Round-4 dispatch-outcome pin: the explicit default port rides
+        //    the SAME Responses wire (the identity folds the spelling; a
+        //    predicate-only pin would miss a port-blind dispatch consumer).
+        let mut c = fixture_bridge();
+        set_active_model(
+            &mut c,
+            ModelPreset::Openai,
+            "gpt-6-sol",
+            "https://api.openai.com:443/v1",
+            "k",
+        );
+        assert!(
+            c.uses_responses_wire(),
+            "a GPT id at :443/v1 must ride the Responses wire like the origin"
+        );
+        assert_eq!(c.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
+
         // C. explicit `openai_responses` at a non-official host: the derived
         //    arm cannot fire (aggregator), but the explicit declaration is
         //    the same opt-in the custom Responses group encodes — identity
@@ -12505,6 +12522,16 @@ mod tests {
             "http://8.8.8.8:8000",
             "http://[fe80::1]:11434/v1",
             "https://api.deepseek.com:443",
+            // Round-4: the lowercase-first reorder (round-3 fixwave) widened
+            // the frozen-false/live-true drift beyond the bare :443 — every
+            // spelling the live predicate folds but the pre-#622 snapshot
+            // answered false for is enumerated here so the parity contract
+            // ("turns any drift into a conscious decision") covers them.
+            "https://api.deepseek.com/V1",
+            "https://api.deepseek.com/BETA",
+            "https://api.deepseek.com:443/v1",
+            "https://api.deepseek.com:443/beta",
+            "https://api.deepseek.com:443/",
             "not a url",
             "",
         ] {
@@ -12513,22 +12540,31 @@ mod tests {
                 base_url_uses_local_or_private(url),
                 "local-route snapshot diverged for {url}"
             );
-            // Conscious drift (REVIEW round-2, option B): the live
-            // predicate now folds the explicit default port for the official
-            // hosts, so `https://api.deepseek.com:443` is official today.
-            // The frozen snapshot keeps the pre-#622 answer (false — the
-            // port spelling was not the official endpoint then); the one-time
-            // machine-written-thinking-off migration must reproduce what the
-            // OLD build decided, not today's routing. Both sides stay
+            // Conscious drift (REVIEW round-2, option B, plus the round-3
+            // lowercase-first reorder): the live predicate folds the
+            // explicit default port and reads the suffix strips
+            // case-insensitively, so these spellings are official today
+            // while the frozen snapshot keeps the pre-#622 answers (false —
+            // they were not the official endpoint then); the one-time
+            // machine-written-thinking-off migration must reproduce what
+            // the OLD build decided, not today's routing. Both sides stay
             // individually pinned.
-            if url == "https://api.deepseek.com:443" {
+            const DRIFTED: &[&str] = &[
+                "https://api.deepseek.com:443",
+                "https://api.deepseek.com/V1",
+                "https://api.deepseek.com/BETA",
+                "https://api.deepseek.com:443/v1",
+                "https://api.deepseek.com:443/beta",
+                "https://api.deepseek.com:443/",
+            ];
+            if DRIFTED.contains(&url) {
                 assert!(
                     !crate::platform::prefs::legacy_official_deepseek_base_url(url),
-                    "the frozen snapshot must keep the pre-#622 :443 answer"
+                    "the frozen snapshot must keep the pre-#622 answer for {url}"
                 );
                 assert!(
                     is_official_deepseek_base_url(url),
-                    "the live predicate folds the default port (option B)"
+                    "the live predicate folds {url} (option B / lowercase-first)"
                 );
                 continue;
             }
@@ -12645,6 +12681,27 @@ mod tests {
         assert_eq!(
             deepseek_tui::config::wire_model_for_provider(cfg.api_provider(), &bridge.model()),
             "deepseek-v4-pro"
+        );
+
+        // Round-4 dispatch-outcome pin: the explicit default port reaches
+        // the SAME provider outcome (the identity folds the spelling, so
+        // dispatch must too — the option-B contract's outcome-level leg).
+        let mut ported = fixture_bridge();
+        set_active_model(
+            &mut ported,
+            ModelPreset::LocalVllm,
+            "deepseek-v4-pro",
+            "https://api.deepseek.com:443/",
+            "sk-test",
+        );
+        assert_eq!(
+            ported.provider(),
+            "deepseek",
+            "the :443 spelling of the official host must dispatch the deepseek provider"
+        );
+        assert_eq!(
+            ported.build_dt_config().api_provider(),
+            deepseek_tui::config::ApiProvider::Deepseek
         );
     }
 

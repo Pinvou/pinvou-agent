@@ -461,8 +461,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /pickBusy=\{pickSavingModel \|\| savingModel \|\| !!localAddBusyKey\}/,
-  'the chat-line picker must receive the pick-busy prop',
+  /pickBusy=\{pickSavingModel \|\| savingModel \|\| !!localAddBusyKey \|\| addingAllModels\}/,
+  'the chat-line picker must receive the pick-busy prop — including the add-all batch, whose Escape lane already refuses to close mid-batch (round-5 review: the X button must refuse too)',
 );
 assert.match(
   endpointPickerSource,
@@ -804,7 +804,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const failed = !!\(bs && bs\.modelsListLoadFailed\);[\s\S]{0,900}const evidenceModels = renderModelsEvidence && Array\.isArray\(renderModelsEvidence\.models\)\s*\?\s*renderModelsEvidence\.models\.filter\(model => model && model\.id\)\s*:\s*userModels;\s*const source = failed\s*\? \(\(bs && bs\.lastConfirmedModels\) \|\| \[\]\)\.filter\(model => model && model\.id\)\s*: evidenceModels;\s*const listed = savedModelKeys\(source\);/,
+  /const failed = !!\(bs && bs\.modelsListLoadFailed\)\s*\|\| !!\(renderModelsEvidence && renderModelsEvidence\.failed\);[\s\S]{0,900}const evidenceModels = renderModelsEvidence && Array\.isArray\(renderModelsEvidence\.models\)\s*\?\s*renderModelsEvidence\.models\.filter\(model => model && model\.id\)\s*:\s*userModels;\s*const source = failed\s*\? \(\(bs && bs\.lastConfirmedModels\) \|\| \[\]\)\.filter\(model => model && model\.id\)\s*: evidenceModels;\s*const listed = savedModelKeys\(source\);/,
   'the mirror effect must freeze while the models list read is failed AND seed that freeze from the shared last-confirmed snapshot (review P2: the shared catch clears the list, so refreshing the mirror from that empty list retracts confirmed identities; and a failure BEFORE the first Settings mount starts from a never-populated mirror — only the shared last-successful read can seed the first-open guards; ⑦.9/⑦.9e) — and the non-failed arm must walk the evidence object OWN list (same id filter, committed props only as the fallback) so list, failure flag and seq describe ONE read: walking the props let a render inside the publication→commit window pair an old list with a newer seq, whose absence is not deletion evidence',
 );
 // The shared loader must own the last-successful snapshot: success replaces
@@ -872,7 +872,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /grantBatchClosingFloor\(closingSeqBefore\);\s*if \(rowFailure\) \{[\s\S]{0,700}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\) \}\);/,
+  /grantBatchClosingFloor\(closingSeqBefore\);\s*if \(rowFailures\.length > 0\) \{[\s\S]{0,700}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\) \}\);/,
   'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3), and a per-row refusal must surface a PARTIAL result (landed prefix kept, picker kept open) instead of aborting the batch or reporting full success',
 );
 assert.match(
@@ -979,7 +979,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /let outcome;\s*try \{\s*outcome = await onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\);\s*\} catch \(rowError\) \{[\s\S]{0,400}rowFailure = rowError;\s*continue;\s*\}[\s\S]{0,700}bookSaveOutcome\(rowKeys, outcome\);\s*added \+= 1;/,
+  /let outcome;\s*try \{\s*outcome = await onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\);\s*\} catch \(rowError\) \{[\s\S]{0,400}rowFailures\.push\(rowError\);\s*continue;\s*\}[\s\S]{0,700}bookSaveOutcome\(rowKeys, outcome\);\s*added \+= 1;/,
   'the batch loop must register each landed row as committed-unlisted — deferred rows book without the floor (the closing reload may not have run), the no-reload fallback books through the full chain verdict; a failed closing reload keeps landed prefix rows blocked until listed; and ONE row refusal (e.g. a keyless add onto an occupied identity) must not abort the remaining rows — the row is skipped, its booking stays registered until the finally block releases it, and the reason is surfaced as a partial result',
 );
 assert.match(
