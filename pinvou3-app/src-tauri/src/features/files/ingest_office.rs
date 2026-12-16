@@ -546,8 +546,9 @@ mod tests {
         let (txt, values_sheets, _unavailable) =
             spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
         assert!(
-            !txt.contains("## 工作表：Map"),
-            "超限量程的表必须整表降级（值与公式同弃）: {txt}"
+            txt.contains("## 工作表：Map")
+                && txt.contains("(values unavailable: cells span over the values policy cap)"),
+            "超限量程的表整表降级但照常宣布（值与公式同弃，never drop one silently）: {txt}"
         );
         assert!(!values_sheets, "整表降级后不应报告值工作表: {txt}");
         assert!(
@@ -569,15 +570,15 @@ mod tests {
         // 分支——该表自正文整体降级消失。
         let (txt, values_sheets, unavailable) =
             spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
-        assert_eq!(unavailable, 1, "守卫在读取前拦下，但 partial 信号必须覆盖该表: {txt}");
+        assert_eq!(unavailable, 1, "守卫在读取前拦下，partial 信号必须覆盖该表: {txt}");
         assert!(!values_sheets, "整表降级后不应报告值工作表: {txt}");
         assert!(
-            !txt.contains("## 工作表：Map"),
-            "超限量程的表整表降级（值与公式同弃）: {txt}"
+            txt.contains("## 工作表：Map"),
+            "守卫拦下的表与 Err 分支同一契约：表头保留（never drop one silently）: {txt}"
         );
         assert!(
-            !txt.contains("(values unavailable: "),
-            "预扫描拦截走守卫分支：该表自正文降级，不走错误注记分支: {txt}"
+            txt.contains("(values unavailable: cells span over the values policy cap)"),
+            "量程拦截必须以专属原因注记宣布: {txt}"
         );
         assert!(!txt.contains("SUM(1)"), "越规表不得产出任何公式值: {txt}");
     }
@@ -594,8 +595,9 @@ mod tests {
         assert_eq!(unavailable, 1, "Map 表的值读取溢出必须计数: {txt}");
         assert!(txt.contains("cpu-a | 83.6"), "有值表的内容照常抽出: {txt}");
         assert!(
-            !txt.contains("## 工作表：Map") && !txt.contains("(values unavailable: "),
-            "Map 表由量程守卫在读取前拦下：整表降级，不走 calamine 错误注记分支: {txt}"
+            txt.contains("## 工作表：Map")
+                && txt.contains("(values unavailable: cells span over the values policy cap)"),
+            "Map 表由量程守卫拦下：表头与专属原因注记照常宣布（同一契约）: {txt}"
         );
 
         // 裁决层：混合工作簿按成功返回（保留值内容），但 warning 必须声明

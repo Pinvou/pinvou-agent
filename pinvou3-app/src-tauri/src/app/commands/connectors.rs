@@ -380,7 +380,6 @@ pub async fn wecom_apply_skills(
     // connector remains enabled — so an early `?` would leave existing
     // sessions with their pre-connect catalogs/rules. This projects the
     // persisted state; the error verdict is returned verbatim below.
-        let result = wecom_domain::wecom_apply_skills().await;
     refresh_tools_and_broadcast(&app, pool.inner()).await?;
     Ok(result?)
 }
@@ -415,7 +414,6 @@ pub async fn dingtalk_apply_skills(
     // connector remains enabled — so an early `?` would leave existing
     // sessions with their pre-connect catalogs/rules. This projects the
     // persisted state; the error verdict is returned verbatim below.
-        let result = dingtalk_domain::dingtalk_apply_skills().await;
     refresh_tools_and_broadcast(&app, pool.inner()).await?;
     Ok(result?)
 }
@@ -450,7 +448,6 @@ pub async fn tmeet_apply_skills(
     // connector remains enabled — so an early `?` would leave existing
     // sessions with their pre-connect catalogs/rules. This projects the
     // persisted state; the error verdict is returned verbatim below.
-        let result = tmeet_domain::tmeet_apply_skills().await;
     refresh_tools_and_broadcast(&app, pool.inner()).await?;
     Ok(result?)
 }
