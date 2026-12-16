@@ -12,6 +12,10 @@ use wait_timeout::ChildExt;
 const MAX_PARSE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXTRACTED_TEXT_BYTES: usize = 64 * 1024 * 1024;
 const EXTERNAL_PARSER_TIMEOUT: Duration = Duration::from_secs(120);
+/// 单文档保留的解析告警上限。告警会整体 JSON 落库并随每次 list/status 响应
+/// 下发，而客户端只展示首条；不设上限时一张几百张表的敌意工作簿就能把
+/// 每个响应撑起来。超出部分折叠成一条汇总尾条，不丢"还有更多"的事实。
+const MAX_PARSE_WARNINGS: usize = 5;
 
 /// 解析产物:正文与部分索引告警。告警非空(如某张工作表被跳过)时索引仍
 /// 可用,但只覆盖文件的部分内容,必须随文档记录与上传/替换结果上浮,不得
@@ -186,13 +190,14 @@ fn parse_spreadsheet(path: &Path) -> Result<(String, Vec<String>), String> {
         let range = match workbook.worksheet_range(&sheet) {
             Ok(range) => range,
             Err(error) => {
-                // calamine 0.39（RUSTSEC-2026-0628 加固）对溢出行号的整张表
-                // 直接拒读，0.38 仍会取出格式良好的单元格。一张敌意表不再让
-                // 整个文档解析失败：响亮地跳过该表并保留其余工作表（与
+                // calamine 0.40（0.39 起 RUSTSEC-2026-0628 加固）对溢出行号的
+                // 整张表直接拒读，0.38 仍会取出格式良好的单元格。一张敌意表
+                // 不再让整个文档解析失败：响亮地跳过该表并保留其余工作表（与
                 // pinvou3-app ingest_office 的 overflow 跳过语义一致），
                 // 绝不静默丢弃。告警随解析产物上浮（文档记录 + 上传/替换
-                // 结果），不再只写 stderr。
-                warnings.push(format!("工作表 {sheet} 已跳过: {error}"));
+                // 结果），不再只写 stderr。告警文案用英文：它会原样下发到
+                // 客户端 UI 展示，不得绑定单一语言。
+                warnings.push(format!("Worksheet {sheet} was skipped: {error}"));
                 continue;
             }
         };
@@ -210,6 +215,11 @@ fn parse_spreadsheet(path: &Path) -> Result<(String, Vec<String>), String> {
                 ));
             }
         }
+    }
+    if warnings.len() > MAX_PARSE_WARNINGS {
+        let remaining = warnings.len() - MAX_PARSE_WARNINGS;
+        warnings.truncate(MAX_PARSE_WARNINGS);
+        warnings.push(format!("...and {remaining} more sheet(s) skipped"));
     }
     Ok((output, warnings))
 }
@@ -327,8 +337,8 @@ pub(crate) mod test_fixtures {
 
     pub(crate) const ROOT_RELS: &str = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
 
-    // 含溢出行号(4294967295)的敌意表:calamine 0.39 对整表直接拒读,
-    // 用于触发"跳过 + 告警"路径。
+    // 含溢出行号(4294967295)的敌意表:calamine 0.40(0.39 起加固)对整表
+    // 直接拒读,用于触发"跳过 + 告警"路径。
     pub(crate) const OVERFLOW_SHEET_XML: &str = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="4294967295"><c r="XFD4294967295"><v>2</v></c></row></sheetData></worksheet>"#;
 
     pub(crate) const GOOD_SHEET_XML: &str = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>"#;
@@ -422,11 +432,11 @@ mod tests {
         assert_eq!(cell_text(&Data::Bool(true)), "true");
     }
 
-    // calamine 0.39（RUSTSEC-2026-0628 加固）对溢出行号的整张表直接拒读，
-    // 0.38 仍会取出格式良好的单元格。一张敌意表不得让整个文档解析失败：
-    // 解析器响亮地跳过它（与 pinvou3-app ingest_office 的 overflow 语义
-    // 一致），其余格式良好的工作表照常提取——且跳过必须以告警形式随解析
-    // 产物上浮，不得只写 stderr。
+    // calamine 0.40（0.39 起 RUSTSEC-2026-0628 加固）对溢出行号的整张表
+    // 直接拒读，0.38 仍会取出格式良好的单元格。一张敌意表不得让整个文档
+    // 解析失败：解析器响亮地跳过它（与 pinvou3-app ingest_office 的
+    // overflow 语义一致），其余格式良好的工作表照常提取——且跳过必须以
+    // 告警形式随解析产物上浮，不得只写 stderr。
     #[test]
     fn overflow_row_sheet_is_skipped_with_a_warning_and_well_formed_sheets_survive() {
         let dir = tempfile::tempdir().unwrap();
@@ -502,6 +512,65 @@ mod tests {
         assert!(
             warnings.is_empty(),
             "a fully readable workbook must not carry warnings: {warnings:?}"
+        );
+    }
+
+    // 告警在创建处截断:告警整体落库并随每次 list/status 下发,而客户端只
+    // 展示首条,超限工作簿(几百张敌意表)不得撑大每个响应。截断必须留下
+    // 汇总尾条,不丢"还有更多被跳过"的事实。
+    #[test]
+    fn warnings_are_capped_at_creation_with_a_truncation_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files: Vec<(&str, &str)> = vec![
+            ("[Content_Types].xml", XLSX_CONTENT_TYPES),
+            ("_rels/.rels", ROOT_RELS),
+        ];
+        let mut sheets = Vec::new();
+        let mut rels = Vec::new();
+        let mut worksheets = Vec::new();
+        for n in 1..=7 {
+            sheets.push((format!("s{n}"), format!("rId{n}")));
+            rels.push((format!("rId{n}"), format!("worksheets/sheet{n}.xml")));
+            worksheets.push((
+                format!("xl/worksheets/sheet{n}.xml"),
+                OVERFLOW_SHEET_XML.to_string(),
+            ));
+        }
+        let workbook = workbook_xml(
+            &sheets
+                .iter()
+                .map(|(name, rel)| (name.as_str(), rel.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let rels_xml = workbook_rels_xml(
+            &rels
+                .iter()
+                .map(|(id, target)| (id.as_str(), target.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        files.push(("xl/workbook.xml", workbook.as_str()));
+        files.push(("xl/_rels/workbook.xml.rels", rels_xml.as_str()));
+        for (path, xml) in &worksheets {
+            files.push((path.as_str(), xml.as_str()));
+        }
+        let path = write_xlsx(dir.path(), "overflow-many.xlsx", &files);
+
+        let (text, warnings) = parse_spreadsheet(&path).unwrap();
+        assert!(text.is_empty(), "every sheet was skipped: {text}");
+        assert_eq!(
+            warnings.len(),
+            super::MAX_PARSE_WARNINGS + 1,
+            "the cap must keep the vector bounded: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .last()
+                .is_some_and(|entry| entry.contains("...and 2 more sheet(s) skipped")),
+            "the truncation must leave a summary tail entry: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("s1"),
+            "the kept entries must still name real skipped sheets: {warnings:?}"
         );
     }
 }

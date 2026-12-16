@@ -1756,6 +1756,18 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                     {importError}
                   </div>
                 )}
+                {/* 部分导入警示：解析器只部分读取某些文件（如混合工作簿里有跳过表）时
+                    导入仍按成功结束，但告警必须像失败文件面板一样可见——镜像远程知识库
+                    的 partial 呈现，不得伪装成无告警的完整成功。逐条文案是后端生成的
+                    诊断（含截断汇总尾条），标题用三语 i18n。 */}
+                {idx && Array.isArray(idx.partialWarnings) && idx.partialWarnings.length > 0 && (
+                  <div data-testid="kb-import-partial-warning" role="status" className="mb-3 rounded-xl border border-[#96600F]/30 bg-[#96600F]/10 px-4 py-3 text-[12px] text-[#96600F] dark:text-[#eab66f]">
+                    <div className="font-semibold">{t.kbImportPartialTitle}</div>
+                    {idx.partialWarnings.map((entry, i) => (
+                      <div key={i} className="mt-0.5 truncate" title={entry}>{entry}</div>
+                    ))}
+                  </div>
+                )}
                 {idx && (idx.running || idx.resumable || idx.failed > 0 || idx.skippedByExcluder > 0) && (
                   <div className={`mb-5 rounded-2xl border p-4 border-[#dfe3ee] bg-[#f8f9fd] dark:border-white/10 dark:bg-white/[0.04]`}>
                     <div className="flex flex-wrap items-start justify-between gap-3">

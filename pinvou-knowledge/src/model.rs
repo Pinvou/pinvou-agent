@@ -441,14 +441,14 @@ mod wire_compat_tests {
             updated_at: 0,
             deleted_at: None,
             error: None,
-            parse_warnings: vec!["工作表 broken 已跳过: overflow".into()],
+            parse_warnings: vec!["Worksheet broken was skipped: overflow".into()],
             already_exists: false,
         };
         let partial = serde_json::to_value(&document).unwrap();
         assert_eq!(
             partial.get("parseWarnings"),
             Some(&serde_json::Value::from(vec![
-                "工作表 broken 已跳过: overflow".to_string()
+                "Worksheet broken was skipped: overflow".to_string()
             ])),
             "a partial index must carry its warnings on the wire"
         );
