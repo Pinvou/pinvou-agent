@@ -1565,8 +1565,14 @@ fn is_docker_model_runner_port(base_url: &str) -> bool {
 /// `local_port_of` → `Some(11434) => probe_ollama_models`). Identity needs
 /// the predicate at
 /// save time, where no probe result exists yet, so the port is the only
-/// signal available; it is deliberately the same signal the probe uses, so
-/// the two cannot drift.
+/// signal available; it deliberately targets the same default-port signal
+/// as the probe. (REVIEW round-7 wording: the former "the two cannot drift"
+/// overclaimed — the probe ladder's `local_port_of` parses by string
+/// surgery while this predicate goes through `reqwest::Url::parse`, so the
+/// two agree on ordinary spellings but diverge on degenerate ones
+/// (`?query`/`#fragment` tails, `http://:11434`). Degenerate URLs cannot
+/// connect, so the probe's kind-keyed arm decides by server response
+/// anyway; the divergence is disclosed, not guaranteed away.)
 ///
 /// Scope (REVIEW fixwave, stated precisely): this predicate matches ONLY an
 /// explicit `:11434`. The probe ladder itself classifies Ollama on ANY port
@@ -2274,6 +2280,45 @@ pub(crate) mod tests {
         assert!(
             scrubbed.contains("[REDACTED]"),
             "the bearer token must be token-redacted: {scrubbed}"
+        );
+    }
+
+    /// Round-7 review: the Ollama gate's malformed-authority boundary,
+    /// pinned on the RUST side (previously reasoned-only). Most of these
+    /// cells answer TRUE on the JS hand-parser — a disclosed cross-layer
+    /// drift family (see the predicate's doc comment and #992); the
+    /// backslash cell answers true here and FALSE in JS. If the url crate
+    /// ever changes any cell (e.g. gains IPv6-zone support), this pin is
+    /// the tripwire that forces the disclosure to be re-examined.
+    #[test]
+    fn ollama_gate_rejects_malformed_authorities() {
+        assert!(
+            !is_ollama_endpoint("http://a:b:11434"),
+            "port parses from the FIRST colon: b is not a port"
+        );
+        assert!(
+            !is_ollama_endpoint("http://localhost:11434:11434"),
+            "the second :11434 is part of an invalid port"
+        );
+        assert!(
+            !is_ollama_endpoint("http://local<host:11434"),
+            "< is a forbidden host code point"
+        );
+        assert!(
+            !is_ollama_endpoint("http://local|host:11434"),
+            "| is a forbidden host code point"
+        );
+        assert!(
+            !is_ollama_endpoint("http://user%40localhost:11434"),
+            "%40 decodes to @, forbidden in a host"
+        );
+        assert!(
+            !is_ollama_endpoint("http://[fe80::1%25eth0]:11434"),
+            "IPv6 zone ids are not supported by the url crate"
+        );
+        assert!(
+            is_ollama_endpoint("http:\\localhost:11434"),
+            "WHATWG treats \\ as an authority separator for special schemes"
         );
     }
 
