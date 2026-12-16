@@ -658,9 +658,12 @@ impl ImportJobStore {
                 .query_map(params![id, PARTIAL_WARNINGS_KEEP as i64], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
         }
-        if let Some(remaining) =
-            usize::try_from(partial_warnings_total).ok().and_then(|total| {
-                total.checked_sub(partial_warnings.len()).filter(|more| *more > 0)
+        if let Some(remaining) = usize::try_from(partial_warnings_total)
+            .ok()
+            .and_then(|total| {
+                total
+                    .checked_sub(partial_warnings.len())
+                    .filter(|more| *more > 0)
             })
         {
             partial_warnings.push(format!("...and {remaining} more partially indexed file(s)"));
@@ -1222,14 +1225,18 @@ mod tests {
             state.partial_warnings
         );
         assert!(
-            state.partial_warnings
+            state
+                .partial_warnings
                 .last()
                 .is_some_and(|entry| entry.contains("...and 3 more partially indexed file(s)")),
             "the truncation must be disclosed, not silent: {:?}",
             state.partial_warnings
         );
         assert!(
-            state.partial_warnings.iter().all(|entry| !entry.contains("empty body")),
+            state
+                .partial_warnings
+                .iter()
+                .all(|entry| !entry.contains("empty body")),
             "skipped items keep their own surface: {:?}",
             state.partial_warnings
         );

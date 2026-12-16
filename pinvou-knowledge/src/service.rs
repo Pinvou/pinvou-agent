@@ -2662,7 +2662,10 @@ mod tests {
         xlsx_bytes(&[
             ("[Content_Types].xml", XLSX_CONTENT_TYPES),
             ("_rels/.rels", ROOT_RELS),
-            ("xl/workbook.xml", workbook_xml(&[("broken", "rId1")]).as_str()),
+            (
+                "xl/workbook.xml",
+                workbook_xml(&[("broken", "rId1")]).as_str(),
+            ),
             (
                 "xl/_rels/workbook.xml.rels",
                 workbook_rels_xml(&[("rId1", "worksheets/sheet1.xml")]).as_str(),
