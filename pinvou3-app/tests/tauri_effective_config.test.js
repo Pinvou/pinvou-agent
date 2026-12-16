@@ -2022,6 +2022,17 @@ for (const [label, mutate, { needsSymlinkPrivilege = false } = {}] of stagingMut
 // loop, because the CLI would open that different file. Dropping the
 // toLowerCase used to pass the whole suite silently, letting an upper-case
 // decoy ride the legacy path.
+// A case-variant sibling coexists on case-sensitive volumes and clobbers the
+// first file on case-insensitive ones (APFS default). When the decoy IS the
+// staged file there is no separate identity to compare, so the gate refuses
+// on the (empty) bundle content instead — the pin still proves the
+// case-insensitive suffix spelling ENGAGES the gate on every filesystem.
+const caseProbeDir = fs.mkdtempSync(path.join(os.tmpdir(), "nsis-stage-case-probe-"));
+fs.writeFileSync(path.join(caseProbeDir, "probe"), "lower");
+fs.writeFileSync(path.join(caseProbeDir, "PROBE"), "upper");
+const caseInsensitive = fs.readFileSync(path.join(caseProbeDir, "probe"), "utf8") === "upper";
+fs.rmSync(caseProbeDir, { recursive: true, force: true });
+
 writeNsisStaging();
 const upperDecoyPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "TAURI.NSIS-STAGE.CONF.JSON");
 fs.writeFileSync(upperDecoyPath, JSON.stringify({ bundle: {} }));
@@ -2030,9 +2041,12 @@ assert.throws(
     ["bundle", "--bundles", "nsis", "--config", upperDecoyPath],
     { tauriRoot: NSIS_TAURI_ROOT },
   ),
-  /is not the\s+NSIS staging config/u,
-  "an upper-case suffix decoy must engage the gate and be refused by the identity loop",
+  caseInsensitive ? /Refusing to skip Windows runtime staging/u : /is not the\s+NSIS staging config/u,
+  "an upper-case suffix decoy must engage the gate and be refused",
 );
+// On case-insensitive volumes the decoy overwrote the staged config's
+// content, so restage before the canonical leg (a no-op rewrite elsewhere).
+writeNsisStaging();
 assert.equal(
   usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
   true,
