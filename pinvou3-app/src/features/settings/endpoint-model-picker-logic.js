@@ -110,16 +110,22 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
     }
   }
   // Preserve case-sensitive userinfo and paths. Only scheme/host are
-  // case-folded; an explicit default port is the same transport endpoint.
+  // case-folded, and ASCII-only like the Rust `to_ascii_lowercase` (a
+  // Unicode `toLowerCase` folded `MÜNCHEN`/`münchen` hosts to one key while
+  // Rust kept them distinct — round-6 review; the ASCII fold restores
+  // agreement). The no-scheme arm stays Unicode: the Rust arm it mirrors
+  // (`to_lowercase`) is Unicode too. An explicit default port is the same
+  // transport endpoint.
   const schemeEnd = text.indexOf('://');
   if (schemeEnd === -1) return text.toLowerCase();
-  const scheme = text.slice(0, schemeEnd).toLowerCase();
+  const asciiLowercase = (part) => part.replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
+  const scheme = asciiLowercase(text.slice(0, schemeEnd));
   const authorityStart = schemeEnd + 3;
   const slash = text.indexOf('/', authorityStart);
   const authorityEnd = slash === -1 ? text.length : slash;
   const authority = text.slice(authorityStart, authorityEnd);
   const hostStart = authority.lastIndexOf('@') + 1;
-  let hostPort = authority.slice(hostStart).toLowerCase();
+  let hostPort = asciiLowercase(authority.slice(hostStart));
   const defaultPort = scheme === 'http' ? '80' : (scheme === 'https' ? '443' : '');
   const bracketEnd = hostPort.startsWith('[') ? hostPort.indexOf(']') : -1;
   const hostColon = hostPort.lastIndexOf(':');
@@ -169,7 +175,7 @@ const normalizeBaseUrlKey = baseUrl => {
 };
 
 /**
- * Mirror of bridge.rs `openai_responses_wire_model` (string-taking; the
+ * Mirror of `prefs::model::openai_responses_wire_model` (string-taking; the
  * model-catalog.js twin `isOpenaiResponsesWireModel` takes the record):
  * GPT ids for which the official OpenAI endpoint rides the Responses wire.
  * Hand-typed ids outside the prefix set keep the Chat wire. This module
@@ -238,7 +244,7 @@ export function isOpenaiResponsesWireModelId(modelId) {
 }
 
 /**
- * Mirror of bridge.rs `is_official_openai_base_url`: trim, strip every
+ * Mirror of `prefs::model::is_official_openai_base_url` (src-tauri/src/platform/prefs/model.rs): trim, strip every
  * trailing slash, lowercase, then strip `/v1` suffixes, and require the
  * official host. The lowercase runs AFTER the slash strip and BEFORE the
  * `/v1` strip (same order as the Rust arm), so `https://api.openai.com/V1/`
@@ -285,14 +291,22 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
 
 /**
  * Official-DeepSeek endpoint check — the JS mirror of the Rust
- * `prefs::model::is_official_deepseek_base_url` (same normalization order:
- * lowercase, trailing slashes, then the `/beta` and `/v1` strips). This is
- * the bridge provider selection's FIRST arm: on the official base the provider is pinned to deepseek before any
- * vendor metadata is read and the Responses remap stays suppressed, so
- * the identity fold must converge `vendor = claude`
- * `openai_compatible` records and Deepseek-preset records on the same
- * DeepSeek Chat key instead of growing two selectable rows for one
- * runtime route.
+ * `prefs::model::is_official_deepseek_base_url`. The Rust arm runs
+ * lowercase → trailing slashes → `/beta`+`/v1` strips; this mirror runs the
+ * SAME order and then two EXTRA folds the Rust counterpart does not have
+ * (round-6 review: the order claim used to omit them): the repeated
+ * `/chat/completions` strip and the `:443` strip. Both are legitimate
+ * here, not drift — Rust's identity/dispatch only ever probes the
+ * persistence-normalized stored `base_url` (suffix already stripped,
+ * `prefs::model::normalize_provider_metadata`), while this mirror receives
+ * the RAW form input, so it must normalize what Rust never sees (the
+ * catalog twin's comment in model-catalog.js documents the same rationale).
+ * This is the bridge provider selection's FIRST arm: on the official base
+ * the provider is pinned to deepseek before any vendor metadata is read
+ * and the Responses remap stays suppressed, so the identity fold must
+ * converge `vendor = claude` `openai_compatible` records and
+ * Deepseek-preset records on the same DeepSeek Chat key instead of growing
+ * two selectable rows for one runtime route.
  * @param {string|null|undefined} baseUrl Endpoint base URL.
  * @returns {boolean} Whether the URL is the official DeepSeek endpoint.
  */
@@ -307,6 +321,8 @@ export function isOfficialDeepSeekBaseUrl(baseUrl) {
   // one runtime route.
   let normalized = String(baseUrl || '').trim().toLowerCase();
   while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  // Extra vs the Rust arm — JS sees the RAW form input (see the JSDoc):
+  // a pasted `…/v1/chat/completions` must fold like its normalized form.
   while (normalized.endsWith('/chat/completions')) {
     normalized = normalized.slice(0, -'/chat/completions'.length);
     while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
@@ -521,7 +537,12 @@ export function draftEffectiveRoute(endpointMode, preset, modelId, baseUrl, vend
  * @returns {boolean} Whether the URL points at an Ollama endpoint.
  */
 export function isOllamaEndpoint(baseUrl) {
-  const text = String(baseUrl || '').trim();
+  // WHATWG input preprocessing, like the url crate: ASCII tab / LF / CR are
+  // removed from the whole input BEFORE parsing (`http://localhost:\t11434`
+  // parses with port 11434 in Rust, so the JS gate must admit it too — it
+  // used to answer false and under-block while the route folded the URL),
+  // and leading/trailing C0-control-or-space are trimmed.
+  const text = String(baseUrl || '').replaceAll(/[\t\n\r]/g, '').trim();
   const schemeEnd = text.indexOf('://');
   if (schemeEnd === -1) return false;
   // The authority ends at the first `/`, `?` or `#` — WHATWG, like the url
@@ -532,10 +553,11 @@ export function isOllamaEndpoint(baseUrl) {
   const authority = end === -1 ? rest : rest.slice(0, end);
   const hostPort = authority.slice(authority.lastIndexOf('@') + 1);
   // WHATWG parity (the url crate fails to parse these, so
-  // `is_ollama_endpoint` answers false): an authority carrying whitespace
-  // (`http://host :11434`) or an empty host (`http://:11434`) must not
-  // admit the gate either — the JS side used to book an `O:` channel the
-  // backend never has, over-blocking a save the backend admits.
+  // `is_ollama_endpoint` answers false): an authority still carrying
+  // whitespace after the tab/newline strip (`http://host :11434`) or an
+  // empty host (`http://:11434`) must not admit the gate either — the JS
+  // side used to book an `O:` channel the backend never has, over-blocking
+  // a save the backend admits.
   if (/\s/.test(authority)) return false;
   if (hostPort.startsWith('[')) {
     const bracket = hostPort.indexOf(']');

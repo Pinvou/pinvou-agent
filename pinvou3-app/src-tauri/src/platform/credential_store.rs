@@ -1750,8 +1750,12 @@ impl CredentialStore for RecordingCredentialStore {
     /// Records the authoritative lane separately so caller pins can assert
     /// the transactional capture goes through it (the cache-bypass wiring),
     /// and reads the SHARED backend directly — the process cache is skipped
-    /// and then refreshed, exactly like
-    /// `SystemCredentialStore::get_authoritative`.
+    /// and then refreshed. Fidelity note: production
+    /// `SystemCredentialStore::get_authoritative` SKIPS the cache write-back
+    /// when a bypass read answers `Ok(None)` while the OS keyring is
+    /// unreachable (the preserve rule); this double always refreshes, and no
+    /// current pin enters that state — the armed-peer contract test keeps
+    /// the leak direction observable instead.
     fn get_authoritative(
         &self,
         reference: &CredentialReference,
