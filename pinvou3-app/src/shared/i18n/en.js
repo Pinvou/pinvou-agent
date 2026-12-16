@@ -1331,6 +1331,7 @@ Object.assign(dictEn.uiSettingsDetail, {
   addAllTruncated:n=>`Long list — only the first ${n} models will be added.`,
   addedCount:n=>`Added ${n} model${n === 1 ? '' : 's'}`,
   addedCountPartial:(n,error)=>`Added ${n} model${n === 1 ? '' : 's'}; some rows were not added: ${error}`,
+  addedCountReloadFailed:(n,error)=>`Added ${n} model${n === 1 ? '' : 's'}; the post-save list refresh failed: ${error}. Reopen settings or refresh the list to confirm.`,
   noModelsFound:'The endpoint returned no models',
   authRequiredHint:'The endpoint requires valid credentials (401/403). Enter an API Key and retry',
   unsupportedHint:'This endpoint does not expose a model list',
