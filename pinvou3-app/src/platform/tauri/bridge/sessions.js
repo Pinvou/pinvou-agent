@@ -31,7 +31,6 @@ function pinvouSharedtauriSessions() {
     // Approval-card replay (tri-mode): on session switch, re-insert missing approval cards from the backend registry.
     const addChatItem = context.addChatItem;
     const timeStr = context.timeStr;
-    const persistMessagesFor = context.persistMessagesFor;
     const resetPendingAssistant = context.resetPendingAssistant;
     const rerenderFromMessages = context.rerenderFromMessages;
     const syncModeState = context.syncModeState;

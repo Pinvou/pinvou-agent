@@ -39,6 +39,14 @@ function pinvouSharedtauriChat() {
     const userMessageDisplayText = context.userMessageDisplayText;
     const autoCreateScheduledTaskDraft = context.autoCreateScheduledTaskDraft;
 
+  // Web lane parity: an accepted send settles its voice submission (un-park
+  // plus consuming the queued dismiss). Without it an accepted voice send
+  // stays parked forever and no retry can adopt the operation.
+  function settleAcceptedVoiceSubmission(meta, sessionId) {
+    const operationId = meta && meta.voiceOperationId;
+    if (operationId) voice().completeVoiceSubmission(operationId, sessionId || null, true);
+  }
+
   // Composer 草稿是纯前端短期状态：写入时不 notify，避免每次按键都克隆
   // 整个 chat slice 并触发 App 重渲染。会话切换本身会 notify，ChatView 会在
   // activeSessionId 变化后主动读取目标 working set 的草稿。
