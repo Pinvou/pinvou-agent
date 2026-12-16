@@ -59,6 +59,16 @@ export function factSourceLabelKey(source) {
   return null;
 }
 
+// ASCII-only case fold — mirrors Rust `to_ascii_lowercase` (REVIEW round-7):
+// Unicode `toLowerCase()` also folds non-ASCII homoglyphs (KELVIN SIGN
+// U+212A → 'k'), so an `api.deepsee<K-212A>.com/v1` spelling folded onto the
+// official host in JS while Rust's ASCII fold kept the host distinct — the
+// same split class the round-6 key-layer fix closed for MÜNCHEN hosts, still
+// alive at the predicate/route layer. Every comparison below that mirrors a
+// Rust `to_ascii_lowercase` (official-host predicates, endpoint-mode and
+// vendor route folds) must fold ASCII only.
+const asciiLowercaseText = (text) => String(text).replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
+
 const normalizeBaseUrlKeyRaw = baseUrl => {
   // while + endsWith instead of a /\/+$/ regex: sonarjs/super-linear-regex
   // flags the trailing-slash strip and the loop is just as clear. The
@@ -118,7 +128,7 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
   // transport endpoint.
   const schemeEnd = text.indexOf('://');
   if (schemeEnd === -1) return text.toLowerCase();
-  const asciiLowercase = (part) => part.replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
+  const asciiLowercase = asciiLowercaseText;
   const scheme = asciiLowercase(text.slice(0, schemeEnd));
   const authorityStart = schemeEnd + 3;
   const slash = text.indexOf('/', authorityStart);
@@ -277,7 +287,9 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
     normalized = normalized.slice(0, -'/chat/completions'.length);
     while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
   }
-  normalized = normalized.toLowerCase();
+  // REVIEW round-7: ASCII-only fold, like Rust to_ascii_lowercase (Unicode
+  // toLowerCase folds the U+212A homoglyph and over-folded here).
+  normalized = asciiLowercaseText(normalized);
   while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -3);
   // REVIEW round-2 (option B): fold the explicit default port where the
   // transport already does — `https://api.openai.com:443` IS
@@ -322,7 +334,9 @@ export function isOfficialDeepSeekBaseUrl(baseUrl) {
   // `https://api.deepseek.com/V1` outside this predicate, so the URL key kept
   // its path while the route still folded onto one Chat route — two rows for
   // one runtime route.
-  let normalized = String(baseUrl || '').trim().toLowerCase();
+  // REVIEW round-7: ASCII-only fold, like Rust to_ascii_lowercase (Unicode
+  // toLowerCase folds the U+212A homoglyph and over-folded here).
+  let normalized = asciiLowercaseText(String(baseUrl || '').trim());
   while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
   // Extra vs the Rust arm — JS sees the RAW form input (see the JSDoc):
   // a pasted `…/v1/chat/completions` must fold like its normalized form.
@@ -330,8 +344,20 @@ export function isOfficialDeepSeekBaseUrl(baseUrl) {
     normalized = normalized.slice(0, -'/chat/completions'.length);
     while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
   }
-  while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
-  while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
+  // REVIEW round-7 (review REQUIRED-1): `/beta` and `/v1` strip to a
+  // FIXPOINT, not as two sequential passes — a fixed `/beta`-then-`/v1`
+  // order folded `…/v1/beta` but left `…/beta/v1` standing (the `/v1` loop
+  // stripped first and nothing re-tried `/beta`), so that spelling kept a
+  // distinct identity key while the backend dispatched the same DeepSeek
+  // Chat wire: two rows for one runtime route. Looping until neither
+  // suffix applies folds every composition of the two, in any order;
+  // interleaving mirrors the Rust predicate exactly.
+  for (;;) {
+    const before = normalized;
+    while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
+    while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
+    if (normalized.length === before.length) break;
+  }
   // REVIEW round-2 (option B): same explicit-default-port normalization as
   // the OpenAI twin — see that arm's comment.
   if (normalized.endsWith(':443')) normalized = normalized.slice(0, -':443'.length);
@@ -367,13 +393,13 @@ export function isOfficialDeepSeekBaseUrl(baseUrl) {
  * @returns {string} Route key ('' = default Chat Completions wire).
  */
 export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl, vendor) {
-  const explicit = (endpointMode || '').trim().toLowerCase();
+  const explicit = asciiLowercaseText((endpointMode || '').trim());
   if (explicit) {
     // Recognized declarations map to the actual vendor/preset wire.
     // Unknown metadata falls through to the derived compatibility path.
     if (explicit === 'openai_responses') return 'openai_responses';
     if (RECOGNIZED_EXPLICIT_MODES.has(explicit)) {
-      const mapped = (vendor || '').trim().toLowerCase();
+      const mapped = asciiLowercaseText((vendor || '').trim());
       const recognized = Object.prototype.hasOwnProperty.call(
         VENDOR_ROUTE_BY_PROVIDER_GROUP,
         mapped,
@@ -549,6 +575,9 @@ export function draftEffectiveRoute(endpointMode, preset, modelId, baseUrl, vend
  * instead. Both directions are guard-level UX only (no identity or route
  * hazard); the cells are pinned per layer and the family is registered
  * in #992.
+ * The same under-booking covers the bare no-slash scheme forms
+ * (`http:localhost:11434`, `http:/…`) — WHATWG's special-authority-slashes
+ * state admits them where this gate requires `://`.
  * @param {string|null|undefined} baseUrl Endpoint base URL.
  * @returns {boolean} Whether the URL points at an Ollama endpoint.
  */

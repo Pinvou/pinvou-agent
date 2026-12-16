@@ -770,8 +770,11 @@ pub(super) fn save_model_inner(
                 // 丢弃用户的修改。拒绝并让编辑器保持打开。（ROUND-6 REVIEW
                 // 更正：旧注释说"无键 Add 的幂等契约在下一分支原样保留"——
                 // 该契约已随本 PR 移除，下一分支对两种命中形态都是拒绝。）
-                return Err(sanitize_command_error(
-                    "save_model",
+                // REVIEW round-7: bare message — the transaction's single
+                // outer map_err below adds the `save_model: ` prefix and the
+                // redaction exactly once (the former inner wrap doubled the
+                // prefix on every surfaced refusal).
+                return Err(String::from(
                     "the selected model was removed while this editor was open; reopen the model list and edit the current record",
                 ));
             } else if let Some(hit) = prefs.resolve_model_identity(
@@ -804,8 +807,9 @@ pub(super) fn save_model_inner(
                     // side-effect-free). Same normalization for a vision
                     // fallback the retained id turns into a self-reference.
                     if prefs.identity_occupied(&model.id, &model) {
-                        return Err(sanitize_command_error(
-                            "save_model",
+                        // REVIEW round-7: bare message; the single outer
+                        // map_err adds the prefix + redaction once.
+                        return Err(String::from(
                             "another model already exists at the converted stock identity after normalization; pick a distinct endpoint or model name",
                         ));
                     }
@@ -822,11 +826,11 @@ pub(super) fn save_model_inner(
                     // payload (name, limits, vision model, ...) was silently
                     // discarded. A success-shaped no-op is not an option — the
                     // user must be told a record already owns that identity.
-                    return Err(sanitize_command_error(
-                        "save_model",
-                        format!(
-                            "a model with the same name and endpoint already exists (id {hit}); edit that record to change its configuration or replace its credential"
-                        ),
+                    // REVIEW round-7: bare message; the single outer
+                    // map_err adds the prefix + redaction once (the inner
+                    // wrap used to surface "save_model: save_model: …").
+                    return Err(format!(
+                        "a model with the same name and endpoint already exists (id {hit}); edit that record to change its configuration or replace its credential"
                     ));
                 }
             } else {
@@ -846,8 +850,7 @@ pub(super) fn save_model_inner(
                 // record's own legacy identity are exempt (the twin-edit
                 // case above).
                 if prefs.destination_conflicts(&target_id, old_ref, &model) {
-                    return Err(sanitize_command_error(
-                        "save_model",
+                    return Err(String::from(
                         "another model already exists at the target identity after normalization; pick a distinct endpoint or model name",
                     ));
                 }
@@ -855,8 +858,9 @@ pub(super) fn save_model_inner(
                 // stable; the rest of the record is the caller's new data.
                 model.id = target_id.clone();
             }
-            let (model, deferred, restore) = apply_model_credential(model, old.as_ref(), store)
-                .map_err(|e| sanitize_command_error("save_model", e))?;
+            // REVIEW round-7: no inner prefix — the single outer map_err
+            // wraps once (the inner wrap doubled the prefix).
+            let (model, deferred, restore) = apply_model_credential(model, old.as_ref(), store)?;
             *deferred_delete.borrow_mut() = deferred;
             *credential_restore.borrow_mut() = restore;
             // Conflict propagation (review P2): an Add reaching an occupied
@@ -864,9 +868,7 @@ pub(super) fn save_model_inner(
             // first line; this locked check is the last) — the caller then
             // reports "already exists" instead of silently replacing a
             // record the user did not select.
-            let persisted_id = prefs
-                .upsert_model(model)
-                .map_err(|e| sanitize_command_error("save_model", e))?;
+            let persisted_id = prefs.upsert_model(model)?;
             if retired_stock_active.get() {
                 prefs.advanced.active_model_id = Some(persisted_id.clone());
             }
