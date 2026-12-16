@@ -470,7 +470,8 @@ impl SystemCredentialStore {
     /// lookups and reads the shared backend directly (the authoritative
     /// snapshot the transactional capture needs), while still taking the
     /// per-key lock and writing the observed value back so the cache ends
-    /// up coherent with the backend.
+    /// up coherent with the backend (except the authoritative arm's
+    /// ambiguous-miss preserve rule below).
     fn get_with_cache_policy(
         &self,
         reference: &CredentialReference,
@@ -534,8 +535,16 @@ impl SystemCredentialStore {
         // "保留缓存中仍可用的旧凭据"这条规则只属于 AUTHORITATIVE(bypass)读取:
         // 文件回退里的 None 可能只是 OS keyring 不可达,不能用它覆盖进程里仍可用的
         // 旧凭据。普通 `get` 必须保持 PR 之前的缓存写入语义(Ok 结果一律回写,
-        // 含 Ok(None)):否则不可达期间的后端 None 不会写入缓存,缓存里陈旧的已删除/
-        // 已轮换凭据会继续被快路径服务,prefs 层的 `Unavailable` 分类也被击败。
+        // 含 Ok(None)),真实理由是提示词回归(#175):普通 `get` 的调用方观察到的
+        // 世界必须与缓存一致,miss 不回写会让同一引用的连续读取在"后端新值"与
+        // "缓存旧值"之间摇摆。(ROUND-6 REVIEW 更正:旧注释把"限制回写会放走陈旧
+        // 凭据并击败 Unavailable 分类"当作这条规则的理由——因果不成立:`get` 只在
+        // 两级缓存都 MISS 后才执行回写,回写与否不改变本次返回值;真正保留陈旧
+        // Some 的是上方 AUTHORITATIVE 臂自己的 preserve 规则,本 PR 有意保留。
+        // `Unavailable` 分类消费的 `get` 返回 `Ok(None)` 在新语义下依然可达。
+        // 准确因果链见
+        // `plain_get_caches_a_fallback_miss_while_the_authoritative_read_does_not`
+        // 的文档。)
         if let Ok(value) = &result {
             let preserve_cached_secret =
                 bypass_cache && value.is_none() && self.os_keyring_unreachable(reference);

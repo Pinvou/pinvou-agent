@@ -1561,8 +1561,9 @@ fn is_docker_model_runner_port(base_url: &str) -> bool {
 }
 
 /// Ollama endpoint gate by its default management port (11434) — the same
-/// port convention the discovery ladder probes (`monitor::local_port_of` →
-/// `Some(11434) => probe_ollama_models`). Identity needs the predicate at
+/// port convention the discovery ladder probes (`app::commands::monitor`'s
+/// `local_port_of` → `Some(11434) => probe_ollama_models`). Identity needs
+/// the predicate at
 /// save time, where no probe result exists yet, so the port is the only
 /// signal available; it is deliberately the same signal the probe uses, so
 /// the two cannot drift.
@@ -1577,6 +1578,20 @@ fn is_docker_model_runner_port(base_url: &str) -> bool {
 /// deliberately served on `:11434` gets the alias fold (both directions
 /// pinned in the prefs identity test). Widening the gate needs a save-time
 /// kind probe, which is a product decision, not a constant edit.
+///
+/// Disclosed drift (round-7 review): on MALFORMED authorities the WHATWG
+/// url crate and the JS hand-parser (`isOllamaEndpoint` in
+/// endpoint-model-picker-logic.js) disagree. Multi-colon port shapes
+/// (`a:b:11434` — the crate parses the port from the FIRST colon),
+/// forbidden host code points (`<`, `|`, NUL), `%40`-encoded `@` in the
+/// host, and IPv6 zones answer FALSE here while the JS gate answers true —
+/// an over-block on a save this layer would admit. The inverse cell
+/// `http:\\localhost:11434` (WHATWG treats `\` as an authority separator
+/// for special schemes) answers TRUE here and false in JS — a missed
+/// pre-block whose backend refusal still surfaces. Both directions are
+/// guard-level UX only (no identity or route hazard); the cells are pinned
+/// per layer (`ollama_gate_rejects_malformed_authorities` below and the
+/// JS mirror test) and the family is registered in #992.
 ///
 /// Shared by [`ollama_canonical_name`] consumers: the Ollama naming
 /// convention (`llama3` ≡ `llama3:latest`) is a property of the ENDPOINT,

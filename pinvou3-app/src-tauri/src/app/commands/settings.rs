@@ -767,9 +767,9 @@ pub(super) fn save_model_inner(
                 // 编辑意图 + 已选 id 消失（review P2）：表单在保存用户显式
                 // 选中的既有记录；id 已不在表（编辑期间被删，身份可能已
                 // 被重建或没有）时，把这次编辑折叠进撞身份的既有记录会静默
-                // 丢弃用户的修改。拒绝并让编辑器保持打开——无键 Add 的
-                // 幂等契约属于真正的 Add（edit_intent=false/None），在下一
-                // 分支原样保留。
+                // 丢弃用户的修改。拒绝并让编辑器保持打开。（ROUND-6 REVIEW
+                // 更正：旧注释说"无键 Add 的幂等契约在下一分支原样保留"——
+                // 该契约已随本 PR 移除，下一分支对两种命中形态都是拒绝。）
                 return Err(sanitize_command_error(
                     "save_model",
                     "the selected model was removed while this editor was open; reopen the model list and edit the current record",
