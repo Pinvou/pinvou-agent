@@ -2838,10 +2838,26 @@ mod tests {
     fn overspec_rows_are_detected_by_the_prescan_too() {
         // 越规行号（2^32-1）的表同样进预扫描：守卫探测不依赖行号合法，
         // calamine 0.40 读取层面的 fail-closed 是第二道防线。
-        let limits = xlsx_formula_span_limits(&overspec_row_fixture()).unwrap();
-        let &(rows, cols) = limits.get("Map").expect("越规 fixture 应解析出 Map");
-        assert_eq!((rows, cols), (4_294_967_295, 16_384));
-        assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
+        let limits = xlsx_formula_span_limits(&overspec_row_fixture());
+        assert!(
+            !formula_extraction_allowed(&limits, "Map"),
+            "越规行号的表必须被预扫描拦下，不能等到 calamine 读取层 fail-closed"
+        );
+        assert!(
+            !values_extraction_allowed(&limits, "Map"),
+            "round-12 M-B：值路径与公式路径同受量程约束"
+        );
+        // 越规行号超出预扫描的行号空间：该表记不到任何跨度（未知表），
+        // 双路径对未知表 fail-closed —— 拦截发生在读取之前。
+        let FormulaSpanLimits::Limits(Some(map)) = &limits else {
+            panic!("越规 fixture 应保留包级判定: {limits:?}");
+        };
+        assert!(
+            map.formulas.get("Map").is_none() && map.values.get("Map").is_none(),
+            "越规行号的表不得记录跨度: formulas={:?} values={:?}",
+            map.formulas,
+            map.values
+        );
     }
 
     #[test]

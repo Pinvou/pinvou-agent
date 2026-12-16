@@ -4575,6 +4575,10 @@ impl EnginePool {
             content,
             display_message,
             mode,
+            crate::features::assistant::platform::bridge::TurnApprovalPosture {
+                auto_approve: true,
+                approval_mode: deepseek_tui::ApprovalMode::Auto,
+            },
             restrict_tools_for_turn,
             expert_snapshot,
             expert_candidates,
