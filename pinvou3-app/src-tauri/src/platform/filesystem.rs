@@ -2626,25 +2626,47 @@ pub(crate) fn quarantine_corrupt_file_copy(path: &Path) -> io::Result<PathBuf> {
 /// failed (a backup restore can leave a foreign-owned world-readable
 /// secret at the well-known path). A plain `rename` preserves the loose
 /// mode bits, so the evidence copy would stay world-readable at its new
-/// name. Here the app owns the copy it creates: stream-copy the content
-/// (no unbounded in-memory read), tighten the copy to 0600 — the chmod
-/// that failed on the foreign-owned source succeeds on our own file —
-/// then unlink the loose original. The app's authority over the original
-/// is the parent directory's write bit, not the file's ownership.
-/// Non-regular targets (the EISDIR fixture plants a directory at the
-/// path), unreadable sources, and copy failures keep
-/// [`quarantine_corrupt_file`]'s rename semantics; if the copy lands but
-/// the unlink fails, the returned error makes the caller log that the
-/// loose file stays in place (the 0600 copy still exists as evidence).
+/// name. Here the app owns the copy it creates: create the copy 0600 at
+/// creation time (no copy-then-chmod exposure window), stream-copy the
+/// content (no unbounded in-memory read), then unlink the loose original —
+/// but ONLY after re-verifying that the source still holds exactly the
+/// bytes the copy captured (round-11 finding 3: an external writer
+/// replacing the file between the copy and the unlink would otherwise have
+/// its fresh bytes destroyed by name). On divergence the fresh source is
+/// left live and the copied bytes stay at the quarantine name as evidence;
+/// the divergence is logged loudly and the caller's Ok still names the
+/// quarantine copy ("the original content is preserved there" stays true).
+///
+/// Fallbacks keep [`quarantine_corrupt_file`]'s rename semantics with a
+/// best-effort 0600 tightening: non-regular targets (the EISDIR fixture
+/// plants a directory at the path), unreadable sources, copy failures, and
+/// a `create_new` collision all route there. The tightening is best-effort
+/// by necessity — a foreign-owned source cannot be chmod'd by this process
+/// before or after the rename, so such evidence keeps its source mode under
+/// the quarantine name (never a widened exposure; the failure is logged).
+/// On Windows the copy/rename legs carry the source's ACL (same exposure as
+/// the source file, no widening) and no mode tightening exists to apply.
+///
 /// A symlink pointing at a regular file follows the target for the copy and
 /// removes the symlink itself: the target's bytes are preserved in the
 /// owner-only quarantine copy and the target is left untouched (no chmod of
 /// the link target).
+///
+/// If the copy lands, verification passes, but the unlink fails, the
+/// returned error makes the caller log that the loose file stays in place
+/// (the 0600 copy still exists as evidence).
 pub(crate) fn quarantine_secret_file(path: &Path) -> io::Result<PathBuf> {
+    quarantine_secret_file_at(path, &quarantine_destination(path))
+}
+
+/// [`quarantine_secret_file`] with an explicit destination, so the
+/// destination-collision arm is testable without predicting the
+/// timestamped quarantine name (round-11 finding 3's "never delete a
+/// destination this call did not create").
+fn quarantine_secret_file_at(path: &Path, quarantine: &Path) -> io::Result<PathBuf> {
     let is_regular = std::fs::metadata(path)
         .map(|meta| meta.is_file())
         .unwrap_or(false);
-    let quarantine = quarantine_destination(path);
     // Round-11 复审 minor:unix 腿改用 0600 create_new 直接创建副本再流
     // 式拷贝——`fs::copy` 先按默认模式(通常 0644)落盘再收紧,证据副本
     // 在 copy+chmod 窗口内全局可读;且收紧失败被静默吞掉,恰在本 helper
@@ -2658,48 +2680,157 @@ pub(crate) fn quarantine_secret_file(path: &Path) -> io::Result<PathBuf> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
+            // Track whether THIS call created the destination: a create_new
+            // collision means the name already holds somebody else's file,
+            // which must survive untouched (round-11 finding 3 — the old
+            // unconditional `remove_file` deleted evidence this call never
+            // owned).
+            let mut created_destination = false;
             let copy_result: io::Result<()> = (|| {
                 let mut source = std::fs::File::open(path)?;
                 let mut destination = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .open(&quarantine)?;
+                    .open(quarantine)?;
+                created_destination = true;
                 std::io::copy(&mut source, &mut destination)?;
                 Ok(())
             })();
             match copy_result {
                 Ok(()) => true,
                 Err(_) => {
-                    let _ = std::fs::remove_file(&quarantine);
-                    return quarantine_corrupt_file(path);
+                    if created_destination {
+                        let _ = std::fs::remove_file(quarantine);
+                    }
+                    return quarantine_secret_file_by_rename(path);
                 }
             }
         }
         #[cfg(not(unix))]
         {
-            std::fs::copy(path, &quarantine).is_ok()
+            std::fs::copy(path, quarantine).is_ok()
         }
     };
     if copy_landed {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            if let Err(error) =
-                std::fs::set_permissions(&quarantine, std::fs::Permissions::from_mode(0o600))
-            {
+        tighten_quarantine_copy(quarantine);
+        return match unlink_source_when_the_copy_still_matches(path, quarantine) {
+            Ok(true) => Ok(quarantine.to_path_buf()),
+            Ok(false) => {
                 eprintln!(
-                    "quarantine: tighten {} to 0600 failed: {error} (copy was created 0600)",
+                    "quarantine: {} changed while the evidence copy was being taken; the fresh \
+                     file is left live at its path and the copied bytes stay preserved at {}",
+                    path.display(),
                     quarantine.display()
                 );
+                Ok(quarantine.to_path_buf())
             }
-        }
-        return match std::fs::remove_file(path) {
-            Ok(()) => Ok(quarantine),
+            // Verification passed but the unlink itself failed: the loose
+            // (corrupt) file stays in place and the 0600 evidence copy
+            // exists — the caller's error surfaces both facts, unchanged
+            // from the pre-verify contract.
             Err(remove_error) => Err(remove_error),
         };
     }
-    quarantine_corrupt_file(path)
+    quarantine_secret_file_by_rename(path)
+}
+
+/// Byte-for-byte re-verification before the destructive unlink (mirrors the
+/// `disk_still_holds_the_loaded_bytes` pattern in platform/prefs): true only
+/// when `copy` currently holds exactly the bytes `source` holds. ANY
+/// uncertainty — vanished file, read error, length mismatch, differing
+/// chunk — returns false, because the caller treats false as "do not
+/// delete" (the safe direction costs a duplicate copy, the unsafe direction
+/// destroys someone's fresh bytes).
+fn copy_still_matches_source(source: &Path, copy: &Path) -> bool {
+    use std::io::Read as _;
+    let (Ok(source_meta), Ok(copy_meta)) = (std::fs::metadata(source), std::fs::metadata(copy))
+    else {
+        return false;
+    };
+    if !source_meta.is_file()
+        || !copy_meta.is_file()
+        || source_meta.len() != copy_meta.len()
+    {
+        return false;
+    }
+    let (Ok(mut source_file), Ok(mut copy_file)) =
+        (std::fs::File::open(source), std::fs::File::open(copy))
+    else {
+        return false;
+    };
+    let mut source_chunk = [0u8; 8192];
+    let mut copy_chunk = [0u8; 8192];
+    loop {
+        let read = match source_file.read(&mut source_chunk) {
+            Ok(read) => read,
+            Err(_) => return false,
+        };
+        if read == 0 {
+            // The source reached EOF; the equal-length gate above already
+            // ruled out a longer copy.
+            return true;
+        }
+        if copy_file.read_exact(&mut copy_chunk[..read]).is_err() {
+            return false;
+        }
+        if source_chunk[..read] != copy_chunk[..read] {
+            return false;
+        }
+    }
+}
+
+/// The verify-then-unlink step of the regular-file quarantine: unlinks
+/// `path` ONLY when it still holds exactly the bytes that were copied to
+/// `quarantine` (round-11 finding 3). `Ok(false)` leaves the source
+/// untouched in place (fresh external bytes or an unverifiable state stay
+/// live) while the quarantine copy keeps the captured evidence;
+/// `Err(_)` means verification PASSED but the unlink itself failed — the
+/// pre-existing shape the caller already logs as "the loose file stays in
+/// place, saving stays blocked".
+fn unlink_source_when_the_copy_still_matches(path: &Path, quarantine: &Path) -> io::Result<bool> {
+    if !copy_still_matches_source(path, quarantine) {
+        return Ok(false);
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
+/// Best-effort owner-only tightening of a quarantine copy this process
+/// created. On unix the 0600 chmod failing is loud but not fatal (the
+/// create_new leg already created the copy 0600, so this is belt-and-braces
+/// there); on the rename fallback it is the only tightening available and a
+/// foreign-owned source keeps its mode. Windows has no mode bits to set.
+fn tighten_quarantine_copy(quarantine: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(error) =
+            std::fs::set_permissions(quarantine, std::fs::Permissions::from_mode(0o600))
+        {
+            eprintln!(
+                "quarantine: tighten {} to 0600 failed: {error}",
+                quarantine.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = quarantine;
+    }
+}
+
+/// The rename fallback shared by every arm that cannot own a fresh 0600
+/// copy (non-regular target, unreadable source, copy failure, destination
+/// collision): move the file aside by name, then tighten the evidence to
+/// 0600 best-effort (round-11 finding 3: the bare rename preserved the
+/// source's loose mode while this module's docs claimed owner-only
+/// evidence; a foreign-owned source still cannot be chmod'd, and that
+/// residual is logged, never widened).
+fn quarantine_secret_file_by_rename(path: &Path) -> io::Result<PathBuf> {
+    let moved = quarantine_corrupt_file(path)?;
+    tighten_quarantine_copy(&moved);
+    Ok(moved)
 }
 
 fn quarantine_destination(path: &Path) -> PathBuf {
@@ -3663,6 +3794,158 @@ pub(crate) mod tests {
         assert!(!placeholder.exists());
         assert!(quarantined_dir.is_dir());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round-11 finding 3(a)/(c): a `create_new` collision means the
+    /// destination name already holds a file THIS call never created — the
+    /// old unconditional `remove_file` in the copy-failure arm destroyed
+    /// that foreign evidence. The call must fall back to the rename
+    /// quarantine under a FRESH name, leaving the occupied destination
+    /// byte-identical, and the renamed evidence must be tightened 0600
+    /// (the bare rename used to preserve the source's loose mode while the
+    /// docs claimed owner-only evidence).
+    #[test]
+    #[cfg(unix)]
+    fn quarantine_secret_file_never_unlinks_a_destination_it_did_not_create() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!(
+            "pinvou3-secret-quarantine-collision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let loose = root.join("web-access.json");
+        std::fs::write(&loose, b"loose-evidence").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // A file already sitting at the destination this call would use:
+        // somebody else's evidence, never ours to unlink.
+        let occupied = root.join("web-access.json.corrupt-occupied");
+        std::fs::write(&occupied, b"foreign-evidence").unwrap();
+
+        let moved = super::quarantine_secret_file_at(&loose, &occupied)
+            .expect("a collided destination must fall back to the rename quarantine");
+        assert_eq!(
+            std::fs::read(&occupied).unwrap(),
+            b"foreign-evidence",
+            "the pre-existing destination must survive untouched"
+        );
+        assert_eq!(
+            permission_bits(&occupied).unwrap(),
+            Some(0o644),
+            "the foreign destination must not be re-permissioned either"
+        );
+        assert!(!loose.exists(), "the source moves aside via the fallback");
+        assert_ne!(
+            moved, occupied,
+            "the fallback must pick a fresh quarantine name"
+        );
+        assert_eq!(
+            std::fs::read(&moved).unwrap(),
+            b"loose-evidence",
+            "the renamed evidence holds the source's bytes"
+        );
+        assert_eq!(
+            permission_bits(&moved).unwrap(),
+            Some(0o600),
+            "the rename fallback must tighten the evidence to 0600"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round-11 finding 3(b), verify helper: the unlink guard must see
+    /// byte-identical twins as safe to remove and ANY divergence — rewritten
+    /// source, missing file, length drift — as "do not delete".
+    #[test]
+    fn copy_still_matches_source_separates_identical_from_diverged() {
+        let root = std::env::temp_dir().join(format!(
+            "pinvou3-quarantine-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.json");
+        let copy = root.join("copy.json");
+        std::fs::write(&source, b"identical-bytes").unwrap();
+        std::fs::write(&copy, b"identical-bytes").unwrap();
+        assert!(
+            super::copy_still_matches_source(&source, &copy),
+            "identical twins verify"
+        );
+        // Diverged content, same length: the race the guard exists for.
+        std::fs::write(&source, b"IDENTICAL-bytes").unwrap();
+        assert!(
+            !super::copy_still_matches_source(&source, &copy),
+            "same-length diverged bytes must not verify"
+        );
+        // Length drift: a writer replaced the file wholesale.
+        std::fs::write(&source, b"identical-bytes-and-more").unwrap();
+        assert!(
+            !super::copy_still_matches_source(&source, &copy),
+            "a length change must not verify"
+        );
+        // Vanished source: nothing verifiable, nothing deletable.
+        std::fs::remove_file(&source).unwrap();
+        assert!(!super::copy_still_matches_source(&source, &copy));
+
+        // Outcome pin: the guarded unlink removes only the verified source.
+        std::fs::write(&source, b"identical-bytes").unwrap();
+        assert_eq!(
+            super::unlink_source_when_the_copy_still_matches(&source, &copy).unwrap(),
+            true,
+            "verified bytes may be unlinked"
+        );
+        assert!(!source.exists());
+        std::fs::write(&source, b"fresh-external-bytes").unwrap();
+        assert_eq!(
+            super::unlink_source_when_the_copy_still_matches(&source, &copy).unwrap(),
+            false,
+            "diverged bytes must keep both files"
+        );
+        assert!(
+            source.exists() && copy.exists(),
+            "the divergence outcome keeps the fresh source AND the evidence copy"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"fresh-external-bytes");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"identical-bytes");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round-11 finding 3(b), wiring pin: the copy arm must route the
+    /// destructive unlink through the byte re-verification (the window
+    /// between copy and unlink is untestable behaviorally single-threaded,
+    /// so the routing is pinned on the compressed source shape like the
+    /// 0600-create pin above).
+    #[test]
+    fn quarantine_secret_file_unlinks_only_after_byte_reverification() {
+        let source = include_str!("filesystem.rs");
+        let start = source
+            .find("pub(crate) fn quarantine_secret_file(")
+            .expect("quarantine_secret_file must exist");
+        let body = &source[start..];
+        let body = &body[..body
+            .find("\npub(crate) fn ")
+            .expect("quarantine_secret_file body must be terminated by the next fn")];
+        let normalized = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized
+                .contains("unlink_source_when_the_copy_still_matches(path, quarantine)"),
+            "the copy arm must verify the source bytes through the guard before unlinking: {normalized}"
+        );
+        assert!(
+            normalized.contains("quarantine_secret_file_by_rename(path)"),
+            "the fallback must route through the tightened rename quarantine: {normalized}"
+        );
+        assert_eq!(
+            normalized.matches("quarantine_corrupt_file(path)").count(),
+            1,
+            "only the tightened rename wrapper may call the bare rename quarantine: {normalized}"
+        );
     }
 
     #[test]
