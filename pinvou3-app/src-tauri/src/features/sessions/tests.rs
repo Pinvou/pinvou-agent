@@ -4940,11 +4940,15 @@ fn code_session_first_use_defaults_to_plan() {
 /// (`std::sync::Mutex` is not reentrant). Call `isolated_store` only once
 /// per test.
 #[test]
-fn code_session_without_predicate_defaults_to_yolo() {
+fn code_session_without_predicate_defaults_to_auto() {
     let (no_predicate, _g) = isolated_store();
+    // No predicate injected (early startup/tests): the id follows plain
+    // semantics with no misjudgment, and tri-mode plain sessions default to
+    // Auto (per-call approval cards) — `resolved_default_mode` no longer
+    // hands out the historical full-auto Yolo as an implicit default.
     assert_eq!(
         no_predicate.mode_state("code-1").mode,
-        SerializableMode::Yolo
+        SerializableMode::Auto
     );
 }
 
@@ -6027,14 +6031,22 @@ fn confirm_code_yolo_persists_globally() {
 #[test]
 fn reconcile_does_not_overwrite_explicitly_persisted_mode() {
     let (store, _g) = isolated_store();
-    with_code_sessions(&store, &["code-2"]);
+    // A real session record, not a fabricated id: boot-time load now sweeps
+    // persisted mode entries whose session record is gone (ghost parity with
+    // retention), so an id without a record would lose its explicit mode for
+    // the right reason (no live session) before reconcile ever runs.
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create session");
+    let id = session.metadata.id;
+    with_code_sessions(&store, &[id.as_str()]);
     store
-        .set_mode("code-2", SerializableMode::Yolo)
-        .expect("code-2 explicit yolo");
+        .set_mode(&id, SerializableMode::Yolo)
+        .expect("explicit yolo");
     let reopened = reopen_store(&store).expect("reboot");
-    with_code_sessions(&reopened, &["code-2"]);
+    with_code_sessions(&reopened, &[id.as_str()]);
     assert_eq!(
-        reopened.mode_state("code-2").mode,
+        reopened.mode_state(&id).mode,
         SerializableMode::Yolo,
         "显式切过的 mode 不应被 reconcile 改写"
     );
