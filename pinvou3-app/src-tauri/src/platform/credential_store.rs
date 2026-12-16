@@ -1683,6 +1683,21 @@ impl RecordingCredentialStore {
             Some((label.to_string(), value.to_string()));
     }
 
+    /// The value the PROCESS-LOCAL cache would serve for `label` — the
+    /// contract witness for the armed peer write: it must land in the shared
+    /// backend only, never in this process's cache. That boundary is what
+    /// makes the peer-guard pins discriminate a plain `get` from
+    /// `get_authoritative`; if the armed write ever leaked into the cache,
+    /// every peer pin would silently stop covering the guard regression.
+    pub fn cached_value(&self, label: &str) -> Option<String> {
+        self.cache
+            .lock()
+            .expect("recording cache lock")
+            .get(label)
+            .cloned()
+            .flatten()
+    }
+
     fn write_backend(&self, label: &str, value: Option<&str>) {
         let mut backend = self.backend.lock().expect("recording backend lock");
         backend.retain(|(existing, _)| existing != label);
@@ -1833,5 +1848,40 @@ impl CredentialStore for RecordingCredentialStore {
             .keyring_unreachable
             .lock()
             .expect("recording fail lock")
+    }
+}
+
+#[cfg(test)]
+mod recording_double_contract {
+    //! Round-3 review: the armed peer write must land in the shared backend
+    //! ONLY. If it ever leaked into the process cache, every peer-guard pin
+    //! would silently stop covering the get-vs-`get_authoritative`
+    //! regression (the cache would answer whatever the backend answers).
+    //! This contract is observable only between the own `set` and the first
+    //! authoritative read (the latter refreshes the cache from the backend
+    //! for coherence), so it is pinned directly against the double.
+
+    use super::*;
+
+    #[test]
+    fn armed_peer_write_stays_out_of_the_process_cache() {
+        let store = RecordingCredentialStore::new();
+        let reference = CredentialReference::for_model("m-r");
+        let label = format!("{}:{}", reference.service, reference.account);
+        store.arm_peer_commit_after_set(&label, "sk-peer");
+        store.set(&reference, "sk-new").expect("own write lands");
+        // Before any authoritative read could refresh the cache: the shared
+        // backend already holds the peer's value, while this process's cache
+        // must still answer its own write.
+        assert_eq!(
+            store.cached_value(&label),
+            Some("sk-new".to_string()),
+            "the armed peer commit must not touch the process cache"
+        );
+        assert_eq!(
+            store.get_authoritative(&reference).expect("backend read"),
+            Some("sk-peer".to_string()),
+            "the backend must hold the peer's committed value"
+        );
     }
 }
