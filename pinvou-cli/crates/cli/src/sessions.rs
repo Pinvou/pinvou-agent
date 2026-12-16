@@ -750,13 +750,10 @@ fn set_pinned(id: &str, pinned: bool, output: OutputMode) -> Result<CliOutcome, 
 /// unreadable record is not proof of an eviction, and claiming one on a
 /// fault would misreport.
 fn record_is_gone(store: &SessionStore, id: &str) -> bool {
-    let _ = store;
-    let path = pinvou3_lib::platform::paths::sessions_root().join(format!("{id}.json"));
-    match std::fs::metadata(&path) {
-        Ok(_) => false,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-    }
+    // The store owns the `<sessions root>/<id>.json` layout and the
+    // fail-closed probe (round-39 review): reuse it instead of hand-mirroring
+    // the path here.
+    store.durable_session_record_is_absent(id)
 }
 
 fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, CliError> {

@@ -1695,6 +1695,17 @@ fn unpin_reconciles_the_shared_history_before_the_command_returns() {
     let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
     assert_eq!(value["action"], "pinned");
 
+    // A second pinned record keeps the pin registry file in place across the
+    // unpin: with the protagonist as the sole pin, the unpin deletes
+    // `_pinned_sessions.json`, changes the store's filename-set token, and
+    // the reconciliation's fresh metadata would not be isolated from that
+    // incidental cache invalidation. The extra exemption is refilled below,
+    // so the over-cap transition this test observes is unchanged.
+    let second_pin = create_session_fixture();
+    seed_transcript(&second_pin, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &second_pin]);
+    assert_eq!(value["action"], "pinned");
+
     let alive_before = filler_ids
         .iter()
         .filter(|id| home.session_record(id).exists())
@@ -1762,6 +1773,17 @@ fn archive_reconciles_the_shared_history_before_the_command_returns() {
     let protagonist = create_session_fixture();
     seed_transcript(&protagonist, "hello", "hi there");
     let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+
+    // A second pinned record keeps the pin registry file in place across the
+    // pin clear below: with the protagonist as the sole pin, clearing it
+    // deletes `_pinned_sessions.json`, changes the store's filename-set
+    // token, and the reconciliation's fresh metadata would not be isolated
+    // from that incidental cache invalidation. The extra exemption is
+    // refilled below, so the over-cap transition is unchanged.
+    let second_pin = create_session_fixture();
+    seed_transcript(&second_pin, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &second_pin]);
     assert_eq!(value["action"], "pinned");
     let refill = SessionStore::boot().expect("boot the refill store");
     refill
@@ -1833,6 +1855,17 @@ fn a_failed_archive_still_reconciles_a_committed_pin_removal() {
     let protagonist = create_session_fixture();
     seed_transcript(&protagonist, "hello", "hi there");
     let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+
+    // A second pinned record keeps the pin registry file in place across the
+    // pin clear below: with the protagonist as the sole pin, clearing it
+    // deletes `_pinned_sessions.json`, changes the store's filename-set
+    // token, and the reconciliation's fresh metadata would not be isolated
+    // from that incidental cache invalidation. The extra exemption is
+    // refilled below, so the over-cap transition is unchanged.
+    let second_pin = create_session_fixture();
+    seed_transcript(&second_pin, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &second_pin]);
     assert_eq!(value["action"], "pinned");
     let refill = SessionStore::boot().expect("boot the refill store");
     refill
@@ -1908,6 +1941,16 @@ fn archiving_the_oldest_pinned_session_at_the_cap_reports_its_eviction() {
         value["metadata"]["updated_at"] = serde_json::json!("2020-01-01T00:00:00Z");
     });
     let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+
+    // A second pinned record keeps the pin registry file in place across the
+    // archive's pin clear: with the protagonist as the sole pin, clearing it
+    // deletes `_pinned_sessions.json`, changes the store's filename-set
+    // token, and the sweep's fresh metadata would not be isolated from that
+    // incidental cache invalidation.
+    let second_pin = create_session_fixture();
+    seed_transcript(&second_pin, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &second_pin]);
     assert_eq!(value["action"], "pinned");
 
     // 500 unpinned filler records bring the counted history to exactly the
