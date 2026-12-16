@@ -769,7 +769,10 @@ test('a tampered manifest must fail the gate', (t) => {
 // message regex for a staged-root path, escaping the metacharacters a temp
 // path may carry.
 function refusalRegex(root, normalizedRelative) {
-  const absolute = `${root.replaceAll('\\', '/')}/${normalizedRelative}`;
+  // The gate reports outside-tree symlink targets by their resolved absolute
+  // path; on macOS the mkdtemp root itself may sit behind /var -> /private/var,
+  // so the expectation must be anchored at the realpath, not the raw prefix.
+  const absolute = `${fs.realpathSync(root).replaceAll('\\', '/')}/${normalizedRelative}`;
   return new RegExp(`symlinked entry is not allowed in the pet asset tree: ${escapeRegExp(absolute)}`);
 }
 
