@@ -1119,13 +1119,13 @@ assert.throws(
 );
 assert.deepEqual(
   extractBundlesNone(["build", "-dbnone"]),
-  { args: ["build"], noBundle: true },
-  "the combined-short -dbnone spelling must be absorbed like -bnone",
+  { args: ["build", "-d"], noBundle: true },
+  "the combined-short -dbnone spelling absorbs the request but keeps the -d short",
 );
 assert.deepEqual(
   extractBundlesNone(["build", "-db", "none"]),
-  { args: ["build"], noBundle: true },
-  "the combined-short space-form -db none spelling must be absorbed",
+  { args: ["build", "-d"], noBundle: true },
+  "the combined-short space-form -db none spelling absorbs the request but keeps the -d short",
 );
 assert.deepEqual(
   extractBundlesNone(["build", "-dbnsis"]),
