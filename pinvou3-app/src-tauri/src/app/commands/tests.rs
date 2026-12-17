@@ -3764,11 +3764,22 @@ fn persist_search_settings_failure_leaves_the_deferred_delete_unrun() {
             .expect_err("the failing sibling set must fail the save");
 
         assert!(error.contains("credential store unavailable"), "{error}");
+        let ops = store.ops();
         assert_eq!(
-            store.ops(),
-            vec!["set:pinvou3-search-api-key:search:bocha=sk-test-secret-1234567890".to_string()],
-            "the aborted save must record only the failed sibling set, no keyring delete: {:?}",
-            store.ops()
+            ops.iter().filter(|op| op.starts_with("set:")).count(),
+            1,
+            "the aborted save must attempt only the failed sibling set: {:?}",
+            ops
+        );
+        assert!(
+            ops.contains(
+                &"set:pinvou3-search-api-key:search:bocha=sk-test-secret-1234567890".to_string()
+            ),
+            "the sibling set was attempted: {ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| !op.starts_with("delete:")),
+            "the aborted save must run no keyring delete: {ops:?}"
         );
         let prefs = UserPrefs::load();
         let credential = prefs
@@ -3831,6 +3842,96 @@ fn persist_search_settings_disk_failure_leaves_the_deferred_delete_unrun() {
             .expect("the aborted save must leave the provider configured in prefs");
         assert_eq!(credential.credential_state, CredentialState::Configured);
         assert!(credential.has_secret);
+    });
+}
+
+#[test]
+fn persist_search_settings_ignores_a_forged_client_credential_ref() {
+    crate::platform::test_support::with_temp_home("search-forged-ref", || {
+        seed_search_deletion_prefs();
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.seed("pinvou3-search-api-key:search:tavily", "sk-search-old");
+        let forged = crate::platform::credential_store::CredentialReference {
+            service: "pinvou3-model-api-key".to_string(),
+            account: "model:m-victim".to_string(),
+            version: 1,
+        };
+        store.seed("pinvou3-model-api-key:model:m-victim", "sk-model-victim");
+        let mut search = search_deletion_payload(Some(CredentialEditAction::Delete));
+        search
+            .credentials
+            .get_mut(&SearchProvider::Tavily)
+            .unwrap()
+            .credential_ref = Some(forged.clone());
+
+        super::settings::persist_search_settings_inner(search, &store)
+            .expect("the delete commits against the stored provider reference");
+
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"delete:pinvou3-search-api-key:search:tavily".to_string()),
+            "the provider's own deterministic reference is deleted: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op.contains("pinvou3-model-api-key")),
+            "a forged cross-service reference must never be deleted: {ops:?}"
+        );
+        assert_eq!(
+            store
+                .get_authoritative(&forged)
+                .expect("victim read succeeds"),
+            Some("sk-model-victim".to_string()),
+            "the unrelated model secret must survive untouched"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn persist_search_settings_commit_failure_restores_previous_secret() {
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("search-replace-restore", || {
+        seed_search_deletion_prefs();
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.seed("pinvou3-search-api-key:search:tavily", "sk-search-old");
+        let mut search = search_deletion_payload(Some(CredentialEditAction::Replace));
+        search
+            .credentials
+            .get_mut(&SearchProvider::Tavily)
+            .unwrap()
+            .api_key = "sk-search-new".to_string();
+
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make PINVOU3_HOME read-only");
+        let result = super::settings::persist_search_settings_inner(search, &store);
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore PINVOU3_HOME permissions");
+        let error = result.expect_err("the failing disk write must fail the save");
+        assert!(error.contains("save settings failed"), "{error}");
+
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"set:pinvou3-search-api-key:search:tavily=sk-search-new".to_string()),
+            "the replacement must have been written before the commit failed: {ops:?}"
+        );
+        assert!(
+            ops.contains(&"set:pinvou3-search-api-key:search:tavily=sk-search-old".to_string()),
+            "the in-lock recovery hook must restore the previous search secret: {ops:?}"
+        );
+        let reference = SearchProvider::Tavily.credential_reference();
+        assert_eq!(
+            store
+                .get_authoritative(&reference)
+                .expect("backend read succeeds"),
+            Some("sk-search-old".to_string()),
+            "the old secret must be live after the failed save"
+        );
     });
 }
 
