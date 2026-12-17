@@ -3472,6 +3472,164 @@ fn commit_failure_absent_arm_leaves_a_peer_committed_secret_alone() {
     });
 }
 
+/// App-side twin of the CLI double's `failing_guard_reads_after_set`
+/// (pinvoy-cli models.rs): every op delegates to an inner
+/// [`RecordingCredentialStore`], but once `gate_after_sets` successful `set`s
+/// have landed, `get_authoritative` fails persistently — the Replace arm's
+/// capture read (which runs BEFORE the save's own write) succeeds while the
+/// commit-failure recovery hook's peer-guard read (which runs AFTER it) hits
+/// the injected failure. The platform double's sticky `fail_get` cannot stage
+/// that split, and this file cannot modify it (the double lives outside this
+/// lane's files), so the gate rides a wrapper — the same shape the
+/// `GatedDeleteStore` wrapper below uses over `MemoryCredentialStore`. The
+/// direct backend reader bypasses the gate so assertions can inspect what the
+/// keyring actually holds (the CLI twin's `entries()`).
+struct GuardReadFailsAfterSet {
+    inner: crate::platform::credential_store::RecordingCredentialStore,
+    sets_done: std::sync::Mutex<usize>,
+    gate_after_sets: usize,
+}
+
+impl GuardReadFailsAfterSet {
+    fn gating_after(gate_after_sets: usize) -> Self {
+        Self {
+            inner: crate::platform::credential_store::RecordingCredentialStore::new(),
+            sets_done: std::sync::Mutex::new(0),
+            gate_after_sets,
+        }
+    }
+
+    fn ops(&self) -> Vec<String> {
+        self.inner.ops()
+    }
+
+    fn seed(&self, label: &str, value: &str) {
+        self.inner.seed(label, value);
+    }
+
+    fn arm_peer_commit_after_set(&self, label: &str, value: &str) {
+        self.inner.arm_peer_commit_after_set(label, value);
+    }
+
+    /// Backend inspection that bypasses the failure gate.
+    fn backend_value(&self, reference: &CredentialReference) -> Option<String> {
+        crate::platform::credential_store::CredentialStore::get_authoritative(
+            &self.inner,
+            reference,
+        )
+        .expect("backend read")
+    }
+}
+
+impl CredentialStore for GuardReadFailsAfterSet {
+    fn get(&self, reference: &CredentialReference) -> Result<Option<String>, CredentialError> {
+        self.inner.get(reference)
+    }
+
+    fn get_authoritative(
+        &self,
+        reference: &CredentialReference,
+    ) -> Result<Option<String>, CredentialError> {
+        // The inner call records the op; the open gate then discards the
+        // answer so the caller sees a backend READ FAILURE — the shape
+        // `peer_moved_our_reference` must propagate.
+        let value = self.inner.get_authoritative(reference);
+        if *self.sets_done.lock().expect("guard gate lock") >= self.gate_after_sets {
+            return Err(CredentialError::new("injected get failure"));
+        }
+        value
+    }
+
+    fn set(&self, reference: &CredentialReference, value: &str) -> Result<(), CredentialError> {
+        let result = self.inner.set(reference, value);
+        if result.is_ok() {
+            *self.sets_done.lock().expect("guard gate lock") += 1;
+        }
+        result
+    }
+
+    fn delete(&self, reference: &CredentialReference) -> Result<(), CredentialError> {
+        self.inner.delete(reference)
+    }
+
+    fn os_keyring_unreachable(&self, reference: &CredentialReference) -> bool {
+        self.inner.os_keyring_unreachable(reference)
+    }
+}
+
+/// App-side twin of the CLI's
+/// `search_set_rollback_guard_read_failure_is_surfaced_not_skipped`: the GUI
+/// recovery hook's peer guard (`peer_moved_our_reference`) propagates a
+/// guard-READ failure via `?`, and only the CLI lane pinned that arm. The
+/// failed save must SURFACE the guard failure (appended to the save error),
+/// never silently skip the rollback — a silent skip would report a clean save
+/// failure while the keyring may hold either the failed save's secret or a
+/// peer's newer commit, with no restore/delete ever run.
+#[cfg(unix)]
+#[test]
+fn commit_failure_guard_read_failure_is_surfaced_not_skipped() {
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("save-model-guard-read-failure", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-r", true)]);
+        let store = GuardReadFailsAfterSet::gating_after(1);
+        store.seed("pinvou3-model-api-key:model:m-r", "sk-old");
+        // A concurrent writer commits its own secret right after this save's
+        // write, before the commit fails — exactly the peer the guard exists
+        // to notice. The guard's read then fails, so the conservative
+        // contract is to leave the reference alone and SAY SO.
+        store.arm_peer_commit_after_set("pinvou3-model-api-key:model:m-r", "sk-peer");
+
+        let mut model = model_deletion_test_model("m-r", true);
+        model.api_key = "sk-new".to_string();
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make PINVOU3_HOME read-only");
+        // Round-7 review: restore BEFORE expect_err — a panic on the
+        // unexpected-success path used to leak the read-only data dir past
+        // with_temp_home's silent cleanup (the CLI twins already ordered it
+        // this way).
+        let result = super::settings::save_model_inner(model, None, &store);
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore PINVOU3_HOME permissions");
+        let error = result.expect_err("the failing disk write must fail the save");
+
+        assert!(error.contains("save settings failed"), "{error}");
+        assert!(
+            error.contains("credential recovery failed"),
+            "the failed guard read must be surfaced next to the save error, not silently \
+             skipped: {error}"
+        );
+        assert!(
+            error.contains("injected get failure"),
+            "the recovery clause must name the backend read failure: {error}"
+        );
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"set:pinvou3-model-api-key:model:m-r=sk-new".to_string()),
+            "the replacement must have been written before the commit failed: {ops:?}"
+        );
+        assert!(
+            !ops.contains(&"set:pinvou3-model-api-key:model:m-r=sk-old".to_string()),
+            "the skipped restore must not rewrite the reference: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op.starts_with("delete:")),
+            "the skipped rollback must not have deleted anything either: {ops:?}"
+        );
+        let reference = crate::platform::credential_store::CredentialReference::for_model("m-r");
+        assert_eq!(
+            store.backend_value(&reference),
+            Some("sk-peer".to_string()),
+            "the skipped rollback must leave the peer's newer committed secret untouched"
+        );
+    });
+}
+
 // ---- destination check judges the FINAL normalized identity (r9 review P2,
 // the triple-suffix witness: each pipeline stage strips one suffix, so the
 // locked check compared an intermediate url while persistence landed at the
