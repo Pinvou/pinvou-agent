@@ -513,6 +513,8 @@ fingerprints=(
   "APP|Official endpoint case variants fold to one identity|pinvou3-app/src-tauri/src/platform/prefs/mod.rs|fn official_endpoint_path_case_variants_fold_to_one_identity"
   "APP|Official OpenAI paths fold to one identity|pinvou3-app/src-tauri/src/platform/prefs/mod.rs|fn official_openai_paths_fold_to_one_identity"
   "APP|Ollama endpoint folds tagless name to :latest|pinvou3-app/src-tauri/src/platform/prefs/mod.rs|fn ollama_endpoint_folds_tagless_name_onto_its_latest_form"
+  "APP|Moonshot bare host folds onto /v1 identity|pinvou3-app/src-tauri/src/platform/prefs/mod.rs|fn moonshot_bare_host_folds_onto_its_v1_identity"
+  "APP|Review token field mirrors foundation bare arms|pinvou3-app/src-tauri/src/features/review/mod.rs|fn review_max_tokens_field_matches_foundation_bare_host_arms"
   "APP|Frozen legacy route parity snapshot|pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|fn prefs_legacy_local_route_snapshot_matches_bridge_predicate"
   "APP|resolved route 由宿主统一解析     |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|pub fn resolve_runtime_route_for_model("
   "APP|GLM 小写存量配置解析到规范模型    |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|fn forkguard_zai_direct_route_survives_model_casing_mismatch"
