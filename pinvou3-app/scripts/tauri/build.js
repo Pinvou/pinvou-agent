@@ -566,6 +566,10 @@ function shortGroupValue(args, index, flagChar) {
   for (const ch of token.slice(2, at)) {
     if (ch === "=" || SHORT_VALUE_CHARS.has(ch)) return null;
   }
+  // The boolean shorts ahead of `flagChar` (`-db` → "d"): a caller that
+  // absorbs the group for its value must re-emit them, or the request they
+  // carry (e.g. `-d` debug) is dropped from the translated invocation.
+  const prefix = token.slice(1, at);
   const rest = token.slice(at + 1);
   if (rest.startsWith("=")) {
     // `-dc=x` applies x exactly like `--config x` (the `=` is stripped).
@@ -575,7 +579,7 @@ function shortGroupValue(args, index, flagChar) {
     // return the empty value for the caller to refuse WITHOUT consuming
     // the next token — consuming it would make the gate verify a config
     // the CLI never loads.
-    return { value: rest.slice(1), consumesNext: false };
+    return { value: rest.slice(1), consumesNext: false, prefix };
   }
   if (rest.length === 0) {
     // `-dc` with the value in the next token — clap takes it from there
@@ -586,9 +590,9 @@ function shortGroupValue(args, index, flagChar) {
     // `build -db -c x` and a dangling `-db` proceed with the default
     // targets). Return the raw next token and let each scanner apply its
     // flag's own verdict.
-    return { value: args[index + 1] ?? "", consumesNext: true };
+    return { value: args[index + 1] ?? "", consumesNext: true, prefix };
   }
-  return { value: rest, consumesNext: false };
+  return { value: rest, consumesNext: false, prefix };
 }
 
 /**
@@ -1310,13 +1314,18 @@ function extractBundlesNone(args) {
       none = true;
     } else {
       // Combined-short group member carrying the wrapper-owned request
-      // (`-dbnone`, or `-db none` — boolean shorts before `b`, probed
-      // upstream as bundles=none). Same absorption family as `-bnone`; any
-      // other group value is a real bundle request and stays for the CLI.
+      // (`-dbnone`, `-db none`, `-db=none` — boolean shorts before `b`,
+      // probed upstream as bundles=none). Same absorption family as
+      // `-bnone`; any other group value is a real bundle request and stays
+      // for the CLI. Absorption must re-emit the boolean shorts ahead of
+      // `b` (review P2): `-db none` carries a real `-d` debug request, and
+      // swallowing the whole group silently built the default profile with
+      // its own output directory.
       const group = endOfOptions ? null : shortGroupValue(args, index, "b");
       if (group && group.value === "none") {
         none = true;
         if (group.consumesNext) index += 1;
+        if (group.prefix) rest.push(`-${group.prefix}`);
       } else {
         rest.push(argument);
       }

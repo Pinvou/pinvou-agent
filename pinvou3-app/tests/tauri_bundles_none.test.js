@@ -404,3 +404,36 @@ test("main() validates the request before any preparation work runs", () => {
     );
   }
 });
+
+// Combined-short absorption must re-emit the boolean shorts ahead of `b`
+// (review P2 @727d93b41): `-d` is a real debug request and the translated
+// invocation lost it, silently building the default profile — whose cargo
+// target directory differs from the one the caller asked for. The separated
+// spelling is pinned as the surviving baseline.
+for (const spelling of [["-db", "none"], ["-dbnone"], ["-db=none"]]) {
+  test(`combined bundles-none spelling ${spelling.join(" ")} keeps the preceding debug short`, () => {
+    const prepared = prepareTauriArgs(["build", ...spelling], LINUX_X64);
+    assert.ok(prepared.includes("-d"), `the -d debug short was dropped: ${prepared}`);
+    assert.ok(prepared.includes("--no-bundle"), `missing --no-bundle: ${prepared}`);
+    assert.ok(!prepared.includes("--bundles"), `--bundles leaked: ${prepared}`);
+    assert.ok(!prepared.includes("none"), `the "none" value leaked: ${prepared}`);
+    assert.ok(!prepared.includes("-db"), `the absorbed group leaked: ${prepared}`);
+  });
+}
+
+test("the separated spelling keeps passing the debug short through", () => {
+  const prepared = prepareTauriArgs(["build", "-d", "-b", "none"], LINUX_X64);
+  assert.ok(prepared.includes("-d"), `the -d debug short was dropped: ${prepared}`);
+  assert.ok(prepared.includes("--no-bundle"), `missing --no-bundle: ${prepared}`);
+  assert.ok(!prepared.includes("-b"), `the absorbed -b leaked: ${prepared}`);
+  assert.ok(!prepared.includes("none"), `the "none" value leaked: ${prepared}`);
+});
+
+test("a group value that is not the wrapper request keeps its boolean shorts in place", () => {
+  // `-db deb` is a real bundle request; the token must reach the CLI intact
+  // (upstream validates the value and reads the boolean members itself).
+  const prepared = prepareTauriArgs(["build", "-db", "deb"], LINUX_X64);
+  assert.ok(prepared.includes("-db"), `a non-request group must pass through: ${prepared}`);
+  assert.ok(prepared.includes("deb"), `the bundle value must pass through: ${prepared}`);
+  assert.ok(!prepared.includes("--no-bundle"), `--no-bundle leaked into a real request: ${prepared}`);
+});
