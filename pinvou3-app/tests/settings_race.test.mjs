@@ -1370,16 +1370,19 @@ this.result = {
   containerShape: refusalCopyFor({ modelSaveRefusals: { duplicate_identity: '容器形状' } }, 'duplicate_identity'),
   mapShape: refusalCopyFor({ duplicate_identity: '裸映射' }, 'duplicate_identity'),
   noRendererCopy: saveFailureText({}, 'save_model: [refusal:future_code] raw detail'),
+  prefixedBody: saveFailureBody(copy, 'save_model: boom detail'),
+  doubledPrefixBody: saveFailureBody(copy, 'save_model: save_model: boom detail'),
+  midStringPrefixBody: saveFailureBody(copy, 'prefix save_model: kept'),
 };
 `);
   assert.equal(result.classified, '已存在副本', 'a classified refusal must render the localized copy verbatim');
-  assert.equal(result.unknownCode, 'wrapped:save_model: raw detail', 'an unknown code must strip the token and keep the generic renderer (the command prefix stays, as today)');
+  assert.equal(result.unknownCode, 'wrapped:raw detail', 'an unknown code must strip BOTH the token and the internal save_model: command prefix — neither may reach the banner (round-1014 review: the prefix used to ride the wrapped raw detail)');
   assert.equal(result.plainError, 'wrapped:boom', 'a plain Error must keep the generic renderer with its message');
   assert.equal(result.emptyError, 'wrapped:floored', 'an Error with an empty message must FLOOR to the generic unknown-failure copy under the banner wrapper too — the pre-stringifying setters turn an Error(\'\') into the empty string, and rendering "Save failed: " with a dangling colon or the literal "Error" is the exact degradation the floor exists to prevent (round-5 review)');
   assert.equal(result.whitespaceText, 'wrapped:floored', 'a whitespace-only detail must floor the same way under the banner wrapper (a blank suffix is not a readable fallback)');
   assert.equal(result.nonError, 'wrapped:plain string failure', 'a thrown string must render through the generic renderer');
   assert.equal(result.bodyTwin, '已存在副本', 'the body-only twin must localize a classified refusal');
-  assert.equal(result.unknownCodeBody, 'save_model: raw detail', 'the body-only twin must strip an unknown token');
+  assert.equal(result.unknownCodeBody, 'raw detail', 'the body-only twin must strip an unknown token and the command prefix');
   assert.equal(result.nullBody, 'floored', 'a rejection carrying null must floor to the generic unknown-failure copy — the localized partial template renders the reason after a trailing colon, so an empty body would show a dangling colon (round-4-4 review)');
   assert.equal(result.emptyBody, 'floored', "an Error('') must floor the same way instead of rendering an empty detail under the generic wrapper");
   assert.equal(result.whitespaceBody, 'floored', 'a whitespace-only body must floor instead of rendering a blank reason in the batch join');
@@ -1387,7 +1390,14 @@ this.result = {
   assert.equal(result.functionValueCode, null, 'a function-valued dictionary entry must not resolve as refusal copy — the same typeof guard the shared lookup copies carry (round-5 review drift fix)');
   assert.equal(result.containerShape, '容器形状', 'refusalCopyFor takes the uiSettingsDetail CONTAINER (it reads .modelSaveRefusals off its argument)');
   assert.equal(result.mapShape, null, 'passing the bare modelSaveRefusals map resolves nothing — the composer regression this pins (round-37)');
-  assert.equal(result.noRendererCopy, 'save_model: raw detail', 'a copy object without the generic renderer must fall through to the raw detail instead of throwing — the defensive typeof branch in saveFailureText (round-38 review)');
+  assert.equal(result.noRendererCopy, 'raw detail', 'a copy object without the generic renderer must fall through to the prefix-stripped raw detail instead of throwing — the defensive typeof branch in saveFailureText (round-38 review)');
+  // Round-1014 review: the internal `save_model: ` command prefix (prelude.rs
+  // sanitize_command_error) is CLI/log routing, not user copy — strip every
+  // leading occurrence before any render. The failure-exit prose itself
+  // stays (only the machine prefix goes).
+  assert.equal(result.prefixedBody, 'boom detail', 'the leading save_model: prefix must be stripped from the renderable message');
+  assert.equal(result.doubledPrefixBody, 'boom detail', 'doubled command prefixes must strip together');
+  assert.equal(result.midStringPrefixBody, 'prefix save_model: kept', 'a save_model: occurrence that is NOT the leading prefix must stay — prose may legitimately mention it');
 });
 
 test('composer effort-save failure: only a classified refusal drives the error line (round-39)', async () => {

@@ -14,6 +14,17 @@ const SAVE_REFUSAL_TOKEN = /\[refusal:([a-z0-9_]+)\]\s*/;
 // the empty string, so no "[object Object]"/"null" literal ever reaches the
 // token parse. The module stays import-free (SettingsView imports FROM it),
 // so the shape is duplicated here on purpose and pinned by settings_race.
+// The command layer additionally prefixes every save failure with the
+// internal `save_model: ` context marker (prelude.rs sanitize_command_error)
+// for CLI/log routing. That prefix is machine-facing and must not reach the
+// UI: strip every LEADING occurrence (doubled prefixes included) before the
+// token parse or any raw render (round-1014 review — the banner twins used
+// to wrap the prefixed raw English for unclassified failures). One
+// occurrence per pass in a bounded loop: each pass strictly shrinks the
+// string, and the flat regex avoids the nested-quantifier backtracking
+// shape sonarjs/slow-regex (correctly) rejects.
+const LEADING_SAVE_COMMAND_PREFIX = /^\s*save_model:\s*/;
+
 export const parseSaveRefusal = raw => {
   // A string `.message` is taken verbatim (an Error('') therefore degrades
   // to the empty message: both renderer twins floor the empty result to the
@@ -26,9 +37,12 @@ export const parseSaveRefusal = raw => {
   // can render. The module stays import-free (SettingsView imports FROM
   // it), so the shape is duplicated here on purpose and pinned by
   // settings_race.
-  const text = (typeof raw === 'string'
+  let text = (typeof raw === 'string'
     ? raw
     : (raw && typeof raw.message === 'string' ? raw.message : '')).trim();
+  while (LEADING_SAVE_COMMAND_PREFIX.test(text)) {
+    text = text.replace(LEADING_SAVE_COMMAND_PREFIX, '');
+  }
   const match = text.match(SAVE_REFUSAL_TOKEN);
   return { code: match ? match[1] : null, message: text.replace(SAVE_REFUSAL_TOKEN, '') };
 };
