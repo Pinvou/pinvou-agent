@@ -2122,11 +2122,31 @@ fn write_xauthority_with_fallback(
                  ({preferred_error}); the display cookie falls back to {}",
                 in_dir.display()
             );
+            // A prior successful write can leave the stale relocated cookie
+            // behind; the session now tracks only the in-dir path, so Drop
+            // and the crash sweep would never reclaim the old 0600 file.
+            // Best-effort removal here (failure is a disclosed residue, not
+            // a fallback failure).
+            cleanup_stale_relocated_cookie(preferred);
             Ok((in_dir, false))
         }
         Err(error) => Err(ComputerUseError::failed(format!(
             "cannot write the virtual display Xauthority file: {error}"
         ))),
+    }
+}
+
+fn cleanup_stale_relocated_cookie(preferred: &Path) {
+    match std::fs::remove_file(preferred) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            log::warn!(
+                "[computer_use] virtual display: cannot remove stale relocated cookie {} \
+                 after fallback ({error}); it stays for runtime-dir cleanup",
+                preferred.display()
+            );
+        }
     }
 }
 
@@ -8154,14 +8174,42 @@ mod open_launch_tests {
             entry_b,
             "the session file carries the newest entry"
         );
-        // The server already loaded its entry from the relocated file; that
-        // file is left as-is (never truncated by the fallback).
+        // The fallback attempts to remove the stale relocated cookie so the
+        // session teardown (which now tracks only the in-dir path) does not
+        // strand a 0600 secret. This runtime dir is read-only, so removal
+        // fails best-effort and the old file remains as the disclosed
+        // residue; the writable case is covered by the helper test below.
         assert_eq!(std::fs::read(&relocated).expect("relocated bytes"), entry_a);
 
         // Restore the mode so the tempdir cleanup can remove the dir.
         let mut permissions = std::fs::metadata(runtime.path()).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
         std::fs::set_permissions(runtime.path(), permissions).expect("restore runtime dir");
+    }
+
+    #[test]
+    fn cleanup_stale_relocated_cookie_removes_regular_file_and_tolerates_failure() {
+        let runtime = tempfile::Builder::new()
+            .prefix("vd-auth-cleanup-runtime-")
+            .tempdir()
+            .expect("runtime tempdir");
+        let stale = runtime.path().join("xauth_pinvou3-vd-stale");
+        std::fs::write(&stale, b"stale cookie").expect("seed stale cookie");
+        cleanup_stale_relocated_cookie(&stale);
+        assert!(
+            !stale.exists(),
+            "successful fallback removes the stale relocated cookie"
+        );
+        // Already absent is an idempotent success.
+        cleanup_stale_relocated_cookie(&stale);
+
+        // A non-removable path (here a non-empty directory) must not turn the
+        // already-successful fallback into an error; cleanup stays best-effort.
+        let blocker = runtime.path().join("xauth_pinvou3-vd-blocker");
+        std::fs::create_dir(&blocker).expect("blocker dir");
+        std::fs::write(blocker.join("keep"), b"keep").expect("non-empty dir");
+        cleanup_stale_relocated_cookie(&blocker);
+        assert!(blocker.exists(), "unremovable entry is left untouched");
     }
 
     #[test]
