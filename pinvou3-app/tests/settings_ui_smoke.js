@@ -507,6 +507,11 @@ assert.match(
   /setFetchModelsMessage\(null\);/,
   'the manual-local route switch must clear the stale fetch-failure message (round-3 review minor)',
 );
+assert.match(
+  manualLocalHandlerSource,
+  /setVendor\(''\);/,
+  'the manual-local switch must clear the captured cloud vendor — a stale vendor steers the reasoning-tier prefill and route resolution on vendor-less/local groups (38df096e8; same discipline the applyCatalogItem pin above guards)',
+);
 // round-3 审 minor(获取失败提示的 resolve 时刻守卫):handleFetchModels 的
 // catch 与 try 同一 URL 守卫——URL A 的探测失败不许在 URL B 下渲染。
 const fetchHandlerSource = settingsViewSource.slice(
