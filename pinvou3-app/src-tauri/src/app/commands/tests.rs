@@ -3070,6 +3070,64 @@ fn quarantined_read_refusal_carries_the_token_end_to_end() {
 }
 
 #[test]
+#[test]
+fn quarantined_retry_composes_add_success_and_edit_refusal() {
+    crate::platform::test_support::with_temp_home("save-quarantine-retry-compose", || {
+        // The COMPOSED contract the enum doc and the tri-lingual copy
+        // advertise (round-1014 review P1): corrupt file → the save is
+        // refused with settings_read_quarantined → the rebuilt defaults no
+        // longer hold the pre-quarantine record, so a NEW model saves
+        // normally on retry while retrying the edit is refused again with
+        // record_removed_during_edit. The halves are pinned separately
+        // elsewhere; nothing else executes them as one flow.
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-old", true)]);
+        let path = crate::platform::paths::settings_path();
+        std::fs::write(&path, "{ definitely not json").expect("corrupt the settings file");
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let first = super::settings::save_model_inner(
+            model_deletion_test_model("m-old", false),
+            Some(true),
+            &store,
+        )
+        .expect_err("the quarantined read must refuse the first save");
+        assert!(
+            first.starts_with("save_model: [refusal:settings_read_quarantined] "),
+            "the quarantined gate code must ride the first save's error: {first}"
+        );
+
+        // Retry as a NEW model: the quarantine rebuilt the table from
+        // defaults, so the fresh id saves normally into the rebuilt file.
+        let persisted = super::settings::save_model_inner(
+            model_deletion_test_model("m-new", false),
+            None,
+            &store,
+        )
+        .expect("the add-intent retry must save normally after the quarantine");
+        assert_eq!(persisted, "m-new");
+
+        // Retrying the EDIT of the pre-quarantine record is refused again:
+        // the rebuilt table no longer holds it — exactly what the copy
+        // promises.
+        let second = super::settings::save_model_inner(
+            model_deletion_test_model("m-old", false),
+            Some(true),
+            &store,
+        )
+        .expect_err("the edit-intent retry must be refused after the quarantine");
+        assert!(
+            second.starts_with("save_model: [refusal:record_removed_during_edit] "),
+            "the edit-intent retry must carry the removal code: {second}"
+        );
+        assert_single_refusal_wrap(&second);
+        assert!(
+            UserPrefs::load().model_by_id("m-new").is_some(),
+            "the retried add survives in the rebuilt file"
+        );
+    });
+}
+
+#[test]
 fn degraded_read_refusal_carries_the_token_end_to_end() {
     crate::platform::test_support::with_temp_home("save-degraded-refusal-token", || {
         let path = crate::platform::paths::settings_path();
