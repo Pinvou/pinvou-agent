@@ -12,6 +12,8 @@ from collections import Counter
 import importlib.util
 import json
 from pathlib import Path
+import secrets
+import shutil
 import subprocess
 def _reject_json_constant(value):
     # 回执行里的 NaN/Infinity/-Infinity 不是运行器能产出的值（elapsed 是
@@ -128,15 +130,24 @@ def presented(events, path):
 
 
 def code_oracle(root):
+    for cache_dir in Path(root).rglob("__pycache__"):
+        if cache_dir.is_symlink():
+            cache_dir.unlink()
+        else:
+            shutil.rmtree(cache_dir)
+    if any(Path(root).rglob("__pycache__")):
+        return False
+    nonce = secrets.token_hex(16)
     program = """import math, runpy
 f = runpy.run_path('calculator.py')['discount']
 assert all(math.isclose(f(p, d), e, abs_tol=1e-9) for p, d, e in
            [(100, 20, 80), (50, 0, 50), (100, 100, 0), (125, 10, 112.5), (0, 50, 0)])
-"""
+""" + f"\nprint({nonce!r})\n"
     try:
-        return subprocess.run([sys.executable, "-c", program], cwd=root,
-                              capture_output=True, timeout=10).returncode == 0
-    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        result = subprocess.run([sys.executable, "-B", "-c", program], cwd=root,
+                                capture_output=True, text=True, errors="replace", timeout=10)
+        return result.returncode == 0 and nonce in (result.stdout or "")
+    except (OSError, RuntimeError, PermissionError, subprocess.TimeoutExpired):
         # 与 merge_oracle/visible-tests 的 round-9 口径同族（round-10 评审
         # MAJOR-1）：生产接线把 subprocess 换成 VerifierSubprocess——沙箱
         # 分支在 bwrap 缺席时自 base_args 抛 RuntimeError，run_isolated 抛

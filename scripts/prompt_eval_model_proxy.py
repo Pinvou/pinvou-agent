@@ -22,6 +22,10 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 
+MAX_PROXY_BODY_BYTES = 32 * 1024 * 1024
+MAX_WIRE_SHAPES = 256
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -99,7 +103,24 @@ class ModelProxy:
                 if path not in {"/v1/chat/completions", "/v1/models", "/v1/responses"}:
                     self.send_error(404)
                     return
-                body = self.rfile.read(int(self.headers.get("Content-Length", "0"))) if self.command == "POST" else None
+                body = None
+                if self.command == "POST":
+                    raw_length = self.headers.get("Content-Length", "0")
+                    try:
+                        length = int(raw_length)
+                    except (TypeError, ValueError):
+                        self.send_error(400)
+                        self.close_connection = True
+                        return
+                    if length < 0:
+                        self.send_error(400)
+                        self.close_connection = True
+                        return
+                    if length > MAX_PROXY_BODY_BYTES:
+                        self.send_error(413)
+                        self.close_connection = True
+                        return
+                    body = self.rfile.read(length)
                 if body:
                     try:
                         payload = json.loads(body)
@@ -114,8 +135,9 @@ class ModelProxy:
                                              "max_completion_tokens", "reasoning_effort", "thinking", "enable_thinking",
                                              "chat_template_kwargs", "presence_penalty", "frequency_penalty", "seed",
                                              "tool_choice", "parallel_tool_calls"}
-                        owner.wire_shapes.append({"path": path, "model": payload.get("model"),
-                                                  "parameters": {k: v for k, v in payload.items() if k in public_parameters}})
+                        if len(owner.wire_shapes) < MAX_WIRE_SHAPES:
+                            owner.wire_shapes.append({"path": path, "model": payload.get("model"),
+                                                      "parameters": {k: v for k, v in payload.items() if k in public_parameters}})
                 # Forward protocol negotiation only; arbitrary client headers
                 # must not carry cookies or alternate credentials upstream.
                 headers = {k: v for k, v in self.headers.items() if k.lower() in {

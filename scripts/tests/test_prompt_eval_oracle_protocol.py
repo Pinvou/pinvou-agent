@@ -542,7 +542,8 @@ class ProjectSnapshotSymlinkTests(unittest.TestCase):
             secret.write_text("host data")
             os.symlink(secret, root / "planted-link.txt")
             snapshot = suite.project_snapshot(root)
-            self.assertEqual(sorted(snapshot), ["kept.txt"])
+            self.assertEqual(sorted(snapshot), ["kept.txt", "planted-link.txt"])
+            self.assertTrue(snapshot["planted-link.txt"].startswith("symlink:"))
             self.assertNotIn("host data", json.dumps(snapshot))
 
     def test_trial_file_bytes_rejects_symlinks_like_text_twin(self):
