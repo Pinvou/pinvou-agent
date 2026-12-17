@@ -164,6 +164,15 @@ function rustCommandBlock(source, command) {
 // Namespace convention: web_access_* is management-plane only (endpoint
 // lifecycle, pairing state, RPC proxying, bridge readiness); except for
 // web_access_list_host_files, none of them may enter the Web policy.
+// Remote KB publish enumeration runs on the web lane (RemoteKnowledgeView /
+// publishEnumeration invoke jsApi('kb_documents_for_publish')); keep it
+// allowlisted and bounded by the Rust-side 20k snapshot cap.
+assert.equal(
+  allowed.has('kb_documents_for_publish'),
+  true,
+  'kb_documents_for_publish must stay web-allowlisted for the remote KB publish flow',
+);
+
 const desktopOnlyWebAccessCommands = [
   'web_access_enable',
   'web_access_disable',

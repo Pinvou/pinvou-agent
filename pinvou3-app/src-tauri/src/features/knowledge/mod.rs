@@ -1470,6 +1470,15 @@ pub struct KbPublishEnumeration {
 /// 折算成一次性枚举的总行数上界）。仅兜底未传 `cap` 的调用方；生产前端
 /// 恒显式传入。
 const KB_PUBLISH_SNAPSHOT_DEFAULT_CAP: usize = 20_000;
+/// Hard cap for the publish enumeration: an IPC caller cannot request an
+/// unbounded materialization/serialization of the whole collection. The
+/// frontend's audited cap (20_000) sits at this bound.
+const KB_PUBLISH_SNAPSHOT_MAX_CAP: usize = 20_000;
+
+fn clamp_publish_snapshot_cap(cap: Option<usize>) -> usize {
+    cap.unwrap_or(KB_PUBLISH_SNAPSHOT_DEFAULT_CAP)
+        .min(KB_PUBLISH_SNAPSHOT_MAX_CAP)
+}
 
 /// publish 准备专用：以**一次查询**读取整个集合的文档快照（limits-audit
 /// review P2）。此前的 publish 走逐页 `kb_documents` keyset 分页——每页独立
@@ -1483,7 +1492,7 @@ pub async fn kb_documents_for_publish(
     cap: Option<usize>,
 ) -> Result<KbPublishEnumeration, String> {
     let l1 = state.l1().clone();
-    let cap = cap.unwrap_or(KB_PUBLISH_SNAPSHOT_DEFAULT_CAP);
+    let cap = clamp_publish_snapshot_cap(cap);
     spawn_db(move || {
         l1.list_documents_snapshot(collection_id, cap)
             .map_err(|e| e.to_string())
@@ -1592,6 +1601,21 @@ mod tests {
     /// 导入补载的门控契约：模型未安装、已在位或不支持本地嵌入时不发起加载
     /// （加载器注入计数验证门控短路），加载失败不落 embedder、不误起空闲巡检
     /// （补载失败走纯全文降级，起巡检只会空转）。
+    #[test]
+    fn publish_snapshot_cap_is_clamped_to_the_audited_maximum() {
+        assert_eq!(clamp_publish_snapshot_cap(None), KB_PUBLISH_SNAPSHOT_DEFAULT_CAP);
+        assert_eq!(clamp_publish_snapshot_cap(Some(100)), 100);
+        assert_eq!(
+            clamp_publish_snapshot_cap(Some(usize::MAX)),
+            KB_PUBLISH_SNAPSHOT_MAX_CAP,
+            "an IPC caller must not be able to request an unbounded publish enumeration"
+        );
+        assert_eq!(
+            clamp_publish_snapshot_cap(Some(KB_PUBLISH_SNAPSHOT_MAX_CAP + 1)),
+            KB_PUBLISH_SNAPSHOT_MAX_CAP
+        );
+    }
+
     #[test]
     fn import_reload_skips_when_installed_or_ready_and_survives_load_failure() {
         // 本测试向进程级 MODEL_LOAD_ERROR 写入失败诊断并精确断言其值，与
