@@ -230,7 +230,14 @@ pub(super) fn apply_model_credential_with_refusal(
                     // so a failed commit deletes this save's own write.
                     store
                         .set(&reference, model.api_key.trim())
-                        .map_err(|e| e.user_message())?;
+                        .map_err(|error| {
+                            // A keyring WRITE failure is the same fault family
+                            // as an unreachable read: classify it so the
+                            // localized keyring copy replaces the generic
+                            // fallback (round-1014 review).
+                            *refusal = Some(SettingsRefusal::KeyringUnreachable);
+                            error.user_message()
+                        })?;
                     credential_restore = Some(CredentialRestore::for_write(
                         reference.clone(),
                         None,
@@ -293,7 +300,14 @@ pub(super) fn apply_model_credential_with_refusal(
                     } else {
                         None
                     };
-                    store.set(&reference, &key).map_err(|e| e.user_message())?;
+                    store.set(&reference, &key).map_err(|error| {
+                        // Same write-failure classification as the
+                        // KeepExisting arm (round-1014 review): a failing
+                        // keyring write carries the localized keyring copy,
+                        // not the generic fallback.
+                        *refusal = Some(SettingsRefusal::KeyringUnreachable);
+                        error.user_message()
+                    })?;
                     // Crash window (tracked in #992): a crash between this
                     // capture/set and the prefs commit leaves the new secret
                     // live under the deterministic reference — the
