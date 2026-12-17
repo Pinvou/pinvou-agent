@@ -42,7 +42,13 @@ pub enum ReasoningDialect {
 /// kimi-k2.5 / kimi-k2.6 支持；thinking 变体和 k2.7 不支持。
 pub fn kimi_supports_disabled_thinking(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
-    (model.contains("kimi-k2.5") || model.contains("kimi-k2.6"))
+    // Direct kimi-k2.5/k2.6 and the Kimi Code membership aliases
+    // (kimi-for-coding / kimi-for-coding-highspeed, which the Kimi Code
+    // model table routes to K2.8 Preview without thinking when disabled).
+    // `thinking` variants and the fixed-thinking k2.7 family stay excluded.
+    (model.contains("kimi-k2.5")
+        || model.contains("kimi-k2.6")
+        || model.contains("kimi-for-coding"))
         && !model.contains("thinking")
         && !model.contains("k2.7")
 }
@@ -70,7 +76,11 @@ pub fn reasoning_dialect_from_base_url(base_url: &str, model: &str) -> Reasoning
         ReasoningDialect::ThinkingDisabled
     } else if normalized.contains("dashscope.aliyuncs.com") {
         ReasoningDialect::QwenEnableThinking
-    } else if normalized.contains("moonshot.cn") || normalized.contains("moonshot.ai") {
+    } else if normalized.contains("moonshot.cn")
+        || normalized.contains("moonshot.ai")
+        || normalized.contains("api.kimi.com")
+        || normalized.contains("api.kimi.ai")
+    {
         if kimi_supports_disabled_thinking(model) {
             ReasoningDialect::ThinkingDisabled
         } else {
@@ -232,5 +242,35 @@ mod tests {
     #[test]
     fn kimi_thinking_variant_excluded() {
         assert!(!kimi_supports_disabled_thinking("kimi-k2.6-thinking"));
+        assert!(!kimi_supports_disabled_thinking("kimi-k2.7"));
+        assert!(!kimi_supports_disabled_thinking("kimi-for-coding-thinking"));
+    }
+
+    #[test]
+    fn kimi_membership_aliases_and_hosts_support_disabled_thinking() {
+        for model in ["kimi-for-coding", "kimi-for-coding-highspeed", "KIMI-FOR-CODING"] {
+            assert!(
+                kimi_supports_disabled_thinking(model),
+                "{model} must route disabled-thinking aux requests to K2.8 Preview"
+            );
+        }
+        for base in [
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.ai/coding/v1",
+            "https://api.kimi.ai/coding/v1/chat/completions",
+            "https://api.moonshot.ai/v1",
+            "https://api.moonshot.cn/v1",
+        ] {
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, "kimi-for-coding"),
+                ReasoningDialect::ThinkingDisabled,
+                "{base} must disable thinking for membership aliases"
+            );
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, "k3"),
+                ReasoningDialect::None,
+                "{base}: k3 is always-thinking and must not receive thinking:disabled"
+            );
+        }
     }
 }
