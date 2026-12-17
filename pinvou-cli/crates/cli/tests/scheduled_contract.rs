@@ -1592,10 +1592,13 @@ fn once_at_rejects_calendar_overflow_like_the_foundation() {
     }
     // A real RFC3339 stamp on the same channels is still accepted (it must
     // also be in the future — see once_at_rejects_past_times_like_the_gui).
+    use chrono::Datelike;
+    let year = chrono::Utc::now().year() + 1;
+    let rrule = format!("FREQ=ONCE;AT={year}-02-28T08:30:00Z");
     let mut argv = create_argv(
         "Real date",
         prompt.to_str().unwrap(),
-        "FREQ=ONCE;AT=2030-02-28T08:30:00Z",
+        &rrule,
         &[],
     );
     argv.insert(0, "pinvou");
@@ -2162,10 +2165,13 @@ fn rfc3339_once_accepts_lowercase_separator_like_the_foundation() {
     let _env_guard = env_lock();
     let home = HomeGuard::new("scheduled", "once-lowercase-t", Isolation::ProductHome);
     let prompt = write_prompt_file(&home, "lower.md", "Summarize the reports.");
+    use chrono::Datelike;
+    let year = chrono::Utc::now().year() + 1;
+    let rrule = format!("FREQ=ONCE;AT={year}-02-28t08:30:00z");
     let mut argv = create_argv(
         "lowercase separator",
         prompt.to_str().unwrap(),
-        "FREQ=ONCE;AT=2030-02-28t08:30:00z",
+        &rrule,
         &[],
     );
     argv.insert(0, "pinvou");

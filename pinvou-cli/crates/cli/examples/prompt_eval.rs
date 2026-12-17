@@ -48,17 +48,28 @@ fn resolves_to_default_product_home() -> bool {
     pinvou3_home() == user_home_dir().join(".pinvou3")
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn validate_isolated_product_home() -> Result<(), &'static str> {
     if std::env::var_os("PINVOU3_HOME").is_none_or(|value| value.is_empty()) {
-        return Err("set an isolated PINVOU3_HOME before running live evaluations".into());
+        return Err("set an isolated PINVOU3_HOME before running live evaluations");
+    }
+    // Check the RESOLVED home, not just the raw env string: whitespace-only
+    // values can normalize to empty and relative values stay relative, both
+    // of which would bypass a raw non-empty check and land outside isolation.
+    let resolved = pinvou3_home();
+    if resolved.as_os_str().is_empty() || !resolved.is_absolute() {
+        return Err("PINVOU3_HOME must resolve to an absolute isolated directory");
     }
     if resolves_to_default_product_home() {
         return Err(
             "PINVOU3_HOME points at the default product home; evaluations \
-             must run against a truly isolated directory"
-                .into(),
+             must run against a truly isolated directory",
         );
     }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    validate_isolated_product_home()?;
     let path = std::env::args_os()
         .nth(1)
         .ok_or("usage: prompt_eval <request.json>; set an isolated PINVOU3_HOME")?;
@@ -79,7 +90,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluation_options, resolves_to_default_product_home};
+    use super::{
+        evaluation_options, resolves_to_default_product_home, validate_isolated_product_home,
+    };
     use pinvou3_lib::platform::paths::user_home_dir;
     use serde_json::json;
     use std::ffi::{OsStr, OsString};
@@ -173,6 +186,27 @@ mod tests {
         );
         env.replace(Some(OsStr::new("/tmp/prompt-eval-home")));
         assert!(!resolves_to_default_product_home());
+    }
+
+    #[test]
+    fn whitespace_and_relative_home_values_are_rejected() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut env = EnvGuard::set(None);
+        env.replace(Some(OsStr::new("   ")));
+        assert!(
+            validate_isolated_product_home().is_err(),
+            "whitespace-only PINVOU3_HOME must not bypass isolation"
+        );
+        env.replace(Some(OsStr::new("relative/pinvou3-eval")));
+        assert!(
+            validate_isolated_product_home().is_err(),
+            "relative PINVOU3_HOME must not bypass isolation"
+        );
+        env.replace(Some(std::env::temp_dir().as_os_str()));
+        assert!(
+            validate_isolated_product_home().is_ok(),
+            "an absolute non-default home passes isolation"
+        );
     }
 
     /// A non-UTF-8 `PINVOU3_HOME` cannot pass the product resolver's
