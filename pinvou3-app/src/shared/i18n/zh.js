@@ -1151,6 +1151,7 @@ dictZh.uiSettingsDetail.memoryLoadFailed = '记忆资料加载失败，请重试
 
 dictZh.uiSettingsDetail.memoryDeleteFailed = '记忆删除失败，请重试';
 dictZh.uiSettingsDetail.memorySaveFailed = '保存记忆档案失败，请重试';
+dictZh.uiSettingsDetail.memoryProfileLabelRejected = '该档案称呼经规范化后会被清空，未保存；请缩短称呼或清空该字段';
 
 dictZh.uiSettingsDetail.memorySourceUnavailable = '部分记忆资料暂时不可用，已保留上次成功加载的内容';
 

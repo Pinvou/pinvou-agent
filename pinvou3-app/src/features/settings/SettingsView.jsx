@@ -4071,17 +4071,16 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
           setMemoryEditor(null);
         } catch (error) {
-          // The backend's crafted refusal (`memory_profile_label_rejected`,
-          // the wipe-shaped-label guard's repair hint) is shown verbatim —
-          // it names the fix (r4 review). Generic failures (IO, lock,
-          // transport) are backend internals: keep them trilingual via the
-          // shared copy (r12 review — the verbatim pass-through regressed
-          // zh/ja users to raw English strings when `memorySaveFailed` was
-          // dropped).
-          const detail = String(error ?? '');
+          // Backend refusals cross the bridge as plain strings on Tauri and as
+          // Error objects on Web; strip the Error/prefix wrapper before
+          // classifying, then render localized copy instead of exposing the
+          // internal English backend sentence to zh/ja users.
+          const raw = String((error && error.message) || error || '');
+          const detail = raw.startsWith('Error: ') ? raw.slice(7) : raw;
           const refusal = detail.startsWith('memory_profile_label_rejected');
-          setMemoryEditorError(refusal ? detail : settingsCopy.memorySaveFailed);
-          setProfileSaveError(refusal ? detail : settingsCopy.memorySaveFailed);
+          const message = refusal ? settingsCopy.memoryProfileLabelRejected : settingsCopy.memorySaveFailed;
+          setMemoryEditorError(message);
+          setProfileSaveError(message);
         } finally {
           setMemorySaving(false);
         }

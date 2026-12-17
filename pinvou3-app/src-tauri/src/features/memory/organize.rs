@@ -1026,10 +1026,10 @@ fn apply_organize_actions(
                         ));
                         continue;
                     }
-                    removal_budget -= 1;
                     match delete_organize_item(&action.kind, id) {
                         Ok(outcome) => match outcome {
                             OrganizeDeleteOutcome::Removed => {
+                                removal_budget -= 1;
                                 record_item_change(&mut deleted, &mut changed, &action.kind, id);
                             }
                             OrganizeDeleteOutcome::Missing => {

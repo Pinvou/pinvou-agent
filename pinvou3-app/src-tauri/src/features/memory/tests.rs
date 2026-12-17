@@ -3192,7 +3192,7 @@ async fn organize_caps_removals_per_run_and_reports_the_overflow() {
     // memory content is untrusted (web/conversation-derived), so this cap -
     // not the prompt wording - is what bounds an injection-driven mass delete
     // on an unattended scheduled run. Pending candidates keep distinct ids
-    // (no topic-authority collapse) and fit the 20-item active cap.
+    // (no topic-authority collapse) and fit the 200-item active cap.
     let mut ids = Vec::new();
     for index in 0..12 {
         let candidate = enqueue_memory_candidate(MemorySuggestion {

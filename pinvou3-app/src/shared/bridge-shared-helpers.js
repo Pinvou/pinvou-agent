@@ -4474,7 +4474,13 @@
       await loadMemoryOverview();
       notify();
     } catch (e) {
-      if (sid === state.activeSessionId) addSystemItem(bt(errorKey) + e);
+      const raw = String((e && e.message) || e || '');
+      const detail = raw.startsWith('Error: ') ? raw.slice(7) : raw;
+      if (sid === state.activeSessionId) {
+        addSystemItem(detail.startsWith('memory_profile_label_rejected')
+          ? bt('memoryProfileLabelRejected')
+          : bt(errorKey) + e);
+      }
     }
   }
 
