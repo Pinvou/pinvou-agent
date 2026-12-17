@@ -14064,7 +14064,8 @@ mod tests {
             "the keyring write actually landed: {:?}",
             unreachable.operations()
         );
-        let credential = UserPrefs::load()
+        let prefs = UserPrefs::load();
+        let credential = prefs
             .search
             .credentials
             .get(&SearchProvider::Metaso)

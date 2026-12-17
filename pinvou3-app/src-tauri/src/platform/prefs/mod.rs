@@ -4314,8 +4314,11 @@ mod tests {
         // bare comparison (is_bare_https_authority compares the authority
         // whole — no port strip), so the spelling persists as its own row
         // and only the raw key's default-port omission applies to its KEY.
-        let mut default_port =
-            saved_record("moonshot-443", "kimi-k3.1-pro", "https://api.moonshot.ai:443");
+        let mut default_port = saved_record(
+            "moonshot-443",
+            "kimi-k3.1-pro",
+            "https://api.moonshot.ai:443",
+        );
         default_port.preset = ModelPreset::Kimi;
         prefs
             .upsert_model(default_port)

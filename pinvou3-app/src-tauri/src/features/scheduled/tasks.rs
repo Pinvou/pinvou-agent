@@ -4607,7 +4607,10 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().to_string())
             .filter(|name| name.starts_with("settings.json.corrupt-"))
             .collect();
-        assert!(quarantined.is_empty(), "no quarantine copy: {quarantined:?}");
+        assert!(
+            quarantined.is_empty(),
+            "no quarantine copy: {quarantined:?}"
+        );
         // Refused before any persistence: no automation record lands.
         assert_eq!(
             state
