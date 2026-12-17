@@ -1690,10 +1690,7 @@ fn review_max_tokens_field(api: ApiProvider, base_url: &str, model: &str) -> &'s
     let exact_minimax_m3 = api == ApiProvider::Minimax
         && (is_exact_https_host_path(base_url, "api.minimax.io", "v1")
             || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1")
-            || crate::platform::prefs::is_bare_https_authority_base_url(
-                base_url,
-                "api.minimax.io",
-            )
+            || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.minimax.io")
             || crate::platform::prefs::is_bare_https_authority_base_url(
                 base_url,
                 "api.minimaxi.com",
