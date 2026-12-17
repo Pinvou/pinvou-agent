@@ -2492,7 +2492,10 @@ impl Pinvou3Bridge {
             // CodeWhale#209 embed-host options: pinvou3 sets none of the
             // EngineHostOptions hooks (requests/history projection/tools/
             // session resources), so the default standalone posture passes
-            // through unchanged.
+            // through unchanged. CodeWhale#210 adds host-owned tool policy
+            // fields (reserved_native_tool_names, mcp_tool_policy,
+            // search_configured_only); pinvou3 intentionally leaves those at
+            // their defaults too.
             host,
         } = EngineConfig::default();
 
