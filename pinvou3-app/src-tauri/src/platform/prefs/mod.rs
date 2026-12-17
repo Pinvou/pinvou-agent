@@ -621,7 +621,7 @@ fn is_official_kimi_route_base_url(base_url: &str) -> bool {
 /// crates/config/src/provider.rs), dependency-free like the review module's
 /// twin: scheme + authority ASCII case-insensitive, path case-sensitive,
 /// all trailing slashes insignificant.
-fn is_exact_https_route_base_url(
+pub(crate) fn is_exact_https_route_base_url(
     base_url: &str,
     expected_authority: &str,
     expected_path: &str,
@@ -644,7 +644,7 @@ fn is_exact_https_route_base_url(
 /// trimmed, then scheme + authority compared whole with ASCII case folded
 /// — no path and no port strip, so an explicit `:443` spelling or any
 /// path-bearing neighbor stays fail-closed.
-fn is_bare_https_authority_base_url(base_url: &str, expected_authority: &str) -> bool {
+pub(crate) fn is_bare_https_authority_base_url(base_url: &str, expected_authority: &str) -> bool {
     let normalized = base_url.trim().trim_end_matches('/');
     let Some((scheme, authority)) = normalized.split_once("://") else {
         return false;
