@@ -209,6 +209,48 @@ function makeRegistry() {
   return registry;
 }`;
 
+test('the shipped in-flight registry construction is executed, not merely re-declared (round-1014)', () => {
+  // REGISTRY_SRC above RE-DECLARES the module-level registry shape for the
+  // other realms; drift between that re-declaration and the SHIPPED
+  // construction was invisible: deleting a shipped initializer
+  // (committedExact/exactByKey were the live risk — markSaveCommitted
+  // dereferences both on first booking) passed every suite while production
+  // crashed with a TypeError. Extract the shipped construction block and
+  // EXECUTE it, then require parity with the re-declaration in both key set
+  // and per-field type.
+  const startMark = 'const inFlightModelCreates = new Set();';
+  const start = settingsViewSource.indexOf(startMark);
+  assert.ok(start > 0, 'the shipped registry declaration must stay extractable');
+  const endMark = 'inFlightModelCreates.acceptedAbsence = new Set();';
+  const endAt = settingsViewSource.indexOf(endMark, start);
+  assert.ok(endAt > start, 'the shipped registry attachments must stay extractable');
+  const block = settingsViewSource.slice(start, endAt + endMark.length);
+  assert.ok(block.includes('inFlightModelCreates.committedExact = new Set();'), 'the extracted block must carry the committedExact initializer (the containment asserts localize extraction drift to this test)');
+  assert.ok(block.includes('inFlightModelCreates.exactByKey = new Map();'), 'the extracted block must carry the exactByKey initializer');
+  const result = JSON.parse(JSON.stringify(runWithPickerLogic(`
+${REGISTRY_SRC}
+${block}
+// The bookkeeping fields the save-flow bookkeeping dereferences (booking,
+// retirement, tombstones, seq/generation fences). listedGenuine/listedPairs
+// are attached by the mirror effect at runtime, NOT by this construction —
+// the re-declared shape folds them in, so parity against makeRegistry()
+// wholesale would fail on shipped code.
+const REQUIRED = ['committed', 'absentRetirable', 'listed', 'requestSeqByKey', 'requestGenByKey', 'committedExact', 'exactByKey', 'acceptedAbsence'];
+const MAP_KEYS = ['requestSeqByKey', 'requestGenByKey', 'exactByKey'];
+const missing = REQUIRED.filter((key) => {
+  const expectedType = MAP_KEYS.includes(key) ? Map : Set;
+  return !(inFlightModelCreates[key] instanceof expectedType);
+});
+this.result = { missing, isSet: inFlightModelCreates instanceof Set };
+`)));
+  assert.equal(result.isSet, true, 'the shipped registry must still be a Set at its core');
+  assert.deepEqual(
+    result.missing,
+    [],
+    'the shipped construction must initialize every bookkeeping field the save flow dereferences — a deleted initializer (committedExact/exactByKey were the audited risk) crashes markSaveCommitted on first booking while every suite stays green (round-1014 review)',
+  );
+});
+
 const MIRROR_EFFECT_PARAMS = [
   'bs', 'userModels', 'savedModelKeys', 'savedIdentityPairs', 'inFlightModelCreates', 'bridge',
   'reconcileFailedReadAgainstRetainedSuccess', 'bumpInFlightRegistryVersion', 'setJustSavedVersion',
@@ -276,6 +318,11 @@ this.result = {
   assert.equal(result.stalePairing.survived, true, 'a pre-write list paired with post-write evidence must NOT retire the booking (the absence belongs to the older read)');
   assert.equal(result.stalePairing.retiredBumps, 0, 'the stale pairing must not even flush a retirement re-render');
   assert.equal(result.freshPairing.survived, false, 'positive control: a post-write paired read that lacks the identity still retires it');
+  // Round-1014 review: the retirement re-render bump (SettingsView's
+  // `if (retired) setJustSavedVersion(...)`) used to be observable only in
+  // the negative — a revert that deleted the bump passed every suite and the
+  // booking row stayed Save-disabled until an unrelated refresh.
+  assert.equal(result.freshPairing.retiredBumps, 1, 'a confirmed-deletion retirement must flush exactly one re-render bump — deleting the retirement bump leaves the stale row pinned in the UI');
 });
 
 test('mirror effect: the walk reads the paired evidence list, not the lagging props (round-8)', () => {
