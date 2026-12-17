@@ -2766,7 +2766,11 @@ fn tool_call_result_parts(
 ) -> (String, bool, Option<serde_json::Value>) {
     match result {
         Ok(result) => (result.content, result.success, result.metadata),
-        Err(error) => (format!("{error:#}"), false, None),
+        Err(error) => (
+            format!("{error:#}"),
+            false,
+            error.metadata().cloned(),
+        ),
     }
 }
 
@@ -2786,6 +2790,28 @@ mod tool_result_projection_tests {
         assert_eq!(output, "interrupted");
         assert!(!success, "chat:tool_end must preserve ToolResult.success");
         assert!(metadata.is_none());
+    }
+
+    #[test]
+    fn failing_shell_error_keeps_structured_metadata() {
+        let metadata = serde_json::json!({
+            "exit_code": 7,
+            "status": "Failed",
+            "sandboxed": false,
+        });
+        let (output, success, attached) = tool_call_result_parts(Err(
+            deepseek_tui::tools::spec::ToolError::execution_failed_with_metadata(
+                "shell failed",
+                metadata.clone(),
+            ),
+        ));
+        assert!(output.contains("shell failed"), "{output}");
+        assert!(!success);
+        assert_eq!(
+            attached,
+            Some(metadata),
+            "chat:tool_end must forward exit/status/sandbox metadata from a failed tool"
+        );
     }
 }
 
