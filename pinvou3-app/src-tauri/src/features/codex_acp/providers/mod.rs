@@ -5000,18 +5000,6 @@ mod tests {
     /// config the same way. Reverting either the presence check or the
     /// current-arm read to the deterministic slot turns this pin red.
     #[test]
-    /// The five Claude Code model slots are mandatory on every save (an
-    /// empty slot would let CC's sub-agents fall back to official traffic);
-    /// the pointer-pin fixtures supply the same minimal non-empty set.
-    fn claude_pointer_test_slots() -> Option<std::collections::BTreeMap<String, String>> {
-        Some(
-            CLAUDE_MODEL_SLOTS
-                .iter()
-                .map(|(slot, _)| (slot.to_string(), format!("m-pointer-{slot}")))
-                .collect(),
-        )
-    }
-
     fn keep_existing_follows_the_stored_pointer() {
         let (_lock, _env, home) = locked_provider_env("keep-existing-pointer");
         let store_path = home.join("acp-providers.json");
