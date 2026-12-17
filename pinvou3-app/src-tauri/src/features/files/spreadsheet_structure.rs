@@ -127,7 +127,7 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> Option<HashMap<String, (
     let mut limits = HashMap::new();
     for (sheet_name, relationship_id) in parse_sheets(&workbook).ok()? {
         let Some(target) = relationship_targets.get(&relationship_id) else {
-            continue;
+            return None;
         };
         let path = if let Some(absolute) = target.strip_prefix('/') {
             absolute.to_string()
@@ -135,7 +135,7 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> Option<HashMap<String, (
             format!("{base}{target}")
         };
         let Ok(Some(xml)) = read_zip_text(&mut archive, &path) else {
-            continue;
+            return None;
         };
         let (rows, cols) = formula_cell_span(&xml);
         limits.insert(flatten_text(&sheet_name), (rows, cols));

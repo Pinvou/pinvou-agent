@@ -156,6 +156,7 @@ pub(super) fn ingest_spreadsheet(
         libreoffice_convert_text(path, "csv:Text - txt - csv (StarCalc)", "csv")
     });
     let token_estimate = markdown.as_deref().map(estimate_tokens).unwrap_or(0);
+    let extraction_incomplete = warning.is_some();
     IngestResult {
         kind: kind.into(),
         basename,
@@ -164,6 +165,7 @@ pub(super) fn ingest_spreadsheet(
         token_estimate,
         byte_size,
         warning,
+        extraction_incomplete,
     }
 }
 
@@ -247,8 +249,11 @@ fn spreadsheet_text_from_bytes(
 
     // calamine 对 XLSX 公式 Range 按公式格极值做稠密物化（见
     // spreadsheet_structure::MAX_FORMULA_SPAN_CELLS），必须先按内容预扫跨度；
-    // XLS/ODS 是打开时预构建、网格有界，返回 None 即无需守卫。
+    // XLS/ODS 是打开时预构建、网格有界，返回 None 即无需守卫。XLSX 的预扫
+    // 失败时 fail-closed：跳过公式提取，绝不在无守卫的情况下调用
+    // worksheet_formula。
     let formula_span_limits = super::spreadsheet_structure::xlsx_formula_span_limits(bytes);
+    let formula_guard_ready = !preserve_xlsx_structure || formula_span_limits.is_some();
 
     let cell = |c: &Data| -> String {
         if c.is_empty() {
@@ -304,9 +309,16 @@ fn spreadsheet_text_from_bytes(
             out.push('\n');
         }
         out.push('\n');
+        if !formula_guard_ready {
+            log::warn!(
+                "spreadsheet formula extraction skipped for sheet {name}: XLSX formula-span guard unavailable"
+            );
+            continue;
+        }
+        let flat_name = super::spreadsheet_structure::flatten_text(&name);
         let formula_span = formula_span_limits
             .as_ref()
-            .and_then(|limits| limits.get(&name));
+            .and_then(|limits| limits.get(&flat_name));
         if formula_span.is_none_or(|&(rows, cols)| {
             rows.saturating_mul(cols) <= super::spreadsheet_structure::MAX_FORMULA_SPAN_CELLS
         }) {

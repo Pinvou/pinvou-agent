@@ -4306,6 +4306,7 @@ mod tests {
                 token_estimate: 2,
                 byte_size: 3,
                 warning: None,
+                extraction_incomplete: false,
             },
             bytes: 64,
             reservation_id: reservation_id.map(str::to_string),
