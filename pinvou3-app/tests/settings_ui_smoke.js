@@ -493,6 +493,11 @@ assert.match(
   /setFetchModelsMessage\(null\);/,
   'a catalog switch must clear the stale fetch-failure message (round-3 review minor)',
 );
+assert.match(
+  catalogItemHandlerSource,
+  /vendor: group\.vendor \|\| '', base_url: nextBaseUrl/,
+  'applyCatalogItem must pass the new group vendor only to the reasoning reset — the previous render vendor closure steers the prefill on vendor-less groups (same discipline as the manual-local transition)',
+);
 const manualLocalHandlerSource = settingsViewSource.slice(
   settingsViewSource.indexOf('function startManualLocalModel()'),
   settingsViewSource.indexOf('const catalogSectionTitleClass', settingsViewSource.indexOf('function startManualLocalModel()')),

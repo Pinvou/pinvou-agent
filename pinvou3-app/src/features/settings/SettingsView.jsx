@@ -945,8 +945,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // Reset the thinking effort to the new entry's default tier when the
         // catalog item changes (vllm→low (lowest thinking tier), others→high;
         // models without tiers get null = not explicitly set). Pass nextBaseUrl
-        // so the tier is decided by the new route.
-        setReasoningEffort(reasoningEffortForModelSwitch({ preset: p, model: nextModel, vendor: group.vendor || vendor, base_url: nextBaseUrl }));
+        // so the tier is decided by the new route, and the new group's vendor
+        // ONLY — never the previous render's `vendor` state (the same stale
+        // closure the manual-local transition clears): model-catalog resolves
+        // a recognized vendor before the preset, so a stale cloud stamp would
+        // steer the prefill on vendor-less groups (openai_compatible /
+        // openai_responses custom).
+        setReasoningEffort(reasoningEffortForModelSwitch({ preset: p, model: nextModel, vendor: group.vendor || '', base_url: nextBaseUrl }));
         setApiKey('');
         setKeyAction(initial.__new ? 'replace' : 'keep_existing');
         // 显式换模型/入口：免鉴权声明按记录重置。声明保存在模型条目上，手动
