@@ -1,9 +1,10 @@
 use super::prelude::*;
 use crate::features::voice::contract::{
-    VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS, normalize_voice_postprocess_mode,
-    sanitize_voice_postprocess_output, truncate_voice_postprocess_input,
-    voice_postprocess_input_clipped, voice_postprocess_max_tokens, voice_postprocess_prompt,
-    voice_postprocess_retry_prompt, voice_postprocess_timeout, voice_postprocess_user_content,
+    VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES, VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS,
+    normalize_voice_postprocess_mode, sanitize_voice_postprocess_output,
+    truncate_voice_postprocess_input, voice_postprocess_input_clipped, voice_postprocess_max_tokens,
+    voice_postprocess_prompt, voice_postprocess_retry_prompt, voice_postprocess_timeout,
+    voice_postprocess_user_content,
 };
 use anyhow::{Context, Result as AnyResult, anyhow};
 use base64::Engine as _;
@@ -204,8 +205,55 @@ pub(super) fn parse_local_asr_text(stdout: &str, stderr: &str) -> Option<String>
     crate::features::voice::parse_asr_transcript(stdout, stderr)
 }
 
+fn drain_capped<R: std::io::Read>(pipe: Option<R>) -> String {
+    let mut pipe = match pipe {
+        Some(pipe) => pipe,
+        None => return String::new(),
+    };
+    let cap = VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES as usize;
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() <= cap {
+                    let remaining = cap.saturating_add(1).saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    kept.truncate(cap);
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+fn drain_with_grace(rx: std::sync::mpsc::Receiver<String>) -> String {
+    rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default()
+}
+
+fn spawn_capped_drains(
+    child: &mut std::process::Child,
+) -> (
+    std::sync::mpsc::Receiver<String>,
+    std::sync::mpsc::Receiver<String>,
+) {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = stdout_tx.send(drain_capped(stdout_pipe));
+    });
+    std::thread::spawn(move || {
+        let _ = stderr_tx.send(drain_capped(stderr_pipe));
+    });
+    (stdout_rx, stderr_rx)
+}
+
 fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, VoiceCommandError> {
-    use std::io::Read;
     use std::process::Stdio;
 
     let executable = local_asr_command_name();
@@ -230,6 +278,10 @@ fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, Voice
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::platform::process::hide_std_console(&mut command);
+    // CLI parity: run the external ASR CLI in its own process group so a
+    // timeout/wait failure kills the wrapper's whole descendant tree, not just
+    // the direct child (Windows taskkill /T /F handles the tree there).
+    crate::platform::process::std_process_group_leader(&mut command);
 
     let mut child = command.spawn().map_err(|e| {
         let (code, message) = if e.kind() == std::io::ErrorKind::NotFound {
@@ -255,26 +307,11 @@ fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, Voice
     // stdout/stderr must be drained concurrently with the wait polling: if the
     // pipes are not read while polling, model-loading logs fill the OS pipe
     // buffer (~64KB) and the child blocks forever on write, leaving the
-    // polling side to wait for the timeout and misreport. The two drain
-    // threads keep the child writable at all times; on the timeout path the
-    // kill closes the pipes, the threads exit right away, and join cannot
-    // hang.
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_drain = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_string(&mut buf);
-        }
-        buf
-    });
-    let stderr_drain = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_string(&mut buf);
-        }
-        buf
-    });
+    // polling side to wait for the timeout and misreport. Drains are bounded
+    // and keep reading to EOF so a chatty engine neither exhausts memory nor
+    // blocks on a full pipe; the grace window prevents a straggler descendant
+    // from hanging the join.
+    let (stdout_rx, stderr_rx) = spawn_capped_drains(&mut child);
 
     let started = std::time::Instant::now();
     let wait_result = loop {
@@ -308,13 +345,14 @@ fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, Voice
             }
         }
     };
-    // All three paths wrap up the same way: on timeout/wait failure too, kill
-    // + wait before joining; calling kill/wait on an already-exited child is a
-    // harmless no-op.
-    let _ = child.kill();
+    // All three paths wrap up the same way: kill the child's process tree
+    // (so descendants holding the pipes cannot outlive the timeout or keep
+    // the drain blocked), reap it, then collect the bounded drains with a
+    // grace bound.
+    let _ = crate::platform::process::kill_process_tree(child.id());
     let _ = child.wait();
-    let stdout = stdout_drain.join().unwrap_or_default();
-    let stderr = stderr_drain.join().unwrap_or_default();
+    let stdout = drain_with_grace(stdout_rx);
+    let stderr = drain_with_grace(stderr_rx);
     let status = match wait_result {
         Ok(status) => status,
         Err(error) => return Err(error),
@@ -1209,6 +1247,52 @@ mod voice_postprocess_tests {
             std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "abc");
         }
         assert_eq!(local_asr_timeout(), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn local_asr_timeout_derives_from_shared_contract_constant() {
+        let source = include_str!("voice.rs");
+        let start = source
+            .find("fn local_asr_timeout()")
+            .expect("local_asr_timeout definition present");
+        let region = &source[start
+            ..source[start..]
+                .find("fn has_explicit_asr_cli_fallback()")
+                .expect("has_explicit_asr_cli_fallback definition present")
+                + start];
+        assert!(
+            region.contains(".unwrap_or(VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS)"),
+            "local_asr_timeout must derive its default from the shared contract constant"
+        );
+        assert!(
+            !region.contains(".unwrap_or(300)"),
+            "local_asr_timeout must not restate the 300 s literal"
+        );
+    }
+
+    #[test]
+    fn gui_external_asr_lane_kills_the_process_tree_and_bounds_drains() {
+        let source = include_str!("voice.rs");
+        let start = source
+            .find("fn run_local_asr_cli(")
+            .expect("run_local_asr_cli definition present");
+        let region = &source[start
+            ..source[start..]
+                .find("/// Transcribe a short one-shot voice capture")
+                .unwrap_or(source.len() - start)
+                + start];
+        for needle in [
+            "std_process_group_leader(&mut command)",
+            "spawn_capped_drains(&mut child)",
+            "kill_process_tree(child.id())",
+            "drain_with_grace(stdout_rx)",
+            "drain_with_grace(stderr_rx)",
+        ] {
+            assert!(
+                region.contains(needle),
+                "GUI external ASR lane lost required process-tree/drain wiring: {needle}"
+            );
+        }
     }
 
     #[test]

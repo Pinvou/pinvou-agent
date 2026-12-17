@@ -99,7 +99,8 @@ use std::time::{Duration, Instant};
 use crate::support::{family_lock, file_is_sha256, render, success};
 use crate::{CliError, CliOutcome, OutputMode};
 use pinvou3_lib::features::voice::contract::{
-    VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS, asr_dir, asr_download_max_bytes, current_model_spec,
+    VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES, VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS,
+    VOICE_NATIVE_ASR_TIMEOUT_SECS, asr_dir, asr_download_max_bytes, current_model_spec,
     engine_binary_name, kimi_supports_disabled_thinking, sanitize_voice_postprocess_output,
     truncate_voice_postprocess_input, voice_postprocess_input_clipped,
     voice_postprocess_max_tokens, voice_postprocess_prompt, voice_postprocess_retry_prompt,
@@ -1626,11 +1627,10 @@ fn asr_timeout_secs() -> u64 {
 /// 300 s "because long recordings can take minutes" (voice_asr.rs) — a
 /// 60 s cut there turns a legitimate long-recording transcription into a
 /// spurious timeout, which is exactly what this lane silently did before
-/// round-50 by reusing the external-CLI lane's default. The app constant is
-/// a literal inside a `pub(crate)` module the CLI cannot import, so it is
-/// mirrored here as a named constant; the same env override still wins over
-/// it.
-const NATIVE_ENGINE_TIMEOUT_SECS: u64 = 300;
+/// round-50 by reusing the external-CLI lane's default. Both surfaces now
+/// derive the native budget from the shared contract constant; the same env
+/// override still wins over it.
+const NATIVE_ENGINE_TIMEOUT_SECS: u64 = VOICE_NATIVE_ASR_TIMEOUT_SECS;
 
 /// The native engine lane's wait budget: the env override first (see
 /// [`asr_timeout_env_override_secs`]), then the GUI-parity default
@@ -1642,7 +1642,7 @@ fn native_engine_timeout_secs() -> u64 {
 /// Size bound for one captured ASR stream (stdout or stderr): a chatty
 /// engine must not buffer unbounded output for the whole timeout window
 /// (every other capture in the CLI is size-capped too).
-const MAX_ENGINE_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ENGINE_OUTPUT_BYTES: u64 = VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES;
 
 /// Drains one child output pipe, KEEPING at most [`MAX_ENGINE_OUTPUT_BYTES`]
 /// and decoding lossily, so a chatty engine neither buffers without bound nor

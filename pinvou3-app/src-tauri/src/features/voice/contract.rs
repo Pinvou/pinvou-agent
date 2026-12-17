@@ -49,6 +49,14 @@ pub use crate::core::reasoning_dialect::kimi_supports_disabled_thinking;
 /// it).
 pub const VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS: u64 = 300;
 
+/// Native engine lane's wait budget, shared by GUI and CLI so the two
+/// surfaces cannot drift when the transcription budget changes.
+pub const VOICE_NATIVE_ASR_TIMEOUT_SECS: u64 = 300;
+
+/// Size bound for one captured external-CLI or native ASR output stream
+/// (stdout or stderr), shared by the GUI and CLI drain loops.
+pub const VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+
 pub(crate) fn normalize_voice_postprocess_mode(mode: &str) -> &'static str {
     match mode.trim() {
         // "rewrite" is a legacy alias from an earlier pipeline; the frontend's
