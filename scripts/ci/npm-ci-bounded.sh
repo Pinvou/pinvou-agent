@@ -55,6 +55,23 @@ if timeout --version >/dev/null 2>&1; then
   exec timeout --kill-after=15 "$secs" npm ci --prefer-offline --no-audit \
     --fetch-timeout="$NPM_FETCH_TIMEOUT_MS" --fetch-retries="$NPM_FETCH_RETRIES" "$@"
 fi
-echo "::warning::GNU timeout unavailable on $(uname -s); npm ci runs without a total per-leg bound, but the fetch bounds below are idle timeouts that still fail a wedged connection, a stalled metadata request, or a no-data stall mid-tarball (a slow-but-progressing transfer relies on the job's timeout-minutes cap)"
+# The degrade branch must still honor the invocation's own budget (review P2
+# @7eaa9415a): the fetch-timeout flags below are socket-IDLE bounds in the
+# pinned npm (11.21.3) — the agent installs the timer only after the
+# connection and TLS handshake, so a registry stall during connection setup
+# has no deadline and the macOS smoke/release jobs that pass 600s/900s here
+# would burn the job window. Wrap npm in a perl alarm deadline covering the
+# whole process lifetime including connection setup (the pending alarm
+# survives exec; the default SIGALRM disposition terminates npm); degrade
+# loudly only if perl itself is missing. A failed exec must not read as
+# success (review P3): `exec @ARGV or exit 127` keeps the classic
+# fall-through-after-failed-exec pitfall closed.
+if command -v perl >/dev/null 2>&1; then
+  echo "::warning::GNU timeout unavailable on $(uname -s); npm ci runs under a perl alarm deadline (${secs}s, covering connection setup; fetch-timeout stays an idle bound for stalls after connect)"
+  exec perl -e 'alarm shift; exec @ARGV or exit 127' "$secs" \
+    npm ci --prefer-offline --no-audit \
+    --fetch-timeout="$NPM_FETCH_TIMEOUT_MS" --fetch-retries="$NPM_FETCH_RETRIES" "$@"
+fi
+echo "::warning::GNU timeout and perl unavailable on $(uname -s); npm ci runs without a total per-leg bound and fetch-timeout only bounds stalls after connect (the job's timeout-minutes cap remains the outer bound)"
 exec npm ci --prefer-offline --no-audit \
   --fetch-timeout="$NPM_FETCH_TIMEOUT_MS" --fetch-retries="$NPM_FETCH_RETRIES" "$@"

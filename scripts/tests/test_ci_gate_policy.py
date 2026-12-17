@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -5535,15 +5536,77 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
     lane regressing to a bare `npm ci` re-opens the exact wedged-registry
     hang this policy exists for ("fails the leg, not the job window").
 
-    The r8 wave added the guarded-helper shape for the non-Linux lanes
-    (scripts/ci/npm-ci-bounded.sh): the macOS images ship no GNU timeout and
-    the Windows pwsh lanes resolve `timeout` to System32's sleep utility, so
-    a bare `timeout` prefix there failed the leg (exit 127 / "Invalid
-    syntax") before npm even started. Those lanes call the helper under
-    `bash`, so they carry no in-file `npm ci` line for the lane pin below to
-    see — test_non_linux_npm_ci_legs_use_the_guarded_helper pins them
-    explicitly instead.
+    Behavioral arm (review P2 @7eaa9415a): on hosts without a GNU timeout
+    the degrade branch must still enforce the invocation's own budget
+    through the perl alarm — exercised with a fake npm child that outlives
+    the budget, via a PATH shim that fails the `timeout --version` probe so
+    the branch is reached deterministically on every host.
     """
+
+    def test_npm_ci_bounded_degrade_branch_deadlines_a_stalled_child(self):
+        if shutil.which("perl") is None:
+            self.skipTest("perl is unavailable on this host; the deadline arm cannot run")
+        tmp = tempfile.mkdtemp(prefix="npm-ci-bounded-degrade-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        shim = os.path.join(tmp, "bin")
+        os.mkdir(shim)
+        # A `timeout` shim whose --version probe fails sends the helper down
+        # the degrade branch on every host; the fake npm child sleeps well
+        # past the 1-second budget.
+        timeout_shim = os.path.join(shim, "timeout")
+        with open(timeout_shim, "w", encoding="utf-8") as handle:
+            handle.write("#!/usr/bin/env bash\nexit 1\n")
+        os.chmod(timeout_shim, 0o755)
+        npm_shim = os.path.join(shim, "npm")
+        with open(npm_shim, "w", encoding="utf-8") as handle:
+            handle.write("#!/usr/bin/env bash\nsleep 5\nexit 0\n")
+        os.chmod(npm_shim, 0o755)
+        env = dict(os.environ)
+        env["PATH"] = shim + os.pathsep + env.get("PATH", "")
+        env.pop("NPM_FETCH_TIMEOUT_MS", None)
+        env.pop("NPM_FETCH_RETRIES", None)
+        # The killed bash's orphaned `sleep` grandchild inherits any stdout/
+        # stderr pipes and would keep subprocess.run's readers blocked until
+        # IT exits — drain timing must measure the alarm, not the pipe.
+        # Redirect both streams to a file instead.
+        out_path = os.path.join(tmp, "out.log")
+        started = time.monotonic()
+        with open(out_path, "w", encoding="utf-8") as out:
+            completed = subprocess.run(
+                ["bash", str(ROOT / "scripts/ci/npm-ci-bounded.sh"), "1"],
+                stdout=out,
+                stderr=out,
+                env=env,
+                timeout=60,
+            )
+        elapsed = time.monotonic() - started
+        with open(out_path, "r", encoding="utf-8") as handle:
+            output_text = handle.read()
+        self.assertNotEqual(
+            completed.returncode,
+            0,
+            "a child outliving the budget must be killed, not returned success "
+            f"(rc={completed.returncode}, output tail={output_text[-200:]!r})",
+        )
+        self.assertLess(
+            elapsed,
+            4.0,
+            f"the alarm must fire at the 1s budget; the helper ran {elapsed:.2f}s",
+        )
+        self.assertIn(
+            "perl alarm deadline",
+            output_text,
+            "the degrade branch must announce the deadline it actually applies",
+        )
+
+    # The r8 wave added the guarded-helper shape for the non-Linux lanes
+    # (scripts/ci/npm-ci-bounded.sh): the macOS images ship no GNU timeout and
+    # the Windows pwsh lanes resolve `timeout` to System32's sleep utility, so
+    # a bare `timeout` prefix there failed the leg (exit 127 / "Invalid
+    # syntax") before npm even started. Those lanes call the helper under
+    # `bash`, so they carry no in-file `npm ci` line for the lane pin below to
+    # see — test_non_linux_npm_ci_legs_use_the_guarded_helper pins them
+    # explicitly instead.
 
     # Enumerated from the workflows at pin time; a NEW workflow file with an
     # npm ci lane is picked up automatically by the all-workflows pin below,
@@ -5897,10 +5960,11 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
         ]
         self.assertEqual(
             len(exec_lines),
-            2,
-            "npm-ci-bounded.sh must keep exactly its two exec lanes (the "
-            "timeout branch and the degrade branch); extend this pin when a "
-            "branch is added",
+            3,
+            "npm-ci-bounded.sh must keep exactly its three exec lanes (the "
+            "timeout branch, the perl-alarm deadline branch, and the "
+            "perl-missing degrade branch); extend this pin when a branch is "
+            "added",
         )
         for line in exec_lines:
             code = _shell_code_portion(line)
