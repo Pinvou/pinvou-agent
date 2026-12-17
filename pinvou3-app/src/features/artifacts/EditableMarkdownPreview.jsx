@@ -5,7 +5,7 @@ import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { createTurndownService } from '../../shared/turndown-factory.js';
 import { getSyntaxHighlightVersion, subscribeSyntaxHighlight } from '../../shared/syntax-highlighter.js';
 import { artifactErrorCode, artifactErrorText } from '../../shared/artifact-utils.js';
-import { discardMarkdownDraft, rememberMarkdownDraft } from './markdown-draft-cache.mjs';
+import { discardMarkdownDraft, rememberMarkdownDraft, rememberPendingHtmlDraft } from './markdown-draft-cache.mjs';
 import { waitTurndownReady } from './markdown-turndown-wait.mjs';
 import { createMarkdownReload } from './markdown-reload-controller.mjs';
 import { isMarkdownFlushSettled, mayDiscardMarkdownDraft, settleMarkdownSaveOutcome } from './markdown-save-confirmation.mjs';
@@ -40,6 +40,11 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   // 未保存草稿要保持「脏」,关闭/切换时的 flush 才会真正落盘(2026-11-27
   // 评审 P2-3)。未提供时回落 initialText(与旧挂载语义一致)。
   initialSavedText,
+  // 上一实例卸载前登记的未投影 contenteditable 状态(审阅 P2 跟进:懒转换
+  // 器超时/不可用时 saveNow 只能登记原始 DOM——重挂时按原样放回并置未投
+  // 影标记,转换器就绪后由既有投影回调补投影)。与 initialText 一样只在换
+  // 文件边缘消费。
+  initialPendingHtml,
   initialInfo,
   // 命中当前文件的最新磁盘更新通知序号槽(面板的 useRef,2026-11-28 评审
   // P2):重读控制器在提交点核对等待窗口内有无更新的文件通知——含因脏稿
@@ -184,6 +189,20 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     setAiInputOpen(false);
     setAiInstruction('');
     applyMarkdownToDom(text);
+    // 上一实例登记的未投影 DOM 状态原样放回(审阅 P2 跟进):转换器超时/
+    // 失败时 saveNow 只能登记原始 HTML——此刻 DOM 已含未投影编辑,置标记
+    // 让 hasDirty/saveNow/投影回调保持诚实;draft 状态仍是磁盘基线,显式
+    // 呈现脏态。转换器就绪后由既有投影回调把 DOM 投影成 draft 并升级缓存
+    // 记录为普通草稿。
+    if (typeof initialPendingHtml === 'string' && editableRef.current) {
+      applyingHtmlRef.current = true;
+      editableRef.current.innerHTML = initialPendingHtml;
+      requestAnimationFrame(() => {
+        applyingHtmlRef.current = false;
+      });
+      pendingDomEditRef.current = true;
+      setSaveState('dirty');
+    }
     // initialSavedText 与 initialInfo 一样随预览刷新;只在换文件时重挂。
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reset wholesale only on artifact path edges; initialText changes under the same path must not wipe user edits
   }, [artifact?.path, applyMarkdownToDom]);
@@ -229,7 +248,16 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     let content = latestDraftRef.current;
     if (content === lastSavedRef.current) {
       if (!pendingDomEditRef.current) return true;
-      if (!turndownRef.current) return false;
+      if (!turndownRef.current) {
+        // 界限等待到期仍不可用(或导入失败):导航不困守,但未投影编辑不能只
+        // 留在即将卸载的 DOM 里——把 contenteditable 的原始状态登记进缓存
+        // (审阅 P2 跟进:保留须独立于转换器就绪)。重挂实例按 pendingHtml
+        // 原样还原并置未投影标记,转换器就绪后由投影回调补投影、升级为普
+        // 通草稿记录。
+        const el = editableRef.current;
+        if (el) rememberPendingHtmlDraft(artifact?.path, el.innerHTML, lastSavedRef.current);
+        return false;
+      }
       const projected = markdownFromDom();
       if (projected === lastSavedRef.current) {
         pendingDomEditRef.current = false;

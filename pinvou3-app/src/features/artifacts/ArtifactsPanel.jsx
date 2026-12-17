@@ -13,7 +13,7 @@ import { DESIGN_MESSAGE_TYPES, buildDesignRuntimeScript } from './design-runtime
 import { artifactPreviewInstallRuntimeMessage } from './artifact-preview-navigation.js';
 import { DesignInspectorPanel } from './DesignInspectorPanel.jsx';
 import { EditableMarkdownPreview } from './EditableMarkdownPreview.jsx';
-import { peekRestorableMarkdownDraft } from './markdown-draft-cache.mjs';
+import { peekRestorableMarkdownDraft, peekRestorableMarkdownDraftHtml } from './markdown-draft-cache.mjs';
 import { isOwnedByCurrentEditor } from './markdown-callback-ownership.mjs';
 import { mapMarkdownReloadResult } from './markdown-reload-result.mjs';
 import { loadArtifactPreview } from './artifact-preview.js';
@@ -709,6 +709,9 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
           // 优先采用编辑器登记的未落盘草稿(markdown-draft-cache 模块缓存,
           // 基线与当前磁盘一致才可恢复),没有或已落盘时回落磁盘读取结果。
           const unsavedDraft = sel ? peekRestorableMarkdownDraft(sel.path, pv.text || '') : undefined;
+          // 转换器超时/不可用时上一实例登记的未投影 DOM 状态(与草稿同一基线
+          // 对账;普通草稿记录无此半边,返回 undefined)。
+          const unsavedDraftHtml = sel ? peekRestorableMarkdownDraftHtml(sel.path, pv.text || '') : undefined;
           const mdInitialText = unsavedDraft ?? (pv.text || '');
           // 2026-11-28 评审 P2-①（第四轮）：发起时固定身份。旧写法在回调执
           // 行时才读 mdEditorSessionRef.current——等待元信息期间同路径重开
@@ -758,6 +761,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
                 artifact={sel}
                 initialText={mdInitialText}
                 initialSavedText={pv.text || ''}
+                initialPendingHtml={unsavedDraftHtml}
                 initialInfo={pv.info}
                 notifySeqRef={mdNotifySeqRef}
                 t={t}

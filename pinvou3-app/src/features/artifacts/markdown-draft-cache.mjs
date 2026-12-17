@@ -48,6 +48,24 @@ const discardMarkdownDraft = (path) => {
   markdownDraftCache.delete(path);
 };
 
+// 未投影 DOM 编辑缓存（审阅 P2 @3c0a43d01 跟进）：懒转换器超时/不可用时，
+// 只存在于 contenteditable 的输入无法投影成 markdown，导航又必须保持自由
+// ——登记编辑器的原始 DOM 状态，重挂实例按 pendingHtml 还原并置未投影
+// 标记，转换器就绪后由既有投影回调补投影并升级为普通草稿记录。
+// baseline 对账与普通记录同一纪律：磁盘被外部更新即作废。
+const rememberPendingHtmlDraft = (path, html, baseline) => {
+  if (!path || typeof html !== 'string') return;
+  markdownDraftCache.delete(path);
+  markdownDraftCache.set(path, {
+    text: typeof baseline === 'string' ? baseline : '',
+    baseline: typeof baseline === 'string' ? baseline : '',
+    pendingHtml: html,
+  });
+  while (markdownDraftCache.size > MARKDOWN_DRAFT_CACHE_LIMIT) {
+    markdownDraftCache.delete(markdownDraftCache.keys().next().value);
+  }
+};
+
 const peekMarkdownDraftRecord = (path) => {
   if (!path) return;
   const record = markdownDraftCache.get(path);
@@ -64,6 +82,18 @@ const peekRestorableMarkdownDraft = (path, diskText) => {
     return;
   }
   return found.record.text;
+};
+
+// pendingHtml 半边（与 peekRestorableMarkdownDraft 同一基线对账；先调用
+// text 半边时过期记录已删，这里自然返回 undefined）。
+const peekRestorableMarkdownDraftHtml = (path, diskText) => {
+  const found = peekMarkdownDraftRecord(path);
+  if (!found) return;
+  if (found.record.baseline !== diskText) {
+    markdownDraftCache.delete(found.key);
+    return;
+  }
+  return found.record.pendingHtml;
 };
 
 // round-13 F-12：路径形迁移（rel→abs 替换的换形发生点调用）。旧形键下
@@ -92,7 +122,9 @@ if (typeof window !== 'undefined') {
 
 export {
   rememberMarkdownDraft,
+  rememberPendingHtmlDraft,
   discardMarkdownDraft,
   peekRestorableMarkdownDraft,
+  peekRestorableMarkdownDraftHtml,
   migrateMarkdownDraftKey,
 };
