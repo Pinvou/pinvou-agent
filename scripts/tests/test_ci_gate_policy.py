@@ -3155,15 +3155,16 @@ class CiGatePolicyTests(unittest.TestCase):
             (ROOT / "scripts" / "check-doc-anchors.py").is_file(),
             "the wired document-anchor gate script must exist",
         )
-        # (4)/(5) test threads match the production 16 MiB stack shape on
-        # every native regression leg (libtest defaults to 2 MiB; engine
-        # spawn combined futures overflow it post cc2adf8) — r2 review
-        # minor added the macOS push leg to the pair.
+        # (4)/(5) RUST_MIN_STACK must stay scoped to compile-time rustc via
+        # RUSTC_WRAPPER; a job-wide value leaks into every libtest thread and
+        # child runtime process. The stack-sensitive real-spawn regression
+        # owns an explicit 16 MiB harness thread.
         for job in ("rust-test", "windows-rust-test", "macos-rust-check"):
-            self.assertIn(
-                "RUST_MIN_STACK: 16777216",
-                _extract_job_block(self.pr_workflow, job),
-                f"the {job} job must pin the 16 MiB test-thread stack",
+            job_block = _extract_job_block(self.pr_workflow, job)
+            self.assertNotRegex(
+                job_block,
+                r"(?m)^[ \t]+RUST_MIN_STACK[ \t]*:",
+                f"the {job} job must not set a job-wide RUST_MIN_STACK",
             )
         # (6) the Linux CLI legs install libclang-dev (libspa-sys bindgen
         # build input) and tzdata (named-zone data for DST contracts), and

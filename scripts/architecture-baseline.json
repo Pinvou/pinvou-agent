@@ -27,9 +27,7 @@
     "rust_external_group_kill_spawn": {},
     "rust_feature_depends_on_app": {},
     "rust_module_path_ambiguous": {},
-    "rust_platform_depends_on_upper_layer": {
-      "pinvou3-app/src-tauri/src/platform/notifications.rs->features::assistant": 1
-    },
+    "rust_platform_depends_on_upper_layer": {},
     "rust_platform_details_outside_adapter": {},
     "rust_target_cfg_outside_adapter": {},
     "rust_tauri_commands_outside_app": {},

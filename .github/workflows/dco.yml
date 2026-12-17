@@ -30,8 +30,10 @@ jobs:
       # ci-memory-setup here is a repo-wide convention for ubuntu jobs, not a
       # memory need of this job.
       - uses: actions/checkout@v7
+        if: github.event_name != 'merge_group'
 
       - name: Set up zram and swap
+        if: github.event_name != 'merge_group'
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
         run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
