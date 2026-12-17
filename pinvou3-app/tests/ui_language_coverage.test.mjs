@@ -1076,6 +1076,37 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
       typeof unknownCopy === 'string' && unknownCopy.trim().length > 0,
       `${lang} uiSettingsDetail.saveModelUnknownError must be non-blank — both renderer twins floor empty details to it`,
     );
+    // Round-1014 review: the generic wrapper the twins fall back to for an
+    // unclassified detail is itself a dictionary entry (a per-language
+    // template), but only its call SHAPE was pinned — deleting it from a
+    // dictionary degraded every unclassified banner to the raw English
+    // detail with no census signal. It ships as a template function.
+    const genericWrapper = dict[lang].uiSettingsDetail.imageCapabilitySaveFailed;
+    assert.ok(
+      (typeof genericWrapper === 'function')
+        || (typeof genericWrapper === 'string' && genericWrapper.length > 0),
+      `${lang} uiSettingsDetail.imageCapabilitySaveFailed must exist — both renderer twins fall back to it for an unclassified detail; deleting it degrades the banner to the raw English detail`,
+    );
+  }
+  // Round-1014 review: non-blank ≠ translated — a locale whose refusal copy
+  // accidentally stayed the raw English string passes the blank census and
+  // the key-parity census above. zh/ja must actually DIFFER from en for
+  // every refusal key and the floor copy (en trivially matches itself; the
+  // check targets the other two languages).
+  for (const lang of ['zh', 'ja']) {
+    const localizedRefusals = dict[lang].uiSettingsDetail.modelSaveRefusals;
+    const englishRefusals = dict.en.uiSettingsDetail.modelSaveRefusals;
+    const untranslated = wireCodes.filter((code) => localizedRefusals[code] === englishRefusals[code]);
+    assert.deepEqual(
+      untranslated,
+      [],
+      `${lang} modelSaveRefusals copy must be translated, not pasted English (identical to en: ${untranslated.join(', ') || '—'})`,
+    );
+    assert.notEqual(
+      dict[lang].uiSettingsDetail.saveModelUnknownError,
+      dict.en.uiSettingsDetail.saveModelUnknownError,
+      `${lang} saveModelUnknownError must be translated, not pasted English`,
+    );
   }
   // The composer's reasoning-effort save consumes the SAME save_model
   // command and its web-lane rejections arrive as Error objects carrying
@@ -1124,7 +1155,10 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   // on this base the FLOOR lives in the setters (normalizeSaveError with the
   // saveModelUnknownError fallback), so the state a banner gates on is
   // always the floored, non-empty copy. Pin the setter floors: storing a raw
-  // rejection would re-open the dangling-colon/literal-"Error" degradation.
+  // rejection would re-open the dangling-colon/literal-"Error" degradation
+  // (round-1014 review: reverting the setters to the raw `String(e.message)`
+  // idiom left every node suite green while the banners degraded — these
+  // source pins are the census that catches it).
   assert.match(
     settingsViewWiring,
     /setSaveError\(normalizeSaveError\(e, settingsCopy\.saveModelUnknownError\)\)/,
