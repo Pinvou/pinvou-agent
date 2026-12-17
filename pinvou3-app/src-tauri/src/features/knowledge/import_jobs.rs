@@ -564,6 +564,69 @@ impl ImportJobStore {
         })
     }
 
+    /// 某任务 completed-with-warning 行的 (总数, 截断后文案) 读取。每个保留
+    /// 条目带文件身份：警告文本只数不可读工作表，混合批量里横幅说不出哪个
+    /// 文档要修复；同批次内 basename 撞名（East/West 的 Report.xlsx）时回退
+    /// 存储路径消歧（审阅 P2 @3acf3325c），独立名保持短名形态。
+    fn load_partial_warnings(
+        c: &rusqlite::Connection,
+        job_id: &str,
+    ) -> rusqlite::Result<(i64, Vec<String>)> {
+        let total: i64 = c.query_row(
+            "SELECT COUNT(*) FROM knowledge_import_items \
+             WHERE job_id=?1 AND state='completed' AND COALESCE(error,'')<>''",
+            params![job_id],
+            |r| r.get(0),
+        )?;
+        if total == 0 {
+            return Ok((0, Vec::new()));
+        }
+        let mut stmt = c.prepare(
+            "SELECT COALESCE(name,''), COALESCE(path,''), COALESCE(error,'') \
+             FROM knowledge_import_items \
+             WHERE job_id=?1 AND state='completed' AND COALESCE(error,'')<>'' \
+             ORDER BY id LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![job_id, PARTIAL_WARNINGS_KEEP as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut name_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (name, _, _) in &rows {
+            if !name.is_empty() {
+                *name_counts.entry(name.clone()).or_insert(0) += 1;
+            }
+        }
+        let warnings = rows
+            .into_iter()
+            .map(|(name, path, warning)| {
+                let label = if name.is_empty() {
+                    return warning;
+                } else if name_counts.get(name.as_str()).copied().unwrap_or(0) > 1 {
+                    // Same display name on two different files: the bare
+                    // basename cannot say which one to repair — qualify with
+                    // the stored path (empty paths degrade to the bare name
+                    // rather than an empty label).
+                    if path.is_empty() {
+                        name.as_str()
+                    } else {
+                        path.as_str()
+                    }
+                } else {
+                    name.as_str()
+                };
+                format!("{label}: {warning}")
+            })
+            .collect();
+        Ok((total, warnings))
+    }
+
     fn read_state(&self, job_id: Option<&str>) -> rusqlite::Result<Option<ImportJobState>> {
         let c = self.conn.lock();
         let row = if let Some(id) = job_id {
@@ -641,33 +704,38 @@ impl ImportJobStore {
         // warning (see ImportJobState::partial_warnings). Counted first so a
         // truncation can keep an honest "...and N more" tail instead of a
         // silently dropped remainder.
-        let partial_warnings_total: i64 = c.query_row(
-            "SELECT COUNT(*) FROM knowledge_import_items \
-             WHERE job_id=?1 AND state='completed' AND COALESCE(error,'')<>''",
-            params![id],
-            |r| r.get(0),
-        )?;
-        let mut partial_warnings: Vec<String> = Vec::new();
-        if partial_warnings_total > 0 {
-            // Each kept entry carries the item's display name: the warning
-            // text itself only counts unread sheets, so in a mixed batch the
-            // banner could not say WHICH document needs repair and reimport.
-            let mut stmt = c.prepare(
-                "SELECT COALESCE(name,''), COALESCE(error,'') FROM knowledge_import_items \
-                 WHERE job_id=?1 AND state='completed' AND COALESCE(error,'')<>'' \
-                 ORDER BY id LIMIT ?2",
-            )?;
-            partial_warnings = stmt
-                .query_map(params![id, PARTIAL_WARNINGS_KEEP as i64], |r| {
-                    let name: String = r.get(0)?;
-                    let warning: String = r.get(1)?;
-                    if name.is_empty() {
-                        Ok(warning)
-                    } else {
-                        Ok(format!("{name}: {warning}"))
-                    }
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+        let (mut partial_warnings_total, mut partial_warnings) =
+            Self::load_partial_warnings(&c, &id)?;
+        // 终态选择的遮蔽（审阅 P2-B @3acf3325c）：旧失败任务压过新完成的批次
+        // 是 failed-file 面的刻意设计（新成功任务不得遮蔽仍需处理的旧失败），
+        // 但完成轮询拿旧任务的状态会把当前批次的 partial 警告一起遮掉——批次
+        // 完成时警告缺席，或中途出现过又消失。当前所选任务自身终态且无警告
+        // 时，从最新的、带警告的其它终态批次补齐警告面；failed_files 仍归所
+        // 选任务（旧失败列表保留），两个面各司其职。
+        if partial_warnings.is_empty()
+            && job_id.is_none()
+            && matches!(phase.as_str(), "done" | "done_with_errors" | "cancelled")
+        {
+            if let Some(shadow_job) = c
+                .query_row(
+                    "SELECT j.id FROM knowledge_import_jobs j \
+                     WHERE j.id != ?1 \
+                       AND j.state IN ('done','done_with_errors','cancelled') \
+                       AND EXISTS (SELECT 1 FROM knowledge_import_items i \
+                         WHERE i.job_id = j.id AND i.state='completed' \
+                           AND COALESCE(i.error,'')<>'') \
+                     ORDER BY j.updated_at DESC LIMIT 1",
+                    params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                let (shadow_total, shadow_warnings) = Self::load_partial_warnings(&c, &shadow_job)?;
+                if !shadow_warnings.is_empty() {
+                    partial_warnings_total = shadow_total;
+                    partial_warnings = shadow_warnings;
+                }
+            }
         }
         if let Some(remaining) = usize::try_from(partial_warnings_total)
             .ok()
@@ -1312,5 +1380,217 @@ mod tests {
             "the clean file must not be implicated: {:?}",
             state.partial_warnings[0]
         );
+    }
+
+    /// Folder import with same-named workbooks (review P2 @3acf3325c):
+    /// `East/Report.xlsx` and `West/Report.xlsx` share the basename, so a
+    /// name-only prefix leaves the repair action ambiguous when either one
+    /// is the only partial file. Ambiguous basenames fall back to the
+    /// stored path, while a lone distinct name keeps the short form.
+    #[test]
+    fn partial_warning_qualifies_same_named_workbooks_with_their_paths() {
+        let (jobs, _l1, collection_id) = setup();
+        let roots = vec![PathBuf::from("/tmp")];
+        let job_id = jobs.create(collection_id, &roots).unwrap();
+        let files = vec![
+            PathBuf::from("/tmp/import/East/Report.xlsx"),
+            PathBuf::from("/tmp/import/West/Report.xlsx"),
+            PathBuf::from("/tmp/import/notes.md"),
+        ];
+        jobs.prepare_items(&job_id, &files).unwrap();
+        let mut ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&job_id).unwrap() {
+            ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            // Both same-named workbooks are partial; the distinct-name
+            // markdown file is a clean index.
+            for id in &ids[0..2] {
+                c.execute(
+                    "UPDATE knowledge_import_items SET state='completed',error=?2 WHERE id=?1",
+                    params![
+                        id,
+                        "部分工作表的值读取失败，1 个工作表仅余注记；正文不是文件完整内容"
+                    ],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "UPDATE knowledge_import_items SET state='completed',error=NULL WHERE id=?1",
+                params![ids[2]],
+            )
+            .unwrap();
+        }
+
+        let state = jobs.state(&job_id).unwrap();
+        assert_eq!(
+            state.partial_warnings.len(),
+            2,
+            "both same-named workbooks are partial: {:?}",
+            state.partial_warnings
+        );
+        let east = state
+            .partial_warnings
+            .iter()
+            .find(|entry| entry.contains("East"))
+            .expect("the East workbook must be identifiable");
+        let west = state
+            .partial_warnings
+            .iter()
+            .find(|entry| entry.contains("West"))
+            .expect("the West workbook must be identifiable");
+        assert!(
+            east.starts_with("/tmp/import/East/Report.xlsx:")
+                && west.starts_with("/tmp/import/West/Report.xlsx:"),
+            "ambiguous basenames must be path-qualified: {:?}",
+            state.partial_warnings
+        );
+        // The distinct-name control keeps the short basename form.
+        let lone = state
+            .partial_warnings
+            .iter()
+            .all(|entry| !entry.contains("notes.md"));
+        assert!(
+            lone,
+            "the clean distinct-name file must not appear: {:?}",
+            state.partial_warnings
+        );
+    }
+
+    /// Distinct basenames in the same batch keep the short name prefix even
+    /// when a path is available (the disambiguation is collision-driven, not
+    /// unconditional — review P2 @3acf3325c's folder-qualified ask stays
+    /// scoped to genuinely ambiguous entries).
+    #[test]
+    fn partial_warning_keeps_the_short_name_for_distinct_basenames() {
+        let (jobs, _l1, collection_id) = setup();
+        let roots = vec![PathBuf::from("/tmp")];
+        let job_id = jobs.create(collection_id, &roots).unwrap();
+        let files = vec![
+            PathBuf::from("/tmp/batch/one.xlsx"),
+            PathBuf::from("/tmp/batch/two.xlsx"),
+        ];
+        jobs.prepare_items(&job_id, &files).unwrap();
+        let mut ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&job_id).unwrap() {
+            ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            for (index, id) in ids.iter().enumerate() {
+                c.execute(
+                    "UPDATE knowledge_import_items SET state='completed',error=?2 WHERE id=?1",
+                    params![
+                        id,
+                        format!(
+                            "部分工作表的值读取失败，{index} 个工作表仅余注记；正文不是文件完整内容"
+                        )
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let state = jobs.state(&job_id).unwrap();
+        assert_eq!(state.partial_warnings.len(), 2);
+        assert!(
+            state
+                .partial_warnings
+                .iter()
+                .all(|entry| { entry.starts_with("one.xlsx:") || entry.starts_with("two.xlsx:") }),
+            "distinct basenames must not be path-qualified: {:?}",
+            state.partial_warnings
+        );
+        assert!(
+            state
+                .partial_warnings
+                .iter()
+                .all(|entry| !entry.contains("/tmp/batch")),
+            "no path qualification for unambiguous names: {:?}",
+            state.partial_warnings
+        );
+    }
+
+    /// 终态选择的遮蔽（审阅 P2-B @3acf3325c）：旧失败任务（priority 2）压过
+    /// 新完成的批次（ELSE 3）时，general 状态轮询拿旧任务——当前批次的
+    /// partial 警告会缺席或消失。修复后：所选旧失败任务自身无警告时，警告
+    /// 面从最新的带警告终态批次补齐；failed_files 仍归旧任务（列表保留）。
+    #[test]
+    fn terminal_shadow_selection_still_carries_the_current_batch_warnings() {
+        let (jobs, _l1, collection_id) = setup();
+        let roots = vec![PathBuf::from("/tmp")];
+
+        // 旧任务 A：一个失败文件、无 partial 警告 → done_with_errors。
+        let old_job = jobs.create(collection_id, &roots).unwrap();
+        let old_files = vec![PathBuf::from("/tmp/old-broken.md")];
+        jobs.prepare_items(&old_job, &old_files).unwrap();
+        let mut old_ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&old_job).unwrap() {
+            old_ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            c.execute(
+                "UPDATE knowledge_import_items SET state='failed',error='disk full' WHERE id=?1",
+                params![old_ids[0]],
+            )
+            .unwrap();
+        }
+        jobs.finish(&old_job).unwrap();
+
+        // 新批次 B：一个完成行带 partial 警告 → done（priority ELSE，会被 A
+        // 的 priority 2 压过）。
+        let new_job = jobs.create(collection_id, &roots).unwrap();
+        let new_files = vec![PathBuf::from("/tmp/new/mixed.xlsx")];
+        jobs.prepare_items(&new_job, &new_files).unwrap();
+        let mut new_ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&new_job).unwrap() {
+            new_ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            c.execute(
+                "UPDATE knowledge_import_items SET state='completed',error=?2 WHERE id=?1",
+                params![
+                    new_ids[0],
+                    "部分工作表的值读取失败，1 个工作表仅余注记；正文不是文件完整内容"
+                ],
+            )
+            .unwrap();
+        }
+        jobs.finish(&new_job).unwrap();
+
+        let state = jobs
+            .latest_state()
+            .unwrap()
+            .expect("the general poll must select a job");
+        assert_eq!(
+            state.job_id.as_deref(),
+            Some(old_job.as_str()),
+            "the failed-file lane keeps selecting the older failed job"
+        );
+        assert_eq!(
+            state.failed_files.len(),
+            1,
+            "the older failed list must stay visible"
+        );
+        assert_eq!(
+            state.partial_warnings.len(),
+            1,
+            "the current batch's terminal warning must ride the shadow back: {:?}",
+            state.partial_warnings
+        );
+        assert!(
+            state.partial_warnings[0].contains("mixed.xlsx"),
+            "the warning names the current batch's partial file: {:?}",
+            state.partial_warnings
+        );
+
+        // 对照：显式按新批次 id 查询时警告照常来自该批次本身（shadow 只在
+        // 无 id 的 general 轮询生效）。
+        let explicit = jobs.state(&new_job).unwrap();
+        assert_eq!(explicit.job_id.as_deref(), Some(new_job.as_str()));
+        assert_eq!(explicit.partial_warnings.len(), 1);
     }
 }
