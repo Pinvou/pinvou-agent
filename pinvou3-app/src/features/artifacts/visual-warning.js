@@ -7,6 +7,7 @@
 export const VISUAL_WARNING_LABEL_KEYS = {
   truncatedPages: 'visualWarningTruncatedPages',
   convertFailed: 'visualWarningConvertFailed',
+  previewTooLarge: 'visualWarningPreviewTooLarge',
 };
 
 export function localizedVisualWarning(visual, labels, fallback = null) {

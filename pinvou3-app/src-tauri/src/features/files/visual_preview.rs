@@ -7,7 +7,8 @@
 //! 对 facade 暴露 [`ingest_image`]（图片元数据登记）与 [`ocr_pdf`]（被
 //! [`super::ingest_pdf`] 在无文字层时调用）。
 
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
 
@@ -26,6 +27,27 @@ use super::ingest_deps::{
 /// 是 `inline_html_images` 的 office-HTML 内联兜底（保留未内联的原 src，
 /// iframe 加载不到，与历史行为一致），直连调用方一律向上报错。
 const MAX_PREVIEW_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Aggregate budget for one preview result (all inlined sidecars or all
+/// rendered page data URIs combined). The per-image cap alone still lets a
+/// crafted office/PDF artifact grow the IPC payload and iframe `srcDoc` to
+/// hundreds of MiB; keep one result within the same 96 MiB budget the visual
+/// cache uses.
+const MAX_PREVIEW_TOTAL_BYTES: usize = 96 * 1024 * 1024;
+
+/// Stable phrase used by every preview size-cap error; `commands::artifacts`
+/// maps it to the dedicated `previewTooLarge` warning code instead of the
+/// generic conversion-failed/install-dependency card.
+const PREVIEW_TOO_LARGE_PHRASE: &str = "预览大小超过上限";
+
+/// Whether a preview error is a size-budget refusal (not a missing converter
+/// or a malformed document).
+pub fn preview_error_is_too_large(error: &str) -> bool {
+    error.contains(PREVIEW_TOO_LARGE_PHRASE)
+        || error.contains("预览上限")
+        || error.contains("读回上限")
+        || error.contains("预览总大小")
+}
 
 /// metadata 预检只是建议性快筛；读取侧同样限长（Take = 上限 + 1）：预检与
 /// 读取之间存在 TOCTOU 窗口（并发写可让文件在预检后长大），读侧超限按同
@@ -73,32 +95,150 @@ pub fn image_file_to_data_uri(path: &Path) -> Result<String, String> {
     ))
 }
 
+enum SidecarResolution {
+    Safe(PathBuf),
+    Missing,
+    Unsafe,
+}
+
+/// Resolve a sidecar `src` to a direct, regular, non-symlink image file inside
+/// the conversion tempdir. Anything absolute, parent-relative, scheme-bearing,
+/// symlinked, or outside the tempdir is rejected: a crafted office document
+/// must not be able to make the preview read arbitrary local files.
+fn resolve_sidecar_path(dir_canonical: &Path, value: &str) -> SidecarResolution {
+    let raw = value.trim();
+    if raw.is_empty() {
+        return SidecarResolution::Missing;
+    }
+    // Reject URL/URI schemes (`file:`, `http:`, Windows drive paths, ...).
+    if let Some((scheme, _)) = raw.split_once(':') {
+        if scheme.len() > 1
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return SidecarResolution::Unsafe;
+        }
+    }
+    let rel = raw.strip_prefix("./").unwrap_or(raw);
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return SidecarResolution::Unsafe;
+    }
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => normal.push(part),
+            _ => return SidecarResolution::Unsafe,
+        }
+    }
+    if normal.components().count() != 1 {
+        return SidecarResolution::Unsafe;
+    }
+    let candidate = dir_canonical.join(&normal);
+    let meta = match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(_) => return SidecarResolution::Missing,
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return SidecarResolution::Unsafe;
+    }
+    if crate::platform::filesystem::image_mime_type(&candidate).is_none() {
+        return SidecarResolution::Unsafe;
+    }
+    let canonical = match candidate.canonicalize() {
+        Ok(path) => path,
+        Err(_) => return SidecarResolution::Missing,
+    };
+    if canonical.parent() != Some(dir_canonical) {
+        return SidecarResolution::Unsafe;
+    }
+    SidecarResolution::Safe(canonical)
+}
+
+/// Find the next `src=` attribute whose name starts at a token boundary, so
+/// `data-src=` or already-rewritten values are not treated as `src=`.
+fn find_src_attribute(haystack: &str, quote: char, from: usize) -> Option<usize> {
+    let needle = format!("src={quote}");
+    let mut cursor = from;
+    while let Some(rel) = haystack[cursor..].find(&needle) {
+        let start = cursor + rel;
+        let boundary = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || c == '<' || c == '/');
+        if boundary {
+            return Some(start);
+        }
+        cursor = start + needle.len();
+    }
+    None
+}
+
 /// 把 HTML 里指向本地旁置图片的 `src` 引用 base64 内联,产出自包含 HTML。
 /// soffice 导出的 HTML 把图片写成 `<stem>_html_xxx.png` 同目录文件,iframe `srcDoc`
-/// 加载不到这些相对路径 → 全部内联。已是 data:/http 的跳过。双引号、单引号都处理。
-fn inline_html_images(html: &str, dir: &Path) -> String {
+/// 加载不到这些相对路径 → 全部内联。已是 data: 的保留；远程/越界路径清空，
+/// 本地缺失保留原值（浏览器加载不到，与历史行为一致）。双引号、单引号都处理。
+fn inline_html_images_with_limit(
+    html: &str,
+    dir: &Path,
+    total_limit: usize,
+) -> Result<String, String> {
+    if html.len() > total_limit {
+        return Err(format!(
+            "读取转换 HTML 失败: 预览大小超过上限（{} 字节 > {} 字节）",
+            html.len(),
+            total_limit
+        ));
+    }
+    let dir_canonical = dir
+        .canonicalize()
+        .map_err(|e| format!("读取转换 HTML 失败: 无法定位临时目录: {e}"))?;
+    let mut cache: HashMap<PathBuf, String> = HashMap::new();
     let mut result = html.to_string();
+    let mut total_inline = 0usize;
     for quote in ['"', '\''] {
-        let needle = format!("src={quote}");
         let mut rebuilt = String::with_capacity(result.len());
         let mut from = 0;
         loop {
-            match result[from..].find(&needle) {
-                Some(rel) => {
-                    let val_start = from + rel + needle.len();
+            match find_src_attribute(&result, quote, from) {
+                Some(attr_start) => {
+                    let val_start = attr_start + 4 + quote.len_utf8();
                     match result[val_start..].find(quote) {
                         Some(endrel) => {
                             let val_end = val_start + endrel;
                             let val = &result[val_start..val_end];
                             rebuilt.push_str(&result[from..val_start]); // 含 src="
-                            if val.starts_with("data:") || val.starts_with("http") || val.is_empty()
-                            {
+                            if val.starts_with("data:") || val.is_empty() {
                                 rebuilt.push_str(val);
                             } else {
-                                let fname = val.trim_start_matches("./");
-                                match image_file_to_data_uri(&dir.join(fname)) {
-                                    Ok(uri) => rebuilt.push_str(&uri),
-                                    Err(_) => rebuilt.push_str(val),
+                                match resolve_sidecar_path(&dir_canonical, val) {
+                                    SidecarResolution::Safe(path) => {
+                                        let uri = if let Some(cached) = cache.get(&path) {
+                                            cached.clone()
+                                        } else {
+                                            match image_file_to_data_uri(&path) {
+                                                Ok(uri) => {
+                                                    cache.insert(path, uri.clone());
+                                                    uri
+                                                }
+                                                Err(_) => String::new(),
+                                            }
+                                        };
+                                        total_inline = total_inline.saturating_add(uri.len());
+                                        if total_inline > total_limit {
+                                            return Err(format!(
+                                                "读取转换 HTML 失败: 预览总大小超过上限（{} 字节）",
+                                                total_limit
+                                            ));
+                                        }
+                                        rebuilt.push_str(&uri);
+                                    }
+                                    SidecarResolution::Missing => rebuilt.push_str(val),
+                                    // Remote URLs, `file:`, absolute/`..` paths and
+                                    // symlinks are cleared so the iframe neither
+                                    // reads local files nor fetches remote beacons.
+                                    SidecarResolution::Unsafe => {}
                                 }
                             }
                             from = val_end; // 闭合引号留给下一轮拼接
@@ -115,9 +255,19 @@ fn inline_html_images(html: &str, dir: &Path) -> String {
                 }
             }
         }
+        if rebuilt.len() > total_limit {
+            return Err(format!(
+                "读取转换 HTML 失败: 预览总大小超过上限（{} 字节）",
+                total_limit
+            ));
+        }
         result = rebuilt;
     }
-    result
+    Ok(result)
+}
+
+fn inline_html_images(html: &str, dir: &Path) -> Result<String, String> {
+    inline_html_images_with_limit(html, dir, MAX_PREVIEW_TOTAL_BYTES)
 }
 
 /// Read the soffice-converted HTML and inline its sidecar images.
@@ -137,7 +287,7 @@ fn read_converted_html(pick: &Path, tmpdir: &Path) -> Result<String, String> {
             EXTRACTED_TEXT_READ_CAP / (1024 * 1024)
         ));
     }
-    Ok(inline_html_images(&html, tmpdir))
+    inline_html_images(&html, tmpdir)
 }
 
 /// office 文档 → 可视化 HTML（版式/图片还原）。soffice `--convert-to html`,旁置图片
@@ -206,7 +356,7 @@ pub fn office_to_png_data_uris(path: &Path, max_pages: u32) -> Result<(Vec<Strin
                 })
                 .ok_or_else(|| "LibreOffice 未产出 PDF".to_string())?;
 
-            let pages = render_pdf_pages(&pdf, tmpdir, 110, max_pages)?;
+            let pages = render_pdf_pages(&pdf, tmpdir, 110, max_pages.saturating_add(1))?;
             pages_to_data_uris(&pages, max_pages, "未产出可渲染幻灯片页")
         },
     )
@@ -223,10 +373,20 @@ fn pages_to_data_uris(
     if pages.is_empty() {
         return Err(empty_label.to_string());
     }
-    let truncated = pages.len() as u32 >= max_pages;
-    let mut uris = Vec::with_capacity(pages.len());
-    for p in pages {
-        uris.push(image_file_to_data_uri(p)?);
+    let truncated = pages.len() > max_pages as usize;
+    let visible = &pages[..pages.len().min(max_pages as usize)];
+    let mut uris = Vec::with_capacity(visible.len());
+    let mut total = 0usize;
+    for p in visible {
+        let uri = image_file_to_data_uri(p)?;
+        total = total.saturating_add(uri.len());
+        if total > MAX_PREVIEW_TOTAL_BYTES {
+            return Err(format!(
+                "预览总大小超过上限（{} 字节）",
+                MAX_PREVIEW_TOTAL_BYTES
+            ));
+        }
+        uris.push(uri);
     }
     Ok((uris, truncated))
 }
@@ -300,7 +460,7 @@ pub fn pdf_to_png_data_uris(path: &Path, max_pages: u32) -> Result<(Vec<String>,
     std::fs::create_dir_all(&tmpdir).map_err(|e| format!("创建临时目录失败: {e}"))?;
 
     let result = (|| -> Result<(Vec<String>, bool), String> {
-        let pages = render_pdf_pages(path, &tmpdir, 110, max_pages)?;
+        let pages = render_pdf_pages(path, &tmpdir, 110, max_pages.saturating_add(1))?;
         pages_to_data_uris(&pages, max_pages, "PDF 未产出可渲染页")
     })();
     let _ = std::fs::remove_dir_all(&tmpdir);
@@ -401,7 +561,7 @@ pub(super) fn ocr_pdf(
         );
     }
 
-    let rendered = render_pdf_pages(path, &tmpdir, 150, PDF_OCR_MAX_PAGES);
+    let rendered = render_pdf_pages(path, &tmpdir, 150, PDF_OCR_MAX_PAGES.saturating_add(1));
     let result = match rendered {
         Ok(pages) => {
             if pages.is_empty() {
@@ -417,7 +577,8 @@ pub(super) fn ocr_pdf(
                 // OCR 失败（含 tesseract 超时被 kill）必须与「空白页」区分：
                 // 部分页静默丢失会让用户/模型误以为内容完整。
                 let mut failed_pages = 0usize;
-                for (idx, page) in pages.iter().enumerate() {
+                let truncated = pages.len() > PDF_OCR_MAX_PAGES as usize;
+                for (idx, page) in pages.iter().take(PDF_OCR_MAX_PAGES as usize).enumerate() {
                     match ocr_image(page) {
                         Ok(text) if !text.trim().is_empty() => {
                             parts.push(format!("## 第 {} 页\n\n{}", idx + 1, text.trim()));
@@ -427,7 +588,7 @@ pub(super) fn ocr_pdf(
                     }
                 }
                 let mut content = parts.join("\n\n");
-                if pages.len() as u32 >= PDF_OCR_MAX_PAGES {
+                if truncated {
                     content.push_str(&format!(
                         "\n\n> ⚠️ 扫描件页数较多，OCR 仅处理前 {PDF_OCR_MAX_PAGES} 页"
                     ));
@@ -618,5 +779,58 @@ mod tests {
         std::fs::write(dir.path().join("side.png"), b"png-bytes").unwrap();
         let html = read_converted_html(&pick, dir.path()).unwrap();
         assert!(html.contains("data:image/png;base64,"), "{html}");
+    }
+
+    #[test]
+    fn inline_html_images_clears_remote_absolute_and_parent_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.png");
+        std::fs::write(&secret, b"not-a-preview-image").unwrap();
+        let html = format!(
+            "<img src=\"http://evil.example/a.png\"><img src=\"/etc/passwd\"><img src=\"../{}/secret.png\"><img src=\"file:///etc/passwd\">",
+            outside.path().file_name().unwrap().to_string_lossy()
+        );
+        let out = inline_html_images(&html, dir.path()).unwrap();
+        assert!(!out.contains("data:image"), "{out}");
+        assert!(!out.contains("evil.example"), "{out}");
+        assert!(!out.contains("/etc/passwd"), "{out}");
+        assert!(!out.contains("secret.png"), "{out}");
+    }
+
+    #[test]
+    fn inline_html_images_enforces_aggregate_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("side.png"), b"png-bytes").unwrap();
+        let err = inline_html_images_with_limit("<img src=\"side.png\">", dir.path(), 8).unwrap_err();
+        assert!(preview_error_is_too_large(&err), "{err}");
+    }
+
+    #[test]
+    fn inline_html_images_keeps_data_uris() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = "<img src=\"data:image/png;base64,AAAA\">";
+        assert_eq!(inline_html_images(html, dir.path()).unwrap(), html);
+    }
+
+    #[test]
+    fn pages_to_data_uris_marks_truncated_only_past_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..=3 {
+            std::fs::write(dir.path().join(format!("page-{i}.png")), b"png").unwrap();
+        }
+        let exact: Vec<PathBuf> = (0..3)
+            .map(|i| dir.path().join(format!("page-{i}.png")))
+            .collect();
+        let (uris, truncated) = pages_to_data_uris(&exact, 3, "none").unwrap();
+        assert_eq!(uris.len(), 3);
+        assert!(!truncated, "exactly max_pages must not report truncation");
+
+        let over: Vec<PathBuf> = (0..4)
+            .map(|i| dir.path().join(format!("page-{i}.png")))
+            .collect();
+        let (uris, truncated) = pages_to_data_uris(&over, 3, "none").unwrap();
+        assert_eq!(uris.len(), 3);
+        assert!(truncated, "an extra page must report truncation");
     }
 }
