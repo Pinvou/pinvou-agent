@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::is_bare_https_authority_base_url;
 use crate::core::model_endpoint::{is_ollama_endpoint, ollama_canonical_name};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -376,6 +377,19 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// onto the origin and beta keys respectively); the OpenAI host folds
 /// origin/`:443`/`/v1` (case variants included) and keeps `/beta` and
 /// non-default ports (`:8443`) distinct.
+///
+/// The moonshot platform hosts join the fold (round-10, 982 P2-3): the
+/// bare official hosts (`https://api.moonshot.ai` /
+/// `https://api.moonshot.cn` — whitespace-edge, trailing-slash and
+/// ASCII-case variants) and their `/v1` spellings fold to ONE key
+/// (`…/v1`) because the transport appends `/v1` to a version-less base
+/// (foundation `tui/client.rs` + `app-server/chat_completions.rs`) — the
+/// same bare≡`/v1` family the K3.1 gate's `is_bare_https_authority`
+/// arms pin, so one wire cannot persist as two rows. The comparison is
+/// the gate's fail-closed bare helper: an explicit port (`:443` — only
+/// the raw key's default-port omission still folds it onto the bare-host
+/// KEY, the residual class shared with every official host above), any
+/// other path, and an HTTP downgrade keep their key.
 pub(crate) fn canonical_url_key(value: &str) -> String {
     let route_probe = strip_chat_completions_suffix(value);
     if is_official_openai_base_url(&route_probe) {
@@ -391,6 +405,22 @@ pub(crate) fn canonical_url_key(value: &str) -> String {
     }
     if is_official_deepseek_base_url(&route_probe) {
         return "https://api.deepseek.com".to_string();
+    }
+    // The official moonshot platform hosts are the same first-party wire in
+    // their bare-host and `/v1` spellings: the transport appends `/v1` to a
+    // version-less base (foundation tui/client.rs +
+    // app-server/chat_completions.rs) and the K3.1 gate's bare arms
+    // (`is_bare_https_authority_base_url`, prefs/mod.rs) already treat the
+    // pair as one official family — the identity key must fold the same
+    // pair or a bare-host record and its `/v1` twin persist as two rows
+    // riding one runtime route. Fail-closed like the gate: an explicit
+    // port (`:443` — only the raw key's default-port omission applies),
+    // any other path, and an HTTP downgrade keep their key.
+    if is_bare_https_authority_base_url(&route_probe, "api.moonshot.ai") {
+        return "https://api.moonshot.ai/v1".to_string();
+    }
+    if is_bare_https_authority_base_url(&route_probe, "api.moonshot.cn") {
+        return "https://api.moonshot.cn/v1".to_string();
     }
     canonical_url_key_raw(&route_probe)
 }
@@ -491,7 +521,8 @@ pub(crate) fn is_official_deepseek_beta_base_url(base_url: &str) -> bool {
 ///
 /// Normalization is EXACTLY the foundation helpers': trailing `/` trimmed,
 /// ASCII case folded — no whitespace trim, no explicit-default-port strip,
-/// no suffix fixpoint — and membership is exactly three spellings per half:
+/// no suffix fixpoint — and membership is exactly three spellings in total
+/// (the non-beta half holds two, the beta half one):
 ///
 /// - non-beta: `https://api.deepseek.com`, `https://api.deepseek.com/v1`
 /// - beta: `https://api.deepseek.com/beta`

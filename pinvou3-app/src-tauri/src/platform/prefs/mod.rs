@@ -596,15 +596,21 @@ pub(crate) fn is_moonshot_k31_route(vendor: &Option<String>, base_url: &str, mod
 /// paths, HTTP downgrades, and the bare Kimi Code hosts (the foundation
 /// grants no bare arms there) stay fail-closed.
 ///
-/// Frontend relation: the JS twins `isExactMoonshotPlatformBaseUrl` /
-/// `isExactKimiCodeBaseUrl` (and the tier gate `isOfficialKimiRouteBaseUrl`
-/// they feed) match the path-bearing spellings only — a disclosed subset,
-/// and the safe direction: the frontend must never attach where this gate
-/// does not, and this gate additionally drives the K3.1 stored-`off` drop,
-/// so a Rust-only widening only ever removes a vendor-rejected shape from
-/// the wire. The mechanical arm pin in model_catalog_grouping.test.js
-/// compares the exact-route URL set; the bare-host arms are
-/// foundation/Rust-only and ride this disclosure. Round-11 finding 10: the
+/// Frontend relation: since round-10 (982 P2-5) the tier gate
+/// `isOfficialKimiRouteBaseUrl` — the attachment arm
+/// `moonshotK31ContractAttaches` consumes — mirrors ALL of this gate's
+/// arms, bare hosts included, through its own `is_bare_https_authority`
+/// twin: a bare-host K3.1 record attaches the contract in the UI exactly
+/// where the backend drops the stored `off` (before, the JS twins matched
+/// the path-bearing spellings only — a subset that left a bare-host record
+/// with a visible effort control whose stored value the backend would
+/// silently drop). `isExactMoonshotPlatformBaseUrl` — the per-host/model
+/// K3 tiered ladder's twin — mirrors the foundation's platform route the
+/// same way (the K3 shaper consumes `is_exact_moonshot_platform_route`,
+/// bare arms included); `isExactKimiCodeBaseUrl` has no bare arms because
+/// the foundation grants none there. The mechanical arm pin in
+/// model_catalog_grouping.test.js compares the full URL set, bare arms
+/// included. Round-11 finding 10: the
 /// former whole-URL ASCII lowercase claimed to mirror the frontend while
 /// the frontend and the foundation both keep path case — `/CODING/V1`
 /// attached the K3 contract here and nowhere else.
@@ -1561,8 +1567,14 @@ impl UserPrefs {
         // mode, logged).
         match crate::platform::filesystem::quarantine_secret_file(path) {
             Ok(target) => {
+                // Wording (round-10 982 P3): the quarantine copies the bytes
+                // and unlinks the source only when the re-verify still
+                // holds — in the verify-divergence race the fresh file
+                // stays live and only the copy is preserved, so "moved it
+                // to {target}" would claim a displacement that never
+                // happened.
                 eprintln!(
-                    "[pinvou3-app] settings.json could not be parsed; moved it to {} so saving can resume (the original content is preserved there)",
+                    "[pinvou3-app] settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} so saving can resume (the original bytes are kept there)",
                     target.display()
                 );
                 Some(target)
@@ -2145,12 +2157,14 @@ impl UserPrefs {
         // 默认值覆盖磁盘上现存的模型与无关偏好。必须在 mutate 前中止事务；
         // NotFound 路径不置 degraded，真正的新装首写不受影响。
         if read_degraded {
-            // The quarantine arm already moved an unparseable file aside, so
-            // "fix or remove settings.json" would be a lie: say what actually
-            // happened and that the retry now applies.
+            // The quarantine arm already preserved a quarantine copy of the
+            // unparseable file (in the verify-divergence race the fresh file
+            // stays live and only the copy is kept — round-10 982 P3 wording),
+            // so "fix or remove settings.json" would be a lie: say what
+            // actually happened and that the retry now applies.
             return Err(match quarantined {
                 Some(target) => format!(
-                    "settings read degraded: settings.json could not be parsed and was moved aside to {} (the original content is preserved there); this read is not authoritative, so the save was refused — retry and it will apply",
+                    "settings read degraded: settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} (the original bytes are kept there); this read is not authoritative, so the save was refused — retry and it will apply",
                     target.display()
                 ),
                 None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
@@ -4256,6 +4270,79 @@ mod tests {
             .expect("a non-default port keeps its distinct identity on the deepseek face too");
     }
 
+    /// Round-10 (982 P2-3): the moonshot platform hosts dial a version-less
+    /// base by appending `/v1` (foundation tui/client.rs +
+    /// app-server/chat_completions.rs), and the K3.1 gate's bare arms
+    /// already treat the bare official hosts and their `/v1` spellings as
+    /// ONE official family — the endpoint key must fold the same pair or a
+    /// bare-host record and its `/v1` twin persist as two rows riding one
+    /// runtime route (the "two rows, one route" shape this identity
+    /// contract exists to prevent). The comparison stays fail-closed like
+    /// the gate: an explicit `:443` spelling keeps a distinct row.
+    #[test]
+    fn moonshot_bare_host_folds_onto_its_v1_identity() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut bare = saved_record("bare-ai", "kimi-k3.1-pro", "https://api.moonshot.ai");
+        bare.preset = ModelPreset::Kimi;
+        prefs
+            .upsert_model(bare)
+            .expect("the bare official moonshot host persists");
+        let mut v1 = saved_record("v1-ai", "kimi-k3.1-pro", "https://api.moonshot.ai/v1");
+        v1.preset = ModelPreset::Kimi;
+        let error = prefs
+            .upsert_model(v1)
+            .expect_err("/v1 must fold onto the bare-host moonshot row instead of persisting a second row for one wire");
+        assert!(
+            error.contains("already exists"),
+            "the occupied moonshot identity must refuse like every other fold: {error}"
+        );
+        // The CN face folds the same way (the Pinvou Kimi China default is
+        // this host).
+        let mut bare_cn = saved_record("bare-cn", "kimi-k3.1-pro", "https://api.moonshot.cn");
+        bare_cn.preset = ModelPreset::Kimi;
+        prefs
+            .upsert_model(bare_cn)
+            .expect("the bare CN moonshot host persists as its own host identity");
+        let mut v1_cn = saved_record("v1-cn", "kimi-k3.1-pro", "https://api.moonshot.cn/v1");
+        v1_cn.preset = ModelPreset::Kimi;
+        assert!(
+            prefs.upsert_model(v1_cn).is_err(),
+            "the CN bare host and its /v1 spelling fold to one identity too"
+        );
+        // Fail-closed control: an explicit default port stays OUTSIDE the
+        // bare comparison (is_bare_https_authority compares the authority
+        // whole — no port strip), so the spelling persists as its own row
+        // and only the raw key's default-port omission applies to its KEY.
+        let mut default_port =
+            saved_record("moonshot-443", "kimi-k3.1-pro", "https://api.moonshot.ai:443");
+        default_port.preset = ModelPreset::Kimi;
+        prefs
+            .upsert_model(default_port)
+            .expect(":443 must stay fail-closed and persist as a distinct row");
+        // Direct key pins: bare ≡ /v1 on both faces, :443 distinct.
+        assert_eq!(
+            canonical_url_key("https://api.moonshot.ai"),
+            canonical_url_key("https://api.moonshot.ai/v1"),
+            "the bare international host and its /v1 spelling share one identity key"
+        );
+        assert_eq!(
+            canonical_url_key("https://api.moonshot.cn"),
+            canonical_url_key("https://api.moonshot.cn/v1"),
+            "the bare CN host and its /v1 spelling share one identity key"
+        );
+        assert_eq!(
+            canonical_url_key("HTTPS://API.MOONSHOT.AI/"),
+            canonical_url_key("https://api.moonshot.ai/v1"),
+            "whitespace-edge/trailing-slash/ASCII-case variants fold onto the same key"
+        );
+        assert_ne!(
+            canonical_url_key("https://api.moonshot.ai:443"),
+            canonical_url_key("https://api.moonshot.ai/v1"),
+            "an explicit default port keeps a path-bearing key (fail-closed like the gate)"
+        );
+    }
+
     /// Review follow-up: the official-host collapse must fold the CASE variants
     /// of the same path too. The pre-fixwave predicate lowercased only AFTER
     /// the case-sensitive `/beta`+`/v1` strips, so
@@ -4590,7 +4677,9 @@ mod tests {
     /// follow-up): a settings file that exists but cannot be parsed must
     /// abort the whole-document transaction instead of mutating fallback
     /// defaults and overwriting everything on disk — and the unparseable
-    /// file is moved aside with its bytes preserved verbatim, so the NEXT
+    /// file is moved aside (a quarantine copy preserved verbatim; in the
+    /// verify-divergence race only the copy survives and the fresh file
+    /// stays live), so the NEXT
     /// transaction can run. Without that recovery the gate was a permanent
     /// lockout: nothing in the app can repair an unparseable file
     /// (`save_boot_defaults_if_absent` is gated on `!exists()` and there is
@@ -4634,9 +4723,12 @@ mod tests {
             );
             // Round-3 review: the truthful-path claim needs its own witness —
             // the refusal must name the REAL quarantine target, not the
-            // generic fix-or-remove wording.
+            // generic fix-or-remove wording. Round-10 982 P3: the wording is
+            // the generalized "quarantine copy" form (the verify-divergence
+            // race keeps the fresh file live, so "moved aside to" would be
+            // false there) — the pin rides the new wording.
             assert!(
-                error.contains("moved aside to") && error.contains(&quarantined[0]),
+                error.contains("quarantine copy") && error.contains(&quarantined[0]),
                 "the refusal must name the real quarantine target: {error}"
             );
 
