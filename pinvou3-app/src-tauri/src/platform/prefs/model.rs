@@ -288,8 +288,8 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// other host or spelling keeps its path.
 ///
 /// Known residual family (most cells are agreed by both layers; the
-/// trim-set cells below are NOT — they are a genuine cross-layer
-/// divergence; malformed Ollama-gate cells are disclosed at
+/// residual is only INTERIOR shapes — the edge trim set AGREES, see
+/// below; malformed Ollama-gate cells are disclosed at
 /// `is_ollama_endpoint` and its JS twin, and the URL-parser-side key
 /// remedy is tracked in #992): spellings that defeat the suffix/port
 /// strips keep a path-bearing key while a preset-matching record still
@@ -299,19 +299,29 @@ fn canonical_url_key_raw(value: &str) -> String {
 /// the literal `:443`/`:80`), dot-segment/percent-dot paths (`/v1/.`),
 /// empty explicit ports (`host:/v1`), IPv4/IPv6 shorthand spellings
 /// (`127.1`/`[0:0::1]` at `:11434`), trailing-dot hosts (`localhost.`), and
-/// interior tabs in paths. The two trim-set cells genuinely DIVERGE (round-11
-/// finding 5 doc true-up — the layers do not agree here): Rust `str::trim`
-/// strips U+0085 NEL but not U+FEFF, while JS `.trim()` strips U+FEFF but
-/// not U+0085 — a NEL-padded official URL is trimmed to the official fold
-/// in Rust while JS keeps a padded distinct key, and a BOM-padded one is
-/// the reverse.
+/// interior tabs in paths away from the strip boundary (whitespace exposed
+/// AT the suffix-strip boundary is re-trimmed in both layers — see the
+/// WHATWG note below). The edge trim set AGREES now (the JS-side
+/// alignment landed: the form-side folds strip the exact Rust `str::trim`
+/// White_Space set — `rustTrimText` — and re-trim strip-exposed tails
+/// with `rustTrimEndText`, not ECMAScript `.trim()`/`\s`): both layers
+/// strip a padded U+0085 NEL edge and keep a U+FEFF BOM edge, and the
+/// edge cells are pinned as agreement in endpoint_model_picker.test.mjs
+/// (round-11 finding 5 doc true-up — settled by the JS trim-set
+/// alignment; the residual is only the interior shapes).
 /// Two more disclosed shapes: the ASCII-only host case fold keeps
 /// `MÜNCHEN`/`münchen` spellings of one punycode host as two rows in BOTH
 /// layers (a Unicode JS `toLowerCase` used to fold them and refuse a save
 /// this contract admits — round-6 review), and the JS-side WHATWG tab/newline
 /// input strip maps an interior-tab authority to its own distinct key in BOTH
-/// layers (the tab is KEPT in both key layers; only the Ollama gates fold it
-/// away before parsing — round-7 wording). A backslash authority
+/// layers (a tab AWAY from the suffix-strip boundary is KEPT in both key
+/// layers; whitespace EXPOSED AT the strip boundary is re-trimmed in both —
+/// the Rust identity loop re-runs `trim()` after every suffix strip
+/// (`strip_chat_completions_suffix`) and the JS mirrors re-trim each
+/// iteration (`rustTrimEndText`), same order: whitespace first, then the
+/// exposed slashes; only the Ollama gates fold the tab away before
+/// parsing — round-7 wording, re-scoped once both layers re-trimmed the
+/// boundary). A backslash authority
 /// (`https:\api.deepseek.com`, `http:\localhost:11434`) is parsed by the url
 /// crate as host+port (WHATWG special-authority-slashes state — see
 /// `is_ollama_endpoint`'s doc) while both key layers keep the raw spelling,
