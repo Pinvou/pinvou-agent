@@ -5209,6 +5209,20 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
     onSessionEvent(e, function () {
       if (!childRecovery && e.payload?.session_id) turnUsageDirty[e.payload.session_id] = true; // 重试轮 usage 含重发请求
       const error = e.payload && e.payload.error;
+      if (e.payload && e.payload.model_recovery && !e.payload.model_recovery.agent_id) {
+        const open = latestOpenTimelineStart();
+        const turnId = state.activeTurnTimelineId || (open && open.turn_id);
+        if (turnId) {
+          const timestamp = Date.now();
+          state.turnTimeline = [...(state.turnTimeline || []), {
+            turn_id: turnId,
+            event: "model_recovery",
+            timestamp,
+            ts: new Date(timestamp).toISOString(),
+            model_recovery: e.payload.model_recovery,
+          }];
+        }
+      }
       if (error) {
         const messages = bridgeMessages();
         if (!(typeof messages.addModelServiceErrorNotice === "function" && messages.addModelServiceErrorNotice(e.payload || {}, state, addSystemItem, false))) {
