@@ -19,7 +19,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::features::assistant::engine_pool::EnginePool;
 use crate::features::assistant::platform::bridge::Pinvou3Bridge;
-use crate::features::scheduled::executor::{ScheduledChatExecutor, current_yolo_allow_shell};
+use crate::features::scheduled::executor::{
+    ScheduledChatExecutor, ScheduledPrefsGate, scheduled_prefs_gate,
+};
 use crate::features::sessions::{SessionStore, is_not_found_error};
 use crate::platform::prefs::UserPrefs;
 
@@ -440,6 +442,20 @@ impl ScheduledTaskState {
         &self,
         input: CreateScheduledTaskInput,
     ) -> Result<ScheduledTaskDto, String> {
+        // Degraded-settings gate (round-10): the created task persists
+        // prefs-derived fields (the active/fallback model and allow_shell,
+        // whose default is TRUE — the unsafe direction), and the persisting
+        // read this replaces quarantined a corrupt settings.json behind what
+        // looked like a normal create. The read-only probe refuses first, so
+        // no persistence, quarantine, or defaulted preference can happen;
+        // every later read on this path sees a healthy store. A missing
+        // settings file is a legitimate first-run and proceeds on defaults.
+        let ScheduledPrefsGate::Healthy(prefs) = scheduled_prefs_gate() else {
+            return Err(
+                "settings read degraded: the existing settings file could not be read or parsed; refusing the create so the task cannot run against silently defaulted preferences (fix or remove settings.json, then retry)"
+                    .to_string(),
+            );
+        };
         let manager = self.automations.lock().await;
         let requested_paused = input.paused.unwrap_or(false);
         let requested_model_id = input.model_id.clone();
@@ -475,7 +491,10 @@ impl ScheduledTaskState {
         let mut request = build_create_request(
             input,
             current_automation_model(&self.fallback_model),
-            current_yolo_allow_shell(),
+            // From the gate's snapshot, not a second persisting load: one
+            // read per create, and a store that degraded between the gate
+            // and here cannot flip the persisted toggle to the default.
+            Pinvou3Bridge::allow_shell_for_prefs(&prefs),
         )?;
         // Publish scheduling only after workspace/binding/kind are committed.
         // A crash before that boundary leaves an inert paused record.
@@ -1231,11 +1250,19 @@ impl ScheduledTaskState {
 }
 
 /// The active model configured in the user's saved prefs, if any; both model
-/// selectors below layer their own fallbacks on top of this read.
+/// selectors below layer their own fallbacks on top of this read. Round-10:
+/// this sits on the boot path (`boot_runtime`'s fallback model) and on the
+/// create path, so it must be the read-only probe — the persisting `load()`
+/// would quarantine a corrupt settings.json with no user action. A degraded
+/// store folds to `None` here, which is disclosed-but-harmless enrichment
+/// loss for the MODEL only: the fallback chain (bridge model /
+/// "default-model") supplies a name every task also persists at create time,
+/// and the persisted task keeps its own model thereafter. Unlike the shell
+/// toggle, no unsafe default exists in this direction — the unsafe read
+/// (allow_shell) refuses through the create gate and the fire gate instead.
 fn prefs_model() -> Option<String> {
-    UserPrefs::load()
-        .active_model()
-        .map(|model| model.model.clone())
+    UserPrefs::load_for_validation()
+        .and_then(|prefs| prefs.active_model().map(|model| model.model.clone()))
 }
 
 fn default_automation_model(bridge: Option<&Pinvou3Bridge>) -> String {
@@ -4426,7 +4453,11 @@ mod tests {
         // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
         unsafe { std::env::set_var("PINVOU3_HOME", &dir) };
         let state = state_without_task_manager();
-        let expected_allow_shell = current_yolo_allow_shell();
+        // Same value create_task persists: the gate snapshot's shell toggle
+        // (this temp home has no settings.json, so this is the default).
+        let expected_allow_shell = Pinvou3Bridge::allow_shell_for_prefs(
+            &UserPrefs::load_for_validation().expect("temp-home settings are healthy"),
+        );
 
         let created = state
             .create_for_test(CreateScheduledTaskInput {
@@ -4508,6 +4539,88 @@ mod tests {
             .expect("resume");
         assert_eq!(resumed.status, "active");
         assert!(resumed.next_run_at.is_some());
+        match previous {
+            // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+            Some(value) => unsafe { std::env::set_var("PINVOU3_HOME", value) },
+            // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+            None => unsafe { std::env::remove_var("PINVOU3_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Round-10 (quarantine-on-load): creating a task on a corrupt
+    /// settings.json must refuse with the family's degraded message instead
+    /// of persisting silently defaulted preferences (allow_shell defaults
+    /// TRUE — the unsafe direction), and the read-only gate must leave the
+    /// corrupt file byte-identical with no `settings.json.corrupt-`
+    /// quarantine copy and no task persisted. The corrupt file is planted
+    /// AFTER the state boots: `SessionStore::boot`'s own prefs snapshot (an
+    /// out-of-lane persisting read in sessions/store.rs) would otherwise
+    /// quarantine the file before this lane's gate can pin its contract.
+    /// Reverting the gate to the persisting load (or folding it to defaults)
+    /// turns this red.
+    #[tokio::test]
+    async fn a_degraded_settings_store_refuses_create_without_quarantine_or_persistence() {
+        let _guard = crate::platform::paths::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = temp_home();
+        let previous = std::env::var("PINVOU3_HOME").ok();
+        // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &dir) };
+        let state = state_without_task_manager();
+        let settings = dir.join("settings.json");
+        std::fs::write(&settings, "{ bad").unwrap();
+
+        let error = state
+            .create_for_test(CreateScheduledTaskInput {
+                name: "晨检".to_string(),
+                prompt: "检查运行状态".to_string(),
+                rrule: "FREQ=HOURLY;INTERVAL=2".to_string(),
+                cwds: Vec::new(),
+                kind: None,
+                model: None,
+                model_id: None,
+                mode: Some("yolo".to_string()),
+                allow_shell: None,
+                trust_mode: None,
+                auto_approve: None,
+                paused: Some(true),
+                target_session: None,
+            })
+            .await
+            .expect_err("a corrupt settings.json must refuse the create");
+        assert!(
+            error.contains("settings read degraded"),
+            "the refusal must be the documented degraded error: {error}"
+        );
+        // The gate is read-only: the corrupt file stays byte-identical in
+        // place, and no quarantine copy appears beside it.
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{ bad",
+            "the read-only gate must not touch the corrupt file"
+        );
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with("settings.json.corrupt-"))
+            .collect();
+        assert!(quarantined.is_empty(), "no quarantine copy: {quarantined:?}");
+        // Refused before any persistence: no automation record lands.
+        assert_eq!(
+            state
+                .automations
+                .lock()
+                .await
+                .list_automations()
+                .unwrap()
+                .len(),
+            0,
+            "the degraded refusal must precede any task persistence"
+        );
+
         match previous {
             // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
             Some(value) => unsafe { std::env::set_var("PINVOU3_HOME", value) },
