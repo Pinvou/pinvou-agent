@@ -2750,9 +2750,14 @@ fn quarantine_secret_file_at(path: &Path, quarantine: &Path) -> io::Result<PathB
 /// uncertainty — vanished file, read error, length mismatch, differing
 /// chunk — returns false, because the caller treats false as "do not
 /// delete" (the safe direction costs a duplicate copy, the unsafe direction
-/// destroys someone's fresh bytes).
+/// destroys someone's fresh bytes). Both drift directions are covered at
+/// the EOF check: the chunk loop judges a source EOF against the length
+/// captured before the reads began, so a source truncated between the
+/// equal-length gate and the loop no longer verifies a prefix against the
+/// full-length copy (round-10 finding — the early-EOF return used to
+/// ignore how much had been read), while a copy shorter than the compared
+/// bytes fails `read_exact`.
 fn copy_still_matches_source(source: &Path, copy: &Path) -> bool {
-    use std::io::Read as _;
     let (Ok(source_meta), Ok(copy_meta)) = (std::fs::metadata(source), std::fs::metadata(copy))
     else {
         return false;
@@ -2765,24 +2770,45 @@ fn copy_still_matches_source(source: &Path, copy: &Path) -> bool {
     else {
         return false;
     };
+    chunk_streams_match(&mut source_file, &mut copy_file, source_meta.len())
+}
+
+/// The length-checked chunk loop of [`copy_still_matches_source`], split
+/// out so the EOF invariant is exercisable without a filesystem (a fixture
+/// reader can end early). On a source EOF the streams match only if
+/// exactly `expected_len` bytes were compared — `expected_len` being the
+/// source length captured BEFORE the reads began. A source read error, a
+/// differing chunk, or a copy shorter than the next chunk (`read_exact`
+/// errors) all keep the uncertainty→false contract.
+fn chunk_streams_match(
+    source: &mut impl std::io::Read,
+    copy: &mut impl std::io::Read,
+    expected_len: u64,
+) -> bool {
+    use std::io::Read as _;
     let mut source_chunk = [0u8; 8192];
     let mut copy_chunk = [0u8; 8192];
+    let mut total_read: u64 = 0;
     loop {
-        let read = match source_file.read(&mut source_chunk) {
+        let read = match source.read(&mut source_chunk) {
             Ok(read) => read,
             Err(_) => return false,
         };
         if read == 0 {
-            // The source reached EOF; the equal-length gate above already
-            // ruled out a longer copy.
-            return true;
+            // The source reached EOF: match only when the compared bytes
+            // reach exactly the gate-time length. A copy longer than a
+            // shrunk source was already excluded by the equal-length gate,
+            // but the gate cannot see a truncation that lands after it —
+            // the accumulated count here is what rejects that prefix.
+            return total_read == expected_len;
         }
-        if copy_file.read_exact(&mut copy_chunk[..read]).is_err() {
+        if copy.read_exact(&mut copy_chunk[..read]).is_err() {
             return false;
         }
         if source_chunk[..read] != copy_chunk[..read] {
             return false;
         }
+        total_read += read as u64;
     }
 }
 
@@ -3921,6 +3947,58 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&source).unwrap(), b"fresh-external-bytes");
         assert_eq!(std::fs::read(&copy).unwrap(), b"identical-bytes");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Round-10 finding: the verify loop used to return true on source EOF
+    /// regardless of how many bytes had been compared (its comment only
+    /// covered the copy-longer direction, which `read_exact` catches), so a
+    /// source truncated IN PLACE between the equal-length gate and the
+    /// read loop verified a prefix against the full-length copy — and the
+    /// guarded unlink then destroyed the fresh (truncated) file. The chunk
+    /// loop must judge a source EOF against the gate-time expected length:
+    /// an early EOF is a mismatch. Born red — against the old shape this
+    /// fixture ends the loop with a prefix compared and `true` returned.
+    #[test]
+    fn copy_verification_rejects_a_source_that_shrinks_midverify() {
+        // A fixture source that yields `remaining` bytes and then EOF: the
+        // shape a concurrent truncating editor holding an fd produces
+        // between the metadata gate and the byte loop (no filesystem race
+        // needed to exercise the invariant).
+        struct TruncatedSource {
+            remaining: usize,
+        }
+        impl std::io::Read for TruncatedSource {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let take = buf.len().min(self.remaining);
+                for byte in &mut buf[..take] {
+                    *byte = b'A';
+                }
+                self.remaining -= take;
+                Ok(take)
+            }
+        }
+        let full = vec![b'A'; 16];
+        // Control: matching streams compared over the full expected length
+        // verify.
+        let mut matched_copy = std::io::Cursor::new(full.clone());
+        assert!(super::chunk_streams_match(
+            &mut TruncatedSource { remaining: 16 },
+            &mut matched_copy,
+            16
+        ));
+        // The shrink: the source now ends after 8 bytes while the copy
+        // still holds all 16 and the expected length is the gate-time 16.
+        // The old early return on EOF verified exactly this prefix.
+        let mut shrunk_copy = std::io::Cursor::new(full.clone());
+        assert!(
+            !super::chunk_streams_match(
+                &mut TruncatedSource { remaining: 8 },
+                &mut shrunk_copy,
+                16
+            ),
+            "a source that shrinks mid-verify must not verify its prefix \
+             against a full-length copy"
+        );
     }
 
     /// Round-11 finding 3(b), wiring pin: the copy arm must route the
