@@ -596,11 +596,25 @@ impl ImportJobStore {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        // 撞名计数横跨整个任务的 completed 行（审阅 P2 跟进 @54a918cad）：
+        // 只数保留的警告行会漏两类歧义——姊妹同名文件是干净行（不在警告查
+        // 询里）、或撞名对落在保留帽之外。GROUP BY 全量 completed 行后，
+        // basename 在任务内出现 >1 即歧义，与该行是否带警告无关。
         let mut name_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
-        for (name, _, _) in &rows {
-            if !name.is_empty() {
-                *name_counts.entry(name.clone()).or_insert(0) += 1;
+        {
+            let mut count_stmt = c.prepare(
+                "SELECT COALESCE(name,''), COUNT(*) FROM knowledge_import_items \
+                 WHERE job_id=?1 AND state='completed' AND COALESCE(name,'')<>'' \
+                 GROUP BY COALESCE(name,'')",
+            )?;
+            let counted = count_stmt
+                .query_map(params![job_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (name, count) in counted {
+                name_counts.insert(name, count as usize);
             }
         }
         let warnings = rows
@@ -706,35 +720,37 @@ impl ImportJobStore {
         // silently dropped remainder.
         let (mut partial_warnings_total, mut partial_warnings) =
             Self::load_partial_warnings(&c, &id)?;
-        // 终态选择的遮蔽（审阅 P2-B @3acf3325c）：旧失败任务压过新完成的批次
-        // 是 failed-file 面的刻意设计（新成功任务不得遮蔽仍需处理的旧失败），
-        // 但完成轮询拿旧任务的状态会把当前批次的 partial 警告一起遮掉——批次
-        // 完成时警告缺席，或中途出现过又消失。当前所选任务自身终态且无警告
-        // 时，从最新的、带警告的其它终态批次补齐警告面；failed_files 仍归所
-        // 选任务（旧失败列表保留），两个面各司其职。
-        if partial_warnings.is_empty()
-            && job_id.is_none()
-            && matches!(phase.as_str(), "done" | "done_with_errors" | "cancelled")
-        {
-            if let Some(shadow_job) = c
+        // 终态选择的遮蔽（审阅 P2-B @3acf3325c + 跟进 @54a918cad）：旧失败
+        // 任务压过新完成的批次是 failed-file 面的刻意设计（新成功任务不得遮
+        // 蔽仍需处理的旧失败），但完成轮询拿旧任务的状态会把当前批次的
+        // partial 警告一起遮掉——批次完成时警告缺席，或中途出现过又消失。
+        // general 轮询的警告批次改为**有意选择**：最新的带警告终态批次（不
+        // 论所选旧任务自身是否也有警告——只看所选任务是否为空会漏掉两者都
+        // 有警告的情形）；failed_files 仍归所选任务（旧失败列表保留），两个
+        // 面各司其职。显式按 id 查询保持原样（该调用方点名要那个任务）。
+        if job_id.is_none() && matches!(phase.as_str(), "done" | "done_with_errors" | "cancelled") {
+            let warning_source = c
                 .query_row(
                     "SELECT j.id FROM knowledge_import_jobs j \
-                     WHERE j.id != ?1 \
-                       AND j.state IN ('done','done_with_errors','cancelled') \
+                     WHERE j.state IN ('done','done_with_errors','cancelled') \
                        AND EXISTS (SELECT 1 FROM knowledge_import_items i \
                          WHERE i.job_id = j.id AND i.state='completed' \
                            AND COALESCE(i.error,'')<>'') \
-                     ORDER BY j.updated_at DESC LIMIT 1",
-                    params![id],
+                     ORDER BY j.updated_at DESC, j.rowid DESC LIMIT 1",
+                    [],
                     |r| r.get::<_, String>(0),
                 )
-                .optional()?
-            {
-                let (shadow_total, shadow_warnings) = Self::load_partial_warnings(&c, &shadow_job)?;
-                if !shadow_warnings.is_empty() {
-                    partial_warnings_total = shadow_total;
-                    partial_warnings = shadow_warnings;
+                .optional()?;
+            match warning_source {
+                Some(source_job) if source_job != id => {
+                    let (shadow_total, shadow_warnings) =
+                        Self::load_partial_warnings(&c, &source_job)?;
+                    if !shadow_warnings.is_empty() {
+                        partial_warnings_total = shadow_total;
+                        partial_warnings = shadow_warnings;
+                    }
                 }
+                _ => {}
             }
         }
         if let Some(remaining) = usize::try_from(partial_warnings_total)
@@ -1458,6 +1474,62 @@ mod tests {
         );
     }
 
+    /// 撞名计数横跨整个任务的 completed 行（审阅 P2 跟进 @54a918cad）：
+    /// East/Report.xlsx 是唯一 partial 而其同名姊妹 West/Report.xlsx 是干净
+    /// 行时，只数警告行的旧计数=1，East 的警告仍是歧义 basename——干净姊
+    /// 妹同样要求 path 消歧。
+    #[test]
+    fn partial_warning_counts_a_clean_same_named_sibling_for_disambiguation() {
+        let (jobs, _l1, collection_id) = setup();
+        let roots = vec![PathBuf::from("/tmp")];
+        let job_id = jobs.create(collection_id, &roots).unwrap();
+        let files = vec![
+            PathBuf::from("/tmp/import/East/Report.xlsx"),
+            PathBuf::from("/tmp/import/West/Report.xlsx"),
+        ];
+        jobs.prepare_items(&job_id, &files).unwrap();
+        let mut ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&job_id).unwrap() {
+            ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            // East: the only partial workbook; West: a CLEAN index with the
+            // same basename (it must still disambiguate East's entry).
+            c.execute(
+                "UPDATE knowledge_import_items SET state='completed',error=?2 WHERE id=?1",
+                params![
+                    ids[0],
+                    "部分工作表的值读取失败，1 个工作表仅余注记；正文不是文件完整内容"
+                ],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE knowledge_import_items SET state='completed',error=NULL WHERE id=?1",
+                params![ids[1]],
+            )
+            .unwrap();
+        }
+
+        let state = jobs.state(&job_id).unwrap();
+        assert_eq!(
+            state.partial_warnings.len(),
+            1,
+            "only East is partial: {:?}",
+            state.partial_warnings
+        );
+        assert!(
+            state.partial_warnings[0].starts_with("/tmp/import/East/Report.xlsx:"),
+            "a clean same-named sibling must still force path qualification: {:?}",
+            state.partial_warnings[0]
+        );
+        assert!(
+            !state.partial_warnings[0].contains("West"),
+            "the clean sibling must not be implicated: {:?}",
+            state.partial_warnings[0]
+        );
+    }
+
     /// Distinct basenames in the same batch keep the short name prefix even
     /// when a path is available (the disambiguation is collision-driven, not
     /// unconditional — review P2 @3acf3325c's folder-qualified ask stays
@@ -1592,5 +1664,91 @@ mod tests {
         let explicit = jobs.state(&new_job).unwrap();
         assert_eq!(explicit.job_id.as_deref(), Some(new_job.as_str()));
         assert_eq!(explicit.partial_warnings.len(), 1);
+    }
+
+    /// 警告批次的有意选择（审阅 P2-B 跟进 @54a918cad）：旧失败任务自身也带
+    /// partial 警告时，general 轮询仍须显示**最新**批次的警告（不是旧任务
+    /// 的）——警告面的选择与所选任务是否为空脱钩；failed_files 仍归旧任务。
+    #[test]
+    fn terminal_shadow_prefers_the_newest_batch_even_when_the_old_job_has_warnings() {
+        let (jobs, _l1, collection_id) = setup();
+        let roots = vec![PathBuf::from("/tmp")];
+
+        // 旧任务 A：失败文件 + 自带 partial 警告 → done_with_errors。
+        let old_job = jobs.create(collection_id, &roots).unwrap();
+        let old_files = vec![
+            PathBuf::from("/tmp/old-broken.md"),
+            PathBuf::from("/tmp/old-mixed.xlsx"),
+        ];
+        jobs.prepare_items(&old_job, &old_files).unwrap();
+        let mut old_ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&old_job).unwrap() {
+            old_ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            c.execute(
+                "UPDATE knowledge_import_items SET state='failed',error='disk full' WHERE id=?1",
+                params![old_ids[0]],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE knowledge_import_items SET state='completed',error=?2 WHERE id=?1",
+                params![
+                    old_ids[1],
+                    "部分工作表的值读取失败，3 个工作表仅余注记；正文不是文件完整内容"
+                ],
+            )
+            .unwrap();
+        }
+        jobs.finish(&old_job).unwrap();
+
+        // 新批次 B：自己的 partial 警告 → done（被 A 的 priority 2 压过）。
+        let new_job = jobs.create(collection_id, &roots).unwrap();
+        let new_files = vec![PathBuf::from("/tmp/new/current.xlsx")];
+        jobs.prepare_items(&new_job, &new_files).unwrap();
+        let mut new_ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&new_job).unwrap() {
+            new_ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            c.execute(
+                "UPDATE knowledge_import_items SET state='completed',error=?2 WHERE id=?1",
+                params![
+                    new_ids[0],
+                    "部分工作表的值读取失败，1 个工作表仅余注记；正文不是文件完整内容"
+                ],
+            )
+            .unwrap();
+        }
+        jobs.finish(&new_job).unwrap();
+
+        let state = jobs
+            .latest_state()
+            .unwrap()
+            .expect("the general poll must select a job");
+        assert_eq!(
+            state.job_id.as_deref(),
+            Some(old_job.as_str()),
+            "the failed-file lane keeps selecting the older failed job"
+        );
+        assert_eq!(state.failed_files.len(), 1, "the older failed list stays");
+        assert_eq!(
+            state.partial_warnings.len(),
+            1,
+            "the warning lane shows exactly the newest batch's warning: {:?}",
+            state.partial_warnings
+        );
+        assert!(
+            state.partial_warnings[0].contains("current.xlsx"),
+            "the NEWEST batch's warning wins over the old job's own warning: {:?}",
+            state.partial_warnings
+        );
+        assert!(
+            !state.partial_warnings[0].contains("old-mixed"),
+            "the old job's warning must not leak into the current batch's lane: {:?}",
+            state.partial_warnings[0]
+        );
     }
 }
