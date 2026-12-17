@@ -162,18 +162,6 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         bridge.models.saveModel(next, { editIntent: true })
           .then(() => { setOpen(false); setEffortSaveError(''); })
           .catch((error) => {
-            // Normalize FIRST, null-safe like the SettingsView siblings
-            // (`String(e && e.message ? e.message : e)`, with the fallback
-            // arm kept floor-true): the Tauri lane rejects with a plain
-            // STRING (the Rust command returns Result<(), String>), so
-            // probing error.message saw undefined and the backend's real
-            // refusal text (e.g. the occupied-identity "already exists"
-            // message the edit-intent lane surfaces) could never render —
-            // only the generic floor did. A truthy non-string message is
-            // stringified instead of throwing on .trim(); object/absent
-            // rejections without a usable message keep the localized
-            // generic floor (stringifying the object would render
-            // '[object Object]'/'undefined' garbage the old floor avoided).
             // Normalize FIRST, null-safe like the SettingsView siblings:
             // the shared parseSaveRefusal probes a string `.message` and
             // degrades everything else to the empty string (never a
