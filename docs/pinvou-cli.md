@@ -496,7 +496,10 @@ super-permission pkexec toggle.
   is REFUSED (exit 1, no new settings document written) — and the load that
   observes the corruption QUARANTINES the file to a timestamped
   `settings.json.corrupt-<timestamp>` (original bytes preserved verbatim),
-  so the next load recovers and a retry succeeds (#982). The `models edit`
+  so the next load recovers and a retry succeeds (#982). The `scheduled create`/`scheduled update --model-id` model-resolution lanes
+  and the CLI `scheduled run` memory-organize lane apply the same read-only
+  degraded-refusal contract (no quarantine on those gates), and the GUI
+  scheduled create/fire gates refuse a degraded store similarly. The `models edit`
   and `models remove` pre-checks use a read-only validation probe that never
   quarantines, persists normalization, or touches keyrings; on a corrupt
   store the two lanes split: `models edit` refuses at the pre-check itself
@@ -504,15 +507,22 @@ super-permission pkexec toggle.
   copy is created on that lane), while `models remove` defers to the
   transaction's degraded gate, which owns the quarantine and the documented
   degraded refusal (previously the pre-check's persisting load consumed the
-  quarantine and `edit default` could write defaults-based settings exit 0). The quarantine copy is
+  quarantine and `edit default` could write defaults-based settings exit 0). The quarantine copy leg is
   created owner-only at creation time (`0600` on Unix, even when the source
   was foreign-owned/world-readable) and the source is removed after the
-  copy; a symlinked `settings.json` is copied by target bytes and its link
-  removed without chmod'ing or moving the target; Windows copies inherit
-  the source ACL. Disclosed scope edges keep a lockout: a file that is a
-  VALID JSON OBJECT this build cannot decode (a schema downgrade or unknown
-  variant) is not displaced and the refusal stays; read IO errors and failed
-  lock/copy paths leave the file in place; a UTF-8 BOM prefix is stripped
+  copy; the rename fallback preserves the source mode and applies a
+  best-effort `0600` tightening to regular files only (foreign-owned
+  evidence keeps its mode; symlinks and non-regular entries are never
+  chmod'ed). A symlinked `settings.json` pointing at a readable regular
+  file is copied by target bytes and its link removed without chmod'ing
+  the target. On Windows the copy leg inherits the quarantine directory's
+  default ACL (`CopyFileExW` does not carry an explicit source DACL), while
+  the rename leg preserves the source descriptor. Disclosed scope edges
+  keep a lockout: a file that is a VALID JSON OBJECT this build cannot
+  decode (a schema downgrade or unknown variant) is not displaced and the
+  refusal stays; read IO errors and failed lock/both-quarantine-leg paths
+  leave the file in place (a copy failure alone falls through to the
+  rename leg, which can still move the file aside); a UTF-8 BOM prefix is stripped
   before parsing so valid BOM-led settings are preserved; and on Windows a
   sharing violation on the copy/unlink keeps the lockout with only a stderr
   note. One more disclosed window: an EXTERNAL writer that ignores the
