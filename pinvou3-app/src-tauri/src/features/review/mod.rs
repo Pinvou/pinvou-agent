@@ -1137,7 +1137,9 @@ fn review_model_preset(bridge: &Pinvou3Bridge) -> ModelPreset {
 /// `ollama.com:443` 是另一 authority）。
 fn is_exact_https_host_path(base_url: &str, host: &str, path: &str) -> bool {
     let trimmed = base_url.trim();
-    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    // Foundation `provider::is_exact_https_route` trims ALL trailing slashes
+    // (the transport does before dialing); the path itself stays case-sensitive.
+    let trimmed = trimmed.trim_end_matches('/');
     trimmed
         .split_once("://")
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
