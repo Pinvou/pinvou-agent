@@ -265,16 +265,39 @@ fn load_rewound_turns_map_for_read() -> Result<HashMap<String, Vec<RewoundTurnsR
     load_rewound_turns_map_with(RewindLoadMode::TryLockAndRecheck)
 }
 
+fn read_rewound_sidecar_bytes(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("读取回退备份失败: {}", path.display()));
+        }
+    };
+    let bytes = crate::platform::filesystem::read_capped(
+        &mut file,
+        MAX_REWIND_TURNS_MAP_BYTES as u64 + 4096,
+    )
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            anyhow::anyhow!(
+                "回退备份预算不足：读取回退备份失败: {}: {error}",
+                path.display()
+            )
+        } else {
+            anyhow::Error::new(error)
+                .context(format!("读取回退备份失败: {}", path.display()))
+        }
+    })?;
+    Ok(Some(bytes))
+}
+
 fn load_rewound_turns_map_with(
     mode: RewindLoadMode,
 ) -> Result<HashMap<String, Vec<RewoundTurnsRecord>>> {
     let path = rewound_turns_path();
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("读取回退备份失败: {}", path.display()));
-        }
+    let bytes = match read_rewound_sidecar_bytes(&path)? {
+        Some(bytes) => bytes,
+        None => return Ok(HashMap::new()),
     };
     match serde_json::from_slice(&bytes) {
         Ok(map) => Ok(map),
@@ -290,14 +313,13 @@ fn load_rewound_turns_map_with(
                             // Re-read under the lock: our corrupt bytes may be
                             // stale — a peer writer may have already rebuilt the
                             // file between our read and this quarantine.
-                            match std::fs::read(&path).map_err(anyhow::Error::new).and_then(
-                                |fresh| {
-                                    serde_json::from_slice::<
-                                        HashMap<String, Vec<RewoundTurnsRecord>>,
-                                    >(&fresh)
-                                    .map_err(anyhow::Error::new)
-                                },
-                            ) {
+                            match read_rewound_sidecar_bytes(&path).and_then(|fresh| {
+                                let fresh = fresh.unwrap_or_default();
+                                serde_json::from_slice::<
+                                    HashMap<String, Vec<RewoundTurnsRecord>>,
+                                >(&fresh)
+                                .map_err(anyhow::Error::new)
+                            }) {
                                 Ok(fresh_map) => {
                                     eprintln!(
                                         "[sessions] 回退备份曾在读取后被并发写方重建，按新内容继续"
@@ -577,7 +599,12 @@ impl SessionStore {
         reclaim_orphan_rewound_entries(&mut projected, &|candidate| {
             self.durable_session_record_is_absent(candidate)
         });
-        projected.entry(id.to_string()).or_default().push(record);
+        let records = projected.entry(id.to_string()).or_default();
+        records.push(record);
+        if records.len() > MAX_REWIND_BACKUPS_PER_SESSION {
+            let overflow = records.len() - MAX_REWIND_BACKUPS_PER_SESSION;
+            records.drain(..overflow);
+        }
         enforce_rewound_map_budget(&mut projected, MAX_REWIND_TURNS_MAP_BYTES).context(
             "回退备份预算不足：投影入簿超限，已中止回退（transcript 未改动）；请删除或分叉旧会话释放备份预算",
         )?;
@@ -1667,18 +1694,21 @@ mod tests {
     fn precheck_refuses_when_the_projected_map_exceeds_the_budget() {
         let (_lock, _env, tmp) = isolated_home();
         let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
-        // 五条单记录填充会话：每条 ~6.9 MB 序列化 ×5 ≈ 34.5 MB > 32 MiB
-        // 预算（33_554_432），且每条自身低于 8 MiB 单条上限。
+        // 四条单记录填充会话：每条 ~7.9 MB 序列化 ×4 ≈ 31.6 MB，低于侧车
+        // 读取上限（32 MiB + 4 KiB 余量），但加上本次 ~2.5 MB 的新记录后
+        // 投影入簿超过 32 MiB 预算（33_554_432）；每条自身均低于 8 MiB
+        // 单条上限。侧车本身必须可被有界读取成功，才能让拒绝确实发生在
+        // 投影预算检查而不是读取上限处。
         let path = rewound_turns_path();
         std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
             .expect("create sessions root");
         let mut seeded = HashMap::new();
-        for i in 0..5usize {
+        for i in 0..4usize {
             seeded.insert(
                 format!("sess-fill-{i}"),
                 vec![padded_rewound_record(
                     &format!("2026-01-{:02}T00:00:00+00:00", i + 1),
-                    6_900_000,
+                    7_900_000,
                 )],
             );
             // 填充会话必须是活会话（JSON 存在）：limits-audit review P2 起，
@@ -1704,7 +1734,7 @@ mod tests {
             test_message("user", "第一轮".into()),
             test_message("assistant", "答一".into()),
             test_message("user", "第二轮".into()),
-            test_message("assistant", "答二".into()),
+            test_message("assistant", "答二".repeat(1_000_000)),
         ];
         store.update_messages(&id, messages.clone()).expect("seed");
         let error = store
@@ -1733,6 +1763,31 @@ mod tests {
         store
             .precheck_rewind_truncate(&id, 1)
             .expect("without the seeded sidecar the same precheck succeeds");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Bounded-read tooth: an oversized sidecar is refused at the read cap
+    /// before serde allocates an unbounded map, and the refusal names the
+    /// budget so callers still see an actionable storage-limit error.
+    #[test]
+    fn oversized_sidecar_is_refused_at_the_bounded_read_cap() {
+        let (_lock, _env, tmp) = isolated_home();
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
+            .expect("create sessions root");
+        let file = std::fs::File::create(&path).expect("create oversized sidecar");
+        file.set_len(MAX_REWIND_TURNS_MAP_BYTES as u64 + 4096 + 1)
+            .expect("size oversized sidecar");
+        drop(file);
+        let error = store
+            .rewound_turns_records("sess-any")
+            .expect_err("an oversized sidecar must be refused");
+        let detail = format!("{error:#}");
+        assert!(
+            detail.contains("预算不足") && detail.contains("read cap"),
+            "the oversized-sidecar refusal must name the budget and read cap, got: {detail}"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
