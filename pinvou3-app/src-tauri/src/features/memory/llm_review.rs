@@ -661,6 +661,54 @@ pub(super) async fn send_memory_llm_request(
         .to_string())
 }
 
+/// Bound the review prompt's pending/never context: serializing all stored
+/// rows (200 each, CJK content up to the per-item cap) spent ~15–25k tokens
+/// per background review with no payload ceiling. Keep only the newest rows
+/// and the fields the review decision actually needs.
+const LLM_REVIEW_CONTEXT_ITEMS_MAX: usize = 64;
+
+fn review_pending_projection(
+    items: impl IntoIterator<Item = super::types::PendingMemoryItem>,
+) -> Vec<Value> {
+    let mut items: Vec<_> = items.into_iter().collect();
+    items.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    items.truncate(LLM_REVIEW_CONTEXT_ITEMS_MAX);
+    items
+        .into_iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "kind": item.kind,
+                "topic": item.topic,
+                "content": item.content,
+            })
+        })
+        .collect()
+}
+
+fn review_never_projection(
+    items: impl IntoIterator<Item = super::types::NeverMemoryItem>,
+) -> Vec<Value> {
+    let mut items: Vec<_> = items.into_iter().collect();
+    items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    items.truncate(LLM_REVIEW_CONTEXT_ITEMS_MAX);
+    items
+        .into_iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "pattern": item.pattern,
+                "reason": item.reason,
+            })
+        })
+        .collect()
+}
+
 async fn request_llm_memory_review(
     bridge: &(impl MemoryReviewModel + ?Sized),
     user: &str,
@@ -685,12 +733,13 @@ async fn request_llm_memory_review(
         .into_iter()
         .cloned()
         .collect::<Vec<_>>();
-    let pending = io::load_pending_memory()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|item| item.status == super::types::PENDING_STATUS_PENDING)
-        .collect::<Vec<_>>();
-    let never = io::load_never_memory().unwrap_or_default();
+    let pending = review_pending_projection(
+        io::load_pending_memory()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| item.status == super::types::PENDING_STATUS_PENDING),
+    );
+    let never = review_never_projection(io::load_never_memory().unwrap_or_default());
     let user_content = json!({
         "trigger": trigger,
         "delivery_complete_hint": trigger == "delivery_complete",
@@ -1079,5 +1128,53 @@ fn memory_review_reasoning_dialect(
             }
             d
         }
+    }
+}
+
+
+#[cfg(test)]
+mod context_projection_tests {
+    use super::*;
+    use crate::features::memory::types::{
+        NEVER_MEMORY_MAX_STORED, NeverMemoryItem, PENDING_MEMORY_ACTIVE_MAX_STORED,
+        PENDING_STATUS_PENDING, PendingMemoryItem,
+    };
+
+    #[test]
+    fn review_context_projects_newest_rows_and_stays_bounded() {
+        let pending: Vec<PendingMemoryItem> = (0..PENDING_MEMORY_ACTIVE_MAX_STORED)
+            .map(|index| PendingMemoryItem {
+                id: format!("pending-{index:03}"),
+                kind: "preference".into(),
+                topic: "tone".into(),
+                content: format!("candidate {index}"),
+                source: "test".into(),
+                status: PENDING_STATUS_PENDING.into(),
+                created_at: format!("2026-01-01T00:00:{index:03}Z"),
+                updated_at: format!("2026-01-02T00:{index:03}:00Z"),
+            })
+            .collect();
+        let projected = review_pending_projection(pending);
+        assert_eq!(projected.len(), LLM_REVIEW_CONTEXT_ITEMS_MAX);
+        assert_eq!(projected[0]["id"], "pending-199");
+        assert_eq!(projected.last().unwrap()["id"], "pending-136");
+        assert!(projected[0].get("source").is_none());
+        assert!(projected[0].get("status").is_none());
+        assert!(projected[0].get("updated_at").is_none());
+        assert_eq!(projected[0]["kind"], "preference");
+
+        let never: Vec<NeverMemoryItem> = (0..NEVER_MEMORY_MAX_STORED)
+            .map(|index| NeverMemoryItem {
+                id: format!("never-{index:03}"),
+                pattern: "avoid".into(),
+                reason: "reason".into(),
+                created_at: format!("2026-01-01T00:{index:03}:00Z"),
+            })
+            .collect();
+        let projected = review_never_projection(never);
+        assert_eq!(projected.len(), LLM_REVIEW_CONTEXT_ITEMS_MAX);
+        assert_eq!(projected[0]["id"], "never-199");
+        assert!(projected[0].get("created_at").is_none());
+        assert!(serde_json::to_string(&projected).unwrap().len() < 16 * 1024);
     }
 }
