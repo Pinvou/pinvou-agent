@@ -426,8 +426,22 @@ npm_ci_for_target() {
     PATH="$NPM_NODE_ROOT/bin:$PATH" timeout --kill-after=15 "$NPM_CI_BUDGET_SECS" \
       "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
   else
-    echo "::warning::GNU timeout unavailable on $(uname -s); bridge-prep npm ci runs without a total per-leg bound, but the fetch bounds above still fail a wedged connection or metadata request (the job's timeout-minutes cap remains the outer bound)"
-    PATH="$NPM_NODE_ROOT/bin:$PATH" "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
+    # The fetch-timeout flags above are socket-IDLE bounds in the pinned
+    # Node/npm (24.24.0/11.21.3): the agent installs the timer only after
+    # the connection and TLS handshake complete, so a registry stall during
+    # connection setup has no deadline and would burn the job window
+    # (review P2). Wrap the invocation in a perl alarm deadline that covers
+    # the whole process lifetime including connection setup — the pending
+    # alarm survives exec and the default SIGALRM disposition terminates
+    # npm; degrade loudly only if perl itself is missing.
+    if command -v perl >/dev/null 2>&1; then
+      echo "::warning::GNU timeout unavailable on $(uname -s); bridge-prep npm ci runs under a perl alarm deadline (${NPM_CI_BUDGET_SECS}s, covering connection setup; fetch-timeout stays an idle bound for stalls after connect)"
+      PATH="$NPM_NODE_ROOT/bin:$PATH" perl -e 'alarm shift; exec @ARGV' "$NPM_CI_BUDGET_SECS" \
+        "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
+    else
+      echo "::warning::GNU timeout and perl unavailable on $(uname -s); bridge-prep npm ci runs without a total per-leg bound and fetch-timeout only bounds stalls after connect (the job's timeout-minutes cap remains the outer bound)"
+      PATH="$NPM_NODE_ROOT/bin:$PATH" "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
+    fi
   fi
 }
 

@@ -5962,9 +5962,10 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
         ]
         self.assertEqual(
             len(npm_invocations),
-            2,
-            "prepare-codex-bridge-runtime.sh must keep exactly its two npm "
-            f"invocations (timeout branch + degrade branch): {npm_invocations!r}",
+            3,
+            "prepare-codex-bridge-runtime.sh must keep exactly its three npm "
+            "invocations (timeout branch + perl-alarm deadline branch + "
+            f"perl-missing degrade branch): {npm_invocations!r}",
         )
         for line in npm_invocations:
             self.assertIn(

@@ -28,7 +28,10 @@ run_with_timeout() {
   if timeout --version >/dev/null 2>&1; then
     timeout --kill-after=15 "$secs" "$@"
   else
-    echo "warning: GNU timeout not found; running without a total per-leg bound (registry fetches stay bounded by npm's own fetch-timeout): $*" >&2
+    # Command-neutral on purpose (review P3): this wrapper also bounds the
+    # pip lane, so the degraded warning must not promise npm-specific fetch
+    # bounds it does not apply.
+    echo "warning: GNU timeout not found; running without a total per-leg bound: $*" >&2
     "$@"
   fi
 }
