@@ -198,9 +198,15 @@ function readModelsReadGeneration() { return pinvouSharedtauriSettings().readMod
 // exactly the three loaders the save chain runs, executed once for the whole
 // confirmed add-all batch.
 async function reloadSavedModels() {
-  await loadModels();
+  // The list read's outcome rides back to the caller (review P2): loadModels
+  // resolves — never rejects — a degraded read as { failed: true } after
+  // clearing the displayed list, so a batch save that only watched for
+  // rejections reported ordinary success while the refreshed rows were
+  // missing from view.
+  const listOutcome = await loadModels();
   await loadSettings();
   await loadEffectiveModelConfig();
+  return listOutcome;
 }
 async function revealModelApiKey(id) { return pinvouSharedtauriSettings().revealModelApiKey(id); }
  async function deleteModel(id) {

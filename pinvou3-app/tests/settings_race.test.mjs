@@ -603,6 +603,7 @@ const settingsCopy = {
   addedCount: (n) => 'all-' + n,
   addedCountPartial: (n, reason) => 'partial-' + n + ':' + reason,
   addedCountReloadFailed: (n, reason) => 'reloadfailed-' + n + ':' + reason,
+  modelsListRefreshDegraded: 'list-degraded',
 };
 const saveBatchRowsSrc = ${JSON.stringify(rowsSrc)};
 const tailSrc = ${JSON.stringify(tailSrc)};
@@ -640,11 +641,18 @@ function runBatch(mode) {
       return { refresh: 'deferred' };
     },
     buildEndpointModelPayload: (row) => ({ id: row.id, model: row.model, base_url: row.base_url, preset: row.preset }),
-    batchReloadAvailable: mode === 'reloadOnlyFailure' || mode === 'reloadOk',
+    batchReloadAvailable: mode === 'reloadOnlyFailure' || mode === 'reloadOk' || mode === 'reloadDegraded' || mode === 'reloadStale',
     bridge: {
       models: {
         reloadSavedModels: async () => {
           if (mode === 'reloadOnlyFailure') throw new Error('reload boom');
+          // Shipped-wrapper shape: loadModels resolves a degraded read as
+          // { failed: true } (review P2 — previously discarded, the batch
+          // reached the ordinary success notice with the rows missing from
+          // view). A superseded read (accepted:false) is not a failure.
+          if (mode === 'reloadDegraded') return { accepted: true, failed: true, requestedSeq: 1 };
+          if (mode === 'reloadStale') return { accepted: false, requestedSeq: 1, publishedSeq: 0, publishedModels: [], publishedFailed: false };
+          return { accepted: true, models: [], requestedSeq: 1 };
         },
       },
     },
@@ -676,6 +684,8 @@ this.result = {
   allOk: runBatch('allOk'),
   reloadOnlyFailure: runBatch('reloadOnlyFailure'),
   reloadOk: runBatch('reloadOk'),
+  reloadDegraded: runBatch('reloadDegraded'),
+  reloadStale: runBatch('reloadStale'),
 };
 `);
   const partial = await result.partial;
@@ -743,6 +753,24 @@ this.result = {
   assert.equal(reloadOk.addResults[0].text, 'all-3', 'a successful closing reload keeps the full-success result');
   assert.equal(reloadOk.pickerCloses, 1, 'the picker closes on the reload-ok success path');
   assert.equal(reloadOk.floors, 1, 'the closing floor is granted through the evidence gate when the reload succeeded');
+  // Review P2: the shipped wrappers resolve — never reject — a degraded
+  // list read as { failed: true } after clearing the displayed list. The
+  // batch must route that outcome into the reload-failure message instead
+  // of the ordinary success notice.
+  const reloadDegraded = await result.reloadDegraded;
+  assert.equal(
+    reloadDegraded.addResults[0].text,
+    'reloadfailed-3:list-degraded',
+    'a degraded (failed-flag) list refresh must surface as the reload failure, not ordinary success',
+  );
+  assert.equal(reloadDegraded.addResults[0].ok, false, 'the degraded refresh renders red like a rejected reload');
+  assert.equal(reloadDegraded.pickerCloses, 1, 'the picker closes on the degraded-refresh path');
+  assert.equal(reloadDegraded.floors, 0, 'no absence floor is granted when the closing read was degraded');
+  // A superseded read (accepted:false) is not a failure: the list reflects a
+  // newer world, so the ordinary success notice stays.
+  const reloadStale = await result.reloadStale;
+  assert.equal(reloadStale.addResults[0].text, 'all-3', 'a superseded reload is not a refresh failure');
+  assert.equal(reloadStale.floors, 1, 'the closing floor is granted on a superseded (not failed) reload');
 });
 
 test('add-all planner: committedExact joins the snapshot, so a committedExact-only hit is not advertised addable (round-5)', () => {
