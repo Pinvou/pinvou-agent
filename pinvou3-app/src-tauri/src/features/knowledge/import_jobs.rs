@@ -649,13 +649,24 @@ impl ImportJobStore {
         )?;
         let mut partial_warnings: Vec<String> = Vec::new();
         if partial_warnings_total > 0 {
+            // Each kept entry carries the item's display name: the warning
+            // text itself only counts unread sheets, so in a mixed batch the
+            // banner could not say WHICH document needs repair and reimport.
             let mut stmt = c.prepare(
-                "SELECT COALESCE(error,'') FROM knowledge_import_items \
+                "SELECT COALESCE(name,''), COALESCE(error,'') FROM knowledge_import_items \
                  WHERE job_id=?1 AND state='completed' AND COALESCE(error,'')<>'' \
                  ORDER BY id LIMIT ?2",
             )?;
             partial_warnings = stmt
-                .query_map(params![id, PARTIAL_WARNINGS_KEEP as i64], |r| r.get(0))?
+                .query_map(params![id, PARTIAL_WARNINGS_KEEP as i64], |r| {
+                    let name: String = r.get(0)?;
+                    let warning: String = r.get(1)?;
+                    if name.is_empty() {
+                        Ok(warning)
+                    } else {
+                        Ok(format!("{name}: {warning}"))
+                    }
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
         }
         if let Some(remaining) = usize::try_from(partial_warnings_total)
@@ -1225,6 +1236,11 @@ mod tests {
             state.partial_warnings
         );
         assert!(
+            state.partial_warnings[0].starts_with("doc-1.md:"),
+            "each entry must name the affected file: {:?}",
+            state.partial_warnings[0]
+        );
+        assert!(
             state
                 .partial_warnings
                 .last()
@@ -1239,6 +1255,62 @@ mod tests {
                 .all(|entry| !entry.contains("empty body")),
             "skipped items keep their own surface: {:?}",
             state.partial_warnings
+        );
+    }
+
+    /// Two-file batch where only the second workbook is partial: exactly one
+    /// aggregated warning and it must name the affected file, so the user can
+    /// tell which document needs repair and reimport (review P2 at 1ec5b81e:
+    /// both documents previously read as parsed and the banner could not
+    /// disambiguate).
+    #[test]
+    fn partial_warning_names_the_affected_file_in_a_mixed_batch() {
+        let (jobs, _l1, collection_id) = setup();
+        let roots = vec![PathBuf::from("/tmp")];
+        let job_id = jobs.create(collection_id, &roots).unwrap();
+        let files = vec![
+            PathBuf::from("/tmp/alpha.xlsx"),
+            PathBuf::from("/tmp/beta.xlsx"),
+        ];
+        jobs.prepare_items(&job_id, &files).unwrap();
+        let mut ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&job_id).unwrap() {
+            ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            // alpha: complete index (error stays NULL); beta: partial workbook.
+            c.execute(
+                "UPDATE knowledge_import_items SET state='completed',error=NULL WHERE id=?1",
+                params![ids[0]],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE knowledge_import_items SET state='completed',error=?2 WHERE id=?1",
+                params![
+                    ids[1],
+                    "部分工作表的值读取失败，2 个工作表仅余注记；正文不是文件完整内容"
+                ],
+            )
+            .unwrap();
+        }
+
+        let state = jobs.state(&job_id).unwrap();
+        assert_eq!(
+            state.partial_warnings.len(),
+            1,
+            "exactly one file is partial: {:?}",
+            state.partial_warnings
+        );
+        assert!(
+            state.partial_warnings[0].starts_with("beta.xlsx:"),
+            "the warning must name the affected workbook: {:?}",
+            state.partial_warnings[0]
+        );
+        assert!(
+            !state.partial_warnings[0].contains("alpha"),
+            "the clean file must not be implicated: {:?}",
+            state.partial_warnings[0]
         );
     }
 }
