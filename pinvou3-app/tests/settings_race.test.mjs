@@ -565,7 +565,7 @@ this.result = {
 `);
   assert.equal(result.plan, 1, 'the plan would save exactly one legal row');
   assert.equal(result.count, result.plan, 'the Add All button count must equal what splitBatchAdd would actually return');
-  assert.deepEqual(result.planIds, ['demo'], 'the plan must carry exactly the non-saved row — a same-length wrong-row-set divergence (e.g. keying the plan on the saved row) must red here, not only the count agreement');
+  assert.deepEqual([...result.planIds].map(String), ['demo'], 'the plan must carry exactly the non-saved row — a same-length wrong-row-set divergence (e.g. keying the plan on the saved row) must red here, not only the count agreement');
 });
 
 test('add-all loop: a refused row must not abort the batch, and the partial result keeps the picker open (round-4)', async () => {
