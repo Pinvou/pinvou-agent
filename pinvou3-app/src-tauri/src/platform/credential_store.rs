@@ -534,13 +534,16 @@ impl SystemCredentialStore {
         //
         // "保留缓存中仍可用的旧凭据"这条规则只属于 AUTHORITATIVE(bypass)读取:
         // 文件回退里的 None 可能只是 OS keyring 不可达,不能用它覆盖进程里仍可用的
-        // 旧凭据。普通 `get` 必须保持 PR 之前的缓存写入语义(Ok 结果一律回写,
-        // 含 Ok(None)),真实理由是提示词回归(#175):普通 `get` 的调用方观察到的
-        // 世界必须与缓存一致,miss 不回写会让同一引用的连续读取在"后端新值"与
-        // "缓存旧值"之间摇摆。(ROUND-6 REVIEW 更正:旧注释把"限制回写会放走陈旧
+        // 旧凭据。普通 `get` 在这一点上与基线不同:基线对"OS keyring 探测失败、
+        // miss 由文件回途回答"的 Ok(None) 会跳过回写,而本 PR 有意缓存这个验证过
+        // 的 miss——preserve 规则收窄到 bypass 臂。真实理由是提示词回归(#175):
+        // 普通 `get` 的调用方观察到的世界必须与缓存一致,miss 不回写会让同一引用
+        // 的连续读取在"后端新值"与"缓存旧值"之间摇摆;代价是探测失败下的文件回退
+        // miss 会覆盖缓存里的旧凭据,所以只有 AUTHORITATIVE 臂保留可用旧凭据。
+        // (ROUND-6 REVIEW 更正:旧注释把"限制回写会放走陈旧
         // 凭据并击败 Unavailable 分类"当作这条规则的理由——因果不成立:`get` 只在
         // 两级缓存都 MISS 后才执行回写,回写与否不改变本次返回值;真正保留陈旧
-        // Some 的是上方 AUTHORITATIVE 臂自己的 preserve 规则,本 PR 有意保留。
+        // Some 的是上方 AUTHORITATIVE 臂自己的 preserve 规则。
         // `Unavailable` 分类消费的 `get` 返回 `Ok(None)` 在新语义下依然可达。
         // 准确因果链见
         // `plain_get_caches_a_fallback_miss_while_the_authoritative_read_does_not`
@@ -1500,13 +1503,17 @@ mod tests {
     }
 
     /// The preserve-cached-secret rule belongs to the AUTHORITATIVE read
-    /// only. A plain `get` keeps its pre-PR cache-write semantics for every
-    /// other caller: an `Ok(None)` from a read it actually performed is
-    /// cached as "known absent" (the documented VALUE_CACHE contract), even
-    /// when the OS keyring is unreachable — otherwise the fallback path
-    /// silently stops caching misses, every later `get` re-touches the
-    /// backend (the prompt regression #175 exists to avoid) and the process
-    /// cache stops matching what plain-`get` callers observed.
+    /// only. A plain `get` writes back every Ok it observed — including
+    /// the verified miss this test exercises: where the base skipped the
+    /// write-back for an `Ok(None)` answered by the file fallback because
+    /// the OS-keyring probe failed, the head deliberately caches that
+    /// `Some(None)` (the preserve rule was narrowed to the bypass arm).
+    /// The point is world-consistency for prompt-regression #175: a miss
+    /// left uncached makes every later `get` re-touch the backend and lets
+    /// consecutive reads swing between "fresh backend value" and "stale
+    /// cache value", so the process cache must keep matching what
+    /// plain-`get` callers observed; only the authoritative (bypass) arm
+    /// preserves a usable cached secret against an ambiguous miss.
     ///
     /// Scope, stated honestly (review follow-up, round-8 correction): this
     /// pins the cache-WRITE rule against a state the TEST HOST cannot force
@@ -1563,7 +1570,8 @@ mod tests {
                 .cloned(),
             Some(None),
             "plain get must cache the Ok(None) it observed, even under an \
-             unreachable OS keyring (pre-PR semantics)"
+             unreachable OS keyring (the narrowed preserve rule covers the \
+             bypass arm only)"
         );
 
         // The authoritative arm keeps the preserve rule: its ambiguous miss
