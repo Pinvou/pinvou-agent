@@ -1466,6 +1466,18 @@ fn add<S: CredentialStore>(
     // on most keyrings, and the module's other rollback lanes gate on
     // "written" for exactly that reason.
     let credential_written = std::sync::atomic::AtomicBool::new(false);
+    // Scope honesty (round-10 review): this lane runs NO capture read, so
+    // the recovery hook's `Some(Ok(None))` snapshot assumes absence instead
+    // of verifying it. The stock-conversion branch repoints
+    // `rollback_reference` and can then overwrite a PRE-EXISTING secret at
+    // the repointed reference without capturing it — the same
+    // uncaptured-orphan residual the GUI's `CredentialRestore::Absent`
+    // discloses (app/commands/settings.rs; tracked in #992). Reachable only
+    // via hand-edited settings.json carrying first_run_synthesized +
+    // credential_ref on the synthesized stock row; the pre-change base was
+    // strictly worse (no in-lock rollback at all). On a failed commit the
+    // peer-guarded delete then removes the overwritten entry rather than
+    // restoring the uncaptured secret.
     // The upsert may reconcile the fresh id onto an existing record with the
     // same canonical identity (review P2); callers must print/activate the
     // id that actually persisted, captured from inside the transaction.
@@ -1614,6 +1626,18 @@ fn add<S: CredentialStore>(
             // writers.
             if stores_secret && credential_written.load(std::sync::atomic::Ordering::Acquire) {
                 let reference = rollback_reference.borrow().clone();
+                // `Some(Ok(None))` records verified absence, but no capture
+                // read ran on this lane — absence is assumed. Scope honesty:
+                // the same uncaptured-orphan residual the GUI's
+                // `CredentialRestore::Absent` carries (app/commands/
+                // settings.rs; tracked in #992) — the stock-conversion
+                // branch can overwrite a pre-existing secret at the
+                // repointed reference without capture (hand-edited
+                // settings.json with first_run_synthesized + credential_ref
+                // only), so a failed commit deletes the overwritten entry
+                // instead of restoring the uncaptured secret (base was
+                // strictly worse). See the snapshot comment at
+                // `credential_written` above.
                 rollback_keyring_write(
                     store,
                     &reference,
@@ -11308,8 +11332,13 @@ mod tests {
         fail_authoritative_from_set: std::sync::Mutex<Option<usize>>,
         /// One-shot variant (round-8 review P3): the FIRST authoritative read
         /// at or after the armed count fails, later reads succeed — stages a
-        /// CAPTURE-read failure whose subsequent guard read succeeds, so
-        /// `finish_rollback`'s `Some(Err(..))` arm is reachable in a test.
+        /// CAPTURE-read failure. The same PR's fail-closed capture makes
+        /// `finish_rollback`'s `Some(Err(..))` arm CALLER-UNREACHABLE (all
+        /// four call sites pass verified-Ok snapshots, and a failed capture
+        /// ?-aborts before any set), retained for contract honesty; this
+        /// fixture pins the refusal ordering
+        /// (`search_set_capture_read_failure_refuses_the_write_before_any_
+        /// keyring_effect`), not the arm.
         fail_next_authoritative_from_set: std::sync::Mutex<Option<usize>>,
         sets_done: std::sync::Mutex<usize>,
     }
@@ -11453,13 +11482,17 @@ mod tests {
 
         /// One-shot variant (round-8 review P3): the FIRST authoritative read
         /// at or after the Nth `set` fails and later reads succeed — stages a
-        /// CAPTURE-read failure whose subsequent guard read succeeds, so
-        /// `finish_rollback`'s `Some(Err(..))` arm (the surfaced capture
-        /// clause) is reachable. The persistent
-        /// `failing_guard_reads_after_set` gate cannot stage it: its open
-        /// gate fails the guard read too, and the guard clause takes
-        /// precedence in `rollback_keyring_write`. unix-gated like its
-        /// callers (the staging needs a read-only data dir).
+        /// CAPTURE-read failure. `finish_rollback`'s `Some(Err(..))` arm (the
+        /// surfaced capture clause) is currently CALLER-UNREACHABLE: the
+        /// fail-closed capture ?-aborts before any set and all four call
+        /// sites pass verified-Ok snapshots, so the arm is retained for
+        /// contract honesty and this fixture pins the refusal ordering
+        /// instead (`search_set_capture_read_failure_refuses_the_write_
+        /// before_any_keyring_effect`). The persistent
+        /// `failing_guard_reads_after_set` gate cannot stage a capture
+        /// failure: its open gate fails the guard read too, and the guard
+        /// clause takes precedence in `rollback_keyring_write`. unix-gated
+        /// like its callers (the staging needs a read-only data dir).
         #[cfg(unix)]
         fn failing_capture_read_after_set(after_sets: usize) -> Self {
             Self {
