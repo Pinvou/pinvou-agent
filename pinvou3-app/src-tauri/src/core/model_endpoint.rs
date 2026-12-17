@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::core::endpoint_discovery::read_json_body_bounded;
+use crate::core::endpoint_discovery::{BodyReadFail, read_json_body_bounded};
 
 /// 探测结果 TTL 缓存：同一 base_url 的本地服务类型在短时间内不会变化。
 /// Probes are issued in parallel via `tokio::join!` (all requests share a 3s
@@ -113,7 +113,7 @@ pub(crate) fn parse_entry_output_limit(item: &serde_json::Value) -> Option<u32> 
 /// 探测读取(round-3 审 minor)统一走
 /// [`crate::core::endpoint_discovery::read_json_body_bounded`] 的同一 chunk
 /// 循环,超限 body 解析失败按「探测未命中」折叠(与 json() 错误同路)。
-const PROBE_JSON_BODY_CAP_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const PROBE_JSON_BODY_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 /// 通用 OpenAI 兼容 `/models` 探测。探测地址与云端 probe / 连接测试同一口径
 /// （`models_probe_url`）：upstream 不带 `/v1` 也不补——glm `/paas/v4`、火山方舟
@@ -1828,8 +1828,17 @@ pub async fn post_anthropic_messages(
         conversation_key,
     );
     let resp = req.send().await.context("post anthropic messages")?;
-    let resp = error_for_status_with_body(resp, "anthropic messages status").await?;
-    let value: Value = resp.json().await.context("parse anthropic messages json")?;
+    let mut resp = error_for_status_with_body(resp, "anthropic messages status").await?;
+    let value: Value = read_json_body_bounded(&mut resp, PROBE_JSON_BODY_CAP_BYTES)
+        .await
+        .map_err(|fail| {
+            let detail = match fail {
+                BodyReadFail::MidStreamTimeout => "response timed out",
+                BodyReadFail::MidStream => "response stream interrupted",
+                BodyReadFail::Unusable => "response too large or invalid JSON",
+            };
+            anyhow::anyhow!("parse anthropic messages json: {detail}")
+        })?;
     let text =
         anthropic_messages_text(&value).context("no text block in anthropic messages response")?;
     Ok(AnthropicCompletion {

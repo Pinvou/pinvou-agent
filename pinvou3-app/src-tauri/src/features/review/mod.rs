@@ -775,10 +775,15 @@ async fn model_review(
     .send()
     .await
     .context("post chat/completions")?;
-    let resp =
+    let mut resp =
         crate::core::model_endpoint::error_for_status_with_body(resp, "chat/completions status")
             .await?;
-    let value: Value = resp.json().await.context("parse chat/completions json")?;
+    let value: Value = crate::core::endpoint_discovery::read_json_body_bounded(
+        &mut resp,
+        crate::core::model_endpoint::PROBE_JSON_BODY_CAP_BYTES,
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("parse chat/completions json (bounded)"))?;
     let choice = value
         .get("choices")
         .and_then(Value::as_array)

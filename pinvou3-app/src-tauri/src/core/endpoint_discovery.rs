@@ -486,6 +486,30 @@ pub(crate) async fn read_json_body_bounded(
     serde_json::from_slice(&buf).map_err(|_| BodyReadFail::Unusable)
 }
 
+/// Bounded text body read for one-shot probe responses (image capability,
+/// model review, Anthropic Messages). Rejects a body that exceeds `cap`
+/// instead of truncating it; timeout semantics match `read_json_body_bounded`.
+pub(crate) async fn read_text_body_bounded(
+    resp: &mut reqwest::Response,
+    cap: usize,
+) -> Result<String, BodyReadFail> {
+    let mut buf: Vec<u8> = Vec::new();
+    while buf.len() <= cap {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.len() > cap.saturating_sub(buf.len()) {
+                    return Err(BodyReadFail::Unusable);
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) if e.is_timeout() => return Err(BodyReadFail::MidStreamTimeout),
+            Err(_) => return Err(BodyReadFail::MidStream),
+        }
+    }
+    String::from_utf8(buf).map_err(|_| BodyReadFail::Unusable)
+}
+
 /// 阶梯的最终形态:成功给出端点自报条目(可为空)或按分类失败。
 enum Terminal {
     Listed(Vec<RawModel>, bool),

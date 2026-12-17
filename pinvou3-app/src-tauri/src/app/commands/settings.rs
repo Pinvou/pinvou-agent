@@ -1864,9 +1864,24 @@ pub async fn run_image_capability_probe(
             &key,
         );
         return match req.send().await {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let body = match crate::core::endpoint_discovery::read_text_body_bounded(
+                    &mut resp,
+                    IMAGE_CAPABILITY_BODY_CAP_BYTES,
+                )
+                .await
+                {
+                    Ok(body) => body,
+                    Err(_) => {
+                        return image_capability_result(
+                            "error",
+                            false,
+                            "探测响应过大或读取失败".to_string(),
+                            Some(status.as_u16()),
+                        );
+                    }
+                };
                 if status.is_success() {
                     // Anthropic 成功响应无 choices:content 是 text/image 块数组,
                     // 提取文本后走同一套回复分类;空回复 → 无法确认。
@@ -1904,14 +1919,32 @@ pub async fn run_image_capability_probe(
         "image-probe",
     );
     match req.send().await {
-        Ok(resp) => {
+        Ok(mut resp) => {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = match crate::core::endpoint_discovery::read_text_body_bounded(
+                &mut resp,
+                IMAGE_CAPABILITY_BODY_CAP_BYTES,
+            )
+            .await
+            {
+                Ok(body) => body,
+                Err(_) => {
+                    return image_capability_result(
+                        "error",
+                        false,
+                        "探测响应过大或读取失败".to_string(),
+                        Some(status.as_u16()),
+                    );
+                }
+            };
             classify_image_capability_http(status, &body)
         }
         Err(e) => image_capability_transport_error(&e),
     }
 }
+
+/// Bound for the one-shot image-capability probe response body.
+const IMAGE_CAPABILITY_BODY_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 /// 设置页「测试图片能力」按钮入口:仅由用户主动点击触发,无任何启动/定时自动测试。
 #[tauri::command]
