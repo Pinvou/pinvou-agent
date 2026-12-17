@@ -29,7 +29,14 @@ where
 /// `get_settings()` 能立刻拿到，不需要 reload bridge。
 #[tauri::command]
 pub async fn get_settings() -> Result<UserPrefs, String> {
-    Ok(refresh_safe_prefs(UserPrefs::load()))
+    // Round-51 review: the load + credential-state refresh below are
+    // blocking disk/keyring reads on the same cross-process settings family
+    // the write lanes guard — join them on a blocking worker instead of
+    // parking a runtime worker that also drives the engine session pumps.
+    join_blocking("get_settings", move || {
+        Ok(refresh_safe_prefs(UserPrefs::load()))
+    })
+    .await
 }
 
 /// Tri-mode safety: the global "ask on guardrail hit" default (new sessions
@@ -230,6 +237,10 @@ pub(super) fn apply_model_credential(
                         );
                     }
                     store.set(&reference, &key).map_err(|e| e.user_message())?;
+                    // Crash window (tracked in #992): a crash between this
+                    // capture/set and the prefs commit leaves the new secret
+                    // live under the deterministic reference — the
+                    // unconfirmed-write window.
                     // Round-36 review (zhuowp P2 / J P2): a VERIFIED prior
                     // absence is recovery-relevant too — a failed commit
                     // must DELETE the newly written entry, or the reported
@@ -508,18 +519,28 @@ pub async fn get_effective_model_config(
     store: State<'_, SessionStore>,
 ) -> Result<EffectiveModelConfig, String> {
     // 读 disk 最新 prefs，并按当前会话解析真正绑定的模型。
-    let mut bridge = pool.bridge.clone();
-    bridge.prefs = refresh_safe_prefs(UserPrefs::load());
-    let session_model_id = session_id
-        .as_deref()
-        .and_then(|id| store.session_model_id(id));
-    bridge.session_model = session_model_id
-        .as_deref()
-        .and_then(|id| bridge.prefs.model_by_id(id).cloned());
-    let env_api_key = std::env::var(MODEL_API_KEY_ENV_OVERRIDE)
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false);
-    Ok(build_effective_model_config(&bridge, env_api_key))
+    // Round-51 review: the prefs load + credential-state refresh inside the
+    // closure are blocking disk/keyring reads on the cross-process settings
+    // family — join them on a blocking worker (the save_model rationale).
+    // Only the in-memory snapshot stays on the caller side: State cannot
+    // enter the 'static closure.
+    let bridge = pool.bridge.clone();
+    let store = store.inner().clone();
+    join_blocking("get_effective_model_config", move || {
+        let mut bridge = bridge;
+        bridge.prefs = refresh_safe_prefs(UserPrefs::load());
+        let session_model_id = session_id
+            .as_deref()
+            .and_then(|id| store.session_model_id(id));
+        bridge.session_model = session_model_id
+            .as_deref()
+            .and_then(|id| bridge.prefs.model_by_id(id).cloned());
+        let env_api_key = std::env::var(MODEL_API_KEY_ENV_OVERRIDE)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        Ok(build_effective_model_config(&bridge, env_api_key))
+    })
+    .await
 }
 
 /// 「添加模型」方案:列出已保存模型 + 当前全局默认 id(前端高亮)。
@@ -558,19 +579,25 @@ pub struct ModelsView {
 
 #[tauri::command]
 pub async fn list_models() -> Result<ModelsView, String> {
-    let (prefs, read_degraded) = UserPrefs::load_with_read_provenance();
-    let prefs = refresh_safe_prefs(prefs);
-    Ok(ModelsView {
-        models: prefs
-            .advanced
-            .saved_models
-            .clone()
-            .into_iter()
-            .map(ModelListItem::from)
-            .collect(),
-        active_model_id: prefs.advanced.active_model_id.clone(),
-        fallback: read_degraded,
+    // Round-51 review: the load + credential-state refresh below are
+    // blocking disk/keyring reads on the cross-process settings family —
+    // join them on a blocking worker (the save_model rationale).
+    join_blocking("list_models", move || {
+        let (prefs, read_degraded) = UserPrefs::load_with_read_provenance();
+        let prefs = refresh_safe_prefs(prefs);
+        Ok(ModelsView {
+            models: prefs
+                .advanced
+                .saved_models
+                .clone()
+                .into_iter()
+                .map(ModelListItem::from)
+                .collect(),
+            active_model_id: prefs.advanced.active_model_id.clone(),
+            fallback: read_degraded,
+        })
     })
+    .await
 }
 
 /// 探测本地/内网 OpenAI 兼容端点的服务类型（Ollama / vLLM / LM Studio / 通用）。
@@ -647,19 +674,25 @@ pub async fn probe_local_server_kind(
 /// 按钮不可达；残留凭据（手改 settings.json 的双状态）如实回显。
 #[tauri::command]
 pub async fn reveal_model_api_key(id: String) -> Result<Option<String>, String> {
-    let prefs = refresh_safe_prefs(UserPrefs::load());
-    let model = prefs
-        .model_by_id(&id)
-        .ok_or_else(|| format!("model not found: {id}"))?;
-    if model.credential_state == CredentialState::EnvOverride {
-        return Ok(None);
-    }
-    let Some(reference) = &model.credential_ref else {
-        return Ok(None);
-    };
-    SystemCredentialStore::new()
-        .get(reference)
-        .map_err(|e| sanitize_command_error("reveal_model_api_key", e.user_message()))
+    // Round-51 review: the prefs load + the keyring get below are blocking
+    // disk/keyring reads on the cross-process settings family — join them on
+    // a blocking worker (the save_model rationale), unchanged error plumbing.
+    join_blocking("reveal_model_api_key", move || {
+        let prefs = refresh_safe_prefs(UserPrefs::load());
+        let model = prefs
+            .model_by_id(&id)
+            .ok_or_else(|| format!("model not found: {id}"))?;
+        if model.credential_state == CredentialState::EnvOverride {
+            return Ok(None);
+        }
+        let Some(reference) = &model.credential_ref else {
+            return Ok(None);
+        };
+        SystemCredentialStore::new()
+            .get(reference)
+            .map_err(|e| sanitize_command_error("reveal_model_api_key", e.user_message()))
+    })
+    .await
 }
 
 /// 增或改一条模型(按 id)。前端负责生成稳定 id。
