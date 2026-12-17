@@ -11,7 +11,56 @@ use crate::features::assistant::engine_pool::{EnginePool, stamp_steer_generation
 use deepseek_tui::session_manager::SavedSession;
 
 type RecoveryReceipt = deepseek_tui::core::events::RecoveryReceipt;
-type ChildRecoveryReceipts = std::collections::HashMap<String, RecoveryReceipt>;
+type ChildRecoveryKey = (String, Option<String>);
+const MAX_SETTLED_CHILD_AGENTS: usize = 1024;
+
+/// Waiting child recovery receipts keyed by (agent_id, operation_id) so two
+/// concurrent operations on the same child agent never overwrite each other.
+/// `settled_agents` is a bounded tombstone: a worker terminal settles every
+/// live operation of that agent and rejects a late-arriving waiting replay
+/// that would otherwise reinsert a bogus stopped notice.
+#[derive(Default)]
+struct ChildRecoveryReceipts {
+    pending: std::collections::HashMap<ChildRecoveryKey, RecoveryReceipt>,
+    settled_agents: std::collections::HashSet<String>,
+    settled_agent_order: std::collections::VecDeque<String>,
+}
+
+impl ChildRecoveryReceipts {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert_waiting(&mut self, receipt: RecoveryReceipt) -> bool {
+        let Some(agent_id) = receipt.agent_id.clone() else {
+            return true;
+        };
+        if self.settled_agents.contains(&agent_id) {
+            return false;
+        }
+        let key = (agent_id, receipt.operation_id.clone());
+        self.pending.insert(key, receipt);
+        true
+    }
+
+    fn remove_operation(&mut self, agent_id: &str, operation_id: Option<&str>) -> bool {
+        let key = (agent_id.to_string(), operation_id.map(str::to_string));
+        self.pending.remove(&key).is_some()
+    }
+
+    fn mark_agent_settled(&mut self, agent_id: &str) {
+        if self.settled_agents.insert(agent_id.to_string()) {
+            self.settled_agent_order.push_back(agent_id.to_string());
+            while self.settled_agents.len() > MAX_SETTLED_CHILD_AGENTS {
+                if let Some(oldest) = self.settled_agent_order.pop_front() {
+                    self.settled_agents.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
 
 struct ChildRecoveryObservations<F: FnMut(&RecoveryReceipt)> {
     pending: ChildRecoveryReceipts,
@@ -22,7 +71,7 @@ impl<F: FnMut(&RecoveryReceipt)> Drop for ChildRecoveryObservations<F> {
     fn drop(&mut self) {
         // Reclaim can abort the forwarder without closing the event stream
         // normally. End its waiting notices without claiming the workers exited.
-        for (_, mut receipt) in self.pending.drain() {
+        for (_, mut receipt) in self.pending.pending.drain() {
             receipt.state = "stopped".into();
             receipt.next_retry_at_ms = None;
             (self.publish_stopped)(&receipt);
@@ -34,32 +83,110 @@ fn finish_child_recovery(
     observations: &mut ChildRecoveryReceipts,
     agent_id: &str,
     status: deepseek_tui::tools::subagent::AgentWorkerStatus,
-) -> Option<RecoveryReceipt> {
+) -> Vec<RecoveryReceipt> {
     use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
     if !status.is_terminal() {
-        return None;
+        return Vec::new();
     }
-    let mut receipt = observations.remove(agent_id)?;
-    receipt.state = match status {
+    observations.mark_agent_settled(agent_id);
+    let keys: Vec<ChildRecoveryKey> = observations
+        .pending
+        .keys()
+        .filter(|key| key.0 == agent_id)
+        .cloned()
+        .collect();
+    let state = match status {
         Status::Completed => "recovered",
         Status::Cancelled => "cancelled",
         _ => "stopped",
+    };
+    let mut receipts = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(mut receipt) = observations.pending.remove(&key) {
+            receipt.state = state.into();
+            receipt.next_retry_at_ms = None;
+            receipts.push(receipt);
+        }
     }
-    .into();
-    receipt.next_retry_at_ms = None;
-    Some(receipt)
+    receipts
 }
 
+fn publish_model_recovery_event(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    receipt: &RecoveryReceipt,
+) {
+    let payload = json!({ "session_id": session_id, "error": "Rate limit exceeded: model recovery state changed", "model_recovery": receipt });
+    let _ = app.emit("chat:transient_error", payload.clone());
+    crate::features::remote_control::forward_app_event(app, "chat:transient_error", payload);
+}
+
+/// Drop-path publication: hand persistence to the blocking pool so the
+/// forwarder's synchronous teardown never holds `scheduled_mutation` or does
+/// file I/O on the runtime thread.
 fn publish_model_recovery(
     app: &tauri::AppHandle,
     store: &SessionStore,
     session_id: &str,
     receipt: &RecoveryReceipt,
 ) {
-    crate::features::assistant::timing::record_model_recovery(store, session_id, receipt);
-    let payload = json!({ "session_id": session_id, "error": "Rate limit exceeded: model recovery state changed", "model_recovery": receipt });
-    let _ = app.emit("chat:transient_error", payload.clone());
-    crate::features::remote_control::forward_app_event(app, "chat:transient_error", payload);
+    let store = store.clone();
+    let session_id_owned = session_id.to_string();
+    let receipt_persist = receipt.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::features::assistant::timing::record_model_recovery(
+            &store,
+            &session_id_owned,
+            &receipt_persist,
+        );
+    });
+    publish_model_recovery_event(app, session_id, receipt);
+}
+
+/// Event-loop publication: await the blocking persistence handoff so event
+/// order (waiting -> terminal) stays serialized without blocking the runtime
+/// worker on the global `scheduled_mutation` lock.
+async fn publish_model_recovery_async(
+    app: &tauri::AppHandle,
+    store: &SessionStore,
+    session_id: &str,
+    receipt: &RecoveryReceipt,
+) {
+    let store = store.clone();
+    let session_id_owned = session_id.to_string();
+    let receipt_persist = receipt.clone();
+    if let Err(error) = tauri::async_runtime::spawn_blocking(move || {
+        crate::features::assistant::timing::record_model_recovery(
+            &store,
+            &session_id_owned,
+            &receipt_persist,
+        );
+    })
+    .await
+    {
+        log::warn!("[pinvou3][chat] model recovery persistence task failed: {error}");
+    }
+    publish_model_recovery_event(app, session_id, receipt);
+}
+
+async fn record_agent_recovery_terminal_async(
+    store: SessionStore,
+    session_id: String,
+    agent_id: String,
+    status: &'static str,
+) {
+    if let Err(error) = tauri::async_runtime::spawn_blocking(move || {
+        crate::features::assistant::timing::record_agent_recovery_terminal(
+            &store,
+            &session_id,
+            &agent_id,
+            status,
+        );
+    })
+    .await
+    {
+        log::warn!("[pinvou3][chat] child recovery terminal persistence task failed: {error}");
+    }
 }
 
 /// Own persistence and notification on the blocking worker, rather than on
@@ -1240,20 +1367,24 @@ pub(crate) fn spawn_event_forwarder(
                     activity,
                     ..
                 } if owner_session_id == session_id => {
-                    if let Some(receipt) = finish_child_recovery(
+                    let receipts = finish_child_recovery(
                         &mut child_recovery_observations.pending,
                         &id,
                         activity.worker_status,
-                    ) {
-                        publish_model_recovery(&app, &store, &session_id, &receipt);
-                        crate::features::assistant::timing::record_agent_recovery_terminal(
-                            &store,
-                            &session_id,
-                            &id,
+                    );
+                    if !receipts.is_empty() {
+                        for receipt in &receipts {
+                            publish_model_recovery_async(&app, &store, &session_id, receipt).await;
+                        }
+                        record_agent_recovery_terminal_async(
+                            store.clone(),
+                            session_id.clone(),
+                            id.clone(),
                             deepseek_tui::tools::subagent::agent_worker_status_name(
                                 activity.worker_status,
                             ),
-                        );
+                        )
+                        .await;
                     }
                     let payload = json!({
                         "session_id": session_id,
@@ -1294,18 +1425,24 @@ pub(crate) fn spawn_event_forwarder(
                         _ => None,
                     };
                     if let Some(status) = terminal_status {
-                        if let Some(receipt) = finish_child_recovery(
+                        let agent_id = message.agent_id().to_string();
+                        let receipts = finish_child_recovery(
                             &mut child_recovery_observations.pending,
-                            message.agent_id(),
+                            &agent_id,
                             status,
-                        ) {
-                            publish_model_recovery(&app, &store, &session_id, &receipt);
-                            crate::features::assistant::timing::record_agent_recovery_terminal(
-                                &store,
-                                &session_id,
-                                message.agent_id(),
+                        );
+                        if !receipts.is_empty() {
+                            for receipt in &receipts {
+                                publish_model_recovery_async(&app, &store, &session_id, receipt)
+                                    .await;
+                            }
+                            record_agent_recovery_terminal_async(
+                                store.clone(),
+                                session_id.clone(),
+                                agent_id,
                                 deepseek_tui::tools::subagent::agent_worker_status_name(status),
-                            );
+                            )
+                            .await;
                         }
                     }
                     match message {
@@ -2173,27 +2310,34 @@ pub(crate) fn spawn_event_forwarder(
                     );
                 }
                 Event::ModelRecovery { receipt } => {
-                    if receipt
-                        .turn_id
-                        .as_deref()
-                        .is_some_and(|turn_id| current_turn_id.as_deref() != Some(turn_id))
+                    // Child receipts use their own `agent:<id>` timing group and
+                    // may carry an origin turn_id; the foreground turn filter
+                    // must not drop them.
+                    if receipt.agent_id.is_none()
+                        && receipt
+                            .turn_id
+                            .as_deref()
+                            .is_some_and(|turn_id| current_turn_id.as_deref() != Some(turn_id))
                     {
                         continue;
                     }
                     if let Some(agent_id) = &receipt.agent_id {
                         if receipt.state == "waiting" {
+                            if !child_recovery_observations
+                                .pending
+                                .insert_waiting(receipt.clone())
+                            {
+                                // A worker terminal already settled this agent;
+                                // a late waiting replay must not resurrect it.
+                                continue;
+                            }
+                        } else {
                             child_recovery_observations
                                 .pending
-                                .insert(agent_id.clone(), receipt.clone());
-                        } else if child_recovery_observations
-                            .pending
-                            .get(agent_id)
-                            .is_some_and(|pending| pending.operation_id == receipt.operation_id)
-                        {
-                            child_recovery_observations.pending.remove(agent_id);
+                                .remove_operation(agent_id, receipt.operation_id.as_deref());
                         }
                     }
-                    publish_model_recovery(&app, &store, &session_id, &receipt);
+                    publish_model_recovery_async(&app, &store, &session_id, &receipt).await;
                 }
                 Event::Status { message } => {
                     log::debug!(
@@ -2321,28 +2465,67 @@ mod tests {
             next_retry_at_ms: Some(1900000000000),
             state: "waiting".into(),
         };
-        observations.insert("child-a".into(), receipt.clone());
+        assert!(observations.insert_waiting(receipt.clone()));
         let mut second = receipt;
         second.agent_id = Some("child-b".into());
-        observations.insert("child-b".into(), second);
-        assert!(
-            super::finish_child_recovery(&mut observations, "child-a", Status::Running).is_none()
-        );
+        assert!(observations.insert_waiting(second));
+        assert!(super::finish_child_recovery(&mut observations, "child-a", Status::Running)
+            .is_empty());
         let terminal =
-            super::finish_child_recovery(&mut observations, "child-a", Status::Cancelled).unwrap();
+            super::finish_child_recovery(&mut observations, "child-a", Status::Cancelled);
+        assert_eq!(terminal.len(), 1);
+        let terminal = &terminal[0];
         assert_eq!(terminal.state, "cancelled");
         assert_eq!(terminal.operation_id.as_deref(), Some("operation-a"));
         assert_eq!(terminal.attempt, 2);
         assert!(terminal.next_retry_at_ms.is_none());
-        assert!(observations.contains_key("child-b"));
-        assert!(
-            super::finish_child_recovery(&mut observations, "child-a", Status::Completed).is_none()
-        );
-        let stopped = super::finish_child_recovery(&mut observations, "child-b", Status::Failed)
-            .expect("failed child must close its live recovery observation");
-        assert_eq!(stopped.state, "stopped");
-        assert!(stopped.next_retry_at_ms.is_none());
-        assert!(observations.is_empty());
+        assert_eq!(observations.pending.len(), 1);
+        assert!(observations
+            .pending
+            .contains_key(&("child-b".to_string(), Some("operation-a".to_string()))));
+        assert!(super::finish_child_recovery(&mut observations, "child-a", Status::Completed)
+            .is_empty());
+        let stopped = super::finish_child_recovery(&mut observations, "child-b", Status::Failed);
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].state, "stopped");
+        assert!(stopped[0].next_retry_at_ms.is_none());
+        assert!(observations.pending.is_empty());
+    }
+
+    #[test]
+    fn concurrent_child_recovery_operations_same_agent_are_all_settled() {
+        use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
+        let mut observations = super::ChildRecoveryReceipts::new();
+        let base = super::RecoveryReceipt {
+            agent_id: Some("child-a".into()),
+            operation_id: Some("operation-1".into()),
+            turn_id: None,
+            attempt: 1,
+            max_attempts: 20,
+            next_retry_at_ms: Some(1900000000000),
+            state: "waiting".into(),
+        };
+        let mut second = base.clone();
+        second.operation_id = Some("operation-2".into());
+        second.attempt = 2;
+        assert!(observations.insert_waiting(base.clone()));
+        assert!(observations.insert_waiting(second.clone()));
+        assert_eq!(observations.pending.len(), 2, "same agent must not overwrite concurrent operations");
+        // A non-waiting event for one operation removes only that operation.
+        assert!(observations.remove_operation("child-a", Some("operation-1")));
+        assert_eq!(observations.pending.len(), 1);
+        assert!(observations
+            .pending
+            .contains_key(&("child-a".to_string(), Some("operation-2".to_string()))));
+        // Terminal drains every remaining operation for the agent.
+        let settled = super::finish_child_recovery(&mut observations, "child-a", Status::Cancelled);
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].operation_id.as_deref(), Some("operation-2"));
+        assert_eq!(settled[0].state, "cancelled");
+        assert!(observations.pending.is_empty());
+        // A late waiting replay after the terminal is tombstoned, not reinserted.
+        assert!(!observations.insert_waiting(base));
+        assert!(observations.pending.is_empty());
     }
 
     #[tokio::test]
@@ -2370,17 +2553,16 @@ mod tests {
             let mut completed = waiting.clone();
             completed.agent_id = Some("completed-child".into());
             completed.operation_id = Some("completed-operation".into());
-            observations.pending.insert("waiting-child".into(), waiting);
-            observations
-                .pending
-                .insert("completed-child".into(), completed);
-            assert!(
+            assert!(observations.pending.insert_waiting(waiting));
+            assert!(observations.pending.insert_waiting(completed));
+            assert_eq!(
                 super::finish_child_recovery(
                     &mut observations.pending,
                     "completed-child",
                     Status::Completed,
                 )
-                .is_some()
+                .len(),
+                1
             );
             let _ = ready_tx.send(());
             std::future::pending::<()>().await;
