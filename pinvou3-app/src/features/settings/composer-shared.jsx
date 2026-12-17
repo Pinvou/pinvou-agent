@@ -173,10 +173,9 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             // rejections without a usable message keep the localized
             // generic floor (stringifying the object would render
             // '[object Object]'/'undefined' garbage the old floor avoided).
-            const raw = error && error.message
-              ? String(error.message)
-              : String(typeof error === 'string' ? error : '');
-            setEffortSaveError(raw.trim() ? raw : t.saveModelFailed);
+            const message = error && typeof error === 'object' ? error.message : error;
+            const raw = typeof message === 'string' ? message.trim() : '';
+            setEffortSaveError(raw || t.saveModelFailed);
           });
       }
       if (!savedModels.length) return null;

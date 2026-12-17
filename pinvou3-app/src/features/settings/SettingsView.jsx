@@ -70,6 +70,18 @@ import {
 // savedKeys 守卫。所有创建入口共用这一册:doSave(表单保存)、本地候选行
 // (handleLocalModelAdd)、端点单行(handleEndpointModelPick)、批量确认
 // (confirmAddAllEndpointModels);查册的入口彼此互斥,弹窗重开不丢。
+// Normalize a save rejection to a user-displayable string. Tauri returns
+// Result<(), String> (a plain string), web bridge can reject with objects or
+// null; require a non-empty string or string `.message` and fall back to the
+// localized generic reason — never render "[object Object]", "null", or "".
+const normalizeSaveError = (error, fallback = '') => {
+  const raw = typeof error === 'string'
+    ? error
+    : (error && typeof error.message === 'string' ? error.message : '');
+  const trimmed = raw.trim();
+  return trimmed || fallback;
+};
+
 const inFlightModelCreates = new Set();
 
 // Round-36 review (zhuowp P2, round four): the failed-read freeze keeps the
@@ -885,7 +897,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         noControlThinking: localNoControlThinking,
         reasoningEffortDisplay,
       } = useModelReasoningTierState({
-        model: { preset, model, vendor, base_url: baseUrl, provider_kind: providerKind },
+        model: { preset, model, vendor, base_url: baseUrl, provider_kind: providerKind, endpoint_mode: endpointMode },
         storedEffort: reasoningEffort,
         baseUrl,
         apiKey,
@@ -951,7 +963,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // a recognized vendor before the preset, so a stale cloud stamp would
         // steer the prefill on vendor-less groups (openai_compatible /
         // openai_responses custom).
-        setReasoningEffort(reasoningEffortForModelSwitch({ preset: p, model: nextModel, vendor: group.vendor || '', base_url: nextBaseUrl }));
+        setReasoningEffort(reasoningEffortForModelSwitch({ preset: p, model: nextModel, vendor: group.vendor || '', base_url: nextBaseUrl, endpoint_mode: group.endpointMode || '' }));
         setApiKey('');
         setKeyAction(initial.__new ? 'replace' : 'keep_existing');
         // 显式换模型/入口：免鉴权声明按记录重置。声明保存在模型条目上，手动
@@ -1224,7 +1236,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(1) });
         } catch (e) {
           // 失败:picker 保持打开供重试,提示以 addNotice 就地透传(复审 M4)。
-          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(String(e && e.message ? e.message : e)) });
+          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(normalizeSaveError(e, settingsCopy.saveModelUnknownError)) });
         }
         finally {
           releaseInFlightKeys(pickKeys);
@@ -1457,7 +1469,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // not throw inside the formatting and lose both the refusal
             // reasons and the landed count.
             const failures = reloadFailure == null ? rowFailures : [...rowFailures, reloadFailure];
-            const reason = [...new Set(failures.map((e) => String(e && e.message ? e.message : e)))].join(' · ');
+            const reason = [...new Set(failures.map((e) => normalizeSaveError(e, settingsCopy.saveModelUnknownError)))].join(' · ');
             setEndpointAddResult({
               ok: false,
               text: settingsCopy.addedCountPartial(added, reason),
@@ -1478,7 +1490,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               ok: false,
               text: settingsCopy.addedCountReloadFailed(
                 added,
-                String(reloadFailure && reloadFailure.message ? reloadFailure.message : reloadFailure),
+                normalizeSaveError(reloadFailure, settingsCopy.saveModelUnknownError),
               ),
             });
             setEndpointPickerOpen(false);
@@ -1495,7 +1507,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
           // 中途失败:已落库的前缀行保留,picker 保持打开并就地透传失败原因
           // (表单状态行在遮罩下方不可见,复审 M4)。
-          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(String(e && e.message ? e.message : e)) });
+          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(normalizeSaveError(e, settingsCopy.saveModelUnknownError)) });
         }
         finally {
           for (const booking of batchBookings) releaseInFlightKeys(booking.keys);
@@ -1562,7 +1574,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           const result = await bridge.models.testImageInputCapability(model.trim(), baseUrl.trim(), testKey, initial.__new ? null : initial.id, !isLocalPreset && !isCodingPlan && noAuth);
           setImageTestResult(normalizeImageCapabilityTestResult(result));
         } catch (e) {
-          setImageTestResult({ status: 'error', verified: false, summary: String(e && e.message ? e.message : e), httpStatus: null });
+          setImageTestResult({ status: 'error', verified: false, summary: normalizeSaveError(e, settingsCopy.saveModelUnknownError), httpStatus: null });
         }
         finally { setImageTesting(false); }
       }
@@ -1698,7 +1710,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           if (formEpoch === modelFormEpoch) onCancel();
         } catch (e) {
           // 保存失败(连接/写盘错误):保持弹窗并给行内提示,不丢弃表单输入。
-          setSaveError(String(e && e.message ? e.message : e));
+          setSaveError(normalizeSaveError(e, settingsCopy.saveModelUnknownError));
         } finally {
           releaseInFlightKeys(formKeys);
           setSavingModel(false);
@@ -1742,7 +1754,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
         } catch (e) {
           setVisionProbeError(settingsCopy.visionModelProbeError(
-            String(e && e.message ? e.message : e)));
+            normalizeSaveError(e, settingsCopy.saveModelUnknownError)));
         } finally {
           setVisionProbingKey(null);
         }
@@ -1838,7 +1850,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // message goes to THIS picker view: saveError renders only in the
           // form body, which the initial.__new && pickerOpen early return
           // never reaches — writing it there would hide the failure.
-          setLocalAddError(String(error && error.message ? error.message : error));
+          setLocalAddError(normalizeSaveError(error, settingsCopy.saveModelUnknownError));
         } finally {
           localAddInFlightRef.current = false;
           releaseInFlightKeys(rowKeys);
@@ -1889,6 +1901,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // vendor 的档位（DeepSeek 草稿会保留 cloud High 而不是本地 Low），
         // 表单后续的路由解析也会带着不可信的旧 vendor。
         setVendor('');
+        setProviderKey('');
+        setProviderKind('');
+        setEndpointMode('');
         setBaseUrl(defs.baseUrl);
         setName(settingsCopy.localModelName(''));
         setContextWindow('');
@@ -1918,7 +1933,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // explicit reasoning_effort=high, bypassing the bridge's "vllm→low"
         // default constraint. Same switch semantics as applyCatalogItem /
         // chooseModel.
-        setReasoningEffort(reasoningEffortForModelSwitch({ preset: 'local_vllm', model: '', vendor: '', base_url: defs.baseUrl }));
+        setReasoningEffort(reasoningEffortForModelSwitch({ preset: 'local_vllm', model: '', vendor: '', base_url: defs.baseUrl, endpoint_mode: '' }));
       }
       const catalogSectionTitleClass = `px-1 mb-2 text-[12px] leading-4 font-semibold text-[#8A8A8E] dark:text-[#8E8E93]`;
       const catalogGroupClass = `overflow-hidden rounded-[16px] bg-[#F2F2F7] dark:bg-[#2C2C2E]`;
@@ -1953,7 +1968,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
           // 同一 provider 内换模型时重置思考深度到新模型的默认档位：K2.6 选 off 后切 K3
           // 会残留不在 K3 档位表内的 off，界面无高亮且保存仍写旧值；与 applyCatalogItem 一致。
-          setReasoningEffort(reasoningEffortForModelSwitch({ preset, model: nextModel, vendor, base_url: baseUrl }));
+          setReasoningEffort(reasoningEffortForModelSwitch({ preset, model: nextModel, vendor, base_url: baseUrl, endpoint_mode: endpointMode }));
           // Explicit model switches also reset the manual context window and the output cap so neither leaks across models (same reset discipline as applyCatalogItem).
           setContextWindow('');
           setMaxOutput('');

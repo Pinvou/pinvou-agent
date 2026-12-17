@@ -13,30 +13,31 @@ const os = require('os');
 const path = require('path');
 const assert = require('assert');
 const { startUiTestServer } = require('./ui_test_server');
+const readUtf8Lf = (...args) => fs.readFileSync(...args).replace(/\r\n/g, '\n');
 
-const settingsViewSource = fs.readFileSync(
+const settingsViewSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'SettingsView.jsx'),
   'utf8',
 );
 // Rust-side save_model rollback lives in the Tauri command, not in the JSX —
 // pins asserting CredentialRestore arms must target this source.
-const tauriSaveCommandSource = fs.readFileSync(
+const tauriSaveCommandSource = readUtf8Lf(
   path.join(__dirname, '..', 'src-tauri', 'src', 'app', 'commands', 'settings.rs'),
   'utf8',
 );
-const localServerTiersSource = fs.readFileSync(
+const localServerTiersSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'local-server-tiers.jsx'),
   'utf8',
 );
-const endpointPickerSource = fs.readFileSync(
+const endpointPickerSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker.jsx'),
   'utf8',
 );
-const appMainSource = fs.readFileSync(
+const appMainSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'app', 'main.jsx'),
   'utf8',
 );
-const settingsI18nSources = ['zh', 'en', 'ja'].map((lang) => fs.readFileSync(
+const settingsI18nSources = ['zh', 'en', 'ja'].map((lang) => readUtf8Lf(
   path.join(__dirname, '..', 'src', 'shared', 'i18n', `${lang}.js`),
   'utf8',
 ));
@@ -45,8 +46,8 @@ const settingsI18nSources = ['zh', 'en', 'ja'].map((lang) => fs.readFileSync(
 // absent and the native stale-editor guard never fires. Both bridges
 // (tauri/web) must send editIntent under the same shape.
 const saveModelBridgeSources = [
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8'),
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'), 'utf8'),
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8'),
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'), 'utf8'),
 ];
 for (const source of saveModelBridgeSources) {
   assert.match(
@@ -76,7 +77,7 @@ for (const source of saveModelBridgeSources) {
 // call as an Add (an occupied identity is now a refusal; a stale edit
 // whose selected id vanished must receive the removed-record refusal so the
 // editor stays open).
-const composerSharedSource = fs.readFileSync(
+const composerSharedSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'composer-shared.jsx'),
   'utf8',
 );
@@ -512,6 +513,21 @@ assert.match(
   /setVendor\(''\);/,
   'the manual-local switch must clear the captured cloud vendor — a stale vendor steers the reasoning-tier prefill and route resolution on vendor-less/local groups (38df096e8; same discipline the applyCatalogItem pin above guards)',
 );
+assert.match(
+  manualLocalHandlerSource,
+  /setProviderKey\(''\);[\s\S]*setProviderKind\(''\);[\s\S]*setEndpointMode\(''\);/,
+  'the manual-local switch must also clear cloud provider key/kind/endpoint mode so the persisted local record carries no stale cloud metadata',
+);
+assert.match(
+  manualLocalHandlerSource,
+  /reasoningEffortForModelSwitch\(\{ preset: 'local_vllm', model: '', vendor: '', base_url: defs\.baseUrl, endpoint_mode: '' \}\)/,
+  'the manual-local reasoning reset must pass the empty vendor explicitly, not reuse the stale closure value',
+);
+assert.match(
+  composerSharedSource,
+  /typeof message === 'string' \? message\.trim\(\) : ''/,
+  'the composer effort editor must fall back to localized copy for non-string rejection payloads instead of rendering [object Object]',
+);
 // round-3 审 minor(获取失败提示的 resolve 时刻守卫):handleFetchModels 的
 // catch 与 try 同一 URL 守卫——URL A 的探测失败不许在 URL B 下渲染。
 const fetchHandlerSource = settingsViewSource.slice(
@@ -839,12 +855,12 @@ assert.match(
 // it (real deletion refresh keeps the deleted model re-addable) and failure
 // retains it while clearing the displayed list.
 assert.match(
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
   /the accepted read's own START\s*\/\/ seq is the save pipeline's post-upsert evidence fence[\s\S]{0,500}return \{ accepted: true, models: state\.savedModels, requestedSeq: seq \};/,
   "the save pipeline's post-upsert read must carry its own start seq into the ordinary accepted verdict (round-36 review J P2 round seven: booking the settlement-time global counter could name a newer in-flight read and reject true deletion evidence; the chain's own read is the write fence)",
 );
 assert.match(
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
   /state\.savedModels = \(v && v\.models\) \|\| \[\];\s*state\.lastConfirmedModels = \[\.\.\.\(\(v && v\.models\) \|\| \[\]\)\];[\s\S]{0,1500}state\.savedModels = \[\]; state\.activeModelId = null;\s*state\.modelsListLoadFailed = true;/,
   'the shared loadModels must retain lastConfirmedModels across a failed read and replace it on the next successful read (review P2 pre-mount boundary; ⑦.9e)',
 );
@@ -944,7 +960,7 @@ assert.match(
   'the active pointer carries forward to the converted stock id only when the stock row was active (round-36 review zhuowp P2 round four)',
 );
 assert.match(
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
   /function readModelsReadGeneration\(\) \{\s*\n\s*return modelsLoadSeq\.value;\s*\n\s*\}/,
   'the shared helpers must expose the read START boundary counter (round-36 review zhuowp P2-3: evidence seq is the accepted read own start number, so the live counter at ack time is the stale-start fence)',
   'the floor gate must refuse when the evidence seq did not advance AND split the grant branch: bookings ABSENT from the post-write closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation (round-36 review zhuowp P2-2, round two)',
@@ -1065,12 +1081,12 @@ assert.match(
 // the delete publishing inside the tail — still stranded the reservation).
 const verdictArmPin = src => /if \(options && options\.deferRefresh\) return \{ refresh: 'deferred' \};[\s\S]{0,4400}const evidenceBeforeTail = readLastSuccessfulModelsEvidence\(\);\s*const tail = await loadModels\(\);\s*const superseded = !tail \|\| !tail\.accepted;\s*const listFailed = !superseded && tail\.failed === true;[\s\S]{0,700}if \(superseded\) \{[\s\S]{0,600}const live = readLastSuccessfulModelsEvidence\(\);\s*if \(live\.seq > tail\.requestedSeq\) \{\s*return \{ refresh: 'ok', models: live\.models, requestedSeq: live\.seq \};\s*\}\s*return \{ refresh: 'superseded', requestedSeq: tail\.requestedSeq \};\s*\}[\s\S]{0,400}const evidenceAfter = readLastSuccessfulModelsEvidence\(\);\s*if \(evidenceAfter\.seq > evidenceBeforeTail\.seq\) \{[\s\S]{0,400}return \{ refresh: 'ok', models: evidenceAfter\.models, requestedSeq: evidenceAfter\.seq \};\s*\}\s*return listFailed\s*\n\s*\? \{ refresh: 'failed', requestedSeq: tail\.requestedSeq \}\s*\n\s*: \{ refresh: 'ok', models: tail\.models, requestedSeq: tail\.requestedSeq \};/.test(src);
 assert.equal(
-  verdictArmPin(fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8')),
+  verdictArmPin(readUtf8Lf(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8')),
   true,
   'the tauri saveModel must return the generation-gated chain-end verdict — deferred / ok (tail.models, the accepted post-upsert response) / failed (book without evidence) / superseded-with-live-generation-classification (a newer pending loadModels discarded our read; the classification reads the shared closure CURRENT accepted state at chain completion — live.seq > requestedSeq means a confirmed post-upsert publication whose absence upgrades the verdict to ok per the r11/r12 review schedules; a failed or older publication stays superseded present-only, and the verdict carries its own accepted request seq for the r13 generation-release retirement)',
 );
 assert.equal(
-  verdictArmPin(fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'), 'utf8')),
+  verdictArmPin(readUtf8Lf(path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'), 'utf8')),
   true,
   'the web saveModel must return the same four-arm chain-end verdict contract as the tauri lane',
 );
@@ -1085,7 +1101,7 @@ assert.equal(
 // intermediate url while persistence landed at the bare identity — the
 // fold must loop to the suffix-free form, same as the Rust arm.
 assert.match(
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
   /const COMPLETIONS_SUFFIX = '\/chat\/completions';[\s\S]{0,120}while \(asciiLowercaseText\(text\.slice\(-COMPLETIONS_SUFFIX\.length\)\) === COMPLETIONS_SUFFIX\) \{\s*text = text\.slice\(0, -COMPLETIONS_SUFFIX\.length\);[\s\S]{0,520}?while \(tailEnd > 0 && text\.charAt\(tailEnd - 1\) === '\/'\) tailEnd -= 1;\s*text = text\.slice\(0, tailEnd\);\s*\}/,
   'normalizeBaseUrlKey must fold the /chat/completions suffix IDEMPOTENTLY like the Rust persistence arm (strip_chat_completions_suffix loops to the suffix-free form — a single strip judged an intermediate url on a triple-suffix edit, r9 review P2), ASCII-only like the Rust probe and with a linear tail-slash scan',
 );
@@ -1094,14 +1110,14 @@ assert.match(
 // source-distance window: comment growth between the blocks must not reject
 // a behaviorally correct helper.
 assert.match(
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
   /const minimaxLegacyOrigin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,1700}const codingPlanProbe = asciiLowercaseText\(text\);[\s\S]{0,700}?const schemeEnd = text\.indexOf\(':\/\/'\);[\s\S]{0,600}const hostStart = authority\.lastIndexOf\('@'\) \+ 1;/,
   'normalizeBaseUrlKey must fold the MiniMax legacy origin swap, then preserve userinfo/path case while folding scheme/host and default ports',
 );
 // The minimax swap (review P2) must sit AFTER the suffix loop and
 // BEFORE the return: positioned by index, immune to comment size.
 {
-  const pickerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
+  const pickerSource = readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
   const suffixArm = pickerSource.indexOf("while (asciiLowercaseText(text.slice(-COMPLETIONS_SUFFIX.length)) === COMPLETIONS_SUFFIX) {");
   const reStrip = pickerSource.indexOf("while (tailEnd > 0 && text.charAt(tailEnd - 1) === '/') tailEnd -= 1;", suffixArm);
   const minimax = pickerSource.indexOf("const minimaxLegacyOrigin = 'https://api.minimax.chat';");
@@ -1120,7 +1136,7 @@ assert.match(
 // Pinned as ordered standalone shapes (arm after the preset folds), immune
 // to comment growth.
 {
-  const pickerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
+  const pickerSource = readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
   const armShape = /if \(preset === 'openai'\s*\n\s*&& isOpenaiResponsesWireModelId\(modelId\)\s*\n\s*&& isOfficialOpenaiBaseUrl\(baseUrl\)\) \{\s*\n\s*return 'openai_responses';\s*\n\s*\}/;
   assert.match(
     pickerSource,
@@ -1146,7 +1162,7 @@ assert.match(
 // record shape on the empty Chat key instead of splitting a
 // vendor-stamped openai_compatible record from a Deepseek-preset record.
 {
-  const pickerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
+  const pickerSource = readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
   const fnAt = pickerSource.indexOf('export function savedModelEffectiveRoute(');
   const override = pickerSource.indexOf("if (isOfficialDeepSeekBaseUrl(record.base_url)) return '';", fnAt);
   const explicitArm = pickerSource.indexOf("if (rustTrimText(record.endpoint_mode || '')) {", fnAt);
@@ -1493,7 +1509,7 @@ for (const settingsI18nSource of settingsI18nSources) {
 // 「获取模型列表」按钮仅 codex/kimi 且 base URL 非空时渲染,onClick 直挂
 // handleFetchEndpointModels;claude 的模型槽位编辑器走官方,范围外,整个文件
 // 不得出现第二个按钮分支(testid 恒出现一次)。
-const providerFormModalSource = fs.readFileSync(
+const providerFormModalSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'ProviderFormModal.jsx'),
   'utf8',
 );

@@ -2091,6 +2091,52 @@ test('isOfficialKimiRouteBaseUrl stays mechanically equal to the Rust gate arms 
   );
 });
 
+// Round-11 review: MiniMax bare official hosts ride the same first-party M3
+// route as /v1, and the tier UI mirrors the foundation/engine arms; the M3
+// alias set matches canonical_minimax_model_id.
+test('MiniMax bare hosts and M3 aliases expose the M3 tiers (round-11 review)', () => {
+  for (const url of ['https://api.minimax.io', 'https://api.minimaxi.com', 'https://api.minimax.io/v1']) {
+    assert.deepEqual(
+      [...(reasoningEffortTiersForModel({ preset: 'minimax', vendor: 'minimax', model: 'MiniMax-M3', base_url: url }) || [])],
+      ['off', 'high'],
+      `bare/v1 host ${url} exposes the M3 tiers`,
+    );
+    assert.deepEqual(
+      [...(reasoningEffortTiersForModel({ preset: 'minimax', vendor: 'minimax', model: 'minimax-m-3', base_url: url }) || [])],
+      ['off', 'high'],
+      `canonical M3 alias works on ${url}`,
+    );
+  }
+  for (const url of ['https://api.minimax.io:443', 'http://api.minimax.io', 'https://api.minimax.io/v2']) {
+    assert.strictEqual(
+      reasoningEffortTiersForModel({ preset: 'minimax', vendor: 'minimax', model: 'MiniMax-M3', base_url: url }),
+      null,
+      `neighbor ${url} stays fail-closed`,
+    );
+  }
+});
+
+// Round-11 review: explicit endpoint_mode wins before the Responses gates,
+// matching bridge::uses_responses_wire/provider.
+test('explicit endpoint_mode chat suppresses the openai_responses tier table (round-11 review)', () => {
+  const tiers = (model) => reasoningEffortTiersForModel(model);
+  assert.deepEqual(
+    [...(tiers({ preset: 'openai_responses', vendor: 'claude', model: 'claude-sonnet-5', base_url: 'https://relay.example/v1', endpoint_mode: 'chat' }) || [])],
+    [...(tiers({ preset: 'openai', vendor: 'claude', model: 'claude-sonnet-5', base_url: 'https://relay.example/v1' }) || [])],
+    'explicit chat mode must match the vendor Anthropic table, not Responses',
+  );
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'openai_responses', vendor: 'claude', model: 'x', base_url: 'https://relay.example/v1', endpoint_mode: 'chat' }),
+    'anthropic',
+    'explicit chat mode falls through to vendor resolution',
+  );
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'openai_responses', vendor: '', model: 'x', base_url: 'https://relay.example/v1' }),
+    'openai_responses',
+    'no explicit mode keeps the Responses group',
+  );
+});
+
 // The summary prints AFTER the last test (review round-5: it used to run
 // before the final pin, undercounting the total).
 console.log(`\nmodel_catalog_grouping: ${pass} passed, ${fail} failed`);
