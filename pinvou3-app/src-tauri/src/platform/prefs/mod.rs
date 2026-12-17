@@ -76,10 +76,15 @@ pub enum SettingsRefusal {
     /// A record with the same canonical identity already exists.
     DuplicateModelIdentity,
     /// The previous credential could not be read from the keyring, so the
-    /// replacement was refused before any keyring effect.
+    /// save was refused before any keyring effect. Both credential actions
+    /// classify their capture identically (round-1014 review): keep-existing
+    /// and replace fail closed on the same unreadable capture, so the
+    /// localized copy must not depend on which action the caller chose.
     CredentialReadFailed,
     /// The OS keyring is unreachable, so the previous credential could not
-    /// be verified and the replacement was refused.
+    /// be verified, or the new secret could not be written, and the save
+    /// was refused. Covers both credential actions' capture and write
+    /// failures (round-1014 review).
     KeyringUnreachable,
     /// The record the editor had selected no longer exists.
     RecordRemovedDuringEdit,
