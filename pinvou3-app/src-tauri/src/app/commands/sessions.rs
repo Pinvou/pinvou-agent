@@ -1580,6 +1580,14 @@ pub async fn set_session_pinned(
     store.set_pinned(&id, pinned).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("set_session_pinned({id}): {e:#}"))
     })?;
+    if !pinned {
+        let store_reconcile = store.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            store_reconcile.reconcile_retention_with_fresh_metadata("unpin")
+        })
+        .await
+        .map_err(|error| format!("retention reconciliation task failed: {error}"))?;
+    }
     let action = if pinned { "pinned" } else { "unpinned" };
     emit_session_event(&app, "session:list_changed", &id, action);
     Ok(())
@@ -1606,6 +1614,14 @@ pub async fn set_session_archived(
     store.set_hidden(&id, archived).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("set_session_archived({id}): {e:#}"))
     })?;
+    if archived {
+        let store_reconcile = store.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            store_reconcile.reconcile_retention_with_fresh_metadata("archive")
+        })
+        .await
+        .map_err(|error| format!("retention reconciliation task failed: {error}"))?;
+    }
     let action = if archived { "archived" } else { "restored" };
     emit_session_event(&app, "session:list_changed", &id, action);
     Ok(())

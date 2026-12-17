@@ -5843,6 +5843,15 @@ fn checkpoints_rewind(
     let mut root_lock = execution_root_lock(&root, "rewind")?;
     let _root_guard = lock_root_for_mutation(&mut root_lock, &root, "rewind", session)?;
 
+    // Operation-level rewind admission: acquire BEFORE stale reconciliation/
+    // precheck and hold through restore, truncate, and abandoned-checkpoint
+    // invalidation so checkpoint-index RMW is serialized cross-process too.
+    let admission = pinvou3_lib::features::sessions::lock_rewound_turns_file().map_err(|error| {
+        CliError::failed(format!(
+            "code checkpoints rewind: admission lock failed, aborting before any change: {error:#}"
+        ))
+    })?;
+
     // Stale Turn snapshot reconciliation (same source of truth as the GUI).
     match store.rewound_turns_records(session) {
         Ok(records) => {
@@ -5883,26 +5892,6 @@ fn checkpoints_rewind(
     }
     let checkpoint = resolve_rewind_plan(&entries, keep_turns)?;
 
-    // Operation-level rewind admission (limits-audit review P2): take the
-    // SAME cross-process rewind flock the desktop orchestrator takes, BEFORE
-    // the precheck, and hold it across precheck → tree restore → truncate.
-    // The precheck alone was only a check: a competing writer (a CLI rewind
-    // of another session — the sidecar flock is global while the root lock
-    // above is per-root) could land a reservation between the precheck and
-    // the authoritative budget check inside truncate, so the check could
-    // reject AFTER `restore_checkpoint` had already mutated the workspace
-    // and before any bound Undo record existed (restored-then-refused,
-    // retry reproducing the same refusal). Holding the flock closes that
-    // window: admission failure — including the wedged-peer 10s timeout —
-    // now happens BEFORE any file mutation, and the acquisition order
-    // matches the desktop forward rewind (flock before any workspace
-    // change) in both directions.
-    let admission = pinvou3_lib::features::sessions::lock_rewound_turns_file().map_err(|error| {
-        CliError::failed(format!(
-            "code checkpoints rewind: admission lock failed, aborting before any change: {error:#}"
-        ))
-    })?;
-
     // Backup admission precheck (review P2, orchestration order): run the
     // transcript backup's full admission (per-record cap + global budget
     // headroom) BEFORE the workspace restore, mirroring the desktop
@@ -5941,13 +5930,13 @@ fn checkpoints_rewind(
                 undo.id
             ))
         })?;
-    drop(admission);
     // 3) Invalidate the abandoned branch snapshots (best-effort, same as GUI).
     if let Err(error) = checkpoints::invalidate_turn_checkpoints_after(&ledger, keep_turns) {
         note!(
             "[pinvou-cli] invalidating abandoned checkpoints failed (rewind already applied): {error:#}"
         );
     }
+    drop(admission);
     let value = serde_json::json!({
         "session": session,
         "restoredCheckpoint": undo,
