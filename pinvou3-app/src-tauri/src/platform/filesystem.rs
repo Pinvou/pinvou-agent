@@ -2741,27 +2741,29 @@ fn quarantine_secret_file_at(path: &Path, quarantine: &Path) -> io::Result<PathB
         }
         #[cfg(not(unix))]
         {
-            // Windows legs of the same two invariants: `fs::copy` neither
-            // refuses an existing target (CopyFileExW overwrites it) nor
-            // flushes. An occupied quarantine name holds evidence this
-            // call did not create, so the copy is refused and the call
-            // falls through to the rename fallback (a fresh nanosecond
-            // name); a landed copy is synced before success so the
-            // caller's guarded source unlink can never outrun the
-            // evidence reaching disk. Either failure reports "copy did
-            // not land" and routes to the rename fallback.
+            // Windows legs of the same invariants, without a path check /
+            // overwrite race: create the destination with CREATE_NEW (an
+            // occupied name holds evidence this call did not create, so the
+            // copy fails and the call falls through to the rename fallback
+            // under a fresh nanosecond name), stream-copy from the opened
+            // source, sync before success, and remove the partial file if
+            // the copy/sync fails so no misleading evidence remains.
             let copy_landed_windows = || -> std::io::Result<()> {
-                if quarantine.exists() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        "quarantine destination already occupied",
-                    ));
-                }
-                std::fs::copy(path, quarantine)?;
-                std::fs::OpenOptions::new()
+                let mut source = std::fs::File::open(path)?;
+                let mut destination = std::fs::OpenOptions::new()
                     .write(true)
-                    .open(quarantine)?
-                    .sync_all()?;
+                    .create_new(true)
+                    .open(quarantine)?;
+                let copy_result = (|| -> std::io::Result<()> {
+                    std::io::copy(&mut source, &mut destination)?;
+                    destination.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(error) = copy_result {
+                    drop(destination);
+                    let _ = std::fs::remove_file(quarantine);
+                    return Err(error);
+                }
                 Ok(())
             };
             copy_landed_windows().is_ok()
@@ -2878,11 +2880,21 @@ fn unlink_source_when_the_copy_still_matches(path: &Path, quarantine: &Path) -> 
         // unlink, or a power loss after the unlink can leave neither the
         // source nor a recoverable evidence entry (the same fsync-before-
         // destructive-step staging `atomic_write` applies to its parent
-        // dir). The error propagates like the copy sync's: the unlink is
-        // skipped, the loose source stays live, and the caller sees the
-        // same "verification passed, removal refused" shape.
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::File::open(parent)?.sync_all()?;
+        // dir). Directory fsync is best-effort like `atomic_write`: macOS
+        // APFS and some network/FUSE/overlay filesystems reject it
+        // (EINVAL/ENOTSUP), and propagating that would leave corrupt
+        // settings permanently un-recoverable after the copy already landed.
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            eprintln!(
+                "quarantine: could not fsync directory {} before unlinking {} (continuing): {error}",
+                parent.display(),
+                path.display()
+            );
+        }
     }
     std::fs::remove_file(path)?;
     Ok(true)
@@ -2897,6 +2909,17 @@ fn tighten_quarantine_copy(quarantine: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
+        // chmod(path) follows symlinks on Unix. The rename fallback moves the
+        // source entry itself, so a symlinked settings/config path lands here
+        // as a symlink; tightening it would mutate the LINK TARGET's mode
+        // (a target directory would lose traversal). Only tighten a real
+        // regular file this call now owns.
+        let regular = std::fs::symlink_metadata(quarantine)
+            .map(|metadata| metadata.file_type().is_file())
+            .unwrap_or(false);
+        if !regular {
+            return;
+        }
         if let Err(error) =
             std::fs::set_permissions(quarantine, std::fs::Permissions::from_mode(0o600))
         {
@@ -3949,6 +3972,47 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn quarantine_secret_file_never_chmods_a_symlink_target() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!(
+            "pinvou3-secret-quarantine-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = root.join("target-dir");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("settings.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let moved = quarantine_secret_file(&link)
+            .expect("a symlink to a non-regular target quarantines via the rename fallback");
+        assert!(!link.exists(), "the symlink entry itself moves aside");
+        assert!(
+            std::fs::symlink_metadata(&moved)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let target_mode = std::fs::symlink_metadata(&target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            target_mode, 0o755,
+            "quarantine must never chmod the symlink target (directory keeps traversal)"
+        );
+        let _ = std::fs::remove_file(&moved);
+        let _ = std::fs::remove_dir_all(&target);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Round-11 finding 3(b), verify helper: the unlink guard must see
     /// byte-identical twins as safe to remove and ANY divergence — rewritten
     /// source, missing file, length drift — as "do not delete".
@@ -4154,22 +4218,26 @@ pub(crate) mod tests {
         let windows = &windows[..windows
             .find("if copy_landed")
             .expect("the copy leg result must still gate the fallback")];
-        let exists_at = windows.find("quarantine.exists()").expect(
-            "the Windows copy must refuse an occupied destination: \
-             fs::copy overwrites it and would destroy evidence this \
-             call did not create",
+        let create_new_at = windows.find("create_new(true)").expect(
+            "the Windows copy must create the destination no-replace: \
+             an occupied name holds evidence this call did not create, \
+             and a path check before fs::copy races an overwrite",
         );
         let windows_copy_at = windows
-            .find("std::fs::copy(path, quarantine)")
-            .expect("the Windows leg must still copy the source bytes");
+            .find("std::io::copy(&mut source, &mut destination)")
+            .expect("the Windows leg must still stream-copy the source bytes");
         let windows_sync_at = windows.find("sync_all").expect(
             "the Windows evidence copy must be synced before the call \
              reports success, or the source unlink can outrun the \
              evidence reaching disk",
         );
         assert!(
-            exists_at < windows_copy_at && windows_copy_at < windows_sync_at,
-            "the Windows leg order must be: refuse occupied, copy, sync"
+            create_new_at < windows_copy_at && windows_copy_at < windows_sync_at,
+            "the Windows leg order must be: create_new, copy, sync"
+        );
+        assert!(
+            windows.contains("remove_file(quarantine)"),
+            "a failed Windows copy/sync must clean up the partial destination"
         );
     }
 
