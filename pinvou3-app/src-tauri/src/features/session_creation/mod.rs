@@ -355,7 +355,7 @@ fn resolve_creation_model(
                         .to_string(),
                 );
             };
-            let Some(saved) = prefs.model_by_id(id).cloned() else {
+            let Some(saved) = prefs.model_by_id(id) else {
                 return Err(format!("model_id '{id}' does not match a saved model"));
             };
             Ok((saved.model.clone(), Some(saved.id.clone())))
