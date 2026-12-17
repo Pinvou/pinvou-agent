@@ -161,7 +161,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         bridge.models.saveModel(next, { editIntent: true })
           .then(() => { setOpen(false); setEffortSaveError(''); })
           .catch((error) => {
-            const message = (error && error.message) ? error.message : t.saveModelFailed;
+            const message = (error && error.message && error.message.trim()) ? error.message : t.saveModelFailed;
             setEffortSaveError(message);
           });
       }
