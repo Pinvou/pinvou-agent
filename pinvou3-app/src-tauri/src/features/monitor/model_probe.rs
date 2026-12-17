@@ -13,15 +13,20 @@ use crate::core::model_endpoint::{is_anthropic_endpoint, models_probe_url, strip
 use crate::platform::credential_store::{CredentialStore, SystemCredentialStore};
 use crate::platform::prefs::{ModelPreset, SavedModel, UserPrefs};
 
-/// Upper bound on a buffered probe response body — both legs of the same
-/// poll, `/v1/models` and `/metrics`. The poll runs at ~1 Hz, so a
-/// misbehaving endpoint must not balloon memory; a real vLLM metrics export
-/// is tens to a few hundred KiB and a models listing is smaller still.
-/// Enforced twice on each leg: on the declared `Content-Length` before
-/// reading, and by streaming chunked bodies through [`read_bounded_chunks`]
-/// (no `Content-Length` to pre-check there — `text()` / `json()` would
-/// have read them unbounded until the 3 s request timeout).
+/// Upper bound on the buffered `/metrics` text body. The poll runs at ~1 Hz,
+/// so a misbehaving endpoint must not balloon memory; a real vLLM metrics
+/// export is tens to a few hundred KiB. Enforced twice: on the declared
+/// `Content-Length` before reading, and by streaming chunked bodies through
+/// [`read_bounded_chunks`] (no `Content-Length` to pre-check there — `text()`
+/// would have read them unbounded until the 3 s request timeout).
 const MAX_PROBE_BODY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Upper bound on the `/v1/models` JSON body. Parsed into `serde_json::Value`
+/// (~30-40x memory expansion), so it uses the same 8 MiB JSON cap as
+/// `core::model_endpoint::PROBE_JSON_BODY_CAP_BYTES` instead of the larger
+/// metrics text allowance. Enforced on the declared `Content-Length` and by
+/// streaming chunks through [`read_bounded_chunks`].
+const MAX_MODELS_BODY_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 当前模型运行态 + 本地 vLLM 指标。字段名暂保留 vllm 兼容前端。
 #[derive(Debug, Clone, Default, Serialize)]
@@ -641,11 +646,11 @@ async fn read_bounded_metrics_body(response: reqwest::Response) -> Option<String
 async fn read_bounded_models_body(response: reqwest::Response) -> Option<serde_json::Value> {
     if response
         .content_length()
-        .is_some_and(|n| n > MAX_PROBE_BODY_BYTES)
+        .is_some_and(|n| n > MAX_MODELS_BODY_BYTES)
     {
         return None;
     }
-    read_bounded_models_chunks(response.bytes_stream(), MAX_PROBE_BODY_BYTES).await
+    read_bounded_models_chunks(response.bytes_stream(), MAX_MODELS_BODY_BYTES).await
 }
 
 /// The parse half of [`read_bounded_models_body`], generic over the chunk
@@ -1193,13 +1198,13 @@ mod tests {
     /// parsed value and this goes red.
     #[tokio::test]
     async fn bounded_models_read_rejects_an_over_cap_stream() {
-        let half = (MAX_PROBE_BODY_BYTES / 2) as usize;
+        let half = (MAX_MODELS_BODY_BYTES / 2) as usize;
         let mut padded = b"{\"pad\":\"".to_vec();
         padded.resize(padded.len() + half, b'a');
         let over: Vec<Result<Vec<u8>, ()>> =
             vec![Ok(padded), Ok(vec![b'a'; half]), Ok(b"\"}".to_vec())];
         assert_eq!(
-            read_bounded_models_chunks(futures_util::stream::iter(over), MAX_PROBE_BODY_BYTES)
+            read_bounded_models_chunks(futures_util::stream::iter(over), MAX_MODELS_BODY_BYTES)
                 .await,
             None,
             "an over-cap /v1/models body must be refused, not parsed"
@@ -1208,7 +1213,7 @@ mod tests {
         // the cap, not a decode failure).
         let ok: Vec<Result<Vec<u8>, ()>> = vec![Ok(br#"{"data":[{"id":"m"}]}"#.to_vec())];
         let value =
-            read_bounded_models_chunks(futures_util::stream::iter(ok), MAX_PROBE_BODY_BYTES)
+            read_bounded_models_chunks(futures_util::stream::iter(ok), MAX_MODELS_BODY_BYTES)
                 .await
                 .expect("an under-cap listing must parse");
         assert_eq!(
@@ -1219,7 +1224,7 @@ mod tests {
         // `json()` path was: a lossy decode would accept a corrupted listing.
         let bad: Vec<Result<Vec<u8>, ()>> = vec![Ok(b"{\"id\":\"\xff\"}".to_vec())];
         assert_eq!(
-            read_bounded_models_chunks(futures_util::stream::iter(bad), MAX_PROBE_BODY_BYTES).await,
+            read_bounded_models_chunks(futures_util::stream::iter(bad), MAX_MODELS_BODY_BYTES).await,
             None
         );
     }
@@ -1227,6 +1232,23 @@ mod tests {
     /// The bounded `/v1/models` read must stay wired at the call site: the
     /// behavioural test above drives the helper, this pins the probe to it
     /// (the unbounded `json()` call must not come back).
+    #[test]
+    fn probe_body_caps_split_metrics_text_from_models_json() {
+        assert_eq!(MAX_PROBE_BODY_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_MODELS_BODY_BYTES, 8 * 1024 * 1024);
+        let source = include_str!("model_probe.rs");
+        let prod_end = source.find("mod tests {").expect("tests module present");
+        let prod = &source[..prod_end];
+        assert!(
+            prod.contains("n > MAX_MODELS_BODY_BYTES"),
+            "the /v1/models Content-Length pre-check must use the 8 MiB JSON cap"
+        );
+        assert!(
+            prod.contains("read_bounded_models_chunks(response.bytes_stream(), MAX_MODELS_BODY_BYTES)"),
+            "the /v1/models streamed read must use the 8 MiB JSON cap"
+        );
+    }
+
     #[test]
     fn models_probe_body_read_stays_bounded() {
         let source = include_str!("model_probe.rs");
@@ -1632,13 +1654,13 @@ mod tests {
     }
 
     /// models 腿对「声明长度超帽」应答的优雅降级钉(round-3 review 改名与
-    /// 改述,原 M3):声明 Content-Length 超过 MAX_PROBE_BODY_BYTES 的
+    /// 改述,原 M3):声明 Content-Length 超过 MAX_MODELS_BODY_BYTES 的
     /// /models 应答不得 panic、不得污染 snapshot——served model 落 None,
     /// snapshot 照常返回,端点只被打一次。注:这不是预检与流式帽的判别钉
     /// ——mock 在 body 中途断开,即使删掉 Content-Length 预检,截断错误
     /// 经流式帽同样落到 None,黑盒 seam 观察不到「读 body 前」被拒(两者
     /// 对外结果冗余,只差实际消耗的字节);预检只是免去每次 ~1Hz 轮询缓冲
-    /// 最多 16 MiB。metrics 腿的预检在 Response seam 上仍无测试。
+    /// 最多 8 MiB。metrics 腿的预检在 Response seam 上仍无测试。
     #[tokio::test]
     async fn models_probe_degrades_a_hostile_declared_length_body() {
         use crate::core::model_endpoint::models_mock;
@@ -1647,7 +1669,7 @@ mod tests {
             "/models",
             200,
             r#"{"data":[{"id":"served-model","max_model_len":131072}]}"#,
-            MAX_PROBE_BODY_BYTES as usize + 1,
+            MAX_MODELS_BODY_BYTES as usize + 1,
         );
         let snap = snapshot_for_model_config(
             &mock.base_url,
