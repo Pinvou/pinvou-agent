@@ -92,6 +92,7 @@ function bootWebBridge() {
     setHandler(name, fn) { handlers[name] = fn; },
     emit(name, payload) { (listeners[name] || []).forEach(fn => fn({ payload })); },
     interaction: api.interaction,
+    chat: api.chat,
   };
 }
 
@@ -158,6 +159,38 @@ test('web: 当前档 Auto 的既有拒绝面经共享助手不回潮', async () 
     error => /Auto/.test(String(error && error.message))
   );
   assert.equal(acceptPlanInvoked, false);
+});
+
+test('web: 缺失/未知 mode 与 post_accept_mode 必须 fail-closed（不得放行到服务端 Auto）', async () => {
+  for (const state of [
+    { post_accept_mode: 'plan', multi_agent: false },
+    { mode: 'weird', post_accept_mode: 'plan', multi_agent: false },
+    { mode: 'plan', post_accept_mode: null, multi_agent: false },
+    { mode: 'plan', post_accept_mode: 'weird', multi_agent: false },
+  ]) {
+    const rt = bootWebBridge();
+    await primeSessionA(rt);
+    rt.setHandler('get_mode_state', () => Promise.resolve(state));
+    let acceptPlanInvoked = false;
+    rt.setHandler('accept_plan', () => { acceptPlanInvoked = true; return Promise.resolve({}); });
+    await assert.rejects(
+      rt.interaction.acceptPlan('item-1', '# Plan', undefined, 'ticket-1'),
+      error => /审批档位|approval posture|承認モード/.test(String(error && error.message)),
+      `unexpected/missing posture ${JSON.stringify(state)} must fail closed as posture-unknown`
+    );
+    assert.equal(acceptPlanInvoked, false, `unexpected/missing posture ${JSON.stringify(state)} must not open a turn`);
+    assert.equal(postureNoticeCount(rt.view()), 1, 'fail-closed refusal must land a posture-unknown notice');
+  }
+});
+
+test('web: 可执行 yolo 当前档在发送路径放行（白名单正例）', async () => {
+  const rt = bootWebBridge();
+  await primeSessionA(rt);
+  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: 'yolo', post_accept_mode: 'yolo', multi_agent: false }));
+  rt.setHandler('web_access_chat', () => Promise.resolve({ ok: true }));
+  await rt.chat.sendMessage('hello', null);
+  assert.equal(blockedNoticeCount(rt.view()), 0, 'yolo is executable on web and must pass the gate');
+  assert.equal(rt.calls.invoke.filter(name => name === 'web_access_chat').length, 1, 'yolo send must reach the chat RPC');
 });
 
 test('web: 拒绝通告按 sid 去重（同一会话重复接受不刷屏）', async () => {

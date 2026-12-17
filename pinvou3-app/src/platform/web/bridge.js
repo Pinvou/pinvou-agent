@@ -2950,8 +2950,20 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
     if (modeState.mode === "auto") {
       webAutoNoticeAndThrow(sid);
     }
-    if (opts && opts.requireExecutablePostAccept && modeState.post_accept_mode === "auto") {
-      webAutoNoticeAndThrow(sid);
+    // Whitelist executable postures: only Plan and Yolo can run web turns
+    // without approval cards (Auto is rejected above; any missing/unknown
+    // posture value is fail-closed as posture-unknown instead of slipping
+    // through to accept and then landing in Auto server-side).
+    if (modeState.mode !== "plan" && modeState.mode !== "yolo") {
+      webPostureUnknownAndThrow(sid);
+    }
+    if (opts && opts.requireExecutablePostAccept) {
+      if (modeState.post_accept_mode === "auto") {
+        webAutoNoticeAndThrow(sid);
+      }
+      if (modeState.post_accept_mode !== "plan" && modeState.post_accept_mode !== "yolo") {
+        webPostureUnknownAndThrow(sid);
+      }
     }
     return admitted();
   }
@@ -4541,9 +4553,55 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
   // know why (an explicit unsupported-capability signal, not a full approval workflow). One notice per
   // approval_id (engine replays / remount re-feeds must not spam; the desktop dedups same-id cards, the web
   // follows the same convention). Guardrail refusals map localized copy by stable key; mode broadcasts go
-  // through the authoritative convergence point (chip follows desktop/remote switches promptly); chat:approval_resolved has no card to converge, so it is not listened to.
+  // through the authoritative convergence point (chip follows desktop/remote switches promptly); chat:approval_resolved clears the waiting notice and tombstones the id so late snapshots cannot resurrect it.
   const webApprovalNoticeIds = new Map();
   const WEB_APPROVAL_NOTICE_CAP = 512;
+  // Resolved-approval tombstones (web has no approval card to settle): a live
+  // chat:approval_resolved clears any waiting notice and records the id so a
+  // late get_pending_approvals snapshot or replay cannot resurrect the stale
+  // "waiting in desktop" notice / busy face. Same session\0approvalId key and
+  // 512-entry cap as the desktop lane; entries created while a replay snapshot
+  // for that sid is in flight are pinned against eviction until the snapshot
+  // returns.
+  const webApprovalTombstones = new Map();
+  const webApprovalTombstonePinned = new Set();
+  const WEB_APPROVAL_TOMBSTONE_CAP = 512;
+  function webApprovalTombstoneKey(sid, approvalId) {
+    return String(sid || "") + "\u0000" + String(approvalId || "");
+  }
+  function tombstoneWebApproval(sid, approvalId) {
+    if (!sid || !approvalId) return;
+    const key = webApprovalTombstoneKey(sid, approvalId);
+    if (webPendingApprovalsInFlight[String(sid)]) webApprovalTombstonePinned.add(key);
+    if (!webApprovalTombstones.has(key) && webApprovalTombstones.size >= WEB_APPROVAL_TOMBSTONE_CAP) {
+      for (const oldest of webApprovalTombstones.keys()) {
+        if (webApprovalTombstonePinned.has(oldest)) continue;
+        webApprovalTombstones.delete(oldest);
+        break;
+      }
+    }
+    webApprovalTombstones.set(key, true);
+  }
+  function webApprovalIsTombstoned(sid, approvalId) {
+    return !!sid && !!approvalId && webApprovalTombstones.has(webApprovalTombstoneKey(sid, approvalId));
+  }
+  function trimWebApprovalTombstones() {
+    for (const key of [...webApprovalTombstonePinned]) {
+      const sep = key.indexOf("\u0000");
+      const sid = sep >= 0 ? key.slice(0, sep) : key;
+      if (!webPendingApprovalsInFlight[sid]) webApprovalTombstonePinned.delete(key);
+    }
+    while (webApprovalTombstones.size > WEB_APPROVAL_TOMBSTONE_CAP) {
+      let removed = false;
+      for (const oldest of webApprovalTombstones.keys()) {
+        if (webApprovalTombstonePinned.has(oldest)) continue;
+        webApprovalTombstones.delete(oldest);
+        removed = true;
+        break;
+      }
+      if (!removed) break;
+    }
+  }
   listen("chat:approval_required", function (e) { onSessionEvent(e, function () {
     const p = e.payload || {};
     const approvalId = String(p.approval_id || "");
@@ -4555,10 +4613,11 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
     if (!p.session_id) return;
     // Dedup key = session id + approval id (review P2): different sessions legitimately reuse the same
     // approval id, and a global id-only Set would swallow the second session's waiting notice. Same shape
-    // and bound as the desktop chat-events tombstone (512 entries, oldest evicted — the web does not
-    // listen to chat:approval_resolved, so there is no clearing convergence event).
+    // and bound as the desktop chat-events tombstone (512 entries, oldest evicted; resolution clears the
+    // notice via chat:approval_resolved and tombstones the id).
     const dedupKey = String(p.session_id || "") + "\u0000" + approvalId;
     if (webApprovalNoticeIds.has(dedupKey)) return;
+    if (webApprovalIsTombstoned(p.session_id, approvalId)) return;
     webApprovalNoticeIds.set(dedupKey, true);
     if (webApprovalNoticeIds.size > WEB_APPROVAL_NOTICE_CAP) {
       webApprovalNoticeIds.delete(webApprovalNoticeIds.keys().next().value);
@@ -4567,7 +4626,31 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
     addSystemItem(bt("webApprovalUnsupported") + (tool ? ": " + tool : ""), {
       webApprovalUnsupported: true,
       toolName: tool,
+      approvalId,
     });
+  }); });
+  // Decision convergence (web has no approval card): a decision made on the
+  // desktop clears this tab's waiting notice and tombstones the id so a late
+  // snapshot/replay cannot restore it. Unknown/missing decisions are no-ops
+  // (fail-neutral, same vocabulary as the desktop lane); malformed payloads
+  // without session id are dropped rather than poisoning the shared bucket.
+  listen("chat:approval_resolved", function (e) { onSessionEvent(e, function () {
+    const p = e.payload || {};
+    const sid = String(p.session_id || "");
+    const approvalId = String(p.approval_id || "");
+    if (!sid || !approvalId) return;
+    const decision = String(p.decision || "");
+    if (!["deny", "allow", "allow_for_session", "unknown"].includes(decision)) return;
+    tombstoneWebApproval(sid, approvalId);
+    let changed = false;
+    for (let i = state.chatItems.length - 1; i >= 0; i--) {
+      const item = state.chatItems[i];
+      if (item && item.type === "system" && item.webApprovalUnsupported && item.approvalId === approvalId) {
+        state.chatItems.splice(i, 1);
+        changed = true;
+      }
+    }
+    if (changed) notify();
   }); });
   // chat:guardrail_denied notices deduped by stable key (round-13 review): a refusal with the same
   // session, tool, and reason lands once across reconnect replays / remount re-feeds — same shape and
@@ -4703,6 +4786,12 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
     for (const dedupKey of [...webApprovalNoticeIds.keys()]) {
       if (dedupKey.startsWith(approvalPrefix)) webApprovalNoticeIds.delete(dedupKey);
     }
+    for (const tombstoneKey of [...webApprovalTombstones.keys()]) {
+      if (tombstoneKey.startsWith(approvalPrefix)) {
+        webApprovalTombstones.delete(tombstoneKey);
+        webApprovalTombstonePinned.delete(tombstoneKey);
+      }
+    }
   }
   function webReplayPendingApprovals(sid) {
     if (!sid || webPendingApprovalsInFlight[sid]) return;
@@ -4716,9 +4805,12 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
       // → the engine-side registry was already cleared by the terminal backstop; the late snapshot is a stale-state echo, invalidating the whole batch.
       if (webApprovalReplayTerminalFence(sid) !== terminalFence) return;
       runSyncOnSession(sid, function () {
-        entries.forEach(function (entry) {
+        const activeEntries = entries.filter(function (entry) {
           const approvalId = String(entry && entry.approvalId || "");
-          if (!approvalId) return;
+          return approvalId && !webApprovalIsTombstoned(sid, approvalId);
+        });
+        activeEntries.forEach(function (entry) {
+          const approvalId = String(entry && entry.approvalId || "");
           const dedupKey = String(sid) + "\u0000" + approvalId;
           if (webApprovalNoticeIds.has(dedupKey)) return;
           webApprovalNoticeIds.set(dedupKey, true);
@@ -4729,19 +4821,21 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
           addSystemItem(bt("webApprovalUnsupported") + (tool ? ": " + tool : ""), {
             webApprovalUnsupported: true,
             toolName: tool,
+            approvalId,
           });
         });
         // Decoupled from notice dedup: the notice may have landed with an earlier load, but this
-        // client's buffer still needs busy/remoteTurnActive to render the stop button (a non-empty list
-        // ⇒ a turn really is waiting in the backend registry). markRemoteTurn is idempotent for already
-        // active turns and self-guards when localTurnOwned (never overriding local turn authority).
-        markRemoteTurn(sid, getBuffer(sid), false, "web_pending_approvals_replay");
+        // client's buffer still needs busy/remoteTurnActive to render the stop button (a non-empty active
+        // list ⇒ a turn really is waiting in the backend registry). markRemoteTurn is idempotent for
+        // already active turns and self-guards when localTurnOwned (never overriding local turn authority).
+        if (activeEntries.length) markRemoteTurn(sid, getBuffer(sid), false, "web_pending_approvals_replay");
       });
       notify();
     }, function () {
       // fail-open: a failed catch-up read posts nothing user-visible; live events remain the backstop.
     }).then(function () {
       delete webPendingApprovalsInFlight[sid];
+      trimWebApprovalTombstones();
     }, function () {
       // Round-13 review: the success handler can itself throw (notify()
       // deliberately rethrows subscriber errors) — without this rejection
@@ -4749,6 +4843,7 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
       // flag leaks permanently, disabling replay (incl. the markRemoteTurn
       // busy restore) for the session.
       delete webPendingApprovalsInFlight[sid];
+      trimWebApprovalTombstones();
     });
   }
 

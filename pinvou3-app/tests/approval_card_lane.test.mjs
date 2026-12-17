@@ -1436,14 +1436,23 @@ try {
   {
     const web = read('src', 'platform', 'web', 'bridge.js');
     // 去重键 = 会话 id + approval id：不同会话合法复用同一 approval id，
-    // 全局 id-only Set 会吞掉第二个会话的等待说明；有界 Map（最旧逐出），
-    // 因为 web 不监听 chat:approval_resolved，没有可清除的收敛事件。
+    // 全局 id-only Set 会吞掉第二个会话的等待说明；有界 Map（最旧逐出）。
+    // chat:approval_resolved 清除等待通告并落同键 tombstone（有界 + 在途快照钉住），
+    // 阻止晚到补读快照把已决审批复活成等待通告。
     assert.match(web, /const dedupKey = String\(p\.session_id \|\| ""\) \+ "\\u0000" \+ approvalId;/,
       'web 审批通告去重必须按 会话+approval id 复合键（全局 id-only 键跨会话吞通告）');
     assert.match(web, /webApprovalNoticeIds = new Map\(\)/,
       'web 审批通告去重必须是有界 Map 而非无界 Set');
     assert.match(web, /webApprovalNoticeIds\.size > WEB_APPROVAL_NOTICE_CAP/,
-      'web 审批通告去重必须有界（无 resolve 收敛事件可清除）');
+      'web 审批通告去重必须有界');
+    assert.match(web, /listen\("chat:approval_resolved", function \(e\) \{ onSessionEvent\(e, function \(\) \{/,
+      'web 审批面必须监听 chat:approval_resolved 以清除等待通告并落 tombstone');
+    assert.match(web, /webApprovalTombstones = new Map\(\)/,
+      'web 审批 resolved tombstone 必须是有界 Map');
+    assert.match(web, /webApprovalTombstones\.size >= WEB_APPROVAL_TOMBSTONE_CAP/,
+      'web 审批 resolved tombstone 必须有界（512 最旧逐出，在途快照钉住）');
+    assert.match(web, /if \(webApprovalNoticeIds\.has\(dedupKey\)\) return;\s*\n\s*if \(webApprovalIsTombstoned\(p\.session_id, approvalId\)\) return;/,
+      'live approval_required 必须检查 tombstone，已决 id 不得重新落等待通告');
     // 受理前姿态门：Auto 档在受理前显式拒绝该不受支持的执行路径——
     // 事后通告不是完成态；姿态命令查找失败 fail-closed（可重试拒绝，
     // review P2：旧 fail-open 会在 posture 未知时受理，受理后才暴露
@@ -1480,8 +1489,12 @@ try {
     // 的 Plan 卡 mode === "plan" 门检放行、却以 Auto 执行，而审批卡在 Web 面
     // 无决策面。门经后端投影 post_accept_mode 拒绝，且只对 acceptPlan 开
     // （doSendFor/editLastTurn 的当前档语义不变）。
-    assert.match(web, /opts && opts\.requireExecutablePostAccept && modeState\.post_accept_mode === "auto"[\s\S]{0,200}?webAutoNoticeAndThrow\(sid\);/,
+    assert.match(web, /if \(opts && opts\.requireExecutablePostAccept\) \{\s*\n\s*if \(modeState\.post_accept_mode === "auto"\) \{\s*\n\s*webAutoNoticeAndThrow\(sid\);\s*\n\s*\}/,
       'acceptPlan 必须校验 post_accept_mode（将恢复的执行模式）并走同一拒绝面');
+    assert.match(web, /if \(modeState\.mode !== "plan" && modeState\.mode !== "yolo"\) \{\s*\n\s*webPostureUnknownAndThrow\(sid\);/,
+      'web 姿态门必须白名单可执行档位：缺失/未知 mode 必须 fail-closed 为 posture-unknown（不得放行到服务端 Auto）');
+    assert.match(web, /if \(modeState\.post_accept_mode !== "plan" && modeState\.post_accept_mode !== "yolo"\) \{\s*\n\s*webPostureUnknownAndThrow\(sid\);/,
+      'post_accept_mode 缺失/未知同样必须 fail-closed 为 posture-unknown');
     assert.match(web, /async function acceptPlan\(itemId, planMarkdown, echo, planId\) \{[\s\S]{0,3200}?return await webAutoAdmissionGate\(sid, function \(\) \{\s*\n\s*return acceptPlanAdmitted\(sid, itemId, planMarkdown, echo, planId, admissionToken\);\s*\n\s*\}, \{ requireExecutablePostAccept: true \}\);[\s\S]{0,120}?\} finally \{\s*\n\s*releaseAdmission\(sid, admissionToken\);\s*\n\s*(?:\/\/[^\n]*\n\s*)*try \{\s*\n\s*flushQueued\(sid\);/,
       'acceptPlan 必须携带 requireExecutablePostAccept 进入姿态门,并在受理拥有者持有下过门（finally 释放 + 补排空;round-24 M1 起补排空重抛就地收容）');
     assert.match(web, /webAutoSendNoticeSids = new Map\(\)/,

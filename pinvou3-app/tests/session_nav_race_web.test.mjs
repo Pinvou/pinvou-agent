@@ -712,6 +712,70 @@ test('web approval replay：终态先到、快照后到 → 整批作废（不�
     '迟到回程的终态前快照不得落等待通告（引擎登记表已被终态清空）');
 });
 
+test('web approval：chat:approval_resolved 清除等待通告并阻止晚到快照复活', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', () => emptyTranscript('chat-resolve'));
+  const pendingSnapshot = rt.defer('get_pending_approvals');
+  assert.equal(await rt.sessions.switchToSession('chat-resolve'), true);
+  rt.emit('chat:approval_required', {
+    session_id: 'chat-resolve', approval_id: 'ap-resolved', tool_name: 'shell_exec',
+  });
+  await waitFor(() => rt.view().chatItems.some(item => item && item.webApprovalUnsupported && item.approvalId === 'ap-resolved'),
+    'precondition: live waiting notice landed');
+  rt.emit('chat:approval_resolved', {
+    session_id: 'chat-resolve', approval_id: 'ap-resolved', decision: 'deny',
+  });
+  await waitFor(() => !rt.view().chatItems.some(item => item && item.webApprovalUnsupported && item.approvalId === 'ap-resolved'),
+    'resolved event must clear the waiting notice');
+  // A malformed decision after resolution is a no-op; the tombstone remains.
+  rt.emit('chat:approval_resolved', {
+    session_id: 'chat-resolve', approval_id: 'ap-resolved', decision: 'not-a-decision',
+  });
+  pendingSnapshot.resolve([
+    { approvalId: 'ap-resolved', toolName: 'shell_exec', description: 'd' },
+  ]);
+  for (let tick = 0; tick < 5; tick++) await new Promise(r => { setTimeout(r, 0); });
+  const view = rt.view();
+  assert.ok(!view.chatItems.some(item => item && item.webApprovalUnsupported && item.approvalId === 'ap-resolved'),
+    'a late snapshot carrying a resolved approval must not resurrect the waiting notice');
+  assert.equal(view.busy, false,
+    'a snapshot whose only entries are tombstoned must not re-raise busy');
+  // A late live required replay for the resolved id is also tombstoned.
+  rt.emit('chat:approval_required', {
+    session_id: 'chat-resolve', approval_id: 'ap-resolved', tool_name: 'shell_exec',
+  });
+  await new Promise(r => { setTimeout(r, 0); });
+  assert.ok(!rt.view().chatItems.some(item => item && item.webApprovalUnsupported && item.approvalId === 'ap-resolved'),
+    'a late live approval_required for a resolved id must be ignored');
+});
+
+test('web approval：无效 decision/缺失 session_id 不落 tombstone 也不清除通告', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', () => emptyTranscript('chat-malformed'));
+  rt.setHandler('get_pending_approvals', () => Promise.resolve([]));
+  assert.equal(await rt.sessions.switchToSession('chat-malformed'), true);
+  rt.emit('chat:approval_required', {
+    session_id: 'chat-malformed', approval_id: 'ap-stay', tool_name: 'write_file',
+  });
+  await waitFor(() => rt.view().chatItems.some(item => item && item.webApprovalUnsupported && item.approvalId === 'ap-stay'),
+    'precondition: waiting notice landed');
+  rt.emit('chat:approval_resolved', {
+    session_id: 'chat-malformed', approval_id: 'ap-stay', decision: 'bogus',
+  });
+  rt.emit('chat:approval_resolved', {
+    approval_id: 'ap-stay', decision: 'deny',
+  });
+  await new Promise(r => { setTimeout(r, 0); });
+  assert.ok(rt.view().chatItems.some(item => item && item.webApprovalUnsupported && item.approvalId === 'ap-stay'),
+    'malformed/decisionless resolution must leave the waiting notice intact');
+  rt.emit('chat:approval_required', {
+    session_id: 'chat-malformed', approval_id: 'ap-stay', tool_name: 'write_file',
+  });
+  await new Promise(r => { setTimeout(r, 0); });
+  assert.equal(rt.view().chatItems.filter(item => item && item.webApprovalUnsupported && item.approvalId === 'ap-stay').length, 1,
+    'the still-pending approval remains deduped after ignored malformed resolutions');
+});
+
 test('web approval replay：正常顺序（无终态介入）保持既有补读行为', async () => {
   const rt = bootWebBridge();
   rt.setHandler('web_access_load_session_chunk', () => emptyTranscript('chat-live'));
