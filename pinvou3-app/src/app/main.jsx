@@ -3381,15 +3381,27 @@ const App = () => {
         const saved = isWeb
           ? await bridge.settings.saveSearchSettings(search)
           : await bridge.settings.saveSearchSettingsAndRestart(search);
-        if (saved === false) setSettingsToast(t.uiMainApp.searchSaveFailed);
+        if (saved === false) {
+          setSettingsToast(t.uiMainApp.searchSaveFailed);
+        } else if (saved && saved.ok === false) {
+          setSettingsToast(
+            saved.error
+              ? `${t.uiMainApp.searchSaveFailed}: ${saved.error}`
+              : t.uiMainApp.searchSaveFailed,
+          );
+        }
       }
 
       async function handleSaveSearchConfig() {
         if (!bridge.available) return true;
         const search = buildSearchSettingsPayload();
         const saved = await bridge.settings.saveSearchSettings(search);
-        if (saved === false) {
-          setSettingsToast(t.uiMainApp.searchSaveFailed);
+        if (saved === false || (saved && saved.ok === false)) {
+          setSettingsToast(
+            saved && saved.error
+              ? `${t.uiMainApp.searchSaveFailed}: ${saved.error}`
+              : t.uiMainApp.searchSaveFailed,
+          );
           return false;
         }
         return true;

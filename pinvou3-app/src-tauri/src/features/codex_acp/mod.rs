@@ -1088,6 +1088,11 @@ pub struct CodexAcpStatus {
     /// 前端靠本字段跨挂载恢复「执行命令」行；安装结束由收口逻辑清除。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_command: Option<String>,
+    /// Structured uninstall credential-cleanup warning: the frontend
+    /// localizes the zh/en/ja sentence from `count` + redacted `details`
+    /// instead of rendering a backend single-language string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring_cleanup_warning: Option<KeyringCleanupWarning>,
     /// 安装进行中的输出最新一行（同样供重挂载恢复展示）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_latest_line: Option<String>,
@@ -1177,6 +1182,135 @@ impl AgentRuntimeErrors {
     }
 }
 
+/// Aggregates the uninstall cleanup loop's per-provider outcomes into a
+/// structured warning (round-51/52 review): a keyring delete that fails must
+/// not read as a fully clean uninstall — the same doctrine the single delete
+/// command follows by returning `ProviderRemoval.keyring_warning`. Returns
+/// the count + redacted details; the frontend renders the localized sentence.
+fn aggregate_cleanup_warnings<I>(outcomes: I) -> Option<KeyringCleanupWarning>
+where
+    I: IntoIterator<Item = (String, anyhow::Result<Option<String>>)>,
+{
+    // Details carry provider ids only (localizable across zh/en/ja); the
+    // raw per-provider diagnostics/error chains go to the log instead of
+    // being embedded untranslated in the user-facing sentence.
+    let mut providers: Vec<String> = Vec::new();
+    for (provider_id, outcome) in outcomes {
+        match outcome {
+            Ok(Some(keyring_warning)) => {
+                log::warn!(
+                    "uninstall cleanup keyring warning for {provider_id}: {keyring_warning}"
+                );
+                providers.push(provider_id);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!("uninstall cleanup provider delete failed for {provider_id}: {error:#}");
+                providers.push(provider_id);
+            }
+        }
+    }
+    if providers.is_empty() {
+        None
+    } else {
+        Some(KeyringCleanupWarning {
+            count: providers.len(),
+            details: providers.join(", "),
+        })
+    }
+}
+
+/// Merges new uninstall warnings with any pre-existing status error without
+/// dropping either; a warning already contained in the existing error is not
+/// duplicated.
+fn merge_uninstall_warning(existing: Option<String>, warning: &str) -> String {
+    match existing {
+        Some(existing) if !existing.is_empty() && !existing.contains(warning) => {
+            format!("{existing}; {warning}")
+        }
+        Some(existing) if !existing.is_empty() => existing,
+        _ => warning.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod uninstall_cleanup_aggregation_tests {
+    use super::{KeyringCleanupWarning, aggregate_cleanup_warnings, merge_uninstall_warning};
+
+    /// The aggregation must report BOTH failure shapes (an in-band keyring
+    /// warning and a full delete error) and stay None on a fully clean
+    /// cleanup — swallowing either shape would strand the residue the
+    /// doctrine promises to surface.
+    #[test]
+    fn aggregates_warnings_and_errors_and_stays_none_when_clean() {
+        assert_eq!(aggregate_cleanup_warnings(Vec::new()), None);
+        assert_eq!(
+            aggregate_cleanup_warnings([("p1".to_owned(), Ok(None))]),
+            None,
+            "a clean removal must not manufacture a warning"
+        );
+        let mixed = aggregate_cleanup_warnings([
+            (
+                "p1".to_owned(),
+                Ok(Some("keyring delete failed: X".to_owned())),
+            ),
+            ("p2".to_owned(), Ok(None)),
+            ("p3".to_owned(), Err(anyhow::anyhow!("boom"))),
+        ])
+        .expect("a warning and an error must aggregate");
+        assert_eq!(
+            mixed,
+            KeyringCleanupWarning {
+                count: 2,
+                details: "p1, p3".to_owned(),
+            }
+        );
+    }
+
+    /// Dropping the error arm (mapping it to `None` with the warnings)
+    /// would strand a failed provider delete silently — this mutation must
+    /// turn the pin red.
+    #[test]
+    fn a_full_delete_error_is_reported_verbatim() {
+        let warning =
+            aggregate_cleanup_warnings([("p9".to_owned(), Err(anyhow::anyhow!("persist failed")))])
+                .expect("an error must aggregate");
+        assert_eq!(warning.count, 1);
+        assert!(warning.details.contains("p9"), "{warning:?}");
+    }
+
+    /// A cleanup warning must survive a prior login/channel-flip error and an
+    /// existing channel-flip warning must survive the cleanup warning: the
+    /// old overwrite path lost one of the two.
+    #[test]
+    fn merge_keeps_existing_and_new_warnings() {
+        assert_eq!(
+            merge_uninstall_warning(Some("login failed".to_owned()), "cleanup warning"),
+            "login failed; cleanup warning"
+        );
+        assert_eq!(
+            merge_uninstall_warning(None, "cleanup warning"),
+            "cleanup warning"
+        );
+        assert_eq!(
+            merge_uninstall_warning(Some("cleanup warning".to_owned()), "cleanup warning"),
+            "cleanup warning",
+            "an already-present warning must not be duplicated"
+        );
+    }
+}
+
+/// Structured in-band warning from `uninstall_acp_agent(cleanup=true)`:
+/// `count` is the number of provider cleanup outcomes that failed or left
+/// a keyring residue; `details` carries the already-redacted per-provider
+/// diagnostics. Kept structured so the frontend can render the zh/en/ja
+/// copy without guessing at backend wording.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct KeyringCleanupWarning {
+    pub count: usize,
+    pub details: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CodexAcpModel {
     pub id: String,
@@ -1203,6 +1337,24 @@ pub struct CodexAcpWorkspaceInfo {
     pub workspace_kind: CodexWorkspaceKind,
     pub workspace_path: String,
     pub workspace_available: bool,
+}
+
+/// The provider-removal outcome: the refreshed agent status plus, when the
+/// keychain delete failed after the store removal committed, the store's
+/// in-band warning. The removal is commit-first, so that failure can
+/// neither fail the command nor roll it back — the GUI has no user-visible
+/// log view, and dropping the warning showed a clean removal while the
+/// keychain entry survived untracked (round-51 review: the CLI renders the
+/// same warning via its stderr note + JSON `keyring_warning` field; the GUI
+/// settings UI renders the returned warning as a localized warning toast).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedAcpProvider {
+    pub status: CodexAcpStatus,
+    /// Why the keyring entry could not be deleted after the removal
+    /// committed. Absent on a clean delete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyring_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1711,6 +1863,8 @@ pub struct AcpPool {
     login_inputs: Arc<Mutex<HashMap<AgentBackend, ChildStdin>>>,
     codex_upgrade_required: Arc<AtomicBool>,
     runtime_errors: AgentRuntimeErrors,
+    keyring_cleanup_warnings:
+        Arc<parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>>,
     runtime_probe: Arc<parking_lot::RwLock<RuntimeProbeCache>>,
     runtime_probe_gate: Arc<Mutex<()>>,
     runtime_probe_generation: Arc<AtomicU64>,
@@ -2139,6 +2293,7 @@ impl AcpPool {
             login_inputs: Arc::new(Mutex::new(HashMap::new())),
             codex_upgrade_required: Arc::new(AtomicBool::new(false)),
             runtime_errors: AgentRuntimeErrors::default(),
+            keyring_cleanup_warnings: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             runtime_probe: Arc::new(parking_lot::RwLock::new(RuntimeProbeCache::default())),
             runtime_probe_gate: Arc::new(Mutex::new(())),
             runtime_probe_generation: Arc::new(AtomicU64::new(0)),
@@ -2473,6 +2628,11 @@ impl AcpPool {
                 login_input_required: false,
                 installing,
                 error: login.error.or_else(|| self.runtime_errors.get(backend)),
+                keyring_cleanup_warning: self
+                    .keyring_cleanup_warnings
+                    .read()
+                    .get(&backend)
+                    .cloned(),
                 install_command: None,
                 install_latest_line: None,
                 install_finished: None,
@@ -2634,6 +2794,7 @@ impl AcpPool {
             // 安装状态按 Agent 隔离；Claude/Kimi 的任务不会污染 Codex 状态，反之亦然。
             installing,
             error: login.error.or_else(|| self.runtime_errors.get(backend)),
+            keyring_cleanup_warning: self.keyring_cleanup_warnings.read().get(&backend).cloned(),
             // installed=false 多为桥或 Node 缺失，不属于认证问题，不给认证类提示；
             // Claude Code 不再随包内置；仅在 CLI 缺失或低于最低版本时给 missing
             // 提示，低于 latest 的升级提示由 update_available 单独表达。
@@ -2819,10 +2980,13 @@ impl AcpPool {
         };
         if clear_error {
             self.runtime_errors.clear(backend);
+            self.keyring_cleanup_warnings.write().remove(&backend);
             if backend == AgentBackend::CodexAcp && status.update_required {
                 self.codex_upgrade_required.store(false, Ordering::Release);
-                status = self.status_for_async(backend).await;
             }
+            // Re-fetch unconditionally after clearing so the returned status
+            // never carries the warning/error snapshot read above.
+            status = self.status_for_async(backend).await;
         }
         if let Err(error) = latest::ensure_agent_cli_ready(backend, &status) {
             self.runtime_errors.set(backend, format!("{error:#}"));
@@ -3582,6 +3746,7 @@ impl AcpPool {
                     Ok(()) => {
                         *state = AgentLoginState::default();
                         pool.runtime_errors.clear(backend);
+                        pool.keyring_cleanup_warnings.write().remove(&backend);
                     }
                     Err(error) => {
                         state.error = Some(format!(
@@ -3663,7 +3828,20 @@ impl AcpPool {
         let providers = self.providers.clone();
         let agent = agent.to_string();
         let provider_id = provider_id.to_string();
-        on_blocking(move || providers.api_key(&agent, &provider_id)).await
+        on_blocking(move || {
+            // The pointer the record names, not the deterministic slot
+            // (round-51 review follow-up): a legacy record's real key sits
+            // at a noncanonical slot, and a keyless record reveals nothing
+            // even when an orphan sits at the synthesized slot — the old
+            // deterministic read showed the user whatever unrelated value
+            // lived there. A missing record answers None: no record, no
+            // key to reveal.
+            match providers.store().record_after_reload(&agent, &provider_id) {
+                Some(record) => providers.record_api_key(&record),
+                None => Ok(None),
+            }
+        })
+        .await
     }
 
     /// 保存 Provider。若保存的是**生效中**的 Provider，配置已重写但运行中的
@@ -3728,11 +3906,13 @@ impl AcpPool {
 
     /// 删除 Provider；若删除的是当前 Provider，自动恢复官方登录并重启 runtime。
     /// 配置回退在 `ProviderManager::delete` 内部完成（先 revert 后删 store）。
+    /// 返回值携带删除后的状态与 keyring 删除失败的在带警告（提交先行，该
+    /// 失败无法让命令报错，只能如实带回——见 [`DeletedAcpProvider`]）。
     pub async fn delete_acp_provider(
         &self,
         agent: &str,
         provider_id: &str,
-    ) -> Result<CodexAcpStatus> {
+    ) -> Result<DeletedAcpProvider> {
         let backend = AgentBackend::parse(Some(agent))?;
         // 与 save 同一 fresh-read 纪律：CLI 在本 GUI 背后的 switch 不得让
         // 重启判定沿用启动时的内存值。Round-46 review: both the fresh read
@@ -3741,18 +3921,25 @@ impl AcpPool {
         let providers = self.providers.clone();
         let agent = agent.to_string();
         let provider_id = provider_id.to_string();
-        let was_current = on_blocking(move || {
+        let (was_current, keyring_warning) = on_blocking(move || {
             let was_current = providers.store().current_after_reload(&agent).as_deref()
                 == Some(provider_id.as_str());
-            providers.delete(&agent, &provider_id)?;
-            Ok(was_current)
+            // The removal is commit-first: a keyring-delete failure arrives
+            // in band and must reach the frontend, not the app log alone
+            // (round-51 review — the GUI never rendered it before).
+            let removal = providers.delete(&agent, &provider_id)?;
+            Ok((was_current, removal.keyring_warning))
         })
         .await?;
         if was_current {
             self.invalidate_auth_cache(backend);
             self.restart_agent_sessions(backend).await;
         }
-        Ok(self.status_for_async(backend).await)
+        let status = self.status_for_async(backend).await;
+        Ok(DeletedAcpProvider {
+            status,
+            keyring_warning,
+        })
     }
 
     /// 切换 Provider：写入 CLI 配置文件 → store 持久化 → 刷新探测缓存 → 重启
@@ -3869,8 +4056,24 @@ impl AcpPool {
     /// The decision reads poll the cross-process section lock (up to
     /// SECTION_LOCK_TIMEOUT) and reload the store from disk, and the key
     /// itself comes from the keychain — all blocking, so they run on a
-    /// blocking worker. The only caller is the async spawn path, whose
-    /// runtime workers also drive the ACP engine session pumps.
+    /// blocking worker. The only caller is `get_or_spawn`'s async spawn
+    /// path, which currently holds the pool-wide `sessions` mutex while
+    /// this runs (a parked keychain prompt therefore serializes all ACP
+    /// session entrypoints for its duration; `spawn_blocking` keeps it off
+    /// the runtime workers, and credential-read errors return before the
+    /// spawn-error arm so they do not consume the crash budget).
+    ///
+    /// Deliberate cost, disclosed (round-51 review): the key is read with
+    /// `record_api_key` → `get_authoritative`, BYPASSING the process
+    /// VALUE_CACHE on every spawn. A cached answer could inject a key a
+    /// peer process already rotated or deleted into a config that is being
+    /// (re)spawned right now — the stale-injection this PR exists to close.
+    /// The trade-off is keyring latency per session spawn and, on macOS
+    /// ad-hoc-signed builds, a possible re-prompt on spawns that would
+    /// previously have been served from the cache (the cache's
+    /// 「避免反复弹窗」 fast path, credential_store.rs). Frequency is
+    /// session-start (and the restart_agent_sessions fan-out after every
+    /// switch/save/delete), not per-request.
     async fn session_provider_api_key(&self, session_id: &str) -> Result<Option<String>> {
         let backend = self.backend(session_id);
         let Some(agent) = backend.agent_id() else {
@@ -3901,14 +4104,36 @@ impl AcpPool {
             let Some(provider_id) = provider_id else {
                 return Ok(None);
             };
-            if !state
+            // The pointer the record names, not the deterministic slot
+            // (round-51 review follow-up): this key is INJECTED into live
+            // ACP sessions, so a legacy record must contribute its real
+            // secret (the synthesized slot may hold an unrelated sentinel
+            // the endpoint would 401 on), and a keyless record must inject
+            // nothing even when an orphan sits at the synthesized slot.
+            let Some(record) = state
                 .providers
                 .iter()
-                .any(|candidate| candidate.id == provider_id)
-            {
+                .find(|candidate| candidate.id == provider_id)
+            else {
                 return Ok(None);
+            };
+            let key = providers.record_api_key(record)?;
+            // A keyed record's miss on an unreachable OS keyring is an
+            // AMBIGUOUS credential failure, not "no key": the file fallback
+            // answered None while the real secret sits in the OS keyring.
+            // Report it before spawn instead of injecting nothing and
+            // failing later at the endpoint. A keyless record names no
+            // pointer and legitimately contributes no key.
+            if key.is_none()
+                && let Some(pointer) = record.validated_credential_pointer(&agent)
+                && providers.credential_os_keyring_unreachable(&pointer)
+            {
+                return Err(anyhow::anyhow!(
+                    "无法读取 Provider '{}' 的 API key：系统凭据库不可达，请修复系统凭据访问后重试",
+                    provider_id
+                ));
             }
-            providers.api_key(&agent, &provider_id)
+            Ok(key)
         })
         .await
     }
@@ -4026,6 +4251,7 @@ impl AcpPool {
             }
         }
         self.refresh_agent_cli_probe(backend).await;
+        let mut cleanup_warning: Option<KeyringCleanupWarning> = None;
         if cleanup {
             let agent_id = backend.agent_id().context("非 ACP 后端")?;
             let config_paths = providers::lifecycle::config_paths(backend);
@@ -4040,32 +4266,67 @@ impl AcpPool {
             // lanes above.
             let providers = self.providers.clone();
             let cleanup_agent = agent_id.to_string();
-            tokio::task::spawn_blocking(move || {
-                for record in providers
-                    .store()
-                    .state_after_reload(&cleanup_agent)
-                    .providers
-                {
-                    let _ = providers.delete(&cleanup_agent, &record.id);
+            let cleanup_outcomes: Vec<(String, anyhow::Result<Option<String>>)> =
+                tokio::task::spawn_blocking(move || {
+                    let mut outcomes = Vec::new();
+                    for record in providers
+                        .store()
+                        .state_after_reload(&cleanup_agent)
+                        .providers
+                    {
+                        // 与 delete_acp_provider 同一带内契约（round-51
+                        // review）：提交先行的删除里 keyring 删除失败无法让
+                        // 命令报错，只能随 ProviderRemoval.keyring_warning
+                        // 带回；卸载清理同样不得静默——残留的钥匙串条目必须
+                        // 随结构化字段返回让前端本地化提示。
+                        let outcome = providers.delete(&cleanup_agent, &record.id);
+                        outcomes.push((
+                            record.id.clone(),
+                            outcome.map(|removal| removal.keyring_warning),
+                        ));
+                    }
+                    if let Err(error) = providers.store().set_current(&cleanup_agent, None) {
+                        log::warn!(
+                            "uninstall cleanup could not clear current provider for {cleanup_agent}: {error:#}"
+                        );
+                    }
+                    outcomes
+                })
+                .await
+                .context("Provider 清理任务异常退出")?;
+            cleanup_warning = aggregate_cleanup_warnings(cleanup_outcomes);
+        }
+        if cleanup {
+            // Only a cleanup run owns the map entry: a later cleanup=false
+            // uninstall (e.g. retrying a channel-flip after the first
+            // cleanup) must not erase a still-true residue warning.
+            let mut warnings = self.keyring_cleanup_warnings.write();
+            match cleanup_warning.clone() {
+                Some(warning) => {
+                    warnings.insert(backend, warning);
                 }
-                let _ = providers.store().set_current(&cleanup_agent, None);
-            })
-            .await
-            .context("Provider 清理任务异常退出")?;
+                None => {
+                    warnings.remove(&backend);
+                }
+            }
         }
         // 渠道翻转防护：卸载后仍探测到「已安装」说明存在另一渠道的安装（如
         // 脚本目录删除后探测回落到 npm/PATH 的另一份）。如实告知，避免
         // 「卸不掉」的错觉；再次卸载会按新探测到的渠道处理另一份。
-        let status = self.status_for_async(backend).await;
+        // The structured cleanup warning rides its own status field (localized
+        // by the frontend), so it coexists with the channel-flip error and is
+        // never overwritten by it; `status.error` still carries the channel
+        // flip (merged with any pre-existing status/login error, not replaced).
+        let mut status = self.status_for_async(backend).await;
         if status.installed {
-            self.runtime_errors.set(
-                backend,
-                format!(
-                    "{} 已按 {} 渠道卸载，但检测到另一渠道的安装仍存在；如需一并移除请再次卸载",
-                    backend.display_name(),
-                    install_source.as_deref().unwrap_or("script"),
-                ),
+            let warning = format!(
+                "{} 已按 {} 渠道卸载，但检测到另一渠道的安装仍存在；如需一并移除请再次卸载",
+                backend.display_name(),
+                install_source.as_deref().unwrap_or("script"),
             );
+            let merged_stored = merge_uninstall_warning(self.runtime_errors.get(backend), &warning);
+            self.runtime_errors.set(backend, merged_stored);
+            status.error = Some(merge_uninstall_warning(status.error.take(), &warning));
         }
         Ok(status)
     }
@@ -5348,6 +5609,36 @@ impl AcpPool {
             );
             bail!("{reason}；{retry_hint}后可重试");
         }
+        // Resolve the Codex provider key BEFORE spawning so a keychain read
+        // failure is reported as itself instead of consuming a crash-budget
+        // slot and masquerading as "ACP 运行时在短时间窗口内多次退出". The
+        // pool-wide sessions lock is held for the spawn by design; this read
+        // therefore still runs under it, which is the disclosed trade-off
+        // (see `session_provider_api_key`).
+        let codex_provider_key = if backend == AgentBackend::CodexAcp
+            && !std::env::var_os("OPENAI_API_KEY").is_some_and(|value| !value.is_empty())
+        {
+            // Keep the resolution inside shutdown.run so a shutdown/restart
+            // cancels this wait (and releases the pool-wide sessions lock)
+            // instead of blocking quit behind a parked keychain prompt.
+            match self
+                .shutdown
+                .run(self.session_provider_api_key(session_id))
+                .await?
+            {
+                Ok(key) => key,
+                Err(error) => {
+                    diagnostics::write(
+                        &operation_id,
+                        "session:provider_key_failed",
+                        format!("session_id={session_id} error={error:#}"),
+                    );
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         diagnostics::write(
             &operation_id,
             "session:spawn_start",
@@ -5359,7 +5650,7 @@ impl AcpPool {
             .wrapping_add(1);
         let spawned = self
             .shutdown
-            .run(self.spawn_session(session_id, &operation_id, generation))
+            .run(self.spawn_session(session_id, &operation_id, generation, codex_provider_key))
             .await?;
         let runtime = match spawned {
             Ok(runtime) => Arc::new(runtime),
@@ -5466,6 +5757,7 @@ impl AcpPool {
         pinvou_session_id: &str,
         operation_id: &str,
         generation: u64,
+        codex_provider_key: Option<String>,
     ) -> Result<AcpSession> {
         let backend = self.backend(pinvou_session_id);
         let (mut command, adapter, package_name, package_version) = match backend {
@@ -5473,8 +5765,11 @@ impl AcpPool {
                 let adapter = self.resolve_adapter().context("Codex ACP 尚未安装")?;
                 let mut command = self.adapter_command(&adapter)?;
                 self.configure_codex_path(&mut command)?;
-                self.configure_codex_provider_env(&mut command, pinvou_session_id)
-                    .await?;
+                self.configure_codex_provider_env(
+                    &mut command,
+                    pinvou_session_id,
+                    codex_provider_key,
+                )?;
                 (
                     command,
                     adapter,
@@ -6112,15 +6407,13 @@ impl AcpPool {
 
     /// Codex 的 Provider key 注入：config.toml 只支持 env_key 引用，实际 key 在
     /// spawn 时注入子进程 env。进程 env 已设置时优先（用户显式配置），不覆盖。
-    async fn configure_codex_provider_env(
+    fn configure_codex_provider_env(
         &self,
         command: &mut Command,
         pinvou_session_id: &str,
+        provider_key: Option<String>,
     ) -> Result<()> {
-        if std::env::var_os("OPENAI_API_KEY").is_some_and(|value| !value.is_empty()) {
-            return Ok(());
-        }
-        let Some(key) = self.session_provider_api_key(pinvou_session_id).await? else {
+        let Some(key) = provider_key else {
             return Ok(());
         };
         command.env("OPENAI_API_KEY", key);
@@ -6727,6 +7020,39 @@ mod tests {
             missing.contains("cancel_runtime_pending_cards(session_id, None)"),
             "the Missing arm must settle leftover cards before spawning \
              the replacement"
+        );
+        let compact_missing: String = missing.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            compact_missing.contains(".run(self.session_provider_api_key(session_id))"),
+            "the provider-key resolution must stay inside shutdown.run so quit/restart can \
+             cancel it and release the pool sessions lock"
+        );
+        let key_read_at = missing
+            .find("session_provider_api_key(session_id)")
+            .expect("get_or_spawn resolves the provider key");
+        let spawn_marker_at = missing
+            .find("session:spawn_start")
+            .expect("get_or_spawn records the spawn start stage");
+        let crash_budget_at = spawn_marker_at
+            + missing[spawn_marker_at..]
+                .find("record_crash_at(Instant::now())")
+                .expect("the spawn error arm records a crash-budget slot");
+        assert!(
+            key_read_at < spawn_marker_at && key_read_at < crash_budget_at,
+            "a credential-read error must return before the spawn-error crash-budget arm \
+             (a keychain failure must not consume a crash-budget slot)"
+        );
+        let key_injector_start = src
+            .find("fn configure_codex_provider_env")
+            .expect("the injector helper exists");
+        let key_injector_rest = &src[key_injector_start..];
+        let key_injector_end = key_injector_rest
+            .find("\n    fn ")
+            .expect("the injector is followed by another fn");
+        let key_injector = &key_injector_rest[..key_injector_end];
+        assert!(
+            !key_injector.contains(".await"),
+            "configure_codex_provider_env must stay a pure injector taking the pre-resolved key"
         );
         assert!(
             missing.contains(

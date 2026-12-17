@@ -156,7 +156,7 @@ const acpProvidersZh = {
   sectionDesc:'配置第三方中转服务（API 地址、模型与密钥），一键切换或恢复官方登录。切换对本机所有使用该 CLI 的入口生效（终端、IDE 插件）。',
   agentCodex:'Codex', agentClaude:'Claude Code', agentKimi:'Kimi',
   official:'官方登录', current:'当前', external:'检测到外部中转配置', externalDesc:'配置文件存在无法归因到当前 Provider 的中转配置，可能由外部工具或手动写入。当前 App 切换不会覆盖它。', keyOk:'已保存密钥', keyNone:'未配置密钥', notEnabled:'未启用',
-  switch:'切换', switchOk:'切换成功', restoredOfficial:'已恢复官方登录', restoreOfficial:'切回官方', deleted:'已删除', uninstallDone:'卸载完成', currentOverriddenByEnv:'已切换 · 被环境变量覆盖', effectiveTitle:'生效中配置（来自 CLI 配置文件）', noAnthropicEndpointWarning:'该厂商未提供 Anthropic 兼容端点。Claude Code 仅支持 Anthropic 协议，请确认地址可用或改用其他中转。', wireResponses:'Responses',
+  switch:'切换', switchOk:'切换成功', restoredOfficial:'已恢复官方登录', restoreOfficial:'切回官方', deleted:'已删除', uninstallDone:'卸载完成', providerKeyringWarning:'Provider {provider} 已删除，但其已保存的凭据未能从钥匙串中删除，请按需手动清理残留项。', keyringCleanupWarning:(count, details)=>`卸载完成，但 ${count} 条 Provider 凭据清理未完全成功：${details}`, currentOverriddenByEnv:'已切换 · 被环境变量覆盖', effectiveTitle:'生效中配置（来自 CLI 配置文件）', noAnthropicEndpointWarning:'该厂商未提供 Anthropic 兼容端点。Claude Code 仅支持 Anthropic 协议，请确认地址可用或改用其他中转。', wireResponses:'Responses',
   edit:'编辑', delete:'删除', addProvider:'新增 Provider',
   providerName:'名称', providerNamePlaceholder:'例如：我的中转', providerOther:'其它',
   presetAnthropic:'Anthropic 官方', presetOpenai:'OpenAI 官方', presetMoonshot:'Moonshot Kimi', presetKimiCode:'Kimi Code', presetDeepseek:'DeepSeek', presetZhipu:'智谱 GLM', presetQwen:'通义千问 Qwen', presetDoubao:'豆包 Doubao', presetMinimax:'MiniMax', presetXai:'xAI Grok', presetOpenrouter:'OpenRouter', presetSiliconflow:'硅基流动 SiliconFlow', presetGroq:'Groq',

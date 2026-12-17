@@ -5364,7 +5364,7 @@ function enqueueSettingsWrite(write) { return pinvouSharedweb().enqueueSettingsW
         return true;
       } catch (e) {
         console.warn("save search settings failed", e);
-        return false;
+        return { ok: false, error: String((e && e.message) || e) };
       }
     });
   }

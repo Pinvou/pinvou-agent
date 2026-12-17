@@ -68,6 +68,33 @@ impl SearchProvider {
     }
 }
 
+impl SearchCredential {
+    /// The reference a REPLACE lane must write (round-51 review, aligned
+    /// with the `models edit` rule): the STORED pointer when the record
+    /// names one — a legacy record's live secret sits at the slot its
+    /// `credential_ref` names, so capturing, overwriting, or rolling back
+    /// at the synthesized deterministic slot would orphan the legacy
+    /// secret and put the value where `resolve_search_key` does not look.
+    /// Only a pointer in the search-credential service namespace is
+    /// honored: a payload/web-patched/hand-edited reference aimed at
+    /// another service's slot (e.g. a model or connector credential) must
+    /// not redirect a search write, capture, or rollback there — those
+    /// fall back to the provider's deterministic slot. A first key
+    /// synthesizes the provider's deterministic slot.
+    pub fn stored_reference(&self, provider: SearchProvider) -> Option<CredentialReference> {
+        let expected = provider.credential_reference();
+        self.credential_ref
+            .as_ref()
+            .filter(|reference| reference.service == expected.service)
+            .cloned()
+    }
+
+    pub fn replace_reference(&self, provider: SearchProvider) -> CredentialReference {
+        self.stored_reference(provider)
+            .unwrap_or_else(|| provider.credential_reference())
+    }
+}
+
 pub(super) fn default_enabled_search_providers() -> Vec<SearchProvider> {
     vec![SearchProvider::Bing]
 }
@@ -133,6 +160,56 @@ impl Default for SearchPrefs {
 }
 
 impl SearchPrefs {
+    /// Moves the legacy top-level `api_key` into the selected provider's
+    /// credential entry as a Replace edit (single home shared by the
+    /// plaintext migration and the GUI save capture). Returns true when a
+    /// legacy field was present and sanitized (including the unsupported
+    /// Bing case, where the field is dropped without creating an entry),
+    /// matching the migration's `settings_sanitized` contract.
+    pub fn promote_legacy_api_key(&mut self) -> bool {
+        let Some(key) = self.normalized_api_key() else {
+            return false;
+        };
+        if self.provider.supports_api_key() {
+            let credential = self.credentials.entry(self.provider).or_default();
+            credential.api_key = key;
+            credential.credential_action = Some(CredentialEditAction::Replace);
+        }
+        self.api_key = None;
+        true
+    }
+
+    /// Carries on-disk credential pointers into a replacement search
+    /// snapshot before the save capture runs, and promotes any legacy
+    /// top-level `api_key` into its Replace credential. The incoming
+    /// payload's `credential_ref` is never trusted over the stored record:
+    /// a stale or hand-built payload without the disk pointer must not
+    /// re-point/orphan a legacy slot (a fresh provider synthesizes its
+    /// deterministic slot). `stored.search` is the pre-replacement
+    /// transaction snapshot.
+    pub fn merge_stored_pointers_for_save(&mut self, stored: &SearchPrefs) {
+        for (provider, credential) in self.credentials.iter_mut() {
+            credential.credential_ref = stored
+                .credentials
+                .get(provider)
+                .and_then(|stored| stored.stored_reference(*provider));
+        }
+        if let Some(key) = self.normalized_api_key() {
+            if self.provider.supports_api_key() {
+                let provider = self.provider;
+                let stored_pointer = stored
+                    .credentials
+                    .get(&provider)
+                    .and_then(|stored| stored.stored_reference(provider));
+                let credential = self.credentials.entry(provider).or_default();
+                credential.api_key = key;
+                credential.credential_action = Some(CredentialEditAction::Replace);
+                credential.credential_ref = stored_pointer;
+            }
+            self.api_key = None;
+        }
+    }
+
     /// 传给底座前归一化 key。
     ///
     /// 空字符串如果透传成 `Some("")`,部分搜索 API 会返回 HTTP 200 + 业务错误体,
@@ -163,5 +240,151 @@ impl SearchPrefs {
         for credential in self.credentials.values_mut() {
             credential.clear_plaintext_key();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_reference_honors_only_search_service_pointers() {
+        let provider = SearchProvider::Tavily;
+        let legacy = CredentialReference {
+            service: provider.credential_reference().service,
+            account: "legacy:tavily".to_owned(),
+            version: 1,
+        };
+        let credential = SearchCredential {
+            credential_ref: Some(legacy.clone()),
+            ..Default::default()
+        };
+        assert_eq!(credential.replace_reference(provider), legacy);
+
+        let foreign = CredentialReference::for_model("m1");
+        let credential = SearchCredential {
+            credential_ref: Some(foreign),
+            ..Default::default()
+        };
+        assert_eq!(
+            credential.replace_reference(provider),
+            provider.credential_reference(),
+            "a reference in another service namespace must not redirect a search write"
+        );
+    }
+
+    #[test]
+    fn merge_carries_stored_pointer_without_a_legacy_top_level_key() {
+        let provider = SearchProvider::Tavily;
+        let legacy = CredentialReference {
+            service: provider.credential_reference().service,
+            account: "legacy:tavily".to_owned(),
+            version: 1,
+        };
+        let stored = SearchPrefs {
+            provider,
+            enabled_providers: vec![SearchProvider::Bing, provider],
+            api_key: None,
+            credentials: [(
+                provider,
+                SearchCredential {
+                    credential_ref: Some(legacy.clone()),
+                    credential_state: CredentialState::Configured,
+                    has_secret: true,
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        // Incoming entry names NO pointer (and no legacy top-level key): the
+        // per-credential carry loop alone must copy the stored pointer.
+        let same_service_wrong_account = CredentialReference {
+            service: provider.credential_reference().service,
+            account: "search:other".to_owned(),
+            version: 1,
+        };
+        for payload_ref in [None, Some(same_service_wrong_account)] {
+            let mut incoming = SearchPrefs {
+                provider,
+                enabled_providers: vec![SearchProvider::Bing, provider],
+                api_key: None,
+                credentials: [(
+                    provider,
+                    SearchCredential {
+                        credential_ref: payload_ref,
+                        credential_state: CredentialState::Configured,
+                        has_secret: true,
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            };
+            incoming.merge_stored_pointers_for_save(&stored);
+            let credential = incoming
+                .credentials
+                .get(&provider)
+                .expect("incoming credential entry");
+            assert_eq!(
+                credential.credential_ref,
+                Some(legacy.clone()),
+                "the stored disk pointer must win over a missing or wrong payload ref"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_carries_stored_pointer_and_promotes_legacy_key() {
+        let stored = SearchPrefs {
+            provider: SearchProvider::Tavily,
+            enabled_providers: vec![SearchProvider::Bing, SearchProvider::Tavily],
+            api_key: None,
+            credentials: [(SearchProvider::Tavily, {
+                let mut c = SearchCredential::default();
+                c.credential_ref = Some(CredentialReference {
+                    service: SearchProvider::Tavily.credential_reference().service,
+                    account: "legacy:tavily".to_owned(),
+                    version: 1,
+                });
+                c
+            })]
+            .into_iter()
+            .collect(),
+        };
+        // Payload replaces search with a top-level legacy key and a stale ref.
+        let mut incoming = SearchPrefs {
+            provider: SearchProvider::Tavily,
+            enabled_providers: vec![SearchProvider::Bing, SearchProvider::Tavily],
+            api_key: Some("sk-legacy-top".to_owned()),
+            credentials: [(
+                SearchProvider::Tavily,
+                SearchCredential {
+                    credential_ref: Some(CredentialReference::for_model("bogus")),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        incoming.merge_stored_pointers_for_save(&stored);
+        assert!(
+            incoming.api_key.is_none(),
+            "the legacy top-level key is consumed"
+        );
+        let credential = incoming
+            .credentials
+            .get(&SearchProvider::Tavily)
+            .expect("promoted credential entry");
+        assert_eq!(credential.api_key, "sk-legacy-top");
+        assert_eq!(
+            credential.credential_action,
+            Some(CredentialEditAction::Replace)
+        );
+        assert_eq!(
+            credential.credential_ref,
+            stored.credentials[&SearchProvider::Tavily].credential_ref,
+            "the stored pointer wins over the payload-supplied ref"
+        );
     }
 }
