@@ -11,13 +11,14 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const readUtf8Lf = (file, encoding) => fs.readFileSync(file, encoding).replace(/\r\n/g, '\n');
 const bridgeDir = path.join(here, '..', 'src', 'platform', 'tauri', 'bridge');
 
 /** 通用 feature 装载器：vm 加载 IIFE(window) 形态的桥 feature 文件。 */
 function loadFeature(fileName, state, contextOverrides) {
   const root = {};
-  const src = fs.readFileSync(path.join(bridgeDir, fileName), 'utf8');
-  vm.runInNewContext(fs.readFileSync(path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js'), 'utf8') + '\n' + src, {
+  const src = readUtf8Lf(path.join(bridgeDir, fileName), 'utf8');
+  vm.runInNewContext(readUtf8Lf(path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js'), 'utf8') + '\n' + src, {
     window: root,
     globalThis: root,
     setTimeout,
@@ -175,9 +176,9 @@ test('stale loadModels failure keeps both the newer list and the newer snapshot'
 // extracted code DOES, not merely what a source regex matches. Everything
 // runs inside the vm realm so Set/Map identity checks (keysHit) stay in-realm.
 
-const settingsViewSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'SettingsView.jsx'), 'utf8');
-const endpointPickerSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'endpoint-model-picker.jsx'), 'utf8');
-const pickerLogicSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
+const settingsViewSource = readUtf8Lf(path.join(here, '..', 'src', 'features', 'settings', 'SettingsView.jsx'), 'utf8');
+const endpointPickerSource = readUtf8Lf(path.join(here, '..', 'src', 'features', 'settings', 'endpoint-model-picker.jsx'), 'utf8');
+const pickerLogicSource = readUtf8Lf(path.join(here, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
 const pickerLogicCode = pickerLogicSource.replace(/\bexport\s+\{[^}]+\};?/g, '').replace(/\bexport\s+/g, '');
 
 /** Run a program in a fresh realm that already has the identity logic loaded. */
@@ -604,6 +605,13 @@ const settingsCopy = {
   addedCountPartial: (n, reason) => 'partial-' + n + ':' + reason,
   addedCountReloadFailed: (n, reason) => 'reloadfailed-' + n + ':' + reason,
   modelsListRefreshDegraded: 'list-degraded',
+  saveModelUnknownError: 'save-unknown',
+};
+const normalizeSaveError = (error, fallback = '') => {
+  const raw = typeof error === 'string'
+    ? error
+    : (error && typeof error.message === 'string' ? error.message : '');
+  return raw.trim() || fallback;
 };
 const saveBatchRowsSrc = ${JSON.stringify(rowsSrc)};
 const tailSrc = ${JSON.stringify(tailSrc)};
@@ -719,16 +727,16 @@ this.result = {
     'EVERY distinct refusal reason must be surfaced (overwriting per row kept only the last)',
   );
   assert.equal(dual.pickerCloses, 0, 'the picker stays open with two refusals too');
-  // Round-6 review: the null-safe reason map must degrade a rejection
-  // carrying null (no message to read) to the String form instead of
-  // throwing inside the formatting — a `String(e.message)` revert throws
-  // here and loses both the refusal reasons and the landed count.
+  // Round-6 review (updated in round-11): a null rejection has no usable
+  // message, so it falls back to the localized generic reason instead of
+  // rendering "null"/"undefined"/"[object Object]" — and must not throw
+  // inside the formatting and lose the landed count.
   const nullRejection = await result.nullRejection;
   assert.deepEqual([...nullRejection.saves], ['alpha', 'beta', 'gamma'], 'a null rejection must not abort the batch either');
   assert.equal(
     nullRejection.addResults[0].text,
-    'partial-2:null',
-    'a null rejection degrades to its String form; the landed count still surfaces',
+    'partial-2:save-unknown',
+    'a null rejection falls back to the localized generic reason; the landed count still surfaces',
   );
   assert.equal(nullRejection.pickerCloses, 0, 'the picker stays open on the null-rejection path');
   assert.equal(allOk.saves.length, 3, 'positive control: every row saves when none refuses');

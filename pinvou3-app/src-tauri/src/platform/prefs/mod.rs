@@ -4346,6 +4346,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn minimax_bare_host_folds_onto_its_v1_identity() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut bare = saved_record("minimax-bare-io", "MiniMax-M3", "https://api.minimax.io");
+        bare.preset = ModelPreset::Minimax;
+        prefs
+            .upsert_model(bare)
+            .expect("the bare official minimax host persists");
+        let mut v1 = saved_record("minimax-v1-io", "MiniMax-M3", "https://api.minimax.io/v1");
+        v1.preset = ModelPreset::Minimax;
+        let error = prefs
+            .upsert_model(v1)
+            .expect_err("bare minimax host and its /v1 spelling are one identity");
+        assert!(error.contains("already exists"), "{error}");
+        let mut bare_cn = saved_record("minimax-bare-cn", "MiniMax-M3", "https://api.minimaxi.com");
+        bare_cn.preset = ModelPreset::Minimax;
+        prefs
+            .upsert_model(bare_cn)
+            .expect("the bare CN minimax host persists");
+        let mut v1_cn = saved_record("minimax-v1-cn", "MiniMax-M3", "https://api.minimaxi.com/v1");
+        v1_cn.preset = ModelPreset::Minimax;
+        assert!(prefs.upsert_model(v1_cn).is_err());
+        assert_eq!(
+            canonical_url_key("https://api.minimax.io"),
+            canonical_url_key("https://api.minimax.io/v1")
+        );
+        assert_eq!(
+            canonical_url_key("HTTPS://API.MINIMAXI.COM/"),
+            canonical_url_key("https://api.minimaxi.com/v1")
+        );
+        assert_ne!(
+            canonical_url_key("https://api.minimax.io:443"),
+            canonical_url_key("https://api.minimax.io/v1")
+        );
+    }
+
     /// Review follow-up: the official-host collapse must fold the CASE variants
     /// of the same path too. The pre-fixwave predicate lowercased only AFTER
     /// the case-sensitive `/beta`+`/v1` strips, so

@@ -126,6 +126,21 @@ const CODING_PLAN_CANONICAL_URLS = new Set([
   'https://coding-intl.dashscope.aliyuncs.com/v1',
 ]);
 
+// Mirror the Rust `migrated_minimax_base_url`: deprecated api.minimax.chat
+// origin rewrites to api.minimaxi.com at save AND load (ASCII-lowercased
+// probe, exact origin or legacy prefix + '/', remainder case preserved).
+const migrateMinimaxLegacyOrigin = text => {
+  const origin = 'https://api.minimax.chat';
+  if (text.length >= origin.length) {
+    const probe = asciiLowercaseText(text.slice(0, origin.length));
+    if (probe === origin
+      && (text.length === origin.length || text.charAt(origin.length) === '/')) {
+      return 'https://api.minimaxi.com' + text.slice(origin.length);
+    }
+  }
+  return text;
+};
+
 const normalizeBaseUrlKeyRaw = baseUrl => {
   // Linear index scan instead of a /\/+$/ regex: sonarjs/super-linear-regex
   // flags the trailing-slash strip, and the index scan is just as clear
@@ -187,14 +202,7 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
   // match, or legacy prefix with a following '/', remainder case preserved
   // (the Rust comparison also ASCII-lowercases; the trailing lowercase
   // below folds the key either way).
-  const minimaxLegacyOrigin = 'https://api.minimax.chat';
-  if (text.length >= minimaxLegacyOrigin.length) {
-    const probe = text.slice(0, minimaxLegacyOrigin.length).toLowerCase();
-    if (probe === minimaxLegacyOrigin
-      && (text.length === minimaxLegacyOrigin.length || text.charAt(minimaxLegacyOrigin.length) === '/')) {
-      text = 'https://api.minimaxi.com' + text.slice(minimaxLegacyOrigin.length);
-    }
-  }
+  text = migrateMinimaxLegacyOrigin(text);
   // Mirror the Rust persistence identification (identify_coding_plan_endpoint,
   // src-tauri/src/platform/prefs/model.rs): a recognized coding-plan endpoint
   // is REWRITTEN to its canonical spelling by normalize_provider_metadata —
@@ -283,7 +291,7 @@ const isBareHttpsAuthorityBaseUrl = (baseUrl, expectedAuthority) => {
 // book the raw-host key while persistence lands the `/v1` identity. The
 // bare comparison itself stays fail-closed (see the helper above): `:443`,
 // other paths and HTTP downgrades fall through to the raw key.
-const moonshotBareHostKeyFold = (baseUrl, host) => {
+const bareHostKeyFold = (baseUrl, host) => {
   let text = rustTrimText(String(baseUrl || ''));
   let end = text.length;
   while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
@@ -344,15 +352,17 @@ const moonshotBareHostKeyFold = (baseUrl, host) => {
  */
 const normalizeBaseUrlKey = baseUrl => {
   const key = normalizeBaseUrlKeyRaw(baseUrl);
-  const routeProbe = rustTrimText(String(baseUrl || ''));
+  const routeProbe = migrateMinimaxLegacyOrigin(rustTrimText(String(baseUrl || '')));
   if (isOfficialOpenaiBaseUrl(routeProbe)) return 'https://api.openai.com';
   if (isOfficialDeepSeekBetaBaseUrl(routeProbe)) return 'https://api.deepseek.com/beta';
   if (isOfficialDeepSeekBaseUrl(routeProbe)) return 'https://api.deepseek.com';
   // After the deepseek non-beta arm, before the raw fallthrough — the same
   // position as the Rust canonical_url_key arms: a bare official moonshot
-  // host books its `/v1` identity (moonshotBareHostKeyFold).
-  if (moonshotBareHostKeyFold(routeProbe, 'api.moonshot.ai')) return 'https://api.moonshot.ai/v1';
-  if (moonshotBareHostKeyFold(routeProbe, 'api.moonshot.cn')) return 'https://api.moonshot.cn/v1';
+  // host books its `/v1` identity (bareHostKeyFold).
+  if (bareHostKeyFold(routeProbe, 'api.moonshot.ai')) return 'https://api.moonshot.ai/v1';
+  if (bareHostKeyFold(routeProbe, 'api.moonshot.cn')) return 'https://api.moonshot.cn/v1';
+  if (bareHostKeyFold(routeProbe, 'api.minimax.io')) return 'https://api.minimax.io/v1';
+  if (bareHostKeyFold(routeProbe, 'api.minimaxi.com')) return 'https://api.minimaxi.com/v1';
   return key;
 };
 

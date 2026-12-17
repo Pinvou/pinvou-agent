@@ -10,8 +10,9 @@ import test from 'node:test';
 // endpoint-model-picker-logic.js(无 JSX、无 import),本文件按
 // tests/model_catalog_grouping.test.js 的 vm 剥 ESM 关键字模式加载它。
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const readUtf8Lf = (file, encoding) => fs.readFileSync(file, encoding).replace(/\r\n/g, '\n');
 const srcPath = path.join(root, 'src', 'features', 'settings', 'endpoint-model-picker-logic.js');
-let code = fs.readFileSync(srcPath, 'utf8');
+let code = readUtf8Lf(srcPath, 'utf8');
 // 剥离 ESM export(与 model_catalog_grouping.test.js 同款):先剥 export {} 清单,
 // 再剥剩余的 export 前缀。文件必须保持无 import、无 JSX,vm 直接求值。
 code = code.replace(/\bexport\s+\{[^}]+\};?/g, '').replace(/\bexport\s+/g, '');
@@ -338,6 +339,34 @@ test('identity fold trims whitespace exposed by each suffix strip (round-51 982 
 // is_bare_https_authority arms pin). The booking key must fold the same
 // pair or a bare-host draft and its persisted `/v1` row book as two
 // identities for one wire.
+test('the bare minimax hosts book the /v1 identity too (round-11 review)', () => {
+  assert.equal(
+    normalizeBaseUrlKey('https://api.minimax.io'),
+    normalizeBaseUrlKey('https://api.minimax.io/v1'),
+    'bare minimax.io host and /v1 are one booking identity',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('https://api.minimaxi.com/'),
+    'https://api.minimaxi.com/v1',
+    'bare minimaxi.com host folds onto its /v1 identity',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('HTTPS://API.MINIMAX.IO///'),
+    'https://api.minimax.io/v1',
+    'case/trailing-slash variants fold like the bare helper',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('https://api.minimax.io/chat/completions'),
+    'https://api.minimax.io/v1',
+    'pasted completion URL folds like its persisted base',
+  );
+  assert.notEqual(
+    normalizeBaseUrlKey('https://api.minimax.io:443'),
+    normalizeBaseUrlKey('https://api.minimax.io/v1'),
+    ':443 stays fail-closed outside the bare family',
+  );
+});
+
 test('the bare moonshot hosts book the /v1 identity (round-10 982 P2-3)', () => {
   assert.equal(
     normalizeBaseUrlKey('https://api.moonshot.ai'),
@@ -602,7 +631,7 @@ test('effectiveRouteKey canonicalizes the explicit Chat family (round-16b follow
   // Mechanical cross-language pin: extract the Chat-family spellings from
   // prefs/model.rs canonical_route_key and compare with the JS literals —
   // a spelling added on one side would otherwise silently drift on the other.
-  const rustSrc = fs.readFileSync(
+  const rustSrc = readUtf8Lf(
     path.join(root, 'src-tauri', 'src', 'platform', 'prefs', 'model.rs'),
     'utf8',
   );
@@ -618,7 +647,7 @@ test('effectiveRouteKey canonicalizes the explicit Chat family (round-16b follow
   // declarations are the spellings this match covers. A mode added to the JS
   // set without a Rust arm — or removed from it — now fails this pin instead
   // of silently drifting against the hardcoded list that used to live here.
-  const jsSource = fs.readFileSync(srcPath, 'utf8');
+  const jsSource = readUtf8Lf(srcPath, 'utf8');
   const modesStart = jsSource.indexOf('const RECOGNIZED_EXPLICIT_MODES = new Set([');
   assert.notStrictEqual(modesStart, -1, 'RECOGNIZED_EXPLICIT_MODES moved — update this guard');
   const modesEnd = jsSource.indexOf(']);', modesStart);
@@ -721,7 +750,7 @@ test('effectiveRouteKey lets unrecognized vendors fall back to the preset (round
   // match the Rust dispatch arm (prefs/model.rs vendor_provider) — a vendor
   // added on one side would otherwise silently drift on the other, and the
   // two layers would disagree about which stamps take the preset fallback.
-  const rustSrc = fs.readFileSync(
+  const rustSrc = readUtf8Lf(
     path.join(root, 'src-tauri', 'src', 'platform', 'prefs', 'model.rs'),
     'utf8',
   );
@@ -893,7 +922,7 @@ test('isOpenaiResponsesWireModelId mirrors the bridge prefix set', () => {
   // model_catalog_grouping.test.js): extract the literal prefixes from
   // prefs/model.rs openai_responses_wire_model and compare — a new family
   // added on one side would otherwise silently drift on the other.
-  const rustSrc = fs.readFileSync(
+  const rustSrc = readUtf8Lf(
     path.join(root, 'src-tauri', 'src', 'platform', 'prefs', 'model.rs'),
     'utf8',
   );
@@ -1179,7 +1208,7 @@ test('picker thresholds stay pinned', () => {
 // 不传)→ savedSet=null → 行恒可添加、无「已保存」标记;onAddAll 缺省(ACP 线
 // 不传)→ 头部不渲染批量按钮。聊天线(传 savedKeys/onAddAll)行为不受影响。
 test('component treats non-Set savedKeys as "nothing saved" and onAddAll as optional', () => {
-  const componentSource = fs.readFileSync(
+  const componentSource = readUtf8Lf(
     path.join(root, 'src', 'features', 'settings', 'endpoint-model-picker.jsx'),
     'utf8',
   );
@@ -1207,7 +1236,7 @@ test('component treats non-Set savedKeys as "nothing saved" and onAddAll as opti
 
 // --- 复审 M7:行管线 memo 化 + 渲染上限(200 行)---
 test('rows pipeline is memoized and the render is capped with an "N more" footer', () => {
-  const componentSource = fs.readFileSync(
+  const componentSource = readUtf8Lf(
     path.join(root, 'src', 'features', 'settings', 'endpoint-model-picker.jsx'),
     'utf8',
   );
@@ -1277,7 +1306,7 @@ test('rows pipeline is memoized and the render is capped with an "N more" footer
 
 // --- 复审 minor-8:错误状态嗓音映射(3xx/tls/network 复用连接测试文案) ---
 test('error status maps 3xx redirects and tls/network transports onto the connectionMessages voices', () => {
-  const componentSource = fs.readFileSync(
+  const componentSource = readUtf8Lf(
     path.join(root, 'src', 'features', 'settings', 'endpoint-model-picker.jsx'),
     'utf8',
   );
@@ -1305,7 +1334,7 @@ test('error status maps 3xx redirects and tls/network transports onto the connec
 
 // --- 复审 minor-15/M4:徽章 key 带 role 前缀 + addNotice 横幅 ---
 test('fact badges key with a role prefix and the picker renders the addNotice banner', () => {
-  const componentSource = fs.readFileSync(
+  const componentSource = readUtf8Lf(
     path.join(root, 'src', 'features', 'settings', 'endpoint-model-picker.jsx'),
     'utf8',
   );
@@ -1819,7 +1848,7 @@ test('CODING_PLAN_CANONICAL_URLS stays mechanically equal to the Rust identify a
   // Same mechanical-pin pattern as the vendor table above: a coding-plan
   // endpoint added on one side would silently drift on the other, and the
   // layers would disagree about which mixed-case spellings fold.
-  const rustSrc = fs.readFileSync(
+  const rustSrc = readUtf8Lf(
     path.join(root, 'src-tauri', 'src', 'platform', 'prefs', 'model.rs'),
     'utf8',
   );
@@ -1828,7 +1857,7 @@ test('CODING_PLAN_CANONICAL_URLS stays mechanically equal to the Rust identify a
   const fnBody = rustSrc.slice(fnStart, rustSrc.indexOf('\n}', fnStart));
   const rustUrls = [];
   for (const match of fnBody.matchAll(/"(https:\/\/[^"]+)"/g)) rustUrls.push(match[1]);
-  const jsSource = fs.readFileSync(srcPath, 'utf8');
+  const jsSource = readUtf8Lf(srcPath, 'utf8');
   const setStart = jsSource.indexOf('const CODING_PLAN_CANONICAL_URLS = new Set([');
   assert.notStrictEqual(setStart, -1, 'CODING_PLAN_CANONICAL_URLS moved — update this guard');
   const setEnd = jsSource.indexOf(']);', setStart);

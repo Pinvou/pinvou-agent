@@ -63,7 +63,9 @@ const rustTrimEnd = (value) => {
 // `host:443`, not `host`) or any path-bearing neighbor stays fail-closed.
 const isBareHttpsAuthorityBaseUrl = (baseUrl, expectedAuthority) => {
   let normalized = rustTrim(String(baseUrl || ''));
-  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  let normalizedEnd = normalized.length;
+  while (normalizedEnd > 0 && normalized.charAt(normalizedEnd - 1) === '/') normalizedEnd -= 1;
+  normalized = normalized.slice(0, normalizedEnd);
   const schemeSep = normalized.indexOf('://');
   if (schemeSep === -1) return false;
   return asciiLowercase(normalized.slice(0, schemeSep)) === 'https'
@@ -1860,13 +1862,22 @@ const MODEL_CATALOG = {
 
 const CLOUD_MODEL_PROVIDERS = MODEL_CATALOG.cloud;
 function normalizeEndpointUrl(value) {
-  const raw = String(value || '').trim();
+  const raw = rustTrim(value || '');
   if (!raw) return '';
-  return raw.replace(/\/+$/, ''); // eslint-disable-line sonarjs/super-linear-regex -- trailing-slash normalization; input is a user-entered URL of bounded length
+  let end = raw.length;
+  while (end > 0 && raw.charAt(end - 1) === '/') end -= 1;
+  return raw.slice(0, end);
 }
 function normalizeOpenAiBaseUrl(value) {
-  const trimmed = normalizeEndpointUrl(value);
-  return trimmed.replace(/\/chat\/completions$/i, '');
+  let trimmed = normalizeEndpointUrl(value);
+  const suffix = '/chat/completions';
+  while (asciiLowercase(trimmed.slice(-suffix.length)) === suffix) {
+    trimmed = rustTrimEnd(trimmed.slice(0, -suffix.length));
+    let end = trimmed.length;
+    while (end > 0 && trimmed.charAt(end - 1) === '/') end -= 1;
+    trimmed = trimmed.slice(0, end);
+  }
+  return trimmed;
 }
 function providerBaseUrl(provider) {
   if (!provider) return '';
@@ -2281,7 +2292,9 @@ function deepseekOfficialSurface(baseUrl) {
   // 预剥离入口 trim 是 strip 层的 trim_url_tail（str::trim + 尾斜杠），
   // 与 Rust 管线第一环一致；KEY 链的 rustTrim 是另一件事，留在键层。
   let routeProbe = rustTrim(String(baseUrl || ''));
-  while (routeProbe.endsWith('/')) routeProbe = routeProbe.slice(0, -1);
+  let routeProbeEnd = routeProbe.length;
+  while (routeProbeEnd > 0 && routeProbe.charAt(routeProbeEnd - 1) === '/') routeProbeEnd -= 1;
+  routeProbe = routeProbe.slice(0, routeProbeEnd);
   // ASCII fold of the 17-char tail slice per iteration (round-38 finding 7
   // linearization; a Unicode toLowerCase would over-fold a U+212A homoglyph
   // tail onto the suffix where the Rust strip keeps it).
@@ -2296,7 +2309,9 @@ function deepseekOfficialSurface(baseUrl) {
     // and answered null — the tier surface fell to the preset arm while
     // dispatch still rode the official deepseek wire).
     routeProbe = rustTrimEnd(routeProbe);
-    while (routeProbe.endsWith('/')) routeProbe = routeProbe.slice(0, -1);
+    let strippedEnd = routeProbe.length;
+    while (strippedEnd > 0 && routeProbe.charAt(strippedEnd - 1) === '/') strippedEnd -= 1;
+    routeProbe = routeProbe.slice(0, strippedEnd);
   }
   // surface 谓词本身（round-11 finding 5）：只有裁尾斜杠 + ASCII 小写。
   // REVIEW round-7: ASCII-only fold, like the Rust arm's to_ascii_lowercase
@@ -2329,7 +2344,9 @@ function isOfficialDeepseekBaseUrl(baseUrl) {
 function isExactHttpsRoute(baseUrl, expectedAuthority, expectedPath) {
   let normalized = rustTrim(String(baseUrl || ''));
   // 对齐底座 trim_end_matches('/')：尾部斜杠全部不计入 path 比较。
-  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  let normalizedEnd = normalized.length;
+  while (normalizedEnd > 0 && normalized.charAt(normalizedEnd - 1) === '/') normalizedEnd -= 1;
+  normalized = normalized.slice(0, normalizedEnd);
   const schemeSep = normalized.indexOf('://');
   if (schemeSep === -1) return false;
   const scheme = normalized.slice(0, schemeSep);
@@ -2421,7 +2438,9 @@ function isExactZaiChatBaseUrl(baseUrl) {
 // MiniMax first-party OpenAI Chat 端点（国际 api.minimax.io / 国内 api.minimaxi.com）。
 function isExactMinimaxChatBaseUrl(baseUrl) {
   return isExactHttpsRoute(baseUrl, 'api.minimax.io', 'v1')
-    || isExactHttpsRoute(baseUrl, 'api.minimaxi.com', 'v1');
+    || isExactHttpsRoute(baseUrl, 'api.minimaxi.com', 'v1')
+    || isBareHttpsAuthorityBaseUrl(baseUrl, 'api.minimax.io')
+    || isBareHttpsAuthorityBaseUrl(baseUrl, 'api.minimaxi.com');
 }
 // xAI official endpoint (base provider.rs is_exact_xai_platform_route):
 // https://api.x.ai/v1
@@ -2584,8 +2603,13 @@ function reasoningProviderForModel(model) {
   // the vendor stamp.
   const vendor = rustTrim(model.vendor || '').replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
   const preset = model.preset || '';
-  if (preset === 'openai_responses') return 'openai_responses';
-  if ((preset === 'openai' || vendor === 'openai') && isOpenaiResponsesWireModel(model)) {
+  // Explicit per-record endpoint_mode wins before every derived arm, matching
+  // the engine's explicit_responses_mode/uses_responses_wire/provider chain.
+  const explicitMode = asciiLowercase(rustTrim(model.endpoint_mode ?? model.endpointMode ?? ''));
+  if (explicitMode === 'openai_responses') return 'openai_responses';
+  const responsesExplicitlyDisabled = ['chat', 'full_chat_completions', 'anthropic', 'anthropic_messages'].includes(explicitMode);
+  if (!responsesExplicitlyDisabled && preset === 'openai_responses') return 'openai_responses';
+  if (!responsesExplicitlyDisabled && (preset === 'openai' || vendor === 'openai') && isOpenaiResponsesWireModel(model)) {
     return 'openai_responses';
   }
   if (vendor) {
@@ -2607,6 +2631,11 @@ function reasoningProviderForModel(model) {
       // The GPT×Responses hit was resolved by the wire gate ABOVE the vendor
       // arm (engine_route_provider order); whatever reaches this arm rides
       // the Chat-semantics openai table.
+      return isOpenaiReasoningFamilyModel(model) ? 'openai' : null;
+    case 'openai_responses':
+      // Reached only when an explicit Chat/Messages endpoint_mode suppressed
+      // the Responses gate: bridge provider() falls back to vendor "openai"
+      // Chat semantics, so the tier UI must too.
       return isOpenaiReasoningFamilyModel(model) ? 'openai' : null;
     case 'openai_compatible':
       // 本地/私网端点（loopback、RFC1918、host.docker.internal 等）：Rust
@@ -2639,7 +2668,7 @@ function reasoningProviderForModel(model) {
 // route (z.ai first-party) deliberately keeps its own ['off','high','max'] tiers
 // from the hosted API contract.
 function alwaysThinkingSpecForModel(modelId) {
-  const normalized = asciiLowercase(String(modelId || '').trim()).replaceAll(/[\s_]+/g, '-');
+  const normalized = asciiLowercase(rustTrim(modelId || '')).replaceAll(/[\s_]+/g, '-');
   if (!normalized) return null;
   if (normalized.includes('kimi-k3')) return { tiers: ['low', 'high'] };
   if (normalized.includes('glm-5.3') || normalized.includes('glm-4.7')) return { tiers: ['low', 'high'] };
@@ -2694,7 +2723,7 @@ function reasoningEffortTiersForModel(model) {
   if (!provider) return null;
   const tiers = REASONING_EFFORT_TIERS[provider];
   if (!tiers) return null;
-  const modelName = asciiLowercase(String((model && model.model) || '').trim());
+  const modelName = asciiLowercase(rustTrim((model && model.model) || ''));
   const baseUrl = (model && model.base_url) || '';
   // Local routes (vllm preset / local loopback openai_compatible endpoint) that
   // hit the always-thinking knowledge table: noControl → null (reusing the
@@ -2718,7 +2747,8 @@ function reasoningEffortTiersForModel(model) {
   if (provider === 'moonshot') return moonshotReasoningLadder(model, modelName, tiers);
   if (provider === 'minimax') {
     if (!isExactMinimaxChatBaseUrl(baseUrl)) return null;
-    if (modelName !== 'minimax-m3') return null;
+    const canonicalMinimax = modelName.replaceAll(/[_ ]/g, '-');
+    if (!['minimax', 'minimax-m3', 'minimax-m-3', 'minimax-m-3-thinking'].includes(canonicalMinimax)) return null;
     return ['off', 'high'];
   }
   if (provider === 'xai') {
