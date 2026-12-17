@@ -127,13 +127,19 @@ const CODING_PLAN_CANONICAL_URLS = new Set([
 ]);
 
 const normalizeBaseUrlKeyRaw = baseUrl => {
-  // while + endsWith instead of a /\/+$/ regex: sonarjs/super-linear-regex
-  // flags the trailing-slash strip and the loop is just as clear. The
+  // Linear index scan instead of a /\/+$/ regex: sonarjs/super-linear-regex
+  // flags the trailing-slash strip, and the index scan is just as clear
+  // while staying O(N) on adversarial all-slash input (a slice-per-slash
+  // loop re-copies the whole tail every round). '/' is one UTF-16 unit
+  // (U+002F) and never occurs inside a surrogate pair, so the unit compare
+  // is the exact Rust char compare. The
   // scheme+authority lowercases at the end of this function (hosts are
   // case-insensitive); the path keeps its case — see the fold at the
   // bottom for the RFC 3986 contract.
   let text = rustTrimText(String(baseUrl || ''));
-  while (text.endsWith('/')) text = text.slice(0, -1);
+  let end = text.length;
+  while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
+  text = text.slice(0, end);
   // Mirror the Rust persistence normalization (strip_chat_completions_suffix,
   // src-tauri/src/platform/prefs/model.rs): upsert_model rewrites a
   // /chat/completions-suffixed URL to its base before the record is ever
@@ -151,11 +157,13 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
   // contract as the Rust arm.
   // Round-38 review (finding 7): the fold used to lowercase the FULL string
   // on every iteration — O(N²) on repeated suffixes (an 850KB URL measured
-  // seconds). Only the 17-char tail decides the match: lowercase that slice
-  // per iteration (linear overall, byte-identical results — the comparison
-  // sees exactly the chars the full-string lowercase saw).
+  // seconds). Only the 17-char tail decides the match: fold that slice
+  // per iteration with the ASCII-only helper (linear overall, and the same
+  // fold set as the Rust strip's to_ascii_lowercase probe — a Unicode
+  // toLowerCase would over-fold a homoglyph tail onto the suffix where the
+  // Rust strip keeps it).
   const COMPLETIONS_SUFFIX = '/chat/completions';
-  while (text.slice(-COMPLETIONS_SUFFIX.length).toLowerCase() === COMPLETIONS_SUFFIX) {
+  while (asciiLowercaseText(text.slice(-COMPLETIONS_SUFFIX.length)) === COMPLETIONS_SUFFIX) {
     text = text.slice(0, -COMPLETIONS_SUFFIX.length);
     // The strip exposes a fresh trailing slash (a repeated separator before
     // the completion path, "/v1//chat/completions") and can expose trailing
@@ -163,7 +171,9 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
     // per-iteration trim(): whitespace first, then the exposed slashes, so
     // the key matches the canonical listed identity.
     text = rustTrimEndText(text);
-    while (text.endsWith('/')) text = text.slice(0, -1);
+    let tailEnd = text.length;
+    while (tailEnd > 0 && text.charAt(tailEnd - 1) === '/') tailEnd -= 1;
+    text = text.slice(0, tailEnd);
   }
   // Mirror the Rust persistence migration (migrated_minimax_base_url,
   // src-tauri/src/platform/prefs/model.rs): the deprecated api.minimax.chat
@@ -367,7 +377,11 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
   // (Rust semantics — `…/v1/v1` folds to the official host), and the
   // sonar super-linear guard rejects the equivalent quantified pattern.
   let normalized = rustTrimText(String(baseUrl || ''));
-  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  // Same linear index-scan tail-slash strip as the key chain (O(N) on
+  // all-slash input; '/' is a single UTF-16 unit, U+002F).
+  let end = normalized.length;
+  while (end > 0 && normalized.charAt(end - 1) === '/') end -= 1;
+  normalized = normalized.slice(0, end);
   // Round-16b (zhuowp P2): the form side feeds this predicate the RAW
   // endpoint input, which may be the full completion URL
   // (`…/v1/chat/completions`) — persistence rewrites that to its base
@@ -380,15 +394,18 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
   // identity splits around the same wire. The Rust arm needs no fold: it
   // only ever sees the persistence-normalized stored base_url. The loop
   // mirrors the Rust fold's shape: tail slashes first, then suffix strips
-  // that re-trim the exposed separator each round. Tail-slice lowercase per
-  // iteration (round-38 finding 7: the full-string lowercase per pass was
-  // O(N²); the 17-char tail decides the match, byte-identically).
-  while (normalized.slice(-'/chat/completions'.length).toLowerCase() === '/chat/completions') {
+  // that re-trim the exposed separator each round. ASCII fold of the tail
+  // slice per iteration (round-38 finding 7: the full-string lowercase per
+  // pass was O(N²); the 17-char tail decides the match, ASCII-only like the
+  // Rust arm's to_ascii_lowercase).
+  while (asciiLowercaseText(normalized.slice(-'/chat/completions'.length)) === '/chat/completions') {
     normalized = normalized.slice(0, -'/chat/completions'.length);
     // Rust per-iteration trim(): exposed whitespace before the slash run
     // (wrapped paste) is trimmed first, then the slashes.
     normalized = rustTrimEndText(normalized);
-    while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+    let tailEnd = normalized.length;
+    while (tailEnd > 0 && normalized.charAt(tailEnd - 1) === '/') tailEnd -= 1;
+    normalized = normalized.slice(0, tailEnd);
   }
   // REVIEW round-7: ASCII-only fold, like Rust to_ascii_lowercase (Unicode
   // toLowerCase folds the U+212A homoglyph and over-folded here).
@@ -453,12 +470,17 @@ function deepseekOfficialSurface(baseUrl) {
   // trim is the strip layer's trim_url_tail (str::trim + trailing
   // slashes), the same first link as the Rust pipeline.
   let routeProbe = rustTrimText(String(baseUrl || ''));
-  while (routeProbe.endsWith('/')) routeProbe = routeProbe.slice(0, -1);
+  // Same linear index-scan tail-slash strip as the key chain (O(N) on
+  // all-slash input; '/' is a single UTF-16 unit, U+002F).
+  let end = routeProbe.length;
+  while (end > 0 && routeProbe.charAt(end - 1) === '/') end -= 1;
+  routeProbe = routeProbe.slice(0, end);
   // Loop form, not regex: the sonar super-linear guard rejects the
-  // equivalent quantified pattern. Tail-slice lowercase per iteration
-  // (round-38 finding 7: the full-string lowercase per pass was O(N²); the
-  // 17-char tail decides the match, byte-identically).
-  while (routeProbe.slice(-'/chat/completions'.length).toLowerCase() === '/chat/completions') {
+  // equivalent quantified pattern. ASCII fold of the tail slice per
+  // iteration (round-38 finding 7: the full-string lowercase per pass was
+  // O(N²); the 17-char tail decides the match, ASCII-only like the Rust
+  // arm's to_ascii_lowercase).
+  while (asciiLowercaseText(routeProbe.slice(-'/chat/completions'.length)) === '/chat/completions') {
     routeProbe = routeProbe.slice(0, -'/chat/completions'.length);
     // The strip exposes a fresh trailing slash (a repeated separator before
     // the completion path, "/v1//chat/completions") and can expose trailing
@@ -466,14 +488,18 @@ function deepseekOfficialSurface(baseUrl) {
     // next suffix check, like the Rust per-iteration chain (whitespace
     // first, then the slashes).
     routeProbe = rustTrimEndText(routeProbe);
-    while (routeProbe.endsWith('/')) routeProbe = routeProbe.slice(0, -1);
+    let tailEnd = routeProbe.length;
+    while (tailEnd > 0 && routeProbe.charAt(tailEnd - 1) === '/') tailEnd -= 1;
+    routeProbe = routeProbe.slice(0, tailEnd);
   }
   // The Rust surface predicate itself (round-11 finding 5):
   // trim_end_matches('/') + ASCII fold ONLY. No whitespace trim — the KEY
   // chain's rustTrim is a separate concern and stays in normalizeBaseUrlKey;
   // no `:443` strip; no `/beta`+`/v1` fixpoint (RESCINDED with the
   // foundation alignment — see the JSDoc).
-  while (routeProbe.endsWith('/')) routeProbe = routeProbe.slice(0, -1);
+  let slashEnd = routeProbe.length;
+  while (slashEnd > 0 && routeProbe.charAt(slashEnd - 1) === '/') slashEnd -= 1;
+  routeProbe = routeProbe.slice(0, slashEnd);
   // ASCII-only fold, like Rust to_ascii_lowercase (Unicode toLowerCase
   // folds the U+212A KELVIN homoglyph and over-folded — the round-7 fix).
   const normalized = asciiLowercaseText(routeProbe);
