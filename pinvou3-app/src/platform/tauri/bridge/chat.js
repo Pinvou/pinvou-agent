@@ -558,6 +558,10 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     // for chat:steer_committed → bubble / dropped → removal) → yield. It is
     // already queued engine-side; a duplicate doSendFor would send it twice.
     if (q[0].steered) return;
+    // A transport-timeout degraded chip is delivery-unproven: hold it until
+    // the user edits/prioritizes/removes it (or a late event settles it),
+    // never auto-resend on a later turn end.
+    if (q[0].unconfirmed) return;
     const item = q.shift();
     const attachments = item.attachments || [];
     const displayText = item.displayText == null
@@ -616,8 +620,10 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
   // Steer failure (invoke rejection / 25s timeout; session missing / engine
   // not started): never silently fall back to invoke("chat") — while busy it
   // would hit session_turn_in_progress and the text would evaporate without a
-  // trace. Remove the chip, restore the text to the composer/draft and notify,
-  // handing the decision back to the user.
+  // trace. The classifier splits three verdicts: deterministic rejection and
+  // the backend's proven-nothing-enqueued timeout may auto-resend a degraded
+  // chip; the frontend 25s transport timeout leaves delivery unproven, so its
+  // degraded chip is marked `unconfirmed` and held from automatic resend.
   // Queue routing is per-sid: a steer can take up to 25s to settle and the
   // user may have switched sessions meanwhile, so state.queued may already
   // point at another session's working set — take the chip from the target
@@ -667,14 +673,17 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
       } else {
         queuedItem.steered = false;
         queuedItem.steerId = null;
+        if (steerTimedOut) queuedItem.unconfirmed = true;
       }
     } else if (failureIndex >= 0) {
       // Composer occupied or session switched away: degrade the chip in place
       // to a plain local queue entry (same semantics as the zap failure
       // degrade) — the text is kept and sent by flushQueued at turn end;
-      // ×/zap remain available.
+      // ×/zap remain available. A transport-timeout degrade is held instead
+      // of auto-sent because delivery is unproven.
       queuedItem.steered = false;
       queuedItem.steerId = null;
+      if (steerTimedOut) queuedItem.unconfirmed = true;
     }
     // Route the notice by sid, and only when this callback still owns the
     // chip: a ×/⚡ takeover owns the recovery from here on (the chip is no
@@ -692,9 +701,16 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
       // timed-out variants instead of misattributing the failure — the
       // backend's nothing-enqueued bound included, which is the whole point
       // of its 5s head start (chat.rs STEER_CHAT_TIMEOUT).
-      const steerFailedKey = steerTimedOutCause
-        ? (steerFailureNoticeRestored ? "steerFailedTimedOut" : "steerFailedQueuedTimedOut")
-        : (steerFailureNoticeRestored ? "steerFailed" : "steerFailedQueued");
+      let steerFailedKey;
+      if (steerFailureKind === "transport_timeout") {
+        // Delivery unproven: the restored variant reports the restore; the
+        // queued variant must not promise an automatic send.
+        steerFailedKey = steerFailureNoticeRestored ? "steerFailedTimedOut" : "steerFailedQueuedUnconfirmed";
+      } else if (steerTimedOutCause) {
+        steerFailedKey = steerFailureNoticeRestored ? "steerFailedTimedOut" : "steerFailedQueuedTimedOut";
+      } else {
+        steerFailedKey = steerFailureNoticeRestored ? "steerFailed" : "steerFailedQueued";
+      }
       // Round-34 review (steer containment, M1 family): the notice is the
       // failure verdict — addSystemItem notifies after adding the item, and
       // that exception must not escape the settlement callback either. The
@@ -1280,6 +1296,9 @@ function prefillComposer(text, append) { return pinvouSharedtauriChat().prefillC
       // double-report and misdirect (the restored variant has the chip
       // spliced and the text back, not "left unchanged").
       if (detached === "noticed") return "noticed";
+      // An explicit user edit/prioritize resolves a transport-timeout hold:
+      // the user has now seen the unconfirmed state and chosen to resend.
+      if (detached.item && detached.item.unconfirmed) delete detached.item.unconfirmed;
       const queue = steeredQueueFor(sid);
       if (!queue) {
         (detached.item.attachments || []).forEach(discardManagedAttachment);
@@ -1378,8 +1397,9 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     // specific nothing-enqueued diagnosis instead of leaving it unsettled
     // forever. The frontend timeout below stays as defense in depth for
     // the case the backend bound cannot see (engine accepted the steer,
-    // then wedged before the chip resolves) and goes to the catch-side
-    // failure recovery (remove chip, restore composer).
+    // then wedged before the chip resolves); its catch-side recovery routes
+    // through classifySteerFailure — restored text when possible, otherwise
+    // an `unconfirmed` held chip that won't auto-resend.
     const invokePromise = invoke("steer_chat", { sessionId: sid, content: String(content || "") });
     let timeoutId = null;
     let timedOut = false;

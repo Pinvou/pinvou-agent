@@ -407,7 +407,7 @@ test('onSteerFailure: the 25s timeout routes the timed-out notice variants inste
   state.queued = [occupied];
   state.composerDraft = '用户正在输入';
   api.onSteerFailure(occupied, 'A', { snapshot: null }, BLOCK_AND_BODY, new Error('steer_chat timed out'));
-  assert.ok(notices().includes('⚠️ steerFailedQueuedTimedOut'), `got: ${JSON.stringify(notices())}`);
+  assert.ok(notices().includes('⚠️ steerFailedQueuedUnconfirmed'), `got: ${JSON.stringify(notices())}`);
   // The generic cause keeps its own variants on non-timeout rejections.
   const plain = steerItem(BLOCK_AND_BODY);
   state.queued = [plain];

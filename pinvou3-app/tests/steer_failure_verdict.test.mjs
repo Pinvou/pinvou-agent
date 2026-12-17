@@ -38,6 +38,7 @@ const BT = {
   steerFailedQueued: 'steerFailedQueued',
   steerFailedTimedOut: 'steerFailedTimedOut',
   steerFailedQueuedTimedOut: 'steerFailedQueuedTimedOut',
+  steerFailedQueuedUnconfirmed: 'steerFailedQueuedUnconfirmed',
 };
 
 function loadChatFeature(root) {
@@ -135,13 +136,21 @@ test('the backend nothing-enqueued timeout keeps the timed-out cause and the saf
   assert.equal(harness.chats(), 1, 'proven non-delivery: the degraded chip auto-resends');
 });
 
-test('the transport timeout stays unproven: no auto-resend, timed-out cause', async () => {
+test('the transport timeout stays unproven: no auto-resend, unconfirmed copy', async () => {
   const harness = makeHarness();
   const item = degradeRefsOnlyChip(harness);
   harness.api.onSteerFailure(item, 'A', { snapshot: null }, REFS_ONLY_BLOCK, new Error('steer_chat timed out'));
   await new Promise((resolve) => { setTimeout(resolve, 0); });
-  assert.ok(harness.notices().includes('⚠️ steerFailedQueuedTimedOut'), `got: ${JSON.stringify(harness.notices())}`);
+  assert.ok(harness.notices().includes('⚠️ steerFailedQueuedUnconfirmed'), `got: ${JSON.stringify(harness.notices())}`);
   assert.equal(harness.chats(), 0, 'delivery unproven: the degraded chip must not auto-send');
+  assert.equal(item.unconfirmed, true, 'the held chip carries its unconfirmed marker');
+  assert.equal(harness.state.queued.length, 1);
+  // A later turn end (chat:done) re-runs flushQueued: the held chip must stay
+  // queued instead of auto-sending a potentially duplicate message.
+  harness.api.flushQueued('A');
+  await new Promise((resolve) => { setTimeout(resolve, 0); });
+  assert.equal(harness.chats(), 0, 'the unconfirmed chip must not be flushed by later triggers');
+  assert.equal(harness.state.queued.length, 1);
 });
 
 test('a plain backend rejection keeps the generic cause and the auto-resend', async () => {
