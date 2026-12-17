@@ -6,6 +6,7 @@ import { createTurndownService } from '../../shared/turndown-factory.js';
 import { getSyntaxHighlightVersion, subscribeSyntaxHighlight } from '../../shared/syntax-highlighter.js';
 import { artifactErrorCode, artifactErrorText } from '../../shared/artifact-utils.js';
 import { discardMarkdownDraft, rememberMarkdownDraft } from './markdown-draft-cache.mjs';
+import { waitTurndownReady } from './markdown-turndown-wait.mjs';
 import { createMarkdownReload } from './markdown-reload-controller.mjs';
 import { isMarkdownFlushSettled, mayDiscardMarkdownDraft, settleMarkdownSaveOutcome } from './markdown-save-confirmation.mjs';
 
@@ -211,10 +212,20 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       return latestDraftRef.current === lastSavedRef.current;
     }
 
+    // 冷加载窗口(审阅 P2):输入已发生而懒转换器仍在加载时,编辑只存在于
+    // DOM,投影与草稿缓存都未发生;此刻直接返回 false 会让 Close/全屏的尽力
+    // flush 落空并卸载编辑器,只存在于旧实例的输入丢失。界限等待一次转换器
+    // 就绪:就绪回调会补投影并按磁盘基线登记草稿缓存,随后走常规保存路径
+    // (即使写入仍失败,缓存已可恢复);超时则继续走下方如实报告 false 的分
+    // 支,不把用户困在等待里(与全屏退出不困守闸门同一口径)。
+    if (pendingDomEditRef.current && !turndownRef.current && turndownReadyRef.current) {
+      await waitTurndownReady(turndownReadyRef.current);
+    }
     // 卸载保存/外部 flush 可能赶在 turndown 就绪投影之前:refs 相等但 DOM 里
-    // 还有未投影编辑。turndown 尚未就绪时无法同步投影(动态 import),只能如实
-    // 报告未保存,让调用方(ArtifactsPanel 关闭确认)走「保存失败」路径而不是
-    // 误以为已保存;就绪回调的投影随后由调度 effect 正常收尾。
+    // 还有未投影编辑。等待上限到期 turndown 仍不可用时无法同步投影(动态
+    // import),只能如实报告未保存,让调用方(ArtifactsPanel 关闭确认)走
+    // 「保存失败」路径而不是误以为已保存;就绪回调的投影随后由调度 effect
+    // 正常收尾。
     let content = latestDraftRef.current;
     if (content === lastSavedRef.current) {
       if (!pendingDomEditRef.current) return true;
