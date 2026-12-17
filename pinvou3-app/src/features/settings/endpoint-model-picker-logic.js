@@ -248,6 +248,60 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
   return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;
 };
 
+// The foundation `is_bare_https_authority` comparison (prefs/mod.rs
+// `is_bare_https_authority_base_url`), hand-parser style like the other
+// Rust-shaped parsers in this file: leading/trailing whitespace trimmed
+// (the exact Rust str::trim set), ALL trailing slashes trimmed, then the
+// scheme and the AUTHORITY — the whole remainder after the FIRST `://`,
+// exactly Rust's split_once — compared with the ASCII case folded. No
+// port strip and no path inspection: an explicit `:443` spelling (the
+// authority is `host:443`, not `host`) or any path-bearing neighbor fails,
+// the same fail-closed shape as the Rust gate arms.
+const isBareHttpsAuthorityBaseUrl = (baseUrl, expectedAuthority) => {
+  let text = rustTrimText(String(baseUrl || ''));
+  let end = text.length;
+  while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
+  text = text.slice(0, end);
+  const schemeEnd = text.indexOf('://');
+  if (schemeEnd === -1) return false;
+  return asciiLowercaseText(text.slice(0, schemeEnd)) === 'https'
+    && asciiLowercaseText(text.slice(schemeEnd + 3)) === asciiLowercaseText(expectedAuthority);
+};
+
+// The moonshot bare-host fold arm — the JS mirror of `canonical_url_key`'s
+// `is_bare_https_authority_base_url` arms (prefs/model.rs, round-10 982
+// P2-3): a bare official moonshot host and its `/v1` spelling dial the SAME
+// endpoint (the transport appends `/v1` to a version-less base), so the
+// booking key folds the pair onto the `/v1` canonical form exactly like the
+// Rust identity key — a bare-host draft and its persisted `/v1` row are one
+// identity. The pre-strip chain is the same JS-only extra the other fold
+// arms carry: Rust probes the persistence-normalized probe
+// (strip_chat_completions_suffix) while this mirror receives the RAW form
+// input, so the arm strips what Rust never sees (entry str::trim + trailing
+// slashes, then suffix strips that re-trim the exposed whitespace and
+// slashes each round) or `https://api.moonshot.ai/chat/completions` would
+// book the raw-host key while persistence lands the `/v1` identity. The
+// bare comparison itself stays fail-closed (see the helper above): `:443`,
+// other paths and HTTP downgrades fall through to the raw key.
+const moonshotBareHostKeyFold = (baseUrl, host) => {
+  let text = rustTrimText(String(baseUrl || ''));
+  let end = text.length;
+  while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
+  text = text.slice(0, end);
+  // ASCII fold of the 17-char tail per iteration (round-38 finding 7
+  // linearization, the same shape as the raw chain above).
+  while (asciiLowercaseText(text.slice(-'/chat/completions'.length)) === '/chat/completions') {
+    text = text.slice(0, -'/chat/completions'.length);
+    // Exposed whitespace first, then the exposed slashes — the Rust
+    // per-iteration order.
+    text = rustTrimEndText(text);
+    let tailEnd = text.length;
+    while (tailEnd > 0 && text.charAt(tailEnd - 1) === '/') tailEnd -= 1;
+    text = text.slice(0, tailEnd);
+  }
+  return isBareHttpsAuthorityBaseUrl(text, host);
+};
+
 /**
  * Identity endpoint key — mirrors the Rust `canonical_url_key`: the raw
  * canonical line above is path-preserving (a path segment may be a tenant
@@ -258,7 +312,12 @@ const normalizeBaseUrlKeyRaw = baseUrl => {
  * folds to its OWN canonical key (a distinct wire — `beta/chat/completions`
  * with `function.strict` kept; folding it onto the origin merged two API
  * surfaces into one selectable row, round-11 finding 5); the DeepSeek
- * non-beta spellings (origin, `/v1`) fold to the canonical origin; and
+ * non-beta spellings (origin, `/v1`) fold to the canonical origin; the
+ * bare official moonshot hosts (`https://api.moonshot.ai` /
+ * `https://api.moonshot.cn`, round-10 982 P2-3) fold onto their `/v1`
+ * spelling — one wire (the transport appends `/v1` to a version-less
+ * base), one booking, with `:443`/other-path/HTTP neighbors failing
+ * closed like the Rust bare helper; and
  * `SavedModel::effective_route` folds those spellings to their routes
  * (`""` Chat for DeepSeek — both halves, since the beta surface is still
  * the Deepseek Chat provider; GPT/OpenAI records at `api.openai.com` ride
@@ -289,6 +348,11 @@ const normalizeBaseUrlKey = baseUrl => {
   if (isOfficialOpenaiBaseUrl(routeProbe)) return 'https://api.openai.com';
   if (isOfficialDeepSeekBetaBaseUrl(routeProbe)) return 'https://api.deepseek.com/beta';
   if (isOfficialDeepSeekBaseUrl(routeProbe)) return 'https://api.deepseek.com';
+  // After the deepseek non-beta arm, before the raw fallthrough — the same
+  // position as the Rust canonical_url_key arms: a bare official moonshot
+  // host books its `/v1` identity (moonshotBareHostKeyFold).
+  if (moonshotBareHostKeyFold(routeProbe, 'api.moonshot.ai')) return 'https://api.moonshot.ai/v1';
+  if (moonshotBareHostKeyFold(routeProbe, 'api.moonshot.cn')) return 'https://api.moonshot.cn/v1';
   return key;
 };
 
@@ -433,7 +497,8 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
  * app predicate's extra folds were RESCINDED with the round-11 finding 5
  * foundation alignment — the foundation never treated those spellings as
  * official; the reopened duplicate-row cells are tracked in #992).
- * Membership is exactly three spellings per surface, plus their
+ * Membership is exactly three spellings in total (the non-beta surface
+ * holds two, the beta surface one), plus their
  * trailing-slash and ASCII-case variants (the fold runs before the compare):
  * - non-beta: `https://api.deepseek.com`, `https://api.deepseek.com/v1`
  * - beta: `https://api.deepseek.com/beta` — a DISTINCT wire surface
