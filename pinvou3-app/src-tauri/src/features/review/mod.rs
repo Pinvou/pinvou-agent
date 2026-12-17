@@ -216,6 +216,13 @@ pub struct PinvouReview {
     pub verdict: Option<String>,
     /// 这次审的产出物 path，存进 sidecar 供下次召唤核账匹配同一产出物。
     pub artifact_path: Option<String>,
+    /// 已知拒读时置位（审阅 P2 @63cb3cb2b 跟进）：未读结果不是对产物内容的
+    /// 一次审阅——账目 latest/立账选择（`ledger_from_entries`）必须把它当
+    /// 透明，否则 unread continue 成为最新账目后，`passed` 重立账分支失效，
+    /// 下一个可读修订会拿旧已结账目被空账核账吸收（fresh-review 边界失效）。
+    /// serde default 加字段：旧 sidecar 无此键照常解析。
+    #[serde(default)]
+    pub artifact_unread: bool,
     /// guard diagnostic log: consumed by neither production code nor the frontend, only by tests asserting guard routing;
     /// builds other than tests do not compile this field.
     #[cfg(test)]
@@ -258,7 +265,8 @@ pub async fn summon(
     // 覆盖体检模式(§2 悟镜头,独立入口):查产物"全不全"。复用 build_context(全喂需求+产物文件)，
     // COVERAGE_PROMPT 让模型临场列完整性框架+缺口。不走核账——体检是 Boss 主动的一次性深度动作。
     if mode == Some("coverage") {
-        let (coverage_ctx, _) = build_context(messages, workspace, artifact_path.as_deref());
+        let (coverage_ctx, coverage_read) =
+            build_context(messages, workspace, artifact_path.as_deref());
         let raw = model_review(bridge, COVERAGE_PROMPT, &coverage_ctx).await?;
         let mut review = apply_guard(raw, bridge.locale_tag());
         // 悟镜头契约无 verdict、也无 issues（COVERAGE_PROMPT 只要 coverage 框架
@@ -272,6 +280,11 @@ pub async fn summon(
         // r9 审：补 issues 半边）。
         review.verdict = None;
         review.issues = Vec::new();
+        // 悟镜头同样不吃肯定式空白 trace 兜底（审阅 P3 @63cb3cb2b）：拒读轮
+        // 的空白 trace 会把「未审」误述成「看过了，没问题」。
+        if coverage_read == ArtifactReadState::Refused && review.trace.trim().is_empty() {
+            review.trace = default_trace_unread(bridge.locale_tag());
+        }
         review.artifact_path = artifact_path;
         return Ok(review);
     }
@@ -294,6 +307,18 @@ pub async fn summon(
     let raw = model_review(bridge, prompt, &context).await?;
     let mut review = apply_guard(raw, bridge.locale_tag());
     review.verdict = clamp_refused_pass(review.verdict.as_deref(), artifact_read);
+    if artifact_read == ArtifactReadState::Refused {
+        // 未读结果对账目透明（审阅 P2 @63cb3cb2b 跟进）：置位后
+        // `ledger_from_entries` 的 latest/立账两个过滤器都跳过本 entry——
+        // unread continue 若成为最新账目，`passed` 重立账分支失效，下一个
+        // 可读修订会拿旧已结账目被空账核账吸收，fresh-review 边界失效。
+        review.artifact_unread = true;
+        // 拒读轮的空白 trace 不得落到肯定式「看过了，没问题」兜底（审阅
+        // P3）：本轮没有审过任何产物内容。
+        if review.trace.trim().is_empty() && review.issues.is_empty() {
+            review.trace = default_trace_unread(bridge.locale_tag());
+        }
+    }
     review.artifact_path = artifact_path;
     Ok(review)
 }
@@ -691,6 +716,14 @@ fn ledger_from_entries(
             if r.get("artifact_path").and_then(Value::as_str) != Some(artifact_path) {
                 return false;
             }
+            // 未读 entry 对账目透明（审阅 P2 @63cb3cb2b 跟进）：拒读轮的
+            // unread continue 若成为 latest，`passed` 重立账分支失效——下一
+            // 个可读修订会拿旧已结账目被空账核账吸收，fresh-review 边界失
+            // 效。unread entry 不是对产物内容的一次审阅，latest 与下面的立
+            // 账选择都跳过它。
+            if r.get("artifact_unread").and_then(Value::as_bool) == Some(true) {
+                return false;
+            }
             r.get("verdict").and_then(Value::as_str).is_some()
                 || r.get("issues")
                     .and_then(Value::as_array)
@@ -722,6 +755,11 @@ fn ledger_from_entries(
                 Some(rv) => rv,
                 None => return false,
             };
+            // 未读 entry 同样不进立账选择（审阅 P2 @63cb3cb2b 跟进）：拒读
+            // 轮即使被模型塞了 transcript 侧的 issues，那也不是对产物的账目。
+            if rv.get("artifact_unread").and_then(Value::as_bool) == Some(true) {
+                return false;
+            }
             rv.get("artifact_path").and_then(Value::as_str) == Some(artifact_path)
                 && rv
                     .get("issues")
@@ -853,6 +891,22 @@ fn default_trace(locale_tag: &str, clean: bool) -> String {
         ("ja", false) => "確認しました。いくつか確認したい点があります。",
         (_, true) => "看过了，没问题。",
         (_, false) => "我看过了，有几个点你确认下。",
+    }
+    .to_string()
+}
+
+/// 拒读轮的空 trace 兜底（审阅 P3 @63cb3cb2b）：肯定式 default_trace(true)
+/// 的「看过了，没问题」会把未读轮误述成已完成审阅——已知拒读且模型未给出
+/// trace 时，用这条「未审阅」文案替代，与 default_trace 同款三语纪律。
+fn default_trace_unread(locale_tag: &str) -> String {
+    match locale_tag {
+        "en" => {
+            "Could not read the artifact (over the hard read cap); nothing was reviewed this round."
+        }
+        "ja" => {
+            "産物を読み込めなかった（ハードリード上限超過）。このラウンドでは何も審査していません。"
+        }
+        _ => "产物超硬读界未能读入，本轮未审阅任何内容。",
     }
     .to_string()
 }
@@ -2295,6 +2349,9 @@ fn apply_guard(raw: ModelReview, locale_tag: &str) -> PinvouReview {
         coverage: raw.coverage,
         verdict: raw.verdict,
         artifact_path: None,
+        // guard 出口的默认值：未读标记只由 summon 在已知拒读时置位
+        // （见 summon 的 artifact_unread 置位行），guard 层无从判定。
+        artifact_unread: false,
         #[cfg(test)]
         guard_reasons,
     }
@@ -4079,6 +4136,36 @@ mod tests {
         );
     }
 
+    /// 审阅 P2/P3 @63cb3cb2b 跟进：summon 的 unread 置位与拒读 trace 兜底
+    /// （summon 走真 HTTP 无法单测，源钉把删行变红——与悟镜头同一纪律）。
+    /// artifact_unread 置位行驱动 `ledger_from_entries` 的两个过滤器（行为
+    /// 半边由 ledger_skips_unread_entries_so_a_readable_revision_relists 行
+    /// 为钉护）；trace 兜底防拒读轮落到肯定式「看过了，没问题」。
+    #[test]
+    fn summon_marks_unread_results_and_falls_back_to_an_unread_trace() {
+        let source = include_str!("mod.rs");
+        let start = source
+            .find("async fn summon")
+            .expect("summon definition present");
+        let region = &source[start
+            ..source[start..]
+                .find("fn latest_artifact_file")
+                .expect("latest_artifact_file definition present")
+                + start];
+        assert!(
+            region.contains("review.artifact_unread = true;"),
+            "summon must mark a known-refused result unread so the ledger \
+             latest/standing filters skip it (ledger_skips_unread_entries_* \
+             pins the filter half; deleting the set-line re-opens the \
+             poisoned-latest relist bug)"
+        );
+        assert!(
+            region.contains("default_trace_unread(bridge.locale_tag())"),
+            "a blank trace on a refused round must fall back to the \
+             unread-aware wording, not the affirmative clean fallback"
+        );
+    }
+
     /// r9 审 m8 + limits audit rebase successor: the artifact read's hard
     /// bound — the read side is Take-limited (it closes the stat→read TOCTOU
     /// window; the metadata pre-check restored by the L20 review sits ahead of
@@ -4272,6 +4359,55 @@ mod tests {
         assert!(
             ledger_from_entries(&arr, "/p.md", 20).is_none(),
             "产物改过→重新立账审增量"
+        );
+    }
+
+    /// 未读 entry 对账目透明（审阅 P2 @63cb3cb2b 跟进）：拒读轮的 unread
+    /// continue 不得成为 latest——否则 passed 重立账分支失效，下一个可读
+    /// 修订拿旧已结账目被空账核账吸收（fresh-review 边界失效）。对照臂：
+    /// 同形状去掉 unread 标记正是修复前的毒账形状（Some(空账)）——标记置
+    /// 位行被删时此测试转红。
+    #[test]
+    fn ledger_skips_unread_entries_so_a_readable_revision_relists() {
+        // pass(账目已结) → 拒读轮 unread continue → 同文件再次可读且消息
+        // 变长：latest 跳过 unread、落回 pass 轮 → passed && pos 前进 →
+        // None = 重新立账(fresh review)。
+        let arr = vec![
+            serde_json::json!({"pos":10,"review":{"artifact_path":"/p.md","issues":[
+                {"text":"交通错","severity":"high","kind":"quality","resolution":"accept"}
+            ]}}),
+            serde_json::json!({"pos":12,"review":{"artifact_path":"/p.md","verdict":"pass","issues":[]}}),
+            serde_json::json!({"pos":12,"seq":3,"review":{"artifact_path":"/p.md","verdict":"continue","issues":[],"artifact_unread":true}}),
+        ];
+        assert!(
+            ledger_from_entries(&arr, "/p.md", 20).is_none(),
+            "the unread continue must not block the relist: the next readable revision gets a fresh review"
+        );
+        // 对照臂：不带 unread 标记的同一形状 → latest=continue,passed 分支
+        // 失效,内容选择只剩旧已结账目 → Some(空) = 空账核账吸收。
+        let poisoned = vec![
+            serde_json::json!({"pos":10,"review":{"artifact_path":"/p.md","issues":[
+                {"text":"交通错","severity":"high","kind":"quality","resolution":"accept"}
+            ]}}),
+            serde_json::json!({"pos":12,"review":{"artifact_path":"/p.md","verdict":"pass","issues":[]}}),
+            serde_json::json!({"pos":12,"seq":3,"review":{"artifact_path":"/p.md","verdict":"continue","issues":[]}}),
+        ];
+        let kept = ledger_from_entries(&poisoned, "/p.md", 20);
+        assert!(
+            matches!(kept, Some(ref issues) if issues.is_empty()),
+            "without the unread marker the poisoned shape yields an empty reconcile ledger: {kept:?}"
+        );
+        // unread entry 也不进立账选择：拒读轮被模型塞了 transcript 侧
+        // issues 时，那个 entry 不得成为立账——真实账目缺位保持 None（自由
+        // 批评），而不是拿未读轮的杂音当账核。
+        let unread_only = vec![
+            serde_json::json!({"pos":8,"seq":2,"review":{"artifact_path":"/p.md","verdict":"continue","artifact_unread":true,"issues":[
+                {"text":"transcript-side claim","severity":"low","kind":"quality"}
+            ]}}),
+        ];
+        assert!(
+            ledger_from_entries(&unread_only, "/p.md", 20).is_none(),
+            "an unread entry must not become the standing ledger either"
         );
     }
 
@@ -4761,6 +4897,32 @@ mod tests {
         assert!(default_trace("en", true).starts_with("Looked"));
         assert!(default_trace("en", false).contains("confirm"));
         assert!(default_trace("ja", true).contains("問題ありません"));
+    }
+
+    /// 拒读轮的空白 trace 兜底（审阅 P3 @63cb3cb2b）：三语都不得复用肯定式
+    /// 「看过了，没问题」措辞——未读轮的 trace 必须如实说「未审阅」。
+    #[test]
+    fn default_trace_unread_never_reads_affirmative() {
+        let affirmative = [
+            default_trace("en", true),
+            default_trace("ja", true),
+            default_trace("zh-Hans", true),
+        ];
+        for (locale, text) in [
+            ("en", default_trace_unread("en")),
+            ("ja", default_trace_unread("ja")),
+            ("zh-Hans", default_trace_unread("zh-Hans")),
+            ("unknown", default_trace_unread("unknown")),
+        ] {
+            assert!(
+                !affirmative.iter().any(|a| a == &text),
+                "{locale} 的拒读兜底不得复用肯定式文案: {text}"
+            );
+            assert!(
+                text.contains("review") || text.contains("審査") || text.contains("审阅"),
+                "{locale} 的拒读兜底必须如实说明未审阅: {text}"
+            );
+        }
     }
 
     fn user_text(t: &str) -> Message {
