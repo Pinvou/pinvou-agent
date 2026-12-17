@@ -1813,7 +1813,14 @@ pub(super) fn refresh_timed_memory_expiry_unlocked(
 }
 
 pub fn memory_enabled() -> bool {
-    UserPrefs::load().memory_enabled
+    // Read-only validation probe: the persisting `load()` quarantines a
+    // corrupt settings.json, which scheduled/backstop lanes must never do
+    // behind the user's back. A degraded store answers disabled (the safe
+    // direction) and the interactive gate that owns quarantine reports the
+    // degraded diagnosis.
+    UserPrefs::load_for_validation()
+        .map(|prefs| prefs.memory_enabled)
+        .unwrap_or(false)
 }
 
 pub(super) fn disabled_runtime_snapshot(session_id: &str) -> io::Result<RuntimeMemorySnapshot> {

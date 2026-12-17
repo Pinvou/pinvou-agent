@@ -484,13 +484,17 @@ impl ScheduledTaskState {
         // refuse creation while memory is disabled (off by default, force-off for en-ja),
         // or the task is created fine but every run logs a "memory disabled" failure.
         if requested_kind.as_deref() == Some(SCHEDULED_TASK_KIND_MEMORY_ORGANIZE)
-            && !crate::features::memory::memory_enabled()
+            && !prefs.memory_enabled
         {
             return Err("memory organize tasks require memory to be enabled".to_string());
         }
+        let model = prefs
+            .active_model()
+            .map(|model| model.model.clone())
+            .unwrap_or_else(|| self.fallback_model.clone());
         let mut request = build_create_request(
             input,
-            current_automation_model(&self.fallback_model),
+            model,
             // From the gate's snapshot, not a second persisting load: one
             // read per create, and a store that degraded between the gate
             // and here cannot flip the persisted toggle to the default.
@@ -1269,12 +1273,6 @@ fn default_automation_model(bridge: Option<&Pinvou3Bridge>) -> String {
     prefs_model()
         .or_else(|| bridge.map(Pinvou3Bridge::model))
         .unwrap_or_else(|| "default-model".to_string())
-}
-
-/// The model new automation runs resolve to right now: the saved active
-/// model, else the caller's already-computed fallback.
-fn current_automation_model(fallback: &str) -> String {
-    prefs_model().unwrap_or_else(|| fallback.to_string())
 }
 
 /// Injectable core of session-ownership detection: `session_exists` decides whether
