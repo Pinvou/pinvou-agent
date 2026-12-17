@@ -1804,7 +1804,7 @@ pub(crate) fn classify_quarantine_disposition(
 pub(crate) fn degraded_save_refusal(quarantined: &QuarantineDisposition) -> String {
     match quarantined {
         QuarantineDisposition::Displaced(target) => format!(
-            "settings read degraded: settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} (the original bytes are kept there); this read is not authoritative, so the save was refused — retry and it will apply",
+            "settings read degraded: settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} (the original bytes are kept there); this read is not authoritative, so the save was refused — on retry a NEW model saves normally into the rebuilt defaults, while retrying an edit of an existing model is refused again (save it as a new model instead)",
             target.display()
         ),
         QuarantineDisposition::SourceStillLive(target) => format!(
@@ -2737,13 +2737,17 @@ impl UserPrefs {
             // unparseable file (in the verify-divergence race the fresh file
             // stays live and only the copy is kept — round-10 982 P3 wording),
             // so "fix or remove settings.json" would be a lie: say what
-            // actually happened and that the retry now applies. Round-32 982
-            // P2: a copy-only recovery (the move's permission step failed for
-            // a foreign-owned file) keeps the same unreadable file live at
+            // actually happened and how the retry behaves per intent. Round-32
+            // 982 P2: a copy-only recovery (the move's permission step failed
+            // for a foreign-owned file) keeps the same unreadable file live at
             // the path — every retry re-reads it, so the refusal must give
             // repair instructions instead of promising that a retry applies.
             // The two arms carry DIFFERENT refusal codes so the localized copy
-            // can match the remediation each arm actually needs.
+            // can match the remediation each arm actually needs. The wire
+            // sentence must NOT promise "retry and it will apply": an
+            // edit-intent retry is refused again (the rebuilt table no longer
+            // holds the edited record) — the round-1014 review fixed the UI
+            // copy but this CLI/log-facing sentence kept the overpromise.
             return Err(TransactionError {
                 message: degraded_save_refusal(&quarantined),
                 refusal: Some(match quarantined {
@@ -5773,8 +5777,9 @@ mod tests {
                 "the evidence copy preserves the observed bytes"
             );
             assert!(
-                degraded_save_refusal(&disposition).contains("retry and it will apply"),
-                "the displaced shape keeps the retry promise"
+                degraded_save_refusal(&disposition)
+                    .contains("on retry a NEW model saves normally into the rebuilt defaults"),
+                "the displaced shape still promises that a fresh-model retry applies"
             );
 
             // Simulate the copy-only post-state the fchmod-failure arm
