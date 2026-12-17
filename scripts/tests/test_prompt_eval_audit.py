@@ -383,7 +383,7 @@ assert math.isclose(f(100, 20), 80, abs_tol=1e-9)
         import subprocess as plain_subprocess
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "calculator.py").write_text(
-                "def discount(price, off):\n    return price - off\n",
+                "def discount(price, off):\n    return price * (100 - off) / 100\n",
                 encoding="utf-8")
             program = self._PROGRAM
             original = audit.subprocess
@@ -391,7 +391,6 @@ assert math.isclose(f(100, 20), 80, abs_tol=1e-9)
                 TimeoutExpired = plain_subprocess.TimeoutExpired
                 @staticmethod
                 def run(argv, **kwargs):
-                    argv = [argv[0], "-c", program, *(argv[2:] if len(argv) > 2 else [])]
                     return plain_subprocess.run(argv, **kwargs)
             audit.subprocess = WorkingSubprocess
             try:

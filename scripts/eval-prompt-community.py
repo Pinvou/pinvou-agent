@@ -298,13 +298,23 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         matching = []
                         for path in (home / "sessions").glob("*.json"):
                             try:
-                                messages = json.loads(path.read_text(encoding="utf-8")).get("messages", [])
-                            except (OSError, ValueError):
+                                raw = sandbox.trial_file_text(root, Path("home") / "sessions" / path.name)
+                                if raw is None:
+                                    continue
+                                data = json.loads(raw)
+                                if not isinstance(data, dict):
+                                    continue
+                                messages = data.get("messages", [])
+                                if not isinstance(messages, list):
+                                    continue
+                                if any(isinstance(message, dict) and message.get("role") == "user"
+                                       and isinstance(message.get("content"), list) and any(
+                                        isinstance(block, dict) and block.get("type") == "text"
+                                        and isinstance(block.get("text"), str) and prompt in block.get("text", "")
+                                        for block in message.get("content", [])) for message in messages):
+                                    matching.append(path.stem)
+                            except (OSError, ValueError, TypeError):
                                 continue
-                            if any(message.get("role") == "user" and any(
-                                block.get("type") == "text" and prompt in block.get("text", "")
-                                for block in message.get("content", [])) for message in messages):
-                                matching.append(path.stem)
                         if len(matching) == 1:
                             report["session_id"] = matching[0]
                     elapsed = time.monotonic() - started

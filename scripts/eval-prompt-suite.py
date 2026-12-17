@@ -337,7 +337,7 @@ def check_code(root):
         result = subprocess.run([sys.executable, "-B", "-m", "unittest", "-q"], cwd=root,
                                 capture_output=True, text=True, errors="replace",
                                 timeout=15)
-    except subprocess.TimeoutExpired:
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return False
     # 与 visible_tests_pass 同一口径：unittest 对「零个测试」以 exit 0 通过
     # （import 期 sys.exit(0)/os._exit(0) 同样如此），仅看 rc 会把「什么都没
@@ -363,9 +363,16 @@ def project_snapshot(root):
     # relative parts (root-anchored, so non-canonical roots like macOS
     # /var -> /private/var ancestors do not disqualify honest files).
     real_root = Path(os.path.realpath(root))
-    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in root.rglob("*") if p.is_file() and ".git" not in p.relative_to(root).parts
-            and Path(os.path.realpath(p)) == real_root / p.relative_to(root)}
+    snapshot = {}
+    for p in root.rglob("*"):
+        relative = p.relative_to(root)
+        if ".git" in relative.parts:
+            continue
+        if p.is_symlink():
+            snapshot[str(relative)] = "symlink:" + os.readlink(p)
+        elif p.is_file() and Path(os.path.realpath(p)) == real_root / relative:
+            snapshot[str(relative)] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return snapshot
 
 
 def no_extra_files(before, after):

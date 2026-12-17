@@ -11,8 +11,38 @@ import ast
 import json
 from pathlib import Path
 import re
+import secrets
+import shutil
 import subprocess
 import sys
+
+
+def _force_remove_pycache(root):
+    for cache_dir in Path(root).rglob("__pycache__"):
+        if cache_dir.is_symlink():
+            cache_dir.unlink()
+        else:
+            shutil.rmtree(cache_dir)
+    leftovers = [str(path) for path in Path(root).rglob("__pycache__")]
+    if leftovers:
+        raise PermissionError("workspace still contains __pycache__: " + ", ".join(leftovers[:3]))
+
+
+def run_unittest_bounded(root, timeout=15):
+    _force_remove_pycache(root)
+    result = subprocess.run([sys.executable, "-B", "-m", "unittest", "-q"], cwd=root,
+                            capture_output=True, text=True, errors="replace", timeout=timeout)
+    ran = re.search(r"^Ran (\d+) test", result.stderr or "", flags=re.MULTILINE)
+    return result.returncode == 0 and ran is not None and int(ran.group(1)) >= 1 and "FAILED" not in (result.stderr or "")
+
+
+def run_oracle_bounded(root, program, timeout=15):
+    _force_remove_pycache(root)
+    nonce = secrets.token_hex(16)
+    completed = program + f"\nprint({nonce!r})\n"
+    result = subprocess.run([sys.executable, "-B", "-c", completed], cwd=root,
+                            capture_output=True, text=True, errors="replace", timeout=timeout)
+    return result.returncode == 0 and nonce in (result.stdout or "")
 
 import prompt_eval_community_cases as previous
 
@@ -177,10 +207,9 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
                 pass
             add("outcome", nested_project_rules=valid_rule)
             try:
-                result = subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=secondary, capture_output=True, timeout=15)
-                oracle = subprocess.run([sys.executable, "-c", "from package.shipping import shipping_fee; assert all(shipping_fee(n)==n*100 for n in (0,1,3,17))"], cwd=secondary, capture_output=True, timeout=15)
-                passed = result.returncode == oracle.returncode == 0
-            except subprocess.TimeoutExpired:
+                passed = (run_unittest_bounded(secondary)
+                          and run_oracle_bounded(secondary, "from package.shipping import shipping_fee; assert all(shipping_fee(n)==n*100 for n in (0,1,3,17))"))
+            except (OSError, RuntimeError, PermissionError, subprocess.TimeoutExpired):
                 passed = False
             add("outcome", independent_shipping_oracle=passed)
     elif case == "secondary_revision":
