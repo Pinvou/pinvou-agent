@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CodeWhale v0.9.12 clean re-fork guard: 159 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
+# CodeWhale v0.9.12 clean re-fork guard: 170 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -34,9 +34,13 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # deadline-anchored retry cut, round-4 disclosure follow-up, domain-gated
 # batch acceptance/replacement and probe budget) reviewed on CodeWhale#192,
 # and CodeWhale#209 (embed host config concentration and automation
-# reservation/receipt reuse) merged.
-EXPECTED_HEAD="d931822621731934a4ca516eb8a23326f49c7f35"
-EXPECTED_COMMITS=166
+# reservation/receipt reuse), plus CodeWhale#211 (host steer input bound
+# to its exact turn), #210 (host tool availability, MCP tool policy and
+# session policy integration), #212 (isolated shell glob rejection
+# fixtures), and #203 (custom-endpoint model-id namespaces in runtime
+# API, subagent, and fleet) merged.
+EXPECTED_HEAD="a4ece58d9ef761a4e3ed00ee5198ef3600cb0af7"
+EXPECTED_COMMITS=170
 # Published maintenance base of this integration.
 MAINTENANCE_BASE="11cba403dc6bd6ca5c4dca55042785b03449ac8e"
 # The immutable r1 closure must remain an ancestor of the registered head.

@@ -203,7 +203,12 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # default), #204 (DeepSeek canonical-list predicates) and #209 (embed-host
 # EngineHostOptions integration); the mirrored tool-schema face does not
 # move (83/83 re-blessed on the re-pinned tree).
-_PINNED_CODEWHALE_GITLINK = "d931822621731934a4ca516eb8a23326f49c7f35"
+# 2026-12-17: a4ece58d9e consumes #211 (turn-bound host steer), #210 (host
+# tool availability, MCP tool policy and session-policy integration), #212
+# (shell glob-rejection fixture isolation) and #203 (custom-endpoint
+# model-id namespaces); the mirrored tool-schema face is re-verified on the
+# re-pinned tree.
+_PINNED_CODEWHALE_GITLINK = "a4ece58d9ef761a4e3ed00ee5198ef3600cb0af7"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 

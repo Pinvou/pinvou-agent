@@ -1,6 +1,6 @@
 # Pinvou 对 CodeWhale 底座的 fork 维护策略
 
-> 最后更新：2026-12-15。过渡窗口已关闭：父仓钉定的 2026-12 fork 携带 Bing 搜索硬化批（16 个带 DCO 签署提交，含复审两轮）已经 CodeWhale 侧公开 PR 合入 `pinvou3-clean`，父仓随批消费其后并入的公开提交（#126/#140/#188/#204 与 #209），gitlink 保持等于公开维护分支头 `d9318226` 的标准口径。
+> 最后更新：2026-12-17。过渡窗口已关闭：父仓钉定的 2026-12 fork 携带 Bing 搜索硬化批（16 个带 DCO 签署提交，含复审两轮）已经 CodeWhale 侧公开 PR 合入 `pinvou3-clean`，父仓随批消费其后并入的公开提交（#126/#140/#188/#204、#209 与 2026-12-17 的 #211/#210/#212/#203），gitlink 保持等于公开维护分支头 `a4ece58d9e` 的标准口径。
 > 配套：`docs/fork-modifications.md`、`scripts/fork-guard.sh`、`docs/底座升级验收清单.md`
 > English: [`docs/fork-policy.en.md`](fork-policy.en.md)
 
@@ -8,10 +8,10 @@
 
 ## 0. 当前维护基线与验证边界
 
-- 当前 fork 携带头与父仓 gitlink：`d931822621731934a4ca516eb8a23326f49c7f35`（2026-12-15，公开维护头等式；消费公开提交 [#209](https://github.com/Pinvou/CodeWhale/pull/209) embed 宿主配置集中与自动化预留/回执复用）。此前 2026-12-11 口径（Bing 批钉 `7ae1f6545d` 于公开头 `8f6cdac70f` 之上）已随批合入关闭，见 `docs/fork-modifications.md` 的 2026-12-15 过渡记录。
-- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 166 个提交，r1 `1fafee7e2` 之上 151 个；162 个带 DCO sign-off。未签名的提交为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1`、[Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），以及本次批次新增的 [Pinvou/CodeWhale#126](https://github.com/Pinvou/CodeWhale/pull/126) squash `302187fa46`——API squash 携带自定义正文时 GitHub 未追加签署 trailer，且 pinvou3-clean 的分支保护（4 必需检查 + 禁 force-push）使历史修补不可行；DCO 门仅作用于 pull_request 事件，公开门禁未受影响。Bing 通道的 16 个提交与 #140/#188/#204/#209 的 squash 全部带签署。保留已发布历史，不改写维护分支。
+- 当前 fork 携带头与父仓 gitlink：`a4ece58d9ef761a4e3ed00ee5198ef3600cb0af7`（2026-12-17，公开维护头等式；消费公开提交 [#211](https://github.com/Pinvou/CodeWhale/pull/211) 宿主 steer 输入绑定到所属轮次、[#210](https://github.com/Pinvou/CodeWhale/pull/210) 宿主工具可用性与会话策略接入、[#212](https://github.com/Pinvou/CodeWhale/pull/212) shell 通配拒绝夹具隔离、[#203](https://github.com/Pinvou/CodeWhale/pull/203) 自定义端点拥有自身模型 ID 命名空间）。此前 2026-12-15 口径（`d9318226`，消费 #209）见 `docs/fork-modifications.md` 的 2026-12-15b 记录。
+- 实测历史：上游 v0.9.12 `dcd4c200f` 之上 170 个提交，r1 `1fafee7e2` 之上 155 个；166 个带 DCO sign-off。未签名的提交为 [Pinvou/CodeWhale#107](https://github.com/Pinvou/CodeWhale/pull/107) `f27672935`、[Pinvou/CodeWhale#116](https://github.com/Pinvou/CodeWhale/pull/116) `e9a7f48da1`、[Pinvou/CodeWhale#157](https://github.com/Pinvou/CodeWhale/pull/157) `687358f7e`（CodeWhale 仓 squash 合入未携带签署；父仓侧跟进提交带签署），以及本次批次新增的 [Pinvou/CodeWhale#126](https://github.com/Pinvou/CodeWhale/pull/126) squash `302187fa46`——API squash 携带自定义正文时 GitHub 未追加签署 trailer，且 pinvou3-clean 的分支保护（4 必需检查 + 禁 force-push）使历史修补不可行；DCO 门仅作用于 pull_request 事件，公开门禁未受影响。Bing 通道的 16 个提交与 #140/#188/#204/#209/#211/#210/#212/#203 的 squash 全部带签署。保留已发布历史，不改写维护分支。
 - 不可变 tag `pinvou-v0.9.12-r3` 仍在 `61cb769be5b33abc64f64da4272f5b39a8b6c1fd`；r1 仍在 `1fafee7e26b60a59457a43bce50c63aa2ad9dbaf`。公开门禁仍要求 gitlink 等于维护头并验证 r3 标签，未放宽任何条件。
-- 实测 drift：644 files, +219961/-60457，净增 159504；`forkguard_*` 独立行为名（crates/tui 全量唯一 fn 名口径）387→450，guard 全 token 口径实测 453（登记下限仍为 64）；原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
+- 实测 drift：646 files, +227963/-63652，净增 164311；`forkguard_*` 独立行为名（crates/tui 全量唯一 fn 名口径）387→460，guard 全 token 口径实测 463（登记下限仍为 64）；原生 Windows 证据仅适用于原记录的执行提交，不扩展为本次集成树已执行；当前父仓 CI 和最终集成树审核仍须独立确认。
 
 - 升级前公开回退点是不可变 tag `pinvou-v0.9.5-r13`，head `f853f8f1566c57e6be40d5439a222a932aa79ef5`；同 SHA 的本地 branch `backup/pre-v0.9.12-sync` 只作便利引用。
 - r1 已成为可消费的受保护基线；rN 收口时父仓 gitlink、维护分支和不可变 tag 指向同一 commit。
