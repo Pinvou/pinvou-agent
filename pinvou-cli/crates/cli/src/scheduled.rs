@@ -1990,24 +1990,31 @@ fn show(id: &str, limit: Option<usize>, output: OutputMode) -> Result<CliOutcome
 
 /// Resolves the model name a new task runs with, mirroring
 /// `features::scheduled::tasks::current_automation_model`: the active saved
-/// model's wire name, else the shared `default-model` fallback.
-fn default_automation_model() -> String {
-    UserPrefs::load()
+/// model's wire name, else the shared `default-model` fallback. Takes the
+/// caller's validated snapshot rather than loading: the degraded refusal
+/// lives at the create caller (round-10 — a corrupt settings.json must
+/// refuse the create, not quietly answer "default-model").
+fn default_automation_model(prefs: &UserPrefs) -> String {
+    prefs
         .active_model()
         .map(|model| model.model.clone())
         .unwrap_or_else(|| "default-model".to_owned())
 }
 
 /// Mirrors `Pinvou3Bridge::allow_shell_for_prefs` (crate-private in
-/// `pinvou3_lib`): env > prefs.advanced > default true.
-fn current_allow_shell() -> bool {
+/// `pinvou3_lib`): env > prefs.advanced > default true. Takes the caller's
+/// validated snapshot (see `default_automation_model`): on a degraded store
+/// the create is refused upstream, because reading the persisted default
+/// here would silently RE-ENABLE shell for a user whose corrupt settings
+/// carried an explicit `allow_shell: false`.
+fn current_allow_shell(prefs: &UserPrefs) -> bool {
     if let Ok(value) = std::env::var("PINVOU3_ALLOW_SHELL") {
         return matches!(
             value.to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         );
     }
-    UserPrefs::load().advanced.allow_shell.unwrap_or(true)
+    prefs.advanced.allow_shell.unwrap_or(true)
 }
 
 /// Roll a half-created task back (definition file + workspace directory),
@@ -2066,7 +2073,22 @@ fn resolve_model_pair(
             "scheduled {subcommand} requires a non-empty --model-id"
         ))),
         Some(raw) => {
-            let prefs = UserPrefs::load();
+            // Read-only pre-validation probe (round-10): the persisting
+            // `load()` quarantines a corrupt settings.json and answers from
+            // defaults, which masked the degradation as a misleading
+            // "model not found". The probe never quarantines, persists, or
+            // touches keyrings; a degraded store refuses HERE with the
+            // family's documented message (same shape as the `models edit`
+            // pre-check), distinguishable from "model not found", and
+            // before any task write. A missing file returns synthesized
+            // defaults, so the unknown-id refusal below behaves exactly as
+            // before on a fresh install.
+            let prefs = UserPrefs::load_for_validation().ok_or_else(|| {
+                CliError::failed(
+                    "settings read degraded: the existing settings file could not be read or parsed; refusing the --model-id resolution before any task write (fix or remove settings.json, then retry)"
+                        .to_string(),
+                )
+            })?;
             let selected = prefs
                 .model_by_id(raw)
                 .ok_or_else(|| CliError::failed(format!("model not found: {raw}")))?;
@@ -2129,13 +2151,29 @@ fn create(
     // Shared prompt-file lane: the cap, the credential-path gate and the
     // empty-file refusal live in `read_prompt_file` (with their rationale).
     let prompt = read_prompt_file("create", prompt_file)?;
+    // Degraded-settings probe (round-10): EVERY create persists
+    // prefs-derived fields (the active/fallback model and allow_shell,
+    // whose default is TRUE — the unsafe direction), so the read is
+    // unconditional even without --model-id. The read-only validation
+    // probe refuses a corrupt settings.json WITHOUT quarantining it (the
+    // persisting `load()` would displace the user's file behind a command
+    // that only wanted to create a task) and without persisting defaults;
+    // the refusal carries the family's documented message before any task
+    // write. A missing file is a legitimate first-run: synthesized
+    // defaults, byte-for-byte the in-memory shape `load()` would build.
+    let prefs = UserPrefs::load_for_validation().ok_or_else(|| {
+        CliError::failed(
+            "settings read degraded: the existing settings file could not be read or parsed; refusing the create so the task cannot run against silently defaulted preferences (fix or remove settings.json, then retry)"
+                .to_string(),
+        )
+    })?;
     // Same pair-resolution rule as `resolve_model_pair` (see there); create
     // adds the active-model fallback for a missing --model-id.
     let (model, validated_model_id) = match resolve_model_pair("create", model_id.as_deref())? {
         Some((model, saved_model_id)) => (model, Some(saved_model_id)),
         // No pin requested: the active model's wire name (the GUI's
         // `current_automation_model`).
-        None => (default_automation_model(), None),
+        None => (default_automation_model(&prefs), None),
     };
     if kind == TaskKind::MemoryOrganize && !memory_feature::memory_enabled() {
         return Err(CliError::failed(
@@ -2170,7 +2208,7 @@ enabled in settings",
             // only value a scheduled task can carry
             // (`SCHEDULED_PERSISTED_MODE`).
             mode: Some(SCHEDULED_PERSISTED_MODE.to_owned()),
-            allow_shell: Some(current_allow_shell()),
+            allow_shell: Some(current_allow_shell(&prefs)),
             trust_mode: Some(true),
             // 不可绕过的审批（rlm_eval/hook ask）仍由 force_prompt 拦截。
             auto_approve: Some(true),
@@ -4241,5 +4279,138 @@ mod tests {
             sortable.display()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Round-10 (quarantine-on-load): the scheduled lanes used to read prefs
+    /// through the persisting `UserPrefs::load()`, which quarantines a corrupt
+    /// settings.json and silently answers from defaults — an explicit
+    /// `allow_shell: false` was re-enabled through the default and an explicit
+    /// `--model-id` was masked as "model not found". The lanes now read
+    /// through the read-only validation probe: a degraded store refuses with
+    /// the family's documented message BEFORE any task write, the corrupt
+    /// file stays byte-identical in place, and no `settings.json.corrupt-*`
+    /// quarantine copy appears (same fixture contract as the `models`
+    /// corrupt-settings pins). A MISSING settings file keeps working exactly
+    /// as before: synthesized defaults, and the probe persists nothing.
+    #[test]
+    fn corrupt_settings_refuse_scheduled_create_and_model_resolution_without_quarantine() {
+        use crate::support::test_support::TempHome;
+        use crate::support::ENV_LOCK;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("scheduled-corrupt-create");
+        let settings = home.join("settings.json");
+        let prompt = home.join("prompt.txt");
+        std::fs::write(&prompt, "summarize the feed").unwrap();
+        let create_paused = |model_id: Option<String>| {
+            create(
+                "morning brief",
+                &prompt,
+                "FREQ=HOURLY;INTERVAL=1",
+                TaskKind::Chat,
+                model_id,
+                true,
+                OutputMode::Human,
+            )
+        };
+        let quarantine_copies = |home: &Path| {
+            let copies: Vec<_> = std::fs::read_dir(home)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("settings.json.corrupt-"))
+                })
+                .collect();
+            copies
+        };
+
+        // 1. Corrupt store, no --model-id: the unconditional create probe
+        //    refuses before any persistence (the automations layout is never
+        //    even created, since the model/allow-shell reads precede the
+        //    foundation manager).
+        std::fs::write(&settings, "{ bad").unwrap();
+        let error = create_paused(None)
+            .expect_err("a corrupt settings.json must refuse `scheduled create`");
+        assert_eq!(error.exit_code(), crate::ExitCode::Failed, "{error}");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "the refusal must be the documented degraded error: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{ bad",
+            "the read-only probe must not touch the corrupt file"
+        );
+        assert!(
+            quarantine_copies(&home).is_empty(),
+            "no quarantine copy: {:?}",
+            quarantine_copies(&home)
+        );
+        assert!(
+            !home.join("automations").exists(),
+            "the degraded refusal must precede any task persistence"
+        );
+
+        // 2. With --model-id the degraded refusal must win over the unknown-id
+        //    diagnosis — degradation must not masquerade as "model not found".
+        let error = create_paused(Some("missing-model".to_owned()))
+            .expect_err("a corrupt store refuses the create regardless of the pin");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "the refusal must be the documented degraded error: {error}"
+        );
+        assert!(
+            !error.to_string().contains("model not found"),
+            "degradation must not be masked as an unknown model: {error}"
+        );
+
+        // 3. The shared `--model-id` resolution behind `update` refuses a
+        //    degraded store too — `scheduled update --model-id X` on a corrupt
+        //    store reports the degraded diagnosis, and the persisting read it
+        //    replaced would have quarantined the file here.
+        let error = resolve_model_pair("update", Some("default"))
+            .expect_err("a corrupt store must refuse the --model-id resolution");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "the refusal must be the documented degraded error: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{ bad",
+            "the model resolution probe must not touch the corrupt file"
+        );
+        assert!(
+            quarantine_copies(&home).is_empty(),
+            "no quarantine copy: {:?}",
+            quarantine_copies(&home)
+        );
+
+        // Recovery + control: a MISSING settings file keeps every lane
+        // working on synthesized defaults — create persists the task, and the
+        // unknown-id resolution still answers "model not found" — while the
+        // read stays side-effect-free (no settings.json is materialized).
+        std::fs::remove_file(&settings).unwrap();
+        let outcome = create_paused(None)
+            .expect("a missing settings file is a legitimate first-run create");
+        assert_eq!(outcome.exit_code, crate::ExitCode::Success);
+        let store = TaskStore::new().unwrap();
+        assert_eq!(
+            std::fs::read_dir(store.defs_dir()).unwrap().count(),
+            1,
+            "the created task definition is persisted"
+        );
+        let error = resolve_model_pair("update", Some("nope"))
+            .expect_err("an unknown id on a missing file still refuses as today");
+        assert!(
+            error.to_string().contains("model not found"),
+            "the missing-file control keeps today's unknown-id refusal: {error}"
+        );
+        assert!(
+            !settings.exists(),
+            "the read-only probe must not persist defaults for a missing file"
+        );
     }
 }
