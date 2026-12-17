@@ -433,6 +433,13 @@ test('2026-11-03 catalog refresh lands in their provider groups (preset recognit
   assert.strictEqual(normalizeStoredReasoningEffort({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/v1' }, 'off'), null, 'cleared vendor on the official Kimi Code route normalizes the stored effort away');
   // The exact-K3 ladder itself is untouched.
   assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.cn/v1'))], ['low', 'high', 'max']);
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.ai'))], ['low', 'high', 'max'], 'bare Moonshot authority is an exact direct platform route');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('k3', 'https://api.kimi.ai/coding/v1'))], ['low', 'high', 'max'], 'overseas Kimi Code alias is an exact membership route');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('k3', 'https://api.kimi.com/coding/v1/'))], ['low', 'high', 'max'], 'one trailing slash is insignificant on the membership route');
+  assert.strictEqual(reasoningEffortTiersForModel(k31('k3.1-pro', 'https://api.kimi.ai/coding/v1')), null, 'overseas Kimi Code K3.1 carries the no-control contract');
+  assert.strictEqual(reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.ai/coding/v1' }), null, 'cleared vendor on overseas Kimi Code route attaches the no-control contract');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('k3', 'https://api.kimi.ai/coding/v1//'))], ['off', 'high'], 'double trailing slash is not an exact membership route');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.ai/v1//'))], ['off', 'high'], 'double trailing slash is not an exact direct platform route');
   // MiniMax: the GA rename carries the retired Preview spelling as a
   // legacyAlias on both regional groups.
   assert.strictEqual(isPresetModel(mkCloud('minimax', 'minimax', 'https://api.minimaxi.com/v1', 'MiniMax-M3.1-Flash')), true);

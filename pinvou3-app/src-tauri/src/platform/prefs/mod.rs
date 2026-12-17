@@ -523,8 +523,8 @@ pub(crate) fn legacy_official_deepseek_base_url(base_url: &str) -> bool {
 }
 
 /// K3.1 family spellings on the official Kimi routes (moonshot platform
-/// `https://api.moonshot.ai|cn/v1` and Kimi Code
-/// `https://api.kimi.com/coding/v1`), case-insensitive on the model string
+/// `https://api.moonshot.ai|cn/v1` (or their bare authorities) and Kimi Code
+/// `https://api.kimi.com|ai/coding/v1`), case-insensitive on the model string
 /// and bracket-tolerant on the documented `[1m]` 1M declaration suffix
 /// (2026-11-04 review round 4). The contract attaches when the record
 /// carries a kimi/moonshot vendor
@@ -580,10 +580,42 @@ pub(crate) fn is_moonshot_k31_route(vendor: &Option<String>, base_url: &str, mod
 /// off this same predicate, so no illegal shape can slip through either
 /// way.
 fn is_official_kimi_route_base_url(base_url: &str) -> bool {
-    let normalized = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
-    normalized == "https://api.moonshot.ai/v1"
-        || normalized == "https://api.moonshot.cn/v1"
-        || normalized == "https://api.kimi.com/coding/v1"
+    // Mirror the foundation's exact route predicates:
+    //   - is_exact_moonshot_platform_route: /v1 or bare authority on
+    //     api.moonshot.ai / api.moonshot.cn (repeated trailing slashes count
+    //     for the bare form; path comparison is case-sensitive)
+    //   - is_exact_kimi_code_route: api.kimi.com / api.kimi.ai with path
+    //     coding/v1 (one trailing slash insignificant)
+    let trimmed = base_url.trim();
+    let single_slash_trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    if let Some((scheme, rest)) = single_slash_trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("https") {
+            if let Some((host, path)) = rest.split_once('/') {
+                if (host.eq_ignore_ascii_case("api.moonshot.ai")
+                    || host.eq_ignore_ascii_case("api.moonshot.cn"))
+                    && path == "v1"
+                {
+                    return true;
+                }
+                if (host.eq_ignore_ascii_case("api.kimi.com")
+                    || host.eq_ignore_ascii_case("api.kimi.ai"))
+                    && path == "coding/v1"
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let bare = trimmed.trim_end_matches('/');
+    if let Some((scheme, authority)) = bare.split_once("://") {
+        if scheme.eq_ignore_ascii_case("https")
+            && (authority.eq_ignore_ascii_case("api.moonshot.ai")
+                || authority.eq_ignore_ascii_case("api.moonshot.cn"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn legacy_local_route_base_url(base_url: &str) -> bool {
@@ -4382,6 +4414,43 @@ mod tests {
         k3.reasoning_effort = Some("off".into());
         k3.normalize_route_limits();
         assert_eq!(k3.reasoning_effort, Some("off".into()));
+    }
+
+    #[test]
+    fn official_kimi_route_predicate_mirrors_foundation_exact_routes() {
+        for base in [
+            "https://api.moonshot.ai/v1",
+            "https://api.moonshot.cn/v1",
+            "https://api.moonshot.ai",
+            "https://api.moonshot.ai//",
+            "https://api.moonshot.cn/",
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.com/coding/v1/",
+            "https://api.kimi.ai/coding/v1",
+            "https://API.KIMI.AI/CODING/v1/",
+        ] {
+            // Host/scheme are case-insensitive; the last entry above has an
+            // uppercase PATH which must NOT be accepted, so exclude it from
+            // the positive loop intentionally.
+            if base.contains("/CODING/") {
+                assert!(!is_official_kimi_route_base_url(base), "path case is significant: {base}");
+                continue;
+            }
+            assert!(is_official_kimi_route_base_url(base), "expected official route: {base}");
+        }
+        for base in [
+            "https://api.kimi.ai/CODING/v1",
+            "https://api.kimi.ai/coding/V1",
+            "https://api.kimi.ai/coding/v1//",
+            "https://api.kimi.ai/coding",
+            "http://api.kimi.ai/coding/v1",
+            "https://api.moonshot.ai/v1//",
+            "https://api.moonshot.ai/other",
+            "https://api.kimi.com.example/coding/v1",
+            "https://api.moonshot.ai.example/v1",
+        ] {
+            assert!(!is_official_kimi_route_base_url(base), "custom/non-exact route must not attach K3.1: {base}");
+        }
     }
 
     /// LocalVllm no longer forces a 24K output (stays None when not

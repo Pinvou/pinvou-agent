@@ -425,12 +425,13 @@ const MODEL_CATALOG = {
       // refreshed 2026-11-06 — the bare kimi.com/code/docs host now 302s
       // to the chat homepage, the docs live at www.kimi.com/code/docs/
       // with content pages under /code/docs/kimi-code/);
-      // registered as an
-      // alias so saved configs classify into this group — note the alias
-      // only classifies; the exact-route K3 effort gate still pins
-      // api.kimi.com/coding/v1, so an overseas-host config gets no K3
-      // tiers until the base learns the new host.
-      endpointAliases: ['https://api.kimi.com/coding/v1/chat/completions', 'https://api.kimi.ai/coding/v1'],
+      // registered as an alias so saved configs classify into this group;
+      // both hosts are accepted by the exact-route K3/K3.1 gates below.
+      endpointAliases: [
+        'https://api.kimi.com/coding/v1/chat/completions',
+        'https://api.kimi.ai/coding/v1',
+        'https://api.kimi.ai/coding/v1/chat/completions',
+      ],
       // kimi-for-coding is a stable alias whose underlying model rolls: it
       // became K2.8 Preview on 2026-09-11 (www.kimi.com/code/docs/kimi-code/models.html),
       // so the old "standard coding model, smaller context" framing is gone;
@@ -2235,18 +2236,33 @@ function isExactHttpsRoute(baseUrl, expectedAuthority, expectedPath) {
     && authority.toLowerCase() === expectedAuthority.toLowerCase()
     && path === expectedPath;
 }
+// 底座 is_bare_https_authority：无路径的官方裸 authority，尾斜杠全部忽略
+// （客户端会补 /v1）；带端口/其他路径/HTTP 不算。
+function isBareHttpsAuthority(baseUrl, expectedAuthority) {
+  const normalized = String(baseUrl || '').trim().replace(/\/+$/, ''); // eslint-disable-line sonarjs/super-linear-regex -- trailing-slash normalization; bounded user input
+  const schemeSep = normalized.indexOf('://');
+  if (schemeSep === -1) return false;
+  const scheme = normalized.slice(0, schemeSep);
+  const authority = normalized.slice(schemeSep + 3);
+  return scheme.toLowerCase() === 'https'
+    && authority.toLowerCase() === expectedAuthority.toLowerCase();
+}
 // Moonshot direct platform endpoint: the base provider.rs
 // is_exact_moonshot_platform_route accepts both the international
 // https://api.moonshot.ai/v1 and the China https://api.moonshot.cn/v1
-// (the Pinvou "Kimi China" group's default endpoint is the latter).
+// (the Pinvou "Kimi China" group's default endpoint is the latter), plus
+// their bare official authorities (the client appends /v1).
 function isExactMoonshotPlatformBaseUrl(baseUrl) {
   return isExactHttpsRoute(baseUrl, 'api.moonshot.ai', 'v1')
-    || isExactHttpsRoute(baseUrl, 'api.moonshot.cn', 'v1');
+    || isExactHttpsRoute(baseUrl, 'api.moonshot.cn', 'v1')
+    || isBareHttpsAuthority(baseUrl, 'api.moonshot.ai')
+    || isBareHttpsAuthority(baseUrl, 'api.moonshot.cn');
 }
-// Kimi Code membership-plan endpoint: https://api.kimi.com/coding/v1 (bare
-// k3 / k3-256k)
+// Kimi Code membership-plan endpoints: api.kimi.com/coding/v1 (default) and
+// the official overseas alias api.kimi.ai/coding/v1 (bare k3 / k3-256k).
 function isExactKimiCodeBaseUrl(baseUrl) {
-  return isExactHttpsRoute(baseUrl, 'api.kimi.com', 'coding/v1');
+  return isExactHttpsRoute(baseUrl, 'api.kimi.com', 'coding/v1')
+    || isExactHttpsRoute(baseUrl, 'api.kimi.ai', 'coding/v1');
 }
 // z.ai first-party Chat endpoint (Coding Plan / standard platform / the Zhipu
 // open platform's standard host).
@@ -2562,15 +2578,9 @@ function isExactMoonshotK3Route(model, modelName) {
 // the effort control and wipe a stored value the engine keeps in
 // passthrough — the FE now applies the same attachment rule as the Rust
 // load path (2026-11-05 review parity fix).
-// Known residual corner (Rust-superset direction): the Rust route arm
-// lowercases the whole URL and strips all trailing slashes while this FE
-// mirror folds case on scheme/authority only, so a stamp-less record
-// whose official URL differs by path case or an extra slash attaches on
-// the Rust side (stored effort dropped, wire omission active) while the
-// FE still renders the generic ladder — any tier picked there is dropped
-// again on the next load/save. Deliberate (the reverse — FE hiding a
-// contract Rust treats — must never happen); a freshly picked tier
-// silently vanishing is the accepted cosmetic cost (round-9 review).
+// Both sides now mirror the foundation's exact-route predicates (case-folded
+// scheme/host, case-sensitive path, one trailing slash insignificant, bare
+// Moonshot authorities accepted), so the attachment sets agree.
 function moonshotK31ContractAttaches(model) {
   const vendor = String((model && model.vendor) || '').trim().toLowerCase();
   if (vendor === 'kimi' || vendor === 'moonshot') return true;
