@@ -919,7 +919,6 @@ assert.match(
   readUtf8Lf(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
   /function readModelsReadGeneration\(\) \{\s*\n\s*return modelsLoadSeq\.value;\s*\n\s*\}/,
   'the shared helpers must expose the read START boundary counter (round-36 review zhuowp P2-3: evidence seq is the accepted read own start number, so the live counter at ack time is the stale-start fence)',
-  'the floor gate must refuse when the evidence seq did not advance AND split the grant branch: bookings ABSENT from the post-write closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation (round-36 review zhuowp P2-2, round two)',
 );
 assert.match(
   settingsViewSource,
@@ -1921,6 +1920,11 @@ function injectSource() {
           // 经过真实 setter 渲染成 unknown 文案,不能被空串 state 的假值门吞掉。
           if (saveModelRejectRaw === 'empty-error') return Promise.reject(new Error(''));
           if (saveModelRejectRaw === 'null') return Promise.reject(null);
+          // 分类拒绝形状(round-1014 review):内部命令前缀 + [refusal:] 令牌
+          // 的真实后端形状——横幅必须剥掉两者并渲染本地化文案。
+          if (saveModelRejectRaw === 'refusal-token') {
+            return Promise.reject(new Error('save_model: [refusal:duplicate_identity] model identity already exists'));
+          }
           // 延迟窗口内同样按 saveModelError 决定 resolve/reject:错误注入与
           // 在飞窗口两个旋钮可以正交组合(延迟成功 / 延迟失败)。无延迟时
           // 保持既有即时语义。
@@ -6788,6 +6792,26 @@ async function modalWidth(page, headingText) {
       && !!nullErrorRejection.errorText
       && nullErrorRejection.errorText.includes('保存模型失败，请重试'),
     JSON.stringify(nullErrorRejection));
+  // Round-1014 review: the REAL backend rejection shape — internal
+  // `save_model: ` command prefix + [refusal:] token + English body — must
+  // render the localized zh refusal copy with neither machine artifact
+  // surviving (the classified-refusal path previously had browser coverage
+  // only via the Rust e2e tokens, never through a real banner).
+  await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelRejectRaw('refusal-token'));
+  await page.click('[data-testid="model-form-save"]');
+  await sleep(400);
+  const classifiedRejection = await page.evaluate(() => {
+    const root = document.querySelector('[data-testid="model-form-dialog"]');
+    const error = root && root.querySelector('[data-testid="model-form-save-error"]');
+    return { dialogOpen: !!root, errorText: error ? (error.textContent || '') : null };
+  });
+  rec('⑦.img.13a3 分类拒绝:内部前缀与令牌剥除,渲染本地化文案',
+    classifiedRejection.dialogOpen
+      && !!classifiedRejection.errorText
+      && classifiedRejection.errorText.includes('已存在模型 ID 和服务地址相同的模型')
+      && !classifiedRejection.errorText.includes('save_model:')
+      && !classifiedRejection.errorText.includes('[refusal:'),
+    JSON.stringify(classifiedRejection));
   await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelRejectRaw(null));
   await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelError(null));
   await page.click('[data-testid="model-form-save"]');
