@@ -3070,7 +3070,6 @@ fn quarantined_read_refusal_carries_the_token_end_to_end() {
 }
 
 #[test]
-#[test]
 fn quarantined_retry_composes_add_success_and_edit_refusal() {
     crate::platform::test_support::with_temp_home("save-quarantine-retry-compose", || {
         // The COMPOSED contract the enum doc and the tri-lingual copy
