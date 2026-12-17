@@ -459,6 +459,7 @@ pub(super) fn ocr_pdf(
                         token_estimate: tokens,
                         byte_size,
                         warning: Some("扫描件 PDF，内容由 OCR 提取，可能有识别误差".into()),
+                        extraction_incomplete: false,
                     }
                 }
             }
