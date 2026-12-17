@@ -2695,6 +2695,15 @@ fn quarantine_secret_file_at(path: &Path, quarantine: &Path) -> io::Result<PathB
                     .open(quarantine)?;
                 created_destination = true;
                 std::io::copy(&mut source, &mut destination)?;
+                // Evidence durability: flush the copy before returning, so
+                // the source unlink below can never leave a short/empty
+                // evidence file at the quarantine name after a power loss
+                // (the same fsync-before-destructive-rename staging
+                // `atomic_write` applies to its tmp file). A sync failure
+                // propagates like any other copy error: the created
+                // destination is removed and the call falls back to the
+                // rename quarantine.
+                destination.sync_all()?;
                 Ok(())
             })();
             match copy_result {
@@ -3821,6 +3830,7 @@ pub(crate) mod tests {
         // somebody else's evidence, never ours to unlink.
         let occupied = root.join("web-access.json.corrupt-occupied");
         std::fs::write(&occupied, b"foreign-evidence").unwrap();
+        std::fs::set_permissions(&occupied, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let moved = super::quarantine_secret_file_at(&loose, &occupied)
             .expect("a collided destination must fall back to the rename quarantine");
