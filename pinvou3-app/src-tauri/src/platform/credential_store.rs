@@ -531,26 +531,15 @@ impl SystemCredentialStore {
             started_at.elapsed().as_millis()
         );
         // 仅缓存 Ok 结果(含 Ok(None));Err 不缓存,允许下次重试自愈。
-        //
-        // "保留缓存中仍可用的旧凭据"这条规则只属于 AUTHORITATIVE(bypass)读取:
-        // 文件回退里的 None 可能只是 OS keyring 不可达,不能用它覆盖进程里仍可用的
-        // 旧凭据。普通 `get` 在这一点上与基线不同:基线对"OS keyring 探测失败、
-        // miss 由文件回途回答"的 Ok(None) 会跳过回写,而本 PR 有意缓存这个验证过
-        // 的 miss——preserve 规则收窄到 bypass 臂。真实理由是提示词回归(#175):
-        // 普通 `get` 的调用方观察到的世界必须与缓存一致,miss 不回写会让同一引用
-        // 的连续读取在"后端新值"与"缓存旧值"之间摇摆;代价是探测失败下的文件回退
-        // miss 会覆盖缓存里的旧凭据,所以只有 AUTHORITATIVE 臂保留可用旧凭据。
-        // (ROUND-6 REVIEW 更正:旧注释把"限制回写会放走陈旧
-        // 凭据并击败 Unavailable 分类"当作这条规则的理由——因果不成立:`get` 只在
-        // 两级缓存都 MISS 后才执行回写,回写与否不改变本次返回值;真正保留陈旧
-        // Some 的是上方 AUTHORITATIVE 臂自己的 preserve 规则。
-        // `Unavailable` 分类消费的 `get` 返回 `Ok(None)` 在新语义下依然可达。
-        // 准确因果链见
-        // `plain_get_caches_a_fallback_miss_while_the_authoritative_read_does_not`
-        // 的文档。)
+        // 但“探测失败下的文件回退 None”是一个歧义 miss：它可能只是 OS keyring
+        // 不可达，不代表凭据真的不存在。无论普通 get 还是 authoritative 读取，
+        // 都不能用它覆盖/顶替进程缓存里的可用值，也不能把这个 None 写进进程级
+        // VALUE_CACHE——fallback_services 是实例级状态，实例 A 的一次瞬时探测
+        // 失败不应让同进程里已经健康的实例 B 从全局缓存读到 None 而误报
+        // Missing（以及跨进程写入文件回退后本进程永远看不到新值）。
+        // 只有探测可达（真正确认不存在）或读到 Some 时才回写缓存。
         if let Ok(value) = &result {
-            let preserve_cached_secret =
-                bypass_cache && value.is_none() && self.os_keyring_unreachable(reference);
+            let preserve_cached_secret = value.is_none() && self.os_keyring_unreachable(reference);
             if !preserve_cached_secret && let Ok(mut cache) = value_cache().lock() {
                 cache.insert(cache_key, value.clone());
             }
@@ -1502,33 +1491,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// The preserve-cached-secret rule belongs to the AUTHORITATIVE read
-    /// only. A plain `get` writes back every Ok it observed — including
-    /// the verified miss this test exercises: where the base skipped the
-    /// write-back for an `Ok(None)` answered by the file fallback because
-    /// the OS-keyring probe failed, the head deliberately caches that
-    /// `Some(None)` (the preserve rule was narrowed to the bypass arm).
-    /// The point is world-consistency for prompt-regression #175: a miss
-    /// left uncached makes every later `get` re-touch the backend and lets
-    /// consecutive reads swing between "fresh backend value" and "stale
-    /// cache value", so the process cache must keep matching what
-    /// plain-`get` callers observed; only the authoritative (bypass) arm
-    /// preserves a usable cached secret against an ambiguous miss.
+    /// An ambiguous fallback miss (OS-keyring probe failed, file fallback
+    /// answered None) must not be written into the process-global cache for
+    /// either read arm. `fallback_services` is per-instance; caching the miss
+    /// globally poisons healthy instances in the same process and hides
+    /// cross-process fallback writes until restart. A later plain get must
+    /// re-read the backend and observe the value once it appears.
     ///
-    /// Scope, stated honestly (review follow-up, round-8 correction): this
-    /// pins the cache-WRITE rule against a state the TEST HOST cannot force
-    /// hermetically — a genuine keyring probe failure with the fallback
-    /// answering is simulated here by inserting the service into
-    /// `fallback_services` directly, because no reachable keyring probe
-    /// failure exists on a dev box. The state itself IS production-reachable
-    /// (a headless Linux host with no Secret Service takes exactly this
-    /// shape); what the earlier wording got wrong was calling the state
-    /// unreachable — under `CODEWHALE_SECRET_BACKEND=file` `secrets_for`
-    /// returns before `fallback_services` is consulted, so only the
-    /// probe-failure shape, not the explicit file backend, reaches the
-    /// preserve arm in production.
+    /// Scope: a genuine keyring probe failure with the fallback answering is
+    /// simulated by inserting the service into `fallback_services` directly
+    /// (the same scope note the prior round carried).
     #[test]
-    fn plain_get_caches_a_fallback_miss_while_the_authoritative_read_does_not() {
+    fn plain_get_does_not_cache_an_ambiguous_fallback_miss() {
         let (_lock, _env) = crate::platform::test_support::locked_env(&[
             "CODEWHALE_SECRET_BACKEND",
             "CODEWHALE_HOME",
@@ -1562,17 +1536,28 @@ mod tests {
             None,
             "the backend miss is reported"
         );
-        assert_eq!(
+        assert!(
             value_cache()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(&cache_key)
-                .cloned(),
-            Some(None),
-            "plain get must cache the Ok(None) it observed, even under an \
-             unreachable OS keyring (the narrowed preserve rule covers the \
-             bypass arm only)"
+                .is_none(),
+            "an ambiguous fallback miss must not be inserted into the process-global cache"
         );
+        // Cross-process/file-fallback visibility: once a value appears in the
+        // fallback backend, the next plain get must observe it (a cached None
+        // would have hidden it until restart).
+        codewhale_secrets::Secrets::file_backed()
+            .set(&reference.account, "healed")
+            .expect("fallback write succeeds");
+        assert_eq!(
+            store.get(&reference).expect("fallback read succeeds"),
+            Some("healed".to_string()),
+            "a miss left uncached must let the next get observe a backend write"
+        );
+        codewhale_secrets::Secrets::file_backed()
+            .delete(&reference.account)
+            .expect("cleanup delete succeeds");
 
         // The authoritative arm keeps the preserve rule: its ambiguous miss
         // must NOT overwrite a usable cached secret.

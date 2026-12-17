@@ -1395,6 +1395,25 @@ fn apply_new_model_credential<S: CredentialStore>(
     Ok(model)
 }
 
+/// Pre-secret degraded-store gate shared by `add` and `search set`: their
+/// transaction paths are the CLI self-heal lanes for a syntactically corrupt
+/// settings.json (the first call moves it aside, a retry succeeds), so this
+/// deliberately lets the persisting loader perform that quarantine BEFORE a
+/// pasted/env secret is consumed — unlike `edit`, whose read-only pre-check
+/// refuses without displacing the file. A degraded store still reports the
+/// family's diagnosis and never consumes a secret or touches the keyring.
+fn preflight_settings_before_secret_resolution(context: &str) -> Result<(), CliError> {
+    if UserPrefs::load_for_validation().is_some() {
+        return Ok(());
+    }
+    // Trigger the existing quarantine recovery on a syntax-corrupt file; a
+    // downgrade/permission error stays untouched and still returns degraded.
+    let _ = UserPrefs::load_with_read_provenance();
+    Err(CliError::failed(format!(
+        "settings read degraded: the existing settings file could not be read or parsed; refusing {context} before any secret resolution (fix or remove settings.json, then retry)"
+    )))
+}
+
 fn add<S: CredentialStore>(
     store: &S,
     spec: AddModel,
@@ -1418,6 +1437,7 @@ fn add<S: CredentialStore>(
             "--name, --model and --base-url must not be empty",
         ));
     }
+    preflight_settings_before_secret_resolution("the add")?;
     // Resolved before any prefs mutation so a missing environment variable is
     // reported without side effects.
     let secret = resolve_secret(&api_key_env, api_key_stdin)?;
@@ -5497,6 +5517,7 @@ fn search_set<S: CredentialStore>(
     if clear {
         require_yes(yes)?;
     }
+    preflight_settings_before_secret_resolution("the search-set replace")?;
     let secret = resolve_secret(api_key_env, false)?;
     let stored = if clear { None } else { secret };
     // Gate the clear-path keyring deletion on the provider actually holding
@@ -11711,6 +11732,13 @@ mod tests {
             unsafe { std::env::set_var(name, value) };
             Self(name, previous)
         }
+
+        fn unset(name: &'static str) -> Self {
+            let previous = std::env::var_os(name);
+            // SAFETY: ENV_LOCK held by every caller; env mutations are serialized.
+            unsafe { std::env::remove_var(name) };
+            Self(name, previous)
+        }
     }
 
     impl Drop for TempEnv {
@@ -12793,6 +12821,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn corrupt_settings_add_and_search_set_refuse_before_secret_resolution() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("pre-secret-degraded-gate");
+        let settings = home.join("settings.json");
+        let _missing = TempEnv::unset("CLI_PRESECRET_MISSING_KEY");
+        let store = RecordingStore::new();
+
+        std::fs::write(&settings, "{ bad").unwrap();
+        let error = add(
+            &store,
+            AddModel {
+                preset: ModelPreset::Deepseek,
+                name: "Degraded".to_owned(),
+                model: "deepseek-v4-pro".to_owned(),
+                base_url: ModelPreset::Deepseek.default_base_url().to_owned(),
+                api_key_env: Some("CLI_PRESECRET_MISSING_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        )
+        .expect_err("corrupt settings must refuse add before the missing-env diagnosis");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "degraded diagnosis wins over the env error: {error}"
+        );
+        assert!(
+            !error.to_string().contains("is not set"),
+            "the missing env var must not mask the degraded store: {error}"
+        );
+        assert!(
+            store.operations().is_empty(),
+            "no keyring effect may run before the degraded refusal: {:?}",
+            store.operations()
+        );
+        assert!(
+            !settings.exists(),
+            "the add self-heal lane must have quarantined the syntax-corrupt file"
+        );
+        assert!(
+            std::fs::read_dir(&*home)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt-")),
+            "the quarantine evidence must be preserved"
+        );
+
+        std::fs::write(&settings, "{ bad").unwrap();
+        let error = search_set_key(&store, Some("CLI_PRESECRET_MISSING_KEY"), false)
+            .expect_err("corrupt settings must refuse search set before secret resolution");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "degraded diagnosis wins over the env error: {error}"
+        );
+        assert!(
+            !error.to_string().contains("is not set"),
+            "the missing env var must not mask the degraded store: {error}"
+        );
+        assert!(
+            store.operations().is_empty(),
+            "no keyring effect may run before the degraded refusal: {:?}",
+            store.operations()
+        );
+    }
+
     /// Round-11 finding 2: `resolve_search_key` is a read-only probe lane,
     /// so it must use the non-persisting validation load — a corrupt
     /// settings.json must refuse with the degraded diagnosis (surfaced as a
@@ -12943,6 +13044,15 @@ mod tests {
         // The rotation's store write fails: the failure surfaces as a save
         // error, the prefs record is untouched, and the old secret survives.
         let failing = RecordingStore::failing_sets();
+        let reference = CredentialReference::for_model(&id);
+        failing
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                (reference.service.clone(), reference.account.clone()),
+                "sk-old".to_owned(),
+            );
         let error = edit_credential(&failing, &id, Some("MODELS_UNIT_TEST_KEY"), false)
             .expect_err("must fail: the keyring write fails");
         assert_eq!(error.exit_code(), ExitCode::Failed);
@@ -12950,8 +13060,22 @@ mod tests {
             error.to_string().contains("credential store unavailable"),
             "the rotation failure is reported as a keyring failure: {error}"
         );
-        // The old secret is intact and the model still points at it.
-        assert_eq!(store.entries(), vec!["sk-old".to_owned()]);
+        // The old secret is intact in the store that actually ran, and the
+        // failed rotation performed no successful overwrite/delete.
+        assert_eq!(failing.entries(), vec!["sk-old".to_owned()]);
+        let operations = failing.operations();
+        assert!(
+            operations
+                .iter()
+                .any(|op| op.starts_with("get_authoritative:")),
+            "the failed rotation must capture the previous value authoritatively: {operations:?}"
+        );
+        assert!(
+            operations
+                .iter()
+                .all(|op| !op.starts_with("set:") && !op.starts_with("delete:")),
+            "the failed store write must not record a successful set/delete: {operations:?}"
+        );
         assert_eq!(
             UserPrefs::load()
                 .model_by_id(&id)
@@ -13088,9 +13212,17 @@ mod tests {
         .expect_err("the conversion must be refused at the occupied identity");
         assert_eq!(error.exit_code(), ExitCode::Failed);
         assert!(
-            !error.to_string().contains("already exists (id default)") == false
-                || error.to_string().contains("converted stock identity"),
-            "the refusal names the converted-identity conflict: {error}"
+            error.to_string().contains("converted stock identity"),
+            "the refusal must name the converted-stock identity, not the generic occupied-id error: {error}"
+        );
+        assert!(
+            !error.to_string().contains("already exists (id default)"),
+            "the pre-write converted-stock guard must beat the upsert fallback: {error}"
+        );
+        assert!(
+            store.operations().iter().all(|op| !op.starts_with("set:")),
+            "the refused conversion must not write a credential at all: {:?}",
+            store.operations()
         );
         assert!(
             store.entries().is_empty(),
