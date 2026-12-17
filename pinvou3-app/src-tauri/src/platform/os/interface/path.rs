@@ -26,6 +26,14 @@ pub fn path_component_suffix(component: &OsStr, suffix: &str) -> bool {
     super::super::platform::path_component_suffix(component, suffix)
 }
 
+/// Whether the host's default filesystem resolves basenames
+/// case-insensitively (NTFS on Windows, default APFS on macOS). Used by
+/// basename blocklists that must not be bypassed by `.SSH`/`NODE_MODULES`
+/// spellings of the same on-disk directory; Linux keeps byte-exact matching.
+pub fn host_filesystem_names_case_insensitive() -> bool {
+    cfg!(any(target_os = "windows", target_os = "macos"))
+}
+
 /// Stable identity key for paths already stored by the application. The platform adapter
 /// applies only equivalences guaranteed by that OS (for example Windows separators and case).
 pub fn filesystem_path_identity_key(path: &str) -> String {

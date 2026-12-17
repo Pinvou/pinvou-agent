@@ -92,6 +92,10 @@ pub struct Excluder {
     secrets: HashSet<&'static str>,
     /// 仅索引这些扩展名的文件(白名单)。
     allow: HashSet<&'static str>,
+    /// Basenames/extensions compare ASCII-case-insensitively on filesystems
+    /// that resolve case-insensitively (NTFS/APFS), so `.SSH`/`.ENV`/
+    /// `NODE_MODULES` cannot bypass the privacy/churn exclusion.
+    fold_case: bool,
 }
 
 impl Default for Excluder {
@@ -101,6 +105,7 @@ impl Default for Excluder {
             exts: SKIP_EXTS.iter().copied().collect(),
             secrets: SKIP_SECRET_FILES.iter().copied().collect(),
             allow: ALLOW_EXTS.iter().copied().collect(),
+            fold_case: crate::platform::os::host_filesystem_names_case_insensitive(),
         }
     }
 }
@@ -108,22 +113,30 @@ impl Default for Excluder {
 impl Excluder {
     /// `true` = 该 entry 应被排除。`ext` 传小写无点扩展名（目录传 None）。
     /// 用于 walkdir `filter_entry`：祖先已被剪枝，只需看 basename。
+    fn set_contains(&self, set: &HashSet<&'static str>, value: &str) -> bool {
+        if self.fold_case {
+            set.contains(value.to_ascii_lowercase().as_str())
+        } else {
+            set.contains(value)
+        }
+    }
+
     pub fn is_skipped(&self, name: &str, is_dir: bool, ext: Option<&str>) -> bool {
         if name.is_empty() {
             return true;
         }
-        if self.names.contains(name) || self.secrets.contains(name) {
+        if self.set_contains(&self.names, name) || self.set_contains(&self.secrets, name) {
             return true;
         }
         if let Some(e) = ext {
-            if self.exts.contains(e) {
+            if self.set_contains(&self.exts, e) {
                 return true;
             }
         }
         // 类型白名单：目录照常下探(不判)；文件的扩展名不在白名单(含无扩展名)→ 排除。
         if !is_dir {
             match ext {
-                Some(e) if self.allow.contains(e) => {}
+                Some(e) if self.set_contains(&self.allow, e) => {}
                 _ => return true,
             }
         }
@@ -134,7 +147,7 @@ impl Excluder {
     /// of component-level judgment).
     #[allow(dead_code)] // watcher is library-first: only tests and the unwired watcher reference this before wiring
     pub fn is_excluded_name(&self, name: &str) -> bool {
-        self.names.contains(name) || self.secrets.contains(name)
+        self.set_contains(&self.names, name) || self.set_contains(&self.secrets, name)
     }
 
     /// Component-level exclusion: the path is excluded when **any** level's
@@ -311,6 +324,24 @@ mod tests {
         assert!(ex.is_skipped(".bash_history", false, None));
         assert!(ex.is_skipped(".git-credentials", false, None));
         assert!(ex.is_skipped(".viminfo", false, None));
+    }
+
+    #[test]
+    fn case_folded_platforms_match_uppercase_churn_and_secret_basenames() {
+        let mut folded = Excluder::default();
+        folded.fold_case = true;
+        for name in [".SSH", ".GIT", "NODE_MODULES", "TARGET", ".CACHE", ".ENV", "ID_RSA"] {
+            assert!(folded.is_skipped(name, true, None), "folded dir name must exclude: {name}");
+        }
+        assert!(folded.is_excluded_name(".SSH"));
+        assert!(folded.is_excluded_name("ID_RSA"));
+        assert!(folded.is_excluded_path(Path::new("/home/u/PROJECT/NODE_MODULES/pkg/report.pdf")));
+        assert!(folded.is_skipped("server.KEY", false, Some("KEY")), "uppercase extension also folds");
+
+        let mut sensitive = Excluder::default();
+        sensitive.fold_case = false;
+        assert!(!sensitive.is_excluded_name(".SSH"));
+        assert!(!sensitive.is_excluded_name("NODE_MODULES"));
     }
 
     #[test]
