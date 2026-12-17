@@ -17,7 +17,11 @@ use crate::platform::prefs::{
 /// a runtime worker that also drives the engine session pumps (the same
 /// rationale as round-50's codex.rs conversion). One helper for the join
 /// scaffolding shared by every converted command: run `body` on a blocking
-/// worker and map a failed join to `<label> 任务失败: {error}`.
+/// worker and map a failed join through the command-layer sanitizer
+/// (`<label>: <redacted panic>`) and the shared failure log — a panicked
+/// body's Display can embed secret-bearing state, so this exit gets the
+/// same redaction and `log::warn!` pass as every classified arm
+/// (round-1014 review: it was the one save failure surfaced raw).
 pub(super) async fn join_blocking<T, F>(label: &str, body: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String> + Send + 'static,
@@ -25,7 +29,11 @@ where
 {
     tauri::async_runtime::spawn_blocking(body)
         .await
-        .map_err(|error| format!("{label} 任务失败: {error}"))?
+        .map_err(|error| {
+            let sanitized = sanitize_command_error(label, &error.to_string());
+            log::warn!("{sanitized}");
+            sanitized
+        })?
 }
 
 /// 从 disk 读最新 UserPrefs。
