@@ -649,7 +649,7 @@ function runBatch(mode) {
       return { refresh: 'deferred' };
     },
     buildEndpointModelPayload: (row) => ({ id: row.id, model: row.model, base_url: row.base_url, preset: row.preset }),
-    batchReloadAvailable: mode === 'reloadOnlyFailure' || mode === 'reloadOk' || mode === 'reloadDegraded' || mode === 'reloadStale' || mode === 'reloadStalePublishedFailed',
+    batchReloadAvailable: mode === 'reloadOnlyFailure' || mode === 'reloadOk' || mode === 'reloadDegraded' || mode === 'reloadStale' || mode === 'reloadStalePublishedFailed' || mode === 'reloadOkLiveFailed',
     bridge: {
       models: {
         reloadSavedModels: async () => {
@@ -666,6 +666,16 @@ function runBatch(mode) {
           if (mode === 'reloadStalePublishedFailed') return { accepted: false, requestedSeq: 1, publishedSeq: 0, publishedModels: [], publishedFailed: true };
           return { accepted: true, models: [], requestedSeq: 1 };
         },
+        // 活体显示证据(review P2 跟进 @4789b5310):wrapper 回执在尾部其它
+        // settings 读取的 await 窗口里会陈旧——另一个保存的更新列表读取恰
+        // 在此窗口失败并清掉显示列表时,回执仍是成功形状,裁定必须读共享闭
+        // 包现值。reloadOkLiveFailed 钉这个时序。
+        readPublishedModelsEvidence:
+          mode === 'reloadOkLiveFailed'
+            ? () => ({ seq: 2, models: [], failed: true })
+            : mode === 'reloadOk' || mode === 'reloadStale'
+              ? () => ({ seq: 2, models: [], failed: false })
+              : undefined,
       },
     },
     bookSaveOutcome: () => {},
@@ -699,6 +709,7 @@ this.result = {
   reloadDegraded: runBatch('reloadDegraded'),
   reloadStale: runBatch('reloadStale'),
   reloadStalePublishedFailed: runBatch('reloadStalePublishedFailed'),
+  reloadOkLiveFailed: runBatch('reloadOkLiveFailed'),
 };
 `);
   const partial = await result.partial;
@@ -796,6 +807,20 @@ this.result = {
   assert.equal(reloadStalePublishedFailed.addResults[0].ok, false, 'the failed-published supersession renders red');
   assert.equal(reloadStalePublishedFailed.pickerCloses, 1, 'the picker closes on the failed-published supersession path');
   assert.equal(reloadStalePublishedFailed.floors, 0, 'no absence floor is granted when the published list failed');
+  // Review P2 @4789b5310: the wrapper's receipt goes stale during the tail's
+  // auxiliary awaits — a NEWER save's failed list read can clear the display
+  // inside that window while the receipt still says success. The final notice
+  // decision reads the live published evidence, so the green notice must not
+  // print over a cleared list.
+  const reloadOkLiveFailed = await result.reloadOkLiveFailed;
+  assert.equal(
+    reloadOkLiveFailed.addResults[0].text,
+    'reloadfailed-3:list-degraded',
+    'a live published failure must surface as the reload failure even when the receipt says success',
+  );
+  assert.equal(reloadOkLiveFailed.addResults[0].ok, false, 'the live-failure path renders red');
+  assert.equal(reloadOkLiveFailed.pickerCloses, 1, 'the picker closes on the live-failure path');
+  assert.equal(reloadOkLiveFailed.floors, 0, 'no absence floor is granted when the live published list failed');
 });
 
 test('add-all planner: committedExact joins the snapshot, so a committedExact-only hit is not advertised addable (round-5)', () => {
