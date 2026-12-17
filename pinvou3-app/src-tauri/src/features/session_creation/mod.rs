@@ -337,9 +337,15 @@ struct CreatedSession {
 /// the unknown-model rejection — the fail-fast that prevents a session
 /// pinned to a nonexistent saved model — is unit-testable without a live
 /// engine pool). An explicit empty/blank id means "app default", matching
-/// the panel's creation path.
+/// the panel's creation path. The default is a closure and is invoked ONLY
+/// for the blank-id arm (review P2 @9df2a253b): the default read goes
+/// through `UserPrefs::load()`, whose quarantine side effect on a malformed
+/// settings file would defeat the read-only validator above when the
+/// caller supplied an id — the validator would then see a missing file,
+/// start from defaults, and turn a configured custom model into a
+/// permanent unknown-model error instead of the degraded-read diagnosis.
 fn resolve_creation_model(
-    default: (String, Option<String>),
+    default: impl FnOnce() -> (String, Option<String>),
     model_id: Option<&str>,
 ) -> std::result::Result<(String, Option<String>), String> {
     match model_id.map(str::trim) {
@@ -360,7 +366,7 @@ fn resolve_creation_model(
             };
             Ok((saved.model.clone(), Some(saved.id.clone())))
         }
-        _ => Ok(default),
+        _ => Ok(default()),
     }
 }
 
@@ -522,8 +528,11 @@ impl SessionCreator for PoolCreator<'_> {
             }
             _ => None,
         };
+        // The default resolves lazily (review P2): evaluating it eagerly
+        // would quarantine a malformed settings file BEFORE the read-only
+        // validator ran, even when the caller supplied a model id.
         let (model, model_id) = resolve_creation_model(
-            self.pool.default_model_for_new_session(),
+            || self.pool.default_model_for_new_session(),
             input.model_id.as_deref(),
         )?;
         let workspace = binding
@@ -4982,7 +4991,8 @@ mod tests {
         })
         .unwrap();
         let default = ("app-default-model".to_string(), None);
-        let (model, model_id) = resolve_creation_model(default, Some("saved-model-1")).unwrap();
+        let (model, model_id) =
+            resolve_creation_model(|| default.clone(), Some("saved-model-1")).unwrap();
         assert_eq!(model, "deepseek-v4-pro");
         assert_eq!(model_id.as_deref(), Some("saved-model-1"));
     }
@@ -4996,15 +5006,33 @@ mod tests {
         let _home = TempHome::new();
         let default = ("app-default-model".to_string(), None);
         // Unknown id under a fresh home (no saved models): rejected with the
-        // named id, never silently defaulted.
-        let error = resolve_creation_model(default.clone(), Some("no-such-model")).unwrap_err();
-        assert!(
-            error.contains("no-such-model") && error.contains("does not match a saved model"),
-            "{error}"
+        // named id, never silently defaulted. The default closure must stay
+        // UNINVOKED on this arm (review P2 @9df2a253b: an eager default read
+        // quarantines a malformed settings file before the read-only
+        // validator runs).
+        let mut default_reads = 0;
+        {
+            let default = &default;
+            let error = resolve_creation_model(
+                || {
+                    default_reads += 1;
+                    default.clone()
+                },
+                Some("no-such-model"),
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("no-such-model") && error.contains("does not match a saved model"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            default_reads, 0,
+            "the supplied-id arm must not touch the default (its quarantine side effect defeats the validator)"
         );
-        // Blank / whitespace / None all mean "app default".
+        // Blank / whitespace / None all mean "app default" (the closure runs).
         for blank in [Some("   "), Some(""), None] {
-            let (model, model_id) = resolve_creation_model(default.clone(), blank).unwrap();
+            let (model, model_id) = resolve_creation_model(|| default.clone(), blank).unwrap();
             assert_eq!(model, "app-default-model");
             assert!(model_id.is_none());
         }
@@ -5022,7 +5050,7 @@ mod tests {
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
         std::fs::write(&settings, "{ bad").unwrap();
         let default = ("app-default-model".to_string(), None);
-        let error = resolve_creation_model(default.clone(), Some("no-such-model")).unwrap_err();
+        let error = resolve_creation_model(|| default.clone(), Some("no-such-model")).unwrap_err();
         assert!(
             error.contains("settings read degraded")
                 && !error.contains("does not match a saved model"),
@@ -5048,7 +5076,7 @@ mod tests {
 
         // A valid store keeps the unknown-model refusal.
         std::fs::write(&settings, "{}").unwrap();
-        let error = resolve_creation_model(default, Some("no-such-model")).unwrap_err();
+        let error = resolve_creation_model(|| default.clone(), Some("no-such-model")).unwrap_err();
         assert!(
             error.contains("no-such-model") && error.contains("does not match a saved model"),
             "{error}"

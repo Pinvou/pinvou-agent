@@ -1418,7 +1418,17 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           let reloadFailure = null;
           if (batchReloadAvailable) {
             try {
-              await bridge.models.reloadSavedModels();
+              const reload = await bridge.models.reloadSavedModels();
+              // loadModels resolves — never rejects — a degraded read as
+              // { failed: true } after clearing the displayed list (review
+              // P2: both shipped wrappers discarded that outcome, so a
+              // list read failure reached the ordinary success notice and
+              // closed the picker while the refreshed rows were missing
+              // from view). A superseded read (accepted:false) is not a
+              // failure: the list reflects a newer world.
+              if (reload && reload.failed === true) {
+                reloadFailure = new Error(settingsCopy.modelsListRefreshDegraded);
+              }
             } catch (reloadError) {
               reloadFailure = reloadError;
             }

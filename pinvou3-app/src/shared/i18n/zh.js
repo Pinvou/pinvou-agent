@@ -1222,6 +1222,7 @@ Object.assign(dictZh.uiSettingsDetail, {
   addedCount:n=>`已添加 ${n} 个模型`,
   addedCountPartial:(n,error)=>`已添加 ${n} 个模型，部分模型未添加：${error}`,
   addedCountReloadFailed:(n,error)=>`已添加 ${n} 个模型，但保存后的列表刷新失败：${error}。请重新打开设置或刷新列表确认。`,
+  modelsListRefreshDegraded:'刷新后的列表无法读取，已保存列表暂时不可用（已保存的条目本身仍在）',
   noModelsFound:'端点未返回模型',
   authRequiredHint:'端点要求有效凭据（401/403），请填写 API Key 后重试',
   unsupportedHint:'该端点不支持模型列表查询',

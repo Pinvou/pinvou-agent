@@ -40,6 +40,8 @@ const TRI_MODE_KEYS = [
   'yoloConfirmCancel', 'yoloConfirmHint', 'yoloConfirmHintWeb', 'yoloConfirmOk',
   // Batch add completion notices (endpoint picker confirm)
   'addedCountPartial', 'addedCountReloadFailed',
+  // Degraded post-save list refresh reason (fed into addedCountReloadFailed)
+  'modelsListRefreshDegraded',
 ];
 
 // Loanword labels whose copy is legitimately identical in all three locales
