@@ -856,29 +856,37 @@ fn review_model_preset(bridge: &Pinvou3Bridge) -> ModelPreset {
 /// spelling still reaches the exact endpoint. Round-11 finding 10: the
 /// former single-slash `strip_suffix('/')` drifted from that foundation
 /// semantics (and from the prefs twin). 端口属于 authority，故
-/// `ollama.com:443` 是另一 authority。
+/// `ollama.com:443` 是另一 authority。Round-10 review 整合：语义与
+/// `prefs::is_exact_https_route_base_url` 逐字段一致（trim 集合、scheme+host
+/// ASCII 折叠、path 大小写敏感、尾斜杠全剪、参数序相同），本体收敛为委托，
+/// 镜像契约由 prefs 单点维护。
 fn is_exact_https_host_path(base_url: &str, host: &str, path: &str) -> bool {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    trimmed
-        .split_once("://")
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
-        .and_then(|(_, rest)| rest.split_once('/'))
-        .is_some_and(|(url_host, url_path)| url_host.eq_ignore_ascii_case(host) && url_path == path)
+    crate::platform::prefs::is_exact_https_route_base_url(base_url, host, path)
 }
 
 /// Moonshot 的两个 K3 路由（底座 config.rs 守卫逐字镜像）：Kimi Code 会员端点
 /// 是精确 `api.kimi.com/coding/v1` 或官方海外别名 `api.kimi.ai/coding/v1`
-/// （底座 `is_exact_kimi_code_route` 的双臂 — round-11 finding 10 完成
-/// df0357a83/5b74f0c5d 漏掉的 api.kimi.ai parity hunk）；直连按量平台是精确
+/// （底座 `is_exact_kimi_code_route` 的双臂 — round-11 finding 10 补齐
+/// api.kimi.ai parity hunk，round-10 review 落地 942bfe371 "fix(prefs):
+/// align official DeepSeek and Kimi parity"）；直连按量平台是精确
 /// `api.moonshot.ai|cn /v1`。
 fn is_exact_kimi_code_route(base_url: &str) -> bool {
     is_exact_https_host_path(base_url, "api.kimi.com", "coding/v1")
         || is_exact_https_host_path(base_url, "api.kimi.ai", "coding/v1")
 }
 
+/// 底座 `is_exact_moonshot_platform_route`（config/provider.rs）四臂逐字镜像：
+/// 精确 `api.moonshot.ai|cn /v1` **加裸 authority 臂** `https://api.moonshot.ai`
+/// /`https://api.moonshot.cn`（无 path）。客户端对无版本号的 base URL 追加
+/// `/v1`，裸 host 与其 `/v1` 拼写拨同一文档端点，按量平台不再判成网关
+/// （round-10 review 补齐漏掉的裸臂——此前裸 host 的 kimi-k3 记录审查线发
+/// `max_tokens` 而引擎主对话发 `max_completion_tokens`，劈开逐字节同线契约）。
+/// 端口、其他 path、http 降级仍 fail-closed。
 fn is_exact_moonshot_platform_route(base_url: &str) -> bool {
     is_exact_https_host_path(base_url, "api.moonshot.ai", "v1")
         || is_exact_https_host_path(base_url, "api.moonshot.cn", "v1")
+        || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.moonshot.ai")
+        || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.moonshot.cn")
 }
 
 /// 底座 `modelstudio_model_is_thinking_only`（client/chat.rs）名单逐字镜像：
@@ -1387,7 +1395,11 @@ fn openai_reasoning_family_model(model_lower: &str) -> bool {
 /// 身份按引擎同源 ApiProvider 分类（见 model_review 注）：`kimi`/`moonshotai`/
 /// `MoonShot` 等拼写都归一 Moonshot kind，不再有原文比较劈开字段决策的洞
 /// （2026-11-07 r3 审 M7）；MiniMax 类先做底座同款型号规范化
-/// （`canonical_minimax_model_id` M3 收敛分支，M8）。
+/// （`canonical_minimax_model_id` M3 收敛分支，M8）。两个第一方路由门的
+/// 裸 authority 臂（无 path 的 `https://api.moonshot.ai|cn`、
+/// `https://api.minimax.io|minimaxi.com`——客户端补 `/v1` 拨同一端点）与底座
+/// `is_exact_moonshot_platform_route` / `is_exact_minimax_chat_route` 的四臂
+/// 同形（round-10 review 补齐），文档注 "逐字镜像" 重新为真、含裸臂。
 fn review_max_tokens_field(api: ApiProvider, base_url: &str, model: &str) -> &'static str {
     let model_lower = model.trim().to_ascii_lowercase();
     let direct_moonshot_k3 = api == ApiProvider::Moonshot
@@ -1395,7 +1407,15 @@ fn review_max_tokens_field(api: ApiProvider, base_url: &str, model: &str) -> &'s
         && model_lower == "kimi-k3";
     let exact_minimax_m3 = api == ApiProvider::Minimax
         && (is_exact_https_host_path(base_url, "api.minimax.io", "v1")
-            || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1"))
+            || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1")
+            || crate::platform::prefs::is_bare_https_authority_base_url(
+                base_url,
+                "api.minimax.io",
+            )
+            || crate::platform::prefs::is_bare_https_authority_base_url(
+                base_url,
+                "api.minimaxi.com",
+            ))
         && canonical_minimax_model_is_m3(model);
     if api == ApiProvider::XiaomiMimo
         || (api == ApiProvider::Openai && openai_reasoning_family_model(&model_lower))
@@ -3816,6 +3836,62 @@ mod tests {
             ),
             "max_tokens",
             "端口变体是另一 authority，不算直连 K3 路由"
+        );
+    }
+
+    /// Round-10 review P2-2 born-red: the foundation's exact-route guards own
+    /// bare-host arms — the client appends `/v1` to a version-less base URL,
+    /// so bare `https://api.moonshot.ai|cn` / `https://api.minimax.io`
+    /// dial the same documented endpoint as their `/v1` spelling and count
+    /// as first-party. The review twins must agree or a bare-host kimi-k3
+    /// record wires `max_tokens` here while the engine main line sends
+    /// `max_completion_tokens`, splitting the byte-identical contract.
+    /// Neighboring spellings (explicit port, http downgrade, other path,
+    /// Kimi Code bare host) stay fail-closed.
+    #[test]
+    fn review_max_tokens_field_matches_foundation_bare_host_arms() {
+        assert_eq!(
+            review_max_tokens_field(review_api("moonshot"), "https://api.moonshot.ai", "kimi-k3"),
+            "max_completion_tokens",
+            "裸海外 host 与 /v1 拼写拨同一端点——直连平台换名"
+        );
+        assert_eq!(
+            review_max_tokens_field(review_api("moonshot"), "https://api.moonshot.cn", "kimi-k3"),
+            "max_completion_tokens",
+            "裸国内 host 同样换名"
+        );
+        assert_eq!(
+            review_max_tokens_field(review_api("minimax"), "https://api.minimax.io", "MiniMax-M3"),
+            "max_completion_tokens",
+            "裸 minimax host 是同一第一方 Chat 路由——M3 换名"
+        );
+        assert_eq!(
+            review_max_tokens_field(
+                review_api("moonshot"),
+                "https://api.moonshot.ai:443",
+                "kimi-k3"
+            ),
+            "max_tokens",
+            "显式端口是另一 authority——裸臂不认"
+        );
+        assert_eq!(
+            review_max_tokens_field(review_api("moonshot"), "http://api.moonshot.ai", "kimi-k3"),
+            "max_tokens",
+            "http 降级 fail-closed"
+        );
+        assert_eq!(
+            review_max_tokens_field(
+                review_api("moonshot"),
+                "https://api.moonshot.ai/v2",
+                "kimi-k3"
+            ),
+            "max_tokens",
+            "邻 path 不是文档端点"
+        );
+        assert_eq!(
+            review_max_tokens_field(review_api("moonshot"), "https://api.kimi.com", "kimi-k3"),
+            "max_tokens",
+            "Kimi Code 会员端点没有裸臂——只有 coding/v1 精确拼写"
         );
     }
 
