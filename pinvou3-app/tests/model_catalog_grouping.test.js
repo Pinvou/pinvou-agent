@@ -435,11 +435,12 @@ test('2026-11-03 catalog refresh lands in their provider groups (preset recognit
   assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.cn/v1'))], ['low', 'high', 'max']);
   assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.ai'))], ['low', 'high', 'max'], 'bare Moonshot authority is an exact direct platform route');
   assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('k3', 'https://api.kimi.ai/coding/v1'))], ['low', 'high', 'max'], 'overseas Kimi Code alias is an exact membership route');
-  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('k3', 'https://api.kimi.com/coding/v1/'))], ['low', 'high', 'max'], 'one trailing slash is insignificant on the membership route');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('k3', 'https://api.kimi.com/coding/v1/'))], ['low', 'high', 'max'], 'trailing slash is insignificant on the membership route');
   assert.strictEqual(reasoningEffortTiersForModel(k31('k3.1-pro', 'https://api.kimi.ai/coding/v1')), null, 'overseas Kimi Code K3.1 carries the no-control contract');
   assert.strictEqual(reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.ai/coding/v1' }), null, 'cleared vendor on overseas Kimi Code route attaches the no-control contract');
-  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('k3', 'https://api.kimi.ai/coding/v1//'))], ['off', 'high'], 'double trailing slash is not an exact membership route');
-  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.ai/v1//'))], ['off', 'high'], 'double trailing slash is not an exact direct platform route');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('k3', 'https://api.kimi.ai/coding/v1//'))], ['low', 'high', 'max'], 'repeated trailing slashes are insignificant on the membership route');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.ai/v1//'))], ['low', 'high', 'max'], 'repeated trailing slashes are insignificant on the direct platform route');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.ai/v1/preview'))], ['off', 'high'], 'neighboring path is not an exact direct platform route');
   // MiniMax: the GA rename carries the retired Preview spelling as a
   // legacyAlias on both regional groups.
   assert.strictEqual(isPresetModel(mkCloud('minimax', 'minimax', 'https://api.minimaxi.com/v1', 'MiniMax-M3.1-Flash')), true);
@@ -984,10 +985,9 @@ test('OpenAI 档位路由：Responses wire 家族切 openai_responses 表，Chat
 test('reasoningEffortTiersForModel：精确路由语义对齐底座 is_exact_https_route', () => {
   const tiers = model => [...reasoningEffortTiersForModel(model) || []];
   const mkZai = baseUrl => ({ preset: 'glm', vendor: 'glm', model: 'glm-5.2', base_url: baseUrl });
-  // 一个尾斜杠无意义（底座 strip_suffix('/')），仍为精确端点
+  // All trailing slashes are insignificant (base trims them before dialing).
   assert.deepStrictEqual(tiers(mkZai('https://api.z.ai/api/paas/v4/')), ['off', 'high', 'max']);
-  // 两个尾斜杠：底座只删一个，path 变成 api/paas/v4/，与官方 path 不等 → fail-closed
-  assert.strictEqual(reasoningEffortTiersForModel(mkZai('https://api.z.ai/api/paas/v4//')), null);
+  assert.deepStrictEqual(tiers(mkZai('https://api.z.ai/api/paas/v4//')), ['off', 'high', 'max']);
   // path 大小写敏感：API/paas/v4 是相邻路由，不是官方端点
   assert.strictEqual(reasoningEffortTiersForModel(mkZai('https://api.z.ai/API/paas/v4')), null);
   // host/scheme 大小写不敏感

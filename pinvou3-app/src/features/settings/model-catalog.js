@@ -2222,8 +2222,8 @@ function isOfficialDeepseekBaseUrl(baseUrl) {
 // the frontend narrows its tier exposure accordingly.
 function isExactHttpsRoute(baseUrl, expectedAuthority, expectedPath) {
   const trimmed = String(baseUrl || '').trim();
-  // 对齐底座 strip_suffix('/')：只去掉一个尾斜杠，剩下的斜杠仍参与 path 比较。
-  const normalized = trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+  // 对齐底座 trim_end_matches('/')：所有尾斜杠都无意义，path 仍大小写敏感。
+  const normalized = trimmed.replace(/\/+$/, ''); // eslint-disable-line sonarjs/super-linear-regex -- trailing-slash normalization; bounded user input
   const schemeSep = normalized.indexOf('://');
   if (schemeSep === -1) return false;
   const scheme = normalized.slice(0, schemeSep);
@@ -2579,7 +2579,7 @@ function isExactMoonshotK3Route(model, modelName) {
 // passthrough — the FE now applies the same attachment rule as the Rust
 // load path (2026-11-05 review parity fix).
 // Both sides now mirror the foundation's exact-route predicates (case-folded
-// scheme/host, case-sensitive path, one trailing slash insignificant, bare
+// scheme/host, case-sensitive path, trailing slashes insignificant, bare
 // Moonshot authorities accepted), so the attachment sets agree.
 function moonshotK31ContractAttaches(model) {
   const vendor = String((model && model.vendor) || '').trim().toLowerCase();
