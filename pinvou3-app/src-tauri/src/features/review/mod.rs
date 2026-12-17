@@ -663,7 +663,7 @@ async fn model_review(
         .build()
         .context("build reqwest client")?;
     let base_url = bridge.base_url();
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let url = review_chat_completions_url(&base_url);
     // Local vLLM: correct the model name against the server's served list
     // (resolve_served_model) — after a server-side --served-model-name change
     // the configured name would 404 model_not_found (review issues its own
@@ -862,6 +862,67 @@ fn review_model_preset(bridge: &Pinvou3Bridge) -> ModelPreset {
 /// 镜像契约由 prefs 单点维护。
 fn is_exact_https_host_path(base_url: &str, host: &str, path: &str) -> bool {
     crate::platform::prefs::is_exact_https_route_base_url(base_url, host, path)
+}
+
+/// Exact https authority match for the Kimi family URL sniff below, without
+/// the lookalike loophole of a raw `base.contains("api.kimi.ai")` substring
+/// (a custom relay path or `api.kimi.ai.proxy.example` host must not acquire
+/// Kimi thinking fields). Paths and query are ignored; the host is compared
+/// ASCII-case-insensitively and ports remain distinct authorities.
+fn base_url_authority_matches_host(base_url: &str, expected_host: &str) -> bool {
+    let trimmed = base_url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    scheme.eq_ignore_ascii_case("https") && authority.eq_ignore_ascii_case(expected_host)
+}
+
+/// Mirror of the foundation chat-completions URL resolution
+/// (`CodeWhale/crates/tui/src/client.rs` `api_url_with_suffix` for
+/// `chat/completions`): append `/v1` to a version-less base, leave a versioned
+/// base alone, and route a `/beta` base's ordinary chat request to the
+/// standard `/v1` surface (the `/beta` path is only for strict tools). The
+/// one-shot review lane must dial the same URL as the engine main line for
+/// bare official hosts and DeepSeek `/beta` records.
+fn review_chat_completions_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    if trimmed.ends_with("beta") {
+        return format!(
+            "{}/v1/chat/completions",
+            unversioned_base_url(trimmed).trim_end_matches('/')
+        );
+    }
+    format!("{}/chat/completions", versioned_base_url(trimmed))
+}
+
+fn versioned_base_url(trimmed: &str) -> String {
+    if base_url_has_version_suffix(trimmed) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1")
+    }
+}
+
+fn unversioned_base_url(trimmed: &str) -> String {
+    trimmed
+        .rsplit_once('/')
+        .filter(|(_, segment)| is_version_segment(segment))
+        .map(|(base, _)| base)
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn base_url_has_version_suffix(trimmed: &str) -> bool {
+    trimmed.rsplit('/').next().is_some_and(is_version_segment)
+}
+
+fn is_version_segment(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("beta")
+        || segment
+            .strip_prefix('v')
+            .or_else(|| segment.strip_prefix('V'))
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
 }
 
 /// Moonshot 的两个 K3 路由（底座 config.rs 守卫逐字镜像）：Kimi Code 会员端点
@@ -1413,11 +1474,27 @@ fn openai_reasoning_family_model(model_lower: &str) -> bool {
 /// `https://api.minimax.io|minimaxi.com`——客户端补 `/v1` 拨同一端点）与底座
 /// `is_exact_moonshot_platform_route` / `is_exact_minimax_chat_route` 的四臂
 /// 同形（round-10 review 补齐），文档注 "逐字镜像" 重新为真、含裸臂。
+fn direct_moonshot_max_completion_model(model_lower: &str) -> bool {
+    // Foundation mirror: `MOONSHOT_DIRECT_PLATFORM_MODELS` union
+    // `MOONSHOT_KIMI_K31_MODELS` (`CodeWhale/crates/tui/src/config.rs`
+    // `is_exact_direct_moonshot_supported_route`). Membership is trimmed and
+    // ASCII-case-insensitive; Kimi Code membership ids stay on `max_tokens`.
+    matches!(
+        model_lower,
+        "kimi-k3"
+            | "kimi-k2.6"
+            | "kimi-k2.7-code"
+            | "kimi-k2.7-code-highspeed"
+            | "kimi-k3.1-pro"
+            | "kimi-k3.1-pro-highspeed"
+    )
+}
+
 fn review_max_tokens_field(api: ApiProvider, base_url: &str, model: &str) -> &'static str {
     let model_lower = model.trim().to_ascii_lowercase();
     let direct_moonshot_k3 = api == ApiProvider::Moonshot
         && is_exact_moonshot_platform_route(base_url)
-        && model_lower == "kimi-k3";
+        && direct_moonshot_max_completion_model(&model_lower);
     let exact_minimax_m3 = api == ApiProvider::Minimax
         && is_exact_minimax_chat_route_base_url(base_url)
         && canonical_minimax_model_is_m3(model);
@@ -1634,8 +1711,8 @@ fn apply_review_thinking_controls(
         || preset == ModelPreset::Kimi
         || base.contains("moonshot.cn")
         || base.contains("moonshot.ai")
-        || base.contains("api.kimi.com")
-        || base.contains("api.kimi.ai");
+        || base_url_authority_matches_host(base_url, "api.kimi.com")
+        || base_url_authority_matches_host(base_url, "api.kimi.ai");
     if kimi_family {
         // K3.1 家族：引擎刻意零字段（omission=文档有效形态，见 helper 注），
         // 先于一切 thinking 写入。
@@ -2970,6 +3047,61 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn review_chat_completions_url_mirrors_foundation_versioned_base() {
+        // Bare official/version-less bases append /v1 like the engine.
+        assert_eq!(
+            review_chat_completions_url("https://api.moonshot.ai"),
+            "https://api.moonshot.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            review_chat_completions_url("https://api.minimax.io/"),
+            "https://api.minimax.io/v1/chat/completions"
+        );
+        assert_eq!(
+            review_chat_completions_url("http://127.0.0.1:8000"),
+            "http://127.0.0.1:8000/v1/chat/completions"
+        );
+        // Versioned bases are kept (trailing slashes trimmed).
+        assert_eq!(
+            review_chat_completions_url("https://api.moonshot.ai/v1/"),
+            "https://api.moonshot.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            review_chat_completions_url("https://relay.example/v2"),
+            "https://relay.example/v2/chat/completions"
+        );
+        // DeepSeek /beta uses the standard /v1 chat surface for ordinary chat.
+        assert_eq!(
+            review_chat_completions_url("https://api.deepseek.com/beta"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn review_kimi_url_sniff_requires_exact_host_authority() {
+        assert!(base_url_authority_matches_host(
+            "https://api.kimi.ai/CODING/v1",
+            "api.kimi.ai"
+        ));
+        assert!(base_url_authority_matches_host(
+            "https://API.KIMI.AI/coding/v1",
+            "api.kimi.ai"
+        ));
+        assert!(!base_url_authority_matches_host(
+            "https://api.kimi.ai.proxy.example/v1",
+            "api.kimi.ai"
+        ));
+        assert!(!base_url_authority_matches_host(
+            "https://relay.example/api.kimi.ai/v1",
+            "api.kimi.ai"
+        ));
+        assert!(!base_url_authority_matches_host(
+            "http://api.kimi.ai/coding/v1",
+            "api.kimi.ai"
+        ));
+    }
+
     /// r3 审修复波新增的身份/路由钉：引擎同源 ApiProvider 归一（别名/大小写/
     /// 规范 slug）、K3.1 零字段、GLM forced-thinking 档位、Modelstudio shaper
     /// 镜像、聚合商四 slug、Inkling 例外、canonical env-pin 家族、Meta/Google、
@@ -3746,8 +3878,25 @@ mod tests {
                 "https://api.moonshot.cn/v1",
                 "kimi-k2.6"
             ),
-            "max_tokens"
+            "max_completion_tokens",
+            "direct Moonshot roster includes kimi-k2.6 (foundation is_exact_direct_moonshot_supported_route)"
         );
+        for model in [
+            "kimi-k2.7-code",
+            "kimi-k2.7-code-highspeed",
+            "kimi-k3.1-pro",
+            "kimi-k3.1-pro-highspeed",
+        ] {
+            assert_eq!(
+                review_max_tokens_field(
+                    review_api("moonshot"),
+                    "https://api.moonshot.ai/v1",
+                    model
+                ),
+                "max_completion_tokens",
+                "direct Moonshot roster must mirror the foundation for {model}"
+            );
+        }
         assert_eq!(
             review_max_tokens_field(
                 review_api("moonshot"),
