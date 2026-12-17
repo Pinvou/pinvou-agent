@@ -604,7 +604,7 @@ fingerprints=(
   "APP|Inset scan runs on the stripped copy               |pinvou3-app/scripts/audit-compat.mjs|while ((match = pattern.exec(scan)) !== null) {"
   # Round-6 (2026-12-10): 3 anchors pin the new behavior lines.
   "APP|Target short spellings feed the architecture gate |pinvou3-app/scripts/tauri/build.js|argument.startsWith(\"-t\") && argument.length > 2"
-  "APP|Attached-empty group values refuse without next    |pinvou3-app/scripts/tauri/build.js|return { value: rest.slice(1), consumesNext: false };"
+  "APP|Attached-empty group values refuse without next    |pinvou3-app/scripts/tauri/build.js|return { value: rest.slice(1), consumesNext: false, prefix };"
   "APP|Pet symlink refusals share one normalized message   |pinvou3-app/scripts/validate-pet-assets.mjs|function symlinkRefusal(filePath) {"
   # Round-7 (2026-12-11): fresh review wave on the parent round-10 tip. The
   # argv scanners gained the bare `--` stop, the target group arm, the
