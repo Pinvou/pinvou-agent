@@ -1126,6 +1126,11 @@ impl ScheduledTaskState {
                     }
                 }
             };
+            if let Err(error) = Self::remove_engine_automation_archive(id) {
+                log::warn!(
+                    "Deleted scheduled task {id}, but failed to remove its engine archive: {error:#}"
+                );
+            }
             if let Err(error) = self.model_bindings.remove(id) {
                 log::warn!(
                     "Deleted scheduled task {id}, but failed to remove its model binding: {error:#}"
@@ -1171,7 +1176,28 @@ impl ScheduledTaskState {
         }
     }
 
-    async fn restore_task_status_if_present(
+    /// CodeWhale's `delete_automation` archives terminal runs under
+/// `<root>/archive/<id>/`, but the parent already owns the durable history
+/// archive (`history-archive.json`). Remove the duplicate secondary archive
+/// after a committed parent delete so deleted tasks do not leave an unowned,
+/// never-compacted directory behind.
+fn remove_engine_automation_archive(id: &str) -> Result<()> {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Ok(());
+    }
+    let dir = scheduled_automation_root().join("archive").join(id);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn restore_task_status_if_present(
         &self,
         id: &str,
         original_status: AutomationStatus,
@@ -3095,6 +3121,32 @@ mod tests {
         // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
         unsafe { std::env::set_var("PINVOU3_HOME", &dir) };
         assert_eq!(scheduled_automation_root(), dir.join("automations"));
+        match previous {
+            // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+            Some(value) => unsafe { std::env::set_var("PINVOU3_HOME", value) },
+            // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+            None => unsafe { std::env::remove_var("PINVOU3_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn engine_automation_archive_removal_is_scoped_and_safe() {
+        let _guard = crate::platform::paths::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = temp_home();
+        let previous = std::env::var("PINVOU3_HOME").ok();
+        // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &dir) };
+        let archive = dir.join("automations").join("archive").join("task-1");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join("run.json"), b"{}").unwrap();
+        // Unsafe id is ignored, a valid one removes only its own archive.
+        ScheduledTaskState::remove_engine_automation_archive("../outside").unwrap();
+        ScheduledTaskState::remove_engine_automation_archive("task-1").unwrap();
+        assert!(!archive.exists());
+        assert!(dir.join("automations").join("archive").exists());
         match previous {
             // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
             Some(value) => unsafe { std::env::set_var("PINVOU3_HOME", value) },

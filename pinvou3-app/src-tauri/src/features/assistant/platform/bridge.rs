@@ -2489,15 +2489,29 @@ impl Pinvou3Bridge {
             // enumerates the default shape; the real per-session keychain is
             // assigned in `build_engine_config_for_session_roots`.
             workspace_roots: _,
-            // CodeWhale#209 embed-host options: pinvou3 sets none of the
-            // EngineHostOptions hooks (requests/history projection/tools/
-            // session resources), so the default standalone posture passes
-            // through unchanged. CodeWhale#210 adds host-owned tool policy
-            // fields (reserved_native_tool_names, mcp_tool_policy,
-            // search_configured_only); pinvou3 intentionally leaves those at
-            // their defaults too.
+            // CodeWhale#209/#210 embed-host options: pinvou3 configures the
+            // host-owned pieces it actually needs below (approval receipt
+            // directory under PINVOU3_HOME and reserved product tool names);
+            // the remaining hooks keep their standalone defaults.
             host,
         } = EngineConfig::default();
+        let mut host = host;
+        host.host_approval_receipts_dir =
+            Some(crate::platform::paths::pinvou3_home().join("approval-receipts"));
+        host.reserved_native_tool_names = {
+            let mut names: Vec<String> = crate::features::assistant::tool_policy::PINVOU3_ALLOWED_TOOLS
+                .iter()
+                .chain(
+                    crate::features::assistant::tool_policy::PINVOU3_ALWAYS_LOADED_TOOLS
+                        .iter(),
+                )
+                .filter(|name| !name.contains('*'))
+                .map(|name| (*name).to_string())
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        };
 
         // Hooks have two consumption paths: turn_loop runs ToolCallBefore
         // from EngineConfig.hook_executor, while exec_shell collects shell_env
@@ -4477,6 +4491,49 @@ mod tests {
 
     fn fixture_bridge() -> Pinvou3Bridge {
         Pinvou3Bridge::test_fixture(None)
+    }
+
+    #[test]
+    fn engine_config_confines_approval_receipts_and_reserves_product_tools() {
+        let home = tempfile::tempdir().unwrap();
+        let (_lock, _env) = locked_env(&["PINVOU3_HOME", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL"]);
+        // SAFETY: the shared environment lock covers the overrides and their cleanup.
+        unsafe {
+            std::env::set_var("PINVOU3_HOME", home.path());
+            std::env::set_var("DEEPSEEK_API_KEY", "local-fixture");
+            std::env::set_var("DEEPSEEK_BASE_URL", "http://127.0.0.1:9");
+        }
+        let cfg = fixture_bridge().build_engine_config_for_session("host-isolation");
+        assert_eq!(
+            cfg.host.host_approval_receipts_dir.as_deref(),
+            Some(home.path().join("approval-receipts").as_path()),
+            "approval receipts must live under PINVOU3_HOME"
+        );
+        for name in [
+            "bash",
+            "read",
+            "write",
+            "edit",
+            "computer_use",
+            "kb_search",
+            "kb_open_source",
+            "ima_openapi",
+        ] {
+            assert!(
+                cfg.host
+                    .reserved_native_tool_names
+                    .iter()
+                    .any(|reserved| reserved == name),
+                "product tool {name} must be reserved against plugin shadowing"
+            );
+        }
+        assert!(
+            !cfg.host
+                .reserved_native_tool_names
+                .iter()
+                .any(|reserved| reserved.contains('*')),
+            "wildcard allowlist rules must not be copied into reserved names"
+        );
     }
 
     #[test]
