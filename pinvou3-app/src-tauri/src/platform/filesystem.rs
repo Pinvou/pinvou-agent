@@ -2831,7 +2831,6 @@ fn chunk_streams_match(
     copy: &mut impl std::io::Read,
     expected_len: u64,
 ) -> bool {
-    use std::io::Read as _;
     let mut source_chunk = [0u8; 8192];
     let mut copy_chunk = [0u8; 8192];
     let mut total_read: u64 = 0;
