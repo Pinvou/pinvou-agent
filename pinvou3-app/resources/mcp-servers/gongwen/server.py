@@ -182,8 +182,10 @@ def _publish_claim(pending, directory, base, ext=".docx"):
     进程可能同选一个空位,后到者的 replace 静默覆盖先到者的成品,且双方都报告
     同一路径。os.link 的 EEXIST 语义让“探测+占用”成为一步原子操作:名字被抢
     (悬空符号链接也算占用)就按 _unique_path 同一序列换下一个空位,绝不覆盖
-    他人已发布的文件。硬链接不可用的文件系统退回 os.replace(可用性优先,维持
-    原行为)。返回实际发布的路径。"""
+    他人已发布的文件。硬链接不可用的文件系统退回 os.replace——但占用失败在
+    这类文件系统上是 EPERM 而非 EEXIST,无法借 link 区分「名字被占」:先显式
+    探测存在性,被占就换下一个空位,不用 replace 覆盖此前同名的成品(审阅
+    P2:同标题顺序导出曾先丢先到者)。返回实际发布的路径。"""
     n = 1
     while True:
         out = (os.path.join(directory, base + ext) if n == 1
@@ -195,6 +197,8 @@ def _publish_claim(pending, directory, base, ext=".docx"):
         except FileExistsError:
             continue
         except OSError:
+            if os.path.lexists(out):
+                continue
             os.replace(pending, out)
             return out
 
