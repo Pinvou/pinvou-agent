@@ -519,7 +519,21 @@ test('effectiveRouteKey canonicalizes the explicit Chat family (round-16b follow
   const rustBody = rustSrc.slice(rustStart, rustSrc.indexOf('\n}', rustStart));
   const armsLine = (rustBody.split('\n').find(line => line.includes('| "anthropic_messages" =>')) || '');
   const rustSpellings = [...armsLine.matchAll(/"([^"]+)"/g)].map(m => m[1]).sort((a, b) => a.localeCompare(b));
-  const jsSpellings = ['chat', 'full_chat_completions', 'anthropic', 'anthropic_messages'].sort((a, b) => a.localeCompare(b));
+  // The JS side is extracted from the production module source too (the
+  // vendor-table / coding-plan-set pattern): RECOGNIZED_EXPLICIT_MODES is
+  // the one canonical JS list. `openai_responses` resolves to its own wire
+  // key BEFORE this Rust match (both layers mirror that), so the non-Responses
+  // declarations are the spellings this match covers. A mode added to the JS
+  // set without a Rust arm — or removed from it — now fails this pin instead
+  // of silently drifting against the hardcoded list that used to live here.
+  const jsSource = fs.readFileSync(srcPath, 'utf8');
+  const modesStart = jsSource.indexOf('const RECOGNIZED_EXPLICIT_MODES = new Set([');
+  assert.notStrictEqual(modesStart, -1, 'RECOGNIZED_EXPLICIT_MODES moved — update this guard');
+  const modesEnd = jsSource.indexOf(']);', modesStart);
+  const recognizedModes = [...jsSource.slice(modesStart, modesEnd).matchAll(/'([^']+)'/g)].map(m => m[1]);
+  assert.ok(recognizedModes.includes('openai_responses'), 'the wire-authoritative Responses spelling stays recognized');
+  const jsSpellings = recognizedModes.filter(mode => mode !== 'openai_responses').sort((a, b) => a.localeCompare(b));
+  assert.ok(jsSpellings.length >= 4, 'js recognized modes parsed: ' + jsSpellings.join(', '));
   assert.deepStrictEqual(jsSpellings, rustSpellings, 'the non-Responses declaration map must match the Rust match arms');
   // The Anthropic Messages fold target is part of the cross-language
   // contract too — both layers must carry it.
@@ -811,6 +825,30 @@ test('isOfficialOpenaiBaseUrl mirrors the bridge endpoint fold', () => {
   assert.equal(isOfficialOpenaiBaseUrl('http://api.openai.com/v1'), false, 'the scheme is part of the official form');
   assert.equal(isOfficialOpenaiBaseUrl(''), false);
   assert.equal(isOfficialOpenaiBaseUrl(null), false);
+});
+test('the OpenAI /beta spelling keeps a path-bearing key on both layers (982 pin gap)', () => {
+  // The documented both-layers cell: is_official_openai_base_url strips
+  // `/v1` suffixes ONLY — a `/beta` tail never folds onto the official
+  // host (the predicate answers false), and the identity key keeps the
+  // path — so a `/beta` spelling stays a DISTINCT endpoint from the
+  // origin in BOTH layers (unlike the DeepSeek `/beta` surface, which has
+  // its own canonical key arm). A `/beta` strip added to the OpenAI
+  // predicate, or a `/beta` fold added to the key chain, goes red here.
+  assert.equal(
+    isOfficialOpenaiBaseUrl('https://api.openai.com/beta'),
+    false,
+    'the OpenAI predicate strips /v1 only — /beta is not the official form',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('https://api.openai.com/beta'),
+    'https://api.openai.com/beta',
+    'the /beta key keeps its exact path spelling',
+  );
+  assert.notEqual(
+    normalizeBaseUrlKey('https://api.openai.com/beta'),
+    normalizeBaseUrlKey('https://api.openai.com'),
+    'the /beta key stays path-bearing — distinct from the origin key',
+  );
 });
 test('the official catalog entry and the custom Responses form share one identity (round-16 zhuowp P2 regression)', () => {
   // zhuowp's repro: save the official catalog entry (gpt-6.1-sol), then
@@ -1399,6 +1437,31 @@ test('modelDuplicationKey folds default ports but preserves userinfo case', () =
   );
 });
 
+test('normalizeBaseUrlKey keeps an unclosed-bracket IPv6 spelling verbatim (982 pin gap)', () => {
+  // strip_default_port's bracket guard (prefs/model.rs): a host_port that
+  // starts with '[' but carries no ']' is returned UNCHANGED — no default
+  // port strip on a malformed bracket authority. The JS default-port arm
+  // mirrors the same guard (the host length stops at the unclosed bracket
+  // and validAuthority requires the closing bracket), so the raw spelling
+  // must persist as its own key: stripping the port here would rewrite a
+  // spelling no URL parser treated as (host]:port in the first place.
+  assert.equal(
+    normalizeBaseUrlKey('https://[::1:443/v1'),
+    'https://[::1:443/v1',
+    'no closing bracket → the bracket guard keeps :443 verbatim (strip_default_port parity)',
+  );
+  assert.notEqual(
+    normalizeBaseUrlKey('https://[::1:443/v1'),
+    normalizeBaseUrlKey('https://[::1]/v1'),
+    'the malformed spelling stays distinct from the parsed bracket host',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('https://[::1]:443/v1'),
+    normalizeBaseUrlKey('https://[::1]/v1'),
+    'control: the closed-bracket default port still strips (the guard is the bracket, not the port)',
+  );
+});
+
 test('modelDuplicationKey strips the /chat/completions suffix exactly like the Rust persistence arm', () => {
   assert.equal(
     modelDuplicationKey('glm-5', 'https://api.example.com/v1/chat/completions'),
@@ -1718,6 +1781,26 @@ test('normalizeBaseUrlKey folds host case ASCII-only, like to_ascii_lowercase', 
     normalizeBaseUrlKey('http://USER:PASS@EXAMPLE.COM/v1'),
     normalizeBaseUrlKey('http://user:pass@example.com/v1'),
     'userinfo case is preserved (not case-folded with the host)',
+  );
+});
+
+test('normalizeBaseUrlKey keeps the no-scheme arm Unicode, like to_lowercase (982 pin gap)', () => {
+  // canonical_url_key_raw (prefs/model.rs): a spelling WITHOUT `://` folds
+  // with Unicode `to_lowercase` (`return trimmed.to_lowercase();`), and the
+  // JS mirror deliberately matches — the ASCII-only fold above starts at
+  // the SCHEME-bearing arm only. İ (U+0130) is the sharp cell: its Unicode
+  // fold is `i` + combining dot above (U+0307, length-shifting), while an
+  // ASCII-only fold would keep İ verbatim — pin the Unicode outcome so an
+  // ASCII-only revert of the no-scheme arm goes red.
+  assert.equal(
+    normalizeBaseUrlKey('İ.example'),
+    'i\u0307.example',
+    'the schemeless key folds with Unicode toLowerCase: İ → i + combining dot above',
+  );
+  assert.notEqual(
+    normalizeBaseUrlKey('İ.example'),
+    'İ.example',
+    'control: the ASCII-only fold outcome stays distinct — this pin fails if the no-scheme arm folds ASCII-only',
   );
 });
 
