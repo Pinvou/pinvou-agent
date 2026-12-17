@@ -2601,6 +2601,39 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_popup_teardown_without_loss_report_keeps_same_url_siblings() {
+        // macOS/Windows popup: its pathless Finished votes and leaves the
+        // record InFlight until the URL batch resolves. The popup's surface
+        // is then torn down; because its report already arrived, teardown
+        // must not call reports_lost. With the sibling still streaming, its
+        // own report resolves both cleanly — no double seat release, no
+        // fail-closed batch failure.
+        let mut registry = Registry::default();
+        for id in ["popup", "sibling"] {
+            registry
+                .begin(record(id, URL_A))
+                .expect("within the live cap");
+        }
+        registry.answer("popup", Some(chosen("popup")));
+        registry.answer("sibling", Some(chosen("sibling")));
+        // Popup Finished (pathless) votes; both remain InFlight for now.
+        assert_eq!(registry.transfer_finished(URL_A, None, true), Vec::new());
+        assert!(registry.downloads.contains_key("popup"));
+        assert!(registry.downloads.contains_key("sibling"));
+        // Sibling Finished (pathless) completes the batch uniformly and both
+        // waited transfers proceed to placement (no fail-closed cancel).
+        let effects = registry.transfer_finished(URL_A, None, true);
+        assert_eq!(effects.len(), 2);
+        assert!(
+            effects.iter().all(|effect| matches!(effect, Effect::Place { .. })),
+            "uniform votes must place both transfers, got: {effects:?}"
+        );
+        assert!(registry.downloads["popup"].transfer == Transfer::Succeeded);
+        assert!(registry.downloads["sibling"].transfer == Transfer::Succeeded);
+        assert!(registry.pending_finishes.is_empty());
+    }
+
+    #[test]
     fn an_anonymous_batch_with_a_lost_member_fails_its_streaming_sibling() {
         let mut registry = Registry::default();
         registry

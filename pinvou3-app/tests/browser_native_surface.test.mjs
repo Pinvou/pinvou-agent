@@ -852,7 +852,13 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   // blocking the staging cap forever, and an uncloseable surface is
   // quarantined after its records are spent.
   assert.match(settlePopup[0], /staged_tabs\.get\(&key\)\.cloned\(\) else \{[\s\S]*?self\.staged_popup_tabs\.remove\(&key\);\s*return false;\s*\};/);
-  assert.match(settlePopup[0], /self\.quarantined_tabs\.insert\(key, entry\);\s*return true;\s*\}\s*\}\s*forget_tab_surface\(app, &entry\.label\);\s*true\s*\}/);
+  assert.match(settlePopup[0], /self\.quarantined_tabs\.insert\(key, entry\);\s*return true;\s*\}\s*\}\s*true\s*\}/);
+  // The popup's Finished already reported its transfer; teardown must drop
+  // the page without reports_lost (which would double-release a pathless
+  // vote's batch seat and fail streaming same-URL siblings). Unregistering
+  // before close also covers the quarantined retry path.
+  assert.match(settlePopup[0], /forget_settled_download_popup_surface\(app, &entry\.label\);/);
+  assert.doesNotMatch(settlePopup[0], /forget_tab_surface\(|reports_lost\(/);
 });
 
 test('every browser/mod.rs blank-tab marker references the shared const, never a hand-typed literal', () => {

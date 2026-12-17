@@ -3111,6 +3111,15 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
                 }
             }
         }
+        // The popup's transfer just settled, so its surface teardown must not
+        // report the page's records lost: on pathless engines (macOS/Windows)
+        // a pathless Finished only votes and leaves the record InFlight until
+        // its URL batch resolves. Calling reports_lost here would release the
+        // same seat a second time and fail the whole batch (including an
+        // unrelated same-URL sibling still streaming). Unregister the page
+        // before the close attempt so a quarantined retry also cannot
+        // re-trigger reports_lost later.
+        forget_settled_download_popup_surface(app, &entry.label);
         if let Some(webview) = app.and_then(|app| app.get_webview(&entry.label)) {
             if let Err(error) = webview.close() {
                 // The transfer is already settled, so an uncloseable child is
@@ -3121,7 +3130,6 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
                 return true;
             }
         }
-        forget_tab_surface(app, &entry.label);
         true
     }
 
@@ -3753,6 +3761,19 @@ fn ensure_download_surface<P: PlatformWebviewConfig>(
         return false;
     }
     true
+}
+
+/// Teardown for a staged download-popup surface whose transfer just settled:
+/// drop the core binding and page attribution without the lost-download
+/// report. The Finished event already delivered this popup's report, so a
+/// pathless vote's still-InFlight record must stay in its URL batch; a lost
+/// report would release its seat twice and fail streaming siblings.
+fn forget_settled_download_popup_surface(app: Option<&tauri::AppHandle>, label: &str) {
+    super::unregister_browser_core_webview_binding(label);
+    if let Some(app) = app {
+        app.state::<super::super::BrowserDownloads>()
+            .unregister_page(label);
+    }
 }
 
 /// Drops a closed tab's surface bookkeeping: the core binding and the
@@ -6932,6 +6953,30 @@ mod tests {
             true
         ));
         assert!(!surface.staged_popup_tabs.contains_key(&key));
+    }
+
+    #[test]
+    fn settled_popup_teardown_never_reports_the_finished_download_lost() {
+        // Behaviorally: the settlement path's teardown must use the
+        // no-lost-report helper and must not call forget_tab_surface (which
+        // emits reports_lost on macOS/Windows and would double-release the
+        // pathless-voted record's batch seat, failing same-URL siblings).
+        let source = include_str!("host.rs");
+        let start = source
+            .find("pub fn settle_staged_popup_download(")
+            .expect("settle_staged_popup_download must exist");
+        let end = source[start..]
+            .find("pub fn history_step(")
+            .expect("history_step marks the end of the settlement region");
+        let region = &source[start..start + end];
+        assert!(
+            region.contains("forget_settled_download_popup_surface(app, &entry.label);"),
+            "popup settlement must forget the page without reporting downloads lost"
+        );
+        assert!(
+            !region.contains("reports_lost(") && !region.contains("forget_tab_surface("),
+            "settled popup teardown must not run the loss-reporting tab teardown"
+        );
     }
 
     #[test]
