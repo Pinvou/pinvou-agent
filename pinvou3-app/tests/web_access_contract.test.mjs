@@ -1284,10 +1284,11 @@ const webListenerNames = literalListeners(webBridge);
 // exact census; adding/removing a listener must update this count.
 // Rebased census: main's 26 plus the tri-mode lane's three session-posture
 // listeners (chat:approval_required / chat:guardrail_denied /
-// chat:mode_changed) = 29 on the merged web bridge.
-assert.equal(webListenerNames.size, 29,
+// chat:mode_changed) plus chat:approval_resolved (web tombstone/notice
+// convergence) = 30 on the merged web bridge.
+assert.equal(webListenerNames.size, 30,
   'webBridge listener extraction must resolve the full literal-listener \
-   census (29 on the tri-mode rebase; 26 at round-27); an empty set means the listen( wrapper \
+   census (30 after approval_resolved convergence; 29 on the tri-mode rebase; 26 at round-27); an empty set means the listen( wrapper \
    drifted off the regex and the desktop-coverage cross-check below is \
    vacuous, a smaller set means listeners were removed and the census \
    must be updated in the same commit');
