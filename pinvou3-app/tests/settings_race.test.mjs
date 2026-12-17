@@ -793,6 +793,7 @@ const primary = keys[0];
 // A booking's companion identity keys (exact E: / local L: / Ollama O:) are
 // booked and fenced per key, exactly like bookSaveOutcome books them.
 const companion = keys[1];
+const third = keys[2];
 function makeGrant(readPublishedEvidence, closingGenBefore, batchBookings, registry) {
   const factory = new Function(
     'readPublishedEvidence', 'closing', 'batchBookings', 'inFlightModelCreates', 'savedIdentityPairs',
@@ -803,7 +804,7 @@ function makeGrant(readPublishedEvidence, closingGenBefore, batchBookings, regis
   // bare gen value and wraps it here.
   return factory(readPublishedEvidence, { gen: closingGenBefore }, batchBookings, registry, savedIdentityPairs);
 }
-function runDiscarded(existing, afterSeq, ackGen, closingGenBefore, before, companionExisting, companionAckGen) {
+function runDiscarded(existing, afterSeq, ackGen, closingGenBefore, before, companionExisting, companionAckGen, thirdExisting, thirdAckGen) {
   const registry = makeRegistry();
   // bookSaveOutcome books EVERY identity key of the row, so the whole
   // booking's keys sit in committed when the closing read is discarded.
@@ -812,12 +813,15 @@ function runDiscarded(existing, afterSeq, ackGen, closingGenBefore, before, comp
   if (ackGen != null) registry.requestGenByKey.set(primary, ackGen);
   if (companionExisting != null) registry.requestSeqByKey.set(companion, companionExisting);
   if (companionAckGen != null) registry.requestGenByKey.set(companion, companionAckGen);
+  if (thirdExisting != null) registry.requestSeqByKey.set(third, thirdExisting);
+  if (thirdAckGen != null) registry.requestGenByKey.set(third, thirdAckGen);
   const booking = { keys: new Set(keys), primary };
   const after = afterSeq == null ? null : { seq: afterSeq, models: [], failed: false };
   makeGrant(() => after, closingGenBefore, [booking], registry)(before);
   return {
     primary: registry.requestSeqByKey.get(primary),
     companion: registry.requestSeqByKey.get(companion),
+    third: registry.requestSeqByKey.get(third),
   };
 }
 function runPresent() {
@@ -833,35 +837,52 @@ function runPresent() {
   return keys.filter((key) => registry.absentRetirable.has(key));
 }
 this.result = {
-  staleKeepsHigherExisting: runDiscarded(10, 5, 7, 10, 4),
-  companionKeepsOwnBooks: runDiscarded(1, 5, 1, 10, 4, 20, 2),
-  neverBelowAckGen: runDiscarded(null, 5, 7, 10, 4),
+  staleKeepsHigherExisting: runDiscarded(10, 5, 7, 10, 4, null, null, 3, 9),
+  companionKeepsOwnBooks: runDiscarded(1, 5, 1, 10, 4, 20, 2, 30, 2),
+  neverBelowAckGen: runDiscarded(null, 5, 7, 10, 4, null, null, null, 11),
   allNull: runDiscarded(null, null, null, 5, 4),
-  zeroSeqWithAckGen: runDiscarded(null, 0, 3, 1, 0),
+  zeroSeqWithAckGen: runDiscarded(null, 0, 3, 1, 0, null, null, 4, null),
   presentFloor: runPresent(),
   keys,
 };
 `);
-  assert.ok(result.keys.length >= 2, 'the driven booking carries companion identity keys');
+  assert.equal(result.keys.length, 3, 'the booking carries all three channels (E:/L:/O:) — a future channel addition must extend this fence coverage, not silently skip');
+  assert.ok(result.keys[0].startsWith('E:'), 'the primary is the exact channel');
+  assert.ok(result.keys[1].startsWith('L:'), 'the first companion is the local lane');
+  assert.ok(result.keys[2].startsWith('O:'), 'the third booked channel is the Ollama alias');
   assert.equal(result.staleKeepsHigherExisting.primary, 10, 'max(existing, after, ackGen) keeps a higher prior fence');
   assert.equal(
     result.staleKeepsHigherExisting.companion, 5,
     'the discarded arm fences the companion identity key too (round-38 finding 8)',
+  );
+  assert.equal(
+    result.staleKeepsHigherExisting.third, 9,
+    'the discarded arm fences the third booked channel (O:) too, from its own ack generation',
   );
   assert.equal(result.companionKeepsOwnBooks.primary, 5, 'the primary fence still derives from the primary books');
   assert.equal(
     result.companionKeepsOwnBooks.companion, 20,
     'a companion key fences from its OWN books: its higher existing seq survives',
   );
+  assert.equal(
+    result.companionKeepsOwnBooks.third, 30,
+    'the third channel fences from its OWN books the same way (per-key max, not the primary books)',
+  );
   assert.equal(result.neverBelowAckGen.primary, 7, 'the discarded arm never installs a fence below the ack generation');
   assert.equal(result.neverBelowAckGen.companion, 5, 'the companion floor falls back to the accepted seq like the primary');
+  assert.equal(result.neverBelowAckGen.third, 11, 'the third channel never fences below its own ack generation');
   assert.strictEqual(result.allNull.primary, null, 'with no fence inputs the discarded arm writes null (not undefined/NaN)');
   assert.strictEqual(
     result.allNull.companion, null,
     'the null fence reaches every booked key (a dropped companion fence would read undefined)',
   );
+  assert.strictEqual(
+    result.allNull.third, null,
+    'the null fence reaches the third booked channel too (a sliced key loop would leave it undefined)',
+  );
   assert.equal(result.zeroSeqWithAckGen.primary, 3, 'seq 0 is a real candidate; ackGen still wins when higher');
   assert.equal(result.zeroSeqWithAckGen.companion, 0, 'a bare after.seq of 0 still fences the companion key');
+  assert.equal(result.zeroSeqWithAckGen.third, 4, 'a bare after.seq of 0 still fences the third channel (its higher existing book survives the per-key max)');
   assert.deepEqual(
     [...result.presentFloor].sort((left, right) => left.localeCompare(right)),
     [...result.keys].sort((left, right) => left.localeCompare(right)),
