@@ -576,21 +576,43 @@ pub(crate) fn is_moonshot_k31_route(vendor: &Option<String>, base_url: &str, mod
     )
 }
 
-/// The vendor's own K3-family endpoints (mirrors the frontend
-/// `isExactMoonshotPlatformBaseUrl` / `isExactKimiCodeBaseUrl` and the
-/// foundation's exact-route gates, including the official overseas Kimi Code
-/// alias `api.kimi.ai/coding/v1`). Semantics are the foundation's
-/// `is_exact_https_route` (and the JS mirror's `isExactHttpsRoute`): scheme
+/// The vendor's own K3-family endpoints — the foundation's exact-route
+/// gates for the Moonshot/Kimi family, arm for arm:
+/// `is_exact_moonshot_platform_route` (the two platform hosts at
+/// path-bearing `/v1` PLUS the bare-host arms) and
+/// `is_exact_kimi_code_route` (Kimi Code `api.kimi.com/coding/v1`,
+/// including the official overseas alias `api.kimi.ai/coding/v1`). Scheme
 /// and authority compare ASCII case-insensitively, the PATH compares
 /// case-sensitively — a differently-cased path is a neighboring route, not
 /// the official endpoint — and ALL trailing slashes are insignificant (the
-/// transport trims them all before dialing). Round-11 finding 10: the
+/// transport trims them all before dialing). The bare official moonshot
+/// hosts (`https://api.moonshot.ai` / `https://api.moonshot.cn`, no path)
+/// are first-party like the foundation's `is_bare_https_authority` arms:
+/// the client normalizes a version-less base URL by appending `/v1`, so a
+/// bare-host record — however many trailing slashes — dials the same
+/// documented endpoint as its `/v1` spelling and must not escape the K3.1
+/// contract (a stored `reasoning_effort = "off"` on it used to reach the
+/// wire as the vendor-rejected disable shape). Explicit ports, other
+/// paths, HTTP downgrades, and the bare Kimi Code hosts (the foundation
+/// grants no bare arms there) stay fail-closed.
+///
+/// Frontend relation: the JS twins `isExactMoonshotPlatformBaseUrl` /
+/// `isExactKimiCodeBaseUrl` (and the tier gate `isOfficialKimiRouteBaseUrl`
+/// they feed) match the path-bearing spellings only — a disclosed subset,
+/// and the safe direction: the frontend must never attach where this gate
+/// does not, and this gate additionally drives the K3.1 stored-`off` drop,
+/// so a Rust-only widening only ever removes a vendor-rejected shape from
+/// the wire. The mechanical arm pin in model_catalog_grouping.test.js
+/// compares the exact-route URL set; the bare-host arms are
+/// foundation/Rust-only and ride this disclosure. Round-11 finding 10: the
 /// former whole-URL ASCII lowercase claimed to mirror the frontend while
 /// the frontend and the foundation both keep path case — `/CODING/V1`
 /// attached the K3 contract here and nowhere else.
 fn is_official_kimi_route_base_url(base_url: &str) -> bool {
     is_exact_https_route_base_url(base_url, "api.moonshot.ai", "v1")
         || is_exact_https_route_base_url(base_url, "api.moonshot.cn", "v1")
+        || is_bare_https_authority_base_url(base_url, "api.moonshot.ai")
+        || is_bare_https_authority_base_url(base_url, "api.moonshot.cn")
         || is_exact_https_route_base_url(base_url, "api.kimi.com", "coding/v1")
         || is_exact_https_route_base_url(base_url, "api.kimi.ai", "coding/v1")
 }
@@ -614,6 +636,20 @@ fn is_exact_https_route_base_url(
     scheme.eq_ignore_ascii_case("https")
         && authority.eq_ignore_ascii_case(expected_authority)
         && path == expected_path
+}
+
+/// The foundation `is_bare_https_authority` comparison (CodeWhale
+/// crates/config/src/provider.rs), dependency-free like the exact-route
+/// twin above: leading/trailing whitespace trimmed, ALL trailing slashes
+/// trimmed, then scheme + authority compared whole with ASCII case folded
+/// — no path and no port strip, so an explicit `:443` spelling or any
+/// path-bearing neighbor stays fail-closed.
+fn is_bare_https_authority_base_url(base_url: &str, expected_authority: &str) -> bool {
+    let normalized = base_url.trim().trim_end_matches('/');
+    let Some((scheme, authority)) = normalized.split_once("://") else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("https") && authority.eq_ignore_ascii_case(expected_authority)
 }
 
 pub(crate) fn legacy_local_route_base_url(base_url: &str) -> bool {
@@ -5619,6 +5655,53 @@ mod tests {
             );
         }
 
+        // The BARE official moonshot hosts (no path) dial the same
+        // documented endpoint as their `/v1` spelling — the client
+        // normalizes a version-less base URL by appending `/v1`
+        // (foundation `is_exact_moonshot_platform_route` +
+        // `is_bare_https_authority`). The path-only gate let a bare-host
+        // K3.1 record keep a stored "off" that reached the wire as the
+        // vendor-rejected disable shape. Trailing slashes and the ASCII
+        // case of scheme/authority are insignificant. The unstamped vendor
+        // exercises the ROUTE arm — a stamp would attach regardless.
+        for bare in [
+            "https://api.moonshot.ai",
+            "https://api.moonshot.cn/",
+            "https://api.moonshot.cn///",
+            "HTTPS://API.MOONSHOT.AI",
+        ] {
+            let mut bare_host = base.clone();
+            bare_host.vendor = None;
+            bare_host.base_url = bare.into();
+            bare_host.normalize_route_limits();
+            assert_eq!(
+                bare_host.reasoning_effort, None,
+                "a bare-host {bare} K3.1 record gets the stored-effort drop (same dialed endpoint as its /v1 spelling)"
+            );
+        }
+
+        // Bare hosts and neighbors OUTSIDE the moonshot platform family
+        // keep the stored effort on an unstamped record: a different
+        // provider's bare official host (MiniMax), the bare Kimi Code host
+        // (the foundation grants no bare arms there), an explicit default
+        // port, and a path-bearing neighbor all stay fail-closed.
+        for outside in [
+            "https://api.minimax.io",
+            "https://api.kimi.com",
+            "https://api.moonshot.ai:443",
+            "https://api.moonshot.ai/v2",
+        ] {
+            let mut record = base.clone();
+            record.vendor = None;
+            record.base_url = outside.into();
+            record.normalize_route_limits();
+            assert_eq!(
+                record.reasoning_effort,
+                Some("off".into()),
+                "an unstamped record at {outside} is outside the moonshot platform family and keeps its stored effort"
+            );
+        }
+
         // A non-K3.1 kimi record (K3 rides the exact tiered route with its
         // own off→low equivalence) keeps its stored effort.
         let mut k3 = base.clone();
@@ -5635,7 +5718,11 @@ mod tests {
     /// nowhere else, while the frontend mirror and the foundation never
     /// did), the authority folds ASCII case, ALL trailing slashes are
     /// insignificant, and the overseas alias `api.kimi.ai/coding/v1` is an
-    /// official route like `api.kimi.com/coding/v1`.
+    /// official route like `api.kimi.com/coding/v1`. The bare moonshot
+    /// platform hosts (no path) attach like the foundation's
+    /// `is_bare_https_authority` arms — the client appends `/v1` to a
+    /// version-less base — while the bare Kimi Code host and an explicit
+    /// default port stay fail-closed.
     #[test]
     fn official_kimi_route_gate_keeps_path_case_sensitive() {
         let unstamped: Option<String> = None;
@@ -5648,6 +5735,14 @@ mod tests {
             "HTTPS://API.KIMI.AI/coding/v1",
             "https://api.moonshot.cn/v1//",
             "https://api.kimi.com/coding/v1///",
+            // The bare-host arms (foundation is_bare_https_authority):
+            // whitespace-trimmed, trailing-slash-insensitive, authority
+            // ASCII case-folds, no path.
+            "https://api.moonshot.ai",
+            "https://api.moonshot.cn/",
+            "https://api.moonshot.ai///",
+            "HTTPS://API.MOONSHOT.CN",
+            "  https://api.moonshot.cn  ",
         ] {
             assert!(
                 is_moonshot_k31_route(&unstamped, url, "k3.1-pro"),
@@ -5659,10 +5754,19 @@ mod tests {
             "https://api.kimi.ai/CODING/v1",
             "https://api.moonshot.cn/V1",
             "https://api.kimi.com/coding/v1/extra",
+            // No bare arm outside the moonshot platform hosts: the bare
+            // Kimi Code host and an explicit default port stay fail-closed
+            // (foundation is_exact_kimi_code_route has no bare arms; ports
+            // are outside is_bare_https_authority).
+            "https://api.kimi.com",
+            "https://api.kimi.ai/",
+            "https://api.moonshot.ai:443",
+            "https://api.moonshot.ai/v2",
+            "http://api.moonshot.ai",
         ] {
             assert!(
                 !is_moonshot_k31_route(&unstamped, url, "k3.1-pro"),
-                "{url} must not attach: the path is case-sensitive (foundation is_exact_https_route)"
+                "{url} must not attach: path case stays exact / the neighbor spelling stays fail-closed (foundation is_exact_https_route + is_bare_https_authority)"
             );
         }
         // The vendor-stamp arm attaches regardless of the URL — the gate
