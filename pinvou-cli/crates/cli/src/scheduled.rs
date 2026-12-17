@@ -4294,8 +4294,8 @@ mod tests {
     /// as before: synthesized defaults, and the probe persists nothing.
     #[test]
     fn corrupt_settings_refuse_scheduled_create_and_model_resolution_without_quarantine() {
-        use crate::support::test_support::TempHome;
         use crate::support::ENV_LOCK;
+        use crate::support::test_support::TempHome;
 
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let home = TempHome::new("scheduled-corrupt-create");
@@ -4393,8 +4393,8 @@ mod tests {
         // unknown-id resolution still answers "model not found" — while the
         // read stays side-effect-free (no settings.json is materialized).
         std::fs::remove_file(&settings).unwrap();
-        let outcome = create_paused(None)
-            .expect("a missing settings file is a legitimate first-run create");
+        let outcome =
+            create_paused(None).expect("a missing settings file is a legitimate first-run create");
         assert_eq!(outcome.exit_code, crate::ExitCode::Success);
         let store = TaskStore::new().unwrap();
         assert_eq!(

@@ -4179,7 +4179,11 @@ mod tests {
             "裸国内 host 同样换名"
         );
         assert_eq!(
-            review_max_tokens_field(review_api("minimax"), "https://api.minimax.io", "MiniMax-M3"),
+            review_max_tokens_field(
+                review_api("minimax"),
+                "https://api.minimax.io",
+                "MiniMax-M3"
+            ),
             "max_completion_tokens",
             "裸 minimax host 是同一第一方 Chat 路由——M3 换名"
         );

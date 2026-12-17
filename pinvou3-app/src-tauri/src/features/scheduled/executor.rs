@@ -39,7 +39,7 @@ pub(crate) enum ScheduledPrefsGate {
     /// settings.json is absent (a legitimate first-run: defaults are the
     /// honest state) or parses cleanly. Proceed with this snapshot; fire-path
     /// consumers must derive their values from it rather than re-loading.
-    Healthy(UserPrefs),
+    Healthy(Box<UserPrefs>),
     /// settings.json exists but could not be read / decoded / parsed. The
     /// caller refuses the fire (or the mutating command) and leaves the file
     /// untouched — quarantine stays owned by the interactive settings lanes.
@@ -52,7 +52,7 @@ pub(crate) enum ScheduledPrefsGate {
 /// yields synthesized defaults (`Healthy`), matching fresh-install behavior.
 pub(crate) fn scheduled_prefs_gate() -> ScheduledPrefsGate {
     match UserPrefs::load_for_validation() {
-        Some(prefs) => ScheduledPrefsGate::Healthy(prefs),
+        Some(prefs) => ScheduledPrefsGate::Healthy(Box::new(prefs)),
         None => ScheduledPrefsGate::Degraded,
     }
 }
@@ -903,7 +903,7 @@ mod tests {
             // where the live probe would read `prefs.advanced.allow_shell`.
             let mut prefs = UserPrefs::default();
             prefs.advanced.allow_shell = Some(self.yolo_allow_shell.load(Ordering::SeqCst));
-            ScheduledPrefsGate::Healthy(prefs)
+            ScheduledPrefsGate::Healthy(Box::new(prefs))
         }
 
         fn model_id_for_automation(&self, automation_id: &str, model: &str) -> Option<String> {
@@ -1780,7 +1780,10 @@ mod tests {
                 .await?;
 
         assert_eq!(finished.status, TaskStatus::Failed);
-        let error = finished.error.as_deref().expect("the refusal carries a verdict");
+        let error = finished
+            .error
+            .as_deref()
+            .expect("the refusal carries a verdict");
         assert!(
             error.contains("settings read degraded"),
             "the refusal must name the degraded settings, not a generic engine failure: {error}"
