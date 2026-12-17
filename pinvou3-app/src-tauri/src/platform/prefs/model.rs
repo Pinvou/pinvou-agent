@@ -465,18 +465,23 @@ pub(crate) fn is_official_deepseek_beta_base_url(base_url: &str) -> bool {
     deepseek_official_surface(base_url) == Some(DeepseekSurface::Beta)
 }
 
-/// The official DeepSeek surface a base URL belongs to, mirroring the
-/// foundation's canonical tables (`CodeWhale/crates/config`:
-/// `DEEPSEEK_CANONICAL_BETA_URLS` vs `DEEPSEEK_CANONICAL_NON_BETA_URLS`,
-/// consumed by `provider_base_url_is_official`'s Deepseek arm and the TUI's
-/// strict-host gate). Round-11 finding 5: the former app predicate folded
+/// The official DeepSeek surface a base URL belongs to — consumes the
+/// foundation's canonical tables DIRECTLY (`CodeWhale/crates/config`):
+/// `deepseek_base_url_is_canonical_beta` reads
+/// `DEEPSEEK_CANONICAL_BETA_URLS` and
+/// `deepseek_base_url_is_canonical_non_beta` reads
+/// `DEEPSEEK_CANONICAL_NON_BETA_URLS`, the same tables
+/// `provider_base_url_is_official`'s Deepseek arm and the TUI's strict-host
+/// gate consume, so a foundation list edit reaches app dispatch and
+/// identity automatically and the halves cannot drift from officialness by
+/// hand-listing URLs. Round-11 finding 5: the former app predicate folded
 /// `/beta` onto the origin and accepted `:443`/interior-double-slash
 /// fixpoint spellings the foundation rejects, so app dispatch and identity
 /// disagreed with foundation routing/strict-tool classification.
 ///
-/// Normalization is EXACTLY the foundation's: trailing `/` trimmed, ASCII
-/// case folded — no whitespace trim, no explicit-default-port strip, no
-/// suffix fixpoint — and membership is exactly three spellings per half:
+/// Normalization is EXACTLY the foundation helpers': trailing `/` trimmed,
+/// ASCII case folded — no whitespace trim, no explicit-default-port strip,
+/// no suffix fixpoint — and membership is exactly three spellings per half:
 ///
 /// - non-beta: `https://api.deepseek.com`, `https://api.deepseek.com/v1`
 /// - beta: `https://api.deepseek.com/beta`
@@ -495,13 +500,12 @@ pub(crate) fn is_official_deepseek_beta_base_url(base_url: &str) -> bool {
 /// (deepseek-ai/awesome-deepseek-agent#311), so it must not trigger the
 /// official DeepSeek provider/model-name rewriting.
 fn deepseek_official_surface(base_url: &str) -> Option<DeepseekSurface> {
-    let normalized = base_url.trim_end_matches('/').to_ascii_lowercase();
-    match normalized.as_str() {
-        "https://api.deepseek.com" | "https://api.deepseek.com/v1" => {
-            Some(DeepseekSurface::NonBeta)
-        }
-        "https://api.deepseek.com/beta" => Some(DeepseekSurface::Beta),
-        _ => None,
+    if codewhale_config::deepseek_base_url_is_canonical_beta(base_url) {
+        Some(DeepseekSurface::Beta)
+    } else if codewhale_config::deepseek_base_url_is_canonical_non_beta(base_url) {
+        Some(DeepseekSurface::NonBeta)
+    } else {
+        None
     }
 }
 
