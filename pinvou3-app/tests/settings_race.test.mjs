@@ -641,7 +641,7 @@ function runBatch(mode) {
       return { refresh: 'deferred' };
     },
     buildEndpointModelPayload: (row) => ({ id: row.id, model: row.model, base_url: row.base_url, preset: row.preset }),
-    batchReloadAvailable: mode === 'reloadOnlyFailure' || mode === 'reloadOk' || mode === 'reloadDegraded' || mode === 'reloadStale',
+    batchReloadAvailable: mode === 'reloadOnlyFailure' || mode === 'reloadOk' || mode === 'reloadDegraded' || mode === 'reloadStale' || mode === 'reloadStalePublishedFailed',
     bridge: {
       models: {
         reloadSavedModels: async () => {
@@ -649,9 +649,13 @@ function runBatch(mode) {
           // Shipped-wrapper shape: loadModels resolves a degraded read as
           // { failed: true } (review P2 — previously discarded, the batch
           // reached the ordinary success notice with the rows missing from
-          // view). A superseded read (accepted:false) is not a failure.
+          // view). A superseded read (accepted:false) is not a failure when
+          // the published list it reflects is healthy; a superseded receipt
+          // carrying publishedFailed:true means the newest read FAILED and
+          // cleared the displayed list (review P2 @551c017b5).
           if (mode === 'reloadDegraded') return { accepted: true, failed: true, requestedSeq: 1 };
           if (mode === 'reloadStale') return { accepted: false, requestedSeq: 1, publishedSeq: 0, publishedModels: [], publishedFailed: false };
+          if (mode === 'reloadStalePublishedFailed') return { accepted: false, requestedSeq: 1, publishedSeq: 0, publishedModels: [], publishedFailed: true };
           return { accepted: true, models: [], requestedSeq: 1 };
         },
       },
@@ -686,6 +690,7 @@ this.result = {
   reloadOk: runBatch('reloadOk'),
   reloadDegraded: runBatch('reloadDegraded'),
   reloadStale: runBatch('reloadStale'),
+  reloadStalePublishedFailed: runBatch('reloadStalePublishedFailed'),
 };
 `);
   const partial = await result.partial;
@@ -771,6 +776,18 @@ this.result = {
   const reloadStale = await result.reloadStale;
   assert.equal(reloadStale.addResults[0].text, 'all-3', 'a superseded reload is not a refresh failure');
   assert.equal(reloadStale.floors, 1, 'the closing floor is granted on a superseded (not failed) reload');
+  // Review P2 @551c017b5: a superseded receipt whose publishedFailed is
+  // true means the NEWEST read failed and cleared the displayed list — the
+  // refresh warning must fire exactly like the failed-flag path.
+  const reloadStalePublishedFailed = await result.reloadStalePublishedFailed;
+  assert.equal(
+    reloadStalePublishedFailed.addResults[0].text,
+    'reloadfailed-3:list-degraded',
+    'a superseded receipt over a failed published list must surface as the reload failure',
+  );
+  assert.equal(reloadStalePublishedFailed.addResults[0].ok, false, 'the failed-published supersession renders red');
+  assert.equal(reloadStalePublishedFailed.pickerCloses, 1, 'the picker closes on the failed-published supersession path');
+  assert.equal(reloadStalePublishedFailed.floors, 0, 'no absence floor is granted when the published list failed');
 });
 
 test('add-all planner: committedExact joins the snapshot, so a committedExact-only hit is not advertised addable (round-5)', () => {

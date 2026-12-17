@@ -1425,8 +1425,16 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               // list read failure reached the ordinary success notice and
               // closed the picker while the refreshed rows were missing
               // from view). A superseded read (accepted:false) is not a
-              // failure: the list reflects a newer world.
-              if (reload && reload.failed === true) {
+              // failure when the published list it reflects is healthy —
+              // but a superseded receipt carrying publishedFailed:true
+              // means the newest read FAILED and cleared the displayed
+              // list, so the refresh warning must still fire (review P2
+              // @551c017b5: the stale-return paths carry the failure in
+              // publishedFailed instead of failed).
+              const refreshFailed =
+                (reload && reload.failed === true) ||
+                (reload && reload.accepted === false && reload.publishedFailed === true);
+              if (refreshFailed) {
                 reloadFailure = new Error(settingsCopy.modelsListRefreshDegraded);
               }
             } catch (reloadError) {
