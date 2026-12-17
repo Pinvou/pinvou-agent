@@ -111,6 +111,8 @@ pub(super) fn ingest_archive(
     }
 
     let mut sections = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut extraction_incomplete = false;
     for f in &files {
         let rel = f
             .strip_prefix(&canonical_tmpdir)
@@ -123,12 +125,21 @@ pub(super) fn ingest_archive(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         if classify(&ext) == "archive" {
+            extraction_incomplete = true;
+            warnings.push(format!("{rel}: 嵌套压缩包未展开"));
             sections.push(format!("### {rel}\n⚠️ 嵌套压缩包，未展开（防套娃）\n"));
             continue;
         }
         let r = ingest(f);
+        if let Some(w) = &r.warning {
+            warnings.push(format!("{rel}: {w}"));
+        }
+        if r.extraction_incomplete {
+            extraction_incomplete = true;
+        }
         let body = match (&r.markdown, &r.warning) {
-            (Some(md), _) => md.clone(),
+            (Some(md), Some(w)) => format!("{md}\n\n⚠️ {w}"),
+            (Some(md), None) => md.clone(),
             (None, Some(w)) => format!("⚠️ {w}"),
             (None, None) => "(无文本内容)".to_string(),
         };
@@ -145,9 +156,17 @@ pub(super) fn ingest_archive(
         files.len(),
         sections.join("\n")
     );
-    Ok(IngestResult::with_markdown(
-        "archive", &basename, path, byte_size, content,
-    ))
+    let token_estimate = super::estimate_tokens(&content);
+    Ok(IngestResult {
+        kind: "archive".into(),
+        basename,
+        path: path_str,
+        markdown: Some(content),
+        token_estimate,
+        byte_size,
+        warning: (!warnings.is_empty()).then(|| warnings.join("\n")),
+        extraction_incomplete,
+    })
 }
 
 fn check_archive_limits(

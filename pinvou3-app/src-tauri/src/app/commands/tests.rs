@@ -1742,6 +1742,7 @@ fn mk_image_attachment(
         token_estimate: 0,
         byte_size,
         warning: None,
+        extraction_incomplete: false,
     }
 }
 
@@ -1960,6 +1961,7 @@ fn mk_attachment(
         token_estimate: tokens,
         byte_size: 1,
         warning: None,
+        extraction_incomplete: false,
     }
 }
 
@@ -2356,6 +2358,7 @@ fn diagnostic_only_attachment_keeps_warning_and_allows_reread() {
     let ws = mk_test_ws("diag-warn");
     let mut a = mk_attachment("xlsx", "broken.xlsx", 2, 50);
     a.warning = Some("全部工作表的值读取失败: row number overflow".into());
+    a.extraction_incomplete = true;
     let prompt = build_message_with_attachments("看下这个".into(), vec![a], &ws);
 
     assert!(
