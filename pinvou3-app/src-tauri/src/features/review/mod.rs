@@ -863,15 +863,28 @@ fn is_exact_https_host_path(base_url: &str, host: &str, path: &str) -> bool {
         .is_some_and(|(url_host, url_path)| url_host.eq_ignore_ascii_case(host) && url_path == path)
 }
 
-/// Moonshot 的两个 K3 路由（底座 config.rs 守卫逐字镜像）：Kimi Code 会员端点
-/// 是精确 `api.kimi.com/coding/v1`；直连按量平台是精确 `api.moonshot.ai|cn /v1`。
+fn is_bare_https_authority(base_url: &str, authority: &str) -> bool {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    trimmed
+        .split_once("://")
+        .is_some_and(|(scheme, rest)| {
+            scheme.eq_ignore_ascii_case("https") && rest.eq_ignore_ascii_case(authority)
+        })
+}
+
+/// Moonshot 的两个 K3 路由（底座 provider.rs 守卫逐字镜像）：Kimi Code 会员端点
+/// 是精确 `api.kimi.com|ai/coding/v1`；直连按量平台是精确
+/// `api.moonshot.ai|cn /v1`，裸官方 authority 也等价（客户端会补 `/v1`）。
 fn is_exact_kimi_code_route(base_url: &str) -> bool {
     is_exact_https_host_path(base_url, "api.kimi.com", "coding/v1")
+        || is_exact_https_host_path(base_url, "api.kimi.ai", "coding/v1")
 }
 
 fn is_exact_moonshot_platform_route(base_url: &str) -> bool {
     is_exact_https_host_path(base_url, "api.moonshot.ai", "v1")
         || is_exact_https_host_path(base_url, "api.moonshot.cn", "v1")
+        || is_bare_https_authority(base_url, "api.moonshot.ai")
+        || is_bare_https_authority(base_url, "api.moonshot.cn")
 }
 
 /// 底座 `modelstudio_model_is_thinking_only`（client/chat.rs）名单逐字镜像：
@@ -1603,7 +1616,8 @@ fn apply_review_thinking_controls(
         || preset == ModelPreset::Kimi
         || base.contains("moonshot.cn")
         || base.contains("moonshot.ai")
-        || base.contains("api.kimi.com");
+        || base.contains("api.kimi.com")
+        || base.contains("api.kimi.ai");
     if kimi_family {
         // K3.1 家族：引擎刻意零字段（omission=文档有效形态，见 helper 注），
         // 先于一切 thinking 写入。
@@ -2932,6 +2946,9 @@ mod tests {
                 "kimi-k3.1-pro-highspeed",
             ),
             ("moonshot", "https://api.kimi.com/coding/v1", "k3.1-pro"),
+            ("moonshot", "https://api.kimi.ai/coding/v1", "k3.1-pro"),
+            ("openai", "https://api.kimi.ai/coding/v1", "k3.1-pro"),
+            ("openai", "https://api.moonshot.ai", "kimi-k3.1-pro"),
         ] {
             let mut k31 = json!({});
             apply_review_thinking_controls(
@@ -3608,6 +3625,15 @@ mod tests {
                 "kimi-k3"
             ),
             "max_completion_tokens"
+        );
+        assert_eq!(
+            review_max_tokens_field(
+                review_api("moonshot"),
+                "https://api.moonshot.ai/",
+                "kimi-k3"
+            ),
+            "max_completion_tokens",
+            "bare official Moonshot authority behaves as the /v1 direct platform route"
         );
         assert_eq!(
             review_max_tokens_field(
