@@ -282,7 +282,8 @@ pub struct AgenticTaskRequest {
     /// binding is written during setup; a setup that fails, or times out
     /// before the submit, puts the session's previous model back, while a
     /// submitted run leaves the pin in force. Unknown model →
-    /// `agent_model_not_found`.
+    /// `agent_model_not_found`; an unreadable/unparsable settings.json
+    /// (degraded read) → `agent_config_unreadable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     /// Files attached to the prompt, processed by the GUI attachment
