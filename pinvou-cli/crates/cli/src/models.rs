@@ -1232,8 +1232,10 @@ fn safe_prefs<S: CredentialStore>(store: &S) -> UserPrefs {
 /// rows render only ok/code/detail/http_status — no credential_state — so the
 /// all-models keychain refresh `safe_prefs` performs (one `get` per stored
 /// credential) buys nothing here; the one key they need is resolved
-/// explicitly afterwards, exactly like the GUI twin's plain
-/// `UserPrefs::load()` in `resolve_saved_model_key_honest` (round-39 review).
+/// explicitly afterwards. These lanes deliberately keep the persisting
+/// `UserPrefs::load()` (round-39 review): self-heal parity with the GUI's own
+/// read lanes, which also quarantine a corrupt settings.json on load — the
+/// read-side effect docs/pinvou-cli.md discloses for this family.
 fn plain_prefs() -> UserPrefs {
     let mut prefs = UserPrefs::load();
     prefs.normalize_saved_model_metadata();
@@ -1707,10 +1709,10 @@ fn apply_model_edit(model: &mut SavedModel, changes: &ModelEdit) {
 /// direction). `previous` being `None` means this call wrote nothing and
 /// there is nothing to roll back. Residual (round-49 review): a peer write
 /// landing between this re-read and the restoring set/delete is the last
-/// unclosable sub-window without a keyring compare-and-swap — for the
-/// `search set` caller the re-read runs post-flock (any writer can land
-/// there); for the in-transaction callers only writers that ignore the
-/// settings flock can land in it.
+/// unclosable sub-window without a keyring compare-and-swap — every CLI
+/// caller (`models add`/`edit` and `settings search set`) re-reads the
+/// guard under both prefs locks, so only writers that ignore the settings
+/// flock can land in that guard→restore sub-window.
 ///
 /// A failed restore is RETURNED, never swallowed: a restore that cannot run
 /// leaves the keyring holding the failed save's secret while prefs
