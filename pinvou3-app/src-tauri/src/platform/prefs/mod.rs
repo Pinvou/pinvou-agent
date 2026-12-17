@@ -582,13 +582,13 @@ pub(crate) fn is_moonshot_k31_route(vendor: &Option<String>, base_url: &str, mod
 fn is_official_kimi_route_base_url(base_url: &str) -> bool {
     // Mirror the foundation's exact route predicates:
     //   - is_exact_moonshot_platform_route: /v1 or bare authority on
-    //     api.moonshot.ai / api.moonshot.cn (repeated trailing slashes count
-    //     for the bare form; path comparison is case-sensitive)
+    //     api.moonshot.ai / api.moonshot.cn (trailing slashes insignificant;
+    //     path comparison is case-sensitive)
     //   - is_exact_kimi_code_route: api.kimi.com / api.kimi.ai with path
-    //     coding/v1 (one trailing slash insignificant)
+    //     coding/v1 (trailing slashes insignificant)
     let trimmed = base_url.trim();
-    let single_slash_trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
-    if let Some((scheme, rest)) = single_slash_trimmed.split_once("://") {
+    let slash_trimmed = trimmed.trim_end_matches('/');
+    if let Some((scheme, rest)) = slash_trimmed.split_once("://") {
         if scheme.eq_ignore_ascii_case("https") {
             if let Some((host, path)) = rest.split_once('/') {
                 if (host.eq_ignore_ascii_case("api.moonshot.ai")
@@ -606,7 +606,7 @@ fn is_official_kimi_route_base_url(base_url: &str) -> bool {
             }
         }
     }
-    let bare = trimmed.trim_end_matches('/');
+    let bare = slash_trimmed;
     if let Some((scheme, authority)) = bare.split_once("://") {
         if scheme.eq_ignore_ascii_case("https")
             && (authority.eq_ignore_ascii_case("api.moonshot.ai")
@@ -4427,24 +4427,17 @@ mod tests {
             "https://api.kimi.com/coding/v1",
             "https://api.kimi.com/coding/v1/",
             "https://api.kimi.ai/coding/v1",
-            "https://API.KIMI.AI/CODING/v1/",
+            "https://api.kimi.ai/coding/v1//",
+            "https://api.moonshot.ai/v1//",
+            "HTTPS://API.KIMI.AI/coding/v1/",
         ] {
-            // Host/scheme are case-insensitive; the last entry above has an
-            // uppercase PATH which must NOT be accepted, so exclude it from
-            // the positive loop intentionally.
-            if base.contains("/CODING/") {
-                assert!(!is_official_kimi_route_base_url(base), "path case is significant: {base}");
-                continue;
-            }
             assert!(is_official_kimi_route_base_url(base), "expected official route: {base}");
         }
         for base in [
             "https://api.kimi.ai/CODING/v1",
             "https://api.kimi.ai/coding/V1",
-            "https://api.kimi.ai/coding/v1//",
             "https://api.kimi.ai/coding",
             "http://api.kimi.ai/coding/v1",
-            "https://api.moonshot.ai/v1//",
             "https://api.moonshot.ai/other",
             "https://api.kimi.com.example/coding/v1",
             "https://api.moonshot.ai.example/v1",
