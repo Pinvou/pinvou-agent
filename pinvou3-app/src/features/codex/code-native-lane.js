@@ -1,4 +1,4 @@
-import { isActiveChildRecoveryNotice, upsertRecoveryNotice, settleRecoveryNotices } from '../conversation/model-recovery.js';
+import { isActiveRecoveryNotice, recoveryNotice, upsertRecoveryNotice, settleRecoveryNotices } from '../conversation/model-recovery.js';
 // 代码模块原生（品悟 Engine）会话的本地会话车道。
 //
 // ACP 会话由后端维护 timeline（get_codex_acp_timeline）；原生会话复用主聊天的
@@ -521,8 +521,21 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       return true;
     }
     case 'chat:transient_error': {
-      if (p.model_recovery) return upsertRecoveryNotice(p.model_recovery, p.model_recovery.agent_id ? lane.items : lane.items.slice(currentTurnStart(lane)),
-        (text, extra) => { lane.items.push({ id: nextId(lane), type: 'system', text, ...extra }); }, options.language);
+      if (p.model_recovery) {
+        if (!p.model_recovery.agent_id) {
+          const open = openTimelineStart(lane);
+          if (open) {
+            lane.timeline.push({
+              turn_id: open.turn_id,
+              event: 'model_recovery',
+              timestamp: Date.now(),
+              model_recovery: p.model_recovery,
+            });
+          }
+        }
+        return upsertRecoveryNotice(p.model_recovery, p.model_recovery.agent_id ? lane.items : lane.items.slice(currentTurnStart(lane)),
+          (text, extra) => { lane.items.push({ id: nextId(lane), type: 'system', text, ...extra }); }, options.language);
+      }
       if (!p.error) return false;
       // Bare-string fallbacks are redacted too (gateway/provider bodies
       // the gate missed must not reach the screen with credentials).
@@ -870,7 +883,38 @@ function userMessageText(blocks) {
 /// 后端没有按会话查询待批方案快照的接口（mode_state 只有 pending_plan_id，work 侧也不读），
 /// 待批方案跨 remount 不再可点批准，用户让 AI 重出方案即可。
 // eslint-disable-next-line sonarjs/cognitive-complexity -- session message hydration: restore each persisted shape by category; splitting would lose paired-state semantics
-export function hydrateNativeLane(lane, saved, timelineEvents = []) {
+function waitingRecoveryReceiptsFromTimeline(events = []) {
+  const entries = new Map();
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event) continue;
+    if (event.event === 'model_recovery' && event.model_recovery) {
+      const receipt = event.model_recovery;
+      const key = JSON.stringify([receipt.agent_id || null, receipt.operation_id || null]);
+      entries.set(key, {
+        receipt,
+        turnId: event.turn_id || null,
+        closed: receipt.state !== 'waiting',
+      });
+      continue;
+    }
+    if (event.event === 'model_recovery_terminal' && event.agent_id) {
+      for (const entry of entries.values()) {
+        if (entry.receipt.agent_id === event.agent_id) entry.closed = true;
+      }
+      continue;
+    }
+    if (event.event === 'assistant_done' && event.turn_id) {
+      for (const entry of entries.values()) {
+        if (!entry.receipt.agent_id && entry.turnId === event.turn_id) entry.closed = true;
+      }
+    }
+  }
+  return [...entries.values()]
+    .filter(entry => !entry.closed && entry.receipt.state === 'waiting')
+    .map(entry => entry.receipt);
+}
+
+export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}) {
   // 同窗口切回正在跑的会话时，lane 已被 chat:* 事件推进过：磁盘快照（只落已提交
   // 内容）会滞后于实时状态，hydration 后保留 busy，由后续事件继续推进；冷启动
   // 首次 hydration 时 lane 无任何 live 痕迹，未配对的 user_start 只能按中断展示。
@@ -895,8 +939,8 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
     .filter(item => item && item.type === 'system'
       && (item.toolGateDecision || item.guardrailDenied || item.durabilityNotice))
     .map(item => ({ ...item }));
-  const liveChildRecoveryNotices = lane.items
-    .filter(isActiveChildRecoveryNotice)
+  const liveRecoveryNotices = lane.items
+    .filter(isActiveRecoveryNotice)
     .map(item => ({ ...item }));
   const resultById = {};
   for (const message of messages) {
@@ -1062,10 +1106,31 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
     });
     if (!duplicate) lane.items.push({ ...notice, id: nextId(lane) });
   }
-  for (const notice of liveChildRecoveryNotices) {
+  for (const notice of liveRecoveryNotices) {
     lane.items.push({ ...notice, id: nextId(lane) });
   }
   lane.timeline = Array.isArray(timelineEvents) ? [...timelineEvents] : [];
+  // Reload persisted waiting recovery rows (docs: native code conversations
+  // reload saved recovery rows when reopened) unless a live item already
+  // carries the same operation identity. A later terminal/model_recovery
+  // state or assistant_done for the same turn closes the saved wait.
+  const existingRecoveryKeys = new Set(lane.items
+    .filter(item => item?.modelRecovery)
+    .map(item => JSON.stringify([item.modelRecovery.agent_id || null, item.modelRecovery.operation_id || null])));
+  for (const receipt of waitingRecoveryReceiptsFromTimeline(lane.timeline)) {
+    const key = JSON.stringify([receipt.agent_id || null, receipt.operation_id || null]);
+    if (existingRecoveryKeys.has(key)) continue;
+    const text = recoveryNotice(receipt, options && options.language);
+    if (!text) continue;
+    existingRecoveryKeys.add(key);
+    lane.items.push({
+      id: nextId(lane),
+      type: 'system',
+      text,
+      modelRecovery: receipt,
+      turnErrorNotice: true,
+    });
+  }
   // Restore the newest usage-bearing turn or compaction snapshot after the mutable lane is
   // recreated. Without this, remounting hides the chip or restores pre-compaction usage.
   const lastUsage = [...lane.timeline].reverse().find(event => (

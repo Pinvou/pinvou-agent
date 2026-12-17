@@ -1,7 +1,11 @@
 import { dict, languageFromLocaleTags } from '../../shared/i18n.js';
 
+export function isActiveRecoveryNotice(item) {
+  return Boolean(!item?.legacyConversationOnly && item?.modelRecovery?.state === 'waiting');
+}
+
 export function isActiveChildRecoveryNotice(item) {
-  return Boolean(!item?.legacyConversationOnly && item?.modelRecovery?.agent_id && item.modelRecovery.state === 'waiting');
+  return Boolean(isActiveRecoveryNotice(item) && item.modelRecovery.agent_id);
 }
 
 export function restoreChildRecoveryNotices(previous, current) {
@@ -81,4 +85,4 @@ export function settleRecoveryEvent(payload = {}, state = {}) {
 }
 
 // Classic desktop/web bridges share this feature with the React native lane.
-globalThis.PinvouModelRecovery = { recoveryNotice, upsertRecoveryNotice, settleRecoveryNotices, settleRecoveryEvent, isActiveChildRecoveryNotice, restoreChildRecoveryNotices };
+globalThis.PinvouModelRecovery = { recoveryNotice, upsertRecoveryNotice, settleRecoveryNotices, settleRecoveryEvent, isActiveRecoveryNotice, isActiveChildRecoveryNotice, restoreChildRecoveryNotices };
