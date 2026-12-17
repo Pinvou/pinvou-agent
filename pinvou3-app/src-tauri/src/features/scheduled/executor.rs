@@ -51,6 +51,28 @@ pub(crate) enum ScheduledPrefsGate {
 /// never persists normalization, and never touches keyrings. A missing file
 /// yields synthesized defaults (`Healthy`), matching fresh-install behavior.
 pub(crate) fn scheduled_prefs_gate() -> ScheduledPrefsGate {
+    // Post-quarantine absence is NOT a fresh install: an interactive load
+    // quarantines a corrupt settings.json by moving it aside, so the next
+    // fire would see NotFound -> synthesized defaults (allow_shell = true).
+    // While the quarantined source is absent and a `settings.json.corrupt-*`
+    // evidence sibling remains, keep refusing until a real settings file is
+    // written again.
+    let settings = crate::platform::paths::settings_path();
+    if !settings.exists()
+        && settings
+            .parent()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .is_some_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("settings.json.corrupt-")
+                })
+            })
+    {
+        return ScheduledPrefsGate::Degraded;
+    }
     match UserPrefs::load_for_validation() {
         Some(prefs) => ScheduledPrefsGate::Healthy(Box::new(prefs)),
         None => ScheduledPrefsGate::Degraded,
@@ -170,28 +192,33 @@ refusing to create the scheduled run session (fix or remove settings.json, then 
     }
 
     async fn organize_memory(&self, cancel: CancellationToken) -> Result<MemoryOrganizeReport> {
+        // Read-only gate FIRST (before even the memory toggle): the persisting
+        // `load()` would quarantine a corrupt settings.json behind an
+        // unattended fire and organize against defaulted prefs.
+        let Some(prefs) = UserPrefs::load_for_validation() else {
+            anyhow::bail!(
+                "settings read degraded: settings.json exists but could not be read or parsed; \
+refusing the scheduled memory organize fire (fix or remove settings.json, then retry)"
+            );
+        };
         // Same policy as the chat command layer's organize_memory: refuse up front when
-        // memory is disabled.
-        if !crate::features::memory::memory_enabled() {
+        // memory is disabled (from the gated snapshot, not a second persisting read).
+        if !prefs.memory_enabled {
             anyhow::bail!("memory disabled");
         }
         // Same bridge resolution as commands::memory's organize_memory: with an active
         // session use its bound model (fresh bridge, incl. runtime credential prep);
-        // otherwise fall back to the shared bridge plus a direct read of global prefs.
-        // Round-10: that direct read is the read-only probe — the persisting
-        // `load()` would quarantine a corrupt settings.json behind an
-        // unattended fire and organize against defaulted prefs. Degraded
-        // refuses the fire (the run record carries the verdict); a missing
-        // file is a legitimate first-run and proceeds.
+        // otherwise fall back to the shared bridge plus the gated prefs snapshot.
+        // The active-session branch threads the same snapshot through the pool
+        // so a store that degrades between this gate and model preparation
+        // cannot be quarantined by a second `UserPrefs::load()`.
         let bridge = match self.store.active_id() {
-            Some(session_id) => self.pool.fresh_bridge_for(&session_id).await?,
+            Some(session_id) => {
+                self.pool
+                    .fresh_bridge_for_with_prefs(&session_id, prefs)
+                    .await?
+            }
             None => {
-                let Some(prefs) = UserPrefs::load_for_validation() else {
-                    anyhow::bail!(
-                        "settings read degraded: settings.json exists but could not be read or parsed; \
-refusing the scheduled memory organize fire (fix or remove settings.json, then retry)"
-                    );
-                };
                 let mut bridge = self.pool.bridge.clone();
                 bridge.prefs = prefs;
                 bridge.session_model = None;
@@ -1806,6 +1833,63 @@ mod tests {
         );
         manager.shutdown();
         Ok(())
+    }
+
+    /// Round-11 review: exercise the production `scheduled_prefs_gate`
+    /// wiring against a real corrupt settings file (the stub arms above pin
+    /// only the executor branch, not the read-only probe itself).
+    #[test]
+    fn scheduled_prefs_gate_degrades_on_corrupt_settings_without_quarantine() {
+        crate::platform::test_support::with_temp_home("scheduled-prefs-gate-corrupt", || {
+            let settings = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, "{ bad").unwrap();
+            assert!(
+                matches!(scheduled_prefs_gate(), ScheduledPrefsGate::Degraded),
+                "a corrupt settings.json must produce the degraded gate verdict"
+            );
+            assert_eq!(
+                std::fs::read(&settings).unwrap(),
+                b"{ bad",
+                "the gate probe must leave the corrupt file byte-identical"
+            );
+            assert!(
+                !std::fs::read_dir(settings.parent().unwrap())
+                    .unwrap()
+                    .filter_map(|entry| entry.ok())
+                    .any(|entry| entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("settings.json.corrupt-")),
+                "the gate probe must not quarantine the file"
+            );
+            std::fs::remove_file(&settings).unwrap();
+            assert!(
+                matches!(scheduled_prefs_gate(), ScheduledPrefsGate::Healthy(_)),
+                "a missing settings file is a legitimate first-run"
+            );
+
+            // After an interactive load quarantines the corrupt file, the
+            // source is gone but its evidence sibling remains: a scheduled
+            // fire must still refuse rather than treat absence as fresh-install
+            // defaults (allow_shell would default true).
+            std::fs::write(&settings, "{ bad").unwrap();
+            let _ = UserPrefs::load();
+            assert!(
+                !settings.exists(),
+                "the interactive load quarantines the corrupt source"
+            );
+            assert!(
+                matches!(scheduled_prefs_gate(), ScheduledPrefsGate::Degraded),
+                "post-quarantine absence with evidence present must stay degraded"
+            );
+            // A real settings file (even empty defaults) restores health.
+            std::fs::write(&settings, "{}").unwrap();
+            assert!(matches!(
+                scheduled_prefs_gate(),
+                ScheduledPrefsGate::Healthy(_)
+            ));
+        });
     }
 
     /// The loud half of the degraded-fire contract, pinned textually (the log
