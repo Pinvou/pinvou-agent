@@ -2324,14 +2324,18 @@ impl UserPrefs {
             // unparseable file (in the verify-divergence race the fresh file
             // stays live and only the copy is kept — round-10 982 P3 wording),
             // so "fix or remove settings.json" would be a lie: say what
-            // actually happened and that the retry now applies. The two arms
-            // carry DIFFERENT refusal codes so the localized copy can match
-            // the remediation each arm actually needs.
+            // actually happened and how the retry behaves per intent. The two
+            // arms carry DIFFERENT refusal codes so the localized copy can
+            // match the remediation each arm actually needs. The wire sentence
+            // must NOT promise "retry and it will apply": an edit-intent retry
+            // is refused again (the rebuilt table no longer holds the edited
+            // record) — the round-1014 review fixed the UI copy but this
+            // CLI/log-facing sentence kept the overpromise.
             return Err(TransactionError {
                 message: match quarantined {
                     // Borrow: the same value classifies the refusal below.
                     Some(ref target) => format!(
-                        "settings read degraded: settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} (the original bytes are kept there); this read is not authoritative, so the save was refused — retry and it will apply",
+                        "settings read degraded: settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} (the original bytes are kept there); this read is not authoritative, so the save was refused — on retry a NEW model saves normally into the rebuilt defaults, while retrying an edit of an existing model is refused again (save it as a new model instead)",
                         target.display()
                     ),
                     None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
