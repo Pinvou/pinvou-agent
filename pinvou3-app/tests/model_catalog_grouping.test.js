@@ -1790,6 +1790,15 @@ test('reasoningProviderForModel folds official deepseek spellings like the backe
     'https://api.deepseek.com/V1',
     'https://api.deepseek.com/BETA',
     'https://api.deepseek.com/v1/chat/completions',
+    // Round-10 (982 P2-6): the strip loop must re-trim the whitespace each
+    // strip EXPOSES (the Rust per-iteration trim(), whitespace first then
+    // the slashes) — the interior NEL/space sits between the /v1 base and
+    // the suffix, so only a per-iteration whitespace re-trim folds these
+    // (the entry trim cannot reach it). The loop used to re-trim slashes
+    // only and answered null — the tier surface fell to the preset arm
+    // while dispatch rode the official wire.
+    'https://api.deepseek.com/v1\n/chat/completions',
+    'https://api.deepseek.com/v1 \t/chat/completions',
   ]) {
     assert.equal(
       reasoningProviderForModel({ base_url: url, preset: 'openai_compatible' }),
@@ -1980,6 +1989,65 @@ test('the K3.1 attachment arm keeps path case like is_official_kimi_route_base_u
   );
 });
 
+// Round-10 (982 P2-5): the bare official moonshot hosts dial the SAME
+// documented endpoint as their `/v1` spelling (the transport appends `/v1`
+// to a version-less base), and the backend gate's bare arms
+// (is_bare_https_authority in is_official_kimi_route_base_url) attach the
+// K3.1 contract there — dropping the stored `off`. The FE tier twins must
+// attach exactly where the backend drops: a bare-host record exposes NO
+// effort control (null), while every fail-closed neighbor (:443, /v2,
+// HTTP) keeps the generic ladder — the FE must never hide a control the
+// engine keeps in passthrough.
+test('the bare moonshot hosts attach the K3.1 contract like the Rust bare arms (round-10 982 P2-5)', () => {
+  const tiers = (model) => [...(reasoningEffortTiersForModel(model) || [])];
+  // Bare hosts (plain, trailing slashes, authority case, whitespace edge)
+  // attach the K3.1 no-control contract on an unstamped record.
+  for (const url of [
+    'https://api.moonshot.ai',
+    'https://api.moonshot.cn/',
+    'https://api.moonshot.ai///',
+    'HTTPS://API.MOONSHOT.CN',
+    '  https://api.moonshot.cn  ',
+  ]) {
+    assert.strictEqual(
+      reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
+      null,
+      `the bare-host spelling ${JSON.stringify(url)} attaches the K3.1 no-control contract on both sides`,
+    );
+  }
+  // Fail-closed controls: the bare comparison has no port strip and no
+  // path — these neighbors keep the generic ladder in BOTH layers.
+  for (const url of ['https://api.moonshot.ai:443', 'https://api.moonshot.ai/v2', 'http://api.moonshot.ai']) {
+    assert.deepStrictEqual(
+      tiers({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
+      ['off', 'high'],
+      `the neighbor spelling ${url} stays outside the bare family on both sides`,
+    );
+  }
+  // The per-host/model K3 tiered ladder consumes the same foundation
+  // platform route (is_exact_moonshot_platform_route, bare arms included):
+  // a bare-host kimi-k3 record rides the tiered low/high/max ladder, not
+  // the generic one — exposing generic here would mis-shape the stored
+  // value the engine's tiered shaper expects.
+  assert.deepStrictEqual(
+    tiers({ preset: 'openai_compatible', vendor: 'kimi', model: 'kimi-k3', base_url: 'https://api.moonshot.ai' }),
+    ['low', 'high', 'max'],
+    'a bare-host kimi-k3 record rides the K3 tiered ladder (foundation platform route, bare arms included)',
+  );
+  assert.deepStrictEqual(
+    tiers({ preset: 'openai_compatible', vendor: 'kimi', model: 'kimi-k3', base_url: 'https://api.moonshot.ai:443' }),
+    ['off', 'high'],
+    'the K3 tiered ladder stays fail-closed on the :443 spelling',
+  );
+  // The Kimi Code hosts keep NO bare arm (the foundation grants none
+  // there): the bare Kimi Code host stays generic.
+  assert.deepStrictEqual(
+    tiers({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com' }),
+    ['off', 'high'],
+    'the bare Kimi Code host stays fail-closed (no bare arm in either layer)',
+  );
+});
+
 test('isOfficialKimiRouteBaseUrl stays mechanically equal to the Rust gate arms (round-11 finding 10)', () => {
   const rustSrc = fs.readFileSync(
     path.join(__dirname, '..', 'src-tauri', 'src', 'platform', 'prefs', 'mod.rs'),
@@ -1989,14 +2057,19 @@ test('isOfficialKimiRouteBaseUrl stays mechanically equal to the Rust gate arms 
   assert.notStrictEqual(fnStart, -1, 'prefs/mod.rs is_official_kimi_route_base_url moved — update this guard');
   const fnBody = rustSrc.slice(fnStart, rustSrc.indexOf('\n}', fnStart));
   // The gate's arm spellings, in EITHER shape: whole quoted URLs (the
-  // pre-alignment form) or (authority, path) pairs handed to the foundation
-  // comparison is_exact_https_route_base_url — both rebuild to the same
+  // pre-alignment form), (authority, path) pairs handed to the foundation
+  // comparison is_exact_https_route_base_url, or bare authorities handed to
+  // is_bare_https_authority_base_url (round-10 982 P2-5, rebuilt as the
+  // pathless https://authority spelling) — all rebuild to the same
   // canonical URL set, so this guard stays green and meaningful across the
   // alignment while still catching a host added on one side only.
   const rustUrls = [];
   for (const match of fnBody.matchAll(/"(https:\/\/[^"]+)"/g)) rustUrls.push(match[1]);
   for (const match of fnBody.matchAll(/is_exact_https_route_base_url\([^,]+,\s*"([^"]+)",\s*"([^"]+)"\)/g)) {
     rustUrls.push(`https://${match[1]}/${match[2]}`);
+  }
+  for (const match of fnBody.matchAll(/is_bare_https_authority_base_url\([^,]+,\s*"([^"]+)"\)/g)) {
+    rustUrls.push(`https://${match[1]}`);
   }
   const jsSource = fs.readFileSync(srcPath, 'utf8');
   const fnJsStart = jsSource.indexOf('function isOfficialKimiRouteBaseUrl(');
@@ -2007,11 +2080,14 @@ test('isOfficialKimiRouteBaseUrl stays mechanically equal to the Rust gate arms 
   for (const match of fnJsBody.matchAll(/isExactHttpsRoute\([^,]+,\s*'([^']+)',\s*'([^']+)'\)/g)) {
     jsUrls.push(`https://${match[1]}/${match[2]}`);
   }
-  assert.ok(rustUrls.length >= 4, `rust gate arms parsed: ${rustUrls.join(', ')}`);
+  for (const match of fnJsBody.matchAll(/isBareHttpsAuthorityBaseUrl\([^,]+,\s*'([^']+)'\)/g)) {
+    jsUrls.push(`https://${match[1]}`);
+  }
+  assert.ok(rustUrls.length >= 6, `rust gate arms parsed: ${rustUrls.join(', ')}`);
   assert.deepStrictEqual(
     [...jsUrls].sort((a, b) => a.localeCompare(b)),
     [...new Set(rustUrls)].sort((a, b) => a.localeCompare(b)),
-    'the K3-family official URL set must match the Rust gate arms',
+    'the K3-family official URL set (bare arms included) must match the Rust gate arms',
   );
 });
 

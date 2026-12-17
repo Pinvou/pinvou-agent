@@ -38,6 +38,37 @@ const rustTrim = (value) => {
   while (end > start && RUST_TRIM_EDGE.includes(text.charAt(end - 1))) end -= 1;
   return text.slice(start, end);
 };
+// Tail-only half of the Rust trim (str::trim_end): the same RUST_TRIM_EDGE
+// set, applied after each suffix strip — NOT ECMAScript \s, whose set
+// differs both ways (U+0085 NEL is Rust whitespace but outside \s; the BOM
+// U+FEFF is \s but not Rust whitespace). Local twin of
+// endpoint-model-picker-logic.js rustTrimEndText (this file must stay
+// import-free for the vm harness); the deepseek surface strip consumes it
+// per iteration, mirroring prefs/model.rs strip_chat_completions_suffix's
+// per-iteration `trim()` (exposed whitespace first, then the exposed
+// slashes).
+const rustTrimEnd = (value) => {
+  const text = String(value ?? '');
+  let end = text.length;
+  while (end > 0 && RUST_TRIM_EDGE.includes(text.charAt(end - 1))) end -= 1;
+  return text.slice(0, end);
+};
+// The foundation `is_bare_https_authority` comparison (prefs/mod.rs
+// `is_bare_https_authority_base_url`), hand-parser style like the
+// isExactHttpsRoute twin below: leading/trailing whitespace trimmed (the
+// Rust str::trim set), ALL trailing slashes trimmed, then the scheme and
+// the AUTHORITY — the whole remainder after the first `://`, exactly Rust's
+// split_once — compared with the ASCII case folded. No port strip and no
+// path inspection: an explicit `:443` spelling (the authority is
+// `host:443`, not `host`) or any path-bearing neighbor stays fail-closed.
+const isBareHttpsAuthorityBaseUrl = (baseUrl, expectedAuthority) => {
+  let normalized = rustTrim(String(baseUrl || ''));
+  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  const schemeSep = normalized.indexOf('://');
+  if (schemeSep === -1) return false;
+  return asciiLowercase(normalized.slice(0, schemeSep)) === 'https'
+    && asciiLowercase(normalized.slice(schemeSep + 3)) === asciiLowercase(expectedAuthority);
+};
 
 // ── 「添加模型」方案:模型快切 chip + 添加/编辑弹窗 ─────────────────
 // 各预设默认 baseUrl/model 模板(与 bridge/prefs.rs 对齐),添加模型时自动填充。
@@ -2219,9 +2250,9 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 // （DEEPSEEK_CANONICAL_BETA_URLS vs NON_BETA_URLS）逐字镜像——归一化只有
 // 裁掉结尾斜杠 + ASCII 小写折叠；无空白 trim、无 :443 剥离、无
 // /beta+/v1 后缀不动点（旧 option B 折叠随对齐一并 rescinded，底座从未
-// 把这些拼写当作官方——重开的重复行格子登记在 #992）。成员恰为每个
-// surface 三种拼写（含尾斜杠 / ASCII 大小写变体，折叠先于比较）：
-// non-beta = {origin, /v1}，beta = {/beta}（beta 是独立 wire 面：
+// 把这些拼写当作官方——重开的重复行格子登记在 #992）。成员恰共三种拼写
+// （non-beta 面两种、beta 面一种；含尾斜杠 / ASCII 大小写变体，折叠先于
+// 比较）：non-beta = {origin, /v1}，beta = {/beta}（beta 是独立 wire 面：
 // beta/chat/completions 保留 function.strict，绝不折到 origin）。
 // 其余拼写（:443、/beta/v1、/v1/beta、带空白/路径变体）在两层都在官方族
 // 之外，档位路由由 preset 臂兜底（:443 的 booking key 仍经 raw 键的默认
@@ -2229,9 +2260,14 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 // JS-only 的 /chat/completions 预剥离循环保留（Rust 谓词由持久化层
 // normalize_provider_metadata 预剥该后缀、identity 探针探的也是剥后形状
 // ——本函数的消费方吃 raw 表单输入，故此处必须同样折叠该拼写，REVIEW
-// round-4）。循环形态与 endpoint-model-picker-logic.js 的
-// deepseekOfficialSurface 逐步相同（每 iteration 只 ASCII 小写 17 字符尾
-// 切片；那边有行为钉；本文件的机械钉只覆盖 canonical_route_key /
+// round-4）。循环形态与 Rust strip_chat_completions_suffix 及
+// endpoint-model-picker-logic.js 的 deepseekOfficialSurface 逐步相同：
+// 每 iteration 只 ASCII 小写 17 字符尾切片判匹配，剥掉后缀先重剥暴露的
+// 尾部空白（rustTrimEnd，包裹粘贴），再剥暴露的尾斜杠——与 Rust 每轮
+// trim()+trim_end_matches('/') 同序（round-10 982 P2-6：旧循环每轮只重
+// 剥斜杠，剥后缀暴露的空白留在探针里，`/v1\n/chat/completions` 判不出
+// 官方面，档位从 deepseek 落到 preset 兜底）。那边有行为钉；本文件的
+// 机械钉只覆盖 canonical_route_key /
 // vendor_provider / openai_responses_wire_model，本函数由
 // model_catalog_grouping 的行为钉承载——round-7 勘误）。本文件只消费
 // 并集谓词（bridge provider() 第一臂对两个 surface 都返回 deepseek）；
@@ -2246,8 +2282,20 @@ function deepseekOfficialSurface(baseUrl) {
   // 与 Rust 管线第一环一致；KEY 链的 rustTrim 是另一件事，留在键层。
   let routeProbe = rustTrim(String(baseUrl || ''));
   while (routeProbe.endsWith('/')) routeProbe = routeProbe.slice(0, -1);
-  while (routeProbe.slice(-'/chat/completions'.length).toLowerCase() === '/chat/completions') {
+  // ASCII fold of the 17-char tail slice per iteration (round-38 finding 7
+  // linearization; a Unicode toLowerCase would over-fold a U+212A homoglyph
+  // tail onto the suffix where the Rust strip keeps it).
+  while (asciiLowercase(routeProbe.slice(-'/chat/completions'.length)) === '/chat/completions') {
     routeProbe = routeProbe.slice(0, -'/chat/completions'.length);
+    // The strip exposes a fresh trailing slash (a repeated separator before
+    // the completion path, "/v1//chat/completions") and can expose trailing
+    // whitespace of the original (wrapped paste) — re-trim both before the
+    // next suffix check, in the Rust per-iteration order (whitespace first,
+    // then the slashes; round-10 982 P2-6: the loop used to re-trim only
+    // the slashes, so `/v1\n/chat/completions` kept the NEL in the probe
+    // and answered null — the tier surface fell to the preset arm while
+    // dispatch still rode the official deepseek wire).
+    routeProbe = rustTrimEnd(routeProbe);
     while (routeProbe.endsWith('/')) routeProbe = routeProbe.slice(0, -1);
   }
   // surface 谓词本身（round-11 finding 5）：只有裁尾斜杠 + ASCII 小写。
@@ -2297,13 +2345,22 @@ function isExactHttpsRoute(baseUrl, expectedAuthority, expectedPath) {
 // Moonshot direct platform endpoint: the base provider.rs
 // is_exact_moonshot_platform_route accepts both the international
 // https://api.moonshot.ai/v1 and the China https://api.moonshot.cn/v1
-// (the Pinvou "Kimi China" group's default endpoint is the latter).
-// Foundation mirror (is_exact_https_route): path case-SENSITIVE — the
-// per-host/model K3 ladder gates below compare the route the foundation
-// dials, and a differently-cased path is a neighboring route there.
+// (the Pinvou "Kimi China" group's default endpoint is the latter) PLUS
+// the bare official hosts via is_bare_https_authority: the client
+// normalizes a version-less base URL by appending /v1, so a bare-host
+// configuration dials the same documented endpoint as its /v1 spelling
+// and rides the same K3 tiered route (the tui K3 gate consumes
+// moonshot_base_url_is_exact_direct_platform = this exact route).
+// Foundation mirror (is_exact_https_route + is_bare_https_authority):
+// path case-SENSITIVE on the /v1 arms — a differently-cased path is a
+// neighboring route there — while the bare arms fold scheme+authority
+// ASCII case over a pathless spelling only; explicit ports, other paths
+// and HTTP downgrades stay fail-closed in both arms.
 function isExactMoonshotPlatformBaseUrl(baseUrl) {
   return isExactHttpsRoute(baseUrl, 'api.moonshot.ai', 'v1')
-    || isExactHttpsRoute(baseUrl, 'api.moonshot.cn', 'v1');
+    || isExactHttpsRoute(baseUrl, 'api.moonshot.cn', 'v1')
+    || isBareHttpsAuthorityBaseUrl(baseUrl, 'api.moonshot.ai')
+    || isBareHttpsAuthorityBaseUrl(baseUrl, 'api.moonshot.cn');
 }
 // Kimi Code membership-plan endpoint: https://api.kimi.com/coding/v1 or the
 // official overseas alias https://api.kimi.ai/coding/v1 (bare k3 / k3-256k;
@@ -2316,26 +2373,36 @@ function isExactKimiCodeBaseUrl(baseUrl) {
 // The APP-side vendor-own K3-family gate — mirror of
 // `is_official_kimi_route_base_url`
 // (src-tauri/src/platform/prefs/mod.rs). Round-11 finding 10 (backend
-// alignment): the gate no longer ASCII-lowercases the whole URL — it now
-// uses the foundation `is_exact_https_route` comparison exactly (scheme +
+// alignment): the gate no longer ASCII-lowercases the whole URL — it uses
+// the foundation `is_exact_https_route` comparison exactly (scheme +
 // authority ASCII case-insensitive, PATH case-sensitive, all trailing
 // slashes insignificant), the same semantics as the foundation-family twins
-// above. The four canonical routes: the direct-platform hosts plus Kimi
-// Code's `https://api.kimi.com/coding/v1` and the official overseas alias
-// `https://api.kimi.ai/coding/v1`. A mixed-case path spelling
-// (`https://Api.Kimi.AI/CODING/V1`) is a neighboring relay route on BOTH
-// sides now — the backend never attaches the K3 contract there, so the tier
-// surface must not attach it either (attaching hides the effort control
-// while the engine passes a stored value through — the one direction this
-// surface must never drift). The former whole-URL-lowercase FE twin
+// above. Round-10 (982 P2-5): the gate also mirrors the foundation's BARE
+// arms for the two moonshot platform hosts (`is_bare_https_authority`) —
+// a bare official host dials the same documented endpoint as its `/v1`
+// spelling — through the `isBareHttpsAuthorityBaseUrl` twin above, so a
+// bare-host K3.1 record attaches the contract exactly where the backend
+// drops the stored `off`. The six canonical routes: the direct-platform
+// hosts at `/v1` and bare, plus Kimi Code's
+// `https://api.kimi.com/coding/v1` and the official overseas alias
+// `https://api.kimi.ai/coding/v1` (the foundation grants the Kimi Code
+// hosts no bare arms). A mixed-case path spelling
+// (`https://Api.Kimi.AI/CODING/V1`) or any other path/port/HTTP neighbor
+// is OUTSIDE the family on BOTH sides — the backend never attaches the
+// K3 contract there, so the tier surface must not attach it either
+// (attaching hides the effort control while the engine passes a stored
+// value through — the one direction this surface must never drift). The
+// former whole-URL-lowercase FE twin
 // (round-38 finding 10) matched the gate's then-current code and was synced
 // to this shape when the backend folded to the foundation comparison.
 // This file must stay import-free for the vm harness; the gate set is
 // mechanically pinned against the Rust arms in
-// model_catalog_grouping.test.mjs.
+// model_catalog_grouping.test.mjs (bare arms included).
 function isOfficialKimiRouteBaseUrl(baseUrl) {
   return isExactHttpsRoute(baseUrl, 'api.moonshot.ai', 'v1')
     || isExactHttpsRoute(baseUrl, 'api.moonshot.cn', 'v1')
+    || isBareHttpsAuthorityBaseUrl(baseUrl, 'api.moonshot.ai')
+    || isBareHttpsAuthorityBaseUrl(baseUrl, 'api.moonshot.cn')
     || isExactHttpsRoute(baseUrl, 'api.kimi.com', 'coding/v1')
     || isExactHttpsRoute(baseUrl, 'api.kimi.ai', 'coding/v1');
 }
@@ -2703,8 +2770,9 @@ function moonshotK31ContractAttaches(model) {
   const baseUrl = (model && (model.base_url || model.baseUrl)) || '';
   // The attachment arm consumes the APP-side vendor-own gate
   // (is_official_kimi_route_base_url) — the foundation is_exact_https_route
-  // comparison over the four canonical routes, same semantics as the
-  // foundation-family exact-route twins above.
+  // comparison over the four path-bearing canonical routes PLUS the two
+  // bare moonshot-host arms (is_bare_https_authority, round-10 982 P2-5),
+  // same semantics as the foundation-family exact-route twins above.
   return isOfficialKimiRouteBaseUrl(baseUrl);
 }
 
