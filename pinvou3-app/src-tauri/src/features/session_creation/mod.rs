@@ -1277,8 +1277,9 @@ fn is_permanent_creation_error(error: &str) -> bool {
     if error.starts_with(WORKSPACE_WORDING_TRANSIENT) {
         return false;
     }
-    const PERMANENT_MARKERS: [&str; 3] = [
+    const PERMANENT_MARKERS: [&str; 4] = [
         "does not match a saved model",
+        "settings read degraded",
         WORKSPACE_WORDING_MUST,
         WORKSPACE_WORDING_NOT_FOUND,
     ];
@@ -3397,6 +3398,12 @@ mod tests {
         assert!(is_permanent_creation_error(
             "model_id gpt-x does not match a saved model"
         ));
+        assert!(
+            is_permanent_creation_error(
+                "settings read degraded: the existing settings file could not be read or parsed; model_id cannot be verified against the saved models"
+            ),
+            "a degraded settings read is a permanent creation failure (retrying cannot parse the file)"
+        );
         for permanent in [
             "Workspace path must be absolute: rel/path",
             "Workspace path does not exist: /gone",
@@ -5055,6 +5062,10 @@ mod tests {
             error.contains("settings read degraded")
                 && !error.contains("does not match a saved model"),
             "the degraded diagnosis must win over the unknown-model refusal: {error}"
+        );
+        assert!(
+            is_permanent_creation_error(&error),
+            "the degraded-settings refusal must poison on the first attempt, not burn retries: {error}"
         );
         assert_eq!(
             std::fs::read(&settings).unwrap(),

@@ -160,10 +160,10 @@ pub(super) fn apply_model_credential(
     // key just stays missing (the GUI's clean keyless save keeps its shape —
     // no keyring touch at all).
     if model.declares_keyless_auth() {
-        let live_reference = model
-            .credential_ref
-            .clone()
-            .or_else(|| old.and_then(|m| m.credential_ref.clone()));
+        // Server-derived reference only: never trust the client's
+        // credential_ref for a delete (a forged cross-service reference
+        // could remove another secret).
+        let live_reference = old.and_then(|m| m.credential_ref.clone());
         let typed_key = !model.api_key.trim().is_empty();
         model.mark_missing();
         if live_reference.is_some() || typed_key {
@@ -264,10 +264,8 @@ pub(super) fn apply_model_credential(
                 }
             }
             CredentialEditAction::Delete => {
-                let reference = model
-                    .credential_ref
-                    .clone()
-                    .or_else(|| old.and_then(|m| m.credential_ref.clone()))
+                let reference = old
+                    .and_then(|m| m.credential_ref.clone())
                     .unwrap_or_else(|| model.credential_reference());
                 model.mark_missing();
                 deferred_delete = Some(reference);
@@ -2185,6 +2183,117 @@ fn persist_general_settings(patch: GeneralSettingsPatch) -> Result<UserPrefs, St
     .map(refresh_safe_prefs)
 }
 
+/// Server-derived search credential fields: the client payload may carry
+/// `credential_ref`/`credential_state`/`has_secret` (the struct is
+/// Deserialize), but only the stored record and the provider's deterministic
+/// reference may decide which keyring entry is read or deleted. A forged
+/// reference from a web-allowed caller must never delete or point at another
+/// service's secret.
+fn sanitize_client_search_credentials(search: &mut SearchPrefs, stored: &SearchPrefs) {
+    for (provider, credential) in search.credentials.iter_mut() {
+        let old = stored.credentials.get(provider);
+        let action = credential.credential_action.unwrap_or_else(|| {
+            if credential.api_key.trim().is_empty() {
+                CredentialEditAction::KeepExisting
+            } else {
+                CredentialEditAction::Replace
+            }
+        });
+        match action {
+            CredentialEditAction::KeepExisting => {
+                credential.credential_ref = old.and_then(|c| c.credential_ref.clone());
+                credential.credential_state = old
+                    .map(|c| c.credential_state.clone())
+                    .unwrap_or(CredentialState::Missing);
+                credential.has_secret = old.is_some_and(|c| c.has_secret);
+            }
+            CredentialEditAction::Replace => {
+                credential.credential_ref = None;
+                credential.credential_state = CredentialState::Missing;
+                credential.has_secret = false;
+            }
+            CredentialEditAction::Delete => {
+                credential.credential_ref =
+                    old.and_then(|c| c.credential_ref.clone()).or_else(|| {
+                        provider
+                            .supports_api_key()
+                            .then(|| provider.credential_reference())
+                    });
+                credential.credential_state = CredentialState::Missing;
+                credential.has_secret = false;
+            }
+        }
+    }
+}
+
+/// Capture the previous value for each search credential Replace this save
+/// will write, so a failed commit can restore/delete in-lock. Mirrors the
+/// model Replace gate: authoritative read, refuse before any keyring effect
+/// when the prior pointer exists and an unreachable keyring makes the miss
+/// ambiguous, and record exactly the value this transaction writes.
+fn capture_search_credential_restores(
+    search: &SearchPrefs,
+    stored: &SearchPrefs,
+    store: &dyn CredentialStore,
+) -> Result<Vec<(CredentialReference, Option<String>, String)>, String> {
+    let mut restores = Vec::new();
+    for (provider, credential) in &search.credentials {
+        let key = credential.api_key.trim().to_string();
+        let action = credential.credential_action.unwrap_or_else(|| {
+            if key.is_empty() {
+                CredentialEditAction::KeepExisting
+            } else {
+                CredentialEditAction::Replace
+            }
+        });
+        if action != CredentialEditAction::Replace || key.is_empty() {
+            continue;
+        }
+        let reference = provider.credential_reference();
+        let previous = store.get_authoritative(&reference).map_err(|error| {
+            format!(
+                "the previous credential could not be read from the keyring ({}); refusing to replace it — the saved configuration is left unchanged",
+                error.user_message()
+            )
+        })?;
+        if previous.is_none()
+            && stored
+                .credentials
+                .get(provider)
+                .is_some_and(|credential| credential.credential_ref.is_some())
+            && store.os_keyring_unreachable(&reference)
+        {
+            return Err(
+                "the previous credential could not be verified because the OS keyring is unreachable; \
+                 refusing to replace it — the saved configuration is left unchanged                  (select CODEWHALE_SECRET_BACKEND=file and retry if replacing is intended)"
+                    .to_string(),
+            );
+        }
+        restores.push((reference, previous, key));
+    }
+    Ok(restores)
+}
+
+fn restore_search_credential_writes(
+    store: &dyn CredentialStore,
+    restores: &mut Vec<(CredentialReference, Option<String>, String)>,
+) -> Result<(), String> {
+    for (reference, previous, written) in restores.drain(..).rev() {
+        if peer_moved_our_reference(store, &reference, &written)? {
+            continue;
+        }
+        match previous {
+            Some(value) => store
+                .set(&reference, &value)
+                .map_err(|error| error.user_message())?,
+            None => store
+                .delete(&reference)
+                .map_err(|error| error.user_message())?,
+        }
+    }
+    Ok(())
+}
+
 fn persist_search_settings(search: SearchPrefs) -> Result<UserPrefs, String> {
     persist_search_settings_inner(search, &SystemCredentialStore::new())
 }
@@ -2204,9 +2313,15 @@ pub(super) fn persist_search_settings_inner(
     // write also runs under the prefs lock. A failed post-commit delete is
     // downgraded to a warning.
     let deferred_deletes = std::cell::RefCell::new(Vec::new());
-    UserPrefs::update_transaction_with_post_commit(
+    let credential_restores = std::cell::RefCell::new(Vec::new());
+    UserPrefs::update_transaction_with_recovery(
         |prefs| {
-            prefs.search = search;
+            let stored_search = prefs.search.clone();
+            let mut incoming = search.clone();
+            sanitize_client_search_credentials(&mut incoming, &stored_search);
+            let restores = capture_search_credential_restores(&incoming, &stored_search, store)?;
+            *credential_restores.borrow_mut() = restores;
+            prefs.search = incoming;
             let (prepared, deferred) = prepare_prefs_for_save(prefs.clone(), store)?;
             *prefs = prepared;
             *deferred_deletes.borrow_mut() = deferred;
@@ -2219,6 +2334,7 @@ pub(super) fn persist_search_settings_inner(
                 deferred_deletes.take(),
             );
         },
+        || restore_search_credential_writes(store, &mut credential_restores.borrow_mut()),
     )
     .map(refresh_safe_prefs)
     .map_err(|e| sanitize_command_error("save search settings", e))
@@ -2243,12 +2359,17 @@ pub(super) fn persist_web_settings_inner(
     // write also runs under the prefs lock. A failed post-commit delete is
     // downgraded to a warning.
     let deferred_deletes = std::cell::RefCell::new(Vec::new());
-    UserPrefs::update_transaction_with_post_commit(
+    let credential_restores = std::cell::RefCell::new(Vec::new());
+    UserPrefs::update_transaction_with_recovery(
         |prefs| {
             if let Some(memory_enabled) = patch.memory_enabled {
                 prefs.memory_enabled = memory_enabled;
             }
-            if let Some(search) = patch.search {
+            if let Some(mut search) = patch.search.clone() {
+                let stored_search = prefs.search.clone();
+                sanitize_client_search_credentials(&mut search, &stored_search);
+                let restores = capture_search_credential_restores(&search, &stored_search, store)?;
+                *credential_restores.borrow_mut() = restores;
                 prefs.search = search;
             }
             let (prepared, deferred) = prepare_prefs_for_save(prefs.clone(), store)?;
@@ -2259,6 +2380,7 @@ pub(super) fn persist_web_settings_inner(
         || {
             delete_deferred_search_credentials("save_web_settings", store, deferred_deletes.take());
         },
+        || restore_search_credential_writes(store, &mut credential_restores.borrow_mut()),
     )
     .map(refresh_safe_prefs)
     .map_err(|e| sanitize_command_error("save web settings", e))
@@ -3356,9 +3478,10 @@ mod tests {
         );
         assert_eq!(
             deferred.map(|r| r.account),
-            // 与显式 Delete 臂同一优先级:记录自身的引用先于旧记录的引用。
-            Some("model:stale-on-record".to_string()),
-            "残留引用必须进 post-commit 延迟删除"
+            // Server-derived reference: the STORED record's reference wins;
+            // a client-supplied stale/forged ref never directs a delete.
+            Some("model:old-fixtured".to_string()),
+            "残留引用必须进 post-commit 延迟删除 (stored reference only)"
         );
         assert!(
             saved.has_secret == false && matches!(saved.credential_state, CredentialState::Missing)
