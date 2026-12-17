@@ -1106,21 +1106,29 @@ assert.match(
   'normalizeBaseUrlKey must fold the /chat/completions suffix IDEMPOTENTLY like the Rust persistence arm (strip_chat_completions_suffix loops to the suffix-free form — a single strip judged an intermediate url on a triple-suffix edit, r9 review P2), ASCII-only like the Rust probe and with a linear tail-slash scan',
 );
 // The minimax-origin swap must sit AFTER the suffix arm and BEFORE the
-// return: asserted as ordered standalone shapes instead of one
-// source-distance window: comment growth between the blocks must not reject
-// a behaviorally correct helper.
+// return: the swap lives in its named helper (migrateMinimaxLegacyOrigin —
+// the shape mirror of the Rust migrated_minimax_base_url), asserted as
+// ordered standalone shapes instead of one source-distance window: comment
+// growth and helper extraction between the blocks must not reject a
+// behaviorally correct helper.
 assert.match(
   readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
-  /const minimaxLegacyOrigin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,1700}const codingPlanProbe = asciiLowercaseText\(text\);[\s\S]{0,700}?const schemeEnd = text\.indexOf\(':\/\/'\);[\s\S]{0,600}const hostStart = authority\.lastIndexOf\('@'\) \+ 1;/,
-  'normalizeBaseUrlKey must fold the MiniMax legacy origin swap, then preserve userinfo/path case while folding scheme/host and default ports',
+  /const migrateMinimaxLegacyOrigin = text => \{[\s\S]{0,200}?const origin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,400}?return 'https:\/\/api\.minimaxi\.com' \+ text\.slice\(origin\.length\);/,
+  'the MiniMax legacy-origin migration must live in its named helper mirroring the Rust migrated_minimax_base_url: api.minimax.chat rewrites to api.minimaxi.com at the exact origin or legacy prefix + /, with the remainder case preserved',
+);
+assert.match(
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
+  /const codingPlanProbe = asciiLowercaseText\(text\);[\s\S]{0,700}?const schemeEnd = text\.indexOf\(':\/\/'\);[\s\S]{0,600}const hostStart = authority\.lastIndexOf\('@'\) \+ 1;/,
+  'normalizeBaseUrlKey must preserve userinfo/path case while folding scheme/host and default ports',
 );
 // The minimax swap (review P2) must sit AFTER the suffix loop and
-// BEFORE the return: positioned by index, immune to comment size.
+// BEFORE the return: positioned by index, immune to comment size — the
+// swap reads through its named-helper call site.
 {
   const pickerSource = readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
   const suffixArm = pickerSource.indexOf("while (asciiLowercaseText(text.slice(-COMPLETIONS_SUFFIX.length)) === COMPLETIONS_SUFFIX) {");
   const reStrip = pickerSource.indexOf("while (tailEnd > 0 && text.charAt(tailEnd - 1) === '/') tailEnd -= 1;", suffixArm);
-  const minimax = pickerSource.indexOf("const minimaxLegacyOrigin = 'https://api.minimax.chat';");
+  const minimax = pickerSource.indexOf('text = migrateMinimaxLegacyOrigin(text);');
   const ret = pickerSource.indexOf('return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;');
   assert.ok(
     suffixArm >= 0 && reStrip > suffixArm && minimax > reStrip && ret > minimax,
