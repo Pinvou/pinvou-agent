@@ -620,6 +620,14 @@ impl SessionStore {
             // file, named in the error chain, identifies the write.
             return Err(error).context("persist pin state");
         }
+        // A successful unpin puts the session back into the population the
+        // retention budgets count, which can push the counted history over a
+        // cap with no record added. The next ordinary save must reconcile
+        // even inside the sweep-throttle interval; a failed persist rolled
+        // back above and leaves the throttle untouched.
+        if !pinned {
+            self.mark_retention_reconciliation_due();
+        }
         Ok(())
     }
 

@@ -12452,3 +12452,387 @@ fn create_scheduled_run_draws_candidates_through_the_occupancy_probe() {
         "the in-memory ownership metadata must exist for the injected id"
     );
 }
+
+// --- save-path retention sweep throttle ---------------------------------
+//
+// The sweep is observable here through its orphan-aux reclaim: an
+// `aux-<main>.json` whose main record was never written is reclaimed by the
+// first sweep that runs. Seeding one before a persist therefore answers
+// "did this persist sweep?" without needing 500 sessions on disk.
+
+/// Persist an aux record whose main record does not exist, so the next
+/// retention sweep reclaims it.
+fn seed_orphan_aux_record(store: &SessionStore, aux_id: &str) {
+    let session = create_saved_session_with_id_and_mode(
+        aux_id.to_string(),
+        &[],
+        "/model",
+        &std::env::temp_dir(),
+        0,
+        None,
+        None,
+    );
+    store
+        .save_session_atomic(&session)
+        .expect("seed the orphan aux record");
+}
+
+#[test]
+fn save_path_retention_sweep_is_throttled_between_update_persists() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = store.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    // First save-path sweep of the process: always due.
+    store.clear_last_retention_sweep_for_test();
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(!probe.exists(), "the first save-path sweep must run");
+
+    // An update persist inside the interval must not rescan the directory.
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(
+        probe.exists(),
+        "an update persist inside RETENTION_SWEEP_MIN_INTERVAL must not sweep"
+    );
+
+    // Past the interval the sweep is due again.
+    store.backdate_last_retention_sweep_for_test();
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(
+        !probe.exists(),
+        "an update persist past the interval must sweep"
+    );
+}
+
+#[test]
+fn a_persist_that_adds_a_record_sweeps_even_inside_the_interval() {
+    let (store, _g) = isolated_store();
+    let existing = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = store.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    // Stamp the throttle with a real update-persist sweep.
+    store.clear_last_retention_sweep_for_test();
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&existing, "test update")
+        .expect("persist");
+    assert!(!probe.exists(), "the stamping sweep must run");
+
+    // A persist that ADDS a record changes the population the budgets count,
+    // so it must sweep immediately instead of waiting out the interval.
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    let added = create_saved_session_with_id_and_mode(
+        "throttleadded1".to_string(),
+        &[],
+        "/model",
+        &std::env::temp_dir(),
+        0,
+        None,
+        None,
+    );
+    store
+        .persist_then_reconcile(&added, "test add")
+        .expect("persist");
+    assert!(
+        !probe.exists(),
+        "a persist that adds a record must sweep even inside the interval"
+    );
+}
+
+#[test]
+fn unpinning_makes_the_next_update_persist_sweep_inside_the_interval() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = store.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    // Stamp the throttle with a real update-persist sweep.
+    store.clear_last_retention_sweep_for_test();
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(!probe.exists(), "the stamping sweep must run");
+
+    // Pin, then unpin: the unpin puts the session back into the population
+    // the retention budgets count (pinned records are exempted before
+    // counting), which is an over-cap transition the gate's fast path
+    // cannot see. The next ordinary update persist must reconcile even
+    // inside the interval, or an at-cap history stays over capacity with
+    // activity reshaping the eventual eviction order.
+    store
+        .set_pinned(&session.metadata.id, true)
+        .expect("pin the session");
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .set_pinned(&session.metadata.id, false)
+        .expect("unpin the session");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(
+        !probe.exists(),
+        "an update persist after a successful unpin must sweep even inside the interval"
+    );
+}
+
+#[test]
+fn pinning_does_not_force_the_throttled_sweep() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = store.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    // Stamp the throttle with a real update-persist sweep.
+    store.clear_last_retention_sweep_for_test();
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(!probe.exists(), "the stamping sweep must run");
+
+    // Pinning only shrinks the counted population, so it must not defeat
+    // the throttle: the next update persist inside the interval still skips.
+    store
+        .set_pinned(&session.metadata.id, true)
+        .expect("pin the session");
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(
+        probe.exists(),
+        "an update persist after a pin must stay throttled inside the interval"
+    );
+}
+
+#[test]
+fn independently_booted_stores_keep_separate_throttle_stamps() {
+    let (desktop, g) = isolated_store();
+    let session = desktop
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = desktop.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    // Stamp the desktop store's throttle with a real update-persist sweep.
+    desktop.clear_last_retention_sweep_for_test();
+    seed_orphan_aux_record(&desktop, "aux-sweepprobe");
+    desktop
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(!probe.exists(), "the stamping sweep must run");
+
+    // A second, independently booted store over the same home (the CLI's
+    // shape: `SessionStore::boot` in its own process) unpinning the session
+    // clears only ITS OWN stamp. The desktop store's throttle therefore
+    // still skips its next update persist inside the interval — which is
+    // exactly why the CLI command layer must reconcile the shared on-disk
+    // budget before its unpin returns: this store-level independence is
+    // the gap the command-level reconcile covers.
+    let cli_shaped = SessionStore::boot_with_scheduled_root(g.home.join("scheduled"))
+        .expect("boot the CLI-shaped store");
+    cli_shaped
+        .set_pinned(&session.metadata.id, true)
+        .expect("pin via the second store");
+    cli_shaped
+        .set_pinned(&session.metadata.id, false)
+        .expect("unpin via the second store");
+
+    seed_orphan_aux_record(&desktop, "aux-sweepprobe");
+    desktop
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(
+        probe.exists(),
+        "the desktop store's stamp must be untouched by another store's unpin"
+    );
+}
+
+#[test]
+fn external_unpin_reconciles_on_fresh_metadata_not_the_boot_snapshot() {
+    let (store, _g) = isolated_store();
+
+    let rewrite_updated_at = |store: &SessionStore, id: &str, age_minutes: i64| {
+        let path = store.manager.sessions_dir().join(format!("{id}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["metadata"]["updated_at"] = serde_json::json!(
+            (chrono::Utc::now() - chrono::Duration::minutes(age_minutes)).to_rfc3339()
+        );
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+
+    // Fill the budget to exactly the cap with 500 unpinned filler records,
+    // then stamp every one of them with a DISTINCT age (oldest first) —
+    // create-time `updated_at` values land inside the same clock tick, and
+    // without this the eviction order inside that tie group would be
+    // nondeterministic.
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = store
+            .create_new("test-model".into(), None, std::env::temp_dir())
+            .expect("create filler");
+        filler_ids.push(session.metadata.id);
+    }
+    for (index, id) in filler_ids.iter().enumerate() {
+        rewrite_updated_at(&store, id, 600 - index as i64);
+    }
+    // Store writes just bumped the generation: refill the cache from disk so
+    // the sorted order the cache holds is the one these timestamps define.
+    store.list_sessions_cached().expect("refill the cache");
+
+    // The protagonist: created last, so the create-time reconcile evicts
+    // exactly the oldest filler (filler#0 — deterministic now), the
+    // protagonist lands as the newest record, and pinning it frees its
+    // budget slot; one refill record brings the counted history back to
+    // exactly the cap (500 = MAX_SESSIONS_PER_KIND, no eviction).
+    let protagonist = store
+        .create_new("/protagonist".into(), None, std::env::temp_dir())
+        .expect("create protagonist");
+    assert!(
+        !store
+            .manager
+            .sessions_dir()
+            .join(format!("{}.json", filler_ids[0]))
+            .exists(),
+        "fixture setup: the create-time reconcile must evict filler#0"
+    );
+    store
+        .set_pinned(&protagonist.metadata.id, true)
+        .expect("pin the protagonist");
+    store
+        .create_new("test-model".into(), None, std::env::temp_dir())
+        .expect("create the refill record");
+
+    // The desktop's foreign activity save: filler#1 (the durable oldest
+    // survivor) is refreshed to the newest timestamp IN PLACE — no filename
+    // change, so no cache invalidation fires. The actual oldest counted
+    // record is now filler#2, and filler#1 is the most recently used one.
+    rewrite_updated_at(&store, &filler_ids[1], 0);
+    let refreshed = &filler_ids[1];
+    let actual_oldest = &filler_ids[2];
+    let record_path = |id: &str| store.manager.sessions_dir().join(format!("{id}.json"));
+
+    // Pin the store's cache to the PRE-rewrite snapshot: filler#1 sorts as
+    // the oldest there, exactly the stale view a CLI process holds when the
+    // desktop's save landed after its boot scan and the rewrite changed no
+    // filename. The slot's own (generation, token) pair is reused so the
+    // injected snapshot passes the hit check like a real stale snapshot.
+    {
+        let fresh = store.list_sessions_cached().expect("fill the cache");
+        let (generation, token, _) = store
+            .list_cache
+            .read()
+            .clone()
+            .expect("the fill above backfilled the slot");
+        let mut stale: Vec<deepseek_tui::session_manager::SessionMetadata> = fresh.as_ref().clone();
+        let oldest_name = filler_ids[1].clone();
+        for metadata in stale.iter_mut() {
+            if metadata.id == oldest_name {
+                metadata.updated_at = chrono::Utc::now() - chrono::Duration::minutes(600);
+            }
+        }
+        *store.list_cache.write() = Some((generation, token, std::sync::Arc::new(stale)));
+    }
+
+    // The external unpin must reconcile on FRESH metadata: filler#1 was just
+    // refreshed and must survive, while filler#2 (the actual oldest counted
+    // record) takes the eviction. Sweeping on the injected stale snapshot
+    // would sort filler#1 as the oldest and delete the wrong session.
+    store
+        .set_pinned(&protagonist.metadata.id, false)
+        .expect("unpin the protagonist");
+    store.reconcile_retention_with_fresh_metadata("test external unpin");
+
+    assert!(
+        record_path(&protagonist.metadata.id).exists(),
+        "the freshly unpinned protagonist must survive the reconciliation"
+    );
+    assert!(
+        record_path(refreshed).exists(),
+        "the record a foreign save just refreshed must survive: stale metadata \
+         would sort it as the oldest and delete the wrong session"
+    );
+    assert!(
+        !record_path(actual_oldest).exists(),
+        "the actual oldest counted record must take the eviction"
+    );
+    let survivors = filler_ids
+        .iter()
+        .filter(|id| record_path(id).exists())
+        .count();
+    assert_eq!(
+        survivors, 498,
+        "exactly one counted record takes the eviction: 500 filler minus the \
+         create-time eviction minus the unpin's fresh-metadata eviction"
+    );
+}
+
+#[test]
+fn explicit_retention_reconciliation_is_never_throttled() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = store.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    store.clear_last_retention_sweep_for_test();
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(!probe.exists(), "the stamping sweep must run");
+
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store.reconcile_retention("test explicit");
+    assert!(
+        !probe.exists(),
+        "an explicit reconcile must sweep even inside the interval"
+    );
+}
+
+#[test]
+fn retention_sweep_min_interval_stays_at_60s() {
+    assert_eq!(
+        super::retention::RETENTION_SWEEP_MIN_INTERVAL,
+        std::time::Duration::from_secs(60)
+    );
+
+    // The value is also pinned behaviorally: an update persist whose last
+    // sweep is a HARDCODED 61 s old must rescan, so raising the constant
+    // (e.g. 60 -> 600) turns this red even though the behavioral tests
+    // above derive their offsets from the constant itself.
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let probe = store.manager.sessions_dir().join("aux-sweepprobe.json");
+
+    store.clear_last_retention_sweep_for_test();
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist"); // stamps the throttle with a real sweep
+    store.stamp_last_retention_sweep_for_test(std::time::Duration::from_secs(61));
+    seed_orphan_aux_record(&store, "aux-sweepprobe");
+    store
+        .persist_then_reconcile(&session, "test update")
+        .expect("persist");
+    assert!(
+        !probe.exists(),
+        "an update persist 61s past the last sweep must sweep while the interval is 60s"
+    );
+}

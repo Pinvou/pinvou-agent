@@ -711,8 +711,49 @@ fn set_pinned(id: &str, pinned: bool, output: OutputMode) -> Result<CliOutcome, 
             &error,
         ));
     }
+    // This process boots its own store, so the throttle stamp the unpin
+    // cleared (`mark_retention_reconciliation_due`) dies with it: a
+    // concurrently running desktop store's stamp is untouched and its next
+    // ordinary save could skip reconciliation while the counted history
+    // sits over a cap. Reconcile the shared on-disk budget before returning
+    // instead — the GUI path keeps its stamp-driven sweep, this path cannot.
+    // The sweep reads fresh metadata: a desktop activity save that landed
+    // between this process's boot and this reconciliation refreshes a
+    // record's `updated_at` on disk without changing the filename set, so
+    // the boot-time list cache would sort the eviction by stale activity
+    // times. A sweep fault is reported to stderr and must not fail the
+    // command: the pin write above is already durable.
+    if !pinned {
+        store.reconcile_retention_with_fresh_metadata("sessions unpin");
+        // The reconciliation can evict the freshly unpinned session itself
+        // (at the cap it is the oldest counted record again the moment the
+        // pin clears). Report the actual outcome instead of a bare success:
+        // the record may no longer exist to inspect or restore.
+        let mut value = serde_json::json!({ "id": id, "action": action });
+        let evicted = record_is_gone(&store, id);
+        if evicted {
+            value["retention_evicted"] = serde_json::json!(true);
+        }
+        let human = if evicted {
+            format!("{action} {id} (retention evicted this session)")
+        } else {
+            format!("{action} {id}")
+        };
+        return Ok(success(render(output, human, &value)));
+    }
     let value = serde_json::json!({ "id": id, "action": action });
     Ok(success(render(output, format!("{action} {id}"), &value)))
+}
+
+/// True when the session record for `id` is no longer on disk — the shape a
+/// retention eviction leaves behind. A read failure counts as present: an
+/// unreadable record is not proof of an eviction, and claiming one on a
+/// fault would misreport.
+fn record_is_gone(store: &SessionStore, id: &str) -> bool {
+    // The store owns the `<sessions root>/<id>.json` layout and the
+    // fail-closed probe (round-39 review): reuse it instead of hand-mirroring
+    // the path here.
+    store.durable_session_record_is_absent(id)
 }
 
 fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, CliError> {
@@ -731,6 +772,43 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
     }
     require_existing(&store, id, verb)?;
     if let Err(error) = store.set_hidden(id, hidden) {
+        // An archive failure is not necessarily a no-op: `set_hidden` clears
+        // the durable pin BEFORE the hidden persist, and a failure confined
+        // to the hidden registry keeps that committed pin removal and
+        // surfaces only the hidden error. This process is about to exit, so
+        // the throttle stamp it cleared dies with it — before returning the
+        // error, re-consult the durable registry (the same fail-closed
+        // source the half-landed guard below uses): when it is readable and
+        // no longer holds the id, the pin removal has landed and the shared
+        // budget must be reconciled here, on fresh metadata. An unreadable
+        // registry or a surviving pin stays fail-closed: no reconciliation
+        // without a verified removal. The original archive error is returned
+        // either way; the reconciliation is best-effort (stderr on fault).
+        if hidden {
+            if let Some(pins) = store.durable_pinned_sessions() {
+                if !pins.contains(id) {
+                    store.reconcile_retention_with_fresh_metadata(
+                        "sessions archive (pin cleared, hidden persist failed)",
+                    );
+                    // That reconciliation can evict the just-archived session
+                    // itself (at the cap it is the oldest counted record the
+                    // moment its pin clears). The stock sidecar error then
+                    // lies twice: it claims the session is still visible and
+                    // tells the user to retry an operation whose record no
+                    // longer exists. When the absence is CONFIRMED (metadata
+                    // NotFound), report it truthfully instead; an unreadable
+                    // record stays with the stock error, because a read
+                    // failure is not proof of an eviction.
+                    if record_is_gone(&store, id) {
+                        return Err(CliError::failed(format!(
+                            "sessions {verb}({id}): the hidden-sessions sidecar did not persist \
+                             the change and retention removed the session (root cause: {error:#}); \
+                             the record no longer exists, so there is nothing to retry"
+                        )));
+                    }
+                }
+            }
+        }
         return Err(sidecar_not_persisted(
             verb,
             id,
@@ -783,9 +861,31 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
                 ));
             }
         }
+        // The verified pin-clear above is the same exemption transition an
+        // unpin is: an archived session still counts toward the retention
+        // cap, so a recently swept desktop store would otherwise skip its
+        // next reconciliation while the counted history sits over a cap.
+        // Reconcile the shared on-disk budget before returning, on fresh
+        // metadata (see `set_pinned` for the cache rationale). A sweep fault
+        // is reported to stderr and must not fail the command: both durable
+        // writes above have already landed. That reconciliation can evict
+        // the just-archived session itself (at the cap it is the oldest
+        // counted record the moment its pin clears), so the outcome states
+        // it — an `archived` report over a record that no longer exists to
+        // list or restore would be a lie by omission.
+        store.reconcile_retention_with_fresh_metadata("sessions archive");
     }
-    let value = serde_json::json!({ "id": id, "action": action });
-    Ok(success(render(output, format!("{action} {id}"), &value)))
+    let mut value = serde_json::json!({ "id": id, "action": action });
+    let evicted = hidden && record_is_gone(&store, id);
+    if evicted {
+        value["retention_evicted"] = serde_json::json!(true);
+    }
+    let human = if evicted {
+        format!("{action} {id} (retention evicted this session)")
+    } else {
+        format!("{action} {id}")
+    };
+    Ok(success(render(output, human, &value)))
 }
 
 fn delete(id: &str, yes: bool, output: OutputMode) -> Result<CliOutcome, CliError> {
