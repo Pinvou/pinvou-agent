@@ -5583,7 +5583,9 @@ fn search_set<S: CredentialStore>(
                 {
                     honest_reference_get(store, &reference, previous, || {
                         "the previous credential could not be verified because the OS keyring is unreachable; \
-                         refusing to replace it — the saved configuration is left unchanged"
+                         refusing to replace it — the saved configuration is left unchanged; select \
+                         the file backend (CODEWHALE_SECRET_BACKEND=file) and retry if replacing \
+                         is intended"
                             .to_string()
                     })?
                 } else {
@@ -13992,6 +13994,11 @@ mod tests {
         assert_eq!(error.exit_code(), ExitCode::Failed);
         assert!(error.to_string().contains("OS keyring is unreachable"));
         assert!(
+            error.to_string().contains("CODEWHALE_SECRET_BACKEND=file"),
+            "the refusal must name the remedy — selecting the file backend makes the replace \
+             retryable without touching the unreachable keyring: {error}"
+        );
+        assert!(
             unreachable
                 .operations()
                 .iter()
@@ -14008,6 +14015,62 @@ mod tests {
                 .credential_state,
             CredentialState::Configured,
             "the working credential posture is untouched"
+        );
+    }
+
+    /// Round-10 review P2-8: a FIRST-TIME `search set` — the provider has
+    /// never been configured, so there is no stored `credential_ref` and no
+    /// previous credential to capture — must keep SUCCEEDING against an
+    /// unreachable keyring via the file fallback. The ambiguous-miss gate
+    /// above deliberately fires only on the replace lane; a hypothetical
+    /// over-broad tightening that refuses every unreachable miss would pass
+    /// CI against that pin while breaking headless provisioning, so this pin
+    /// walks the first-time lane on the same unreachable double.
+    #[test]
+    fn search_set_first_time_succeeds_on_unreachable_keyring() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("search-first-time-keyring-unreachable");
+        let _key = TempEnv::set("METASO_API_KEY", "sk-fresh");
+        let unreachable = RecordingStore::unreachable_keyring();
+
+        // No seeding set: the Metaso entry does not exist yet, so the gate
+        // precondition ("the provider being replaced holds a stored
+        // credential reference") is false and the capture miss is trusted.
+        let outcome = search_set_key(&unreachable, Some("METASO_API_KEY"), false)
+            .expect("a first-time set has nothing to verify and must succeed");
+
+        assert_eq!(outcome.exit_code, ExitCode::Success);
+        assert!(
+            outcome.stdout.contains("credential: configured"),
+            "the first-time set reports the configured posture: {}",
+            outcome.stdout
+        );
+        assert_eq!(
+            unreachable.entries(),
+            vec!["sk-fresh".to_owned()],
+            "the secret is stored through the file fallback"
+        );
+        assert!(
+            unreachable
+                .operations()
+                .iter()
+                .any(|op| op.starts_with("set:")),
+            "the keyring write actually landed: {:?}",
+            unreachable.operations()
+        );
+        let credential = UserPrefs::load()
+            .search
+            .credentials
+            .get(&SearchProvider::Metaso)
+            .expect("the provider entry is created");
+        assert_eq!(
+            credential.credential_state,
+            CredentialState::Configured,
+            "the persisted posture is configured"
+        );
+        assert!(
+            credential.credential_ref.is_some(),
+            "the stored reference is persisted for the NEXT set's replace gate"
         );
     }
 
