@@ -1447,7 +1447,17 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               const refreshFailed =
                 (reload && reload.failed === true) ||
                 (reload && reload.accepted === false && reload.publishedFailed === true);
-              if (refreshFailed) {
+              // 最终裁定读活体显示证据（审阅 P2 跟进 @4789b5310）：wrapper
+              // 的回执在尾部其它 settings 读取的 await 窗口里会陈旧——另一
+              // 个保存的更新列表读取恰在此窗口失败并清掉显示列表时，回执仍
+              // 是成功形状。readPublishedModelsEvidence 只回读共享闭包现值
+              // （不发起读取），此处以它为准；healthy 现值不改变既有分支。
+              const liveEvidence =
+                typeof bridge.models?.readPublishedModelsEvidence === 'function'
+                  ? bridge.models.readPublishedModelsEvidence()
+                  : null;
+              const liveRefreshFailed = liveEvidence && liveEvidence.failed === true;
+              if (refreshFailed || liveRefreshFailed) {
                 reloadFailure = new Error(settingsCopy.modelsListRefreshDegraded);
               }
             } catch (reloadError) {
