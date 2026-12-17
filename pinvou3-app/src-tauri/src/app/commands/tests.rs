@@ -3471,6 +3471,94 @@ fn fallback_some_on_unreachable_keyring_still_refuses_model_and_search_replace()
 }
 
 #[test]
+fn keep_existing_capture_refusal_carries_the_token_end_to_end() {
+    crate::platform::test_support::with_temp_home("save-keep-existing-unreachable", || {
+        // The KeepExisting arm performs the SAME authoritative capture as the
+        // Replace arm when a fresh id arrives with an explicit keep-existing
+        // action and a typed key. Its capture failures used to return bare
+        // errors while the Replace arm classified the identical faults — the
+        // localized keyring copy was unreachable from this lane (round-1014
+        // review). Both classes must ride the token here too.
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.set_keyring_unreachable();
+        let mut model = model_deletion_test_model("m-keep", false);
+        model.api_key = "sk-new".to_string();
+        model.credential_action = Some(CredentialEditAction::KeepExisting);
+
+        // Add intent (None): an edit intent on an unseeded id would hit the
+        // stale-edit gate before the credential arm ever runs.
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("an unreachable keyring must refuse the keep-existing save");
+
+        assert!(
+            error.starts_with("save_model: [refusal:keyring_unreachable] "),
+            "the keep-existing capture classification must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "the refusal must precede the keyring write: {:?}",
+            store.ops()
+        );
+        assert!(
+            UserPrefs::load().model_by_id("m-keep").is_none(),
+            "the refused add must not persist the record"
+        );
+    });
+}
+
+#[test]
+fn keep_existing_unreadable_capture_refuses_with_the_read_failed_code() {
+    crate::platform::test_support::with_temp_home("save-keep-existing-read-error", || {
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.fail_get();
+        let mut model = model_deletion_test_model("m-keep", false);
+        model.api_key = "sk-new".to_string();
+        model.credential_action = Some(CredentialEditAction::KeepExisting);
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("an unreadable capture must refuse the keep-existing save");
+
+        assert!(
+            error.starts_with("save_model: [refusal:credential_read_failed] "),
+            "the keep-existing read-failure classification must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
+            error.contains("could not be read from the keyring"),
+            "the error must name the unreadable capture: {error}"
+        );
+    });
+}
+
+#[test]
+fn keyring_write_failure_refuses_the_save_with_the_unreachable_code() {
+    crate::platform::test_support::with_temp_home("save-keyring-write-refusal", || {
+        // The keyring WRITE failing is the same fault family as an
+        // unreachable read: the save must carry the localized keyring copy
+        // instead of the generic fallback (round-1014 review).
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.fail_set();
+        let mut model = model_deletion_test_model("m-write", false);
+        model.api_key = "sk-new".to_string();
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a failing keyring write must refuse the save");
+
+        assert!(
+            error.starts_with("save_model: [refusal:keyring_unreachable] "),
+            "the write-failure classification must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        let prefs = UserPrefs::load();
+        assert!(
+            prefs.model_by_id("m-write").is_none(),
+            "the refused add must not persist the record"
+        );
+    });
+}
+
+#[test]
 fn converted_stock_identity_refusal_carries_the_token_end_to_end() {
     crate::platform::test_support::with_temp_home("save-converted-stock-refusal-token", || {
         // The synthesized stock row ("default", keyless) plus a surviving
