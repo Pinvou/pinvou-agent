@@ -422,6 +422,16 @@ pub(crate) fn canonical_url_key(value: &str) -> String {
     if is_bare_https_authority_base_url(&route_probe, "api.moonshot.cn") {
         return "https://api.moonshot.cn/v1".to_string();
     }
+    // MiniMax official hosts have the same bare-host ≡ /v1 wire the
+    // foundation's `is_exact_minimax_chat_route` treats as one first-party
+    // route (client appends /v1 to a version-less base). Fold the identity
+    // the same way; explicit ports/other paths/HTTP stay fail-closed.
+    if is_bare_https_authority_base_url(&route_probe, "api.minimax.io") {
+        return "https://api.minimax.io/v1".to_string();
+    }
+    if is_bare_https_authority_base_url(&route_probe, "api.minimaxi.com") {
+        return "https://api.minimaxi.com/v1".to_string();
+    }
     canonical_url_key_raw(&route_probe)
 }
 

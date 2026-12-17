@@ -1337,6 +1337,7 @@ Object.assign(dictJa.uiSettingsDetail, {
   addAllConfirm:n=>`${n} 件のモデルを追加します。同じモデル ID とサービスアドレスで保存済みのものは自動的にスキップされます。続行しますか？`,
   addAllTruncated:n=>`件数が多いため、先頭の ${n} 件のみ追加します。`,
   addedCount:n=>`${n} 件のモデルを追加しました`,
+  saveModelUnknownError:'モデルの保存に失敗しました。もう一度お試しください',
   addedCountPartial:(n,error)=>`${n} 件のモデルを追加しました。一部のモデルは追加されませんでした：${error}`,
   addedCountReloadFailed:(n,error)=>`${n} 件のモデルを追加しました。保存後の一覧更新に失敗しました：${error}。設定を開き直すか、一覧を更新して確認してください。`,
   modelsListRefreshDegraded:'更新後の一覧を読み取れず、保存済みリストが一時的に利用できません（保存済みエントリ自体は保持されています）',

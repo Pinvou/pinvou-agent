@@ -1226,6 +1226,7 @@ Object.assign(dictZh.uiSettingsDetail, {
   addAllConfirm:n=>`将添加 ${n} 个模型；与已保存模型重复（相同模型 ID 和服务地址）的会自动跳过。继续？`,
   addAllTruncated:n=>`模型较多，仅添加前 ${n} 个。`,
   addedCount:n=>`已添加 ${n} 个模型`,
+  saveModelUnknownError:'保存模型失败，请重试',
   addedCountPartial:(n,error)=>`已添加 ${n} 个模型，部分模型未添加：${error}`,
   addedCountReloadFailed:(n,error)=>`已添加 ${n} 个模型，但保存后的列表刷新失败：${error}。请重新打开设置或刷新列表确认。`,
   modelsListRefreshDegraded:'刷新后的列表无法读取，已保存列表暂时不可用（已保存的条目本身仍在）',
