@@ -116,6 +116,28 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     }
   }, [syntaxVersion]);
 
+  // 未投影 DOM → markdown 的补投影,就绪回调与还原完成重试共用(审阅 P2
+  // 跟进 @3d092e9f4)。挂载重置/还原的 applying 窗口内调用会跳过投影并返回
+  // false——调用方此时必须保留 pendingDomEditRef(投影没有发生,清掉它会让
+  // saveNow 走「干净」分支误报已保存、hasDirty 报干净,还原的 DOM 编辑随后
+  // 被磁盘刷新盖掉且缓存作废)。返回 true = 投影已发生,标记已清。
+  const projectPendingDomEdit = useCallback((instance) => {
+    const el = editableRef.current;
+    if (!el || applyingHtmlRef.current) return false;
+    const projected = instance.turndown(el.innerHTML).trim();
+    if (projected !== latestDraftRef.current) {
+      latestDraftRef.current = projected;
+      setDraft(projected);
+    }
+    // 投影后的编辑若仍未落盘,登记进草稿缓存(带磁盘基线):此时卸载
+    // 且兜底保存失败,重挂面板才能恢复这段只存在于 DOM 的输入。
+    if (projected !== lastSavedRef.current) {
+      rememberMarkdownDraft(artifactPathRef.current, projected, lastSavedRef.current);
+    }
+    pendingDomEditRef.current = false;
+    return true;
+  }, []);
+
   // turndown 就绪前 handleInput 不做 DOM→Markdown 投影,这段编辑只留在 DOM 里;
   // 就绪回调补一次投影,避免 blur/unmount 保存时丢失。加载失败(如动态 import
   // 异常)清掉状态并吞掉错误,由下次输入触发重试,不产生 unhandled rejection。
@@ -123,26 +145,16 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     if (turndownRef.current || turndownReadyRef.current) return;
     turndownReadyRef.current = createTurndownService().then((instance) => {
       turndownRef.current = instance;
-      const el = editableRef.current;
-      if (el && !applyingHtmlRef.current) {
-        const projected = instance.turndown(el.innerHTML).trim();
-        if (projected !== latestDraftRef.current) {
-          latestDraftRef.current = projected;
-          setDraft(projected);
-        }
-        // 投影后的编辑若仍未落盘,登记进草稿缓存(带磁盘基线):此时卸载
-        // 且兜底保存失败,重挂面板才能恢复这段只存在于 DOM 的输入。
-        if (projected !== lastSavedRef.current) {
-          rememberMarkdownDraft(artifactPathRef.current, projected, lastSavedRef.current);
-        }
-      }
-      pendingDomEditRef.current = false;
+      // 投影被跳过(挂载重置/还原的 applying 窗口)时保留未投影标记——由
+      // 还原完成的 rAF 重试或下一次 saveNow 接管(审阅 P2:无条件清标记会
+      // 让还原的 DOM 编辑在 refs 相等分支被误报已保存)。
+      projectPendingDomEdit(instance);
       return instance;
     }).catch(() => {
       turndownReadyRef.current = null;
       return null;
     });
-  }, []);
+  }, [projectPendingDomEdit]);
 
   // 挂载即后台预热,编辑开始时通常已就绪;失败时由 handleInput 重试。
   useEffect(() => {
@@ -199,6 +211,10 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       editableRef.current.innerHTML = initialPendingHtml;
       requestAnimationFrame(() => {
         applyingHtmlRef.current = false;
+        // 还原完成即补投影(审阅 P2 跟进):就绪回调若在 applying 窗口内
+        // 跳过投影(标记被保留),此刻转换器已就绪的话由这里以同一语义补
+        // 一次;仍未就绪则留给就绪回调/saveNow。
+        if (turndownRef.current) projectPendingDomEdit(turndownRef.current);
       });
       pendingDomEditRef.current = true;
       setSaveState('dirty');
