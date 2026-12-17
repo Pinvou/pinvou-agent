@@ -889,6 +889,19 @@ fn is_exact_moonshot_platform_route(base_url: &str) -> bool {
         || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.moonshot.cn")
 }
 
+/// 底座 `is_exact_minimax_chat_route`（config/provider.rs）URL 侧四臂镜像
+/// （kind 由 `ApiProvider::Minimax` 承担）：精确 `api.minimax.io|minimaxi.com
+/// /v1` **加裸 authority 臂** `https://api.minimax.io`/`https://api.minimaxi.com`
+/// ——客户端对无版本号 base 追加 `/v1`，裸 host 拨同一端点（round-10 review
+/// 补齐；此前裸 host 的 M3 记录 token 字段/adaptive thinking 在审查线双双
+/// 缺席）。端口、其他 path、http 降级仍 fail-closed。
+fn is_exact_minimax_chat_route_base_url(base_url: &str) -> bool {
+    is_exact_https_host_path(base_url, "api.minimax.io", "v1")
+        || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1")
+        || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.minimax.io")
+        || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.minimaxi.com")
+}
+
 /// 底座 `modelstudio_model_is_thinking_only`（client/chat.rs）名单逐字镜像：
 /// 这些 Model Studio 托管 id 没有 enable/disable 控制——"at best ignored and at
 /// worst a 400"。底座按 Modelstudio 身份路由限定；第一方 Kimi 身份（Moonshot
@@ -1406,13 +1419,7 @@ fn review_max_tokens_field(api: ApiProvider, base_url: &str, model: &str) -> &'s
         && is_exact_moonshot_platform_route(base_url)
         && model_lower == "kimi-k3";
     let exact_minimax_m3 = api == ApiProvider::Minimax
-        && (is_exact_https_host_path(base_url, "api.minimax.io", "v1")
-            || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1")
-            || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.minimax.io")
-            || crate::platform::prefs::is_bare_https_authority_base_url(
-                base_url,
-                "api.minimaxi.com",
-            ))
+        && is_exact_minimax_chat_route_base_url(base_url)
         && canonical_minimax_model_is_m3(model);
     if api == ApiProvider::XiaomiMimo
         || (api == ApiProvider::Openai && openai_reasoning_family_model(&model_lower))
@@ -1731,8 +1738,7 @@ fn apply_review_thinking_controls(
         // M3 路由另发底座 low 档的 adaptive（规范化型号判定，M8）。
         body["reasoning_split"] = json!(true);
         if api == ApiProvider::Minimax
-            && (is_exact_https_host_path(base_url, "api.minimax.io", "v1")
-                || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1"))
+            && is_exact_minimax_chat_route_base_url(base_url)
             && canonical_minimax_model_is_m3(model)
         {
             body["thinking"] = json!({ "type": "adaptive" });
@@ -3458,6 +3464,36 @@ mod tests {
             m3_alias["thinking"],
             json!({ "type": "adaptive" }),
             "规范收敛 M3 精确路由 adaptive: {m3_alias}"
+        );
+
+        // Round-10 review:裸 authority 臂与 token 字段门同一四臂镜像——裸
+        // `https://api.minimax.io` 宿主的 M3 记录同样拿到 adaptive;显式
+        // `:443`/http 仍 fail-closed(只 split,无 thinking)。
+        let mut m3_bare = json!({});
+        apply_review_thinking_controls(
+            &mut m3_bare,
+            review_api("minimax"),
+            ModelPreset::OpenaiCompatible,
+            "https://api.minimax.io",
+            "minimax-m-3",
+        );
+        assert_eq!(m3_bare["reasoning_split"], json!(true), "{m3_bare}");
+        assert_eq!(
+            m3_bare["thinking"],
+            json!({ "type": "adaptive" }),
+            "裸 host M3 必须与 /v1 拼写同线 adaptive: {m3_bare}"
+        );
+        let mut m3_port = json!({});
+        apply_review_thinking_controls(
+            &mut m3_port,
+            review_api("minimax"),
+            ModelPreset::OpenaiCompatible,
+            "https://api.minimax.io:443/v1",
+            "minimax-m-3",
+        );
+        assert!(
+            m3_port.get("thinking").is_none(),
+            "显式端口仍 fail-closed: {m3_port}"
         );
 
         // r6 审 m5：底座 google 路由门整 URL 小写（含 path）——大写 path 变体

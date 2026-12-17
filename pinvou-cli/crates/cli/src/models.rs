@@ -2068,7 +2068,9 @@ fn edit<S: CredentialStore>(
                         .map_err(|error| error.user_message())?;
                     let previous = honest_reference_get(store, &reference, previous, || {
                         "the previous credential could not be verified because the OS keyring is unreachable; \
-                         refusing to replace it — the saved configuration is left unchanged"
+                         refusing to replace it — the saved configuration is left unchanged; select \
+                         the file backend (CODEWHALE_SECRET_BACKEND=file) and retry if replacing \
+                         is intended"
                             .to_string()
                     })?;
                     store
@@ -13500,6 +13502,10 @@ mod tests {
         let error = result.expect_err("an ambiguous miss must refuse the replacement");
         assert_eq!(error.exit_code(), ExitCode::Failed);
         assert!(error.to_string().contains("OS keyring is unreachable"));
+        assert!(
+            error.to_string().contains("CODEWHALE_SECRET_BACKEND=file"),
+            "the refusal must name the file-backend remedy (same shape as the search-set refusal)"
+        );
         assert!(
             unreachable
                 .operations()
