@@ -478,6 +478,7 @@ mod tests {
             login_input_required: false,
             installing: false,
             error: None,
+            keyring_cleanup_warning: None,
             install_command: None,
             install_latest_line: None,
             install_finished: None,

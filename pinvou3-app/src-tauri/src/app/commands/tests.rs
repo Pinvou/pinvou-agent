@@ -3294,7 +3294,7 @@ fn fallback_some_on_unreachable_keyring_still_refuses_model_and_search_replace()
         let model_err = super::settings::save_model_inner(model, Some(true), &model_store)
             .expect_err("fallback Some under an unreachable OS keyring must still refuse");
         assert!(
-            model_err.ends_with(super::settings::PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL),
+            model_err.ends_with(super::settings::PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE),
             "{model_err}"
         );
         assert!(model_store.ops().iter().all(|op| !op.starts_with("set:")));
@@ -3320,7 +3320,7 @@ fn fallback_some_on_unreachable_keyring_still_refuses_model_and_search_replace()
         let search_err = super::settings::persist_search_settings_inner(search, &search_store)
             .expect_err("search Replace over fallback Some + unreachable keyring must refuse");
         assert!(
-            search_err.ends_with(super::settings::PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL),
+            search_err.ends_with(super::settings::PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE),
             "{search_err}"
         );
         assert!(search_store.ops().iter().all(|op| !op.starts_with("set:")));
@@ -3815,22 +3815,22 @@ fn persist_search_settings_failure_leaves_the_deferred_delete_unrun() {
             .expect_err("the failing sibling set must fail the save");
 
         assert!(error.contains("credential store unavailable"), "{error}");
-        let ops = store.ops();
+        // Round-51 review: the Replace lane now CAPTURES before the write
+        // (the first authoritative read) and the commit-failure hook runs
+        // the shared peer-guarded restore for the armed record (the second
+        // authoritative read — the failed set wrote nothing, so the guard
+        // leaves the reference alone). What must stay absent is the KEYRING
+        // DELETE: the aborted save leaves Tavily configured on disk.
         assert_eq!(
-            ops.iter().filter(|op| op.starts_with("set:")).count(),
-            1,
-            "the aborted save must attempt only the failed sibling set: {:?}",
-            ops
-        );
-        assert!(
-            ops.contains(
-                &"set:pinvou3-search-api-key:search:bocha=sk-test-secret-1234567890".to_string()
-            ),
-            "the sibling set was attempted: {ops:?}"
-        );
-        assert!(
-            ops.iter().all(|op| !op.starts_with("delete:")),
-            "the aborted save must run no keyring delete: {ops:?}"
+            store.ops(),
+            vec![
+                "get_authoritative".to_string(),
+                "set:pinvou3-search-api-key:search:bocha=sk-test-secret-1234567890".to_string(),
+                "get_authoritative".to_string(),
+            ],
+            "the aborted save must record the Replace capture, the failed sibling set and the \
+             restore's peer check — and NO keyring delete: {:?}",
+            store.ops()
         );
         let prefs = UserPrefs::load();
         let credential = prefs
@@ -3893,6 +3893,536 @@ fn persist_search_settings_disk_failure_leaves_the_deferred_delete_unrun() {
             .expect("the aborted save must leave the provider configured in prefs");
         assert_eq!(credential.credential_state, CredentialState::Configured);
         assert!(credential.has_secret);
+    });
+}
+
+// ---- round-51 review: the GUI lanes derive from the STORED pointer and arm
+// the shared commit-failure restore on every keyring write ----
+
+/// A Replace over an existing record must capture, overwrite, and save the
+/// pointer at the slot the OLD RECORD names — not at the incoming payload's
+/// `credential_reference()` synthesis. A stale form payload (no pointer)
+/// used to send the write to the deterministic slot while the live secret
+/// sat at the legacy/noncanonical stored slot: the old secret was orphaned
+/// and the capture read a slot that holds nothing.
+#[test]
+fn replace_overwrites_the_stored_pointer_not_a_synthesized_slot() {
+    crate::platform::test_support::with_temp_home("replace-stored-pointer", || {
+        let legacy = serde_json::json!({
+            "service": "pinvou3-model-api-key",
+            "account": "model:legacy-m-r",
+            "version": 1
+        });
+        let mut old_json = serde_json::json!({
+            "id": "m-r",
+            "name": "Model m-r",
+            "preset": "deepseek",
+            "model": "deepseek-v4-pro",
+            "base_url": "https://api.deepseek.com",
+            "credential_ref": legacy,
+            "credential_state": "configured",
+            "has_secret": true
+        });
+        old_json["api_key"] = serde_json::json!("");
+        let old: SavedModel = serde_json::from_value(old_json).expect("fixture model");
+        seed_model_deletion_prefs(std::slice::from_ref(&old));
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.seed("pinvou3-model-api-key:model:legacy-m-r", "sk-old");
+
+        // The stale-payload shape: the form sends no pointer at all — the
+        // old record's stored pointer must still win.
+        let mut model = model_deletion_test_model("m-r", false);
+        model.api_key = "sk-new".to_string();
+
+        let (saved, _deferred, _restore) =
+            super::settings::apply_model_credential(model, Some(&old), &store)
+                .expect("the stored-pointer replace succeeds");
+
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"set:pinvou3-model-api-key:model:legacy-m-r=sk-new".to_string()),
+            "the overwrite must land at the stored slot: {ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| !op.contains("model:m-r")),
+            "the synthesized slot must not be touched: {ops:?}"
+        );
+        assert_eq!(
+            saved.credential_ref.as_ref().map(|r| r.account.clone()),
+            Some("model:legacy-m-r".to_string()),
+            "the stored pointer is kept, not re-synthesized"
+        );
+    });
+}
+
+/// KeepExisting on a FRESH id with a typed key matches the Replace fresh-id
+/// arm: no previous record exists, so the capture read is skipped (an
+/// unreachable keyring must not refuse a first key), and a commit-failure
+/// restore record is still armed so the failed save's write is deleted.
+#[cfg(unix)]
+#[test]
+fn keep_existing_fresh_key_arms_the_restore_without_a_capture_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("keep-existing-fresh-key", || {
+        seed_model_deletion_prefs(&[]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        let mut model = model_deletion_test_model("m-fresh", false);
+        model.api_key = "sk-new".to_string();
+        model.credential_action = Some(CredentialEditAction::KeepExisting);
+
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make PINVOU3_HOME read-only");
+        // The fault must be INDUCED before the save is meaningful: on a host
+        // that does not enforce the mode (running as root) the persist would
+        // succeed and nothing can be pinned here — skip via early return,
+        // never by treating the un-induced probe as evidence (the provider
+        // lane's convention).
+        let fault_induced = std::fs::write(
+            crate::platform::paths::pinvou3_home().join(".persist-fault-probe"),
+            b"x",
+        )
+        .is_err();
+        let result = super::settings::save_model_inner(model, None, &store);
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore PINVOU3_HOME permissions");
+        if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
+            return;
+        }
+        let error = result.expect_err("the failing disk write must fail the save");
+
+        assert!(error.contains("save settings failed"), "{error}");
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"set:pinvou3-model-api-key:model:m-fresh=sk-new".to_string()),
+            "the key must have been written before the commit failed: {ops:?}"
+        );
+        assert!(
+            ops.contains(&"delete:pinvou3-model-api-key:model:m-fresh".to_string()),
+            "the verified-absent restore must delete the failed save's write: {ops:?}"
+        );
+    });
+}
+
+/// The fresh-id KeepExisting+key carve-out: with no previous record there is
+/// nothing to verify, so an unreachable OS keyring must not refuse a first
+/// key (matching Replace's fresh-id arm and the search/CLI upsert gate).
+#[test]
+fn keep_existing_fresh_key_proceeds_on_an_unreachable_keyring() {
+    crate::platform::test_support::with_temp_home("keep-existing-fresh-unreachable", || {
+        seed_model_deletion_prefs(&[]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.set_keyring_unreachable();
+        let mut model = model_deletion_test_model("m-fresh-outage", false);
+        model.api_key = "sk-fresh-outage".to_string();
+        model.credential_action = Some(CredentialEditAction::KeepExisting);
+
+        let saved_id = super::settings::save_model_inner(model, None, &store)
+            .expect("a fresh-id KeepExisting key must proceed on an unreachable keyring");
+        assert_eq!(saved_id.as_str(), "m-fresh-outage");
+        assert!(
+            store.ops().iter().any(|op| op.starts_with("set:")),
+            "the fresh key must reach the keyring write: {:?}",
+            store.ops()
+        );
+    });
+}
+
+/// A Replace over a record with a STORED pointer commits the full contract
+/// end-to-end: the capture reads the pointer authoritatively, the write
+/// lands at the pointer, and the failed commit's restore puts the PREVIOUS
+/// value back AT THAT SLOT through the shared peer-guarded restore (the
+/// Previous arm). The KeepExisting and search-lane pins cover their arms;
+/// this is the combination pin the round-51 review found missing: a model
+/// Replace whose commit fails must leave the legacy slot holding exactly
+/// the previous secret, never the failed save's key, and never at the
+/// synthesized slot.
+#[cfg(unix)]
+#[test]
+fn replace_over_stored_pointer_restores_the_previous_value_on_commit_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("replace-pointer-restore", || {
+        let legacy = serde_json::json!({
+            "service": "pinvou3-model-api-key",
+            "account": "model:legacy-m-rr",
+            "version": 1
+        });
+        let mut old_json = serde_json::json!({
+            "id": "m-rr",
+            "name": "Model m-rr",
+            "preset": "deepseek",
+            "model": "deepseek-v4-pro",
+            "base_url": "https://api.deepseek.com",
+            "credential_ref": legacy,
+            "credential_state": "configured",
+            "has_secret": true
+        });
+        old_json["api_key"] = serde_json::json!("");
+        let old: SavedModel = serde_json::from_value(old_json).expect("fixture model");
+        seed_model_deletion_prefs(std::slice::from_ref(&old));
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.seed("pinvou3-model-api-key:model:legacy-m-rr", "sk-old");
+
+        let mut model = model_deletion_test_model("m-rr", false);
+        model.api_key = "sk-new".to_string();
+        model.credential_action = Some(CredentialEditAction::Replace);
+
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make PINVOU3_HOME read-only");
+        // The fault must be INDUCED before the save is meaningful: on a host
+        // that does not enforce the mode (running as root) the persist would
+        // succeed and nothing can be pinned here — skip via early return,
+        // never by treating the un-induced probe as evidence (the provider
+        // lane's convention).
+        let fault_induced = std::fs::write(
+            crate::platform::paths::pinvou3_home().join(".persist-fault-probe"),
+            b"x",
+        )
+        .is_err();
+        let result = super::settings::save_model_inner(model, None, &store);
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore PINVOU3_HOME permissions");
+        if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
+            return;
+        }
+        let error = result.expect_err("the failing disk write must fail the save");
+
+        assert!(error.contains("save settings failed"), "{error}");
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"get_authoritative".to_string()),
+            "the Replace must capture the pointer's secret first (authoritative read): {ops:?}"
+        );
+        assert!(
+            ops.contains(&"set:pinvou3-model-api-key:model:legacy-m-rr=sk-new".to_string()),
+            "the overwrite must land at the stored slot: {ops:?}"
+        );
+        assert!(
+            ops.contains(&"set:pinvou3-model-api-key:model:legacy-m-rr=sk-old".to_string()),
+            "the failed commit's Previous-arm restore must put the previous value back at \
+             the stored slot: {ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| !op.contains("model:m-rr")),
+            "the synthesized slot must not be touched by write or restore: {ops:?}"
+        );
+    });
+}
+
+/// The search settings save's Replace lane runs the same capture/restore
+/// contract (round-51 review): the capture reads the STORED pointer
+/// authoritatively before the migration's write, and a failed prefs commit
+/// restores the previous key AT THAT SLOT through the shared peer-guarded
+/// restore.
+#[cfg(unix)]
+#[test]
+fn search_settings_commit_failure_restores_the_previous_key_at_the_stored_slot() {
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("search-replace-restore", || {
+        let legacy = CredentialReference {
+            service: "pinvou3-search-api-key".to_string(),
+            account: "legacy:tavily".to_string(),
+            version: 1,
+        };
+        let mut seeded = search_deletion_payload(None);
+        let credential = seeded.credentials.get_mut(&SearchProvider::Tavily).unwrap();
+        credential.credential_ref = Some(legacy.clone());
+        credential.credential_state = CredentialState::Configured;
+        credential.has_secret = true;
+        UserPrefs::update_transaction(|prefs| {
+            prefs.migrate_models();
+            prefs.search = seeded;
+            Ok(())
+        })
+        .expect("seed the legacy search credential");
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.seed("pinvou3-search-api-key:legacy:tavily", "sk-old-search");
+
+        let mut search = search_deletion_payload(Some(CredentialEditAction::Replace));
+        let credential = search.credentials.get_mut(&SearchProvider::Tavily).unwrap();
+        credential.api_key = "sk-new-search".to_string();
+        // Payload carries NO pointer: the stored legacy pointer must be
+        // carried by merge_stored_pointers_for_save/sanitize to target it.
+        credential.credential_ref = None;
+
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make PINVOU3_HOME read-only");
+        // The fault must be INDUCED before the save is meaningful: on a host
+        // that does not enforce the mode (running as root) the persist would
+        // succeed and nothing can be pinned here — skip via early return,
+        // never by treating the un-induced probe as evidence (the provider
+        // lane's convention).
+        let fault_induced = std::fs::write(
+            crate::platform::paths::pinvou3_home().join(".persist-fault-probe"),
+            b"x",
+        )
+        .is_err();
+        let result = super::settings::persist_search_settings_inner(search, &store);
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore PINVOU3_HOME permissions");
+        if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
+            return;
+        }
+        let error = result.expect_err("the failing disk write must fail the save");
+
+        assert!(error.contains("save settings failed"), "{error}");
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"get_authoritative".to_string()),
+            "the Replace must capture first (authoritative read): {ops:?}"
+        );
+        assert!(
+            ops.contains(&"set:pinvou3-search-api-key:legacy:tavily=sk-new-search".to_string()),
+            "the replacement must have been written at the stored slot: {ops:?}"
+        );
+        assert!(
+            ops.contains(&"set:pinvou3-search-api-key:legacy:tavily=sk-old-search".to_string()),
+            "the commit-failure restore must put the previous key back at the stored slot: \
+             {ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| !op.contains("search:tavily=")),
+            "the synthesized slot must not be touched: {ops:?}"
+        );
+    });
+}
+
+/// The search Replace capture fails CLOSED: an unreadable previous secret
+/// refuses the save before any keyring effect (the same doctrine the model
+/// Replace arm applies), instead of collapsing into "absent" and saving
+/// over a key the save could not verify.
+#[test]
+fn unreadable_previous_search_credential_refuses_the_save() {
+    crate::platform::test_support::with_temp_home("search-replace-unreadable", || {
+        seed_search_deletion_prefs();
+        let mut search = search_deletion_payload(Some(CredentialEditAction::Replace));
+        let credential = search.credentials.get_mut(&SearchProvider::Tavily).unwrap();
+        credential.api_key = "sk-test-secret-1234567890".to_string();
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.fail_get();
+
+        let error = super::settings::persist_search_settings_inner(search, &store)
+            .expect_err("an unreadable previous secret must refuse the save");
+
+        assert!(
+            error.contains("could not be read from the keyring"),
+            "the error must name the unreadable capture: {error}"
+        );
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "the refusal must precede the keyring write: {:?}",
+            store.ops()
+        );
+    });
+}
+
+/// The search Replace capture's fresh-id carve-out (the same upsert gate
+/// the CLI `settings search set` lane applies, round-51 review follow-up):
+/// a Replace payload that names NO stored credential reference has no
+/// previous secret to verify, so an unreachable keyring must not refuse
+/// the save — the Absent-shape restore deletes only what this save writes,
+/// and the write itself lands in the fallback the outage leaves readable.
+/// Reverting the gate to an unconditional refusal turns this pin red.
+#[test]
+fn fresh_search_replace_proceeds_on_an_unreachable_keyring() {
+    crate::platform::test_support::with_temp_home("search-replace-fresh-unreachable", || {
+        // The FRESH shape needs no stored pointer on disk: the earlier fixture
+        // seeded the canonical pointer, which the merge now correctly carries
+        // (a payload cannot erase a stored pointer by sending `credential_ref:
+        // null`). Start with an empty search credential table.
+        UserPrefs::update_transaction(|prefs| {
+            prefs.migrate_models();
+            prefs.search = SearchPrefs {
+                provider: SearchProvider::Tavily,
+                enabled_providers: vec![SearchProvider::Bing, SearchProvider::Tavily],
+                api_key: None,
+                credentials: Default::default(),
+            };
+            Ok(())
+        })
+        .expect("seed empty search credentials");
+        let mut search = search_deletion_payload(Some(CredentialEditAction::Replace));
+        let credential = search.credentials.get_mut(&SearchProvider::Tavily).unwrap();
+        credential.credential_ref = None;
+        credential.api_key = "sk-fresh-outage".to_string();
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.set_keyring_unreachable();
+
+        super::settings::persist_search_settings_inner(search, &store).expect(
+            "a first search key names no stored pointer and must proceed on an unreachable keyring",
+        );
+
+        assert!(
+            store.ops().iter().any(|op| op.starts_with("set:")),
+            "the fresh key must reach the keyring write: {:?}",
+            store.ops()
+        );
+    });
+}
+
+/// The gate's other branch: a Replace over a STORED pointer on an
+/// unreachable keyring refuses before any keyring effect — the ambiguous
+/// miss must not read as "absent" for a credential the record still names
+/// (the same verified-absence rule the CLI lane and the model Replace arm
+/// apply).
+#[test]
+fn stored_pointer_search_replace_refuses_on_an_unreachable_keyring() {
+    crate::platform::test_support::with_temp_home("search-replace-stored-unreachable", || {
+        seed_search_deletion_prefs();
+        let mut search = search_deletion_payload(Some(CredentialEditAction::Replace));
+        let credential = search.credentials.get_mut(&SearchProvider::Tavily).unwrap();
+        credential.api_key = "sk-stored-outage".to_string();
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.set_keyring_unreachable();
+
+        let error = super::settings::persist_search_settings_inner(search, &store)
+            .expect_err("a pointer-backed replace on an unreachable keyring must refuse");
+
+        assert!(
+            error.contains("could not be verified"),
+            "the refusal must be the shared unreachable-keyring sentence: {error}"
+        );
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "the refusal must precede the keyring write: {:?}",
+            store.ops()
+        );
+    });
+}
+
+/// The legacy top-level `search.api_key` payload is promoted into a Replace
+/// credential BEFORE the capture runs, so the stored pointer's previous
+/// secret is captured and restored on a failed prefs commit instead of being
+/// overwritten without a rollback record.
+#[cfg(unix)]
+#[test]
+fn legacy_top_level_search_key_is_captured_and_restored_at_the_stored_pointer() {
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("search-legacy-top-restore", || {
+        let legacy = CredentialReference {
+            service: "pinvou3-search-api-key".to_string(),
+            account: "legacy:tavily".to_string(),
+            version: 1,
+        };
+        UserPrefs::update_transaction(|prefs| {
+            prefs.migrate_models();
+            let mut credential = search_deletion_credential(None);
+            credential.credential_ref = Some(legacy.clone());
+            prefs.search = SearchPrefs {
+                provider: SearchProvider::Tavily,
+                enabled_providers: vec![SearchProvider::Bing, SearchProvider::Tavily],
+                api_key: None,
+                credentials: [(SearchProvider::Tavily, credential)].into_iter().collect(),
+            };
+            Ok(())
+        })
+        .expect("seed the legacy search record");
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.seed("pinvou3-search-api-key:legacy:tavily", "sk-old-legacy");
+
+        // Payload carries only the legacy top-level key (credentials table
+        // empty): promotion must carry the stored pointer from disk.
+        let search = SearchPrefs {
+            provider: SearchProvider::Tavily,
+            enabled_providers: vec![SearchProvider::Bing, SearchProvider::Tavily],
+            api_key: Some("sk-new-top".to_string()),
+            credentials: Default::default(),
+        };
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make PINVOU3_HOME read-only");
+        let fault_induced = std::fs::write(
+            crate::platform::paths::pinvou3_home().join(".persist-fault-probe"),
+            b"x",
+        )
+        .is_err();
+        let result = super::settings::persist_search_settings_inner(search, &store);
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore PINVOU3_HOME permissions");
+        if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
+            return;
+        }
+        let error = result.expect_err("the failing disk write must fail the save");
+        assert!(error.contains("save settings failed"), "{error}");
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"get_authoritative".to_string()),
+            "the promoted legacy Replace must capture first: {ops:?}"
+        );
+        assert!(
+            ops.contains(&"set:pinvou3-search-api-key:legacy:tavily=sk-new-top".to_string()),
+            "the top-level key must be written at the stored pointer: {ops:?}"
+        );
+        assert!(
+            ops.contains(&"set:pinvou3-search-api-key:legacy:tavily=sk-old-legacy".to_string()),
+            "the failed commit must restore the previous value at the stored pointer: {ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| !op.contains("search:tavily=")),
+            "the synthesized slot must not be touched: {ops:?}"
+        );
+    });
+}
+
+/// A payload-supplied `credential_ref` must never redirect a search write:
+/// when the stored record names no pointer, the fresh key synthesizes the
+/// deterministic slot, ignoring the payload's (bogus) reference.
+#[test]
+fn payload_search_ref_is_ignored_when_the_stored_record_has_none() {
+    crate::platform::test_support::with_temp_home("search-ignore-payload-ref", || {
+        UserPrefs::update_transaction(|prefs| {
+            prefs.migrate_models();
+            prefs.search = SearchPrefs {
+                provider: SearchProvider::Tavily,
+                enabled_providers: vec![SearchProvider::Bing, SearchProvider::Tavily],
+                api_key: None,
+                credentials: Default::default(),
+            };
+            Ok(())
+        })
+        .expect("seed empty search credentials");
+        let mut search = search_deletion_payload(Some(CredentialEditAction::Replace));
+        let credential = search.credentials.get_mut(&SearchProvider::Tavily).unwrap();
+        credential.credential_ref = Some(CredentialReference::for_model("bogus"));
+        credential.api_key = "sk-ignore-ref".to_string();
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        super::settings::persist_search_settings_inner(search, &store).expect("the save succeeds");
+        let ops = store.ops();
+        assert!(
+            ops.contains(&"set:pinvou3-search-api-key:search:tavily=sk-ignore-ref".to_string()),
+            "the write must go to the deterministic slot: {ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| !op.contains("model:bogus")),
+            "the payload's foreign-service ref must not be touched: {ops:?}"
+        );
     });
 }
 

@@ -149,7 +149,9 @@ function injectSource() {
           var index = state.providers.findIndex(function (p) { return p.id === args.providerId; });
           if (index >= 0) state.providers.splice(index, 1);
           if (state.currentProviderId === args.providerId) state.currentProviderId = null;
-          return Promise.resolve(statusByAgent[args.agent]);
+          // 命令返回 { status, keyringWarning }（keyring 删除失败在带带回；
+          // mock 永远干净删除 → 无警告）。前端仅读取 keyringWarning。
+          return Promise.resolve({ status: statusByAgent[args.agent], keyringWarning: null });
         }
         case 'export_acp_providers':
           return Promise.resolve(JSON.stringify(providersByAgent[args.agent].providers.map(function (p) { return Object.assign({}, p, { api_key: 'test-api-key-exported' }); }), null, 2));

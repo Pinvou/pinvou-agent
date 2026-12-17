@@ -66,7 +66,7 @@ function enqueueSettingsWrite(write) { return pinvouSharedtauriSettings().enqueu
         return true;
       } catch (e) {
         console.warn("save search settings failed", e);
-        return false;
+        return { ok: false, error: String((e && e.message) || e) };
       }
     });
   }
@@ -77,7 +77,7 @@ function enqueueSettingsWrite(write) { return pinvouSharedtauriSettings().enqueu
         return true;
       } catch (e) {
         console.warn("save search settings and restart failed", e);
-        return false;
+        return { ok: false, error: String((e && e.message) || e) };
       }
     });
   }
