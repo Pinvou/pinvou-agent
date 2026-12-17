@@ -489,12 +489,22 @@ const onSaveCommitted = (key, opts) => {
     requestSeq: opts ? opts.requestSeq : null,
   });
   // Mirror markSaveCommitted's book writes so the registry assertion below
-  // reads the same state the real call site would leave behind.
+  // reads the same state the real call site would leave behind: committed /
+  // committedExact / exactByKey, the absence floor, the per-key request-seq
+  // fence (set-or-delete), and the ack-generation boundary recorded for
+  // EVERY booking (the harness has no bridge, so the ack read is a fixed
+  // non-null generation — the real impl deletes the book when it is null).
   registry.committed.add(key);
   if (opts && opts.exactKey) {
     registry.committedExact.add(opts.exactKey);
     registry.exactByKey.set(key, opts.exactKey);
   }
+  if (opts && opts.absentRetirable) registry.absentRetirable.add(key);
+  if (opts && opts.requestSeq != null) registry.requestSeqByKey.set(key, opts.requestSeq);
+  else registry.requestSeqByKey.delete(key);
+  const ackGen = 4;
+  if (ackGen == null) registry.requestGenByKey.delete(key);
+  else registry.requestGenByKey.set(key, ackGen);
 };
 const bookSaveOutcome = new Function(
   'savedModelKeys', 'keysHit', 'inFlightModelCreates', 'onSaveCommitted',
@@ -513,6 +523,9 @@ this.result = {
   everyKeySeq: booked.every(entry => entry.requestSeq === 7),
   primary: [...keys][0],
   companionOfPrimary: booked.find(entry => entry.key === [...keys][0]).exactKey,
+  everyKeyAckGen: booked.every(entry => registry.requestGenByKey.get(entry.key) === 4),
+  everyKeySeqBook: booked.every(entry => registry.requestSeqByKey.get(entry.key) === 7),
+  everyKeyFloorBook: booked.every(entry => registry.absentRetirable.has(entry.key)),
 };
 `);
   assert.equal(result.keys.length, 3, 'the fixture must exercise all three identity channels');
@@ -522,6 +535,9 @@ this.result = {
   assert.equal(result.everyKeyFloor, true, 'each booked key carries its own absence floor when the chain ran ok/failed');
   assert.equal(result.everyKeySeq, true, 'each booked key carries the chain requestSeq fence');
   assert.notEqual(result.companionOfPrimary, result.primary, 'the companion is the companion key, not the primary key');
+  assert.equal(result.everyKeyAckGen, true, 'the ack-generation boundary must be booked for EVERY key (post-write fence input, round-36 zhuowp P2)');
+  assert.equal(result.everyKeySeqBook, true, 'the requestSeq fence must land in the registry book for every key');
+  assert.equal(result.everyKeyFloorBook, true, 'the absence floor must land in the registry book for every key');
 });
 
 test('picker addableCount: the count IS the plan splitBatchAdd builds (round-37)', () => {
@@ -549,6 +565,7 @@ this.result = {
 `);
   assert.equal(result.plan, 1, 'the plan would save exactly one legal row');
   assert.equal(result.count, result.plan, 'the Add All button count must equal what splitBatchAdd would actually return');
+  assert.deepEqual(result.planIds, ['demo'], 'the plan must carry exactly the non-saved row — a same-length wrong-row-set divergence (e.g. keying the plan on the saved row) must red here, not only the count agreement');
 });
 
 test('add-all loop: a refused row must not abort the batch, and the partial result keeps the picker open (round-4)', async () => {
