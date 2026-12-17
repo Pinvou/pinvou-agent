@@ -312,6 +312,98 @@ test('identity fold trims whitespace exposed by each suffix strip (round-51 982 
     'https://api.deepseek.com/v1/chat/completions\u{FEFF}',
     'the BOM (U+FEFF) is not Rust whitespace: the fold must NOT trim it',
   );
+  // Round-10 (982 pin gap): the official-host cells above are masked from a
+  // RAW-KEY-loop revert — an official host returns through its fold arm
+  // (the predicates carry their own per-iteration trim), so reverting only
+  // normalizeBaseUrlKeyRaw's rustTrimEndText stayed green. A NON-official
+  // host returns the raw key itself: the wrapped paste must still fold, or
+  // the form key and the saved-record key split.
+  assert.equal(
+    normalizeBaseUrlKey('https://relay.example/v1/chat/completions /chat/completions'),
+    'https://relay.example/v1',
+    'the raw chain re-trims the whitespace exposed by each strip (non-official host: the raw key IS the returned key)',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('https://relay.example/v1/chat/completions\u{85}/chat/completions'),
+    'https://relay.example/v1',
+    'NEL is Rust whitespace on the non-official face too (the Rust trim set, not \\s)',
+  );
+});
+
+// Round-10 (982 P2-3): the bare official moonshot hosts dial the SAME
+// endpoint as their `/v1` spelling (the transport appends `/v1` to a
+// version-less base — foundation tui/client.rs +
+// app-server/chat_completions.rs), and the Rust canonical_url_key folds the
+// pair onto the `/v1` identity (the same bare≡/v1 family the K3.1 gate's
+// is_bare_https_authority arms pin). The booking key must fold the same
+// pair or a bare-host draft and its persisted `/v1` row book as two
+// identities for one wire.
+test('the bare moonshot hosts book the /v1 identity (round-10 982 P2-3)', () => {
+  assert.equal(
+    normalizeBaseUrlKey('https://api.moonshot.ai'),
+    normalizeBaseUrlKey('https://api.moonshot.ai/v1'),
+    'the bare international host and its /v1 spelling are one booking identity',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('https://api.moonshot.cn'),
+    'https://api.moonshot.cn/v1',
+    'the bare CN host folds onto its /v1 spelling too',
+  );
+  // Whitespace-edge / trailing-slash / ASCII-case variants fold like the
+  // Rust bare helper (trim the Rust set, ALL trailing slashes, authority
+  // ASCII-folded whole).
+  assert.equal(
+    normalizeBaseUrlKey('https://api.moonshot.ai/'),
+    'https://api.moonshot.ai/v1',
+    'trailing slashes are insignificant',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('HTTPS://API.MOONSHOT.CN///'),
+    'https://api.moonshot.cn/v1',
+    'scheme+authority fold ASCII case, all trailing slashes strip',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('  https://api.moonshot.ai  '),
+    'https://api.moonshot.ai/v1',
+    'padded edges trim with the Rust whitespace set',
+  );
+  // The JS-only composition cell: Rust probes the persistence-stripped
+  // probe, so a pasted completion URL lands on the /v1 identity too.
+  assert.equal(
+    normalizeBaseUrlKey('https://api.moonshot.ai/chat/completions'),
+    'https://api.moonshot.ai/v1',
+    'the pasted completion URL folds like its persisted base (the JS-only pre-strip)',
+  );
+  // Fail-closed like the Rust bare helper: an explicit default port is NOT
+  // the bare authority (no port strip in the comparison) — it keeps its
+  // raw-key line (the disclosed default-port-omission residual, JS parity),
+  // which is a DIFFERENT key from the bare//v1 identity.
+  assert.equal(
+    normalizeBaseUrlKey('https://api.moonshot.ai:443'),
+    'https://api.moonshot.ai',
+    ':443 must not fold onto the bare//v1 identity (fail-closed bare comparison; only the raw key omits the default port)',
+  );
+  assert.notEqual(
+    normalizeBaseUrlKey('https://api.moonshot.ai:443'),
+    normalizeBaseUrlKey('https://api.moonshot.ai/v1'),
+    'the :443 spelling books a distinct identity from the moonshot rows',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('https://api.moonshot.ai:8443'),
+    'https://api.moonshot.ai:8443',
+    'a non-default port keeps its own key',
+  );
+  // Other paths and HTTP downgrades stay fail-closed.
+  assert.equal(
+    normalizeBaseUrlKey('https://api.moonshot.ai/v2'),
+    'https://api.moonshot.ai/v2',
+    'a neighboring path is a distinct booking',
+  );
+  assert.equal(
+    normalizeBaseUrlKey('http://api.moonshot.ai'),
+    'http://api.moonshot.ai',
+    'the HTTP downgrade is not the bare HTTPS authority',
+  );
 });
 test('isOfficialDeepSeekBaseUrl mirrors the moved Rust predicate', () => {
   // Non-beta surface: origin + /v1 (the deepseek_official_surface union —
