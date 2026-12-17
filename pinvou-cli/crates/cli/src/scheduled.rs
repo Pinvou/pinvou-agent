@@ -2089,6 +2089,24 @@ fn resolve_model_pair(
                         .to_string(),
                 )
             })?;
+            resolve_model_pair_from_prefs(&prefs, subcommand, Some(raw))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Same resolution against an already-read snapshot (create pairs it with the
+/// unconditional degraded gate so the command reads settings once).
+fn resolve_model_pair_from_prefs(
+    prefs: &UserPrefs,
+    subcommand: &str,
+    model_id: Option<&str>,
+) -> Result<Option<(String, String)>, CliError> {
+    match model_id.map(str::trim) {
+        Some("") => Err(CliError::usage(format!(
+            "scheduled {subcommand} requires a non-empty --model-id"
+        ))),
+        Some(raw) => {
             let selected = prefs
                 .model_by_id(raw)
                 .ok_or_else(|| CliError::failed(format!("model not found: {raw}")))?;
@@ -2167,15 +2185,17 @@ fn create(
                 .to_string(),
         )
     })?;
-    // Same pair-resolution rule as `resolve_model_pair` (see there); create
-    // adds the active-model fallback for a missing --model-id.
-    let (model, validated_model_id) = match resolve_model_pair("create", model_id.as_deref())? {
-        Some((model, saved_model_id)) => (model, Some(saved_model_id)),
-        // No pin requested: the active model's wire name (the GUI's
-        // `current_automation_model`).
-        None => (default_automation_model(&prefs), None),
-    };
-    if kind == TaskKind::MemoryOrganize && !memory_feature::memory_enabled() {
+    // Same pair-resolution rule as `resolve_model_pair` (see there), against
+    // the gate snapshot above so the command reads settings once; create adds
+    // the active-model fallback for a missing --model-id.
+    let (model, validated_model_id) =
+        match resolve_model_pair_from_prefs(&prefs, "create", model_id.as_deref())? {
+            Some((model, saved_model_id)) => (model, Some(saved_model_id)),
+            // No pin requested: the active model's wire name (the GUI's
+            // `current_automation_model`).
+            None => (default_automation_model(&prefs), None),
+        };
+    if kind == TaskKind::MemoryOrganize && !prefs.memory_enabled {
         return Err(CliError::failed(
             "scheduled_memory_organize_disabled: memory organize tasks require memory to be \
 enabled in settings",
@@ -3081,7 +3101,18 @@ task; {RUN_HELP_HOST_REQUIREMENT} (run it from the Pinvou app)"
             ),
         }));
     }
-    if !memory_feature::memory_enabled() {
+    // Degraded-settings gate before the memory-enabled decision and before
+    // any run bookkeeping: `memory_enabled()` is read-only now, but this lane
+    // also feeds `organize_headless`, which must run against the same healthy
+    // snapshot rather than a second persisting load (or silently defaulted
+    // prefs) after a quarantine. A missing file is a legitimate first-run.
+    let prefs = UserPrefs::load_for_validation().ok_or_else(|| {
+        CliError::failed(
+            "settings read degraded: the existing settings file could not be read or parsed; refusing the scheduled memory organize run so it cannot run against silently defaulted preferences (fix or remove settings.json, then retry)"
+                .to_string(),
+        )
+    })?;
+    if !prefs.memory_enabled {
         return Err(CliError::failed(
             "scheduled_memory_organize_disabled: memory organize tasks require memory to be \
 enabled in settings",
@@ -3097,7 +3128,7 @@ enabled in settings",
     // records written by earlier builds.
     let run_id = uuid::Uuid::new_v4().to_string(); // same UUIDv4 shape as the foundation manager's ids
     let now = now_string();
-    let organize = organize_headless();
+    let organize = organize_headless(prefs);
     // The failed verdict derives once from the organize pass and drives both
     // the persisted record and the exit-code arm below.
     let failed: Option<&str> = organize.as_ref().err().map(String::as_str);
@@ -3209,10 +3240,10 @@ enabled in settings",
 /// (its single shared catch_unwind) and arrives here as an ordinary Err, so
 /// the exit-code contract holds without a call-site wrap — every host lane
 /// is covered at the source.
-fn organize_headless() -> Result<(), String> {
+fn organize_headless(prefs: UserPrefs) -> Result<(), String> {
     let result = pinvou3_lib::headless_bridge::run_windowless_host(|pool, _store| async move {
         let mut bridge = pool.bridge.clone();
-        bridge.prefs = UserPrefs::load();
+        bridge.prefs = prefs;
         bridge.session_model = None;
         // The work-closure bound (`WorkFuture: Future<Output =
         // anyhow::Result<T>>`) pins the error type by inference, exactly
@@ -4411,6 +4442,66 @@ mod tests {
         assert!(
             !settings.exists(),
             "the read-only probe must not persist defaults for a missing file"
+        );
+    }
+    /// Round-11 review: `scheduled run` of a memory-organize task must gate
+    /// the degraded store before the memory toggle or `organize_headless`
+    /// can reach a persisting `UserPrefs::load()`.
+    #[test]
+    fn corrupt_settings_refuse_scheduled_memory_organize_run_without_quarantine() {
+        use crate::support::ENV_LOCK;
+        use crate::support::test_support::TempHome;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("scheduled-run-corrupt");
+        let settings = home.join("settings.json");
+        let prompt = home.join("prompt.txt");
+        std::fs::write(&prompt, "organize memory").unwrap();
+        std::fs::write(&settings, r#"{"language":"zh-Hans","memory_enabled":true}"#).unwrap();
+        create(
+            "organize",
+            &prompt,
+            "FREQ=HOURLY;INTERVAL=1",
+            TaskKind::MemoryOrganize,
+            None,
+            true,
+            OutputMode::Human,
+        )
+        .expect("a healthy memory-enabled store creates the memory task");
+        let store = TaskStore::new().unwrap();
+        let defs = store.list_defs().unwrap();
+        let id = defs[0]
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .expect("created task id")
+            .to_string();
+
+        std::fs::write(&settings, "{ bad").unwrap();
+        let error = run(&id, OutputMode::Human)
+            .expect_err("a corrupt settings.json must refuse the scheduled run");
+        assert_eq!(error.exit_code(), crate::ExitCode::Failed, "{error}");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "the run must report the degraded diagnosis, not memory-disabled: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{ bad",
+            "the run gate must leave the corrupt file byte-identical"
+        );
+        assert!(
+            !std::fs::read_dir(&*home)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt-")),
+            "the run gate must not quarantine the file"
+        );
+        assert!(
+            store.list_runs(&id, None).unwrap().is_empty(),
+            "a degraded refusal must not persist a run record"
         );
     }
 }
