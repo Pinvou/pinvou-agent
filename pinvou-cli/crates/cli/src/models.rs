@@ -5536,6 +5536,33 @@ fn search_set<S: CredentialStore>(
                 let previous = store
                     .get_authoritative(&reference)
                     .map_err(|error| error.user_message())?;
+                // Verified-absence refusal (review P2, the same gate the
+                // `models edit` Replace arm and the desktop Replace arm
+                // apply): under an active file fallback an ambiguous keyring
+                // miss reads as "no previous credential", the overwrite would
+                // land in the fallback file, and after the keyring heals the
+                // old OS-keyring secret silently shadows the just-set key.
+                // Refuse BEFORE any keyring effect, leaving the saved
+                // configuration unchanged. Unlike `edit` — whose lane always
+                // replaces an existing record — `search set` is an upsert, so
+                // the rule fires only when the provider being replaced
+                // actually holds a stored credential reference: a first-time
+                // set on an unreachable keyring has no previous credential to
+                // verify and must keep succeeding.
+                let previous = if prefs
+                    .search
+                    .credentials
+                    .get(&provider)
+                    .is_some_and(|credential| credential.credential_ref.is_some())
+                {
+                    honest_reference_get(store, &reference, previous, || {
+                        "the previous credential could not be verified because the OS keyring is unreachable; \
+                         refusing to replace it — the saved configuration is left unchanged"
+                            .to_string()
+                    })?
+                } else {
+                    previous
+                };
                 // Normalized exactly like `models add` and the GUI
                 // (`platform/prefs` `apply_model_credential`). This call site
                 // used to pass `key` verbatim, so a `--api-key-env` secret with
@@ -13899,6 +13926,53 @@ mod tests {
             vec!["sk-m1".to_owned()],
             "no keyring write may happen after a failed capture: the old secret must survive \
              untouched"
+        );
+    }
+
+    /// The `models edit` verified-absence gate
+    /// (`edit_replace_refuses_when_the_keyring_miss_is_ambiguous`) mirrored
+    /// onto the `search set` Replace lane: with the OS keyring unreachable, a
+    /// capture MISS is not "no previous credential" — the file fallback
+    /// answers "absent" while the secret itself sits in the keyring this
+    /// process cannot reach, so the overwrite would strand the new key under
+    /// a reference whose true previous value the rollback cannot know, and
+    /// after the keyring heals the old secret silently shadows the just-set
+    /// key. Staged exactly like the edit pin: the seed configures the
+    /// provider against a healthy store, the refusing call runs against an
+    /// `unreachable_keyring()` double whose reads miss.
+    #[test]
+    fn search_set_replace_refuses_when_the_keyring_miss_is_ambiguous() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("search-replace-keyring-unreachable");
+        let _key = TempEnv::set("METASO_API_KEY", "sk-old");
+        let store = RecordingStore::new();
+        search_set_key(&store, Some("METASO_API_KEY"), false)
+            .expect("the seeding search set must succeed");
+        let _new = TempEnv::set("METASO_API_KEY", "sk-new");
+        let unreachable = RecordingStore::unreachable_keyring();
+
+        let result = search_set_key(&unreachable, Some("METASO_API_KEY"), false);
+
+        let error = result.expect_err("an ambiguous miss must refuse the replacement");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(error.to_string().contains("OS keyring is unreachable"));
+        assert!(
+            unreachable
+                .operations()
+                .iter()
+                .all(|op| !op.starts_with("set:")),
+            "the refusal must precede the keyring overwrite: {:?}",
+            unreachable.operations()
+        );
+        assert_eq!(
+            UserPrefs::load()
+                .search
+                .credentials
+                .get(&SearchProvider::Metaso)
+                .expect("the provider entry survives")
+                .credential_state,
+            CredentialState::Configured,
+            "the working credential posture is untouched"
         );
     }
 
