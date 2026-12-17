@@ -2614,8 +2614,12 @@ pub(crate) fn quarantine_corrupt_file_bytes(path: &Path, bytes: &[u8]) -> io::Re
 /// quarantining, so the copy inherits that mode — a caller on a path where
 /// the repair did NOT or could not run must use
 /// [`quarantine_secret_file`] instead (the copy would inherit the loose
-/// mode); on Windows the repair is a documented no-op and the copy carries
-/// the source's ACL (same exposure as the source file, no widening).
+/// mode); on Windows the repair is a documented no-op and `fs::copy`
+/// (CopyFileExW) does NOT carry the source's security descriptor — the new
+/// file inherits the quarantine directory's default ACL. Same-directory
+/// quarantine makes the inherited ACEs equal to the source's in the
+/// common inherited-DACL case, but a source carrying an explicit
+/// restrictive DACL is not carried to the copy.
 pub(crate) fn quarantine_corrupt_file_copy(path: &Path) -> io::Result<PathBuf> {
     let quarantine = quarantine_destination(path);
     std::fs::copy(path, &quarantine)?;
@@ -2628,31 +2632,45 @@ pub(crate) fn quarantine_corrupt_file_copy(path: &Path) -> io::Result<PathBuf> {
 /// mode bits, so the evidence copy would stay world-readable at its new
 /// name. Here the app owns the copy it creates: create the copy 0600 at
 /// creation time (no copy-then-chmod exposure window), stream-copy the
-/// content (no unbounded in-memory read), then unlink the loose original —
-/// but ONLY after re-verifying that the source still holds exactly the
-/// bytes the copy captured (round-11 finding 3: an external writer
-/// replacing the file between the copy and the unlink would otherwise have
-/// its fresh bytes destroyed by name). On divergence the fresh source is
+/// content (no unbounded in-memory read) and make the evidence durable
+/// before any destructive step (the copy is synced before success, and on
+/// unix the quarantine directory is fsynced too, so a power loss after the
+/// source unlink cannot leave neither the source nor a recoverable
+/// evidence entry), then unlink the loose original — but ONLY after
+/// re-verifying that the source still holds exactly the bytes the copy
+/// captured (round-11 finding 3: an external writer replacing the file
+/// between the copy and the unlink would otherwise have its fresh bytes
+/// destroyed by name; round-10 closes the shrink direction — a source
+/// truncated between the length gate and the comparison no longer
+/// verifies a prefix). On divergence the fresh source is
 /// left live and the copied bytes stay at the quarantine name as evidence;
 /// the divergence is logged loudly and the caller's Ok still names the
 /// quarantine copy ("the original content is preserved there" stays true).
 ///
 /// Fallbacks keep [`quarantine_corrupt_file`]'s rename semantics with a
 /// best-effort 0600 tightening: non-regular targets (the EISDIR fixture
-/// plants a directory at the path), unreadable sources, copy failures, and
-/// a `create_new` collision all route there. The tightening is best-effort
+/// plants a directory at the path), unreadable sources, copy failures, a
+/// `create_new` collision (unix), and an occupied destination (Windows:
+/// `fs::copy` overwrites, so a name this call did not create must be
+/// refused) all route there. The tightening is best-effort
 /// by necessity — a foreign-owned source cannot be chmod'd by this process
 /// before or after the rename, so such evidence keeps its source mode under
 /// the quarantine name (never a widened exposure; the failure is logged).
-/// On Windows the copy/rename legs carry the source's ACL (same exposure as
-/// the source file, no widening) and no mode tightening exists to apply.
+/// On Windows no mode tightening exists to apply, and the ACL behavior is
+/// leg-shaped: the copy leg (`fs::copy`, CopyFileExW) creates a fresh
+/// descriptor that inherits the quarantine directory's default ACL
+/// (same-directory quarantine makes the inherited ACEs equal in the common
+/// inherited-DACL case, but an explicit restrictive DACL on the source is
+/// NOT carried), while the rename leg (MoveFile) keeps the source's
+/// descriptor (same exposure as the source file, no widening).
 ///
 /// A symlink pointing at a regular file follows the target for the copy and
 /// removes the symlink itself: the target's bytes are preserved in the
 /// owner-only quarantine copy and the target is left untouched (no chmod of
 /// the link target).
 ///
-/// If the copy lands, verification passes, but the unlink fails, the
+/// If the copy lands, verification passes, but the removal is refused (the
+/// unlink fails, or on unix the pre-unlink directory fsync fails), the
 /// returned error makes the caller log that the loose file stays in place
 /// (the 0600 copy still exists as evidence).
 pub(crate) fn quarantine_secret_file(path: &Path) -> io::Result<PathBuf> {
@@ -2672,8 +2690,13 @@ fn quarantine_secret_file_at(path: &Path, quarantine: &Path) -> io::Result<PathB
     // 在 copy+chmod 窗口内全局可读;且收紧失败被静默吞掉,恰在本 helper
     // 存在的修复失败路径上自相矛盾(文档声称该 chmod 必然成功)。副本
     // 创建即 0600,后续 chmod 只是显式兜底,失败时大声记录。Windows 腿
-    // 保留 `fs::copy`:副本继承源 ACL(与源文件同暴露,无扩大),默认
-    // ACL 反而取决于目录模板,不在本次收紧范围。
+    // 保留 `fs::copy`,但 round-10 起补齐两条不变量:目的地已被占用时直接
+    // 拒绝拷贝(`fs::copy` 无 FAIL_IF_EXISTS 会覆盖,绝不能毁掉本调用未
+    // 创建的证据)并落到 rename 兜底的新名字;拷贝落盘后 sync_all 再报成
+    // 功,源 unlink 永不跑在证据持久化之前。ACL 语义更正:`fs::copy`
+    // (CopyFileExW)不携带源安全描述符,副本继承隔离目录的默认 ACL——
+    // 同目录隔离下常见继承 DACL 等价;源显式 DACL 不随拷贝(rename 腿
+    // MoveFile 则保留源描述符)。
     let copy_landed = if !is_regular {
         false
     } else {
@@ -2718,7 +2741,30 @@ fn quarantine_secret_file_at(path: &Path, quarantine: &Path) -> io::Result<PathB
         }
         #[cfg(not(unix))]
         {
-            std::fs::copy(path, quarantine).is_ok()
+            // Windows legs of the same two invariants: `fs::copy` neither
+            // refuses an existing target (CopyFileExW overwrites it) nor
+            // flushes. An occupied quarantine name holds evidence this
+            // call did not create, so the copy is refused and the call
+            // falls through to the rename fallback (a fresh nanosecond
+            // name); a landed copy is synced before success so the
+            // caller's guarded source unlink can never outrun the
+            // evidence reaching disk. Either failure reports "copy did
+            // not land" and routes to the rename fallback.
+            let copy_landed_windows = || -> std::io::Result<()> {
+                if quarantine.exists() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "quarantine destination already occupied",
+                    ));
+                }
+                std::fs::copy(path, quarantine)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(quarantine)?
+                    .sync_all()?;
+                Ok(())
+            };
+            copy_landed_windows().is_ok()
         }
     };
     if copy_landed {
@@ -2817,12 +2863,27 @@ fn chunk_streams_match(
 /// `quarantine` (round-11 finding 3). `Ok(false)` leaves the source
 /// untouched in place (fresh external bytes or an unverifiable state stay
 /// live) while the quarantine copy keeps the captured evidence;
-/// `Err(_)` means verification PASSED but the unlink itself failed — the
-/// pre-existing shape the caller already logs as "the loose file stays in
-/// place, saving stays blocked".
+/// `Err(_)` means verification PASSED but the removal was refused (the
+/// unlink itself failed, or on unix the pre-unlink directory fsync
+/// failed) — the pre-existing shape the caller already logs as "the loose
+/// file stays in place, saving stays blocked".
 fn unlink_source_when_the_copy_still_matches(path: &Path, quarantine: &Path) -> io::Result<bool> {
     if !copy_still_matches_source(path, quarantine) {
         return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        // Evidence durability: the copy's bytes are synced, but its
+        // directory entry is not durable until the quarantine directory
+        // itself is fsynced — and that must happen BEFORE the source
+        // unlink, or a power loss after the unlink can leave neither the
+        // source nor a recoverable evidence entry (the same fsync-before-
+        // destructive-step staging `atomic_write` applies to its parent
+        // dir). The error propagates like the copy sync's: the unlink is
+        // skipped, the loose source stays live, and the caller sees the
+        // same "verification passed, removal refused" shape.
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
     }
     std::fs::remove_file(path)?;
     Ok(true)
@@ -3785,7 +3846,8 @@ pub(crate) mod tests {
         // Round-11 复审 minor(源码契约钉):副本必须以 0600 create_new 直接
         // 创建——终态 0600 断言看不见 `fs::copy` 先按 0644 落盘再收紧的
         // copy+chmod 窗口;回退成 copy-then-chmod 时本钉变红。unix 专属
-        // 窗口语义,Windows 腿保留 fs::copy(ACL 继承,见函数文档)。
+        // 窗口语义,Windows 腿保留 fs::copy(目录 ACL 继承与占用拒绝,
+        // 见函数文档)。
         #[cfg(unix)]
         {
             let source = include_str!("filesystem.rs");
@@ -4029,6 +4091,86 @@ pub(crate) mod tests {
             normalized.matches("quarantine_corrupt_file(path)").count(),
             1,
             "only the tightened rename wrapper may call the bare rename quarantine: {normalized}"
+        );
+    }
+
+    /// Round-10 finding: the quarantine's durability claims — the unix
+    /// copy is synced before success, the quarantine directory is fsynced
+    /// between verification and the source unlink, and the Windows copy is
+    /// synced too — have no behavioral witness on this host (power-loss
+    /// ordering is not injectable, and the cfg(not(unix)) leg never
+    /// compiles here): deleting the sync lines used to execute GREEN
+    /// across the suite. Like the wiring pin above, the calls are pinned
+    /// on the compressed production source; deleting or reordering any of
+    /// them turns the needle red.
+    #[test]
+    fn quarantine_durability_syncs_stay_wired() {
+        // 只扫生产区(tests module 之前)——include_str 全文含本测试自身的
+        // needle 字面量,删生产调用点也恒绿(prefs 同型钉抓出的自反引坑)。
+        let source = include_str!("filesystem.rs");
+        let prod_end = source.find("mod tests {").expect("tests module present");
+        let region = &source[..prod_end];
+        // 隔离功能区:quarantine_secret_file 到下一个 pub(crate) fn,覆盖
+        // copy 腿、verify、unlink 与 rename 兜底;atomic_write 的目录
+        // fsync 在区外,不会误配。
+        let start = region
+            .find("pub(crate) fn quarantine_secret_file(")
+            .expect("quarantine_secret_file must exist");
+        let body = &region[start..];
+        let body = &body[..body
+            .find("\npub(crate) fn ")
+            .expect("quarantine region must be terminated by the next pub(crate) fn")];
+        let normalized = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        // (a) unix copy 腿:副本必须在报成功前 sync_all——删掉这一行,源
+        // unlink 后掉电会在隔离名下留下短/空证据文件。
+        assert!(
+            normalized.contains("destination.sync_all()"),
+            "the unix evidence copy must sync_all before the caller's \
+             source unlink: {normalized}"
+        );
+        // (b) verify 与 unlink 之间必须夹一次目录 fsync,且先于 unlink:
+        // 只有「源已删、目录项未持久」的顺序会在掉电时两头皆失。
+        let unlink_at = normalized
+            .find("fn unlink_source_when_the_copy_still_matches(path")
+            .expect("the guarded unlink helper must stay in the quarantine region");
+        let helper = &normalized[unlink_at..];
+        let fsync_at = helper.find("sync_all").expect(
+            "the quarantine directory must be fsynced before the source \
+             unlink: a power loss after the unlink would otherwise leave \
+             neither the source nor a recoverable evidence entry",
+        );
+        let unlink_call_at = helper
+            .find("remove_file(path)")
+            .expect("the guarded unlink must still remove the verified source");
+        assert!(
+            fsync_at < unlink_call_at,
+            "the directory fsync must run BEFORE the source unlink"
+        );
+        // (c) Windows 腿:fs::copy 不 flush,副本落盘后必须 sync;且已有
+        // 目的地必须先拒绝(fs::copy 会覆盖,毁掉本调用未创建的证据)。
+        let windows_at = normalized
+            .find("#[cfg(not(unix))]")
+            .expect("the Windows copy leg must stay in the quarantine region");
+        let windows = &normalized[windows_at..];
+        let windows = &windows[..windows
+            .find("if copy_landed")
+            .expect("the copy leg result must still gate the fallback")];
+        let exists_at = windows.find("quarantine.exists()").expect(
+            "the Windows copy must refuse an occupied destination: \
+             fs::copy overwrites it and would destroy evidence this \
+             call did not create",
+        );
+        let windows_copy_at = windows
+            .find("std::fs::copy(path, quarantine)")
+            .expect("the Windows leg must still copy the source bytes");
+        let windows_sync_at = windows.find("sync_all").expect(
+            "the Windows evidence copy must be synced before the call \
+             reports success, or the source unlink can outrun the \
+             evidence reaching disk",
+        );
+        assert!(
+            exists_at < windows_copy_at && windows_copy_at < windows_sync_at,
+            "the Windows leg order must be: refuse occupied, copy, sync"
         );
     }
 
