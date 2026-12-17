@@ -1081,8 +1081,8 @@ assert.equal(
 // fold must loop to the suffix-free form, same as the Rust arm.
 assert.match(
   fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
-  /const COMPLETIONS_SUFFIX = '\/chat\/completions';[\s\S]{0,120}while \(text\.slice\(-COMPLETIONS_SUFFIX\.length\)\.toLowerCase\(\) === COMPLETIONS_SUFFIX\) \{\s*text = text\.slice\(0, -COMPLETIONS_SUFFIX\.length\);[\s\S]{0,400}?while \(text\.endsWith\('\/'\)\) text = text\.slice\(0, -1\);\s*\}/,
-  'normalizeBaseUrlKey must fold the /chat/completions suffix IDEMPOTENTLY like the Rust persistence arm (strip_chat_completions_suffix loops to the suffix-free form — a single strip judged an intermediate url on a triple-suffix edit, r9 review P2)',
+  /const COMPLETIONS_SUFFIX = '\/chat\/completions';[\s\S]{0,120}while \(asciiLowercaseText\(text\.slice\(-COMPLETIONS_SUFFIX\.length\)\) === COMPLETIONS_SUFFIX\) \{\s*text = text\.slice\(0, -COMPLETIONS_SUFFIX\.length\);[\s\S]{0,520}?while \(tailEnd > 0 && text\.charAt\(tailEnd - 1\) === '\/'\) tailEnd -= 1;\s*text = text\.slice\(0, tailEnd\);\s*\}/,
+  'normalizeBaseUrlKey must fold the /chat/completions suffix IDEMPOTENTLY like the Rust persistence arm (strip_chat_completions_suffix loops to the suffix-free form — a single strip judged an intermediate url on a triple-suffix edit, r9 review P2), ASCII-only like the Rust probe and with a linear tail-slash scan',
 );
 // The minimax-origin swap must sit AFTER the suffix arm and BEFORE the
 // return: asserted as ordered standalone shapes instead of one
@@ -1097,8 +1097,8 @@ assert.match(
 // BEFORE the return: positioned by index, immune to comment size.
 {
   const pickerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
-  const suffixArm = pickerSource.indexOf("while (text.slice(-COMPLETIONS_SUFFIX.length).toLowerCase() === COMPLETIONS_SUFFIX) {");
-  const reStrip = pickerSource.indexOf("while (text.endsWith('/')) text = text.slice(0, -1);", suffixArm);
+  const suffixArm = pickerSource.indexOf("while (asciiLowercaseText(text.slice(-COMPLETIONS_SUFFIX.length)) === COMPLETIONS_SUFFIX) {");
+  const reStrip = pickerSource.indexOf("while (tailEnd > 0 && text.charAt(tailEnd - 1) === '/') tailEnd -= 1;", suffixArm);
   const minimax = pickerSource.indexOf("const minimaxLegacyOrigin = 'https://api.minimax.chat';");
   const ret = pickerSource.indexOf('return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;');
   assert.ok(
