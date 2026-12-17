@@ -1317,6 +1317,59 @@ try {
   assert.equal(new Set(handledEvents).size, handledEvents.length,
     'applyNativeChatEvent must not carry a duplicate chat:* branch');
 
+// ── Post-1.0.4 recovery notice hydration/live surfaces ─────────────────────
+{
+  const foregroundWaiting = { operation_id: 'fg-wait-1', state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 1900000000000 };
+  const liveLane = createNativeLane();
+  appendLocalUserMessage(liveLane, 'foreground turn');
+  applyNativeChatEvent(liveLane, 'chat:transient_error', { model_recovery: foregroundWaiting }, { language: 'en' });
+  hydrateNativeLane(liveLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'foreground turn' }] }] }, []);
+  const preserved = liveLane.items.filter(item => item.modelRecovery && item.modelRecovery.operation_id === 'fg-wait-1');
+  assert.equal(preserved.length, 1, 'foreground waiting notice must survive hydration');
+  assert.equal(preserved[0].modelRecovery.state, 'waiting');
+
+  const timedLane = createNativeLane();
+  hydrateNativeLane(timedLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'persisted' }] }] }, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundWaiting },
+  ], { language: 'en' });
+  assert.equal(timedLane.items.filter(item => item.modelRecovery?.operation_id === 'fg-wait-1').length, 1, 'persisted waiting row reloads on reopen');
+  hydrateNativeLane(timedLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'persisted' }] }] }, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundWaiting },
+  ], { language: 'en' });
+  assert.equal(timedLane.items.filter(item => item.modelRecovery?.operation_id === 'fg-wait-1').length, 1, 'repeated hydration must not duplicate a persisted wait');
+
+  const closedLane = createNativeLane();
+  hydrateNativeLane(closedLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'closed' }] }] }, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundWaiting },
+    { turn_id: 'turn-1', event: 'assistant_done', timestamp: 1002, status: 'Completed', error: null },
+  ], { language: 'en' });
+  assert.equal(closedLane.items.some(item => item.modelRecovery?.operation_id === 'fg-wait-1'), false, 'a closed turn must not resurrect its waiting row');
+
+  // Interrupted recovery terminal must project one error surface (the
+  // timeline error card), not the recovery notice plus a generic error card.
+  const helperSandbox2 = { window: {}, Date };
+  runInNewContext(
+    readFileSync(path.join(root, 'src', 'shared', 'model-service-errors.js'), 'utf8'),
+    helperSandbox2,
+    { filename: 'model-service-errors.js' },
+  );
+  globalThis.PinvouModelServiceErrors = helperSandbox2.window.PinvouModelServiceErrors;
+  const interruptedLane = createNativeLane();
+  appendLocalUserMessage(interruptedLane, 'rate limited turn');
+  const interruptedReceipt = { operation_id: 'fg-int-1', state: 'interrupted', attempt: 3, max_attempts: 20, next_retry_at_ms: 1900000000000 };
+  applyNativeChatEvent(interruptedLane, 'chat:transient_error', { error: 'Rate limit exceeded: fixture', model_recovery: interruptedReceipt }, { language: 'en' });
+  applyNativeChatEvent(interruptedLane, 'chat:done', { status: 'Interrupted', error: 'Rate limit exceeded: fixture' }, { language: 'en' });
+  const interruptedProjection = projectNativeLane(interruptedLane, 'interrupted-session', { language: 'en' });
+  const interruptedTurn = interruptedProjection.turns.find(turn => turn.userError && turn.userError.recoveryOperationId === 'fg-int-1');
+  assert.ok(interruptedTurn, 'projected turn must adopt the interrupted recovery operation id');
+  assert.ok(interruptedTurn.userError.message.includes('3/20'), interruptedTurn.userError.message);
+  const visibleInterruptedNotices = interruptedTurn.presentation.filter(item => item.legacyItem && item.legacyItem.modelRecovery);
+  assert.equal(visibleInterruptedNotices.length, 0, 'the recovery notice must not duplicate the timeline error card');
+}
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });
