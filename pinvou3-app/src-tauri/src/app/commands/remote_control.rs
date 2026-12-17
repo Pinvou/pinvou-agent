@@ -1493,6 +1493,12 @@ fn project_acp_status_for_web(
     status.install_command = None;
     status.install_latest_line = None;
     status.install_finished = None;
+    // `keyring_cleanup_warning.details` carries backend error chains that can
+    // embed host paths; the web projection keeps the structured count and
+    // drops the details alongside `error`.
+    if let Some(warning) = status.keyring_cleanup_warning.as_mut() {
+        warning.details.clear();
+    }
     status
 }
 

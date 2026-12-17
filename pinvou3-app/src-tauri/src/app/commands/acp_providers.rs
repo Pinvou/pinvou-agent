@@ -6,8 +6,8 @@
 use tauri::State;
 
 use crate::features::codex_acp::{
-    AcpPool, AcpProvidersView, CodexAcpSessionInfo, CodexAcpStatus, ImportResult, ProviderRecord,
-    ProviderWireApi,
+    AcpPool, AcpProvidersView, CodexAcpSessionInfo, CodexAcpStatus, DeletedAcpProvider,
+    ImportResult, ProviderRecord, ProviderWireApi,
 };
 
 fn parse_wire_api(value: &str) -> Result<ProviderWireApi, String> {
@@ -82,7 +82,7 @@ pub async fn delete_acp_provider(
     agent: String,
     provider_id: String,
     acp_pool: State<'_, AcpPool>,
-) -> Result<CodexAcpStatus, String> {
+) -> Result<DeletedAcpProvider, String> {
     acp_pool
         .delete_acp_provider(&agent, &provider_id)
         .await

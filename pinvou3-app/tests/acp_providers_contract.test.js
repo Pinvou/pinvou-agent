@@ -1037,4 +1037,56 @@ assert.match(
   '上下文窗口字段必须仅对 codex/kimi 展示（claude 用 [1m] 变体）'
 );
 
+// Keyring-residue warnings must stay in the tri-lingual dictionary and the GUI
+// must render the structured uninstall warning + localized provider toast.
+const i18nByLocale = ['zh', 'en', 'ja'].map((l) => [
+  l,
+  fs.readFileSync(path.join(ROOT, 'src', 'shared', 'i18n', `${l}.js`), 'utf8'),
+]);
+for (const key of ['providerKeyringWarning', 'keyringCleanupWarning']) {
+  for (const [locale, source] of i18nByLocale) {
+    assert.ok(
+      source.includes(`${key}:`),
+      `${key} must exist in the ${locale} i18n dictionary`
+    );
+  }
+}
+assert.ok(
+  PROVIDERS_SECTION.includes('keyring_cleanup_warning'),
+  'ProvidersSection must consume the structured keyring_cleanup_warning status field'
+);
+assert.match(
+  PROVIDERS_SECTION,
+  /if\s*\(\s*result\?\.keyringWarning\s*\)\s*\{[\s\S]{0,300}notify\(warning,\s*'warn'\)/,
+  'provider removal keyringWarning must render as a warning-styled toast'
+);
+assert.match(
+  PROVIDERS_SECTION,
+  /data-testid="acp-providers-keyring-warning"[\s\S]{0,200}bg-\[#FFFBEB\]/,
+  'the structured cleanup warning must render in its own amber warning banner'
+);
+assert.match(
+  PROVIDERS_SECTION,
+  /acp-providers-notice[\s\S]{0,400}noticeKind === 'warn'|noticeKind === 'warn'[\s\S]{0,400}acp-providers-notice/,
+  'warning notices must use the warning style branch'
+);
+assert.ok(
+  PROVIDERS_SECTION.includes('(displayedError || statusCleanupWarning || notice) &&'),
+  'the sticky notice container must render when only the cleanup warning is present'
+);
+assert.match(
+  PROVIDERS_SECTION,
+  /data-testid="acp-providers-keyring-warning"[\s\S]{0,120}role="status"/,
+  'the cleanup warning must expose status semantics'
+);
+const cleanupWarningBuildPaths = (
+  MOD.match(
+    /keyring_cleanup_warning:\s*self\s*\.keyring_cleanup_warnings\s*\.read\(\)\s*\.get\(&backend\)\s*\.cloned\(\)/g
+  ) || []
+).length;
+assert.ok(
+  cleanupWarningBuildPaths >= 2,
+  `both CodexAcpStatus build paths must populate keyring_cleanup_warning (found ${cleanupWarningBuildPaths})`
+);
+
 console.log('acp_providers_contract: OK (all invariants hold)');

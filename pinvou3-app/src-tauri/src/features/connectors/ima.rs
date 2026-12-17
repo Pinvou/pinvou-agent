@@ -15,6 +15,9 @@ use crate::features::marketplace::skill_marketplace::SkillMarketplaceManager;
 use crate::platform::credential_store::{
     CredentialReference, CredentialStore, SystemCredentialStore, redact_secret,
 };
+use crate::platform::prefs::{
+    CredentialRestore, CredentialRestoreFailure, restore_credential_after_failed_commit,
+};
 
 const CLIENT_ID_SECRET: &str = "client_id";
 const API_KEY_SECRET: &str = "api_key";
@@ -353,16 +356,32 @@ fn ima_connect_sync_with_store<S: CredentialStore>(
     // never needs the lock.
     crate::features::marketplace::scope::sync_deny_all_scopes_after_install(IMA_SKILL_ID)?;
 
-    let previous_client_id = store.get(&client_id_ref()).map_err(|e| e.user_message())?;
-    let previous_api_key = store.get(&api_key_ref()).map_err(|e| e.user_message())?;
+    // The rollback below restores what was committed BEFORE this connect, so
+    // both captures read the BACKEND (`get_authoritative`), never the plain
+    // `get`: the process VALUE_CACHE can still hold a value a peer has since
+    // replaced, and restoring that stale capture would silently revert a
+    // committed rotation.
+    let previous_client_id = store
+        .get_authoritative(&client_id_ref())
+        .map_err(|e| e.user_message())?;
+    let previous_api_key = store
+        .get_authoritative(&api_key_ref())
+        .map_err(|e| e.user_message())?;
 
+    // Whether each of this connect's own writes actually landed: a reference
+    // this call never committed to holds nothing of ours, so the rollback
+    // must leave whatever is there alone.
+    let mut wrote_client_id = false;
+    let mut wrote_api_key = false;
     let result = (|| -> Result<(), String> {
         store
             .set(&client_id_ref(), client_id.trim())
             .map_err(|e| e.user_message())?;
+        wrote_client_id = true;
         store
             .set(&api_key_ref(), api_key.trim())
             .map_err(|e| e.user_message())?;
+        wrote_api_key = true;
         SkillMarketplaceManager::new().install(IMA_SKILL_ID)?;
         Ok(())
     })();
@@ -378,15 +397,38 @@ fn ima_connect_sync_with_store<S: CredentialStore>(
         // the previous directory may be partially removed) — the
         // old skill dir may then be damaged on disk. That is the skill
         // installer's disclosed semantics, not a rollback defect.
-        // A rollback failure must not replace the
-        // primary error (which carries the consent-guidance copy and the
-        // frontend marker) nor skip the second rollback — log each rollback
-        // failure and continue, letting the primary err win.
-        if let Err(e) = rollback_secret(store, &client_id_ref(), previous_client_id) {
+        // A rollback failure must not replace the primary error (which carries
+        // the consent-guidance copy and the frontend marker) nor skip the
+        // second rollback — attempt both, log each failure, and append the
+        // rollback failure(s) to the primary error the way the CLI mirror
+        // does, so the operator is actually told the credential may be left
+        // partially rolled back.
+        let mut rollback_failures = Vec::new();
+        if let Err(e) = rollback_secret(
+            store,
+            &client_id_ref(),
+            previous_client_id,
+            wrote_client_id,
+            client_id.trim(),
+        ) {
             log::warn!("[ima] rolling back the client id secret failed: {e}");
+            rollback_failures.push(e);
         }
-        if let Err(e) = rollback_secret(store, &api_key_ref(), previous_api_key) {
+        if let Err(e) = rollback_secret(
+            store,
+            &api_key_ref(),
+            previous_api_key,
+            wrote_api_key,
+            api_key.trim(),
+        ) {
             log::warn!("[ima] rolling back the API key secret failed: {e}");
+            rollback_failures.push(e);
+        }
+        if !rollback_failures.is_empty() {
+            return Err(format!(
+                "{err}；凭据回滚也失败：{}",
+                rollback_failures.join("; ")
+            ));
         }
         return Err(err);
     }
@@ -394,15 +436,47 @@ fn ima_connect_sync_with_store<S: CredentialStore>(
     Ok(json!({ "ok": true, "connected": true }))
 }
 
+/// Rolls one secret back to what this connect found before it wrote.
+///
+/// Peer guard: the decision reads the BACKEND (`get_authoritative`), never
+/// the plain `get` — this connect's own `set` populated the process cache,
+/// so a cached read always answers `written`, the guard could never fire,
+/// and the restore would silently clobber a peer process's committed secret.
+/// A read error aborts the restore: an unverifiable reference is never
+/// overwritten. `wrote` is false when this connect's own `set` never
+/// landed — nothing of ours is in the slot, so a value present now belongs
+/// to someone else and is left alone.
+///
+/// Residuals (shared with the CLI mirror): the snapshot→own-write window is
+/// NOT covered by this guard (a peer connect completing between our
+/// snapshot and our write is overwritten by our write, and a later rollback
+/// restores our older snapshot because the guard sees only our value), and
+/// the guard is value-blind to a peer writing the byte-identical value.
+/// The guard-read→restore-write sub-window is also unclosed on both
+/// surfaces because neither connect holds the settings flock across the
+/// connect.
 fn rollback_secret<S: CredentialStore>(
     store: &S,
     reference: &CredentialReference,
     previous: Option<String>,
+    wrote: bool,
+    written: &str,
 ) -> Result<(), String> {
-    match previous {
-        Some(value) => store.set(reference, &value).map_err(|e| e.user_message()),
-        None => store.delete(reference).map_err(|e| e.user_message()),
+    if !wrote {
+        return Ok(());
     }
+    let restore = CredentialRestore::for_write(reference.clone(), previous, written.to_string());
+    restore_credential_after_failed_commit(store, &restore).map_err(|failure| match failure {
+        CredentialRestoreFailure::PeerCheck(message) => format!(
+            "verifying the failed save's credential also failed ({message}); the rollback was skipped and the keyring may still hold the failed save's secret"
+        ),
+        CredentialRestoreFailure::Restore(message) => {
+            format!("restoring the previous credential failed: {message}")
+        }
+        CredentialRestoreFailure::Delete(message) => {
+            format!("removing the failed save's credential failed: {message}")
+        }
+    })
 }
 
 pub async fn ima_logout() -> Result<Value, String> {
@@ -469,7 +543,7 @@ fn redact_known_credentials(mut text: String, client_id: &str, api_key: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::credential_store::MemoryCredentialStore;
+    use crate::platform::credential_store::{MemoryCredentialStore, RecordingCredentialStore};
 
     #[test]
     fn ima_response_cap_stays_at_16mib() {
@@ -627,10 +701,132 @@ mod tests {
         let store = MemoryCredentialStore::default();
         let reference = client_id_ref();
         store.set(&reference, "old").unwrap();
-        rollback_secret(&store, &reference, Some("prev".into())).unwrap();
+        // `wrote` + `written`: this call committed "old" and no peer moved
+        // the reference since, so the guard must let the restore through.
+        rollback_secret(&store, &reference, Some("prev".into()), true, "old").unwrap();
         assert_eq!(store.get(&reference).unwrap().as_deref(), Some("prev"));
-        rollback_secret(&store, &reference, None).unwrap();
+        rollback_secret(&store, &reference, None, true, "prev").unwrap();
         assert_eq!(store.get(&reference).unwrap(), None);
+    }
+
+    /// The rollback's peer guard must read the BACKEND
+    /// (`get_authoritative`), never the plain `get`: this connect's own
+    /// `set` populated the process cache, so a cached read always answers
+    /// the value this call wrote, the guard could never fire, and the
+    /// restore would silently clobber a peer process's committed secret.
+    /// `RecordingCredentialStore` models the cache/backend split and arms the
+    /// peer commit right after this call's own write — the window no
+    /// externally-timed call can hit.
+    #[test]
+    fn rollback_leaves_a_peer_committed_secret_alone() {
+        let store = RecordingCredentialStore::new();
+        let reference = client_id_ref();
+        let label = format!("{}:{}", reference.service, reference.account);
+        store.seed(&label, "client-v1");
+        store.arm_peer_commit_after_set(&label, "client-peer");
+        // This call writes its own value; the peer commits right after it.
+        store.set(&reference, "client-v2").unwrap();
+
+        rollback_secret(
+            &store,
+            &reference,
+            Some("client-v1".into()),
+            true,
+            "client-v2",
+        )
+        .unwrap();
+
+        assert!(
+            !store.ops().contains(&format!("set:{label}=client-v1")),
+            "the peer guard must skip the stale restore: {:?}",
+            store.ops()
+        );
+        assert_eq!(
+            store.get_authoritative(&reference).unwrap().as_deref(),
+            Some("client-peer"),
+            "the peer's committed secret must survive the rollback"
+        );
+    }
+
+    /// The Absent arm (nothing was stored before this connect) must not
+    /// delete a peer's committed secret either.
+    #[test]
+    fn rollback_absent_arm_leaves_a_peer_committed_secret_alone() {
+        let store = RecordingCredentialStore::new();
+        let reference = api_key_ref();
+        let label = format!("{}:{}", reference.service, reference.account);
+        store.arm_peer_commit_after_set(&label, "key-peer");
+        store.set(&reference, "key-v2").unwrap();
+
+        rollback_secret(&store, &reference, None, true, "key-v2").unwrap();
+
+        assert!(
+            !store.ops().iter().any(|op| op.starts_with("delete:")),
+            "the Absent arm's guard must skip the delete once a peer has committed: {:?}",
+            store.ops()
+        );
+        assert_eq!(
+            store.get_authoritative(&reference).unwrap().as_deref(),
+            Some("key-peer"),
+            "the peer's committed secret must survive the rollback"
+        );
+    }
+
+    /// An unverifiable reference is never overwritten: a guard read failure
+    /// aborts the restore instead of falling through to a blind write.
+    #[test]
+    fn rollback_read_failure_never_overwrites() {
+        let store = RecordingCredentialStore::new();
+        let reference = client_id_ref();
+        let label = format!("{}:{}", reference.service, reference.account);
+        store.seed(&label, "client-v2");
+        store.fail_get();
+
+        let error = rollback_secret(
+            &store,
+            &reference,
+            Some("client-v1".into()),
+            true,
+            "client-v2",
+        )
+        .unwrap_err();
+        assert!(!error.is_empty(), "the read failure must be reported");
+        assert!(
+            !store
+                .ops()
+                .iter()
+                .any(|op| op.starts_with("set:") || op.starts_with("delete:")),
+            "an unverifiable reference must not be written: {:?}",
+            store.ops()
+        );
+    }
+
+    /// A write of this connect that never landed leaves nothing of ours in
+    /// the slot, so the rollback must not touch whatever is there now.
+    /// The seed deliberately EQUALS `written`: only the `wrote` flag can
+    /// then prevent the delete — any other seed lets the value-mismatch
+    /// guard absorb the case and this pin could never fail (review r2).
+    #[test]
+    fn rollback_skips_a_reference_this_call_never_wrote() {
+        let store = RecordingCredentialStore::new();
+        let reference = api_key_ref();
+        let label = format!("{}:{}", reference.service, reference.account);
+        store.seed(&label, "key-v2");
+
+        rollback_secret(&store, &reference, None, false, "key-v2").unwrap();
+
+        assert!(
+            !store
+                .ops()
+                .iter()
+                .any(|op| op.starts_with("set:") || op.starts_with("delete:")),
+            "a reference this call never wrote must be left alone even when the slot holds exactly what this call would have written: {:?}",
+            store.ops()
+        );
+        assert_eq!(
+            store.get_authoritative(&reference).unwrap().as_deref(),
+            Some("key-v2")
+        );
     }
 
     #[test]

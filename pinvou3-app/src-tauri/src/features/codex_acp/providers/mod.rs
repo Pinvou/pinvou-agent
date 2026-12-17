@@ -29,8 +29,14 @@ use anyhow::{Context, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+use crate::platform::credential_store::RecordingCredentialStore;
 use crate::platform::credential_store::{
     CredentialEditAction, CredentialReference, CredentialStore, SystemCredentialStore,
+};
+use crate::platform::prefs::{
+    CredentialRestore, CredentialRestoreFailure, PreviousCredential, capture_previous_credential,
+    restore_credential_after_failed_commit,
 };
 
 pub(crate) const PROVIDER_ID_PREFIX: &str = "pv-";
@@ -88,6 +94,36 @@ pub struct ProviderRecord {
     pub credential: Option<CredentialReference>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub created_at: String,
+}
+
+impl ProviderRecord {
+    /// The credential pointer this record is allowed to follow: a pointer in
+    /// the ACP provider key service namespace. A foreign-service pointer
+    /// (hand-edited store file / legacy corruption naming a model, search or
+    /// connector slot) is ignored for reads, deletes and restore targeting.
+    pub fn validated_credential_pointer(&self, agent: &str) -> Option<CredentialReference> {
+        let expected = CredentialReference::for_acp_provider(agent, &self.id);
+        self.credential
+            .as_ref()
+            .filter(|pointer| pointer.service == expected.service)
+            .cloned()
+    }
+}
+
+/// The outcome of [`ProviderManager::delete`]: the removed record (`None` =
+/// the id was already absent) plus an optional POST-COMMIT keyring warning.
+/// The removal order is commit-first (the store record is removed, and a
+/// current-provider revert applied, BEFORE the keychain delete), so a failed
+/// keychain delete can neither fail the removal nor roll it back — it is
+/// returned here instead. Every surface renders it: the CLI prints the
+/// warning on stderr and carries it as a JSON field (its terminal has no
+/// log sink, so `log::warn!` alone never reaches it), the GUI command returns
+/// it as `DeletedAcpProvider.keyring_warning` and the settings UI renders it
+/// as a localized warning toast (the app log still receives the same line).
+#[derive(Debug, Clone)]
+pub struct ProviderRemoval {
+    pub removed: Option<ProviderRecord>,
+    pub keyring_warning: Option<String>,
 }
 
 /// 写入 CLI 配置文件所需的完整切换目标。
@@ -846,7 +882,10 @@ pub(crate) use kimi::KimiConfigWriter;
 #[derive(Clone)]
 pub struct ProviderManager {
     store: AcpProvidersStore,
-    credentials: SystemCredentialStore,
+    /// The credential store behind a trait object so the round-51 review
+    /// tests can inject a faulting double (`new_with_credential_store`);
+    /// production construction wraps [`SystemCredentialStore`].
+    credentials: Arc<dyn CredentialStore + Send + Sync>,
     claude_root: PathBuf,
     codex_root: PathBuf,
     kimi_root: PathBuf,
@@ -956,12 +995,37 @@ impl DivergenceGate {
 /// reach the arms only after the guard verified pointer equality under
 /// the lock (or the record was never there / the pointer provably None),
 /// and the under-lock bail arms pass `None` explicitly.
-fn surviving_owner_under_lock(
-    fresh_record: &Option<ProviderRecord>,
-) -> Option<&CredentialReference> {
-    fresh_record
+fn surviving_owner_under_lock<'a>(
+    fresh_record: &'a Option<ProviderRecord>,
+    agent: &str,
+) -> Option<&'a CredentialReference> {
+    let record = fresh_record.as_ref()?;
+    let expected = CredentialReference::for_acp_provider(agent, &record.id);
+    record
+        .credential
         .as_ref()
-        .and_then(|record| record.credential.as_ref())
+        .filter(|pointer| pointer.service == expected.service)
+}
+
+/// Appends the take-back/delete-restore residuals to a save error. The save
+/// error itself stays first (callers/tests match its wording), whether a
+/// restore or take-back failure is appended depends only on which side
+/// actually failed.
+fn combine_save_warnings(
+    error: anyhow::Error,
+    take_back_warning: Option<String>,
+    restore_error: Option<anyhow::Error>,
+) -> anyhow::Error {
+    let mut error = match restore_error {
+        None => error,
+        Some(restore_error) => anyhow::anyhow!(
+            "{error:#}; 且回写已删除的 key 失败（Provider 记录仍声明持有凭据）: {restore_error:#}"
+        ),
+    };
+    if let Some(warning) = take_back_warning {
+        error = anyhow::anyhow!("{error:#}; {warning}");
+    }
+    error
 }
 
 impl ProviderManager {
@@ -969,7 +1033,7 @@ impl ProviderManager {
         let home = crate::platform::os::user_home_dir();
         Ok(Self {
             store: AcpProvidersStore::load_or_empty(),
-            credentials,
+            credentials: Arc::new(credentials),
             claude_root: home.join(".claude"),
             codex_root: home.join(".codex"),
             kimi_root: super::introspect::kimi_data_root(),
@@ -996,6 +1060,29 @@ impl ProviderManager {
         (manager, gate)
     }
 
+    /// Round-51 test-only constructor: pairs the manager with an INJECTED
+    /// credential store double (shared by Arc so the test keeps a handle to
+    /// the same state the manager drives), so the delete-surfacing tests can
+    /// fault the keyring delete specifically (the real file backend has no
+    /// read-ok/delete-fails fault: the capture and the delete rewrite the
+    /// same blob file).
+    #[cfg(test)]
+    pub(crate) fn new_with_credential_store(
+        store_double: Arc<dyn CredentialStore + Send + Sync>,
+    ) -> Self {
+        let home = crate::platform::os::user_home_dir();
+        Self {
+            store: AcpProvidersStore::load_or_empty(),
+            credentials: store_double,
+            claude_root: home.join(".claude"),
+            codex_root: home.join(".codex"),
+            kimi_root: super::introspect::kimi_data_root(),
+            switch_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            divergence_gate: Arc::default(),
+        }
+    }
+
     /// 取（必要时创建）per-agent 配置切换锁。
     fn switch_lock(&self, agent: &str) -> Arc<parking_lot::Mutex<()>> {
         self.switch_locks
@@ -1015,23 +1102,67 @@ impl ProviderManager {
         })
     }
 
-    /// 取 Provider 的 API key（keyring）。配置了引用但取不到时按未配置处理。
+    /// 取 Provider 的 API key（keyring）。读取是 AUTHORITATIVE 且错误如实
+    /// 上抛（round-51 review）：plain `get` 应答进程本地 VALUE_CACHE——它
+    /// 存活于其他进程已提交的写入，switch/save 据此写出的 CLI 配置会把陈旧
+    /// 缓存值当现值应用（一个对端轮换可能被陈旧地套用）；把读取失败折叠成
+    /// 「未配置」同样是谎报——真实条件是 keyring 读取失败，不是没有 key。
     pub fn api_key(&self, agent: &str, provider_id: &str) -> Result<Option<String>> {
-        let reference = CredentialReference::for_acp_provider(agent, provider_id);
-        match self.credentials.get(&reference) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                eprintln!(
-                    "[pinvou3-app] read {} provider credential failed: {}",
-                    agent, error
-                );
-                Ok(None)
-            }
+        // Follow the record's stored pointer (validated), not a synthesized
+        // slot: identical to every other provider read lane and safe against
+        // legacy/noncanonical pointers and keyless records.
+        match self.store.record_after_reload(agent, provider_id) {
+            Some(record) => self.record_api_key(&record),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads the key at the pointer the record NAMES (authoritative, errors
+    /// propagate — same guarantees as [`Self::api_key`]).
+    ///
+    /// Every writer this app ships stores the deterministic slot, so this
+    /// agrees with [`Self::api_key`] for anything written here. The read
+    /// lanes must still follow the pointer, not the synthesized slot
+    /// (round-51 review, the read-side half of the stored-pointer rule the
+    /// delete lanes already obey): a legacy/hand-migrated record names a
+    /// noncanonical slot where the REAL secret lives, and a keyless record
+    /// names nothing — the deterministic read answered an unrelated
+    /// sentinel (or orphan) and applied/exported/injected it as this
+    /// provider's key. A keyless record touches no keyring at all: the
+    /// None answer is the doctrine, not a probe result, so callers must
+    /// not classify it through `credential_os_keyring_unreachable` (no
+    /// backend read ran — the probe-or-read caveat applies).
+    pub fn record_api_key(&self, record: &ProviderRecord) -> Result<Option<String>> {
+        match record.validated_credential_pointer("") {
+            Some(pointer) => Ok(self.credentials.get_authoritative(&pointer)?),
+            None => Ok(None),
         }
     }
 
     pub fn store(&self) -> &AcpProvidersStore {
         &self.store
+    }
+
+    /// Whether `reference`'s reads are currently served by the file-backed
+    /// fallback because THIS manager's OS keyring probe failed.
+    ///
+    /// The classification lives on the store INSTANCE that performed the
+    /// read: `SystemCredentialStore` records a failed probe per instance and
+    /// never shares it, so a caller that classifies an `api_key` miss through
+    /// a freshly constructed store always reads `false` and silently
+    /// downgrades "the key cannot be verified" to "no key stored". Ask the
+    /// instance that answered [`Self::api_key`].
+    ///
+    /// Cache-hit caveat (round-51 review, probe-or-read semantics): the
+    /// per-instance answer is only meaningful once this instance performed a
+    /// BACKEND read for the reference — that is when the probe runs or the
+    /// fallback registers. A plain-`get` miss can be served from the process
+    /// VALUE_CACHE without ever touching the backend; after such a hit the
+    /// answer is a meaningless `false`. [`Self::api_key`] reads
+    /// authoritatively (backend, cache bypassed), so a miss returned by it
+    /// has always just observed the backend and the classification is sound.
+    pub fn credential_os_keyring_unreachable(&self, reference: &CredentialReference) -> bool {
+        self.credentials.os_keyring_unreachable(reference)
     }
 
     fn env_conflicts(&self, agent: &str) -> Vec<String> {
@@ -1128,6 +1259,13 @@ impl ProviderManager {
     /// rotation landing in the window replaced that value and owns the entry
     /// now, so it is left alone.
     ///
+    /// The value check reads the BACKEND (`get_authoritative`), never the
+    /// plain `get`: this call's own `set` populated the process
+    /// VALUE_CACHE, so a cached read always answers `wrote_value` and the
+    /// guard could never fire — the take-back would then silently delete a
+    /// peer process's committed secret. A read error keeps the safe
+    /// direction (no delete: an unverifiable entry is never reclaimed).
+    ///
     /// `surviving_owner` gates record OWNERSHIP, which the value check alone
     /// cannot see: the reference is deterministic, so replacing the key of an
     /// already-keyed provider overwrites the very slot its persisted record
@@ -1145,35 +1283,94 @@ impl ProviderManager {
         wrote: Option<&CredentialReference>,
         wrote_value: Option<&str>,
         surviving_owner: Option<&CredentialReference>,
-    ) {
-        if let (Some(wrote), Some(wrote_value)) = (wrote, wrote_value) {
-            if surviving_owner == Some(wrote) {
-                return;
+    ) -> Option<String> {
+        let (Some(wrote), Some(wrote_value)) = (wrote, wrote_value) else {
+            return None;
+        };
+        if surviving_owner == Some(wrote) {
+            return None;
+        }
+        // A skipped or failed take-back must be visible in the log AND in
+        // the returned error: the guard read error leaves this call's
+        // just-written key orphaned, and a failed delete strands it — both
+        // are quieter than the peer-clobber they prevent, and the CLI has
+        // no log sink (round-4-4 review; the IMA rollback reports failures
+        // the same way). Returning the warning lets every caller append it
+        // to the save error it is already propagating.
+        let current = match self.credentials.get_authoritative(wrote) {
+            Ok(current) => current,
+            Err(error) => {
+                let warning = format!(
+                    "credential take-back skipped after the failed save: the authoritative read of {wrote:?} failed: {error}"
+                );
+                log::warn!("{warning}");
+                return Some(warning);
             }
-            if self.credentials.get(wrote).ok().flatten().as_deref() == Some(wrote_value) {
-                self.credentials.delete(wrote).ok();
+        };
+        if current.as_deref() == Some(wrote_value) {
+            if let Err(error) = self.credentials.delete(wrote) {
+                let warning = format!(
+                    "credential take-back after the failed save could not delete {wrote:?}: {error}"
+                );
+                log::warn!("{warning}");
+                return Some(warning);
             }
         }
+        None
+    }
+
+    /// Reverts a credential write after a failed save: prefers the shared
+    /// peer-guarded restore record (restores the previous value / deletes a
+    /// verified-absent write) and falls back to the take-back helper for
+    /// lanes without a captured restore. Returns an in-band warning if the
+    /// rollback itself failed.
+    fn take_back_written_credential(
+        &self,
+        restore: &mut Option<CredentialRestore>,
+        wrote: Option<&CredentialReference>,
+        wrote_value: Option<&str>,
+        surviving_owner: Option<&CredentialReference>,
+    ) -> Option<String> {
+        if let Some(restore) = restore.take() {
+            return restore_credential_after_failed_commit(self.credentials.as_ref(), &restore)
+                .err()
+                .map(|failure| {
+                    let reason = match failure {
+                        CredentialRestoreFailure::PeerCheck(message)
+                        | CredentialRestoreFailure::Restore(message)
+                        | CredentialRestoreFailure::Delete(message) => message,
+                    };
+                    let warning = format!(
+                        "credential rollback after the failed save could not restore {wrote:?}: {reason}"
+                    );
+                    log::warn!("{warning}");
+                    warning
+                });
+        }
+        self.take_back_untouched_key(wrote, wrote_value, surviving_owner)
     }
 
     /// Round-1 review M2: restores a pre-upsert DELETED key when the save
     /// failed and the surviving on-disk record still names the reference —
     /// the delete ran before the persist was attempted, so without this the
     /// record keeps advertising `has_credential: true` over an emptied
-    /// keychain (the captured value is the only copy left). Fires only on
-    /// the pointer the record actually names (`surviving_owner == Some(
-    /// reference)`, the same ownership signal the take-back uses) AND only
-    /// into a slot this call's delete actually emptied (round-2 M2: a peer
-    /// write at the same reference owns the slot now); a keyless delete
-    /// captured None and restores nothing. Returns the
-    /// restore failure — if any — so the caller appends it to the error it
-    /// is already propagating; a credential loss is never swallowed.
+    /// keychain (the captured value is the only copy left). `reference` is
+    /// the pointer the DELETE lane worked on (`None`: the record was keyless
+    /// and nothing was destroyed). Fires only on the pointer the record
+    /// actually names (`surviving_owner == Some(reference)`, the same
+    /// ownership signal the take-back uses) AND only into a slot this
+    /// call's delete actually emptied (round-2 M2: a peer write at the same
+    /// reference owns the slot now); a keyless delete captured None and
+    /// restores nothing. Returns the restore failure — if any — so the
+    /// caller appends it to the error it is already propagating; a
+    /// credential loss is never swallowed.
     fn restore_deleted_key_after_failed_save(
         &self,
-        reference: &CredentialReference,
+        reference: Option<&CredentialReference>,
         deleted_key_value: Option<&str>,
         surviving_owner: Option<&CredentialReference>,
     ) -> Option<anyhow::Error> {
+        let reference = reference?;
         let value = deleted_key_value?;
         if surviving_owner != Some(reference) {
             return None;
@@ -1185,7 +1382,16 @@ impl ProviderManager {
         // moves, so no divergence guard sees it); overwriting it with the
         // stale captured value would silently revert a completed key
         // rotation the surviving record still advertises.
-        match self.credentials.get(reference) {
+        // The read must be AUTHORITATIVE (round-5 review: same defect class
+        // the take-back fixed): this call's own delete emptied the process
+        // VALUE_CACHE entry, and the current arm's `api_key` probe between
+        // the delete and the failed persist re-caches `None` for the
+        // reference — a cache-served `get` would answer that stale `None`,
+        // always pass the guard, and restore the captured value over a
+        // peer's committed rotation. `get_authoritative` reads the backend
+        // and only then re-caches, so the peer's secret is seen and the
+        // restore skips.
+        match self.credentials.get_authoritative(reference) {
             Ok(None) => {}
             Ok(Some(_)) => return None,
             Err(error) => return Some(anyhow::Error::from(error)),
@@ -1294,6 +1500,19 @@ impl ProviderManager {
             .map(|record| record.id.clone())
             .unwrap_or_else(generate_provider_id);
         let reference = CredentialReference::for_acp_provider(agent, &id);
+        // The credential pointer the on-disk record ACTUALLY names. The
+        // DELETE lane must derive from it, not from the deterministic slot
+        // (round-51 review, aligned with the `models edit` rule): a keyless
+        // record's delete must not touch the synthesized slot at all, and a
+        // legacy/noncanonical stored pointer names where the real secret
+        // lives — deleting or restoring the synthesized slot would orphan
+        // it. Replace writes the deterministic canonical slot and stores that
+        // pointer; KeepExisting keeps a live stored pointer (or writes the
+        // deterministic slot only for a fresh/first key), storing the
+        // pointer it kept or wrote.
+        let stored_pointer = existing
+            .as_ref()
+            .and_then(|record| record.validated_credential_pointer(agent));
         // Round-40 review: track what THIS call wrote so the under-lock bail
         // below can take it back — the credential work runs before the
         // section lock (it can park on a keychain prompt), and a peer delete
@@ -1304,6 +1523,18 @@ impl ProviderManager {
         // persist-failure take-back below re-reads the entry and only deletes
         // while it still holds this exact value (round-49 review).
         let mut written_key_value: Option<String> = None;
+        // Commit-failure rollback for a credential write (Replace or the
+        // KeepExisting fresh-key arm): restores the previous value / deletes
+        // a verified-absent write through the shared peer-guarded restore.
+        let mut written_restore: Option<CredentialRestore> = None;
+        // The key value to apply to the CLI config for the CURRENT-provider
+        // arm, captured while the credential work runs BEFORE the lock, so
+        // the authoritative keychain read no longer sits inside the
+        // cross-process section flock (a parked prompt would hold every
+        // peer's save/switch/delete past SECTION_LOCK_TIMEOUT). The pointer
+        // and value are re-validated against the fresh record under the
+        // lock; a concurrent pointer move falls back to a fresh read.
+        let mut carried_key: Option<(CredentialReference, Option<String>)> = None;
         // Round-1 review M2 (the post-merge P2 reviewer's "preserve or
         // restore" mandate, its Delete case): a Delete destroys the owned
         // key BEFORE the upsert is attempted — if that upsert (or the
@@ -1319,28 +1550,158 @@ impl ProviderManager {
                 let key = api_key
                     .as_deref()
                     .with_context(|| "替换 Provider key 时 api_key 不能为空")?;
+                // Replace writes the deterministic canonical slot
+                // (`reference`) and stores that pointer on the record;
+                // delete lanes target the pointer the record names (see
+                // `stored_pointer` above). Disclosed residual (round-51
+                // review): a record whose stored pointer is noncanonical
+                // keeps its old entry in the keyring when the pointer moves
+                // to the canonical slot at this write — nothing removes the
+                // legacy slot and no warning fires. No shipped writer
+                // produces noncanonical pointers (only hand-migrated store
+                // files), the residue is the user's own keyring entry, and
+                // deleting it here could race a peer that re-pointed between
+                // the read above and this write — tracked with the #992
+                // residue follow-ups.
+                let previous = match capture_previous_credential(
+                    self.credentials.as_ref(),
+                    &reference,
+                ) {
+                    PreviousCredential::Present(value) => Some(value),
+                    PreviousCredential::Absent => None,
+                    PreviousCredential::Unreachable if stored_pointer.is_none() => None,
+                    PreviousCredential::Unreachable => {
+                        anyhow::bail!(
+                            "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝覆盖；请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 改用文件凭据后端后重试"
+                        );
+                    }
+                    PreviousCredential::ReadFailed(message) => {
+                        anyhow::bail!("读取 Provider 现有凭据失败，已拒绝覆盖：{message}");
+                    }
+                };
                 self.credentials.set(&reference, key)?;
                 written_credential = Some(reference.clone());
                 written_key_value = Some(key.to_string());
+                written_restore = Some(CredentialRestore::for_write(
+                    reference.clone(),
+                    previous,
+                    key.to_string(),
+                ));
+                carried_key = Some((reference.clone(), Some(key.to_string())));
                 Some(reference.clone())
             }
-            CredentialEditAction::KeepExisting => match self.credentials.get(&reference)? {
-                Some(_) => Some(reference.clone()),
-                None => match api_key {
-                    Some(key) => {
-                        self.credentials.set(&reference, &key)?;
-                        written_credential = Some(reference.clone());
-                        written_key_value = Some(key.to_string());
-                        Some(reference.clone())
+            CredentialEditAction::KeepExisting => {
+                // AUTHORITATIVE read (round-51 review): the plain `get`
+                // answers the process VALUE_CACHE, which survives a peer
+                // process's committed rotation for the same reference — a
+                // cache-served "still there" would keep the pointer (and,
+                // on the current arm, apply the cached value) over a key
+                // the peer already replaced or deleted. A read ERROR
+                // propagates instead of degrading into the fallthrough
+                // arms: guessing from an unreadable keyring is how the
+                // pointer ends up disconnected from the real keychain.
+                //
+                // The presence check consults the pointer the record NAMES
+                // first (round-51 review follow-up, the same rule the
+                // delete lanes obey): a legacy/noncanonical pointer names
+                // where the real secret lives, so the old canonical-first
+                // read answered an unrelated sentinel there and silently
+                // RE-POINTED the record at it — the real key orphaned, the
+                // advertised slot holding a value this provider never
+                // authenticated with, and a caller-supplied fresh key
+                // dropped on the floor. A keyless record names nothing: an
+                // orphan sitting at the deterministic slot must not adopt
+                // the record either. Only a record that names no pointer
+                // falls through to the fresh-add arms below.
+                let keep_named_pointer = match stored_pointer.as_ref() {
+                    Some(pointer) => match self.credentials.get_authoritative(pointer)? {
+                        Some(value) => {
+                            carried_key = Some((pointer.clone(), Some(value)));
+                            true
+                        }
+                        None if self.credentials.os_keyring_unreachable(pointer) => {
+                            anyhow::bail!(
+                                "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝保留/写入；请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 改用文件凭据后端后重试"
+                            );
+                        }
+                        None => false,
+                    },
+                    None => false,
+                };
+                if keep_named_pointer {
+                    stored_pointer.clone()
+                } else {
+                    match api_key {
+                        Some(key) => {
+                            let previous = match capture_previous_credential(
+                                self.credentials.as_ref(),
+                                &reference,
+                            ) {
+                                PreviousCredential::Present(value) => Some(value),
+                                PreviousCredential::Absent => None,
+                                PreviousCredential::Unreachable if stored_pointer.is_none() => None,
+                                PreviousCredential::Unreachable => {
+                                    anyhow::bail!(
+                                        "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝写入；请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 改用文件凭据后端后重试"
+                                    );
+                                }
+                                PreviousCredential::ReadFailed(message) => {
+                                    anyhow::bail!(
+                                        "读取 Provider 现有凭据失败，已拒绝写入：{message}"
+                                    );
+                                }
+                            };
+                            self.credentials.set(&reference, &key)?;
+                            written_credential = Some(reference.clone());
+                            written_key_value = Some(key.to_string());
+                            written_restore = Some(CredentialRestore::for_write(
+                                reference.clone(),
+                                previous,
+                                key.to_string(),
+                            ));
+                            carried_key = Some((reference.clone(), Some(key.to_string())));
+                            Some(reference.clone())
+                        }
+                        None => {
+                            let existing_pointer = existing
+                                .as_ref()
+                                .and_then(|record| record.credential.clone());
+                            if let Some(pointer) = existing_pointer.as_ref() {
+                                carried_key = Some((pointer.clone(), None));
+                            }
+                            existing_pointer
+                        }
                     }
-                    None => existing
-                        .as_ref()
-                        .and_then(|record| record.credential.clone()),
-                },
-            },
+                }
+            }
             CredentialEditAction::Delete => {
-                deleted_key_value = self.credentials.get(&reference)?;
-                self.credentials.delete(&reference).ok();
+                // Round-6 review: capture the deleted value AUTHORITATIVELY.
+                // The plain `get` is served from the process VALUE_CACHE: a
+                // peer rotation landing after this process's last read stays
+                // invisible there, so a failed persist would restore the
+                // stale cached value over the real pre-delete secret. The
+                // delete itself clears backend+cache afterwards. The lane
+                // targets the pointer the record names (see `stored_pointer`
+                // above): a keyless record captures nothing and touches no
+                // slot.
+                if let Some(pointer) = stored_pointer.as_ref() {
+                    deleted_key_value = self.credentials.get_authoritative(pointer)?;
+                    if deleted_key_value.is_none()
+                        && self.credentials.os_keyring_unreachable(pointer)
+                    {
+                        anyhow::bail!(
+                            "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝删除；请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 改用文件凭据后端后重试"
+                        );
+                    }
+                    // Pre-commit: nothing has been written yet (no keyring
+                    // write, no store upsert, no config apply), so a failed
+                    // delete can PROPAGATE (round-51 review) — failing here
+                    // leaves the configuration exactly as it was, while
+                    // swallowing it stranded the still-live secret under a
+                    // slot the saved record no longer names (untracked
+                    // residue no explicit lane can find).
+                    self.credentials.delete(pointer)?;
+                }
                 None
             }
         };
@@ -1359,13 +1720,15 @@ impl ProviderManager {
                 .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
         };
         // Round-44 review: the KeepExisting arms decide from the pre-lock
-        // keychain read and the pre-lock record clone (the credential work
-        // runs before the section lock because it can park on a keychain
-        // prompt). A peer `--delete-key` landing in that window removes the
-        // keychain entry AND clears the record's credential; re-derive the
-        // carried reference from the fresh record under the held lock so
-        // the upsert cannot resurrect a `has_credential: true` whose
-        // keychain entry is already gone.
+        // keychain read (an AUTHORITATIVE backend read since round-51 —
+        // a cache-served "still there" would have kept a peer-rotated
+        // reference stale) and the pre-lock record clone (the credential
+        // work runs before the section lock because it can park on a
+        // keychain prompt). A peer `--delete-key` landing in that window
+        // removes the keychain entry AND clears the record's credential;
+        // re-derive the carried reference from the fresh record under the
+        // held lock so the upsert cannot resurrect a `has_credential: true`
+        // whose keychain entry is already gone.
         let keep_existing_carry = matches!(api_key_action, CredentialEditAction::KeepExisting)
             && written_credential.is_none();
         // 编辑**生效中**的 Provider 必须同步重写 CLI 配置，否则 base_url/模型
@@ -1407,12 +1770,16 @@ impl ProviderManager {
             // entry. The DELETE action already removed its key; KeepExisting
             // without a write has nothing to remove. No surviving owner: the
             // record is gone from disk, so nothing names the reference.
-            self.take_back_untouched_key(
+            let take_back_warning = self.take_back_untouched_key(
                 written_credential.as_ref(),
                 written_key_value.as_deref(),
                 None,
             );
-            anyhow::bail!("Provider 不存在: {}", record.id);
+            return Err(combine_save_warnings(
+                anyhow::anyhow!("Provider 不存在: {}", record.id),
+                take_back_warning,
+                None,
+            ));
         }
         // Round-46 review: the removed-record guard above covers a peer
         // deleting the whole record, but a peer `--delete-key` only clears
@@ -1433,35 +1800,87 @@ impl ProviderManager {
         // delete the key this call had just written) with no peer involved.
         // Equal pointers — including both None — mean no peer credential
         // move happened, whatever this call wrote.
-        if let (Some(wrote), Some(fresh)) = (&written_credential, fresh_record.as_ref()) {
+        if let Some(fresh) = fresh_record.as_ref() {
             let existing_pointer = existing
                 .as_ref()
-                .and_then(|record| record.credential.clone());
-            if fresh.credential != existing_pointer {
-                // Round-49 review: the reference is deterministic, so a
-                // genuine divergence only moves the pointer in one of two
-                // directions. `Some → None` (a peer cleared it) must take
-                // the written key back — the peer already deleted the
-                // keychain entry, so ours would be an orphan. `None → Some`
-                // is a peer FIRST-KEY save landing in this window: the entry
-                // at the reference is now the peer's committed, live pointer,
-                // and our value was clobbered anyway — deleting it would
-                // leave the peer's record with `has_credential: true` over an
-                // empty keychain, so the key SURVIVES this honest bail and
-                // the retry re-reads the peer's record fresh.
-                if fresh.credential.is_none() {
-                    // Same narrowed read-compare-delete as the persist-failure
-                    // arms: a peer rotation landing in the pre-lock window
-                    // replaced the value and owns the entry, so it survives
-                    // this bail. No surviving owner: the on-disk record's
-                    // pointer is None (this branch's condition), so nothing
-                    // names the reference.
-                    self.take_back_untouched_key(Some(wrote), written_key_value.as_deref(), None);
+                .and_then(|record| record.validated_credential_pointer(agent));
+            let fresh_pointer = fresh.validated_credential_pointer(agent);
+            // The DELETE action has no `written_credential`: without this
+            // guard a peer key-add landing between our pre-lock read and the
+            // locked upsert was overwritten by `record.credential = None`,
+            // orphaning the peer's committed secret. Every action that can
+            // overwrite the stored pointer now takes the same divergence
+            // bail; KeepExisting-carries (no write, no Delete) keep their
+            // fresh-pointer carry below.
+            let guard_divergence = written_credential.is_some()
+                || matches!(api_key_action, CredentialEditAction::Delete);
+            if fresh_pointer != existing_pointer && guard_divergence {
+                // Round-49 review: the reference is deterministic for shipped
+                // writers, so a genuine divergence usually moves the pointer
+                // `Some → None` (peer cleared it) or `None → Some` (peer
+                // first-key save). A legacy/noncanonical stored pointer adds
+                // `Some(P) → Some(Q)`. The take-back is ownership-gated by the
+                // fresh record: when the peer's new pointer is OUR written
+                // slot (`surviving_owner == Some(wrote)`) the peer owns the
+                // entry and it survives; when it is absent or points at a
+                // different slot, our just-written key is a true orphan and
+                // is reclaimed. Delete has nothing written to take back — it
+                // already removed the old pointer's entry pre-lock, and the
+                // fresh record names the peer's current state.
+                let take_back_warning = written_credential.as_ref().map(|wrote| {
+                    self.take_back_untouched_key(
+                        Some(wrote),
+                        written_key_value.as_deref(),
+                        surviving_owner_under_lock(&fresh_record, agent),
+                    )
+                });
+                return Err(combine_save_warnings(
+                    anyhow::anyhow!(
+                        "Provider {} 被并发修改（凭据已被另一端更改），请重试",
+                        record.id
+                    ),
+                    take_back_warning.flatten(),
+                    None,
+                ));
+            }
+        }
+        // Delete's pre-lock keyring delete removed the old value, but a
+        // peer Replace at the SAME stored pointer during that window does
+        // not move the pointer — the divergence guard above sees
+        // `Some(P) == Some(P)` and would let this call upsert
+        // `credential: None`, orphaning the peer's freshly committed secret.
+        // Re-check the backend under the lock: anything present at the
+        // pointer now is a peer's value and owns the slot.
+        if matches!(api_key_action, CredentialEditAction::Delete)
+            && let Some(pointer) = stored_pointer.as_ref()
+            && fresh_record
+                .as_ref()
+                .and_then(|fresh| fresh.validated_credential_pointer(agent))
+                .as_ref()
+                == Some(pointer)
+        {
+            match self.credentials.get_authoritative(pointer) {
+                Ok(Some(_)) => {
+                    return Err(anyhow::anyhow!(
+                        "Provider {} 被并发修改（凭据已被另一端替换），请重试",
+                        record.id
+                    ));
                 }
-                anyhow::bail!(
-                    "Provider {} 被并发修改（凭据已被另一端更改），请重试",
-                    record.id
-                );
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(combine_save_warnings(
+                        anyhow::anyhow!(
+                            "Provider {} 的凭据状态无法确认（读取失败: {error:#}），已中止删除",
+                            record.id
+                        ),
+                        None,
+                        self.restore_deleted_key_after_failed_save(
+                            Some(pointer),
+                            deleted_key_value.as_deref(),
+                            Some(pointer),
+                        ),
+                    ));
+                }
             }
         }
         if keep_existing_carry {
@@ -1469,17 +1888,58 @@ impl ProviderManager {
             // the surviving owner from this same fresh record.
             record.credential = fresh_record
                 .as_ref()
-                .and_then(|fresh| fresh.credential.clone());
+                .and_then(|fresh| fresh.validated_credential_pointer(agent));
         }
         if self.store.current_fresh_locked(agent).as_deref() == Some(record.id.as_str()) {
-            // Round-46 note: this keychain read parks inside the section
-            // when the keychain prompts. Moving it pre-lock would apply a
-            // stale key value if a peer Replace landed in the window (the
-            // reference is deterministic, so there is no pointer change to
-            // re-validate against), so the read stays here; `spawn_blocking`
-            // at the command boundary keeps it off the async runtime, and
-            // the section-lock degrade remains the bounded safety valve.
-            let key = self.api_key(agent, &record.id)?;
+            // The key to apply follows the pointer the record names, not
+            // the deterministic slot (round-51 review follow-up): after a
+            // Delete the record is keyless and the deterministic slot may
+            // still hold an untracked orphan, and a legacy/noncanonical
+            // pointer names the real secret while the synthesized slot may
+            // hold an unrelated sentinel.
+            //
+            // The value is carried from the pre-lock credential work
+            // (begin/shift round-52 review): Replace/KeepExisting-fresh
+            // wrote it, KeepExisting-named read it AUTHORITATIVELY before
+            // the lock, Delete/keyless knows it is None. That keeps the
+            // keychain read off the cross-process section flock — a parked
+            // keychain prompt would otherwise hold every peer's
+            // save/switch/delete past SECTION_LOCK_TIMEOUT. The carried
+            // pointer is re-validated against the fresh record under the
+            // lock (divergence guard / keep-existing carry); only the rare
+            // concurrent pointer move (fresh pointer not the carried one)
+            // falls back to an authoritative read under the lock. That
+            // fallback's prompt risk is the remaining residual, and a read
+            // failure takes back any just-written key rather than exiting
+            // bare.
+            let key = match record.credential.as_ref() {
+                None => None,
+                Some(pointer) => match carried_key.as_ref() {
+                    Some((carried_pointer, value)) if carried_pointer == pointer => value.clone(),
+                    _ => match self.record_api_key(&record) {
+                        Ok(key) => key,
+                        Err(error) => {
+                            let surviving_owner = surviving_owner_under_lock(&fresh_record, agent);
+                            let take_back_warning = self.take_back_written_credential(
+                                &mut written_restore,
+                                written_credential.as_ref(),
+                                written_key_value.as_deref(),
+                                surviving_owner,
+                            );
+                            let restore_error = self.restore_deleted_key_after_failed_save(
+                                stored_pointer.as_ref(),
+                                deleted_key_value.as_deref(),
+                                surviving_owner,
+                            );
+                            return Err(combine_save_warnings(
+                                error,
+                                take_back_warning,
+                                restore_error,
+                            ));
+                        }
+                    },
+                },
+            };
             let writer = self.writer_for(agent)?;
             // Round-1 review m6 (a pre-existing leak, now uniform with the
             // persist arms below): a first-key / first-create write whose
@@ -1491,22 +1951,23 @@ impl ProviderManager {
             // Delete whose config apply fails must not keep its key
             // destroyed either.
             if let Err(error) = writer.apply(&ProviderTarget::from_record(&record, key)) {
-                let surviving_owner = surviving_owner_under_lock(&fresh_record);
-                self.take_back_untouched_key(
+                let surviving_owner = surviving_owner_under_lock(&fresh_record, agent);
+                let take_back_warning = self.take_back_written_credential(
+                    &mut written_restore,
                     written_credential.as_ref(),
                     written_key_value.as_deref(),
                     surviving_owner,
                 );
-                if let Some(restore_error) = self.restore_deleted_key_after_failed_save(
-                    &reference,
+                let restore_error = self.restore_deleted_key_after_failed_save(
+                    stored_pointer.as_ref(),
                     deleted_key_value.as_deref(),
                     surviving_owner,
-                ) {
-                    return Err(anyhow::anyhow!(
-                        "{error:#}; 且回写已删除的 key 失败（Provider 记录仍声明持有凭据）: {restore_error:#}"
-                    ));
-                }
-                return Err(error);
+                );
+                return Err(combine_save_warnings(
+                    error,
+                    take_back_warning,
+                    restore_error,
+                ));
             }
             if let Err(error) = self.store.upsert_locked(agent, record.clone()) {
                 // Round-49 review: a persist failure must not leave the
@@ -1524,8 +1985,9 @@ impl ProviderManager {
                 // record keeps advertising. Only a first-create / first-key
                 // write (surviving pointer None) leaves a slot no record
                 // names: a true orphan to reclaim.
-                let surviving_owner = surviving_owner_under_lock(&fresh_record);
-                self.take_back_untouched_key(
+                let surviving_owner = surviving_owner_under_lock(&fresh_record, agent);
+                let take_back_warning = self.take_back_written_credential(
+                    &mut written_restore,
                     written_credential.as_ref(),
                     written_key_value.as_deref(),
                     surviving_owner,
@@ -1539,7 +2001,7 @@ impl ProviderManager {
                 // pre-lock window must not make this restore resurrect the
                 // key the surviving record no longer names.
                 let restore_error = self.restore_deleted_key_after_failed_save(
-                    &reference,
+                    stored_pointer.as_ref(),
                     deleted_key_value.as_deref(),
                     surviving_owner,
                 );
@@ -1557,12 +2019,11 @@ impl ProviderManager {
                         .official_default_model_fresh_locked(agent)
                         .as_deref(),
                 );
-                return match restore_error {
-                    None => Err(reverted),
-                    Some(restore_error) => Err(anyhow::anyhow!(
-                        "{reverted:#}; 且回写已删除的 key 失败（Provider 记录仍声明持有凭据）: {restore_error:#}"
-                    )),
-                };
+                return Err(combine_save_warnings(
+                    reverted,
+                    take_back_warning,
+                    restore_error,
+                ));
             }
         } else {
             if let Err(error) = self.store.upsert_locked(agent, record.clone()) {
@@ -1578,8 +2039,9 @@ impl ProviderManager {
                 // on-disk record naming this call's reference, so the entry
                 // is LIVE and stays; only an unowned (first-create /
                 // first-key) slot is reclaimed.
-                let surviving_owner = surviving_owner_under_lock(&fresh_record);
-                self.take_back_untouched_key(
+                let surviving_owner = surviving_owner_under_lock(&fresh_record, agent);
+                let take_back_warning = self.take_back_written_credential(
+                    &mut written_restore,
                     written_credential.as_ref(),
                     written_key_value.as_deref(),
                     surviving_owner,
@@ -1591,16 +2053,16 @@ impl ProviderManager {
                 // owner comes from the under-lock fresh record, so a peer
                 // pointer-clear inside the pre-lock window cannot turn the
                 // restore into a resurrection.
-                if let Some(restore_error) = self.restore_deleted_key_after_failed_save(
-                    &reference,
+                let restore_error = self.restore_deleted_key_after_failed_save(
+                    stored_pointer.as_ref(),
                     deleted_key_value.as_deref(),
                     surviving_owner,
-                ) {
-                    return Err(anyhow::anyhow!(
-                        "{error:#}; 且回写已删除的 key 失败（Provider 记录仍声明持有凭据）: {restore_error:#}"
-                    ));
-                }
-                return Err(error);
+                );
+                return Err(combine_save_warnings(
+                    error,
+                    take_back_warning,
+                    restore_error,
+                ));
             }
         }
         Ok(record)
@@ -1609,7 +2071,7 @@ impl ProviderManager {
     /// 删除 Provider。若删除的是当前 Provider：**先回退 CLI 配置**（成功后才
     /// 删除 store 记录与凭据）——避免「配置残留 pv-* 但 store 已无记录、
     /// 无法再通过 App 恢复」的状态（M1 delete 路径）。
-    pub fn delete(&self, agent: &str, provider_id: &str) -> Result<Option<ProviderRecord>> {
+    pub fn delete(&self, agent: &str, provider_id: &str) -> Result<ProviderRemoval> {
         validate_agent(agent)?;
         // 删除当前 Provider 会回退 CLI 配置：与 switch/save 同锁，防交错。
         let lock = self.switch_lock(agent);
@@ -1635,18 +2097,52 @@ impl ProviderManager {
             self.switch_official_locked(agent, removed)?;
         }
         let removed = self.store.remove_locked(agent, provider_id)?;
-        if removed.is_some() {
+        let mut keyring_warning = None;
+        if let Some(removed_record) = removed.as_ref() {
             // Round-46 note: this keychain delete intentionally stays inside
-            // the section. The reference is deterministic, so deleting it
-            // after releasing the lock would race a peer re-creating the
-            // same provider id — the peer's freshly set key would be
-            // deleted by this stale call. The delete targets an
-            // already-ACL'd item (no unlock prompt class), and the
-            // section-lock degrade remains the bounded safety valve.
-            let reference = CredentialReference::for_acp_provider(agent, provider_id);
-            self.credentials.delete(&reference).ok();
+            // the section: deleting after releasing the lock would race a
+            // peer writer at the same pointer. The pointer comes from the
+            // REMOVED record itself (round-51 review, aligned with the
+            // `models edit` rule): a keyless record names no slot, so its
+            // delete must not touch the synthesized slot a legacy writer or
+            // a peer re-create could own, and a noncanonical stored pointer
+            // names where the real secret lives — deleting the synthesized
+            // slot would orphan it. The delete targets an already-ACL'd
+            // item (no unlock prompt class), and the section-lock degrade
+            // remains the bounded safety valve.
+            if let Some(pointer) = removed_record.validated_credential_pointer(agent) {
+                if self.credentials.os_keyring_unreachable(&pointer) {
+                    let warning = format!(
+                        "provider {provider_id} removed from {agent}, but its stored credential \
+                         could not be verified: the OS keyring is unreachable and the entry may \
+                         remain in the keyring (repair keyring access and remove it manually, or \
+                         use CODEWHALE_SECRET_BACKEND=file)"
+                    );
+                    log::warn!("{warning}");
+                    keyring_warning = Some(warning);
+                } else if let Err(error) = self.credentials.delete(&pointer) {
+                    // Round-51 review: the commit-first ordering is kept (the
+                    // store record is already removed and a current-provider
+                    // revert already applied), so this failure can neither fail
+                    // the removal nor roll it back — but it must not be silent
+                    // either (the old `.ok()` reported success while the secret
+                    // survived untracked). It is returned IN BAND so every
+                    // surface can render it (the CLI terminal has no log sink,
+                    // so `log::warn!` alone never reaches it) and logged for
+                    // the app-log channel the GUI lanes use.
+                    let warning = format!(
+                        "provider {provider_id} removed from {agent}, but its stored credential \
+                         could not be deleted from the keyring: {error}"
+                    );
+                    log::warn!("{warning}");
+                    keyring_warning = Some(warning);
+                }
+            }
         }
-        Ok(removed)
+        Ok(ProviderRemoval {
+            removed,
+            keyring_warning,
+        })
     }
 
     /// 切换 Provider：写入 CLI 配置文件 → store 持久化。失败不报成功。
@@ -1655,6 +2151,29 @@ impl ProviderManager {
     /// apply 成功后若 store 持久化失败，**回滚配置文件**，避免出现
     /// 「UI 显示未切换、实际配置已改」的分裂状态。
     pub fn switch(&self, agent: &str, provider_id: &str) -> Result<()> {
+        self.switch_impl(agent, provider_id, None)
+    }
+
+    /// Switch with a caller-prefetched `(validated pointer, key)` peek so a
+    /// CLI pre-check does not perform a second authoritative keychain read.
+    /// The pointer is still revalidated against the fresh record under the
+    /// section lock (a concurrent move falls back to a fresh read).
+    pub fn switch_with_prefetched_key(
+        &self,
+        agent: &str,
+        provider_id: &str,
+        pointer: Option<CredentialReference>,
+        key: Option<String>,
+    ) -> Result<()> {
+        self.switch_impl(agent, provider_id, Some((pointer, key)))
+    }
+
+    fn switch_impl(
+        &self,
+        agent: &str,
+        provider_id: &str,
+        prefetched_peek: Option<(Option<CredentialReference>, Option<String>)>,
+    ) -> Result<()> {
         validate_agent(agent)?;
         // 全程持 per-agent 锁：apply 与 store 持久化之间互斥，防双 switch
         // 交错（评审中危项）。
@@ -1674,14 +2193,44 @@ impl ProviderManager {
         // the section flock, so a parked keychain prompt (locked keychain,
         // ACL re-authorization) held the flock for minutes and drove every
         // peer past SECTION_LOCK_TIMEOUT into the proceed-unlocked degrade
-        // — the lost-update window the flock exists to close. The reference
-        // is deterministic (`for_acp_provider`), so the read needs no store
-        // state: fetch the key BEFORE the section and reuse it under the
-        // lock. Residual: a peer Replace landing inside the sub-second
-        // peek→lock window leaves this switch applying the previous key
-        // value; the next switch/save converges it (a visible 401, never a
-        // silent lost update).
-        let peek_key = self.api_key(agent, provider_id)?;
+        // — the lost-update window the flock exists to close. Only the
+        // KEYCHAIN read is that expensive, so it is fetched BEFORE the
+        // section and reused under the lock; the fresh record read the
+        // pointer needs is an ordinary state reload (the same one the CLI
+        // pre-check runs standalone). The peek is AUTHORITATIVE and reads
+        // the pointer the record NAMES (round-51 review): it reads the
+        // backend, so a peer rotation committed before this switch's peek
+        // is what gets applied, a read failure fails the switch instead of
+        // degrading into "未配置 API key", and a legacy record's real
+        // secret is what gets applied — the old deterministic read applied
+        // whatever sat at the synthesized slot. A missing record is NOT read
+        // here: the under-lock re-check below reports "Provider 不存在"
+        // deterministically (a deleted/unknown id must not trigger a
+        // keychain prompt for a slot it does not own); a peer-created record
+        // found under the lock reads its key there. Residual: a peer Replace
+        // landing inside the sub-second peek→lock window still leaves this
+        // switch applying the previous key value (or pointer); the next
+        // switch/save converges it (a visible 401, never a silent lost
+        // update).
+        let peek_key = match prefetched_peek {
+            Some(prefetched) => Some(prefetched),
+            None => {
+                let peek_record = self.store.record_after_reload(agent, provider_id);
+                match peek_record.as_ref() {
+                    Some(record) => Some((
+                        record.validated_credential_pointer(agent),
+                        self.record_api_key(record)?,
+                    )),
+                    // Missing record: do NOT touch the keyring before the
+                    // existence check. A deleted/unknown provider must report
+                    // "Provider 不存在" deterministically (and must not trigger
+                    // a keychain prompt for a slot it may not own); the
+                    // under-lock fresh re-read below picks up a peer-created
+                    // record and reads its key then.
+                    None => None,
+                }
+            }
+        };
         let _section = self.store.section_lock();
         // Fresh read under the section lock: a stale in-memory record could
         // apply a provider a peer process already removed (the CLI's boot
@@ -1691,8 +2240,24 @@ impl ProviderManager {
             .store
             .record_fresh_locked(agent, provider_id)
             .with_context(|| format!("Provider 不存在: {provider_id}"))?;
-        let key =
-            peek_key.with_context(|| "Provider 未配置 API key，无法切换；请先保存 API key")?;
+        let fresh_pointer = record.validated_credential_pointer(agent);
+        let peek_key = match peek_key {
+            Some((peek_pointer, key)) if peek_pointer == fresh_pointer => key,
+            _ => self.record_api_key(&record)?,
+        };
+        let key = match peek_key {
+            Some(key) => key,
+            None => {
+                if let Some(pointer) = fresh_pointer.as_ref()
+                    && self.credentials.os_keyring_unreachable(pointer)
+                {
+                    anyhow::bail!(
+                        "无法读取 Provider 的 API key：系统凭据库不可达，请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 后重试"
+                    );
+                }
+                anyhow::bail!("Provider 未配置 API key，无法切换；请先保存 API key")
+            }
+        };
         let writer = self.writer_for(agent)?;
         // 官方 default_model 只在首次切换时记录；连切 A→B 时 config 的
         // default_model 已是受管值（读到 None），必须**保留 store 旧值**，
@@ -1800,7 +2365,13 @@ impl ProviderManager {
                 model_slots: record.model_slots.clone(),
                 context_window: record.context_window,
                 wire_api: record.wire_api,
-                api_key: self.api_key(agent, &record.id)?,
+                // The pointer the record names, not the deterministic slot
+                // (round-51 review follow-up): a legacy record exports its
+                // REAL key, and a keyless record exports nothing even when
+                // an orphan sits at the synthesized slot — exporting that
+                // orphan attached a working secret to a provider that no
+                // longer owns it.
+                api_key: self.record_api_key(record)?,
             });
         }
         serde_json::to_string_pretty(&entries).context("序列化 Provider 导出失败")
@@ -1959,7 +2530,16 @@ impl ProviderManager {
                 && let Err(error) = self.credentials.set(&reference, key)
             {
                 let _ = self.store.remove(agent, &id);
-                let _ = self.credentials.delete(&reference);
+                if let Err(delete_error) = self.credentials.delete(&reference) {
+                    log::warn!(
+                        "import rollback could not delete the credential for {entry_name}: {}",
+                        delete_error.user_message()
+                    );
+                    result.errors.push(format!(
+                        "回滚 {entry_name} 密钥失败: {}",
+                        delete_error.user_message()
+                    ));
+                }
                 result
                     .errors
                     .push(format!("写入 {entry_name} 密钥失败: {error:#}"));
@@ -2852,7 +3432,7 @@ mod tests {
 
         // Matching value: the entry this call wrote is taken back.
         manager.credentials.set(&reference, "sk-mine").expect("set");
-        manager.take_back_untouched_key(Some(&reference), Some("sk-mine"), None);
+        let _ = manager.take_back_untouched_key(Some(&reference), Some("sk-mine"), None);
         assert_eq!(
             SystemCredentialStore::new().get(&reference).expect("get"),
             None,
@@ -2861,7 +3441,7 @@ mod tests {
 
         // A peer rotation replaced the value first: the peer's entry survives.
         manager.credentials.set(&reference, "sk-peer").expect("set");
-        manager.take_back_untouched_key(Some(&reference), Some("sk-mine"), None);
+        let _ = manager.take_back_untouched_key(Some(&reference), Some("sk-mine"), None);
         assert_eq!(
             SystemCredentialStore::new()
                 .get(&reference)
@@ -2875,7 +3455,8 @@ mod tests {
         // entry — the delete must not fire even on an exact value match
         // (this call's replacement overwrote the slot before the persist
         // failed; the surviving record keeps advertising it).
-        manager.take_back_untouched_key(Some(&reference), Some("sk-peer"), Some(&reference));
+        let _ =
+            manager.take_back_untouched_key(Some(&reference), Some("sk-peer"), Some(&reference));
         assert_eq!(
             SystemCredentialStore::new()
                 .get(&reference)
@@ -2887,7 +3468,7 @@ mod tests {
 
         // A surviving owner naming a DIFFERENT reference shields nothing:
         // only the pointer the record actually names is owned.
-        manager.take_back_untouched_key(Some(&reference), Some("sk-peer"), Some(&other));
+        let _ = manager.take_back_untouched_key(Some(&reference), Some("sk-peer"), Some(&other));
         assert_eq!(
             SystemCredentialStore::new().get(&reference).expect("get"),
             None,
@@ -2896,8 +3477,8 @@ mod tests {
 
         // The `None` arms (nothing written / no recorded value) are no-ops.
         manager.credentials.set(&reference, "sk-peer").expect("set");
-        manager.take_back_untouched_key(None, Some("sk-peer"), None);
-        manager.take_back_untouched_key(Some(&reference), None, None);
+        let _ = manager.take_back_untouched_key(None, Some("sk-peer"), None);
+        let _ = manager.take_back_untouched_key(Some(&reference), None, None);
         assert_eq!(
             SystemCredentialStore::new()
                 .get(&reference)
@@ -2906,6 +3487,549 @@ mod tests {
             Some("sk-peer"),
         );
         manager.credentials.delete(&reference).ok();
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The take-back's peer guard must read the BACKEND
+    /// (`get_authoritative`), never the plain `get`: this call's own `set`
+    /// populated the process VALUE_CACHE, so a cached read always answers
+    /// `wrote_value`, the guard can never fire, and the take-back would
+    /// silently delete a peer process's committed secret. The peer commit
+    /// here lands in the shared backend only — the shape another process's
+    /// write has, which no in-process `set` can imitate (an in-process
+    /// `set` refreshes the cache and keeps the old guard looking correct).
+    #[test]
+    fn take_back_untouched_key_leaves_a_peer_committed_secret_alone() {
+        let (_lock, _env, home) = locked_provider_env("take-back-peer");
+        let manager = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let reference = CredentialReference::for_acp_provider("codex", "unit-take-back-peer");
+
+        // This call writes its own value: the process cache now answers it.
+        manager.credentials.set(&reference, "sk-mine").expect("set");
+        // A peer process commits a newer secret straight into the shared
+        // backend; this process's cache keeps answering "sk-mine".
+        codewhale_secrets::Secrets::file_backed()
+            .set(&reference.account, "sk-peer")
+            .expect("peer commit");
+
+        let _ = manager.take_back_untouched_key(Some(&reference), Some("sk-mine"), None);
+
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&reference)
+                .expect("backend read")
+                .as_deref(),
+            Some("sk-peer"),
+            "a peer's committed secret must survive the take-back"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-51 review regression: the DELETE lanes must work on the
+    /// pointer the on-disk record names, not the deterministic slot. A
+    /// record carrying a NONCANONICAL stored pointer (the shape a legacy
+    /// writer left) has its REAL secret removed by both the manager
+    /// `delete()` and the update lane's Delete action, while the
+    /// synthesized slot stays untouched; a keyless record's delete touches
+    /// no slot at all (a legacy writer's sentinel at the synthesized slot
+    /// survives). The old shape synthesized `for_acp_provider(agent, &id)`
+    /// for every action: the legacy secret was orphaned and a keyless
+    /// delete fired a spurious keychain touch at the synthesized slot.
+    #[test]
+    fn delete_lanes_target_the_stored_pointer_not_the_synthesized_slot() {
+        let (_lock, _env, home) = locked_provider_env("stored-pointer-delete");
+        let store_path = home.join("acp-providers.json");
+
+        let manager = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let created = manager
+            .save(
+                "codex",
+                None,
+                "Legacy Provider".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-round51-initial".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+
+        // Repoint the record's credential at a NONCANONICAL slot (the
+        // legacy-writer shape) and seed the real secret there. The
+        // synthesized slot keeps a sentinel: it must survive untouched.
+        let legacy = CredentialReference {
+            service: "pinvou3-acp-provider-key".to_string(),
+            account: format!("codex:legacy-{}", created.id),
+            version: 1,
+        };
+        let canonical = CredentialReference::for_acp_provider("codex", &created.id);
+        manager
+            .credentials
+            .set(&legacy, "sk-round51-legacy")
+            .expect("seed the legacy slot");
+        manager
+            .credentials
+            .set(&canonical, "sk-round51-sentinel")
+            .expect("seed the synthesized slot");
+        let repoint = |path: &std::path::Path, id: &str, account: &str| {
+            let mut file: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            let row = file["agents"]["codex"]["providers"]
+                .as_array_mut()
+                .expect("providers array")
+                .iter_mut()
+                .find(|row| row["id"] == serde_json::json!(id))
+                .expect("the record row");
+            row["credential"] = serde_json::json!({
+                "service": "pinvou3-acp-provider-key",
+                "account": account,
+                "version": 1,
+            });
+            fs::write(path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+        };
+        repoint(&store_path, &created.id, &legacy.account);
+
+        // Manager delete: fresh store reads reload the repointed file.
+        let removal = manager.delete("codex", &created.id).expect("delete");
+        let removed = removal.removed;
+        assert_eq!(
+            removed
+                .as_ref()
+                .and_then(|record| record.credential.as_ref())
+                .map(|pointer| pointer.account.as_str()),
+            Some(legacy.account.as_str()),
+            "the removed record must be the one carrying the legacy pointer"
+        );
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&legacy)
+                .expect("backend read"),
+            None,
+            "the legacy slot's real secret must be deleted, not orphaned"
+        );
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&canonical)
+                .expect("backend read")
+                .as_deref(),
+            Some("sk-round51-sentinel"),
+            "the synthesized slot must be untouched by the record delete"
+        );
+
+        // The update lane's Delete action obeys the same rule.
+        let second = manager
+            .save(
+                "codex",
+                None,
+                "Legacy Two".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-round51-second".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("second create saves");
+        let second_legacy = CredentialReference {
+            service: "pinvou3-acp-provider-key".to_string(),
+            account: format!("codex:legacy-{}", second.id),
+            version: 1,
+        };
+        let second_canonical = CredentialReference::for_acp_provider("codex", &second.id);
+        manager
+            .credentials
+            .set(&second_legacy, "sk-round51-second-legacy")
+            .expect("seed the second legacy slot");
+        manager
+            .credentials
+            .set(&second_canonical, "sk-round51-second-sentinel")
+            .expect("seed the second synthesized slot");
+        repoint(&store_path, &second.id, &second_legacy.account);
+
+        let updated = manager
+            .save(
+                "codex",
+                Some(&second.id),
+                "Legacy Two".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                None,
+                CredentialEditAction::Delete,
+            )
+            .expect("the stored-pointer delete saves");
+        assert!(updated.credential.is_none(), "the record must end keyless");
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&second_legacy)
+                .expect("backend read"),
+            None,
+            "the update lane must delete the legacy slot's real secret"
+        );
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&second_canonical)
+                .expect("backend read")
+                .as_deref(),
+            Some("sk-round51-second-sentinel"),
+            "the update lane must not touch the synthesized slot"
+        );
+
+        // A keyless record's delete touches no slot at all.
+        let bare = manager
+            .save(
+                "codex",
+                None,
+                "Bare Provider".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                None,
+                CredentialEditAction::KeepExisting,
+            )
+            .expect("keyless create saves");
+        let bare_canonical = CredentialReference::for_acp_provider("codex", &bare.id);
+        manager
+            .credentials
+            .set(&bare_canonical, "sk-round51-legacy-writer")
+            .expect("plant a legacy writer's sentinel at the synthesized slot");
+        manager.delete("codex", &bare.id).expect("keyless delete");
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&bare_canonical)
+                .expect("backend read")
+                .as_deref(),
+            Some("sk-round51-legacy-writer"),
+            "a keyless record's delete must not touch the synthesized slot"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-51 review regression: the manager delete's POST-COMMIT keyring
+    /// failure is SURFACED, not swallowed. The removal is commit-first (the
+    /// store record is removed before the keychain delete), so the failure
+    /// can neither fail the command nor roll it back — it must come back
+    /// in band (`keyring_warning`) so both surfaces render it (the CLI has
+    /// no log sink). The old `.ok()` returned a clean removal while the
+    /// secret survived untracked. Faulted through the injected double: the
+    /// real file backend has no read-ok/delete-fails fault (the capture and
+    /// the delete rewrite the same blob file).
+    #[test]
+    fn manager_delete_surfaces_a_failed_post_commit_keyring_delete() {
+        let (_lock, _env, home) = locked_provider_env("delete-keyring-warning");
+        let double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_with_credential_store(double.clone());
+        let created = manager
+            .save(
+                "codex",
+                None,
+                "Doomed Provider".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-round51-warning".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        let label = format!("pinvou3-acp-provider-key:codex:{}", created.id);
+        assert_eq!(
+            double.cached_value(&label).as_deref(),
+            Some("sk-round51-warning"),
+            "the keyed create must have written the secret through the double"
+        );
+
+        double.fail_delete();
+        let removal = manager
+            .delete("codex", &created.id)
+            .expect("the removal commits");
+
+        assert!(
+            removal.removed.is_some(),
+            "the store removal must have committed (commit-first ordering)"
+        );
+        let warning = removal
+            .keyring_warning
+            .expect("the failed keyring delete must be surfaced in band");
+        assert!(
+            warning.contains(&created.id) && warning.contains("could not be deleted"),
+            "the warning must name the provider and the failure: {warning}"
+        );
+        assert_eq!(
+            double.cached_value(&label).as_deref(),
+            Some("sk-round51-warning"),
+            "the secret really did survive the failed delete (the warning is truthful)"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-51 review regression: the update lane's Delete capture runs
+    /// PRE-COMMIT (nothing written yet), so a failed keyring delete there
+    /// PROPAGATES — the save fails and the on-disk record keeps its stored
+    /// pointer (fail = nothing happened), instead of the swallowed `.ok()`
+    /// that saved a keyless record over a live secret the saved record no
+    /// longer names. Reverting the lane to `.ok()` turns this pin red (the
+    /// save would succeed and strip the pointer).
+    #[test]
+    fn save_delete_propagates_a_failed_pre_commit_keyring_delete() {
+        let (_lock, _env, home) = locked_provider_env("save-delete-propagate");
+        let store_path = home.join("acp-providers.json");
+        let double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_with_credential_store(double.clone());
+        let created = manager
+            .save(
+                "codex",
+                None,
+                "Keyed Provider".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-round51-propagate".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+
+        double.fail_delete();
+        let result = manager.save(
+            "codex",
+            Some(&created.id),
+            "Keyed Provider".into(),
+            "https://api.example.com/v1".into(),
+            None,
+            None,
+            None,
+            ProviderWireApi::Openai,
+            None,
+            CredentialEditAction::Delete,
+        );
+
+        let error = result.expect_err("the pre-commit keyring delete failure must propagate");
+        assert!(
+            format!("{error:#}").contains("injected delete failure"),
+            "the propagated error must be the keyring delete's own: {error:#}"
+        );
+        // Fail = nothing happened: the on-disk record still names its
+        // credential and the secret is still live.
+        let file: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
+        let row = file["agents"]["codex"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == serde_json::json!(created.id))
+            .expect("the record row");
+        assert!(
+            row["credential"].is_object(),
+            "the failed save must leave the stored pointer untouched: {row}"
+        );
+        let label = format!("pinvou3-acp-provider-key:codex:{}", created.id);
+        assert_eq!(
+            double.cached_value(&label).as_deref(),
+            Some("sk-round51-propagate"),
+            "the secret survives: the save failed before any destructive effect"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-51 review regression: `api_key` reads the BACKEND, not the
+    /// process-local VALUE_CACHE. This replays the peer-rotation sequence
+    /// a switch/save can hit: this process reads the key (cache now
+    /// answers it), a peer commits a newer secret backend-only, and the
+    /// next `api_key` read must answer the peer's value — a switch must
+    /// not apply the stale cached one (the round-46 "visible 401"
+    /// residual only covers the post-peek sub-window, not this one).
+    /// Reverting `api_key` to a plain `get` turns this pin red.
+    #[test]
+    fn api_key_reads_the_backend_not_the_process_cache() {
+        let (_lock, _env, home) = locked_provider_env("api-key-authoritative");
+        let manager = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let created = manager
+            .save(
+                "codex",
+                None,
+                "Authoritative Read".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-mine".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        let reference = CredentialReference::for_acp_provider("codex", &created.id);
+
+        // This call reads its own value: the process cache now answers it.
+        assert_eq!(
+            manager
+                .api_key("codex", &created.id)
+                .expect("api key read")
+                .as_deref(),
+            Some("sk-mine"),
+        );
+        // A peer process commits a newer secret straight into the shared
+        // backend; this process's cache keeps answering "sk-mine".
+        codewhale_secrets::Secrets::file_backed()
+            .set(&reference.account, "sk-peer")
+            .expect("peer commit");
+
+        assert_eq!(
+            manager
+                .api_key("codex", &created.id)
+                .expect("api key read")
+                .as_deref(),
+            Some("sk-peer"),
+            "the authoritative read must see the peer's committed rotation"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-5 review: the delete-restore's peer check must read the
+    /// BACKEND, mirroring the take-back pin above. This replays the exact
+    /// cache-inertia sequence the current arm runs on a failed save: this
+    /// call sets the key (cache populated), deletes it (the delete REMOVES
+    /// the cache entry), then re-reads the reference (cache miss -> backend
+    /// None -> the plain get RE-CACHES None), and only then a peer commits
+    /// a newer secret backend-only. A cache-served guard `get` answers that
+    /// stale None, passes the "slot this call emptied" check, and restores
+    /// the stale captured value over the peer's rotation — the outcome the
+    /// restore's own round-2 M2 comment forbids. Reverting the guard to a
+    /// plain `get` turns this pin red.
+    #[test]
+    fn restore_deleted_key_leaves_a_peer_committed_secret_alone() {
+        let (_lock, _env, home) = locked_provider_env("restore-deleted-peer");
+        let manager = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let reference = CredentialReference::for_acp_provider("codex", "unit-restore-peer");
+
+        manager.credentials.set(&reference, "sk-mine").expect("set");
+        manager.credentials.delete(&reference).expect("delete");
+        // The current arm's api_key probe between delete and persist: this
+        // is the read that re-caches None for the reference.
+        let probed = manager.credentials.get(&reference).expect("probe");
+        assert_eq!(
+            probed, None,
+            "the slot reads empty right after this call's delete"
+        );
+
+        codewhale_secrets::Secrets::file_backed()
+            .set(&reference.account, "sk-peer")
+            .expect("peer commit");
+
+        let restore_error = manager.restore_deleted_key_after_failed_save(
+            Some(&reference),
+            Some("sk-mine"),
+            Some(&reference),
+        );
+        assert!(
+            restore_error.is_none(),
+            "the restore must SKIP once a peer owns the slot: {restore_error:?}"
+        );
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&reference)
+                .expect("backend read")
+                .as_deref(),
+            Some("sk-peer"),
+            "a peer's committed rotation must survive the failed save's restore"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-6 review R3: the Delete arm's captured value must come from an
+    /// AUTHORITATIVE read, not the cache-served `get`. The process cache still
+    /// holds the stale value from an earlier read; a peer rotates the shared
+    /// backend to a newer secret; a cache-served capture would save the stale
+    /// value, the delete would remove the peer's rotation, and the persist
+    /// failure's restore would write the stale value back. The authoritative
+    /// capture reads the backend and the restore puts back the secret the
+    /// delete actually removed. unix-only: the fault is the chmod-0555
+    /// providers home, self-skips when the mode is not enforced (root).
+    #[cfg(unix)]
+    #[test]
+    fn save_delete_persist_failure_restores_the_authoritative_deleted_value() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_lock, _env, home) = locked_provider_env("persist-fault-delete-capture");
+        let manager = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let created = manager
+            .save(
+                "codex",
+                None,
+                "Delete Capture Provider".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-delete-stale".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        let reference = CredentialReference::for_acp_provider("codex", &created.id);
+        // Warm the process cache with the stale value (the shape an earlier
+        // api_key read leaves behind).
+        assert_eq!(
+            manager
+                .api_key("codex", &created.id)
+                .expect("cache read")
+                .as_deref(),
+            Some("sk-delete-stale")
+        );
+        // A peer process rotates the shared backend to a newer secret; this
+        // process's cache keeps answering the stale value.
+        codewhale_secrets::Secrets::file_backed()
+            .set(&reference.account, "sk-delete-peer-rotation")
+            .expect("peer rotation");
+        assert_eq!(
+            manager
+                .credentials
+                .get(&reference)
+                .expect("cached read")
+                .as_deref(),
+            Some("sk-delete-stale"),
+            "the cache must still answer the stale value so the pin discriminates a cached capture"
+        );
+
+        let original_mode = fs::metadata(&home).unwrap().permissions().mode();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o555)).unwrap();
+        let fault_induced = fs::write(home.join(".persist-fault-probe"), b"x").is_err();
+        let result = manager.save(
+            "codex",
+            Some(&created.id),
+            "Delete Capture Provider".into(),
+            "https://api.example.com/v1".into(),
+            None,
+            None,
+            None,
+            ProviderWireApi::Openai,
+            None,
+            CredentialEditAction::Delete,
+        );
+        fs::set_permissions(&home, fs::Permissions::from_mode(original_mode)).unwrap();
+        if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
+            let _ = fs::remove_dir_all(&home);
+            return;
+        }
+
+        result.expect_err("the persist-faulted delete must fail");
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&reference)
+                .expect("backend read")
+                .as_deref(),
+            Some("sk-delete-peer-rotation"),
+            "the failed delete's restore must write the value the delete actually removed (authoritative capture), not the stale cached value"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -2967,6 +4091,7 @@ mod tests {
         );
         fs::set_permissions(&home, fs::Permissions::from_mode(original_mode)).unwrap();
         if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
             let _ = fs::remove_dir_all(&home);
             return;
         }
@@ -2983,16 +4108,16 @@ mod tests {
             format!("codex:{}", created.id).as_str(),
             "the surviving record must keep advertising its credential",
         );
-        // The slot must hold THIS call's value — live and usable, never
-        // emptied (the original was already overwritten before the persist
-        // ran; there is nothing to roll back to).
+        // The shared peer-guarded restore puts the PREVIOUS value back at
+        // the slot the surviving record names (the failed save changes
+        // nothing, matching the GUI/CLI model Replace lanes).
         assert_eq!(
             manager
                 .api_key("codex", &created.id)
                 .expect("keychain read")
                 .as_deref(),
-            Some("sk-persist-fault-replacement"),
-            "the persist-failed Replace must not empty the slot its surviving record names",
+            Some("sk-persist-fault-original"),
+            "the persist-failed Replace must restore the previous secret at the surviving pointer",
         );
         let _ = fs::remove_dir_all(&home);
     }
@@ -3051,6 +4176,7 @@ mod tests {
         );
         fs::set_permissions(&home, fs::Permissions::from_mode(original_mode)).unwrap();
         if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
             let _ = fs::remove_dir_all(&home);
             return;
         }
@@ -3075,8 +4201,8 @@ mod tests {
                 .api_key("codex", &created.id)
                 .expect("keychain read")
                 .as_deref(),
-            Some("sk-persist-fault-replacement"),
-            "the persist-failed Replace must not empty the slot its surviving record names",
+            Some("sk-persist-fault-original"),
+            "the persist-failed active Replace must restore the previous secret",
         );
         let _ = fs::remove_dir_all(&home);
     }
@@ -3131,6 +4257,7 @@ mod tests {
         );
         fs::set_permissions(&home, fs::Permissions::from_mode(original_mode)).unwrap();
         if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
             let _ = fs::remove_dir_all(&home);
             return;
         }
@@ -3204,6 +4331,7 @@ mod tests {
         );
         fs::set_permissions(&home, fs::Permissions::from_mode(original_mode)).unwrap();
         if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
             let _ = fs::remove_dir_all(&home);
             return;
         }
@@ -3280,6 +4408,7 @@ mod tests {
         );
         fs::set_permissions(&home, fs::Permissions::from_mode(original_mode)).unwrap();
         if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
             let _ = fs::remove_dir_all(&home);
             return;
         }
@@ -3310,20 +4439,17 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
-    /// Round-2 review M1 regression pin: the round-1 Delete restore derived
-    /// its ownership signal from the pre-lock `existing` snapshot, and a
-    /// Delete skips the divergence guard (`written_credential` is None) — so
-    /// a peer `--delete-key` clearing the pointer inside the parked window
-    /// plus a persist failure made the restore resurrect a key the
-    /// surviving record no longer names (an invisible orphan a later
-    /// KeepExisting save would silently re-adopt). The owner must come from
-    /// the under-lock fresh record, so the restore stays silent. Gate seam
-    /// + chmod fault, same shape as the peer-clear and fault pins (unix-only,
-    /// self-skip when the mode is not enforced).
+    /// Round-52 regression pin: a Delete now participates in the divergence
+    /// guard (`written_credential` is None, so the old guard skipped it) — a
+    /// peer `--delete-key` clearing the pointer inside the parked window
+    /// must make the Delete bail honestly instead of overwriting the peer's
+    /// pointer-less record and resurrecting/stranding a key the surviving
+    /// record no longer names. The keychain entry is already gone (this
+    /// call's own pre-lock delete removed it), and the peer's keyless record
+    /// must survive untouched.
     #[cfg(unix)]
     #[test]
-    fn save_skips_the_delete_restore_when_a_peer_clears_the_pointer() {
-        use std::os::unix::fs::PermissionsExt;
+    fn save_delete_bails_when_a_peer_clears_the_pointer() {
         let (_lock, _env, home) = locked_provider_env("peer-clear-delete-restore");
         let store_path = home.join("acp-providers.json");
 
@@ -3381,21 +4507,15 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
         file["agents"]["codex"]["providers"][0]["credential"] = serde_json::Value::Null;
         fs::write(&store_path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
-        // Fault the metadata persist while the worker is still parked, then
-        // let it proceed into the failing upsert.
-        let original_mode = fs::metadata(&home).unwrap().permissions().mode();
-        fs::set_permissions(&home, fs::Permissions::from_mode(0o555)).unwrap();
-        let fault_induced = fs::write(home.join(".persist-fault-probe"), b"x").is_err();
         gate.release();
 
-        let result = worker.join().unwrap();
-        fs::set_permissions(&home, fs::Permissions::from_mode(original_mode)).unwrap();
-        if !fault_induced {
-            let _ = fs::remove_dir_all(&home);
-            return;
-        }
-
-        result.expect_err("the persist-faulted delete must fail");
+        let error = worker.join().unwrap().expect_err(
+            "a peer clearing the pointer inside the parked window must make the Delete bail",
+        );
+        assert!(
+            error.to_string().contains("被并发修改"),
+            "the bail must be the divergence error, not a persist failure: {error:#}"
+        );
         let reference = CredentialReference::for_acp_provider("codex", &created.id);
         assert_eq!(
             SystemCredentialStore::new()
@@ -3493,6 +4613,7 @@ mod tests {
         let result = worker.join().unwrap();
         fs::set_permissions(&home, fs::Permissions::from_mode(original_mode)).unwrap();
         if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
             let _ = fs::remove_dir_all(&home);
             return;
         }
@@ -3696,6 +4817,559 @@ mod tests {
                 .as_deref(),
             Some("sk-round49-peer-first-key"),
             "the peer's live key must survive the refused save"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The five Claude Code model slots are mandatory on every save (an
+    /// empty slot would let CC's sub-agents fall back to official traffic);
+    /// the pointer-pin fixtures supply the same minimal non-empty set.
+    fn claude_pointer_test_slots() -> Option<std::collections::HashMap<String, String>> {
+        Some(
+            CLAUDE_MODEL_SLOTS
+                .iter()
+                .map(|(slot, _)| (slot.to_string(), format!("m-pointer-{slot}")))
+                .collect(),
+        )
+    }
+
+    /// Round-51 review follow-up: the READ lanes must work on the pointer
+    /// the record names, not the deterministic slot — the read-side half of
+    /// the stored-pointer rule the delete lanes already obey. KeepExisting's
+    /// presence check consulted the SYNTHESIZED slot: for a record carrying
+    /// a noncanonical pointer (the legacy-writer shape this file's own
+    /// fixtures model) it answered the unrelated sentinel planted there and
+    /// silently RE-POINTED the record at it — the real key orphaned, the
+    /// advertised slot holding a value this provider never authenticated
+    /// with, and a caller-supplied fresh key dropped on the floor. The
+    /// save's current-provider arm applied that sentinel into the CLI
+    /// config the same way. Reverting either the presence check or the
+    /// current-arm read to the deterministic slot turns this pin red.
+    #[test]
+    fn keep_existing_follows_the_stored_pointer() {
+        let (_lock, _env, home) = locked_provider_env("keep-existing-pointer");
+        let store_path = home.join("acp-providers.json");
+        let settings_path = home.join(".claude").join("settings.json");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+
+        let manager = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let created = manager
+            .save(
+                "claude",
+                None,
+                "Pointer Provider".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                claude_pointer_test_slots(),
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-round51-live".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        manager
+            .store()
+            .set_current("claude", Some(&created.id))
+            .expect("make the provider current");
+
+        let legacy = CredentialReference {
+            service: "pinvou3-acp-provider-key".to_string(),
+            account: format!("claude:legacy-{}", created.id),
+            version: 1,
+        };
+        let canonical = CredentialReference::for_acp_provider("claude", &created.id);
+        manager
+            .credentials
+            .set(&legacy, "sk-round51-legacy")
+            .expect("seed the legacy slot");
+        manager
+            .credentials
+            .set(&canonical, "sk-round51-sentinel")
+            .expect("plant the sentinel at the synthesized slot");
+        let mut file: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
+        let row = file["agents"]["claude"]["providers"]
+            .as_array_mut()
+            .expect("providers array")
+            .iter_mut()
+            .find(|row| row["id"] == serde_json::json!(created.id))
+            .expect("the record row");
+        row["credential"] = serde_json::json!({
+            "service": "pinvou3-acp-provider-key",
+            "account": legacy.account,
+            "version": 1,
+        });
+        fs::write(&store_path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+
+        let updated = manager
+            .save(
+                "claude",
+                Some(&created.id),
+                "Pointer Provider".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                claude_pointer_test_slots(),
+                None,
+                ProviderWireApi::Openai,
+                None,
+                CredentialEditAction::KeepExisting,
+            )
+            .expect("the keep-existing save succeeds");
+
+        // The record keeps naming the slot that holds the real secret.
+        assert_eq!(
+            updated
+                .credential
+                .as_ref()
+                .map(|pointer| pointer.account.as_str()),
+            Some(legacy.account.as_str()),
+            "a live stored pointer must NOT be re-pointed at the synthesized sentinel"
+        );
+        // The current-provider arm applied the pointer's OWN secret to the
+        // CLI config — not the sentinel sitting at the synthesized slot.
+        let config: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(
+            config["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(),
+            Some("sk-round51-legacy"),
+            "the config must carry the stored pointer's real secret: {config}"
+        );
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&canonical)
+                .expect("backend read")
+                .as_deref(),
+            Some("sk-round51-sentinel"),
+            "the synthesized sentinel must stay untouched"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-51 review follow-up (the P2 this closes): delete-key on the
+    /// CURRENT provider whose record names a noncanonical pointer. The PR's
+    /// delete lane correctly targets the legacy slot, but the old
+    /// current-arm read still consulted the deterministic slot — where an
+    /// orphan sat — and applied that orphan into the CLI config, so the
+    /// provider the user just keyed out kept authenticating with a stale
+    /// secret. The pointer-following read answers None for a keyless
+    /// record: the config goes keyless, the orphan stays untracked at the
+    /// slot no record names. Reverting the current-arm read to
+    /// `api_key(agent, id)` turns this pin red (the orphan lands in the
+    /// config).
+    #[test]
+    fn current_arm_applies_no_deterministic_slot_orphan_after_a_delete() {
+        let (_lock, _env, home) = locked_provider_env("delete-current-orphan");
+        let store_path = home.join("acp-providers.json");
+        let settings_path = home.join(".claude").join("settings.json");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+
+        let manager = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let created = manager
+            .save(
+                "claude",
+                None,
+                "Doomed Current".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                claude_pointer_test_slots(),
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-round51-live".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        manager
+            .store()
+            .set_current("claude", Some(&created.id))
+            .expect("make the provider current");
+
+        let legacy = CredentialReference {
+            service: "pinvou3-acp-provider-key".to_string(),
+            account: format!("claude:legacy-{}", created.id),
+            version: 1,
+        };
+        let canonical = CredentialReference::for_acp_provider("claude", &created.id);
+        manager
+            .credentials
+            .set(&legacy, "sk-round51-real")
+            .expect("seed the legacy slot");
+        // The orphan the old read applied: the deterministic slot holds a
+        // value NO record names once the pointer moved.
+        manager
+            .credentials
+            .set(&canonical, "sk-round51-orphan")
+            .expect("plant the orphan at the synthesized slot");
+        let mut file: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
+        let row = file["agents"]["claude"]["providers"]
+            .as_array_mut()
+            .expect("providers array")
+            .iter_mut()
+            .find(|row| row["id"] == serde_json::json!(created.id))
+            .expect("the record row");
+        row["credential"] = serde_json::json!({
+            "service": "pinvou3-acp-provider-key",
+            "account": legacy.account,
+            "version": 1,
+        });
+        fs::write(&store_path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+
+        let updated = manager
+            .save(
+                "claude",
+                Some(&created.id),
+                "Doomed Current".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                claude_pointer_test_slots(),
+                None,
+                ProviderWireApi::Openai,
+                None,
+                CredentialEditAction::Delete,
+            )
+            .expect("the delete-key save succeeds");
+
+        assert!(updated.credential.is_none(), "the record must end keyless");
+        // The config goes keyless: the deleted provider must not keep
+        // authenticating with the orphan the synthesized slot holds.
+        let config: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert!(
+            config["env"].get("ANTHROPIC_AUTH_TOKEN").is_none(),
+            "a keyed-out provider's config must not carry the deterministic slot's orphan: {config}"
+        );
+        // The delete targeted the pointer's slot; the orphan is left
+        // untracked at the slot no record names (disclosed residual).
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&legacy)
+                .expect("backend read"),
+            None,
+            "the delete must have removed the stored pointer's secret"
+        );
+        assert_eq!(
+            SystemCredentialStore::new()
+                .get_authoritative(&canonical)
+                .expect("backend read")
+                .as_deref(),
+            Some("sk-round51-orphan"),
+            "the untracked orphan must stay untouched (the record does not name it)"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-51 review follow-up: the switch peek must apply the pointer's
+    /// secret, not the synthesized slot's. A legacy record whose real key
+    /// sits at a noncanonical slot used to switch onto whatever value the
+    /// deterministic slot held (here: an unrelated sentinel — in the wild:
+    /// an orphan or nothing, the latter refusing a switch that would have
+    /// worked). Reverting the peek to `api_key(agent, id)` turns this pin
+    /// red (the config lands on the sentinel).
+    #[test]
+    fn switch_applies_the_stored_pointer_secret() {
+        let (_lock, _env, home) = locked_provider_env("switch-pointer");
+        let store_path = home.join("acp-providers.json");
+        let settings_path = home.join(".claude").join("settings.json");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+
+        let manager = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let created = manager
+            .save(
+                "claude",
+                None,
+                "Switch Pointer".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                claude_pointer_test_slots(),
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-round51-live".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+
+        let legacy = CredentialReference {
+            service: "pinvou3-acp-provider-key".to_string(),
+            account: format!("claude:legacy-{}", created.id),
+            version: 1,
+        };
+        let canonical = CredentialReference::for_acp_provider("claude", &created.id);
+        manager
+            .credentials
+            .set(&legacy, "sk-round51-real")
+            .expect("seed the legacy slot");
+        manager
+            .credentials
+            .set(&canonical, "sk-round51-sentinel")
+            .expect("plant the sentinel at the synthesized slot");
+        let mut file: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
+        let row = file["agents"]["claude"]["providers"]
+            .as_array_mut()
+            .expect("providers array")
+            .iter_mut()
+            .find(|row| row["id"] == serde_json::json!(created.id))
+            .expect("the record row");
+        row["credential"] = serde_json::json!({
+            "service": "pinvou3-acp-provider-key",
+            "account": legacy.account,
+            "version": 1,
+        });
+        fs::write(&store_path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+
+        manager
+            .switch("claude", &created.id)
+            .expect("the switch succeeds");
+
+        let config: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(
+            config["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(),
+            Some("sk-round51-real"),
+            "the switch must apply the stored pointer's real secret: {config}"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-51 review follow-up: export must follow the pointer the record
+    /// names. The old deterministic read exported the synthesized slot's
+    /// value for a legacy record (an unrelated sentinel masquerading as the
+    /// provider's key) and attached the synthesized slot's orphan to a
+    /// KEYLESS record — exporting a working secret under a provider that no
+    /// longer owns it. Reverting the export read to `api_key(agent, id)`
+    /// turns both legs red.
+    #[test]
+    fn export_follows_the_stored_pointer() {
+        let (_lock, _env, home) = locked_provider_env("export-pointer");
+        let store_path = home.join("acp-providers.json");
+
+        let manager = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let keyed = manager
+            .save(
+                "claude",
+                None,
+                "Keyed Export".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                claude_pointer_test_slots(),
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-round51-live".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        let keyless = manager
+            .save(
+                "claude",
+                None,
+                "Keyless Export".into(),
+                "https://api.example.org/v1".into(),
+                None,
+                claude_pointer_test_slots(),
+                None,
+                ProviderWireApi::Openai,
+                None,
+                CredentialEditAction::KeepExisting,
+            )
+            .expect("keyless create saves");
+
+        let legacy = CredentialReference {
+            service: "pinvou3-acp-provider-key".to_string(),
+            account: format!("claude:legacy-{}", keyed.id),
+            version: 1,
+        };
+        let sentinel_slot = CredentialReference::for_acp_provider("claude", &keyed.id);
+        let orphan_slot = CredentialReference::for_acp_provider("claude", &keyless.id);
+        manager
+            .credentials
+            .set(&legacy, "sk-round51-real")
+            .expect("seed the legacy slot");
+        manager
+            .credentials
+            .set(&sentinel_slot, "sk-round51-sentinel")
+            .expect("plant the sentinel at the keyed record's synthesized slot");
+        manager
+            .credentials
+            .set(&orphan_slot, "sk-round51-orphan")
+            .expect("plant the orphan at the keyless record's synthesized slot");
+        let mut file: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
+        let rows = file["agents"]["claude"]["providers"]
+            .as_array_mut()
+            .expect("providers array");
+        let row = rows
+            .iter_mut()
+            .find(|row| row["id"] == serde_json::json!(keyed.id))
+            .expect("the keyed record row");
+        row["credential"] = serde_json::json!({
+            "service": "pinvou3-acp-provider-key",
+            "account": legacy.account,
+            "version": 1,
+        });
+        fs::write(&store_path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+
+        let exported: serde_json::Value =
+            serde_json::from_str(&manager.export("claude").expect("export succeeds")).unwrap();
+        let entries = exported.as_array().expect("export entries");
+        let keyed_entry = entries
+            .iter()
+            .find(|entry| entry["id"] == serde_json::json!(keyed.id))
+            .expect("the keyed export entry");
+        assert_eq!(
+            keyed_entry["api_key"].as_str(),
+            Some("sk-round51-real"),
+            "a legacy record must export its REAL key, not the synthesized sentinel: {keyed_entry}"
+        );
+        let keyless_entry = entries
+            .iter()
+            .find(|entry| entry["id"] == serde_json::json!(keyless.id))
+            .expect("the keyless export entry");
+        assert!(
+            keyless_entry.get("api_key").is_none(),
+            "a keyless record must export nothing, not the synthesized slot's orphan: {keyless_entry}"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-51 review: the take-back's guard-read failure must keep the
+    /// SAFE direction — no delete — and the entry survives; the failure must
+    /// also be RETURNED as an in-band warning so the save error carries it
+    /// (the CLI has no log sink). A guard that treats an unreadable backend
+    /// as "still ours" would delete the just-written key blind, and reverting
+    /// the warning return to a log-only `()` turns the warning assertion red.
+    #[test]
+    fn take_back_keeps_the_entry_when_the_guard_read_fails() {
+        let (_lock, _env, home) = locked_provider_env("take-back-guard-fails");
+        let double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_with_credential_store(double.clone());
+        let reference = CredentialReference::for_acp_provider("codex", "unit-take-back-guard");
+        manager
+            .credentials
+            .set(&reference, "sk-mine")
+            .expect("seed the just-written key");
+
+        double.fail_get();
+        let warning = manager
+            .take_back_untouched_key(Some(&reference), Some("sk-mine"), None)
+            .expect("a failed guard read must surface an in-band warning");
+        assert!(
+            warning.contains("authoritative read") && warning.contains("failed"),
+            "the warning must name the failed guard read: {warning}"
+        );
+
+        let label = format!("{}:{}", reference.service, reference.account);
+        assert_eq!(
+            double.cached_value(&label).as_deref(),
+            Some("sk-mine"),
+            "an unreadable backend must not be deleted blind: the entry survives"
+        );
+        assert!(
+            double.ops().iter().all(|op| !op.starts_with("delete:")),
+            "no delete may run after a failed guard read: {:?}",
+            double.ops()
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Round-51 review: a FAILED take-back delete must strand the orphan
+    /// (with the warning the caller surfaces), not pretend it was
+    /// reclaimed — the secret still sits at the reference no record names,
+    /// the operator needs the truthful state, and the warning must come
+    /// back in band (not log-only). Reverting the delete arm to swallow the
+    /// error while returning None turns this pin red.
+    #[test]
+    fn take_back_strands_the_orphan_when_the_delete_fails() {
+        let (_lock, _env, home) = locked_provider_env("take-back-delete-fails");
+        let double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_with_credential_store(double.clone());
+        let reference = CredentialReference::for_acp_provider("codex", "unit-take-back-delete");
+        manager
+            .credentials
+            .set(&reference, "sk-mine")
+            .expect("seed the just-written key");
+
+        double.fail_delete();
+        let warning = manager
+            .take_back_untouched_key(Some(&reference), Some("sk-mine"), None)
+            .expect("a failed take-back delete must surface an in-band warning");
+        assert!(
+            warning.contains("could not delete"),
+            "the warning must name the failed delete: {warning}"
+        );
+
+        let label = format!("{}:{}", reference.service, reference.account);
+        assert_eq!(
+            double.cached_value(&label).as_deref(),
+            Some("sk-mine"),
+            "the failed delete must leave the secret in place (the stranded-orphan truth)"
+        );
+        assert!(
+            double.ops().iter().any(|op| op.starts_with("delete:")),
+            "the take-back must have attempted the delete: {:?}",
+            double.ops()
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The pointer-following read lanes (`record_api_key`) must read the
+    /// BACKEND, not the process cache: a cached answer survives a peer
+    /// rotation and would inject/apply the stale key. This pins the
+    /// cache-split path directly (the api_key() pin covers only the
+    /// synthesized-slot helper).
+    #[test]
+    fn record_api_key_reads_the_backend_not_the_process_cache() {
+        let (_lock, _env, home) = locked_provider_env("record-api-key-authoritative");
+        let double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_with_credential_store(double.clone());
+        let reference = CredentialReference::for_acp_provider("codex", "unit-record-api-key");
+        let label = format!("{}:{}", reference.service, reference.account);
+        manager
+            .credentials
+            .set(&reference, "sk-own-write")
+            .expect("seed this process's write");
+        double.arm_peer_commit_after_set(&label, "sk-peer");
+        manager
+            .credentials
+            .set(&reference, "sk-cached-write")
+            .expect("own write followed by armed peer commit");
+        assert_eq!(
+            double.cached_value(&label).as_deref(),
+            Some("sk-cached-write"),
+            "precondition: the process cache still answers this process's own write"
+        );
+
+        let record = ProviderRecord {
+            id: "unit-record-api-key".into(),
+            name: "Record API Key".into(),
+            base_url: "https://api.example.com/v1".into(),
+            model: None,
+            model_slots: None,
+            context_window: None,
+            wire_api: ProviderWireApi::Openai,
+            credential: Some(reference.clone()),
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        assert_eq!(
+            manager
+                .record_api_key(&record)
+                .expect("authoritative pointer read")
+                .as_deref(),
+            Some("sk-peer"),
+            "record_api_key must read the backend, not the stale process cache"
+        );
+
+        let mut keyless = record.clone();
+        keyless.credential = None;
+        let ops_before = double.ops().len();
+        assert_eq!(
+            manager.record_api_key(&keyless).expect("keyless read"),
+            None,
+            "a keyless record names no pointer and must contribute no key"
+        );
+        assert_eq!(
+            double.ops().len(),
+            ops_before,
+            "a keyless record must not touch the keyring"
         );
         let _ = fs::remove_dir_all(&home);
     }
