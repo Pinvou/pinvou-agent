@@ -29,6 +29,8 @@ const appRoot = path.join(here, '..');
 const BT = {
   steerFailed: 'steerFailed',
   steerFailedQueued: 'steerFailedQueued',
+  steerFailedTimedOut: 'steerFailedTimedOut',
+  steerFailedQueuedUnconfirmed: 'steerFailedQueuedUnconfirmed',
 };
 
 function makeVmRoot() {
@@ -407,7 +409,7 @@ test('onSteerFailure: the 25s timeout routes the timed-out notice variants inste
   state.queued = [occupied];
   state.composerDraft = '用户正在输入';
   api.onSteerFailure(occupied, 'A', { snapshot: null }, BLOCK_AND_BODY, new Error('steer_chat timed out'));
-  assert.ok(notices().includes('⚠️ steerFailedQueuedTimedOut'), `got: ${JSON.stringify(notices())}`);
+  assert.ok(notices().includes('⚠️ steerFailedQueuedUnconfirmed'), `got: ${JSON.stringify(notices())}`);
   // The generic cause keeps its own variants on non-timeout rejections.
   const plain = steerItem(BLOCK_AND_BODY);
   state.queued = [plain];
@@ -474,11 +476,18 @@ test('onSteerFailure: the timeout verdict suppresses the compensating auto-resen
   // refs-only chip, empty composer: the chip degrades to a queued local entry
   // — exactly the auto-resend candidate the gate must hold back.
   const timedOut = makeCounting();
-  timedOut.harness.state.queued = [steerItem(REFS_ONLY_BLOCK)];
+  const timedOutItem = steerItem(REFS_ONLY_BLOCK);
+  timedOut.harness.state.queued = [timedOutItem];
   timedOut.harness.state.composerDraft = '';
   timedOut.harness.state.busy = false;
-  timedOut.harness.api.onSteerFailure(steerItem(REFS_ONLY_BLOCK), 'A', { snapshot: null }, REFS_ONLY_BLOCK, new Error('steer_chat timed out'));
+  timedOut.harness.api.onSteerFailure(timedOutItem, 'A', { snapshot: null }, REFS_ONLY_BLOCK, new Error('steer_chat timed out'));
   await new Promise((resolve) => { setTimeout(resolve, 0); });
+  // The same chip must actually have been degraded and held — passing a
+  // different item would make the no-send assertion vacuous.
+  assert.equal(timedOutItem.steered, false);
+  assert.equal(timedOutItem.steerId, null);
+  assert.equal(timedOutItem.unconfirmed, true, 'the degraded chip is marked unconfirmed');
+  assert.equal(timedOut.harness.state.queued[0], timedOutItem);
   assert.equal(
     timedOut.invocations.filter((cmd) => cmd === 'chat').length,
     0,

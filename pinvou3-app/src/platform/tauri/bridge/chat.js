@@ -554,25 +554,34 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     if (isBusyFor(sid)) return;            // 已在生成中（新一轮已起）→ 留给那轮的 done 再 flush
     const q = sid === state.activeSessionId ? state.queued : (sessionStates[sid] && sessionStates[sid].queued);
     if (!q || q.length === 0) return;
-    // The queue head is a steer chip already delivered to the engine (waiting
-    // for chat:steer_committed → bubble / dropped → removal) → yield. It is
-    // already queued engine-side; a duplicate doSendFor would send it twice.
-    if (q[0].steered) return;
-    const item = q.shift();
+    // A transport-timeout degraded chip is delivery-unproven: hold it until
+    // the user edits/prioritizes/removes it or a late steer event settles it,
+    // never auto-resend on a later turn end. Held chips are skipped rather
+    // than allowed to starve followers: fresh user sends and later queued
+    // items may drain past them while the held chip keeps its place.
+    let drainIndex = 0;
+    while (drainIndex < q.length && q[drainIndex] && q[drainIndex].unconfirmed) drainIndex++;
+    if (drainIndex >= q.length) return;
+    // The next drainable chip is still a steer awaiting chat:steer_committed
+    // → bubble / chat:steer_dropped → removal → yield. It is already queued
+    // engine-side; a duplicate doSendFor would send it twice.
+    if (q[drainIndex].steered) return;
+    const item = q.splice(drainIndex, 1)[0];
     const attachments = item.attachments || [];
     const displayText = item.displayText == null
       ? formatAttachmentDisplayText(item.text, attachments)
       : item.displayText;
     // Entry-arm throw safety (symmetric with the web lane's round-32 fix;
     // review JensenChen28 2026-11-28 P2): notify() deliberately rethrows
-    // subscriber exceptions, and with the head already shifted a throw here
+    // subscriber exceptions, and with the item already shifted a throw here
     // would escape flushQueued with the item unreferenced — never
-    // dispatched, never re-queued, silently lost. Park it back at the FIFO
-    // head and rethrow; the next flush trigger re-runs from a full queue.
+    // dispatched, never re-queued, silently lost. Park it back at its
+    // original slot and rethrow; the next flush trigger re-runs from a full
+    // queue.
     try {
       notify();
     } catch (error) {
-      q.unshift(item);
+      q.splice(Math.min(drainIndex, q.length), 0, item);
       throw error;
     }
     doSendFor(sid, item.payloadText == null ? item.text : item.payloadText, displayText, attachments, item.meta || null, !!item.restrictTools, true)
@@ -581,7 +590,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
           ? state.queued
           : (sessionStates[sid] && sessionStates[sid].queued);
         if (!retryQueue) return;
-        retryQueue.unshift(item);
+        retryQueue.splice(Math.min(drainIndex, retryQueue.length), 0, item);
         notify();
       });
   }
@@ -613,11 +622,63 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     }
   }
 
+  function steerFailureNoticeKey(kind, restored) {
+    if (kind === "transport_timeout") {
+      // Delivery unproven: the restored variant reports the restore; the
+      // queued variant must not promise an automatic send.
+      return restored ? "steerFailedTimedOut" : "steerFailedQueuedUnconfirmed";
+    }
+    if (kind !== "rejected") {
+      return restored ? "steerFailedTimedOut" : "steerFailedQueuedTimedOut";
+    }
+    return restored ? "steerFailed" : "steerFailedQueued";
+  }
+
+  // Degrade a failed steer chip to a plain queue entry. A transport timeout is
+  // held `unconfirmed` (no auto-resend); if a late invoke accept raced this
+  // callback and already landed, re-link the engine identity instead.
+  function degradeFailedSteerChip(sid, queuedItem, steerTimedOut, lateSteerId) {
+    queuedItem.steered = false;
+    queuedItem.steerId = null;
+    if (lateSteerId && takeLateSteerAccept(sid, queuedItem.id)) {
+      queuedItem.steered = true;
+      queuedItem.steerId = lateSteerId;
+      delete queuedItem.unconfirmed;
+    } else if (steerTimedOut) {
+      queuedItem.unconfirmed = true;
+    }
+  }
+
+  // A late steer_chat accept that raced the failure callback: settle stashed
+  // events / arm the watchdog for a preserved chip, or drop the stale pending
+  // link when the chip no longer holds it.
+  function finalizeLateSteerAccept(sid, queuedItem, lateSteerId, failureQueue) {
+    if (!lateSteerId) return;
+    if (!failureQueue || !failureQueue.includes(queuedItem)) {
+      takeLateSteerAccept(sid, queuedItem && queuedItem.id);
+      return;
+    }
+    if (queuedItem.steered && queuedItem.steerId === lateSteerId) {
+      settlePendingSteerEvent(sid, queuedItem);
+      if (findSteerChipIndex(sid, lateSteerId) >= 0) {
+        armSteerSettleWatchdog(sid, queuedItem);
+      }
+    }
+  }
+
+  function resolveNoopEditHold(item) {
+    if (!item || !item.unconfirmed) return;
+    delete item.unconfirmed;
+    notify();
+  }
+
   // Steer failure (invoke rejection / 25s timeout; session missing / engine
   // not started): never silently fall back to invoke("chat") — while busy it
   // would hit session_turn_in_progress and the text would evaporate without a
-  // trace. Remove the chip, restore the text to the composer/draft and notify,
-  // handing the decision back to the user.
+  // trace. The classifier splits three verdicts: deterministic rejection and
+  // the backend's proven-nothing-enqueued timeout may auto-resend a degraded
+  // chip; the frontend 25s transport timeout leaves delivery unproven, so its
+  // degraded chip is marked `unconfirmed` and held from automatic resend.
   // Queue routing is per-sid: a steer can take up to 25s to settle and the
   // user may have switched sessions meanwhile, so state.queued may already
   // point at another session's working set — take the chip from the target
@@ -635,9 +696,9 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     // so it keeps the auto-resend and shares only the timed-out CAUSE.
     const steerFailureKind = classifySteerFailure(err);
     const steerTimedOut = steerFailureKind === "transport_timeout";
-    const steerTimedOutCause = steerFailureKind !== "rejected";
     const failureQueue = steeredQueueFor(sid);
     const failureIndex = failureQueue ? failureQueue.indexOf(queuedItem) : -1;
+    const lateSteerId = peekLateSteerAccept(sid, queuedItem && queuedItem.id);
     // Snapshot restore is sid-guarded (do not clobber the new session's UI
     // turn state after a switch) — same policy as restoreUiTurnState inside
     // sendMessage, expanded here because the nested function is unreachable.
@@ -659,22 +720,23 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
       // (draftEpoch bump) without a prefill write-through.
       // Restore FIRST, splice only on success (review round-6 M1): a
       // refs-only steer strips to nothing and restores nothing — the chip
-      // must stay queued (degraded to a plain entry, re-sent by flushQueued)
-      // so the queued notice variant below is truthful.
+      // must stay queued (degraded to a plain entry for deterministic
+      // failures; held `unconfirmed` for a transport timeout) so the queued
+      // notice variant below is truthful.
       steerFailureNoticeRestored = restoreSteerText(sid, steerInputText);
       if (steerFailureNoticeRestored) {
         failureQueue.splice(failureIndex, 1);
       } else {
-        queuedItem.steered = false;
-        queuedItem.steerId = null;
+        degradeFailedSteerChip(sid, queuedItem, steerTimedOut, lateSteerId);
       }
     } else if (failureIndex >= 0) {
       // Composer occupied or session switched away: degrade the chip in place
       // to a plain local queue entry (same semantics as the zap failure
-      // degrade) — the text is kept and sent by flushQueued at turn end;
-      // ×/zap remain available.
-      queuedItem.steered = false;
-      queuedItem.steerId = null;
+      // degrade) — on deterministic failures the text is kept and sent by
+      // flushQueued at turn end; ×/zap remain available. A transport-timeout
+      // degrade is held (`unconfirmed`) instead of auto-sent because
+      // delivery is unproven, until the user acts or a late event settles it.
+      degradeFailedSteerChip(sid, queuedItem, steerTimedOut, lateSteerId);
     }
     // Route the notice by sid, and only when this callback still owns the
     // chip: a ×/⚡ takeover owns the recovery from here on (the chip is no
@@ -684,17 +746,16 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     if (failureIndex >= 0) {
       // Route by what actually happened: restored → the input holds the
       // stripped body; not restored (refs-only strip, occupied composer,
-      // session switched) → the chip stays queued and is re-sent by
-      // flushQueued — both variants below are truthful on every path. The
+      // session switched) → the chip stays queued (re-sent by flushQueued,
+      // or held `unconfirmed` on the transport timeout) — both variants
+      // below are truthful on every path. The
       // 25s-timeout rejection keeps the reason clause accurate (round-25
       // asto minor 5): the engine is typically alive-but-wedged there, so
       // the "session unavailable or engine not running" cause gets its own
       // timed-out variants instead of misattributing the failure — the
       // backend's nothing-enqueued bound included, which is the whole point
       // of its 5s head start (chat.rs STEER_CHAT_TIMEOUT).
-      const steerFailedKey = steerTimedOutCause
-        ? (steerFailureNoticeRestored ? "steerFailedTimedOut" : "steerFailedQueuedTimedOut")
-        : (steerFailureNoticeRestored ? "steerFailed" : "steerFailedQueued");
+      const steerFailedKey = steerFailureNoticeKey(steerFailureKind, steerFailureNoticeRestored);
       // Round-34 review (steer containment, M1 family): the notice is the
       // failure verdict — addSystemItem notifies after adding the item, and
       // that exception must not escape the settlement callback either. The
@@ -717,13 +778,15 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     } catch {
       /* failure render happens on the next notify */
     }
+    finalizeLateSteerAccept(sid, queuedItem, lateSteerId, failureQueue);
     // The turn may have ended inside the 25s wait window: its chat:done flush
-    // was yielded by the then-steered queue head (flushQueued's q[0].steered
+    // was yielded by the then-steered queue head (flushQueued's steered
     // check) and nothing will retrigger after the chip is degraded/removed —
     // compensate with one flush when idle, or the chip hangs forever (sixth
     // review round). Suppressed on the timeout verdict (round-26 asto m3):
-    // the degraded chip would auto-send with delivery unproven; the late
-    // withdrawal/event reconciliation settles it once the truth is known.
+    // the degraded chip would auto-send with delivery unproven; a late
+    // accepted steer links its event back to the chip and settles it once
+    // the truth is known.
     if (!steerTimedOut && !isBusyFor(sid)) {
       // Round-33 review M1 (family): the entry arm parks the head before
       // rethrowing a subscriber exception; that rethrow must not escape the
@@ -982,7 +1045,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         // notify() throw ("Subscription state only supports arrays and plain
         // objects") and froze the whole streaming UI until the chip left the
         // queue at settlement.
-        rememberSteerSettlement(sid, queuedItem.id, steer(sid, steerText).then(
+        rememberSteerSettlement(sid, queuedItem.id, steer(sid, steerText, queuedItem).then(
           function (steerId) {
             onSteerBackfill(queuedItem, sid, steerId);
             return { ok: true, steerId: steerId == null ? null : String(steerId) };
@@ -1101,7 +1164,13 @@ function prefillComposer(text, append) { return pinvouSharedtauriChat().prefillC
     }
     state.queued = state.queued.filter(function (q) { return q.id !== id; });
     if (removed && removed.steered) withdrawSteerChip(state.activeSessionId, removed);
+    if (removed) takeLateSteerAccept(state.activeSessionId, removed.id);
     notify();
+    // Removing the held/frozen head must not strand the followers behind it:
+    // with the blocker gone, drain the next sendable item when idle.
+    if (state.activeSessionId && !isBusyFor(state.activeSessionId)) {
+      flushQueuedContainingThrow(state.activeSessionId);
+    }
   }
 
   function queuedItemIndex(queue, queuedId) {
@@ -1123,6 +1192,7 @@ function prefillComposer(text, append) { return pinvouSharedtauriChat().prefillC
     item.steerId = null;
     item.cancelled = false;
     delete item.zapGate;
+    delete item.unconfirmed;
   }
 
   // Tail of detachQueuedForMutation's dropped-terminal branch (round-8 M1):
@@ -1255,7 +1325,10 @@ function prefillComposer(text, append) { return pinvouSharedtauriChat().prefillC
           String(nextText == null ? "" : nextText).trim() === initialQueue[initialIndex].text) {
         // A no-op save must not demote a live steer to a next-turn local
         // send: the withdrawal below is real and irreversible, so an
-        // unchanged text short-circuits before the transport is touched.
+        // unchanged text short-circuits before the transport is touched. An
+        // explicit save still resolves a transport-timeout hold, matching the
+        // edit contract below.
+        resolveNoopEditHold(initialQueue[initialIndex]);
         return true;
       }
       if (mutation === "prioritize" && initialIndex >= 0 && initialQueue[initialIndex].steered) {
@@ -1269,6 +1342,7 @@ function prefillComposer(text, append) { return pinvouSharedtauriChat().prefillC
         });
         if (earlierSteer) return false;
         const item = initialQueue.splice(initialIndex, 1)[0];
+        delete item.unconfirmed;
         initialQueue.unshift(item);
         notify();
         return true;
@@ -1317,6 +1391,12 @@ function prefillComposer(text, append) { return pinvouSharedtauriChat().prefillC
           detached.item.meta = Object.assign({}, detached.item.meta, { pinvouPayloadText: metaPayloadText });
         }
       }
+      // An explicit user edit/prioritize resolves a transport-timeout hold:
+      // the user has now seen the unconfirmed state and chosen to resend.
+      // Clear only after the edit validated: clearing before a rejected
+      // validation would let the finally flush auto-send the still-unconfirmed
+      // message.
+      delete detached.item.unconfirmed;
       const localStart = firstLocalQueueIndex(queue);
       const insertionIndex = mutation === "prioritize"
         ? localStart
@@ -1371,15 +1451,16 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
   // success and rejects when the session does not exist or the engine is not
   // running. Plain sends while busy go through here (see sendMessage);
   // remote control and other hosts may use it too.
-  async function steer(sid, content) {
+  async function steer(sid, content, lateChip) {
     safeConsoleInfo("[pinvou3][chat-ui] steer start", { sid, len: (content || "").length });
     // The backend bounds this invoke itself (STEER_CHAT_TIMEOUT, 20s in
     // app/commands/chat.rs): a wedged engine fails the invoke with the
     // specific nothing-enqueued diagnosis instead of leaving it unsettled
     // forever. The frontend timeout below stays as defense in depth for
     // the case the backend bound cannot see (engine accepted the steer,
-    // then wedged before the chip resolves) and goes to the catch-side
-    // failure recovery (remove chip, restore composer).
+    // then wedged before the chip resolves); its catch-side recovery routes
+    // through classifySteerFailure — restored text when possible, otherwise
+    // an `unconfirmed` held chip that won't auto-resend.
     const invokePromise = invoke("steer_chat", { sessionId: sid, content: String(content || "") });
     let timeoutId = null;
     let timedOut = false;
@@ -1395,17 +1476,26 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     // boundary, duplicating delivery against the user's resend of the
     // restored text. Every late success triggers a compensating withdrawal:
     // if not yet injected it will never inject (the foundation's withdrawn
-    // marker is idempotent, exactly one SteerDropped); if already committed
-    // the withdrawal is a no-op and the late committed event renders the
-    // bubble through the withdrawn registration (same-text dedup with the
-    // resend is already handled). Must be registered BEFORE the race — once
-    // the race rejects on timeout this function has thrown and no later code
-    // runs.
+    // marker is idempotent, exactly one SteerDropped). The late steer_id is
+    // also linked back to the chip that produced the steer (when it is still
+    // the held `unconfirmed` chip or its failure callback is still pending),
+    // so a late committed removes that chip and renders one bubble and a late
+    // dropped releases the hold. If the chip is gone (restored/edited/removed)
+    // the withdrawn registration renders a late committed bubble / keeps a
+    // dropped silent (same-text dedup with the resend is already handled).
+    // Must be registered BEFORE the race — once the race rejects on timeout
+    // this function has thrown and no later code runs.
     invokePromise.then(function (lateId) {
       if (!timedOut || lateId == null) return;
-      rememberWithdrawn(sid, String(lateId), String(content || ""));
+      const lateSteerId = String(lateId);
+      rememberWithdrawn(sid, lateSteerId, String(content || ""));
       invoke("withdraw_steer", { sessionId: sid, steerId: String(lateId) })
         .catch(function () { /* engine absent = will never inject */ });
+      if (!lateChip) return;
+      rememberLateSteerAccept(sid, lateChip.id, lateSteerId);
+      if (!applyLateSteerAccept(sid, lateChip, lateSteerId)) {
+        takeLateSteerAccept(sid, lateChip.id);
+      }
     }).catch(function () { /* the rejection is handled by the race/failure path below */ });
     try {
       steerId = await Promise.race([invokePromise, timeout]);
@@ -1619,6 +1709,55 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     return settlement;
   }
 
+  // Late steer_chat accepts after the frontend transport timeout: the engine
+  // may still emit committed/dropped for that steer_id. Link the id back to
+  // the chip that produced the steer (sid -> chipId -> steerId) so those
+  // events settle the held chip cleanly: committed removes the chip and
+  // renders a single bubble, dropped releases the hold (restore or degrade).
+  const lateSteerAccepts = {};
+  function rememberLateSteerAccept(sid, chipId, steerId) {
+    if (!sid || chipId == null || !steerId) return;
+    let byChip = lateSteerAccepts[sid];
+    if (!byChip) {
+      byChip = Object.create(null);
+      lateSteerAccepts[sid] = byChip;
+    }
+    byChip[chipId] = steerId;
+  }
+  function peekLateSteerAccept(sid, chipId) {
+    const byChip = lateSteerAccepts[sid];
+    if (!byChip || chipId == null) return null;
+    return byChip[chipId] || null;
+  }
+  function takeLateSteerAccept(sid, chipId) {
+    const steerId = peekLateSteerAccept(sid, chipId);
+    if (steerId) delete lateSteerAccepts[sid][chipId];
+    return steerId;
+  }
+  function applyLateSteerAccept(sid, item, steerId) {
+    if (!sid || !item || !steerId) return false;
+    const queue = steeredQueueFor(sid);
+    if (!queue || !queue.includes(item) || item.cancelled) return false;
+    if (!item.steered && item.unconfirmed && !item.steerId) {
+      takeLateSteerAccept(sid, item.id);
+      item.steered = true;
+      item.steerId = steerId;
+      delete item.unconfirmed;
+      notify();
+      settlePendingSteerEvent(sid, item);
+      if (findSteerChipIndex(sid, steerId) >= 0) {
+        armSteerSettleWatchdog(sid, item);
+      }
+      return true;
+    }
+    if (item.steered && !item.steerId) {
+      // The timeout failure callback hasn't degraded the chip yet: keep the
+      // pending link for onSteerFailure to apply instead of clobbering it.
+      return true;
+    }
+    return false;
+  }
+
   const pendingSteerEvents = {};
   // Cap (sixth review round P2): remotely injected steer events may never
   // have a local chip to consume them; the stash must not grow unbounded —
@@ -1660,6 +1799,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
   // SyncSession/Shutdown SteerDropped; the frontend need not wait for events.
   function purgeSteerState(sid) {
     delete pendingSteerEvents[sid];
+    delete lateSteerAccepts[sid];
     delete withdrawnSteers[sid];
     delete pendingSteerPositions[sid];
     delete interruptInFlight[sid];
@@ -1814,6 +1954,9 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
       stashSteerEvent(sid, steerId, "committed");
       return;
     }
+    // A late-linked chip also registered a withdrawn fallback; the chip owns
+    // this settlement, so drop the stale fallback entry.
+    takeWithdrawn(sid, steerId);
     runSyncOnSession(sid, function () {
       const q = steeredQueueFor(sid);
       const index = findSteerChipIndex(sid, steerId);
@@ -1901,6 +2044,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     const dropQueue = steeredQueueFor(sid);
     const dropIndex = dropQueue ? findSteerChipIndex(sid, steerId) : -1;
     if (dropIndex >= 0) {
+      takeWithdrawn(sid, steerId);
       const item = dropQueue[dropIndex];
       const restored = restoreSteerText(sid, item.text);
       runSyncOnSession(sid, function () {
@@ -1911,8 +2055,7 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
           q.splice(index, 1);
           addSystemItem("⚠️ " + bt("steerDropped"));
         } else {
-          q[index].steered = false;
-          q[index].steerId = null;
+          makeQueuedItemLocal(q[index]);
           addSystemItem("⚠️ " + bt("steerDroppedQueued"));
         }
       });
