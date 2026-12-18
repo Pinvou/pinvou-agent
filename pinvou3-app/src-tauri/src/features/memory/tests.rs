@@ -1957,6 +1957,23 @@ fn llm_review_prompt_matches_supported_actions() {
     );
     assert!(!LLM_REVIEW_PROMPT_TEMPLATE.contains("archive"));
     assert!(!LLM_REVIEW_PROMPT_TEMPLATE.contains("must_create_recent_activity"));
+    let rendered = super::llm_review::llm_review_prompt();
+    for field in [
+        "pending_memory_total",
+        "pending_memory_truncated",
+        "never_memory_total",
+        "never_memory_truncated",
+    ] {
+        assert!(
+            rendered.contains(field),
+            "review prompt must explain the {field} context metadata"
+        );
+    }
+    assert!(
+        rendered.contains(&LLM_REVIEW_CONTEXT_ITEMS_MAX.to_string()),
+        "review prompt must render its context window size from the shared constant"
+    );
+    assert!(!rendered.contains("{{") && !rendered.contains("}}"));
 }
 
 /// The memory one-shot body must mirror the engine wire (no temperature): a
@@ -2969,6 +2986,298 @@ async fn review_explicit_remember_drives_threshold_and_prompt_wiring() {
         body.contains(CONSTRAINT_MARK),
         "hard constraint must ride along with the relaxed thresholds"
     );
+}
+
+fn review_fixture_cjk(prefix: &str, index: usize, len: usize) -> String {
+    let mut value = format!("{prefix}{index:03}");
+    let pad = len.saturating_sub(value.chars().count());
+    value.extend(std::iter::repeat('记').take(pad));
+    assert_eq!(
+        value.chars().count(),
+        len,
+        "fixture must hit the stored field cap"
+    );
+    value
+}
+
+fn review_fixture_timestamp(instant: chrono::DateTime<Utc>, offset_seconds: i32) -> String {
+    if offset_seconds == 0 {
+        instant.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    } else {
+        let offset = chrono::FixedOffset::east_opt(offset_seconds).expect("valid offset");
+        instant
+            .with_timezone(&offset)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+    }
+}
+
+#[tokio::test]
+async fn review_context_projects_bounded_newest_rows_through_request_payload() {
+    let _home = IsolatedPinvouHome::new("review-context-payload");
+    enable_memory_for_tests();
+
+    let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let pending_rows = PENDING_MEMORY_ACTIVE_MAX_STORED;
+    let mut pending: Vec<PendingMemoryItem> = (0..pending_rows)
+        .map(|index| {
+            let created = base + Duration::seconds(index as i64);
+            // Updated order is the reverse of creation order; alternating
+            // offsets pin parsed-instant sorting instead of lexical order.
+            let updated = base + Duration::seconds((pending_rows - 1 - index) as i64);
+            PendingMemoryItem {
+                id: format!("pending-{index:03}"),
+                kind: "preference".to_string(),
+                topic: "answer_style".to_string(),
+                content: review_fixture_cjk("回答风格候选", index, PENDING_CONTENT_MAX_CHARS),
+                source: "test".to_string(),
+                status: PENDING_STATUS_PENDING.to_string(),
+                created_at: review_fixture_timestamp(
+                    created,
+                    if index % 2 == 0 { 0 } else { 28800 },
+                ),
+                updated_at: review_fixture_timestamp(
+                    updated,
+                    if index % 2 == 0 { 28800 } else { 0 },
+                ),
+            }
+        })
+        .collect();
+    let resolved: Vec<PendingMemoryItem> = (0..8)
+        .map(|index| {
+            let created = base + Duration::seconds(400 + index as i64);
+            let status = if index % 2 == 0 {
+                PENDING_STATUS_CONFIRMED
+            } else {
+                PENDING_STATUS_IGNORED
+            };
+            PendingMemoryItem {
+                id: format!("resolved-{index:02}"),
+                kind: "preference".to_string(),
+                topic: "answer_style".to_string(),
+                content: review_fixture_cjk("已处理候选", 1000 + index, PENDING_CONTENT_MAX_CHARS),
+                source: "test".to_string(),
+                status: status.to_string(),
+                created_at: review_fixture_timestamp(created, 0),
+                // Newer than every pending row: catches a missing status filter.
+                updated_at: review_fixture_timestamp(created, 0),
+            }
+        })
+        .collect();
+    pending.extend(resolved);
+    write_pending_memory_unlocked(&pending).unwrap();
+    assert_eq!(
+        load_pending_memory()
+            .unwrap()
+            .iter()
+            .filter(|item| item.status == PENDING_STATUS_PENDING)
+            .count(),
+        pending_rows
+    );
+
+    let never_rows = NEVER_MEMORY_MAX_STORED;
+    let never: Vec<NeverMemoryItem> = (0..never_rows)
+        .map(|index| {
+            let created = base + Duration::seconds(1000 + index as i64);
+            NeverMemoryItem {
+                id: format!("never-{index:03}"),
+                pattern: review_fixture_cjk("不再提示规则", index, 120),
+                reason: review_fixture_cjk("用户已拒绝", index, NEVER_REASON_MAX_CHARS),
+                created_at: review_fixture_timestamp(
+                    created,
+                    if index % 2 == 0 { 0 } else { 28800 },
+                ),
+            }
+        })
+        .collect();
+    write_never_memory_unlocked(&never).unwrap();
+    assert_eq!(load_never_memory().unwrap().len(), never_rows);
+
+    let full_store_bytes = serde_json::to_string(&load_pending_memory().unwrap())
+        .unwrap()
+        .len()
+        + serde_json::to_string(&load_never_memory().unwrap())
+            .unwrap()
+            .len();
+    assert!(
+        full_store_bytes > 160 * 1024,
+        "fixtures must fill both capped stores with max-length CJK rows, got {full_store_bytes} bytes"
+    );
+
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let capture_for_stub = captured.clone();
+    let bridge = FakeOrganizeModel {
+        base_url: spawn_chat_completions_stub_with_hook(
+            json!({ "items": [] }).to_string(),
+            Some(Box::new(move |body: &str| {
+                *capture_for_stub.lock().unwrap() = body.to_string();
+            })),
+        ),
+    };
+    let capture = TurnMemoryCapture {
+        user: "记住：继续留意这些偏好".to_string(),
+        assistant: "好的，已记住".to_string(),
+        tool_summaries: Vec::new(),
+        delivery_complete: false,
+    };
+    let outcome = review_turn_candidates_with_llm(&bridge, &capture, "sess-context-bound")
+        .await
+        .expect("review with bounded context must succeed");
+    assert!(outcome.events.is_empty() && outcome.pending.is_empty());
+
+    let request_body = captured.lock().unwrap().clone();
+    let request: serde_json::Value = serde_json::from_str(&request_body).unwrap();
+    let prompt = request["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains("pending_memory_truncated"));
+    assert!(prompt.contains("never_memory_truncated"));
+    assert!(!prompt.contains("{{"));
+    let user_content_text = request["messages"][1]["content"].as_str().unwrap();
+    let user_content: serde_json::Value = serde_json::from_str(user_content_text).unwrap();
+
+    let pending_json = user_content["pending_memory"].as_array().unwrap();
+    let never_json = user_content["never_memory"].as_array().unwrap();
+    assert_eq!(pending_json.len(), LLM_REVIEW_CONTEXT_ITEMS_MAX);
+    assert_eq!(never_json.len(), LLM_REVIEW_CONTEXT_ITEMS_MAX);
+    assert_eq!(user_content["pending_memory_total"], pending_rows);
+    assert_eq!(user_content["pending_memory_truncated"], true);
+    assert_eq!(user_content["never_memory_total"], never_rows);
+    assert_eq!(user_content["never_memory_truncated"], true);
+
+    // Pending top 64 are selected by updated_at (reverse of creation order);
+    // resolved rows are newer still and must be filtered out.
+    assert_eq!(pending_json[0]["id"], "pending-000");
+    assert_eq!(
+        pending_json.last().unwrap()["id"],
+        format!("pending-{:03}", LLM_REVIEW_CONTEXT_ITEMS_MAX - 1)
+    );
+    assert_eq!(pending_json[0]["kind"], "preference");
+    assert_eq!(pending_json[0]["topic"], "answer_style");
+    assert_eq!(
+        pending_json[0]["content"],
+        review_fixture_cjk("回答风格候选", 0, PENDING_CONTENT_MAX_CHARS)
+    );
+    for key in ["source", "status", "created_at", "updated_at"] {
+        assert!(
+            pending_json[0].get(key).is_none(),
+            "pending projection must not leak {key}"
+        );
+    }
+    assert!(!user_content_text.contains("resolved-"));
+    assert!(!user_content_text.contains("pending-199"));
+    assert!(serde_json::to_string(pending_json).unwrap().len() < 40 * 1024);
+
+    assert_eq!(never_json[0]["id"], "never-199");
+    assert_eq!(
+        never_json.last().unwrap()["id"],
+        format!("never-{:03}", never_rows - LLM_REVIEW_CONTEXT_ITEMS_MAX)
+    );
+    assert_eq!(
+        never_json[0]["pattern"],
+        review_fixture_cjk("不再提示规则", 199, 120)
+    );
+    assert_eq!(
+        never_json[0]["reason"],
+        review_fixture_cjk("用户已拒绝", 199, NEVER_REASON_MAX_CHARS)
+    );
+    assert!(never_json[0].get("created_at").is_none());
+    assert!(serde_json::to_string(never_json).unwrap().len() < 56 * 1024);
+    assert!(
+        user_content_text.len() < 128 * 1024,
+        "bounded review context must stay proportional to 2 × {} rows, got {} bytes",
+        LLM_REVIEW_CONTEXT_ITEMS_MAX,
+        user_content_text.len()
+    );
+}
+
+#[test]
+fn review_apply_blocks_never_matched_content_on_every_auto_write_path() {
+    let _home = IsolatedPinvouHome::new("review-never-guard");
+    enable_memory_for_tests();
+    let blocked_pattern = "不再提示这个主题";
+    let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    // 200 rows with the blocked pattern oldest: it sits outside the 64-row
+    // prompt window, so only the full-store apply guard can catch it.
+    let never: Vec<NeverMemoryItem> = (0..NEVER_MEMORY_MAX_STORED)
+        .map(|index| NeverMemoryItem {
+            id: format!("never-guard-{index:03}"),
+            pattern: if index == 0 {
+                blocked_pattern.to_string()
+            } else {
+                format!("屏蔽规则{index:03}")
+            },
+            reason: "test".to_string(),
+            created_at: (base + Duration::seconds(index as i64)).to_rfc3339(),
+        })
+        .collect();
+    write_never_memory_unlocked(&never).unwrap();
+    assert_eq!(load_never_memory().unwrap().len(), NEVER_MEMORY_MAX_STORED);
+
+    let review = LlmMemoryReview {
+        items: vec![
+            LlmMemoryItem {
+                action: "auto_write".to_string(),
+                kind: "profile".to_string(),
+                topic: "call_name".to_string(),
+                content: blocked_pattern.to_string(),
+                confidence: 0.99,
+                ttl_days: None,
+            },
+            LlmMemoryItem {
+                action: "auto_write".to_string(),
+                kind: "work_context".to_string(),
+                topic: "role_domain".to_string(),
+                content: format!("用户长期负责{blocked_pattern}相关项目"),
+                confidence: 0.99,
+                ttl_days: None,
+            },
+            LlmMemoryItem {
+                action: "auto_write".to_string(),
+                kind: "current_focus".to_string(),
+                topic: "current_work".to_string(),
+                content: format!("正在推进{blocked_pattern}后续计划"),
+                confidence: 0.99,
+                ttl_days: Some(21),
+            },
+            LlmMemoryItem {
+                action: "pending_confirm".to_string(),
+                kind: "preference".to_string(),
+                topic: "answer_style".to_string(),
+                content: format!("回答风格{blocked_pattern}"),
+                confidence: 0.90,
+                ttl_days: None,
+            },
+            LlmMemoryItem {
+                action: "auto_write".to_string(),
+                kind: "current_focus".to_string(),
+                topic: "current_work".to_string(),
+                content: "正在推进正常记忆项目后续计划".to_string(),
+                confidence: 0.99,
+                ttl_days: Some(21),
+            },
+        ],
+    };
+    let outcome = apply_llm_memory_review(review, false).unwrap();
+    assert_eq!(
+        outcome.pending.len(),
+        0,
+        "never-blocked candidates must not enqueue"
+    );
+    assert_eq!(
+        outcome.events.len(),
+        1,
+        "only the non-blocked item may write"
+    );
+    assert_eq!(outcome.events[0].kind, "current_focus");
+    assert!(outcome.events[0].text.contains("正常记忆项目"));
+    assert!(load_profile().unwrap().identity.call_name.is_empty());
+    assert!(load_work_context().unwrap().is_empty());
+    let focus = load_current_focus().unwrap();
+    assert_eq!(focus.len(), 1);
+    assert!(focus[0].text.contains("正常记忆项目"));
+    assert!(load_pending_memory().unwrap().is_empty());
 }
 
 /// Turns the memory switch on under an isolated HOME (zh-Hans is the only

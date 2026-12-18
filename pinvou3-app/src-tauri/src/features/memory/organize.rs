@@ -568,6 +568,10 @@ impl OrganizeSnapshot {
         }
     }
 
+    /// Follow-up: unlike the per-turn review context (bounded by
+    /// `LLM_REVIEW_CONTEXT_ITEMS_MAX`), organize still serializes every
+    /// pending/never row. Any bound here must keep the full id set addressable
+    /// for organize actions, so it is tracked separately.
     fn user_content(&self) -> String {
         json!({
             "profile": &self.profile,
