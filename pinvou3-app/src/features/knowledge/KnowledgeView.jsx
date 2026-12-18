@@ -407,6 +407,10 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       const canPickHostFiles = !isWeb || can('hostFilePicker');
       const canOpenSystemFiles = !isWeb && can('externalSystemOpen');
       const canInstallKbModel = can('localModelSetup') && can('dependencyInstall');
+      // Remote/shared knowledge is a desktop-only surface: its bootstrap and
+      // publish flows invoke remote_kb_*/shared_kb_* commands that are absent
+      // from the Web access policy, so hide the tab and never mount the view on Web.
+      const canUseRemoteKnowledge = !isWeb;
       // 本地 embedding 平台门控（get_platform_capabilities.localEmbedSupported）：linux/loongarch64
       // 编译期即无 ort-sys/fastembed 制品，嵌入请求只会得到「平台不支持」。快照未到达前按
       // false 兜底（fail closed），宁可先隐藏下载入口也不渲染一个必然失败的按钮。
@@ -1311,7 +1315,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                     segments={[
                       { key: 'files', label: t.kbSubFiles, count: total ? total.toLocaleString() : null },
                       { key: 'kb', label: t.kbSubKb, count: (modelInstalled || platformEmbedUnsupported) ? (colls.length || null) : null },
-                      { key: 'remote', label: t.kbSubRemote },
+                      ...(canUseRemoteKnowledge ? [{ key: 'remote', label: t.kbSubRemote }] : []),
                     ]}
                   />
                 )}
@@ -1602,7 +1606,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
             )}
             {outputPreview && <FilePreviewModal path={outputPreview.path} sessionId={outputPreview.sessionId} t={t} onClose={() => setOutputPreview(null)} />}
 
-            {sub === 'remote' && <RemoteKnowledgeView t={t} localEmbedSupported={localEmbedSupported} />}
+            {canUseRemoteKnowledge && sub === 'remote' && <RemoteKnowledgeView t={t} localEmbedSupported={localEmbedSupported} />}
 
             {/* ============ 知识库 · embedding 模型未安装/加载中/加载失败 → gate ============ */}
             {/* localEmbedSupported=false 的平台（linux/loongarch64）编译期即无本地 embedding：

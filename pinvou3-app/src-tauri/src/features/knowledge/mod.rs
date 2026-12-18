@@ -1479,39 +1479,98 @@ pub struct KbPublishEnumeration {
     pub capped: bool,
 }
 
-/// 缺省安全帽：与前端钉死的 audited 上界同值（100 页 × 200 行的旧口径
-/// 折算成一次性枚举的总行数上界）。仅兜底未传 `cap` 的调用方；生产前端
-/// 恒显式传入。
-const KB_PUBLISH_SNAPSHOT_DEFAULT_CAP: usize = 20_000;
-/// Hard cap for the publish enumeration: an IPC caller cannot request an
-/// unbounded materialization/serialization of the whole collection. The
-/// frontend's audited cap (20_000) sits at this bound.
-const KB_PUBLISH_SNAPSHOT_MAX_CAP: usize = 20_000;
+/// Web RPC response ceiling mirrored from
+/// `remote_control::manager::MAX_RPC_RESPONSE_BYTES` (2 MiB). Kept local
+/// rather than importing the remote_control feature (avoids a new
+/// cross-feature edge); `tests/kb_switch_publish_contracts.test.mjs` pins the
+/// two values together.
+const KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES: usize = 2 * 1024 * 1024;
+/// Leave 64 KiB for the JSON response envelope around the result payload.
+const KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES: usize =
+    KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES - 64 * 1024;
+/// Conservative serialized size of one minimal `Document` JSON row
+/// (~130-250 bytes today; 256 covers the audited minimal shape).
+const KB_PUBLISH_SNAPSHOT_ROW_WIRE_BYTES: usize = 256;
+/// Derived hard cap for the publish enumeration: 7,936 rows at 256 B/row fit
+/// the 2 MiB Web RPC response budget with envelope headroom. Storage
+/// (`l1::list_documents_snapshot`) re-clamps to this same ceiling as
+/// defense-in-depth, and `fit_publish_snapshot_to_wire_budget` trims
+/// pathological long-path rows so a snapshot can never hit the generic RPC
+/// `response_too_large` rejection. Only `None` falls back to this bound;
+/// production frontends pass it explicitly.
+const KB_PUBLISH_SNAPSHOT_MAX_CAP: usize =
+    KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES / KB_PUBLISH_SNAPSHOT_ROW_WIRE_BYTES;
 
 fn clamp_publish_snapshot_cap(cap: Option<usize>) -> usize {
-    cap.unwrap_or(KB_PUBLISH_SNAPSHOT_DEFAULT_CAP)
+    cap.unwrap_or(KB_PUBLISH_SNAPSHOT_MAX_CAP)
         .min(KB_PUBLISH_SNAPSHOT_MAX_CAP)
+}
+
+/// Trim the snapshot to the RPC wire budget while keeping the deterministic
+/// `(name, id)` prefix. Returns `capped = true` whenever either the row cap or
+/// the serialized byte budget omitted rows, so the caller refuses instead of
+/// publishing a partial snapshot.
+fn fit_publish_snapshot_to_wire_budget(
+    mut documents: Vec<Document>,
+    mut capped: bool,
+) -> (Vec<Document>, bool) {
+    // Base envelope uses the longer `false` spelling so the final result fits
+    // under either capped value.
+    let mut total = serde_json::to_vec(&KbPublishEnumeration {
+        documents: Vec::new(),
+        capped: false,
+    })
+    .map(|encoded| encoded.len())
+    .unwrap_or(usize::MAX);
+    let mut kept = 0usize;
+    for document in &documents {
+        let row = match serde_json::to_vec(document) {
+            Ok(encoded) => encoded.len(),
+            Err(_) => usize::MAX,
+        };
+        let added = row.saturating_add(if kept > 0 { 1 } else { 0 });
+        if total.saturating_add(added) > KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES {
+            capped = true;
+            break;
+        }
+        total += added;
+        kept += 1;
+    }
+    if kept < documents.len() {
+        documents.truncate(kept);
+        capped = true;
+    }
+    (documents, capped)
+}
+
+fn collect_publish_snapshot(
+    l1: &l1::L1Store,
+    collection_id: i64,
+    cap: Option<usize>,
+) -> Result<KbPublishEnumeration, String> {
+    let cap = clamp_publish_snapshot_cap(cap);
+    let (documents, capped) = l1
+        .list_documents_snapshot(collection_id, cap)
+        .map_err(|error| error.to_string())?;
+    let (documents, capped) = fit_publish_snapshot_to_wire_budget(documents, capped);
+    Ok(KbPublishEnumeration { documents, capped })
 }
 
 /// publish 准备专用：以**一次查询**读取整个集合的文档快照（limits-audit
 /// review P2）。此前的 publish 走逐页 `kb_documents` keyset 分页——每页独立
 /// 快照，页间「删一加一」会让队列保留已删源、混入或遗漏其替换行，却仍以
 /// 短页证明「枚举完整」。单查询快照在存储互斥保护下构成一致读，成员漂移
-/// 形态在构造上消失；`cap` 溢出经 `capped` 如实上报。展示表分页继续走
-/// [`kb_documents`]。
+/// 形态在构造上消失；`cap` 与序列化字节预算溢出均经 `capped` 如实上报。
+/// 展示表分页继续走 [`kb_documents`]。远程知识页为桌面专用（不在 Web 策略
+/// 中），字节预算仍作为防御性上限，避免未来误开场时落入通用
+/// `response_too_large`。
 pub async fn kb_documents_for_publish(
     state: State<'_, KnowledgeService>,
     collection_id: i64,
     cap: Option<usize>,
 ) -> Result<KbPublishEnumeration, String> {
     let l1 = state.l1().clone();
-    let cap = clamp_publish_snapshot_cap(cap);
-    spawn_db(move || {
-        l1.list_documents_snapshot(collection_id, cap)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map(|(documents, capped)| KbPublishEnumeration { documents, capped })
+    spawn_db(move || collect_publish_snapshot(&l1, collection_id, cap)).await
 }
 pub async fn kb_remove_document(
     state: State<'_, KnowledgeService>,
@@ -1611,12 +1670,32 @@ mod tests {
         KnowledgeService::new(&dir.join("index.db")).expect("KnowledgeService::new")
     }
 
-    /// 导入补载的门控契约：模型未安装、已在位或不支持本地嵌入时不发起加载
-    /// （加载器注入计数验证门控短路），加载失败不落 embedder、不误起空闲巡检
-    /// （补载失败走纯全文降级，起巡检只会空转）。
     #[test]
-    fn publish_snapshot_cap_is_clamped_to_the_audited_maximum() {
-        assert_eq!(clamp_publish_snapshot_cap(None), KB_PUBLISH_SNAPSHOT_DEFAULT_CAP);
+    fn publish_snapshot_cap_is_clamped_and_derived_from_the_rpc_budget() {
+        assert_eq!(
+            KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES,
+            2 * 1024 * 1024,
+            "mirror of remote_control::manager::MAX_RPC_RESPONSE_BYTES"
+        );
+        assert!(
+            KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES < KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES,
+            "the snapshot result budget must leave room for the response envelope"
+        );
+        assert_eq!(
+            KB_PUBLISH_SNAPSHOT_MAX_CAP,
+            KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES / KB_PUBLISH_SNAPSHOT_ROW_WIRE_BYTES
+        );
+        assert!(
+            KB_PUBLISH_SNAPSHOT_MAX_CAP * KB_PUBLISH_SNAPSHOT_ROW_WIRE_BYTES
+                <= KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES,
+            "the derived row cap must fit the Web RPC wire budget"
+        );
+        assert_eq!(KB_PUBLISH_SNAPSHOT_MAX_CAP, 7_936);
+        assert_eq!(
+            clamp_publish_snapshot_cap(None),
+            KB_PUBLISH_SNAPSHOT_MAX_CAP
+        );
+        assert_eq!(clamp_publish_snapshot_cap(Some(0)), 0);
         assert_eq!(clamp_publish_snapshot_cap(Some(100)), 100);
         assert_eq!(
             clamp_publish_snapshot_cap(Some(usize::MAX)),
@@ -1629,6 +1708,129 @@ mod tests {
         );
     }
 
+    #[test]
+    fn publish_snapshot_trims_to_the_rpc_wire_budget_at_the_boundary() {
+        let row = Document {
+            id: 1,
+            collection_id: 1,
+            coll_name: Some("c".repeat(64)),
+            path: format!("/{}/doc.md", "p".repeat(512)),
+            name: "doc.md".to_string(),
+            ext: Some("md".to_string()),
+            size: 1024,
+            mtime: 1_700_000_000,
+            parse_status: "parsed".to_string(),
+            n_chunks: 3,
+        };
+        let row_bytes = serde_json::to_vec(&row).expect("serialize row").len();
+        let base = serde_json::to_vec(&KbPublishEnumeration {
+            documents: Vec::new(),
+            capped: false,
+        })
+        .expect("serialize empty snapshot")
+        .len();
+        let max_rows = (KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES - base + 1) / (row_bytes + 1);
+
+        let fitting = vec![row.clone(); max_rows];
+        let (kept, capped) = fit_publish_snapshot_to_wire_budget(fitting, false);
+        assert_eq!(
+            kept.len(),
+            max_rows,
+            "the exact boundary prefix must be kept"
+        );
+        assert!(!capped, "a snapshot within the wire budget stays complete");
+        let exact_len = serde_json::to_vec(&KbPublishEnumeration {
+            documents: kept,
+            capped,
+        })
+        .expect("serialize exact boundary snapshot")
+        .len();
+        assert!(exact_len <= KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES);
+        assert!(
+            exact_len + row_bytes + 1 > KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES,
+            "the next row must be the one that would overflow the RPC budget"
+        );
+
+        let overflow = vec![row; max_rows + 1];
+        let (kept, capped) = fit_publish_snapshot_to_wire_budget(overflow, false);
+        assert!(
+            capped,
+            "a snapshot over the byte budget must report capped=true"
+        );
+        assert_eq!(
+            kept.len(),
+            max_rows,
+            "the over-budget result keeps the deterministic prefix"
+        );
+        let final_len = serde_json::to_vec(&KbPublishEnumeration {
+            documents: kept,
+            capped,
+        })
+        .expect("serialize trimmed snapshot")
+        .len();
+        assert!(final_len <= KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES);
+        assert!(final_len < KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn kb_documents_for_publish_wires_clamped_and_zero_cap_snapshot() {
+        let svc = service();
+        let l1 = svc.l1();
+        let cid = l1
+            .create_collection("publish-wiring", None, None)
+            .expect("create collection");
+        for index in 0..3 {
+            l1.upsert_document(
+                cid,
+                &format!("/tmp/publish-wiring-{index}.md"),
+                &format!("publish-wiring-{index}.md"),
+                Some("md"),
+                10,
+                0,
+            )
+            .expect("seed document");
+        }
+
+        let zero = collect_publish_snapshot(l1, cid, Some(0)).expect("zero-cap snapshot");
+        assert!(zero.documents.is_empty());
+        assert!(
+            zero.capped,
+            "cap=0 over a non-empty collection must report capped"
+        );
+        let unlimited =
+            collect_publish_snapshot(l1, cid, Some(usize::MAX)).expect("clamped snapshot");
+        assert_eq!(unlimited.documents.len(), 3);
+        assert!(!unlimited.capped);
+
+        // Wiring pin: the command must route through collect_publish_snapshot
+        // (which applies both clamps); reverting it to a raw l1 call or
+        // `cap.unwrap_or(...)` must fail this test.
+        let source = include_str!("mod.rs");
+        let command_start = source
+            .find("pub async fn kb_documents_for_publish(")
+            .expect("command must exist");
+        let command_end = source[command_start..]
+            .find("\n}")
+            .expect("command body must close");
+        let command_body = &source[command_start..command_start + command_end];
+        assert!(
+            command_body.contains("collect_publish_snapshot(&l1, collection_id, cap)"),
+            "kb_documents_for_publish must call collect_publish_snapshot(&l1, collection_id, cap)"
+        );
+        let collector_start = source
+            .find("fn collect_publish_snapshot(")
+            .expect("collector must exist");
+        let collector_end = source[collector_start..]
+            .find("\n}")
+            .expect("collector body must close");
+        let collector_body = &source[collector_start..collector_start + collector_end];
+        assert!(collector_body.contains("clamp_publish_snapshot_cap(cap)"));
+        assert!(collector_body.contains("fit_publish_snapshot_to_wire_budget(documents, capped)"));
+    }
+
+    /// 导入补载的门控契约：模型未安装、已在位或不支持本地嵌入时不发起加载
+    /// （加载器注入计数验证门控短路），加载失败不落 embedder、不误起空闲巡检
+    /// （补载失败走纯全文降级，起巡检只会空转）。
     #[test]
     fn import_reload_skips_when_installed_or_ready_and_survives_load_failure() {
         // 本测试向进程级 MODEL_LOAD_ERROR 写入失败诊断并精确断言其值，与
