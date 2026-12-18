@@ -20,8 +20,9 @@ run_required() {
 # rejects the GNU flags with "Invalid syntax", failing the lane — and, under
 # `set -euo pipefail`, aborting the whole script — before the command starts;
 # stock macOS ships no coreutils `timeout` at all, where a bare `timeout`
-# would exit 127 for the same effect. Hosts without a GNU timeout run
-# unbounded with a loud warning instead. --kill-after escalates to SIGKILL for
+# would exit 127 for the same effect. Hosts with perl keep their budget
+# through the alarm-deadline branch below; only hosts missing both run
+# unbounded, with a loud warning. --kill-after escalates to SIGKILL for
 # children that ignore SIGTERM (the repo-wide timeout convention).
 run_with_timeout() {
   local secs="$1"; shift
@@ -91,9 +92,11 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
 fi
 
 # Portable fetch bound for the npm ci lanes below (the npm-ci-bounded.sh
-# rationale): on hosts without GNU timeout run_with_timeout runs without a
-# total per-leg bound, so npm's own --fetch-timeout/--fetch-retries must ride
-# every lane. A 0-valued NPM_FETCH_TIMEOUT_MS reaches npm verbatim and
+# rationale): on hosts without GNU timeout the perl-alarm branch bounds the
+# whole leg, but its SIGALRM leaves npm's own fetch bookkeeping no cleaner
+# than a kill, and on hosts missing both timeout and perl the leg runs
+# unbounded — either way npm's own --fetch-timeout/--fetch-retries must ride
+# every lane as the inner bound. A 0-valued NPM_FETCH_TIMEOUT_MS reaches npm verbatim and
 # npm-registry-fetch coerces it (`timeout: opts.timeout || 30 * 1000`) to a
 # 30s idle bound — silently replacing the intended bound with an arbitrary
 # tighter one; leading zero forms (00, 000) are numeric-cased by npm to the
