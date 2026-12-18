@@ -953,7 +953,7 @@ this.result = {
   const reloadOkLiveFailed = await result.reloadOkLiveFailed;
   assert.equal(
     reloadOkLiveFailed.addResults[0].text,
-    'reloadfailed-3:list-degraded',
+    'reloadfailed-4:list-degraded',
     'a live published failure must surface as the reload failure even when the receipt says success',
   );
   assert.equal(reloadOkLiveFailed.addResults[0].ok, false, 'the live-failure path renders red');
