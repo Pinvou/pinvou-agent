@@ -451,6 +451,41 @@ test('setAskOnGuardrail 失败重读窗口内落地的 mode_changed 广播存活
   assert.equal(rt.errorItems.length, 1, '失败提示恰好一条（重读护栏不改变失败路径的回滚与提示）');
 });
 
+test('setAskOnGuardrail 快速相反翻转：陈旧成功响应不得覆盖较新开关', async () => {
+  const rt = loadInteractionRuntime();
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  rt.invokeQueue = { set_ask_on_guardrail: [first.promise, second.promise] };
+  const p1 = rt.api.setAskOnGuardrail('chat-a', true);
+  const p2 = rt.api.setAskOnGuardrail('chat-a', false);
+  second.resolve({ mode: 'yolo', ask_on_guardrail: false });
+  await p2;
+  first.resolve({ mode: 'yolo', ask_on_guardrail: true });
+  await p1;
+  assert.equal(rt.state.modeState.askOnGuardrail, false,
+    'the newer toggle response must win over a late stale success');
+  assert.equal(rt.errorItems.length, 0);
+});
+
+test('setAskOnGuardrail 快速相反翻转：陈旧失败不得回滚或提示', async () => {
+  const rt = loadInteractionRuntime();
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  rt.invokeQueue = { set_ask_on_guardrail: [first.promise, second.promise] };
+  const p1 = rt.api.setAskOnGuardrail('chat-a', true);
+  const p2 = rt.api.setAskOnGuardrail('chat-a', false);
+  second.resolve({ mode: 'yolo', ask_on_guardrail: false });
+  await p2;
+  first.reject(new Error('stale persist failure'));
+  await p1;
+  assert.equal(rt.state.modeState.askOnGuardrail, false,
+    'a stale failure must not roll the newer optimistic value back');
+  assert.equal(rt.errorItems.length, 0,
+    'a stale failure must not append a failure notice');
+  assert.ok(!rt.invokeCalls.some(call => call.name === 'get_mode_state'),
+    'a stale failure must not trigger a reconcile read');
+});
+
 // ── round-10 补钉：modeDefaultsEpoch 纪律（round-8 L7-2 / round-9 写响应序）──
 // 在途 get_mode_defaults 与陈旧的 set_mode_default 响应都不得覆盖更新的
 // 草稿默认写。此前的护栏完全无测试：删掉 epoch bump 或两处比较，全套保持绿。

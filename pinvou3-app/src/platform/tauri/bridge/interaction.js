@@ -536,6 +536,10 @@ async function setPlanModeNext() { return pinvouSharedtauriInteraction().setPlan
   // 着旧的 multiAgentOn 重复提交，其中一次失败的回滚还会覆盖另一次的新
   // 状态。按会话记账而非全局布尔：A 开启在途时不得殃及 B 的开关（复核 P3）。
   const multiAgentToggleInFlight = new Set();
+  // Per-session ask-on-guardrail attempt fence: rapid opposite toggles can
+  // settle out of order; only the newest attempt may apply its response or
+  // roll back/reconcile on failure.
+  const askGuardrailAttempts = new Map();
   async function setMultiAgentMode(enabled) {
     const flightKey = state.activeSessionId || "__draft__";
     if (multiAgentToggleInFlight.has(flightKey)) return;
@@ -767,6 +771,8 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
       ? targetSessionId
       : state.activeSessionId;
     if (!sid) return;
+    const attempt = (askGuardrailAttempts.get(sid) || 0) + 1;
+    askGuardrailAttempts.set(sid, attempt);
     let previousAsk = true;
     runSyncOnSession(sid, function () {
       previousAsk = (state.modeState && state.modeState.askOnGuardrail) !== false;
@@ -780,31 +786,37 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
     notify();
     try {
       const st = await invoke("set_ask_on_guardrail", { sessionId: sid, enabled: !!enabled });
-      applyAuthoritativeModeState(sid, st);
+      if (askGuardrailAttempts.get(sid) === attempt) {
+        askGuardrailAttempts.delete(sid);
+        applyAuthoritativeModeState(sid, st);
+      }
     } catch (e) {
-      runOnSession(sid, function () {
-        state.modeState = {
-          mode: (state.modeState && state.modeState.mode) || "auto",
-          multiAgent: !!(state.modeState && state.modeState.multiAgent),
-          askOnGuardrail: previousAsk,
-        };
-        addSystemItem(bt("switchModeFailed") + e);
-      });
-      // Reconcile from the persisted source of truth (reviewer P3): two
-      // opposite toggles that BOTH fail would each restore their captured
-      // optimistic value, leaving the chip showing enabled while the durable
-      // setting is disabled. The authoritative re-read converges the chip to
-      // what the backend actually kept; a re-read failure must not mask the
-      // original error, so the rollback value above stays the fallback.
-      // The syncModeState epoch discipline: captured before the re-read is issued, verified after
-      // the await returns — an authoritative chat:mode_changed broadcast landing in the window has
-      // bumped the epoch, making this read stale: skip the write-back (keep the rollback value above; the
-      // authoritative value already landed via the convergence point, else the old snapshot would punch it back until the next event — round-7 recheck).
-      const epoch = modeStateEpochs[sid] || 0;
-      try {
-        const ms = await invoke("get_mode_state", { sessionId: sid });
-        if ((modeStateEpochs[sid] || 0) === epoch) applyAuthoritativeModeState(sid, ms);
-      } catch { /* keep the optimistic rollback value */ }
+      if (askGuardrailAttempts.get(sid) === attempt) {
+        askGuardrailAttempts.delete(sid);
+        runOnSession(sid, function () {
+          state.modeState = {
+            mode: (state.modeState && state.modeState.mode) || "auto",
+            multiAgent: !!(state.modeState && state.modeState.multiAgent),
+            askOnGuardrail: previousAsk,
+          };
+          addSystemItem(bt("switchModeFailed") + e);
+        });
+        // Reconcile from the persisted source of truth (reviewer P3): two
+        // opposite toggles that BOTH fail would each restore their captured
+        // optimistic value, leaving the chip showing enabled while the durable
+        // setting is disabled. The authoritative re-read converges the chip to
+        // what the backend actually kept; a re-read failure must not mask the
+        // original error, so the rollback value above stays the fallback.
+        // The syncModeState epoch discipline: captured before the re-read is issued, verified after
+        // the await returns — an authoritative chat:mode_changed broadcast landing in the window has
+        // bumped the epoch, making this read stale: skip the write-back (keep the rollback value above; the
+        // authoritative value already landed via the convergence point, else the old snapshot would punch it back until the next event — round-7 recheck).
+        const epoch = modeStateEpochs[sid] || 0;
+        try {
+          const ms = await invoke("get_mode_state", { sessionId: sid });
+          if ((modeStateEpochs[sid] || 0) === epoch) applyAuthoritativeModeState(sid, ms);
+        } catch { /* keep the optimistic rollback value */ }
+      }
     }
     notify();
   }
