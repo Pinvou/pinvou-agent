@@ -4504,4 +4504,46 @@ mod tests {
             "a degraded refusal must not persist a run record"
         );
     }
+    /// 982 round-6 review P2: the create gate reads the read-only validation
+    /// snapshot, so a legacy/hand-edited `memory_enabled: true` under a
+    /// locale the memory feature does not support must be folded off in that
+    /// snapshot exactly as the ordinary load does — otherwise `create`
+    /// accepts a memory-organize task the app itself treats as
+    /// memory-disabled. The probe also stays non-persisting.
+    #[test]
+    fn create_refuses_memory_organize_for_unsupported_locale_snapshot() {
+        use crate::support::ENV_LOCK;
+        use crate::support::test_support::TempHome;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("scheduled-create-memory-locale");
+        let settings = home.join("settings.json");
+        let prompt = home.join("prompt.txt");
+        std::fs::write(&prompt, "organize memory").unwrap();
+        std::fs::write(&settings, r#"{"language":"en","memory_enabled":true}"#).unwrap();
+        let error = create(
+            "organize",
+            &prompt,
+            "FREQ=HOURLY;INTERVAL=1",
+            TaskKind::MemoryOrganize,
+            None,
+            true,
+            OutputMode::Human,
+        )
+        .expect_err("the en-locale snapshot must fold memory_enabled off and refuse the create");
+        assert_eq!(error.exit_code(), crate::ExitCode::Failed, "{error}");
+        assert!(
+            error.to_string().contains("scheduled_memory_organize_disabled"),
+            "the refusal must be the memory-disabled gate, not a degraded read: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            br#"{"language":"en","memory_enabled":true}"#,
+            "the create gate must leave the legacy file byte-identical"
+        );
+        assert!(
+            TaskStore::new().unwrap().list_defs().unwrap().is_empty(),
+            "a refused create must not persist a task definition"
+        );
+    }
 }
