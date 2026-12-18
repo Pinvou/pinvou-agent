@@ -767,6 +767,31 @@ fn persist_mcp_boot_receipt(
     }
 }
 
+/// Build the `chat:tool_end` payload emitted to Tauri and remote control.
+///
+/// `metadata` is forwarded verbatim, so a failed shell
+/// (`ToolError::ExecutionFailed`) delivers its structured facts as a JSON
+/// object. Frontend consumers currently read only
+/// `task_id`/`backgrounded`/`status` and `safety_level`/`blocked`; this helper
+/// guarantees event-payload delivery rather than a new shell-card UI.
+fn tool_end_payload(
+    session_id: &str,
+    id: &str,
+    name: &str,
+    output: String,
+    success: bool,
+    metadata: Option<serde_json::Value>,
+) -> serde_json::Value {
+    json!({
+        "session_id": session_id,
+        "id": id,
+        "name": name,
+        "output": output,
+        "success": success,
+        "metadata": metadata,
+    })
+}
+
 /// 后台 task：持续读 rx_event 转 Tauri emit。
 ///
 /// 关键点：监听 `Event::ApprovalRequired` 并主动 `approve_tool_call`。
@@ -1106,7 +1131,8 @@ pub(crate) fn spawn_event_forwarder(
                             }),
                         );
                     }
-                    // 携带 metadata 让前端识别 careful hook 拦截 (safety_level=="dangerous")
+                    // 携带 metadata：失败工具保留结构化字段，前端也据此识别
+                    // careful hook 拦截 (safety_level=="dangerous")。
                     let (output, success, metadata) = tool_call_result_parts(result);
                     #[cfg(feature = "benchmark-hooks")]
                     if crate::features::assistant::timing::eval_observation_enabled(&session_id) {
@@ -1225,14 +1251,8 @@ pub(crate) fn spawn_event_forwarder(
                             payload,
                         );
                     }
-                    let payload = json!({
-                        "session_id": session_id,
-                        "id": id,
-                        "name": name,
-                        "output": output,
-                        "success": success,
-                        "metadata": metadata,
-                    });
+                    let payload =
+                        tool_end_payload(&session_id, &id, &name, output, success, metadata);
                     // request_user_input 收口：submit/cancel 已由底座转为工具结果。
                     if name == "request_user_input" {
                         crate::features::assistant::pending_user_input::clear(&session_id, &id);
@@ -3420,6 +3440,57 @@ mod tests {
             });
             crate::features::assistant::timing::clear_session(&session_id);
         });
+    }
+
+    #[test]
+    fn tool_end_payload_emits_failed_error_metadata_as_object() {
+        use deepseek_tui::tools::spec::ToolError;
+
+        let metadata = serde_json::json!({
+            "exit_code": 7,
+            "status": "Failed",
+            "sandboxed": false,
+        });
+        let (output, success, attached) = super::super::tool_call_result_parts(Err(
+            ToolError::execution_failed_with_metadata("shell failed", metadata.clone()),
+        ));
+        let payload =
+            super::tool_end_payload("session-1", "tool-1", "shell", output, success, attached);
+        assert_eq!(payload["session_id"], "session-1");
+        assert_eq!(payload["id"], "tool-1");
+        assert_eq!(payload["name"], "shell");
+        assert_eq!(payload["output"], "Failed to execute tool: shell failed");
+        assert_eq!(payload["success"], serde_json::Value::Bool(false));
+        assert!(
+            payload["metadata"].is_object(),
+            "chat:tool_end metadata must be a JSON object: {payload}"
+        );
+        assert_eq!(payload["metadata"], metadata);
+    }
+
+    #[test]
+    fn tool_end_payload_success_path_is_unchanged() {
+        use deepseek_tui::tools::spec::ToolResult;
+
+        let metadata = serde_json::json!({
+            "status": "Completed",
+            "exit_code": 0,
+        });
+        let result = ToolResult::success("done").with_metadata(metadata.clone());
+        let (output, success, attached) = super::super::tool_call_result_parts(Ok(result));
+        let payload =
+            super::tool_end_payload("session-1", "tool-2", "shell", output, success, attached);
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "session_id": "session-1",
+                "id": "tool-2",
+                "name": "shell",
+                "output": "done",
+                "success": true,
+                "metadata": metadata,
+            })
+        );
     }
 
     /// Round-15 MAJOR-4: aux sessions are out of scope for the global memory

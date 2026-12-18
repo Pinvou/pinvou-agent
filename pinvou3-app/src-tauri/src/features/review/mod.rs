@@ -96,15 +96,48 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 // 而不是用户红。
 const _: () = assert!(DEFAULT_TIMEOUT.as_secs() == 180);
 
-/// 全喂阈值（字符数；中英混 ÷1.7 ≈ token）。实测全喂 2 万字级长会话
-/// （≈1.2 万 token）不崩；96000 字（≈5.6 万 token）仍在 256k 上下文预算内，
-/// 96000 字以内直接全喂，超过才投影降级（§6）。
+/// Transcript full-feed threshold (chars; mixed zh/en ≈ tokens at ÷1.7).
+/// Measured: full-feeding a 20k-char session (≈12k tokens) holds; 96000 chars
+/// (≈56k tokens) still fits the 256k context budget this lane targets.
+///
+/// Composition (L08 review): this cap governs the TRANSCRIPT lane only —
+/// 96000 chars or fewer feed whole, beyond that `project` degrades (§6).
+/// `build_context` then appends the artifact lane ON TOP of it, so in the
+/// full-feed branch one request can carry `FULL_FEED_CHAR_LIMIT +
+/// ARTIFACT_CHAR_LIMIT` chars, not either cap alone. Any statement of the
+/// form "artifact + transcript ≤ 96000" does not describe this code; the
+/// compile-time pin below holds THAT BRANCH's worst case inside the budget
+/// instead of a combined clamp, because the artifact is the non-degradable
+/// truth and the transcript is the lane that already has a projection
+/// fallback. The degraded `project` branch is NOT covered by the pin: it
+/// passes Boss text through verbatim with no per-message or per-session cap
+/// (see the pin comment). The reconcile lane's ledger is likewise unbounded
+/// of its own — the upstream sidecar read caps at 16 MiB
+/// (`platform::filesystem`), far above any usable context budget, so that is
+/// a file-size bound, not a per-request bound (see the pin comment).
 const FULL_FEED_CHAR_LIMIT: usize = 96_000;
 
 /// 产物上限（字符）。产物真相在 workspace 文件，整篇读、整篇喂——本地 256k 扛得住
 /// （实测 2 万字全喂稳）。常规产物（文档/邮件/代码）都在此内整篇喂；超此才截断+标注，
 /// 真超大产物的「不漏」解是 P1 map-reduce 分块全审。
 const ARTIFACT_CHAR_LIMIT: usize = 100_000;
+
+/// Compile-time pin on the additive composition above (L08 review): in the
+/// FULL-FEED branch, one request can carry the SUM of the two lane caps, and
+/// at the ÷1.7 chars-per-token ratio quoted there that sum must stay inside
+/// the 256k context budget this module targets — raising either cap past the
+/// budget must go red at compile time rather than at the provider.
+///
+/// Scope (REVIEW fixwave): the pin covers ONLY the full-feed composition.
+/// The degraded `project` branch passes Boss text through verbatim with no
+/// cap (input allows 100k-char messages, `summon_pinvou` feeds session
+/// messages uncapped, and `request_user_input` answer labels also pass
+/// through verbatim), and the reconcile lane's ledger has no length bound of
+/// its own (the upstream sidecar read caps at 16 MiB — useless for a 256k
+/// token budget) — neither branch's worst case is pinned by, or derivable
+/// from, this assert. Bounding them is a product decision (§6), not a
+/// constant edit.
+const _: () = assert!((FULL_FEED_CHAR_LIMIT + ARTIFACT_CHAR_LIMIT) * 10 / 17 < 256_000);
 
 /// 降级投影保留的 web_search 事实条数。超出部分不静默丢弃，在投影尾部
 /// 显式标注省略条数（见 project）。
@@ -183,6 +216,13 @@ pub struct PinvouReview {
     pub verdict: Option<String>,
     /// 这次审的产出物 path，存进 sidecar 供下次召唤核账匹配同一产出物。
     pub artifact_path: Option<String>,
+    /// 已知拒读时置位（审阅 P2 @63cb3cb2b 跟进）：未读结果不是对产物内容的
+    /// 一次审阅——账目 latest/立账选择（`ledger_from_entries`）必须把它当
+    /// 透明，否则 unread continue 成为最新账目后，`passed` 重立账分支失效，
+    /// 下一个可读修订会拿旧已结账目被空账核账吸收（fresh-review 边界失效）。
+    /// serde default 加字段：旧 sidecar 无此键照常解析。
+    #[serde(default)]
+    pub artifact_unread: bool,
     /// guard diagnostic log: consumed by neither production code nor the frontend, only by tests asserting guard routing;
     /// builds other than tests do not compile this field.
     #[cfg(test)]
@@ -225,8 +265,9 @@ pub async fn summon(
     // 覆盖体检模式(§2 悟镜头,独立入口):查产物"全不全"。复用 build_context(全喂需求+产物文件)，
     // COVERAGE_PROMPT 让模型临场列完整性框架+缺口。不走核账——体检是 Boss 主动的一次性深度动作。
     if mode == Some("coverage") {
-        let raw =
-            model_review(bridge, COVERAGE_PROMPT, &build_context(messages, workspace)).await?;
+        let (coverage_ctx, coverage_read) =
+            build_context(messages, workspace, artifact_path.as_deref());
+        let raw = model_review(bridge, COVERAGE_PROMPT, &coverage_ctx).await?;
         let mut review = apply_guard(raw, bridge.locale_tag());
         // 悟镜头契约无 verdict、也无 issues（COVERAGE_PROMPT 只要 coverage 框架
         // +缺口清单）；apply_guard 原样透传两者，模型跑偏时各自重开一条洞：
@@ -239,6 +280,11 @@ pub async fn summon(
         // r9 审：补 issues 半边）。
         review.verdict = None;
         review.issues = Vec::new();
+        // 悟镜头同样不吃肯定式空白 trace 兜底（审阅 P3 @63cb3cb2b）：拒读轮
+        // 的空白 trace 会把「未审」误述成「看过了，没问题」。
+        if coverage_read == ArtifactReadState::Refused && review.trace.trim().is_empty() {
+            review.trace = default_trace_unread(bridge.locale_tag());
+        }
         review.artifact_path = artifact_path;
         return Ok(review);
     }
@@ -247,34 +293,99 @@ pub async fn summon(
     let prior = artifact_path
         .as_deref()
         .and_then(|p| read_prior_ledger(session_id, p, messages.len() as u64));
-    let (prompt, context) = match &prior {
-        Some(ledger) => (
-            RECONCILE_PROMPT,
-            build_reconcile_context(ledger, messages, workspace),
-        ),
-        None => (PROMPT, build_context(messages, workspace)),
+    let (prompt, context, artifact_read) = match &prior {
+        Some(ledger) => {
+            let (context, read) =
+                build_reconcile_context(ledger, messages, workspace, artifact_path.as_deref());
+            (RECONCILE_PROMPT, context, read)
+        }
+        None => {
+            let (context, read) = build_context(messages, workspace, artifact_path.as_deref());
+            (PROMPT, context, read)
+        }
     };
     let raw = model_review(bridge, prompt, &context).await?;
     let mut review = apply_guard(raw, bridge.locale_tag());
+    review.verdict = clamp_refused_pass(review.verdict.as_deref(), artifact_read);
+    if artifact_read == ArtifactReadState::Refused {
+        // 未读结果对账目透明（审阅 P2 @63cb3cb2b 跟进）：置位后
+        // `ledger_from_entries` 的 latest/立账两个过滤器都跳过本 entry——
+        // unread continue 若成为最新账目，`passed` 重立账分支失效，下一个
+        // 可读修订会拿旧已结账目被空账核账吸收，fresh-review 边界失效。
+        review.artifact_unread = true;
+        // 拒读轮的空白 trace 不得落到肯定式「看过了，没问题」兜底（审阅
+        // P3）：本轮没有审过任何产物内容。
+        if review.trace.trim().is_empty() && review.issues.is_empty() {
+            review.trace = default_trace_unread(bridge.locale_tag());
+        }
+    }
     review.artifact_path = artifact_path;
     Ok(review)
 }
 
+/// 未读产物不得被判 pass（审阅 P2 @c26e9ba33）：拒读事实此前只活在提示词
+/// 文本里，结果处理层拿不到结构化事实——「上轮账目全闭 → pass」与「无产物
+/// 证据不得判闭合 → continue」两条指令会被模型用 pass +「产物未读」trace
+/// 同时满足，pass 徽章与 sidecar 账目照常入账。已知拒读时把 pass 压回
+/// continue，其余 verdict 原样透传；UI 徽章与账目都以 verdict 为准，一处
+/// 钳制两处生效。纯函数：summon 走真 HTTP 无法单测（与悟镜头同一纪律），
+/// 行为由 clamp_refused_pass_* 三个测试钉护。
+fn clamp_refused_pass(verdict: Option<&str>, read: ArtifactReadState) -> Option<String> {
+    if read == ArtifactReadState::Refused && verdict == Some("pass") {
+        Some("continue".to_string())
+    } else {
+        verdict.map(str::to_string)
+    }
+}
+
 /// 需求/事实/对话脉络走全喂或投影（§6）；**产物单独读 workspace 文件真实内容**附在
 /// 末尾——修 edit_file 被忽略 + diff 流难拼最终态（产物真相在文件，不在工具调用历史）。
-fn build_context(messages: &[Message], workspace: &Path) -> String {
+/// `artifact_path` 是召唤层已锚定的产物身份（focus 就近锚/账目归属）：传 Some 时
+/// 读同一个 path——不得独立重取最后写入的文件，否则 A 的评审会收到 B 的内容或
+/// B 的超帽拒读（审阅 P2：resolve once，同一身份传给读、拒读与结果）；None
+/// （无锚定的旧形态/测试）保持 last-write 推导。产物读取状态随上下文一起返回，
+/// 供 summon 把「未读产物」钳出结果处理（见 `clamp_refused_pass`）。
+fn build_context(
+    messages: &[Message],
+    workspace: &Path,
+    artifact_path: Option<&str>,
+) -> (String, ArtifactReadState) {
     let full = full_transcript(messages);
     let mut ctx = if full.chars().count() <= FULL_FEED_CHAR_LIMIT {
         format!("下面是我和主 AI 的完整对话记录，帮我检阅：\n\n{full}")
     } else {
         project(messages)
     };
-    if let Some((path, content)) = latest_artifact_file(messages, workspace) {
-        ctx.push_str(&format!(
-            "\n\n【AI 应对·最新产物 `{path}` 的当前完整内容（以此为准）】\n{content}"
-        ));
+    let latest = match artifact_path {
+        Some(path) => artifact_file_at(path, workspace),
+        None => latest_artifact_file(messages, workspace),
+    };
+    let mut read = ArtifactReadState::Absent;
+    match latest {
+        Some(LatestArtifact::Content(path, content)) => {
+            ctx.push_str(&format!(
+                "\n\n【AI 应对·最新产物 `{path}` 的当前完整内容（以此为准）】\n{content}"
+            ));
+            read = ArtifactReadState::Read;
+        }
+        // 拒读也要按「partial + explicit」同一纪律说出：静默跳过会让评审模型把
+        // 「产物超帽未读」误读成「没有产物」，coverage 提示词明说以产物为审阅
+        // 对象，会把存在的产物判成全缺（REVIEW fixwave REQUIRED）。显式要求把
+        // 「未能读入」如实入 findings，而不是静默当无。
+        Some(LatestArtifact::Refused(path, size)) => {
+            // MiB 恒用 1024*1024 表达（REVIEW round-5 统一，此前 1048576 与
+            // 1024*1024 两种写法并存），向上取整。
+            let mib = 1024 * 1024;
+            let cap_mib = crate::features::files::MAX_ARTIFACT_TEXT_BYTES / mib;
+            let size_mib = (size + mib - 1) / mib;
+            ctx.push_str(&format!(
+                "\n\n【AI 应对·最新产物 `{path}`（约 {size_mib} MiB）已超过硬读界（{cap_mib} MiB），未读入：不得当作已看到产物内容；相关缺失类 findings 如实报「产物未能读入」，并建议 Boss 拆分产物后再审】"
+            ));
+            read = ArtifactReadState::Refused;
+        }
+        None => {}
     }
-    ctx
+    (ctx, read)
 }
 
 fn artifact_paths_from_input(input: &Value) -> Vec<String> {
@@ -347,14 +458,73 @@ fn last_artifact_path(messages: &[Message]) -> Option<String> {
     last
 }
 
-/// 读最新产物的 workspace 文件当前内容（bounded）。超 ARTIFACT_CHAR_LIMIT 截断+标注，
-/// 让 pinvou 知道没看全、不对截断部分误报遗漏（silent truncation 反模式）。
-fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<(String, String)> {
-    let path = last_artifact_path(messages)?;
-    let abs = if Path::new(&path).is_absolute() {
-        std::path::PathBuf::from(&path)
+/// Outcome of sizing the artifact file before touching it (the metadata
+/// pre-check, L20 review). Three cases, deliberately distinct:
+/// - `Within`: at or under the cap — proceed to the (still Take-limited) read.
+/// - `OverCap(size)`: already over the hard read cap on disk — refused before a
+///   single byte is materialized, but SURFACED (see `LatestArtifact::Refused`);
+///   the stat'd size rides along (zero-cost, already in hand) so the annotation
+///   can state the actual bulk instead of a bare "too big":
+///   a silent drop would read as "no artifact", the exact silent-truncation
+///   反模式 this lane's annotation discipline exists to prevent.
+/// - `Unreadable`: size unreadable — fail closed in the same direction the
+///   read itself takes (an unreadable artifact does not enter the context);
+///   this must stay silent-but-absent rather than report "over cap", which
+///   would be a claim we cannot verify.
+enum ArtifactSizeCheck {
+    Within,
+    OverCap(u64),
+    Unreadable,
+}
+
+fn artifact_size_check(abs: &std::path::Path, cap: u64) -> ArtifactSizeCheck {
+    match std::fs::metadata(abs) {
+        Ok(meta) if meta.len() <= cap => ArtifactSizeCheck::Within,
+        Ok(meta) => ArtifactSizeCheck::OverCap(meta.len()),
+        Err(_) => ArtifactSizeCheck::Unreadable,
+    }
+}
+
+/// 产物读取的结果分类：`Content` 走既有「截断+标注」披露；`Refused(path, size)`
+/// 表示产物在读取前即被拒（磁盘上已超硬读界），并携带 stat 已在手的大小（零字
+/// 节读）——调用方必须向模型声明「产物存在但未读入」并给出实际体量（模型据此
+/// 才能给出可执行的拆分建议），静默 None 会变成「没有产物」的假象，coverage
+/// 提示词明说以产物为审阅对象，会把存在的产物判成全缺（REVIEW fixwave REQUIRED）。
+#[derive(Debug)]
+enum LatestArtifact {
+    Content(String, String),
+    Refused(String, u64),
+}
+
+/// 产物读取的落定状态，随上下文一起返回（审阅 P2 @c26e9ba33：此前拒读事实
+/// 只活在提示词文本里，结果处理层拿不到结构化事实——未读产物被模型 pass 掉
+/// 也照常入账）。`Refused` 供 summon 把 pass 钳回 continue（见
+/// `clamp_refused_pass`）；`Absent` 表示没有可读产物（无产物/不在 workspace
+/// 内/读不可及），维持既有行为不参与钳制。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactReadState {
+    /// 产物内容已读入（可能带截断标注）。
+    Read,
+    /// 产物在读取前即被拒（超硬读界），零字节读入。
+    Refused,
+    /// 没有可读产物（无产物/不在 workspace 内/读不可及）。
+    Absent,
+}
+
+/// 读最新产物（last-write 推导）的 workspace 文件当前内容（bounded）。
+/// 锚定身份的读取走 `artifact_file_at`（见 `build_context` 的 pairing 注）。
+fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<LatestArtifact> {
+    artifact_file_at(&last_artifact_path(messages)?, workspace)
+}
+
+/// 读指定产物的 workspace 文件当前内容（bounded）。超 ARTIFACT_CHAR_LIMIT 截断+标注，
+/// 让 pinvou 知道没看全、不对截断部分误报遗漏（silent truncation 反模式）；
+/// 磁盘上已超硬读界的产物按 `LatestArtifact::Refused` 呈现（存在但未读入）。
+fn artifact_file_at(path: &str, workspace: &Path) -> Option<LatestArtifact> {
+    let abs = if Path::new(path).is_absolute() {
+        std::path::PathBuf::from(path)
     } else {
-        workspace.join(&path)
+        workspace.join(path)
     };
     // 安全：只读 workspace 内的文件，别把 ~/.ssh 等喂给外部 LLM
     let in_ws = abs
@@ -369,12 +539,33 @@ fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<(Strin
     // read_to_string 对二进制产物(.docx/.pdf/.xlsx 等)静默失败返回 None——该类
     // session 退化成只凭对话流审查。文本抽取是后续功能候选(P1),当前形态刻意
     // 如此(2026-11-09 审:把已知限制写进代码,别只活在 PR 描述里)。
-    // 读侧同样限长（Take = 上限 + 1，镜像 read_artifact_text 的读界；取代 r9 审
-    // m8 的 stat 预检——stat→read 之间存在 TOCTOU 窗，有界读在读取侧一次闭合）：
-    // 召唤审核读的是 workspace 内任意被指名的文件，多 GiB 文件整读进内存
-    // 是纯内存尖峰（r4 review）。超硬读界的产物不杀死整个召唤，按「部分
-    // 展示 + 明示」同一口径截断并在标注里写明。
+    // Two bounds on the read side (mirroring read_artifact_text's read bound):
+    // 1. metadata pre-check — an artifact already over the hard read cap on
+    //    disk is refused without materializing a single byte, and the refusal
+    //    is surfaced as `Refused` so the model is told the artifact exists
+    //    but was not read. With the Take alone, exactly the input class this
+    //    bound exists for (an oversize artifact) costs a full cap-sized
+    //    allocation instead of zero (L20 review: dropping the stat gate
+    //    regressed the memory bound).
+    // 2. Take = cap + 1 — closes the stat→read TOCTOU window (a concurrent
+    //    writer can grow the file past the cap after the pre-check). It can
+    //    only trip when the pre-check passed, and then truncates and
+    //    annotates per the lane's "partial + explicit" policy instead of
+    //    killing the whole summon.
+    // The summon lane reads any named file inside the workspace, so reading a
+    // multi-GiB file whole is a pure memory spike (r4 review). An artifact
+    // whose size cannot even be read now returns None STRUCTURALLY (REVIEW
+    // round-2: it used to fall through to File::open, so the documented
+    // fail-closed path was only the steady state, not a coded guarantee) —
+    // refusing to claim "over cap" without evidence.
     let hard_cap = crate::features::files::MAX_ARTIFACT_TEXT_BYTES;
+    match artifact_size_check(&abs, hard_cap) {
+        ArtifactSizeCheck::OverCap(size) => {
+            return Some(LatestArtifact::Refused(path.to_string(), size));
+        }
+        ArtifactSizeCheck::Unreadable => return None,
+        ArtifactSizeCheck::Within => {}
+    }
     let mut bytes = Vec::new();
     {
         use std::io::Read;
@@ -385,12 +576,15 @@ fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<(Strin
             return None;
         }
     }
-    let read_capped = bytes.len() as u64 > hard_cap;
+    // REVIEW round-5 改名：不与 platform::filesystem::read_capped（超帽即报
+    // 错的严格原语，见下方「为何不采用」注释）重名——这里观测的是 take(cap+1)
+    // 是否越线，语义是「读到了帽」而非「按帽读」。
+    let read_hit_cap = bytes.len() as u64 > hard_cap;
     // 未触线保持严格 UTF-8（与原 read_to_string 同语义，坏字节 → 跳过该
     // 产物）；仅当字节截断可能切在字符中间时才容忍尾部损字。
     let content = match String::from_utf8(bytes) {
         Ok(text) => text,
-        Err(e) if read_capped => {
+        Err(e) if read_hit_cap => {
             let lossy = String::from_utf8_lossy(e.as_bytes()).into_owned();
             if lossy_is_mostly_replacement(&lossy) {
                 return None;
@@ -400,7 +594,7 @@ fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<(Strin
         Err(_) => return None,
     };
     let n = content.chars().count();
-    let bounded = if read_capped {
+    let bounded = if read_hit_cap {
         let head: String = content.chars().take(ARTIFACT_CHAR_LIMIT).collect();
         // 与下方未封顶分支同一披露纪律：字节硬读界与字符投影截取必须同时说明，
         // 否则评审模型会把「读了 50 MiB」误当成「看到了 50 MiB 的内容」。
@@ -417,7 +611,7 @@ fn latest_artifact_file(messages: &[Message], workspace: &Path) -> Option<(Strin
     } else {
         content
     };
-    Some((path, bounded))
+    Some(LatestArtifact::Content(path.to_string(), bounded))
 }
 
 /// 判断损字解码结果是否以替换符为主，即源字节本就是二进制（.docx/.pdf），
@@ -522,6 +716,14 @@ fn ledger_from_entries(
             if r.get("artifact_path").and_then(Value::as_str) != Some(artifact_path) {
                 return false;
             }
+            // 未读 entry 对账目透明（审阅 P2 @63cb3cb2b 跟进）：拒读轮的
+            // unread continue 若成为 latest，`passed` 重立账分支失效——下一
+            // 个可读修订会拿旧已结账目被空账核账吸收，fresh-review 边界失
+            // 效。unread entry 不是对产物内容的一次审阅，latest 与下面的立
+            // 账选择都跳过它。
+            if r.get("artifact_unread").and_then(Value::as_bool) == Some(true) {
+                return false;
+            }
             r.get("verdict").and_then(Value::as_str).is_some()
                 || r.get("issues")
                     .and_then(Value::as_array)
@@ -553,6 +755,11 @@ fn ledger_from_entries(
                 Some(rv) => rv,
                 None => return false,
             };
+            // 未读 entry 同样不进立账选择（审阅 P2 @63cb3cb2b 跟进）：拒读
+            // 轮即使被模型塞了 transcript 侧的 issues，那也不是对产物的账目。
+            if rv.get("artifact_unread").and_then(Value::as_bool) == Some(true) {
+                return false;
+            }
             rv.get("artifact_path").and_then(Value::as_str) == Some(artifact_path)
                 && rv
                     .get("issues")
@@ -591,20 +798,55 @@ fn ledger_from_entries(
 }
 
 /// 核账上下文：上轮账目 + 当前产物文件真实内容（§5）。核账只对账，不喂全会话。
+///
+/// Pairing (REVIEW round-4 disclosed as a product decision, coupled by the
+/// review P2 @c26e9ba33): the ledger above is selected by the summon's focus
+/// path, and `artifact_path` hands that SAME identity to the read below — a
+/// focus whose path differs from the last-written file no longer pairs that
+/// ledger with a different artifact under one 【当前产物】 header. Callers
+/// without an anchored identity (tests) pass `None` and keep the last-write
+/// derivation. The read state rides back with the context so summon can
+/// clamp an unread artifact's `pass` (see `clamp_refused_pass`).
 fn build_reconcile_context(
     prior: &[PinvouIssue],
     messages: &[Message],
     workspace: &Path,
-) -> String {
+    artifact_path: Option<&str>,
+) -> (String, ArtifactReadState) {
     let mut out = String::from("【上轮账目】\n");
     for (i, it) in prior.iter().enumerate() {
         out.push_str(&format!("{i}. [{}] {}\n", it.severity, it.text));
     }
-    match latest_artifact_file(messages, workspace) {
-        Some((path, content)) => out.push_str(&format!("\n【当前产物 `{path}`】\n{content}")),
-        None => out.push_str("\n（产物文件读不到，按账目对照 Boss 需求核账）"),
+    let latest = match artifact_path {
+        Some(path) => artifact_file_at(path, workspace),
+        None => latest_artifact_file(messages, workspace),
+    };
+    let mut read = ArtifactReadState::Absent;
+    match latest {
+        Some(LatestArtifact::Content(path, content)) => {
+            out.push_str(&format!("\n【当前产物 `{path}`】\n{content}"));
+            read = ArtifactReadState::Read;
+        }
+        // 超帽拒读与读不到分流：两条都「无法对照产物核账」，但都必须显式告知——
+        // 不得让模型凭空判闭合，也不得让 Boss 以为核过产物；「如实交代核对条件」
+        // 显式豁免于核账 prompt 规则 2 的「禁止新增问题」（REVIEW round-2：原句
+        // 「按账目对照 Boss 需求核账」引用了上下文里不存在的 Boss 需求段）。
+        Some(LatestArtifact::Refused(path, size)) => {
+            // MiB 恒用 1024*1024 表达（REVIEW round-5 统一，此前 1048576 与
+            // 1024*1024 两种写法并存），向上取整。
+            let mib = 1024 * 1024;
+            let cap_mib = crate::features::files::MAX_ARTIFACT_TEXT_BYTES / mib;
+            let size_mib = (size + mib - 1) / mib;
+            out.push_str(&format!(
+                "\n（产物 `{path}`（约 {size_mib} MiB）超过硬读界（{cap_mib} MiB）未读入，无法对照产物核账：只按【上轮账目】逐条核对，需要产物对照才能判闭合的不得凭空判闭合（verdict=\"continue\"），并在 trace 里如实写明「产物未能读入」及原因——如实交代核对条件不算新增问题）"
+            ));
+            read = ArtifactReadState::Refused;
+        }
+        None => out.push_str(
+            "\n（产物文件读不到，无法对照产物核账：只按【上轮账目】逐条核对，需要产物对照才能判闭合的不得凭空判闭合（verdict=\"continue\"），并在 trace 里如实写明产物不可读——如实交代核对条件不算新增问题）",
+        ),
     }
-    out
+    (out, read)
 }
 
 /// 非中文 locale 的输出语言指令,追加到三个 prompt 末尾。三个 prompt 本体留中文(按收敛性精调过,
@@ -649,6 +891,22 @@ fn default_trace(locale_tag: &str, clean: bool) -> String {
         ("ja", false) => "確認しました。いくつか確認したい点があります。",
         (_, true) => "看过了，没问题。",
         (_, false) => "我看过了，有几个点你确认下。",
+    }
+    .to_string()
+}
+
+/// 拒读轮的空 trace 兜底（审阅 P3 @63cb3cb2b）：肯定式 default_trace(true)
+/// 的「看过了，没问题」会把未读轮误述成已完成审阅——已知拒读且模型未给出
+/// trace 时，用这条「未审阅」文案替代，与 default_trace 同款三语纪律。
+fn default_trace_unread(locale_tag: &str) -> String {
+    match locale_tag {
+        "en" => {
+            "Could not read the artifact (over the hard read cap); nothing was reviewed this round."
+        }
+        "ja" => {
+            "産物を読み込めなかった（ハードリード上限超過）。このラウンドでは何も審査していません。"
+        }
+        _ => "产物超硬读界未能读入，本轮未审阅任何内容。",
     }
     .to_string()
 }
@@ -2091,6 +2349,9 @@ fn apply_guard(raw: ModelReview, locale_tag: &str) -> PinvouReview {
         coverage: raw.coverage,
         verdict: raw.verdict,
         artifact_path: None,
+        // guard 出口的默认值：未读标记只由 summon 在已知拒读时置位
+        // （见 summon 的 artifact_unread 置位行），guard 层无从判定。
+        artifact_unread: false,
         #[cfg(test)]
         guard_reasons,
     }
@@ -3875,10 +4136,42 @@ mod tests {
         );
     }
 
-    /// r9 审 m8 + 限制审计 rebase 后继：产物读取硬读界——读取侧 Take 限长
-    /// （取代 stat 预检，同时闭合 stat→read 的 TOCTOU 窗）。行为 fixture
-    /// （>50 MiB）不重（同 visual_preview r4 豁免口径：常量编译期定，fixture
-    /// 成本压过覆盖收益）；调用点用源钉（删调用=红）。
+    /// 审阅 P2/P3 @63cb3cb2b 跟进：summon 的 unread 置位与拒读 trace 兜底
+    /// （summon 走真 HTTP 无法单测，源钉把删行变红——与悟镜头同一纪律）。
+    /// artifact_unread 置位行驱动 `ledger_from_entries` 的两个过滤器（行为
+    /// 半边由 ledger_skips_unread_entries_so_a_readable_revision_relists 行
+    /// 为钉护）；trace 兜底防拒读轮落到肯定式「看过了，没问题」。
+    #[test]
+    fn summon_marks_unread_results_and_falls_back_to_an_unread_trace() {
+        let source = include_str!("mod.rs");
+        let start = source
+            .find("async fn summon")
+            .expect("summon definition present");
+        let region = &source[start
+            ..source[start..]
+                .find("fn latest_artifact_file")
+                .expect("latest_artifact_file definition present")
+                + start];
+        assert!(
+            region.contains("review.artifact_unread = true;"),
+            "summon must mark a known-refused result unread so the ledger \
+             latest/standing filters skip it (ledger_skips_unread_entries_* \
+             pins the filter half; deleting the set-line re-opens the \
+             poisoned-latest relist bug)"
+        );
+        assert!(
+            region.contains("default_trace_unread(bridge.locale_tag())"),
+            "a blank trace on a refused round must fall back to the \
+             unread-aware wording, not the affirmative clean fallback"
+        );
+    }
+
+    /// r9 审 m8 + limits audit rebase successor: the artifact read's hard
+    /// bound — the read side is Take-limited (it closes the stat→read TOCTOU
+    /// window; the metadata pre-check restored by the L20 review sits ahead of
+    /// it and is covered by a behavioural test, since a >50 MiB fixture is
+    /// cheap there via a sparse file). The call site keeps a source pin
+    /// (deleting the Take = red).
     #[test]
     fn latest_artifact_file_take_limited_read_stays_wired() {
         // 只扫生产区（tests module 之前）——self-反引：include_str 全文含本测试
@@ -3891,6 +4184,58 @@ mod tests {
             "the hard read cap must be wired into latest_artifact_file's \
              Take-limited read; deleting it re-opens the unbounded read \
              (r9 review m8, ported to the Take-limited successor)"
+        );
+    }
+
+    /// REVIEW round-3: the oversize refusal's zero-read property is a
+    /// structural claim — the metadata pre-check must run BEFORE `File::open`,
+    /// otherwise an already-oversize artifact costs a cap-sized read before
+    /// the refusal (the exact L20 regression the gate exists to prevent).
+    /// std::fs cannot be intercepted behaviorally (a read-then-refuse mutant
+    /// is invisible to the outcome pins), so the ordering is pinned in
+    /// source: moving the read ahead of the pre-check = red.
+    #[test]
+    fn artifact_size_precheck_precedes_the_read() {
+        // 只扫 `fn latest_artifact_file` 起的生产区片段——`artifact_size_check`
+        // 的定义体与其它 `File::open` 调用都在它之前，全文扫描会锚错对象。
+        let source = include_str!("mod.rs");
+        let prod_end = source.find("mod tests {").expect("tests module present");
+        let region = &source[..prod_end];
+        let fn_start = region
+            .find("fn latest_artifact_file")
+            .expect("latest_artifact_file definition present");
+        let body = &region[fn_start..];
+        let check_at = body
+            .find("artifact_size_check(&abs")
+            .expect("pre-check call site present");
+        let open_at = body
+            .find("std::fs::File::open(&abs)")
+            .expect("Take-limited read site present");
+        assert!(
+            check_at < open_at,
+            "the metadata pre-check must sit ahead of File::open in \
+             latest_artifact_file; reading first re-opens the cap-sized \
+             allocation for an already-oversize artifact (L20)"
+        );
+    }
+
+    /// REVIEW round-4: the compile pin is itself a fixed line of this module
+    /// and had no own witness — deleting the `const _: () = assert!(...)`
+    /// kept the whole suite green (修好的行没有自己的钉). The needle is the
+    /// full expression, so loosening the budget constant, dropping a lane
+    /// cap from the sum, or removing the assert entirely all go red; the
+    /// production-region truncation keeps the test's own needle literal from
+    /// self-matching.
+    #[test]
+    fn the_feed_budget_compile_pin_stays_wired() {
+        let source = include_str!("mod.rs");
+        let prod_end = source.find("mod tests {").expect("tests module present");
+        assert!(
+            source[..prod_end]
+                .contains("(FULL_FEED_CHAR_LIMIT + ARTIFACT_CHAR_LIMIT) * 10 / 17 < 256_000"),
+            "the additive worst case must stay compile-pinned inside the 256k \
+             budget; deleting or loosening the const assert re-opens the \
+             silent over-budget composition"
         );
     }
 
@@ -4014,6 +4359,55 @@ mod tests {
         assert!(
             ledger_from_entries(&arr, "/p.md", 20).is_none(),
             "产物改过→重新立账审增量"
+        );
+    }
+
+    /// 未读 entry 对账目透明（审阅 P2 @63cb3cb2b 跟进）：拒读轮的 unread
+    /// continue 不得成为 latest——否则 passed 重立账分支失效，下一个可读
+    /// 修订拿旧已结账目被空账核账吸收（fresh-review 边界失效）。对照臂：
+    /// 同形状去掉 unread 标记正是修复前的毒账形状（Some(空账)）——标记置
+    /// 位行被删时此测试转红。
+    #[test]
+    fn ledger_skips_unread_entries_so_a_readable_revision_relists() {
+        // pass(账目已结) → 拒读轮 unread continue → 同文件再次可读且消息
+        // 变长：latest 跳过 unread、落回 pass 轮 → passed && pos 前进 →
+        // None = 重新立账(fresh review)。
+        let arr = vec![
+            serde_json::json!({"pos":10,"review":{"artifact_path":"/p.md","issues":[
+                {"text":"交通错","severity":"high","kind":"quality","resolution":"accept"}
+            ]}}),
+            serde_json::json!({"pos":12,"review":{"artifact_path":"/p.md","verdict":"pass","issues":[]}}),
+            serde_json::json!({"pos":12,"seq":3,"review":{"artifact_path":"/p.md","verdict":"continue","issues":[],"artifact_unread":true}}),
+        ];
+        assert!(
+            ledger_from_entries(&arr, "/p.md", 20).is_none(),
+            "the unread continue must not block the relist: the next readable revision gets a fresh review"
+        );
+        // 对照臂：不带 unread 标记的同一形状 → latest=continue,passed 分支
+        // 失效,内容选择只剩旧已结账目 → Some(空) = 空账核账吸收。
+        let poisoned = vec![
+            serde_json::json!({"pos":10,"review":{"artifact_path":"/p.md","issues":[
+                {"text":"交通错","severity":"high","kind":"quality","resolution":"accept"}
+            ]}}),
+            serde_json::json!({"pos":12,"review":{"artifact_path":"/p.md","verdict":"pass","issues":[]}}),
+            serde_json::json!({"pos":12,"seq":3,"review":{"artifact_path":"/p.md","verdict":"continue","issues":[]}}),
+        ];
+        let kept = ledger_from_entries(&poisoned, "/p.md", 20);
+        assert!(
+            matches!(kept, Some(ref issues) if issues.is_empty()),
+            "without the unread marker the poisoned shape yields an empty reconcile ledger: {kept:?}"
+        );
+        // unread entry 也不进立账选择：拒读轮被模型塞了 transcript 侧
+        // issues 时，那个 entry 不得成为立账——真实账目缺位保持 None（自由
+        // 批评），而不是拿未读轮的杂音当账核。
+        let unread_only = vec![
+            serde_json::json!({"pos":8,"seq":2,"review":{"artifact_path":"/p.md","verdict":"continue","artifact_unread":true,"issues":[
+                {"text":"transcript-side claim","severity":"low","kind":"quality"}
+            ]}}),
+        ];
+        assert!(
+            ledger_from_entries(&unread_only, "/p.md", 20).is_none(),
+            "an unread entry must not become the standing ledger either"
         );
     }
 
@@ -4505,6 +4899,32 @@ mod tests {
         assert!(default_trace("ja", true).contains("問題ありません"));
     }
 
+    /// 拒读轮的空白 trace 兜底（审阅 P3 @63cb3cb2b）：三语都不得复用肯定式
+    /// 「看过了，没问题」措辞——未读轮的 trace 必须如实说「未审阅」。
+    #[test]
+    fn default_trace_unread_never_reads_affirmative() {
+        let affirmative = [
+            default_trace("en", true),
+            default_trace("ja", true),
+            default_trace("zh-Hans", true),
+        ];
+        for (locale, text) in [
+            ("en", default_trace_unread("en")),
+            ("ja", default_trace_unread("ja")),
+            ("zh-Hans", default_trace_unread("zh-Hans")),
+            ("unknown", default_trace_unread("unknown")),
+        ] {
+            assert!(
+                !affirmative.iter().any(|a| a == &text),
+                "{locale} 的拒读兜底不得复用肯定式文案: {text}"
+            );
+            assert!(
+                text.contains("review") || text.contains("審査") || text.contains("审阅"),
+                "{locale} 的拒读兜底必须如实说明未审阅: {text}"
+            );
+        }
+    }
+
     fn user_text(t: &str) -> Message {
         Message {
             role: "user".into(),
@@ -4662,9 +5082,194 @@ mod tests {
             suggestion: "对齐".into(),
         }];
         let messages = vec![user_text("规划行程")];
-        let ctx = build_reconcile_context(&prior, &messages, std::path::Path::new("/tmp"));
+        let (ctx, read) =
+            build_reconcile_context(&prior, &messages, std::path::Path::new("/tmp"), None);
+        assert_eq!(
+            read,
+            ArtifactReadState::Absent,
+            "no artifact fixture stays absent"
+        );
         assert!(ctx.starts_with("【上轮账目】"), "核账注入账目: {ctx}");
         assert!(ctx.contains("预算自相矛盾"), "账目内容在: {ctx}");
+        // REVIEW round-3 REQUIRED: the `None` arm's ledger-only directive is a
+        // fixed model-facing line and carries its own pin — the same doctrine
+        // as the `Refused` leg below. Reverting the arm to the pre-fixwave
+        // text (which told the model to check against a Boss-需求 section
+        // this context never carries) kept all 44 tests green when executed,
+        // so the distinctive content is asserted here.
+        assert!(
+            ctx.contains("产物不可读"),
+            "the None leg must state the artifact was unreadable: {ctx}"
+        );
+        assert!(
+            ctx.contains("凭空判闭合"),
+            "the None leg must forbid pass-through closures: {ctx}"
+        );
+        assert!(
+            ctx.contains("verdict=\"continue\""),
+            "the None leg must direct the continue verdict: {ctx}"
+        );
+        // REVIEW round-4: the three needles above survive a PARTIAL revert
+        // that restores the phantom directive clause while keeping them, so
+        // the two clauses that were the fixwave's core are asserted too — the
+        // ledger-only directive and the rule-2 exemption (RECONCILE_PROMPT's
+        // 禁止新增问题 does not govern trace recording).
+        assert!(
+            ctx.contains("只按【上轮账目】逐条核对"),
+            "the None leg must direct ledger-only checking: {ctx}"
+        );
+        assert!(
+            ctx.contains("如实交代核对条件不算新增问题"),
+            "the None leg must carry the record-is-not-a-new-issue exemption: {ctx}"
+        );
+    }
+
+    /// REVIEW round-2 REQUIRED: the reconcile lane's `Refused` wording is a
+    /// fixwave deliverable and must carry its own behavioral pin (the module
+    /// doctrine: 修好的行没有自己的钉 = a fixed line without its own pin).
+    /// Folding the `Refused` arm into the `None` arm's text must go red — the
+    /// model would then be told "file unreadable" about an artifact that very
+    /// much exists, the exact false claim the fixwave exists to prevent.
+    #[test]
+    fn reconcile_context_surfaces_a_refused_artifact_and_stays_ledger_only() {
+        let dir =
+            std::env::temp_dir().join(format!("pinvou-review-reconcile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp workspace");
+        let big = dir.join("big.txt");
+        std::fs::File::create(&big)
+            .and_then(|f| f.set_len(crate::features::files::MAX_ARTIFACT_TEXT_BYTES + 1))
+            .expect("sparse oversize fixture");
+
+        let prior = vec![PinvouIssue {
+            severity: "high".into(),
+            kind: "quality".into(),
+            persona: "travel".into(),
+            text: "预算自相矛盾".into(),
+            suggestion: "对齐".into(),
+        }];
+        let messages = vec![
+            user_text("规划行程"),
+            assistant_tool("w1", "File", json!({"action": "write", "path": "big.txt"})),
+        ];
+        // 锚定身份读取(审阅 P2):传 Some("big.txt") 走与 summon 相同的
+        // 耦合路径,拒读状态也随上下文返回。
+        let (ctx, read) = build_reconcile_context(&prior, &messages, &dir, Some("big.txt"));
+        assert_eq!(
+            read,
+            ArtifactReadState::Refused,
+            "the oversize artifact must surface as refused"
+        );
+        assert!(ctx.contains("预算自相矛盾"), "ledger injected: {ctx}");
+        assert!(
+            ctx.contains("超过硬读界"),
+            "the Refused leg must name the over-cap refusal (not the None leg's wording): {ctx}"
+        );
+        assert!(
+            ctx.contains("产物未能读入"),
+            "the model must be told to record the refusal honestly: {ctx}"
+        );
+        assert!(
+            ctx.contains("无法对照产物核账"),
+            "the reconcile-only consequence must be stated: {ctx}"
+        );
+        // REVIEW round-3: the directive the two arms share, the stat'd bulk
+        // and the cap all ride in the annotation — dropping any of them must
+        // go red here.
+        assert!(
+            ctx.contains("凭空判闭合") && ctx.contains("verdict=\"continue\""),
+            "the Refused leg must forbid pass-through closures and direct the \
+             continue verdict: {ctx}"
+        );
+        // REVIEW round-5: the two ledger-only clauses are shared verbatim with
+        // the None arm, whose pins live in reconcile_context_injects_prior_
+        // ledger. Pinning them here too closes the partial-revert survivor
+        // class: folding this arm's copies away while keeping the None arm's
+        // used to stay green.
+        assert!(
+            ctx.contains("只按【上轮账目】逐条核对"),
+            "the Refused leg must carry the ledger-only directive: {ctx}"
+        );
+        assert!(
+            ctx.contains("如实交代核对条件不算新增问题"),
+            "the Refused leg must carry the rule-2 exemption: {ctx}"
+        );
+        assert!(
+            ctx.contains("约 51 MiB"),
+            "the refusal must state the actual bulk (ceil of MAX+1 = 51): {ctx}"
+        );
+        assert!(
+            ctx.contains("硬读界（50 MiB）"),
+            "the refusal must state the cap (derived, no hardcoded drift): {ctx}"
+        );
+        assert!(
+            !ctx.contains('\0'),
+            "no byte of the oversize artifact may enter the reconcile context"
+        );
+        assert!(
+            !ctx.contains("【当前产物"),
+            "a refused artifact must not be presented as current-artifact content: {ctx}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// REVIEW round-4: the reconcile Content arm (a readable artifact) had no
+    /// positive behavioral pin — the only Content-arm assertion in the file
+    /// was the Refused test's negative `!contains("【当前产物")`, so a
+    /// mutation of the header or the content injection stayed green. This
+    /// test drives the arm and pins header, verbatim content, and the
+    /// absence of refusal wording.
+    #[test]
+    fn reconcile_context_presents_a_readable_artifact_for_checking() {
+        let dir =
+            std::env::temp_dir().join(format!("pinvou-review-reconcile-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp workspace");
+        std::fs::write(dir.join("plan.md"), "正文片段XYZQ").expect("artifact fixture");
+
+        let prior = vec![PinvouIssue {
+            severity: "high".into(),
+            kind: "quality".into(),
+            persona: "travel".into(),
+            text: "预算自相矛盾".into(),
+            suggestion: "对齐".into(),
+        }];
+        let messages = vec![
+            user_text("规划行程"),
+            assistant_tool("w1", "File", json!({"action": "write", "path": "plan.md"})),
+        ];
+        let (ctx, read) = build_reconcile_context(&prior, &messages, &dir, Some("plan.md"));
+        assert_eq!(
+            read,
+            ArtifactReadState::Read,
+            "the readable artifact must surface as read"
+        );
+        assert!(
+            ctx.starts_with("【上轮账目】"),
+            "ledger injected first: {ctx}"
+        );
+        // REVIEW round-5: the header assert alone would stay green if the
+        // ledger loop dropped items; re-guard the item text so this test
+        // independently pins the ledger injection on the Content path too.
+        assert!(
+            ctx.contains("预算自相矛盾"),
+            "ledger items must survive into the Content arm: {ctx}"
+        );
+        assert!(
+            ctx.contains("【当前产物 `plan.md`】"),
+            "the artifact header must name the path: {ctx}"
+        );
+        assert!(
+            ctx.contains("正文片段XYZQ"),
+            "artifact content must be injected verbatim: {ctx}"
+        );
+        assert!(
+            !ctx.contains("产物未能读入") && !ctx.contains("超过硬读界"),
+            "a readable artifact must not carry refusal wording: {ctx}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4790,23 +5395,323 @@ mod tests {
         assert!(p.contains("transport=火车"), "Boss 选择要进需求: {p}");
     }
 
+    /// L20 review + fixwave: an artifact already over the hard read cap must
+    /// be refused by the metadata pre-check AND surfaced as a refusal — a
+    /// silent drop would read as "no artifact" (the silent-truncation 反模式;
+    /// a coverage review whose prompt promises the artifact would flag every
+    /// dimension missing for an artifact that exists). The oversize fixture
+    /// is a sparse file (set_len allocates no data blocks), so the >50 MiB
+    /// case costs no disk while the gate holds. The assertions pin the
+    /// OUTCOME (Refused verdict, the stat'd size payload, no content):
+    /// deleting the pre-check routes the file into the Take-limited read,
+    /// whose Content verdict and NUL-bearing text fail both legs. The
+    /// zero-read property itself is structural, not behavioral — std::fs
+    /// cannot be intercepted, so a read-then-refuse mutant is out of scope
+    /// here; it is pinned in source by
+    /// `artifact_size_precheck_precedes_the_read` below.
+    #[test]
+    fn oversize_artifact_is_surfaced_as_refused_without_reading_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "pinvou-review-read-cap-{}-oversize",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp workspace");
+        let big = dir.join("big.txt");
+        std::fs::File::create(&big)
+            .and_then(|f| f.set_len(crate::features::files::MAX_ARTIFACT_TEXT_BYTES + 1))
+            .expect("sparse oversize fixture");
+        let small = dir.join("small.txt");
+        std::fs::write(&small, "正文").expect("in-range fixture");
+
+        let over = vec![assistant_tool(
+            "w1",
+            "File",
+            json!({"action": "write", "path": "big.txt"}),
+        )];
+        match latest_artifact_file(&over, &dir) {
+            Some(LatestArtifact::Refused(path, size)) => {
+                assert_eq!(path, "big.txt");
+                assert_eq!(
+                    size,
+                    crate::features::files::MAX_ARTIFACT_TEXT_BYTES + 1,
+                    "the stat'd size rides the payload at zero cost and feeds \
+                     the 约 N MiB annotation"
+                );
+            }
+            other => panic!(
+                "an artifact already over the hard read cap must be surfaced as refused, got {other:?}"
+            ),
+        }
+
+        let within = vec![assistant_tool(
+            "w2",
+            "File",
+            json!({"action": "write", "path": "small.txt"}),
+        )];
+        match latest_artifact_file(&within, &dir) {
+            Some(LatestArtifact::Content(path, content)) => {
+                assert_eq!(path, "small.txt");
+                assert_eq!(content, "正文", "in-range behaviour must stay as shipped");
+            }
+            other => panic!("an in-range artifact still feeds as content, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pre-check's boundary: exactly at the cap is in range (matching the
+    /// Take's cap+1 semantics), one byte past it is refused, and a size that
+    /// cannot be read at all stays on the unreadable path (not reported as
+    /// "over cap" — a claim we cannot verify).
+    #[test]
+    fn read_cap_precheck_boundary_is_at_cap_inclusive() {
+        let dir = std::env::temp_dir().join(format!(
+            "pinvou-review-read-cap-{}-boundary",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp workspace");
+        let p = dir.join("a.txt");
+        std::fs::write(&p, "0123456789").expect("fixture");
+
+        assert!(
+            matches!(artifact_size_check(&p, 10), ArtifactSizeCheck::Within),
+            "exactly at the cap must stay in range"
+        );
+        assert!(
+            matches!(artifact_size_check(&p, 9), ArtifactSizeCheck::OverCap(_)),
+            "one byte past the cap must be refused"
+        );
+        assert!(
+            matches!(
+                artifact_size_check(&dir.join("missing.txt"), u64::MAX),
+                ArtifactSizeCheck::Unreadable
+            ),
+            "unreadable metadata must refuse, not admit"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// REVIEW fixwave: the composition §6 documents — transcript lane and
+    /// artifact lane BOTH present with the artifact appended after the
+    /// transcript — plus the refusal leg: an over-cap artifact yields the
+    /// refusal block, not silence and not content.
+    #[test]
+    fn build_context_appends_the_artifact_lane_after_the_transcript() {
+        let dir =
+            std::env::temp_dir().join(format!("pinvou-review-compose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp workspace");
+        std::fs::write(dir.join("plan.md"), "正文内容").expect("artifact fixture");
+
+        let messages = vec![
+            user_text("一句短需求"),
+            assistant_tool("w1", "File", json!({"action": "write", "path": "plan.md"})),
+        ];
+        let (ctx, read) = build_context(&messages, &dir, Some("plan.md"));
+        assert_eq!(
+            read,
+            ArtifactReadState::Read,
+            "the readable artifact must surface as read"
+        );
+        let transcript_at = ctx.find("完整对话记录").expect("transcript lane present");
+        let artifact_at = ctx.find("最新产物").expect("artifact lane present");
+        assert!(
+            transcript_at < artifact_at,
+            "the artifact lane is appended on top of the transcript"
+        );
+        assert!(ctx.contains("正文内容"), "the artifact content feeds whole");
+
+        // Refusal leg: an over-cap artifact is surfaced, not silently dropped,
+        // and no byte of it enters the context.
+        let big = dir.join("big.txt");
+        std::fs::File::create(&big)
+            .and_then(|f| f.set_len(crate::features::files::MAX_ARTIFACT_TEXT_BYTES + 1))
+            .expect("sparse oversize fixture");
+        let messages = vec![
+            user_text("一句短需求"),
+            assistant_tool("w2", "File", json!({"action": "write", "path": "big.txt"})),
+        ];
+        let (ctx, read) = build_context(&messages, &dir, Some("big.txt"));
+        assert_eq!(
+            read,
+            ArtifactReadState::Refused,
+            "the oversize artifact must surface as refused"
+        );
+        assert!(
+            ctx.contains("未读入"),
+            "the refusal must be surfaced to the model: {ctx}"
+        );
+        // REVIEW round-3: the summon-lane refusal's distinctive content rides
+        // in one fixed line — the cause, the stat'd bulk, the cap, the split
+        // suggestion and its placement after the transcript are all pinned,
+        // so a weakened annotation or a Refused-block-only reorder goes red.
+        assert!(
+            ctx.contains("超过硬读界"),
+            "the refusal must name the over-cap cause: {ctx}"
+        );
+        assert!(
+            ctx.contains("约 51 MiB") && ctx.contains("硬读界（50 MiB）"),
+            "the refusal must state the actual bulk and the cap: {ctx}"
+        );
+        assert!(
+            ctx.contains("拆分"),
+            "the refusal must suggest splitting for Boss: {ctx}"
+        );
+        let ref_transcript_at = ctx.find("完整对话记录").expect("transcript lane present");
+        let refusal_at = ctx
+            .find("【AI 应对·最新产物")
+            .expect("refusal block present");
+        assert!(
+            ref_transcript_at < refusal_at,
+            "the refusal block is also appended after the transcript"
+        );
+        assert!(
+            !ctx.contains('\0'),
+            "no byte of the oversize artifact may enter the context"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 审阅 P2 @c26e9ba33（身份耦合）：召唤锚定可读的 A（focus），而消息里
+    /// 最后写入的是超帽的 B——build_context 必须读锚定的 A（Read 状态、A 的
+    /// 内容），不得独立重取 last-write 把 B 的拒读冠进 A 的评审。这与
+    /// build_reconcile_context 的 pairing 披露（round-4/5）同源，此处把披露
+    /// 变成行为钉。
+    #[test]
+    fn build_context_reads_the_anchored_identity_not_the_last_write() {
+        let dir =
+            std::env::temp_dir().join(format!("pinvou-review-anchored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp workspace");
+        std::fs::write(dir.join("a.md"), "锚定产物甲的内容").expect("readable anchor fixture");
+        let big = dir.join("b.txt");
+        std::fs::File::create(&big)
+            .and_then(|f| f.set_len(crate::features::files::MAX_ARTIFACT_TEXT_BYTES + 1))
+            .expect("sparse oversize fixture");
+
+        let messages = vec![
+            user_text("一句短需求"),
+            assistant_tool("w1", "File", json!({"action": "write", "path": "a.md"})),
+            assistant_tool("w2", "File", json!({"action": "write", "path": "b.txt"})),
+        ];
+        // 锚定 A：读 A 的内容，而不是最后写入的 B 的拒读。
+        let (ctx, read) = build_context(&messages, &dir, Some("a.md"));
+        assert_eq!(
+            read,
+            ArtifactReadState::Read,
+            "the anchored readable artifact must be read"
+        );
+        assert!(
+            ctx.contains("锚定产物甲的内容"),
+            "the anchored artifact's content must feed: {ctx}"
+        );
+        assert!(
+            !ctx.contains("未读入") && !ctx.contains("超过硬读界"),
+            "B's refusal must not ride in A's review: {ctx}"
+        );
+        // 反向对照：同一消息流不锚定（None）保持 last-write 推导——读到 B 的
+        // 拒读。这钉住「Some 才锚定」的语义，防止锚定分支被静默改成永远重取。
+        let (latest_ctx, latest_read) = build_context(&messages, &dir, None);
+        assert_eq!(
+            latest_read,
+            ArtifactReadState::Refused,
+            "the unanchored lane keeps the last-write derivation: {latest_ctx}"
+        );
+        assert!(
+            !latest_ctx.contains("锚定产物甲的内容"),
+            "the unanchored lane must not read the earlier artifact: {latest_ctx}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 审阅 P2 @c26e9ba33（结果处理）：已知拒读的 pass 必须在源头压回
+    /// continue——「账目全闭 → pass」与「无产物证据不得判闭合 → continue」
+    /// 两条指令可以被 pass+「产物未读」trace 同时满足，未读产物不得以 pass
+    /// 徽章入 UI/账目。summon 走真 HTTP 无法单测，钳制规则独立成纯函数后
+    /// 此处行为钉护（与悟镜头源钉同一纪律）。
+    #[test]
+    fn clamp_refused_pass_blocks_a_pass_on_an_unread_artifact() {
+        // 拒读 + pass → 压回 continue。
+        assert_eq!(
+            clamp_refused_pass(Some("pass"), ArtifactReadState::Refused),
+            Some("continue".to_string()),
+            "an unread artifact must not pass"
+        );
+        // 拒读 + continue 原样保留（模型已经守约，不二次改写）。
+        assert_eq!(
+            clamp_refused_pass(Some("continue"), ArtifactReadState::Refused),
+            Some("continue".to_string())
+        );
+        // 拒读 + 无 verdict 保持 None（悟镜头契约不受钳制影响）。
+        assert_eq!(clamp_refused_pass(None, ArtifactReadState::Refused), None);
+        // 已读/无可读产物的 pass 原样透传——钳制只针对「产物存在但未读」。
+        assert_eq!(
+            clamp_refused_pass(Some("pass"), ArtifactReadState::Read),
+            Some("pass".to_string())
+        );
+        assert_eq!(
+            clamp_refused_pass(Some("pass"), ArtifactReadState::Absent),
+            Some("pass".to_string())
+        );
+    }
+
     #[test]
     fn build_context_full_feeds_short_session() {
         let messages = vec![user_text("一句短需求")];
-        let ctx = build_context(&messages, std::path::Path::new("/tmp"));
+        let (ctx, read) = build_context(&messages, std::path::Path::new("/tmp"), None);
+        assert_eq!(read, ArtifactReadState::Absent);
         assert!(ctx.contains("完整对话记录"), "短 session 应全喂: {ctx}");
         assert!(ctx.contains("[Boss] 一句短需求"));
     }
 
     #[test]
     fn build_context_projects_when_over_limit() {
-        let big = "约束".repeat(FULL_FEED_CHAR_LIMIT); // 远超阈值
+        // Far over the limit: the fixture is twice FULL_FEED_CHAR_LIMIT
+        // ("约束" is two chars per repeat), plus full_transcript's "[Boss] "
+        // prefix — so this leg proves the degraded branch in the aggregate,
+        // not the exact boundary. The <=/< boundary itself is pinned by
+        // build_context_full_feeds_a_transcript_exactly_at_the_limit below.
+        let big = "约束".repeat(FULL_FEED_CHAR_LIMIT);
         let messages = vec![user_text(&big)];
-        let ctx = build_context(&messages, std::path::Path::new("/tmp"));
+        let (ctx, _) = build_context(&messages, std::path::Path::new("/tmp"), None);
         assert!(
             ctx.starts_with("【Boss 需求】"),
             "超长应投影: 头部={}",
             &ctx[..30.min(ctx.len())]
+        );
+    }
+
+    #[test]
+    fn build_context_full_feeds_a_transcript_exactly_at_the_limit() {
+        // The `<=` in the lane decision is load-bearing: a transcript of
+        // exactly FULL_FEED_CHAR_LIMIT chars — including full_transcript's
+        // 7-char "[Boss] " prefix — must take the full-feed branch, and a
+        // single char more must project. The far-over fixture above cannot
+        // distinguish `<=` from `<`, so this test is the boundary's pin.
+        let body_len = FULL_FEED_CHAR_LIMIT - "[Boss] ".chars().count();
+        let messages = vec![user_text(&"A".repeat(body_len))];
+        let (ctx, _) = build_context(&messages, std::path::Path::new("/tmp"), None);
+        assert!(
+            ctx.contains("完整对话记录"),
+            "exactly-at-limit must full-feed: head={}",
+            &ctx[..40.min(ctx.len())]
+        );
+        assert!(
+            !ctx.starts_with("【Boss 需求】"),
+            "at-limit must not project"
+        );
+
+        let over = vec![user_text(&"A".repeat(body_len + 1))];
+        let (ctx, _) = build_context(&over, std::path::Path::new("/tmp"), None);
+        assert!(
+            ctx.starts_with("【Boss 需求】"),
+            "one-past-limit must project: head={}",
+            &ctx[..40.min(ctx.len())]
         );
     }
 
