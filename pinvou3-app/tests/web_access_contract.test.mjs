@@ -269,6 +269,15 @@ for (const command of [
   // future allowlisting turns red instead of silently passing.
   'kb_model_download',
   'kb_model_cancel',
+  // Remote/shared knowledge is a desktop-only surface: RemoteKnowledgeView's
+  // mount and publish flow invoke remote_kb_*/shared_kb_* commands (and this
+  // publish enumeration) that are intentionally absent from the Web policy,
+  // and the remote Knowledge tab is gated to desktop in KnowledgeView. Even
+  // though the snapshot's response field set matches already-allowlisted
+  // kb_documents, the whole remote-KB workflow needs host-path commands, so
+  // the publish enumeration stays desktop-only rather than widening browser
+  // access to a flow that immediately fails.
+  'kb_documents_for_publish',
 ]) {
   assert.equal(allowed.has(command), false, `${command} must remain desktop-only`);
 }
@@ -1858,5 +1867,36 @@ assert.match(chatView, /composerH \? composerH \+ 48 : 172/,
     'web_access_list_sessions must delegate the web projection to project_session_list_for_web',
   );
 }
+
+// Remote knowledge command namespace is desktop-only. The remote tab is
+// hidden on Web in KnowledgeView, so no remote_kb_*/shared_kb_* command may
+// enter the policy (a partial allowlist would make the tab fail mid-flow).
+{
+  const leaked = [...allowed].filter(
+    (command) => command.startsWith('remote_kb_') || command.startsWith('shared_kb_'),
+  );
+  assert.deepEqual(
+    leaked,
+    [],
+    'remote_kb_*/shared_kb_* commands are desktop-only; keep the remote Knowledge tab gated in KnowledgeView and the policy empty for this namespace',
+  );
+}
+// The desktop-only gate must hide both the tab segment and the view mount
+// before RemoteKnowledgeView can invoke its bootstrap command on Web.
+assert.match(
+  knowledgeView,
+  /const canUseRemoteKnowledge = !isWeb;/,
+  'remote knowledge availability must be a desktop-only gate',
+);
+assert.match(
+  knowledgeView,
+  /\.\.\.\(canUseRemoteKnowledge \? \[\{ key: 'remote', label: t\.kbSubRemote \}\] : \[\]\)/,
+  'the remote Knowledge segment must be omitted on Web',
+);
+assert.match(
+  knowledgeView,
+  /\{canUseRemoteKnowledge && sub === 'remote' && <RemoteKnowledgeView t=\{t\} localEmbedSupported=\{localEmbedSupported\} \/>\}/,
+  'RemoteKnowledgeView must not mount on Web',
+);
 
 console.log('web access contract tests passed');

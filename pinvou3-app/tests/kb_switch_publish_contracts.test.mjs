@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { preparePublishQueue } from '../src/features/remote-knowledge/publishEnumeration.js';
+import { KB_PUBLISH_SNAPSHOT_CAP, preparePublishQueue } from '../src/features/remote-knowledge/publishEnumeration.js';
 
 const read = (...segments) =>
   readFileSync(new URL(`../${segments.join('/')}`, import.meta.url), 'utf8');
@@ -10,6 +10,16 @@ const read = (...segments) =>
 const knowledgeView = read('src', 'features', 'knowledge', 'KnowledgeView.jsx');
 const remoteView = read('src', 'features', 'remote-knowledge', 'RemoteKnowledgeView.jsx');
 const publishQueue = read('src', 'features', 'remote-knowledge', 'publishEnumeration.js');
+const knowledgeMod = read('src-tauri', 'src', 'features', 'knowledge', 'mod.rs');
+const knowledgeL1 = read('src-tauri', 'src', 'features', 'knowledge', 'l1.rs');
+const remoteControlManager = read(
+  'src-tauri',
+  'src',
+  'features',
+  'remote_control',
+  'manager',
+  'mod.rs',
+);
 
 test('review P2 stale rows: loadDocs stamps the in-flight target at entry', () => {
   assert.match(
@@ -58,8 +68,8 @@ test('limits-audit P2: preparePublish consumes ONE kb_documents_for_publish snap
   );
   assert.match(
     remoteView,
-    /cap: KB_PUBLISH_PAGE_CAP \* KB_PUBLISH_PAGE_SIZE,/,
-    'the snapshot request must carry the audited total-row cap',
+    /cap: KB_PUBLISH_SNAPSHOT_CAP,/,
+    'the snapshot request must carry the shared total-row cap',
   );
   assert.match(
     remoteView,
@@ -89,16 +99,57 @@ test('limits-audit P2: preparePublish consumes ONE kb_documents_for_publish snap
 
   // r18 review: the enumeration values themselves had no pin (every shape
   // assertion is written against the constants), so 200→2 / 100→1 shipped
-  // green. Pin the audited values (now combined into the total-row cap).
-  assert.match(
-    remoteView,
-    /const KB_PUBLISH_PAGE_SIZE = 200;/,
-    'the publish enumeration row bound must stay at its audited 200 value',
+  // green. The old 200×100 product duplicated the Rust cap; now the derived
+  // cap is shared across JS/Rust and pinned against the 2 MiB RPC budget.
+  assert.equal(
+    KB_PUBLISH_SNAPSHOT_CAP,
+    7936,
+    'the publish snapshot cap must match the Rust-derived Web-safe bound',
   );
   assert.match(
     remoteView,
-    /const KB_PUBLISH_PAGE_CAP = 100;/,
-    'the publish enumeration runaway multiplier must stay at its audited 100 value',
+    /import \{ KB_PUBLISH_SNAPSHOT_CAP, preparePublishQueue \} from '\.\/publishEnumeration\.js';/,
+    'RemoteKnowledgeView must consume the shared publish cap instead of duplicating 20,000',
+  );
+  assert.match(
+    publishQueue,
+    /export const KB_PUBLISH_SNAPSHOT_CAP = 7936;/,
+    'the shared JS cap must equal the Rust derivation (7,936 rows)',
+  );
+  assert.match(
+    remoteControlManager,
+    /const MAX_RPC_RESPONSE_BYTES: usize = 2 \* 1024 \* 1024;/,
+    'the RPC response ceiling mirrored by the snapshot budget must stay 2 MiB',
+  );
+  assert.match(
+    knowledgeMod,
+    /const KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES: usize = 2 \* 1024 \* 1024;/,
+    'the snapshot budget must mirror the 2 MiB RPC response ceiling',
+  );
+  assert.match(
+    knowledgeMod,
+    /const KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES: usize =\n\s*KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES - 64 \* 1024;/,
+    'the snapshot wire budget must leave 64 KiB of envelope headroom under the RPC ceiling',
+  );
+  assert.match(
+    knowledgeMod,
+    /const KB_PUBLISH_SNAPSHOT_ROW_WIRE_BYTES: usize = 256;/,
+    'the conservative per-row serialized budget must stay pinned',
+  );
+  assert.match(
+    knowledgeMod,
+    /const KB_PUBLISH_SNAPSHOT_MAX_CAP: usize =\n\s*KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES \/ KB_PUBLISH_SNAPSHOT_ROW_WIRE_BYTES;/,
+    'the row cap must be derived from the Web RPC wire budget',
+  );
+  assert.match(
+    knowledgeL1,
+    /pub\(super\) const MAX_DOCUMENTS_SNAPSHOT_ROWS: usize = super::KB_PUBLISH_SNAPSHOT_MAX_CAP;/,
+    'the storage layer must share the command ceiling instead of duplicating a literal',
+  );
+  assert.equal(
+    ((2 * 1024 * 1024) - (64 * 1024)) / 256,
+    KB_PUBLISH_SNAPSHOT_CAP,
+    'the JS cap must equal (2 MiB - envelope headroom) / row budget',
   );
 });
 
@@ -120,12 +171,12 @@ test('preparePublishQueue: the whole enumeration is ONE kb_documents_for_publish
   const result = await preparePublishQueue(async (command, args) => {
     calls.push({ command, args });
     return { documents, capped: false };
-  }, { collectionId: 7, cap: 20000, emptyMessage: 'EMPTY', cappedMessage: 'CAPPED' });
+  }, { collectionId: 7, cap: KB_PUBLISH_SNAPSHOT_CAP, emptyMessage: 'EMPTY', cappedMessage: 'CAPPED' });
   assert.deepEqual(result, documents, 'the queue is exactly the snapshot\u2019s documents');
   assert.equal(calls.length, 1, 'the whole enumeration must be one transport call (a second call re-opens the inter-page write window)');
   assert.deepEqual(
     calls[0],
-    { command: 'kb_documents_for_publish', args: { collectionId: 7, cap: 20000 } },
+    { command: 'kb_documents_for_publish', args: { collectionId: 7, cap: KB_PUBLISH_SNAPSHOT_CAP } },
     'the snapshot request must carry the collection id and the audited cap',
   );
 });
@@ -163,15 +214,36 @@ test('preparePublishQueue: a capped snapshot refuses with {count} and {cap} subs
   await assert.rejects(
     preparePublishQueue(async () => ({ documents, capped: true }), {
       collectionId: 1,
-      cap: 20000,
+      cap: KB_PUBLISH_SNAPSHOT_CAP,
       emptyMessage: 'EMPTY',
       cappedMessage: 'stopped after {count} documents (cap {cap})',
     }),
     error => {
       assert.equal(
         error.message,
-        'stopped after 200 documents (cap 20000)',
+        'stopped after 200 documents (cap 7936)',
         'the capped refusal must quote the truncated row count and the total cap',
+      );
+      return true;
+    },
+  );
+});
+
+test('preparePublishQueue: a capped zero-row snapshot reports capped, not empty (Some(0) semantics)', async () => {
+  // cap=0 over a non-empty collection returns documents: [] with capped:true.
+  // The capped refusal is authoritative even when the row count is zero.
+  await assert.rejects(
+    preparePublishQueue(async () => ({ documents: [], capped: true }), {
+      collectionId: 1,
+      cap: 0,
+      emptyMessage: 'EMPTY',
+      cappedMessage: 'stopped after {count} documents (cap {cap})',
+    }),
+    error => {
+      assert.equal(
+        error.message,
+        'stopped after 0 documents (cap 0)',
+        'a capped zero-row snapshot must report the capped refusal, not the empty copy',
       );
       return true;
     },
@@ -182,7 +254,7 @@ test('preparePublishQueue: an uncapped snapshot passes through at full size', as
   const documents = snap(200);
   const result = await preparePublishQueue(async () => ({ documents, capped: false }), {
     collectionId: 2,
-    cap: 20000,
+    cap: KB_PUBLISH_SNAPSHOT_CAP,
     emptyMessage: 'EMPTY',
     cappedMessage: 'CAPPED',
   });
