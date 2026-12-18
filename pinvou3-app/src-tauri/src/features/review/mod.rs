@@ -887,7 +887,13 @@ fn base_url_authority_matches_host(base_url: &str, expected_host: &str) -> bool 
 /// bare official hosts and DeepSeek `/beta` records.
 fn review_chat_completions_url(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
-    if trimmed.ends_with("beta") {
+    // The DeepSeek special surface keys on the bare version-like `beta`
+    // segment (review P2 @47eb2e46d): an authored compatibility path whose
+    // terminal component merely ENDS in "beta" (e.g. `…/web-search-beta`)
+    // must keep its own path — the old `ends_with("beta")` probe ran before
+    // the path-preservation arm and bolted `/v1` onto such bases even though
+    // `unversioned_base_url` never stripped that component.
+    if trimmed.rsplit('/').next().is_some_and(is_beta_segment) {
         return format!(
             "{}/v1/chat/completions",
             unversioned_base_url(trimmed).trim_end_matches('/')
@@ -905,6 +911,14 @@ fn review_chat_completions_url(base_url: &str) -> String {
         return format!("{trimmed}/chat/completions");
     }
     format!("{}/chat/completions", versioned_base_url(trimmed))
+}
+
+/// The version-like beta path component (`/beta`, the DeepSeek strict-tools
+/// surface). Case-insensitive like `is_version_segment`; a component that
+/// merely ends in "beta" (`/web-search-beta`, `/v1beta`) is an authored path
+/// and does not match.
+fn is_beta_segment(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("beta")
 }
 
 /// True when the URL carries a path beyond the authority (`scheme://host/…`).
@@ -3105,6 +3119,19 @@ mod tests {
         assert_eq!(
             review_chat_completions_url("https://api.deepinfra.com/v1/openai"),
             "https://api.deepinfra.com/v1/openai/chat/completions"
+        );
+        // The beta special-case keys on the bare version-like segment only
+        // (review P2 @47eb2e46d): an authored path whose terminal component
+        // merely ends in "beta" keeps its path — no /v1 bolted on.
+        assert_eq!(
+            review_chat_completions_url("https://relay.example/web-search-beta"),
+            "https://relay.example/web-search-beta/chat/completions"
+        );
+        // `/v1beta` is likewise an authored path component, not the bare
+        // beta surface.
+        assert_eq!(
+            review_chat_completions_url("https://relay.example/v1beta"),
+            "https://relay.example/v1beta/chat/completions"
         );
     }
 
