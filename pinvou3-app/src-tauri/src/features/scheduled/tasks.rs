@@ -1121,7 +1121,9 @@ impl ScheduledTaskState {
             // duplicate-archive cleanup leaves `<root>/archive/<id>/` behind;
             // retry the absorb/removal on the idempotent path.
             self.cleanup_engine_automation_archive(id, None).await;
-            return Ok(idempotent_dto.expect("idempotent DTO recorded with no original status"));
+            return idempotent_dto.with_context(|| {
+                format!("idempotent DTO missing after automation {id} was already absent")
+            });
         };
 
         let result = async {
