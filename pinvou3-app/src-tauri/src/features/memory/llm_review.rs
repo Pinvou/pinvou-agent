@@ -22,9 +22,10 @@ use crate::platform::prefs::ModelPreset;
 
 use super::io;
 use super::types::{
-    LlmMemoryItem, LlmMemoryReview, MemoryReviewModel, MemoryReviewOutcome, MemorySuggestion,
-    MemoryWriteEvent, ProfilePatch, SanitizedMemoryDecision, TurnMemoryCapture,
-    clean_profile_memory_content, normalize_preference_topic, normalize_timed_memory_topic,
+    LLM_REVIEW_CONTEXT_ITEMS_MAX, LlmMemoryItem, LlmMemoryReview, MemoryReviewModel,
+    MemoryReviewOutcome, MemorySuggestion, MemoryWriteEvent, ProfilePatch, SanitizedMemoryDecision,
+    TurnMemoryCapture, clean_profile_memory_content, newest_never_memory_cmp,
+    newest_pending_memory_cmp, normalize_preference_topic, normalize_timed_memory_topic,
     normalize_work_context_topic,
 };
 use super::util::{
@@ -81,8 +82,8 @@ pub(super) const LLM_REVIEW_PROMPT_TEMPLATE: &str = r#"你是 pinvou 的后台�
 - existing_work_context：已生效的用户工作背景。
 - active_current_focus：未过期的当前关注。
 - active_recent_activity：未过期的近期动态。
-- pending_memory：待用户确认的候选记忆。
-- never_memory：用户不希望再提示的记忆。
+- pending_memory：待用户确认的候选记忆；pending_memory_total 为 pending 总数，pending_memory_truncated=true 时表示只列出了最新的 {{LLM_REVIEW_CONTEXT_MAX}} 条，更早的候选未展示。
+- never_memory：用户不希望再提示的记忆；never_memory_total 为 never 总数，never_memory_truncated=true 时表示只列出了最新的 {{LLM_REVIEW_CONTEXT_MAX}} 条，未展示的规则仍会在落库时被拦截。
 
 记忆类别：
 - profile：稳定、低敏的用户资料，例如用户希望被如何称呼、用户如何称呼助手。
@@ -103,9 +104,9 @@ topic 规则：
 2. 记忆必须以用户为中心。不要把 pinvou 当前模型、临时路径、调试状态、工具日志、文件原文当作用户记忆。
 3. 不记录密码、手机号、证件号、token、API key、地址等敏感信息。
 4. content 必须是清洗后的事实摘要，不要照抄整句，不要包含“请记住/以后你要”等命令口吻。
-5. 同一主题已有记忆或 pending_memory 已覆盖时输出 skip。
+5. 同一主题已有记忆或 pending_memory 已覆盖（pending_memory_truncated=true 时也包括未展示的更早候选）时输出 skip。
 6. 新信息修正或补充已有记忆时输出 auto_update 或 pending_confirm，并在 content 中给出合并后的完整版本，不要新增重复条目。
-7. never_memory 中已有的内容不要再输出。
+7. never_memory 中已有的内容不要再输出；即使 never_memory_truncated=true，未展示的 never 规则仍会阻止相同内容落库。
 8. 不确定是否长期稳定时，优先 pending_confirm；不确定是否值得记时，输出 skip。
 
 动作选择：
@@ -147,6 +148,10 @@ pub(super) fn llm_review_prompt() -> String {
             &WORK_CONTEXT_AUTO_THRESHOLD.to_string(),
         )
         .replace("{{TIMED_AUTO_GATE}}", &TIMED_AUTO_THRESHOLD.to_string())
+        .replace(
+            "{{LLM_REVIEW_CONTEXT_MAX}}",
+            &LLM_REVIEW_CONTEXT_ITEMS_MAX.to_string(),
+        )
 }
 
 /// Hard constraint appended to the system prompt when trigger is explicit_user_signal:
@@ -661,6 +666,54 @@ pub(super) async fn send_memory_llm_request(
         .to_string())
 }
 
+/// Bound the review prompt's pending/never context: the stores allow 200 rows
+/// each with per-field caps that are still large in CJK text, so serializing
+/// every row with its metadata made each background review scale with store
+/// occupancy. Keep only the newest `LLM_REVIEW_CONTEXT_ITEMS_MAX` rows and the
+/// fields the review decision actually needs; totals/truncation are disclosed
+/// in the request payload and the apply path enforces never-memory blocking
+/// against the full store.
+fn review_pending_projection(
+    items: impl IntoIterator<Item = super::types::PendingMemoryItem>,
+) -> (Vec<Value>, usize) {
+    let mut items: Vec<_> = items.into_iter().collect();
+    let total = items.len();
+    items.sort_by(newest_pending_memory_cmp);
+    items.truncate(LLM_REVIEW_CONTEXT_ITEMS_MAX);
+    let rows = items
+        .into_iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "kind": item.kind,
+                "topic": item.topic,
+                "content": item.content,
+            })
+        })
+        .collect();
+    (rows, total)
+}
+
+fn review_never_projection(
+    items: impl IntoIterator<Item = super::types::NeverMemoryItem>,
+) -> (Vec<Value>, usize) {
+    let mut items: Vec<_> = items.into_iter().collect();
+    let total = items.len();
+    items.sort_by(newest_never_memory_cmp);
+    items.truncate(LLM_REVIEW_CONTEXT_ITEMS_MAX);
+    let rows = items
+        .into_iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "pattern": item.pattern,
+                "reason": item.reason,
+            })
+        })
+        .collect();
+    (rows, total)
+}
+
 async fn request_llm_memory_review(
     bridge: &(impl MemoryReviewModel + ?Sized),
     user: &str,
@@ -685,12 +738,15 @@ async fn request_llm_memory_review(
         .into_iter()
         .cloned()
         .collect::<Vec<_>>();
-    let pending = io::load_pending_memory()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|item| item.status == super::types::PENDING_STATUS_PENDING)
-        .collect::<Vec<_>>();
-    let never = io::load_never_memory().unwrap_or_default();
+    let (pending, pending_total) = review_pending_projection(
+        io::load_pending_memory()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| item.status == super::types::PENDING_STATUS_PENDING),
+    );
+    let (never, never_total) = review_never_projection(io::load_never_memory().unwrap_or_default());
+    let pending_truncated = pending_total > pending.len();
+    let never_truncated = never_total > never.len();
     let user_content = json!({
         "trigger": trigger,
         "delivery_complete_hint": trigger == "delivery_complete",
@@ -704,7 +760,11 @@ async fn request_llm_memory_review(
         "active_current_focus": active_current_focus,
         "active_recent_activity": active_recent_activity,
         "pending_memory": pending,
+        "pending_memory_total": pending_total,
+        "pending_memory_truncated": pending_truncated,
         "never_memory": never,
+        "never_memory_total": never_total,
+        "never_memory_truncated": never_truncated,
     })
     .to_string();
     // Append the output-language directive per locale, mirroring the review-side
@@ -785,6 +845,12 @@ pub(super) fn apply_llm_memory_review(
             continue;
         };
         let suggestion = decision.suggestion;
+        // The prompt only carries the newest bounded context window; enforce
+        // the user's never-memory boundary against the full store on every
+        // apply path so an older blocked pattern cannot be resurrected.
+        if io::blocked_by_never_memory(&suggestion.content).context("check never memory guard")? {
+            continue;
+        }
         if decision.action == "auto_write" && suggestion.kind == "profile" {
             if let Some(event) = auto_write_profile_suggestion(&suggestion)? {
                 outcome.events.push(event);

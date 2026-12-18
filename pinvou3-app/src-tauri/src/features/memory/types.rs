@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::platform::prefs::ModelPreset;
 
-use super::util::{clean_id, clean_memory_label, clean_scalar, clean_text, invalid_memory_label};
+use super::util::{
+    clean_id, clean_memory_label, clean_scalar, clean_text, invalid_memory_label, parse_time,
+};
 
 pub trait MemoryReviewModel {
     fn memory_provider(&self) -> String;
@@ -73,6 +75,14 @@ pub const TIMED_MEMORY_ARCHIVED_MAX_STORED: usize = 40;
 pub const PENDING_MEMORY_ACTIVE_MAX_STORED: usize = 200;
 pub const PENDING_MEMORY_RESOLVED_MAX_STORED: usize = 80;
 pub const NEVER_MEMORY_MAX_STORED: usize = 200;
+/// Newest pending/never rows included in the background memory-review
+/// context payload. Declared alongside the store caps it reads so the review
+/// window and the stores stay visibly related; it must not exceed either cap.
+pub const LLM_REVIEW_CONTEXT_ITEMS_MAX: usize = 64;
+const _: () = assert!(
+    LLM_REVIEW_CONTEXT_ITEMS_MAX <= PENDING_MEMORY_ACTIVE_MAX_STORED
+        && LLM_REVIEW_CONTEXT_ITEMS_MAX <= NEVER_MEMORY_MAX_STORED
+);
 pub const MEMORY_REVIEW_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 pub const PENDING_STATUS_PENDING: &str = "pending_confirm";
 pub const PENDING_STATUS_CONFIRMED: &str = "confirmed";
@@ -272,6 +282,31 @@ pub struct NeverMemoryItem {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
     pub created_at: String,
+}
+
+/// Newest-first ordering for pending rows, shared by the store compaction
+/// (`io`) and the background review projection so both pick the same window.
+/// Timestamps are compared as parsed instants (`parse_time`) so legacy `Z`
+/// and offset forms order correctly; id breaks ties deterministically.
+pub(super) fn newest_pending_memory_cmp(
+    a: &PendingMemoryItem,
+    b: &PendingMemoryItem,
+) -> std::cmp::Ordering {
+    parse_time(&b.updated_at)
+        .cmp(&parse_time(&a.updated_at))
+        .then_with(|| parse_time(&b.created_at).cmp(&parse_time(&a.created_at)))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// Newest-first ordering for never-memory rows (same timestamp rules as
+/// [`newest_pending_memory_cmp`]).
+pub(super) fn newest_never_memory_cmp(
+    a: &NeverMemoryItem,
+    b: &NeverMemoryItem,
+) -> std::cmp::Ordering {
+    parse_time(&b.created_at)
+        .cmp(&parse_time(&a.created_at))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 #[derive(Debug, Clone, Serialize)]

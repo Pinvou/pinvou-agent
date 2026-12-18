@@ -29,8 +29,9 @@ use super::types::{
     RuntimeMemorySnapshot, TIMED_MEMORY_ARCHIVED_MAX_STORED, TIMED_MEMORY_MAX_TTL_DAYS,
     TimedMemoryItem, TopicMigrationJournal, TopicMutation, TopicRead, TopicReconciliation,
     TurnMemoryCapture, WorkContextFile, looks_like_profile_preference_text,
-    normalize_preference_topic, normalize_profile_label, normalize_timed_memory_kind,
-    normalize_timed_memory_topic, normalize_work_context_topic, profile_label_would_be_wiped,
+    newest_never_memory_cmp, newest_pending_memory_cmp, normalize_preference_topic,
+    normalize_profile_label, normalize_timed_memory_kind, normalize_timed_memory_topic,
+    normalize_work_context_topic, profile_label_would_be_wiped,
 };
 use super::util::{
     clean_candidate_sentence, clean_id, clean_scalar, clean_text, file_lifecycle_lock,
@@ -2083,6 +2084,14 @@ fn blocked_by_never_memory_unlocked(content: &str) -> io::Result<bool> {
     }))
 }
 
+/// Lock-acquiring entry for callers outside the write critical section
+/// (review apply) that still need the full-store never guard, not just the
+/// bounded prompt window.
+pub(super) fn blocked_by_never_memory(content: &str) -> io::Result<bool> {
+    let _guard = write_lock().lock();
+    blocked_by_never_memory_unlocked(content)
+}
+
 fn load_never_memory_unlocked() -> io::Result<Vec<NeverMemoryItem>> {
     load_jsonl_recovering(&never_memory_path(), |item: &mut NeverMemoryItem| {
         item.id = clean_id(&item.id);
@@ -2111,7 +2120,7 @@ fn compact_never_memory_items(items: &[NeverMemoryItem]) -> Vec<NeverMemoryItem>
             (!item.id.is_empty() && !item.pattern.is_empty()).then_some(item)
         })
         .collect();
-    normalized.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    normalized.sort_by(newest_never_memory_cmp);
     // Single-bucket store: dedupe by first-seen pattern, then truncate to
     // the capacity cap (equivalent to the old dedupe + break single pass);
     // the active bucket stays empty when reusing the two-bucket skeleton.
@@ -2127,7 +2136,7 @@ fn compact_never_memory_items(items: &[NeverMemoryItem]) -> Vec<NeverMemoryItem>
     compact_two_buckets(
         deduped,
         |_| true,
-        |a, b| b.created_at.cmp(&a.created_at),
+        newest_never_memory_cmp,
         |_| false,
         0,
         NEVER_MEMORY_MAX_STORED,
@@ -2406,11 +2415,7 @@ fn compact_pending_memory_items(items: &[PendingMemoryItem]) -> Vec<PendingMemor
             normalize_pending_memory(item);
             !item.id.is_empty() && !item.content.is_empty()
         },
-        |a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| b.created_at.cmp(&a.created_at))
-        },
+        newest_pending_memory_cmp,
         // After normalize_pending_memory only pending/confirmed/ignored
         // remain; the observed state has no producer, and unknown values
         // land in the pending bucket as well.
