@@ -5141,99 +5141,105 @@ fn memory_store_lanes_keep_raw_reads_routed_through_the_bounded_primitive() {
              this census"
         );
     }
-    struct FakeMemoryReviewModel {
-        base_url: String,
+}
+
+/// Review P2 @a0c2d2ca: this helper and its response-body bounds test were
+/// originally nested inside
+/// `memory_store_lanes_keep_raw_reads_routed_through_the_bounded_primitive`,
+/// so the harness never discovered the `#[tokio::test]` (items inside a
+/// function body are not collected) and the memory-lane coverage existed only
+/// on disk. Module scope makes it a real, runnable regression pin.
+struct FakeMemoryReviewModel {
+    base_url: String,
+}
+
+impl MemoryReviewModel for FakeMemoryReviewModel {
+    fn memory_provider(&self) -> String {
+        "openai".to_string()
     }
 
-    impl MemoryReviewModel for FakeMemoryReviewModel {
-        fn memory_provider(&self) -> String {
-            "openai".to_string()
-        }
-
-        fn memory_model(&self) -> String {
-            "test-model".to_string()
-        }
-
-        fn memory_base_url(&self) -> String {
-            self.base_url.clone()
-        }
-
-        fn memory_api_key(&self) -> String {
-            "test-key".to_string()
-        }
-
-        fn memory_model_preset(&self) -> ModelPreset {
-            ModelPreset::OpenaiCompatible
-        }
-
-        fn memory_locale_tag(&self) -> String {
-            "en".to_string()
-        }
+    fn memory_model(&self) -> String {
+        "test-model".to_string()
     }
 
-    #[tokio::test]
-    async fn send_memory_llm_request_bounds_response_bodies() {
-        use crate::core::model_endpoint::{BOUNDED_JSON_BODY_CAP_BYTES, models_mock};
-
-        let ok = models_mock::spawn(&[(
-            "/chat/completions",
-            200,
-            r#"{"choices":[{"message":{"content":"{}"}}]}"#.into(),
-        )]);
-        let bridge = FakeMemoryReviewModel {
-            base_url: ok.base_url,
-        };
-        let content = send_memory_llm_request(
-            &bridge,
-            "review",
-            "prompt",
-            "user",
-            100,
-            std::time::Duration::from_secs(2),
-        )
-        .await
-        .expect("bounded memory response parses");
-        assert_eq!(content, "{}");
-
-        let oversized = BOUNDED_JSON_BODY_CAP_BYTES + 1;
-        let over = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
-        let bridge = FakeMemoryReviewModel {
-            base_url: over.base_url,
-        };
-        let err = send_memory_llm_request(
-            &bridge,
-            "review",
-            "prompt",
-            "user",
-            100,
-            std::time::Duration::from_secs(2),
-        )
-        .await
-        .expect_err("over-cap Content-Length must be rejected");
-        assert!(
-            err.to_string()
-                .contains("response too large or invalid JSON"),
-            "unexpected error: {err:#}"
-        );
-
-        let truncated =
-            models_mock::spawn_truncated("/chat/completions", 200, "{\"choices\":", 512);
-        let bridge = FakeMemoryReviewModel {
-            base_url: truncated.base_url,
-        };
-        let err = send_memory_llm_request(
-            &bridge,
-            "review",
-            "prompt",
-            "user",
-            100,
-            std::time::Duration::from_secs(2),
-        )
-        .await
-        .expect_err("mid-stream disconnect must error");
-        assert!(
-            err.to_string().contains("response stream interrupted"),
-            "unexpected error: {err:#}"
-        );
+    fn memory_base_url(&self) -> String {
+        self.base_url.clone()
     }
+
+    fn memory_api_key(&self) -> String {
+        "test-key".to_string()
+    }
+
+    fn memory_model_preset(&self) -> ModelPreset {
+        ModelPreset::OpenaiCompatible
+    }
+
+    fn memory_locale_tag(&self) -> String {
+        "en".to_string()
+    }
+}
+
+#[tokio::test]
+async fn send_memory_llm_request_bounds_response_bodies() {
+    use crate::core::model_endpoint::{BOUNDED_JSON_BODY_CAP_BYTES, models_mock};
+
+    let ok = models_mock::spawn(&[(
+        "/chat/completions",
+        200,
+        r#"{"choices":[{"message":{"content":"{}"}}]}"#.into(),
+    )]);
+    let bridge = FakeMemoryReviewModel {
+        base_url: ok.base_url,
+    };
+    let content = send_memory_llm_request(
+        &bridge,
+        "review",
+        "prompt",
+        "user",
+        100,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .expect("bounded memory response parses");
+    assert_eq!(content, "{}");
+
+    let oversized = BOUNDED_JSON_BODY_CAP_BYTES + 1;
+    let over = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
+    let bridge = FakeMemoryReviewModel {
+        base_url: over.base_url,
+    };
+    let err = send_memory_llm_request(
+        &bridge,
+        "review",
+        "prompt",
+        "user",
+        100,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .expect_err("over-cap Content-Length must be rejected");
+    assert!(
+        err.to_string()
+            .contains("response too large or invalid JSON"),
+        "unexpected error: {err:#}"
+    );
+
+    let truncated = models_mock::spawn_truncated("/chat/completions", 200, "{\"choices\":", 512);
+    let bridge = FakeMemoryReviewModel {
+        base_url: truncated.base_url,
+    };
+    let err = send_memory_llm_request(
+        &bridge,
+        "review",
+        "prompt",
+        "user",
+        100,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .expect_err("mid-stream disconnect must error");
+    assert!(
+        err.to_string().contains("response stream interrupted"),
+        "unexpected error: {err:#}"
+    );
 }

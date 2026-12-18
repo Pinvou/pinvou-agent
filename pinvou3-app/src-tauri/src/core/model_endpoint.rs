@@ -4194,8 +4194,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn post_anthropic_messages_accepts_exact_cap_body() {
+        // The suffix must close the text string it sits behind (`"`) before
+        // the content object / array / root object, or the assembled body is
+        // unterminated JSON and parsing can never satisfy the acceptance
+        // assertion below (review P2 @a0c2d2ca).
         let prefix = r#"{"content":[{"type":"text","text":""#;
-        let suffix = r#"}]}"#;
+        let suffix = r#""}]}"#;
         let pad = BOUNDED_JSON_BODY_CAP_BYTES - prefix.len() - suffix.len();
         let body = format!("{prefix}{}{suffix}", "a".repeat(pad));
         assert_eq!(body.len(), BOUNDED_JSON_BODY_CAP_BYTES);
