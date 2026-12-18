@@ -215,6 +215,13 @@ for (const language of ['zh', 'en', 'ja']) {
   );
   assert.ok(dict[language].uiChatExtra.draftingScheduled, `${language}.uiChatExtra.draftingScheduled must exist`);
   assert.ok(dict[language].uiSettingsDetail.settingsLoadFailed, `${language}.uiSettingsDetail.settingsLoadFailed must exist`);
+  for (const key of [
+    'imageCapabilityTestResponseTimeout',
+    'imageCapabilityTestResponseInterrupted',
+    'imageCapabilityTestResponseTooLarge',
+  ]) {
+    assert.ok(dict[language].uiSettingsDetail[key], `${language}.uiSettingsDetail.${key} must exist`);
+  }
   // uiMultiAgent 收缩为活键集（ADR-0006）：开关行 + 行内专家卡 + 只读面板。
   // 确认卡/审批链/台账时代的键已随旧入口退役，不再断言存在。
   const multiAgent = dict[language].uiMultiAgent;

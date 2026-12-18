@@ -1362,6 +1362,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             status,
             verified: !!value.verified,
             summary: value.summary ? String(value.summary) : '',
+            // Stable backend failure code (body_read_timeout /
+            // body_read_interrupted / body_too_large) resolved to tri-lingual
+            // copy below; never rendered raw.
+            code: value.code ? String(value.code) : '',
             // http_status is the frontend's billing signal: 402 maps to the
             // tri-lingual connectionMessages.billing copy (the Rust-side
             // summary is contracted to carry no hardcoded language prefix;
@@ -2226,6 +2230,21 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const visionLabel = (visionOptions.find(option => option.key === visionModelId) || visionOptions[0]).label;
         // 结果文案:supported 附模型回复摘要;仅当结果为 supported 且档位为「自动处理」时提示可设「支持图片」。
         // unverified(未识别出测试色 / 400 非图片拒绝)统一「原因未知」,不得宣称支持或不支持。
+        const imageTestErrorBase = imageTestResult && imageTestResult.status === 'error'
+          ? (imageTestResult.code === 'body_read_timeout'
+            ? settingsCopy.imageCapabilityTestResponseTimeout
+            : imageTestResult.code === 'body_read_interrupted'
+              ? settingsCopy.imageCapabilityTestResponseInterrupted
+              : imageTestResult.code === 'body_too_large'
+                ? settingsCopy.imageCapabilityTestResponseTooLarge
+                // A 402 billing failure matches the connection test: reuse
+                // the tri-lingual connectionMessages.billing copy - the Rust
+                // side only passes http_status and the raw provider summary,
+                // never a single-language guidance string.
+                : imageTestResult.httpStatus === 402
+                  ? settingsCopy.connectionMessages.billing
+                  : settingsCopy.imageCapabilityTestError)
+          : '';
         const imageTestText = imageTestResult
           ? imageTestResult.status === 'supported'
             ? settingsCopy.imageCapabilityTestSupported
@@ -2236,13 +2255,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               : imageTestResult.status === 'unverified'
                 // 后端 summary 已自带「未能正确识别图像，原因未知」完整句,直接展示避免重复。
                 ? (imageTestResult.summary || settingsCopy.imageCapabilityTestUnverified)
-                // A 402 billing failure matches the connection test: reuse
-                // the tri-lingual connectionMessages.billing copy - the Rust
-                // side only passes http_status and the raw provider summary,
-                // never a single-language guidance string.
-                : imageTestResult.httpStatus === 402
-                  ? settingsCopy.connectionMessages.billing + (imageTestResult.summary ? ` · ${imageTestResult.summary}` : '')
-                  : settingsCopy.imageCapabilityTestError + (imageTestResult.summary ? ` · ${imageTestResult.summary}` : '')
+                : imageTestErrorBase + (imageTestResult.summary ? ` · ${imageTestResult.summary}` : '')
           : settingsCopy.imageCapabilityTestHint;
         const imageTestColor = imageTestResult
           ? imageTestResult.status === 'supported'
