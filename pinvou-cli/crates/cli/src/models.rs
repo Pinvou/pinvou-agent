@@ -11082,8 +11082,7 @@ mod tests {
             for secret in ["user:pass", "127.0.0.1:1", "super-secret-key"] {
                 assert!(
                     !outcome.stdout.contains(secret),
-                    "{output:?} output must not carry {secret}: {}",
-                    outcome.stdout
+                    "{output:?} output must not contain credentials or connection details"
                 );
             }
         }
