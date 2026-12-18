@@ -6,6 +6,7 @@ import { zhDict } from '../../shared/i18n.js';
 import { renderMarkdown } from '../../shared/markdown-renderer.js';
 import { getSyntaxHighlightVersion, subscribeSyntaxHighlight } from '../../shared/syntax-highlighter.js';
 import { splitAttachmentLine } from '../attachments/attachment-message.js';
+import { isShellExecutionTool } from '../../shared/shell-tools.mjs';
 import { useThrottledValue } from './useThrottledValue.js';
 import { useConversationSecondClock } from '../../hooks/useConversationSecondClock.js';
 import {
@@ -581,7 +582,8 @@ function GenericToolItem({ item, now, onOpenResource, copy }) {
 function ToolItem({ item, now, renderToolItem, onOpenExternal, onOpenResource, copy }) {
   const custom = renderToolItem && renderToolItem(item);
   if (custom !== undefined) return custom;
-  if (item.type === 'command_execution') {
+  if (item.type === 'command_execution'
+    || (item.type === 'tool' && isShellExecutionTool(item.tool && item.tool.name))) {
     return <CommandExecutionItem item={item} now={now} copy={copy} />;
   }
   if (isSearchTool(item.tool)) {
@@ -600,6 +602,7 @@ function runningToolLabel(item, copy) {
   }
   if (item.type === 'file_change') return copy.fileChange;
   const name = String(item.tool && item.tool.name || '').trim();
+  if (isShellExecutionTool(name)) return copy.shellCommand;
   return name || copy.tool;
 }
 

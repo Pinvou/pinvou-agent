@@ -1855,3 +1855,28 @@ test('refreshModeDefaults：草稿态按当前 lane 默认刷新显示', async (
   assert.equal(rt.state.modeDefaults.code, 'plan');
   assert.equal(rt.state.modeState.mode, 'plan', 'the code lane draft shows its own global default');
 });
+
+test('transcript 适配：共享 shell 工具集合投影为 command_execution', () => {
+  const { turns } = projectSubagentTranscript({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '检查终端' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu-shell', name: 'shell', input: { command: 'ls' } },
+          { type: 'tool_use', id: 'tu-wait', name: 'task_shell_wait', input: { task_id: 't1' } },
+          { type: 'tool_use', id: 'tu-other', name: 'read', input: { path: 'README.md' } },
+        ],
+      },
+    ],
+    agent: { agentId: 'a-shell', role: 'builder', done: true, failed: false, error: null },
+  });
+  const shell = turns[0].items.find(item => item.tool && item.tool.name === 'shell');
+  const wait = turns[0].items.find(item => item.tool && item.tool.name === 'task_shell_wait');
+  const other = turns[0].items.find(item => item.tool && item.tool.name === 'read');
+  assert.equal(shell.type, 'command_execution');
+  assert.equal(shell.tool.kind, 'execute');
+  assert.equal(wait.type, 'command_execution');
+  assert.equal(wait.tool.kind, 'execute');
+  assert.equal(other.type, 'tool');
+});

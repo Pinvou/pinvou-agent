@@ -4,6 +4,7 @@ import { RightDockPanel } from '../../components/layout/RightDock.jsx';
 import { bridge } from '../../hooks/useBridge.js';
 import { ConversationTimeline } from '../conversation/ConversationTimeline.jsx';
 import { commandExecutionDetails, terminalStatus } from '../conversation/conversation-model.js';
+import { isShellExecutionTool } from '../../shared/shell-tools.mjs';
 import { AppIcon } from '../personas/persona-shared.jsx';
 import {
   fileChangeStat,
@@ -50,9 +51,10 @@ function CompactToolRow({ item, conversationCopy }) {
   const c = conversationCopy;
   const tool = item.tool || {};
   const state = terminalStatus(item.status);
+  const isShellRow = item.type === 'command_execution' || isShellExecutionTool(tool.name);
   let title = tool.title || tool.name || c.tool;
   let extra = '';
-  if (item.type === 'command_execution') {
+  if (isShellRow) {
     title = commandExecutionDetails(tool).summary || c.shellCommand;
   } else if (item.type === 'file_change') {
     const location = tool.locations && tool.locations[0];
@@ -62,7 +64,7 @@ function CompactToolRow({ item, conversationCopy }) {
   }
   const label = item.type === 'file_change'
     ? c.fileChange
-    : item.type === 'command_execution' ? c.command : c.tool;
+    : isShellRow ? c.command : c.tool;
   const stateText = state === 'running'
     ? c.inProgress
     : state === 'failed' ? c.failed : c.executionFinished;
