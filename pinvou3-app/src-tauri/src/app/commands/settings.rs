@@ -1456,6 +1456,11 @@ pub struct ImageCapabilityTestResult {
     pub verified: bool,
     pub summary: String,
     pub http_status: Option<u16>,
+    /// Stable machine-readable failure code for frontend-localized copy
+    /// (e.g. body-read timeout / interruption / over-cap). Absent on the
+    /// historical result shapes to keep their wire shape unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// 内置 64×64 纯红 PNG(base64,133 字节)。离线生成的字节常量:不读磁盘、不引新依赖。
@@ -1484,6 +1489,7 @@ fn image_capability_result(
         verified,
         summary,
         http_status,
+        code: None,
     }
 }
 
@@ -1779,6 +1785,33 @@ fn classify_image_capability_http(
     }
 }
 
+/// Map a bounded body-read failure to a probe result without hardcoding
+/// language-specific UI copy. A non-2xx status stays authoritative (401/402/400
+/// classification still runs with an empty body so billing/auth/request
+/// rejection is not lost); a 2xx body failure returns a stable `code` the
+/// frontend resolves from the tri-lingual dictionary.
+fn image_capability_body_read_error(
+    status: reqwest::StatusCode,
+    fail: crate::core::endpoint_discovery::BodyReadFail,
+) -> ImageCapabilityTestResult {
+    use crate::core::endpoint_discovery::BodyReadFail;
+    if !status.is_success() {
+        return classify_image_capability_http(status, "");
+    }
+    let (code, http_status) = match fail {
+        BodyReadFail::MidStreamTimeout => ("body_read_timeout", None),
+        BodyReadFail::MidStream => ("body_read_interrupted", None),
+        BodyReadFail::Unusable => ("body_too_large", Some(status.as_u16())),
+    };
+    ImageCapabilityTestResult {
+        status: "error".to_string(),
+        verified: false,
+        summary: String::new(),
+        http_status,
+        code: Some(code.to_string()),
+    }
+}
+
 fn image_capability_transport_error(err: &reqwest::Error) -> ImageCapabilityTestResult {
     let (code, raw) = classify_transport_error(err);
     let summary = match code {
@@ -1855,13 +1888,28 @@ pub async fn run_image_capability_probe(
             );
         }
     };
+    run_image_capability_probe_with_client(&client, &model, &base_url_stripped, &key, is_anthropic)
+        .await
+}
+
+/// Response half of the image-capability probe, split out with an injected
+/// client and protocol flag so tests can drive both the OpenAI-compatible
+/// and Anthropic arms against a local mock with a short timeout.
+async fn run_image_capability_probe_with_client(
+    client: &reqwest::Client,
+    model: &str,
+    base_url_stripped: &str,
+    key: &str,
+    is_anthropic: bool,
+) -> ImageCapabilityTestResult {
+    let url = format!("{base_url_stripped}/chat/completions");
     if is_anthropic {
-        let messages_url = crate::core::model_endpoint::anthropic_messages_url(&base_url_stripped);
+        let messages_url = crate::core::model_endpoint::anthropic_messages_url(base_url_stripped);
         let req = crate::core::model_endpoint::apply_anthropic_auth_headers(
             client
                 .post(messages_url)
-                .json(&image_capability_test_payload_anthropic(&model)),
-            &key,
+                .json(&image_capability_test_payload_anthropic(model)),
+            key,
         );
         return match req.send().await {
             Ok(mut resp) => {
@@ -1873,14 +1921,7 @@ pub async fn run_image_capability_probe(
                 .await
                 {
                     Ok(body) => body,
-                    Err(_) => {
-                        return image_capability_result(
-                            "error",
-                            false,
-                            "探测响应过大或读取失败".to_string(),
-                            Some(status.as_u16()),
-                        );
-                    }
+                    Err(fail) => return image_capability_body_read_error(status, fail),
                 };
                 if status.is_success() {
                     // Anthropic 成功响应无 choices:content 是 text/image 块数组,
@@ -1907,15 +1948,13 @@ pub async fn run_image_capability_probe(
             Err(e) => image_capability_transport_error(&e),
         };
     }
-    let mut req = client
-        .post(url)
-        .json(&image_capability_test_payload(&model));
+    let mut req = client.post(url).json(&image_capability_test_payload(model));
     if !key.trim().is_empty() {
         req = req.bearer_auth(key.trim());
     }
     let req = crate::core::model_endpoint::with_opencode_session_header(
         req,
-        &base_url_stripped,
+        base_url_stripped,
         "image-probe",
     );
     match req.send().await {
@@ -1928,14 +1967,7 @@ pub async fn run_image_capability_probe(
             .await
             {
                 Ok(body) => body,
-                Err(_) => {
-                    return image_capability_result(
-                        "error",
-                        false,
-                        "探测响应过大或读取失败".to_string(),
-                        Some(status.as_u16()),
-                    );
-                }
+                Err(fail) => return image_capability_body_read_error(status, fail),
             };
             classify_image_capability_http(status, &body)
         }
@@ -1943,7 +1975,8 @@ pub async fn run_image_capability_probe(
     }
 }
 
-/// Bound for the one-shot image-capability probe response body.
+/// Bound for the one-shot image-capability probe response body shared by the
+/// OpenAI-compatible and Anthropic arms.
 const IMAGE_CAPABILITY_BODY_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 /// 设置页「测试图片能力」按钮入口:仅由用户主动点击触发,无任何启动/定时自动测试。
@@ -2308,6 +2341,234 @@ mod tests {
         assert_eq!(
             crate::core::model_endpoint::anthropic_messages_url(&plain),
             "https://api.anthropic.com/v1/messages"
+        );
+    }
+
+    #[test]
+    fn image_capability_body_cap_is_pinned() {
+        assert_eq!(IMAGE_CAPABILITY_BODY_CAP_BYTES, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn image_capability_body_read_error_preserves_kind_and_status() {
+        use crate::core::endpoint_discovery::BodyReadFail;
+
+        let timeout = image_capability_body_read_error(
+            reqwest::StatusCode::OK,
+            BodyReadFail::MidStreamTimeout,
+        );
+        assert_eq!(timeout.status, "error");
+        assert_eq!(timeout.code.as_deref(), Some("body_read_timeout"));
+        assert_eq!(timeout.http_status, None);
+        assert!(
+            timeout.summary.is_empty(),
+            "body-read failures must not hardcode single-language UI copy in Rust"
+        );
+
+        let interrupted =
+            image_capability_body_read_error(reqwest::StatusCode::OK, BodyReadFail::MidStream);
+        assert_eq!(interrupted.status, "error");
+        assert_eq!(interrupted.code.as_deref(), Some("body_read_interrupted"));
+        assert_eq!(interrupted.http_status, None);
+
+        let too_large =
+            image_capability_body_read_error(reqwest::StatusCode::OK, BodyReadFail::Unusable);
+        assert_eq!(too_large.status, "error");
+        assert_eq!(too_large.code.as_deref(), Some("body_too_large"));
+        assert_eq!(too_large.http_status, Some(200));
+
+        // Non-2xx status stays authoritative even when the body cannot be read:
+        // 402 keeps the billing signal the frontend localizes, 401 stays an
+        // error, and 400 still reaches the request-rejection classification.
+        let billing = image_capability_body_read_error(
+            reqwest::StatusCode::PAYMENT_REQUIRED,
+            BodyReadFail::MidStream,
+        );
+        assert_eq!(billing.status, "error");
+        assert_eq!(billing.http_status, Some(402));
+        assert!(billing.code.is_none());
+
+        let unauthorized = image_capability_body_read_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            BodyReadFail::MidStreamTimeout,
+        );
+        assert_eq!(unauthorized.status, "error");
+        assert_eq!(unauthorized.http_status, Some(401));
+
+        let bad_request = image_capability_body_read_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            BodyReadFail::Unusable,
+        );
+        assert_eq!(bad_request.status, "unverified");
+        assert_eq!(bad_request.http_status, Some(400));
+    }
+
+    async fn run_image_probe_arm(
+        base_url_stripped: &str,
+        is_anthropic: bool,
+        timeout: std::time::Duration,
+    ) -> ImageCapabilityTestResult {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .expect("probe test client");
+        run_image_capability_probe_with_client(
+            &client,
+            "test-model",
+            base_url_stripped,
+            "test-key",
+            is_anthropic,
+        )
+        .await
+    }
+
+    async fn spawn_stall_http(response: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stall server");
+        let addr = listener.local_addr().expect("stall server addr");
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(&response).await;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn image_probe_arms_read_bounded_body_success() {
+        use crate::core::model_endpoint::models_mock;
+
+        let openai = models_mock::spawn(&[(
+            "/chat/completions",
+            200,
+            r#"{"choices":[{"message":{"content":"red"}}]}"#.into(),
+        )]);
+        let result =
+            run_image_probe_arm(&openai.base_url, false, std::time::Duration::from_secs(2)).await;
+        assert_eq!(result.status, "supported");
+        assert!(result.verified);
+
+        let anthropic = models_mock::spawn(&[(
+            "/v1/messages",
+            200,
+            r#"{"content":[{"type":"text","text":"red"}]}"#.into(),
+        )]);
+        let anthropic_base = format!("{}/v1", anthropic.base_url);
+        let result =
+            run_image_probe_arm(&anthropic_base, true, std::time::Duration::from_secs(2)).await;
+        assert_eq!(result.status, "supported");
+        assert!(result.verified);
+    }
+
+    #[tokio::test]
+    async fn image_probe_arms_accept_exact_cap_body() {
+        use crate::core::model_endpoint::models_mock;
+
+        let openai_body = r#"{"choices":[{"message":{"content":"red"}}]}"#;
+        let openai_body = format!(
+            "{openai_body}{}",
+            " ".repeat(IMAGE_CAPABILITY_BODY_CAP_BYTES - openai_body.len())
+        );
+        assert_eq!(openai_body.len(), IMAGE_CAPABILITY_BODY_CAP_BYTES);
+        let openai = models_mock::spawn(&[("/chat/completions", 200, openai_body)]);
+        let result =
+            run_image_probe_arm(&openai.base_url, false, std::time::Duration::from_secs(5)).await;
+        assert_eq!(result.status, "supported");
+        assert!(result.verified);
+
+        let anthropic_body = r#"{"content":[{"type":"text","text":"red"}]}"#;
+        let anthropic_body = format!(
+            "{anthropic_body}{}",
+            " ".repeat(IMAGE_CAPABILITY_BODY_CAP_BYTES - anthropic_body.len())
+        );
+        assert_eq!(anthropic_body.len(), IMAGE_CAPABILITY_BODY_CAP_BYTES);
+        let anthropic = models_mock::spawn(&[("/v1/messages", 200, anthropic_body)]);
+        let anthropic_base = format!("{}/v1", anthropic.base_url);
+        let result =
+            run_image_probe_arm(&anthropic_base, true, std::time::Duration::from_secs(5)).await;
+        assert_eq!(result.status, "supported");
+        assert!(result.verified);
+    }
+
+    #[tokio::test]
+    async fn image_probe_arms_reject_oversized_content_length() {
+        use crate::core::model_endpoint::models_mock;
+
+        let oversized = IMAGE_CAPABILITY_BODY_CAP_BYTES + 1;
+        let openai = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
+        let result =
+            run_image_probe_arm(&openai.base_url, false, std::time::Duration::from_secs(2)).await;
+        assert_eq!(result.status, "error");
+        assert_eq!(result.code.as_deref(), Some("body_too_large"));
+        assert_eq!(result.http_status, Some(200));
+
+        let anthropic = models_mock::spawn_truncated("/v1/messages", 200, "", oversized);
+        let anthropic_base = format!("{}/v1", anthropic.base_url);
+        let result =
+            run_image_probe_arm(&anthropic_base, true, std::time::Duration::from_secs(2)).await;
+        assert_eq!(result.status, "error");
+        assert_eq!(result.code.as_deref(), Some("body_too_large"));
+        assert_eq!(result.http_status, Some(200));
+    }
+
+    #[tokio::test]
+    async fn image_probe_arms_classify_mid_stream_error_and_timeout() {
+        use crate::core::model_endpoint::models_mock;
+
+        for (base_path, is_anthropic) in [("", false), ("/v1", true)] {
+            let route = if is_anthropic {
+                "/v1/messages"
+            } else {
+                "/chat/completions"
+            };
+            let truncated = models_mock::spawn_truncated(route, 200, "{\"choices\":", 512);
+            let base = format!("{}{}", truncated.base_url, base_path);
+            let result =
+                run_image_probe_arm(&base, is_anthropic, std::time::Duration::from_secs(2)).await;
+            assert_eq!(result.status, "error", "arm anthropic={is_anthropic}");
+            assert_eq!(
+                result.code.as_deref(),
+                Some("body_read_interrupted"),
+                "arm anthropic={is_anthropic}"
+            );
+            assert_eq!(
+                result.http_status, None,
+                "mid-stream failure is a transport failure, not a 200 result"
+            );
+
+            let stalled = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 512\r\nconnection: close\r\n\r\n{\"choices\":".to_vec();
+            let stall_base = spawn_stall_http(stalled).await;
+            let base = format!("{stall_base}{base_path}");
+            let result =
+                run_image_probe_arm(&base, is_anthropic, std::time::Duration::from_millis(300))
+                    .await;
+            assert_eq!(result.status, "error", "arm anthropic={is_anthropic}");
+            assert_eq!(
+                result.code.as_deref(),
+                Some("body_read_timeout"),
+                "arm anthropic={is_anthropic}"
+            );
+            assert_eq!(result.http_status, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn image_probe_non_2xx_body_read_failure_keeps_status_classification() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn_truncated("/chat/completions", 402, "{\"error\":", 512);
+        let result =
+            run_image_probe_arm(&mock.base_url, false, std::time::Duration::from_secs(2)).await;
+        assert_eq!(result.status, "error");
+        assert_eq!(result.http_status, Some(402));
+        assert!(
+            result.code.is_none(),
+            "402 billing stays on the status path"
         );
     }
 

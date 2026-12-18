@@ -653,6 +653,13 @@ fn default_trace(locale_tag: &str, clean: bool) -> String {
     .to_string()
 }
 
+/// Map a bounded body-read failure to the review parse error while keeping
+/// the timeout / mid-stream / over-cap distinction visible (the sibling
+/// mapping in `core/model_endpoint.rs` preserves the same detail).
+fn review_body_read_error(fail: crate::core::endpoint_discovery::BodyReadFail) -> anyhow::Error {
+    anyhow::anyhow!("parse chat/completions json: {}", fail.json_detail())
+}
+
 async fn model_review(
     bridge: &Pinvou3Bridge,
     prompt: &str,
@@ -662,6 +669,18 @@ async fn model_review(
         .timeout(DEFAULT_TIMEOUT)
         .build()
         .context("build reqwest client")?;
+    model_review_with_client(bridge, &client, prompt, user_content).await
+}
+
+/// Request half of `model_review` with an injected client so tests can drive
+/// the bounded body-read paths (including mid-stream timeouts) without waiting
+/// out the production 180 s timeout.
+async fn model_review_with_client(
+    bridge: &Pinvou3Bridge,
+    client: &Client,
+    prompt: &str,
+    user_content: &str,
+) -> Result<ModelReview> {
     let base_url = bridge.base_url();
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     // Local vLLM: correct the model name against the server's served list
@@ -709,7 +728,7 @@ async fn model_review(
     // 手抄型号启发会再造漂移面，待底座暴露后补齐。
     if preset == ModelPreset::Anthropic {
         let completion = crate::core::model_endpoint::post_anthropic_messages(
-            &client,
+            client,
             &base_url,
             &bridge.api_key(),
             &model_name,
@@ -780,10 +799,10 @@ async fn model_review(
             .await?;
     let value: Value = crate::core::endpoint_discovery::read_json_body_bounded(
         &mut resp,
-        crate::core::model_endpoint::PROBE_JSON_BODY_CAP_BYTES,
+        crate::core::model_endpoint::BOUNDED_JSON_BODY_CAP_BYTES,
     )
     .await
-    .map_err(|_| anyhow::anyhow!("parse chat/completions json (bounded)"))?;
+    .map_err(review_body_read_error)?;
     let choice = value
         .get("choices")
         .and_then(Value::as_array)
@@ -4881,5 +4900,203 @@ mod tests {
         assert_eq!(ARTIFACT_CHAR_LIMIT, 100_000);
         assert_eq!(FACT_PROJECTION_KEEP, 12);
         assert_eq!(FACT_PROJECTION_CHARS, 500);
+    }
+
+    fn review_test_bridge(base_url: &str) -> Pinvou3Bridge {
+        use crate::platform::prefs::SavedModel;
+        Pinvou3Bridge::test_fixture(Some(SavedModel {
+            id: "review-test".to_string(),
+            name: "review-test".to_string(),
+            alias: None,
+            preset: ModelPreset::OpenaiCompatible,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            model: "test-model".to_string(),
+            base_url: base_url.to_string(),
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            auth_mode: None,
+            image_capability_override: Default::default(),
+            vision_model_id: None,
+            api_key: "test-key".to_string(),
+            credential_ref: None,
+            credential_state: Default::default(),
+            has_secret: false,
+            credential_action: None,
+            first_run_synthesized: false,
+        }))
+    }
+
+    fn clear_review_env() {
+        for name in [
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+            "CODEWHALE_MAX_OUTPUT_TOKENS",
+            "DEEPSEEK_MAX_OUTPUT_TOKENS",
+            "PINVOU3_MAX_OUTPUT_TOKENS",
+        ] {
+            // SAFETY: caller holds crate::platform::paths::tests::ENV_LOCK.
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn model_review_reads_bounded_body_success() {
+        use crate::core::model_endpoint::models_mock;
+
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+            "CODEWHALE_MAX_OUTPUT_TOKENS",
+            "DEEPSEEK_MAX_OUTPUT_TOKENS",
+            "PINVOU3_MAX_OUTPUT_TOKENS",
+        ]);
+        clear_review_env();
+        let content = r#"{"personas":[],"trace":"ok"}"#;
+        let response = json!({
+            "choices": [{"message": {"content": content}}]
+        })
+        .to_string();
+        let mock = models_mock::spawn(&[("/chat/completions", 200, response)]);
+        let bridge = review_test_bridge(&mock.base_url);
+        let review = model_review(&bridge, "prompt", "user")
+            .await
+            .expect("bounded review response parses");
+        assert_eq!(review.trace, "ok");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn model_review_accepts_exact_cap_body() {
+        use crate::core::model_endpoint::{BOUNDED_JSON_BODY_CAP_BYTES, models_mock};
+
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+            "CODEWHALE_MAX_OUTPUT_TOKENS",
+            "DEEPSEEK_MAX_OUTPUT_TOKENS",
+            "PINVOU3_MAX_OUTPUT_TOKENS",
+        ]);
+        clear_review_env();
+        let content = r#"{"personas":[],"trace":"ok"}"#;
+        let response = json!({
+            "choices": [{"message": {"content": content}}]
+        })
+        .to_string();
+        let response = format!(
+            "{response}{}",
+            " ".repeat(BOUNDED_JSON_BODY_CAP_BYTES - response.len())
+        );
+        assert_eq!(response.len(), BOUNDED_JSON_BODY_CAP_BYTES);
+        let mock = models_mock::spawn(&[("/chat/completions", 200, response)]);
+        let bridge = review_test_bridge(&mock.base_url);
+        let review = model_review(&bridge, "prompt", "user")
+            .await
+            .expect("a review body of exactly cap bytes must be accepted");
+        assert_eq!(review.trace, "ok");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn model_review_rejects_oversized_and_interrupted_bodies() {
+        use crate::core::model_endpoint::{BOUNDED_JSON_BODY_CAP_BYTES, models_mock};
+
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+            "CODEWHALE_MAX_OUTPUT_TOKENS",
+            "DEEPSEEK_MAX_OUTPUT_TOKENS",
+            "PINVOU3_MAX_OUTPUT_TOKENS",
+        ]);
+        clear_review_env();
+
+        let oversized = BOUNDED_JSON_BODY_CAP_BYTES + 1;
+        let mock = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
+        let bridge = review_test_bridge(&mock.base_url);
+        let err = model_review(&bridge, "prompt", "user")
+            .await
+            .expect_err("over-cap Content-Length must be rejected");
+        assert_eq!(
+            err.to_string(),
+            "parse chat/completions json: response too large or invalid JSON"
+        );
+
+        let mock = models_mock::spawn_truncated("/chat/completions", 200, "{\"choices\":", 512);
+        let bridge = review_test_bridge(&mock.base_url);
+        let err = model_review(&bridge, "prompt", "user")
+            .await
+            .expect_err("mid-stream disconnect must error");
+        assert_eq!(
+            err.to_string(),
+            "parse chat/completions json: response stream interrupted"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn model_review_reports_mid_stream_timeout() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+            "CODEWHALE_MAX_OUTPUT_TOKENS",
+            "DEEPSEEK_MAX_OUTPUT_TOKENS",
+            "PINVOU3_MAX_OUTPUT_TOKENS",
+        ]);
+        clear_review_env();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let head = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 512\r\nconnection: close\r\n\r\n{\"choices\":";
+                let _ = stream.write_all(head).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        let client = Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let bridge = review_test_bridge(&format!("http://{addr}"));
+        let err = model_review_with_client(&bridge, &client, "prompt", "user")
+            .await
+            .expect_err("mid-stream timeout must error");
+        assert_eq!(
+            err.to_string(),
+            "parse chat/completions json: response timed out"
+        );
+    }
+
+    #[test]
+    fn review_body_read_error_preserves_failure_kind() {
+        use crate::core::endpoint_discovery::BodyReadFail;
+
+        assert_eq!(
+            review_body_read_error(BodyReadFail::MidStreamTimeout).to_string(),
+            "parse chat/completions json: response timed out"
+        );
+        assert_eq!(
+            review_body_read_error(BodyReadFail::MidStream).to_string(),
+            "parse chat/completions json: response stream interrupted"
+        );
+        assert_eq!(
+            review_body_read_error(BodyReadFail::Unusable).to_string(),
+            "parse chat/completions json: response too large or invalid JSON"
+        );
     }
 }

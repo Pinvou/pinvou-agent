@@ -772,15 +772,22 @@ async fn call_voice_postprocess_model(
         .send()
         .await
         .context("post voice postprocess chat/completions")?;
-    let resp = crate::core::model_endpoint::error_for_status_with_body(
+    let mut resp = crate::core::model_endpoint::error_for_status_with_body(
         resp,
         "voice postprocess chat/completions status",
     )
     .await?;
-    let value: Value = resp
-        .json()
-        .await
-        .context("parse voice postprocess response json")?;
+    let value: Value = crate::core::endpoint_discovery::read_json_body_bounded(
+        &mut resp,
+        crate::core::model_endpoint::BOUNDED_JSON_BODY_CAP_BYTES,
+    )
+    .await
+    .map_err(|fail| {
+        anyhow!(
+            "parse voice postprocess response json: {}",
+            fail.json_detail()
+        )
+    })?;
     let content = voice_chat_message_text(&value);
     let truncated = value
         .get("choices")
@@ -1437,5 +1444,123 @@ mod voice_postprocess_tests {
         // The disclosed VALUE is pinned too (the docs and the register row say
         // 16000): a silent revert to the pre-audit 4000 must turn this red.
         assert_eq!(VOICE_POSTPROCESS_MAX_INPUT_CHARS, 16000);
+    }
+
+    fn voice_test_bridge(
+        base_url: &str,
+    ) -> crate::features::assistant::platform::bridge::Pinvou3Bridge {
+        use crate::features::assistant::platform::bridge::Pinvou3Bridge;
+        use crate::platform::prefs::{ImageCapabilityOverride, ModelPreset, SavedModel};
+        Pinvou3Bridge::test_fixture(Some(SavedModel {
+            id: "voice-test".to_string(),
+            name: "voice-test".to_string(),
+            alias: None,
+            preset: ModelPreset::OpenaiCompatible,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            model: "test-model".to_string(),
+            base_url: base_url.to_string(),
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            auth_mode: None,
+            image_capability_override: ImageCapabilityOverride::default(),
+            vision_model_id: None,
+            api_key: "test-key".to_string(),
+            credential_ref: None,
+            credential_state: Default::default(),
+            has_secret: false,
+            credential_action: None,
+            first_run_synthesized: false,
+        }))
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn call_voice_postprocess_model_bounds_response_bodies() {
+        use crate::core::model_endpoint::{BOUNDED_JSON_BODY_CAP_BYTES, models_mock};
+
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ]);
+        for name in [
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ] {
+            // SAFETY: ENV_LOCK held by locked_env above; env writes are
+            // serialized against the other env-writing tests.
+            unsafe { std::env::remove_var(name) };
+        }
+
+        let ok = models_mock::spawn(&[(
+            "/chat/completions",
+            200,
+            r#"{"choices":[{"message":{"content":"done"}}]}"#.into(),
+        )]);
+        let bridge = voice_test_bridge(&ok.base_url);
+        let (text, truncated) = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("bounded voice response parses");
+        assert_eq!(text, "done");
+        assert!(!truncated);
+
+        let oversized = BOUNDED_JSON_BODY_CAP_BYTES + 1;
+        let over = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
+        let bridge = voice_test_bridge(&over.base_url);
+        let err = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("over-cap Content-Length must be rejected");
+        assert!(
+            err.to_string()
+                .contains("response too large or invalid JSON"),
+            "unexpected error: {err:#}"
+        );
+
+        let truncated_resp =
+            models_mock::spawn_truncated("/chat/completions", 200, "{\"choices\":", 512);
+        let bridge = voice_test_bridge(&truncated_resp.base_url);
+        let err = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("mid-stream disconnect must error");
+        assert!(
+            err.to_string().contains("response stream interrupted"),
+            "unexpected error: {err:#}"
+        );
     }
 }
