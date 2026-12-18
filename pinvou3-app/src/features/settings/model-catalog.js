@@ -540,6 +540,9 @@ const MODEL_CATALOG = {
       preset: 'kimi',
       providerKind: PROVIDER_KIND_OFFICIAL_API,
       vendor: 'kimi',
+      // Bare official authority classifies into this group too (the clients
+      // append /v1 before dialing, matching the exact direct-platform route).
+      endpointAliases: ['https://api.moonshot.cn'],
       // Re-checked 2026-11-03 (platform.kimi.com/docs/models; the
       // platform.moonshot.cn docs domain now 301s to platform.kimi.com — the
       // api.moonshot.cn API host is unchanged): kimi-k3.1-pro (2026-10-23) is
@@ -581,6 +584,9 @@ const MODEL_CATALOG = {
       providerKind: PROVIDER_KIND_OFFICIAL_API,
       vendor: 'kimi',
       baseUrl: 'https://api.moonshot.ai/v1',
+      // Bare official authority classifies into this group too (the clients
+      // append /v1 before dialing, matching the exact direct-platform route).
+      endpointAliases: ['https://api.moonshot.ai'],
       // Mirror of the China group (separate account/key system); the
       // platform.kimi.ai docs list the same lineup (re-checked 2026-11-03).
       // The highspeed K3.1 variant carries identical constraints to
@@ -1807,14 +1813,35 @@ const MODEL_CATALOG = {
 };
 
 const CLOUD_MODEL_PROVIDERS = MODEL_CATALOG.cloud;
+// Rust `str::trim()` follows Unicode White_Space but does NOT strip U+FEFF
+// (JavaScript `String.trim()` does), so route matching trims exactly the Rust
+// set to keep parity on BOM-prefixed input.
+const RUST_WHITESPACE_TRIM_RE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+function trimRustWhitespace(value) {
+  return String(value || '').replace(RUST_WHITESPACE_TRIM_RE, '');
+}
+// ASCII-only folding, matching Rust `eq_ignore_ascii_case`/`to_ascii_lowercase`:
+// full Unicode `toLowerCase()` folds lookalikes such as the Kelvin sign (U+212A).
+function foldAsciiLower(value) {
+  return String(value || '').replace(/[A-Z]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 32));
+}
+// Linear trailing-slash strip (avoids `/\/+$/` backtracking and matches Rust
+// `trim_end_matches('/')`).
+function stripTrailingSlashes(value) {
+  const text = String(value || '');
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 0x2f) end -= 1;
+  return text.slice(0, end);
+}
 function normalizeEndpointUrl(value) {
-  const raw = String(value || '').trim();
+  const raw = trimRustWhitespace(value);
   if (!raw) return '';
-  return raw.replace(/\/+$/, ''); // eslint-disable-line sonarjs/super-linear-regex -- trailing-slash normalization; input is a user-entered URL of bounded length
+  return stripTrailingSlashes(raw);
 }
 function normalizeOpenAiBaseUrl(value) {
   const trimmed = normalizeEndpointUrl(value);
-  return trimmed.replace(/\/chat\/completions$/i, '');
+  const suffix = '/chat/completions';
+  return foldAsciiLower(trimmed).endsWith(suffix) ? trimmed.slice(0, -suffix.length) : trimmed;
 }
 function providerBaseUrl(provider) {
   if (!provider) return '';
@@ -1842,9 +1869,9 @@ function findCloudProviderForModel(model) {
     const urls = [providerBaseUrl(provider), ...(provider.endpointAliases || [])]
       .map(url => {
         const normalized = provider.endpointMode === 'full_chat_completions' ? normalizeEndpointUrl(url) : normalizeOpenAiBaseUrl(url);
-        return normalized.toLowerCase();
+        return foldAsciiLower(normalized);
       });
-    const compareBase = (provider.endpointMode === 'full_chat_completions' ? normalizeEndpointUrl(base) : normalizeOpenAiBaseUrl(base)).toLowerCase();
+    const compareBase = foldAsciiLower(provider.endpointMode === 'full_chat_completions' ? normalizeEndpointUrl(base) : normalizeOpenAiBaseUrl(base));
     // Custom-kind groups are explicit opt-ins: a saved record only matches the
     // custom group whose preset it actually carries. URL-only matching would
     // re-route a record to a sibling custom group that happens to share the
@@ -2201,29 +2228,27 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 // deepseek-ai/awesome-deepseek-agent#311, checked 2026-09-11) and has been
 // removed.
 function isOfficialDeepseekBaseUrl(baseUrl) {
-  const normalized = String(baseUrl || '')
-    .trim()
-    .replace(/\/+$/, '') // eslint-disable-line sonarjs/super-linear-regex -- trailing-slash normalization; input is a user-entered URL of bounded length
-    .replace(/(?:\/beta)+$/, '')
-    .replace(/(?:\/v1)+$/, '')
-    .toLowerCase();
+  const normalized = foldAsciiLower(
+    stripTrailingSlashes(trimRustWhitespace(baseUrl))
+      .replace(/(?:\/beta)+$/, '')
+      .replace(/(?:\/v1)+$/, ''),
+  );
   return normalized === 'https://api.deepseek.com';
 }
 
 // The base only routes tiered effort for moonshot/zai/minimax/xai via the
 // CodeWhale config routes (is_exact_direct_moonshot_k3_route / is_exact_kimi_code_k3_route /
 // is_exact_zai_tiered_effort_route / is_exact_minimax_m3_route / is_exact_xai_grok_4_6_route).
-// replicates the base `is_exact_https_route` comparison semantics: scheme and
-// host are ASCII case-insensitive while the path is case-
-// sensitive, and only one trailing slash is tolerated — no extra slash
-// stripping and no whole-string lowercasing (paths differing only by case are
-// adjacent routes, not official endpoints). For compatible gateways
-// misconfigured with the same model the base fails closed (no injection), and
-// the frontend narrows its tier exposure accordingly.
+// Mirrors the base `is_exact_https_route` comparison semantics: scheme and
+// authority fold ASCII case only, the path stays case-sensitive, and ALL
+// trailing slashes are insignificant (the transport trims them before dialing;
+// repeated slashes included). No whole-string case folding: paths differing
+// only by case are adjacent routes, not official endpoints. For compatible
+// gateways misconfigured with the same model the base fails closed (no
+// injection), and the frontend narrows its tier exposure accordingly.
 function isExactHttpsRoute(baseUrl, expectedAuthority, expectedPath) {
-  const trimmed = String(baseUrl || '').trim();
-  // 对齐底座 trim_end_matches('/')：所有尾斜杠都无意义，path 仍大小写敏感。
-  const normalized = trimmed.replace(/\/+$/, ''); // eslint-disable-line sonarjs/super-linear-regex -- trailing-slash normalization; bounded user input
+  const trimmed = trimRustWhitespace(baseUrl);
+  const normalized = stripTrailingSlashes(trimmed);
   const schemeSep = normalized.indexOf('://');
   if (schemeSep === -1) return false;
   const scheme = normalized.slice(0, schemeSep);
@@ -2232,20 +2257,20 @@ function isExactHttpsRoute(baseUrl, expectedAuthority, expectedPath) {
   if (slash === -1) return false;
   const authority = authorityAndPath.slice(0, slash);
   const path = authorityAndPath.slice(slash + 1);
-  return scheme.toLowerCase() === 'https'
-    && authority.toLowerCase() === expectedAuthority.toLowerCase()
+  return foldAsciiLower(scheme) === 'https'
+    && foldAsciiLower(authority) === foldAsciiLower(expectedAuthority)
     && path === expectedPath;
 }
 // 底座 is_bare_https_authority：无路径的官方裸 authority，尾斜杠全部忽略
 // （客户端会补 /v1）；带端口/其他路径/HTTP 不算。
 function isBareHttpsAuthority(baseUrl, expectedAuthority) {
-  const normalized = String(baseUrl || '').trim().replace(/\/+$/, ''); // eslint-disable-line sonarjs/super-linear-regex -- trailing-slash normalization; bounded user input
+  const normalized = stripTrailingSlashes(trimRustWhitespace(baseUrl));
   const schemeSep = normalized.indexOf('://');
   if (schemeSep === -1) return false;
   const scheme = normalized.slice(0, schemeSep);
   const authority = normalized.slice(schemeSep + 3);
-  return scheme.toLowerCase() === 'https'
-    && authority.toLowerCase() === expectedAuthority.toLowerCase();
+  return foldAsciiLower(scheme) === 'https'
+    && foldAsciiLower(authority) === foldAsciiLower(expectedAuthority);
 }
 // Moonshot direct platform endpoint: the base provider.rs
 // is_exact_moonshot_platform_route accepts both the international
@@ -2277,6 +2302,8 @@ function isExactZaiChatBaseUrl(baseUrl) {
     || isExactHttpsRoute(baseUrl, 'open.bigmodel.cn', 'api/paas/v4');
 }
 // MiniMax first-party OpenAI Chat 端点（国际 api.minimax.io / 国内 api.minimaxi.com）。
+// Known sibling gap (follow-up): the foundation route also accepts bare official
+// MiniMax authorities; this mirror and the Rust direct shaping still pin /v1.
 function isExactMinimaxChatBaseUrl(baseUrl) {
   return isExactHttpsRoute(baseUrl, 'api.minimax.io', 'v1')
     || isExactHttpsRoute(baseUrl, 'api.minimaxi.com', 'v1');

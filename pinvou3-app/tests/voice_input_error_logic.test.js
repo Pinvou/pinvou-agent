@@ -629,6 +629,11 @@ assert.doesNotMatch(
   /fn voice_reasoning_dialect_from_base_url|fn voice_kimi_supports_disabled_thinking/,
   "voice must not keep its own copy of the shared reasoning dialect sniffing",
 );
+assert.match(
+  rustVoiceSource,
+  /chat_completions_url\(&base_url\)/,
+  "voice postprocess must build its chat/completions URL through the shared helper (bare Moonshot authority /v1 parity)",
+);
 assert.doesNotMatch(
   voiceControlsSource,
   /voiceEdit(?:PreviewTitle|Apply|ApplyAndSend|Cancel|Original|Result)[^;\n]*\|\| '[^']+'/,

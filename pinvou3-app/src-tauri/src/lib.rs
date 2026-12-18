@@ -45,9 +45,9 @@ pub mod automation_foundation {
 /// the GUI keeps calling `crate::core::model_endpoint` directly.
 pub mod model_probe {
     pub use crate::core::model_endpoint::{
-        error_chain_looks_like_tls, is_anthropic_api_url, is_opencode_gateway_base_url,
-        model_probe_http_code, model_probe_transport_code, models_probe_url,
-        opencode_session_id_for, strip_v1_suffix,
+        chat_completions_url, error_chain_looks_like_tls, is_anthropic_api_url,
+        is_opencode_gateway_base_url, model_probe_http_code, model_probe_transport_code,
+        models_probe_url, opencode_session_id_for, strip_v1_suffix,
     };
 }
 

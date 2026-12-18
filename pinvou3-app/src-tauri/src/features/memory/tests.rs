@@ -2672,31 +2672,101 @@ fn memory_review_reasoning_controls_prefer_url_over_model_fallback() {
 
 #[test]
 fn memory_review_reasoning_controls_keep_kimi_gate_on_url_path() {
-    // After the Kimi gate was unified: when the URL hits the moonshot family,
-    // k2.5/k2.6 get the injection while k2.7 and thinking variants do not (k2.7 is an
-    // always-thinking model; stopping the injection is a fix, not a regression).
-    let mut k26 = json!({});
-    apply_memory_review_reasoning_controls(
-        &mut k26,
-        ModelPreset::OpenaiCompatible,
-        "openai_compatible",
-        "https://api.moonshot.cn/v1",
-        "kimi-k2.6-0908",
-    );
-    assert_eq!(k26["thinking"], json!({ "type": "disabled" }));
-
-    for model in ["kimi-k2.7", "kimi-k2.7-code", "kimi-k2.6-thinking"] {
+    // After the Kimi gate was unified: when the URL host hits the moonshot/kimi
+    // family, direct k2.5/k2.6 and the Kimi Code membership aliases get the
+    // injection while k2.7, thinking variants, and always-thinking K3/K3.1 do
+    // not (k2.7 is an always-thinking model; stopping the injection is a fix,
+    // not a regression).
+    for (base_url, model) in [
+        ("https://api.moonshot.cn/v1", "kimi-k2.6-0908"),
+        ("https://api.moonshot.ai", "kimi-k2.5"),
+        ("https://api.kimi.com/coding/v1", "kimi-for-coding"),
+        ("https://api.kimi.ai/coding/v1", "kimi-for-coding-highspeed"),
+        (
+            "https://api.kimi.ai/coding/v1/chat/completions",
+            "KIMI-FOR-CODING",
+        ),
+    ] {
         let mut body = json!({});
         apply_memory_review_reasoning_controls(
             &mut body,
             ModelPreset::OpenaiCompatible,
             "openai_compatible",
-            "https://api.moonshot.cn/v1",
+            base_url,
+            model,
+        );
+        assert_eq!(
+            body["thinking"],
+            json!({ "type": "disabled" }),
+            "{model} @ {base_url} 必须注入 thinking disable"
+        );
+    }
+
+    for (base_url, model) in [
+        ("https://api.moonshot.cn/v1", "kimi-k2.7"),
+        ("https://api.moonshot.cn/v1", "kimi-k2.7-code"),
+        ("https://api.moonshot.cn/v1", "kimi-k2.6-thinking"),
+        ("https://api.kimi.com/coding/v1", "kimi-for-coding-thinking"),
+        ("https://api.kimi.ai/coding/v1", "k3"),
+        ("https://api.kimi.ai/coding/v1", "k3.1-pro"),
+        // Structural host matching: lookalikes/userinfo/path fragments must
+        // not inherit official Kimi-family shaping.
+        (
+            "https://api.kimi.ai.evil.example/coding/v1",
+            "kimi-for-coding",
+        ),
+        (
+            "https://api.kimi.ai@evil.example/coding/v1",
+            "kimi-for-coding",
+        ),
+        (
+            "https://evil.example/api.kimi.ai/coding/v1",
+            "kimi-for-coding",
+        ),
+        ("https://api.moonshot.ai.evil.example/v1", "kimi-k2.6"),
+    ] {
+        let mut body = json!({});
+        apply_memory_review_reasoning_controls(
+            &mut body,
+            ModelPreset::OpenaiCompatible,
+            "openai_compatible",
+            base_url,
             model,
         );
         assert!(
             body.get("thinking").is_none(),
-            "{model} 不应注入 thinking disable"
+            "{model} @ {base_url} 不应注入 thinking disable"
+        );
+    }
+
+    // ModelPreset::Kimi uses the shared model gate directly (no URL sniff).
+    for model in ["kimi-for-coding", "kimi-for-coding-highspeed", "kimi-k2.6"] {
+        let mut body = json!({});
+        apply_memory_review_reasoning_controls(
+            &mut body,
+            ModelPreset::Kimi,
+            "kimi",
+            "https://relay.example/v1",
+            model,
+        );
+        assert_eq!(
+            body["thinking"],
+            json!({ "type": "disabled" }),
+            "Kimi preset {model} must disable thinking"
+        );
+    }
+    for model in ["k3", "k3.1-pro", "kimi-k2.7"] {
+        let mut body = json!({});
+        apply_memory_review_reasoning_controls(
+            &mut body,
+            ModelPreset::Kimi,
+            "kimi",
+            "https://relay.example/v1",
+            model,
+        );
+        assert!(
+            body.get("thinking").is_none(),
+            "Kimi preset {model} must stay always-thinking"
         );
     }
 }

@@ -1646,6 +1646,28 @@ pub(crate) fn apply_anthropic_auth_headers(
     }
 }
 
+/// OpenAI 兼容 Chat Completions 请求地址。
+///
+/// 裸官方 Moonshot authority（`https://api.moonshot.ai|cn`，无路径，尾斜杠
+/// 忽略）被底座 `is_exact_moonshot_platform_route` 归类为精确第一方路由，
+/// 引擎 transport 会先补 `/v1` 再拼 `chat/completions`；宿主一次性调用同样
+/// 补 `/v1`，否则裸 authority 的 `{base}/chat/completions` 会 404。已带
+/// `/v1`、其他路径、非 Moonshot 路由保持原样拼接。
+pub fn chat_completions_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let bare_moonshot =
+        codewhale_config::provider::is_exact_moonshot_platform_route(
+            codewhale_config::ProviderKind::Moonshot,
+            base_url,
+        ) && !codewhale_config::provider::is_exact_https_route(base_url, "api.moonshot.ai", "v1")
+            && !codewhale_config::provider::is_exact_https_route(base_url, "api.moonshot.cn", "v1");
+    if bare_moonshot {
+        format!("{trimmed}/v1/chat/completions")
+    } else {
+        format!("{trimmed}/chat/completions")
+    }
+}
+
 /// Messages 协议请求地址：upstream 带 `/v1` 后缀直接拼 `/messages`，否则补
 /// `/v1/messages`（官方 preset 上游为 `https://api.anthropic.com`，Messages
 /// 端点在 `/v1/messages`；模型列表探测的 `models_probe_url` 不补 `/v1`，
@@ -2991,6 +3013,54 @@ pub(crate) mod tests {
             models_probe_url("https://api.anthropic.com"),
             "https://api.anthropic.com/models"
         );
+    }
+
+    /// Chat Completions 地址：裸官方 Moonshot authority 按底座精确路由语义
+    /// 补 `/v1`（引擎 transport 同款），其余 base URL 原样拼接。
+    #[test]
+    fn chat_completions_url_normalizes_bare_moonshot_authority() {
+        for bare in [
+            "https://api.moonshot.ai",
+            "https://api.moonshot.ai/",
+            "https://api.moonshot.ai//",
+            "https://api.moonshot.cn",
+            "HTTPS://API.MOONSHOT.AI/",
+            "  https://api.moonshot.cn//  ",
+        ] {
+            assert_eq!(
+                chat_completions_url(bare),
+                format!("{}/v1/chat/completions", bare.trim().trim_end_matches('/')),
+                "{bare:?} must dial the official /v1 chat endpoint"
+            );
+        }
+        for (base, expected) in [
+            (
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn/v1/",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.kimi.com/coding/v1",
+                "https://api.kimi.com/coding/v1/chat/completions",
+            ),
+            (
+                "https://api.kimi.ai/coding/v1/",
+                "https://api.kimi.ai/coding/v1/chat/completions",
+            ),
+            (
+                "https://api.openai.com/v1",
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                "https://gateway.example/custom",
+                "https://gateway.example/custom/chat/completions",
+            ),
+        ] {
+            assert_eq!(chat_completions_url(base), expected, "{base}");
+        }
     }
 
     /// Messages 地址：`/v1` 结尾直接拼 `/messages`；裸上游补 `/v1/messages`。
