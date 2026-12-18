@@ -2931,7 +2931,7 @@ async function webFollowupQueuedUntilScheduledInitialTurnTerminal() {
       "web_access_chat", "web_access_load_session_chunk",
       "web_access_cancel_session_download", "web_access_list_sessions",
       "web_access_list_archived_sessions",
-      "web_access_create_session_and_chat", "web_access_create_session",
+      "web_access_create_session",
       "web_access_status",
     ],
   });

@@ -399,7 +399,7 @@ pub fn generation() -> u64 {
 /// "allow for this session" must survive across turns (TUI semantics: cleared only on session/workspace switch), otherwise the button is really "allow for this turn". The cleanup point for session-level memory is
 /// [`clear_session`] (session deletion).
 ///
-/// Production terminal paths should use [`clear_pending_returning_child_ids`] instead: detached-worker approvals
+/// Production terminal paths should use [`clear_pending_for_terminal`] instead: detached-worker approvals
 /// must not be silently dropped here (dropping = stranding the worker); this function remains for
 /// tests and future non-terminal cleanup points.
 pub fn clear_pending(session_id: &str) {
@@ -409,29 +409,23 @@ pub fn clear_pending(session_id: &str) {
     });
 }
 
-/// Split variant of the terminal sweep: removes all of the session's pending cards and returns the approval_ids
-/// of the **detached worker approvals** among them. Base subagent approval ids look like
-/// `agent:<agent_id>:approval:<boot_id>:<n>` (minted via
-/// `SubAgentManager::register_child_approval`) and are the key to the subagent oneshot: silently
-/// dropping them permanently strands a worker still waiting in `WaitingForUser` (detached workers deliberately
-/// outlive the parent turn). The caller must route each returned id through an engine deny
-/// (`route_child_approval_decision` routes to the subagent), turning "the parent turn has ended" into a
-/// deterministic denial visible to the worker; if the engine has already been reaped, the oneshot settles as
-/// `Unavailable` when the receiver drops — also a deterministic terminal state. The parent session's own
-/// approval ids (engine per-turn approvals die with the turn) can simply be dropped.
-pub fn clear_pending_returning_child_ids(session_id: &str) -> Vec<String> {
+/// Terminal sweep returning every removed pending approval. Base subagent
+/// approval ids look like `agent:<agent_id>:approval:<boot_id>:<n>` (minted
+/// via `SubAgentManager::register_child_approval`) and are the key to the
+/// subagent oneshot: silently dropping them permanently strands a worker still
+/// waiting in `WaitingForUser` (detached workers deliberately outlive the
+/// parent turn), so the caller routes those ids through an engine deny
+/// (`route_child_approval_decision` routes to the subagent), turning "the
+/// parent turn has ended" into a deterministic denial visible to the worker; if
+/// the engine has already been reaped, the oneshot settles as `Unavailable`
+/// when the receiver drops — also a deterministic terminal state. Returning
+/// the full removed set also lets the caller broadcast the resolved-shaped
+/// "unknown" disposition for every swept approval so approval cards / Web
+/// waiting notices converge instead of surviving until the next replay.
+pub fn clear_pending_for_terminal(session_id: &str) -> Vec<PendingApproval> {
     with_store(|store| {
         store.generation = store.generation.wrapping_add(1);
-        let entries = store.by_session.remove(session_id).unwrap_or_default();
-        entries
-            .into_iter()
-            .filter(|entry| {
-                deepseek_tui::tools::subagent::SubAgentManager::is_child_approval_id(
-                    &entry.approval_id,
-                )
-            })
-            .map(|entry| entry.approval_id)
-            .collect()
+        store.by_session.remove(session_id).unwrap_or_default()
     })
 }
 
@@ -1113,12 +1107,15 @@ mod tests {
         assert!(!session_denied(&session, "k-1"), "会话删除清拒绝");
     }
 
-    /// Terminal split sweep: detached-worker approval ids (with the base
-    /// `agent:<agent_id>:approval:<boot_id>:<n>` shape) are pulled out and returned to the caller for
-    /// deterministic denial, while the parent session's own approval ids are simply dropped; both entry kinds leave the registry.
-    /// Silently dropping a worker approval = permanently stranding a `WaitingForUser` worker.
+    /// Terminal sweep: every removed pending approval is returned so the
+    /// caller can distinguish detached-worker approval ids (with the base
+    /// `agent:<agent_id>:approval:<boot_id>:<n>` shape) for deterministic
+    /// denial from the parent session's own ids, which are broadcast as
+    /// resolved-shaped `unknown`; both entry kinds leave the registry.
+    /// Silently dropping a worker approval = permanently stranding a
+    /// `WaitingForUser` worker.
     #[test]
-    fn forkguard_approval_surface_terminal_split_returns_child_ids() {
+    fn forkguard_approval_surface_terminal_split_returns_entries() {
         let _registry = test_registry_lock();
         let session = isolate("approval-terminal-split-test");
         record(&session, sample("ap-parent-1", "k-1", "g-1"), None);
@@ -1126,47 +1123,62 @@ mod tests {
         child.intent_summary = None;
         record(&session, child, None);
 
-        let child_ids = clear_pending_returning_child_ids(&session);
+        let swept = clear_pending_for_terminal(&session);
+        let mut swept_ids: Vec<&str> = swept
+            .iter()
+            .map(|entry| entry.approval_id.as_str())
+            .collect();
+        swept_ids.sort_unstable();
         assert_eq!(
-            child_ids,
-            vec!["agent:ag-1:approval:boot-1:1".to_string()],
-            "只有子代理审批 id 被摘出供确定性拒绝"
+            swept_ids,
+            vec!["agent:ag-1:approval:boot-1:1", "ap-parent-1"],
+            "terminal sweep returns every removed approval for child denial / resolved convergence"
         );
         assert!(list(&session).is_empty(), "两类条目都离开登记");
         assert!(
-            clear_pending_returning_child_ids(&session).is_empty(),
+            clear_pending_for_terminal(&session).is_empty(),
             "重复清空返回空"
         );
 
         // Session-level grant/denial memory is unaffected by the terminal sweep (same semantics as clear_pending).
         remember_grant(&session, "g-1", None);
         remember_denial(&session, "k-1", None);
-        clear_pending_returning_child_ids(&session);
+        clear_pending_for_terminal(&session);
         assert!(session_granted(&session, "g-1"), "授予跨 turn 存活");
         assert!(session_denied(&session, "k-1"), "拒绝跨 turn 存活");
         clear_session(&session);
     }
 
-    /// Terminal wiring pin: `emit_chat_terminal` must sweep the registry with the split variant and route the
-    /// pulled-out subagent approvals to deterministic denial — falling back to a silent `clear_pending` would
-    /// permanently strand `WaitingForUser` detached workers (worker approvals outlive the parent
-    /// turn).
+    /// Terminal wiring pin: `emit_chat_terminal` must sweep the registry with
+    /// the entry-returning sweep and route detached-worker approval ids to
+    /// deterministic denial — falling back to a silent `clear_pending` would
+    /// permanently strand `WaitingForUser` detached workers (worker approvals
+    /// outlive the parent turn). It must also emit the resolved-shaped
+    /// `unknown` convergence event for every swept approval, so Web notices
+    /// and desktop cards settle at the terminal instead of surviving stale.
     #[test]
     fn forkguard_emit_chat_terminal_denies_child_approvals_after_terminal() {
         let _registry = test_registry_lock();
         let src = include_str!("engine.rs");
         let production = src.split("#[cfg(test)]").next().expect("non-empty source");
         let sweep = production
-            .find("clear_pending_returning_child_ids")
-            .expect("the terminal sweep must split out detached-worker approval ids");
+            .find("clear_pending_for_terminal")
+            .expect("the terminal sweep must return the removed approvals");
         let denial_body_start = production
             .find("fn deny_child_approvals_after_terminal(")
             .expect("the deterministic child denial function must exist");
         // The routing pin must bound the window to before the fn definition: an unbounded tail window would be
-        // fed by the definition's own name — after deleting the call arm at line 585 the pin still stayed green (round-15 review I1).
+        // fed by the definition's own name — after deleting the call arm the pin still stayed green.
+        let emission_window = &production[sweep..denial_body_start];
         assert!(
-            production[sweep..denial_body_start].contains("deny_child_approvals_after_terminal("),
+            emission_window.contains("deny_child_approvals_after_terminal("),
             "the split ids must be routed to the deterministic child denial"
+        );
+        assert!(
+            emission_window.contains("approval_resolved_payload(")
+                && emission_window.contains("\"unknown\"")
+                && emission_window.contains("app.emit(\"chat:approval_resolved\""),
+            "the terminal sweep must broadcast the resolved-shaped unknown disposition for swept approvals"
         );
         let denial_body_end = production[denial_body_start + 1..]
             .find("\nfn ")

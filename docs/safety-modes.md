@@ -230,8 +230,11 @@ TUI 的作用域语义且**按会话隔离**（跨会话不得互相放行/连�
 ### 4.3 登记簿生命周期
 
 - 全部驻内存：进程重启后 engine lazy spawn，缓存随进程消亡，无需持久化。
-  turn 终态 `clear_pending_returning_child_ids` 兜底清空该会话的**挂起卡**（取消/中断时可能没有
-  逐条决策）；授予/拒绝是**会话级记忆，跨 turn 存活**（「本会话允许」的语义，
+  turn 终态 `clear_pending_for_terminal` 兜底清空该会话的**挂起卡**（取消/中断时可能没有
+  逐条决策），并对每个被扫清的审批广播 resolved 形状的 `chat:approval_resolved`
+  （decision = `unknown`）——桌面前端把未决卡收敛为 unknown 再由同 turn 终态清扫落
+  cancelled，Web 端清除等待通告并落 tombstone；子代理审批 id 仍被摘出走确定性拒绝。
+  授予/拒绝是**会话级记忆，跨 turn 存活**（「本会话允许」的语义，
   与 TUI 一致：TUI 只在换会话/换工作区时清），随会话删除在会话清理处理器经
   `clear_session` 摘除。前端 turn 终态同步把未决策的审批卡就地落为终态
   （cancelled），不再可点。
@@ -314,7 +317,15 @@ execpolicy 硬拒规则集按会话 mode 组装（`features/assistant/safety_den
   的执行模式**（`get_mode_state` 投影 `post_accept_mode`，claim 恢复行的
   镜像）：将回退 Auto 的接受显式拒绝且不开 turn（评审 zhuowp 5780927743
   第三条；从 Auto 进入的 Plan 卡 mode === "plan" 门检放行却以 Auto 执行，
-  而审批卡在 Web 面无决策面）。
+  而审批卡在 Web 面无决策面）。该可执行姿态门同时落在 **Rust Web RPC 服务端**
+  （`validate_web_rpc_scope`）：`web_access_chat`/`edit_last_turn` 仅允许当前档
+  Plan/Yolo，`accept_plan` 仅允许 `post_accept_mode` 为 Plan/Yolo（缺失/未知值
+  一律拒绝，按桌面可变状态的瞬时类返回、重试取新鲜裁决），`web_access_chat`
+  命令体另做一次同规则防御性校验；Web 桥面同样对缺失/未知 mode 与
+  `post_accept_mode` fail-closed 为可重试的 posture-unknown 拒绝而非先受理再落
+  Auto。遗留的原子 `web_access_create_session_and_chat`（创建未绑定默认 Auto
+  会话并立即起轮，绕过姿态门）已从 Web access-policy 退休并在命令体显式拒绝；
+  首轮必须经 `web_access_create_session` 物化后走受门的 `web_access_chat`。
 - **`SerializableMode::Auto` 向后兼容（降级数据保全，评审 P2）**：旧侧车里
   的 `"plan"/"yolo"` 照常反序列化；**共享表永不写 `"auto"` 字面量**——与
   settings.json 车道的 `*_auto` 伴随旗同一纪律：显式 Auto 选择折叠为
@@ -483,7 +494,15 @@ narrowing:` / `Authority transition:`）如实上报——它们既不触发 `(h
   一条三语系统通告（unsupported-capability 信号），`chat:guardrail_denied`
   照稳定键映射三语文案，`chat:mode_changed` 走权威收敛点让芯片跟随；一个
   等待审批的 turn 在 Web 端表现为「看得见原因的等待」（桌面决策或 Web 用户
-  停止生成），不是无反馈转圈。完整 Web 审批工作流仍是后续项。
+  停止生成），不是无反馈转圈。**收敛与终态清扫**：`chat:approval_resolved`
+  （allow/allow_for_session/deny/unknown）清除匹配的等待通告并记录按会话隔离的
+  tombstone（在会话工作集之外记录，LRU 回收缓冲不会丢抑制；与桌面共用一个有界
+  tracker：512 硬上界同时约束 tombstone 与在途 pin 集合，在途重放快照窗口内落下的
+  tombstone 优先于未钉条目保留，关窗释放 pin 并 trim，会话删除按 sid 清扫），
+  晚到的 `get_pending_approvals` 快照与 live `chat:approval_required` 重放都按
+  tombstone 过滤；后端 turn 终态清扫与 `chat:done` 前端终态清扫也会移除残留等待
+  通告并 tombstone 其 id，避免已结束 turn 的等待通告复活或悬挂。完整 Web 审批
+  工作流仍是后续项。
 - **审批面跨进程重启不保真**：挂起卡与授予/拒绝缓存是进程内存；重启后 turn
   重新请批（engine 侧审批 id 本就随进程消亡）。这是有意取舍，不是持久化缺陷。
 - **Web 端一次性 Yolo 确认只覆盖显式芯片切换**（round-16 评审补登记；

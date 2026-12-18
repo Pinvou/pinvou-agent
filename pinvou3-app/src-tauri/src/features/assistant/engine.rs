@@ -577,12 +577,32 @@ pub(crate) fn emit_chat_terminal(
     // drop = permanently stranding the worker — deny each of them deterministically (see the split variant docs).
     // Grants/denials are session-level memory that **survives across turns** ("allow for this session" semantics;
     // the TUI also clears only on session/workspace switch) — they are removed at session deletion via clear_session in the lib.rs session-cleanup handler.
-    let child_approval_ids =
-        crate::features::assistant::pending_approvals::clear_pending_returning_child_ids(
-            session_id,
-        );
+    let swept_approvals =
+        crate::features::assistant::pending_approvals::clear_pending_for_terminal(session_id);
+    let child_approval_ids: Vec<String> = swept_approvals
+        .iter()
+        .filter(|entry| {
+            deepseek_tui::tools::subagent::SubAgentManager::is_child_approval_id(&entry.approval_id)
+        })
+        .map(|entry| entry.approval_id.clone())
+        .collect();
     if !child_approval_ids.is_empty() {
         deny_child_approvals_after_terminal(app, session_id, child_approval_ids);
+    }
+    // Terminal convergence for the approvals the sweep dropped without an
+    // explicit decision: broadcast the same resolved-shaped "unknown"
+    // disposition decide_approval uses on aborted decisions so mounted
+    // approval cards and Web waiting notices settle now (the Web bridge
+    // removes its notice + tombstones the id; the desktop terminal sweep
+    // below still maps any still-undecided card to cancelled).
+    for entry in &swept_approvals {
+        let payload = crate::features::assistant::pending_approvals::approval_resolved_payload(
+            session_id,
+            &entry.approval_id,
+            "unknown",
+        );
+        let _ = app.emit("chat:approval_resolved", payload.clone());
+        crate::platform::app_events::forward_app_event(app, "chat:approval_resolved", payload);
     }
     let payload = json!({
         "session_id": session_id,
@@ -700,7 +720,7 @@ fn transcript_committed_payload(
 }
 
 /// Deterministic denial of detached-worker approvals at the parent turn's terminal state (id source: see
-/// `clear_pending_returning_child_ids`). Engine live → the deny routes through the base
+/// `clear_pending_for_terminal`). Engine live → the deny routes through the base
 /// `route_child_approval_decision` to the subagent oneshot; the worker receives the denial and
 /// finishes up on its own. Engine already reaped (handle_for has no live entry) → the oneshot settles as
 /// `Unavailable` when the receiver drops, likewise without stranding. Detached task: the terminal emission must not be blocked by engine I/O

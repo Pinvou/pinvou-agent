@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 const webBridgeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'platform', 'web');
 const read = relativePath => fs.readFileSync(path.join(webBridgeRoot, relativePath), 'utf8');
 const readSharedHelpers = () => fs.readFileSync(path.join(webBridgeRoot, '..', '..', 'shared', 'bridge-shared-helpers.js'), 'utf8');
+const readSharedMessages = () => fs.readFileSync(path.join(webBridgeRoot, '..', '..', 'shared', 'bridge-messages.js'), 'utf8');
 
 function bootWebBridge() {
   const storage = new Map();
@@ -74,6 +75,7 @@ function bootWebBridge() {
     TextDecoder,
   });
   vm.runInContext(readSharedHelpers(), context, { filename: 'shared/bridge-shared-helpers.js' });
+  vm.runInContext(readSharedMessages(), context, { filename: 'shared/bridge-messages.js' });
   vm.runInContext(read('bridge.js'), context, { filename: 'platform/web/bridge.js' });
   const flat = windowObject.TauriBridge;
   assert.equal(typeof flat.getState, 'function', 'Web transport must expose its private flat state');
@@ -201,6 +203,50 @@ test('web: 拒绝通告按 sid 去重（同一会话重复接受不刷屏）', a
   await assert.rejects(rt.interaction.acceptPlan('item-1', '# Plan', undefined, 'ticket-1'), () => true);
   await assert.rejects(rt.interaction.acceptPlan('item-2', '# Plan', undefined, 'ticket-1'), () => true);
   assert.equal(blockedNoticeCount(rt.view()), 1, '同一会话的重复拒绝只落一条通告');
+});
+
+
+test('web: 发送/编辑重发路径同样拒绝缺失/未知 mode 与 Auto（服务端门前的客户端门）', async () => {
+  for (const state of [
+    { mode: 'auto', post_accept_mode: 'plan', multi_agent: false },
+    { mode: 'weird', post_accept_mode: 'plan', multi_agent: false },
+    { post_accept_mode: 'plan', multi_agent: false },
+  ]) {
+    const rt = bootWebBridge();
+    await primeSessionA(rt);
+    rt.setHandler('get_mode_state', () => Promise.resolve(state));
+    let chatInvoked = false;
+    rt.setHandler('web_access_chat', () => { chatInvoked = true; return Promise.resolve({}); });
+    await assert.rejects(
+      rt.chat.sendMessage('hello', null),
+      error => /Auto|审批档位|approval posture|承認モード/.test(String(error && error.message)),
+      `send with posture ${JSON.stringify(state)} must refuse before dispatch`
+    );
+    assert.equal(chatInvoked, false, 'refused send must not reach web_access_chat');
+  }
+});
+
+test('web: editLastTurn 拒绝 Auto 且可执行 yolo 放行', async () => {
+  {
+    const rt = bootWebBridge();
+    await primeSessionA(rt);
+    rt.setHandler('get_mode_state', () => Promise.resolve({ mode: 'auto', post_accept_mode: 'auto', multi_agent: false }));
+    let editInvoked = false;
+    rt.setHandler('edit_last_turn', () => { editInvoked = true; return Promise.resolve({}); });
+    await assert.rejects(rt.interaction.editLastTurn('edited text'), error => /Auto/.test(String(error && error.message)),
+      'editLastTurn in Auto must be refused by the shared posture gate');
+    assert.equal(editInvoked, false, 'Auto refusal must not invoke edit_last_turn');
+    assert.equal(blockedNoticeCount(rt.view()), 1, 'Auto edit refusal must land the blocked notice');
+  }
+  {
+    const rt = bootWebBridge();
+    await primeSessionA(rt);
+    rt.setHandler('get_mode_state', () => Promise.resolve({ mode: 'yolo', post_accept_mode: 'yolo', multi_agent: false }));
+    let editInvoked = 0;
+    rt.setHandler('edit_last_turn', () => { editInvoked += 1; return Promise.resolve({}); });
+    await rt.interaction.editLastTurn('edited text');
+    assert.equal(editInvoked, 1, 'yolo editLastTurn must pass the gate and invoke edit_last_turn');
+  }
 });
 
 function postureNoticeCount(view) {

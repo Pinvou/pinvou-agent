@@ -2946,10 +2946,13 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
     if (modeState.mode === "auto") {
       webAutoNoticeAndThrow(sid);
     }
-    // Whitelist executable postures: only Plan and Yolo can run web turns
-    // without approval cards (Auto is rejected above; any missing/unknown
-    // posture value is fail-closed as posture-unknown instead of slipping
-    // through to accept and then landing in Auto server-side).
+    // Whitelist executable postures: only Plan and Yolo may run web turns
+    // (Auto is rejected above; any missing/unknown posture value is
+    // fail-closed as posture-unknown instead of slipping through to accept
+    // and then landing in Auto server-side). Yolo is executable by product
+    // policy but is not risk-free: with ask_on_guardrail armed it can still
+    // raise guardrail cards the web UI cannot decide; those land as waiting
+    // notices and converge via chat:approval_resolved / chat:done sweep.
     if (modeState.mode !== "plan" && modeState.mode !== "yolo") {
       webPostureUnknownAndThrow(sid);
     }
@@ -3647,7 +3650,9 @@ function pinvouSharedwebN247496() {
 
     // The first turn no longer takes the web_access_create_session_and_chat fast path (tri-mode review):
     // the backend resolves an unbound plain session to Auto, so the fast path let the first turn run ungated
-    // in Auto before any posture gate, with no time to apply the lane default staged during the draft. Instead,
+    // in Auto before any posture gate, with no time to apply the lane default staged during the draft. The
+    // legacy command is now retired from the Web policy and explicitly denied in its Rust body (defense in
+    // depth against direct Web RPC callers). Instead,
     // materialize first (ensureSession below, which applies the three-mode lane default at materialization), then
     // send through doSendFor's gated path — one extra relay round trip is acceptable; correctness first. The fast
     // path's first-turn submission entries (maybeSubmitFirstWebTurn/submitFirstWebTurn/consumeFirstTurnUiState)
@@ -4552,51 +4557,87 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
   // through the authoritative convergence point (chip follows desktop/remote switches promptly); chat:approval_resolved clears the waiting notice and tombstones the id so late snapshots cannot resurrect it.
   const webApprovalNoticeIds = new Map();
   const WEB_APPROVAL_NOTICE_CAP = 512;
+  // In-flight replay marker per sid (declared before the tracker: its
+  // isInFlight closure reads this table when resolutions land).
+  const webPendingApprovalsInFlight = Object.create(null);
   // Resolved-approval tombstones (web has no approval card to settle): a live
   // chat:approval_resolved clears any waiting notice and records the id so a
   // late get_pending_approvals snapshot or replay cannot resurrect the stale
-  // "waiting in desktop" notice / busy face. Same session\0approvalId key and
-  // 512-entry cap as the desktop lane; entries created while a replay snapshot
-  // for that sid is in flight are pinned against eviction until the snapshot
-  // returns.
+  // "waiting in desktop" notice / busy face. The shared tracker owns the
+  // session\0approvalId key, the decision allowlist, the 512-entry hard cap
+  // for tombstones/pins, in-flight pinning, trim, and session sweep (same
+  // implementation consumed by the desktop chat-events/sessions lanes).
   const webApprovalTombstones = new Map();
   const webApprovalTombstonePinned = new Set();
   const WEB_APPROVAL_TOMBSTONE_CAP = 512;
+  const webApprovalTombstoneTracker = window.PinvouBridgeShared.createApprovalTombstoneTracker({
+    map: webApprovalTombstones,
+    pinned: webApprovalTombstonePinned,
+    cap: WEB_APPROVAL_TOMBSTONE_CAP,
+    isInFlight: function (sid) { return !!webPendingApprovalsInFlight[String(sid)]; },
+  });
   function webApprovalTombstoneKey(sid, approvalId) {
     return String(sid || "") + "\u0000" + String(approvalId || "");
   }
   function tombstoneWebApproval(sid, approvalId) {
-    if (!sid || !approvalId) return;
-    const key = webApprovalTombstoneKey(sid, approvalId);
-    if (webPendingApprovalsInFlight[String(sid)]) webApprovalTombstonePinned.add(key);
-    if (!webApprovalTombstones.has(key) && webApprovalTombstones.size >= WEB_APPROVAL_TOMBSTONE_CAP) {
-      for (const oldest of webApprovalTombstones.keys()) {
-        if (webApprovalTombstonePinned.has(oldest)) continue;
-        webApprovalTombstones.delete(oldest);
-        break;
-      }
-    }
-    webApprovalTombstones.set(key, true);
+    webApprovalTombstoneTracker.tombstone(sid, approvalId);
   }
   function webApprovalIsTombstoned(sid, approvalId) {
-    return !!sid && !!approvalId && webApprovalTombstones.has(webApprovalTombstoneKey(sid, approvalId));
+    return webApprovalTombstoneTracker.isTombstoned(sid, approvalId);
   }
   function trimWebApprovalTombstones() {
-    for (const key of [...webApprovalTombstonePinned]) {
-      const sep = key.indexOf("\u0000");
-      const sid = sep >= 0 ? key.slice(0, sep) : key;
-      if (!webPendingApprovalsInFlight[sid]) webApprovalTombstonePinned.delete(key);
-    }
-    while (webApprovalTombstones.size > WEB_APPROVAL_TOMBSTONE_CAP) {
-      let removed = false;
-      for (const oldest of webApprovalTombstones.keys()) {
-        if (webApprovalTombstonePinned.has(oldest)) continue;
-        webApprovalTombstones.delete(oldest);
-        removed = true;
-        break;
+    webApprovalTombstoneTracker.trim();
+  }
+  // O(1) scan guard: the notice dedup map is the index of live waiting notices
+  // (key session\0approvalId), so resolution/terminal cleanup only touches
+  // chatItems when this session actually owns a notice.
+  function removeWebApprovalNotice(sid, approvalId) {
+    const dedupKey = webApprovalTombstoneKey(sid, approvalId);
+    if (!webApprovalNoticeIds.has(dedupKey)) return false;
+    webApprovalNoticeIds.delete(dedupKey);
+    let changed = false;
+    runSyncOnSession(sid, function () {
+      for (let i = state.chatItems.length - 1; i >= 0; i--) {
+        const item = state.chatItems[i];
+        if (item && item.type === "system" && item.webApprovalUnsupported &&
+            item.approvalId === approvalId && (!item.sessionId || item.sessionId === sid)) {
+          state.chatItems.splice(i, 1);
+          changed = true;
+          break;
+        }
       }
-      if (!removed) break;
+    });
+    return changed;
+  }
+  function sweepWebApprovalNoticesForSession(sid) {
+    if (!sid) return false;
+    const prefix = String(sid) + "\u0000";
+    const knownIds = new Set();
+    for (const dedupKey of [...webApprovalNoticeIds.keys()]) {
+      if (!dedupKey.startsWith(prefix)) continue;
+      const approvalId = dedupKey.slice(prefix.length);
+      webApprovalNoticeIds.delete(dedupKey);
+      knownIds.add(approvalId);
+      tombstoneWebApproval(sid, approvalId);
     }
+    let changed = false;
+    runSyncOnSession(sid, function () {
+      for (let i = state.chatItems.length - 1; i >= 0; i--) {
+        const item = state.chatItems[i];
+        if (!item || item.type !== "system" || !item.webApprovalUnsupported) continue;
+        if (item.sessionId && item.sessionId !== sid) continue;
+        if (item.approvalId) {
+          const approvalId = String(item.approvalId);
+          if (!knownIds.has(approvalId)) {
+            knownIds.add(approvalId);
+            tombstoneWebApproval(sid, approvalId);
+          }
+        }
+        state.chatItems.splice(i, 1);
+        changed = true;
+      }
+    });
+    return changed;
   }
   listen("chat:approval_required", function (e) { onSessionEvent(e, function () {
     const p = e.payload || {};
@@ -4608,9 +4649,10 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
     // malformed payload instead of poisoning the bucket.
     if (!p.session_id) return;
     // Dedup key = session id + approval id (review P2): different sessions legitimately reuse the same
-    // approval id, and a global id-only Set would swallow the second session's waiting notice. Same shape
-    // and bound as the desktop chat-events tombstone (512 entries, oldest evicted; resolution clears the
-    // notice via chat:approval_resolved and tombstones the id).
+    // approval id, and a global id-only Set would swallow the second session's waiting notice. Bounded
+    // map (512 entries) indexing live waiting notices; the tombstone tracker (not this map) suppresses
+    // late replays of a resolved id, and resolution deletes this dedup entry so the tombstone is the
+    // load-bearing guard on both live and replay paths.
     const dedupKey = String(p.session_id || "") + "\u0000" + approvalId;
     if (webApprovalNoticeIds.has(dedupKey)) return;
     if (webApprovalIsTombstoned(p.session_id, approvalId)) return;
@@ -4623,31 +4665,27 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
       webApprovalUnsupported: true,
       toolName: tool,
       approvalId,
+      sessionId: String(p.session_id),
     });
   }); });
   // Decision convergence (web has no approval card): a decision made on the
   // desktop clears this tab's waiting notice and tombstones the id so a late
-  // snapshot/replay cannot restore it. Unknown/missing decisions are no-ops
-  // (fail-neutral, same vocabulary as the desktop lane); malformed payloads
-  // without session id are dropped rather than poisoning the shared bucket.
-  listen("chat:approval_resolved", function (e) { onSessionEvent(e, function () {
-    const p = e.payload || {};
+  // snapshot/replay cannot restore it. The tombstone is recorded OUTSIDE
+  // onSessionEvent/runSyncOnSession: it needs no working set, so an
+  // LRU-pruned session buffer cannot lose the suppression of a late replay.
+  // Unknown/missing decisions are no-ops (fail-neutral, same vocabulary as
+  // the desktop lane via the shared allowlist); malformed payloads without
+  // session id are dropped rather than poisoning the shared bucket.
+  listen("chat:approval_resolved", function (e) {
+    const p = (e && e.payload) || {};
     const sid = String(p.session_id || "");
     const approvalId = String(p.approval_id || "");
     if (!sid || !approvalId) return;
     const decision = String(p.decision || "");
-    if (!["deny", "allow", "allow_for_session", "unknown"].includes(decision)) return;
+    if (!window.PinvouBridgeShared.isApprovalResolutionDecision(decision)) return;
     tombstoneWebApproval(sid, approvalId);
-    let changed = false;
-    for (let i = state.chatItems.length - 1; i >= 0; i--) {
-      const item = state.chatItems[i];
-      if (item && item.type === "system" && item.webApprovalUnsupported && item.approvalId === approvalId) {
-        state.chatItems.splice(i, 1);
-        changed = true;
-      }
-    }
-    if (changed) notify();
-  }); });
+    if (removeWebApprovalNotice(sid, approvalId)) notify();
+  });
   // chat:guardrail_denied notices deduped by stable key (round-13 review): a refusal with the same
   // session, tool, and reason lands once across reconnect replays / remount re-feeds — same shape and
   // bound as the approval_required dedup above (the backend deny payload carries the stable key; the payload has no approval id).
@@ -4734,7 +4772,6 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
   // on an approval — use markRemoteTurn to restore the busy/remoteTurnActive face so the stop button renders.
   // Do not fake approval cards (the web has no decision face). Read failures stay fail-open (continue
   // silently; live chat:approval_required remains the main path); an in-flight marker per sid prevents overlapping loads from double-reading concurrently.
-  const webPendingApprovalsInFlight = Object.create(null);
   // Replay terminal fence (review 5768948485 P2): if the bootstrap catch-up snapshot's promise settles later
   // than this session's turn terminal (chat:done), the late return would still post the waiting notice and
   // markRemoteTurn would raise busy — a finished session turns busy again, possibly with no later terminal to
@@ -4782,12 +4819,7 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
     for (const dedupKey of [...webApprovalNoticeIds.keys()]) {
       if (dedupKey.startsWith(approvalPrefix)) webApprovalNoticeIds.delete(dedupKey);
     }
-    for (const tombstoneKey of [...webApprovalTombstones.keys()]) {
-      if (tombstoneKey.startsWith(approvalPrefix)) {
-        webApprovalTombstones.delete(tombstoneKey);
-        webApprovalTombstonePinned.delete(tombstoneKey);
-      }
-    }
+    webApprovalTombstoneTracker.sweepSession(key);
   }
   function webReplayPendingApprovals(sid) {
     if (!sid || webPendingApprovalsInFlight[sid]) return;
@@ -4818,6 +4850,7 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
             webApprovalUnsupported: true,
             toolName: tool,
             approvalId,
+            sessionId: String(sid),
           });
         });
         // Decoupled from notice dedup: the notice may have landed with an earlier load, but this
@@ -5075,6 +5108,12 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
     // clearing here lets a later turn's same session+tool+reason denial notify
     // again, while reconnect replays of the just-finished turn still dedup.
     clearWebGuardrailNoticeKeysForSession(sid);
+    // Approval waiting-notice terminal sweep (review MAJOR): the backend
+    // terminal sweep clears the pending registry (and broadcasts resolved
+    // unknown events), but local/cancelled turns can still leave a waiting
+    // notice in chatItems. Remove it and tombstone its id so late snapshots
+    // or live replays cannot resurrect the notice / busy face.
+    sweepWebApprovalNoticesForSession(sid);
     const doneBuffer = sid ? getBuffer(sid) : null;
     // Match the Tauri client: rejected optimistic edits must hydrate the
     // unchanged authoritative transcript before another local turn starts.

@@ -93,8 +93,13 @@ test('共享界面不订阅废弃运行态，并阻止 Web 续写多智能体会
   assert.match(settingsSource, /const canMultiAgent = can\('multiAgent'\)/, '开关行必须按 capability 门禁');
   assert.match(
     remoteCommands,
-    /ensure_web_chat_session_supported\(store\.mode_state\(&session_id\)\.multi_agent\)\?/,
+    /let mode_state = store\.mode_state\(&session_id\);\s*\n\s*ensure_web_chat_session_supported\(mode_state\.multi_agent\)\?;/,
     'Web 续写必须校验多智能体开关（桌面专属）',
+  );
+  assert.match(
+    remoteCommands,
+    /ensure_web_chat_posture_executable\(mode_state\.mode\)\?;/,
+    'Web 续写必须校验可执行姿态（Plan/Yolo 服务端防线）',
   );
   assert.equal((i18nSource.match(/uiMultiAgent:/g) || []).length, 3, '多智能体界面必须提供中英日文案');
 });
