@@ -2365,10 +2365,7 @@ fn postprocess_http_exchange(
 
     let mut body = postprocess_chat_body(&model_name, system, &user, max_tokens);
     apply_postprocess_reasoning_controls(&mut body, preset, provider.as_str(), &model_name);
-    let mut request = client.post(format!(
-        "{}/chat/completions",
-        base_url.trim_end_matches('/')
-    ));
+    let mut request = client.post(pinvou3_lib::model_probe::chat_completions_url(&base_url));
     // Same conditional gateway header as the Anthropic lane above.
     request = with_opencode_session(request);
     // Keyless parity (round-5 review): a keyless-declared endpoint receives
@@ -2461,8 +2458,10 @@ fn apply_postprocess_reasoning_controls(
     }
     if preset == pinvou3_lib::platform::prefs::ModelPreset::Kimi {
         // Same model gate as the GUI (`kimi_supports_disabled_thinking`):
-        // only kimi-k2.5/k2.6 accept the disable body; the thinking variants
-        // and k2.7 get no reasoning control at all.
+        // direct kimi-k2.5/k2.6 and the Kimi Code membership aliases
+        // (kimi-for-coding / kimi-for-coding-highspeed) accept the disable
+        // body; thinking variants, the k2.7 family, and always-thinking
+        // K3/K3.1 get no reasoning control at all.
         if kimi_supports_disabled_thinking(model) {
             body["thinking"] = serde_json::json!({ "type": "disabled" });
         }
@@ -3248,8 +3247,14 @@ content-length: {}\r\n\r\n{}",
         assert_eq!(body["thinking"], disabled);
         assert_eq!(body["reasoning_split"], serde_json::json!(true));
         // Kimi is model-gated like the GUI (`kimi_supports_disabled_thinking`):
-        // k2.5/k2.6 disable, thinking variants and k2.7 get no control.
-        for model in ["kimi-k2.6", "kimi-k2.5"] {
+        // direct k2.5/k2.6 and the Kimi Code membership aliases disable;
+        // thinking variants, k2.7, and always-thinking K3/K3.1 get no control.
+        for model in [
+            "kimi-k2.6",
+            "kimi-k2.5",
+            "kimi-for-coding",
+            "kimi-for-coding-highspeed",
+        ] {
             let mut body = serde_json::json!({ "model": model });
             apply_postprocess_reasoning_controls(
                 &mut body,
@@ -3259,7 +3264,14 @@ content-length: {}\r\n\r\n{}",
             );
             assert_eq!(body["thinking"], disabled, "{model} must disable thinking");
         }
-        for model in ["kimi-k2.6-thinking", "kimi-k2.7", "moonshot-v1-8k"] {
+        for model in [
+            "kimi-k2.6-thinking",
+            "kimi-k2.7",
+            "kimi-for-coding-thinking",
+            "k3",
+            "k3.1-pro",
+            "moonshot-v1-8k",
+        ] {
             let mut body = serde_json::json!({ "model": model });
             apply_postprocess_reasoning_controls(
                 &mut body,

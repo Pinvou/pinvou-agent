@@ -568,7 +568,7 @@ pub(super) async fn send_memory_llm_request(
         .build()
         .with_context(|| format!("build memory {label} client"))?;
     let base_url = bridge.memory_base_url();
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let url = crate::core::model_endpoint::chat_completions_url(&base_url);
     let provider = bridge.memory_provider();
     let preset = bridge.memory_model_preset();
     let model_name = if provider == "vllm" || provider == "tachyon" {
@@ -1054,7 +1054,9 @@ fn memory_review_reasoning_dialect(
             // 共用；review 自 2026-11-06 起改走永不关闭的
             // features/review::apply_review_thinking_controls，不再经本模块）。
             // 原 memory 用 model.contains("k2.6")||model.contains("kimi-k2") 门控更宽，
-            // 统一后 kimi-k2.5 也被正确识别，k2.7/thinking 变体被正确排除。
+            // 统一后 direct kimi-k2.5/k2.6 与 Kimi Code 会员别名
+            // （kimi-for-coding / kimi-for-coding-highspeed）也被正确识别，
+            // k2.7/thinking 变体与 always-thinking 的 K3/K3.1 被正确排除。
             if kimi_supports_disabled_thinking(model) {
                 ReasoningDialect::ThinkingDisabled
             } else {

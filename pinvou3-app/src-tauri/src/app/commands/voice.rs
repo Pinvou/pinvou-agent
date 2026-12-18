@@ -753,10 +753,7 @@ async fn call_voice_postprocess_model(
     let mut body = voice_postprocess_request_body(model_name, &system, &user, max_tokens);
     apply_voice_reasoning_controls(&mut body, preset, &bridge.provider(), &base_url, model_name);
     let mut request = crate::core::model_endpoint::with_opencode_session_header(
-        client.post(format!(
-            "{}/chat/completions",
-            base_url.trim_end_matches('/')
-        )),
+        client.post(crate::core::model_endpoint::chat_completions_url(&base_url)),
         &base_url,
         bridge.opencode_conversation_key("voice-postprocess"),
     );
@@ -1410,6 +1407,73 @@ mod voice_postprocess_tests {
             ),
             crate::core::reasoning_dialect::ReasoningDialect::QwenEnableThinking
         );
+    }
+
+    #[test]
+    fn voice_reasoning_dialect_kimi_membership_aliases_and_structural_hosts() {
+        use crate::core::reasoning_dialect::ReasoningDialect;
+        use crate::platform::prefs::ModelPreset;
+        for model in ["kimi-for-coding", "kimi-for-coding-highspeed", "kimi-k2.6"] {
+            assert_eq!(
+                voice_reasoning_dialect(
+                    ModelPreset::Kimi,
+                    "kimi",
+                    "https://relay.example/v1",
+                    model
+                ),
+                ReasoningDialect::ThinkingDisabled,
+                "Kimi preset {model} must disable thinking"
+            );
+        }
+        for model in ["k3", "k3.1-pro", "kimi-k2.7"] {
+            assert_eq!(
+                voice_reasoning_dialect(
+                    ModelPreset::Kimi,
+                    "kimi",
+                    "https://relay.example/v1",
+                    model
+                ),
+                ReasoningDialect::None,
+                "Kimi preset {model} must stay always-thinking"
+            );
+        }
+        // URL sniff fallback for an OpenaiCompatible preset covers both Kimi
+        // Code hosts and bare Moonshot authorities, while lookalike hosts do
+        // not.
+        for base in [
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.ai/coding/v1",
+            "https://api.moonshot.ai",
+            "https://api.moonshot.cn/v1",
+        ] {
+            assert_eq!(
+                voice_reasoning_dialect(
+                    ModelPreset::OpenaiCompatible,
+                    "openai",
+                    base,
+                    "kimi-for-coding"
+                ),
+                ReasoningDialect::ThinkingDisabled,
+                "{base} must shape membership aliases as Kimi"
+            );
+        }
+        for base in [
+            "https://api.kimi.ai.evil.example/coding/v1",
+            "https://api.kimi.ai@evil.example/coding/v1",
+            "https://evil.example/api.kimi.ai/coding/v1",
+            "https://api.moonshot.ai.evil.example/v1",
+        ] {
+            assert_eq!(
+                voice_reasoning_dialect(
+                    ModelPreset::OpenaiCompatible,
+                    "openai",
+                    base,
+                    "kimi-for-coding"
+                ),
+                ReasoningDialect::None,
+                "{base} must not be sniffed as an official Kimi route"
+            );
+        }
     }
 
     /// Reproduced data-destruction regression (limits-audit r3 review M4):

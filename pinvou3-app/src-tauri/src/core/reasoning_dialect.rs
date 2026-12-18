@@ -7,7 +7,8 @@
 //! 此模块提供：
 //! - [`ReasoningDialect`]：统一的 dialect 枚举（含仅由 preset/provider 判定的
 //!   `VllmChatTemplate` 变体）
-//! - [`reasoning_dialect_from_base_url`]：URL 嗅探（7 厂商簇 + 剥 `/v1`）
+//! - [`reasoning_dialect_from_base_url`]：URL host 结构化嗅探（7 厂商簇；
+//!   忽略 scheme/port/userinfo/path/query，不做子串匹配）
 //! - [`kimi_supports_disabled_thinking`]：Kimi 模型门控
 //! - [`apply_reasoning_dialect_controls`]：按 dialect 写入请求体的共享 match
 //!
@@ -39,7 +40,9 @@ pub enum ReasoningDialect {
 
 /// Kimi 模型是否支持 disabled thinking。
 ///
-/// kimi-k2.5 / kimi-k2.6 支持；thinking 变体和 k2.7 不支持。
+/// Direct kimi-k2.5 / kimi-k2.6 与 Kimi Code 会员别名（kimi-for-coding /
+/// kimi-for-coding-highspeed）支持；thinking 变体、k2.7 家族与 always-thinking
+/// 的 K3/K3.1 不支持。
 pub fn kimi_supports_disabled_thinking(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     // Direct kimi-k2.5/k2.6 and the Kimi Code membership aliases
@@ -53,49 +56,71 @@ pub fn kimi_supports_disabled_thinking(model: &str) -> bool {
         && !model.contains("k2.7")
 }
 
+/// Extracts the ASCII-lowercased host from a base URL structurally.
+///
+/// Path, query, fragment, userinfo, and port never participate in the match:
+/// `https://api.kimi.ai.evil.com/...`, `https://api.kimi.ai@evil.example/...`,
+/// and `https://evil.example/api.kimi.ai/...` all resolve to non-official hosts.
+fn base_url_host(base_url: &str) -> Option<String> {
+    reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
+}
+
+/// Whether the URL host is one of `domains` or a subdomain of one.
+pub(crate) fn base_url_host_matches(base_url: &str, domains: &[&str]) -> bool {
+    let Some(host) = base_url_host(base_url) else {
+        return false;
+    };
+    domains.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
 /// 从 base_url 嗅探 reasoning dialect（OpenAI-compatible 回退路径）。
 ///
-/// 规范化：trim + 剥尾部 `/`、`/chat/completions`、`/v1`，再小写。
-/// 覆盖 7 个厂商簇：deepseek、dashscope(qwen)、moonshot(kimi)、volces/doubao、
+/// 结构化解析 URL host（大小写折叠、忽略 port/userinfo/path/query）并按
+/// 精确 host 或子域匹配；不做整串子串嗅探，lookalike 主机/路径片段不会命中。
+/// 覆盖 7 个厂商簇：deepseek、dashscope(qwen)、moonshot/kimi、volces/doubao、
 /// minimax、bigmodel/glm/z.ai、xiaomimimo(mimo)。
 pub fn reasoning_dialect_from_base_url(base_url: &str, model: &str) -> ReasoningDialect {
-    let normalized = base_url
-        .trim()
-        .trim_end_matches('/')
-        .trim_end_matches("/chat/completions")
-        .trim_end_matches("/v1")
-        .to_ascii_lowercase();
-
     // api.deepseeki.com used to be sniffed alongside the official domain; it
     // was removed on 2026-09-11: the official documentation never listed the
     // domain, and the community reported it as a non-resolvable unofficial
     // domain (deepseek-ai/awesome-deepseek-agent#311),
     // so it must no longer force thinking off the way the official DeepSeek
     // endpoint does.
-    if normalized.contains("api.deepseek.com") {
+    if base_url_host_matches(base_url, &["api.deepseek.com"]) {
         ReasoningDialect::ThinkingDisabled
-    } else if normalized.contains("dashscope.aliyuncs.com") {
+    } else if base_url_host_matches(base_url, &["dashscope.aliyuncs.com"]) {
         ReasoningDialect::QwenEnableThinking
-    } else if normalized.contains("moonshot.cn")
-        || normalized.contains("moonshot.ai")
-        || normalized.contains("api.kimi.com")
-        || normalized.contains("api.kimi.ai")
-    {
+    } else if base_url_host_matches(
+        base_url,
+        &["moonshot.cn", "moonshot.ai", "api.kimi.com", "api.kimi.ai"],
+    ) {
         if kimi_supports_disabled_thinking(model) {
             ReasoningDialect::ThinkingDisabled
         } else {
             ReasoningDialect::None
         }
-    } else if normalized.contains("volces.com")
-        || normalized.contains("volcengine")
-        || normalized.contains("byteplus.com")
-    {
+    } else if base_url_host_matches(
+        base_url,
+        &[
+            "volces.com",
+            "volcengine.com",
+            "volcengine.cn",
+            "byteplus.com",
+        ],
+    ) {
         ReasoningDialect::ThinkingDisabled
-    } else if normalized.contains("minimax.chat") || normalized.contains("minimaxi.com") {
+    } else if base_url_host_matches(base_url, &["minimax.chat", "minimaxi.com"]) {
         ReasoningDialect::Minimax
-    } else if normalized.contains("bigmodel.cn") || normalized.contains("z.ai") {
+    } else if base_url_host_matches(base_url, &["bigmodel.cn", "z.ai"]) {
         ReasoningDialect::ThinkingDisabled
-    } else if normalized.contains("xiaomimimo.com") {
+    } else if base_url_host_matches(base_url, &["xiaomimimo.com"]) {
         ReasoningDialect::ThinkingDisabled
     } else {
         ReasoningDialect::None
@@ -248,7 +273,11 @@ mod tests {
 
     #[test]
     fn kimi_membership_aliases_and_hosts_support_disabled_thinking() {
-        for model in ["kimi-for-coding", "kimi-for-coding-highspeed", "KIMI-FOR-CODING"] {
+        for model in [
+            "kimi-for-coding",
+            "kimi-for-coding-highspeed",
+            "KIMI-FOR-CODING",
+        ] {
             assert!(
                 kimi_supports_disabled_thinking(model),
                 "{model} must route disabled-thinking aux requests to K2.8 Preview"
@@ -260,6 +289,9 @@ mod tests {
             "https://api.kimi.ai/coding/v1/chat/completions",
             "https://api.moonshot.ai/v1",
             "https://api.moonshot.cn/v1",
+            "https://api.moonshot.ai",
+            "https://api.moonshot.cn//",
+            "https://moonshot.cn",
         ] {
             assert_eq!(
                 reasoning_dialect_from_base_url(base, "kimi-for-coding"),
@@ -270,6 +302,31 @@ mod tests {
                 reasoning_dialect_from_base_url(base, "k3"),
                 ReasoningDialect::None,
                 "{base}: k3 is always-thinking and must not receive thinking:disabled"
+            );
+        }
+    }
+
+    #[test]
+    fn kimi_lookalike_hosts_and_path_fragments_are_not_detected() {
+        for base in [
+            "https://api.kimi.ai.evil.example/coding/v1",
+            "https://api.kimi.com.evil.example/coding/v1",
+            "https://api.kimi.ai@evil.example/coding/v1",
+            "https://api.kimi.com@evil.example/coding/v1",
+            "https://evil.example/api.kimi.ai/coding/v1",
+            "https://evil.example/api.kimi.com/coding/v1",
+            "https://api.moonshot.ai.evil.example/v1",
+            "https://api.moonshot.cn.evil.example/v1",
+            "https://api.moonshot.ai@evil.example/v1",
+            "https://evil.example/moonshot.ai/v1",
+            "https://relay.example/moonshot.cn/kimi-for-coding",
+            "https://moonshot.cn.evil.example",
+            "not a url",
+        ] {
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, "kimi-for-coding"),
+                ReasoningDialect::None,
+                "{base} must not be sniffed as an official Kimi/Moonshot route"
             );
         }
     }
