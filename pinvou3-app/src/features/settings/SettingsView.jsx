@@ -986,7 +986,16 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       }
       function handleModelIdChange(value) {
         setModel(value);
-        renormalizeReasoningEffort({ preset, model: value, vendor, base_url: baseUrl });
+        // 与渲染档表的描述子同形(审阅 P2 跟进 @a087b1fe2):显式选中的
+        // Responses 路由下,手输模型 ID 的档位归一也必须带 endpoint_mode,
+        // 否则按隐式 chat 路由归一会清掉合法档位。
+        renormalizeReasoningEffort({
+          preset,
+          model: value,
+          vendor,
+          base_url: baseUrl,
+          endpoint_mode: endpointMode,
+        });
         // 手输模型 ID 是显式换模型(round-3 审 minor:此前只有目录项切换/
         // chooseModel 清除):上一次端点探测的自动填入提示已失效,一并清除,
         // 不让旧模型的「已从端点填入」小字挂在新模型下面误导。
@@ -999,7 +1008,14 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // URL 已被直接编辑：旧端口校验错误针对的是改写前的地址，随编辑清除，
         // 避免红色提示挂在已修正的 URL 上（端口框下次输入会重新校验）。
         setBaseUrlPortError(null);
-        renormalizeReasoningEffort({ preset, model, vendor, base_url: value });
+        // 同上:base URL 手动编辑的档位归一带同一完整描述子(含 endpoint_mode)。
+        renormalizeReasoningEffort({
+          preset,
+          model,
+          vendor,
+          base_url: value,
+          endpoint_mode: endpointMode,
+        });
         // base URL 变更即失效既有探测结果(复审 M5):URL A 上探到的列表绝不许
         // 在 URL B 的表单里打开或落库(picker 头部与保存 payload 都按当前输入
         // 的 URL 走),挂起的批量确认一并丢弃;旧 URL 下的添加提示与探测失败

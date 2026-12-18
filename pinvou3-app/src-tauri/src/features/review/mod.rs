@@ -1175,7 +1175,26 @@ fn review_chat_completions_url(base_url: &str) -> String {
             unversioned_base_url(trimmed).trim_end_matches('/')
         );
     }
+    // Path-bearing compatibility bases keep their own path: the shipped
+    // Gemini base ends in `/v1beta/openai` and DeepInfra's in `/v1/openai` —
+    // the version-suffix check only recognizes bare version segments, so
+    // appending `/v1` there built `/v1beta/openai/v1/chat/completions` on a
+    // lane that never served that surface (review P2 @a087b1fe2). The prior
+    // lane behavior appended `/chat/completions` to whatever path the base
+    // carried; `/v1` stays a bare-host-only surface. Version-suffix bases
+    // (`/v1`, `/v2`) yield the same URL through either arm.
+    if base_url_has_path(trimmed) {
+        return format!("{trimmed}/chat/completions");
+    }
     format!("{}/chat/completions", versioned_base_url(trimmed))
+}
+
+/// True when the URL carries a path beyond the authority (`scheme://host/…`).
+fn base_url_has_path(trimmed: &str) -> bool {
+    match trimmed.find("://") {
+        Some(at) => trimmed[at + 3..].contains('/'),
+        None => trimmed.contains('/'),
+    }
 }
 
 fn versioned_base_url(trimmed: &str) -> String {
@@ -3360,6 +3379,17 @@ mod tests {
         assert_eq!(
             review_chat_completions_url("https://api.deepseek.com/beta"),
             "https://api.deepseek.com/v1/chat/completions"
+        );
+        // Path-bearing compatibility bases keep their own path (review P2
+        // @a087b1fe2): the shipped Gemini and DeepInfra shapes never served
+        // an appended /v1 segment.
+        assert_eq!(
+            review_chat_completions_url("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            review_chat_completions_url("https://api.deepinfra.com/v1/openai"),
+            "https://api.deepinfra.com/v1/openai/chat/completions"
         );
     }
 
