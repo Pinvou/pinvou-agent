@@ -1370,6 +1370,161 @@ try {
   assert.equal(visibleInterruptedNotices.length, 0, 'the recovery notice must not duplicate the timeline error card');
 }
 
+// ── Review follow-up: closure, child exclusion, identity and live race ──────
+{
+  const foregroundReceipt = {
+    operation_id: 'review-fg-1', state: 'waiting', attempt: 2, max_attempts: 20,
+    next_retry_at_ms: 1900000000000,
+  };
+  const persistedUser = { messages: [{ role: 'user', content: [{ type: 'text', text: 'turn' }] }] };
+
+  // Non-waiting follow-up and terminal closure must not reload a waiting row.
+  for (const closingEvents of [
+    [{ turn_id: 'turn-1', event: 'model_recovery', timestamp: 1002,
+      model_recovery: { ...foregroundReceipt, state: 'cancelled' } }],
+    [{ turn_id: 'turn-1', event: 'model_recovery_terminal', timestamp: 1002, agent_id: 'child-x' }],
+  ]) {
+    const lane = createNativeLane();
+    hydrateNativeLane(lane, persistedUser, [
+      { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+      { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundReceipt },
+      ...closingEvents,
+    ], { language: 'en' });
+    if (closingEvents[0].event === 'model_recovery_terminal') {
+      // Terminal for a different child agent does not close a foreground wait.
+      assert.equal(lane.items.filter(item => item.modelRecovery?.operation_id === 'review-fg-1').length, 1);
+      assert.equal(lane.items.some(item => item.modelRecovery?.agent_id), false,
+        'persisted child agent rows must never enter foreground items');
+    } else {
+      assert.equal(lane.items.some(item => item.modelRecovery?.operation_id === 'review-fg-1'), false,
+        'a non-waiting follow-up closes the persisted wait');
+    }
+  }
+
+  // Persisted child waiting rows stay out of foreground items; a live child
+  // wait is still settled by a fetched model_recovery_terminal.
+  const childPersisted = createNativeLane();
+  hydrateNativeLane(childPersisted, persistedUser, [
+    { turn_id: 'agent:child-c', event: 'model_recovery', timestamp: 1001,
+      model_recovery: { ...foregroundReceipt, agent_id: 'child-c', operation_id: 'child-op' } },
+  ], { language: 'en' });
+  assert.equal(childPersisted.items.some(item => item.modelRecovery), false);
+  const liveChild = createNativeLane();
+  applyNativeChatEvent(liveChild, 'chat:transient_error', {
+    model_recovery: { ...foregroundReceipt, agent_id: 'child-live', operation_id: 'child-live-op' },
+  }, { language: 'en' });
+  hydrateNativeLane(liveChild, persistedUser, [
+    { turn_id: 'agent:child-live', event: 'model_recovery', timestamp: 1001,
+      model_recovery: { ...foregroundReceipt, agent_id: 'child-live', operation_id: 'child-live-op' } },
+    { turn_id: 'agent:child-live', event: 'model_recovery_terminal', timestamp: 1002, agent_id: 'child-live' },
+  ], { language: 'en' });
+  assert.equal(liveChild.items.some(item => item.modelRecovery?.agent_id === 'child-live'), false,
+    'fetched terminal must drop a stale live child waiting notice');
+
+  // A later user_start supersedes an abandoned foreground wait from an older turn.
+  const abandoned = createNativeLane();
+  hydrateNativeLane(abandoned, persistedUser, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundReceipt },
+    { turn_id: 'turn-2', event: 'user_start', timestamp: 2000, ui_turn_index: 1 },
+  ], { language: 'en' });
+  assert.equal(abandoned.items.some(item => item.modelRecovery?.operation_id === 'review-fg-1'), false,
+    'abandoned foreground wait must not attach to a later turn');
+  const superseded = createNativeLane();
+  const currentReceipt = { ...foregroundReceipt, operation_id: 'review-fg-current' };
+  hydrateNativeLane(superseded, persistedUser, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundReceipt },
+    { turn_id: 'turn-2', event: 'user_start', timestamp: 2000, ui_turn_index: 1 },
+    { turn_id: 'turn-2', event: 'model_recovery', timestamp: 2001, model_recovery: currentReceipt },
+  ], { language: 'en' });
+  const supersededRows = superseded.items.filter(item => item.modelRecovery);
+  assert.equal(supersededRows.length, 1);
+  assert.equal(supersededRows[0].modelRecovery.operation_id, 'review-fg-current');
+
+  // Stale live waiting notice closed by the fetched timeline is dropped.
+  const staleLive = createNativeLane();
+  applyNativeChatEvent(staleLive, 'chat:transient_error', { model_recovery: foregroundReceipt }, { language: 'en' });
+  hydrateNativeLane(staleLive, persistedUser, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundReceipt },
+    { turn_id: 'turn-1', event: 'assistant_done', timestamp: 1002, status: 'Completed', error: null },
+  ], { language: 'en' });
+  assert.equal(staleLive.items.some(item => item.modelRecovery?.operation_id === 'review-fg-1'), false,
+    'authoritatively closed live notice must be reconciled away');
+
+  // Missing operation_id: distinct attempts are distinct waits, repeated
+  // hydration does not duplicate, and a live null-op receipt matches a
+  // persisted waiting receipt carrying the operation identity.
+  const missingOp = createNativeLane();
+  const noOpAttempt1 = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000 };
+  const noOpAttempt2 = { ...noOpAttempt1, attempt: 2 };
+  const missingTimeline = [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: noOpAttempt1 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1002, model_recovery: noOpAttempt2 },
+  ];
+  hydrateNativeLane(missingOp, persistedUser, missingTimeline, { language: 'en' });
+  assert.deepEqual(missingOp.items
+    .filter(item => item.modelRecovery)
+    .map(item => item.modelRecovery.attempt)
+    .sort((left, right) => left - right), [1, 2], 'distinct missing-op waits must not collapse');
+  hydrateNativeLane(missingOp, persistedUser, missingTimeline, { language: 'en' });
+  assert.equal(missingOp.items.filter(item => item.modelRecovery).length, 2);
+
+  const liveNullOp = createNativeLane();
+  appendLocalUserMessage(liveNullOp, 'null op turn');
+  applyNativeChatEvent(liveNullOp, 'chat:transient_error', { model_recovery: noOpAttempt2 }, { language: 'en' });
+  hydrateNativeLane(liveNullOp, persistedUser, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001,
+      model_recovery: { ...noOpAttempt2, operation_id: 'persisted-op-2' } },
+  ], { language: 'en' });
+  const nullOpRows = liveNullOp.items.filter(item => item.modelRecovery);
+  assert.equal(nullOpRows.length, 1, 'live null-op notice must dedupe against persisted op receipt');
+  assert.equal(nullOpRows[0].modelRecovery.attempt, 2);
+
+  // Live events raced with loadSession are merged rather than overwritten.
+  const snapshotTimeline = [
+    { turn_id: 'older-turn', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'older-turn', event: 'assistant_done', timestamp: 1001, status: 'Completed', error: null },
+  ];
+  const raceWaiting = createNativeLane();
+  appendLocalUserMessage(raceWaiting, 'live waiting turn');
+  const raceWaitReceipt = { ...foregroundReceipt, operation_id: 'race-wait-1' };
+  applyNativeChatEvent(raceWaiting, 'chat:transient_error', { model_recovery: raceWaitReceipt }, { language: 'en' });
+  const liveRecoveryRow = raceWaiting.timeline.find(event => event.event === 'model_recovery');
+  assert.equal(liveRecoveryRow.ts, new Date(liveRecoveryRow.timestamp).toISOString(),
+    'native local recovery row must carry ts');
+  hydrateNativeLane(raceWaiting, persistedUser, snapshotTimeline, { language: 'en' });
+  assert.ok(raceWaiting.timeline.some(event => event.event === 'model_recovery'
+    && event.model_recovery.operation_id === 'race-wait-1'), 'raced live recovery event must survive hydration');
+  assert.ok(raceWaiting.items.some(item => item.modelRecovery?.operation_id === 'race-wait-1'
+    && item.modelRecovery.state === 'waiting'));
+
+  const raceInterrupted = createNativeLane();
+  appendLocalUserMessage(raceInterrupted, 'live interrupted turn');
+  const raceInterruptedReceipt = {
+    operation_id: 'race-int-1', state: 'interrupted', attempt: 3, max_attempts: 20,
+    next_retry_at_ms: 1900000000000,
+  };
+  applyNativeChatEvent(raceInterrupted, 'chat:transient_error', {
+    error: 'Rate limit exceeded: fixture', model_recovery: raceInterruptedReceipt,
+  }, { language: 'en' });
+  hydrateNativeLane(raceInterrupted, persistedUser, snapshotTimeline, { language: 'en' });
+  const preservedInterrupted = raceInterrupted.items.find(item => item.modelRecovery?.operation_id === 'race-int-1');
+  assert.equal(preservedInterrupted?.modelRecovery.state, 'interrupted',
+    'non-waiting interrupt state must survive hydration');
+  applyNativeChatEvent(raceInterrupted, 'chat:done', {
+    status: 'Interrupted', error: 'Rate limit exceeded: fixture',
+  }, { language: 'en' });
+  const raceProjection = projectNativeLane(raceInterrupted, 'race-session', { language: 'en' });
+  const raceTurn = raceProjection.turns.find(turn => turn.userError?.recoveryOperationId === 'race-int-1');
+  assert.ok(raceTurn, 'later terminal must adopt the merged interrupted recovery operation id');
+  assert.equal(raceTurn.presentation.filter(item => item.legacyItem?.modelRecovery).length, 0,
+    'single timeline error card must replace the recovery notice after hydration race');
+}
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });

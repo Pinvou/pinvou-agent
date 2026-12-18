@@ -1109,8 +1109,11 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     state.scheduledTaskPendingGuide = null;
     state.activeSessionId = saved.metadata.id;
     const cachedBuffer = sessionStates[id];
+    // Preserve live foreground and detached-child waiting notices across the
+    // cached restore. Cold reopen reconstructs native persisted rows only;
+    // classic lanes keep saved receipts in the timing log for turn cards.
     const childRecoveryNotices = (cachedBuffer?.chatItems || []).filter(function (item) {
-      return globalThis.PinvouModelRecovery?.isActiveChildRecoveryNotice?.(item);
+      return globalThis.PinvouModelRecovery?.isActiveRecoveryNotice?.(item);
     });
     if (hydrateLiveSession) {
       const liveBuffer = cachedBuffer || freshBuffer();
