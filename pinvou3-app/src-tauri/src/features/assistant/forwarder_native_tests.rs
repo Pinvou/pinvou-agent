@@ -106,25 +106,41 @@ fn native_forwarder_persists_only_current_recovery_and_settles_terminal_once() {
                     next_retry_at_ms: Some(2_000_000_000_000),
                     state: "waiting".into(),
                 };
+                let mut stale_foreground = waiting.clone();
+                stale_foreground.operation_id = Some("stale-foreground-operation".into());
+                stale_foreground.turn_id = Some("foreign-engine-turn".into());
                 let mut child_waiting = waiting.clone();
                 child_waiting.agent_id = Some("child-recovery".into());
                 child_waiting.operation_id = Some("child-operation".into());
-                let mut foreign = child_waiting.clone();
-                foreign.agent_id = Some("foreign-child".into());
-                foreign.operation_id = Some("foreign-operation".into());
-                foreign.turn_id = Some("foreign-engine-turn".into());
                 let mut child_terminal = child_waiting.clone();
                 child_terminal.state = "recovered".into();
                 child_terminal.next_retry_at_ms = None;
+                // Child receipts persist under their own agent group even
+                // when they carry the origin turn id of another turn.
+                let mut origin_child_waiting = child_waiting.clone();
+                origin_child_waiting.agent_id = Some("origin-child".into());
+                origin_child_waiting.operation_id = Some("origin-operation".into());
+                origin_child_waiting.turn_id = Some("foreign-engine-turn".into());
+                let mut origin_child_terminal = origin_child_waiting.clone();
+                origin_child_terminal.state = "recovered".into();
+                origin_child_terminal.next_retry_at_ms = None;
                 let mut pending_child = child_waiting.clone();
                 pending_child.agent_id = Some("pending-child".into());
                 pending_child.operation_id = Some("pending-operation".into());
                 let mut old_terminal = child_terminal.clone();
                 old_terminal.agent_id = pending_child.agent_id.clone();
                 old_terminal.operation_id = Some("previous-operation".into());
+                let mut late_previous_waiting = pending_child.clone();
+                late_previous_waiting.operation_id = Some("previous-operation".into());
+                let mut second_pending_child = pending_child.clone();
+                second_pending_child.agent_id = Some("pending-child-2".into());
+                second_pending_child.operation_id = Some("pending-operation-2".into());
                 let mut stopped = pending_child.clone();
                 stopped.state = "stopped".into();
                 stopped.next_retry_at_ms = None;
+                let mut second_stopped = second_pending_child.clone();
+                second_stopped.state = "stopped".into();
+                second_stopped.next_retry_at_ms = None;
 
                 input
                     .send(Event::TurnStarted {
@@ -137,11 +153,15 @@ fn native_forwarder_persists_only_current_recovery_and_settles_terminal_once() {
                     .unwrap();
                 for receipt in [
                     &waiting,
-                    &foreign,
+                    &stale_foreground,
                     &child_waiting,
                     &child_terminal,
+                    &origin_child_waiting,
+                    &origin_child_terminal,
                     &pending_child,
                     &old_terminal,
+                    &late_previous_waiting,
+                    &second_pending_child,
                 ] {
                     input
                         .send(Event::ModelRecovery {
@@ -160,15 +180,21 @@ fn native_forwarder_persists_only_current_recovery_and_settles_terminal_once() {
                     }
                 }
 
-                // The matched terminal closes its child. The older operation's
-                // terminal leaves the newer child waiting for stream cleanup.
+                // Foreground receipts follow the current turn; child receipts
+                // keep their own origin turn and agent group. The older
+                // operation's terminal tombstones only that operation, and the
+                // stream closes both live operations in arrival order.
                 let expected = [
                     (timeline_turn, &waiting),
                     ("agent:child-recovery".into(), &child_waiting),
                     ("agent:child-recovery".into(), &child_terminal),
+                    ("agent:origin-child".into(), &origin_child_waiting),
+                    ("agent:origin-child".into(), &origin_child_terminal),
                     ("agent:pending-child".into(), &pending_child),
                     ("agent:pending-child".into(), &old_terminal),
+                    ("agent:pending-child-2".into(), &second_pending_child),
                     ("agent:pending-child".into(), &stopped),
+                    ("agent:pending-child-2".into(), &second_stopped),
                 ]
                 .map(|(turn_id, receipt)| (turn_id, serde_json::to_value(receipt).unwrap()));
                 let expected_payloads: Vec<_> = expected
