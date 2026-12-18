@@ -5190,7 +5190,9 @@ mod tests {
                 error.refusal
             );
             assert!(
-                error.message.contains("moved aside"),
+                error
+                    .message
+                    .contains("a quarantine copy of the unparseable file is preserved"),
                 "the quarantined message must say what actually happened: {error:#?}"
             );
             assert!(
