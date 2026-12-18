@@ -341,17 +341,25 @@ fn busy_peer_on_same_execution_root(
 }
 
 /// 回退成功后作废被截对话分支的 Turn checkpoint（设计审阅 P0 修复，机制见
-/// [`checkpoints::invalidate_turn_checkpoints_after`]）。
+/// [`checkpoints::invalidate_turn_checkpoints_after_deferred`]）。
 ///
-/// 时机：restore + 对话截断都成功之后。清理性质——失败只如实记日志，不让整个
-/// 回退失败（恢复与截断已生效，作废只是防止旧分支快照遮蔽新分支）。
+/// 时机：restore + 对话截断都成功之后。索引 RMW 在本函数内同步完成（per-ledger
+/// 锁内、快）；慢速的 git ref 删除 + gc 返回为 [`checkpoints::CheckpointRefCleanup`]，
+/// 由编排命令在释放宽准入 flock 之后再执行。清理性质——失败只如实记日志，不让
+/// 整个回退失败（恢复与截断已生效，作废只是防止旧分支快照遮蔽新分支）。
 /// （独立的 restore_checkpoint IPC 命令已移除，此处仅 rewind/undo 编排调用。）
-fn invalidate_abandoned_turn_checkpoints(ledger: &std::path::Path, keep_turns: u32) {
-    match checkpoints::invalidate_turn_checkpoints_after(ledger, keep_turns) {
-        Ok(_) => {}
-        Err(error) => eprintln!(
-            "[checkpoints] 作废被截分支 checkpoint 失败（回退已生效，仅清理未做）: {error:#}"
-        ),
+fn invalidate_abandoned_turn_checkpoints(
+    ledger: &std::path::Path,
+    keep_turns: u32,
+) -> Option<checkpoints::CheckpointRefCleanup> {
+    match checkpoints::invalidate_turn_checkpoints_after_deferred(ledger, keep_turns) {
+        Ok((_, cleanup)) => Some(cleanup),
+        Err(error) => {
+            eprintln!(
+                "[checkpoints] 作废被截分支 checkpoint 失败（回退已生效，仅清理未做）: {error:#}"
+            );
+            None
+        }
     }
 }
 
@@ -390,18 +398,29 @@ pub async fn rewind_to_turn(
     )
     .await?;
 
+    // 操作级回退准入锁（limits-audit review P2）：在陈旧快照和解与预检之前取得，
+    // 并持有到截断 + 被弃分支作废全部完成，闭合预检-落点与 checkpoint-index RMW 窗口。
+    let admission = tauri::async_runtime::spawn_blocking(move || {
+        crate::features::sessions::lock_rewound_turns_file()
+            .map_err(|error| format!("回退准入锁获取失败，已中止回退: {error:#}"))
+    })
+    .await
+    .map_err(|error| format!("回退准入锁任务失败: {error}"))??;
+
     // 定位 checkpoint + 截断可行性预检。必须在 restore 之前：先恢复代码才发现
     // 对话无可截内容，会留下「代码已回退、对话未动」的不一致状态。
     let store_snapshot = store.inner().clone();
     let ledger_snapshot = ledger.clone();
     let session_id_snapshot = session_id.clone();
-    let (entries, total_turns) = tauri::async_runtime::spawn_blocking(move || {
+    let (entries, total_turns, stale_cleanups) = tauri::async_runtime::spawn_blocking(move || {
         // 陈旧 Turn 快照和解（评审 finding）：历史回退的作废步骤失败或进程在
         // 截断落盘后、作废前崩溃时，被截分支的 Turn 快照会残留，并在 first-wins
         // 下抢占新分支同号 turn 的对齐锚（再次回退静默恢复出被弃分支的代码）。
         // sidecar 备份先于截断落盘，其记录是可靠凭据：`turn > kept_turns` 且
         // 创建于该次回退之前的快照必属被弃分支（新分支同号快照创建于回退后）。
         // best-effort：和解失败不阻塞回退，如实记日志（与即时作废同级语义）。
+        // 索引 RMW 在 per-ledger 锁内完成；慢速 git 清理推迟到准入 flock 释放后。
+        let mut cleanups = Vec::new();
         match store_snapshot.rewound_turns_records(&session_id_snapshot) {
             Ok(records) => {
                 for record in records {
@@ -415,12 +434,17 @@ pub async fn rewind_to_turn(
                             continue;
                         }
                     };
-                    if let Err(error) = checkpoints::invalidate_stale_turn_checkpoints(
+                    match checkpoints::invalidate_stale_turn_checkpoints_deferred(
                         &ledger_snapshot,
                         record.kept_turns,
                         cutoff,
                     ) {
-                        eprintln!("[checkpoints] 陈旧 checkpoint 和解失败（仅清理未做）: {error:#}");
+                        Ok((_, cleanup)) => cleanups.push(cleanup),
+                        Err(error) => {
+                            eprintln!(
+                                "[checkpoints] 陈旧 checkpoint 和解失败（仅清理未做）: {error:#}"
+                            );
+                        }
                     }
                 }
             }
@@ -433,120 +457,155 @@ pub async fn rewind_to_turn(
         let session = store_snapshot
             .load(&session_id_snapshot)
             .map_err(|error| format!("读取会话失败: {error:#}"))?;
-        Ok::<_, String>((entries, checkpoints::count_user_turns(&session.messages)))
+        Ok::<_, String>((
+            entries,
+            checkpoints::count_user_turns(&session.messages),
+            cleanups,
+        ))
     })
     .await
     .map_err(|error| format!("回退预检任务失败: {error}"))??;
-    if keep_turns >= total_turns {
-        return Err(format!(
-            "会话当前只有 {total_turns} 轮，无法回退到第 {keep_turns} 轮末尾"
-        ));
-    }
-    let plan = resolve_rewind_plan(entries, keep_turns, conversation_only)?;
-
-    // 操作级回退准入锁（limits-audit review P2，预检-落点竞态）：在预检之前
-    // 取跨进程 rewind 备份 flock，guard 持有跨 预检→恢复→截断 全程、截断返回
-    // 后释放。预检-落点窗口由此闭合——并发第二回退在预检入口被 10s 有界等待
-    // 顶回，发生在任何不可逆变更之前，「工作区已恢复却被拒 → 无绑定 Undo →
-    // 重试绑定被恢复态污染」两个形态同时消失。持有期变长使 purge 的
-    // try_lock 更易跳过，跳过留下的孤儿条目由截断/预检增长点的孤儿回收
-    // 自愈（见 sessions::rewind 的回收路径）——同一 PR 落地。
-    let admission = tauri::async_runtime::spawn_blocking(move || {
-        crate::features::sessions::lock_rewound_turns_file()
-            .map_err(|error| format!("回退准入锁获取失败，已中止回退: {error:#}"))
-    })
-    .await
-    .map_err(|error| format!("回退准入锁任务失败: {error}"))??;
-
-    // 备份准入预检（review P2，编排次序）：恢复工作区之前按截断落点的同一
-    // 口径跑全部备份准入（单条上限 + 全局预算余量）。先前「先恢复代码、
-    // 后发现超限被拒」会留下工作区已回滚、对话未动、无 Undo 条目、且重试
-    // 必然复现同一拒绝的死锁形态——预检让拒绝发生在任何不可逆变更之前。
-    // 预检-落点窗口由上方持有的准入 flock 闭合（无写方能在此期间改写
-    // sidecar），落点处的权威检查保持为纵深防御（同口径，拒绝语义一致）。
-    {
-        let store_precheck = store.inner().clone();
-        let session_id_precheck = session_id.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            store_precheck
-                .precheck_rewind_truncate(&session_id_precheck, keep_turns)
-                .map_err(|error| format!("回退备份预检失败，已中止回退: {error:#}"))
-        })
-        .await
-        .map_err(|error| format!("回退预检任务失败: {error}"))??;
-    }
-
-    // 1) 恢复代码（内部强制 PreRestore，失败则中止）；降级模式跳过本步。
-    let mut restored_checkpoint = None;
-    if let Some(checkpoint) = plan.checkpoint {
-        let ledger_restore = ledger.clone();
-        let execution_restore = execution.clone();
-        let undo = tauri::async_runtime::spawn_blocking(move || {
-            checkpoints::restore_checkpoint(&ledger_restore, &execution_restore, &checkpoint.id)
-                .map_err(|error| format!("回滚检查点失败: {error:#}"))
-        })
-        .await
-        .map_err(|error| format!("回滚检查点任务失败: {error}"))??;
-        restored_checkpoint = Some(undo);
-    }
-    // 2) 截断对话（被截段落先备份进 `_rewound_turns.json`，备份失败则中止；
-    //    记录绑定步骤 1 的 PreRestore id，供 undo 精确配对）。阻塞 IO 移出
-    //    async worker（会话 JSON 读 + sidecar 写 + 持久化）。
-    //    注：pre_restore_id 的真实接线（restored_checkpoint.id → 记录）无单元
-    //    测试锚定（State/EnginePool 无法单测构造，测试均为手工镜像编排），
-    //    改动此处时需人工核对 undo 绑定链路。
-    let store_truncate = store.inner().clone();
-    let session_id_truncate = session_id.clone();
-    let pre_restore_id = restored_checkpoint
-        .as_ref()
-        .map(|checkpoint| checkpoint.id.clone());
-    // 准入锁已持有（预检之前取得），截断走 locked 变体传入 guard——内部
-    // 不再重复取 flock（同进程第二个描述符必冲突）。guard 所有权随闭包
-    // 进出：截断返回（成功或失败）即把 guard 带回本协程释放，作废/回收
-    // 步骤不再占用跨进程写方窗口。
-    let (truncate_result, admission) = tauri::async_runtime::spawn_blocking(move || {
-        let result = store_truncate.truncate_to_user_turn_locked(
-            &session_id_truncate,
-            keep_turns,
-            pre_restore_id,
-            &admission,
-        );
-        (result, admission)
-    })
-    .await
-    .map_err(|error| format!("截断对话任务失败: {error}"))?;
-    drop(admission);
-    let outcome = truncate_result.map_err(|error| match &restored_checkpoint {
-        // 代码已回退而对话未截断：备份未写成 → undo 记录不存在，「撤销回退」
-        // 不可用；独立的 restore 入口已移除。可执行的自救只有重试回退（恢复
-        // 幂等，重试会重做恢复与截断）；回滚点 id 仅作排查线索如实给出。
-        Some(checkpoint) => format!(
-            "代码已回退（原代码保存在回滚点 {}），但截断对话失败: {error:#}。请直接重试回退以完成截断；应用内没有单独恢复代码的入口",
-            checkpoint.id
+    let mut deferred_cleanups = stale_cleanups;
+    let store_work = store.inner().clone();
+    let session_id_work = session_id.clone();
+    let ledger_work = ledger.clone();
+    let execution_work = execution.clone();
+    let execution_result: Result<
+        (
+            RewindToTurnResult,
+            Option<checkpoints::CheckpointRefCleanup>,
+            std::fs::File,
         ),
-        None => format!("截断对话失败: {error:#}"),
-    })?;
-    // 2.5) 作废被截对话分支的 Turn checkpoint（P0 修复：turn 序号会被重新创作
-    //    复用，留着旧分支快照会让 first-wins 对齐锚到被遗弃分支）。降级模式同样
-    //    要作废——对话已截断，turn 复用问题与是否恢复代码无关。git 子进程 +
-    //    gc 是阻塞 IO，移出 async worker。
-    let ledger_invalidate = ledger.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        invalidate_abandoned_turn_checkpoints(&ledger_invalidate, keep_turns);
-    })
-    .await
-    .map_err(|error| format!("作废被截分支检查点任务失败: {error}"))?;
+        String,
+    > = async move {
+        if keep_turns >= total_turns {
+            return Err(format!(
+                "会话当前只有 {total_turns} 轮，无法回退到第 {keep_turns} 轮末尾"
+            ));
+        }
+        let plan = resolve_rewind_plan(entries, keep_turns, conversation_only)?;
+
+        // 备份准入预检（review P2，编排次序）：恢复工作区之前按截断落点的同一
+        // 口径跑全部备份准入（单条上限 + 全局预算余量）。先前「先恢复代码、
+        // 后发现超限被拒」会留下工作区已回滚、对话未动、无 Undo 条目、且重试
+        // 必然复现同一拒绝的死锁形态——预检让拒绝发生在任何不可逆变更之前。
+        // 预检-落点窗口由上方持有的准入 flock 闭合（无写方能在此期间改写
+        // sidecar），落点处的权威检查保持为纵深防御（同口径，拒绝语义一致）。
+        {
+            let store_precheck = store_work.clone();
+            let session_id_precheck = session_id_work.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                store_precheck
+                    .precheck_rewind_truncate(&session_id_precheck, keep_turns)
+                    .map_err(|error| format!("回退备份预检失败，已中止回退: {error:#}"))
+            })
+            .await
+            .map_err(|error| format!("回退预检任务失败: {error}"))??;
+        }
+
+        // 1) 恢复代码（内部强制 PreRestore，失败则中止）；降级模式跳过本步。
+        let mut restored_checkpoint = None;
+        if let Some(checkpoint) = plan.checkpoint {
+            let ledger_restore = ledger_work.clone();
+            let execution_restore = execution_work.clone();
+            let undo = tauri::async_runtime::spawn_blocking(move || {
+                checkpoints::restore_checkpoint(&ledger_restore, &execution_restore, &checkpoint.id)
+                    .map_err(|error| format!("回滚检查点失败: {error:#}"))
+            })
+            .await
+            .map_err(|error| format!("回滚检查点任务失败: {error}"))??;
+            restored_checkpoint = Some(undo);
+        }
+        // 2) 截断对话（被截段落先备份进 `_rewound_turns.json`，备份失败则中止；
+        //    记录绑定步骤 1 的 PreRestore id，供 undo 精确配对）。阻塞 IO 移出
+        //    async worker（会话 JSON 读 + sidecar 写 + 持久化）。
+        //    注：pre_restore_id 的真实接线（restored_checkpoint.id → 记录）无单元
+        //    测试锚定（State/EnginePool 无法单测构造，测试均为手工镜像编排），
+        //    改动此处时需人工核对 undo 绑定链路。
+        let store_truncate = store_work.clone();
+        let session_id_truncate = session_id_work.clone();
+        let pre_restore_id = restored_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.id.clone());
+        // 准入锁已持有（陈旧和解与预检之前取得），截断走 locked 变体传入 guard——
+        // 内部不再重复取 flock（同进程第二个描述符必冲突）。guard 带回协程后继续
+        // 持有到被弃分支索引作废完成（per-ledger 锁内的快速 RMW）；慢速 git 清理
+        // 在 guard 释放后执行。
+        let (truncate_result, admission) = tauri::async_runtime::spawn_blocking(move || {
+            let result = store_truncate.truncate_to_user_turn_locked(
+                &session_id_truncate,
+                keep_turns,
+                pre_restore_id,
+                &admission,
+            );
+            (result, admission)
+        })
+        .await
+        .map_err(|error| format!("截断对话任务失败: {error}"))?;
+        let outcome = truncate_result.map_err(|error| match &restored_checkpoint {
+            // 代码已回退而对话未截断：备份未写成 → undo 记录不存在，「撤销回退」
+            // 不可用；独立的 restore 入口已移除。可执行的自救只有重试回退（恢复
+            // 幂等，重试会重做恢复与截断）；回滚点 id 仅作排查线索如实给出。
+            Some(checkpoint) => format!(
+                "代码已回退（原代码保存在回滚点 {}），但截断对话失败: {error:#}。请直接重试回退以完成截断；应用内没有单独恢复代码的入口",
+                checkpoint.id
+            ),
+            None => format!("截断对话失败: {error:#}"),
+        })?;
+        // 2.5) 作废被截对话分支的 Turn checkpoint（P0 修复：turn 序号会被重新创作
+        //    复用，留着旧分支快照会让 first-wins 对齐锚到被遗弃分支）。降级模式同样
+        //    要作废——对话已截断，turn 复用问题与是否恢复代码无关。索引 RMW 在
+        //    per-ledger 锁内同步完成，慢速 git 子进程 + gc 结果留给外层在释放宽
+        //    准入 flock 之后执行。
+        let ledger_invalidate = ledger_work.clone();
+        let invalidate_cleanup = tauri::async_runtime::spawn_blocking(move || {
+            invalidate_abandoned_turn_checkpoints(&ledger_invalidate, keep_turns)
+        })
+        .await
+        .map_err(|error| format!("作废被截分支检查点任务失败: {error}"))?;
+        Ok((
+            RewindToTurnResult {
+                restored_checkpoint,
+                rewound_turns: outcome.rewound_turns,
+                degraded: plan.degraded,
+                had_compaction: outcome.had_compaction,
+            },
+            invalidate_cleanup,
+            admission,
+        ))
+    }
+    .await;
+    let (result, admission) = match execution_result {
+        Ok((result, cleanup, admission)) => {
+            deferred_cleanups.extend(cleanup);
+            (Ok(result), Some(admission))
+        }
+        Err(error) => (Err(error), None),
+    };
+    if let Some(admission) = admission {
+        // 宽准入 flock 在慢速 git update-ref/gc 之前释放：索引 RMW 已由
+        // per-ledger 锁串行化，参与者在释放后执行不再把无关回退/反悔拖过
+        // 10s 准入等待。
+        drop(admission);
+    }
+    if !deferred_cleanups.is_empty() {
+        let cleanup_task = tauri::async_runtime::spawn_blocking(move || {
+            for cleanup in deferred_cleanups {
+                cleanup.finish();
+            }
+        })
+        .await;
+        if let Err(error) = cleanup_task {
+            eprintln!("[checkpoints] checkpoint ref cleanup task failed (best-effort): {error}");
+        }
+    }
+    let result = result?;
     // 3) 回收 engine 实例（复用删除会话的回收路径：cancel + Shutdown + abort
     //    forwarder）；下次发送时 get_or_spawn 未命中 → lazy respawn → 用截断后
     //    的磁盘历史 SyncSession 注水（engine_pool.rs 既有链路，设计 §4.2）。
     pool.evict(&session_id).await;
     drop(reservation);
-    Ok(RewindToTurnResult {
-        restored_checkpoint,
-        rewound_turns: outcome.rewound_turns,
-        degraded: plan.degraded,
-        had_compaction: outcome.had_compaction,
-    })
+    Ok(result)
 }
 
 /// `rewind_undo_state` 的返回：可反悔所需的全部信息。
@@ -1100,7 +1159,9 @@ mod tests {
             .expect("c3");
 
         // 回退到第 1 轮（编排层在 restore + 截断成功后调用的正是本函数）。
-        invalidate_abandoned_turn_checkpoints(&ledger, 1);
+        if let Some(cleanup) = invalidate_abandoned_turn_checkpoints(&ledger, 1) {
+            cleanup.finish();
+        }
         let listed = checkpoints::list_checkpoints(&ledger).expect("list");
         assert!(
             listed
@@ -1585,25 +1646,41 @@ mod tests {
         let flock = region
             .find("crate::features::sessions::lock_rewound_turns_file()")
             .expect("rewind_to_turn must take the operation-level admission flock itself");
+        let reconcile = region
+            .find("rewound_turns_records(&session_id_snapshot)")
+            .expect("stale turn snapshot reconciliation must stay wired");
         let precheck = region
             .find("precheck_rewind_truncate(&session_id_precheck, keep_turns")
             .expect("the backup admission precheck must stay wired");
+        let restore = region
+            .find("checkpoints::restore_checkpoint")
+            .expect("the restore step must stay present");
         let truncate = region
             .find("truncate_to_user_turn_locked(")
             .expect("the truncate must go through the locked variant that receives the held guard");
         let guard_arg = region
             .find("&admission,")
             .expect("the locked truncate must receive the held admission guard");
+        let invalidate = region
+            .find("invalidate_abandoned_turn_checkpoints(&ledger_invalidate, keep_turns)")
+            .expect("abandoned-branch invalidation must stay wired");
         let drop_guard = region
             .find("drop(admission);")
             .expect("the admission guard must be released at a deterministic point");
+        let finish = region
+            .find("cleanup.finish()")
+            .expect("slow checkpoint ref cleanup must finish outside the admission guard");
         assert!(
-            flock < precheck,
-            "the admission flock must be acquired BEFORE the precheck (the whole point: the concurrent second rewind is refused before any irreversible change)"
+            flock < reconcile && reconcile < precheck && precheck < restore && restore < truncate,
+            "admission must be acquired BEFORE stale reconciliation and precheck, and no workspace/transcript mutation may precede admission"
         );
         assert!(
-            guard_arg < drop_guard && truncate < drop_guard,
-            "the admission guard must be released only AFTER the truncate landing (release earlier re-opens the precheck-truncate window)"
+            guard_arg < drop_guard && truncate < invalidate && invalidate < drop_guard,
+            "the admission guard must cover the locked truncate AND the abandoned-branch index invalidation, released only after both"
+        );
+        assert!(
+            drop_guard < finish,
+            "slow git ref/gc cleanup must run AFTER the broad admission guard is released (holding it across 120s git subprocesses times out unrelated 10s waiters)"
         );
     }
     /// limits-audit review P2 (undo direction): the undo orchestrator used to

@@ -69,7 +69,12 @@ static REWIND_BACKUP_LOCK: Mutex<()> = Mutex::new(());
 /// in-process lock and held across precheck → restore → truncate (forward)
 /// and precheck → code restore → transcript restore (undo), so a
 /// concurrent second rewind is refused at the precheck entry — before any
-/// irreversible change — instead of after the workspace restore. The two
+/// irreversible change — instead of after the workspace restore. Stale
+/// checkpoint reconciliation and abandoned-branch invalidation run their
+/// checkpoint-index RMW under the per-ledger index lock while the admission
+/// guard is held, but defer their slow external git `update-ref`/`gc`
+/// cleanup until after the admission guard drops, so a 120 s git subprocess
+/// cannot park unrelated rewinds/undos past the 10 s admission wait. The two
 /// orders cannot cycle into an unbounded deadlock: the admission holder's
 /// later in-process acquisitions only meet peers whose own flock wait is
 /// bounded ([`REWIND_BACKUP_LOCK_WAIT`]) or who degrade on `try_lock`
@@ -175,6 +180,16 @@ pub(crate) const MAX_REWIND_RECORD_BYTES: usize = 8 * 1024 * 1024;
 /// 在常数上。淘汰只发生在 truncate 追加点；restore/purge 只缩小 map。
 pub(crate) const MAX_REWIND_TURNS_MAP_BYTES: usize = 32 * 1024 * 1024;
 
+/// Extra headroom over [`MAX_REWIND_TURNS_MAP_BYTES`] for the bounded sidecar
+/// read: a map written at the budget still parses (the budget is measured on
+/// the pretty JSON form) and may carry a small amount of wrapper/formatting
+/// slack from an older writer, so the read cap is deliberately slightly above
+/// the budget. Files past this cap are quarantined as unusable rather than
+/// rejected forever (see [`load_rewound_turns_map_with`]).
+const REWIND_SIDECAR_READ_SLACK_BYTES: usize = 4096;
+const REWIND_SIDECAR_READ_CAP: u64 =
+    MAX_REWIND_TURNS_MAP_BYTES as u64 + REWIND_SIDECAR_READ_SLACK_BYTES as u64;
+
 /// 底座 compaction 摘要标记。底座现行标记是 `COMPACTION_SUMMARY_MARKER`
 /// （首句 "Another language model started to solve this problem"，随摘要检查点
 /// 以 `Role::User` 历史消息进入对话历史并单独存于 `compaction_summary_prompt`，
@@ -265,48 +280,64 @@ fn load_rewound_turns_map_for_read() -> Result<HashMap<String, Vec<RewoundTurnsR
     load_rewound_turns_map_with(RewindLoadMode::TryLockAndRecheck)
 }
 
+/// Result of one bounded sidecar read. `Oversized` is a distinct state from
+/// an I/O refusal: it is routed through quarantine/repair like corruption so
+/// an over-cap file can never globally lock out rewind/undo.
+enum RewoundSidecarRead {
+    Missing,
+    Bytes(Vec<u8>),
+    Oversized,
+}
+
+fn read_rewound_sidecar_bytes(path: &std::path::Path) -> Result<RewoundSidecarRead> {
+    // Hardened private-data reader: O_NOFOLLOW (no symlink target is ever
+    // followed), O_NONBLOCK (a planted FIFO cannot block the open), and the
+    // post-open regular-file gate. The cap bounds the allocation before serde
+    // parses anything.
+    match crate::platform::filesystem::read_private_data_file_bytes_within(
+        path,
+        REWIND_SIDECAR_READ_CAP,
+    ) {
+        Ok(bytes) => Ok(RewoundSidecarRead::Bytes(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(RewoundSidecarRead::Missing),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            // InvalidData is returned both for an over-cap regular file and
+            // for a non-regular path refused by the hardening gate. Only a
+            // regular file at the path is an oversize sidecar eligible for
+            // quarantine/repair; a FIFO/symlink/directory refusal stays a hard
+            // error so the hardening is never weakened into a quarantine
+            // rename of a hostile entry.
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_file() => Ok(RewoundSidecarRead::Oversized),
+                Ok(_) => Err(anyhow::Error::new(error)
+                    .context(format!("读取回退备份失败: {}", path.display()))),
+                Err(stat_error) if stat_error.kind() == ErrorKind::NotFound => {
+                    Ok(RewoundSidecarRead::Missing)
+                }
+                Err(_) => Err(anyhow::Error::new(error)
+                    .context(format!("读取回退备份失败: {}", path.display()))),
+            }
+        }
+        Err(error) => Err(error).with_context(|| format!("读取回退备份失败: {}", path.display())),
+    }
+}
+
 fn load_rewound_turns_map_with(
     mode: RewindLoadMode,
 ) -> Result<HashMap<String, Vec<RewoundTurnsRecord>>> {
     let path = rewound_turns_path();
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("读取回退备份失败: {}", path.display()));
-        }
-    };
-    match serde_json::from_slice(&bytes) {
-        Ok(map) => Ok(map),
-        Err(parse_error) => {
-            // 损坏的 sidecar 不得全局锁死 rewind/undo：改名隔离（保留现场供人工
-            // 恢复）后按空 map 继续——代价是存量备份记录对该会话不再可见（undo
-            // 入口消失），胜过整个功能报错卡死。
-            match mode {
-                RewindLoadMode::CallerHoldsLock => quarantine_and_continue(&path, parse_error),
-                RewindLoadMode::TryLockAndRecheck => {
-                    match try_lock_rewound_turns_file() {
-                        Some(_lock) => {
-                            // Re-read under the lock: our corrupt bytes may be
-                            // stale — a peer writer may have already rebuilt the
-                            // file between our read and this quarantine.
-                            match std::fs::read(&path).map_err(anyhow::Error::new).and_then(
-                                |fresh| {
-                                    serde_json::from_slice::<
-                                        HashMap<String, Vec<RewoundTurnsRecord>>,
-                                    >(&fresh)
-                                    .map_err(anyhow::Error::new)
-                                },
-                            ) {
-                                Ok(fresh_map) => {
-                                    eprintln!(
-                                        "[sessions] 回退备份曾在读取后被并发写方重建，按新内容继续"
-                                    );
-                                    Ok(fresh_map)
-                                }
-                                Err(_still_corrupt) => quarantine_and_continue(&path, parse_error),
-                            }
-                        }
+    match read_rewound_sidecar_bytes(&path)? {
+        RewoundSidecarRead::Missing => Ok(HashMap::new()),
+        RewoundSidecarRead::Bytes(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(map) => Ok(map),
+            Err(parse_error) => {
+                // 损坏的 sidecar 不得全局锁死 rewind/undo：改名隔离（保留现场供人工
+                // 恢复）后按空 map 继续——代价是存量备份记录对该会话不再可见（undo
+                // 入口消失），胜过整个功能报错卡死。
+                match mode {
+                    RewindLoadMode::CallerHoldsLock => quarantine_and_continue(&path, parse_error),
+                    RewindLoadMode::TryLockAndRecheck => match try_lock_rewound_turns_file() {
+                        Some(_lock) => recheck_after_lock(&path, Some(parse_error)),
                         None => {
                             // Round-48 review: `try_lock_rewound_turns_file`
                             // answers None both for "a writer holds the lock"
@@ -320,9 +351,85 @@ fn load_rewound_turns_map_with(
                             );
                             Ok(HashMap::new())
                         }
-                    }
+                    },
                 }
             }
+        },
+        RewoundSidecarRead::Oversized => match mode {
+            RewindLoadMode::CallerHoldsLock => quarantine_oversized_and_continue(&path),
+            RewindLoadMode::TryLockAndRecheck => match try_lock_rewound_turns_file() {
+                Some(_lock) => recheck_after_lock(&path, None),
+                None => {
+                    eprintln!(
+                        "[sessions] 回退备份超过读取上限（{} 字节），但跨进程锁不可用（写方持有或本进程无法打开锁文件）——不动文件，按空继续（写方负责隔离或重建）",
+                        REWIND_SIDECAR_READ_CAP
+                    );
+                    Ok(HashMap::new())
+                }
+            },
+        },
+    }
+}
+
+/// Re-read under the quarantine lock: our earlier read may have raced a peer
+/// writer that already rebuilt the file (return its fresh map), or a peer that
+/// legitimately deleted it (a missing file is an empty map, never a quarantine
+/// attempt). If the file is still unusable, quarantine it with the original
+/// reason (`None` means the original read was over-cap).
+fn recheck_after_lock(
+    path: &std::path::Path,
+    original_parse_error: Option<serde_json::Error>,
+) -> Result<HashMap<String, Vec<RewoundTurnsRecord>>> {
+    match read_rewound_sidecar_bytes(path) {
+        Ok(RewoundSidecarRead::Missing) => {
+            eprintln!("[sessions] 回退备份已在读取后被删除，按空继续");
+            Ok(HashMap::new())
+        }
+        Ok(RewoundSidecarRead::Bytes(fresh)) => {
+            match serde_json::from_slice::<HashMap<String, Vec<RewoundTurnsRecord>>>(&fresh) {
+                Ok(fresh_map) => {
+                    eprintln!("[sessions] 回退备份曾在读取后被并发写方重建，按新内容继续");
+                    Ok(fresh_map)
+                }
+                Err(still_corrupt) => {
+                    quarantine_and_continue(path, original_parse_error.unwrap_or(still_corrupt))
+                }
+            }
+        }
+        Ok(RewoundSidecarRead::Oversized) => quarantine_oversized_and_continue(path),
+        Err(_reread_error) => match original_parse_error {
+            Some(parse_error) => quarantine_and_continue(path, parse_error),
+            None => quarantine_oversized_and_continue(path),
+        },
+    }
+}
+
+/// Quarantine an over-cap `_rewound_turns.json` (evidence preserved) and
+/// continue from an empty map, matching the corrupt-sidecar guarantee: a huge
+/// sidecar must never globally lock out rewind/undo/purge. The next truncate
+/// rebuilds the file; purge simply leaves no active file (the deleted
+/// session's entries are discarded with the unusable sidecar). Returns the
+/// actionable budget/read-cap refusal only when the file cannot be moved
+/// aside — repair is impossible in that state.
+fn quarantine_oversized_and_continue(
+    path: &std::path::Path,
+) -> Result<HashMap<String, Vec<RewoundTurnsRecord>>> {
+    match crate::platform::filesystem::quarantine_corrupt_file(path) {
+        Ok(quarantine) => {
+            eprintln!(
+                "[sessions] oversized rewind backup (over {} byte read cap) quarantined as {}; continuing empty",
+                REWIND_SIDECAR_READ_CAP,
+                quarantine.display()
+            );
+            Ok(HashMap::new())
+        }
+        Err(error) => {
+            eprintln!("[sessions] failed to quarantine the oversized rewind backup: {error:#}");
+            Err(anyhow::anyhow!(
+                "回退备份预算不足：回退备份超过 {} 字节读取上限（read cap）且无法隔离: {}: {error:#}",
+                REWIND_SIDECAR_READ_CAP,
+                path.display()
+            ))
         }
     }
 }
@@ -470,6 +577,17 @@ fn enforce_rewound_map_budget(
     Ok(evicted)
 }
 
+/// Append a backup record and enforce the per-session cap by dropping the
+/// oldest entries from the front, shared by the precheck projection and the
+/// authoritative truncate RMW so both apply the exact same cap boundary.
+fn append_rewound_record_capped(records: &mut Vec<RewoundTurnsRecord>, record: RewoundTurnsRecord) {
+    records.push(record);
+    if records.len() > MAX_REWIND_BACKUPS_PER_SESSION {
+        let overflow = records.len() - MAX_REWIND_BACKUPS_PER_SESSION;
+        records.drain(..overflow);
+    }
+}
+
 /// 从某会话的记录队列尾部弹出「正是本次反悔消费掉的那条」（r11 review M5）：
 /// restore 的两段式持锁把消费动作挪到了 transcript 持久化之后，跨进程的
 /// CLI 写方可能在两段之间追加新记录——无匹配就整段不动（消费挂起为孤儿
@@ -513,13 +631,11 @@ impl SessionStore {
     /// （单条上限 + 全局预算余量，含「各会话最后一条保留」后的可淘汰量）。
     /// 编排命令在恢复工作区之前调用它——「超限拒绝」因此发生在任何不可逆
     /// 变更之前，不再出现「工作区已回滚、对话截断被拒、无 Undo 条目、重试
-    /// 必然复现」的死锁形态。truncate 落点处的检查保持为权威（预检与落点
-    /// 之间另一位写者可能改变条件——两处检查同口径，拒绝语义不变）。
-    /// 预检不探测备份锁可用性（r17 披露）：持锁停滞的对端仍会通过预检——
-    /// 此时拒绝发生在恢复之后（truncate 落点的 10s 有界等待），错误如实
-    /// 报告已恢复的 checkpoint 并给出可重试指引；对端解除后重试即可成功。
-    /// 在预检中试取锁并不能闭合这一窗口（取锁-释放-再取锁之间仍有一位
-    /// 写者竞态），只会增加一次无界定的锁往返，故保持披露而非加机制。
+    /// 必然复现」的死锁形态。编排命令（GUI/CLI）在预检之前已持有操作级
+    /// 跨进程准入 flock（`lock_rewound_turns_file`），并持有到截断落点，
+    /// 预检-落点窗口因此被准入锁闭合；truncate 落点处的同口径检查保持为
+    /// 纵深防御（拒绝语义一致）。直接调用本预检的测试/调用方不持有准入锁，
+    /// 投影只用于预判、不落盘。
     pub fn precheck_rewind_truncate(&self, id: &str, keep_turns: u32) -> Result<()> {
         validate_session_id(id)?;
         let session = self
@@ -577,7 +693,7 @@ impl SessionStore {
         reclaim_orphan_rewound_entries(&mut projected, &|candidate| {
             self.durable_session_record_is_absent(candidate)
         });
-        projected.entry(id.to_string()).or_default().push(record);
+        append_rewound_record_capped(projected.entry(id.to_string()).or_default(), record);
         enforce_rewound_map_budget(&mut projected, MAX_REWIND_TURNS_MAP_BYTES).context(
             "回退备份预算不足：投影入簿超限，已中止回退（transcript 未改动）；请删除或分叉旧会话释放备份预算",
         )?;
@@ -685,12 +801,7 @@ impl SessionStore {
             reclaim_orphan_rewound_entries(&mut backups, &|candidate| {
                 self.durable_session_record_is_absent(candidate)
             });
-            let records = backups.entry(id.to_string()).or_default();
-            records.push(record);
-            if records.len() > MAX_REWIND_BACKUPS_PER_SESSION {
-                let overflow = records.len() - MAX_REWIND_BACKUPS_PER_SESSION;
-                records.drain(..overflow);
-            }
+            append_rewound_record_capped(backups.entry(id.to_string()).or_default(), record);
             // 全局字节预算（r11 review M6）：执行在唯一增长点；各会话最后
             // 一条备份永不淘汰（review P2，回收记录保全），淘汰后仍超预算
             // 则整体拒绝——此处 transcript 仍未落盘，「transcript 未改动」
@@ -922,6 +1033,23 @@ impl SessionStore {
         });
         if let Err(error) = result {
             eprintln!("[sessions] purge rewound-turns backups failed: {error:#}");
+            // Last-resort discard for an unusable sidecar: purge runs after a
+            // session deletion and must never leave an unreadable/oversized
+            // map pinning every future rewind/undo. Quarantine already ran
+            // inside the load for the normal unusable cases; if it (or a read)
+            // failed, the deleted session's cleanup best-effort removes the
+            // active path so the next write starts clean.
+            let path = rewound_turns_path();
+            match std::fs::remove_file(&path) {
+                Ok(()) => eprintln!(
+                    "[sessions] purge discarded an unusable rewind backup: {}",
+                    path.display()
+                ),
+                Err(remove_error) if remove_error.kind() == ErrorKind::NotFound => {}
+                Err(remove_error) => eprintln!(
+                    "[sessions] purge could not discard the unusable rewind backup: {remove_error:#}"
+                ),
+            }
         }
     }
 }
@@ -1667,18 +1795,21 @@ mod tests {
     fn precheck_refuses_when_the_projected_map_exceeds_the_budget() {
         let (_lock, _env, tmp) = isolated_home();
         let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
-        // 五条单记录填充会话：每条 ~6.9 MB 序列化 ×5 ≈ 34.5 MB > 32 MiB
-        // 预算（33_554_432），且每条自身低于 8 MiB 单条上限。
+        // 四条单记录填充会话：每条 ~7.9 MB 序列化 ×4 ≈ 31.6 MB，低于侧车
+        // 读取上限（32 MiB + 4 KiB 余量），但加上本次 ~2.5 MB 的新记录后
+        // 投影入簿超过 32 MiB 预算（33_554_432）；每条自身均低于 8 MiB
+        // 单条上限。侧车本身必须可被有界读取成功，才能让拒绝确实发生在
+        // 投影预算检查而不是读取上限处。
         let path = rewound_turns_path();
         std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
             .expect("create sessions root");
         let mut seeded = HashMap::new();
-        for i in 0..5usize {
+        for i in 0..4usize {
             seeded.insert(
                 format!("sess-fill-{i}"),
                 vec![padded_rewound_record(
                     &format!("2026-01-{:02}T00:00:00+00:00", i + 1),
-                    6_900_000,
+                    7_900_000,
                 )],
             );
             // 填充会话必须是活会话（JSON 存在）：limits-audit review P2 起，
@@ -1704,7 +1835,7 @@ mod tests {
             test_message("user", "第一轮".into()),
             test_message("assistant", "答一".into()),
             test_message("user", "第二轮".into()),
-            test_message("assistant", "答二".into()),
+            test_message("assistant", "答二".repeat(1_000_000)),
         ];
         store.update_messages(&id, messages.clone()).expect("seed");
         let error = store
@@ -1734,6 +1865,125 @@ mod tests {
             .precheck_rewind_truncate(&id, 1)
             .expect("without the seeded sidecar the same precheck succeeds");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Bounded-read tooth (review fix): an oversized sidecar is quarantined
+    /// at the read cap before serde allocates an unbounded map, so it can
+    /// never globally lock out rewind/undo; the evidence is preserved and the
+    /// next truncate rebuilds a valid sidecar.
+    #[test]
+    fn oversized_sidecar_is_quarantined_and_rewind_recovers() {
+        let (_lock, _env, tmp) = isolated_home();
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
+            .expect("create sessions root");
+        let file = std::fs::File::create(&path).expect("create oversized sidecar");
+        file.set_len(REWIND_SIDECAR_READ_CAP + 1)
+            .expect("size oversized sidecar");
+        drop(file);
+        assert!(
+            store
+                .rewound_turns_records("sess-any")
+                .expect("an oversized sidecar must not lock out reads")
+                .is_empty(),
+            "the unusable sidecar reads as empty"
+        );
+        assert!(
+            !path.exists(),
+            "the oversized sidecar must be quarantined away from the active path"
+        );
+        let evidence = std::fs::read_dir(crate::platform::paths::sessions_root())
+            .expect("list sessions root")
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("_rewound_turns.json.corrupt-")
+            });
+        assert!(
+            evidence,
+            "quarantine evidence must be preserved beside the sidecar"
+        );
+
+        // Recovery: precheck + authoritative truncate work again and write a
+        // fresh sidecar containing only the new record.
+        let session = store
+            .create_new("/model".into(), None, std::env::temp_dir())
+            .expect("create");
+        let id = session.metadata.id.clone();
+        store
+            .update_messages(
+                &id,
+                vec![
+                    test_message("user", "第一轮".into()),
+                    test_message("assistant", "答一".into()),
+                    test_message("user", "第二轮".into()),
+                    test_message("assistant", "答二".into()),
+                ],
+            )
+            .expect("seed");
+        store
+            .precheck_rewind_truncate(&id, 1)
+            .expect("precheck recovers after the oversized sidecar is quarantined");
+        let outcome = store
+            .truncate_to_user_turn(&id, 1, None)
+            .expect("truncate recovers after the oversized sidecar is quarantined");
+        assert_eq!(outcome.rewound_turns, 1);
+        let persisted: HashMap<String, Vec<RewoundTurnsRecord>> =
+            serde_json::from_slice(&std::fs::read(&path).expect("read rebuilt sidecar"))
+                .expect("parse rebuilt sidecar");
+        assert_eq!(persisted.get(&id).map(Vec::len), Some(1));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Purge must be able to discard an unusable oversized sidecar instead of
+    /// failing with the same error on every session deletion forever.
+    #[test]
+    fn purge_discards_an_oversized_sidecar() {
+        let (_lock, _env, tmp) = isolated_home();
+        let _store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
+            .expect("create sessions root");
+        let file = std::fs::File::create(&path).expect("create oversized sidecar");
+        file.set_len(REWIND_SIDECAR_READ_CAP + 1)
+            .expect("size oversized sidecar");
+        drop(file);
+        SessionStore::purge_rewound_turns_backups(&["sess-x".to_string()]);
+        assert!(
+            !path.exists(),
+            "purge must leave no active oversized sidecar behind"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Exact-cap boundary: the shared append helper accepts exactly
+    /// MAX_REWIND_BACKUPS_PER_SESSION records and drops the oldest only on
+    /// the one-over push.
+    #[test]
+    fn append_rewound_record_capped_keeps_exact_cap_and_drops_oldest_overflow() {
+        let mut records: Vec<RewoundTurnsRecord> = (0..MAX_REWIND_BACKUPS_PER_SESSION - 1)
+            .map(|i| padded_rewound_record(&format!("2026-01-01T00:00:{i:02}+00:00"), 4))
+            .collect();
+        let first = records[0].rewound_at.clone();
+        append_rewound_record_capped(
+            &mut records,
+            padded_rewound_record("2026-01-01T00:01:00+00:00", 4),
+        );
+        assert_eq!(records.len(), MAX_REWIND_BACKUPS_PER_SESSION);
+        assert_eq!(records[0].rewound_at, first, "exact cap keeps the oldest");
+        append_rewound_record_capped(
+            &mut records,
+            padded_rewound_record("2026-01-01T00:02:00+00:00", 4),
+        );
+        assert_eq!(records.len(), MAX_REWIND_BACKUPS_PER_SESSION);
+        assert_ne!(records[0].rewound_at, first, "overflow drops the oldest");
+        assert_eq!(
+            records.last().expect("newest").rewound_at,
+            "2026-01-01T00:02:00+00:00"
+        );
     }
 
     /// 行为牙（limits-audit review P2，删除会话配额泄漏）：purge 在删除提交
@@ -1831,6 +2081,36 @@ mod tests {
             "the just-written backup record is present"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Review fix: the precheck projection and the authoritative truncate RMW
+    /// share the same per-session cap trim helper, so the projection cannot
+    /// over-count records truncate will evict.
+    #[test]
+    fn precheck_and_truncate_share_the_per_session_cap_trim() {
+        let source = include_str!("rewind.rs");
+        let start = source
+            .find("pub fn precheck_rewind_truncate")
+            .expect("precheck must exist");
+        let end = source[start..]
+            .find("pub fn truncate_to_user_turn")
+            .expect("precheck slice end must exist");
+        let pre = &source[start..start + end];
+        assert!(
+            pre.contains("append_rewound_record_capped(") && !pre.contains("records.drain("),
+            "the precheck projection must route through the shared cap trim"
+        );
+        let locked_start = source
+            .find("pub fn truncate_to_user_turn_locked")
+            .expect("locked truncate must exist");
+        let locked_end = source[locked_start..]
+            .find("pub fn latest_rewound_turns_record")
+            .expect("locked truncate slice end must exist");
+        let locked = &source[locked_start..locked_start + locked_end];
+        assert!(
+            locked.contains("append_rewound_record_capped(") && !locked.contains("records.drain("),
+            "the authoritative truncate must route through the same cap trim"
+        );
     }
 
     /// 行为牙（limits-audit review P2）：回收只动「已确认孤儿」——活会话

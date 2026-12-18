@@ -715,8 +715,8 @@ fn set_pinned(id: &str, pinned: bool, output: OutputMode) -> Result<CliOutcome, 
     // cleared (`mark_retention_reconciliation_due`) dies with it: a
     // concurrently running desktop store's stamp is untouched and its next
     // ordinary save could skip reconciliation while the counted history
-    // sits over a cap. Reconcile the shared on-disk budget before returning
-    // instead — the GUI path keeps its stamp-driven sweep, this path cannot.
+    // sits over a cap. Reconcile the shared on-disk budget before returning;
+    // the GUI command layer takes the same immediate path after unpin/archive.
     // The sweep reads fresh metadata: a desktop activity save that landed
     // between this process's boot and this reconciliation refreshes a
     // record's `updated_at` on disk without changing the filename set, so
@@ -863,12 +863,11 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
         }
         // The verified pin-clear above is the same exemption transition an
         // unpin is: an archived session still counts toward the retention
-        // cap, so a recently swept desktop store would otherwise skip its
-        // next reconciliation while the counted history sits over a cap.
-        // Reconcile the shared on-disk budget before returning, on fresh
-        // metadata (see `set_pinned` for the cache rationale). A sweep fault
-        // is reported to stderr and must not fail the command: both durable
-        // writes above have already landed. That reconciliation can evict
+        // cap, so the shared on-disk budget is reconciled before returning,
+        // on fresh metadata (see `set_pinned` for the rationale). The GUI
+        // archive command runs the same immediate reconciliation. A sweep
+        // fault is reported to stderr and must not fail the command: both
+        // durable writes above have already landed. That reconciliation can evict
         // the just-archived session itself (at the cap it is the oldest
         // counted record the moment its pin clears), so the outcome states
         // it — an `archived` report over a record that no longer exists to
