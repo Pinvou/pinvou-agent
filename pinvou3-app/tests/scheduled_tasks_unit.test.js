@@ -5632,8 +5632,9 @@ async function steerTimeoutWhileSwitchedAwayUnblocksBackgroundQueue() {
   await tick();
   await tick();
 
-  // The original session's background queue: the chip must be degraded
-  // (non-steered) and the (new session's) composer untouched.
+  // The original session's background queue: the chip must be degraded and
+  // held because transport timeout leaves delivery unproven. The new
+  // session's composer stays untouched.
   const other = bridge.state.getMany(['chat']);
   assert.strictEqual(other.composerDraft, "", "recovery must not write the old session's text into the active session's composer");
   assert.strictEqual(await bridge.sessions.switchToSession("chat-bg-steer"), true);
@@ -5641,18 +5642,25 @@ async function steerTimeoutWhileSwitchedAwayUnblocksBackgroundQueue() {
   let view = bridge.state.getMany(['sessions', 'chat', 'scheduled']);
   assert.strictEqual(view.queued.length, 1, "the chip stays in the original session's queue");
   assert.strictEqual(view.queued[0].steered, false, "after the timeout recovery the chip is degraded to non-steered");
+  assert.strictEqual(view.queued[0].unconfirmed, true, "the transport-timeout chip is held for explicit user settlement");
 
-  // The degraded chip no longer blocks flushQueued: it is sent normally
-  // after the turn terminal, un-sticking the background queue.
+  // A later turn terminal must not auto-resend the unconfirmed chip. An
+  // explicit edit resolves the hold and releases it to the idle queue drain.
   harness.emit("chat:done", { session_id: "chat-bg-steer", generation: 1 });
   await tick();
   await tick();
   view = bridge.state.getMany(['sessions', 'chat', 'scheduled']);
-  assert.strictEqual(view.queued.length, 0, "after chat:done the flush consumes the degraded chip (the background queue is no longer stuck)");
+  assert.strictEqual(view.queued.length, 1, "chat:done preserves the unconfirmed chip instead of duplicating delivery");
+  assert.strictEqual(harness.calls.filter(function (call) { return call.cmd === "chat"; }).length, 0);
+  assert.strictEqual(await bridge.chat.editQueued("chat-bg-steer", view.queued[0].id, "用户确认后重发"), true);
+  await tick();
+  await tick();
+  view = bridge.state.getMany(['sessions', 'chat', 'scheduled']);
+  assert.strictEqual(view.queued.length, 0, "explicit user release drains the held chip");
   assert.strictEqual(
     harness.calls.filter(function (call) { return call.cmd === "chat"; }).length,
     1,
-    "the degraded chip is sent normally by flushQueued"
+    "the explicitly released chip is sent once"
   );
 }
 
