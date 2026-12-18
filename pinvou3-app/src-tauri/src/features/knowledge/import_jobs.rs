@@ -720,35 +720,31 @@ impl ImportJobStore {
         // silently dropped remainder.
         let (mut partial_warnings_total, mut partial_warnings) =
             Self::load_partial_warnings(&c, &id)?;
-        // 终态选择的遮蔽（审阅 P2-B @3acf3325c + 跟进 @54a918cad）：旧失败
-        // 任务压过新完成的批次是 failed-file 面的刻意设计（新成功任务不得遮
-        // 蔽仍需处理的旧失败），但完成轮询拿旧任务的状态会把当前批次的
-        // partial 警告一起遮掉——批次完成时警告缺席，或中途出现过又消失。
-        // general 轮询的警告批次改为**有意选择**：最新的带警告终态批次（不
-        // 论所选旧任务自身是否也有警告——只看所选任务是否为空会漏掉两者都
-        // 有警告的情形）；failed_files 仍归所选任务（旧失败列表保留），两个
-        // 面各司其职。显式按 id 查询保持原样（该调用方点名要那个任务）。
-        if job_id.is_none() && matches!(phase.as_str(), "done" | "done_with_errors" | "cancelled") {
-            let warning_source = c
+        // 警告面的权威来源 = **最新的终态批次**（审阅 P2 @82be7c6be）：
+        // general 轮询的状态体归属所选任务（旧失败/interrupted 优先是
+        // failed-file 面的刻意设计），但 partial 警告必须跟随最新完成结果——
+        // - 修复后重导（最新终态批次无警告）→ 不再回显更旧批次的过期警告
+        //   （「最新带警告批次」规则会让 repaired 条目继续挂过期警告）；
+        // - 旧 interrupted 任务被选中时，更新完成批次的警告照常显示（旧
+        //   phase 守卫会把新批次警告藏掉）；
+        // - 同一时间戳以 rowid 破平局（后建批次=当前批次）。failed_files 仍
+        //   归所选任务；显式按 id 查询保持原样（该调用方点名要那个任务）。
+        if job_id.is_none() {
+            let latest_terminal = c
                 .query_row(
                     "SELECT j.id FROM knowledge_import_jobs j \
                      WHERE j.state IN ('done','done_with_errors','cancelled') \
-                       AND EXISTS (SELECT 1 FROM knowledge_import_items i \
-                         WHERE i.job_id = j.id AND i.state='completed' \
-                           AND COALESCE(i.error,'')<>'') \
                      ORDER BY j.updated_at DESC, j.rowid DESC LIMIT 1",
                     [],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?;
-            match warning_source {
+            match latest_terminal {
                 Some(source_job) if source_job != id => {
                     let (shadow_total, shadow_warnings) =
                         Self::load_partial_warnings(&c, &source_job)?;
-                    if !shadow_warnings.is_empty() {
-                        partial_warnings_total = shadow_total;
-                        partial_warnings = shadow_warnings;
-                    }
+                    partial_warnings_total = shadow_total;
+                    partial_warnings = shadow_warnings;
                 }
                 _ => {}
             }
@@ -1748,6 +1744,138 @@ mod tests {
         assert!(
             !state.partial_warnings[0].contains("old-mixed"),
             "the old job's warning must not leak into the current batch's lane: {:?}",
+            state.partial_warnings[0]
+        );
+    }
+
+    /// 修复后重导的过期警告必须被最新权威结果取代（审阅 P2 @82be7c6be）：
+    /// 旧 done_with_errors 批次带 partial 警告，更新的批次把同一文件完整
+    /// 索引（无警告）——general 轮询的警告面跟随最新终态批次，不再把旧批
+    /// 次的过期警告挂在最新状态上；failed_files 仍归旧任务。
+    #[test]
+    fn terminal_shadow_suppresses_a_stale_warning_after_a_clean_reimport() {
+        let (jobs, _l1, collection_id) = setup();
+        let roots = vec![PathBuf::from("/tmp")];
+
+        // 旧任务 A：partial 警告 → done_with_errors（priority 2）。
+        let old_job = jobs.create(collection_id, &roots).unwrap();
+        let old_files = vec![PathBuf::from("/tmp/old-mixed.xlsx")];
+        jobs.prepare_items(&old_job, &old_files).unwrap();
+        let mut old_ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&old_job).unwrap() {
+            old_ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            c.execute(
+                "UPDATE knowledge_import_items SET state='completed',error=?2 WHERE id=?1",
+                params![
+                    old_ids[0],
+                    "部分工作表的值读取失败，3 个工作表仅余注记；正文不是文件完整内容"
+                ],
+            )
+            .unwrap();
+        }
+        jobs.finish(&old_job).unwrap();
+
+        // 新批次 B：同一文件完整索引（无警告）→ done（更新的权威结果）。
+        let new_job = jobs.create(collection_id, &roots).unwrap();
+        let new_files = vec![PathBuf::from("/tmp/new/old-mixed.xlsx")];
+        jobs.prepare_items(&new_job, &new_files).unwrap();
+        let mut new_ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&new_job).unwrap() {
+            new_ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            c.execute(
+                "UPDATE knowledge_import_items SET state='completed',error=NULL WHERE id=?1",
+                params![new_ids[0]],
+            )
+            .unwrap();
+        }
+        jobs.finish(&new_job).unwrap();
+
+        let state = jobs
+            .latest_state()
+            .unwrap()
+            .expect("the general poll must select a job");
+        assert_eq!(
+            state.job_id.as_deref(),
+            Some(old_job.as_str()),
+            "the failed-file lane keeps selecting the older failed job"
+        );
+        assert!(
+            state.partial_warnings.is_empty(),
+            "the repaired outcome is authoritative: no stale warning may ride the newest state: {:?}",
+            state.partial_warnings
+        );
+    }
+
+    /// 旧 interrupted 任务被 general 轮询选中（priority 1）时，更新完成批次
+    /// 的 partial 警告照常显示（审阅 P2 @82be7c6be 的第二半：旧 phase 守卫
+    /// 会把新批次警告藏掉）。
+    #[test]
+    fn terminal_shadow_surfaces_new_batch_warnings_behind_an_interrupted_job() {
+        let (jobs, _l1, collection_id) = setup();
+        let roots = vec![PathBuf::from("/tmp")];
+
+        // 旧任务 A：interrupted（priority 1，recovery 流程选它）。
+        let old_job = jobs.create(collection_id, &roots).unwrap();
+        jobs.prepare_items(&old_job, &[PathBuf::from("/tmp/old.md")])
+            .unwrap();
+        let mut _old_ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&old_job).unwrap() {
+            _old_ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            c.execute(
+                "UPDATE knowledge_import_jobs SET state='interrupted',updated_at=?2 WHERE id=?1",
+                params![old_job, 1_000_i64],
+            )
+            .unwrap();
+        }
+
+        // 新批次 B：partial 警告 → done。
+        let new_job = jobs.create(collection_id, &roots).unwrap();
+        jobs.prepare_items(&new_job, &[PathBuf::from("/tmp/new/current.xlsx")])
+            .unwrap();
+        let mut new_ids = Vec::new();
+        while let Some(item) = jobs.claim_next(&new_job).unwrap() {
+            new_ids.push(item.id);
+        }
+        {
+            let c = jobs.conn.lock();
+            c.execute(
+                "UPDATE knowledge_import_items SET state='completed',error=?2 WHERE id=?1",
+                params![
+                    new_ids[0],
+                    "部分工作表的值读取失败，1 个工作表仅余注记；正文不是文件完整内容"
+                ],
+            )
+            .unwrap();
+        }
+        jobs.finish(&new_job).unwrap();
+
+        let state = jobs
+            .latest_state()
+            .unwrap()
+            .expect("the general poll must select a job");
+        assert_eq!(
+            state.job_id.as_deref(),
+            Some(old_job.as_str()),
+            "the interrupted recovery lane keeps selecting the older job"
+        );
+        assert_eq!(
+            state.partial_warnings.len(),
+            1,
+            "the newer completed batch's warning must surface behind the interrupted selection: {:?}",
+            state.partial_warnings
+        );
+        assert!(
+            state.partial_warnings[0].contains("current.xlsx"),
+            "the warning names the newest batch's partial file: {:?}",
             state.partial_warnings[0]
         );
     }
