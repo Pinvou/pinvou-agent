@@ -38,6 +38,42 @@ const COMPLETE_MARKER: &str = "environment.json";
 /// or blocked machines replay the whole serial download timeout chain on the setup path at every startup, stalling engine pool init.
 const REPAIR_RETRY_COOLDOWN_SECS: u64 = 600;
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+/// Environment keys prepared by an install/repair that has not yet committed its
+/// registration. The old `InstalledPythonEnvironment` held [`INSTALL_LOCK`] until
+/// registration, which would invert the lock order once dependency resolution
+/// moved outside the marketplace write transaction (uninstall holds the write
+/// transaction and then takes `INSTALL_LOCK` in `prune_unused`). A pending key
+/// protects the environment from prune without holding any mutex across the
+/// marketplace lock acquisition.
+static PENDING_ENVIRONMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[derive(Debug)]
+struct PendingEnvironmentReservation {
+    environment_key: String,
+}
+
+impl PendingEnvironmentReservation {
+    fn new(environment_key: &str) -> Self {
+        PENDING_ENVIRONMENTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(environment_key.to_string());
+        Self {
+            environment_key: environment_key.to_string(),
+        }
+    }
+}
+
+impl Drop for PendingEnvironmentReservation {
+    fn drop(&mut self) {
+        let mut pending = PENDING_ENVIRONMENTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(index) = pending.iter().position(|key| key == &self.environment_key) {
+            pending.remove(index);
+        }
+    }
+}
 #[cfg(test)]
 static FAIL_NEXT_DOWNLOAD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -103,7 +139,7 @@ pub(super) struct InstalledPythonEnvironment {
     pub python_command: String,
     /// Held from environment readiness until Marketplace finishes the mcp.json and
     /// installed.json registration, so a concurrent uninstall cannot prune the not-yet-referenced environment.
-    _install_guard: std::sync::MutexGuard<'static, ()>,
+    _reservation: PendingEnvironmentReservation,
 }
 
 /// Installs and returns the isolated environment when the lock has a target for the current platform; returns `None` when it does not, and the caller
@@ -122,7 +158,7 @@ pub(super) fn ensure_installed(
         return Ok(None);
     };
 
-    let install_guard = INSTALL_LOCK
+    let _install_guard = INSTALL_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let environment_key = environment_key(target)?;
@@ -139,7 +175,7 @@ pub(super) fn ensure_installed(
         return Ok(Some(InstalledPythonEnvironment {
             site_packages,
             python_command: python_command.to_string(),
-            _install_guard: install_guard,
+            _reservation: PendingEnvironmentReservation::new(&environment_key),
         }));
     }
 
@@ -194,7 +230,7 @@ pub(super) fn ensure_installed(
     Ok(Some(InstalledPythonEnvironment {
         site_packages: destination.join("site-packages"),
         python_command: python_command.to_string(),
-        _install_guard: install_guard,
+        _reservation: PendingEnvironmentReservation::new(&environment_key),
     }))
 }
 
@@ -215,6 +251,10 @@ pub(super) fn prune_unused(active_locks: &[PythonDependencyLock]) -> Result<(), 
         wheel_hashes.extend(target.wheels.iter().map(|wheel| wheel.sha256.clone()));
     }
 
+    let pending_environments = PENDING_ENVIRONMENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let environment_root = environments_root();
     let cache_root = wheel_cache_root();
     let mut cleanup_errors = Vec::new();
@@ -224,7 +264,11 @@ pub(super) fn prune_unused(active_locks: &[PythonDependencyLock]) -> Result<(), 
     if let Ok(entries) = fs::read_dir(&environment_root) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.path().is_dir() && is_sha256(&name) && !environment_keys.contains(&name) {
+            if entry.path().is_dir()
+                && is_sha256(&name)
+                && !environment_keys.contains(&name)
+                && !pending_environments.iter().any(|key| key == &name)
+            {
                 if let Err(error) = remove_prunable_dir(&entry.path(), &environment_root) {
                     cleanup_errors.push(error);
                 }
@@ -1041,6 +1085,30 @@ mod tests {
     fn python_size_caps_match_the_register() {
         assert_eq!(MAX_WHEEL_BYTES, 2 * 1024 * 1024 * 1024);
         assert_eq!(MAX_ENVIRONMENT_BYTES, 4 * 1024 * 1024 * 1024);
+    }
+
+    /// A prepared-but-not-yet-registered environment is protected from prune
+    /// by its pending reservation without holding INSTALL_LOCK across the
+    /// marketplace lock acquisition; dropping the reservation re-enables prune.
+    #[test]
+    fn pending_environment_reservation_protects_from_prune_until_drop() {
+        crate::platform::test_support::with_temp_home("pinvou-python-cleanup-test", || {
+            let environment_key = "c".repeat(64);
+            let environment = environments_root().join(&environment_key);
+            fs::create_dir_all(&environment).unwrap();
+            let reservation = PendingEnvironmentReservation::new(&environment_key);
+            prune_unused(&[]).unwrap();
+            assert!(
+                environment.is_dir(),
+                "a pending reservation must keep the prepared environment from prune"
+            );
+            drop(reservation);
+            prune_unused(&[]).unwrap();
+            assert!(
+                !environment.exists(),
+                "dropping the reservation must let the next prune reclaim the environment"
+            );
+        });
     }
 
     struct FailingReader;

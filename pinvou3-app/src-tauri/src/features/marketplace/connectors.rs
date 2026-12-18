@@ -69,18 +69,25 @@ fn pip_index_rounds() -> [(&'static str, &'static [&'static str]); 2] {
 /// internal socket timeouts do not cover a wedged TCP connection or a hung
 /// resolver; without this bound a single wedged attempt blocked the
 /// install/repair lane indefinitely. Generous enough for large wheel chains
-/// on slow links; the retry ladder itself is unchanged, so the worst case is
-/// now bounded at 3 flag-attempts × 2 index rounds × this budget instead of
-/// unbounded.
+/// on slow links. Timeout and capture-overflow kills are terminal (retrying
+/// another flag or mirror cannot fix a wedged download), and each attempt is
+/// clamped to the remaining whole-lane budget, so the retry ladder can no
+/// longer multiply this budget across flag attempts and mirrors.
 const PIP_INSTALL_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
 
-/// Total wall-clock budget for the whole pip install ladder (satisfied probe
-/// excluded). One attempt may consume the full attempt timeout, but a
-/// timed-out or capture-overflow attempt is terminal (retrying another flag
-/// or mirror cannot fix a wedged download) and every later attempt is clamped
-/// to the remaining budget, so the marketplace write transaction cannot be
-/// held for 3 attempts × 2 index rounds × 30 minutes.
-const PIP_INSTALL_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(1800);
+/// Total wall-clock budget for the whole pip dependency lane (satisfied probe
+/// and install ladder share the same deadline). Single 1800 s value: the
+/// per-attempt cap and the whole-lane cap deliberately match, and both derive
+/// from [`PIP_INSTALL_ATTEMPT_TIMEOUT`] so the shipped 30-minute bound cannot
+/// drift between the two constants. The lane runs BEFORE `MarketplaceWriteTxn`
+/// is acquired (see `install_inner` / `repair_installed_python_tools_inner`),
+/// so even a wedged download never holds the global marketplace write lock.
+const PIP_INSTALL_TOTAL_BUDGET: std::time::Duration = PIP_INSTALL_ATTEMPT_TIMEOUT;
+
+/// Smallest useful attempt budget: a sub-second remainder would spawn a doomed
+/// attempt that the runner immediately kills and reports as `0s`; treat it as
+/// lane-budget exhaustion instead.
+const PIP_ATTEMPT_MIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Wall-clock budget for the importlib satisfied-probe that runs before the
 /// install ladder. The probe executes on every install/repair whose
@@ -98,10 +105,14 @@ const PIP_SATISFIED_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// to lose it entirely. Omission of earlier lines is marked, never silent.
 const PIP_FAILURE_TAIL_LINES: usize = 20;
 
-/// Keep the last [`PIP_FAILURE_TAIL_LINES`] lines of a pip failure text,
-/// prefixing an omission marker when earlier lines were dropped.
+/// Redact secrets and embedded URL userinfo, then keep the last
+/// [`PIP_FAILURE_TAIL_LINES`] lines of a pip failure text, prefixing an
+/// omission marker when earlier lines were dropped.
 fn pip_failure_tail(text: &str) -> String {
-    let trimmed = text.trim();
+    let redacted = crate::platform::redact_url_credentials_in_text(
+        &crate::platform::credential_store::redact_secret(text),
+    );
+    let trimmed = redacted.trim();
     let lines: Vec<&str> = trimmed.lines().collect();
     if lines.len() <= PIP_FAILURE_TAIL_LINES {
         return trimmed.to_string();
@@ -116,24 +127,30 @@ fn pip_failure_tail(text: &str) -> String {
 /// Whether a bounded-runner error means the attempt was killed by its own
 /// wall-clock/capture bound. Timeout and overflow are terminal for the pip
 /// ladder: retrying the same command with another install flag or mirror
-/// only multiplies the wait and holds the marketplace write lock longer.
+/// cannot fix a wedged download and only multiplies the wait.
 fn pip_attempt_failure_is_terminal(error: &str) -> bool {
     error.contains(crate::platform::process::CAPTURE_TIMEOUT_ANCHOR)
         || error.contains(crate::platform::process::CAPTURE_OVERFLOW_ANCHOR)
 }
 
 /// Remaining budget for the next pip attempt, or `None` once the whole-lane
-/// deadline has expired. Each attempt is also clamped to the per-attempt cap.
+/// deadline has expired or only a sub-second sliver remains (skip the doomed
+/// `timed out after 0s` attempt). Whole seconds are rounded UP so the timeout
+/// diagnostic reports the real announced bound (`1800s`, not `1799s` from the
+/// tiny elapsed-since-deadline fraction), and each attempt is clamped to the
+/// per-attempt cap.
 fn pip_attempt_budget(
     deadline: std::time::Instant,
     now: std::time::Instant,
 ) -> Option<std::time::Duration> {
     let remaining = deadline.saturating_duration_since(now);
-    if remaining.is_zero() {
-        None
-    } else {
-        Some(remaining.min(PIP_INSTALL_ATTEMPT_TIMEOUT))
+    if remaining < PIP_ATTEMPT_MIN_BUDGET {
+        return None;
     }
+    let rounded_up = remaining
+        .as_secs()
+        .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+    Some(std::time::Duration::from_secs(rounded_up).min(PIP_INSTALL_ATTEMPT_TIMEOUT))
 }
 
 /// 把 JSON 值以 pretty 形式写盘(迁移与 connector 注册共用)。
@@ -252,6 +269,10 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
         }
         let python_cmd = "python3";
         let deps = &manifest.pip_dependencies;
+        // One deadline for the whole lane: the satisfied probe and every
+        // install attempt share it, so a wedged probe cannot add 30 s on top
+        // of a full 30-minute ladder.
+        let lane_deadline = std::time::Instant::now() + PIP_INSTALL_TOTAL_BUDGET;
 
         // ① 预检:依赖已可用就直接 Ok,不跑 pip。用 importlib.metadata 按 PyPI 包名查
         //    (python-pptx 等),全部命中即满足。修「明明已装(系统包/此前装过)却仍判失败」。
@@ -312,18 +333,16 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
         // The default-index round runs first (no -i, so the user's pip.conf /
         // corporate index keeps priority); only after the whole round fails do
         // we rerun once via Tsinghua TUNA (rounds defined in pip_index_rounds).
-        // Each attempt is wall-clock bounded (PIP_INSTALL_ATTEMPT_TIMEOUT,
-        // kill-tree on expiry); the satisfied-probe ahead of the ladder
-        // carries its own bound (PIP_SATISFIED_PROBE_TIMEOUT), so the whole
-        // lane is bounded. The ladder is unchanged, so the worst case is
-        // 3 flag-attempts × 2 index rounds × that budget — bounded, where a
-        // wedged attempt used to block the lane indefinitely. Each round's own
-        // last error goes into the final error: keeping only the last round
-        // would hide the default-index root cause that triggered the mirror
-        // retry (same convention as the first-error causal chain in
+        // Each attempt is clamped to the remaining whole-lane budget
+        // (`PIP_INSTALL_TOTAL_BUDGET`), never longer than the per-attempt cap;
+        // the satisfied probe ahead of the ladder shares that deadline.
+        // Timeout/overflow kills are terminal: retrying another flag or mirror
+        // cannot fix a wedged download and would only multiply the wait. Each
+        // round's own last error goes into the final error: keeping only the
+        // last round would hide the default-index root cause that triggered
+        // the mirror retry (same convention as the first-error causal chain in
         // tmeet/npm).
         let mut round_errors: Vec<String> = Vec::new();
-        let lane_deadline = std::time::Instant::now() + PIP_INSTALL_TOTAL_BUDGET;
         for (round_label, index_args) in pip_index_rounds() {
             let mut last_err = String::new();
             for extra in attempts {
@@ -333,10 +352,14 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
                     if !last_err.is_empty() {
                         round_errors.push(format!("{round_label}: {last_err}"));
                     }
+                    let detail = if round_errors.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", round_errors.join("; "))
+                    };
                     return Err(format!(
-                        "pip dependency install failed: total install budget of {}s exhausted ({})",
-                        PIP_INSTALL_TOTAL_BUDGET.as_secs(),
-                        round_errors.join("; ")
+                        "pip dependency install failed: total install budget of {}s exhausted{detail}",
+                        PIP_INSTALL_TOTAL_BUDGET.as_secs()
                     ));
                 };
                 match run(extra, index_args, attempt_timeout) {
@@ -358,14 +381,23 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
                         ));
                     }
                     Err(e) if pip_attempt_failure_is_terminal(&e) => {
-                        let prior = if round_errors.is_empty() {
+                        let mut context = Vec::new();
+                        if !last_err.is_empty() {
+                            context.push(format!("previous attempt in {round_label}: {last_err}"));
+                        }
+                        if !round_errors.is_empty() {
+                            context.push(format!("earlier failures: {}", round_errors.join("; ")));
+                        }
+                        let context = if context.is_empty() {
                             String::new()
                         } else {
-                            format!("; earlier failures: {}", round_errors.join("; "))
+                            format!("; {}", context.join("; "))
                         };
                         return Err(format!(
-                            "pip dependency install failed on {round_label} ({}): {e}{prior}",
-                            extra.join(" ")
+                            "pip dependency install failed on {round_label} ({}): {}; lane budget {}s{context}",
+                            extra.join(" "),
+                            pip_failure_tail(&e),
+                            PIP_INSTALL_TOTAL_BUDGET.as_secs()
                         ));
                     }
                     Err(e) => {
@@ -1772,6 +1804,8 @@ mod pip_rounds_tests {
             PIP_INSTALL_ATTEMPT_TIMEOUT,
             std::time::Duration::from_secs(1800)
         );
+        assert_eq!(PIP_INSTALL_TOTAL_BUDGET, PIP_INSTALL_ATTEMPT_TIMEOUT);
+        assert_eq!(PIP_ATTEMPT_MIN_BUDGET, std::time::Duration::from_secs(1));
         assert_eq!(PIP_FAILURE_TAIL_LINES, 20);
     }
 
@@ -1833,15 +1867,13 @@ mod pip_rounds_tests {
         );
     }
 
-    /// The default-index round must run first as a whole round (respecting the
-    /// user's pip.conf/corporate index; TUNA is only the last fallback): this
-    /// test fails if the round order is swapped.
     #[test]
     fn pip_total_budget_and_terminal_failures_are_pinned() {
         assert_eq!(
             PIP_INSTALL_TOTAL_BUDGET,
             std::time::Duration::from_secs(1800)
         );
+        assert_eq!(PIP_INSTALL_TOTAL_BUDGET, PIP_INSTALL_ATTEMPT_TIMEOUT);
         let now = std::time::Instant::now();
         assert_eq!(
             pip_attempt_budget(now + std::time::Duration::from_secs(300), now),
@@ -1852,6 +1884,20 @@ mod pip_rounds_tests {
             Some(PIP_INSTALL_ATTEMPT_TIMEOUT)
         );
         assert_eq!(
+            pip_attempt_budget(now + std::time::Duration::from_secs(1), now),
+            Some(std::time::Duration::from_secs(1))
+        );
+        assert_eq!(
+            pip_attempt_budget(now + std::time::Duration::from_millis(300_500), now),
+            Some(std::time::Duration::from_secs(301)),
+            "sub-second slivers are rounded up so the timeout message reports the real bound"
+        );
+        assert_eq!(
+            pip_attempt_budget(now + std::time::Duration::from_millis(999), now),
+            None,
+            "a sub-second remainder must not spawn a doomed timed out after 0s attempt"
+        );
+        assert_eq!(
             pip_attempt_budget(now, now + std::time::Duration::from_secs(1)),
             None
         );
@@ -1859,11 +1905,131 @@ mod pip_rounds_tests {
             "python3 timed out after 1800s: fixture"
         )));
         assert!(pip_attempt_failure_is_terminal(&format!(
-            "python3 output exceeded 1048576 bytes: fixture"
+            "python3 output exceeded 4194304 bytes: fixture"
         )));
         assert!(!pip_attempt_failure_is_terminal(
             "python3 wait error: fixture"
         ));
+    }
+
+    #[test]
+    fn pip_failure_tail_redacts_credentials_before_tailing() {
+        let text = "download https://user:secret@mirror.example/simple failed\n\
+                    Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let tail = pip_failure_tail(text);
+        assert!(!tail.contains("user:secret"), "{tail}");
+        assert!(tail.contains("mirror.example"), "{tail}");
+        assert!(
+            !tail.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{tail}"
+        );
+        assert!(tail.contains("[REDACTED]"), "{tail}");
+    }
+
+    /// Wiring pins for the ladder body: reverting any of these left the helper
+    /// tests green while the shipped lane lost the guard. Keep the source shape
+    /// pinned with whitespace collapsed so rustfmt wrapping cannot mask a drop.
+    #[test]
+    fn pip_ladder_wiring_pins_budget_precheck_terminal_arm_and_attempt_timeout() {
+        let source = include_str!("connectors.rs");
+        let production = &source[..source
+            .find("#[cfg(test)]\nmod pip_rounds_tests {")
+            .expect("test module boundary must exist")];
+        let compact =
+            |text: &str| -> String { text.chars().filter(|ch| !ch.is_whitespace()).collect() };
+
+        let lane_deadline_at = production
+            .find("let lane_deadline = std::time::Instant::now() + PIP_INSTALL_TOTAL_BUDGET;")
+            .expect("lane deadline declaration must exist");
+        let probe_at = production
+            .find("let mut probe = std::process::Command::new(python_cmd);")
+            .expect("satisfied probe must exist");
+        assert!(
+            lane_deadline_at < probe_at,
+            "the satisfied probe must share the whole-lane deadline"
+        );
+
+        let ladder_start = production
+            .find("let mut round_errors: Vec<String> = Vec::new();")
+            .expect("ladder start must exist");
+        let ladder_end = production[ladder_start..]
+            .find("pub(super) fn add_to_mcp_json")
+            .map(|offset| ladder_start + offset)
+            .expect("ladder end must exist");
+        let ladder = compact(&production[ladder_start..ladder_end]);
+
+        let budget_at = ladder
+            .find("pip_attempt_budget(lane_deadline,std::time::Instant::now())")
+            .expect("budget precheck must call pip_attempt_budget with the lane deadline");
+        let precheck_branch = ladder[budget_at..]
+            .find("else{")
+            .map(|offset| budget_at + offset)
+            .expect("budget precheck must have an exhaustion branch");
+        let run_at = ladder
+            .find("matchrun(extra,index_args,attempt_timeout)")
+            .expect("ladder must call run with the computed attempt_timeout");
+        assert!(
+            budget_at < precheck_branch && precheck_branch < run_at,
+            "the budget precheck must guard every run attempt"
+        );
+        assert!(
+            ladder.contains("totalinstallbudgetof{}sexhausted"),
+            "the budget precheck branch must return the lane-budget diagnostic"
+        );
+        assert!(
+            !ladder.contains("run(extra,index_args,PIP_INSTALL_ATTEMPT_TIMEOUT)"),
+            "run must receive the remaining-budget attempt_timeout, never the constant"
+        );
+
+        let run_start = production
+            .find("let run = |extra: &[&str],")
+            .expect("run closure must exist");
+        let run_window = compact(&production[run_start..ladder_start]);
+        assert!(
+            run_window.contains("attempt_timeout:std::time::Duration"),
+            "run must take the attempt timeout as a parameter"
+        );
+        assert!(
+            run_window.contains("output_with_timeout_and_kill_tree(cmd,attempt_timeout)"),
+            "run must pass attempt_timeout into the bounded runner"
+        );
+        assert!(
+            !run_window
+                .contains("output_with_timeout_and_kill_tree(cmd,PIP_INSTALL_ATTEMPT_TIMEOUT)"),
+            "run must not bypass the lane-budget clamp with the constant timeout"
+        );
+
+        let terminal_at = ladder
+            .find("Err(e)ifpip_attempt_failure_is_terminal(&e)=>{")
+            .expect("terminal timeout/overflow match arm must exist");
+        let generic_err_at = ladder
+            .rfind("Err(e)=>{")
+            .expect("generic failed-attempt arm must exist");
+        assert!(
+            terminal_at < generic_err_at,
+            "the terminal timeout/overflow arm must precede the generic error arm"
+        );
+        let terminal_branch = &ladder[terminal_at..generic_err_at];
+        assert!(
+            terminal_branch.contains("returnErr(format!("),
+            "the terminal arm must fail fast instead of retrying flags/mirrors"
+        );
+        assert!(
+            terminal_branch.contains("pip_failure_tail(&e)"),
+            "the terminal arm must route the runner detail through pip_failure_tail"
+        );
+        assert!(
+            terminal_branch.contains("previousattemptin"),
+            "the terminal diagnostic must retain same-round last_err context"
+        );
+        assert!(
+            terminal_branch.contains("PIP_INSTALL_TOTAL_BUDGET.as_secs()"),
+            "the terminal diagnostic must report the lane budget"
+        );
+        assert!(
+            terminal_branch.contains("pip_failure_tail(&e)") && !terminal_branch.contains(":{e}"),
+            "the terminal arm must not return the raw runner error"
+        );
     }
 
     #[test]
@@ -1884,6 +2050,9 @@ mod pip_rounds_tests {
         assert!(!tail.contains("line 5\n"), "{tail}");
     }
 
+    /// The default-index round must run first as a whole round (respecting the
+    /// user's pip.conf/corporate index; TUNA is only the last fallback): this
+    /// test fails if the round order is swapped.
     #[test]
     fn pip_mirror_round_runs_after_default_round() {
         let rounds = pip_index_rounds();
