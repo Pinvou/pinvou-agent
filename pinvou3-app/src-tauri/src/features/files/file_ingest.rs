@@ -180,7 +180,8 @@ pub struct IngestResult {
 impl IngestResult {
     /// 缺工具/不支持时的占位结果（warning 文案，无 markdown）。
     ///
-    /// 字段默认与既有字面量逐字段一致：`markdown: None`、`token_estimate: 0`、
+    /// `markdown: None` 表示没有可用抽取正文，因此 `extraction_incomplete`
+    /// 为 true（内层失败需向上传播完整度信号）；`token_estimate: 0`，
     /// `warning: Some(warning)`，`path` 由 `path.to_string_lossy()` 还原（与各
     /// ingest 函数顶部预计算的 `path_str` 等价）。
     pub fn warning(
@@ -198,7 +199,7 @@ impl IngestResult {
             token_estimate: 0,
             byte_size,
             warning: Some(warning.into()),
-            extraction_incomplete: false,
+            extraction_incomplete: true,
         }
     }
 
@@ -626,7 +627,7 @@ mod tests {
             token_estimate: 0,
             byte_size: 5,
             warning: Some("缺工具".into()),
-            extraction_incomplete: false,
+            extraction_incomplete: true,
         };
         assert_eq!(via_ctor.kind, literal.kind);
         assert_eq!(via_ctor.basename, literal.basename);
@@ -638,6 +639,11 @@ mod tests {
         assert_eq!(via_ctor.token_estimate, literal.token_estimate);
         assert_eq!(via_ctor.byte_size, literal.byte_size);
         assert_eq!(via_ctor.warning, literal.warning);
+        assert_eq!(
+            via_ctor.extraction_incomplete,
+            literal.extraction_incomplete
+        );
+        assert!(via_ctor.extraction_incomplete);
 
         // with_markdown()：markdown Some、token_estimate=estimate_tokens、warning None。
         let md = "# 标题\n正文内容".to_string();
@@ -658,6 +664,10 @@ mod tests {
         assert_eq!(via_ctor.token_estimate, literal.token_estimate);
         assert_eq!(via_ctor.byte_size, literal.byte_size);
         assert_eq!(via_ctor.warning, literal.warning);
+        assert_eq!(
+            via_ctor.extraction_incomplete,
+            literal.extraction_incomplete
+        );
 
         // placeholder()：markdown None、token_estimate 0、warning None。
         let via_ctor = IngestResult::placeholder("image", &basename, &tmp, 5);
@@ -668,8 +678,18 @@ mod tests {
         assert_eq!(via_ctor.token_estimate, 0);
         assert_eq!(via_ctor.byte_size, 5);
         assert!(via_ctor.warning.is_none());
+        assert!(!via_ctor.extraction_incomplete);
 
         std::fs::remove_file(&tmp).ok();
+    }
+
+    #[test]
+    fn ingest_result_deserializes_without_extraction_incomplete_field() {
+        let legacy = r#"{"kind":"text","basename":"a.txt","path":"/tmp/a.txt","markdown":"hi","token_estimate":2,"byte_size":2,"warning":null}"#;
+        let result: IngestResult =
+            serde_json::from_str(legacy).expect("旧缓存的 JSON 必须可反序列化");
+        assert!(!result.extraction_incomplete);
+        assert_eq!(result.markdown.as_deref(), Some("hi"));
     }
 
     #[test]
@@ -826,6 +846,34 @@ mod tests {
                 "{name} 应标编码转换 warning,实际={:?}",
                 r.warning
             );
+            assert!(
+                !r.extraction_incomplete,
+                "{name} 的 GBK 无损转码是良性告警,不得标记不完整"
+            );
+        }
+    }
+
+    #[test]
+    fn ingest_lossy_decode_fallback_is_marked_incomplete() {
+        // 0xFF 既不是合法 UTF-8 也不是合法 GB18030 序列：走 from_utf8_lossy
+        // 兜底，正文含替换符，必须标记 extraction_incomplete=true。
+        let bytes = b"lossy-\xff-body";
+        for name in ["lossy_notes.txt", "lossy_notes.custom"] {
+            let p = write_tmp(name, bytes);
+            let r = ingest(&p);
+            std::fs::remove_file(&p).ok();
+            assert_eq!(r.kind, "text", "{name} 应嗅探为 text");
+            let md = r.markdown.expect("lossy 兜底仍应产出正文");
+            assert!(md.contains('\u{fffd}'), "{name} lossy 正文应含替换符");
+            assert!(
+                r.warning.as_deref().unwrap_or("").contains("替换符"),
+                "{name} 应标 lossy warning,实际={:?}",
+                r.warning
+            );
+            assert!(
+                r.extraction_incomplete,
+                "{name} 有损解码必须标记 extraction_incomplete"
+            );
         }
     }
 
@@ -919,6 +967,10 @@ mod tests {
             "应明确提示发生 UTF-16 转换,实际={:?}",
             r.warning
         );
+        assert!(
+            !r.extraction_incomplete,
+            "UTF-16 无损转码是良性告警,不得标记不完整"
+        );
     }
 
     #[test]
@@ -948,6 +1000,10 @@ mod tests {
                 r.warning.as_deref().unwrap_or("").contains("无 BOM UTF-16"),
                 "{name} 应提示无 BOM UTF-16 转换,实际={:?}",
                 r.warning
+            );
+            assert!(
+                !r.extraction_incomplete,
+                "{name} 无 BOM UTF-16 无损转码不得标记不完整"
             );
         }
     }
