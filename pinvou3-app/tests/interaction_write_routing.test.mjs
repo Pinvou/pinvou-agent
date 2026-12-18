@@ -6,7 +6,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import './helpers/i18n-all.js';
-import { isActiveChildRecoveryNotice, restoreChildRecoveryNotices, upsertRecoveryNotice } from '../src/features/conversation/model-recovery.js';
+import { isActiveRecoveryNotice, isActiveChildRecoveryNotice, restoreChildRecoveryNotices, upsertRecoveryNotice } from '../src/features/conversation/model-recovery.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const interactionBridgeSource = fs.readFileSync(path.join(here, '..', 'src', 'platform', 'tauri', 'bridge', 'interaction.js'), 'utf8');
@@ -21,7 +21,7 @@ const bridgeMessagesSource = fs.readFileSync(path.join(here, '..', 'src', 'share
 // （in-flight 清空）后旧读取才返回。只靠瞬时 in-flight 集合识别不了这种
 // 顺序——epoch 校验必须在场（审计 P1）。
 function loadInteractionRuntime() {
-  const root = { PinvouModelRecovery: { isActiveChildRecoveryNotice, restoreChildRecoveryNotices } };
+  const root = { PinvouModelRecovery: { isActiveRecoveryNotice, isActiveChildRecoveryNotice, restoreChildRecoveryNotices } };
   vm.runInNewContext(bridgeMessagesSource + '\n' + fs.readFileSync(path.join(here, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8') + '\n' + interactionBridgeSource, { window: root, globalThis: root });
   // 真实共享 userMessageDisplayText（PinvouBridgeShared 工厂闭包内定义）：
   // editLastTurn 的乐观切片经它 → isInternalUserMessage 读真实 classic 分类器。
