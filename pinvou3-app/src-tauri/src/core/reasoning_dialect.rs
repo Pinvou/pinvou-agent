@@ -110,6 +110,7 @@ pub fn reasoning_dialect_from_base_url(base_url: &str, model: &str) -> Reasoning
         base_url,
         &[
             "volces.com",
+            "cn-volces.com",
             "volcengine.com",
             "volcengine.cn",
             "byteplus.com",

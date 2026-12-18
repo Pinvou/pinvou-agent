@@ -1395,9 +1395,7 @@ fn review_max_tokens_field(api: ApiProvider, base_url: &str, model: &str) -> &'s
     let model_lower = model.trim().to_ascii_lowercase();
     let direct_moonshot_supported = api == ApiProvider::Moonshot
         && is_exact_moonshot_platform_route(base_url)
-        && DIRECT_MOONSHOT_SUPPORTED_MODELS
-            .iter()
-            .any(|id| model_lower.as_str() == *id);
+        && DIRECT_MOONSHOT_SUPPORTED_MODELS.contains(&model_lower.as_str());
     let exact_minimax_m3 = api == ApiProvider::Minimax
         && (is_exact_https_host_path(base_url, "api.minimax.io", "v1")
             || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1"))
