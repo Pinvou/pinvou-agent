@@ -2353,7 +2353,7 @@ impl<S: CredentialStore> MarketplaceManager<S> {
             Skip,
             ManifestError(ManagedDependencyError),
             Prepared {
-                manifest: ToolManifest,
+                manifest: Box<ToolManifest>,
                 install: Result<
                     Option<python_dependencies::InstalledPythonEnvironment>,
                     ManagedDependencyError,
@@ -2396,7 +2396,10 @@ impl<S: CredentialStore> MarketplaceManager<S> {
             pause_install_after_environment_for_test();
             prepared.push((
                 tool_id.clone(),
-                PreparedRepair::Prepared { manifest, install },
+                PreparedRepair::Prepared {
+                    manifest: Box::new(manifest),
+                    install,
+                },
             ));
         }
 
