@@ -79,9 +79,8 @@ pub(super) fn prepare_codex_prompt(
             && embedded_tokens.saturating_add(attachment.token_estimate) <= EMBED_TOTAL_MAX_TOKENS;
         if can_embed {
             embedded_tokens = embedded_tokens.saturating_add(attachment.token_estimate);
-            let resource =
-                TextResourceContents::new(attachment.markdown.as_deref().unwrap_or_default(), uri)
-                    .mime_type(text_mime_type(&path));
+            let resource = TextResourceContents::new(embedded_attachment_text(attachment), uri)
+                .mime_type(text_mime_type(&path));
             blocks.push(ContentBlock::Resource(EmbeddedResource::new(
                 EmbeddedResourceResource::TextResourceContents(resource),
             )));
@@ -130,6 +129,26 @@ pub(super) fn prepare_codex_prompt(
         blocks,
         display_attachments,
     })
+}
+
+/// Codex ACP 嵌入资源正文：与桌面附件段保持一致，抽取不完整/警告必须随正文
+/// 披露，避免退化电子表格/压缩包在该路径被当成完整文件内容。
+fn embedded_attachment_text(attachment: &IngestResult) -> String {
+    let mut content = String::new();
+    if attachment.extraction_incomplete {
+        content.push_str(
+            "**注意:以下内容不是该文件的完整内容(抽取出现问题),仅供参考;\
+             完整内容请用原始文件读取工具重新读取。**\n",
+        );
+    }
+    if let Some(warning) = &attachment.warning {
+        content.push_str(&format!("⚠️ {warning}\n"));
+    }
+    if !content.is_empty() {
+        content.push('\n');
+    }
+    content.push_str(attachment.markdown.as_deref().unwrap_or_default());
+    content
 }
 
 /// Codex 图片附件仅接受栅格格式：svg/bmp 虽在共享 MIME 表内（工作区预览用），
@@ -215,6 +234,7 @@ mod tests {
             token_estimate: tokens,
             byte_size: fs::metadata(path).unwrap().len(),
             warning: None,
+            extraction_incomplete: false,
         }
     }
 
@@ -278,5 +298,27 @@ mod tests {
         .err()
         .expect("image capability must be enforced");
         assert!(error.to_string().contains("未声明图片输入能力"));
+    }
+
+    #[test]
+    fn embedded_resource_discloses_warning_and_incomplete_extraction() {
+        let dir = TestDir::new("degraded");
+        let path = dir.path().join("book.xlsx");
+        fs::write(&path, b"xlsx").unwrap();
+        let mut attachment = attachment(&path, "xlsx", Some("partial diagnostics"), 10);
+        attachment.warning = Some("部分工作表的值读取失败".into());
+        attachment.extraction_incomplete = true;
+        let capabilities = PromptCapabilities::new().embedded_context(true);
+        let prepared = prepare_codex_prompt("", &[attachment], &[], &capabilities).unwrap();
+        let text = match &prepared.blocks[0] {
+            ContentBlock::Resource(embedded) => match &embedded.resource {
+                EmbeddedResourceResource::TextResourceContents(resource) => &resource.text,
+                other => panic!("unexpected resource: {other:?}"),
+            },
+            other => panic!("expected embedded resource, got {other:?}"),
+        };
+        assert!(text.contains("不是该文件的完整内容"), "{text}");
+        assert!(text.contains("部分工作表的值读取失败"), "{text}");
+        assert!(text.contains("partial diagnostics"), "{text}");
     }
 }

@@ -38,7 +38,7 @@ pub(super) fn ingest_text(
     if pinvou_knowledge::looks_like_secret_material(&bytes) {
         return redacted_secret_placeholder(basename, path_str, byte_size);
     }
-    let (content, warning) = decode_text_bytes(&bytes);
+    let (content, warning, extraction_incomplete) = decode_text_bytes(&bytes);
     let tokens = content.as_ref().map(|c| estimate_tokens(c)).unwrap_or(0);
     IngestResult {
         kind: "text".into(),
@@ -48,6 +48,7 @@ pub(super) fn ingest_text(
         token_estimate: tokens,
         byte_size,
         warning,
+        extraction_incomplete,
     }
 }
 
@@ -84,7 +85,7 @@ pub(super) fn sniff_text_or_binary(
         return binary_placeholder(basename, path_str, byte_size);
     }
     // 判定为文本:统一解码(UTF-8 / UTF-16 / GB18030 / 最终 lossy 兜底)。
-    let (content, encoding_warning) = decode_text_bytes(&bytes);
+    let (content, encoding_warning, extraction_incomplete) = decode_text_bytes(&bytes);
     let tokens = content.as_ref().map(|c| estimate_tokens(c)).unwrap_or(0);
     IngestResult {
         kind: "text".into(),
@@ -94,6 +95,7 @@ pub(super) fn sniff_text_or_binary(
         token_estimate: tokens,
         byte_size,
         warning: encoding_warning,
+        extraction_incomplete,
     }
 }
 
@@ -180,7 +182,7 @@ fn decode_utf16(
     bytes: &[u8],
     endian: Utf16Endian,
     bom_len: usize,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, bool) {
     let payload = &bytes[bom_len..];
     let label = match endian {
         Utf16Endian::Little => "UTF-16 LE",
@@ -190,6 +192,7 @@ fn decode_utf16(
         return (
             None,
             Some(format!("检测到 {label} 编码,但文件字节数不完整,未读取内容")),
+            true,
         );
     }
     let units: Vec<u16> = payload
@@ -205,31 +208,36 @@ fn decode_utf16(
             (
                 Some(text.trim_start_matches('\u{feff}').to_string()),
                 Some(format!("检测到 {bom}{label} 编码,已转换为 UTF-8")),
+                false,
             )
         }
         Err(_) => (
             None,
             Some(format!("检测到 {label} 编码,但内容损坏,未读取内容")),
+            true,
         ),
     }
 }
 
 /// 把已读到的字节统一解码成文本内容,供 `ingest_text` 与 `sniff_text_or_binary` 复用。
-/// 返回 `(内容, 警告)`:
-/// - **UTF-16 LE / BE**:BOM 确定识别；无 BOM 仅按强 NUL 分布信号识别并转 UTF-8；
+/// 返回 `(内容, 警告, 是否抽取不完整)`:
+/// - **UTF-16 LE / BE**:BOM 确定识别；无 BOM 仅按强 NUL 分布信号识别并转 UTF-8
+///   （无损转换,良性告警,不完整=false；损坏/截断则无内容且不完整=true）；
 /// - **UTF-8 BOM**(`EF BB BF` → U+FEFF):去掉开头 BOM,与 `ingest_office_text`
 ///   的 `s.trim_start_matches('\u{feff}')` 处理一致,避免污染正文开头。
 /// - **严格 UTF-8**:直接用,无 warning。
-/// - **GB18030 / GBK**:严格解码成 Unicode,标 warning 说明发生了编码转换；
-/// - **其他非 UTF-8**:最后才 `from_utf8_lossy`,并明确提示可能有替换符。
-pub(super) fn decode_text_bytes(bytes: &[u8]) -> (Option<String>, Option<String>) {
+/// - **GB18030 / GBK**:严格解码成 Unicode,标 warning 说明发生了编码转换
+///   （无损转换,良性告警,不完整=false）；
+/// - **其他非 UTF-8**:最后才 `from_utf8_lossy`,并明确提示可能有替换符
+///   （字符已丢失,不完整=true）。
+pub(super) fn decode_text_bytes(bytes: &[u8]) -> (Option<String>, Option<String>, bool) {
     if let Some((endian, bom_len)) = detect_utf16(bytes) {
         return decode_utf16(bytes, endian, bom_len);
     }
     match std::str::from_utf8(bytes) {
         Ok(s) => {
             let s = s.strip_prefix('\u{feff}').unwrap_or(s);
-            (Some(s.to_string()), None)
+            (Some(s.to_string()), None, false)
         }
         Err(_) => {
             if let Some(decoded) =
@@ -238,13 +246,17 @@ pub(super) fn decode_text_bytes(bytes: &[u8]) -> (Option<String>, Option<String>
                 return (
                     Some(decoded.into_owned()),
                     Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into()),
+                    false,
                 );
             }
             let lossy = String::from_utf8_lossy(bytes);
             let s = lossy.strip_prefix('\u{feff}').unwrap_or(&lossy);
+            // 替换符意味着字符确实丢失：标记为不完整。GBK/UTF-16 是完整无损
+            // 转换，保持 extraction_incomplete=false（良性编码告警）。
             (
                 Some(s.to_string()),
                 Some("文件非 UTF-8 编码,已尽力还原(部分字符可能为替换符)".into()),
+                true,
             )
         }
     }

@@ -25,6 +25,7 @@ pub(super) fn ingest_email(
     let tools = system_tools();
     let mk = |markdown: Option<String>, warning: Option<String>| {
         let token_estimate = markdown.as_deref().map(estimate_tokens).unwrap_or(0);
+        let extraction_incomplete = markdown.is_none();
         IngestResult {
             kind: kind.into(),
             basename: basename.clone(),
@@ -33,6 +34,7 @@ pub(super) fn ingest_email(
             token_estimate,
             byte_size,
             warning,
+            extraction_incomplete,
         }
     };
 

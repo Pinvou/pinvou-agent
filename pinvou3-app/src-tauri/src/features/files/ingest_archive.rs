@@ -21,6 +21,8 @@ use crate::features::files::platform::archive_entry::is_link_or_reparse_point;
 /// 独立把关，二者互补。
 const MAX_ARCHIVE_ENTRIES: usize = 200;
 const MAX_ARCHIVE_EXPANDED_BYTES: u64 = 100 * 1024 * 1024;
+const NESTED_ARCHIVE_NOTE: &str = "嵌套压缩包未展开（防套娃）";
+const ARCHIVE_NO_TEXT_PLACEHOLDER: &str = "(无文本内容)";
 
 /// 压缩包（.zip/.rar/.7z）：先用 7z 列出内容做炸弹预检（条目数 + 解压后总大小，
 /// 解压前就拦），通过后解压到临时目录，递归调主 `ingest` 处理每个文件并汇总。
@@ -111,6 +113,8 @@ pub(super) fn ingest_archive(
     }
 
     let mut sections = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut extraction_incomplete = false;
     for f in &files {
         let rel = f
             .strip_prefix(&canonical_tmpdir)
@@ -123,16 +127,20 @@ pub(super) fn ingest_archive(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         if classify(&ext) == "archive" {
-            sections.push(format!("### {rel}\n⚠️ 嵌套压缩包，未展开（防套娃）\n"));
+            extraction_incomplete = true;
+            warnings.push(format!("{rel}: {NESTED_ARCHIVE_NOTE}"));
+            sections.push(format!("### {rel}\n({NESTED_ARCHIVE_NOTE})\n"));
             continue;
         }
         let r = ingest(f);
-        let body = match (&r.markdown, &r.warning) {
-            (Some(md), _) => md.clone(),
-            (None, Some(w)) => format!("⚠️ {w}"),
-            (None, None) => "(无文本内容)".to_string(),
-        };
-        sections.push(format!("### {rel} ({})\n{body}\n", r.kind));
+        if let Some(w) = &r.warning {
+            warnings.push(format!("{rel}: {w}"));
+        }
+        let (section, member_incomplete) = archive_member_section(&rel, &r);
+        if member_incomplete {
+            extraction_incomplete = true;
+        }
+        sections.push(section);
     }
     let _ = std::fs::remove_dir_all(&tmpdir);
 
@@ -145,9 +153,31 @@ pub(super) fn ingest_archive(
         files.len(),
         sections.join("\n")
     );
-    Ok(IngestResult::with_markdown(
-        "archive", &basename, path, byte_size, content,
-    ))
+    let token_estimate = super::estimate_tokens(&content);
+    Ok(IngestResult {
+        kind: "archive".into(),
+        basename,
+        path: path_str,
+        markdown: Some(content),
+        token_estimate,
+        byte_size,
+        warning: (!warnings.is_empty()).then(|| warnings.join("\n")),
+        extraction_incomplete,
+    })
+}
+
+fn archive_member_section(rel: &str, result: &IngestResult) -> (String, bool) {
+    let body = match &result.markdown {
+        Some(markdown) => markdown.clone(),
+        None => ARCHIVE_NO_TEXT_PLACEHOLDER.to_string(),
+    };
+    (
+        format!("### {rel} ({})\n{body}\n", result.kind),
+        // 内层失败（如缺工具/无法抽取）常是 markdown=None + warning，不能只
+        // 依赖 extraction_incomplete；无正文即视为不完整。警告统一进聚合
+        // warning，不在每段正文重复 ⚠️（避免双份/措辞漂移）。
+        result.extraction_incomplete || result.markdown.is_none(),
+    )
 }
 
 fn check_archive_limits(
@@ -493,5 +523,104 @@ mod tests {
         assert!(message.contains("内置压缩包解析组件"));
         assert!(!message.contains("sudo apt install"));
         assert!(!message.contains("p7zip-full"));
+    }
+
+    fn inner_ingest_result(
+        markdown: Option<&str>,
+        warning: Option<&str>,
+        extraction_incomplete: bool,
+    ) -> IngestResult {
+        IngestResult {
+            kind: "text".into(),
+            basename: "member.txt".into(),
+            path: "/tmp/member.txt".into(),
+            markdown: markdown.map(str::to_string),
+            token_estimate: 0,
+            byte_size: 1,
+            warning: warning.map(str::to_string),
+            extraction_incomplete,
+        }
+    }
+
+    #[test]
+    fn failed_inner_member_marks_archive_incomplete() {
+        let failed = inner_ingest_result(None, Some("缺工具"), false);
+        let (section, incomplete) = archive_member_section("doc.docx", &failed);
+        assert!(incomplete, "markdown=None 的内层失败必须视为不完整");
+        assert!(section.contains(ARCHIVE_NO_TEXT_PLACEHOLDER));
+        assert!(
+            !section.contains("⚠️"),
+            "逐段正文不再重复 ⚠️ 警告（聚合 warning 统一携带）: {section}"
+        );
+    }
+
+    #[test]
+    fn degraded_inner_member_propagates_incomplete_without_duplicating_warning() {
+        let degraded =
+            inner_ingest_result(Some("partial values"), Some("部分工作表的值读取失败"), true);
+        let (section, incomplete) = archive_member_section("book.xlsx", &degraded);
+        assert!(incomplete);
+        assert!(section.contains("partial values"));
+        assert!(!section.contains("⚠️"));
+    }
+
+    #[test]
+    fn benign_inner_warning_keeps_archive_complete() {
+        let benign = inner_ingest_result(
+            Some("GB18030 decoded"),
+            Some("已按 GB18030/GBK 转换"),
+            false,
+        );
+        let (section, incomplete) = archive_member_section("note.txt", &benign);
+        assert!(!incomplete);
+        assert!(section.contains("GB18030 decoded"));
+        assert!(!section.contains("⚠️"));
+    }
+
+    #[test]
+    fn nested_archive_and_failed_members_are_flagged_end_to_end() {
+        if !system_tools().sevenzip {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-flags-test");
+        let blob = sandbox.0.join("blob.bin");
+        std::fs::write(&blob, b"\x00\x01binary").unwrap();
+        let inner_zip = sandbox.0.join("inner.zip");
+        let _ = std::process::Command::new("7z")
+            .arg("a")
+            .arg(&inner_zip)
+            .arg(&blob)
+            .output();
+        if !inner_zip.exists() {
+            return;
+        }
+        let outer_zip = sandbox.0.join("outer.zip");
+        let nested = sandbox.0.join("nested.zip");
+        std::fs::copy(&inner_zip, &nested).unwrap();
+        let _ = std::process::Command::new("7z")
+            .arg("a")
+            .arg(&outer_zip)
+            .arg(&blob)
+            .arg(&nested)
+            .output();
+        if !outer_zip.exists() {
+            return;
+        }
+        let result = ingest_archive(
+            &outer_zip,
+            "outer.zip".into(),
+            outer_zip.to_string_lossy().into_owned(),
+            std::fs::metadata(&outer_zip).unwrap().len(),
+        )
+        .expect("合法压缩包不应被限制拒绝");
+        assert!(
+            result.extraction_incomplete,
+            "内层失败/嵌套压缩包必须标记不完整"
+        );
+        let warning = result.warning.expect("应聚合内层与嵌套警告");
+        assert!(warning.contains("嵌套压缩包未展开（防套娃）"), "{warning}");
+        assert!(warning.contains("blob.bin"), "{warning}");
+        let markdown = result.markdown.expect("压缩包应有汇总正文");
+        assert!(!markdown.contains("⚠️"), "正文不重复警告: {markdown}");
     }
 }

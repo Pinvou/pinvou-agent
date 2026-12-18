@@ -293,6 +293,8 @@ const ATTACH_TOTAL_BUDGET_TOKENS: u32 = 16_000;
 /// 路径模式的开头预览:行数与字符双上限,先到为准。
 const ATTACH_PREVIEW_LINES: usize = 20;
 const ATTACH_PREVIEW_MAX_CHARS: usize = 1_500;
+const READ_ONLY_TOOLS_DIRECTIVE: &str =
+    "当前会话只有只读工具;不要请求 bash、代码执行、write 或 edit。";
 
 /// 把超限附件的转换产物写进指定的 workspace 相对目录(防重名递增),返回
 /// workspace 相对路径。普通对话的 text 仍直接使用原路径；scheduled 对话会复制
@@ -428,7 +430,7 @@ fn push_large_attachment_section(
     // 同源）：落盘产物只是抽取诊断/残留片段。若仍宣称「完整内容已是纯文本」
     // 并给出统计/聚合引导，模型会把诊断文本当全量数据作答。此处明确该路径
     // 不是完整内容，并撤下数据集分析引导；抽取警告随后仍按原样附在段尾。
-    let extraction_degraded = a.warning.is_some();
+    let extraction_degraded = a.extraction_incomplete;
     let staged_note = if extraction_degraded {
         format!(
             "**注意:该文件抽取出现问题,路径 `{}` 落盘的只是抽取诊断/残留内容(共 {} 行),\
@@ -453,7 +455,9 @@ fn push_large_attachment_section(
     if extraction_degraded {
         // 退化附件不提供「把落盘产物当数据集分析」的引导；只保留工具形态约束。
         if read_only_tools {
-            out.push_str("- 当前会话只有只读工具;不要请求 bash、代码执行、write 或 edit\n");
+            out.push_str("- ");
+            out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
+            out.push('\n');
         } else {
             out.push_str(
                 "- 如需保存修改版本,用 `write` 以相对路径写到当前工作区(即每轮元信息的 \
@@ -461,10 +465,9 @@ fn push_large_attachment_section(
             );
         }
     } else if read_only_tools {
-        out.push_str(
-            "- 通读/定位:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n\
-             - 当前会话只有只读工具;不要请求 bash、代码执行、write 或 edit\n",
-        );
+        out.push_str("- 通读/定位:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n- ");
+        out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
+        out.push('\n');
     } else {
         out.push_str(
             "- 统计/筛选/聚合(尤其表格数据):优先用 `bash(command=...)` 写 awk 或 python,按工具声明的实际 shell 使用可用的解释器或原生命令,一次算出结果,不要逐页通读\n\
@@ -509,21 +512,28 @@ fn push_text_attachment_section(
             && inline_spent.saturating_add(a.token_estimate) <= ATTACH_TOTAL_BUDGET_TOKENS;
         if fits {
             *inline_spent = inline_spent.saturating_add(a.token_estimate);
-            if let Some(warning) = &a.warning {
-                // markdown+warning 并存 = 抽取只剩诊断注记/部分内容（例如电子
-                // 表格全部工作表的值读取失败、CSV 回退也失败后留下的注记）：
-                // 代码块**不是文件完整内容**，不得宣称「无需再读」，且抽取警
-                // 告必须保留——否则短诊断会被贴上完整内容标签、警告被吞掉
-                // （round-25 review P2）。
-                out.push_str(&format!(
+            if a.extraction_incomplete {
+                // 抽取退化（部分内容/只剩诊断注记）：代码块不是完整内容，不得
+                // 宣称「无需再读」，且抽取警告必须保留——否则短诊断会被贴上
+                // 完整内容标签、警告被吞掉（round-25 review P2）。只读约束在
+                // 退化分支同样必须保留。
+                out.push_str(
                     "**注意:以下代码块不是该文件的完整内容(抽取出现问题),仅供参考;\
-                     完整内容请用 `read` 或 `file_search` 重新读取。**\n⚠️ {warning}\n"
-                ));
+                     完整内容请用 `read` 或 `file_search` 重新读取。**\n",
+                );
+                if read_only_tools {
+                    out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
+                    out.push('\n');
+                }
+                if let Some(warning) = &a.warning {
+                    out.push_str(&format!("⚠️ {warning}\n"));
+                }
             } else if read_only_tools {
                 out.push_str(
-                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\
-                     当前会话只有只读工具;不要请求 write、edit、bash 或代码执行动作。\n",
+                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**",
                 );
+                out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
+                out.push('\n');
             } else {
                 out.push_str(
                     "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\
@@ -537,6 +547,13 @@ fn push_text_attachment_section(
                 out.push('\n');
             }
             out.push_str("```\n");
+            if !a.extraction_incomplete {
+                if let Some(warning) = &a.warning {
+                    // Informational warnings (encoding conversion, OCR tolerance)
+                    // do not make the content incomplete, but must still surface.
+                    out.push_str(&format!("⚠️ {warning}\n"));
+                }
+            }
         } else {
             push_large_attachment_section(
                 out,
@@ -796,6 +813,7 @@ mod read_only_prompt_tests {
             token_estimate,
             byte_size: 128,
             warning: None,
+            extraction_incomplete: false,
         }
     }
 
@@ -839,6 +857,7 @@ mod read_only_prompt_tests {
         let workspace = tempfile::tempdir().unwrap();
         let mut degraded = attachment("抽取诊断:所有工作表的值读取失败\n".repeat(200), 50_000);
         degraded.warning = Some("spreadsheet extraction failed; only diagnostics retained".into());
+        degraded.extraction_incomplete = true;
         let read_only = build_read_only_message_with_attachments(
             "inspect".into(),
             vec![degraded.clone()],
@@ -870,6 +889,40 @@ mod read_only_prompt_tests {
     }
 
     #[test]
+    fn benign_warning_keeps_complete_content_copy_and_read_only_directive() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut benign = attachment("A | B\n1 | 2".into(), 10);
+        benign.warning = Some("非 UTF-8 文本，已按 GB18030 解码（可能有损）".into());
+        let read_only = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![benign],
+            workspace.path(),
+            true,
+        );
+        assert!(read_only.contains("以下代码块是文件完整内容"));
+        assert!(!read_only.contains("不是该文件的完整内容"));
+        assert!(read_only.contains("当前会话只有只读工具"));
+        assert!(read_only.contains("GB18030"));
+    }
+
+    #[test]
+    fn degraded_inline_attachment_keeps_read_only_directive() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut degraded = attachment("diagnostics".into(), 10);
+        degraded.warning = Some("部分工作表的值读取失败".into());
+        degraded.extraction_incomplete = true;
+        let prompt = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![degraded],
+            workspace.path(),
+            true,
+        );
+        assert!(prompt.contains("不是该文件的完整内容"));
+        assert!(prompt.contains("当前会话只有只读工具"));
+        assert!(!prompt.contains("write` 以相对路径"));
+    }
+
+    #[test]
     fn offline_policy_image_discloses_unavailability_instead_of_commanding_image_analyze() {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(workspace.path().join("attachments")).unwrap();
@@ -883,6 +936,7 @@ mod read_only_prompt_tests {
             token_estimate: 0,
             byte_size: 64,
             warning: None,
+            extraction_incomplete: false,
         };
         let without_tools = build_read_only_message_with_attachments(
             "inspect".into(),
