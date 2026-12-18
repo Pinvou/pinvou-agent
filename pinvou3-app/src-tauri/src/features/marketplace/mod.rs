@@ -7138,6 +7138,7 @@ pub(crate) mod tests {
                 let _ = tx.send(result);
             });
             let peer_before_release = rx.recv_timeout(std::time::Duration::from_secs(5));
+            let peer_completed_before_release = peer_before_release.is_ok();
             release.wait();
             let install_result = install.join().unwrap();
             let peer_result = match peer_before_release {
@@ -7148,7 +7149,7 @@ pub(crate) mod tests {
             };
             peer.join().unwrap();
             assert!(
-                peer_before_release.is_ok(),
+                peer_completed_before_release,
                 "a peer marketplace writer must complete while dependency preparation is paused; \
                  the global marketplace write lock is still held during preparation"
             );
