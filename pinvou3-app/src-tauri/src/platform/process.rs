@@ -266,6 +266,18 @@ pub(crate) fn output_with_timeout_and_kill_tree(
     output_with_timeout_inner(command, timeout, true)
 }
 
+/// Whole-second timeout reported in the fixed error prefix. Round any
+/// sub-second remainder UP so a 100 ms bound reports `1s` instead of `0s`,
+/// and a fractionally-elapsed lane bound reports the announced whole second
+/// (`1800s`, not `1799s`). The boundary consumers cut on the
+/// `{n}s: {detail}` shape after [`CAPTURE_TIMEOUT_ANCHOR`], so this only
+/// changes the numeric token.
+fn timeout_display_secs(timeout: Duration) -> u64 {
+    timeout
+        .as_secs()
+        .saturating_add(u64::from(timeout.subsec_nanos() > 0))
+}
+
 fn output_with_timeout_inner(
     mut command: Command,
     timeout: Duration,
@@ -350,7 +362,7 @@ fn output_with_timeout_inner(
                 let detail = subprocess_output_detail(&stdout, &stderr);
                 return Err(format!(
                     "{program}{CAPTURE_TIMEOUT_ANCHOR}{}s: {detail}{reap_note}{kill_note}",
-                    timeout.as_secs()
+                    timeout_display_secs(timeout)
                 ));
             }
             Err(error) => {
@@ -1224,6 +1236,17 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    #[test]
+    fn timeout_display_rounds_subsecond_remainders_up() {
+        assert_eq!(timeout_display_secs(Duration::from_millis(100)), 1);
+        assert_eq!(timeout_display_secs(Duration::from_millis(1)), 1);
+        assert_eq!(
+            timeout_display_secs(Duration::from_millis(1800 * 1000 - 1)),
+            1800
+        );
+        assert_eq!(timeout_display_secs(Duration::from_secs(1800)), 1800);
+    }
+
     /// The plain variant (no tree kill) leaves the `sleep` grandchild alive
     /// and holding the inherited capture handles. The timeout error must
     /// still come back promptly, without claiming a process-tree
@@ -1253,9 +1276,9 @@ mod tests {
         // the cut index those boundaries derive stays valid and a withheld
         // message keeps a well-formed suffix. The connector/pkexec fixture
         // files hard-code this exact wording, so a wording change must
-        // fail here first.
+        // fail here first. Sub-second bounds round up to 1s (never 0s).
         assert!(
-            error.contains("timed out after 0s: no subprocess output"),
+            error.contains("timed out after 1s: no subprocess output"),
             "{error}"
         );
         // The plain variant never requests a process-tree termination on

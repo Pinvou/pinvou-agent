@@ -537,8 +537,14 @@ fn recover_marketplace_transaction() -> Result<(), String> {
 }
 
 /// 「市场写锁 → 事务锁 → 日志恢复」前导的单一实现（原 install_inner /
-/// uninstall_leased / repair_installed_python_tools[_with_python] /
+/// uninstall_leased / repair_installed_python_tools_inner /
 /// reconcile_installed_mcp_entries 五处逐字重复的前导）。
+///
+/// Dependency resolution/install runs BEFORE this transaction: `install_inner`
+/// and `repair_installed_python_tools_inner` stage pip/wheel work outside the
+/// lock (guarding prepared environments with a pending reservation), then
+/// acquire this transaction only for state mutations. The transaction is never
+/// held across package-network I/O.
 ///
 /// 锁序（round-52 review M1）：先持跨进程市场写锁，再进事务锁。临界区内的
 /// release_package / 技能卸载 / 回收搬移都会重入市场写锁；若允许
@@ -1462,13 +1468,13 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         // test seam: only install_with_python (cfg(test)) passes Some
         python_override: Option<&str>,
     ) -> Result<(), String> {
-        let _write_txn = MarketplaceWriteTxn::begin()?;
-        // A corrupt mcp.json must fail the install with the actionable refusal
-        // (backup + fix-or-remove guidance, the same message every writer
-        // refuses with) instead of the plaintext migration's bare parse error.
-        // A healthy or absent file passes through untouched.
-        connectors::load_mcp_json_for_reconcile()?;
-        self.migrate_mcp_plaintext_secrets()?;
+        // Dependency resolution/install runs BEFORE MarketplaceWriteTxn: pip and
+        // wheel downloads may do network I/O for up to PIP_INSTALL_TOTAL_BUDGET,
+        // and holding the global marketplace write transaction across that lane
+        // would queue every install/uninstall/import/repair behind a wedged
+        // download. The prepared environment carries a pending reservation, so
+        // a concurrent uninstall's prune cannot reclaim it before the
+        // registration transaction below commits.
         // A case-variant spelling of a BUILTIN id (direct-IPC
         // install("Session-Reader")) canonicalizes to the catalog id before
         // any write: every write path below (release_package,
@@ -1504,8 +1510,12 @@ impl<S: CredentialStore> MarketplaceManager<S> {
             .map_err(|error| error.message().to_string())?;
         let python_environment = if let Some(dependency_manifest) = dependency_manifest {
             // UI installs are explicit user actions and bypass the startup repair retry cooldown.
-            self.install_python_deps(&dependency_manifest, python_override, false)
-                .map_err(|error| error.message().to_string())?
+            let environment = self
+                .install_python_deps(&dependency_manifest, python_override, false)
+                .map_err(|error| error.message().to_string())?;
+            #[cfg(test)]
+            pause_install_after_environment_for_test();
+            environment
         } else if !manifest.pip_dependencies.is_empty() || manifest.python_dependencies.is_some() {
             if let Some(error) = untrusted_preset_deps_error(
                 tool_id,
@@ -1519,8 +1529,14 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         } else {
             None
         };
-        #[cfg(test)]
-        pause_install_after_environment_for_test();
+
+        let _write_txn = MarketplaceWriteTxn::begin()?;
+        // A corrupt mcp.json must fail the install with the actionable refusal
+        // (backup + fix-or-remove guidance, the same message every writer
+        // refuses with) instead of the plaintext migration's bare parse error.
+        // A healthy or absent file passes through untouched.
+        connectors::load_mcp_json_for_reconcile()?;
+        self.migrate_mcp_plaintext_secrets()?;
 
         // 按需释放包资源到 bundles/<id>/mcp/（§4：安装时释放，非启动全量）。
         // 自定义工具（无内嵌 spec）已由强制迁移 `migrate_custom_mcp_layout` 搬到
@@ -2286,93 +2302,127 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// Transient failures preserve the committed registration for automatic startup retry. Only a
     /// permanently invalid trusted lock is downgraded, and every state transition is transactional.
     pub fn repair_installed_python_tools(&self) -> Result<Vec<String>, String> {
-        // 修复/降级路径会经 recycle_package（回收搬移）与
-        // ensure_package_released（release_package）重入市场写锁
-        // （锁序见 MarketplaceWriteTxn）。
-        let _write_txn = MarketplaceWriteTxn::begin()?;
-        self.repair_installed_python_tools_locked(None)
+        self.repair_installed_python_tools_inner(None)
     }
 
-    fn repair_installed_python_tools_locked(
+    #[cfg(test)]
+    pub(crate) fn repair_installed_python_tools_with_python(
+        &self,
+        python_command: &str,
+    ) -> Result<Vec<String>, String> {
+        self.repair_installed_python_tools_inner(Some(python_command))
+    }
+
+    fn repair_installed_python_tools_inner(
         &self,
         python_override: Option<&str>,
     ) -> Result<Vec<String>, String> {
-        // An unknown registry (installed.json unreadable, or corrupt with an
-        // unverifiable mcp.json rebuild) must not abort startup: this runs from
-        // bundle extraction on every boot, and its Err propagates into
-        // "no engine pool" (round-12 self-review). Gating already fails closed
-        // through the DenyAll fallback, and skipping the pass is the safe
-        // degradation — the recorded error also defers the environment prune
-        // below, which an empty set would otherwise turn into "delete every
-        // managed environment".
-        let installed = match self.try_installed_ids_for_writer() {
-            Ok(installed) => installed,
-            Err(error) => {
-                return Ok(vec![format!(
-                    "python dependency repair skipped: installed registry unavailable: {error}"
-                )]);
+        // Phase 0: recover the transaction journal and take a writer registry
+        // snapshot under the marketplace write transaction, then release it
+        // before any slow dependency resolution/download starts. Corrupt
+        // installed.json recovery stays writer-owned under the lock (round-11
+        // B1); only the read snapshot crosses into the preparation phase.
+        let installed = {
+            let _write_txn = MarketplaceWriteTxn::begin()?;
+            // An unknown registry (installed.json unreadable, or corrupt with
+            // an unverifiable mcp.json rebuild) must not abort startup: this
+            // runs from bundle extraction on every boot, and its Err
+            // propagates into "no engine pool" (round-12 self-review). Gating
+            // already fails closed through the DenyAll fallback, and skipping
+            // the pass is the safe degradation — the recorded error also
+            // defers the environment prune below, which an empty set would
+            // otherwise turn into "delete every managed environment".
+            match self.try_installed_ids_for_writer() {
+                Ok(installed) => installed,
+                Err(error) => {
+                    return Ok(vec![format!(
+                        "python dependency repair skipped: installed registry unavailable: {error}"
+                    )]);
+                }
             }
         };
-        let mut repair_errors = Vec::new();
-        for tool_id in installed {
-            let manifest = match self.trusted_dependency_manifest(&tool_id, None) {
+
+        // Phase 1 (outside the marketplace write transaction): resolve each
+        // tool's trusted dependency manifest and run the slow install lane.
+        // A pip attempt may perform network I/O for up to
+        // PIP_INSTALL_TOTAL_BUDGET; holding the global write transaction
+        // across it queued every other marketplace writer behind a wedged
+        // download. Prepared environments keep a pending reservation, so a
+        // concurrent uninstall's prune cannot collect them before phase 2.
+        enum PreparedRepair {
+            Skip,
+            ManifestError(ManagedDependencyError),
+            Prepared {
+                manifest: ToolManifest,
+                install: Result<
+                    Option<python_dependencies::InstalledPythonEnvironment>,
+                    ManagedDependencyError,
+                >,
+            },
+        }
+        let mut prepared = Vec::with_capacity(installed.len());
+        for tool_id in &installed {
+            let manifest = match store::BundleStore::new()
+                .get(tool_id)
+                .map_err(|error| {
+                    ManagedDependencyError::Untrusted(format!(
+                        "dependency provenance for '{tool_id}' is unavailable: {error}"
+                    ))
+                })
+                .and_then(|record| {
+                    self.trusted_dependency_manifest_with(
+                        tool_id,
+                        None,
+                        record.as_ref(),
+                        Some(&installed),
+                    )
+                }) {
                 Ok(Some(manifest)) => manifest,
-                Ok(None) => continue,
-                Err(ManagedDependencyError::Permanent(message)) => {
-                    self.downgrade_permanently_invalid_dependency(
-                        &tool_id,
-                        &message,
-                        &mut repair_errors,
-                    )?;
+                Ok(None) => {
+                    prepared.push((tool_id.clone(), PreparedRepair::Skip));
                     continue;
                 }
                 Err(error) => {
-                    repair_errors.push(format!(
-                        "tool '{tool_id}' dependency repair skipped: {}",
-                        error.message()
-                    ));
+                    prepared.push((tool_id.clone(), PreparedRepair::ManifestError(error)));
                     continue;
                 }
             };
             if manifest.python_dependencies.is_none() || !manifest.servers.is_empty() {
+                prepared.push((tool_id.clone(), PreparedRepair::Skip));
                 continue;
             }
+            let install = self.install_python_deps(&manifest, python_override, true);
+            #[cfg(test)]
+            pause_install_after_environment_for_test();
+            prepared.push((
+                tool_id.clone(),
+                PreparedRepair::Prepared { manifest, install },
+            ));
+        }
 
-            let repair: Result<(), ManagedDependencyError> = (|| {
-                let environment = self.install_python_deps(&manifest, python_override, true)?;
-                let Some(environment) = environment else {
-                    return Ok(());
-                };
-                mcp_catalog::ensure_package_released(&tool_id)
-                    .map_err(ManagedDependencyError::Transient)?;
-                let server_dir = mcp_catalog::package_mcp_dir(&tool_id);
-                let transaction = MarketplaceStateTransaction::begin(&self.installed_file)
-                    .map_err(ManagedDependencyError::Integrity)?;
-                let result =
-                    self.patch_managed_python_runtime(&manifest, &server_dir, &environment);
-                match result {
-                    Ok(()) => transaction
-                        .commit()
-                        .map_err(ManagedDependencyError::Integrity),
-                    Err(error) => {
-                        transaction.rollback().map_err(|rollback| {
-                            ManagedDependencyError::Integrity(format!(
-                                "{error}; marketplace state rollback failed: {rollback}"
-                            ))
-                        })?;
-                        Err(ManagedDependencyError::Transient(error))
-                    }
+        // Phase 2 (under the marketplace write transaction): apply the fast
+        // state transitions (downgrade, runtime patch, prune).
+        let _write_txn = MarketplaceWriteTxn::begin()?;
+        let current_installed: std::collections::HashSet<String> =
+            match self.try_installed_ids_for_writer() {
+                Ok(installed) => installed.into_iter().collect(),
+                Err(error) => {
+                    return Ok(vec![format!(
+                        "python dependency repair skipped: installed registry unavailable: {error}"
+                    )]);
                 }
-            })();
-
-            if let Err(error) = repair {
-                match error {
-                    ManagedDependencyError::Transient(message)
-                    | ManagedDependencyError::Untrusted(message) => {
-                        repair_errors.push(format!(
-                            "tool '{tool_id}' dependency repair will retry: {message}"
-                        ));
-                    }
+            };
+        let mut repair_errors = Vec::new();
+        for (tool_id, prepared_repair) in prepared {
+            if !current_installed.contains(&tool_id) {
+                // A concurrent uninstall removed this tool while its
+                // dependencies were being prepared: do not patch or
+                // resurrect its registration.
+                continue;
+            }
+            match prepared_repair {
+                PreparedRepair::Skip => continue,
+                PreparedRepair::ManifestError(error) => match error {
                     ManagedDependencyError::Permanent(message) => {
                         self.downgrade_permanently_invalid_dependency(
                             &tool_id,
@@ -2380,10 +2430,62 @@ impl<S: CredentialStore> MarketplaceManager<S> {
                             &mut repair_errors,
                         )?;
                     }
-                    ManagedDependencyError::Integrity(message) => {
-                        return Err(format!(
-                            "tool '{tool_id}' dependency repair integrity failure: {message}"
+                    error => {
+                        repair_errors.push(format!(
+                            "tool '{tool_id}' dependency repair skipped: {}",
+                            error.message()
                         ));
+                    }
+                },
+                PreparedRepair::Prepared { manifest, install } => {
+                    let repair: Result<(), ManagedDependencyError> = (|| {
+                        let environment = install?;
+                        let Some(environment) = environment else {
+                            return Ok(());
+                        };
+                        mcp_catalog::ensure_package_released(&tool_id)
+                            .map_err(ManagedDependencyError::Transient)?;
+                        let server_dir = mcp_catalog::package_mcp_dir(&tool_id);
+                        let transaction = MarketplaceStateTransaction::begin(&self.installed_file)
+                            .map_err(ManagedDependencyError::Integrity)?;
+                        let result =
+                            self.patch_managed_python_runtime(&manifest, &server_dir, &environment);
+                        match result {
+                            Ok(()) => transaction
+                                .commit()
+                                .map_err(ManagedDependencyError::Integrity),
+                            Err(error) => {
+                                transaction.rollback().map_err(|rollback| {
+                                    ManagedDependencyError::Integrity(format!(
+                                        "{error}; marketplace state rollback failed: {rollback}"
+                                    ))
+                                })?;
+                                Err(ManagedDependencyError::Transient(error))
+                            }
+                        }
+                    })();
+
+                    if let Err(error) = repair {
+                        match error {
+                            ManagedDependencyError::Transient(message)
+                            | ManagedDependencyError::Untrusted(message) => {
+                                repair_errors.push(format!(
+                                    "tool '{tool_id}' dependency repair will retry: {message}"
+                                ));
+                            }
+                            ManagedDependencyError::Permanent(message) => {
+                                self.downgrade_permanently_invalid_dependency(
+                                    &tool_id,
+                                    &message,
+                                    &mut repair_errors,
+                                )?;
+                            }
+                            ManagedDependencyError::Integrity(message) => {
+                                return Err(format!(
+                                    "tool '{tool_id}' dependency repair integrity failure: {message}"
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -2403,15 +2505,6 @@ impl<S: CredentialStore> MarketplaceManager<S> {
             );
         }
         Ok(repair_errors)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn repair_installed_python_tools_with_python(
-        &self,
-        python_command: &str,
-    ) -> Result<Vec<String>, String> {
-        let _write_txn = MarketplaceWriteTxn::begin()?;
-        self.repair_installed_python_tools_locked(Some(python_command))
     }
 
     /// Startup reconciliation between the installed registry (`installed.json`) and the
@@ -2899,6 +2992,11 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// Initial preset installation is anchored directly by the embedded catalog because its
     /// mirror record does not exist yet. Every later installed-state operation additionally
     /// requires an intact Preset mirror and fails closed for Upload or unknown provenance.
+    ///
+    /// Uses the read-only installed registry snapshot (`try_installed_ids`) when the
+    /// provenance record is absent: this preflight runs BEFORE `MarketplaceWriteTxn`
+    /// is acquired so dependency resolution can stay outside the global write lock;
+    /// corrupt-registry persistence remains owned by the transaction-holding writer.
     fn trusted_dependency_manifest(
         &self,
         tool_id: &str,
@@ -2909,7 +3007,23 @@ impl<S: CredentialStore> MarketplaceManager<S> {
                 "dependency provenance for '{tool_id}' is unavailable: {error}"
             ))
         })?;
-        self.trusted_dependency_manifest_with(tool_id, install_source, record.as_ref(), None)
+        if record.is_some() {
+            return self.trusted_dependency_manifest_with(
+                tool_id,
+                install_source,
+                record.as_ref(),
+                None,
+            );
+        }
+        let installed = self
+            .try_installed_ids()
+            .map_err(ManagedDependencyError::Integrity)?;
+        self.trusted_dependency_manifest_with(
+            tool_id,
+            install_source,
+            None,
+            Some(installed.as_slice()),
+        )
     }
 
     /// [`Self::trusted_dependency_manifest`] with the provenance record and
@@ -6970,6 +7084,192 @@ pub(crate) mod tests {
                 "the concurrently installed environment must remain live"
             );
         });
+    }
+
+    struct ClearInstallPause;
+    impl Drop for ClearInstallPause {
+        fn drop(&mut self) {
+            *INSTALL_PAUSE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    /// Dependency preparation must run outside `MarketplaceWriteTxn`: while the
+    /// install thread is paused in the preparation phase, a peer marketplace
+    /// writer must be able to commit instead of queueing behind a wedged
+    /// network download. The pending environment reservation then keeps the
+    /// prepared environment alive through the peer's prune.
+    #[test]
+    fn dependency_preparation_runs_outside_the_marketplace_write_lock() {
+        with_temp_home(|| {
+            let (python, version) = test_python();
+            write_locked_python_tool("lock-free-install", "lock_free_fixture", &version);
+            write_tool_manifest_fixture(
+                "lock-free-peer",
+                "Peer",
+                r#""mcp_tools":[],"command":"node","args":["server.js"]"#,
+            );
+            let entered = Arc::new(std::sync::Barrier::new(2));
+            let release = Arc::new(std::sync::Barrier::new(2));
+            *INSTALL_PAUSE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InstallPause {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+            let _clear_pause = ClearInstallPause;
+
+            let install_python = python.clone();
+            let install = std::thread::spawn(move || {
+                MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .install_with_python(
+                        "lock-free-install",
+                        &std::collections::HashMap::new(),
+                        &install_python,
+                    )
+            });
+            entered.wait();
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let peer = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .install("lock-free-peer", &std::collections::HashMap::new());
+                let _ = tx.send(result);
+            });
+            let peer_before_release = rx.recv_timeout(std::time::Duration::from_secs(5));
+            release.wait();
+            let install_result = install.join().unwrap();
+            let peer_result = match peer_before_release {
+                Ok(result) => result,
+                Err(_) => rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("peer install must finish after the pause is released"),
+            };
+            peer.join().unwrap();
+            assert!(
+                peer_before_release.is_ok(),
+                "a peer marketplace writer must complete while dependency preparation is paused; \
+                 the global marketplace write lock is still held during preparation"
+            );
+            peer_result.unwrap();
+            install_result.unwrap();
+            assert!(
+                read_mcp_json()["servers"]
+                    .get("lock-free-install")
+                    .is_some()
+            );
+        });
+    }
+
+    /// A failed install must release both the marketplace write transaction and
+    /// the pending environment reservation, so a peer writer is not blocked and
+    /// the next prune can reclaim the never-registered environment.
+    #[test]
+    fn failed_install_releases_lock_and_pending_environment_reservation() {
+        with_temp_home(|| {
+            let (python, version) = test_python();
+            write_locked_python_tool("rollback-env", "rollback_env_fixture", &version);
+            write_tool_manifest_fixture(
+                "rollback-peer",
+                "Peer",
+                r#""mcp_tools":[],"command":"node","args":["server.js"]"#,
+            );
+            let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            let _fail_next_installed_write = fail_next_installed_write_for_test();
+            let error = manager
+                .install_with_python("rollback-env", &std::collections::HashMap::new(), &python)
+                .unwrap_err();
+            assert!(
+                error.contains("installed.json"),
+                "install must reach the injected rollback path: {error}"
+            );
+            assert!(manager.installed_ids().is_empty());
+            assert!(!marketplace_transaction_journal().exists());
+
+            let environment_root = paths::pinvou3_home()
+                .join("marketplace")
+                .join("python-envs");
+            let prepared_environments: Vec<PathBuf> = std::fs::read_dir(&environment_root)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .map(|entry| entry.path())
+                .collect();
+            assert_eq!(
+                prepared_environments.len(),
+                1,
+                "dependency preparation must have staged exactly one environment"
+            );
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let peer = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .install("rollback-peer", &std::collections::HashMap::new());
+                let _ = tx.send(result);
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("a peer writer must acquire the lock immediately after a failed install")
+                .unwrap();
+            peer.join().unwrap();
+
+            assert!(manager.repair_installed_python_tools().unwrap().is_empty());
+            assert!(
+                !prepared_environments[0].exists(),
+                "the failed install must drop its pending reservation so repair's prune reclaims the environment"
+            );
+        });
+    }
+
+    #[test]
+    fn dependency_install_lanes_sit_before_marketplace_write_lock() {
+        let source = include_str!("mod.rs");
+        let production = &source[..source
+            .find("#[cfg(test)]\n// Tests borrow platform::paths::tests::ENV_LOCK")
+            .expect("production/test split marker must exist")];
+        let compact =
+            |text: &str| -> String { text.chars().filter(|ch| !ch.is_whitespace()).collect() };
+
+        let install_start = production
+            .find("    fn install_inner(\n")
+            .expect("install_inner must exist");
+        let install_window = compact(&production[install_start..]);
+        let install_deps = install_window
+            .find(".install_python_deps(")
+            .expect("install_inner must resolve dependencies");
+        let install_lock = install_window
+            .find("MarketplaceWriteTxn::begin()?")
+            .expect("install_inner must acquire the write transaction");
+        assert!(
+            install_deps < install_lock,
+            "install_inner must prepare Python dependencies before acquiring MarketplaceWriteTxn"
+        );
+
+        let repair_start = production
+            .find("    fn repair_installed_python_tools_inner(\n")
+            .expect("repair_installed_python_tools_inner must exist");
+        let repair_end = production[repair_start..]
+            .find("    pub fn reconcile_installed_mcp_entries(")
+            .map(|offset| repair_start + offset)
+            .unwrap_or(production.len());
+        let repair_window = compact(&production[repair_start..repair_end]);
+        assert_eq!(
+            repair_window
+                .matches("MarketplaceWriteTxn::begin()?")
+                .count(),
+            2,
+            "repair must take a short snapshot lock, prepare dependencies outside it, then re-acquire for commit"
+        );
+        let repair_deps = repair_window
+            .find("self.install_python_deps(&manifest,python_override,true)")
+            .expect("repair must resolve dependencies");
+        let repair_commit_lock = repair_window
+            .rfind("MarketplaceWriteTxn::begin()?")
+            .expect("repair must re-acquire the write transaction for commit");
+        assert!(
+            repair_deps < repair_commit_lock,
+            "repair must run install_python_deps outside the commit write transaction"
+        );
     }
 
     fn read_mcp_json() -> serde_json::Value {
