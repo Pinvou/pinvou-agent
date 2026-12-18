@@ -30,6 +30,7 @@
 //! <ledger>/checkpoints/
 //!   repo/        # 影子 git-dir（objects/refs/index/info/exclude）
 //!   index.json   # CheckpointIndex { version, entries }，按创建顺序，上限 100
+//!   index.json.lock  # per-ledger 跨进程索引 RMW 锁（慢 git 清理不持有）
 //! ```
 //!
 //! 恢复语义：`read-tree <commit>` + `checkout-index -f -a` 把快照内容写回执行根，
@@ -237,6 +238,52 @@ fn repo_dir(ledger_root: &Path) -> PathBuf {
 
 fn index_path(ledger_root: &Path) -> PathBuf {
     checkpoints_dir(ledger_root).join("index.json")
+}
+
+/// Cross-process per-ledger lock serializing checkpoint-index RMW. It replaces
+/// the broad sidecar rewind admission lock as the checkpoint-index serializer:
+/// the admission flock is global across sessions and its waiters time out at
+/// 10 s, while a slow git ref/gc subprocess (120 s budget) must not park
+/// unrelated sessions. This lock is per ledger root (one session's private
+/// workspace), so only users of the same ledger contend.
+///
+/// Hold discipline: index mutations hold it across load→mutate→save ONLY; the
+/// slow external `git update-ref`/`gc` cleanup runs after the index write and
+/// outside this lock (see [`CheckpointRefCleanup`]).
+const CHECKPOINT_INDEX_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+fn checkpoint_index_lock_path(ledger_root: &Path) -> PathBuf {
+    checkpoints_dir(ledger_root).join("index.json.lock")
+}
+
+fn lock_checkpoint_index(ledger_root: &Path) -> Result<std::fs::File> {
+    let path = checkpoint_index_lock_path(ledger_root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建 checkpoint 目录失败: {}", parent.display()))?;
+    }
+    let file = crate::platform::filesystem::open_private_lock_file(&path)
+        .with_context(|| format!("打开 checkpoint 索引锁失败: {}", path.display()))?;
+    let deadline = std::time::Instant::now() + CHECKPOINT_INDEX_LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    bail!(
+                        "等待 checkpoint 索引锁超时（{} 秒）: {}",
+                        CHECKPOINT_INDEX_LOCK_WAIT.as_secs(),
+                        path.display()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error)
+                    .with_context(|| format!("锁定 checkpoint 索引失败: {}", path.display()));
+            }
+        }
+    }
 }
 
 fn now_seconds() -> i64 {
@@ -1021,6 +1068,10 @@ fn create_checkpoint_preserving(
     let tree = git_ok(&repo, &execution_root, &["write-tree"])?
         .trim()
         .to_string();
+    // Serialize the index RMW with every other ledger mutator (invalidate /
+    // drop / concurrent snapshot): the per-ledger lock is held only for this
+    // index critical section, not by the broad cross-session admission flock.
+    let _index_lock = lock_checkpoint_index(ledger_root)?;
     let mut index = load_index(ledger_root)?;
     let previous = index.entries.last().cloned();
     let commit = match previous {
@@ -1567,9 +1618,22 @@ fn git_ref(repo: &Path, arguments: &[&str]) -> Result<std::process::Output> {
 /// `refs/checkpoints/<id>` ref（照抄 LRU 淘汰段的 `update-ref -d` + 末尾
 /// `gc --auto` 模式），保留原有条目顺序；PreRestore 条目（turn=None）不动——
 /// 被截分支的代码状态已由本次 rewind 强制的 PreRestore 快照兜底，不丢反悔能力。
-/// 返回作废条数；无符合条件条目时幂等返回 0（不触碰磁盘）。
+/// 返回作废条数；无符合条件条目时幂等返回 0（索引不变）。
 pub fn invalidate_turn_checkpoints_after(ledger_root: &Path, keep_turns: u32) -> Result<usize> {
-    invalidate_entries_if(ledger_root, |entry| {
+    let (count, cleanup) = invalidate_turn_checkpoints_after_deferred(ledger_root, keep_turns)?;
+    cleanup.finish();
+    Ok(count)
+}
+
+/// Deferred-cleanup variant of [`invalidate_turn_checkpoints_after`]: removes
+/// the matching entries from the index under the per-ledger lock (fast) and
+/// returns the slow external ref deletion + gc as a [`CheckpointRefCleanup`]
+/// for the caller to finish outside the broad rewind admission lock.
+pub fn invalidate_turn_checkpoints_after_deferred(
+    ledger_root: &Path,
+    keep_turns: u32,
+) -> Result<(usize, CheckpointRefCleanup)> {
+    invalidate_entries_deferred(ledger_root, |entry| {
         entry.kind == CheckpointKind::Turn && entry.turn.is_some_and(|turn| turn > keep_turns)
     })
 }
@@ -1589,7 +1653,20 @@ pub fn invalidate_stale_turn_checkpoints(
     keep_turns: u32,
     created_before: i64,
 ) -> Result<usize> {
-    invalidate_entries_if(ledger_root, |entry| {
+    let (count, cleanup) =
+        invalidate_stale_turn_checkpoints_deferred(ledger_root, keep_turns, created_before)?;
+    cleanup.finish();
+    Ok(count)
+}
+
+/// Deferred-cleanup variant of [`invalidate_stale_turn_checkpoints`]; see
+/// [`invalidate_turn_checkpoints_after_deferred`].
+pub fn invalidate_stale_turn_checkpoints_deferred(
+    ledger_root: &Path,
+    keep_turns: u32,
+    created_before: i64,
+) -> Result<(usize, CheckpointRefCleanup)> {
+    invalidate_entries_deferred(ledger_root, |entry| {
         entry.kind == CheckpointKind::Turn
             && entry.turn.is_some_and(|turn| turn > keep_turns)
             // <= 故意不收紧为 <：秒级精度下同秒条目无法区分归属，按被截分支
@@ -1600,38 +1677,85 @@ pub fn invalidate_stale_turn_checkpoints(
     })
 }
 
-/// 按谓词作废条目：从 index 移除命中项并删其 `refs/checkpoints/<id>` ref
-/// （照抄 LRU 淘汰段的 `update-ref -d` + 末尾 `gc --auto` 模式），保留原有
-/// 条目顺序。返回作废条数；无命中时幂等返回 0（不触碰磁盘）。
+/// Slow half of an index invalidation: remove each invalidated checkpoint's
+/// `refs/checkpoints/<id>` ref and run `gc --auto`, copied from the LRU
+/// eviction tail but deliberately kept OUTSIDE the index lock and the broad
+/// rewind admission flock (git subprocesses can take up to 120 s each).
+pub struct CheckpointRefCleanup {
+    repo: PathBuf,
+    ids: Vec<String>,
+}
+
+impl CheckpointRefCleanup {
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Run the best-effort git ref deletions + `gc --auto`. Errors match the
+    /// previous in-place invalidation semantics: they are ignored (the index
+    /// is authoritative; leftover refs only delay object reclamation).
+    pub fn finish(self) {
+        if self.is_empty() || !self.repo.join("HEAD").is_file() {
+            return;
+        }
+        for id in &self.ids {
+            let _ = git_ref(
+                &self.repo,
+                &["update-ref", "-d", &format!("refs/checkpoints/{id}")],
+            );
+        }
+        let _ = git_ref(&self.repo, &["gc", "--auto", "--quiet"]);
+    }
+}
+
+/// Remove matching entries from the index under the per-ledger index lock and
+/// return the slow ref cleanup for the caller to finish later. Index is the
+/// authoritative list (first-wins alignment reads it), so writing the index
+/// before deleting refs is safe: a crash in between only leaves unreachable-
+/// from-index refs to be cleaned by a later gc/cleanup. Stable partition keeps
+/// the original entry order; no matches is an idempotent no-op.
+fn invalidate_entries_deferred(
+    ledger_root: &Path,
+    matches: impl Fn(&CheckpointMeta) -> bool,
+) -> Result<(usize, CheckpointRefCleanup)> {
+    let (count, ids) = {
+        let _index_lock = lock_checkpoint_index(ledger_root)?;
+        let mut index = load_index(ledger_root)?;
+        // partition 稳定保序：kept 即「原顺序去掉被作废条目」。
+        let (kept, invalidated): (Vec<CheckpointMeta>, Vec<CheckpointMeta>) =
+            index.entries.into_iter().partition(|entry| !matches(entry));
+        if invalidated.is_empty() {
+            return Ok((
+                0,
+                CheckpointRefCleanup {
+                    repo: repo_dir(ledger_root),
+                    ids: Vec::new(),
+                },
+            ));
+        }
+        index.entries = kept;
+        save_index(ledger_root, &index)?;
+        (
+            invalidated.len(),
+            invalidated.into_iter().map(|entry| entry.id).collect(),
+        )
+    };
+    Ok((
+        count,
+        CheckpointRefCleanup {
+            repo: repo_dir(ledger_root),
+            ids,
+        },
+    ))
+}
+
 fn invalidate_entries_if(
     ledger_root: &Path,
     matches: impl Fn(&CheckpointMeta) -> bool,
 ) -> Result<usize> {
-    let mut index = load_index(ledger_root)?;
-    // partition 稳定保序：kept 即「原顺序去掉被作废条目」。
-    let (kept, invalidated): (Vec<CheckpointMeta>, Vec<CheckpointMeta>) =
-        index.entries.into_iter().partition(|entry| !matches(entry));
-    if invalidated.is_empty() {
-        return Ok(0);
-    }
-    // 影子仓库不存在（如从未成功快照却有残留索引）时 refs 无从删起，索引照裁。
-    let repo = repo_dir(ledger_root);
-    if repo.join("HEAD").is_file() {
-        for entry in &invalidated {
-            let _ = git_ref(
-                &repo,
-                &[
-                    "update-ref",
-                    "-d",
-                    &format!("refs/checkpoints/{}", entry.id),
-                ],
-            );
-        }
-        let _ = git_ref(&repo, &["gc", "--auto", "--quiet"]);
-    }
-    index.entries = kept;
-    save_index(ledger_root, &index)?;
-    Ok(invalidated.len())
+    let (count, cleanup) = invalidate_entries_deferred(ledger_root, matches)?;
+    cleanup.finish();
+    Ok(count)
 }
 
 /// 按 id 移除单条 checkpoint（index 条目 + ref），返回是否真的移除了一条。
@@ -3732,6 +3856,94 @@ mod tests {
         assert_eq!(
             invalidate_stale_turn_checkpoints(ledger.path(), 1, cutoff).unwrap(),
             0
+        );
+    }
+
+    /// Review MAJOR fix: deferred invalidation commits the index RMW first
+    /// (fast, authoritative) and returns the slow external git ref deletion +
+    /// gc as a cleanup the orchestrator runs after dropping the broad rewind
+    /// admission flock.
+    #[test]
+    fn deferred_invalidation_commits_index_first_and_cleans_refs_on_finish() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("deferred-inval-ledger");
+        let exec = TestDir::new("deferred-inval-exec");
+        exec.write("a.txt", "0\n");
+        let _t1 = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        exec.write("a.txt", "1\n");
+        let t2 = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "t2",
+        )
+        .unwrap();
+        let (removed, cleanup) =
+            invalidate_turn_checkpoints_after_deferred(ledger.path(), 1).unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            list_checkpoints(ledger.path())
+                .unwrap()
+                .iter()
+                .all(|entry| entry.id != t2.id),
+            "the index RMW must land before returning the deferred cleanup"
+        );
+        let repo = repo_dir(ledger.path());
+        let ref_exists = |id: &str| {
+            git(
+                &repo,
+                exec.path(),
+                &["show-ref", "--verify", &format!("refs/checkpoints/{id}")],
+            )
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+        };
+        assert!(
+            ref_exists(&t2.id),
+            "the slow git ref deletion must be deferred until cleanup.finish()"
+        );
+        cleanup.finish();
+        assert!(
+            !ref_exists(&t2.id),
+            "cleanup.finish() must delete the deferred ref"
+        );
+    }
+
+    /// Review MAJOR fix: index RMW uses the dedicated per-ledger lock (not
+    /// the global sidecar admission flock); holding it must park a second
+    /// ledger mutation until release.
+    #[test]
+    fn checkpoint_index_lock_serializes_per_ledger_rmw() {
+        let ledger = TestDir::new("index-lock-ledger");
+        let held = lock_checkpoint_index(ledger.path()).expect("hold index lock");
+        let worker_ledger = ledger.path().to_path_buf();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            invalidate_turn_checkpoints_after_deferred(&worker_ledger, 0)
+                .expect("index mutation after release");
+        });
+        started_rx.recv().expect("worker started");
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !worker.is_finished(),
+            "a second per-ledger index mutation must wait on the index lock"
+        );
+        drop(held);
+        worker.join().expect("no panic");
+        assert!(
+            checkpoint_index_lock_path(ledger.path()).exists(),
+            "the per-ledger lock file lives beside the ledger index"
         );
     }
 

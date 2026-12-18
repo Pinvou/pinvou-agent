@@ -779,24 +779,23 @@ impl SessionStore {
 
     /// Reconcile retention immediately, bypassing the save-path throttle.
     ///
-    /// Public for the CLI's `sessions unpin`: the CLI process boots its own
-    /// [`SessionStore`], so the store-local throttle stamp it clears on an
-    /// unpin (`mark_retention_reconciliation_due`) cannot inform a
-    /// concurrently running desktop store. Reconciling before the command
-    /// returns is what keeps the shared on-disk budget correct for every
-    /// other store; the GUI host instead relies on the cleared stamp so its
-    /// next ordinary save sweeps (the same-store path, still throttled).
-    /// Failures are reported to stderr and do not fail the caller: the
-    /// caller's own mutation is already durable at this point.
+    /// Callers must hold `scheduled_mutation` when they are not already inside
+    /// a store mutation (the public entry points that run a sweep after their
+    /// own mutation do); this helper itself is lock-free and is called from
+    /// both locked and unlocked paths (`create_scheduled_run` already holds
+    /// the guard). Failures are reported to stderr and do not fail the caller:
+    /// the caller's own mutation is already durable at this point.
     pub fn reconcile_retention(&self, event: &'static str) {
         if let Err(error) = self.enforce_session_retention_locked() {
             eprintln!("[sessions] retention reconciliation failed after {event}: {error:#}");
         }
     }
 
-    /// Reconcile retention immediately on freshly read metadata, for
-    /// external-process callers (the CLI's `sessions unpin` and `sessions
-    /// archive`).
+    /// Reconcile retention immediately on freshly read metadata, for callers
+    /// whose own mutation only changed an exemption (`set_pinned` unpin,
+    /// `set_hidden` archive) rather than adding/removing a record: both the
+    /// GUI command layer and the CLI's `sessions unpin` / `sessions archive`
+    /// call this before returning.
     ///
     /// The eviction order sorts by `updated_at`, and this store's list cache
     /// can hold its boot-time snapshot: a desktop activity save for an
@@ -807,7 +806,15 @@ impl SessionStore {
     /// stale snapshot would evict a recently active record instead of the
     /// actual oldest one. Dropping the cache here forces one fresh scan for
     /// this destructive pass; the save-path throttle is untouched.
+    ///
+    /// The destructive sweep is serialized through `scheduled_mutation` with
+    /// every other in-process persist/delete: without it a concurrent save
+    /// that loaded its snapshot before the sweep's delete could rename a stale
+    /// transcript back over the deletion and resurrect a session the sweep
+    /// just evicted. Callers must not already hold `scheduled_mutation`
+    /// (non-reentrant); no current caller does.
     pub fn reconcile_retention_with_fresh_metadata(&self, event: &'static str) {
+        let _mutation = self.scheduled_mutation.lock();
         self.invalidate_list_cache();
         self.reconcile_retention(event);
     }

@@ -12808,6 +12808,112 @@ fn external_unpin_reconciles_on_fresh_metadata_not_the_boot_snapshot() {
     );
 }
 
+/// GUI unpin/archive reconcile path (review BLOCKER fix): the command layer
+/// clears the exemption and immediately reconciles on fresh metadata under
+/// `scheduled_mutation`; at the cap the just-unpinned/archived session is the
+/// oldest counted record and the sweep evicts it, and the caller observes the
+/// absence (`retention_evicted`).
+#[test]
+fn visibility_change_reconcile_evicts_the_oldest_record_at_the_cap() {
+    let (store, _g) = isolated_store();
+    let rewrite_updated_at = |store: &SessionStore, id: &str, age_minutes: i64| {
+        let path = store.manager.sessions_dir().join(format!("{id}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["metadata"]["updated_at"] = serde_json::json!(
+            (chrono::Utc::now() - chrono::Duration::minutes(age_minutes)).to_rfc3339()
+        );
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    let record_path = |id: &str| store.manager.sessions_dir().join(format!("{id}.json"));
+
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = store
+            .create_new("test-model".into(), None, std::env::temp_dir())
+            .expect("create filler");
+        filler_ids.push(session.metadata.id);
+    }
+    for (index, id) in filler_ids.iter().enumerate() {
+        rewrite_updated_at(&store, id, 600 - index as i64);
+    }
+    store.list_sessions_cached().expect("refill the cache");
+
+    let protagonist = store
+        .create_new("/protagonist".into(), None, std::env::temp_dir())
+        .expect("create protagonist");
+    let protagonist_id = protagonist.metadata.id.clone();
+    assert!(
+        !record_path(&filler_ids[0]).exists(),
+        "fixture setup: the create-time reconcile evicts the oldest filler"
+    );
+    store.set_pinned(&protagonist_id, true).expect("pin");
+    store
+        .create_new("test-model".into(), None, std::env::temp_dir())
+        .expect("create the refill record");
+    rewrite_updated_at(&store, &protagonist_id, 900);
+
+    // GUI unpin sequence: clear the pin, reconcile fresh, observe eviction.
+    store.set_pinned(&protagonist_id, false).expect("unpin");
+    store.reconcile_retention_with_fresh_metadata("unpin");
+    assert!(
+        store.durable_session_record_is_absent(&protagonist_id),
+        "the just-unpinned oldest record must be evicted by the GUI reconciliation"
+    );
+    let survivors = filler_ids
+        .iter()
+        .filter(|id| record_path(id).exists())
+        .count();
+    assert_eq!(
+        survivors, 499,
+        "only the protagonist takes the eviction (filler#0 was already gone)"
+    );
+
+    // GUI archive sequence on a fresh pinned oldest record: archive clears
+    // the pin, then the fresh-metadata reconcile evicts it as well.
+    let archived_oldest = store
+        .create_new("/archived-oldest".into(), None, std::env::temp_dir())
+        .expect("create archive protagonist");
+    let archived_id = archived_oldest.metadata.id.clone();
+    store
+        .set_pinned(&archived_id, true)
+        .expect("pin archive target");
+    store
+        .create_new("test-model".into(), None, std::env::temp_dir())
+        .expect("refill after pin");
+    rewrite_updated_at(&store, &archived_id, 1200);
+    store.set_hidden(&archived_id, true).expect("archive");
+    store.reconcile_retention_with_fresh_metadata("archive");
+    assert!(
+        store.durable_session_record_is_absent(&archived_id),
+        "the just-archived oldest record must be evicted by the GUI reconciliation"
+    );
+}
+
+/// The GUI fresh-metadata reconciliation is serialized with every other store
+/// mutation through `scheduled_mutation`: holding the guard must block the
+/// destructive sweep (a concurrent save/delete cannot race it and resurrect a
+/// stale transcript over the deletion).
+#[test]
+fn fresh_metadata_reconcile_waits_for_scheduled_mutation() {
+    let (store, _g) = isolated_store();
+    let held = store.scheduled_mutation.lock();
+    let worker_store = store.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = started_tx.send(());
+        worker_store.reconcile_retention_with_fresh_metadata("test locked reconcile");
+    });
+    started_rx.recv().expect("worker started");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(
+        !worker.is_finished(),
+        "fresh-metadata reconciliation must wait on scheduled_mutation instead of sweeping concurrently"
+    );
+    drop(held);
+    worker.join().expect("no panic");
+}
+
 #[test]
 fn explicit_retention_reconciliation_is_never_throttled() {
     let (store, _g) = isolated_store();
