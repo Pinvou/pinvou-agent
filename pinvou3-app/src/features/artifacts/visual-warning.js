@@ -3,7 +3,8 @@
 // code maps to the tri-lingual artifactPreview label, and an unknown or
 // missing code falls back (banners stay hidden; the unsupported card shows
 // `apUnsupported`). `convertFailed` is the LibreOffice conversion path, so it
-// doubles as the signal for the dependency-install shortcut.
+// doubles as the signal for the dependency-install shortcut; `previewTooLarge`
+// is a size-budget refusal, not a missing converter.
 export const VISUAL_WARNING_LABEL_KEYS = {
   truncatedPages: 'visualWarningTruncatedPages',
   convertFailed: 'visualWarningConvertFailed',

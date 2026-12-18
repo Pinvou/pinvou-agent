@@ -150,18 +150,26 @@ pub(super) const EXTRACTED_TEXT_READ_CAP: u64 = 32 * 1024 * 1024;
 
 /// 从抽取产物文件限量读回文本：超过 [`EXTRACTED_TEXT_READ_CAP`] 报错。
 pub(super) fn read_capped_text(path: &Path) -> Result<String, String> {
+    // 报人类可读的 MB 数而非原始字节数（33554432 这类数字对用户无意义）；
+    // 该消息作为 ingest warning 原样进入附件芯片提示。
+    read_capped_text_with(path, |cap| {
+        format!("抽取文本超过 {} MB 读回上限", cap / 1024 / 1024)
+    })
+}
+
+/// 同 [`read_capped_text`]，但由调用方决定超限错误文案，便于预览通道给
+/// 大小超限错误打上稳定的分类标记。
+pub(super) fn read_capped_text_with(
+    path: &Path,
+    too_large: impl FnOnce(u64) -> String,
+) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("读取抽取产物失败: {e}"))?;
     let mut buffer = Vec::new();
     file.take(EXTRACTED_TEXT_READ_CAP + 1)
         .read_to_end(&mut buffer)
         .map_err(|e| format!("读取抽取产物失败: {e}"))?;
     if buffer.len() as u64 > EXTRACTED_TEXT_READ_CAP {
-        // 报人类可读的 MB 数而非原始字节数（33554432 这类数字对用户无意义）；
-        // 该消息作为 ingest warning 原样进入附件芯片提示。
-        return Err(format!(
-            "抽取文本超过 {} MB 读回上限",
-            EXTRACTED_TEXT_READ_CAP / 1024 / 1024
-        ));
+        return Err(too_large(EXTRACTED_TEXT_READ_CAP));
     }
     Ok(String::from_utf8_lossy(&buffer).into_owned())
 }
