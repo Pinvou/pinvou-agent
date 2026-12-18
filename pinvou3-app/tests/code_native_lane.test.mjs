@@ -28,6 +28,9 @@ copyFileSync(path.join(root, 'src', 'shared', 'path-utils.js'), path.join(temp, 
 
 copyFileSync(path.join(root, 'src', 'shared', 'i18n.js'), path.join(temp, 'shared', 'i18n.js'));
 cpSync(path.join(root, 'src', 'shared', 'i18n'), path.join(temp, 'shared', 'i18n'), { recursive: true });
+for (const file of ['memory-refusal.js', 'memory-refusal.mjs']) {
+  copyFileSync(path.join(root, 'src', 'shared', file), path.join(temp, 'shared', file));
+}
 
 try {
   const {

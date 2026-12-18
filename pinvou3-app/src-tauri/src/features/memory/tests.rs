@@ -1572,8 +1572,8 @@ fn confirm_pending_memory_refuses_wipe_shaped_profile_labels_and_keeps_them_pend
     assert!(
         refused
             .to_string()
-            .starts_with("memory_profile_label_rejected"),
-        "the refusal carries the family's crafted prefix: {refused}"
+            .starts_with("memory_profile_label_rejected:candidate:"),
+        "the refusal carries the candidate sub-code: {refused}"
     );
     assert!(
         refused.to_string().contains("call_name"),
@@ -1651,8 +1651,8 @@ fn confirm_refuses_when_the_retained_stored_label_is_wipe_shaped() {
     assert!(
         refused
             .to_string()
-            .starts_with("memory_profile_label_rejected"),
-        "the refusal carries the family's crafted prefix: {refused}"
+            .starts_with("memory_profile_label_rejected:stored_retained:"),
+        "the refusal carries the retained-stored sub-code: {refused}"
     );
     assert!(
         refused.to_string().contains("assistant_alias"),
@@ -1690,6 +1690,12 @@ fn confirm_refuses_when_the_retained_stored_label_is_wipe_shaped() {
     .unwrap();
     let refused_alias = confirm_pending_memory(&alias_candidate.id)
         .expect_err("the retained call_name shape must refuse an alias confirm");
+    assert!(
+        refused_alias
+            .to_string()
+            .starts_with("memory_profile_label_rejected:stored_retained:"),
+        "the refusal carries the retained-stored sub-code: {refused_alias}"
+    );
     assert!(
         refused_alias.to_string().contains("call_name"),
         "the refusal names the retained call_name: {refused_alias}"
@@ -2687,8 +2693,9 @@ use super::llm_review::{
     explicit_signal_prompt, llm_review_prompt,
 };
 use super::organize::{
-    LlmOrganizeAction, MEMORY_ORGANIZE_PROMPT, OrganizeSnapshot, load_organize_history,
-    organize_memory_with_llm, validate_organize_action,
+    LlmOrganizeAction, MEMORY_ORGANIZE_PROMPT, OrganizeDeleteOutcome, OrganizeSnapshot,
+    apply_organize_actions_with, load_organize_history, organize_memory_with_llm,
+    validate_organize_action,
 };
 
 #[test]
@@ -3192,7 +3199,7 @@ async fn organize_caps_removals_per_run_and_reports_the_overflow() {
     // memory content is untrusted (web/conversation-derived), so this cap -
     // not the prompt wording - is what bounds an injection-driven mass delete
     // on an unattended scheduled run. Pending candidates keep distinct ids
-    // (no topic-authority collapse) and fit the 20-item active cap.
+    // (no topic-authority collapse) and fit the 200-item active cap.
     let mut ids = Vec::new();
     for index in 0..12 {
         let candidate = enqueue_memory_candidate(MemorySuggestion {
@@ -3258,6 +3265,151 @@ async fn organize_caps_removals_per_run_and_reports_the_overflow() {
         "four per-item warnings plus the summary expected, got {:?}",
         report.warnings
     );
+}
+
+/// Regression for the per-run removal budget: only an actual removal consumes
+/// budget. A delete or merge-cleanup attempt that fails (`Err`), misses the
+/// item (`Missing`), or hits the confirmed-candidate guard (`Protected`) must
+/// leave the budget intact so later valid deletes in the same run still fill
+/// it instead of hitting a misleading removal-cap warning.
+#[test]
+fn organize_non_removed_cleanup_does_not_consume_removal_budget() {
+    let _home = IsolatedPinvouHome::new("organize-cleanup-budget");
+    enable_memory_for_tests();
+    let context_dir = paths::user_memory_work_context_dir();
+    fs::create_dir_all(&context_dir).unwrap();
+    let now = Utc::now().to_rfc3339();
+    let ctx_keep = stable_id_with_prefix("ctx", "role_domain");
+    let ctx_err = stable_id_with_prefix("ctx", "project_context");
+    let ctx_missing = stable_id_with_prefix("ctx", "task_pattern");
+    let ctx_protected = stable_id_with_prefix("ctx", "tooling_context");
+    for (id, topic, text) in [
+        (&ctx_keep, "role_domain", "负责季度规划与跨团队协作推进"),
+        (&ctx_err, "project_context", "推进年度预算复核与资料归档"),
+        (&ctx_missing, "task_pattern", "每周整理项目进度与风险记录"),
+        (
+            &ctx_protected,
+            "tooling_context",
+            "使用设计工具维护组件库规范",
+        ),
+    ] {
+        write_json_atomic(
+            &context_dir.join(format!("{id}.json")),
+            &WorkContextFile {
+                id: id.clone(),
+                kind: "work_context".to_string(),
+                topic: topic.to_string(),
+                text: text.to_string(),
+                source: "test".to_string(),
+                confidence: 1.0,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .unwrap();
+    }
+    // Pending candidates for the delete lane: three non-removed outcomes first,
+    // then four valid targets competing for a budget of three.
+    let pending_ids: Vec<String> = (0..7)
+        .map(|index| {
+            enqueue_memory_candidate(MemorySuggestion {
+                kind: "preference".to_string(),
+                topic: "answer_style".to_string(),
+                content: format!("待确认偏好条目 {index}：回答保持简洁分点"),
+                source: "test".to_string(),
+            })
+            .unwrap()
+            .id
+        })
+        .collect();
+    let (p_err, p_missing, p_protected) = (
+        pending_ids[0].clone(),
+        pending_ids[1].clone(),
+        pending_ids[2].clone(),
+    );
+    let (p_ok1, p_ok2, p_ok3, p_ok4) = (
+        pending_ids[3].clone(),
+        pending_ids[4].clone(),
+        pending_ids[5].clone(),
+        pending_ids[6].clone(),
+    );
+
+    let snapshot = OrganizeSnapshot::load().unwrap();
+    let mut warnings = Vec::new();
+    let mut skipped_sensitive = 0u32;
+    let raw_actions = vec![
+        LlmOrganizeAction {
+            op: "delete".into(),
+            kind: "pending".into(),
+            ids: vec![p_err.clone(), p_missing.clone(), p_protected.clone()],
+            ..Default::default()
+        },
+        LlmOrganizeAction {
+            op: "merge".into(),
+            kind: "work_context".into(),
+            ids: vec![
+                ctx_keep.clone(),
+                ctx_err.clone(),
+                ctx_missing.clone(),
+                ctx_protected.clone(),
+            ],
+            content: "整理合并后的工作背景说明：负责季度规划与跨团队协作推进".into(),
+            ..Default::default()
+        },
+        LlmOrganizeAction {
+            op: "delete".into(),
+            kind: "pending".into(),
+            ids: vec![p_ok1.clone(), p_ok2.clone(), p_ok3.clone(), p_ok4.clone()],
+            ..Default::default()
+        },
+    ];
+    let actions: Vec<_> = raw_actions
+        .into_iter()
+        .filter_map(|raw| {
+            validate_organize_action(raw, &snapshot, &mut skipped_sensitive, &mut warnings)
+        })
+        .collect();
+    assert_eq!(actions.len(), 3, "test actions must validate: {warnings:?}");
+
+    let (deleted, updated, merged, apply_warnings, capped) =
+        apply_organize_actions_with(&actions, 3, |_kind, id| match id {
+            id if id == p_err.as_str() => Err(io::Error::other("simulated delete failure")),
+            id if id == p_missing.as_str() => Ok(OrganizeDeleteOutcome::Missing),
+            id if id == p_protected.as_str() => Ok(OrganizeDeleteOutcome::Protected),
+            id if id == ctx_err.as_str() => Err(io::Error::other("simulated cleanup failure")),
+            id if id == ctx_missing.as_str() => Ok(OrganizeDeleteOutcome::Missing),
+            id if id == ctx_protected.as_str() => Ok(OrganizeDeleteOutcome::Protected),
+            _ => Ok(OrganizeDeleteOutcome::Removed),
+        });
+
+    assert_eq!(
+        deleted.get("pending"),
+        Some(&3),
+        "three valid deletes must still fit the untouched budget; warnings={apply_warnings:?}"
+    );
+    assert_eq!(updated.get("work_context"), Some(&1));
+    assert!(
+        merged.is_empty(),
+        "non-removed cleanup outcomes must not be counted as merged"
+    );
+    assert!(capped, "the fourth valid delete must hit the cap");
+    let joined = apply_warnings.join("\n");
+    for needle in [
+        format!("organize: delete pending {p_err}: simulated delete failure"),
+        format!("organize: delete pending {p_missing} did not match any item"),
+        format!("organize: delete pending {p_protected}: the candidate was confirmed"),
+        format!("organize: merge work_context cleanup delete {ctx_err}: simulated cleanup failure"),
+        format!("organize: merge work_context {ctx_missing} did not match any item"),
+        format!(
+            "organize: merge work_context cleanup delete {ctx_protected}: the candidate was confirmed"
+        ),
+        format!("per-run removal cap reached; pending {p_ok4} kept this run"),
+    ] {
+        assert!(
+            joined.contains(&needle),
+            "missing warning {needle:?}; got {joined:?}"
+        );
+    }
 }
 
 /// The per-run removal ceiling must stay pinned when the pending storage cap

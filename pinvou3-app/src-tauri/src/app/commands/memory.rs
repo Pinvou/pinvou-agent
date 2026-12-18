@@ -404,7 +404,7 @@ fn memory_profile_patch_rejection(patch: &crate::features::memory::ProfilePatch)
             crate::features::memory::profile_label_would_be_wiped(label, topic)
         }) {
             return Some(format!(
-                "memory_profile_label_rejected: the {topic} label does not survive the \
+                "memory_profile_label_rejected:submitted: the {topic} label does not survive the \
                  profile normalization (at most twelve characters after the \
                  punctuation/particle strip, no question shapes, not task-like); \
                  nothing was written — supply a shorter label, or clear the field \
@@ -419,9 +419,9 @@ fn memory_profile_patch_rejection(patch: &crate::features::memory::ProfilePatch)
     // lock as the write-back (r15 review): the lock-free pre-check here
     // left a check-then-act window, and the auto-write path reaches
     // update_profile without any surface pre-check at all. The in-lock
-    // refusal carries the `memory_profile_label_rejected` prefix; the
-    // command below passes it through verbatim so the editor keeps
-    // surfacing the crafted hint (r4/r12 contract).
+    // refusal carries the structured `memory_profile_label_rejected:stored:`
+    // sub-code; the command below forwards that refusal to the frontend
+    // classifier, which maps each cause to localized user-facing copy.
     None
 }
 
@@ -435,9 +435,9 @@ pub async fn update_memory_profile(
         return Err(rejection);
     }
     let profile = crate::features::memory::update_profile(patch).map_err(|e| {
-        // The in-lock stored-label refusal is a crafted user-facing
-        // contract — passed verbatim for the editor's prefix match
-        // (r4/r12); every other error folds the storage prefix.
+        // The in-lock stored-label refusal carries the structured
+        // `memory_profile_label_rejected:...` contract — forward it for the
+        // frontend classifier; every other error folds the storage prefix.
         if e.to_string().starts_with("memory_profile_label_rejected") {
             e.to_string()
         } else {
@@ -656,9 +656,9 @@ pub async fn confirm_pending_memory(
     app: AppHandle,
 ) -> Result<MemoryWriteState<Option<crate::features::memory::MemoryWriteEvent>>, String> {
     let event = crate::features::memory::confirm_pending_memory(&id).map_err(|e| {
-        // The wipe-shaped-label refusal is a crafted user-facing
-        // contract — passed verbatim for the editor's prefix match
-        // (r4/r12); every other error folds the storage prefix.
+        // The wipe-shaped-label refusal carries the structured
+        // `memory_profile_label_rejected:...` contract — forward it for the
+        // frontend classifier; every other error folds the storage prefix.
         if e.to_string().starts_with("memory_profile_label_rejected") {
             e.to_string()
         } else {
@@ -1631,7 +1631,7 @@ mod tests {
             ))
             .expect_err("a wipe-shaped label must be refused");
             assert!(
-                rejected.contains("memory_profile_label_rejected"),
+                rejected.contains("memory_profile_label_rejected:submitted:"),
                 "{rejected}"
             );
             assert_eq!(
@@ -1741,7 +1741,8 @@ mod tests {
             ))
             .expect_err("a stored wipe-shaped label must refuse untouched-field patches");
             assert!(
-                rejected.contains("memory_profile_label_rejected") && rejected.contains("stored"),
+                rejected.contains("memory_profile_label_rejected:stored:")
+                    && rejected.contains("stored"),
                 "{rejected}"
             );
             assert_eq!(

@@ -4474,7 +4474,11 @@
       await loadMemoryOverview();
       notify();
     } catch (e) {
-      if (sid === state.activeSessionId) addSystemItem(bt(errorKey) + e);
+      const refusalKey = window.PinvouMemoryRefusal.memoryLabelRefusalKey(e);
+      const detail = window.PinvouMemoryRefusal.unwrapErrorMessage(e);
+      if (sid === state.activeSessionId) {
+        addSystemItem(refusalKey ? bt(refusalKey) : bt(errorKey) + detail);
+      }
     }
   }
 

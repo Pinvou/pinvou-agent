@@ -356,7 +356,7 @@ pub fn update_profile(patch: ProfilePatch) -> io::Result<MemoryProfile> {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "memory_profile_label_rejected: the stored {topic} label does not \
+                        "memory_profile_label_rejected:stored: the stored {topic} label does not \
                          survive the profile normalization and would be silently emptied by \
                          this update; nothing was written — supply a shorter label, clear \
                          the field, or fix the stored value by hand first"
@@ -1578,8 +1578,8 @@ pub fn confirm_pending_memory(id: &str) -> io::Result<Option<MemoryWriteEvent>> 
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "memory_profile_label_rejected: the {topic} label does not survive the \
-                         profile normalization (at most twelve characters after the \
+                        "memory_profile_label_rejected:candidate: the {topic} label does not \
+                         survive the profile normalization (at most twelve characters after the \
                          punctuation/particle strip, no question shapes, not task-like); \
                          nothing was written and the candidate stays pending — supply a \
                          shorter label and confirm again, or dismiss the candidate instead"
@@ -1604,11 +1604,12 @@ pub fn confirm_pending_memory(id: &str) -> io::Result<Option<MemoryWriteEvent>> 
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "memory_profile_label_rejected: the stored {retained_topic} label \
-                             does not survive the profile normalization and confirming this \
-                             candidate rewrites the whole profile, wiping it; nothing was \
-                             written and the candidate stays pending — fix the stored \
-                             {retained_topic} value by hand (or via its own candidate) first"
+                            "memory_profile_label_rejected:stored_retained: the stored \
+                             {retained_topic} label does not survive the profile normalization \
+                             and confirming this candidate rewrites the whole profile, wiping \
+                             it; nothing was written and the candidate stays pending — fix the \
+                             stored {retained_topic} value by hand (or via its own candidate) \
+                             first"
                         ),
                     ));
                 }

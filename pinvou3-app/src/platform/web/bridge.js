@@ -408,6 +408,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
   // 注意:发给 LLM 的指令不在此表,保持中文。
   const BT_TABLE = {
     en: {
+      ...(typeof window !== "undefined" && window.PinvouMemoryRefusal ? window.PinvouMemoryRefusal.copy.en : {}),
       newChatFailed: "⚠️ Failed to create chat: ", loadChatFailed: "⚠️ Failed to load chat: ", deleteFailed: "⚠️ Delete failed: ",
       personaUnequipped: "🎴 Expert card removed: ",
       reviewFixHeader: "Apply the review notes below — **revise only the targeted sections, do not rewrite the whole document**:",
@@ -544,6 +545,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       attachReadFailed: "This attachment could not be read on the desktop.",
     },
     ja: {
+      ...(typeof window !== "undefined" && window.PinvouMemoryRefusal ? window.PinvouMemoryRefusal.copy.ja : {}),
       newChatFailed: "⚠️ 新規チャットの作成に失敗: ", loadChatFailed: "⚠️ チャットの読み込みに失敗: ", deleteFailed: "⚠️ 削除に失敗: ",
       personaUnequipped: "🎴 エキスパートカードを外しました: ",
       reviewFixHeader: "下のレビュー意見に従い、**該当するセクションのみを修正してください。全文の書き直しはしないでください**：",
@@ -680,6 +682,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       attachReadFailed: "この添付ファイルはデスクトップで読み取れませんでした。",
     },
     zh: {
+      ...(typeof window !== "undefined" && window.PinvouMemoryRefusal ? window.PinvouMemoryRefusal.copy.zh : {}),
       newChatFailed: "⚠️ 新建对话失败: ", loadChatFailed: "⚠️ 加载对话失败: ", deleteFailed: "⚠️ 删除失败: ",
       personaUnequipped: "🎴 已卸下专家卡牌: ",
       reviewFixHeader: "请按下面的检阅意见，**只定向修改对应段落，不要全文重写**：",
