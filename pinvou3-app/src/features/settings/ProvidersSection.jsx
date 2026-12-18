@@ -132,7 +132,7 @@ export function ProvidersSection({ t }) {
   const [error, setError] = useState('');
   const statusCleanupWarning = keyringCleanupWarningText(status?.keyring_cleanup_warning, copy);
   const statusError = status?.error ? String(status.error) : '';
-  const displayedError = Array.from(new Set([error, statusError].filter(Boolean))).join('\n');
+  const displayedError = [...new Set([error, statusError].filter(Boolean))].join('\n');
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [deleteConfirm, setDeleteConfirm] = useState(null);
