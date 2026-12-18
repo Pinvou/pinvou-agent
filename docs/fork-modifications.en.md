@@ -4,7 +4,11 @@
 
 ## T6: Bounded model rate-limit recovery
 
-The foundation implementation landed in CodeWhale #141. This branch uses the parent's public maintenance pin. Desktop and Web surface the same recovery receipts while settling foreground turns and child operations separately. Closing the host event stream or reclaiming its engine settles outstanding child waiting notices. See [Model rate-limit recovery](model-rate-limit-recovery.md) for defaults, settings, and recovery boundaries. Historical validation applies to the original revision.
+The foundation implementation landed in CodeWhale #141. This branch uses the parent's public maintenance pin. Desktop and Web surface the same recovery receipts while settling foreground turns and child operations separately. See [Model rate-limit recovery](model-rate-limit-recovery.md) for defaults, settings, and recovery boundaries. Historical validation applies to the original revision.
+
+- The host forwarder tracks child waiting receipts by `(agent_id, operation_id)` so concurrent operations on one child never overwrite each other. Observer sites that omit `operation_id` get a per-agent synthesized identity stamped back onto the receipt; pending entries and key lengths are bounded. Terminal receipts and worker terminal status tombstone only the settled operations in a bounded operation-scoped FIFO, rejecting late waiting replays without blocking later operations on the same agent; worker terminals settle every live operation for that agent and record the terminal timing row.
+- Recovery timeline persistence runs on a single ordered background writer owned by the forwarder, so the event loop never waits on the global `scheduled_mutation` lock or synchronous file IO. Live progress/recovery notices are emitted before durable rows are enqueued; normal teardown awaits the writer queue flushing, while abort/Drop synchronously settles remaining waiting notices and closes/joins the writer so `waiting -> terminal` timeline order and durability are preserved.
+- Foreground receipts remain filtered against the current turn's `turn_id`; child receipts persist in their independent `agent:<id>` group and are not dropped by the foreground filter when they carry an origin turn id.
 
 ## T1: host HTTP policy for temporary models
 
