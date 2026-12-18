@@ -4043,16 +4043,25 @@ df() { :; }
 
     def test_windows_browser_wrapper_lifecycle_runs_in_required_native_job(self):
         changes = _changes_block(self.pr_workflow)
-        windows_codex_filter = changes.split("windows_codex:", maxsplit=1)[1]
+        # Extracted entries of the windows_codex group only (round-9 review):
+        # a raw suffix split spans every later filter group, so an entry moved
+        # into bundle_chain (or spelled only in a comment) used to satisfy
+        # these pins without routing anything to the Windows lane.
+        windows_codex_filter = _extract_quoted_paths(
+            _dorny_filter_group(changes, "windows_codex")
+        )
         self.assertIn(
-            "resources/common/bundle/mcp-servers/browser-*",
+            "pinvou3-app/src-tauri/resources/common/bundle/mcp-servers/browser-*",
             windows_codex_filter,
         )
         self.assertIn(
-            "browser_wrapper_windows_lifecycle.test.mjs",
+            "pinvou3-app/tests/browser_wrapper_windows_lifecycle.test.mjs",
             windows_codex_filter,
         )
-        self.assertIn("browser_wrapper_lazy.test.mjs", windows_codex_filter)
+        self.assertIn(
+            "pinvou3-app/tests/browser_wrapper_lazy.test.mjs",
+            windows_codex_filter,
+        )
 
         windows_job = self.pr_workflow.split(
             "\n  windows-codex-runtime-test:", maxsplit=1
@@ -4095,12 +4104,25 @@ df() { :; }
             "pinvou3-app/src-tauri/packaging/windows/nsis/**",
             windows_codex_filter,
         )
+        # The behavior witnesses and the installer integration test run only
+        # in this lane; their route entries must live in this group (round-9
+        # review: the lane previously omitted them entirely).
+        for trigger in (
+            "pinvou3-app/tests/windows_runtime_transport_behavior.ps1",
+            "pinvou3-app/tests/windows_nsis_staging_behavior.ps1",
+            "pinvou3-app/tests/windows_runtime_installer_integration.test.js",
+        ):
+            self.assertIn(trigger, windows_codex_filter)
 
         windows_job = self.pr_workflow.split(
             "\n  windows-codex-runtime-test:", maxsplit=1
         )[1].split("\n  macos-codex-runtime-test:", maxsplit=1)[0]
+        # Exact step name, not a prefix: the job also runs
+        # test:windows-runtime-manifest and test:windows-runtime-cache, and a
+        # prefix match would stay green after the packaging-contract step
+        # itself is deleted.
         self.assertIn(
-            "npm --prefix pinvou3-app run test:windows-runtime",
+            "npm --prefix pinvou3-app run test:windows-runtime\n",
             windows_job,
         )
 

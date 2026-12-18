@@ -13,6 +13,10 @@
 !define PINVOU_HOOKS_DIR "${__FILEDIR__}"
 
 !macro NSIS_HOOK_PREINSTALL
+  ; This leg runs the admin-requiring machine preflight and the VC++ install
+  ; and is intentionally unconditional: tauri.conf.json pins installMode to
+  ; perMachine. Flipping installMode to currentUser/both without gating this
+  ; leg would abort non-elevated installs at the preflight.
   DetailPrint "Checking Microsoft Visual C++ Redistributable 2015-2022 (x64)..."
 
   SetRegView 64
@@ -57,7 +61,7 @@ pinvou_vc_redist_install:
   ${If} $6 != 0
     SetRegView lastused
     DetailPrint "VC++ prerequisite temp preflight failed: $7"
-    MessageBox MB_ICONSTOP|MB_OK "无法修复 Microsoft Visual C++ 运行库所需的系统临时目录。请确认以管理员身份安装，并检查安全策略或杀毒软件是否阻止了安装程序脚本。$\r$\nFailed to repair the Windows Installer temporary directories: $7. Verify the install is elevated and that security policy or antivirus is not blocking installer scripts." /SD IDOK
+    MessageBox MB_ICONSTOP|MB_OK "无法修复 Microsoft Visual C++ 运行库所需的系统临时目录。请确认以管理员身份安装，并检查安全策略或杀毒软件是否阻止了安装程序脚本。$\r$\nFailed to repair the Windows Installer temporary directories: $7. Verify the install is elevated and that security policy or antivirus is not blocking installer scripts.$\r$\nMicrosoft Visual C++ ランタイムに必要なシステム一時ディレクトリを修復できませんでした。管理者としてインストールされているか確認し、セキュリティポリシーやウイルス対策ソフトがインストーラースクリプトをブロックしていないか確認してください（詳細: $7）。" /SD IDOK
     Abort
   ${EndIf}
   DetailPrint "$7"
@@ -84,19 +88,19 @@ pinvou_vc_redist_install:
 pinvou_vc_redist_exec_failed:
   SetRegView lastused
   DetailPrint "Microsoft Visual C++ Redistributable installer could not be started."
-  MessageBox MB_ICONSTOP|MB_OK "Microsoft Visual C++ Redistributable installer could not be started." /SD IDOK
+  MessageBox MB_ICONSTOP|MB_OK "无法启动 Microsoft Visual C++ Redistributable 安装程序。$\r$\nMicrosoft Visual C++ Redistributable installer could not be started.$\r$\nMicrosoft Visual C++ Redistributable のインストーラーを起動できませんでした。" /SD IDOK
   Abort
 
 pinvou_vc_redist_temp_failed:
   SetRegView lastused
   DetailPrint "Microsoft Visual C++ Redistributable still cannot access Windows Installer temporary directories (exit code: $5; 1632 / 0x80070660)."
-  MessageBox MB_ICONSTOP|MB_OK "Windows Installer 仍无法访问系统临时目录（错误 1632 / 0x80070660）。请释放系统盘空间，检查系统临时目录权限，重启 Windows 后重试。日志：$WINDIR\Temp\Pinvou3-vcredist.log$\r$\nWindows Installer cannot access its temporary directories. Free space on the system drive, check temporary-directory permissions, restart Windows, and retry. Log: $WINDIR\Temp\Pinvou3-vcredist.log" /SD IDOK
+  MessageBox MB_ICONSTOP|MB_OK "Windows Installer 仍无法访问系统临时目录（错误 1632 / 0x80070660）。请释放系统盘空间，检查系统临时目录权限，重启 Windows 后重试。日志：$WINDIR\Temp\Pinvou3-vcredist.log$\r$\nWindows Installer cannot access its temporary directories. Free space on the system drive, check temporary-directory permissions, restart Windows, and retry. Log: $WINDIR\Temp\Pinvou3-vcredist.log$\r$\nWindows Installer がシステム一時ディレクトリにアクセスできません（エラー 1632 / 0x80070660）。システムドライブの空き容量を確保し、一時ディレクトリのアクセス権限を確認したうえで Windows を再起動してから再試行してください。ログ: $WINDIR\Temp\Pinvou3-vcredist.log" /SD IDOK
   Abort
 
 pinvou_vc_redist_exit_failed:
   SetRegView lastused
   DetailPrint "Microsoft Visual C++ Redistributable installation failed. Exit code: $5"
-  MessageBox MB_ICONSTOP|MB_OK "Microsoft Visual C++ Redistributable installation failed. Exit code: $5" /SD IDOK
+  MessageBox MB_ICONSTOP|MB_OK "Microsoft Visual C++ Redistributable 安装失败。退出代码：$5$\r$\nMicrosoft Visual C++ Redistributable installation failed. Exit code: $5$\r$\nMicrosoft Visual C++ Redistributable のインストールに失敗しました。終了コード: $5" /SD IDOK
   Abort
 
 pinvou_vc_redist_reboot:
@@ -234,4 +238,11 @@ pinvou_vc_redist_ready:
     DetailPrint "Removing the bundled runtime environment (PINVOU3_PYTHON)..."
     !insertmacro PinvouRunRuntimeEnv Uninstall false
   !endif
+
+  ; 社区 #873 回流后,opt-in delete-app-data 的全部目录删除统一由
+  ; PinvouDeleteInteractiveUserData 宏承担(模板 checkbox 分支调用):
+  ; over-the-shoulder 提权下 shell 常量跟随提权 token,必须经
+  ; pinvou-user-profile.ps1 解析交互会话属主后按解析路径删除;本 hook
+  ; 不再用 shell 常量删除。checkbox 条件仍与 MSI PINVOU_REMOVE_USER_DATA
+  ; opt-in 契约一致。
 !macroend

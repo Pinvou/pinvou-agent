@@ -203,6 +203,10 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # default), #204 (DeepSeek canonical-list predicates) and #209 (embed-host
 # EngineHostOptions integration); the mirrored tool-schema face does not
 # move (83/83 re-blessed on the re-pinned tree).
+# 2026-12-16: a1de585387 adds #211 (host steer input bound to its turn and
+# settled once; retired-frame release with idle retirement) — engine-side
+# only, so the mirrored tool-schema face still does not move (the walker
+# re-ran green on the re-pinned tree).
 # 2026-12-17: a4ece58d9e consumes #211 (turn-bound host steer), #210 (host
 # tool availability, MCP tool policy and session-policy integration), #212
 # (shell glob-rejection fixture isolation) and #203 (custom-endpoint

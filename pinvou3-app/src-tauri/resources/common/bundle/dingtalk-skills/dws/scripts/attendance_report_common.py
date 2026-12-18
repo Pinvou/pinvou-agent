@@ -1004,7 +1004,7 @@ def _apply_sheet_styles(
             elif row_fill is not None:
                 cell.fill = row_fill
 
-            # 数据区统一居中（参考图风格），仅对长文本（估算宽度 >14）的非首列左对齐避免拥挤
+            # 数据区统一居中（参考图风格），仅对估算宽度 >14 的非首列左对齐避免拥挤
             if _is_numeric_value(value):
                 cell.alignment = styles["align_right"]
             else:
@@ -1119,9 +1119,11 @@ def write_excel(
     header_row = title_row_count + 1
     first_data_row = header_row + 1
 
+    # 写入表头
     for col_idx, header in enumerate(headers, start=1):
         ws.cell(row=header_row, column=col_idx, value=header)
 
+    # 写入数据
     for row_offset, row in enumerate(rows):
         excel_row = first_data_row + row_offset
         for col_idx, value in enumerate(row, start=1):
@@ -1217,14 +1219,17 @@ def write_excel_multi_sheets(
         header_row = title_row_count + 1
         first_data_row = header_row + 1
 
+        # 写入表头
         for col_idx, header in enumerate(headers, start=1):
             ws.cell(row=header_row, column=col_idx, value=header)
 
+        # 写入数据
         for row_offset, row in enumerate(rows):
             excel_row = first_data_row + row_offset
             for col_idx, value in enumerate(row, start=1):
                 ws.cell(row=excel_row, column=col_idx, value=_excel_safe(value))
 
+        # 应用统一样式
         if headers:
             _apply_sheet_styles(
                 ws, headers, rows, styles,

@@ -272,10 +272,14 @@ fn spreadsheet_text_from_bytes(
             // other than 0/1/true/false) into a whole-range read error, and
             // calamine 0.39 additionally rejects whole-range reads whose
             // row indices overflow its row-number space ("row number
-            // overflow" — a distant-formula sheet with a row near u32::MAX).
-            // Either way the sheet must be announced with a reason, never
-            // dropped silently: the header is the user's evidence the sheet
-            // existed and its values did not survive the read.
+            // overflow" — a distant-formula sheet with a row near u32::MAX;
+            // RUSTSEC-2026-0628 hardening), where 0.38 still extracted the
+            // well-formed cells. Recovering those cells would mean
+            // re-implementing XLSX cell parsing against hostile input, so a
+            // rejected sheet is skipped loudly instead; either way the sheet
+            // must be announced with a reason, never dropped silently: the
+            // header is the user's evidence the sheet existed and its values
+            // did not survive the read.
             Err(error) => {
                 log::warn!("spreadsheet sheet {name} skipped: {error}");
                 unavailable_sheets += 1;
@@ -490,8 +494,9 @@ mod tests {
     #[test]
     fn distant_formula_span_sheet_keeps_values_without_formulas() {
         // 规范内极限跨度（row 1048576 × XFD）必须被跨度守卫拦截：值路径
-        // 不受影响，公式注记整段跳过。守卫被移除时 calamine 0.39 自带的
-        // 1e8 格上限会把公式物化 fail-closed（Err → warn），输出相同——
+        // 不受影响，公式注记整段跳过。守卫被移除时 calamine 0.39 起自带
+        // （现锁 0.40）的 1e8 格上限会把公式物化 fail-closed（Err → warn），
+        // 输出相同——
         // 守卫是不依赖上游限额的先行防线；守卫本身的探测算术由
         // spreadsheet_structure 的 xlsx_formula_span_limits 钉测试守护。
         let bytes = super::super::spreadsheet_structure::distant_formula_fixture();
@@ -507,14 +512,14 @@ mod tests {
 
     #[test]
     fn overspec_row_sheet_is_skipped_not_crashing() {
-        // 行号越出 XLSX 规范上限（2^32-1）：calamine 0.39 对整张表
-        // fail-closed（"row number overflow"）。抽取器必须安全跳过该表
+        // 行号越出 XLSX 规范上限（2^32-1）：calamine 0.40（0.39 起加固）对
+        // 整张表 fail-closed（"row number overflow"）。抽取器必须安全跳过该表
         // 并继续（warn 日志，见 spreadsheet_text_from_bytes 的 skip 分支
         // "never drop one silently"），绝不 panic——0.38 会尝试物化而
         // 守卫拦截公式路径后值路径仍可用，0.39 起整表跳过是既定语义。
         let bytes = super::super::spreadsheet_structure::overspec_row_fixture();
         // 本分支的抽取器返回 (正文, 有值表存在, 不可用表数)：越规行号让
-        // calamine 0.39 整表拒读——标题与「值不可用」注记保留（never drop
+        // calamine 0.40 整表拒读——标题与「值不可用」注记保留（never drop
         // one silently），计数进 unavailable，但整表的真实值不得出现。
         let (txt, values_sheets, unavailable) =
             spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");

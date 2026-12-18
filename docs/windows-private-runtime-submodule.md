@@ -25,12 +25,14 @@ private-runtimes/windows  -> 公开运行时仓库的确定 commit
 
 运行时仓库的 `payload/` 按组件保存资源。Poppler、Tesseract、ASR、7-Zip 分别使用一个
 确定性 ZIP；Python、Node.js、Pandoc、ONNX Runtime 继续使用各自的上游组件包；
-VC Runtime 保持独立文件。二进制由 Git LFS 管理。
+VC Runtime 保持独立文件。二进制不经过 Git LFS：init-submodule 以 `GIT_LFS_SKIP_SMUDGE=1`
+拉取元数据，实际载荷以 Release 附件形式挂在 `runtime-<commit>` tag 下（该 Release 由人工发布，
+见下方步骤 5），并按 lock 中的 manifest SHA-256 锁定。
 
 `windows-runtime.manifest.json` 当前锁定 9 个仓库级资源，并额外记录四个组件 ZIP 内部
 112 个 7-Zip/Poppler/Tesseract/ASR 文件（2026-11 核验：7-Zip 5 + ASR 4 + Poppler 41 + Tesseract 62，按 gitlink `dcde8f01` manifest 计）的路径、大小和 SHA-256。staging 会先校验 ZIP，
 解压后再逐文件复核内部清单，并按 manifest 的 `stagedFiles` 校验最终 staging 文件集合、大小和 SHA-256。Windows 安装包不映射 `sensevoice-small-q8.gguf`，应用在用户首次启用本地语音识别时
-下载并校验到用户目录；resolver 在复核归档后会从 staging 删除主模型和已解包的 payload，只保留 ASR 引擎与 VAD 模型。
+下载并校验到用户目录；resolver 在复核归档后会从 staging 删除主模型；payload 目录按生命周期快照保留（runtime descriptor 引用其中的 VC++ 引导程序）。
 
 主仓库 `pinvou3-app/src-tauri/config/platforms/windows/runtime/x86_64.lock.json` 再锁定：
 
@@ -53,7 +55,7 @@ npm run build:nsis
 ```
 
 运行时 submodule 配置为 `update = none`，普通的递归 submodule 初始化只处理公共底座，
-Windows 构建机通过 `runtime:windows:init` 显式覆盖该策略并拉取 Git LFS 对象。
+Windows 构建机通过 `runtime:windows:init` 显式覆盖该策略，并从锁定的 GitHub Release（tag `runtime-<gitlink>`）下载运行时附件。
 
 ### Jenkins 子模块准备
 
@@ -65,10 +67,11 @@ npm --prefix pinvou3-app run runtime:windows:init
 ```
 
 `CodeWhale` 当前没有嵌套 submodule，因此不需要 `--recursive`。`runtime:windows:init` 会比较主仓库 gitlink 与本地 runtime
-commit；一致且工作树中不存在 LFS pointer 时，跳过 submodule update 和 `git lfs pull`。脚本输出的
-`PINVOU3_WINDOWS_RUNTIME_CACHE_KEY=pinvou3-windows-runtime-v5-<commit>-<lock-sha-prefix>` 可作为 Jenkins 缓存键，缓存
-runtime checkout 和 `pinvou3-app/src-tauri/target/windows-runtime`（Git LFS 对象已由 `-c lfs.storage=` 移入其中的
-`lfs-storage/` 子目录，无需单独缓存 `.git/modules/.../lfs/objects`）；lock 文件内容变化时缓存键随之
+commit；一致时即跳过 submodule update 与重复下载（init 本身不做工作树比对；工作树内容与 HEAD 是否一致的深检查——已下载的
+Release 附件经 git clean filter 比对——由后续 resolve/stage 流程的 `Assert-RuntimeTrackedFilesClean` 执行）。脚本输出的
+`PINVOU3_WINDOWS_RUNTIME_CACHE_KEY=pinvou3-windows-runtime-v6-<commit>-<lock-sha-prefix>` 可作为 Jenkins 缓存键，缓存
+runtime checkout 和 `pinvou3-app/src-tauri/target/windows-runtime`（校验过的 Release 附件存入其中的
+`release-assets/<附件 SHA-256>` 子目录，无需单独缓存 `.git/modules/.../lfs/objects`）；lock 文件内容变化时缓存键随之
 变化，不会复用旧缓存，lock 文件缺失时脚本直接失败（不输出缓存键）。
 
 Jenkins 的 `CheckoutSubmodule` 阶段只负责准备 submodule，不再单独执行 `runtime:windows:validate`。后续直接运行
@@ -82,10 +85,10 @@ Jenkins 的 `CheckoutSubmodule` 阶段只负责准备 submodule，不再单独�
 npm --prefix pinvou3-app run runtime:windows:cache-key
 ```
 
-建议缓存 `pinvou3-app/src-tauri/target/windows-runtime`；`init-submodule.ps1` 以 `-c lfs.storage=` 把 Git LFS 对象放入其中的
-`lfs-storage/` 子目录（避免重复下载，且与 staging 缓存同目录、可整体缓存；`.git/modules/.../lfs/objects` 中的旧对象不再被
-读取，迁移前的缓存首次构建会重新下载一次），其余内容复用已验证、已展开的安装资源。完整源校验通过后会在 `target/windows-runtime/.verified-lock` 记录源校验元数据缓存：
-Stage 模式命中时只复核源文件大小，Validate 模式仍逐文件重新核对 SHA-256；复用 staging 前还会按 `.verified-stage.json` 对全部
+建议缓存 `pinvou3-app/src-tauri/target/windows-runtime`；`init-submodule.ps1` 把校验过的 Release 附件放入其中的
+`release-assets/` 子目录（按附件 SHA-256 键控，避免重复下载，且与 staging 缓存同目录、可整体缓存；`.git/modules/.../lfs/objects` 中的旧对象不再被
+读取，v5 时代遗留的 `target/windows-runtime/lfs-storage/` 目录也不再被读取或自动清理，可安全手动删除），其余内容复用已验证、已展开的安装资源。完整源校验通过后会在 `target/windows-runtime/.verified-lock` 记录源校验元数据缓存：
+Stage 模式命中时只复核源文件大小，Validate 模式仍逐文件重新核对 SHA-256；复用 staging 前还会按 `.stage-manifest.json`（stagedFiles 信任锚）对全部
 会进入构建链路的展开文件重新核对路径、大小和 SHA-256，缓存内容发生缺失或修改时自动回退到原子 staging，重建前会对源文件重新
 执行完整校验。同一 `target/windows-runtime` 目录上的并发初始化与 staging 调用通过 `.resolver.lock` 串行化；等待方最多
 阻塞 120 秒，超时即失败退出，稍后重试即可（元数据缓存与 staging 复用让重试代价很低）。
@@ -96,8 +99,7 @@ Stage 模式命中时只复核源文件大小，Validate 模式仍逐文件重�
 GitHub Actions 构建 Windows NSIS 时仍进入 `windows-release` Environment，作为正式发布边界；
 job 自身只允许 `main`，Environment 可按发布策略进一步配置 protected branch 和 required reviewers。
 运行时仓库已公开，不需要仓库级、组织级或 Environment Secret。checkout 设置
-`persist-credentials: false`，初始化脚本按锁定 URL、gitlink 和 manifest 匿名拉取运行时及
-Git LFS 对象。
+`persist-credentials: false`，初始化脚本按锁定 URL、gitlink 和 manifest 匿名下载 pinned GitHub Release 附件。
 
 本地可运行 `npm --prefix pinvou3-app run test:windows-runtime-cache` 验证运行时缓存与物化行为
 （下载由本地夹具替代，不代表真实 HTTP 验证）。两个 npm 包装的 Windows PowerShell 5.1 测试入口——`test:windows-runtime-cache`（`tests/windows_runtime_cache_behavior.ps1`，导入期经 `init-submodule.ps1` 恢复）与
@@ -107,7 +109,7 @@ PowerShell 7 入口及正常 5.1 默认路径保持不变。
 
 所有 PR（包括同仓 PR）只运行不拉取大型运行时的 Windows 打包契约测试。只有 `main` 的发布链路
 push 或在 `main` 上执行的 `workflow_dispatch` 才能进入 `windows-release` 构建正式 NSIS；
-运行时缺失、gitlink 不一致或 LFS 对象未物化时仍会明确失败，避免产生不完整发布。
+运行时缺失、gitlink 不一致或 Release 附件缺失/校验失败（含 payload 仍是未物化的 LFS pointer）时仍会明确失败，避免产生不完整发布。
 
 `scripts/tauri/build.js` 是项目内 `tauri build` / `tauri bundle` 的统一入口：Windows
 构建前自动执行 staging，所有平台都会加载对应 config overlay，并在调用 Tauri CLI 前
@@ -176,16 +178,20 @@ cargo check
 1. 在临时目录展开并修改对应组件；
 2. 使用 `scripts/pack-component.ps1` 重新生成对应的确定性 ZIP；
 3. 执行 `scripts/update-manifest.ps1`；
-4. 提交并推送运行时仓库，只有变更组件产生新的 LFS 对象；
-5. 主仓库更新 submodule gitlink；
-6. 更新主仓库 lock 中的 commit 和 manifest SHA-256；
-7. 从干净 checkout 验证 staging 和安装包。
+4. 提交并推送运行时仓库；
+5. 为该 commit **人工**发布 `runtime-<commit>` Release 并附上 manifest 与全部组件资产——主仓库发布流水线
+   （`release-packages.yml`）只产出 CI artifact、绝不创建/推送 GitHub Release（见其文件头声明）,
+   这一步目前必须人工完成：创建同名 tag 的 Release 并按 manifest 逐一上传附件。
+   缺这一步时，后续解析会在打包前明确失败（见下）；
+6. 主仓库更新 submodule gitlink；
+7. 更新主仓库 lock 中的 commit 和 manifest SHA-256；
+8. 从干净 checkout 验证 staging 和安装包。
 
 上述 `scripts/pack-component.ps1` 与 `scripts/update-manifest.ps1` 位于
 `private-runtimes/windows` 运行时子模块内，父仓库中没有这两个文件，不要在父仓查找。
 
 不得使用 `git submodule update --remote` 参与发布构建，也不得只更新 gitlink 而不更新
-lock。若 Git LFS 没有拉取成功，resolver 会识别 pointer 文件并在打包前失败。
+lock。若对应的 GitHub Release（`runtime-<commit>` tag）缺失、附件校验失败或 payload 仍是未物化的 LFS pointer，resolver 会在打包前明确失败。
 
 ## 多平台扩展
 

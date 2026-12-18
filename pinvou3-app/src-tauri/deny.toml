@@ -87,6 +87,8 @@ ignore = [
     # If a future advisory-DB revision re-covers the shim, the advisories
     # check fails CI again — re-add an ignore with that justification then,
     # or (the real cleanup) migrate those consumers to webpki-roots 1.x.
+    # Keep it scanned normally: no ID ignore, including for older
+    # 0.26.x packages or affected 1.x root data.
 ]
 # unmaintained 保留 "workspace":父 crate 依赖图比子模块深
 # (子模块 + Tauri GTK3/glib + fastembed),实测 unmaintained="all" 会命中 bincode、
@@ -107,6 +109,9 @@ unsound = "workspace"
 # so yanked releases are denied again. Reassess immediately if an advisory
 # affects the pinned version.
 yanked = "deny"
+# 未命中的 advisory 例外仍须报错，避免单项临时维护提示例外在依赖
+# 移除后继续残留。后续新增例外也必须随其依赖图重新评估。
+unused-ignored-advisory = "deny"
 
 [licenses]
 version = 2

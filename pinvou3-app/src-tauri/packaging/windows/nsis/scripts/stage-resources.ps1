@@ -1,5 +1,8 @@
 param(
-  [switch]$ValidateOnly
+  [switch]$ValidateOnly,
+  # Behavior-suite seam: dot-source the helpers without running the staging
+  # body, the same pattern resolve-runtime.ps1 and init-submodule.ps1 use.
+  [switch]$ImportFunctionsOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,16 +46,104 @@ function Write-Utf8WithoutBom {
   [System.IO.File]::WriteAllText($Path, $Content, $encoding)
 }
 
-function Get-StagedRelativeFiles {
+# Adds the Windows extended-length (\\?\) prefix so .NET Framework file APIs
+# skip path normalization; the inverse maps the prefix back by shape (UNC-safe).
+# Same pattern as resolve-runtime.ps1's Get-ExtendedPath/Get-PlainPath: plain
+# Get-ChildItem -Recurse materializes FileSystemInfo objects through path
+# normalization and throws past MAX_PATH, which is exactly where the staged
+# node tree lands (npm's bundled node_modules exceeds 260 chars under deep
+# workspace roots -- see the Get-LongPathFiles comment in resolve-runtime.ps1).
+# Idempotent; accepts only absolute drive/UNC paths -- the staging root is
+# always absolute.
+function Get-StageExtendedPath {
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path)) {
+    throw "Cannot build an extended path from an empty value"
+  }
+  if ($Path.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    return $Path
+  }
+  if ($Path.StartsWith('\\', [System.StringComparison]::Ordinal)) {
+    return '\\?\UNC\' + $Path.Substring(2)
+  }
+  if ($Path -match '^[A-Za-z]:[\\/]') {
+    return '\\?\' + $Path
+  }
+  throw "Get-StageExtendedPath requires an absolute drive or UNC path: $Path"
+}
+
+function Get-PlainStagePath {
+  param([string]$Path)
+  if ($Path.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    return '\\' + $Path.Substring(8)
+  }
+  if ($Path.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    return $Path.Substring(4)
+  }
+  return $Path
+}
+
+# Depth-first walk through the \\?\ device namespace (hidden entries included:
+# EnumerateFiles/EnumerateDirectories do not filter on attributes, matching the
+# previous Get-ChildItem -Force behavior). Returns unprefixed absolute paths;
+# callers strip the staging prefix themselves. Order is not sorted -- the
+# callers below keep their previous deterministic sorts.
+function Get-StagedTreeEntries {
+  param([string]$Root, [switch]$Directories)
+  $found = [System.Collections.Generic.List[string]]::new()
+  $pendingDirectories = [System.Collections.Generic.Stack[string]]::new()
+  $pendingDirectories.Push((Get-StageExtendedPath $Root))
+  while ($pendingDirectories.Count -gt 0) {
+    $directory = $pendingDirectories.Pop()
+    if ($Directories) {
+      foreach ($entry in [System.IO.Directory]::EnumerateDirectories($directory, '*')) {
+        $found.Add((Get-PlainStagePath $entry))
+        $pendingDirectories.Push($entry)
+      }
+    } else {
+      foreach ($entry in [System.IO.Directory]::EnumerateFiles($directory, '*')) {
+        $found.Add((Get-PlainStagePath $entry))
+      }
+      foreach ($entry in [System.IO.Directory]::EnumerateDirectories($directory, '*')) {
+        $pendingDirectories.Push($entry)
+      }
+    }
+  }
+  return $found
+}
+
+# Same \\?\ depth-first walk for SOURCE mapping roots: the runtime overlay maps
+# target/windows-runtime/<stageId>/expanded/node/, whose documented 263-char
+# depth is exactly the failure plain Get-ChildItem -Recurse cannot survive past
+# MAX_PATH (the reason Get-StagedTreeEntries exists for the staged side).
+# Returns unprefixed absolute paths, like Get-StagedTreeEntries.
+function Get-SourceTreeEntries {
+  param([string]$Root)
+  $found = [System.Collections.Generic.List[string]]::new()
+  $pendingDirectories = [System.Collections.Generic.Stack[string]]::new()
+  $pendingDirectories.Push((Get-StageExtendedPath $Root))
+  while ($pendingDirectories.Count -gt 0) {
+    $directory = $pendingDirectories.Pop()
+    foreach ($entry in [System.IO.Directory]::EnumerateFiles($directory, '*')) {
+      $found.Add((Get-PlainStagePath $entry))
+    }
+    foreach ($entry in [System.IO.Directory]::EnumerateDirectories($directory, '*')) {
+      $pendingDirectories.Push($entry)
+    }
+  }
+  return $found
+}
+
+function Get-NsisStagedRelativeFiles {
   if (-not (Test-Path -LiteralPath $stagingResourcesRoot -PathType Container)) {
     return @()
   }
 
   $prefix = [System.IO.Path]::GetFullPath($stagingResourcesRoot).TrimEnd('\') + '\'
   return @(
-    Get-ChildItem -LiteralPath $stagingResourcesRoot -Recurse -File -Force |
+    Get-StagedTreeEntries -Root $stagingResourcesRoot |
       ForEach-Object {
-        $_.FullName.Substring($prefix.Length).Replace('\', '/')
+        $_.Substring($prefix.Length).Replace('\', '/')
       } |
       Sort-Object
   )
@@ -65,9 +156,9 @@ function Get-StagedRelativeDirectories {
 
   $prefix = [System.IO.Path]::GetFullPath($stagingResourcesRoot).TrimEnd('\') + '\'
   return @(
-    Get-ChildItem -LiteralPath $stagingResourcesRoot -Recurse -Directory -Force |
+    Get-StagedTreeEntries -Root $stagingResourcesRoot -Directories |
       ForEach-Object {
-        $_.FullName.Substring($prefix.Length).Replace('\', '/')
+        $_.Substring($prefix.Length).Replace('\', '/')
       } |
       Sort-Object `
         @{ Expression = { $_.Split('/').Count }; Descending = $true }, `
@@ -80,9 +171,11 @@ function Get-StagedResourceBytes {
     return [long]0
   }
 
-  $measurement = Get-ChildItem -LiteralPath $stagingResourcesRoot -Recurse -File -Force |
-    Measure-Object -Property Length -Sum
-  return [long]$measurement.Sum
+  $total = [long]0
+  foreach ($path in Get-StagedTreeEntries -Root $stagingResourcesRoot) {
+    $total += [long]([System.IO.FileInfo]::new((Get-StageExtendedPath $path))).Length
+  }
+  return $total
 }
 
 function ConvertTo-NsisQuotedLiteral {
@@ -111,7 +204,7 @@ function New-StagingInstallerHooksContent {
   $generatedLines.Add("")
   $generatedLines.Add("!macro PINVOU_UNINSTALL_STAGED_RESOURCES")
 
-  foreach ($relativeFile in Get-StagedRelativeFiles) {
+  foreach ($relativeFile in Get-NsisStagedRelativeFiles) {
     $targetPath = ConvertTo-NsisQuotedLiteral -Value $relativeFile.Replace('/', '\')
     $generatedLines.Add(('  Delete /REBOOTOK "$INSTDIR\{0}"' -f $targetPath))
   }
@@ -140,6 +233,74 @@ function Copy-DirectoryContents {
   }
 }
 
+# Removes a staging tree through the \\?\ device namespace. Plain
+# Remove-Item -Recurse materializes every child through path normalization and
+# cannot delete the deep staged trees the long-path collection above now
+# creates successfully: it fails with path-not-found past MAX_PATH and leaves
+# the root behind, which made the next collection abort at the fail-closed
+# root-exists check below. Files are made writable first (Remove-Item -Force
+# also cleared the read-only attribute; Directory.Delete does not), hidden
+# entries are included, and reparse-point directories are deleted as links
+# without ever being descended into, so nothing outside the tree is touched.
+function Clear-StagingTree {
+  param([string]$Path)
+  if (-not (Test-Path -LiteralPath $Path)) {
+    return
+  }
+  $root = Get-StageExtendedPath $Path
+  $files = [System.Collections.Generic.List[string]]::new()
+  $directories = [System.Collections.Generic.List[string]]::new()
+  $reparseDirectories = [System.Collections.Generic.List[string]]::new()
+  $pendingDirectories = [System.Collections.Generic.Stack[string]]::new()
+  $pendingDirectories.Push($root)
+  while ($pendingDirectories.Count -gt 0) {
+    $directory = $pendingDirectories.Pop()
+    $directories.Add($directory)
+    foreach ($entry in [System.IO.Directory]::EnumerateFiles($directory, '*')) {
+      $files.Add($entry)
+    }
+    foreach ($entry in [System.IO.Directory]::EnumerateDirectories($directory, '*')) {
+      if (([System.IO.FileInfo]::new($entry).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        # A link into the staged tree is already rejected at collection time;
+        # deleting the link itself (never its target) keeps cleanup safe even
+        # for trees staged by older revisions.
+        $reparseDirectories.Add($entry)
+      } else {
+        $pendingDirectories.Push($entry)
+      }
+    }
+  }
+  try {
+    foreach ($entry in $reparseDirectories) {
+      [System.IO.Directory]::Delete($entry, $false)
+    }
+    foreach ($entry in $files) {
+      $item = [System.IO.FileInfo]::new($entry)
+      if ($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+        $item.IsReadOnly = $false
+      }
+      [System.IO.File]::Delete($entry)
+    }
+    # Deepest first so a parent never outlives its children.
+    foreach ($entry in ($directories | Sort-Object { $_.Split('\').Count } -Descending)) {
+      $item = [System.IO.DirectoryInfo]::new($entry)
+      if ($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+        $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+      }
+      [System.IO.Directory]::Delete($entry, $false)
+    }
+    [System.IO.Directory]::Delete($root, $false)
+  } catch {
+    # Deletion problems surface through the fail-closed root-exists check
+    # below (the same semantics the old SilentlyContinue pass had): a staged
+    # file may be locked.
+  }
+}
+
+if ($ImportFunctionsOnly) {
+  return
+}
+
 if ($ValidateOnly) {
   foreach ($requiredPath in @($mainBinaryPath, $stagingResourcesRoot, $stagingConfigPath, $stagingInstallerHooksPath, $manifestPath)) {
     if (-not (Test-Path -LiteralPath $requiredPath)) {
@@ -151,15 +312,27 @@ if ($ValidateOnly) {
   }
 
   $manifestJson = [System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8)
-  $manifest = ConvertFrom-Json -InputObject $manifestJson
-  if ([int]$manifest.schemaVersion -ne 2) {
+  try {
+    $manifest = ConvertFrom-Json -InputObject $manifestJson
+  } catch {
+    # Windows PowerShell 5.1's JSON cmdlets cap at JavaScriptSerializer's
+    # ~2 MB MaxJsonLength; a large staged inventory fails there before any
+    # schema check. Name the real cause instead of surfacing the raw
+    # serializer error.
+    throw "NSIS staging manifest.json could not be parsed ($($_.Exception.Message)). Windows PowerShell 5.1's JSON parser fails once the document exceeds ~2 MB; shrink the staged inventory, or run this step manually under PowerShell 7 (every shipped pipeline entry point spawns Windows PowerShell 5.1)."
+  }
+  if ([int]$manifest.schemaVersion -ne 3) {
     throw "NSIS staging manifest schema is outdated. Run 'npm run build:nsis:stage' again."
   }
   if ([string]$manifest.installerHooks -ne "target/release/nsis-stage/installer-hooks.nsh") {
     throw "NSIS staging manifest does not reference the generated installer hooks."
   }
   $expectedFiles = @($manifest.files | Sort-Object)
-  $actualFiles = @(Get-StagedRelativeFiles)
+  $mappedFiles = @($manifest.mappings | ForEach-Object { @($_.files) } | Sort-Object)
+  if (@($mappedFiles).Count -ne @($expectedFiles).Count -or @(Compare-Object -CaseSensitive -ReferenceObject $expectedFiles -DifferenceObject $mappedFiles).Count -ne 0) {
+    throw "NSIS staging mapping inventory does not exactly cover the staged file set."
+  }
+  $actualFiles = @(Get-NsisStagedRelativeFiles)
   $difference = @(Compare-Object -ReferenceObject $expectedFiles -DifferenceObject $actualFiles)
   if ($difference.Count -ne 0) {
     $preview = ($difference | Select-Object -First 10 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join "; "
@@ -210,7 +383,7 @@ if ($resourceProperties.Count -eq 0) {
 }
 
 Assert-ChildPath -Root $releaseRoot -Path $stagingRoot
-Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue
+Clear-StagingTree -Path $stagingRoot
 if (Test-Path -LiteralPath $stagingRoot) {
   throw "Failed to clear the NSIS staging root (a staged file may be locked): $stagingRoot"
 }
@@ -242,8 +415,17 @@ foreach ($property in $resourceProperties) {
   Assert-ChildPath -Root $stagingResourcesRoot -Path $destinationPath
 
   if (Test-Path -LiteralPath $sourcePath -PathType Container) {
+    $sourcePrefix = $sourcePath.TrimEnd('\') + '\'
+    $mappingFiles = @(
+      Get-SourceTreeEntries -Root $sourcePath |
+        ForEach-Object {
+          [string]::Join('/', (@($destinationSpec.Trim('/'), $_.Substring($sourcePrefix.Length).Replace('\', '/')) | Where-Object { $_ }))
+        } |
+        Sort-Object
+    )
     Copy-DirectoryContents -Source $sourcePath -Destination $destinationPath
   } else {
+    $mappingFiles = @($destinationSpec.Replace('\', '/').Trim('/'))
     $destinationParent = Split-Path -Parent $destinationPath
     New-Item -ItemType Directory -Path $destinationParent -Force | Out-Null
     Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -Force
@@ -255,10 +437,11 @@ foreach ($property in $resourceProperties) {
   $mappingManifest += [ordered]@{
     source = $sourceSpec
     destination = $destinationSpec
+    files = $mappingFiles
   }
 }
 
-$stagedFiles = @(Get-StagedRelativeFiles)
+$stagedFiles = @(Get-NsisStagedRelativeFiles)
 $stagedBytes = Get-StagedResourceBytes
 
 $stagingInstallerHooks = New-StagingInstallerHooksContent -StagedResourceBytes $stagedBytes
@@ -276,8 +459,13 @@ $stagingConfig = [ordered]@{
 }
 Write-Utf8WithoutBom -Path $stagingConfigPath -Content ($stagingConfig | ConvertTo-Json -Depth 8)
 
+$mappedStagedFiles = @($mappingManifest | ForEach-Object { @($_.files) } | Sort-Object)
+if ($mappedStagedFiles.Count -ne $stagedFiles.Count -or @(Compare-Object -CaseSensitive -ReferenceObject $stagedFiles -DifferenceObject $mappedStagedFiles).Count -ne 0) {
+  throw "NSIS resource mappings must exactly cover every staged file."
+}
+
 $manifest = [ordered]@{
-  schemaVersion = 2
+  schemaVersion = 3
   generatedAtUtc = [DateTime]::UtcNow.ToString("o")
   appVersion = [string]$config.version
   mainBinary = "target/release/pinvou3-tauri.exe"
@@ -287,7 +475,14 @@ $manifest = [ordered]@{
   mappings = $mappingManifest
   files = $stagedFiles
 }
-Write-Utf8WithoutBom -Path $manifestPath -Content ($manifest | ConvertTo-Json -Depth 8)
+try {
+  $manifestJson = $manifest | ConvertTo-Json -Depth 8
+} catch {
+  # Same 5.1 JavaScriptSerializer cap as the -ValidateOnly parser: name the
+  # real cause when a large staged inventory outgrows the serializer.
+  throw "NSIS staging manifest.json could not be serialized ($($_.Exception.Message)). Windows PowerShell 5.1's JSON serializer fails once the document exceeds ~2 MB; shrink the staged inventory, or run this step manually under PowerShell 7 (every shipped pipeline entry point spawns Windows PowerShell 5.1)."
+}
+Write-Utf8WithoutBom -Path $manifestPath -Content $manifestJson
 
 Write-Host ("Collected NSIS resources: {0} files ({1:N2} MiB)" -f $stagedFiles.Count, ($stagedBytes / 1MB))
 Write-Host "Staging directory: $stagingRoot"
