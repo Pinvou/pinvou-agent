@@ -25,10 +25,13 @@ const {
   prepareTauriArgs,
 } = require("../scripts/tauri/build.js");
 
-const BUILD_SCRIPT_SOURCE = fs.readFileSync(
-  path.join(__dirname, "..", "scripts", "tauri", "build.js"),
-  "utf8",
-);
+// Read-time CRLF normalization (same pitfall and rationale as
+// tauri_cross_build_gate.test.js: every anchor here is newline-structured,
+// and a Windows core.autocrlf=true checkout produced CR+LF that matched
+// nothing while CI stayed green on Linux).
+const BUILD_SCRIPT_SOURCE = fs
+  .readFileSync(path.join(__dirname, "..", "scripts", "tauri", "build.js"), "utf8")
+  .replace(/\r\n/gu, "\n");
 
 const LINUX_X64 = { platform: "linux", architecture: "x64", stageRuntime: () => null };
 
@@ -307,6 +310,40 @@ test("a bundle type following the equals-form absorbed none fails loudly", () =>
   assert.ok(prepared.includes("--no-bundle"), `missing --no-bundle: ${prepared}`);
 });
 
+test("comma-joined and repeated continuations of the absorbed none fail loudly", () => {
+  // Round 9: the continuation checks compared the raw next token against the
+  // bundle-type set, so `deb,rpm` (ONE comma-joined multi-value upstream —
+  // windowsBundleTargets already comma-splits its values) and a repeated
+  // `none` slipped through: the wrapper absorbed only `none` and let the
+  // token ride as a bare positional, losing the upstream arg-parse error
+  // that names --bundles for an error that never mentions it.
+  assert.throws(
+    () => prepareTauriArgs(["build", "--bundles", "none", "deb,rpm"], LINUX_X64),
+    /conflicting --bundles requests/u,
+    "a comma-joined continuation must fail loudly",
+  );
+  assert.throws(
+    () => prepareTauriArgs(["build", "--bundles", "none", "none"], LINUX_X64),
+    /conflicting --bundles requests/u,
+    "a repeated none continuation must fail loudly",
+  );
+  assert.throws(
+    () => prepareTauriArgs(["build", "-bnone", "deb,rpm"], LINUX_X64),
+    /conflicting --bundles requests/u,
+    "the attached spelling with a comma-joined continuation must fail loudly",
+  );
+  assert.throws(
+    () => prepareTauriArgs(["build", "-db", "none", "deb,rpm"], LINUX_X64),
+    /conflicting --bundles requests/u,
+    "the group-space spelling with a comma-joined continuation must fail loudly",
+  );
+  // Control: a comma-joined non-bundle, non-none token after the absorbed
+  // none is a runner passthrough, not a conflict.
+  const control = prepareTauriArgs(["build", "--bundles", "none", "--", "a,b"], LINUX_X64);
+  assert.ok(control.includes("--no-bundle"), `missing --no-bundle: ${control}`);
+  assert.deepEqual(control.slice(-2), ["--", "a,b"]);
+});
+
 test("a non-bundle token after the absorbed none is not a conflict", () => {
   // The follower check must fire only on the CLI's bundle-type words: the
   // `--` runner-argument passthrough and flag values keep working.
@@ -366,4 +403,37 @@ test("main() validates the request before any preparation work runs", () => {
       `bundlesNonePlan must run before ${step} so an impossible request fails fast`,
     );
   }
+});
+
+// Combined-short absorption must re-emit the boolean shorts ahead of `b`
+// (review P2 @727d93b41): `-d` is a real debug request and the translated
+// invocation lost it, silently building the default profile — whose cargo
+// target directory differs from the one the caller asked for. The separated
+// spelling is pinned as the surviving baseline.
+for (const spelling of [["-db", "none"], ["-dbnone"], ["-db=none"]]) {
+  test(`combined bundles-none spelling ${spelling.join(" ")} keeps the preceding debug short`, () => {
+    const prepared = prepareTauriArgs(["build", ...spelling], LINUX_X64);
+    assert.ok(prepared.includes("-d"), `the -d debug short was dropped: ${prepared}`);
+    assert.ok(prepared.includes("--no-bundle"), `missing --no-bundle: ${prepared}`);
+    assert.ok(!prepared.includes("--bundles"), `--bundles leaked: ${prepared}`);
+    assert.ok(!prepared.includes("none"), `the "none" value leaked: ${prepared}`);
+    assert.ok(!prepared.includes("-db"), `the absorbed group leaked: ${prepared}`);
+  });
+}
+
+test("the separated spelling keeps passing the debug short through", () => {
+  const prepared = prepareTauriArgs(["build", "-d", "-b", "none"], LINUX_X64);
+  assert.ok(prepared.includes("-d"), `the -d debug short was dropped: ${prepared}`);
+  assert.ok(prepared.includes("--no-bundle"), `missing --no-bundle: ${prepared}`);
+  assert.ok(!prepared.includes("-b"), `the absorbed -b leaked: ${prepared}`);
+  assert.ok(!prepared.includes("none"), `the "none" value leaked: ${prepared}`);
+});
+
+test("a group value that is not the wrapper request keeps its boolean shorts in place", () => {
+  // `-db deb` is a real bundle request; the token must reach the CLI intact
+  // (upstream validates the value and reads the boolean members itself).
+  const prepared = prepareTauriArgs(["build", "-db", "deb"], LINUX_X64);
+  assert.ok(prepared.includes("-db"), `a non-request group must pass through: ${prepared}`);
+  assert.ok(prepared.includes("deb"), `the bundle value must pass through: ${prepared}`);
+  assert.ok(!prepared.includes("--no-bundle"), `--no-bundle leaked into a real request: ${prepared}`);
 });

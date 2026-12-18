@@ -1,17 +1,60 @@
-// Cross-build consistency gate and the two "drop the resource declaration"
-// helpers.
+// 交叉构建的一致性闸门，以及两个「摘资源声明」的手法。
 //
-// Root cause of everything pinned here: some preparation steps only produce
-// host-architecture artifacts. In a cross build they either produce the wrong
-// architecture or nothing at all, and neither case fails the build - the
-// package is silently wrong until a user hits the feature on a device. So this
-// file pins four things: the gate blocks, `main()` really uses the gate and the
-// skip switches, the helpers remove what they should, and nothing else.
+// 评审指出的根因是同一个：有几步只会按**宿主**架构备料，交叉构建时它们要么产出
+// 错架构的东西、要么什么都不产出，而**两种都不报错**——包静默地错，用户要到设备
+// 上用到那个功能才发现。所以这里钉四件事：闸门拦得住、`main()` 真的用上了闸门和
+// 跳过开关、摘得掉、别误伤。
 //
-// (Why the helpers replace the whole overlay instead of layering null is
-// argued once, in the `configWithoutResources` doc comment in build.js.)
+//（为什么「摘」用顶替整份 overlay 而不是叠一层 null，论证在 build.js 的
+// `configWithoutResources` 头注释里，唯一一份，这里不复述。）
 const assert = require("node:assert/strict");
 const test = require("node:test");
+
+// ---- Windows-host seams for the main() gate pins at the bottom of this file ----
+//
+// main() only reaches the validated-staging gate after ensureWindowsRustToolchain(),
+// which spawns powershell.exe, and the branch it selects calls into
+// windows-runtime.js. Both seams are replaced before build.js is required, so
+// the branch choice is observable in-process without spawning PowerShell and
+// without re-staging a real Windows runtime. Every stub records its call and
+// throws a sentinel: nothing after the branch may run.
+const { EventEmitter } = require("node:events");
+const childProcess = require("node:child_process");
+const realSpawn = childProcess.spawn;
+childProcess.spawn = function spawnStub(command, args, options) {
+  if (String(command).toLowerCase().includes("powershell")) {
+    const child = new EventEmitter();
+    child.pid = 0;
+    process.nextTick(() => child.emit("exit", 0, null));
+    return child;
+  }
+  return realSpawn.call(childProcess, command, args, options);
+};
+const WINDOWS_RUNTIME_MODULE = require.resolve("../scripts/tauri/windows-runtime.js");
+const windowsRuntimeCalls = [];
+const windowsRuntimeStub = new (require("node:module").Module)(WINDOWS_RUNTIME_MODULE);
+windowsRuntimeStub.filename = WINDOWS_RUNTIME_MODULE;
+windowsRuntimeStub.loaded = true;
+windowsRuntimeStub.exports = {
+  LEGACY_WINDOWS_NODE_ROOTS: [],
+  WINDOWS_RUNTIME_CONFIG_PATH: "stub",
+  WINDOWS_RUNTIME_DESCRIPTOR_PATH: "stub",
+  WINDOWS_ONNX_DEV_DESCRIPTOR_PATH: "stub",
+  cleanupLegacyWindowsNodeStaging: () => {},
+  describeWindowsRuntime: () => {
+    windowsRuntimeCalls.push("describe");
+    throw new Error("STUB: describeWindowsRuntime");
+  },
+  stageWindowsRuntime: () => {
+    windowsRuntimeCalls.push("stage");
+    throw new Error("STUB: stageWindowsRuntime");
+  },
+  stageWindowsOnnxRuntime: () => {
+    windowsRuntimeCalls.push("onnx");
+    throw new Error("STUB: stageWindowsOnnxRuntime");
+  },
+};
+require.cache[WINDOWS_RUNTIME_MODULE] = windowsRuntimeStub;
 
 const {
   architectureConfigWithoutAsr,
@@ -34,24 +77,18 @@ const cross = (over = {}) => ({
   ...over,
 });
 
-test("cross build with neither switch set reports both violations", () => {
+test("交叉构建：两个开关都没开，两条都要报", () => {
   assert.equal(crossBuildViolations(cross()).length, 2);
 });
 
-test("cross build that skips ASR but not the knowledge host is still rejected", () => {
-  const violations = crossBuildViolations(cross({ skipLinuxAsr: true }));
-  assert.equal(violations.length, 1);
-  assert.ok(
-    violations[0].includes("PINVOU3_SKIP_KNOWLEDGE_HOST"),
-    `the message must name the switch to set: ${violations[0]}`,
-  );
+test("交叉构建：只开 ASR 忘开 knowledge —— 正是评审指出的那个漏洞", () => {
+  const v = crossBuildViolations(cross({ skipLinuxAsr: true }));
+  assert.equal(v.length, 1);
+  assert.ok(v[0].includes("PINVOU3_SKIP_KNOWLEDGE_HOST"), `文案要指出该设哪个开关：${v[0]}`);
 });
 
-test("cross build passes only with both switches set", () => {
-  assert.deepEqual(
-    crossBuildViolations(cross({ skipLinuxAsr: true, skipKnowledgeHost: true })),
-    [],
-  );
+test("交叉构建：两个都开才放行", () => {
+  assert.deepEqual(crossBuildViolations(cross({ skipLinuxAsr: true, skipKnowledgeHost: true })), []);
 });
 
 // The pre-built switches are the alternative resolution of the same two
@@ -74,61 +111,103 @@ test("each pre-built switch replaces exactly its own skip switch", () => {
   assert.match(asrOnly[0], /PINVOU3_SKIP_LINUX_ASR/u);
 });
 
-test("non-cross builds are never blocked", () => {
-  // Same architecture: both steps are correct natively; blocking would break
-  // the default path.
+test("不是交叉构建就不该拦", () => {
+  // 同架构：原生构建这两步都是对的，拦了等于把默认路径堵死。
   assert.deepEqual(crossBuildViolations(cross({ targetArch: "x64" })), []);
-  // No --target: the caller falls back to process.arch, a native build too.
+  // 没传 --target：调用方回落到 process.arch，也是原生构建。
   assert.deepEqual(crossBuildViolations(cross({ targetArch: null })), []);
-  // Non-Linux: neither step is on that packaging path.
+  // 非 Linux：这两步本来就不在那条路径上。
   assert.deepEqual(crossBuildViolations(cross({ platform: "win32" })), []);
   assert.deepEqual(crossBuildViolations(cross({ platform: "darwin" })), []);
 });
 
-test("targetArchitecture accepts both --target spellings", () => {
+test("targetArchitecture 认得 CLI 应用到的全部写法", () => {
   assert.equal(targetArchitecture(["build", "--target", "aarch64-unknown-linux-gnu"]), "arm64");
   assert.equal(targetArchitecture(["build", "--target=x86_64-unknown-linux-gnu"]), "x64");
-  // The last occurrence wins, matching cargo's override semantics; both
-  // spellings must take part in the same "last one" competition.
-  assert.equal(
-    targetArchitecture([
+  // 短式三种（round-6）：`-t X`、`-t=X`、`-tX` 都是 clap 合法拼写且被 CLI
+  // 应用（探测过）。提取层此前只读长式，`-t <三元组>` 的交叉构建会静默拿
+  // 到宿主架构的 overlay 和 sidecar——正是本闸门要防的静默错包方向。
+  assert.equal(targetArchitecture(["build", "-t", "aarch64-unknown-linux-gnu"]), "arm64");
+  assert.equal(targetArchitecture(["build", "-t=x86_64-unknown-linux-gnu"]), "x64");
+  assert.equal(targetArchitecture(["build", "-taarch64-unknown-linux-gnu"]), "arm64");
+  // 组合短式三种（round-7）：`-dt X`、`-dtX`、`-dt=X` 与 `-dc`/`-db` 同族，
+  // 都是 clap 合法拼写且被 CLI 应用（探测过：`build -dt <三元组> -b bogusv`
+  // 死在 -b 的值校验上，说明三元组已被消费）。round-6 只补到裸短式为止，
+  // `-dt <三元组>` 的提取仍然返回 null——和 `-t` 当年一模一样的静默错包。
+  // 前置布尔短位 d；「另一个取值短位在前面时压制成员」的规则由
+  // shortGroupValue 统一承担（下面的 `-bt` 反例）。
+  assert.equal(targetArchitecture(["build", "-dt", "aarch64-unknown-linux-gnu"]), "arm64");
+  assert.equal(targetArchitecture(["build", "-dtx86_64-unknown-linux-gnu"]), "x64");
+  assert.equal(targetArchitecture(["build", "-dt=aarch64-unknown-linux-gnu"]), "arm64");
+  // 组合短式与长式的重复同样拒绝（round-8，见下方拒绝矩阵的说明）。
+  assert.throws(
+    () => targetArchitecture([
       "build",
-      "--target",
+      "-dt",
       "x86_64-unknown-linux-gnu",
       "--target=aarch64-unknown-linux-gnu",
     ]),
-    "arm64",
+    /--target/u,
+    "重复的 --target 必须拒绝（与 CLI 判决一致）",
   );
-  assert.equal(
-    targetArchitecture([
-      "build",
-      "--target=aarch64-unknown-linux-gnu",
-      "--target",
-      "x86_64-unknown-linux-gnu",
-    ]),
-    "x64",
-  );
-  // Without --target it is a native build: null keeps process.arch.
+  // `-bt`：b 是取值短位且在首位，整个 token 归 b（bundles 拿到 "t"），
+  // t 的成员被压制——不能把 "t" 当三元组提取出来。
+  assert.equal(targetArchitecture(["build", "-bt"]), null);
+  // `--` 之后的 token 是位置参数（round-7）：CLI 不会把 `-t` 应用成目标，
+  // 提取层也绝不能看到它——看到了就会按目标架构选 overlay。
+  assert.equal(targetArchitecture(["build", "--", "-t", "aarch64-unknown-linux-gnu"]), null);
+  // round-8（探测修正）：`--target` 不是多值选项——pinned CLI 在 arg-parse 处
+  // 直接拒绝第二次出现（"the argument '--target <TARGET>' cannot be used
+  // multiple times"，与 cargo 自己的可重复 --target 不同）。原先提取层的
+  // 「谁在后面谁赢」是对 CLI 判决的静默改写，这里改为拒绝，拼写组合全查。
+  for (const args of [
+    ["build", "--target", "x86_64-unknown-linux-gnu", "--target=aarch64-unknown-linux-gnu"],
+    ["build", "--target=aarch64-unknown-linux-gnu", "--target", "x86_64-unknown-linux-gnu"],
+    ["build", "-t", "x86_64-unknown-linux-gnu", "--target=aarch64-unknown-linux-gnu"],
+    ["build", "--target=x86_64-unknown-linux-gnu", "-taarch64-unknown-linux-gnu"],
+    ["build", "-dt", "x86_64-unknown-linux-gnu", "-t=aarch64-unknown-linux-gnu"],
+  ]) {
+    assert.throws(
+      () => targetArchitecture(args),
+      /--target/u,
+      `重复的 --target 必须拒绝（与 CLI 判决一致）：${args.join(" ")}`,
+    );
+  }
+  // 没传 --target 就是原生构建，回 null 让调用方用 process.arch，原行为不变。
   assert.equal(targetArchitecture(["build"]), null);
 });
 
-test("a --target without a value is reported as such, not as an unknown architecture", () => {
-  // `--target --bundles deb` used to parse "--bundles" as the triple and
-  // complain about an unknown machine segment, pointing at a non-existent
-  // architecture problem instead of the missing value.
+test("--target 没跟值：报「少了值」，不要把下一个 flag 当三元组", () => {
+  // 原先 `--target --bundles deb` 会把 "--bundles" 当三元组，机器段解析成
+  // "--bundles"，报出来的是「机器段「--bundles」不在架构映射表里」——指着一个根本
+  // 不存在的架构问题，查半天才发现只是少打了个值。
   for (const args of [
     ["build", "--target"],
     ["build", "--target", "--bundles", "deb"],
     ["build", "--target="],
+    // 短式的同款空值（round-6）：报错文案要点名 --target（长式名）。
+    ["build", "-t"],
+    ["build", "-t="],
+    // 组合短式的同款空值（round-7）：`-dt=` 是显式空值，CLI 在值校验处
+    // 拒绝且绝不应用下一个 token；`-dt` 没有下一个参数同理。
+    ["build", "-dt"],
+    ["build", "-dt="],
+    // round-8：`-` 开头的 token 绝不是值（长式已探测：`build --target -d` →
+    // "a value is required"），单短式与组合短式同理。
+    ["build", "--target", "-d"],
+    ["build", "-t", "-d"],
+    ["build", "-dt", "-d"],
   ]) {
     assert.throws(
-      // Rejected while parsing, whatever the host is, so no options here.
+      // 解析阶段就该拒，跟宿主是什么平台/架构无关，所以这里不传 options。
       () => targetArchitecture(args),
       (error) => {
-        assert.match(error.message, /--target/u, `must name the argument: ${error.message}`);
+        assert.match(error.message, /--target/u, `要点名是哪个参数：${error.message}`);
+        // 生产文案是英文（build.js 的 "architecture table"）：锚必须锚生产原文，
+        // 译文会让这条反向断言永远为真。
         assert.ok(
           !error.message.includes("architecture table"),
-          `must not disguise itself as an unsupported architecture: ${error.message}`,
+          `不能把它伪装成架构不支持：${error.message}`,
         );
         return true;
       },
@@ -136,31 +215,29 @@ test("a --target without a value is reported as such, not as an unknown architec
   }
 });
 
-// An unknown machine segment used to return null as well. The gate lets
-// `!targetArch` through, so overlays, ASR and the knowledge host would fall
-// back to the host architecture - the "target main binary, host sidecars"
-// package the gate exists to prevent, entering through another door. It now
-// throws, and the tests below pin when a build really counts as cross.
+// 不认识的机器段原先也回 null。但闸门对 `!targetArch` 是**直接放行**的，于是
+// overlay、ASR、共享知识库服务会全部回落宿主架构，产出的正是闸门要防的那种
+// 「主程序是目标架构、侧车全是宿主架构」的静默错包——只是绕开了闸门这个入口。
+// 所以这里改成硬失败，并把「什么时候才算确实在交叉构建」钉住，免得误伤。
 const LINUX_X64 = { platform: "linux", hostArch: "x64" };
 
-test("a Linux cross build to an unknown machine segment fails instead of falling back", () => {
-  // Counter-examples use segments unlikely to ever be supported; riscv64 is a
-  // plausible future target and would turn this test red on its own.
-  // loongarch64 used to be the canonical example here and is a recognized
-  // architecture now - see the test below.
+test("Linux 宿主交叉构建到不认识的机器段：硬失败，不静默回落宿主架构", () => {
+  // 反例选几乎不会进词表的机器段：riscv64 是相对主流的目标，哪天真被支持，
+  // 这组「不认识」反例会自己撞红，还得回头改测试。
+  // loongarch64 曾是这里的典型反例，现在已是映射表里的正式架构——见下面的测试。
   for (const triple of ["armv7-unknown-linux-gnueabihf"]) {
     assert.throws(
       () => targetArchitecture(["build", `--target=${triple}`], LINUX_X64),
       (error) => {
-        // The message says which triple, why, and how to add support.
-        assert.ok(error.message.includes(triple), `must name the triple: ${error.message}`);
+        // 文案三件事：拒的是哪个三元组、为什么拒、怎么绕过去。
+        assert.ok(error.message.includes(triple), `要点名三元组：${error.message}`);
         assert.ok(
           error.message.includes(triple.split("-")[0]),
-          `must name the unknown machine segment: ${error.message}`,
+          `要点名不认识的机器段：${error.message}`,
         );
         assert.ok(
           error.message.includes("TARGET_MACHINE_ARCHITECTURES"),
-          `must point at the table to extend: ${error.message}`,
+          `要给出补进映射表这条出路：${error.message}`,
         );
         return true;
       },
@@ -168,15 +245,23 @@ test("a Linux cross build to an unknown machine segment fails instead of falling
   }
 });
 
-test("loongarch64 is a recognized Linux target architecture", () => {
-  // deepin/UOS V25 ships loong64; Node's process.arch word for LoongArch64
-  // builds is the same word as the dpkg architecture, while the Rust triple
-  // spells the machine segment loongarch64. A Linux x64 host cross-building
-  // it is recognized (the gate above still demands a resolution for the
-  // sidecars), and a native loongarch64 host no longer lands in the
-  // "cannot tell cross from native" fallback either.
+test("loongarch64 是映射表里的正式 Linux 目标架构", () => {
+  // deepin/UOS V25 发行 loong64；LoongArch64 构建的 Node process.arch 用词与
+  // dpkg 架构一致，而 Rust 三元组的机器段写作 loongarch64。Linux x64 宿主交叉
+  // 构建它会被识别（上面的闸门仍要求为侧车给出解决方案），原生 loongarch64
+  // 宿主也不会再落进「无从判断是否交叉」的回落分支。
   assert.equal(
     targetArchitecture(["build", "--target=loongarch64-unknown-linux-gnu"], LINUX_X64),
+    "loong64",
+  );
+  // 短式同款（round-6）：映射表对五种写法一视同仁。
+  assert.equal(
+    targetArchitecture(["build", "-t", "loongarch64-unknown-linux-gnu"], LINUX_X64),
+    "loong64",
+  );
+  // 组合短式同款（round-7）。
+  assert.equal(
+    targetArchitecture(["build", "-dtloongarch64-unknown-linux-gnu"], LINUX_X64),
     "loong64",
   );
   assert.equal(
@@ -188,9 +273,9 @@ test("loongarch64 is a recognized Linux target architecture", () => {
   );
 });
 
-test("universal-apple-darwin keeps falling back to the host architecture", () => {
-  // Universal binaries build both architectures and have no single target;
-  // rejecting them would block macOS packaging.
+test("universal-apple-darwin 必须继续回落宿主架构", () => {
+  // 通用二进制一次编出两种架构，本来就没有单一「目标架构」可言；把它当成不认识
+  // 而拒绝，等于把 macOS 打包整条路堵死。
   assert.equal(
     targetArchitecture(
       ["build", "--target=universal-apple-darwin"],
@@ -198,93 +283,93 @@ test("universal-apple-darwin keeps falling back to the host architecture", () =>
     ),
     null,
   );
-  // The allowance is darwin-only: on Linux cargo cannot build macOS output, so
-  // the triple must not bypass the unknown-architecture failure.
+  // 白名单只对 darwin 宿主生效：Linux 上传这个三元组 cargo 编不出 macOS 产物，
+  // 这条构建路径本来就不存在，不能给它开一条绕过未知架构硬失败的口子。
   assert.throws(
-    () => targetArchitecture(["build", "--target=universal-apple-darwin"], LINUX_X64),
+    () => targetArchitecture(
+      ["build", "--target=universal-apple-darwin"],
+      LINUX_X64,
+    ),
     /universal/,
   );
 });
 
-test("the unknown-architecture failure is limited to real cross builds", () => {
-  // riscv64 is the canonical unsupported example now (loongarch64 graduated
-  // to the architecture table; if riscv64 is ever added, pick another).
+test("硬失败的范围只到「确实在交叉构建」为止", () => {
+  // loongarch64 已进入架构表，典型反例换成 riscv64（哪天 riscv64 也被支持，
+  // 就再挑别的）。
   const unknown = ["build", "--target=riscv64-unknown-linux-gnu"];
-  // Non-Linux hosts: the host-only sidecars are not on those packaging paths.
+  // 非 Linux 宿主：那几步「只按宿主架构备料」的侧车不在这条打包路径上，没有要防的错包。
   assert.equal(targetArchitecture(unknown, { platform: "win32", hostArch: "x64" }), null);
   assert.equal(targetArchitecture(unknown, { platform: "darwin", hostArch: "arm64" }), null);
-  // A host arch outside the table: building riscv64 on riscv64 is
-  // native, and there is no way to tell whether the build is cross.
+  // 宿主自己的 arch 就不在表里：在 riscv64 机器上编 riscv64 是**原生**构建，
+  // 我们无从判断这是不是交叉，不该越权拦。
   assert.equal(
     targetArchitecture(unknown, { platform: "linux", hostArch: "riscv64" }),
     null,
   );
-  // Without --target the machine segment is never examined.
+  // 没传 --target 时根本不必判断机器段。
   assert.equal(targetArchitecture(["build"], LINUX_X64), null);
 });
 
-// ---- Where the switches are read ----
+// ---- 开关的读取点 ----
 
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const BUILD_SCRIPT_SOURCE = fs.readFileSync(
-  path.join(__dirname, "..", "scripts", "tauri", "build.js"),
-  "utf8",
-);
+// 读进来就把行尾归一成 LF。
+//
+// 这个文件的断言全靠换行符锚定结构（形如 "\n" + "async function main() {" + "\n"），
+// 而 Windows 上 core.autocrlf=true 检出的是 CRLF，左花括号后面跟的是 CR+LF——正则
+// 一条都匹配不上，报出来的却是「build.js 必须有 main() 编排入口」，而 main() 明明
+// 就在那儿。Windows 开发者本地跑这个文件会被引去查一个不存在的问题，而 CI 在
+// Linux 上全绿，所以这个坑只在本地显形、没人会在流水线上发现它。
+//
+// 归一放在读取这一步、而不是逐个去改正则：以后新加的断言自动受益，不用每次都记得。
+const BUILD_SCRIPT_SOURCE = fs
+  .readFileSync(path.join(__dirname, "..", "scripts", "tauri", "build.js"), "utf8")
+  .replace(/\r\n/gu, "\n");
 
-test("main() computes both skip switches once and passes them down", () => {
-  // The gate and the overlay removal must share one decision. Reading the
-  // environment separately in main() and prepareTauriArgs, with awaits in
-  // between, could yield two answers: "declaration removed but artifact still
-  // built", or "artifact skipped but still declared", which fails the bundle
-  // with a missing resource.
+test("两个跳过开关由 main() 算一次再显式传下去", () => {
+  // 闸门和 overlay 摘除必须用同一份结论。原先 main() 和 prepareTauriArgs 各读一次
+  // env，中间还隔着若干 await——两处一旦读出两种结论，表现是「声明摘了但东西照样
+  // 构建」或者反过来「东西没构建但声明还在」，后者让 bundle 报「安装包资源不存在」。
   const call = BUILD_SCRIPT_SOURCE.match(
     /const preparedArgs = prepareTauriArgs\(args, \{[\s\S]*?\n {2}\}\);/u,
   );
-  assert.ok(call, "main() must assemble the Tauri arguments through prepareTauriArgs");
-  assert.match(call[0], /\bskipLinuxAsr,/u, "main() must pass the computed skipLinuxAsr down");
-  assert.match(
-    call[0],
-    /\bskipKnowledgeHost,/u,
-    "main() must pass the computed skipKnowledgeHost down",
-  );
+  assert.ok(call, "main() 必须经 prepareTauriArgs 组装 Tauri 参数");
+  assert.match(call[0], /\bskipLinuxAsr,/u, "main() 必须把算好的 skipLinuxAsr 传下去");
+  assert.match(call[0], /\bskipKnowledgeHost,/u, "main() 必须把算好的 skipKnowledgeHost 传下去");
   for (const name of ["PINVOU3_SKIP_LINUX_ASR", "PINVOU3_SKIP_KNOWLEDGE_HOST"]) {
     assert.equal(
       BUILD_SCRIPT_SOURCE.split(`process.env.${name}`).length - 1,
       2,
-      `${name} may only be read twice: once at the main() entry and once as the`
-        + " prepareTauriArgs default for callers that bypass main(). Any other read"
-        + " is a source of divergence.",
+      `${name} 全文件只该有两处读取：main() 入口算一次，外加 prepareTauriArgs 给`
+        + "不经 main() 的调用方兜底的默认值。多出来的读取点都是分裂的来源。",
     );
   }
 });
 
-// ---- main() orchestration ----
+// ---- main() 的编排 ----
 //
-// Everything above tests pure functions. They can all be right while main()
-// is wired wrong and the package is still silently broken: removing the whole
-// `if (violations.length > 0) throw` block, or making
-// `if (!skipKnowledgeHost) prepareKnowledgeHost()` unconditional, used to keep
-// every test green. The tests below pin both: the gate through the real
-// `main()`, the preparation guards through source structure.
+// 上面所有用例测的都是纯函数。纯函数全对、`main()` 里没接上，包照样静默地错：
+// 评审实测把 `if (violations.length > 0) throw` 整段删掉、把
+// `if (!skipKnowledgeHost) prepareKnowledgeHost()` 退化成无条件调用，全部测试照绿。
+// 下面这几条就钉这两处：闸门走真 `main()` 的行为断言，备料守卫走源码结构断言。
 
 /**
- * Run the real `main()` as a given host platform/arch and restore globals.
+ * 用指定的宿主平台/架构跑真正的 `main()`，跑完还原全局状态。
  *
- * Calling `main()` in-process is safe because only pure computation precedes
- * the gate on the Linux, non-dev path (platform checks, Windows-only
- * branches, `targetArchitecture`): nothing is spawned or written before the
- * gate throws. Scenarios past the gate cannot be tested this way - they would
- * download Node tarballs and run cargo for tens of minutes.
+ * 为什么敢在进程内直接调 `main()`：闸门前面只有几步纯计算（平台判断、Windows 专属
+ * 分支、`targetArchitecture`），Linux + 非 dev 这条路上不 spawn、不写盘，闸门抛出时
+ * 什么副作用都还没发生。闸门**后面**的场景不能这么测——那边会真的下 Node tarball、
+ * 跑 cargo，一跑就是几十分钟。
  *
- * `process.platform` / `process.arch` can only be changed globally since
- * `main()` reads them directly. node --test runs each test file in its own
- * process, so restoring them in `finally` is enough.
- * @param {string[]} argv Command-line arguments (without node and script).
- * @param {{platform: string, arch: string, env?: Record<string, string|undefined>}} host Host.
- * @returns {Promise<number>} Whatever `main()` returns.
+ * `process.platform` / `process.arch` 只能改全局，`main()` 直接读它们、没有注入口。
+ * node --test 每个测试文件跑在独立子进程里，本文件内部用 finally 还原即可。
+ * @param {string[]} argv 命令行参数（不含 node 与脚本名）。
+ * @param {{platform: string, arch: string, env?: Record<string, string|undefined>}} host 宿主环境。
+ * @returns {Promise<number>} `main()` 的返回值。
  */
 async function runMainAs(argv, { platform, arch, env = {} }) {
   const savedArgv = process.argv;
@@ -313,15 +398,15 @@ async function runMainAs(argv, { platform, arch, env = {} }) {
   }
 }
 
-// The faked host arch is deliberately the opposite of the real machine, and
-// the target triple is the real machine's architecture:
-//   1. target != host, so this is a cross build the gate must block;
-//   2. if the gate were removed, `prepareLinuxAsrRuntime()` would run
-//      `scripts/asr/build-sensevoice-runtime.sh` for the faked architecture,
-//      whose first action is the `requested_arch == host_arch` assertion
-//      (before any download or compile). It exits within milliseconds with a
-//      different error, so the test still fails without hanging CI. Hard-coding
-//      x64 would make an x86_64 machine really compile SenseVoice instead.
+// 伪装的宿主架构**故意跟真机相反**，目标三元组则指向真机那个架构。
+//
+// 这么挑有两层用意：
+//   1. 目标 ≠ 宿主，构成交叉构建，闸门该拦；
+//   2. 万一闸门被删掉、流程漏到 `prepareLinuxAsrRuntime()`，它会按伪装的架构去跑
+//      `scripts/asr/build-sensevoice-runtime.sh`，而那个脚本开头第一件事就是
+//      `requested_arch == host_arch` 的硬断言（在任何下载和编译之前），于是几毫秒内
+//      非零退出、抛出另一条完全不同的错——本用例照样红，而且**不会**把 CI 挂住。
+//      直接写死 x64 的话，在 x86_64 机器上删掉闸门会真的去编 SenseVoice，一挂几十分钟。
 const REAL_MACHINE_IS_ARM = process.arch === "arm64";
 const FAKE_HOST_ARCH = REAL_MACHINE_IS_ARM ? "x64" : "arm64";
 const CROSS_ARGV = [
@@ -331,10 +416,10 @@ const CROSS_ARGV = [
 ];
 const CROSS_TARGET_ARCH = REAL_MACHINE_IS_ARM ? "arm64" : "x64";
 
-test("main() really stops at the gate instead of discarding the violations", async () => {
-  // Without the throw block this run would pass the gate and reach
-  // prepareLinuxAsrRuntime() (which fails fast with another error, see above),
-  // never producing the messages asserted here.
+test("main() 真的会因为闸门终止，不只是算出了 violations 就扔掉", async () => {
+  // 把 `if (violations.length > 0) throw` 整段删掉，这条就会跑过闸门、一路走到
+  // prepareLinuxAsrRuntime()（那一步按上面的设计会立刻以另一条错误失败），拿不到下面
+  // 这几条文案——所以它钉得住那段删除。
   await assert.rejects(
     () => runMainAs(CROSS_ARGV, {
       platform: "linux",
@@ -347,14 +432,10 @@ test("main() really stops at the gate instead of discarding the violations", asy
       },
     }),
     (error) => {
-      assert.match(
-        error.message,
-        /Cross build/u,
-        `must say the cross build is incomplete: ${error.message}`,
-      );
+      assert.match(error.message, /Cross build/u, `要说明是交叉构建配置不完整：${error.message}`);
       assert.match(error.message, /PINVOU3_SKIP_LINUX_ASR/u, error.message);
       assert.match(error.message, /PINVOU3_SKIP_KNOWLEDGE_HOST/u, error.message);
-      // Both host and target must appear, or the error does not say which build.
+      // 宿主和目标都要点出来，否则光看报错不知道是哪次构建触发的。
       assert.ok(error.message.includes(FAKE_HOST_ARCH), error.message);
       assert.ok(error.message.includes(CROSS_TARGET_ARCH), error.message);
       return true;
@@ -362,12 +443,12 @@ test("main() really stops at the gate instead of discarding the violations", asy
   );
 });
 
-test("main() feeds the switches into the gate: one switch still blocks, naming only the other", async () => {
-  // Proves that the two `process.env.PINVOU3_SKIP_*` reads in main() reach the
-  // gate. The direction matters: setting the ASR switch instead would, without
-  // the gate, skip ASR and reach `prepareCodexBridge()`, which downloads Node
-  // and hangs; leaving ASR unset hits the SenseVoice architecture assertion and
-  // exits at once.
+test("main() 的闸门认开关：只开一个仍然拦，且只报还缺的那个", async () => {
+  // 证明 main() 里那两个 `process.env.PINVOU3_SKIP_*` 真的喂进了闸门，而不是算完就丢。
+  //
+  // 这里开的是 knowledge 那个、留 ASR 没开，方向是有讲究的：反过来（开 ASR）在闸门
+  // 被删掉时会跳过 ASR 直奔 `prepareCodexBridge()`，那一步要下 Node 官方 tarball，
+  // 挂住不动；留着 ASR 不开，漏过闸门就会撞上 SenseVoice 的架构硬断言，秒退。
   await assert.rejects(
     () => runMainAs(CROSS_ARGV, {
       platform: "linux",
@@ -383,78 +464,134 @@ test("main() feeds the switches into the gate: one switch still blocks, naming o
       assert.match(error.message, /PINVOU3_SKIP_LINUX_ASR/u, error.message);
       assert.ok(
         !error.message.includes("PINVOU3_SKIP_KNOWLEDGE_HOST"),
-        `a switch that is already set must not be reported: ${error.message}`,
+        `已经开了的开关不该再报：${error.message}`,
       );
       return true;
     },
   );
 });
 
-// The "do not block native builds" side cannot be tested this way: once the
-// gate passes, main() really downloads Node and runs cargo. The pure
-// `crossBuildViolations` tests above cover it.
+// 闸门「别误伤原生构建」那一面没法这么测：放行之后 main() 会真的去下 Node tarball、
+// 跑 cargo，一跑几十分钟。那一面由上面 `crossBuildViolations` 的纯函数用例覆盖。
 
-test("the gate and both preparation guards stay in main() and never become unconditional", () => {
-  // Removing or weakening any of these three silently breaks the package: no
-  // gate lets the cross build continue, and an unconditional
-  // `prepareKnowledgeHost()` makes `cargo build` (no --target) produce a
-  // host-architecture server that is packaged for the other architecture with
-  // no warning at all.
+test("闸门和两步备料的守卫必须留在 main() 里，不能退化成无条件执行", () => {
+  // 这三处被删/被退化时的共同表现是**包静默地错**：闸门没了就放任交叉构建继续，
+  // `prepareKnowledgeHost()` 无条件调用则让 `cargo build`（不带 --target）编出宿主
+  // 架构的 server，被原样打进另一个架构的包，构建全程零警告——用户要到设备上用共享
+  // 知识库时才发现。
   //
-  // Exercising the preparation steps for real would run them, so this falls
-  // back to source-structure assertions, like the "switches read twice" test.
-  // They require the guard on the same line as the call: equivalent refactors
-  // (renames, reordering) pass, an unconditional call fails.
-  const mainBody = BUILD_SCRIPT_SOURCE.match(/\nasync function main\(\) \{\n([\s\S]*?)\n\}\n/u);
-  assert.ok(mainBody, "build.js must keep its main() entry point");
+  // 行为级地测备料那两处要真的跑备料，所以这里退一步做源码结构断言，写法参照上面
+  // 那条「开关全文件只读两处」。断的是「守卫跟调用在同一行」，等价重构（改名、调
+  // 顺序）不误伤，退化成无条件调用则必红。
+  const mainBody = BUILD_SCRIPT_SOURCE.match(/\r?\nasync function main\(\) \{\r?\n([\s\S]*?)\r?\n\}\r?\n/u);
+  assert.ok(mainBody, "build.js 必须有 main() 编排入口");
 
-  // The behavioral tests above already pin the gate; pinning its structure too
-  // makes "delete the whole block" fail on an assertion with a clear message.
+  // 闸门本身：上面那两条行为用例已经钉住它，这里再钉一遍结构，是为了让「整段删掉」
+  // 这种改法立刻红在一条文案清楚的断言上，而不是绕到别的用例里去。
   assert.match(
     mainBody[1],
     /if \(violations\.length > 0\) \{[\s\S]*?throw new Error\(/u,
-    "main() must throw when there are violations; computing them without using them is no gate",
+    "main() 必须在 violations 非空时抛错终止，光算出 violations 不用等于没有闸门",
   );
 
   for (const [step, guard] of [
     ["prepareLinuxAsrRuntime", "!skipLinuxAsr"],
     ["prepareKnowledgeHost", "!skipKnowledgeHost"],
   ]) {
-    // The dev call `prepareKnowledgeHost({ development: true })` is outside the
-    // gate's scope (it never enters a package); only the packaging call counts.
+    // dev 那次 `prepareKnowledgeHost({ development: true })` 不在闸门管辖范围内，
+    // 它不进安装包；只看打包路径上那次不带 development 的调用。
     const packagingCalls = mainBody[1]
       .split("\n")
       .filter((line) => line.includes(`${step}(`) && !line.includes("development"));
     assert.equal(
       packagingCalls.length,
       1,
-      `main() must call ${step}() exactly once on the packaging path, found ${packagingCalls.length}`,
+      `main() 的打包路径上应当只有一处 ${step}() 调用，实际 ${packagingCalls.length} 处`,
     );
     assert.ok(
       packagingCalls[0].includes(`if (${guard})`),
-      `${step}() must be guarded by ${guard}, or a cross build silently prepares`
-        + ` host-architecture artifacts: ${packagingCalls[0].trim()}`,
+      `${step}() 必须由 ${guard} 守住，否则交叉构建会静默备一份宿主架构的料：`
+        + packagingCalls[0].trim(),
     );
   }
 });
 
-// ---- Dropping resource declarations ----
 
-// One temporary directory for the whole file, removed afterwards.
+// ---- main() and the NSIS validated-staging gate ----
+//
+// The gate skips stage-runtime.ps1 and drops the runtime resource overlay on
+// the bundle:nsis path, so main() must not take that branch on argv alone: a
+// staging it cannot verify has to stop the build, and a config that is not the
+// staging config has to keep the legacy staging path.
+
+const NSIS_STAGING_SPEC =
+  "src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json";
+
+// Host-state note: this test assumes no valid staging tree exists under
+// src-tauri/target/release/nsis-stage on the machine running it. A host that
+// had run build:nsis:stage could make main() legitimately take the verified
+// path and false-red this test — safe direction only (never false-green);
+// Linux CI is deterministic. main() exposes no verify seam by design (the
+// real check is the point of the gate), so instead of injecting around it
+// the test skips itself on such a host (an explicit skip, never a false
+// verdict) and the assumption is checked, not trusted.
+test("main() refuses the validated-staging path when the staging cannot be verified", async (t) => {
+  const hostStagingRoot = path.join(
+    __dirname, "..", "src-tauri", "target", "release", "nsis-stage");
+  if (fs.existsSync(path.join(hostStagingRoot, "tauri.nsis-stage.conf.json"))) {
+    // `return` so the body stops with the skip: a bare t.skip() keeps
+    // running, and a later failure renders as a contradictory
+    // "not ok ... # SKIP" line while the summary still counts a skip.
+    return t.skip("this host carries a real nsis-stage tree; the refusal outcome is"
+      + " covered by the effective-config verification fixtures");
+  }
+  windowsRuntimeCalls.length = 0;
+  await assert.rejects(
+    () => runMainAs(
+      ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC],
+      { platform: "win32", arch: "x64" },
+    ),
+    /Refusing to skip Windows runtime staging/u,
+    "a suffix-matching config without a valid staging must stop the build",
+  );
+  assert.deepEqual(
+    windowsRuntimeCalls,
+    [],
+    "neither runtime branch may run before the staging is verified",
+  );
+});
+
+test("main() keeps the legacy staging path when the config is not the staging config", async () => {
+  windowsRuntimeCalls.length = 0;
+  await assert.rejects(
+    () => runMainAs(["bundle", "--bundles", "nsis"], { platform: "win32", arch: "x64" }),
+    /STUB: stageWindowsRuntime/u,
+  );
+  assert.deepEqual(
+    windowsRuntimeCalls,
+    ["stage"],
+    "a non-staging bundle must still stage the full Windows runtime",
+  );
+});
+
+// ---- 摘资源声明 ----
+
+// 整个文件共用一个临时目录，跑完删掉。原先每个 fixture 各 mkdtemp 一个、谁都不删，
+// 跑一次在 tmp 里留 5 个目录。
 const TEMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "xbuild-"));
 test.after(() => fs.rmSync(TEMP_ROOT, { recursive: true, force: true }));
 
 let tempConfigSeq = 0;
 
 /**
- * Write a temporary overlay and return its absolute path.
- * @param {object|string} content Config content (object or raw text).
- * @param {string} [name] File name; only affects the name shown in errors.
- * @returns {string} Absolute path of the config file.
+ * 写一份临时 overlay 配置，返回绝对路径。
+ * @param {object} content 配置内容。
+ * @param {string} [name] 文件名，只影响报错文案里出现的名字。
+ * @returns {string} 配置文件的绝对路径。
  */
 function writeTempConfig(content, name = "tauri.conf.json") {
-  // One sub-directory per file: `configWithoutResources` errors include the
-  // file name, and same-named files side by side would make them ambiguous.
+  // 每份各自一个子目录：`configWithoutResources` 的报错里带文件名，同名文件放一起
+  // 会让「报的是哪一份」变得说不清。
   const dir = path.join(TEMP_ROOT, `c${(tempConfigSeq += 1)}`);
   fs.mkdirSync(dir);
   const file = path.join(dir, name);
@@ -466,17 +603,17 @@ function writeConfig(resources) {
   return writeTempConfig({ bundle: { resources, targets: ["deb"] } });
 }
 
-test("removes the ASR declaration and keeps everything else", () => {
+test("摘掉 ASR 的那条，其余原样留下", () => {
   const file = writeConfig({
     "target/linux-asr-runtime/aarch64/sense-voice-main": "runtime/asr/sense-voice-main",
     "resources/platforms/linux/codex-bridge/": "runtime/codex-bridge",
   });
   const out = JSON.parse(architectureConfigWithoutAsr(file));
   assert.deepEqual(Object.keys(out.bundle.resources), ["resources/platforms/linux/codex-bridge/"]);
-  assert.deepEqual(out.bundle.targets, ["deb"], "other bundle fields must survive");
+  assert.deepEqual(out.bundle.targets, ["deb"], "bundle 里其它字段不能丢");
 });
 
-test("removes the knowledge-host declaration", () => {
+test("摘掉 knowledge-host 的那条", () => {
   const file = writeConfig({
     "resources/platforms/linux/knowledge-host/": "runtime/knowledge-host",
     "resources/platforms/linux/codex-bridge/": "runtime/codex-bridge",
@@ -485,25 +622,22 @@ test("removes the knowledge-host declaration", () => {
   assert.deepEqual(Object.keys(out.bundle.resources), ["resources/platforms/linux/codex-bridge/"]);
 });
 
-test("returns the path unchanged when nothing matches", () => {
+test("没有可摘的就原样返回路径，不白生成一份内联 JSON", () => {
   const file = writeConfig({ "resources/platforms/linux/codex-bridge/": "runtime/codex-bridge" });
   assert.equal(platformConfigWithoutKnowledgeHost(file), file);
   assert.equal(architectureConfigWithoutAsr(file), file);
 });
 
-test("tolerates a config without bundle.resources", () => {
+test("配置里根本没有 bundle.resources 时不炸", () => {
   const file = writeTempConfig({ productName: "x" }, "c.json");
   assert.equal(configWithoutResources(file, ["whatever"]), file);
 });
 
-test("a broken JSON file is reported by name", () => {
+test("JSON 坏了要报出是哪个文件", () => {
   const file = writeTempConfig("{ not json", "broken.json");
-  // A bare SyntaxError only says "Unexpected token"; these paths are assembled
-  // per platform/architecture, so the file name is what matters most.
-  assert.throws(
-    () => configWithoutResources(file, ["x"]),
-    (error) => error.message.includes("broken.json"),
-  );
+  // 原来直接抛 SyntaxError，只有一句 "Unexpected token"——而这里读的是按平台/
+  // 架构拼出来的路径，出错时最需要知道的恰恰是文件名。
+  assert.throws(() => configWithoutResources(file, ["x"]), (e) => e.message.includes("broken.json"));
 });
 
 // ---- Pre-built cross artifacts ----
