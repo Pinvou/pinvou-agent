@@ -108,7 +108,7 @@ clap = { version = "4", features = ["derive", "env"], optional = true }
 flate2 = { version = "1", optional = true }
 futures-util = { version = "0.3", optional = true }
 mime_guess = { version = "2", optional = true }
-mdns-sd = { version = "0.22", optional = true }
+mdns-sd = { version = "0.23", optional = true }
 # 0.15 collapses with mdns-sd's transitive if-addrs into a single version (the former =0.14.0 pin forced two).
 # Only the server-gated tls.rs uses this crate directly; mdns-sd reads
 # interfaces at runtime through its own transitive if-addrs copy.
