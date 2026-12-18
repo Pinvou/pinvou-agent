@@ -1,9 +1,14 @@
+// architecture-guard: allow-target-cfg -- voice_postprocess_tests drives real
+// /bin/sh fixture scripts on Unix to pin the external-ASR success/timeout
+// behavior (pipe-holding descendant, grandchild tree kill); those tests are
+// Unix-only because they rely on shell scripts, exec bits, and signal liveness.
 use super::prelude::*;
 use crate::features::voice::contract::{
-    VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS, normalize_voice_postprocess_mode,
-    sanitize_voice_postprocess_output, truncate_voice_postprocess_input,
-    voice_postprocess_input_clipped, voice_postprocess_max_tokens, voice_postprocess_prompt,
-    voice_postprocess_retry_prompt, voice_postprocess_timeout, voice_postprocess_user_content,
+    VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES, VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS,
+    normalize_voice_postprocess_mode, sanitize_voice_postprocess_output,
+    truncate_voice_postprocess_input, voice_postprocess_input_clipped,
+    voice_postprocess_max_tokens, voice_postprocess_prompt, voice_postprocess_retry_prompt,
+    voice_postprocess_timeout, voice_postprocess_user_content,
 };
 use anyhow::{Context, Result as AnyResult, anyhow};
 use base64::Engine as _;
@@ -204,8 +209,65 @@ pub(super) fn parse_local_asr_text(stdout: &str, stderr: &str) -> Option<String>
     crate::features::voice::parse_asr_transcript(stdout, stderr)
 }
 
+fn local_asr_start_failed(stage: &str, error: std::io::Error) -> VoiceCommandError {
+    log::warn!(
+        target: "pinvou.voice",
+        "[voice_transcribe] local ASR {stage} failed: {error}"
+    );
+    VoiceCommandError::new(
+        "asr_engine_start_failed",
+        "recognition_failed",
+        "transcribing",
+        "Local speech recognition engine failed to start; check the recognition component installation and retry",
+    )
+}
+
+fn local_asr_output_overflow(limit: u64) -> VoiceCommandError {
+    log::warn!(
+        target: "pinvou.voice",
+        "[voice_transcribe] local ASR output exceeded {limit} bytes"
+    );
+    VoiceCommandError::new(
+        "asr_runtime_error",
+        "recognition_failed",
+        "transcribing",
+        "Local speech recognition failed unexpectedly; please retry",
+    )
+}
+
+/// Terminates an unreaped external-ASR child on the timeout/wait-error/overflow
+/// branches: request the whole process-tree kill, then fall back to the direct
+/// single-PID kill (the Windows tree helper does not signal the root when
+/// `taskkill` cannot spawn, budgets out, or exits non-zero; on Unix a failed
+/// group kill must not leave the direct child alive), and reap on a bounded
+/// grace so a D-state or unkillable child cannot hang the caller past the ASR
+/// timeout budget.
+fn terminate_local_asr_child(child: &mut std::process::Child) {
+    if let Err(error) = crate::platform::process::kill_process_tree(child.id()) {
+        log::warn!(
+            target: "pinvou.voice",
+            "[voice_transcribe] local ASR process-tree kill failed: {error}"
+        );
+    }
+    let _ = child.kill();
+    match crate::platform::process::reap_killed_child(child, crate::platform::process::REAP_GRACE) {
+        crate::platform::process::Reap::Reaped => {}
+        crate::platform::process::Reap::Abandoned => {
+            log::warn!(
+                target: "pinvou.voice",
+                "[voice_transcribe] local ASR child did not exit within the reap grace"
+            );
+        }
+        crate::platform::process::Reap::Failed(error) => {
+            log::warn!(
+                target: "pinvou.voice",
+                "[voice_transcribe] local ASR child reap failed: {error}"
+            );
+        }
+    }
+}
+
 fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, VoiceCommandError> {
-    use std::io::Read;
     use std::process::Stdio;
 
     let executable = local_asr_command_name();
@@ -226,10 +288,17 @@ fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, Voice
         .arg(&language)
         .arg("--input")
         .arg(wav_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdin(Stdio::null());
     crate::platform::process::hide_std_console(&mut command);
+    // CLI parity: run the external ASR CLI in its own process group so a
+    // timeout/wait failure kills the wrapper's whole descendant tree, not just
+    // the direct child (Windows taskkill /T /F handles the tree there).
+    crate::platform::process::std_process_group_leader(&mut command);
+    let capture = crate::platform::process::TempOutputCapture::create()
+        .map_err(|error| local_asr_start_failed("capture create", error))?;
+    capture
+        .wire(&mut command)
+        .map_err(|error| local_asr_start_failed("capture wire", error))?;
 
     let mut child = command.spawn().map_err(|e| {
         let (code, message) = if e.kind() == std::io::ErrorKind::NotFound {
@@ -252,36 +321,38 @@ fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, Voice
         VoiceCommandError::new(code, "recognition_failed", "transcribing", message)
     })?;
 
-    // stdout/stderr must be drained concurrently with the wait polling: if the
-    // pipes are not read while polling, model-loading logs fill the OS pipe
-    // buffer (~64KB) and the child blocks forever on write, leaving the
-    // polling side to wait for the timeout and misreport. The two drain
-    // threads keep the child writable at all times; on the timeout path the
-    // kill closes the pipes, the threads exit right away, and join cannot
-    // hang.
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_drain = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_string(&mut buf);
-        }
-        buf
-    });
-    let stderr_drain = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_string(&mut buf);
-        }
-        buf
-    });
-
+    // Output goes to regular temp files instead of pipes: the child can
+    // neither block on a full pipe nor keep the long-lived GUI waiting for a
+    // detached descendant that inherited the handles, and no drain threads or
+    // pipe fds are left behind per call. The capture bound is enforced both
+    // while polling (a runaway writer is killed at the cap) and at readback.
+    // The temp path unlinks on drop; on Windows an escaped handle holder can
+    // delay that deletion until it exits (the same residual as
+    // `platform::process::output_with_timeout`).
+    let limit = VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES;
     let started = std::time::Instant::now();
     let wait_result = loop {
+        if capture.exceeded(limit) {
+            // A burst writer may already have exited and been reaped by this
+            // probe: return without a tree kill in that case (the pid is free
+            // for reuse), and only break into the unreaped cleanup branch when
+            // the root has not been reaped.
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return Err(local_asr_output_overflow(limit));
+            }
+            break Err(local_asr_output_overflow(limit));
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if started.elapsed() >= timeout {
+                    // One last try_wait before timing out, aligned with the
+                    // CLI's wait_bounded: a child that exited in the final
+                    // poll interval keeps its real exit status instead of a
+                    // timeout kill.
+                    if let Ok(Some(status)) = child.try_wait() {
+                        break Ok(status);
+                    }
                     break Err(VoiceCommandError::new(
                         "asr_timeout",
                         "recognition_failed",
@@ -292,7 +363,7 @@ fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, Voice
                         ),
                     ));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Err(e) => {
                 log::warn!(
@@ -308,17 +379,31 @@ fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, Voice
             }
         }
     };
-    // All three paths wrap up the same way: on timeout/wait failure too, kill
-    // + wait before joining; calling kill/wait on an already-exited child is a
-    // harmless no-op.
-    let _ = child.kill();
-    let _ = child.wait();
-    let stdout = stdout_drain.join().unwrap_or_default();
-    let stderr = stderr_drain.join().unwrap_or_default();
     let status = match wait_result {
         Ok(status) => status,
-        Err(error) => return Err(error),
+        Err(error) => {
+            // Only the timeout/wait-error/overflow branches leave the child
+            // unreaped; the success path was already reaped by `try_wait`,
+            // where killing the tree would target a recycled pid/pgid.
+            terminate_local_asr_child(&mut child);
+            return Err(error);
+        }
     };
+    if capture.exceeded(limit) {
+        return Err(local_asr_output_overflow(limit));
+    }
+    let (stdout, stderr) = capture.read_text(limit).map_err(|error| {
+        log::warn!(
+            target: "pinvou.voice",
+            "[voice_transcribe] local ASR capture read failed: {error}"
+        );
+        VoiceCommandError::new(
+            "asr_runtime_error",
+            "recognition_failed",
+            "transcribing",
+            "Local speech recognition failed unexpectedly; please retry",
+        )
+    })?;
 
     if !status.success() {
         let exit_code = status.code();
@@ -1209,6 +1294,174 @@ mod voice_postprocess_tests {
             std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "abc");
         }
         assert_eq!(local_asr_timeout(), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn local_asr_timeout_derives_from_shared_contract_constant() {
+        let source = include_str!("voice.rs");
+        let start = source
+            .find("fn local_asr_timeout()")
+            .expect("local_asr_timeout definition present");
+        let region = &source[start
+            ..source[start..]
+                .find("fn has_explicit_asr_cli_fallback()")
+                .expect("has_explicit_asr_cli_fallback definition present")
+                + start];
+        // Strip comment-only lines so a commented-out call cannot satisfy
+        // the pin.
+        let code = region
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            code.contains(".unwrap_or(VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS)"),
+            "local_asr_timeout must derive its default from the shared contract constant"
+        );
+        assert!(
+            !code.contains(".unwrap_or(300)"),
+            "local_asr_timeout must not restate the 300 s literal"
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_fake_asr_script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = dir.join("fake-asr");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).expect("write fake ASR script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ASR script");
+        script
+    }
+
+    #[cfg(unix)]
+    fn lock_asr_env_for_fake_command(
+        script: &std::path::Path,
+        timeout_secs: Option<&str>,
+    ) -> (
+        std::sync::MutexGuard<'static, ()>,
+        crate::platform::test_support::EnvRestore,
+    ) {
+        const VARS: &[&'static str] = &[
+            "PINVOU3_ASR_CMD",
+            "PINVOU3_DEEPSPEECH2_CMD",
+            "PADDLESPEECH_BIN",
+            "PINVOU3_ASR_TIMEOUT_SECS",
+            "PINVOU3_DEEPSPEECH2_TIMEOUT_SECS",
+            "PINVOU3_ASR_MODEL",
+            "PINVOU3_DEEPSPEECH2_MODEL",
+            "PINVOU3_ASR_LANG",
+            "PINVOU3_DEEPSPEECH2_LANG",
+        ];
+        let (lock, restore) = crate::platform::test_support::locked_env(VARS);
+        // SAFETY: ENV_LOCK is held by locked_env for the guard's lifetime.
+        unsafe {
+            for &name in VARS {
+                std::env::remove_var(name);
+            }
+            std::env::set_var("PINVOU3_ASR_CMD", script);
+            if let Some(secs) = timeout_secs {
+                std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", secs);
+            }
+        }
+        (lock, restore)
+    }
+
+    #[cfg(unix)]
+    fn test_process_alive(pid: i32) -> bool {
+        // SAFETY: libc::kill with signal 0 only probes liveness.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn stop_test_process(pid: i32) {
+        // SAFETY: libc::kill sends SIGKILL to the test's own recorded child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+
+    /// Behavioral success-path test: a descendant that inherits the output
+    /// handles and outlives the direct child must not stall the caller or
+    /// discard the completed transcript (the old pipe+join lane hung on it;
+    /// the long-lived GUI leaked its drain threads/fds).
+    #[cfg(unix)]
+    #[test]
+    fn gui_external_asr_lane_returns_success_without_waiting_for_a_pipe_holding_descendant() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let script = write_fake_asr_script(
+            dir.path(),
+            "sleep 5 &\necho $! > \"$7\"\nprintf 'hello from voice\\n'\nexit 0",
+        );
+        let pid_file = dir.path().join("descendant.pid");
+        let (_lock, _restore) = lock_asr_env_for_fake_command(&script, None);
+
+        let started = Instant::now();
+        let result = run_local_asr_cli(&pid_file);
+        let elapsed = started.elapsed();
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                stop_test_process(pid);
+            }
+        }
+
+        let output = result.expect("successful child must return its transcript");
+        assert_eq!(output.text, "hello from voice");
+        assert_eq!(output.source, "local_cli");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the success path must not wait for a descendant holding the capture handles (took {elapsed:?})"
+        );
+    }
+
+    /// Behavioral timeout-path test: a hung grandchild in the external ASR
+    /// process group must be killed and the call must return within the
+    /// timeout budget plus the bounded kill/reap tail.
+    #[cfg(unix)]
+    #[test]
+    fn gui_external_asr_lane_timeout_kills_the_grandchild_and_stays_bounded() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let script = write_fake_asr_script(dir.path(), "sleep 30 &\necho $! > \"$7\"\nwait");
+        let pid_file = dir.path().join("grandchild.pid");
+        let (_lock, _restore) = lock_asr_env_for_fake_command(&script, Some("1"));
+
+        let started = Instant::now();
+        let result = run_local_asr_cli(&pid_file);
+        let elapsed = started.elapsed();
+        let pid = std::fs::read_to_string(&pid_file)
+            .expect("fake ASR script must record its grandchild pid")
+            .trim()
+            .parse::<i32>()
+            .expect("grandchild pid must parse");
+
+        let mut dead = !test_process_alive(pid);
+        for _ in 0..80 {
+            if dead {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            dead = !test_process_alive(pid);
+        }
+        if !dead {
+            stop_test_process(pid);
+        }
+
+        let error = match result {
+            Ok(output) => panic!(
+                "a hung external ASR call must time out, got {} chars",
+                output.text.chars().count()
+            ),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "asr_timeout");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout cleanup must stay bounded (took {elapsed:?})"
+        );
+        assert!(
+            dead,
+            "grandchild {pid} survived the timeout process-tree kill"
+        );
     }
 
     #[test]

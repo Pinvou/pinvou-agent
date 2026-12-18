@@ -99,12 +99,14 @@ use std::time::{Duration, Instant};
 use crate::support::{family_lock, file_is_sha256, render, success};
 use crate::{CliError, CliOutcome, OutputMode};
 use pinvou3_lib::features::voice::contract::{
-    VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS, asr_dir, asr_download_max_bytes, current_model_spec,
+    VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES, VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS,
+    VOICE_NATIVE_ASR_TIMEOUT_SECS, asr_dir, asr_download_max_bytes, current_model_spec,
     engine_binary_name, kimi_supports_disabled_thinking, sanitize_voice_postprocess_output,
     truncate_voice_postprocess_input, voice_postprocess_input_clipped,
     voice_postprocess_max_tokens, voice_postprocess_prompt, voice_postprocess_retry_prompt,
     voice_postprocess_timeout, voice_postprocess_user_content,
 };
+use pinvou3_lib::platform::{DRAIN_GRACE, collect_capped_drains, spawn_capped_drains};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VoiceCommand {
@@ -1562,7 +1564,7 @@ fn native_engine_transcribe(wav: &Path, ffmpeg: bool) -> Result<String, CliError
     // pid-recycling-scale misdirect, and connectors/code make the opposite
     // release-before-drain trade for their own drain shapes.
     let _supervised_engine = crate::support::supervise::GroupGuard::arm(child.id());
-    let (stdout_rx, stderr_rx) = spawn_capped_drains(&mut child);
+    let (stdout_rx, stderr_rx) = spawn_capped_drains(&mut child, MAX_ENGINE_OUTPUT_BYTES);
 
     let timeout = native_engine_timeout_secs();
     let status = wait_asr_child(
@@ -1578,8 +1580,7 @@ fn native_engine_transcribe(wav: &Path, ffmpeg: bool) -> Result<String, CliError
     // (the same hazard the probe and login lanes bound). A straggler is left
     // alone for the reaped-pid reason above, so the drains may come back
     // short and surface as the usual parse failure instead of a hang.
-    let stdout = drain_with_grace(stdout_rx);
-    let stderr = drain_with_grace(stderr_rx);
+    let (stdout, stderr) = collect_capped_drains(stdout_rx, stderr_rx, DRAIN_GRACE);
     let _ = std::fs::remove_file(&normalized);
     let status = status?;
     if !status.success() {
@@ -1626,11 +1627,10 @@ fn asr_timeout_secs() -> u64 {
 /// 300 s "because long recordings can take minutes" (voice_asr.rs) — a
 /// 60 s cut there turns a legitimate long-recording transcription into a
 /// spurious timeout, which is exactly what this lane silently did before
-/// round-50 by reusing the external-CLI lane's default. The app constant is
-/// a literal inside a `pub(crate)` module the CLI cannot import, so it is
-/// mirrored here as a named constant; the same env override still wins over
-/// it.
-const NATIVE_ENGINE_TIMEOUT_SECS: u64 = 300;
+/// round-50 by reusing the external-CLI lane's default. Both surfaces now
+/// derive the native budget from the shared contract constant; the same env
+/// override still wins over it.
+const NATIVE_ENGINE_TIMEOUT_SECS: u64 = VOICE_NATIVE_ASR_TIMEOUT_SECS;
 
 /// The native engine lane's wait budget: the env override first (see
 /// [`asr_timeout_env_override_secs`]), then the GUI-parity default
@@ -1642,62 +1642,7 @@ fn native_engine_timeout_secs() -> u64 {
 /// Size bound for one captured ASR stream (stdout or stderr): a chatty
 /// engine must not buffer unbounded output for the whole timeout window
 /// (every other capture in the CLI is size-capped too).
-const MAX_ENGINE_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Drains one child output pipe, KEEPING at most [`MAX_ENGINE_OUTPUT_BYTES`]
-/// and decoding lossily, so a chatty engine neither buffers without bound nor
-/// fails the whole transcription over an invalid byte.
-///
-/// The bytes past the cap are read and discarded rather than left in the
-/// pipe: a `take(cap)` that simply stops reading leaves the write end full,
-/// so the engine blocks in `write()` until its wait budget fires — turning a
-/// merely verbose engine into a full-budget stall reported as a timeout.
-/// The keep-cap-but-drain-to-EOF loop is the shared
-/// [`drain_capped_to_eof`](crate::support::drain_capped_to_eof) (hoisted
-/// from code.rs, round-50 review); the GUI's equivalent
-/// (`app/commands/voice.rs`) reads to EOF for the same reason. The shared
-/// helper keeps a `cap + 1` window (code.rs's truncation-bookkeeping
-/// convention); this lane's documented bound is exactly
-/// [`MAX_ENGINE_OUTPUT_BYTES`], so the extra byte is trimmed before the
-/// lossy decode — behavior-identical to the previous local loop.
-fn drain_capped<R: std::io::Read>(pipe: Option<R>) -> String {
-    let (mut kept, _) = crate::support::drain_capped_to_eof(pipe, MAX_ENGINE_OUTPUT_BYTES);
-    kept.truncate(MAX_ENGINE_OUTPUT_BYTES as usize);
-    String::from_utf8_lossy(&kept).into_owned()
-}
-
-/// Collects one capped pipe drain through a bounded grace instead of an
-/// unbounded join: a descendant that inherited the pipe's write end can keep
-/// it open past the engine's exit, and `read_to_end` never sees EOF. On
-/// grace expiry the straggler is left alone — this process exits right
-/// after, closing the read end, and the shortfall surfaces as the usual
-/// parse/length failure instead of a hang.
-fn drain_with_grace(rx: std::sync::mpsc::Receiver<String>) -> String {
-    rx.recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap_or_default()
-}
-
-/// Spawns the two size-capped drain threads for a just-spawned ASR child —
-/// the identical scaffolding (pipe take, channel pair, one thread per pipe)
-/// both the native and the external lane run before their bounded wait.
-fn spawn_capped_drains(
-    child: &mut std::process::Child,
-) -> (
-    std::sync::mpsc::Receiver<String>,
-    std::sync::mpsc::Receiver<String>,
-) {
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
-    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = stdout_tx.send(drain_capped(stdout_pipe));
-    });
-    std::thread::spawn(move || {
-        let _ = stderr_tx.send(drain_capped(stderr_pipe));
-    });
-    (stdout_rx, stderr_rx)
-}
+const MAX_ENGINE_OUTPUT_BYTES: u64 = VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES;
 
 /// The bounded wait both ASR lanes share, parameterized only by the lane's
 /// timeout and its three error texts; the loop and its kill/reap rule live
@@ -1792,7 +1737,7 @@ fn external_cli_transcribe(command: &Path, wav: &Path) -> Result<String, CliErro
     // The supervised bracket for this spawn, pairing registration with the
     // forget on every exit below (see the local-engine lane).
     let _supervised_cli = crate::support::supervise::GroupGuard::arm(child.id());
-    let (stdout_rx, stderr_rx) = spawn_capped_drains(&mut child);
+    let (stdout_rx, stderr_rx) = spawn_capped_drains(&mut child, MAX_ENGINE_OUTPUT_BYTES);
 
     // The bounded wait carries the shared kill/reap rule (see
     // `wait_asr_child`); the lane-specific fact it must not erase: a
@@ -1809,8 +1754,7 @@ fn external_cli_transcribe(command: &Path, wav: &Path) -> Result<String, CliErro
     // A pipe-inheriting descendant can hold EOF open past the CLI's exit, so
     // collect through the bounded grace instead of an unbounded join (see the
     // local-engine lane).
-    let stdout = drain_with_grace(stdout_rx);
-    let stderr = drain_with_grace(stderr_rx);
+    let (stdout, stderr) = collect_capped_drains(stdout_rx, stderr_rx, DRAIN_GRACE);
     let status = status?;
     if !status.success() {
         if status.code() == Some(6) {
@@ -2565,6 +2509,7 @@ mod transcript_tests {
 #[cfg(test)]
 mod review_fix_tests {
     use super::*;
+    use pinvou3_lib::platform::drain_capped_text;
 
     /// Round-21 review finding (the asr-install readiness gate): a steps-empty
     /// run must not print "ASR already ready" while the engine binary is
@@ -2743,7 +2688,7 @@ mod review_fix_tests {
     /// and the user gets a full-budget stall reported as a timeout instead of
     /// a bounded read. The bytes past the cap must be consumed and discarded
     /// (the same contract as the shared
-    /// `support::drain_capped_to_eof`, hoisted from code.rs).
+    /// `platform::drain_capped_to_eof` primitive).
     #[test]
     fn drain_capped_keeps_the_cap_but_still_reads_to_eof() {
         struct Chatty {
@@ -2765,10 +2710,13 @@ mod review_fix_tests {
         }
         let consumed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let total = MAX_ENGINE_OUTPUT_BYTES + 3 * 1024 * 1024;
-        let drained = drain_capped(Some(Chatty {
-            remaining: total,
-            consumed: std::sync::Arc::clone(&consumed),
-        }));
+        let drained = drain_capped_text(
+            Some(Chatty {
+                remaining: total,
+                consumed: std::sync::Arc::clone(&consumed),
+            }),
+            MAX_ENGINE_OUTPUT_BYTES,
+        );
         assert_eq!(
             drained.len() as u64,
             MAX_ENGINE_OUTPUT_BYTES,
