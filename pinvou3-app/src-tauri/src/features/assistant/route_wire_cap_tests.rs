@@ -366,9 +366,15 @@ fn lock_wire_cap_env() -> WireCapEnv {
 
 /// 两个 wire-policy 家族的钢丝输出上限都必须携带宿主申报事实：
 /// Deepseek（model-aware，修复对象）与 Zai（固定 wire，回归保护）。
-#[tokio::test(flavor = "current_thread")]
+#[test]
+fn host_declared_output_fact_reaches_the_wire_for_both_wire_policies() {
+    crate::platform::test_support::run_engine_test(
+        host_declared_output_fact_reaches_the_wire_for_both_wire_policies_body,
+    );
+}
+
 #[allow(clippy::await_holding_lock)]
-async fn host_declared_output_fact_reaches_the_wire_for_both_wire_policies() {
+async fn host_declared_output_fact_reaches_the_wire_for_both_wire_policies_body() {
     let env = lock_wire_cap_env();
     let project = env.root.join("user-project");
 
@@ -428,9 +434,15 @@ async fn host_declared_output_fact_reaches_the_wire_for_both_wire_policies() {
 /// `active_route_limits`，目录外模型（deepseek-flash，申报 384K）的钢丝
 /// `max_tokens` 被打回 8192 兼容钳制。首轮用户直发走申报 route 安装限额；
 /// 次轮 EditLastTurn 只有重推导，钢丝断言钉在次轮请求体上。
-#[tokio::test(flavor = "current_thread")]
+#[test]
+fn engine_self_started_edit_resend_keeps_declared_output_on_the_wire() {
+    crate::platform::test_support::run_engine_test(
+        engine_self_started_edit_resend_keeps_declared_output_on_the_wire_body,
+    );
+}
+
 #[allow(clippy::await_holding_lock)]
-async fn engine_self_started_edit_resend_keeps_declared_output_on_the_wire() {
+async fn engine_self_started_edit_resend_keeps_declared_output_on_the_wire_body() {
     let env = lock_wire_cap_env();
     let project = env.root.join("user-project");
     let (base_url, probe, server_task) = start_wire_cap_probe().await;
@@ -509,9 +521,15 @@ async fn engine_self_started_edit_resend_keeps_declared_output_on_the_wire() {
 /// mock endpoint and asserts the FINAL request body: no `thinking` and no
 /// `reasoning_effort` key, for both the platform and Kimi Code K3.1
 /// spellings.
-#[tokio::test(flavor = "current_thread")]
+#[test]
+fn k31_normal_chat_wire_body_omits_thinking_and_reasoning_effort() {
+    crate::platform::test_support::run_engine_test(
+        k31_normal_chat_wire_body_omits_thinking_and_reasoning_effort_body,
+    );
+}
+
 #[allow(clippy::await_holding_lock)]
-async fn k31_normal_chat_wire_body_omits_thinking_and_reasoning_effort() {
+async fn k31_normal_chat_wire_body_omits_thinking_and_reasoning_effort_body() {
     let env = lock_wire_cap_env();
     let project = env.root.join("user-project");
 

@@ -704,12 +704,17 @@ run_pinned_cap_test() {
 run_pinned_cap_test || fail=1
 run_pinned_identity_and_recovery_tests() {
   local test output
+  # forwarder.rs is mounted as `mod forwarder` inside `engine`
+  # (engine.rs `#[path = "forwarder.rs"]`), so --exact requires the
+  # engine::forwarder::tests:: full path. The bare
+  # features::assistant::forwarder:: path matches 0 tests and the
+  # result-line guard would fail before reaching the remaining pins.
   for test in \
     features::assistant::platform::bridge::tests::explicit_endpoint_mode_wins_on_the_responses_wire \
     platform::prefs::tests::upsert_identity_uses_effective_route_for_mode_aliases \
     platform::prefs::tests::upsert_folds_explicit_default_ports \
     platform::prefs::tests::upsert_preserves_case_sensitive_url_userinfo \
-    features::assistant::forwarder::tests::model_recovery_forwarder_abort_settles_only_waiting_children \
+    features::assistant::engine::forwarder::tests::model_recovery_forwarder_abort_settles_only_waiting_children \
     features::assistant::timing::tests::model_recovery_roundtrips_on_current_timing_turn; do
     output=$( cd "$APP" && cargo test --lib --locked --features benchmark-hooks \
       "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }

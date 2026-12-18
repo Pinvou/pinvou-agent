@@ -100,6 +100,32 @@ def _without_inline_comments(block):
     return "\n".join(stripped_lines)
 
 
+_RUST_MIN_STACK_ASSIGNMENT = re.compile(
+    r"""(?mx)
+    (?:
+        ^[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?['"]?RUST_MIN_STACK['"]?[ \t]*[:=]
+      | [\{,][ \t]*['"]?RUST_MIN_STACK['"]?[ \t]*:
+      | (?:^|[\s;&|])(?:export[ \t]+)?['"]?RUST_MIN_STACK['"]?[ \t]*=
+    )
+    """
+)
+
+
+def _rust_min_stack_assignments(block):
+    """Return active RUST_MIN_STACK key/assignment lines in a YAML block.
+
+    Comments are stripped first so explanatory workflow comments are not
+    mistaken for active env settings. Covers block-mapping keys (bare or
+    quoted), flow-mapping keys, and shell assignment lines.
+    """
+    active = _without_inline_comments(block)
+    return [
+        line.strip()
+        for line in active.splitlines()
+        if _RUST_MIN_STACK_ASSIGNMENT.search(line)
+    ]
+
+
 def _is_covered_by_trigger(entry, trigger_paths):
     """entry 被 trigger path 覆盖:完全相同,或 trigger 是其上层 `/**` 目录 glob。
 
@@ -3156,15 +3182,103 @@ class CiGatePolicyTests(unittest.TestCase):
             "the wired document-anchor gate script must exist",
         )
         # (4)/(5) RUST_MIN_STACK must stay scoped to compile-time rustc via
-        # RUSTC_WRAPPER; a job-wide value leaks into every libtest thread and
-        # child runtime process. The stack-sensitive real-spawn regression
-        # owns an explicit 16 MiB harness thread.
-        for job in ("rust-test", "windows-rust-test", "macos-rust-check"):
-            job_block = _extract_job_block(self.pr_workflow, job)
-            self.assertNotRegex(
+        # RUSTC_WRAPPER; a workflow/job/step-wide value leaks into every
+        # libtest thread and child runtime process. Check the whole workflow
+        # (not just three job blocks) for block/quoted/flow keys and shell
+        # assignments, then pin the compensating wrapper and 16 MiB harness
+        # so removing one side cannot silently drop stack support.
+        self.assertEqual(
+            _rust_min_stack_assignments(self.pr_workflow),
+            [],
+            "no active RUST_MIN_STACK assignment may appear anywhere in"
+            " pr-check.yml (workflow/job/step env or run scripts)",
+        )
+        wrappers = {
+            "rust-test": "pinvou3-app/src-tauri/scripts/rustc-stack-wrapper",
+            "windows-rust-test": "pinvou3-app/src-tauri/scripts/rustc-stack-wrapper.exe",
+            "macos-rust-check": "pinvou3-app/src-tauri/scripts/rustc-stack-wrapper",
+        }
+        self.assertTrue(
+            (ROOT / "pinvou3-app" / "src-tauri" / "scripts" / "rustc-stack-wrapper").is_file(),
+            "the rustc stack wrapper script must exist",
+        )
+        for job, wrapper in wrappers.items():
+            job_block = _without_inline_comments(
+                _extract_job_block(self.pr_workflow, job)
+            )
+            self.assertIn(
+                "RUSTC_WRAPPER: ${{ github.workspace }}/" + wrapper,
                 job_block,
-                r"(?m)^[ \t]+RUST_MIN_STACK[ \t]*:",
-                f"the {job} job must not set a job-wide RUST_MIN_STACK",
+                f"the {job} job must keep the compile-time-only RUSTC_WRAPPER",
+            )
+        test_support = (
+            ROOT / "pinvou3-app" / "src-tauri" / "src" / "platform" / "test_support.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn("pub(crate) fn run_engine_test", test_support)
+        self.assertIn(
+            "stack_size(16 * 1024 * 1024)",
+            test_support,
+            "the shared real-engine test harness must keep its 16 MiB stack",
+        )
+        route_wire_tests = (
+            ROOT
+            / "pinvou3-app"
+            / "src-tauri"
+            / "src"
+            / "features"
+            / "assistant"
+            / "route_wire_cap_tests.rs"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn(
+            "#[tokio::test",
+            route_wire_tests,
+            "real-engine route-wire tests must run on the 16 MiB harness, not"
+            " on a libtest-current-thread runtime",
+        )
+        self.assertGreaterEqual(
+            route_wire_tests.count("run_engine_test("),
+            3,
+            "all three real-engine route-wire tests must use the harness",
+        )
+        multiagent_tests = (
+            ROOT
+            / "pinvou3-app"
+            / "src-tauri"
+            / "src"
+            / "features"
+            / "assistant"
+            / "multiagent_regression_tests.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn("run_engine_test(", multiagent_tests)
+        marketplace_uninstall_tests = (
+            ROOT
+            / "pinvou3-app"
+            / "src-tauri"
+            / "src"
+            / "features"
+            / "assistant"
+            / "engine_pool"
+            / "marketplace_uninstall.rs"
+        ).read_text(encoding="utf-8")
+        self.assertGreaterEqual(
+            marketplace_uninstall_tests.count("run_engine_test("),
+            4,
+            "all real-engine marketplace uninstall tests must use the harness",
+        )
+        for relative in (
+            "pinvou3-app/src-tauri/src/features/assistant/forwarder_native_tests.rs",
+            "pinvou3-app/src-tauri/src/app/commands/marketplace/uninstall_native_tests.rs",
+        ):
+            source = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn(
+                "thread_stack_size(16 * 1024 * 1024)",
+                source,
+                f"{relative} must give its tokio workers the 16 MiB stack floor",
+            )
+            self.assertIn(
+                "run_on_engine_thread(",
+                source,
+                f"{relative} must give its harness thread the 16 MiB stack floor",
             )
         # (6) the Linux CLI legs install libclang-dev (libspa-sys bindgen
         # build input) and tzdata (named-zone data for DST contracts), and
@@ -4076,6 +4190,53 @@ df() { :; }
         self.assertNotIn("完整门禁已在 PR 入队前验证", self.pr_workflow)
         self.assertNotIn("github.event.merge_group.base_sha", dependency_review)
         self.assertNotIn("github.event.merge_group.head_sha", dependency_review)
+
+    def test_merge_group_noop_workflows_skip_checkout_and_memory_setup(self):
+        # dco.yml and dependency-review.yml report on merge_group through a
+        # no-op echo step; real work runs only on pull_request. Checkout
+        # exists only so ci-memory-setup can run, so both must be gated off
+        # on merge_group (secret-scan parity) instead of doing a full
+        # checkout + root memory setup on every queue entry.
+        cases = (
+            (
+                "dco.yml",
+                "signoff",
+                "确认队列中的 PR 已通过 DCO",
+                "Verify DCO sign-offs",
+            ),
+            (
+                "dependency-review.yml",
+                "dependency-review",
+                "确认队列中的 PR 已通过依赖审查",
+                "Review dependency changes",
+            ),
+        )
+        for filename, job_name, queue_step_name, pr_step_name in cases:
+            workflow = (
+                ROOT / ".github" / "workflows" / filename
+            ).read_text(encoding="utf-8")
+            job = _extract_job_block(workflow, job_name)
+            self.assertRegex(
+                job,
+                r"(?m)- uses: actions/checkout@v7\n"
+                r"\s+if:\s*(?:\$\{\{\s*)?"
+                r"github\.event_name != 'merge_group'"
+                r"(?:\s*\}\})?\s*$",
+                f"{filename}: checkout must be skipped on merge_group",
+            )
+            for step_name, condition in (
+                ("Set up zram and swap", "github.event_name != 'merge_group'"),
+                (queue_step_name, "github.event_name == 'merge_group'"),
+                (pr_step_name, "github.event_name == 'pull_request'"),
+            ):
+                step = _step_named(job, step_name)
+                self.assertRegex(
+                    step,
+                    r"(?m)^\s+if:\s*(?:\$\{\{\s*)?"
+                    + re.escape(condition)
+                    + r"(?:\s*\}\})?\s*$",
+                    f"{filename}: {step_name!r} must carry {condition}",
+                )
 
     def test_secret_scan_guard_and_cutoff_are_load_bearing(self):
         # The empty-scan guard must demand positive evidence of a non-zero

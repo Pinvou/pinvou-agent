@@ -17,7 +17,7 @@ use tauri::Listener;
 
 #[test]
 fn native_forwarder_persists_only_current_recovery_and_settles_terminal_once() {
-    std::thread::spawn(|| {
+    crate::platform::test_support::run_on_engine_thread("native-forwarder-harness", || {
         crate::platform::test_support::with_temp_home("pinvou-native-recovery-forwarder", || {
             let workspace = paths::pinvou3_home().join("workspace");
             let profile = paths::pinvou3_home().join("user-profile");
@@ -55,6 +55,7 @@ fn native_forwarder_persists_only_current_recovery_and_settles_terminal_once() {
             let timeline_turn = timing::start_turn(&session_id);
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
+                .thread_stack_size(16 * 1024 * 1024)
                 .enable_all()
                 .build()
                 .unwrap();
@@ -198,7 +199,5 @@ fn native_forwarder_persists_only_current_recovery_and_settles_terminal_once() {
                 assert_eq!(persisted, expected);
             });
         });
-    })
-    .join()
-    .unwrap();
+    });
 }

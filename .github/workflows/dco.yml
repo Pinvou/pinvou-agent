@@ -28,7 +28,8 @@ jobs:
       # Checkout exists only so the shared memory setup script can run; DCO
       # verification itself works purely through the API. Running
       # ci-memory-setup here is a repo-wide convention for ubuntu jobs, not a
-      # memory need of this job.
+      # memory need of this job. Both are gated off on merge_group, where the
+      # workflow only reports the queue status (same shape as secret-scan).
       - uses: actions/checkout@v7
         if: github.event_name != 'merge_group'
 
