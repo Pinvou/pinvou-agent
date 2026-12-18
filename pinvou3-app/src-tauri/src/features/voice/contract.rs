@@ -18,10 +18,13 @@
 //! to the next env candidate), the native/external transcribe lanes, and the
 //! CLI's deterministic subset of the reasoning controls.
 //!
-//! One item beyond that mirrored subset is exposed here:
-//! `VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS`, the external-CLI ASR lane's default
-//! wait budget. The lane's command resolution and the native lane stay
-//! unexported; only the budget both surfaces must agree on is shared.
+//! Constants beyond that mirrored subset are exposed here:
+//! `VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS` (the external-CLI ASR lane's default
+//! wait budget), `VOICE_NATIVE_ASR_TIMEOUT_SECS` (the native engine lane's
+//! wait budget), and `VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES` (the
+//! external-CLI lane's per-stream output cap). The lanes' command resolution
+//! and transcription logic stay unexported; only the budgets/bounds both
+//! surfaces must agree on are shared.
 //!
 //! One verdict-level divergence the CLI inherited with this module (round-3
 //! review): on targets outside linux/macOS/windows the re-exported platform
@@ -53,8 +56,12 @@ pub const VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS: u64 = 300;
 /// surfaces cannot drift when the transcription budget changes.
 pub const VOICE_NATIVE_ASR_TIMEOUT_SECS: u64 = 300;
 
-/// Size bound for one captured external-CLI or native ASR output stream
-/// (stdout or stderr), shared by the GUI and CLI drain loops.
+/// Size bound for one captured output stream (stdout or stderr) of the
+/// external-CLI ASR lane, shared by the GUI capture bound and CLI drain
+/// loops. The native
+/// engine lane captures through `platform::process`, whose own
+/// `MAX_CAPTURE_BYTES` bound is 4 MiB; this constant covers only the
+/// `asr --model --lang --input` protocol lanes.
 pub const VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 
 pub(crate) fn normalize_voice_postprocess_mode(mode: &str) -> &'static str {
