@@ -29,6 +29,104 @@ pub use search::{SearchCredential, SearchPrefs, SearchProvider};
 /// `models show --reveal-key` placeholder) cannot drift apart.
 pub const MODEL_API_KEY_ENV_OVERRIDE: &str = "DEEPSEEK_API_KEY";
 
+/// Stable, machine-readable classification of a REFUSED settings write.
+///
+/// The refusal sentences stay English prose — the CLI prints them verbatim
+/// and the logs keep them — while the tri-lingual Settings UI must never
+/// render that prose. This enum is the machine-readable twin: the GUI
+/// command layer prefixes `[refusal:<code>]` to the command error string
+/// (see `app::commands::settings`) and the frontend maps the code to
+/// localized copy. The wire spellings are part of the contract — the
+/// frontend dictionary keys on them exactly, so they must not be renamed
+/// without updating `src/shared/i18n/{zh,en,ja}.js` in the same change.
+///
+/// Two standing contracts beyond renames: every wire spelling must stay
+/// digit-free — the command layer's `redact_secret` blank-caps long
+/// digit-bearing tokens, so a digit-bearing code would render as
+/// `[refusal:[REDACTED]]` and the frontend parser would never match it
+/// (the census in `pinvou3-app/tests/ui_language_coverage.test.mjs`
+/// enforces this for future variants) — and new refusal surfaces should
+/// extend this enum instead of minting new marker formats, so the
+/// frontend keeps one parser and one dictionary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsRefusal {
+    /// The existing settings file could not be read or parsed and the
+    /// load's quarantine did NOT displace it (the settings lock was
+    /// unavailable, the lock file could not be created, the on-disk bytes
+    /// diverged from the parsed snapshot, or the copy failed), so the
+    /// whole-document overwrite was refused. No permission change and no
+    /// other write happens on this arm: the file is left byte-for-byte in
+    /// place. When the quarantine DOES succeed, the file is moved aside by
+    /// the copy + unlink primitive (`quarantine_secret_file`: the
+    /// destination copy is created owner-only and the source is unlinked
+    /// only after re-verifying it still holds the copied bytes) and the
+    /// refusal for the next save is
+    /// [`SettingsRefusal::SettingsReadQuarantined`] instead.
+    SettingsReadDegraded,
+    /// The settings file could not be parsed and this load's quarantine
+    /// already moved it aside, so the whole-document overwrite was refused.
+    /// Distinct from [`SettingsRefusal::SettingsReadDegraded`] because the
+    /// remediation differs: the unparseable file is gone (preserved next to
+    /// where it was), so "fix or remove settings.json" would be a lie —
+    /// after the quarantine a NEW record saves normally, while retrying an
+    /// edit of an existing record is refused again with
+    /// [`SettingsRefusal::RecordRemovedDuringEdit`] (the rebuilt table no
+    /// longer holds the edited record).
+    SettingsReadQuarantined,
+    /// A record with the same canonical identity already exists.
+    DuplicateModelIdentity,
+    /// The previous credential could not be read from the keyring, so the
+    /// save was refused before any keyring effect. Both credential actions
+    /// classify their capture identically (round-1014 review): keep-existing
+    /// and replace fail closed on the same unreadable capture, so the
+    /// localized copy must not depend on which action the caller chose.
+    CredentialReadFailed,
+    /// The OS keyring is unreachable, so the previous credential could not
+    /// be verified, or the new secret could not be written, and the save
+    /// was refused. Covers both credential actions' capture and write
+    /// failures (round-1014 review).
+    KeyringUnreachable,
+    /// The record the editor had selected no longer exists.
+    RecordRemovedDuringEdit,
+    /// The converted stock record's normalized identity is already taken.
+    ConvertedStockIdentityOccupied,
+    /// The final normalized destination identity collides with another
+    /// record.
+    DestinationIdentityOccupied,
+}
+
+impl SettingsRefusal {
+    /// The wire spelling carried by the `[refusal:<code>]` token.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SettingsReadDegraded => "settings_read_degraded",
+            Self::SettingsReadQuarantined => "settings_read_quarantined",
+            Self::DuplicateModelIdentity => "duplicate_identity",
+            Self::CredentialReadFailed => "credential_read_failed",
+            Self::KeyringUnreachable => "keyring_unreachable",
+            Self::RecordRemovedDuringEdit => "record_removed_during_edit",
+            Self::ConvertedStockIdentityOccupied => "converted_stock_identity_occupied",
+            Self::DestinationIdentityOccupied => "destination_identity_occupied",
+        }
+    }
+}
+
+/// A failed settings transaction: `message` is byte-identical to the string
+/// the unclassified entry points return (CLI and logs keep printing it),
+/// `refusal` names the classification when the write was refused instead of
+/// merely failing. Scope note (round-5 review): this field carries only the
+/// wrapper's own read-gate codes (`SettingsReadDegraded` /
+/// `SettingsReadQuarantined`) — in production no wrapper arm can refuse
+/// after the mutate closure has run, so closure-level classifications never
+/// appear here; the GUI command layer classifies its closure arms through
+/// its own side-channel instead, and a ninth closure-classified refusal
+/// will ride that side-channel, not this field.
+#[derive(Debug, Clone)]
+pub struct TransactionError {
+    pub message: String,
+    pub refusal: Option<SettingsRefusal>,
+}
+
 /// 密封的凭据状态机字段访问:`SavedModel` 与 `SearchCredential` 的凭据字段
 /// 同构(`api_key` / `credential_ref` / `credential_state` / `has_secret` /
 /// `credential_action`),字段访问由各结构体提供,状态迁移逻辑见
@@ -2177,9 +2275,34 @@ impl UserPrefs {
         C: FnOnce(),
         R: FnOnce() -> Result<(), String>,
     {
+        Self::update_transaction_with_recovery_classified(mutate, post_commit, on_commit_failure)
+            .map_err(|error| error.message)
+    }
+
+    /// [`Self::update_transaction_with_recovery`] with the machine-readable
+    /// classification attached: `message` is exactly the string the
+    /// unclassified entry point returns, `refusal` names the classification
+    /// when the write was REFUSED before it could touch the document (the
+    /// degraded-read gate) instead of merely failing.
+    ///
+    /// Additive on purpose: the CLI calls the unclassified entry point and
+    /// prints its message verbatim, so nothing about the existing contract
+    /// changes.
+    pub fn update_transaction_with_recovery_classified<F, C, R>(
+        mutate: F,
+        post_commit: C,
+        on_commit_failure: R,
+    ) -> Result<Self, TransactionError>
+    where
+        F: FnOnce(&mut Self) -> Result<(), String>,
+        C: FnOnce(),
+        R: FnOnce() -> Result<(), String>,
+    {
         let _guard = lock_user_prefs();
-        let _file_lock = lock_settings_file()
-            .map_err(|error| format!("acquire settings lock failed: {error}"))?;
+        let _file_lock = lock_settings_file().map_err(|error| TransactionError {
+            message: format!("acquire settings lock failed: {error}"),
+            refusal: None,
+        })?;
         let (mut prefs, migration, read_degraded, quarantined) =
             Self::load_unlocked_with_migration(false, true);
         // round-41 review M1：迁移失败时明文 key 只存在于内存，而 save_unlocked
@@ -2187,7 +2310,10 @@ impl UserPrefs {
         // 还报成功。与 GUI `prepare_prefs_for_save` 同一闸门：拒绝整个事务，
         // settings.json 保持原样，等用户修复凭据存储（或切 file 后端）再写。
         if migration.has_failures() {
-            return Err(CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string());
+            return Err(TransactionError {
+                message: CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string(),
+                refusal: None,
+            });
         }
         // 读取降级闸门（review P2）：文件存在但读不出/不可解析 ≠ 首次运行的
         // 文件缺失——降级读返回回退默认值，此处直接 mutate + 整文档落盘会用
@@ -2198,13 +2324,26 @@ impl UserPrefs {
             // unparseable file (in the verify-divergence race the fresh file
             // stays live and only the copy is kept — round-10 982 P3 wording),
             // so "fix or remove settings.json" would be a lie: say what
-            // actually happened and that the retry now applies.
-            return Err(match quarantined {
-                Some(target) => format!(
-                    "settings read degraded: settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} (the original bytes are kept there); this read is not authoritative, so the save was refused — retry and it will apply",
-                    target.display()
-                ),
-                None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
+            // actually happened and how the retry behaves per intent. The two
+            // arms carry DIFFERENT refusal codes so the localized copy can
+            // match the remediation each arm actually needs. The wire sentence
+            // must NOT promise "retry and it will apply": an edit-intent retry
+            // is refused again (the rebuilt table no longer holds the edited
+            // record) — the round-1014 review fixed the UI copy but this
+            // CLI/log-facing sentence kept the overpromise.
+            return Err(TransactionError {
+                message: match quarantined {
+                    // Borrow: the same value classifies the refusal below.
+                    Some(ref target) => format!(
+                        "settings read degraded: settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} (the original bytes are kept there); this read is not authoritative, so the save was refused — on retry a NEW model saves normally into the rebuilt defaults, while retrying an edit of an existing model is refused again (save it as a new model instead)",
+                        target.display()
+                    ),
+                    None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
+                },
+                refusal: Some(match quarantined {
+                    Some(_) => SettingsRefusal::SettingsReadQuarantined,
+                    None => SettingsRefusal::SettingsReadDegraded,
+                }),
             });
         }
         if let Err(error) = mutate(&mut prefs) {
@@ -2217,11 +2356,14 @@ impl UserPrefs {
             // Previously only save_unlocked failures reached the hook and a
             // rejected Add left its credential write behind.
             let recovery = on_commit_failure();
-            return Err(match recovery {
-                Ok(()) => error,
-                Err(recovery_error) => {
-                    format!("{error:#}; credential recovery failed: {recovery_error}")
-                }
+            return Err(TransactionError {
+                message: match recovery {
+                    Ok(()) => error,
+                    Err(recovery_error) => {
+                        format!("{error:#}; credential recovery failed: {recovery_error}")
+                    }
+                },
+                refusal: None,
             });
         }
         if let Err(error) = prefs.save_unlocked() {
@@ -2232,11 +2374,14 @@ impl UserPrefs {
             // would silently undo it. Recovery errors are appended to the
             // save error, never swallowed.
             let recovery = on_commit_failure();
-            return Err(match recovery {
-                Ok(()) => format!("save settings failed: {error:#}"),
-                Err(recovery_error) => format!(
-                    "save settings failed: {error:#}; credential recovery failed: {recovery_error}"
-                ),
+            return Err(TransactionError {
+                message: match recovery {
+                    Ok(()) => format!("save settings failed: {error:#}"),
+                    Err(recovery_error) => format!(
+                        "save settings failed: {error:#}; credential recovery failed: {recovery_error}"
+                    ),
+                },
+                refusal: None,
             });
         }
         post_commit();
@@ -4050,10 +4195,12 @@ mod tests {
         prefs.advanced.saved_models.clear();
         let mut local_demo = saved_record("local-demo", "demo", "https://registry.test/v1");
         local_demo.preset = ModelPreset::LocalVllm;
-        let _ = prefs.upsert_model(local_demo);
+        prefs.upsert_model(local_demo).expect("local demo persists");
         let mut custom_demo = saved_record("custom-demo", "Demo", "https://registry.test/v1");
         custom_demo.preset = ModelPreset::OpenaiCompatible;
-        let _ = prefs.upsert_model(custom_demo);
+        prefs
+            .upsert_model(custom_demo)
+            .expect("custom case variant stays distinct");
 
         // The lane switch (custom Demo → local Demo, id unchanged) lands on
         // the Local demo slot — a NEW conflict the old identity did not
@@ -4072,11 +4219,32 @@ mod tests {
         // proceeds (the conflict relation to the twin is identical).
         let mut local_twin = saved_record("local-twin", "demo2", "https://registry.test/v1");
         local_twin.preset = ModelPreset::LocalVllm;
-        let _ = prefs.upsert_model(local_twin);
+        prefs.upsert_model(local_twin).expect("first twin persists");
+        // A legacy pair that already exists on disk. The admission check
+        // refuses to CREATE it — that is the contract — so the second half
+        // has to be planted directly. The previous `let _ = upsert_model(..)`
+        // swallowed that Err, so no twin existed and the identity-preserving
+        // assertion below was vacuous: it passed against a single record.
         let mut twin_b = saved_record("twin-b", "demo2", "https://registry.test/v1");
         twin_b.preset = ModelPreset::LocalVllm;
         twin_b.alias = Some("twin alias".into());
-        let _ = prefs.upsert_model(twin_b);
+        assert!(
+            prefs.upsert_model(twin_b.clone()).is_err(),
+            "the admission check refuses to create a second row for one identity"
+        );
+        prefs.advanced.saved_models.push(twin_b);
+        let planted_twin = prefs
+            .model_by_id("twin-b")
+            .expect("planted twin present")
+            .clone();
+        // Exclude the planted twin ITSELF: identity_occupied skips rows by
+        // id, so excluding "local-twin" would let twin-b self-match and pass
+        // even with the first twin absent. Excluding "twin-b" forces the
+        // scan onto the OTHER half — the pair-ness this test relies on.
+        assert!(
+            prefs.identity_occupied("twin-b", &planted_twin),
+            "the planted pair really is a duplicate pair, so the edit below is under test"
+        );
         let old_twin = prefs.model_by_id("local-twin").expect("twin present");
         let mut renamed = old_twin.clone();
         renamed.name = "renamed twin".into();
@@ -4613,6 +4781,90 @@ mod tests {
             assert!(
                 quarantined.is_empty(),
                 "a downgrade must not be quarantined: {quarantined:?}"
+            );
+        });
+    }
+
+    /// Glue pin for the classified transaction: the degraded-read gate must
+    /// attach the refusal CLASS to the error, not merely refuse — the GUI
+    /// token (`[refusal:<code>]`, see app::commands::settings) is built from
+    /// exactly this field, so a gate that stops attaching it degrades every
+    /// save to raw English silently. The two degraded arms carry DIFFERENT
+    /// codes because their remediations differ (review follow-up).
+    #[test]
+    fn classified_transaction_names_the_degraded_refusal() {
+        with_temp_home("prefs-classified-degraded", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            // Valid JSON this build cannot decode: degraded WITHOUT quarantine.
+            std::fs::write(&path, r#"{"theme":"liquid-aurora"}"#).unwrap();
+
+            let error = UserPrefs::update_transaction_with_recovery_classified(
+                |_prefs| unreachable!("mutate must not run on a degraded read"),
+                || {},
+                || Ok(()),
+            )
+            .expect_err("a degraded read must abort the classified transaction");
+
+            assert_eq!(
+                error.refusal,
+                Some(SettingsRefusal::SettingsReadDegraded),
+                "the unquarantined degraded arm must carry its own code: {:?}",
+                error.refusal
+            );
+            assert!(
+                error.message.contains("settings read degraded"),
+                "the message body stays byte-identical to the CLI shape: {error:#?}"
+            );
+            assert!(
+                path.exists(),
+                "the unquarantined arm must leave the file in place"
+            );
+        });
+    }
+
+    #[test]
+    fn classified_transaction_names_the_quarantined_refusal() {
+        with_temp_home("prefs-classified-quarantined", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, "{ definitely not json").unwrap();
+
+            let error = UserPrefs::update_transaction_with_recovery_classified(
+                |_prefs| unreachable!("mutate must not run on a degraded read"),
+                || {},
+                || Ok(()),
+            )
+            .expect_err("a quarantined read must abort the classified transaction");
+
+            assert_eq!(
+                error.refusal,
+                Some(SettingsRefusal::SettingsReadQuarantined),
+                "the quarantined arm must carry its own code so the localized copy can say the retry applies: {:?}",
+                error.refusal
+            );
+            assert!(
+                error
+                    .message
+                    .contains("a quarantine copy of the unparseable file is preserved"),
+                "the quarantined message must say what actually happened: {error:#?}"
+            );
+            assert!(
+                !path.exists(),
+                "the transaction-path quarantine must have moved the unparseable file aside"
+            );
+            let quarantined: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("settings.json.corrupt-"))
+                .collect();
+            assert_eq!(
+                quarantined.len(),
+                1,
+                "exactly one quarantine file must exist: {quarantined:?}"
             );
         });
     }

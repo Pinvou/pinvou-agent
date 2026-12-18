@@ -60,6 +60,7 @@ import {
   savedModelKeys,
   splitBatchAdd,
 } from './endpoint-model-picker-logic.js';
+import { saveFailureBody, saveFailureText } from './save-refusal-logic.js';
 
 // 在途的模型创建身份(modelDuplicationKey 字符串,模块级)。模块级是有意的:
 // 各入口的 ref/local state 都活在当前 ModelFormModal 实例上,关闭设置重开
@@ -1235,7 +1236,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(1) });
         } catch (e) {
           // 失败:picker 保持打开供重试,提示以 addNotice 就地透传(复审 M4)。
-          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(normalizeSaveError(e, settingsCopy.saveModelUnknownError)) });
+          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(saveFailureBody(settingsCopy, e)) });
         }
         finally {
           releaseInFlightKeys(pickKeys);
@@ -1473,12 +1474,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             // A closing-reload failure after a mid-batch refusal is folded
             // into the same partial reasons instead of aborting to the
             // generic catch (the landed count would otherwise be lost).
-            // Null-safe like every sibling catch in this file: a bridge
-            // rejection carrying null/undefined must degrade to String(e),
-            // not throw inside the formatting and lose both the refusal
-            // reasons and the landed count.
+            // Each reason keeps its refusal-class localization (round-37),
+            // and the mapping floors to the localized generic reason
+            // null-safely like every sibling catch; an empty body floors
+            // inside the helper (round-4-4 review).
             const failures = reloadFailure == null ? rowFailures : [...rowFailures, reloadFailure];
-            const reason = [...new Set(failures.map((e) => normalizeSaveError(e, settingsCopy.saveModelUnknownError)))].join(' · ');
+            const reason = [...new Set(failures.map((e) => saveFailureBody(settingsCopy, e)))].join(' · ');
             setEndpointAddResult({
               ok: false,
               text: settingsCopy.addedCountPartial(added, reason),
@@ -1516,7 +1517,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
           // 中途失败:已落库的前缀行保留,picker 保持打开并就地透传失败原因
           // (表单状态行在遮罩下方不可见,复审 M4)。
-          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(normalizeSaveError(e, settingsCopy.saveModelUnknownError)) });
+          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(saveFailureBody(settingsCopy, e)) });
         }
         finally {
           for (const booking of batchBookings) releaseInFlightKeys(booking.keys);
@@ -2244,7 +2245,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                 {localAddError && (
                   // Failure of the last row add, on the view where it happened
                   // (role=alert: an async failure announced without focus).
-                  <div data-testid="local-model-add-error" role="alert" className={`px-3.5 py-3 text-[12px] leading-5 border-b last:border-b-0 border-black/[0.10] text-[#C5221F] dark:border-white/[0.10] dark:text-[#F28B82]`}>{settingsCopy.imageCapabilitySaveFailed(localAddError)}</div>
+                  <div data-testid="local-model-add-error" role="alert" className={`px-3.5 py-3 text-[12px] leading-5 border-b last:border-b-0 border-black/[0.10] text-[#C5221F] dark:border-white/[0.10] dark:text-[#F28B82]`}>{saveFailureText(settingsCopy, localAddError)}</div>
                 )}
               </div>
             </section>
@@ -2762,7 +2763,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             {saveError && (
               <div data-testid="model-form-save-error" className={`px-5 py-3 border-t ${formDivider}`}>
                 <div className={`text-[13px] leading-5 ${isDark ? 'text-[#FF453A]' : 'text-[#D70015]'}`}>
-                  {settingsCopy.imageCapabilitySaveFailed(saveError)}
+                  {saveFailureText(settingsCopy, saveError)}
                 </div>
               </div>
             )}

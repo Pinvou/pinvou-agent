@@ -972,6 +972,196 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
     assert.match(src, /kill_pid_tree\(pid\)/, `${connector} connect_begin must tree-kill the stale child`);
   }
   assert.match(source('features/settings/SettingsView.jsx'), /item\.title \|\| presetProviderLabel\(p, t\)/);
+
+  // The model-save refusal keys ARE the SettingsRefusal wire contract: the
+  // GUI maps the `[refusal:<code>]` token (app/commands/settings.rs) to
+  // localized copy through exactly these keys. A Rust-side rename, a
+  // dropped key in one language, or an extra dead key must fail HERE, not
+  // silently degrade every save to raw English under the generic renderer
+  // (frontend twin of the Rust refusal_token_carries_the_stable_code pin;
+  // same dual-pin doctrine as the memory refusal surface and the deepseek
+  // fold twins).
+  // The Rust slices run on STRIPPED source too: a comment-shaped variant
+  // line (e.g. a variant temporarily commented out inside the enum) must
+  // not inflate the variant census into a false alarm — same doctrine as
+  // the composer positives below.
+  const prefsSource = stripComments(tauriSource('platform/prefs/mod.rs'));
+  const asStrAt = prefsSource.indexOf('pub const fn as_str');
+  assert.ok(asStrAt > 0, 'SettingsRefusal::as_str must exist');
+  const asStrBody = prefsSource.slice(asStrAt, prefsSource.indexOf('\n    }\n', asStrAt));
+  const wireCodes = [...asStrBody.matchAll(/=> "([a-z0-9_]+)"/g)].map(m => m[1]);
+  assert.ok(
+    wireCodes.length >= 8,
+    `the wire-code census must find every SettingsRefusal variant (found ${wireCodes.length})`,
+  );
+  // The census regex only sees standard `=> "snake_case"` arms. A variant
+  // declared outside that shape (block arm, concat!, non-snake spelling)
+  // would silently drop out of wireCodes and out of the dictionary equality
+  // below while still riding the wire as a token no dictionary covers —
+  // the exact silent-English degradation this census exists to prevent.
+  // The variant census closes that bypass for every variant DECLARED in the
+  // standard `    Name,` shape (the rustfmt norm): the count-equality below
+  // then forces any non-standard ARM back into the census first. Honest
+  // residual (round-5 review): a variant declared in a non-standard shape
+  // itself — a struct/tuple variant, two variants on one line, a
+  // single-letter name — is invisible to the enumeration too, and paired
+  // with a non-standard arm it bypasses both censuses and the digit-free
+  // contract; that needs two simultaneous departures from the rustfmt norm,
+  // so it stays a documented residual rather than a closed hole.
+  const enumAt = prefsSource.indexOf('pub enum SettingsRefusal');
+  assert.ok(enumAt > 0, 'SettingsRefusal must exist');
+  const enumBody = prefsSource.slice(enumAt, prefsSource.indexOf('\n}', enumAt));
+  const variants = [...enumBody.matchAll(/^ {4}([A-Z][A-Za-z0-9]+),\s*$/gm)].map(m => m[1]);
+  assert.ok(
+    variants.length >= 8,
+    `the variant census must find every declared variant (found ${variants.length})`,
+  );
+  assert.equal(
+    variants.length,
+    wireCodes.length,
+    'every declared SettingsRefusal variant must yield exactly one census-visible wire code — a variant outside the standard `=> "snake_case"` arm shape would bypass this census and the dictionaries silently',
+  );
+  // Round-6 review: two variants spelling the SAME wire code used to pass the
+  // count assert above while the `new Set(wireCodes)` dictionary comparison
+  // collapsed them to one key — the two refusals would silently share one
+  // localized string. Require the wire codes themselves to be distinct.
+  assert.equal(
+    new Set(wireCodes).size,
+    wireCodes.length,
+    'every SettingsRefusal wire code must be distinct — two variants sharing one spelling would pass the variant count and the dictionary equality while degrading one refusal to another code copy',
+  );
+  // The spellings contract is digit-free, on purpose and for every FUTURE
+  // code too: redact_secret blank-caps long tokens containing a digit, so a
+  // digit-bearing wire code would render as [refusal:[REDACTED]] and the
+  // frontend parser would never match it. Enforced here (not only in the
+  // Rust pin, which enumerates the current eight by hand) so a ninth
+  // variant cannot reintroduce the failure silently. Scope note (round-4-4
+  // mutation-verified; honestly scoped at the round-5 review): the digit-free
+  // check only sees CENSUS-VISIBLE spellings — a block-brace or otherwise
+  // non-standard arm is invisible to the regex, and for a variant declared in
+  // the standard shape the count-equality assert above is the detector that
+  // forces such a variant back into the census first (a non-standard
+  // DECLARATION plus a non-standard arm bypasses both — see the residual
+  // note on the variant census above).
+  assert.ok(
+    wireCodes.every((code) => !/[0-9]/.test(code)),
+    `refusal wire codes must be digit-free: redact_secret blank-caps long digit-bearing tokens (${wireCodes.join(', ')})`,
+  );
+  for (const lang of ['en', 'zh', 'ja']) {
+    const map = dict[lang].uiSettingsDetail && dict[lang].uiSettingsDetail.modelSaveRefusals;
+    assert.ok(map && typeof map === 'object' && !Array.isArray(map), `${lang} must carry uiSettingsDetail.modelSaveRefusals`);
+    assert.deepEqual(
+      Object.keys(map).sort((a, b) => a.localeCompare(b)),
+      [...new Set(wireCodes)].sort((a, b) => a.localeCompare(b)),
+      `${lang} modelSaveRefusals must equal the Rust wire codes exactly (no key dropped, none invented)`,
+    );
+    assert.ok(
+      Object.values(map).every((value) => typeof value === 'string' && value.trim().length > 0),
+      `${lang} modelSaveRefusals copy values must be non-blank — an empty or whitespace-only value passes the key census but falls through to the raw English body, the exact silent degradation this census exists to catch`,
+    );
+    // The renderer twins' floor target: saveFailureText/saveFailureBody fall
+    // through to saveModelUnknownError (round-11) for an empty or
+    // whitespace-only detail. The behavioral tests feed harness-local copy,
+    // so deleting or blanking the key would silently re-open the
+    // dangling-colon degradation the floor guards against (round-5 review).
+    const unknownCopy = dict[lang].uiSettingsDetail.saveModelUnknownError;
+    assert.ok(
+      typeof unknownCopy === 'string' && unknownCopy.trim().length > 0,
+      `${lang} uiSettingsDetail.saveModelUnknownError must be non-blank — both renderer twins floor empty details to it`,
+    );
+    // Round-1014 review: the generic wrapper the twins fall back to for an
+    // unclassified detail is itself a dictionary entry (a per-language
+    // template), but only its call SHAPE was pinned — deleting it from a
+    // dictionary degraded every unclassified banner to the raw English
+    // detail with no census signal. It ships as a template function.
+    const genericWrapper = dict[lang].uiSettingsDetail.imageCapabilitySaveFailed;
+    assert.ok(
+      (typeof genericWrapper === 'function')
+        || (typeof genericWrapper === 'string' && genericWrapper.length > 0),
+      `${lang} uiSettingsDetail.imageCapabilitySaveFailed must exist — both renderer twins fall back to it for an unclassified detail; deleting it degrades the banner to the raw English detail`,
+    );
+  }
+  // Round-1014 review: non-blank ≠ translated — a locale whose refusal copy
+  // accidentally stayed the raw English string passes the blank census and
+  // the key-parity census above. zh/ja must actually DIFFER from en for
+  // every refusal key and the floor copy (en trivially matches itself; the
+  // check targets the other two languages).
+  for (const lang of ['zh', 'ja']) {
+    const localizedRefusals = dict[lang].uiSettingsDetail.modelSaveRefusals;
+    const englishRefusals = dict.en.uiSettingsDetail.modelSaveRefusals;
+    const untranslated = wireCodes.filter((code) => localizedRefusals[code] === englishRefusals[code]);
+    assert.deepEqual(
+      untranslated,
+      [],
+      `${lang} modelSaveRefusals copy must be translated, not pasted English (identical to en: ${untranslated.join(', ') || '—'})`,
+    );
+    assert.notEqual(
+      dict[lang].uiSettingsDetail.saveModelUnknownError,
+      dict.en.uiSettingsDetail.saveModelUnknownError,
+      `${lang} saveModelUnknownError must be translated, not pasted English`,
+    );
+  }
+  // The composer's reasoning-effort save consumes the SAME save_model
+  // command and its web-lane rejections arrive as Error objects carrying
+  // the raw token — pin the localization wiring so the machine token can
+  // never leak back into the composer UI (review follow-up). The positive
+  // pins run on STRIPPED source (round-26 M9 doctrine, top of this file):
+  // a commented-out live wiring would otherwise satisfy every match while
+  // the composer renders raw error.message — the exact round-37 regression
+  // this census exists to catch (mutation-verified round-38). The negative
+  // bare-map anchor keeps its RAW twin: stripping could silently satisfy a
+  // doesNotMatch.
+  const composerSource = stripComments(source('features/settings/composer-shared.jsx'));
+  const composerRaw = source('features/settings/composer-shared.jsx');
+  assert.match(composerSource, /import \{ parseSaveRefusal, refusalCopyFor \} from '\.\/save-refusal-logic\.js'/);
+  assert.match(composerSource, /parseSaveRefusal\(error\)/, 'the composer must classify saveModel rejections through the shared parser');
+  assert.match(composerSource, /const refusalCopy = t\.uiSettingsDetail;/, 'the composer must hand refusalCopyFor the uiSettingsDetail CONTAINER — the selector reads .modelSaveRefusals off its argument, so passing the bare map resolves nothing (the round-37 regression this pins)');
+  assert.doesNotMatch(composerRaw, /refusalCopyFor\(\s*t\.uiSettingsDetail\.modelSaveRefusals/, 'the bare map must never reach refusalCopyFor again');
+  assert.match(composerSource, /refusalCopyFor\(refusalCopy, code\) \|\| t\.saveModelFailed/, 'a classified refusal must render localized copy; the token must never survive raw');
+  // The raw parsed detail must not rejoin the composer's fallback chain
+  // (round-39 review): Tauri's invoke rejects PLAIN strings, so an
+  // unclassified failure string like "save_model: save settings failed: …"
+  // would resurface the internal command prefix and English log prose.
+  assert.doesNotMatch(composerSource, /refusalCopyFor\(refusalCopy, code\) \|\| message/, 'the composer must fall back straight to the localized generic copy — a raw unclassified message must never render');
+
+  // The SettingsView side of the same wiring (round-4-4 review): the
+  // behavioral pins exercise the shared helpers and the executed batch
+  // driver runs the shipped join, but the FORM-SAVE and LOCAL-ROW-ADD
+  // call sites have no executing test — a revert of any of them to a raw
+  // `error.message` (or to the bare map) must fail here on STRIPPED
+  // source, same doctrine as the composer pins above.
+  const settingsViewWiring = stripComments(source('features/settings/SettingsView.jsx'));
+  const bodyWiring = [...settingsViewWiring.matchAll(/saveFailureBody\(settingsCopy, e\)/g)].length;
+  assert.equal(
+    bodyWiring,
+    3,
+    'all three endpoint-add body sites (batch reason join + two single-row notices) must classify through saveFailureBody with the uiSettingsDetail container — a raw e.message or bare-map revert would leak the machine token and English log prose into zh/ja',
+  );
+  const textWiring = [...settingsViewWiring.matchAll(/saveFailureText\(settingsCopy, /g)].length;
+  assert.equal(
+    textWiring,
+    2,
+    'the form-save and local-row-add error banners must render through saveFailureText with the uiSettingsDetail container',
+  );
+  // Round-6 review R1 (composed on the round-11 base): an Error('')/null
+  // rejection must never render as the literal "Error"/"null" or vanish —
+  // on this base the FLOOR lives in the setters (normalizeSaveError with the
+  // saveModelUnknownError fallback), so the state a banner gates on is
+  // always the floored, non-empty copy. Pin the setter floors: storing a raw
+  // rejection would re-open the dangling-colon/literal-"Error" degradation
+  // (round-1014 review: reverting the setters to the raw `String(e.message)`
+  // idiom left every node suite green while the banners degraded — these
+  // source pins are the census that catches it).
+  assert.match(
+    settingsViewWiring,
+    /setSaveError\(normalizeSaveError\(e, settingsCopy\.saveModelUnknownError\)\)/,
+    'the form-save setter must floor the rejection through normalizeSaveError with the saveModelUnknownError fallback — a raw or non-floored value would render a dangling wrapper or the literal "Error"/"null" (round-6 review)',
+  );
+  assert.match(
+    settingsViewWiring,
+    /setLocalAddError\(normalizeSaveError\(error, settingsCopy\.saveModelUnknownError\)\)/,
+    'the local-row-add setter must floor the rejection through normalizeSaveError with the saveModelUnknownError fallback — a raw or non-floored value would render a dangling wrapper or the literal "Error"/"null" (round-6 review)',
+  );
 }
 
 console.log('UI language coverage tests passed');

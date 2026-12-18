@@ -1173,6 +1173,20 @@ Object.assign(dictEn.uiSettingsDetail, {
   imageCapabilityTestReply:summary=>`Model reply: ${summary}`,
   imageCapabilityTestEnableHint:'You can set image input to “Supports images” above',
   imageCapabilitySaveFailed:error=>`Save failed: ${error}`,
+  // Machine-readable refusal classes the backend tags onto a refused save
+  // ([refusal:<code>] token, see src-tauri/src/app/commands/settings.rs).
+  // The keys are the contract: renaming one means renaming
+  // SettingsRefusal::as_str in the same change.
+  modelSaveRefusals:{
+    settings_read_degraded:'The settings file could not be read or parsed, so this save was refused and your settings are unchanged. Fix or remove settings.json, then retry.',
+    settings_read_quarantined:'The settings file could not be parsed and was moved aside (the original content is preserved next to it). This save was refused. After the quarantine, a NEW model saves normally into the fresh settings file rebuilt from defaults (the original values remain in the quarantined copy), but retrying an edit of an EXISTING model is refused again — the rebuilt file no longer contains that record, so save your change as a new model instead.',
+    duplicate_identity:'A model with the same model ID and service URL already exists. Edit that record, or pick a different model ID or service URL.',
+    credential_read_failed:'The previous credential could not be read from the system keychain, so the save was refused and the saved configuration is unchanged.',
+    keyring_unreachable:'The system keychain is unreachable, so the credential could not be verified or written. The save was refused and the saved configuration is unchanged.',
+    record_removed_during_edit:'The model you were editing was removed. Reopen the model list and edit the current record.',
+    converted_stock_identity_occupied:'Another model already occupies the default model’s identity after normalization. Pick a different endpoint or model name.',
+    destination_identity_occupied:'Another model already occupies the target identity after normalization. Pick a different endpoint or model name.',
+  },
   visionModelProbing:'Testing image input…',
   visionModelProbeError:summary=>`This model failed the image recognition probe and cannot be used as a vision model. Check its configuration and retry${summary ? `: ${summary}` : ''}`,
 });

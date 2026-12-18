@@ -180,6 +180,10 @@ const settingsViewSource = readUtf8Lf(path.join(here, '..', 'src', 'features', '
 const endpointPickerSource = readUtf8Lf(path.join(here, '..', 'src', 'features', 'settings', 'endpoint-model-picker.jsx'), 'utf8');
 const pickerLogicSource = readUtf8Lf(path.join(here, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
 const pickerLogicCode = pickerLogicSource.replace(/\bexport\s+\{[^}]+\};?/g, '').replace(/\bexport\s+/g, '');
+// The model-save refusal helpers live in their own shared module (SettingsView
+// and the composer both consume it); the harness executes it the same way.
+const refusalLogicSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'save-refusal-logic.js'), 'utf8');
+const REFUSAL_LOGIC_SRC = refusalLogicSource.replace(/\bexport\s+\{[^}]+\};?/g, '').replace(/\bexport\s+/g, '');
 
 /** Run a program in a fresh realm that already has the identity logic loaded. */
 function runWithPickerLogic(program) {
@@ -204,6 +208,48 @@ function makeRegistry() {
   registry.acceptedAbsence = new Set();
   return registry;
 }`;
+
+test('the shipped in-flight registry construction is executed, not merely re-declared (round-1014)', () => {
+  // REGISTRY_SRC above RE-DECLARES the module-level registry shape for the
+  // other realms; drift between that re-declaration and the SHIPPED
+  // construction was invisible: deleting a shipped initializer
+  // (committedExact/exactByKey were the live risk — markSaveCommitted
+  // dereferences both on first booking) passed every suite while production
+  // crashed with a TypeError. Extract the shipped construction block and
+  // EXECUTE it, then require parity with the re-declaration in both key set
+  // and per-field type.
+  const startMark = 'const inFlightModelCreates = new Set();';
+  const start = settingsViewSource.indexOf(startMark);
+  assert.ok(start > 0, 'the shipped registry declaration must stay extractable');
+  const endMark = 'inFlightModelCreates.acceptedAbsence = new Set();';
+  const endAt = settingsViewSource.indexOf(endMark, start);
+  assert.ok(endAt > start, 'the shipped registry attachments must stay extractable');
+  const block = settingsViewSource.slice(start, endAt + endMark.length);
+  assert.ok(block.includes('inFlightModelCreates.committedExact = new Set();'), 'the extracted block must carry the committedExact initializer (the containment asserts localize extraction drift to this test)');
+  assert.ok(block.includes('inFlightModelCreates.exactByKey = new Map();'), 'the extracted block must carry the exactByKey initializer');
+  const result = JSON.parse(JSON.stringify(runWithPickerLogic(`
+${REGISTRY_SRC}
+${block}
+// The bookkeeping fields the save-flow bookkeeping dereferences (booking,
+// retirement, tombstones, seq/generation fences). listedGenuine/listedPairs
+// are attached by the mirror effect at runtime, NOT by this construction —
+// the re-declared shape folds them in, so parity against makeRegistry()
+// wholesale would fail on shipped code.
+const REQUIRED = ['committed', 'absentRetirable', 'listed', 'requestSeqByKey', 'requestGenByKey', 'committedExact', 'exactByKey', 'acceptedAbsence'];
+const MAP_KEYS = ['requestSeqByKey', 'requestGenByKey', 'exactByKey'];
+const missing = REQUIRED.filter((key) => {
+  const expectedType = MAP_KEYS.includes(key) ? Map : Set;
+  return !(inFlightModelCreates[key] instanceof expectedType);
+});
+this.result = { missing, isSet: inFlightModelCreates instanceof Set };
+`)));
+  assert.equal(result.isSet, true, 'the shipped registry must still be a Set at its core');
+  assert.deepEqual(
+    result.missing,
+    [],
+    'the shipped construction must initialize every bookkeeping field the save flow dereferences — a deleted initializer (committedExact/exactByKey were the audited risk) crashes markSaveCommitted on first booking while every suite stays green (round-1014 review)',
+  );
+});
 
 const MIRROR_EFFECT_PARAMS = [
   'bs', 'userModels', 'savedModelKeys', 'savedIdentityPairs', 'inFlightModelCreates', 'bridge',
@@ -272,6 +318,11 @@ this.result = {
   assert.equal(result.stalePairing.survived, true, 'a pre-write list paired with post-write evidence must NOT retire the booking (the absence belongs to the older read)');
   assert.equal(result.stalePairing.retiredBumps, 0, 'the stale pairing must not even flush a retirement re-render');
   assert.equal(result.freshPairing.survived, false, 'positive control: a post-write paired read that lacks the identity still retires it');
+  // Round-1014 review: the retirement re-render bump (SettingsView's
+  // `if (retired) setJustSavedVersion(...)`) used to be observable only in
+  // the negative — a revert that deleted the bump passed every suite and the
+  // booking row stayed Save-disabled until an unrelated refresh.
+  assert.equal(result.freshPairing.retiredBumps, 1, 'a confirmed-deletion retirement must flush exactly one re-render bump — deleting the retirement bump leaves the stale row pinned in the UI');
 });
 
 test('mirror effect: the walk reads the paired evidence list, not the lagging props (round-8)', () => {
@@ -368,6 +419,38 @@ this.result = {
   assert.equal(result.lagWindow.reconciled, 1, 'the lag window must take the failed-read reconcile path, not the retirement walk');
   assert.equal(result.lagWindow.retiredBumps, 0, 'no retirement flush may run for a failed read');
   assert.equal(result.honestEmpty.survived, false, 'positive control: an honest empty list at a newer seq still retires the floor-less booking');
+});
+
+test('mirror effect: the provenance-filtered twin is computed once per pass (round-37)', () => {
+  const body = extractMirrorEffectBody();
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const effect = new Function(${JSON.stringify(MIRROR_EFFECT_PARAMS.join(','))}, ${JSON.stringify(body)});
+const source = [
+  { id: 's1', model: 'stock', base_url: 'https://x/v1', first_run_synthesized: true },
+  { id: 'o1', model: 'other', base_url: 'https://x/v1' },
+];
+const calls = [];
+const spy = models => { calls.push(models.map(m => m.id).join(',')); return savedModelKeys(models); };
+effect(
+  { modelsListLoadFailed: false },
+  source,
+  spy,
+  savedIdentityPairs,
+  makeRegistry(),
+  { models: {} },
+  () => false,
+  () => {},
+  () => {},
+  { seq: 1, models: source, failed: false },
+);
+this.result = { calls };
+`);
+  // Exact id-membership, not a substring probe: ids join with ',' so a
+  // hypothetical id CONTAINING "s1" (e.g. "res1") must not classify a
+  // genuine call as synthesized.
+  const genuineCalls = result.calls.filter(ids => ids.split(',').every(id => id !== 's1'));
+  assert.equal(genuineCalls.length, 1, `the genuine twin must be derived once per pass (saw ${genuineCalls.length} provenance-filtered derivations)`);
 });
 
 test('local row add: the sibling committed/listed guards block the dispatch before the re-render (round-37)', async () => {
@@ -598,14 +681,20 @@ test('add-all loop: a refused row must not abort the batch, and the partial resu
   const end = settingsViewSource.indexOf(endMarker, tailStart);
   assert.ok(end > tailStart, 'the batch tail must stay extractable');
   const tailSrc = settingsViewSource.slice(tailStart, end + 'setEndpointPickerOpen(false);'.length);
+  // The loop localizes each refusal through the shipped helpers before the
+  // distinct-reason aggregation, so the harness executes the real shared
+  // module (not a stub): a tokened refusal must surface the localized copy
+  // while a plain error keeps its raw message.
   const result = runWithPickerLogic(`
 ${REGISTRY_SRC}
+${REFUSAL_LOGIC_SRC}
 const settingsCopy = {
   addedCount: (n) => 'all-' + n,
   addedCountPartial: (n, reason) => 'partial-' + n + ':' + reason,
   addedCountReloadFailed: (n, reason) => 'reloadfailed-' + n + ':' + reason,
   modelsListRefreshDegraded: 'list-degraded',
   saveModelUnknownError: 'save-unknown',
+  modelSaveRefusals: { duplicate_identity: '该身份已存在' },
 };
 const normalizeSaveError = (error, fallback = '') => {
   const raw = typeof error === 'string'
@@ -622,6 +711,7 @@ function runBatch(mode) {
     { id: 'a', model: 'alpha', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
     { id: 'b', model: 'beta', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
     { id: 'c', model: 'gamma', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
+    { id: 'd', model: 'delta', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
   ];
   const args = {
     addable: rows,
@@ -640,8 +730,13 @@ function runBatch(mode) {
         throw new Error('occupied identity refusal');
       }
       if (mode === 'failBetaAndGamma') {
-        if (payload.model === 'beta') throw new Error('beta refusal R1');
+        if (payload.model === 'beta') throw new Error('[refusal:duplicate_identity] model identity already exists');
         if (payload.model === 'gamma') throw new Error('gamma refusal R2');
+        // Same CLASS as beta but a different English detail: localizing
+        // BEFORE the distinct-reason dedupe must collapse the two into one
+        // localized entry; deduping the raw messages first would print the
+        // localized copy twice. This pins the localize-then-dedupe order.
+        if (payload.model === 'delta') throw new Error('[refusal:duplicate_identity] identity occupied by another record at this endpoint');
       }
       if (mode === 'failNull' && payload.model === 'beta') {
         throw null; // a bridge rejection carrying no error object at all
@@ -694,10 +789,11 @@ function runBatch(mode) {
     'registerInFlightKeys', 'batchBookings', 'onSave', 'buildEndpointModelPayload',
     'batchReloadAvailable', 'bridge', 'bookSaveOutcome', 'readPublishedEvidence',
     'readModelsReadGeneration', 'closing', 'grantBatchClosingFloor', 'settingsCopy',
-    'setEndpointAddResult', 'setEndpointPickerOpen',
+    'setEndpointAddResult', 'setEndpointPickerOpen', 'saveFailureBody',
   ];
   const loopFn = new Function(TAIL_PARAMS.join(','), 'return (async () => {\\n' + tailSrc + '\\n})();');
-  return loopFn(...TAIL_PARAMS.map((name) => (name === 'saveBatchRows' ? saveBatchRows : args[name]))).then(() => calls);
+  return loopFn(...TAIL_PARAMS.map((name) => (name === 'saveBatchRows' ? saveBatchRows
+    : name === 'saveFailureBody' ? saveFailureBody : args[name]))).then(() => calls);
 }
 this.result = {
   partial: runBatch('failBeta'),
@@ -717,41 +813,45 @@ this.result = {
   const allOk = await result.allOk;
   assert.deepEqual(
     [...partial.saves],
-    ['alpha', 'beta', 'gamma'],
-    'a refused row must not abort the batch: the row AFTER the refusal still saves',
+    ['alpha', 'beta', 'gamma', 'delta'],
+    'a refused row must not abort the batch: the rows AFTER the refusal still save',
   );
   assert.equal(
     partial.addResults[0].text,
-    'partial-2:occupied identity refusal',
+    'partial-3:occupied identity refusal',
     'the partial result must count only real successes and surface the refusal',
   );
   assert.equal(partial.pickerCloses, 0, 'the picker must stay open on the partial path');
   assert.equal(partial.floors, 1, 'the closing floor must still be granted on the partial path');
   assert.deepEqual(
     [...dual.saves],
-    ['alpha', 'beta', 'gamma'],
+    ['alpha', 'beta', 'gamma', 'delta'],
     'the dual-refusal batch must still run to its end',
   );
   assert.equal(
     dual.addResults[0].text,
-    'partial-1:beta refusal R1 · gamma refusal R2',
-    'EVERY distinct refusal reason must be surfaced (overwriting per row kept only the last)',
+    'partial-1:该身份已存在 · gamma refusal R2',
+    'EVERY distinct refusal reason must be surfaced ONCE: a classified one localized and the token stripped, and two same-code refusals with different raw details collapse into one localized entry (localize-then-dedupe; raw-dedupe-first would print the copy twice)',
   );
   assert.equal(dual.pickerCloses, 0, 'the picker stays open with two refusals too');
   // Round-6 review (updated in round-11): a null rejection has no usable
   // message, so it falls back to the localized generic reason instead of
   // rendering "null"/"undefined"/"[object Object]" — and must not throw
-  // inside the formatting and lose the landed count.
+  // inside the formatting and lose the landed count. Under the refusal
+  // helpers the same floor rides on saveFailureBody: the parse degrades the
+  // rejection to the empty message and the body twin applies the
+  // normalizeSaveError fallback, so the notice keeps the landed count AND a
+  // readable reason instead of a dangling template colon (round-4-4 review).
   const nullRejection = await result.nullRejection;
-  assert.deepEqual([...nullRejection.saves], ['alpha', 'beta', 'gamma'], 'a null rejection must not abort the batch either');
+  assert.deepEqual([...nullRejection.saves], ['alpha', 'beta', 'gamma', 'delta'], 'a null rejection must not abort the batch either');
   assert.equal(
     nullRejection.addResults[0].text,
-    'partial-2:save-unknown',
+    'partial-3:save-unknown',
     'a null rejection falls back to the localized generic reason; the landed count still surfaces',
   );
   assert.equal(nullRejection.pickerCloses, 0, 'the picker stays open on the null-rejection path');
-  assert.equal(allOk.saves.length, 3, 'positive control: every row saves when none refuses');
-  assert.equal(allOk.addResults[0].text, 'all-3', 'positive control: the full count is reported');
+  assert.equal(allOk.saves.length, 4, 'positive control: every row saves when none refuses');
+  assert.equal(allOk.addResults[0].text, 'all-4', 'positive control: the full count is reported');
   assert.equal(allOk.pickerCloses, 1, 'positive control: the picker closes on full success');
   // Round-38 review (finding 9): with every row landed, a FAILED closing
   // reload must not rethrow into the generic catch — that discarded `added`
@@ -760,12 +860,12 @@ this.result = {
   const reloadOnlyFailure = await result.reloadOnlyFailure;
   assert.deepEqual(
     [...reloadOnlyFailure.saves],
-    ['alpha', 'beta', 'gamma'],
+    ['alpha', 'beta', 'gamma', 'delta'],
     'the reload-only failure path still runs the full batch (all rows land)',
   );
   assert.equal(
     reloadOnlyFailure.addResults[0].text,
-    'reloadfailed-3:reload boom',
+    'reloadfailed-4:reload boom',
     'a reload-only failure keeps the landed count and reports the refresh problem as its own distinct message',
   );
   assert.equal(reloadOnlyFailure.addResults[0].ok, false, 'the mixed outcome (rows landed, refresh failed) renders red like the partial path');
@@ -774,7 +874,7 @@ this.result = {
   // Control: a SUCCESSFUL closing reload on the same available-reload path
   // must keep the full-success result and grant the floor.
   const reloadOk = await result.reloadOk;
-  assert.equal(reloadOk.addResults[0].text, 'all-3', 'a successful closing reload keeps the full-success result');
+  assert.equal(reloadOk.addResults[0].text, 'all-4', 'a successful closing reload keeps the full-success result');
   assert.equal(reloadOk.pickerCloses, 1, 'the picker closes on the reload-ok success path');
   assert.equal(reloadOk.floors, 1, 'the closing floor is granted through the evidence gate when the reload succeeded');
   // Review P2: the shipped wrappers resolve — never reject — a degraded
@@ -784,7 +884,7 @@ this.result = {
   const reloadDegraded = await result.reloadDegraded;
   assert.equal(
     reloadDegraded.addResults[0].text,
-    'reloadfailed-3:list-degraded',
+    'reloadfailed-4:list-degraded',
     'a degraded (failed-flag) list refresh must surface as the reload failure, not ordinary success',
   );
   assert.equal(reloadDegraded.addResults[0].ok, false, 'the degraded refresh renders red like a rejected reload');
@@ -793,7 +893,7 @@ this.result = {
   // A superseded read (accepted:false) is not a failure: the list reflects a
   // newer world, so the ordinary success notice stays.
   const reloadStale = await result.reloadStale;
-  assert.equal(reloadStale.addResults[0].text, 'all-3', 'a superseded reload is not a refresh failure');
+  assert.equal(reloadStale.addResults[0].text, 'all-4', 'a superseded reload is not a refresh failure');
   assert.equal(reloadStale.floors, 1, 'the closing floor is granted on a superseded (not failed) reload');
   // Review P2 @551c017b5: a superseded receipt whose publishedFailed is
   // true means the NEWEST read failed and cleared the displayed list — the
@@ -801,7 +901,7 @@ this.result = {
   const reloadStalePublishedFailed = await result.reloadStalePublishedFailed;
   assert.equal(
     reloadStalePublishedFailed.addResults[0].text,
-    'reloadfailed-3:list-degraded',
+    'reloadfailed-4:list-degraded',
     'a superseded receipt over a failed published list must surface as the reload failure',
   );
   assert.equal(reloadStalePublishedFailed.addResults[0].ok, false, 'the failed-published supersession renders red');
@@ -815,7 +915,7 @@ this.result = {
   const reloadOkLiveFailed = await result.reloadOkLiveFailed;
   assert.equal(
     reloadOkLiveFailed.addResults[0].text,
-    'reloadfailed-3:list-degraded',
+    'reloadfailed-4:list-degraded',
     'a live published failure must surface as the reload failure even when the receipt says success',
   );
   assert.equal(reloadOkLiveFailed.addResults[0].ok, false, 'the live-failure path renders red');
@@ -984,3 +1084,679 @@ this.result = {
     'a present booking grants the absence floor to every identity key of the booking',
   );
 });
+
+test('save refusal helpers: the full renderer localizes and falls back correctly', () => {
+  const result = runWithPickerLogic(`
+${REFUSAL_LOGIC_SRC}
+const copy = {
+  imageCapabilitySaveFailed: (m) => 'wrapped:' + m,
+  modelSaveRefusals: { duplicate_identity: '已存在副本' },
+  saveModelUnknownError: 'floored',
+};
+this.result = {
+  classified: saveFailureText(copy, 'save_model: [refusal:duplicate_identity] model identity already exists'),
+  unknownCode: saveFailureText(copy, 'save_model: [refusal:future_code] raw detail'),
+  plainError: saveFailureText(copy, new Error('boom')),
+  emptyError: saveFailureText(copy, new Error('')),
+  whitespaceText: saveFailureText(copy, '   '),
+  nonError: saveFailureText(copy, 'plain string failure'),
+  bodyTwin: saveFailureBody(copy, 'save_model: [refusal:duplicate_identity] body text'),
+  prototypeCode: refusalCopyFor(copy, 'constructor'),
+  functionValueCode: refusalCopyFor({ modelSaveRefusals: { trap: () => 'no' } }, 'trap'),
+  unknownCodeBody: saveFailureBody(copy, 'save_model: [refusal:future_code] raw detail'),
+  nullBody: saveFailureBody(copy, null),
+  emptyBody: saveFailureBody(copy, new Error('')),
+  whitespaceBody: saveFailureBody(copy, '   '),
+  containerShape: refusalCopyFor({ modelSaveRefusals: { duplicate_identity: '容器形状' } }, 'duplicate_identity'),
+  mapShape: refusalCopyFor({ duplicate_identity: '裸映射' }, 'duplicate_identity'),
+  noRendererCopy: saveFailureText({}, 'save_model: [refusal:future_code] raw detail'),
+  prefixedBody: saveFailureBody(copy, 'save_model: boom detail'),
+  doubledPrefixBody: saveFailureBody(copy, 'save_model: save_model: boom detail'),
+  midStringPrefixBody: saveFailureBody(copy, 'prefix save_model: kept'),
+};
+`);
+  assert.equal(result.classified, '已存在副本', 'a classified refusal must render the localized copy verbatim');
+  assert.equal(result.unknownCode, 'wrapped:raw detail', 'an unknown code must strip BOTH the token and the internal save_model: command prefix — neither may reach the banner (round-1014 review: the prefix used to ride the wrapped raw detail)');
+  assert.equal(result.plainError, 'wrapped:boom', 'a plain Error must keep the generic renderer with its message');
+  assert.equal(result.emptyError, 'wrapped:floored', 'an Error with an empty message must FLOOR to the generic unknown-failure copy under the banner wrapper too — the pre-stringifying setters turn an Error(\'\') into the empty string, and rendering "Save failed: " with a dangling colon or the literal "Error" is the exact degradation the floor exists to prevent (round-5 review)');
+  assert.equal(result.whitespaceText, 'wrapped:floored', 'a whitespace-only detail must floor the same way under the banner wrapper (a blank suffix is not a readable fallback)');
+  assert.equal(result.nonError, 'wrapped:plain string failure', 'a thrown string must render through the generic renderer');
+  assert.equal(result.bodyTwin, '已存在副本', 'the body-only twin must localize a classified refusal');
+  assert.equal(result.unknownCodeBody, 'raw detail', 'the body-only twin must strip an unknown token and the command prefix');
+  assert.equal(result.nullBody, 'floored', 'a rejection carrying null must floor to the generic unknown-failure copy — the localized partial template renders the reason after a trailing colon, so an empty body would show a dangling colon (round-4-4 review)');
+  assert.equal(result.emptyBody, 'floored', "an Error('') must floor the same way instead of rendering an empty detail under the generic wrapper");
+  assert.equal(result.whitespaceBody, 'floored', 'a whitespace-only body must floor instead of rendering a blank reason in the batch join');
+  assert.equal(result.prototypeCode, null, 'a prototype key like constructor must not resolve as refusal copy');
+  assert.equal(result.functionValueCode, null, 'a function-valued dictionary entry must not resolve as refusal copy — the same typeof guard the shared lookup copies carry (round-5 review drift fix)');
+  assert.equal(result.containerShape, '容器形状', 'refusalCopyFor takes the uiSettingsDetail CONTAINER (it reads .modelSaveRefusals off its argument)');
+  assert.equal(result.mapShape, null, 'passing the bare modelSaveRefusals map resolves nothing — the composer regression this pins (round-37)');
+  assert.equal(result.noRendererCopy, 'raw detail', 'a copy object without the generic renderer must fall through to the prefix-stripped raw detail instead of throwing — the defensive typeof branch in saveFailureText (round-38 review)');
+  // Round-1014 review: the internal `save_model: ` command prefix (prelude.rs
+  // sanitize_command_error) is CLI/log routing, not user copy — strip every
+  // leading occurrence before any render. The failure-exit prose itself
+  // stays (only the machine prefix goes).
+  assert.equal(result.prefixedBody, 'boom detail', 'the leading save_model: prefix must be stripped from the renderable message');
+  assert.equal(result.doubledPrefixBody, 'boom detail', 'doubled command prefixes must strip together');
+  assert.equal(result.midStringPrefixBody, 'prefix save_model: kept', 'a save_model: occurrence that is NOT the leading prefix must stay — prose may legitimately mention it');
+});
+
+test('composer effort-save failure: only a classified refusal drives the error line (round-39)', async () => {
+  // The composer's catch renders `refusalCopyFor(refusalCopy, code) ||
+  // t.saveModelFailed` — an earlier revision also fell through to the raw
+  // parsed message, so a PLAIN-STRING rejection (Tauri's invoke rejects
+  // plain strings, documented in the web bridge) surfaced the internal
+  // "save_model: save settings failed: …" command prose verbatim. The
+  // shipped catch block is extracted from composer-shared.jsx and executed
+  // against recording setters: an unclassified rejection — plain string,
+  // Error, or null — must render the localized generic copy and never the
+  // command prefix.
+  const composerSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'composer-shared.jsx'), 'utf8');
+  const catchStart = composerSource.indexOf('bridge.models.saveModel(next, { editIntent: true })');
+  assert.ok(catchStart > 0, 'the composer effort-save save call must stay extractable');
+  const catchEndMarker = '|| t.saveModelFailed);\n          });';
+  const catchEnd = composerSource.indexOf(catchEndMarker, catchStart);
+  assert.ok(catchEnd > catchStart, 'the composer effort-save fallback must stay extractable');
+  const catchSrc = composerSource.slice(catchStart, catchEnd + catchEndMarker.length);
+  const result = runWithPickerLogic(`
+${REFUSAL_LOGIC_SRC}
+const catchSrc = ${JSON.stringify(catchSrc)};
+async function runCatch(rejection) {
+  const calls = { open: [], error: [] };
+  const bridge = { models: { saveModel: () => Promise.reject(rejection) } };
+  const t = {
+    uiSettingsDetail: { modelSaveRefusals: { duplicate_identity: '该身份已存在' } },
+    saveModelFailed: 'generic-failed',
+  };
+  const fn = new Function('bridge', 't', 'next', 'setOpen', 'setEffortSaveError', 'parseSaveRefusal', 'refusalCopyFor',
+    'return (async () => {\\n' + catchSrc + '\\n})();');
+  await fn(
+    bridge, t, { id: 'sentinel' },
+    (v) => calls.open.push(v),
+    (v) => calls.error.push(v),
+    parseSaveRefusal, refusalCopyFor,
+  );
+  return calls;
+}
+this.result = {
+  plainString: runCatch('save_model: save settings failed: boom'),
+  errorWithToken: runCatch(new Error('[refusal:duplicate_identity] model identity already exists')),
+  unknownCode: runCatch(new Error('[refusal:future_code] raw detail')),
+  nullRejection: runCatch(null),
+};
+`);
+  const plainString = await result.plainString;
+  assert.equal(
+    plainString.error[0],
+    'generic-failed',
+    'a PLAIN-STRING rejection (the Tauri lane) must fall back to the localized generic copy — the internal save_model: prefix must never surface',
+  );
+  assert.ok(!plainString.error[0].includes('save_model:'), 'the command prefix must not leak into the composer error line');
+  const errorWithToken = await result.errorWithToken;
+  assert.equal(errorWithToken.error[0], '该身份已存在', 'a classified refusal must render its localized copy');
+  assert.deepEqual([...errorWithToken.open], [], 'a failed save keeps the picker open (only the success then-branch closes it)');
+  const unknownCode = await result.unknownCode;
+  assert.equal(unknownCode.error[0], 'generic-failed', 'an unclassified token must also fall back to the localized generic copy');
+  const nullRejection = await result.nullRejection;
+  assert.equal(nullRejection.error[0], 'generic-failed', 'a null rejection degrades to the localized generic copy');
+});
+// ── Behavioural replacements for the SettingsView source-text pins ──────
+// Same technique as the block above (extract the shipped source of the unit
+// under test, execute it in a vm realm against the REAL identity logic), with
+// one addition: the extracted unit's free variables are supplied through a
+// `with`-scoped environment object instead of a `new Function` parameter
+// list, so a handler that touches a dozen setters does not need the pin to
+// enumerate them. Names absent from the environment still resolve to the
+// realm globals (Set/Map/String), so an unlisted dependency fails loudly with
+// a ReferenceError instead of silently degrading.
+
+/** Slice one shipped declaration out of SettingsView.jsx, closing marker included. */
+function extractShipped(signature, closeMarker) {
+  const start = settingsViewSource.indexOf(signature);
+  assert.ok(start > 0, `the shipped source must still declare ${signature}`);
+  const end = settingsViewSource.indexOf(closeMarker, start);
+  assert.ok(end > start, `${signature} must stay extractable (close marker ${JSON.stringify(closeMarker)})`);
+  return settingsViewSource.slice(start, end + closeMarker.length);
+}
+
+// The `with`-scoped Proxy must answer `has` with OWN keys only: `k in t`
+// also answers true for inherited Object.prototype names (toString,
+// constructor, hasOwnProperty), so a handler referencing a dependency the
+// environment does not carry would silently RESOLVE that prototype function
+// instead of failing loudly with a ReferenceError — the exact silent
+// degradation the realm doctrine above promises against (round-39 review).
+const ENV_PROXY = '{ has: (t, k) => Object.hasOwn(t, k), get: (t, k) => t[k] }';
+
+/** Values built inside the vm realm must cross a JSON boundary on the HOST
+ *  before deepStrictEqual (the realm has its own Array/Object prototypes). */
+const hostJson = value => JSON.parse(JSON.stringify(value));
+
+test('buildEndpointModelPayload: credential ladder, keyless declaration and the runtime-probed context gate', () => {
+  const src = extractShipped('function buildEndpointModelPayload(row, overrides) {', '\n      }');
+  const result = hostJson(runWithPickerLogic(`
+const envTarget = {
+  isLocalPreset: false, localKeyEnabled: false, apiKey: '  sk-typed  ',
+  cloudCredentialAction: () => 'cloud-ladder',
+  noAuthActive: false, noAuth: false, isCodingPlan: false,
+  endpointListing: null,
+  makeModelId: () => 'generated-id',
+  preset: 'openai_compatible', baseUrl: '  https://form.example/v1  ',
+  providerKind: '', vendor: '', endpointMode: '', imageCapability: '',
+};
+const __env = new Proxy(envTarget, ${ENV_PROXY});
+with (__env) {
+${src}
+  const row = { id: 'demo', title: 'Demo', contextWindowTokens: 4096, maxOutputTokens: 512 };
+  const cloud = buildEndpointModelPayload(row);
+
+  // Keyless declaration ACTIVE (noAuthActive) with a residual typed key.
+  envTarget.noAuthActive = true; envTarget.noAuth = true;
+  const keyless = buildEndpointModelPayload(row);
+
+  // A residual noAuth flag on a coding-plan form: the ACTIVE caliber
+  // (noAuthActive = !isLocalPreset && !isCodingPlan && noAuth) is false, so the
+  // typed key must survive — reading the RAW flag would drop it.
+  envTarget.noAuthActive = false; envTarget.noAuth = true; envTarget.isCodingPlan = true;
+  const residualNoAuth = buildEndpointModelPayload(row);
+  envTarget.isCodingPlan = false; envTarget.noAuth = false;
+
+  // Local lane with the key row enabled and a typed key.
+  envTarget.isLocalPreset = true; envTarget.localKeyEnabled = true;
+  const localWithKey = buildEndpointModelPayload(row);
+  envTarget.localKeyEnabled = false;
+  const localNoKey = buildEndpointModelPayload(row);
+
+  // Runtime-probed lanes (ollama / lm_studio) persist a null declaration.
+  envTarget.isLocalPreset = false; envTarget.noAuthActive = false; envTarget.noAuth = false;
+  envTarget.endpointListing = { server_kind: 'ollama' };
+  const ollama = buildEndpointModelPayload(row);
+  envTarget.endpointListing = { server_kind: 'lm_studio' };
+  const lmStudio = buildEndpointModelPayload(row);
+  envTarget.endpointListing = { server_kind: 'vllm' };
+  const plain = buildEndpointModelPayload(row);
+  envTarget.endpointListing = null;
+
+  // Confirmed-snapshot overrides win over the live form.
+  const overridden = buildEndpointModelPayload(row, { baseUrl: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' });
+
+  this.result = {
+    cloud: { api_key: cloud.api_key, credential_action: cloud.credential_action, auth_mode: cloud.auth_mode, alias: cloud.alias, context: cloud.context_window_tokens, output: cloud.max_output_tokens, base_url: cloud.base_url, model: cloud.model },
+    keyless: { api_key: keyless.api_key, auth_mode: keyless.auth_mode },
+    residualNoAuth: { api_key: residualNoAuth.api_key, auth_mode: residualNoAuth.auth_mode },
+    localWithKey: { api_key: localWithKey.api_key, credential_action: localWithKey.credential_action, auth_mode: localWithKey.auth_mode },
+    localNoKey: { api_key: localNoKey.api_key, credential_action: localNoKey.credential_action },
+    ollamaContext: ollama.context_window_tokens,
+    lmStudioContext: lmStudio.context_window_tokens,
+    plainContext: plain.context_window_tokens,
+    ollamaOutput: ollama.max_output_tokens,
+    overridden: { base_url: overridden.base_url, preset: overridden.preset },
+  };
+}
+`));
+  assert.equal(result.cloud.credential_action, 'cloud-ladder', 'a cloud row must reuse the doSave credential ladder (cloudCredentialAction)');
+  assert.equal(result.cloud.api_key, 'sk-typed', 'a cloud row carries the trimmed typed key');
+  assert.equal(result.cloud.alias, null, 'picker-added records carry the same null alias as a form save');
+  assert.equal(result.cloud.auth_mode, null, 'auth_mode stays null without the keyless declaration');
+  assert.equal(result.keyless.api_key, '', 'the typed key must be dropped under the ACTIVE keyless declaration (noAuthActive caliber, not the raw noAuth flag)');
+  assert.equal(result.keyless.auth_mode, 'none', 'the keyless declaration must persist through auth_mode');
+  assert.equal(result.residualNoAuth.api_key, 'sk-typed', 'a residual noAuth flag that is NOT active (coding plan) must not drop the typed key — the caliber is noAuthActive, never the raw flag');
+  assert.equal(result.residualNoAuth.auth_mode, null, 'a residual noAuth flag on a coding plan must not persist an auth_mode declaration');
+  assert.equal(result.localWithKey.credential_action, 'replace', 'the local lane with a typed key replaces the stored credential');
+  assert.equal(result.localWithKey.api_key, 'sk-typed', 'the local lane with a typed key sends it trimmed');
+  assert.equal(result.localWithKey.auth_mode, null, 'the keyless declaration never applies to the local lane');
+  assert.equal(result.localNoKey.credential_action, 'keep_existing', 'the local lane without a key keeps the stored credential');
+  assert.equal(result.localNoKey.api_key, '', 'the local lane without a key sends no key');
+  assert.equal(result.ollamaContext, null, 'an ollama row must persist a NULL context declaration (a runtime-effective value must not min-clamp later probes)');
+  assert.equal(result.lmStudioContext, null, 'an lm_studio row must persist a NULL context declaration');
+  assert.equal(result.plainContext, 4096, 'a non-runtime-probed lane persists the probed context');
+  assert.equal(result.ollamaOutput, 512, 'the output declaration is not gated');
+  assert.equal(result.overridden.base_url, 'http://127.0.0.1:8000/v1', 'the confirmed snapshot URL must win over the live form URL');
+  assert.equal(result.overridden.preset, 'local_vllm', 'the confirmed snapshot preset must win over the live form preset');
+});
+
+test('bookSaveOutcome + markSaveCommitted: the verdict gate, the absence tombstone, the floor and the request seq', () => {
+  const bookSrc = extractShipped('const bookSaveOutcome = (keys, outcome) => {', '\n      };');
+  const markSrc = extractShipped('const markSaveCommitted = (key, opts) => {', '\n      };');
+  const result = hostJson(runWithPickerLogic(`
+${REGISTRY_SRC}
+const envTarget = {
+  savedModelKeys, keysHit,
+  inFlightModelCreates: makeRegistry(),
+  bridge: { models: { readModelsReadGeneration: () => 42 } },
+  // Observed, not stubbed: markSaveCommitted bumps the just-saved version
+  // once per booked key so the disabled state re-renders — recording the
+  // calls keeps a deleted bump red (the removed smoke pin used to cover it).
+  justSavedBumps: [],
+  setJustSavedVersion: updater => { envTarget.justSavedBumps.push(updater); },
+  onSaveCommitted: null,
+};
+const __env = new Proxy(envTarget, ${ENV_PROXY});
+with (__env) {
+${markSrc}
+${bookSrc}
+  const record = { model: 'llama3', base_url: 'http://127.0.0.1:11434', preset: 'local_vllm' };
+  const keys = modelDuplicationKeys('llama3', 'http://127.0.0.1:11434', '', 'local_vllm');
+  const runCase = (outcome, pre) => {
+    const registry = makeRegistry();
+    const booked = [];
+    envTarget.inFlightModelCreates = registry;
+    envTarget.onSaveCommitted = (key, opts) => { booked.push({ key, opts }); markSaveCommitted(key, opts); };
+    // pre receives the FRESH registry so a case can seed prior state
+    // (tombstones, stale seqs) — otherwise the asserted invalidation or
+    // clear would pass vacuously against an always-empty book.
+    if (pre) pre(registry);
+    envTarget.justSavedBumps.length = 0;
+    booked.length = 0;
+    bookSaveOutcome(keys, outcome);
+    return {
+      booked: booked.map(entry => entry.key).sort(),
+      floors: booked.map(entry => entry.opts.absentRetirable),
+      seqs: booked.map(entry => entry.opts.requestSeq),
+      companions: booked.filter(entry => entry.opts.exactKey != null).map(entry => entry.opts.exactKey),
+      justSavedBumps: envTarget.justSavedBumps.length,
+      committed: [...registry.committed].sort(),
+      committedExact: [...registry.committedExact].sort(),
+      exactByKey: [...registry.exactByKey.entries()].sort(),
+      absentRetirable: [...registry.absentRetirable].sort(),
+      requestSeqByKey: [...registry.requestSeqByKey.entries()].sort(),
+      requestGenByKey: [...registry.requestGenByKey.entries()].sort(),
+      tombstone: [...registry.acceptedAbsence].sort(),
+    };
+  };
+  const raw = {
+    keyCount: keys.size,
+    keys: [...keys].sort(),
+    absentOk: runCase({ refresh: 'ok', models: [], requestedSeq: 9 }),
+    // A later sibling chain whose own verdict is 'failed' must still be refused
+    // while the earlier accepted read proved the deletion.
+    failedAfterAbsent: runCase({ refresh: 'failed', requestedSeq: 10 }, () => bookSaveOutcome(keys, { refresh: 'ok', models: [] })),
+    // The tombstones are SEEDED, not assumed: the presentation arm must
+    // actively invalidate prior deletion evidence, so a deleted invalidation
+    // loop fails the tombstone assertion below instead of passing against a
+    // registry that never held any (round-39 review).
+    presentOk: runCase({ refresh: 'ok', models: [record], requestedSeq: 11 }, (registry) => {
+      for (const key of keys) registry.acceptedAbsence.add(key);
+    }),
+    superseded: runCase({ refresh: 'superseded', requestedSeq: 12 }),
+    deferred: runCase({ refresh: 'deferred' }),
+    // A STALE seq is seeded so the no-seq booking must actively CLEAR it —
+    // asserting an empty seq map on a fresh registry passes even with the
+    // delete arm removed (round-39 review).
+    legacy: runCase(null, (registry) => { registry.requestSeqByKey.set([...keys][0], 99); }),
+  };
+  this.result = raw;
+}
+`));
+  assert.equal(result.keyCount, 3, 'the fixture must exercise all three identity channels');
+  assert.deepEqual(result.absentOk.booked, [], 'an accepted tail list that LACKS the identity proves deletion — nothing may be booked');
+  assert.deepEqual(result.absentOk.tombstone, result.keys, 'the accepted absence must be recorded for EVERY identity key');
+  assert.equal(result.absentOk.justSavedBumps, 0, 'a refused booking bumps nothing (no re-render was needed)');
+  assert.deepEqual(result.failedAfterAbsent.booked, [], 'a later sibling chain must be refused while the deletion evidence stands');
+  assert.deepEqual(result.failedAfterAbsent.absentRetirable, [], 'a refused booking must not grant the absence floor either');
+  assert.deepEqual(result.presentOk.booked, result.keys, 'an accepted list presenting the identity invalidates the evidence and books every key');
+  // Non-vacuous since round-39: the registry was SEEDED with tombstones for
+  // all three keys, so this assertion fails if the invalidation loop is
+  // deleted (it previously passed against a registry that never held any).
+  assert.deepEqual(result.presentOk.tombstone, [], 'the presented identity clears its own (pre-seeded) tombstone');
+  assert.deepEqual(result.presentOk.committed, result.keys, 'the live module book must carry every identity key');
+  assert.deepEqual(result.presentOk.absentRetirable, result.keys, 'an ok verdict grants the absence floor to every booked key');
+  assert.deepEqual(result.presentOk.requestSeqByKey.map(entry => entry[1]), [11, 11, 11], 'the ok verdict forwards its own requestedSeq into the booking');
+  assert.deepEqual(result.presentOk.requestGenByKey.map(entry => entry[1]), [42, 42, 42], 'every booking records its ack-time read START boundary');
+  assert.equal(result.presentOk.companions.length, 1, 'the exact companion still travels with the primary booking only');
+  assert.equal(result.presentOk.justSavedBumps, 3, 'every booked key bumps the just-saved version exactly once (a deleted bump call leaves the disabled state stale)');
+  assert.deepEqual(result.presentOk.committedExact, [result.presentOk.companions[0]], 'the traveling companion joins the committed-exact book');
+  assert.equal(result.presentOk.exactByKey.length, 1, 'exactByKey carries exactly the primary → companion mapping');
+  assert.deepEqual(result.superseded.booked, result.keys, 'a superseded verdict still books');
+  assert.deepEqual(result.superseded.floors, [false, false, false], 'a superseded verdict must stay present-only (no absence floor)');
+  assert.deepEqual(result.superseded.seqs, [12, 12, 12], 'the superseded verdict carries its accepted request seq');
+  assert.deepEqual(result.deferred.booked, result.keys, 'a deferred batch row still books');
+  assert.deepEqual(result.deferred.floors, [false, false, false], 'a deferred batch row must book present-only');
+  assert.deepEqual(result.deferred.seqs, [null, null, null], 'a deferred verdict books no request seq');
+  assert.deepEqual(result.legacy.booked, result.keys, 'a verdict-less legacy bridge still books');
+  assert.deepEqual(result.legacy.floors, [false, false, false], 'a verdict-less legacy bridge books present-only');
+  // Non-vacuous since round-39: a stale seq (99) was seeded on the primary
+  // key, so this fails if the no-seq delete arm is removed.
+  assert.deepEqual(result.legacy.requestSeqByKey, [], 'a booking without a seq must CLEAR any previous seq for that key');
+  // The present-only registry sets, asserted directly: the floors arrays
+  // above only observe the CALLBACK opts — deleting the set write in
+  // markSaveCommitted left those green while the registry itself degraded.
+  assert.deepEqual(result.superseded.absentRetirable, [], 'the superseded registry set stays present-only');
+  assert.deepEqual(result.deferred.absentRetirable, [], 'the deferred registry set stays present-only');
+  assert.deepEqual(result.legacy.absentRetirable, [], 'the legacy registry set stays present-only');
+  assert.equal(result.superseded.committedExact.length, 1, 'the superseded arm records the exact companion');
+  assert.equal(result.deferred.committedExact.length, 1, 'the deferred arm records the exact companion');
+  assert.deepEqual(result.legacy.exactByKey, result.superseded.exactByKey, 'every booking arm maps the primary to the same companion');
+});
+
+test('handleLocalModelAdd: the sync latch and the sibling save mutex block the dispatch; the finally clears the latch', async () => {
+  const src = extractShipped('async function handleLocalModelAdd(row) {', '\n      }');
+  const result = hostJson(await runWithPickerLogic(`
+${REFUSAL_LOGIC_SRC}
+${REGISTRY_SRC}
+// The shipped catch floors through SettingsView's normalizeSaveError helper
+// (round-11); the harness mirrors its exact shape so the extracted handler
+// runs the real degradation, with a stub copy key.
+const normalizeSaveError = (error, fallback = '') => {
+  const raw = typeof error === 'string'
+    ? error
+    : (error && typeof error.message === 'string' ? error.message : '');
+  return raw.trim() || fallback;
+};
+const envTarget = {
+  localAddInFlightRef: { current: false },
+  savingModel: false, pickInFlightRef: { current: false }, addingAllModels: false, addAllModelsConfirm: null,
+  modelDuplicationKeys, inFlightHits: null, keysHit,
+  inFlightModelCreates: makeRegistry(),
+  registerInFlightKeys: null, releaseInFlightKeys: null,
+  setLocalAddBusyKey: null, setLocalAddError: () => {},
+  settingsCopy: { saveModelUnknownError: 'save-unknown' },
+  onSave: null, buildLocalModelPayload: row => ({ id: 'new-id', model: row.model, base_url: row.base_url, preset: row.preset }),
+  bookSaveOutcome: () => {}, onInFlightRelease: () => {},
+};
+const __env = new Proxy(envTarget, ${ENV_PROXY});
+this.result = (async () => {
+with (__env) {
+${src}
+  const row = { key: 'r1', model: 'demo', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' };
+  const rowKeys = [...modelDuplicationKeys(row.model, row.base_url, undefined, row.preset)];
+  const runCase = async (seed, fail) => {
+    const registry = makeRegistry();
+    envTarget.inFlightModelCreates = registry;
+    envTarget.inFlightHits = candidate => keysHit(candidate, registry);
+    envTarget.registerInFlightKeys = booked => { for (const k of booked) registry.add(k); };
+    envTarget.releaseInFlightKeys = booked => { for (const k of booked) registry.delete(k); };
+    envTarget.localAddInFlightRef = { current: false };
+    envTarget.savingModel = false; envTarget.pickInFlightRef = { current: false };
+    envTarget.addingAllModels = false; envTarget.addAllModelsConfirm = null;
+    let saves = 0;
+    let latchDuringSave = null;
+    const busyKeys = [];
+    envTarget.setLocalAddBusyKey = value => busyKeys.push(value);
+    envTarget.onSave = async () => {
+      saves += 1;
+      latchDuringSave = envTarget.localAddInFlightRef.current;
+      if (fail) throw new Error('save failed');
+      return { refresh: 'deferred' };
+    };
+    seed();
+    await handleLocalModelAdd(row);
+    return { saves, latchDuringSave, busyKeys, latch: envTarget.localAddInFlightRef.current, registrySize: registry.size };
+  };
+  const raw = {
+    clear: await runCase(() => {}),
+    latch: await runCase(() => { envTarget.localAddInFlightRef.current = true; }),
+    saving: await runCase(() => { envTarget.savingModel = true; }),
+    pick: await runCase(() => { envTarget.pickInFlightRef.current = true; }),
+    batch: await runCase(() => { envTarget.addingAllModels = true; }),
+    confirm: await runCase(() => { envTarget.addAllModelsConfirm = { addable: [] }; }),
+    inFlight: await runCase(() => { envTarget.registerInFlightKeys(rowKeys); }),
+    failure: await runCase(() => {}, true),
+  };
+  return raw;
+}
+})();
+`));
+  assert.equal(result.clear.saves, 1, 'positive control: an unblocked row add dispatches exactly one save');
+  assert.equal(result.latch.saves, 0, 'the sync in-flight ref must block the dispatch (a busy-key state check alone loses the double-click race)');
+  assert.equal(result.saving.saves, 0, 'a pending form save must block the row add');
+  assert.equal(result.pick.saves, 0, 'a pending endpoint row add must block the row add');
+  assert.equal(result.batch.saves, 0, 'a running add-all batch must block the row add');
+  assert.equal(result.confirm.saves, 0, 'a pending batch confirmation must block the row add');
+  assert.equal(result.inFlight.saves, 0, 'an identity already in flight must block the row add');
+  assert.equal(result.clear.latchDuringSave, true, 'the sync latch must engage BEFORE the await (a state-only check loses the double-click race)');
+  assert.deepEqual(result.clear.busyKeys, ['r1', null], 'the busy key must be raised for the row and cleared on settle');
+  assert.equal(result.clear.latch, false, 'the latch must clear on settle');
+  // Observed since round-39 (the field was computed but never asserted):
+  // the finally must release the booked keys on BOTH settle paths, or the
+  // registry grows by the row's identity on every add and the in-flight
+  // guard blocks every later add of the same row.
+  assert.equal(result.clear.registrySize, 0, 'the finally must release the booked keys on settle');
+  assert.equal(result.failure.saves, 1, 'the failure path still dispatched once');
+  assert.equal(result.failure.latch, false, 'the latch must clear on the FAILURE path too — a stuck latch blocks every later row add');
+  assert.deepEqual(result.failure.busyKeys, ['r1', null], 'the busy key must clear on the FAILURE path too (a success-only clear strands every later row add)');
+  assert.equal(result.failure.registrySize, 0, 'the finally must release the booked keys on the FAILURE path too');
+});
+
+test('handleEndpointModelPick: the re-entry guard, the registry belts and the finally cleanup', async () => {
+  const src = extractShipped('async function handleEndpointModelPick(row) {', '\n      }');
+  const result = hostJson(await runWithPickerLogic(`
+${REGISTRY_SRC}
+const envTarget = {
+  pickInFlightRef: { current: false },
+  savingModel: false, addingAllModels: false, addAllModelsConfirm: null,
+  modelDuplicationKeys, draftEffectiveRoute, keysHit,
+  baseUrl: 'http://127.0.0.1:8000/v1', endpointMode: '', preset: 'local_vllm', vendor: '',
+  inFlightHits: null, inFlightModelCreates: makeRegistry(),
+  registerInFlightKeys: null, releaseInFlightKeys: null,
+  setPickSavingModel: null,
+  onSave: null,
+  buildEndpointModelPayload: row => ({ id: 'new-id', model: row.id }),
+  bookSaveOutcome: () => {},
+  setEndpointAddResult: () => {},
+  settingsCopy: { addedCount: n => 'added ' + n, imageCapabilitySaveFailed: body => 'failed ' + body },
+  saveFailureBody: (copy, e) => String(e && e.message ? e.message : e),
+  onInFlightRelease: () => {},
+};
+const __env = new Proxy(envTarget, ${ENV_PROXY});
+this.result = (async () => {
+with (__env) {
+${src}
+  const row = { id: 'demo', title: 'Demo' };
+  const keys = modelDuplicationKeys(row.id, envTarget.baseUrl, draftEffectiveRoute('', 'local_vllm', row.id, envTarget.baseUrl, ''), 'local_vllm');
+  const primary = [...keys][0];
+  const runCase = async (seed, fail) => {
+    const registry = makeRegistry();
+    envTarget.inFlightModelCreates = registry;
+    envTarget.inFlightHits = candidate => keysHit(candidate, registry);
+    envTarget.registerInFlightKeys = booked => { for (const k of booked) registry.add(k); };
+    envTarget.releaseInFlightKeys = booked => { for (const k of booked) registry.delete(k); };
+    envTarget.pickInFlightRef = { current: false };
+    envTarget.savingModel = false; envTarget.addingAllModels = false; envTarget.addAllModelsConfirm = null;
+    let saves = 0;
+    let registeredDuringSave = -1;
+    let latchDuringSave = null;
+    const busyFlags = [];
+    envTarget.setPickSavingModel = value => busyFlags.push(value);
+    envTarget.onSave = async () => {
+      saves += 1;
+      registeredDuringSave = registry.size;
+      latchDuringSave = envTarget.pickInFlightRef.current;
+      if (fail) throw new Error('pick failed');
+      return { refresh: 'deferred' };
+    };
+    seed(registry);
+    await handleEndpointModelPick(row);
+    return { saves, registeredDuringSave, latchDuringSave, busyFlags, latch: envTarget.pickInFlightRef.current, registrySize: registry.size };
+  };
+  const raw = {
+    clear: await runCase(() => {}),
+    latch: await runCase(() => { envTarget.pickInFlightRef.current = true; }),
+    saving: await runCase(() => { envTarget.savingModel = true; }),
+    batch: await runCase(() => { envTarget.addingAllModels = true; }),
+    confirm: await runCase(() => { envTarget.addAllModelsConfirm = { addable: [] }; }),
+    committed: await runCase(r => { r.committed.add(primary); }),
+    committedExact: await runCase(r => { r.committedExact.add(primary); }),
+    listedGenuine: await runCase(r => { r.listedGenuine.add(primary); }),
+    inFlight: await runCase(r => { r.add(primary); }),
+    failure: await runCase(() => {}, true),
+  };
+  return raw;
+}
+})();
+`));
+  assert.equal(result.clear.saves, 1, 'positive control: an unblocked pick dispatches exactly one save');
+  assert.ok(result.clear.registeredDuringSave > 0, 'the pick must register its identity in flight BEFORE the await');
+  assert.equal(result.clear.registrySize, 0, 'the pick must release its in-flight keys on settle');
+  assert.equal(result.latch.saves, 0, 'the sync ref must block a same-tick second click');
+  assert.equal(result.saving.saves, 0, 'a pending form save must block the pick');
+  assert.equal(result.batch.saves, 0, 'a running batch must block the pick');
+  assert.equal(result.confirm.saves, 0, 'a pending batch confirmation must block the pick (the snapshot predates this save)');
+  assert.equal(result.committed.saves, 0, 'a surviving committed booking must block the pick');
+  assert.equal(result.committedExact.saves, 0, 'a committed exact-channel companion must block the pick');
+  assert.equal(result.listedGenuine.saves, 0, 'a confirmed genuine identity in the mirror must block the pick');
+  assert.equal(result.inFlight.saves, 0, 'an identity already in flight from another entry must block the pick');
+  assert.equal(result.clear.latchDuringSave, true, 'the sync in-flight ref must be raised BEFORE the await (same-tick double click)');
+  assert.deepEqual(result.clear.busyFlags, [true, false], 'the busy state must be raised before the await and cleared on settle');
+  assert.equal(result.clear.latch, false, 'the in-flight ref must clear on settle');
+  assert.equal(result.failure.latch, false, 'the in-flight ref must clear on the failure path too (a retry must stay possible)');
+  assert.deepEqual(result.failure.busyFlags, [true, false], 'the busy state must clear on the failure path too');
+  assert.equal(result.failure.registrySize, 0, 'the registry must release the keys on the failure path too');
+});
+
+test('applyProbedFacts: fills only EMPTY fields, read from the latest-values ref at resolve time', () => {
+  const src = extractShipped('function applyProbedFacts(result) {', '\n      }');
+  const result = hostJson(runWithPickerLogic(`
+const calls = [];
+const envTarget = {
+  latestFieldsRef: { current: { contextWindow: '', maxOutput: '' } },
+  setContextWindow: value => calls.push('context=' + value),
+  setMaxOutput: value => calls.push('output=' + value),
+  setFilledFromEndpoint: value => calls.push('filled=' + value),
+};
+const __env = new Proxy(envTarget, ${ENV_PROXY});
+with (__env) {
+${src}
+  const runCase = (fields, probe) => {
+    calls.length = 0;
+    envTarget.latestFieldsRef = { current: fields };
+    applyProbedFacts(probe);
+    return calls.join(',');
+  };
+  const raw = {
+    bothEmpty: runCase({ contextWindow: '', maxOutput: '' }, { ok: true, context_window_tokens: 4096, max_output_tokens: 512 }),
+    contextTaken: runCase({ contextWindow: '128000', maxOutput: '' }, { ok: true, context_window_tokens: 4096, max_output_tokens: 512 }),
+    bothTaken: runCase({ contextWindow: '128000', maxOutput: '256' }, { ok: true, context_window_tokens: 4096, max_output_tokens: 512 }),
+    notOk: runCase({ contextWindow: '', maxOutput: '' }, { ok: false, context_window_tokens: 4096 }),
+    legacyBackend: runCase({ contextWindow: '', maxOutput: '' }, { ok: true }),
+    zeroProbe: runCase({ contextWindow: '', maxOutput: '' }, { ok: true, context_window_tokens: 0, max_output_tokens: -1 }),
+    // Non-finite probes must be refused too: the '> 0' leg alone passes
+    // Infinity, and writing "Infinity" into the numeric fields is the exact
+    // degradation the Number.isFinite guard exists to prevent (round-39
+    // review — the guard lost its source pin in the behavioural rewrite).
+    infiniteProbe: runCase({ contextWindow: '', maxOutput: '' }, { ok: true, context_window_tokens: Infinity, max_output_tokens: Infinity }),
+  };
+  this.result = raw;
+}
+`));
+  assert.equal(result.bothEmpty, 'context=4096,output=512,filled=true', 'empty fields take the probed facts and raise the filled hint');
+  assert.equal(result.contextTaken, 'output=512,filled=true', 'a non-empty context field must NEVER be overwritten');
+  assert.equal(result.bothTaken, '', 'nothing is written when both fields already carry a value');
+  assert.equal(result.notOk, '', 'a failed probe writes nothing');
+  assert.equal(result.legacyBackend, '', 'an older backend without the fact fields writes nothing');
+  assert.equal(result.zeroProbe, '', 'a non-positive probe writes nothing');
+  assert.equal(result.infiniteProbe, '', 'a non-finite probe writes nothing — Infinity passes `> 0` but must fail the Number.isFinite guard');
+});
+
+test('probe-state invalidation: base URL / model id / catalog / manual-local switches drop the stale probe state', () => {
+  const baseUrlSrc = extractShipped('function handleBaseUrlChange(value) {', '\n      }');
+  const modelIdSrc = extractShipped('function handleModelIdChange(value) {', '\n      }');
+  const manualSrc = extractShipped('function startManualLocalModel() {', '\n      }');
+  const catalogSrc = extractShipped('function applyCatalogItem(group, item) {', '\n      }');
+  const result = hostJson(runWithPickerLogic(`
+const calls = [];
+const rec = name => (...args) => { calls.push(name + '=' + JSON.stringify(args[0] === undefined ? null : args[0])); };
+const envTarget = {
+  setBaseUrl: rec('setBaseUrl'), setBaseUrlPortError: rec('setBaseUrlPortError'),
+  setModel: rec('setModel'), setName: rec('setName'), setPreset: rec('setPreset'),
+  setContextWindow: rec('setContextWindow'), setMaxOutput: rec('setMaxOutput'),
+  setApiKey: rec('setApiKey'), setKeyAction: rec('setKeyAction'),
+  setLocalKeyEnabled: rec('setLocalKeyEnabled'), setNoAuth: rec('setNoAuth'),
+  setCustomModel: rec('setCustomModel'), setPickerOpen: rec('setPickerOpen'),
+  setProviderModelPickerOpen: rec('setProviderModelPickerOpen'),
+  setProviderKey: rec('setProviderKey'), setProviderKind: rec('setProviderKind'),
+  setVendor: rec('setVendor'), setEndpointMode: rec('setEndpointMode'),
+  setReasoningEffort: rec('setReasoningEffort'),
+  setEndpointListing: rec('setEndpointListing'), setEndpointPickerOpen: rec('setEndpointPickerOpen'),
+  setAddAllModelsConfirm: rec('setAddAllModelsConfirm'), setEndpointAddResult: rec('setEndpointAddResult'),
+  setFetchModelsMessage: rec('setFetchModelsMessage'), setFilledFromEndpoint: rec('setFilledFromEndpoint'),
+  setImageCapability: rec('setImageCapability'),
+  renormalizeReasoningEffort: rec('renormalizeReasoningEffort'),
+  imageCapabilityForCatalogModel: () => 'auto',
+  reasoningEffortForModelSwitch: () => 'low',
+  imageCapabilityTouched: true, nameTouched: true,
+  preset: 'openai_compatible', model: 'demo', vendor: '', baseUrl: 'https://old/v1',
+  initial: { __new: true },
+  settingsCopy: { localModelName: () => 'local' },
+  t: {}, localVllmSupported: true,
+  MODEL_PRESET_DEFS: { local_vllm: { baseUrl: 'http://127.0.0.1:8000/v1', model: '' }, deepseek: { baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' } },
+  normalizedProviderBaseUrl: () => 'https://catalog/v1',
+  PROVIDER_KIND_CUSTOM: 'custom', PROVIDER_KIND_OFFICIAL_API: 'official',
+  presetProviderLabel: () => 'label',
+};
+const __env = new Proxy(envTarget, ${ENV_PROXY});
+with (__env) {
+${baseUrlSrc}
+${modelIdSrc}
+${manualSrc}
+${catalogSrc}
+  const run = fn => { calls.length = 0; fn(); return [...calls]; };
+  this.result = {
+    baseUrl: run(() => handleBaseUrlChange('https://new/v1')),
+    modelId: run(() => handleModelIdChange('other')),
+    manual: run(() => startManualLocalModel()),
+    catalog: run(() => applyCatalogItem({ preset: 'openai_compatible', key: 'k', providerKind: 'custom', vendor: '' }, { model: 'm', title: 'T' })),
+  };
+}
+`));
+  const has = (list, entry) => list.includes(entry);
+  assert.ok(has(result.baseUrl, 'setEndpointListing=null'), 'a base URL change must drop the probed listing');
+  assert.ok(has(result.baseUrl, 'setEndpointPickerOpen=false'), 'a base URL change must close the picker');
+  assert.ok(has(result.baseUrl, 'setAddAllModelsConfirm=null'), 'a base URL change must discard the pending batch');
+  assert.ok(has(result.baseUrl, 'setEndpointAddResult=null'), 'a base URL change must drop the add notice');
+  assert.ok(has(result.baseUrl, 'setFetchModelsMessage=null'), 'a base URL change must clear the stale fetch-failure message');
+  assert.ok(has(result.modelId, 'setFilledFromEndpoint=false'), 'a manual model-ID edit must clear the filled-from-endpoint hint');
+  assert.ok(has(result.manual, 'setEndpointListing=null'), 'the manual-local switch must drop the probed listing');
+  assert.ok(has(result.manual, 'setEndpointPickerOpen=false'), 'the manual-local switch must close the picker');
+  assert.ok(has(result.manual, 'setAddAllModelsConfirm=null'), 'the manual-local switch must discard the pending batch');
+  assert.ok(has(result.manual, 'setEndpointAddResult=null'), 'the manual-local switch must drop the add notice');
+  assert.ok(has(result.manual, 'setFetchModelsMessage=null'), 'the manual-local switch must clear the stale fetch-failure message');
+  assert.ok(has(result.catalog, 'setEndpointListing=null'), 'a catalog switch must drop the probed listing');
+  assert.ok(has(result.catalog, 'setEndpointPickerOpen=false'), 'a catalog switch must close the picker');
+  assert.ok(has(result.catalog, 'setAddAllModelsConfirm=null'), 'a catalog switch must discard the pending batch');
+  assert.ok(has(result.catalog, 'setEndpointAddResult=null'), 'a catalog switch must drop the add notice');
+  assert.ok(has(result.catalog, 'setFetchModelsMessage=null'), 'a catalog switch must clear the stale fetch-failure message');
+});
+
+test('identity fold: the URL key, the official-OpenAI Responses arm and the DeepSeek override', () => {
+  const result = hostJson(runWithPickerLogic(`
+const key = (url, preset) => modelDuplicationKey('demo', url, '', preset || 'custom');
+this.result = {
+  tripleSuffix: key('https://a.com/v1/chat/completions/chat/completions/chat/completions') === key('https://a.com/v1'),
+  doubleSlash: key('https://a.com/v1//chat/completions') === key('https://a.com/v1'),
+  suffixCase: key('https://a.com/v1/Chat/Completions') === key('https://a.com/v1'),
+  minimax: key('https://api.minimax.chat/v1') === key('https://api.minimaxi.com/v1'),
+  minimaxNotOrigin: key('https://api.minimax.chatty/v1') !== key('https://api.minimaxi.com/v1'),
+  pathCase: key('https://GW.test/v1/TenantA') === key('https://gw.test/v1/TenantA'),
+  pathCaseKept: key('https://gw.test/v1/TenantA') !== key('https://gw.test/v1/tenanta'),
+  defaultPort: key('https://a.com:443/v1') === key('https://a.com/v1'),
+  userinfoCaseKept: key('https://User@GW.test/v1') !== key('https://user@gw.test/v1'),
+  userinfoHostFolded: key('https://User@GW.TEST/v1') === key('https://User@gw.test/v1'),
+  openaiOfficial: effectiveRouteKey('', 'openai', 'gpt-6.1-sol', 'https://api.openai.com/v1'),
+  openaiNonGpt: effectiveRouteKey('', 'openai', 'llama-3', 'https://api.openai.com/v1'),
+  openaiAggregator: effectiveRouteKey('', 'openai', 'gpt-6.1-sol', 'https://gw.test/v1'),
+  explicitWins: effectiveRouteKey('chat', 'openai', 'gpt-6.1-sol', 'https://api.openai.com/v1'),
+  deepseekOverride: savedModelEffectiveRoute({ base_url: 'https://api.deepseek.com/v1', vendor: 'claude', preset: 'openai_responses', endpoint_mode: 'openai_responses', model: 'gpt-6.1-sol' }),
+  deepseekPlain: savedModelEffectiveRoute({ base_url: 'https://api.deepseek.com/beta', preset: 'deepseek' }),
+  vendorStampedOpenai: savedModelEffectiveRoute({ base_url: 'https://api.openai.com/v1', vendor: 'openai', preset: 'openai_compatible', model: 'gpt-6.1-sol' }),
+  draftMatchesRecord: draftEffectiveRoute('', 'openai', 'gpt-6.1-sol', 'https://api.openai.com/v1', '') === savedModelEffectiveRoute({ base_url: 'https://api.openai.com/v1', preset: 'openai', model: 'gpt-6.1-sol' }),
+};
+`));
+  assert.equal(result.tripleSuffix, true, 'the /chat/completions suffix fold must be IDEMPOTENT (triple-suffix witness)');
+  assert.equal(result.doubleSlash, true, 'the exposed separator must be re-trimmed before the next suffix check');
+  assert.equal(result.suffixCase, true, 'the suffix match folds case on the suffix only');
+  assert.equal(result.minimax, true, 'the legacy MiniMax origin must fold onto its migrated replacement');
+  assert.equal(result.minimaxNotOrigin, true, 'a host that merely starts with the legacy origin must NOT fold');
+  assert.equal(result.pathCase, true, 'scheme+host fold case');
+  assert.equal(result.pathCaseKept, true, 'the path keeps its case (a tenant segment must not fold)');
+  assert.equal(result.defaultPort, true, 'an explicit default port is the same transport endpoint');
+  assert.equal(result.userinfoCaseKept, true, 'userinfo keeps its case (a credential segment must not fold)');
+  assert.equal(result.userinfoHostFolded, true, 'the host after the userinfo still folds case');
+  assert.equal(result.openaiOfficial, 'openai_responses', 'the official OpenAI catalog entry rides the Responses wire for catalog GPT ids');
+  assert.equal(result.openaiNonGpt, '', 'a non-GPT id on the official host stays Chat');
+  assert.equal(result.openaiAggregator, '', 'an aggregator host stays Chat');
+  assert.equal(result.explicitWins, '', 'a recognized explicit endpoint_mode wins over the derived arm');
+  assert.equal(result.deepseekOverride, '', 'the official DeepSeek override must run BEFORE the explicit endpoint_mode arm');
+  assert.equal(result.deepseekPlain, '', 'every DeepSeek record shape converges on the Chat key');
+  assert.equal(result.vendorStampedOpenai, 'openai_responses', 'the record fold carries the vendor-first openai leg');
+  assert.equal(result.draftMatchesRecord, true, 'the draft fold and the record fold must agree for the same configuration');
+});
+

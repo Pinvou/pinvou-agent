@@ -1177,6 +1177,19 @@ Object.assign(dictJa.uiSettingsDetail, {
   imageCapabilityTestReply:summary=>`モデルの回答：${summary}`,
   imageCapabilityTestEnableHint:'上の画像入力を「画像対応」に設定できます',
   imageCapabilitySaveFailed:error=>`保存に失敗しました：${error}`,
+  // 保存を拒否した理由を機械可読に分類したキー（[refusal:<code>] トークン、
+  // src-tauri/src/app/commands/settings.rs 参照）。キー名は契約であり、
+  // 変更時は Rust 側の SettingsRefusal::as_str も同時に変更すること。
+  modelSaveRefusals:{
+    settings_read_degraded:'設定ファイルを読み取れないか解析できないため、この保存は拒否され、設定は変更されていません。settings.json を修復または削除してから再試行してください。',
+    settings_read_quarantined:'設定ファイルを解析できず、別の場所に退避しました（元の内容は元の場所の横にそのまま保持されています）。この保存は拒否されました。隔離後、新しいモデルは既定値から再構築された新しい設定ファイルに通常どおり保存されます（元の値は退避したコピーにのみ残ります）。ただし、既存モデルへの編集の再試行は再度拒否されます。再構築後のファイルにはそのレコードがもう存在しないため、変更を新しいモデルとして保存してください。',
+    duplicate_identity:'同じモデル ID とサービスアドレスのモデルが既に存在します。そのレコードを編集するか、別のモデル ID またはサービスアドレスを選択してください。',
+    credential_read_failed:'システムキーチェーンから以前の認証情報を読み取れないため、保存を拒否しました。保存済みの設定は変更されていません。',
+    keyring_unreachable:'システムキーチェーンを利用できないため、認証情報を確認または書き込めませんでした。保存を拒否し、保存済みの設定は変更されていません。',
+    record_removed_during_edit:'編集中のモデルが削除されました。モデル一覧を開き直して、現在のレコードを編集してください。',
+    converted_stock_identity_occupied:'正規化後、デフォルトモデルの識別子は別のモデルに使用されています。別のエンドポイントまたはモデル名を選択してください。',
+    destination_identity_occupied:'正規化後の対象の識別子は別のモデルに使用されています。別のエンドポイントまたはモデル名を選択してください。',
+  },
   visionModelProbing:'画像テスト中…',
   visionModelProbeError:summary=>`このモデルは画像認識テストに合格せず、ビジョンモデルとして使用できません。モデル設定を確認して再試行してください${summary ? `：${summary}` : ''}`,
 });

@@ -2993,6 +2993,170 @@ fn keyless_add_to_an_occupied_identity_is_refused() {
     });
 }
 
+// ---- refusal token end to end (review follow-up) ----
+
+/// Round-6 review S2: every e2e token pin must reject a degraded post-token
+/// shape. `starts_with` alone passes on a doubled inner `save_model: ` prefix
+/// or a duplicated token after the first one (the historical doubling bug sat
+/// after the token), so each arm also asserts the single-wrap shape.
+fn assert_single_refusal_wrap(error: &str) {
+    assert!(
+        !error.contains("save_model: save_model"),
+        "exactly one save_model prefix may ride a command error: {error}"
+    );
+    assert_eq!(
+        error.matches("[refusal:").count(),
+        1,
+        "exactly one refusal token may ride a command error: {error}"
+    );
+}
+
+#[test]
+fn refused_save_carries_the_refusal_token_end_to_end() {
+    crate::platform::test_support::with_temp_home("save-add-refusal-token", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-a", true)]);
+        let model = model_deletion_test_model("m-fresh", false);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a keyless add onto an occupied identity must be refused");
+
+        // The classification -> token -> sanitize chain, exercised through the
+        // REAL save path: deleting the closure's refusal.set, the command
+        // layer's with_refusal_tag call, or the classification itself turns
+        // this prefix red — the Rust unit pin on with_refusal_tag alone
+        // cannot catch that. The frontend maps this exact spelling to the
+        // localized modelSaveRefusals copy.
+        assert!(
+            error.starts_with("save_model: [refusal:duplicate_identity] "),
+            "the refusal token must prefix the sanitized command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
+            error.contains("already exists"),
+            "the English body stays byte-identical after the token: {error}"
+        );
+    });
+}
+
+#[test]
+fn quarantined_read_refusal_carries_the_token_end_to_end() {
+    crate::platform::test_support::with_temp_home("save-quarantined-refusal-token", || {
+        let path = crate::platform::paths::settings_path();
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "{ definitely not json").unwrap();
+        let model = model_deletion_test_model("m-fresh", false);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a quarantined read must abort the save");
+
+        // The `.or(error.refusal)` join is the one line between the gate's
+        // TransactionError and the command token; dropping that half degrades
+        // every blocked save on an unparseable file to raw English and no
+        // other test sees it — only a real save_model_inner over a real
+        // corrupt file can pin it (review r2).
+        assert!(
+            error.starts_with("save_model: [refusal:settings_read_quarantined] "),
+            "the quarantined gate code must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
+            error.contains("a quarantine copy of the unparseable file is preserved"),
+            "the English body stays byte-identical after the token: {error}"
+        );
+    });
+}
+
+#[test]
+fn quarantined_retry_composes_add_success_and_edit_refusal() {
+    crate::platform::test_support::with_temp_home("save-quarantine-retry-compose", || {
+        // The COMPOSED contract the enum doc and the tri-lingual copy
+        // advertise (round-1014 review P1): corrupt file → the save is
+        // refused with settings_read_quarantined → the rebuilt defaults no
+        // longer hold the pre-quarantine record, so a NEW model saves
+        // normally on retry while retrying the edit is refused again with
+        // record_removed_during_edit. The halves are pinned separately
+        // elsewhere; nothing else executes them as one flow.
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-old", true)]);
+        let path = crate::platform::paths::settings_path();
+        std::fs::write(&path, "{ definitely not json").expect("corrupt the settings file");
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let first = super::settings::save_model_inner(
+            model_deletion_test_model("m-old", false),
+            Some(true),
+            &store,
+        )
+        .expect_err("the quarantined read must refuse the first save");
+        assert!(
+            first.starts_with("save_model: [refusal:settings_read_quarantined] "),
+            "the quarantined gate code must ride the first save's error: {first}"
+        );
+
+        // Retry as a NEW model: the quarantine rebuilt the table from
+        // defaults, so the fresh id saves normally into the rebuilt file.
+        let persisted = super::settings::save_model_inner(
+            model_deletion_test_model("m-new", false),
+            None,
+            &store,
+        )
+        .expect("the add-intent retry must save normally after the quarantine");
+        assert_eq!(persisted, "m-new");
+
+        // Retrying the EDIT of the pre-quarantine record is refused again:
+        // the rebuilt table no longer holds it — exactly what the copy
+        // promises.
+        let second = super::settings::save_model_inner(
+            model_deletion_test_model("m-old", false),
+            Some(true),
+            &store,
+        )
+        .expect_err("the edit-intent retry must be refused after the quarantine");
+        assert!(
+            second.starts_with("save_model: [refusal:record_removed_during_edit] "),
+            "the edit-intent retry must carry the removal code: {second}"
+        );
+        assert_single_refusal_wrap(&second);
+        assert!(
+            UserPrefs::load().model_by_id("m-new").is_some(),
+            "the retried add survives in the rebuilt file"
+        );
+    });
+}
+
+#[test]
+fn degraded_read_refusal_carries_the_token_end_to_end() {
+    crate::platform::test_support::with_temp_home("save-degraded-refusal-token", || {
+        let path = crate::platform::paths::settings_path();
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        // Valid JSON this build cannot decode: degraded WITHOUT quarantine,
+        // the same fixture contract the prefs-layer gate pins use.
+        std::fs::write(&path, r#"{"theme":"liquid-aurora"}"#).unwrap();
+        let model = model_deletion_test_model("m-fresh", false);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a degraded read must abort the save");
+
+        assert!(
+            error.starts_with("save_model: [refusal:settings_read_degraded] "),
+            "the degraded gate code must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
+            error.contains("settings read degraded"),
+            "the English body stays byte-identical after the token: {error}"
+        );
+        assert!(
+            path.exists(),
+            "the unquarantined arm must leave the file in place"
+        );
+    });
+}
+
 #[test]
 fn keyed_add_to_an_occupied_identity_conflicts_before_credentials() {
     crate::platform::test_support::with_temp_home("save-add-keyed-conflict", || {
@@ -3038,8 +3202,25 @@ fn edit_intent_on_a_vanished_id_is_rejected_even_when_the_identity_is_occupied()
             .expect_err("an edit of a removed id must be rejected");
 
         assert!(
+            error.starts_with("save_model: [refusal:record_removed_during_edit] "),
+            "the stale-edit classification must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
             error.contains("removed while this editor was open"),
             "the error must name the stale edit: {error}"
+        );
+        // Exact-string twin of the prefix pin above (round-5 review): the
+        // starts_with/contains pair passes on degraded shapes — a doubled
+        // inner prefix ("save_model: [refusal:x] save_model: …", the exact
+        // bug this stack's base once carried) and a doubled token both slip
+        // through it. This byte-exact assert is the detector for the
+        // single-wrap contract: exactly one `save_model: ` prefix, exactly
+        // one token, the redacted English sentence unchanged.
+        assert_eq!(
+            error,
+            "save_model: [refusal:record_removed_during_edit] the selected model was removed while this editor was open; reopen the model list and edit the current record",
+            "the stale-edit refusal must keep its exact single-wrap command shape: {error}"
         );
         let prefs = UserPrefs::load();
         assert_eq!(prefs.advanced.saved_models.len(), 1, "no second record");
@@ -3069,6 +3250,11 @@ fn edit_intent_on_a_vanished_unoccupied_id_is_rejected_too() {
         let error = super::settings::save_model_inner(model, Some(true), &store)
             .expect_err("an edit intent on an absent id must be rejected");
 
+        assert!(
+            error.starts_with("save_model: [refusal:record_removed_during_edit] "),
+            "the stale-edit classification must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
         assert!(
             error.contains("removed while this editor was open"),
             "the error must name the stale edit: {error}"
@@ -3230,6 +3416,11 @@ fn unreadable_previous_credential_refuses_the_replace() {
             .expect_err("an unreadable previous secret must refuse the replace");
 
         assert!(
+            error.starts_with("save_model: [refusal:credential_read_failed] "),
+            "the unreadable-capture classification must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
             error.contains("could not be read from the keyring"),
             "the error must name the unreadable capture: {error}"
         );
@@ -3267,6 +3458,11 @@ fn unreachable_previous_credential_refuses_the_replace() {
         let error = super::settings::save_model_inner(model, Some(true), &store)
             .expect_err("an ambiguous fallback miss must not count as verified absence");
 
+        assert!(
+            error.starts_with("save_model: [refusal:keyring_unreachable] "),
+            "the unreachable-keyring classification must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
         assert!(error.contains("OS keyring is unreachable"), "{error}");
         assert!(
             store.ops().iter().all(|op| !op.starts_with("set:")),
@@ -3276,6 +3472,167 @@ fn unreachable_previous_credential_refuses_the_replace() {
         assert!(
             UserPrefs::load().model_by_id("m-r").is_some(),
             "the saved configuration survives the refusal"
+        );
+    });
+}
+
+#[test]
+fn keep_existing_fresh_key_ignores_unreachable_capture() {
+    crate::platform::test_support::with_temp_home("save-keep-existing-unreachable", || {
+        // A fresh id has no previous credential to capture. KeepExisting
+        // therefore writes the first key without reading the keyring, even
+        // when that read would report an unreachable backend.
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.set_keyring_unreachable();
+        let mut model = model_deletion_test_model("m-keep", false);
+        model.api_key = "sk-new".to_string();
+        model.credential_action = Some(CredentialEditAction::KeepExisting);
+
+        let saved_id = super::settings::save_model_inner(model, None, &store)
+            .expect("a fresh keep-existing key must not require a capture read");
+        assert_eq!(saved_id, "m-keep");
+        assert!(
+            store.ops().iter().any(|op| op.starts_with("set:")),
+            "the first key must reach the keyring write: {:?}",
+            store.ops()
+        );
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("get")),
+            "the fresh-id arm must skip the capture read: {:?}",
+            store.ops()
+        );
+        assert!(UserPrefs::load().model_by_id("m-keep").is_some());
+    });
+}
+
+#[test]
+fn keep_existing_fresh_key_ignores_failed_capture() {
+    crate::platform::test_support::with_temp_home("save-keep-existing-read-error", || {
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.fail_get();
+        let mut model = model_deletion_test_model("m-keep", false);
+        model.api_key = "sk-new".to_string();
+        model.credential_action = Some(CredentialEditAction::KeepExisting);
+
+        let saved_id = super::settings::save_model_inner(model, None, &store)
+            .expect("a fresh keep-existing key must not require a capture read");
+        assert_eq!(saved_id, "m-keep");
+        assert!(
+            store.ops().iter().any(|op| op.starts_with("set:")),
+            "the first key must reach the keyring write: {:?}",
+            store.ops()
+        );
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("get")),
+            "the fresh-id arm must skip the capture read: {:?}",
+            store.ops()
+        );
+    });
+}
+
+#[test]
+fn keyring_write_failure_refuses_the_save_with_the_unreachable_code() {
+    crate::platform::test_support::with_temp_home("save-keyring-write-refusal", || {
+        // The keyring WRITE failing is the same fault family as an
+        // unreachable read: the save must carry the localized keyring copy
+        // instead of the generic fallback (round-1014 review).
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.fail_set();
+        let mut model = model_deletion_test_model("m-write", false);
+        model.api_key = "sk-new".to_string();
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a failing keyring write must refuse the save");
+
+        assert!(
+            error.starts_with("save_model: [refusal:keyring_unreachable] "),
+            "the write-failure classification must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        let prefs = UserPrefs::load();
+        assert!(
+            prefs.model_by_id("m-write").is_none(),
+            "the refused add must not persist the record"
+        );
+    });
+}
+
+#[test]
+fn converted_stock_identity_refusal_carries_the_token_end_to_end() {
+    crate::platform::test_support::with_temp_home("save-converted-stock-refusal-token", || {
+        // The synthesized stock row ("default", keyless) plus a surviving
+        // record that already owns the same identity: an add resolving onto
+        // the stock row CONVERTS it (the stock id is retained), and the
+        // retained id then exact-matches the surviving spelling — the
+        // save must refuse BEFORE any credential effect, with the
+        // classification riding the command error for the tri-lingual UI.
+        let stock_json = serde_json::json!({
+            "id": "default",
+            "name": "Model default",
+            "preset": "deepseek",
+            "model": "deepseek-v4-pro",
+            "base_url": "https://api.deepseek.com",
+            "first_run_synthesized": true
+        });
+        let stock: SavedModel =
+            serde_json::from_value(stock_json).expect("deserialize stock fixture");
+        seed_model_deletion_prefs(&[stock, model_deletion_test_model("m-twin", false)]);
+        let model = model_deletion_test_model("m-fresh", false);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(model, None, &store).expect_err(
+            "an add converting the stock row onto an occupied identity must be refused",
+        );
+
+        assert!(
+            error.starts_with("save_model: [refusal:converted_stock_identity_occupied] "),
+            "the converted-stock classification must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
+            error.contains("already exists at the converted stock identity"),
+            "the English body stays byte-identical after the token: {error}"
+        );
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "the refusal must precede any credential effect: {:?}",
+            store.ops()
+        );
+    });
+}
+
+#[test]
+fn destination_conflict_refusal_carries_the_token_end_to_end() {
+    crate::platform::test_support::with_temp_home("save-destination-refusal-token", || {
+        let mut m_a = model_deletion_test_model("m-a", false);
+        let mut m_b = model_deletion_test_model("m-b", false);
+        m_b.model = "other-model".to_string();
+        m_b.base_url = "https://other-gateway.test".to_string();
+        seed_model_deletion_prefs(&[m_a.clone(), m_b]);
+        // Editing m-a onto m-b's identity introduces a conflict the old
+        // identity did not have — refuse, and carry the classification on
+        // the command error (the frontend maps this exact spelling to the
+        // localized modelSaveRefusals copy).
+        m_a.model = "other-model".to_string();
+        m_a.base_url = "https://other-gateway.test".to_string();
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+
+        let error = super::settings::save_model_inner(m_a, Some(true), &store)
+            .expect_err("an edit introducing a destination conflict must be refused");
+
+        assert!(
+            error.starts_with("save_model: [refusal:destination_identity_occupied] "),
+            "the destination-conflict classification must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
+            error.contains("already exists at the target identity"),
+            "the English body stays byte-identical after the token: {error}"
+        );
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "the refusal must precede any credential effect: {:?}",
+            store.ops()
         );
     });
 }
