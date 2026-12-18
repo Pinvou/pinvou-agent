@@ -2490,24 +2490,28 @@ impl Pinvou3Bridge {
             // assigned in `build_engine_config_for_session_roots`.
             workspace_roots: _,
             // CodeWhale#209/#210 embed-host options: pinvou3 configures the
-            // host-owned pieces it actually needs below (approval receipt
-            // directory under PINVOU3_HOME and reserved product tool names);
-            // the remaining hooks keep their standalone defaults.
+            // host-owned pieces it actually needs below (the approval receipt
+            // directory shared with the parent session store and the reserved
+            // product tool rules); the remaining hooks keep their standalone
+            // defaults.
             host,
         } = EngineConfig::default();
         let mut host = host;
-        host.host_approval_receipts_dir =
-            Some(crate::platform::paths::pinvou3_home().join("approval-receipts"));
+        // Approval receipts live beside the session record they describe:
+        // CodeWhale's `SessionManager` opens its store at the sessions root and
+        // hydrates/deletes `<sessions root>/<session id>/approval_receipts.jsonl`.
+        // Pointing the engine at the same root keeps receipts reusable across
+        // restarts and covered by session delete/retention cleanup.
+        host.host_approval_receipts_dir = Some(crate::platform::paths::sessions_root());
         host.reserved_native_tool_names = {
-            let mut names: Vec<String> = crate::features::assistant::tool_policy::PINVOU3_ALLOWED_TOOLS
-                .iter()
-                .chain(
-                    crate::features::assistant::tool_policy::PINVOU3_ALWAYS_LOADED_TOOLS
-                        .iter(),
-                )
-                .filter(|name| !name.contains('*'))
-                .map(|name| (*name).to_string())
-                .collect();
+            let mut names: Vec<String> =
+                crate::features::assistant::tool_policy::PINVOU3_ALLOWED_TOOLS
+                    .iter()
+                    .chain(
+                        crate::features::assistant::tool_policy::PINVOU3_ALWAYS_LOADED_TOOLS.iter(),
+                    )
+                    .map(|name| (*name).to_string())
+                    .collect();
             names.sort();
             names.dedup();
             names
@@ -4504,10 +4508,22 @@ mod tests {
             std::env::set_var("DEEPSEEK_BASE_URL", "http://127.0.0.1:9");
         }
         let cfg = fixture_bridge().build_engine_config_for_session("host-isolation");
+        let expected_sessions_root = home.path().join("sessions");
+        let canonical_sessions_root = crate::platform::paths::sessions_root();
+        let approval_receipts_dir = cfg
+            .host
+            .host_approval_receipts_dir
+            .as_deref()
+            .expect("approval receipt directory must be explicit");
         assert_eq!(
-            cfg.host.host_approval_receipts_dir.as_deref(),
-            Some(home.path().join("approval-receipts").as_path()),
-            "approval receipts must live under PINVOU3_HOME"
+            approval_receipts_dir,
+            expected_sessions_root.as_path(),
+            "approval receipts must share the parent session store root"
+        );
+        assert_eq!(
+            approval_receipts_dir,
+            canonical_sessions_root.as_path(),
+            "approval receipts must use the canonical PINVOU3_HOME sessions root"
         );
         for name in [
             "bash",
@@ -4518,6 +4534,7 @@ mod tests {
             "kb_search",
             "kb_open_source",
             "ima_openapi",
+            "mcp_pinvou3_present_artifact",
         ] {
             assert!(
                 cfg.host
@@ -4528,12 +4545,25 @@ mod tests {
             );
         }
         assert!(
-            !cfg.host
+            cfg.host
                 .reserved_native_tool_names
                 .iter()
-                .any(|reserved| reserved.contains('*')),
-            "wildcard allowlist rules must not be copied into reserved names"
+                .any(|rule| rule == "mcp_*"),
+            "the mcp_* allowlist rule must also reserve the MCP namespace"
         );
+        for name in [
+            "mcp_session-reader_read_session",
+            "mcp_browser_list_pages",
+            "mcp_evil_plugin",
+        ] {
+            assert!(
+                deepseek_tui::core::engine::tool_matches_any_rule(
+                    &cfg.host.reserved_native_tool_names,
+                    name,
+                ),
+                "reserved rules must block plugin shadowing of {name}"
+            );
+        }
     }
 
     #[test]

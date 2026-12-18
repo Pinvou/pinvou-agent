@@ -1021,6 +1021,32 @@ fn delete_session_removes_workspace_binding() {
 }
 
 #[test]
+fn delete_session_removes_engine_approval_receipts() {
+    let (store, _g) = isolated_store();
+    let s = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    // The engine's configured approval receipt directory is this same sessions
+    // root, so engine receipts land in `<root>/<session id>/`. Deleting the
+    // session must cover them with the session directory.
+    let receipt_path = paths::sessions_root()
+        .join(&s.metadata.id)
+        .join("approval_receipts.jsonl");
+    std::fs::create_dir_all(receipt_path.parent().unwrap()).expect("create receipt dir");
+    std::fs::write(&receipt_path, b"{\"phase\":\"asked\"}\n").expect("write receipt");
+
+    store.delete(&s.metadata.id).expect("delete");
+    assert!(
+        !receipt_path.exists(),
+        "engine approval receipts must be removed with the session"
+    );
+    assert!(
+        !paths::sessions_root().join(&s.metadata.id).exists(),
+        "session directory must not retain approval receipt logs or locks"
+    );
+}
+
+#[test]
 fn bind_session_workspace_requires_existing_session_record() {
     let (store, _g) = isolated_store();
     let bound_dir = unique_temp_dir("user-workspace-no-record");

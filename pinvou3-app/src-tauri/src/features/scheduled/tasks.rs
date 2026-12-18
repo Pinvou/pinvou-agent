@@ -310,6 +310,30 @@ pub(crate) fn scheduled_automation_root() -> std::path::PathBuf {
     crate::platform::paths::pinvou3_home().join("automations")
 }
 
+/// Mirror CodeWhale's `ensure_safe_storage_id`: exactly one `Normal` path
+/// component. This keeps legacy/Unicode automation ids cleanable while
+/// rejecting traversal, absolute paths, and nested components.
+fn is_single_normal_storage_id(id: &str) -> bool {
+    let mut components = std::path::Path::new(id).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
+/// Merge engine-archived runs into the parent history list, keeping the first
+/// copy of each run id.
+fn merge_archived_runs(
+    mut runs: Vec<AutomationRunRecord>,
+    archived: Vec<AutomationRunRecord>,
+) -> Vec<AutomationRunRecord> {
+    let mut seen: HashSet<String> = runs.iter().map(|run| run.id.clone()).collect();
+    for run in archived {
+        if seen.insert(run.id.clone()) {
+            runs.push(run);
+        }
+    }
+    runs
+}
+
 fn scheduled_model_bindings_path() -> std::path::PathBuf {
     scheduled_automation_root().join("model-bindings.json")
 }
@@ -1039,10 +1063,16 @@ impl ScheduledTaskState {
     }
 
     async fn delete_task_inner(&self, id: &str) -> Result<DeletedScheduledTaskDto> {
+        let mut idempotent_dto: Option<ScheduledTaskDto> = None;
         let original_status = {
             let manager = self.automations.lock().await;
-            let original = match manager.get_automation(id) {
-                Ok(original) => original,
+            match manager.get_automation(id) {
+                Ok(original) => {
+                    manager
+                        .pause_automation(id)
+                        .with_context(|| format!("pause automation {id}"))?;
+                    Some(original.status)
+                }
                 Err(error)
                     if error.chain().any(|cause| {
                         cause
@@ -1057,7 +1087,7 @@ impl ScheduledTaskState {
                         .archived_tasks()
                         .into_iter()
                         .find(|entry| entry.task.id == id);
-                    return Ok(ScheduledTaskDto {
+                    idempotent_dto = Some(ScheduledTaskDto {
                         id: id.to_string(),
                         name: archived
                             .as_ref()
@@ -1078,16 +1108,20 @@ impl ScheduledTaskState {
                         pinned: false,
                         pinned_at: None,
                     });
+                    None
                 }
                 Err(error) => {
                     return Err(error)
                         .with_context(|| format!("read automation {id} before deletion"));
                 }
-            };
-            manager
-                .pause_automation(id)
-                .with_context(|| format!("pause automation {id}"))?;
-            original.status
+            }
+        };
+        let Some(original_status) = original_status else {
+            // A crash between the committed engine delete and its
+            // duplicate-archive cleanup leaves `<root>/archive/<id>/` behind;
+            // retry the absorb/removal on the idempotent path.
+            self.cleanup_engine_automation_archive(id, None).await;
+            return Ok(idempotent_dto.expect("idempotent DTO recorded with no original status"));
         };
 
         let result = async {
@@ -1101,10 +1135,21 @@ impl ScheduledTaskState {
 
             let (task_snapshot, runs) = {
                 let manager = self.automations.lock().await;
-                (manager.get_automation(id)?, manager.list_runs(id, None)?)
+                let task_snapshot = manager.get_automation(id)?;
+                let live_runs = manager.list_runs(id, None)?;
+                // A failed earlier `delete_automation` can already have moved
+                // terminal runs into the engine's secondary archive while the
+                // definition remained. Merge those before archiving so a retry
+                // cannot overwrite the parent history with an empty live list.
+                let engine_archived_runs = manager.list_archived_runs(id).with_context(|| {
+                    format!("read engine archived runs for scheduled task {id}")
+                })?;
+                let runs = merge_archived_runs(live_runs, engine_archived_runs);
+                (task_snapshot, runs)
             };
+            let history_snapshot = ArchivedScheduledTaskSnapshot::from(&task_snapshot);
             self.history_archive
-                .archive_task(ArchivedScheduledTaskSnapshot::from(&task_snapshot), runs)
+                .archive_task(history_snapshot.clone(), runs)
                 .with_context(|| format!("archive scheduled task history {id}"))?;
 
             let deleted = {
@@ -1126,11 +1171,8 @@ impl ScheduledTaskState {
                     }
                 }
             };
-            if let Err(error) = Self::remove_engine_automation_archive(id) {
-                log::warn!(
-                    "Deleted scheduled task {id}, but failed to remove its engine archive: {error:#}"
-                );
-            }
+            self.cleanup_engine_automation_archive(id, Some(history_snapshot))
+                .await;
             if let Err(error) = self.model_bindings.remove(id) {
                 log::warn!(
                     "Deleted scheduled task {id}, but failed to remove its model binding: {error:#}"
@@ -1176,28 +1218,109 @@ impl ScheduledTaskState {
         }
     }
 
-    /// CodeWhale's `delete_automation` archives terminal runs under
-/// `<root>/archive/<id>/`, but the parent already owns the durable history
-/// archive (`history-archive.json`). Remove the duplicate secondary archive
-/// after a committed parent delete so deleted tasks do not leave an unowned,
-/// never-compacted directory behind.
-fn remove_engine_automation_archive(id: &str) -> Result<()> {
-    if id.is_empty()
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Ok(());
+    /// Absorb any terminal runs that CodeWhale archived into
+    /// `<automations root>/archive/<id>/` and remove that duplicate directory
+    /// after the parent has committed its own `history-archive.json` entry.
+    ///
+    /// Archive contract and lock ordering (the pinned CodeWhale head exposes
+    /// no foundation-owned archive-removal API):
+    /// - `AutomationManager::delete_automation` writes terminal runs under
+    ///   `<root>/archive/<id>/` while holding its `.mutation.lock`, removes
+    ///   the live runs and definition, then releases the lock.
+    /// - After the definition is gone, the parent calls
+    ///   `list_archived_runs` (which takes the same foundation mutation lock),
+    ///   merges any runs missing from the parent history archive, and only
+    ///   then removes the duplicate directory. The parent's per-task operation
+    ///   lock covers the whole delete workflow.
+    /// - Removal is best-effort cleanup outside `.mutation.lock`; it is
+    ///   skipped whenever the parent archive lacks the runs or the snapshot,
+    ///   so an unclean crash cannot discard history.
+    async fn cleanup_engine_automation_archive(
+        &self,
+        id: &str,
+        fallback_snapshot: Option<ArchivedScheduledTaskSnapshot>,
+    ) {
+        if !is_single_normal_storage_id(id) {
+            return;
+        }
+        let archive_dir = scheduled_automation_root().join("archive").join(id);
+        match std::fs::symlink_metadata(&archive_dir) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                log::warn!(
+                    "Deleted scheduled task {id}, but could not inspect its engine archive {}: {error}",
+                    archive_dir.display()
+                );
+                return;
+            }
+        }
+        let engine_runs = {
+            let manager = self.automations.lock().await;
+            match manager.list_archived_runs(id) {
+                Ok(runs) => runs,
+                Err(error) => {
+                    log::warn!(
+                        "Deleted scheduled task {id}, but failed to read its engine archive before cleanup: {error:#}"
+                    );
+                    return;
+                }
+            }
+        };
+        let parent_entry = self
+            .history_archive
+            .archived_tasks()
+            .into_iter()
+            .find(|entry| entry.task.id == id);
+        let Some(snapshot) =
+            fallback_snapshot.or_else(|| parent_entry.as_ref().map(|entry| entry.task.clone()))
+        else {
+            // Without a parent snapshot, removing the engine archive could
+            // discard the only copy of the runs. Keep it for recovery.
+            log::warn!(
+                "Deleted scheduled task {id}, but the parent history archive has no entry for it; keeping the engine archive at {}",
+                archive_dir.display()
+            );
+            return;
+        };
+        let existing_runs = self.history_archive.runs_for(id).unwrap_or_default();
+        let existing_run_count = existing_runs.len();
+        let merged_runs = merge_archived_runs(existing_runs, engine_runs);
+        if merged_runs.len() != existing_run_count
+            && let Err(error) = self
+                .history_archive
+                .archive_task(snapshot, merged_runs)
+                .with_context(|| format!("absorb engine archived runs for scheduled task {id}"))
+        {
+            log::warn!(
+                "Deleted scheduled task {id}, but failed to merge its engine archive into the parent history archive; keeping {} in place: {error:#}",
+                archive_dir.display()
+            );
+            return;
+        }
+        if let Err(error) = Self::remove_engine_automation_archive(id) {
+            log::warn!(
+                "Deleted scheduled task {id}, but failed to remove its engine archive {}: {error:#}",
+                archive_dir.display()
+            );
+        }
     }
-    let dir = scheduled_automation_root().join("archive").join(id);
-    match std::fs::remove_dir_all(&dir) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
 
-async fn restore_task_status_if_present(
+    /// Remove CodeWhale's duplicate `<automations root>/archive/<id>/`
+    /// directory after its runs have been absorbed into the parent archive.
+    fn remove_engine_automation_archive(id: &str) -> Result<()> {
+        if !is_single_normal_storage_id(id) {
+            return Ok(());
+        }
+        let dir = scheduled_automation_root().join("archive").join(id);
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn restore_task_status_if_present(
         &self,
         id: &str,
         original_status: AutomationStatus,
@@ -3139,14 +3262,59 @@ mod tests {
         let previous = std::env::var("PINVOU3_HOME").ok();
         // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
         unsafe { std::env::set_var("PINVOU3_HOME", &dir) };
-        let archive = dir.join("automations").join("archive").join("task-1");
+        let automations = dir.join("automations");
+        let archive = automations.join("archive").join("task-1");
         std::fs::create_dir_all(&archive).unwrap();
         std::fs::write(archive.join("run.json"), b"{}").unwrap();
-        // Unsafe id is ignored, a valid one removes only its own archive.
-        ScheduledTaskState::remove_engine_automation_archive("../outside").unwrap();
+        let sibling_archive = automations.join("archive").join("task-2");
+        std::fs::create_dir_all(&sibling_archive).unwrap();
+        std::fs::write(sibling_archive.join("run.json"), b"{}").unwrap();
+        // Sentinels at the traversal targets prove the unsafe ids are rejected.
+        let escaped_sibling = automations.join("outside");
+        std::fs::create_dir_all(&escaped_sibling).unwrap();
+        std::fs::write(escaped_sibling.join("keep.txt"), b"keep").unwrap();
+        let escaped_home = dir.join("outside");
+        std::fs::create_dir_all(&escaped_home).unwrap();
+        std::fs::write(escaped_home.join("keep.txt"), b"keep").unwrap();
+
+        assert!(is_single_normal_storage_id("task-1"));
+        assert!(is_single_normal_storage_id("任务-é"));
+        for unsafe_id in [
+            "",
+            "..",
+            "../outside",
+            "../../outside",
+            "nested/task",
+            "/abs",
+        ] {
+            assert!(
+                !is_single_normal_storage_id(unsafe_id),
+                "unsafe id {unsafe_id:?} must be rejected"
+            );
+            ScheduledTaskState::remove_engine_automation_archive(unsafe_id).unwrap();
+        }
+        // Non-ASCII ids are valid single components and must still be cleaned.
+        let unicode_archive = automations.join("archive").join("任务-é");
+        std::fs::create_dir_all(&unicode_archive).unwrap();
+        std::fs::write(unicode_archive.join("run.json"), b"{}").unwrap();
+        ScheduledTaskState::remove_engine_automation_archive("任务-é").unwrap();
+        assert!(!unicode_archive.exists());
+
         ScheduledTaskState::remove_engine_automation_archive("task-1").unwrap();
         assert!(!archive.exists());
-        assert!(dir.join("automations").join("archive").exists());
+        assert!(
+            sibling_archive.exists(),
+            "only the named archive is removed"
+        );
+        assert!(automations.join("archive").exists());
+        assert!(
+            escaped_sibling.join("keep.txt").exists(),
+            "../outside traversal target must remain untouched"
+        );
+        assert!(
+            escaped_home.join("keep.txt").exists(),
+            "../../outside traversal target must remain untouched"
+        );
         match previous {
             // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
             Some(value) => unsafe { std::env::set_var("PINVOU3_HOME", value) },
@@ -3674,6 +3842,14 @@ mod tests {
         let first_session = first.thread_id.clone().expect("first session");
         let second_session = second.thread_id.clone().expect("second session");
 
+        // Seed a duplicate engine archive marker; the public delete flow must
+        // remove the whole engine archive after retaining the runs in history.
+        let engine_archive = scheduled_automation_root()
+            .join("archive")
+            .join(&fixture.automation_id);
+        std::fs::create_dir_all(&engine_archive).unwrap();
+        std::fs::write(engine_archive.join("stale.txt"), b"stale").unwrap();
+
         let deleted = fixture
             .state
             .delete_for_test(fixture.automation_id.clone())
@@ -3686,6 +3862,10 @@ mod tests {
                 "the schedule definition must be removed"
             );
         }
+        assert!(
+            !engine_archive.exists(),
+            "committed parent delete must remove the duplicate engine archive"
+        );
         assert!(
             fixture
                 .state
@@ -3748,6 +3928,211 @@ mod tests {
             .expect("remaining archived runs");
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, second.id);
+
+        fixture.task_manager.shutdown();
+        drop(fixture);
+        match previous {
+            // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+            Some(value) => unsafe { std::env::set_var("PINVOU3_HOME", value) },
+            // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+            None => unsafe { std::env::remove_var("PINVOU3_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_delete_retry_preserves_engine_archived_runs() {
+        let _guard = crate::platform::paths::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = temp_home();
+        let previous = std::env::var("PINVOU3_HOME").ok();
+        // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &dir) };
+
+        let fixture = cascade_fixture(None).await;
+        let run = run_once(&fixture).await;
+        let automation_id = fixture.automation_id.clone();
+        let definition_path = scheduled_automation_root()
+            .join("automations")
+            .join(format!("{automation_id}.json"));
+        let definition_bytes = std::fs::read(&definition_path).expect("read definition");
+        // Reproduce the intermediate state of a delete whose engine step
+        // archived terminal runs and removed the live runs, then failed to
+        // remove the definition (the parent rolls its archive back on that
+        // failure): only the engine archive and the definition remain.
+        {
+            let manager = fixture.state.automations.lock().await;
+            manager
+                .delete_automation(&automation_id)
+                .expect("engine archive step");
+        }
+        let engine_archive = scheduled_automation_root()
+            .join("archive")
+            .join(&automation_id);
+        assert!(engine_archive.exists(), "engine archive must be present");
+        assert!(
+            fixture
+                .state
+                .history_archive
+                .runs_for(&automation_id)
+                .is_none(),
+            "parent history was rolled back after the failed first delete"
+        );
+        std::fs::write(&definition_path, definition_bytes).expect("restore definition");
+
+        fixture
+            .state
+            .delete_for_test(automation_id.clone())
+            .await
+            .expect("retry delete");
+        assert!(
+            !engine_archive.exists(),
+            "successful retry must remove the duplicate engine archive"
+        );
+        let archived = fixture
+            .state
+            .history_archive
+            .runs_for(&automation_id)
+            .expect("parent history after retry");
+        assert!(
+            archived.iter().any(|item| item.id == run.id),
+            "retry must preserve terminal runs already moved to the engine archive"
+        );
+        let reopened = ScheduledHistoryArchiveStore::open(scheduled_history_archive_path())
+            .expect("reopen history archive");
+        assert!(
+            reopened
+                .runs_for(&automation_id)
+                .expect("persisted parent history")
+                .iter()
+                .any(|item| item.id == run.id),
+            "absorbed runs must be durable in the parent history archive"
+        );
+
+        fixture.task_manager.shutdown();
+        drop(fixture);
+        match previous {
+            // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+            Some(value) => unsafe { std::env::set_var("PINVOU3_HOME", value) },
+            // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+            None => unsafe { std::env::remove_var("PINVOU3_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn idempotent_delete_retry_cleans_engine_archive_when_parent_history_exists() {
+        let _guard = crate::platform::paths::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = temp_home();
+        let previous = std::env::var("PINVOU3_HOME").ok();
+        // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &dir) };
+
+        let fixture = cascade_fixture(None).await;
+        let run = run_once(&fixture).await;
+        let automation_id = fixture.automation_id.clone();
+        let snapshot = {
+            let manager = fixture.state.automations.lock().await;
+            manager
+                .get_automation(&automation_id)
+                .expect("task snapshot")
+        };
+        fixture
+            .state
+            .history_archive
+            .archive_task(
+                ArchivedScheduledTaskSnapshot::from(&snapshot),
+                vec![run.clone()],
+            )
+            .expect("seed parent history");
+        // Crash after the engine delete committed but before its duplicate
+        // archive cleanup: definition/live runs are gone, engine archive stays.
+        {
+            let manager = fixture.state.automations.lock().await;
+            manager
+                .delete_automation(&automation_id)
+                .expect("committed engine delete");
+        }
+        let engine_archive = scheduled_automation_root()
+            .join("archive")
+            .join(&automation_id);
+        assert!(engine_archive.exists());
+
+        let deleted = fixture
+            .state
+            .delete_for_test(automation_id.clone())
+            .await
+            .expect("idempotent delete retry");
+        assert_eq!(deleted.name, snapshot.name);
+        assert!(
+            !engine_archive.exists(),
+            "idempotent delete retry must finish the engine archive cleanup"
+        );
+        assert!(
+            fixture
+                .state
+                .history_archive
+                .runs_for(&automation_id)
+                .expect("parent history survives")
+                .iter()
+                .any(|item| item.id == run.id)
+        );
+
+        fixture.task_manager.shutdown();
+        drop(fixture);
+        match previous {
+            // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+            Some(value) => unsafe { std::env::set_var("PINVOU3_HOME", value) },
+            // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+            None => unsafe { std::env::remove_var("PINVOU3_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn idempotent_delete_keeps_engine_archive_without_parent_history() {
+        let _guard = crate::platform::paths::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = temp_home();
+        let previous = std::env::var("PINVOU3_HOME").ok();
+        // SAFETY: platform::paths::tests::ENV_LOCK held; env writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &dir) };
+
+        let fixture = cascade_fixture(None).await;
+        let _run = run_once(&fixture).await;
+        let automation_id = fixture.automation_id.clone();
+        // Simulate a foreign/CLI delete that left only the engine archive.
+        {
+            let manager = fixture.state.automations.lock().await;
+            manager
+                .delete_automation(&automation_id)
+                .expect("engine delete");
+        }
+        let engine_archive = scheduled_automation_root()
+            .join("archive")
+            .join(&automation_id);
+        assert!(engine_archive.exists());
+
+        fixture
+            .state
+            .delete_for_test(automation_id.clone())
+            .await
+            .expect("idempotent delete retry");
+        assert!(
+            engine_archive.exists(),
+            "the engine archive is the only history copy and must not be removed"
+        );
+        assert!(
+            std::fs::read_dir(&engine_archive)
+                .expect("engine archive remains readable")
+                .next()
+                .is_some(),
+            "engine archived run files must remain intact"
+        );
 
         fixture.task_manager.shutdown();
         drop(fixture);
