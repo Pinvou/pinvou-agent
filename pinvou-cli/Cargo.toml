@@ -35,7 +35,7 @@ serde_json = "1"
 sha2 = "0.11"
 thiserror = "2.0"
 tokio = { version = "1.49", default-features = false }
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 
 # Same CJK-aware unicode-width patch the app declares (#4479): this workspace
 # resolves the full app graph (product-backend -> src-tauri -> codewhale-tui ->
