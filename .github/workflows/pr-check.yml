@@ -1448,14 +1448,12 @@ jobs:
       # rustc,codegen 仍会溢出。必须用 ${{ github.workspace }} 绝对路径(Cargo 按
       # 进程 cwd 解析 RUSTC_WRAPPER 相对路径会双拼成不存在的路径)。
       RUSTC_WRAPPER: ${{ github.workspace }}/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper
-      # 测试线程栈与生产形状对齐:lib.rs 的 GUI async runtime 显式
-      # thread_stack_size(16 MiB)(勿优化回默认),libtest 测试线程默认 2 MiB。
-      # 底座 cc2adf8(2026-11 批次)后,真实引擎 spawn 组合 future 在 2 MiB
-      # 测试线程上栈溢出(multiagent_regression_tests::
-      # code_session_real_spawn_refresh... CI 实证,本地 arm64/x86_64 双复现;
-      # RUST_MIN_STACK=16 MiB 即过)——生产 worker 本就在 16 MiB 上运行同一
-      # future,测试对齐生产形状,并非放宽门禁;超过 16 MiB 的真回归仍会红。
-      RUST_MIN_STACK: 16777216
+      # RUST_MIN_STACK must stay scoped to compile-time rustc via
+      # RUSTC_WRAPPER; real-engine tests own an explicit 16 MiB harness
+      # (platform/test_support.rs run_engine_test / run_on_engine_thread,
+      # including multiagent_regression_tests.rs), so a job-wide RUST_MIN_STACK
+      # would silently widen every libtest thread and leak into runtime
+      # processes (compiler_stack_contract asserts the variable is absent).
       # codewhale-tui 恢复依赖级 O2 后,test binary 变大,link 阶段在 ubuntu 16GB
       # runner 上内存峰值越线被 SIGTERM(merge_group run 实证,exit 143)。
       # 实测(CI 对照):thin LTO + lld 能 Finished + 全量通过;
@@ -2172,11 +2170,9 @@ jobs:
       # client、到不了 server 派生的 rustc,codegen 仍会溢出。必须用
       # ${{ github.workspace }} 绝对路径(避免按 cwd 双拼解析)。
       RUSTC_WRAPPER: ${{ github.workspace }}/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper.exe
-      # 测试线程栈与生产形状对齐(同 linux rust-test 腿):生产 runtime 显式
-      # thread_stack_size(16 MiB);底座 cc2adf8(2026-11 批次)后真实引擎
-      # spawn 组合 future 在 libtest 默认 2 MiB 测试线程上栈溢出。RUST_MIN_STACK
-      # 由 libtest 读取、只作用于测试线程,超过 16 MiB 的真回归仍会红。
-      RUST_MIN_STACK: 16777216
+      # No job-wide RUST_MIN_STACK: it would leak into every libtest thread and
+      # child process; real-engine tests own a 16 MiB harness explicitly (same
+      # policy as the Linux rust-test leg).
       # 2026-10 stable 1.99: the cold `cargo test --lib --no-run` OOM'd the
       # 16 GB hosted runner in the final test-binary link (730 dep crates
       # compile in ~25 minutes, then the link pagefile-thrashes silently for
@@ -2832,12 +2828,9 @@ jobs:
       # Must use the ${{ github.workspace }} absolute path so Cargo does not double-join
       # the per-process cwd when resolving it.
       RUSTC_WRAPPER: ${{ github.workspace }}/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper
-      # r2 review minor: parity with rust-test/windows-rust-test — the
-      # push-only full `cargo test --lib` runs the same multiagent spawn
-      # futures whose libtest threads overflow the 2 MiB default on Linux
-      # and Windows; pin the 16 MiB shape here too so the native macOS
-      # regression leg cannot be the first place a stack-shape change shows.
-      RUST_MIN_STACK: 16777216
+      # No job-wide RUST_MIN_STACK (parity with rust-test/windows-rust-test):
+      # runtime processes must keep default stack semantics; real-engine tests
+      # own a 16 MiB harness explicitly.
       # Same as mac-build / release-packages: pin the declared minimum so the
       # folded push legs compile against the same deployment target the
       # release artifacts do.

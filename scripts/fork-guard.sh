@@ -642,12 +642,12 @@ run_pinned_todo_schema_tests || fail=1
 run_pinned_tool_schema_policy_tests() {
   local test output
   for test in \
-    tool_schema_policy_controls_strict_projection_without_changing_tool_choice \
-    relaxed_schema_policy_preserves_registry_catalog_on_moonshot_chat_wire \
-    small_surface_starts_with_only_pi_head_and_search; do
+    core::engine::tests::tool_schema_policy_controls_strict_projection_without_changing_tool_choice \
+    client::tests::relaxed_schema_policy_preserves_registry_catalog_on_moonshot_chat_wire \
+    tools::subagent::tests::small_surface_starts_with_only_pi_head_and_search; do
     output=$( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked \
-      "$test" -- --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
-    if ! grep -q '1 passed' <<<"$output"; then
+      "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
+    if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
       printf '%s\n' "$output"
       red "❌ pinned test $test did not run (renamed or deleted?)"
       return 1
@@ -702,6 +702,30 @@ run_pinned_cap_test() {
   fi
 }
 run_pinned_cap_test || fail=1
+run_pinned_identity_and_recovery_tests() {
+  local test output
+  # forwarder.rs is mounted as `mod forwarder` inside `engine`
+  # (engine.rs `#[path = "forwarder.rs"]`), so --exact requires the
+  # engine::forwarder::tests:: full path. The bare
+  # features::assistant::forwarder:: path matches 0 tests and the
+  # result-line guard would fail before reaching the remaining pins.
+  for test in \
+    features::assistant::platform::bridge::tests::explicit_endpoint_mode_wins_on_the_responses_wire \
+    platform::prefs::tests::upsert_identity_uses_effective_route_for_mode_aliases \
+    platform::prefs::tests::upsert_folds_explicit_default_ports \
+    platform::prefs::tests::upsert_preserves_case_sensitive_url_userinfo \
+    features::assistant::engine::forwarder::tests::model_recovery_forwarder_abort_settles_only_waiting_children \
+    features::assistant::timing::tests::model_recovery_roundtrips_on_current_timing_turn; do
+    output=$( cd "$APP" && cargo test --lib --locked --features benchmark-hooks \
+      "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
+    if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
+      printf '%s\n' "$output"
+      red "❌ pinned test $test did not run (renamed or deleted?)"
+      return 1
+    fi
+  done
+}
+run_pinned_identity_and_recovery_tests || fail=1
 ( cd "$APP" && cargo test --lib --locked --features benchmark-hooks headless_bridge_contract_tests:: -- --test-threads=1 ) || fail=1
 
 echo
