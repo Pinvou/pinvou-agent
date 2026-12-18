@@ -3070,6 +3070,48 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
         url: &str,
         release_siblings: bool,
     ) -> bool {
+        let downloads = app.map(|app| app.state::<super::super::BrowserDownloads>());
+        self.settle_staged_popup_download_with(
+            app,
+            downloads.as_ref().map(|downloads| &**downloads),
+            label,
+            session,
+            url,
+            release_siblings,
+            |label| {
+                if let Some(webview) = app.and_then(|app| app.get_webview(label)) {
+                    webview.close().map_err(|error| error.to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    }
+
+    /// Inner settlement seam: production closes the native surface through the
+    /// real webview handle, while tests inject a close result to execute the
+    /// quarantine arm without an app handle. The surface tears down only after
+    /// a confirmed close: unregistering before a failed close would leave the
+    /// still-live quarantined webview without page attribution, so its later
+    /// download events would fall back to `shown_page` and be attributed to
+    /// the wrong tab or session. Retained attribution keeps those events on
+    /// the popup's own page; the quarantine retry's `forget_tab_surface` then
+    /// reports the page's remaining in-flight transfers lost while
+    /// `reports_lost` skips the settlement-pending record recorded
+    /// synchronously when its `Finished` arrived. On a confirmed close the
+    /// same shared teardown reports only the page's OTHER in-flight records
+    /// lost instead of orphaning them.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_staged_popup_download_with(
+        &mut self,
+        app: Option<&tauri::AppHandle>,
+        downloads: Option<&super::super::BrowserDownloads>,
+        label: Option<&str>,
+        session: Option<&str>,
+        url: &str,
+        release_siblings: bool,
+        close_entry: impl FnOnce(&str) -> Result<(), String>,
+    ) -> bool {
         let mut matched = staged_popup_keys_for_download(
             &self.staged_tabs,
             &self.staged_popup_tabs,
@@ -3111,26 +3153,22 @@ impl<P: PlatformWebviewConfig> DesktopBrowserSurface<P> {
                 }
             }
         }
-        // The popup's transfer just settled, so its surface teardown must not
-        // report the page's records lost: on pathless engines (macOS/Windows)
-        // a pathless Finished only votes and leaves the record InFlight until
-        // its URL batch resolves. Calling reports_lost here would release the
-        // same seat a second time and fail the whole batch (including an
-        // unrelated same-URL sibling still streaming). Unregister the page
-        // before the close attempt so a quarantined retry also cannot
-        // re-trigger reports_lost later.
-        forget_settled_download_popup_surface(app, &entry.label);
-        if let Some(webview) = app.and_then(|app| app.get_webview(&entry.label)) {
-            if let Err(error) = webview.close() {
+        match close_entry(&entry.label) {
+            Ok(()) => {
+                forget_settled_download_popup_surface_with(app, downloads, &entry.label);
+                true
+            }
+            Err(error) => {
                 // The transfer is already settled, so an uncloseable child is
                 // a pure leak: keep it owned for cleanup/capacity like the
-                // build-failure survivors instead of dropping its record.
+                // build-failure survivors instead of dropping its record. Its
+                // page attribution stays registered because the webview is
+                // still live (see this method's doc).
                 eprintln!("[browser] Failed to close download popup surface: {error}");
                 self.quarantined_tabs.insert(key, entry);
-                return true;
+                true
             }
         }
-        true
     }
 
     pub fn history_step(
@@ -3636,7 +3674,14 @@ fn handle_download_event(webview: tauri::Webview<tauri::Wry>, event: DownloadEve
             }
         }
         DownloadEvent::Finished { url, path, success } => {
-            downloads.finished(app, &url, path.as_deref(), success);
+            let popup_page = downloads.page_for_request(webview.label());
+            // Synchronously record the pathless vote and mark its transfer
+            // settlement-pending on the page that fired the event. A session
+            // close that tears down the still-staged popup before the spawned
+            // settlement task runs will then skip that record's batch seat in
+            // reports_lost instead of double-decrementing it and failing
+            // streaming same-URL siblings closed.
+            downloads.finished(app, &url, path.as_deref(), success, popup_page.as_ref());
             // The transfer settled: a staged popup hosting it has served its
             // purpose and is closed off the engine callback (closing a webview
             // inside wry's borrowed handler is unsupported — the same
@@ -3649,7 +3694,6 @@ fn handle_download_event(webview: tauri::Webview<tauri::Wry>, event: DownloadEve
             // genuine same-URL downloads cannot publish each other's tabs.
             let popup_app = app.clone();
             let popup_url = url.to_string();
-            let popup_page = downloads.page_for_request(webview.label());
             let popup_label = if downloads.page_for_label(webview.label()).is_some() {
                 Some(webview.label().to_string())
             } else {
@@ -3763,38 +3807,71 @@ fn ensure_download_surface<P: PlatformWebviewConfig>(
     true
 }
 
-/// Teardown for a staged download-popup surface whose transfer just settled:
-/// drop the core binding and page attribution without the lost-download
-/// report. The Finished event already delivered this popup's report, so a
-/// pathless vote's still-InFlight record must stay in its URL batch; a lost
-/// report would release its seat twice and fail streaming siblings.
-fn forget_settled_download_popup_surface(app: Option<&tauri::AppHandle>, label: &str) {
+/// Drops a tab surface's shared bookkeeping: the core binding and the
+/// download attribution page follow one label lifecycle.
+fn unregister_tab_surface(downloads: Option<&super::super::BrowserDownloads>, label: &str) {
     super::unregister_browser_core_webview_binding(label);
-    if let Some(app) = app {
-        app.state::<super::super::BrowserDownloads>()
-            .unregister_page(label);
+    if let Some(downloads) = downloads {
+        downloads.unregister_page(label);
     }
 }
 
-/// Drops a closed tab's surface bookkeeping: the core binding and the
-/// download attribution page share the label lifecycle.
+/// Drops a closed tab's surface bookkeeping without an app handle in tests.
 fn forget_tab_surface(app: Option<&tauri::AppHandle>, label: &str) {
-    super::unregister_browser_core_webview_binding(label);
-    if let Some(app) = app {
-        let downloads = app.state::<super::super::BrowserDownloads>();
-        // On the engines whose download delegate dies with the webview (macOS,
-        // Windows), a closed tab can no longer deliver completions for its
-        // in-flight downloads: settle them now, so the record does not hold a
-        // live slot until restart and its URL's completion batch does not wait
-        // forever for a report that will never come. Linux is excluded: its
-        // completions arrive through the never-closed download surface and
-        // survive tab close.
-        #[cfg(not(target_os = "linux"))]
+    let downloads = app.map(|app| app.state::<super::super::BrowserDownloads>());
+    forget_tab_surface_with(app, downloads.as_ref().map(|downloads| &**downloads), label);
+}
+
+/// Drops a closed tab's surface bookkeeping: the core binding and the
+/// download attribution page share the label lifecycle. `downloads` is
+/// resolved from `app` in production and injected directly by the behavioral
+/// seams that exercise page unregistration without a Tauri app handle.
+fn forget_tab_surface_with(
+    app: Option<&tauri::AppHandle>,
+    downloads: Option<&super::super::BrowserDownloads>,
+    label: &str,
+) {
+    // On the engines whose download delegate dies with the webview (macOS,
+    // Windows), a closed tab can no longer deliver completions for its
+    // in-flight downloads: settle them now, so the record does not hold a
+    // live slot until restart and its URL's completion batch does not wait
+    // forever for a report that will never come. BrowserDownloads skips
+    // records whose pathless Finished already voted (settlement-pending), so
+    // a settlement/close race never releases their batch seat twice while the
+    // page's other in-flight records are still settled. Linux is excluded:
+    // its completions arrive through the never-closed download surface and
+    // survive tab close.
+    #[cfg(not(target_os = "linux"))]
+    if let Some(downloads) = downloads {
         if let Some(page) = downloads.page_for_label(label) {
-            downloads.reports_lost(Some(app), &page);
+            downloads.reports_lost(app, &page);
         }
-        downloads.unregister_page(label);
     }
+    #[cfg(target_os = "linux")]
+    let _ = app;
+    unregister_tab_surface(downloads, label);
+}
+
+/// Teardown for a staged download-popup surface whose transfer just settled.
+/// Shared with closed tabs, but the settled popup's own transfer was marked
+/// settlement-pending synchronously when its `Finished` arrived, so
+/// `reports_lost` skips that pathless vote while settling the page's other
+/// in-flight transfers whose delegate dies with the closed webview.
+fn forget_settled_download_popup_surface(app: Option<&tauri::AppHandle>, label: &str) {
+    let downloads = app.map(|app| app.state::<super::super::BrowserDownloads>());
+    forget_settled_download_popup_surface_with(
+        app,
+        downloads.as_ref().map(|downloads| &**downloads),
+        label,
+    );
+}
+
+fn forget_settled_download_popup_surface_with(
+    app: Option<&tauri::AppHandle>,
+    downloads: Option<&super::super::BrowserDownloads>,
+    label: &str,
+) {
+    forget_tab_surface_with(app, downloads, label);
 }
 
 fn build_webview<P: PlatformWebviewConfig>(
@@ -6955,27 +7032,189 @@ mod tests {
         assert!(!surface.staged_popup_tabs.contains_key(&key));
     }
 
-    #[test]
-    fn settled_popup_teardown_never_reports_the_finished_download_lost() {
-        // Behaviorally: the settlement path's teardown must use the
-        // no-lost-report helper and must not call forget_tab_surface (which
-        // emits reports_lost on macOS/Windows and would double-release the
-        // pathless-voted record's batch seat, failing same-URL siblings).
-        let source = include_str!("host.rs");
+    fn source_region<'a>(source: &'a str, start_marker: &str, end_marker: &str) -> &'a str {
         let start = source
-            .find("pub fn settle_staged_popup_download(")
-            .expect("settle_staged_popup_download must exist");
-        let end = source[start..]
-            .find("pub fn history_step(")
-            .expect("history_step marks the end of the settlement region");
-        let region = &source[start..start + end];
+            .find(start_marker)
+            .unwrap_or_else(|| panic!("missing source marker: {start_marker}"));
+        let rest = &source[start..];
+        let end = rest
+            .find(end_marker)
+            .unwrap_or_else(|| panic!("missing end marker {end_marker} after {start_marker}"));
         assert!(
-            region.contains("forget_settled_download_popup_surface(app, &entry.label);"),
-            "popup settlement must forget the page without reporting downloads lost"
+            end > start_marker.len(),
+            "end marker {end_marker} must follow {start_marker} in the same region"
+        );
+        &rest[..end]
+    }
+
+    #[test]
+    fn settled_popup_settlement_seam_unregisters_page_and_quarantines_failed_close() {
+        use crate::features::browser::{BrowserDownloads, DownloadPage};
+
+        let temp = tempfile::tempdir().unwrap();
+        let downloads = BrowserDownloads::new(temp.path().join("staging"));
+        let mut surface = surface_with_workspace("session-a");
+
+        // Confirmed close: the shared teardown unregisters the surface's
+        // download attribution page as well as the core binding.
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "1111111111111111",
+            "https://files.invalid/a.zip",
+            true,
+        );
+        let key_a = ("session-a".to_string(), "1111111111111111".to_string());
+        let label_a = "agent-browser-1111111111111111";
+        let page_a = DownloadPage {
+            session_id: "session-a".to_string(),
+            tab: "1111111111111111".to_string(),
+        };
+        downloads.register_page(label_a, page_a.clone());
+        assert_eq!(downloads.page_for_label(label_a), Some(page_a.clone()));
+        assert!(surface.settle_staged_popup_download_with(
+            None,
+            Some(&downloads),
+            Some(label_a),
+            None,
+            "https://files.invalid/a.zip",
+            true,
+            |_| Ok(()),
+        ));
+        assert!(!surface.staged_popup_tabs.contains_key(&key_a));
+        assert!(downloads.page_for_label(label_a).is_none());
+        assert!(surface.quarantined_tabs.is_empty());
+
+        // Failed close: the staged records are spent, the live surface is
+        // quarantined, and its page attribution stays registered so later
+        // events from that webview cannot fall back to `shown_page`.
+        stage_popup_entry(
+            &mut surface,
+            "session-a",
+            "2222222222222222",
+            "https://files.invalid/a.zip",
+            true,
+        );
+        let key_b = ("session-a".to_string(), "2222222222222222".to_string());
+        let label_b = "agent-browser-2222222222222222";
+        let page_b = DownloadPage {
+            session_id: "session-a".to_string(),
+            tab: "2222222222222222".to_string(),
+        };
+        downloads.register_page(label_b, page_b.clone());
+        assert!(surface.settle_staged_popup_download_with(
+            None,
+            Some(&downloads),
+            Some(label_b),
+            None,
+            "https://files.invalid/a.zip",
+            true,
+            |_| Err("injected close failure".to_string()),
+        ));
+        assert!(!surface.staged_popup_tabs.contains_key(&key_b));
+        assert!(surface.quarantined_tabs.contains_key(&key_b));
+        assert_eq!(downloads.page_for_label(label_b), Some(page_b.clone()));
+
+        // Retry reconciliation closes the quarantined surface; the shared
+        // teardown then drops its page attribution (production resolves
+        // `downloads` from the app handle; this seam passes it directly).
+        assert_eq!(
+            reconcile_quarantined_close(
+                &mut surface.quarantined_tabs,
+                "session-a",
+                None,
+                |entry| {
+                    assert_eq!(entry.label.as_str(), label_b);
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert!(surface.quarantined_tabs.is_empty());
+        forget_settled_download_popup_surface_with(None, Some(&downloads), label_b);
+        assert!(downloads.page_for_label(label_b).is_none());
+    }
+
+    #[test]
+    fn settled_popup_teardown_shares_surface_unregistration_and_close_order() {
+        let source = include_str!("host.rs");
+        let public_settle = source_region(
+            source,
+            "    pub fn settle_staged_popup_download(\n",
+            "    /// Inner settlement seam:",
+        );
+        assert!(public_settle.contains("settle_staged_popup_download_with("));
+        let settle = source_region(
+            source,
+            "    fn settle_staged_popup_download_with(\n",
+            "    pub fn history_step(\n",
+        );
+        let close = settle
+            .find("match close_entry(&entry.label)")
+            .expect("settlement attempts the native close");
+        let teardown = settle
+            .find("forget_settled_download_popup_surface_with(app, downloads, &entry.label);")
+            .expect("confirmed close tears the settled surface down");
+        assert!(
+            close < teardown,
+            "surface teardown must follow a confirmed close, not precede it"
         );
         assert!(
-            !region.contains("reports_lost(") && !region.contains("forget_tab_surface("),
-            "settled popup teardown must not run the loss-reporting tab teardown"
+            settle.contains("self.quarantined_tabs.insert(key, entry);"),
+            "failed close must quarantine the live surface"
+        );
+        assert!(
+            !settle.contains("reports_lost(")
+                && !settle.contains("forget_tab_surface(")
+                && !settle.contains("unregister_page("),
+            "settlement must not inline loss reporting or page unregistration"
+        );
+
+        let settled_wrapper = source_region(
+            source,
+            "fn forget_settled_download_popup_surface(app:",
+            "fn forget_settled_download_popup_surface_with(",
+        );
+        assert!(
+            settled_wrapper.contains("forget_settled_download_popup_surface_with("),
+            "settled-popup wrapper must delegate to the shared teardown seam"
+        );
+        let settled_helper = source_region(
+            source,
+            "fn forget_settled_download_popup_surface_with(",
+            "fn build_webview<",
+        );
+        assert!(
+            settled_helper.contains("forget_tab_surface_with(app, downloads, label);"),
+            "settled-popup teardown must share the tab-surface loss/unregistration helper"
+        );
+        assert!(
+            !settled_helper.contains("reports_lost(")
+                && !settled_helper.contains("unregister_page("),
+            "settled-popup helper must not duplicate loss reporting or page unregistration"
+        );
+        let tab_helper = source_region(
+            source,
+            "fn forget_tab_surface_with(",
+            "/// Teardown for a staged download-popup surface",
+        );
+        assert!(
+            tab_helper.contains("downloads.reports_lost(app, &page);"),
+            "closed-tab teardown reports the page's remaining in-flight downloads lost"
+        );
+        assert!(
+            tab_helper.contains("unregister_tab_surface(downloads, label);"),
+            "closed-tab teardown must share unregister_tab_surface"
+        );
+        let unregister = source_region(
+            source,
+            "fn unregister_tab_surface(",
+            "/// Drops a closed tab's surface bookkeeping without an app handle in tests.",
+        );
+        assert!(
+            unregister.contains("super::unregister_browser_core_webview_binding(label);")
+                && unregister.contains("downloads.unregister_page(label);"),
+            "unregister_tab_surface must drop both the core binding and the download page"
         );
     }
 

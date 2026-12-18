@@ -137,6 +137,13 @@ struct Download {
     staged_file: PathBuf,
     transfer: Transfer,
     intent: Intent,
+    /// A pathless `Finished` report already arrived for this transfer while
+    /// its URL batch is still open, so its `Transfer::InFlight` only means
+    /// "awaiting batch resolution", not "still streaming without a report".
+    /// Page teardown must skip it in `reports_lost`: releasing its batch seat
+    /// again would double-decrement `remaining` and fail streaming same-URL
+    /// siblings closed. Cleared whenever the record leaves `InFlight`.
+    settlement_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +379,21 @@ impl Registry {
     }
 
     fn transfer_finished(&mut self, url: &str, path: Option<&Path>, success: bool) -> Vec<Effect> {
+        self.transfer_finished_for_page(url, path, success, None)
+    }
+
+    /// `Finished` with the page whose webview delivered the event. The page
+    /// lets a pathless vote mark a matching transfer settlement-pending
+    /// synchronously (see `vote_pathless_finish`), so a racing popup teardown
+    /// skips exactly that record while still reporting the page's other
+    /// in-flight transfers lost.
+    fn transfer_finished_for_page(
+        &mut self,
+        url: &str,
+        path: Option<&Path>,
+        success: bool,
+        settled_page: Option<&DownloadPage>,
+    ) -> Vec<Effect> {
         let in_flight = |download: &Download| download.transfer == Transfer::InFlight;
         // A written path names exactly one transfer; engines that supply one
         // are matched by it.
@@ -385,7 +407,7 @@ impl Registry {
             if path.is_some() {
                 return Vec::new();
             }
-            return self.vote_pathless_finish(url, success);
+            return self.vote_pathless_finish(url, success, settled_page);
         };
         if let Some(download) = self.downloads.get_mut(&id) {
             download.transfer = if success {
@@ -393,6 +415,7 @@ impl Registry {
             } else {
                 Transfer::Failed
             };
+            download.settlement_pending = false;
         }
         let mut effects = self.settle(&id);
         // A member that resolves through its written path still votes in an
@@ -436,6 +459,30 @@ impl Registry {
         found
     }
 
+    /// The in-flight records of `page` that still owe an engine report, so a
+    /// page teardown reports exactly those lost. A record whose pathless
+    /// `Finished` already voted is settlement-pending: its batch seat was
+    /// released by that vote, and reporting it lost again would double-decrement
+    /// `remaining` and fail streaming same-URL siblings closed. The page's
+    /// other in-flight transfers (including another same-URL member) are not
+    /// pending and must still be settled when their delegate dies with the
+    /// webview.
+    fn loss_ids_of_page(&self, page: &DownloadPage) -> Vec<(String, String)> {
+        let mut found: Vec<(String, String)> = self
+            .downloads
+            .iter()
+            .filter(|(_, download)| {
+                download.transfer == Transfer::InFlight
+                    && !download.settlement_pending
+                    && download.notice.session_id == page.session_id
+                    && download.notice.tab == page.tab
+            })
+            .map(|(id, download)| (id.clone(), download.url.clone()))
+            .collect();
+        found.sort();
+        found
+    }
+
     /// Settles one member whose engine report will never arrive (its per-tab
     /// download delegate died with the webview): the record fails like any
     /// other failed transfer, and its seat in an open batch is released
@@ -461,6 +508,7 @@ impl Registry {
             return Vec::new();
         }
         download.transfer = Transfer::Failed;
+        download.settlement_pending = false;
         let effects = self.settle(id);
         if let Some(batch) = self.pending_finishes.get_mut(url) {
             batch.remaining = batch.remaining.saturating_sub(1);
@@ -509,6 +557,7 @@ impl Registry {
                     for id in ids {
                         if let Some(download) = self.downloads.get_mut(&id) {
                             download.transfer = Transfer::Failed;
+                            download.settlement_pending = false;
                         }
                         effects.extend(self.settle(&id));
                     }
@@ -524,7 +573,12 @@ impl Registry {
     /// open batch, or opens one that counts every in-flight transfer of the
     /// URL down; uniform outcomes attribute cleanly, and disagreeing ones all
     /// fail closed instead of guessing.
-    fn vote_pathless_finish(&mut self, url: &str, success: bool) -> Vec<Effect> {
+    fn vote_pathless_finish(
+        &mut self,
+        url: &str,
+        success: bool,
+        settled_page: Option<&DownloadPage>,
+    ) -> Vec<Effect> {
         // Refusal noise first: a refused transfer can only ever report a
         // failure, so a pending credit is spent on this report and it can
         // neither open a batch nor vote. Spending happens before the
@@ -565,7 +619,50 @@ impl Registry {
         batch.remaining = batch.remaining.saturating_sub(1);
         batch.outcomes.push(success);
         batch.anonymous_votes += 1;
+        self.mark_settlement_pending(url, settled_page);
         self.resolve_finished_batch(url)
+    }
+
+    /// Marks one in-flight candidate of `url` settlement-pending for the
+    /// pathless report that just voted. Prefer a record on `settled_page`
+    /// (the webview that delivered `Finished` on macOS/Windows) and keep the
+    /// choice deterministic; if the engine cannot identify the webview, any
+    /// unreported candidate carries the same batch seat. A second pathless
+    /// vote marks another candidate, never the same record twice, so a teardown
+    /// still reports the page's other same-URL member lost.
+    fn mark_settlement_pending(&mut self, url: &str, settled_page: Option<&DownloadPage>) {
+        let mut ids: Vec<String> = self
+            .downloads
+            .iter()
+            .filter(|(_, download)| {
+                download.transfer == Transfer::InFlight
+                    && !download.settlement_pending
+                    && download.url == url
+                    && settled_page.is_none_or(|page| {
+                        download.notice.session_id == page.session_id
+                            && download.notice.tab == page.tab
+                    })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        if ids.is_empty() && settled_page.is_some() {
+            let mut fallback: Vec<String> = self
+                .downloads
+                .iter()
+                .filter(|(_, download)| {
+                    download.transfer == Transfer::InFlight
+                        && !download.settlement_pending
+                        && download.url == url
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            fallback.sort();
+            ids = fallback;
+        }
+        if let Some(download) = ids.first().and_then(|id| self.downloads.get_mut(id)) {
+            download.settlement_pending = true;
+        }
     }
 
     /// Applies a batch whose members have all reported. With one outcome
@@ -603,6 +700,7 @@ impl Registry {
         for id in ids {
             if let Some(download) = self.downloads.get_mut(&id) {
                 download.transfer = outcome;
+                download.settlement_pending = false;
             }
             effects.extend(self.settle(&id));
         }
@@ -711,7 +809,12 @@ pub(crate) struct BrowserDownloads {
     /// handler, so the label names the requesting tab and the page is
     /// resolved from it at event time. Labels are unique per tab and never
     /// reused across sessions; a closed tab's entry is dropped at once, and a
-    /// rebuilt tab overwrites its own entry in place.
+    /// rebuilt tab overwrites its own entry in place. A staged popup whose
+    /// close fails is quarantined while still live, so its page stays
+    /// registered until quarantine reconciliation closes it: dropping the
+    /// attribution on the failed close would make the still-live webview's
+    /// later events fall back to `shown_page` and attribute them to the wrong
+    /// tab or session.
     pages: Mutex<HashMap<String, DownloadPage>>,
     /// The page whose browser workspace is currently shown, recorded by the
     /// host at every visibility transition. Linux registers one download
@@ -813,12 +916,19 @@ impl BrowserDownloads {
     /// Windows): the completion can no longer be delivered, so without this
     /// the record would hold a live slot until restart and its URL's open
     /// batch would wait forever, poisoning every later same-URL transfer.
-    /// Linux is excluded: its completions arrive through the never-closed
-    /// download surface and survive tab close.
+    /// Records already marked settlement-pending (their pathless `Finished`
+    /// voted and is only waiting for the URL batch) are skipped: reporting
+    /// them lost would release their batch seat a second time and fail
+    /// streaming same-URL siblings closed. A settlement-pending record on the
+    /// same page is that settled popup's own transfer; the page's other
+    /// in-flight transfers are still reported lost so a closed multi-download
+    /// popup cannot orphan them. Linux is excluded at the host call site: its
+    /// completions arrive through the never-closed download surface and
+    /// survive tab close.
     pub(crate) fn reports_lost(&self, app: Option<&tauri::AppHandle>, page: &DownloadPage) {
         let mut effects = {
             let mut registry = self.registry.lock();
-            let lost = registry.in_flight_ids_of_page(page);
+            let lost = registry.loss_ids_of_page(page);
             let mut urls = Vec::new();
             let mut effects = Vec::new();
             for (id, url) in lost {
@@ -929,6 +1039,7 @@ impl BrowserDownloads {
                 staged_file,
                 transfer: Transfer::InFlight,
                 intent: Intent::Asking { again: false },
+                settlement_pending: false,
             }) {
                 Ok(effects) => effects,
                 // The authoritative cap gate inside `begin`; the pre-check
@@ -948,12 +1059,25 @@ impl BrowserDownloads {
     }
 
     /// `DownloadEvent::Finished`. Runs on the native UI thread; placement is
-    /// moved to a blocking task.
-    pub(crate) fn finished(&self, app: &AppHandle, url: &Url, path: Option<&Path>, success: bool) {
-        let effects = self
-            .registry
-            .lock()
-            .transfer_finished(url.as_str(), path, success);
+    /// moved to a blocking task. `settled_page` is the page whose webview
+    /// delivered the event (when the engine names it) so a pathless vote can
+    /// mark the settled transfer settlement-pending synchronously, before the
+    /// spawned popup settlement can race a session close and invoke
+    /// `reports_lost`.
+    pub(crate) fn finished(
+        &self,
+        app: &AppHandle,
+        url: &Url,
+        path: Option<&Path>,
+        success: bool,
+        settled_page: Option<&DownloadPage>,
+    ) {
+        let effects = self.registry.lock().transfer_finished_for_page(
+            url.as_str(),
+            path,
+            success,
+            settled_page,
+        );
         self.perform(app, effects);
     }
 
@@ -1477,6 +1601,7 @@ mod tests {
             staging_dir,
             transfer: Transfer::InFlight,
             intent: Intent::Asking { again: false },
+            settlement_pending: false,
         }
     }
 
@@ -1898,7 +2023,7 @@ mod tests {
         downloads
             .registry
             .lock()
-            .vote_pathless_finish(&url("a"), true);
+            .vote_pathless_finish(&url("a"), true, None);
         assert_eq!(downloads.in_flight_for_url(&url_a), 0);
         // The unrelated URL keeps its live transfer throughout.
         assert_eq!(downloads.in_flight_for_url(&url_b), 1);
@@ -2600,36 +2725,189 @@ mod tests {
         assert!(registry.pending_finishes.is_empty());
     }
 
+    /// A settled popup page tears down through the shared BrowserDownloads
+    /// teardown. Its own pathless-voted transfer is settlement-pending and
+    /// keeps its batch seat, while the page's OTHER in-flight download (whose
+    /// delegate dies with the closed webview) is reported lost instead of
+    /// being orphaned.
     #[test]
-    fn a_settled_popup_teardown_without_loss_report_keeps_same_url_siblings() {
-        // macOS/Windows popup: its pathless Finished votes and leaves the
-        // record InFlight until the URL batch resolves. The popup's surface
-        // is then torn down; because its report already arrived, teardown
-        // must not call reports_lost. With the sibling still streaming, its
-        // own report resolves both cleanly — no double seat release, no
-        // fail-closed batch failure.
-        let mut registry = Registry::default();
-        for id in ["popup", "sibling"] {
+    fn settled_popup_teardown_reports_other_in_flight_downloads_and_keeps_vote() {
+        let temp = tempfile::tempdir().unwrap();
+        let downloads = BrowserDownloads::new(temp.path().join("staging"));
+        let popup = page_for_tab("popup");
+        {
+            let mut registry = downloads.registry.lock();
             registry
-                .begin(record(id, URL_A))
+                .begin(record_for_tab("a", URL_A, "popup"))
                 .expect("within the live cap");
+            registry
+                .begin(record_for_tab("b", &url("other"), "popup"))
+                .expect("within the live cap");
+            registry
+                .begin(record_for_tab("s", URL_A, "sibling"))
+                .expect("within the live cap");
+            registry.answer("a", Some(chosen("a")));
+            registry.answer("b", Some(chosen("b")));
+            registry.answer("s", Some(chosen("s")));
+            // Popup Finished (pathless) votes and marks its own record
+            // pending synchronously, before any spawned teardown can race.
+            assert_eq!(
+                registry.transfer_finished_for_page(URL_A, None, true, Some(&popup)),
+                Vec::new()
+            );
+            assert!(registry.downloads["a"].settlement_pending);
+            assert!(!registry.downloads["b"].settlement_pending);
         }
-        registry.answer("popup", Some(chosen("popup")));
-        registry.answer("sibling", Some(chosen("sibling")));
-        // Popup Finished (pathless) votes; both remain InFlight for now.
-        assert_eq!(registry.transfer_finished(URL_A, None, true), Vec::new());
-        assert!(registry.downloads.contains_key("popup"));
-        assert!(registry.downloads.contains_key("sibling"));
-        // Sibling Finished (pathless) completes the batch uniformly and both
-        // waited transfers proceed to placement (no fail-closed cancel).
-        let effects = registry.transfer_finished(URL_A, None, true);
+
+        downloads.reports_lost(None, &popup);
+
+        {
+            let registry = downloads.registry.lock();
+            assert!(
+                !registry.downloads.contains_key("b"),
+                "the popup's other in-flight download must be reported lost, not orphaned"
+            );
+            assert_eq!(registry.downloads["a"].transfer, Transfer::InFlight);
+            assert!(registry.downloads["a"].settlement_pending);
+            assert_eq!(registry.downloads["s"].transfer, Transfer::InFlight);
+            let batch = registry
+                .pending_finishes
+                .get(URL_A)
+                .expect("the settled URL's batch stays open");
+            assert_eq!(batch.remaining, 1);
+            assert_eq!(batch.outcomes, vec![true]);
+            assert_eq!(batch.anonymous_votes, 1);
+        }
+
+        let effects = downloads
+            .registry
+            .lock()
+            .transfer_finished(URL_A, None, true);
         assert_eq!(effects.len(), 2);
         assert!(
-            effects.iter().all(|effect| matches!(effect, Effect::Place { .. })),
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::Place { .. })),
             "uniform votes must place both transfers, got: {effects:?}"
         );
-        assert!(registry.downloads["popup"].transfer == Transfer::Succeeded);
-        assert!(registry.downloads["sibling"].transfer == Transfer::Succeeded);
+        let registry = downloads.registry.lock();
+        assert_eq!(registry.downloads["a"].transfer, Transfer::Succeeded);
+        assert_eq!(registry.downloads["s"].transfer, Transfer::Succeeded);
+        assert!(registry.pending_finishes.is_empty());
+    }
+
+    /// Another in-flight same-URL member on the settled popup page is still
+    /// reported lost: it must not be skipped just because the settled URL has
+    /// a pathless vote, and reporting it must not double-release the seat of
+    /// an unrelated same-URL sibling on another tab.
+    #[test]
+    fn settled_popup_teardown_reports_other_same_url_member_without_double_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let downloads = BrowserDownloads::new(temp.path().join("staging"));
+        let popup = page_for_tab("popup");
+        {
+            let mut registry = downloads.registry.lock();
+            for (id, tab) in [("a", "popup"), ("b", "popup"), ("s", "sibling")] {
+                registry
+                    .begin(record_for_tab(id, URL_A, tab))
+                    .expect("within the live cap");
+            }
+            registry.answer("a", Some(chosen("a")));
+            registry.answer("b", Some(chosen("b")));
+            registry.answer("s", Some(chosen("s")));
+            assert_eq!(
+                registry.transfer_finished_for_page(URL_A, None, true, Some(&popup)),
+                Vec::new()
+            );
+            assert!(registry.downloads["a"].settlement_pending);
+            assert!(!registry.downloads["b"].settlement_pending);
+        }
+
+        downloads.reports_lost(None, &popup);
+
+        {
+            let registry = downloads.registry.lock();
+            assert!(
+                !registry.downloads.contains_key("b"),
+                "the other same-URL popup member must not be orphaned"
+            );
+            assert_eq!(registry.downloads["a"].transfer, Transfer::InFlight);
+            assert_eq!(
+                registry.downloads["s"].transfer,
+                Transfer::InFlight,
+                "no double release may fail the streaming sibling closed"
+            );
+            let batch = registry
+                .pending_finishes
+                .get(URL_A)
+                .expect("batch stays open for the streaming sibling");
+            assert_eq!(batch.remaining, 1);
+        }
+
+        let effects = downloads
+            .registry
+            .lock()
+            .transfer_finished(URL_A, None, true);
+        assert!(
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::Place { .. })),
+            "the surviving sibling and settled member place cleanly, got: {effects:?}"
+        );
+        let registry = downloads.registry.lock();
+        assert_eq!(registry.downloads["a"].transfer, Transfer::Succeeded);
+        assert_eq!(registry.downloads["s"].transfer, Transfer::Succeeded);
+        assert!(registry.pending_finishes.is_empty());
+    }
+
+    /// Session-close race: the synchronous Finished vote marks its transfer
+    /// settlement-pending, so a session close that tears down the still-staged
+    /// popup before the spawned settlement task runs must skip that record's
+    /// reports_lost seat release while still settling the page's other work.
+    #[test]
+    fn session_close_race_skips_settlement_pending_popup_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let downloads = BrowserDownloads::new(temp.path().join("staging"));
+        let popup = page_for_tab("popup");
+        {
+            let mut registry = downloads.registry.lock();
+            registry
+                .begin(record_for_tab("a", URL_A, "popup"))
+                .expect("within the live cap");
+            registry
+                .begin(record_for_tab("s", URL_A, "sibling"))
+                .expect("within the live cap");
+            registry.answer("a", Some(chosen("a")));
+            registry.answer("s", Some(chosen("s")));
+            assert_eq!(
+                registry.transfer_finished_for_page(URL_A, None, true, Some(&popup)),
+                Vec::new()
+            );
+        }
+
+        // reconcile_staged_close closes the popup and runs the tab teardown
+        // before the spawned settlement task executes.
+        downloads.reports_lost(None, &popup);
+
+        let effects = {
+            let mut registry = downloads.registry.lock();
+            let batch = registry
+                .pending_finishes
+                .get(URL_A)
+                .expect("batch survives the close");
+            assert_eq!(batch.remaining, 1);
+            assert_eq!(batch.outcomes, vec![true]);
+            registry.transfer_finished(URL_A, None, true)
+        };
+        assert!(
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::Place { .. })),
+            "the race must not double-release the seat and fail the sibling, got: {effects:?}"
+        );
+        let registry = downloads.registry.lock();
+        assert_eq!(registry.downloads["a"].transfer, Transfer::Succeeded);
+        assert_eq!(registry.downloads["s"].transfer, Transfer::Succeeded);
         assert!(registry.pending_finishes.is_empty());
     }
 
