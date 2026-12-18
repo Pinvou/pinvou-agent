@@ -93,12 +93,79 @@ pub(super) fn ensure_chat_session(
 }
 
 pub(super) fn emit_session_event(app: &AppHandle, event: &str, id: &str, action: &str) {
-    let payload = serde_json::json!({
+    emit_session_visibility_event(app, event, id, action, false);
+}
+
+fn emit_session_visibility_event(
+    app: &AppHandle,
+    event: &str,
+    id: &str,
+    action: &str,
+    retention_evicted: bool,
+) {
+    let mut payload = serde_json::json!({
         "id": id,
         "action": action,
     });
+    if retention_evicted {
+        payload["retention_evicted"] = serde_json::json!(true);
+    }
     let _ = app.emit(event, payload.clone());
     crate::features::remote_control::forward_app_event(app, event, payload);
+}
+
+/// Outcome of a pin/archive visibility mutation, mirroring the CLI's
+/// `sessions pin/unpin/archive/restore` JSON envelope: `retention_evicted` is
+/// set when the reconciliation sweep removed the just-mutated session itself
+/// (at the cap it becomes the oldest counted record the moment its exemption
+/// clears), so the frontend is not told a deleted session still exists.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionVisibilityOutcome {
+    pub id: String,
+    pub action: &'static str,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retention_evicted: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+async fn reconcile_session_visibility_retention(
+    store: SessionStore,
+    id: String,
+    event: &'static str,
+) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        store.reconcile_retention_with_fresh_metadata(event);
+        store.durable_session_record_is_absent(&id)
+    })
+    .await
+    .map_err(|error| format!("retention reconciliation task failed: {error}"))
+}
+
+/// Mirror the CLI's half-landed archive fallback: `set_hidden` clears the
+/// durable pin BEFORE persisting the hidden flag, so a hidden-persist failure
+/// can still leave the pin removal committed. When the durable registry is
+/// readable and no longer holds the id, reconcile retention on fresh metadata
+/// before returning the original error; a surviving or unreadable pin stays
+/// fail-closed (no reconciliation without a verified removal). Returns whether
+/// the reconciliation evicted the session's record.
+async fn reconcile_half_landed_archive_removal(store: SessionStore, id: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(pins) = store.durable_pinned_sessions() else {
+            return false;
+        };
+        if pins.contains(&id) {
+            return false;
+        }
+        store.reconcile_retention_with_fresh_metadata(
+            "archive (pin cleared, hidden persist failed)",
+        );
+        store.durable_session_record_is_absent(&id)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn title_contains_attachment_marker(title: &str) -> bool {
@@ -1561,7 +1628,7 @@ pub async fn set_session_pinned(
     pinned: bool,
     app: AppHandle,
     store: State<'_, SessionStore>,
-) -> Result<(), String> {
+) -> Result<SessionVisibilityOutcome, String> {
     // Aux ids would land in the pinned table as ghost entries: aux sessions
     // are invisible in every list, so the entry could never be cleared from
     // the UI.
@@ -1580,17 +1647,19 @@ pub async fn set_session_pinned(
     store.set_pinned(&id, pinned).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("set_session_pinned({id}): {e:#}"))
     })?;
+    let mut retention_evicted = false;
     if !pinned {
-        let store_reconcile = store.inner().clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            store_reconcile.reconcile_retention_with_fresh_metadata("unpin")
-        })
-        .await
-        .map_err(|error| format!("retention reconciliation task failed: {error}"))?;
+        retention_evicted =
+            reconcile_session_visibility_retention(store.inner().clone(), id.clone(), "unpin")
+                .await?;
     }
     let action = if pinned { "pinned" } else { "unpinned" };
-    emit_session_event(&app, "session:list_changed", &id, action);
-    Ok(())
+    emit_session_visibility_event(&app, "session:list_changed", &id, action, retention_evicted);
+    Ok(SessionVisibilityOutcome {
+        id,
+        action,
+        retention_evicted,
+    })
 }
 
 /// Sets whether a session is hidden from the left task list. Ordinary and scheduled-run sessions share the hidden table.
@@ -1600,7 +1669,7 @@ pub async fn set_session_archived(
     archived: bool,
     app: AppHandle,
     store: State<'_, SessionStore>,
-) -> Result<(), String> {
+) -> Result<SessionVisibilityOutcome, String> {
     // Same ghost-entry argument as set_session_pinned.
     if crate::features::sessions::is_aux_session_id(&id) {
         return Err(format!(
@@ -1611,20 +1680,34 @@ pub async fn set_session_archived(
     store.load(&id).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("set_session_archived({id}): {e:#}"))
     })?;
-    store.set_hidden(&id, archived).map_err(|e| {
+    let set_result = store.set_hidden(&id, archived).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("set_session_archived({id}): {e:#}"))
-    })?;
+    });
+    if let Err(error) = set_result {
+        if archived
+            && reconcile_half_landed_archive_removal(store.inner().clone(), id.clone()).await
+        {
+            return Err(format!(
+                "set_session_archived({id}): hidden-sessions sidecar did not persist the change \
+                 and retention removed the session (root cause: {error}); the record no longer \
+                 exists, so there is nothing to retry"
+            ));
+        }
+        return Err(error);
+    }
+    let mut retention_evicted = false;
     if archived {
-        let store_reconcile = store.inner().clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            store_reconcile.reconcile_retention_with_fresh_metadata("archive")
-        })
-        .await
-        .map_err(|error| format!("retention reconciliation task failed: {error}"))?;
+        retention_evicted =
+            reconcile_session_visibility_retention(store.inner().clone(), id.clone(), "archive")
+                .await?;
     }
     let action = if archived { "archived" } else { "restored" };
-    emit_session_event(&app, "session:list_changed", &id, action);
-    Ok(())
+    emit_session_visibility_event(&app, "session:list_changed", &id, action, retention_evicted);
+    Ok(SessionVisibilityOutcome {
+        id,
+        action,
+        retention_evicted,
+    })
 }
 
 // ===================== Auxiliary conversation (aux session) =====================
@@ -1861,6 +1944,96 @@ fn web_session_mutations_fold_storage_prefixes() {
             );
         }
     }
+}
+
+/// Source pin for the GUI unpin/archive retention parity: both commands must
+/// take the immediate fresh-metadata reconciliation when the exemption clears,
+/// report `retention_evicted`, emit it on the list-changed event, and the
+/// archive error path must mirror the CLI's half-landed fallback.
+#[cfg(test)]
+#[test]
+fn visibility_commands_reconcile_report_eviction_and_archive_fallback() {
+    let source = include_str!("sessions.rs");
+    let body_of = |fn_name: &str, end_marker: &str| {
+        let start = source
+            .find(fn_name)
+            .unwrap_or_else(|| panic!("{fn_name} must exist"));
+        let end = source[start..]
+            .find(end_marker)
+            .map(|offset| start + offset)
+            .unwrap_or_else(|| panic!("{end_marker} must terminate {fn_name}"));
+        &source[start..end]
+    };
+    let pinned = body_of(
+        "pub async fn set_session_pinned(",
+        "/// Sets whether a session is hidden",
+    );
+    let pinned_squeezed: String = pinned.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        pinned_squeezed.contains(
+            "reconcile_session_visibility_retention(store.inner().clone(),id.clone(),\"unpin\")"
+        ),
+        "unpin must reconcile retention immediately on fresh metadata"
+    );
+    assert!(
+        pinned.contains("retention_evicted")
+            && pinned.contains("SessionVisibilityOutcome")
+            && pinned.contains("emit_session_visibility_event("),
+        "GUI unpin must emit and return the visibility/eviction outcome"
+    );
+    let reconcile_pin = pinned
+        .find("reconcile_session_visibility_retention(")
+        .expect("unpin reconcile stays wired");
+    let emit_pin = pinned
+        .find("emit_session_visibility_event(")
+        .expect("unpin must emit the visibility outcome");
+    assert!(
+        reconcile_pin < emit_pin,
+        "GUI unpin must reconcile before emitting the list-changed event"
+    );
+
+    let archived = body_of(
+        "pub async fn set_session_archived(",
+        "// ===================== Auxiliary conversation",
+    );
+    let set_hidden = archived
+        .find("store.set_hidden(&id, archived)")
+        .expect("archive must persist hidden state");
+    let fallback = archived
+        .find("reconcile_half_landed_archive_removal(")
+        .expect("archive error path must reconcile a committed pin removal");
+    let reconcile_archive = archived
+        .find("reconcile_session_visibility_retention(")
+        .expect("archive success path must reconcile retention immediately");
+    assert!(
+        set_hidden < fallback && fallback < reconcile_archive,
+        "archive success/fallback arms must stay wired around set_hidden"
+    );
+    assert!(
+        archived.contains("hidden-sessions sidecar did not persist the change")
+            && archived.contains("retention removed the session")
+            && archived.contains("retention_evicted"),
+        "archive must report the eviction outcome and failed-archive eviction truthfully"
+    );
+
+    let retention = include_str!("../../features/sessions/retention.rs");
+    let fresh_reconcile = retention
+        .find("pub fn reconcile_retention_with_fresh_metadata")
+        .expect("fresh-metadata reconcile must exist");
+    let body = &retention[fresh_reconcile..];
+    let lock = body
+        .find("self.scheduled_mutation.lock()")
+        .expect("fresh-metadata reconciliation must take scheduled_mutation");
+    let invalidate = body
+        .find("self.invalidate_list_cache()")
+        .expect("fresh-metadata reconciliation must drop the stale list cache");
+    let enforce = body
+        .find("self.reconcile_retention(event)")
+        .expect("fresh-metadata reconciliation must run the sweep");
+    assert!(
+        lock < invalidate && invalidate < enforce,
+        "scheduled_mutation must wrap invalidate + enforce (serializing the destructive sweep with save/delete)"
+    );
 }
 
 /// Shared skeleton for the two position-keyed sidecar normalizers
