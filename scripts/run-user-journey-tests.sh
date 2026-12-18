@@ -20,15 +20,29 @@ run_required() {
 # rejects the GNU flags with "Invalid syntax", failing the lane — and, under
 # `set -euo pipefail`, aborting the whole script — before the command starts;
 # stock macOS ships no coreutils `timeout` at all, where a bare `timeout`
-# would exit 127 for the same effect. Hosts without a GNU timeout run
-# unbounded with a loud warning instead. --kill-after escalates to SIGKILL for
+# would exit 127 for the same effect. Hosts with perl keep their budget
+# through the alarm-deadline branch below; only hosts missing both run
+# unbounded, with a loud warning. --kill-after escalates to SIGKILL for
 # children that ignore SIGTERM (the repo-wide timeout convention).
 run_with_timeout() {
   local secs="$1"; shift
   if timeout --version >/dev/null 2>&1; then
     timeout --kill-after=15 "$secs" "$@"
+  elif command -v perl >/dev/null 2>&1; then
+    # No GNU timeout (macOS images): keep the requested budget with a perl
+    # alarm deadline covering the whole process lifetime including connection
+    # setup — the pinned npm's fetch-timeout is a socket-IDLE bound that the
+    # agent installs only after connect, so a registry stall during
+    # connection setup had no deadline and the package's test:user-journey
+    # entry (no outer CI job cap on local runs) burned its window (review P2
+    # @a6d2a789a). Command-neutral: the pip lane gets the same protection.
+    echo "warning: GNU timeout not found; running under a perl alarm deadline (${secs}s): $*" >&2
+    perl -e 'alarm shift; exec @ARGV or exit 127' "$secs" "$@"
   else
-    echo "warning: GNU timeout not found; running unbounded: $*" >&2
+    # Command-neutral on purpose (review P3): this wrapper also bounds the
+    # pip lane, so the degraded warning must not promise npm-specific fetch
+    # bounds it does not apply.
+    echo "warning: GNU timeout and perl unavailable; running without a total per-leg bound: $*" >&2
     "$@"
   fi
 }
@@ -77,6 +91,30 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
   return 0
 fi
 
+# Portable fetch bound for the npm ci lanes below (the npm-ci-bounded.sh
+# rationale): on hosts without GNU timeout the perl-alarm branch bounds the
+# whole leg, but its SIGALRM leaves npm's own fetch bookkeeping no cleaner
+# than a kill, and on hosts missing both timeout and perl the leg runs
+# unbounded — either way npm's own --fetch-timeout/--fetch-retries must ride
+# every lane as the inner bound. A 0-valued NPM_FETCH_TIMEOUT_MS reaches npm verbatim and
+# npm-registry-fetch coerces it (`timeout: opts.timeout || 30 * 1000`) to a
+# 30s idle bound — silently replacing the intended bound with an arbitrary
+# tighter one; leading zero forms (00, 000) are numeric-cased by npm to the
+# same 0, so they are refused too (NPM_FETCH_RETRIES=0 is a legitimate "no
+# retries, one bounded attempt" and stays allowed). The block sits below the
+# source guard so sourcing this file for the helper contract neither runs it
+# nor leaks the variables into the sourcing shell.
+NPM_FETCH_TIMEOUT_MS="${NPM_FETCH_TIMEOUT_MS:-120000}"
+NPM_FETCH_RETRIES="${NPM_FETCH_RETRIES:-2}"
+case "$NPM_FETCH_TIMEOUT_MS" in *[!0-9]*|0*)
+  echo "error: NPM_FETCH_TIMEOUT_MS must be a positive integer (ms) without leading zeros; got: ${NPM_FETCH_TIMEOUT_MS%%$'\n'*}" >&2
+  exit 2 ;;
+esac
+case "$NPM_FETCH_RETRIES" in *[!0-9]*)
+  echo "error: NPM_FETCH_RETRIES must be a non-negative integer; got: ${NPM_FETCH_RETRIES%%$'\n'*}" >&2
+  exit 2 ;;
+esac
+
 run_required node pinvou3-app/tests/markdown_syntax_highlight.test.mjs
 run_required node pinvou3-app/tests/windows_runtime_packaging_contract.test.js
 run_required python3 -m unittest discover -s scripts/tests -p 'test_*.py'
@@ -87,10 +125,10 @@ run_required python3 scripts/mcp-server-contract-smoke.py
 if [ ! -x "$ROOT/pinvou3-app/node_modules/.bin/vite" ]; then
   # Bounded like the pip lane above (r4 review): a wedged npm registry must
   # fail the leg, not eat the session.
-  run_required run_with_timeout 1800 npm --prefix pinvou3-app ci --prefer-offline --no-audit
+  run_required run_with_timeout 1800 npm --prefix pinvou3-app ci --prefer-offline --no-audit --fetch-timeout="$NPM_FETCH_TIMEOUT_MS" --fetch-retries="$NPM_FETCH_RETRIES"
 fi
 if [ ! -d "$ROOT/remote-control-relay/node_modules/ws" ]; then
-  run_required run_with_timeout 1800 npm --prefix remote-control-relay ci --prefer-offline --no-audit
+  run_required run_with_timeout 1800 npm --prefix remote-control-relay ci --prefer-offline --no-audit --fetch-timeout="$NPM_FETCH_TIMEOUT_MS" --fetch-retries="$NPM_FETCH_RETRIES"
 fi
 run_required npm --prefix pinvou3-app run build:ui
 run_required npm --prefix remote-control-relay test

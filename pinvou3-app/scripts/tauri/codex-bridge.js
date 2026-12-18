@@ -79,6 +79,33 @@ const WINDOWS_NPM_CI_ARGS = [
   "--cpu=x64",
 ];
 
+// Portable hang bound (same rationale as scripts/ci/npm-ci-bounded.sh): the
+// spawnSync timeout below kills only the direct child, so a wedged registry
+// connection or metadata request that leaves grandchildren running must fail
+// npm itself instead. Overridable like the shell sites (NPM_FETCH_TIMEOUT_MS /
+// NPM_FETCH_RETRIES). Evaluated lazily at the spawn site, so a bad override
+// fails only the lane that needs it. A 0-valued NPM_FETCH_TIMEOUT_MS reaches
+// npm verbatim and npm-registry-fetch coerces it (`timeout: opts.timeout ||
+// 30 * 1000`) to a 30s idle bound — silently replacing the intended bound —
+// so the value is validated with the SAME grammar as the shell sites
+// (decimal digits only, no leading zeros for the timeout) and the validated
+// string is passed verbatim instead of float-coerced through Number().
+function npmFetchFlags() {
+  const timeoutRaw = process.env.NPM_FETCH_TIMEOUT_MS || "120000";
+  const retriesRaw = process.env.NPM_FETCH_RETRIES || "2";
+  if (!/^[1-9][0-9]*$/.test(timeoutRaw)) {
+    throw new Error(
+      `NPM_FETCH_TIMEOUT_MS must be a positive integer of milliseconds without leading zeros, got: ${timeoutRaw}`,
+    );
+  }
+  if (!/^[0-9]+$/.test(retriesRaw)) {
+    throw new Error(
+      `NPM_FETCH_RETRIES must be a non-negative integer, got: ${retriesRaw}`,
+    );
+  }
+  return [`--fetch-timeout=${timeoutRaw}`, `--fetch-retries=${retriesRaw}`];
+}
+
 function fileSha256(filePath) {
   return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
 }
@@ -330,7 +357,7 @@ function prepareWindowsCodexBridge({
       platform,
       environment: installEnvironment,
       nodeExecutable,
-      npmArgs: WINDOWS_NPM_CI_ARGS,
+      npmArgs: [...WINDOWS_NPM_CI_ARGS, ...npmFetchFlags()],
     });
     // Per-leg bound (r12 review), the same discipline as
     // scripts/ci/npm-ci-bounded.sh: every npm ci lane in CI must fail at its
