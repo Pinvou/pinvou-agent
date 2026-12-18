@@ -69,6 +69,17 @@ pub fn validate_upload_location(canon: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the host's default volume resolves basenames case-insensitively.
+/// Windows defaults to NTFS, whose `$UpCase` table folds case, so uppercase
+/// and non-ASCII aliases (`NODE_MODULES`, `id_rſa`, `ıd_rsa`) name the same
+/// on-disk entry as the blocklist spelling. Target-OS default-volume
+/// assumption, not a per-mount probe: per-directory case-sensitive NTFS
+/// directories (WSL flag) are over-excluded, which is the fail-closed
+/// direction for privacy blocklists.
+pub fn host_filesystem_names_case_insensitive() -> bool {
+    true
+}
+
 /// NTFS is case-insensitive by default: resolution follows the `$UpCase`
 /// table (Unicode uppercase mappings) — besides the `ſ`→`s` and
 /// KELVIN SIGN→`k` mappings shared with simple case folding, it also folds
@@ -883,6 +894,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn host_filesystem_names_are_case_insensitive() {
+        assert!(host_filesystem_names_case_insensitive());
     }
 
     #[test]

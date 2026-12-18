@@ -26,12 +26,14 @@ pub fn path_component_suffix(component: &OsStr, suffix: &str) -> bool {
     super::super::platform::path_component_suffix(component, suffix)
 }
 
-/// Whether the host's default filesystem resolves basenames
-/// case-insensitively (NTFS on Windows, default APFS on macOS). Used by
-/// basename blocklists that must not be bypassed by `.SSH`/`NODE_MODULES`
-/// spellings of the same on-disk directory; Linux keeps byte-exact matching.
+/// Whether the host's default volume resolves basenames case-insensitively.
+/// Delegates to the per-OS adapter: Windows NTFS and macOS default APFS fold,
+/// Linux and unsupported targets stay byte-exact. This is a target-OS
+/// default-volume assumption rather than a per-mount probe: case-sensitive
+/// APFS/NTFS volumes over-exclude `Target`/`Build`/`.SSH`, while Linux
+/// vfat/exFAT/casefold mounts still miss uppercase blocklist names.
 pub fn host_filesystem_names_case_insensitive() -> bool {
-    cfg!(any(target_os = "windows", target_os = "macos"))
+    super::super::platform::host_filesystem_names_case_insensitive()
 }
 
 /// Stable identity key for paths already stored by the application. The platform adapter

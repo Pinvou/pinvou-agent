@@ -2404,20 +2404,6 @@ mod tests {
     /// cuts its subtree before enumeration, so the count is a lower bound —
     /// this fixture uses flat files to keep it exact.
     #[test]
-    fn roots_may_overlap_detects_same_and_nested_roots_only() {
-        let path = |value: &str| std::path::PathBuf::from(value);
-        assert!(!roots_may_overlap(&[path("/docs")]));
-        assert!(!roots_may_overlap(&[path("/docs"), path("/pictures")]));
-        assert!(
-            !roots_may_overlap(&[path("/docs/foo"), path("/docs/foobar")]),
-            "component boundary must not treat a sibling prefix as nested"
-        );
-        assert!(roots_may_overlap(&[path("/docs"), path("/docs")]));
-        assert!(roots_may_overlap(&[path("/docs"), path("/docs/sub")]));
-        assert!(roots_may_overlap(&[path("/docs/sub"), path("/docs")]));
-    }
-
-    #[test]
     fn expand_import_roots_counts_files_the_excluder_rejects() {
         let root = std::env::temp_dir().join(format!(
             "pinvou3-kb-excluder-count-{}-{:?}",
@@ -2437,6 +2423,20 @@ mod tests {
         assert_eq!(files.len(), 2, "only allowlisted files survive the walk");
         assert_eq!(skipped, 3, "every directly rejected file is counted");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn roots_may_overlap_detects_same_and_nested_roots_only() {
+        let path = |value: &str| std::path::PathBuf::from(value);
+        assert!(!roots_may_overlap(&[path("/docs")]));
+        assert!(!roots_may_overlap(&[path("/docs"), path("/pictures")]));
+        assert!(
+            !roots_may_overlap(&[path("/docs/foo"), path("/docs/foobar")]),
+            "component boundary must not treat a sibling prefix as nested"
+        );
+        assert!(roots_may_overlap(&[path("/docs"), path("/docs")]));
+        assert!(roots_may_overlap(&[path("/docs"), path("/docs/sub")]));
+        assert!(roots_may_overlap(&[path("/docs/sub"), path("/docs")]));
     }
 
     /// r5 review: a root whose own basename an exclusion rule matches

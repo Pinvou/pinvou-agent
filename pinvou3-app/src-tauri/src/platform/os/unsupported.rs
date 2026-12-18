@@ -206,7 +206,8 @@ pub fn validate_upload_location(canon: &Path) -> Result<(), String> {
 // 消费（未被显式 re-export 遮蔽），转发计为已用。
 #[cfg(unix)]
 pub use super::posix::{
-    path_component_eq, path_component_prefix, path_component_suffix, python_command,
+    host_filesystem_names_case_insensitive, path_component_eq, path_component_prefix,
+    path_component_suffix, python_command,
 };
 
 // macOS 经 macos_path 直接 re-export posix 实现（经 mod.rs 显式 re-export 遮蔽
@@ -219,6 +220,13 @@ pub use super::posix::platform_compat_path;
 // 同上：macOS 由 macos_path re-export posix 实现遮蔽，本转发仅服务兜底目标。
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use super::posix::filesystem_path_identity_key;
+
+/// Unsupported targets assume a case-sensitive default volume (fail-exact
+/// rather than guessing a fold for an unknown filesystem).
+#[cfg(not(unix))]
+pub fn host_filesystem_names_case_insensitive() -> bool {
+    false
+}
 
 #[cfg(not(unix))]
 pub fn path_component_eq(component: &OsStr, expected: &str) -> bool {
