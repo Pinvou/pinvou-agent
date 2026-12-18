@@ -3063,7 +3063,7 @@ fn quarantined_read_refusal_carries_the_token_end_to_end() {
         );
         assert_single_refusal_wrap(&error);
         assert!(
-            error.contains("moved aside"),
+            error.contains("a quarantine copy of the unparseable file is preserved"),
             "the English body stays byte-identical after the token: {error}"
         );
     });
@@ -3477,44 +3477,36 @@ fn unreachable_previous_credential_refuses_the_replace() {
 }
 
 #[test]
-fn keep_existing_capture_refusal_carries_the_token_end_to_end() {
+fn keep_existing_fresh_key_ignores_unreachable_capture() {
     crate::platform::test_support::with_temp_home("save-keep-existing-unreachable", || {
-        // The KeepExisting arm performs the SAME authoritative capture as the
-        // Replace arm when a fresh id arrives with an explicit keep-existing
-        // action and a typed key. Its capture failures used to return bare
-        // errors while the Replace arm classified the identical faults — the
-        // localized keyring copy was unreachable from this lane (round-1014
-        // review). Both classes must ride the token here too.
+        // A fresh id has no previous credential to capture. KeepExisting
+        // therefore writes the first key without reading the keyring, even
+        // when that read would report an unreachable backend.
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
         store.set_keyring_unreachable();
         let mut model = model_deletion_test_model("m-keep", false);
         model.api_key = "sk-new".to_string();
         model.credential_action = Some(CredentialEditAction::KeepExisting);
 
-        // Add intent (None): an edit intent on an unseeded id would hit the
-        // stale-edit gate before the credential arm ever runs.
-        let error = super::settings::save_model_inner(model, None, &store)
-            .expect_err("an unreachable keyring must refuse the keep-existing save");
-
+        let saved_id = super::settings::save_model_inner(model, None, &store)
+            .expect("a fresh keep-existing key must not require a capture read");
+        assert_eq!(saved_id, "m-keep");
         assert!(
-            error.starts_with("save_model: [refusal:keyring_unreachable] "),
-            "the keep-existing capture classification must ride the command error: {error}"
-        );
-        assert_single_refusal_wrap(&error);
-        assert!(
-            store.ops().iter().all(|op| !op.starts_with("set:")),
-            "the refusal must precede the keyring write: {:?}",
+            store.ops().iter().any(|op| op.starts_with("set:")),
+            "the first key must reach the keyring write: {:?}",
             store.ops()
         );
         assert!(
-            UserPrefs::load().model_by_id("m-keep").is_none(),
-            "the refused add must not persist the record"
+            store.ops().iter().all(|op| !op.starts_with("get")),
+            "the fresh-id arm must skip the capture read: {:?}",
+            store.ops()
         );
+        assert!(UserPrefs::load().model_by_id("m-keep").is_some());
     });
 }
 
 #[test]
-fn keep_existing_unreadable_capture_refuses_with_the_read_failed_code() {
+fn keep_existing_fresh_key_ignores_failed_capture() {
     crate::platform::test_support::with_temp_home("save-keep-existing-read-error", || {
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
         store.fail_get();
@@ -3522,17 +3514,18 @@ fn keep_existing_unreadable_capture_refuses_with_the_read_failed_code() {
         model.api_key = "sk-new".to_string();
         model.credential_action = Some(CredentialEditAction::KeepExisting);
 
-        let error = super::settings::save_model_inner(model, None, &store)
-            .expect_err("an unreadable capture must refuse the keep-existing save");
-
+        let saved_id = super::settings::save_model_inner(model, None, &store)
+            .expect("a fresh keep-existing key must not require a capture read");
+        assert_eq!(saved_id, "m-keep");
         assert!(
-            error.starts_with("save_model: [refusal:credential_read_failed] "),
-            "the keep-existing read-failure classification must ride the command error: {error}"
+            store.ops().iter().any(|op| op.starts_with("set:")),
+            "the first key must reach the keyring write: {:?}",
+            store.ops()
         );
-        assert_single_refusal_wrap(&error);
         assert!(
-            error.contains("could not be read from the keyring"),
-            "the error must name the unreadable capture: {error}"
+            store.ops().iter().all(|op| !op.starts_with("get")),
+            "the fresh-id arm must skip the capture read: {:?}",
+            store.ops()
         );
     });
 }
