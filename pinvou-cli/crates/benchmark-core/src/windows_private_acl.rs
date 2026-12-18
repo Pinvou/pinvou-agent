@@ -11,13 +11,15 @@ use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
     AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
     EqualSid, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
-    INHERITED_ACE, InitializeAcl, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+    InitializeAcl, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
     SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
     UNPROTECTED_DACL_SECURITY_INFORMATION, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+use crate::windows_private_acl_policy::{MAX_TRUSTEES, unique_candidate_indices, verify_acl_bytes};
 
 pub fn ace_flags(directory: bool) -> u32 {
     if directory {
@@ -32,23 +34,29 @@ pub fn apply_and_verify(path: &Path, directory: bool) -> Result<(), ()> {
     let current = current_user_sid()?;
     let system = well_known_sid(WinLocalSystemSid)?;
     let administrators = well_known_sid(WinBuiltinAdministratorsSid)?;
-    // Under a SYSTEM/Administrators token the current SID can equal one of
-    // the well-known SIDs. Deduplicate before building: a duplicate ACE is
-    // redundant, and verification must expect the same unique ACE set.
-    let candidates: [(PSID, &[u8]); 3] = [
-        (current.as_psid(), current.as_bytes()),
-        (system.as_psid(), system.as_bytes()),
-        (administrators.as_psid(), administrators.as_bytes()),
+    // TokenUser is the account SID, so under LocalSystem it equals the
+    // LocalSystem well-known SID and would duplicate that ACE. An elevated
+    // Administrators token still carries the user's account SID here rather
+    // than the BuiltinAdministrators group SID (groups live in the token's
+    // group list), so that overlap is not expected, but deduplicating all
+    // three candidates keeps the DACL and its expectation aligned for any
+    // token whose user SID matches a well-known trustee.
+    let candidate_sids: [PSID; MAX_TRUSTEES] = [
+        current.as_psid(),
+        system.as_psid(),
+        administrators.as_psid(),
     ];
-    let mut sids: Vec<PSID> = Vec::new();
-    let mut expected: Vec<Vec<u8>> = Vec::new();
-    for (sid, bytes) in candidates {
-        if expected.iter().any(|existing| existing.as_slice() == bytes) {
-            continue;
-        }
-        sids.push(sid);
-        expected.push(bytes.to_vec());
-    }
+    let candidate_bytes: [&[u8]; MAX_TRUSTEES] = [
+        current.as_bytes(),
+        system.as_bytes(),
+        administrators.as_bytes(),
+    ];
+    let unique = unique_candidate_indices(&candidate_bytes);
+    let sids: Vec<PSID> = unique.iter().map(|&index| candidate_sids[index]).collect();
+    let expected: Vec<Vec<u8>> = unique
+        .iter()
+        .map(|&index| candidate_bytes[index].to_vec())
+        .collect();
     let acl = build_acl(&sids, ace_flags(directory), FILE_ALL_ACCESS)?;
     let previous = SecuritySnapshot::read(&wide)?;
     // An owner can rewrite its DACL without WRITE_OWNER. Requesting ownership
@@ -92,7 +100,7 @@ fn verify(wide: &[u16], directory: bool, expected: &[Vec<u8>], owner: PSID) -> R
         return Err(());
     }
     let acl = copy_acl_bytes(snapshot.dacl)?;
-    verify_acl_bytes(&acl, directory, expected)
+    verify_acl_bytes(&acl, ace_flags(directory) as u8, FILE_ALL_ACCESS, expected)
 }
 
 fn copy_acl_bytes(acl: *mut ACL) -> Result<Vec<u8>, ()> {
@@ -113,7 +121,7 @@ fn copy_acl_bytes(acl: *mut ACL) -> Result<Vec<u8>, ()> {
         )
     } == 0
         || info.AceCount == 0
-        || info.AceCount > 3
+        || info.AceCount as usize > MAX_TRUSTEES
         || info.AclBytesInUse < size_of::<ACL>() as u32
         || info.AclBytesInUse > u16::MAX as u32
     {
@@ -123,80 +131,6 @@ fn copy_acl_bytes(acl: *mut ACL) -> Result<Vec<u8>, ()> {
         std::slice::from_raw_parts(acl.cast::<u8>(), info.AclBytesInUse as usize).to_vec()
     };
     Ok(bytes)
-}
-
-fn verify_acl_bytes(acl: &[u8], directory: bool, expected: &[Vec<u8>]) -> Result<(), ()> {
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-    if expected.is_empty()
-        || expected.len() > 3
-        || acl.len() < size_of::<ACL>()
-        || read_u16(acl, 2)? as usize != acl.len()
-        || read_u16(acl, 4)? as usize != expected.len()
-    {
-        return Err(());
-    }
-    let expected_flags = ace_flags(directory) as u8;
-    let mut matched = [false; 3];
-    let mut offset = size_of::<ACL>();
-    for _ in 0..expected.len() {
-        let header_end = offset.checked_add(4).ok_or(())?;
-        let header = acl.get(offset..header_end).ok_or(())?;
-        let ace_size = u16::from_le_bytes([header[2], header[3]]) as usize;
-        let ace_end = offset.checked_add(ace_size).ok_or(())?;
-        let ace = acl.get(offset..ace_end).ok_or(())?;
-        if header[0] != ACCESS_ALLOWED_ACE_TYPE
-            || header[1] & INHERITED_ACE as u8 != 0
-            || header[1] != expected_flags
-            || ace.len() < 16
-            || read_u32(ace, 4)? != FILE_ALL_ACCESS
-        {
-            return Err(());
-        }
-        let sid = ace.get(8..).ok_or(())?;
-        let sub_authorities = *sid.get(1).ok_or(())? as usize;
-        if sid.first() != Some(&1)
-            || 8_usize
-                .checked_add(sub_authorities.checked_mul(4).ok_or(())?)
-                .ok_or(())?
-                != sid.len()
-        {
-            return Err(());
-        }
-        let Some(position) = expected
-            .iter()
-            .position(|expected_sid| expected_sid.as_slice() == sid)
-        else {
-            return Err(());
-        };
-        if matched[position] {
-            return Err(());
-        }
-        matched[position] = true;
-        offset = ace_end;
-    }
-    if offset == acl.len() && matched[..expected.len()].iter().all(|value| *value) {
-        Ok(())
-    } else {
-        Err(())
-    }
-}
-
-fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, ()> {
-    let raw: [u8; 2] = bytes
-        .get(offset..offset + 2)
-        .ok_or(())?
-        .try_into()
-        .map_err(|_| ())?;
-    Ok(u16::from_le_bytes(raw))
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, ()> {
-    let raw: [u8; 4] = bytes
-        .get(offset..offset + 4)
-        .ok_or(())?
-        .try_into()
-        .map_err(|_| ())?;
-    Ok(u32::from_le_bytes(raw))
 }
 
 struct SecuritySnapshot {
@@ -497,54 +431,5 @@ mod tests {
         let fixture = OwnedFixture::without_write_owner(false);
         assert_eq!(apply_and_verify(&fixture.path, false), Ok(()));
         assert_eq!(apply_and_verify(&fixture.path, false), Ok(()));
-    }
-
-    fn synthetic_acl(expected_flags: u8, sids: &[&[u8]]) -> Vec<u8> {
-        const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-        let mut acl = vec![0_u8; size_of::<ACL>()];
-        let total = size_of::<ACL>() + sids.iter().map(|sid| 8 + sid.len()).sum::<usize>();
-        acl[0] = ACL_REVISION as u8;
-        acl[2..4].copy_from_slice(&(total as u16).to_le_bytes());
-        acl[4..6].copy_from_slice(&(sids.len() as u16).to_le_bytes());
-        for sid in sids {
-            let ace_size = (8 + sid.len()) as u16;
-            acl.push(ACCESS_ALLOWED_ACE_TYPE);
-            acl.push(expected_flags);
-            acl.extend_from_slice(&ace_size.to_le_bytes());
-            acl.extend_from_slice(&FILE_ALL_ACCESS.to_le_bytes());
-            acl.extend_from_slice(sid);
-        }
-        acl
-    }
-
-    #[test]
-    fn duplicate_expected_sids_are_accepted_once_per_unique_ace() {
-        // A SID is 1 revision + 1 subauthority count + 6-byte authority +
-        // 4-byte subauthority (12 bytes).
-        let sid_a: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 0x12, 0, 0, 0];
-        let sid_b: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 0x34, 0, 0, 0];
-        let expected = vec![sid_a.to_vec(), sid_b.to_vec()];
-        let acl = synthetic_acl(0, &[sid_a, sid_b]);
-        assert_eq!(verify_acl_bytes(&acl, false, &expected), Ok(()));
-
-        // The ACL must have exactly the expected unique ACE set: a duplicate
-        // ACE on disk is rejected, as is a missing one.
-        let duplicate_ace = synthetic_acl(0, &[sid_a, sid_a, sid_b]);
-        assert!(verify_acl_bytes(&duplicate_ace, false, &expected).is_err());
-        let missing_ace = synthetic_acl(0, &[sid_a]);
-        assert!(verify_acl_bytes(&missing_ace, false, &expected).is_err());
-    }
-
-    #[test]
-    fn truncated_ace_is_rejected_without_reading_past_the_acl() {
-        let mut acl = vec![0_u8; 12];
-        let acl_len = acl.len() as u16;
-        acl[2..4].copy_from_slice(&acl_len.to_le_bytes());
-        acl[4..6].copy_from_slice(&3_u16.to_le_bytes());
-        acl[8] = 0;
-        acl[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
-
-        let expected = vec![vec![0], vec![0], vec![0]];
-        assert!(verify_acl_bytes(&acl, false, &expected).is_err());
     }
 }

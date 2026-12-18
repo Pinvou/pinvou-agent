@@ -5,17 +5,26 @@
 //! the request, model selection, tools, submission and collection remain owned
 //! by the existing product runtime. This host does not create browser windows.
 //!
-//! Isolation is validated against the default product home: a `PINVOU3_HOME`
-//! that the product's own resolver resolves to `<real home>/.pinvou3` is
-//! refused, because an evaluation against the live install would write
-//! transcripts/state into (and read model configuration from) it.
+//! Isolation is validated in two layers. First `support::sandbox_home()`
+//! enforces the CLI's product-root contract: a set `PINVOU3_HOME` must be
+//! valid UTF-8, non-empty/non-whitespace, and resolve to an absolute path.
+//! On Windows the product's compatibility normalizer trims the override, so a
+//! whitespace-only value resolves to an empty path; the raw trim check rejects
+//! it on every platform before resolution. Second, the resolved root must not
+//! be the default product home `<real home>/.pinvou3`: an evaluation against
+//! the live install would write transcripts/state into (and read model
+//! configuration from) it, so that root is refused up front. That comparison
+//! is lexical, so alias spellings that reach the default directory through
+//! `..`, symlinks, or a case-insensitive volume are not detected here either;
+//! pass a genuinely separate directory.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use pinvou_cli::support::sandbox_home;
 use pinvou3_lib::agentic_task::{AgenticTaskRequest, run_agentic_task};
 use pinvou3_lib::headless_bridge::run_windowless_host;
-use pinvou3_lib::platform::paths::{pinvou3_home, user_home_dir};
+use pinvou3_lib::platform::paths::user_home_dir;
 
 fn evaluation_options(
     value: &serde_json::Value,
@@ -33,36 +42,41 @@ fn evaluation_options(
     Ok((code_mode, roots))
 }
 
-/// Whether the product's own resolver (`platform::paths::pinvou3_home`)
-/// resolves the current environment to the default product home
-/// (`<real home>/.pinvou3`): a non-UTF-8 `PINVOU3_HOME` is ignored by the
+fn default_product_home() -> PathBuf {
+    user_home_dir().join(".pinvou3")
+}
+
+/// Whether `resolved` — a path produced by the product's own resolver
+/// (`platform::paths::pinvou3_home`) — is the default product home
+/// (`<real home>/.pinvou3`). A non-UTF-8 `PINVOU3_HOME` is ignored by that
 /// resolver itself (which then boots the default home), and UTF-8 values go
-/// through the product's compatibility normalization, so this comparison is
-/// exactly the boot decision. That decision is lexical, so alias spellings
+/// through the product's compatibility normalization, so comparing its output
+/// is exactly the boot decision. That decision is lexical, so alias spellings
 /// that reach the default directory through `..`, symlinks, or a
 /// case-insensitive volume are not detected here either — pass a genuinely
 /// separate directory. Running live evaluations against the default
 /// home would mutate the user's real install, so the entry refuses it up
 /// front instead of relying on the caller.
-fn resolves_to_default_product_home() -> bool {
-    pinvou3_home() == user_home_dir().join(".pinvou3")
+fn is_default_product_home(resolved: &Path) -> bool {
+    resolved == default_product_home()
 }
 
-fn validate_isolated_product_home() -> Result<(), &'static str> {
-    if std::env::var_os("PINVOU3_HOME").is_none_or(|value| value.is_empty()) {
-        return Err("set an isolated PINVOU3_HOME before running live evaluations");
+fn validate_isolated_product_home() -> Result<(), String> {
+    if std::env::var_os("PINVOU3_HOME").is_none() {
+        return Err("set an isolated PINVOU3_HOME before running live evaluations".to_string());
     }
-    // Check the RESOLVED home, not just the raw env string: whitespace-only
-    // values can normalize to empty and relative values stay relative, both
-    // of which would bypass a raw non-empty check and land outside isolation.
-    let resolved = pinvou3_home();
-    if resolved.as_os_str().is_empty() || !resolved.is_absolute() {
-        return Err("PINVOU3_HOME must resolve to an absolute isolated directory");
-    }
-    if resolves_to_default_product_home() {
+    // `sandbox_home` reads the raw override and resolves the product root
+    // exactly once, rejecting non-UTF-8, empty/whitespace, and relative roots
+    // with the shared CLI contract. Comparing the resolved path against the
+    // default home below avoids a second resolver call.
+    let resolved = sandbox_home().map_err(|error| {
+        format!("PINVOU3_HOME must resolve to an absolute isolated directory: {error}")
+    })?;
+    if is_default_product_home(&resolved) {
         return Err(
             "PINVOU3_HOME points at the default product home; evaluations \
-             must run against a truly isolated directory",
+             must run against a truly isolated directory"
+                .to_string(),
         );
     }
     Ok(())
@@ -91,9 +105,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        evaluation_options, resolves_to_default_product_home, validate_isolated_product_home,
+        default_product_home, evaluation_options, is_default_product_home,
+        validate_isolated_product_home,
     };
-    use pinvou3_lib::platform::paths::user_home_dir;
+    use pinvou3_lib::platform::paths::{pinvou3_home, user_home_dir};
     use serde_json::json;
     use std::ffi::{OsStr, OsString};
     use std::sync::{Mutex, PoisonError};
@@ -167,31 +182,43 @@ mod tests {
         let _lock = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let mut env = EnvGuard::set(None);
         assert!(
-            resolves_to_default_product_home(),
+            is_default_product_home(&pinvou3_home()),
             "an unset PINVOU3_HOME boots the default home (main refuses unset \
              up front with its own message)"
         );
 
         let default = user_home_dir().join(".pinvou3");
         env.replace(Some(default.as_os_str()));
-        assert!(resolves_to_default_product_home());
+        assert!(is_default_product_home(&pinvou3_home()));
         env.replace(Some(
             std::path::PathBuf::from(format!("{}/", default.display())).as_os_str(),
         ));
-        assert!(resolves_to_default_product_home());
+        assert!(is_default_product_home(&pinvou3_home()));
         env.replace(Some(default.join("eval").as_os_str()));
         assert!(
-            !resolves_to_default_product_home(),
+            !is_default_product_home(&pinvou3_home()),
             "a subdirectory of the default home is a fresh tree and must pass"
         );
         env.replace(Some(OsStr::new("/tmp/prompt-eval-home")));
-        assert!(!resolves_to_default_product_home());
+        assert!(!is_default_product_home(&pinvou3_home()));
     }
 
     #[test]
     fn whitespace_and_relative_home_values_are_rejected() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let mut env = EnvGuard::set(None);
+        assert!(
+            validate_isolated_product_home().is_err(),
+            "an unset PINVOU3_HOME must not fall back to the live install"
+        );
+        env.replace(Some(OsStr::new("")));
+        assert!(
+            validate_isolated_product_home().is_err(),
+            "an empty PINVOU3_HOME must not bypass isolation"
+        );
+        // On Windows the product resolver trims the override, so this value
+        // resolves to an empty path; on Unix it stays relative. `sandbox_home`
+        // rejects it in both cases (raw trim check plus absolute-path check).
         env.replace(Some(OsStr::new("   ")));
         assert!(
             validate_isolated_product_home().is_err(),
@@ -201,6 +228,11 @@ mod tests {
         assert!(
             validate_isolated_product_home().is_err(),
             "relative PINVOU3_HOME must not bypass isolation"
+        );
+        env.replace(Some(default_product_home().as_os_str()));
+        assert!(
+            validate_isolated_product_home().is_err(),
+            "the default product home must be refused even with an absolute path"
         );
         env.replace(Some(std::env::temp_dir().as_os_str()));
         assert!(
@@ -220,6 +252,6 @@ mod tests {
         let _lock = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let mut env = EnvGuard::set(None);
         env.replace(Some(OsStr::from_bytes(b"/tmp/prompt-eval-\xff")));
-        assert!(resolves_to_default_product_home());
+        assert!(is_default_product_home(&pinvou3_home()));
     }
 }

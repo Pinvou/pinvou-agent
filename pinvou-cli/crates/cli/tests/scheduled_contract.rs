@@ -1595,12 +1595,7 @@ fn once_at_rejects_calendar_overflow_like_the_foundation() {
     use chrono::Datelike;
     let year = chrono::Utc::now().year() + 1;
     let rrule = format!("FREQ=ONCE;AT={year}-02-28T08:30:00Z");
-    let mut argv = create_argv(
-        "Real date",
-        prompt.to_str().unwrap(),
-        &rrule,
-        &[],
-    );
+    let mut argv = create_argv("Real date", prompt.to_str().unwrap(), &rrule, &[]);
     argv.insert(0, "pinvou");
     let value = run_json(&argv);
     assert_eq!(value["name"], "Real date");
@@ -2168,12 +2163,7 @@ fn rfc3339_once_accepts_lowercase_separator_like_the_foundation() {
     use chrono::Datelike;
     let year = chrono::Utc::now().year() + 1;
     let rrule = format!("FREQ=ONCE;AT={year}-02-28t08:30:00z");
-    let mut argv = create_argv(
-        "lowercase separator",
-        prompt.to_str().unwrap(),
-        &rrule,
-        &[],
-    );
+    let mut argv = create_argv("lowercase separator", prompt.to_str().unwrap(), &rrule, &[]);
     argv.insert(0, "pinvou");
     let created = run_json(&argv);
     assert_eq!(created["id"].as_str().map(str::len), Some(36));
