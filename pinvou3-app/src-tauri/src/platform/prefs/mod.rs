@@ -1644,6 +1644,15 @@ impl UserPrefs {
         // provider normalization) without persisting or touching keyrings.
         prefs.migrate_models();
         prefs.normalize_saved_model_metadata();
+        // Mirror load's memory-locale policy too (982 round-6 P2): the
+        // ordinary load folds `memory_enabled` off for locales outside the
+        // memory-supported set, but a legacy/hand-edited file keeps the
+        // stale flag on disk. A snapshot that skipped the fold would let
+        // the CLI's scheduled-task create gate accept a memory-organize
+        // task from a settings state the app itself treats as
+        // memory-disabled. In-memory only, like every mirror above: the
+        // stored flags stay untouched for the transaction to own.
+        prefs.enforce_memory_locale_policy();
         Some(prefs)
     }
 
@@ -5078,6 +5087,36 @@ mod tests {
             std::fs::write(&path, "\u{feff}{\"theme\":\"liquid-light\"}").unwrap();
             let bom = UserPrefs::load_for_validation().expect("BOM-led valid settings");
             assert_eq!(bom.theme, Theme::LiquidLight);
+        });
+    }
+
+    /// 982 round-6 review P2: the read-only validation snapshot must agree
+    /// with the ordinary load's memory-locale fold, or the CLI's
+    /// scheduled-task create gate reads a stale `memory_enabled: true` from
+    /// a legacy/hand-edited file and accepts a memory-organize task the
+    /// running app itself treats as memory-disabled. The probe also stays
+    /// non-persisting: the stored flags are left for the transaction.
+    #[test]
+    fn load_for_validation_mirrors_the_memory_locale_policy() {
+        with_temp_home("prefs-validation-memory-locale", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, r#"{"language":"en","memory_enabled":true}"#).unwrap();
+            let snapshot = UserPrefs::load_for_validation().expect("parseable settings");
+            assert!(
+                !snapshot.memory_enabled,
+                "the snapshot must fold the unsupported-locale memory flag off, like load does"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                r#"{"language":"en","memory_enabled":true}"#,
+                "the validation probe must not rewrite the stored flags"
+            );
+
+            // Control: a supported locale keeps the saved flag on.
+            std::fs::write(&path, r#"{"language":"zh-Hans","memory_enabled":true}"#).unwrap();
+            let supported = UserPrefs::load_for_validation().expect("parseable settings");
+            assert!(supported.memory_enabled);
         });
     }
 
