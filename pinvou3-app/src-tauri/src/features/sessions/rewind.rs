@@ -1874,7 +1874,7 @@ mod tests {
     #[test]
     fn oversized_sidecar_is_quarantined_and_rewind_recovers() {
         let (_lock, _env, tmp) = isolated_home();
-        let _store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
         let path = rewound_turns_path();
         std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
             .expect("create sessions root");
@@ -2120,7 +2120,7 @@ mod tests {
     #[test]
     fn live_and_unverifiable_session_records_survive_the_reclaim() {
         let (_lock, _env, tmp) = isolated_home();
-        let _store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
         let path = rewound_turns_path();
         std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
             .expect("create sessions root");
