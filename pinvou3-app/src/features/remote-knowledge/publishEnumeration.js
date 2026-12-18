@@ -14,6 +14,14 @@
 // reports `capped` when its bound is exceeded and the consumer refuses
 // instead of preparing an incomplete publish.
 
+// Publish enumeration runaway guard, shared with the Rust command's
+// `KB_PUBLISH_SNAPSHOT_MAX_CAP` (pinned equal by
+// tests/kb_switch_publish_contracts.test.mjs). Derived from the 2 MiB Web RPC
+// response ceiling: (2 MiB - 64 KiB envelope headroom) / ~256 bytes per
+// minimal `Document` row = 7,936 rows. The backend additionally trims
+// pathological long-path rows to the same wire budget before responding.
+export const KB_PUBLISH_SNAPSHOT_CAP = 7936;
+
 /**
  * Consume ONE backend snapshot as the publish upload queue's source list,
  * refusing empty and truncated results.
@@ -27,9 +35,10 @@
  *   guard). The messages are the already-translated i18n copies;
  *   `{count}` / `{cap}` in `cappedMessage` are substituted here.
  * @returns {Promise<Array>} The snapshot's documents, publish-ready.
- * @throws {Error} `emptyMessage` when the snapshot has no documents;
- *   `cappedMessage` (with `{count}` = truncated row count, `{cap}` = the
- *   bound) when the backend reports the bound was exceeded.
+ * @throws {Error} `cappedMessage` (with `{count}` = truncated row count,
+ *   `{cap}` = the bound) when the backend reports the bound was exceeded
+ *   (including a zero-row capped snapshot from a `cap: 0` request);
+ *   `emptyMessage` only for a complete, genuinely empty snapshot.
  */
 export async function preparePublishQueue(invoke, {
   collectionId,
@@ -41,11 +50,11 @@ export async function preparePublishQueue(invoke, {
     collectionId,
     cap,
   })) || {};
-  if (!documents.length) throw new Error(emptyMessage);
   if (capped) {
     throw new Error(cappedMessage
       .split('{count}').join(String(documents.length))
       .split('{cap}').join(String(cap)));
   }
+  if (!documents.length) throw new Error(emptyMessage);
   return documents;
 }

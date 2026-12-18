@@ -53,7 +53,6 @@
     "kb_collection_list",
     "kb_collection_update",
     "kb_documents",
-    "kb_documents_for_publish",
     "kb_embed_info",
     "kb_index_cancel",
     "kb_index_failed_files",

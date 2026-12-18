@@ -20,6 +20,11 @@ use pinvou_knowledge::embedding::{Embedder, blob_to_vec, cosine, vec_to_blob};
 
 use super::now;
 
+/// Hard row ceiling for `list_documents_snapshot` (publish enumeration).
+/// Single source shared with `super::KB_PUBLISH_SNAPSHOT_MAX_CAP`; storage
+/// re-clamps so a raw `usize::MAX` caller can never turn the LIMIT into an
+/// unbounded full-table materialization.
+pub(super) const MAX_DOCUMENTS_SNAPSHOT_ROWS: usize = super::KB_PUBLISH_SNAPSHOT_MAX_CAP;
 /// chunk 切块参数：~512 token ≈ 中文 600 字符；15% 重叠保留上下文。
 const CHUNK_CHARS: usize = 600;
 const CHUNK_OVERLAP: usize = 90;
@@ -413,15 +418,16 @@ impl L1Store {
     ///
     /// `cap` 是硬上界（runaway guard）：结果行数超过 `cap` 时 `capped=true`
     /// 并截断为 `(name, id)` 全序的前 `cap` 行（确定性前缀），由调用方如实
-    /// 报告不完整，绝不按「完整」准备发布。LIMIT 以 clamp 构造（与
-    /// [`Self::list_documents`] 同一 cast 政策：usize→i64 裸转换会在
-    /// `cap+1` 溢出时回绕成负数，SQLite 读作无界，整表物化）。
+    /// 报告不完整，绝不按「完整」准备发布。调用方值与存储层上限
+    /// [`MAX_DOCUMENTS_SNAPSHOT_ROWS`] 取较小值（防御 `usize::MAX` 把 LIMIT
+    /// 退化为无界整表物化；与 [`Self::list_documents`] 同一 cast 政策）。
     pub fn list_documents_snapshot(
         &self,
         collection_id: i64,
         cap: usize,
     ) -> rusqlite::Result<(Vec<Document>, bool)> {
         let c = self.conn.lock();
+        let cap = cap.min(MAX_DOCUMENTS_SNAPSHOT_ROWS);
         let lim = i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX);
         let sql = "SELECT d.id,d.collection_id,c.name,d.path,d.name,d.ext,d.size,d.mtime,d.parse_status,d.n_chunks \
                    FROM documents d JOIN collections c ON c.id=d.collection_id \
@@ -1408,6 +1414,48 @@ mod tests {
             26,
             "a sibling collection's rows must not leak in"
         );
+    }
+
+    /// Storage-layer defense-in-depth: `usize::MAX` or any over-ceiling cap
+    /// must clamp to `MAX_DOCUMENTS_SNAPSHOT_ROWS` instead of turning the
+    /// LIMIT into an unbounded full-table read. One row past the ceiling is
+    /// seeded directly in a single transaction to keep the setup cheap.
+    #[test]
+    fn list_documents_snapshot_clamps_cap_at_the_storage_layer() {
+        let l1 = mem();
+        let cid = l1
+            .create_collection("publish-snapshot-clamp", None, None)
+            .unwrap();
+        {
+            let mut c = l1.conn.lock();
+            let tx = c.transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO documents(collection_id,path,name,ext,size,mtime,parse_status,parsed_at) \
+                         VALUES(?1,?2,?3,'md',10,0,'pending',0)",
+                    )
+                    .unwrap();
+                for index in 0..=MAX_DOCUMENTS_SNAPSHOT_ROWS {
+                    let name = format!("clamped-{index:05}.md");
+                    let path = format!("/tmp/{name}");
+                    stmt.execute(params![cid, path, name]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        for cap in [MAX_DOCUMENTS_SNAPSHOT_ROWS + 1, usize::MAX] {
+            let (documents, capped) = l1.list_documents_snapshot(cid, cap).unwrap();
+            assert_eq!(
+                documents.len(),
+                MAX_DOCUMENTS_SNAPSHOT_ROWS,
+                "cap {cap} must clamp to the storage ceiling"
+            );
+            assert!(
+                capped,
+                "a collection past the ceiling must report capped for cap {cap}"
+            );
+        }
     }
 
     /// 快照形状钉（limits-audit review P2）：整个枚举 = 一次 SELECT——方法
