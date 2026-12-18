@@ -1017,14 +1017,18 @@ try {
   assert.match(interaction, /async function setAskOnGuardrail\(targetSessionId, enabled\)/, '会话级守卫询问开关');
   assert.match(interaction, /invoke\("set_ask_on_guardrail", \{ sessionId: sid, enabled: !!enabled \}\)/,
     '守卫询问开关 invoke 形状（显式 sessionId）');
-  assert.match(interaction, /let previousAsk = true;\s*runSyncOnSession\(sid, function \(\) \{\s*previousAsk = \(state\.modeState && state\.modeState\.askOnGuardrail\) !== false;/,
-    '乐观翻转前必须在触发会话的 runSyncOnSession 内记录旧值（失败回滚用；round-13：乐观写不得落裸全局面）');
+  assert.match(interaction, /const switchAttempt = shared\.beginModeSwitchAttempt\(\);/,
+    'setAskOnGuardrail 必须在派发前取共享栅栏 attempt（与 setSessionMode 同一派发序，消除 ABA/跨面竞态）');
+  assert.doesNotMatch(interaction, /askGuardrailAttempts/,
+    '不得再用闭包内 per-sid 计数器：会 ABA 复用并在删除/重建后泄漏');
+  assert.match(interaction, /let previousAsk = true;\s*runSyncOnSession\(sid, function \(\) \{\s*const confirmed = shared\.lastConfirmedAskOnGuardrail\(sid\);\s*previousAsk = typeof confirmed === "boolean"\s*\?\s*confirmed\s*:\s*\(state\.modeState && state\.modeState\.askOnGuardrail\) !== false;/,
+    '乐观翻转前必须在触发会话的 runSyncOnSession 内记录最近确认的权威 ask 值（失败回滚基线；round-13：乐观写不得落裸全局面）');
   // reviewer P3：失败权威复核必须带 epoch 校验——重读发出到返回之间若落到
   // 更新的权威写回/广播（applyAuthoritativeModeState 统一 bump 共享 epoch
   // 表），本次读取已陈旧，应用它会覆盖更新的权威状态；丢弃后回滚值兜底
-  // （syncModeState 同一契约）。没有这道校验，双击相反开关且两次写都失败
-  // 时，后到的陈旧重读可能盖掉并发广播刚收敛的显示。
-  assert.match(interaction, /const epoch = modeStateEpochs\[sid\] \|\| 0;[\s\S]{0,300}?if \(\(modeStateEpochs\[sid\] \|\| 0\) === epoch\) applyAuthoritativeModeState\(sid, ms\);/,
+  // （syncModeState 同一契约）。同时校验共享栅栏：较新结算在重读窗口内落地
+  // 时该恢复读也必须作废。
+  assert.match(interaction, /const epoch = modeStateEpochs\[sid\] \|\| 0;[\s\S]{0,400}?if \(!shared\.isModeSwitchAttemptStale\(sid, switchAttempt\) &&\s*\(modeStateEpochs\[sid\] \|\| 0\) === epoch\) \{[\s\S]{0,200}?applyAuthoritativeModeState\(sid, ms\);/,
     'setAskOnGuardrail 失败重读必须捕获并校验 epoch（陈旧读取不得覆盖权威广播）');
   assert.match(interaction, /async function decideApproval\(approvalId, decision, targetSessionId\)/,
     '决策回传支持显式目标会话');
