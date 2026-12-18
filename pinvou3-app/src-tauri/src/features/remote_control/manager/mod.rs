@@ -4481,7 +4481,6 @@ mod tests {
             "web_access_render_artifact_visual",
             "web_access_update_settings",
             "web_access_create_session",
-            "web_access_create_session_and_chat",
             "web_access_list_sessions",
             "web_access_list_archived_sessions",
             "web_access_chat",
@@ -4511,6 +4510,16 @@ mod tests {
                 "{command} must be Web-scoped"
             );
         }
+        // Retired from the Web policy: the legacy atomic create-and-chat
+        // command created an unbound plain Session (default Auto) and chatted
+        // immediately, bypassing executable-posture admission. The command
+        // body also denies it as defense in depth; the policy must stay closed.
+        assert!(
+            !policy
+                .commands
+                .contains("web_access_create_session_and_chat"),
+            "the legacy atomic create-and-chat command must stay retired from the Web policy"
+        );
         // The auxiliary conversation (aux session) commands: the WebUI
         // auxChat domain (bridge.js auxChatEnsure/auxChatReset)
         // depends on them directly; once allowed, the central validator's
