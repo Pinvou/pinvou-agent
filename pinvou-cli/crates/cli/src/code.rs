@@ -5955,7 +5955,7 @@ fn checkpoints_rewind(
         Ok((undo, outcome, invalidate_cleanup))
     })();
     let (execution_result, invalidate_cleanup) = match execution_result {
-        Ok((undo, outcome, cleanup)) => (Ok((undo, outcome)), Some(cleanup)),
+        Ok((undo, outcome, cleanup)) => (Ok((undo, outcome)), cleanup),
         Err(error) => (Err(error), None),
     };
     // Release the broad admission flock BEFORE the slow external git ref
