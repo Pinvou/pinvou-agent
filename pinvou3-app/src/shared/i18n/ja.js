@@ -7,6 +7,7 @@ import { trayLabels } from './tray/ja.js';
 /* eslint-disable sonarjs/no-nested-template-literals, sonarjs/no-unenclosed-multiline-block, sonarjs/no-hardcoded-secrets -- compact i18n dictionary: nested templates mirror the copy structure one-to-one; credential field names are false-positive secrets */
 import { dictEn } from './en.js';
 import { browserJa } from './browser.js';
+import { MEMORY_REFUSAL_COPY } from '../memory-refusal.mjs';
 
 const conversationJa = {
   completed:'完了', failed:'失敗', interrupted:'中断', cancelled:'キャンセル済み', limitReached:'上限に到達', processing:'処理中', processingActive:'処理中',
@@ -1111,7 +1112,7 @@ dictJa.uiSettingsDetail.memoryLoadFailed = 'メモリプロフィールの読み
 
 dictJa.uiSettingsDetail.memoryDeleteFailed = 'メモリの削除に失敗しました。再試行してください。';
 dictJa.uiSettingsDetail.memorySaveFailed = 'メモリプロフィールの保存に失敗しました。再試行してください。';
-dictJa.uiSettingsDetail.memoryProfileLabelRejected = 'プロフィール名は正規化後に空になるため保存されませんでした。名前を短くするか、項目を空にしてください。';
+Object.assign(dictJa.uiSettingsDetail, MEMORY_REFUSAL_COPY.ja);
 
 dictJa.uiSettingsDetail.memorySourceUnavailable = '一部のメモリ情報を一時的に利用できません。前回正常に読み込んだ内容を保持しています。';
 

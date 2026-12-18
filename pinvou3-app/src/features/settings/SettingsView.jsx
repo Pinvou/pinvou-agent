@@ -9,6 +9,7 @@ import { can, isWeb } from '../../shared/platform.js';
 import { copyClipboardText } from '../../shared/clipboard.js';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { pathBasename } from '../../shared/path-utils.js';
+import { memoryLabelRefusalMessage } from '../../shared/memory-refusal.mjs';
 import { invokeTauri } from '../../platform/tauri/client.js';
 import qwenIcon from '../../brand-icons/qwen.svg';
 import {
@@ -4026,13 +4027,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // The three memory error banners (delete / profile-save / load-or-warning) share the
       // identical banner chrome and priority order; only the copy differs, so collapse them
       // into one computed message and render a single banner.
-      // profileSaveError carries the backend's own refusal message (e.g. the
-      // wipe-shaped-label guard's hint to shorten or clear the label) — surface
-      // it verbatim instead of the generic "please try again" copy, which
-      // invited retrying the exact rejected input (r4 review). Generic
-      // failures stay localized: the save lane maps non-refusal errors to
-      // `memorySaveFailed` so zh/ja users never see a raw English backend
-      // string (r12 review).
+      // profileSaveError carries the localized message chosen by the save lane:
+      // a structured profile-label refusal maps to cause-specific trilingual
+      // copy, while generic failures map to `memorySaveFailed`, so no raw
+      // backend string reaches the banner.
       const memoryBannerMessage = memoryDeleteError
         ? settingsCopy.memoryDeleteFailed
         : profileSaveError
@@ -4071,14 +4069,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
           setMemoryEditor(null);
         } catch (error) {
-          // Backend refusals cross the bridge as plain strings on Tauri and as
-          // Error objects on Web; strip the Error/prefix wrapper before
-          // classifying, then render localized copy instead of exposing the
-          // internal English backend sentence to zh/ja users.
-          const raw = String((error && error.message) || error || '');
-          const detail = raw.startsWith('Error: ') ? raw.slice(7) : raw;
-          const refusal = detail.startsWith('memory_profile_label_rejected');
-          const message = refusal ? settingsCopy.memoryProfileLabelRejected : settingsCopy.memorySaveFailed;
+          // Shared classifier unwraps Tauri raw strings / Web Error wrappers
+          // and maps the structured refusal sub-code to localized copy; any
+          // other failure stays on the localized generic save-failure copy.
+          const message = memoryLabelRefusalMessage(error, settingsCopy, settingsCopy.memorySaveFailed);
           setMemoryEditorError(message);
           setProfileSaveError(message);
         } finally {

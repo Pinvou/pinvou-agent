@@ -7,6 +7,7 @@ import { trayLabels } from './tray/en.js';
 
 /* eslint-disable sonarjs/no-nested-template-literals, sonarjs/no-unenclosed-multiline-block -- compact i18n dictionary: nested templates mirror the copy structure one-to-one; credential field names are false-positive secrets */
 import { browserEn } from './browser.js';
+import { MEMORY_REFUSAL_COPY } from '../memory-refusal.mjs';
 
 const conversationEn = {
   completed:'Completed', failed:'Failed', interrupted:'Interrupted', cancelled:'Cancelled', limitReached:'Limit reached', processing:'Processing', processingActive:'Processing',
@@ -1107,7 +1108,7 @@ dictEn.uiSettingsDetail.memoryLoadFailed = 'Failed to load memory profile. Pleas
 
 dictEn.uiSettingsDetail.memoryDeleteFailed = 'Failed to delete memory. Please try again.';
 dictEn.uiSettingsDetail.memorySaveFailed = 'Failed to save memory profile. Please try again.';
-dictEn.uiSettingsDetail.memoryProfileLabelRejected = 'The profile label would be emptied after normalization. Nothing was saved — shorten the label or clear the field.';
+Object.assign(dictEn.uiSettingsDetail, MEMORY_REFUSAL_COPY.en);
 
 dictEn.uiSettingsDetail.memorySourceUnavailable = 'Some memory sources are temporarily unavailable. The last successfully loaded content is preserved.';
 

@@ -408,6 +408,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
   // 注意:发给 LLM 的指令不在此表,保持中文。
   const BT_TABLE = {
     en: {
+      ...(typeof window !== "undefined" && window.PinvouMemoryRefusal ? window.PinvouMemoryRefusal.copy.en : {}),
       newChatFailed: "⚠️ Failed to create chat: ", loadChatFailed: "⚠️ Failed to load chat: ", deleteFailed: "⚠️ Delete failed: ",
       personaUnequipped: "🎴 Expert card removed: ",
       reviewFixHeader: "Apply the review notes below — **revise only the targeted sections, do not rewrite the whole document**:",
@@ -484,7 +485,6 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       memoryWriteFailed: "Failed to write memory: ",
       memoryIgnoreFailed: "Failed to ignore memory: ",
       memoryNeverFailed: "Failed to update the never-ask setting: ",
-      memoryProfileLabelRejected: "The profile label would be emptied after normalization — nothing was saved; shorten it or clear the field",
       planTicketExpired: "⚠️ The plan ticket has expired. Regenerate the plan before running it",
       downloadLimitSuffix: size => " (current file " + size + " MiB)",
       downloadLimitError: suffix => "Remote artifact downloads are limited to 256 MiB" + suffix + ". Open the file directly on the desktop.",
@@ -545,6 +545,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       attachReadFailed: "This attachment could not be read on the desktop.",
     },
     ja: {
+      ...(typeof window !== "undefined" && window.PinvouMemoryRefusal ? window.PinvouMemoryRefusal.copy.ja : {}),
       newChatFailed: "⚠️ 新規チャットの作成に失敗: ", loadChatFailed: "⚠️ チャットの読み込みに失敗: ", deleteFailed: "⚠️ 削除に失敗: ",
       personaUnequipped: "🎴 エキスパートカードを外しました: ",
       reviewFixHeader: "下のレビュー意見に従い、**該当するセクションのみを修正してください。全文の書き直しはしないでください**：",
@@ -621,7 +622,6 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       memoryWriteFailed: "メモリの書き込みに失敗：",
       memoryIgnoreFailed: "メモリの無視に失敗：",
       memoryNeverFailed: "「今後表示しない」の設定に失敗：",
-      memoryProfileLabelRejected: "プロフィール名は正規化後に空になるため保存されませんでした。短くするか空にしてください",
       planTicketExpired: "⚠️ プランの認証情報が失効しました。プランを再生成してから実行してください",
       downloadLimitSuffix: size => "（現在のファイル " + size + " MiB）",
       downloadLimitError: suffix => "リモート制御での成果物ダウンロード上限は 256 MiB です" + suffix + "。デスクトップ側で直接開いてください。",
@@ -682,6 +682,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       attachReadFailed: "この添付ファイルはデスクトップで読み取れませんでした。",
     },
     zh: {
+      ...(typeof window !== "undefined" && window.PinvouMemoryRefusal ? window.PinvouMemoryRefusal.copy.zh : {}),
       newChatFailed: "⚠️ 新建对话失败: ", loadChatFailed: "⚠️ 加载对话失败: ", deleteFailed: "⚠️ 删除失败: ",
       personaUnequipped: "🎴 已卸下专家卡牌: ",
       reviewFixHeader: "请按下面的检阅意见，**只定向修改对应段落，不要全文重写**：",
@@ -758,7 +759,6 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       memoryWriteFailed: "记忆写入失败：",
       memoryIgnoreFailed: "忽略记忆失败：",
       memoryNeverFailed: "设置不再提示失败：",
-      memoryProfileLabelRejected: "该档案称呼经规范化后会被清空，未保存；请缩短称呼或清空该字段",
       planTicketExpired: "⚠️ 方案凭证已失效，请重新生成方案后再执行",
       downloadLimitSuffix: size => "（当前文件 " + size + " MiB）",
       downloadLimitError: suffix => "远程控制单个产物下载上限为 256 MiB" + suffix + "，请在桌面端直接打开该文件。",

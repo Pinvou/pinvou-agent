@@ -923,7 +923,7 @@ enum TargetFreshness {
 /// hit, so the caller can append one summary warning.
 fn apply_organize_actions(
     actions: &[OrganizeAction],
-    mut removal_budget: u32,
+    removal_budget: u32,
 ) -> (
     BTreeMap<String, u32>,
     BTreeMap<String, u32>,
@@ -931,6 +931,27 @@ fn apply_organize_actions(
     Vec<String>,
     bool,
 ) {
+    apply_organize_actions_with(actions, removal_budget, delete_organize_item)
+}
+
+/// Implementation of [`apply_organize_actions`] with an injectable delete
+/// primitive: production passes [`delete_organize_item`]; tests drive the
+/// `Removed`/`Missing`/`Protected`/`Err` outcomes deterministically without
+/// relying on filesystem races.
+pub(super) fn apply_organize_actions_with<F>(
+    actions: &[OrganizeAction],
+    mut removal_budget: u32,
+    mut delete_item: F,
+) -> (
+    BTreeMap<String, u32>,
+    BTreeMap<String, u32>,
+    BTreeMap<String, u32>,
+    Vec<String>,
+    bool,
+)
+where
+    F: FnMut(&str, &str) -> std::io::Result<OrganizeDeleteOutcome>,
+{
     let mut deleted = BTreeMap::new();
     let mut updated = BTreeMap::new();
     let mut merged = BTreeMap::new();
@@ -1026,7 +1047,7 @@ fn apply_organize_actions(
                         ));
                         continue;
                     }
-                    match delete_organize_item(&action.kind, id) {
+                    match delete_item(&action.kind, id) {
                         Ok(outcome) => match outcome {
                             OrganizeDeleteOutcome::Removed => {
                                 removal_budget -= 1;
@@ -1195,15 +1216,16 @@ fn apply_organize_actions(
                 for target in rest_targets {
                     let id = &target.id;
                     // The pre-check guaranteed the budget fits this merge's absorbed
-                    // sources and nothing else runs in between (the write lock is held),
-                    // so these deletes never hit a spent budget.
-                    removal_budget = removal_budget.saturating_sub(1);
-                    match delete_organize_item(&action.kind, id) {
+                    // sources and nothing else runs in between (the write lock is held).
+                    // Only a successful removal consumes budget: Missing/Protected/Err
+                    // cleanup outcomes leave it for later valid targets.
+                    match delete_item(&action.kind, id) {
                         // Items absorbed by a merge count only as merged, never
                         // double-counted as deleted: the three counters are disjoint and
                         // sum to the number of items actually changed.
                         Ok(outcome) => match outcome {
                             OrganizeDeleteOutcome::Removed => {
+                                removal_budget -= 1;
                                 record_item_change(&mut merged, &mut changed, &action.kind, id);
                             }
                             OrganizeDeleteOutcome::Missing => {
@@ -1257,7 +1279,7 @@ fn apply_organize_actions(
 /// not matching any item, and the report wording must not conflate them.
 /// Caller must hold [`io::write_lock`] (the apply-phase critical section).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum OrganizeDeleteOutcome {
+pub(super) enum OrganizeDeleteOutcome {
     Removed,
     Missing,
     Protected,

@@ -4474,12 +4474,10 @@
       await loadMemoryOverview();
       notify();
     } catch (e) {
-      const raw = String((e && e.message) || e || '');
-      const detail = raw.startsWith('Error: ') ? raw.slice(7) : raw;
+      const refusalKey = window.PinvouMemoryRefusal.memoryLabelRefusalKey(e);
+      const detail = window.PinvouMemoryRefusal.unwrapErrorMessage(e);
       if (sid === state.activeSessionId) {
-        addSystemItem(detail.startsWith('memory_profile_label_rejected')
-          ? bt('memoryProfileLabelRejected')
-          : bt(errorKey) + e);
+        addSystemItem(refusalKey ? bt(refusalKey) : bt(errorKey) + detail);
       }
     }
   }

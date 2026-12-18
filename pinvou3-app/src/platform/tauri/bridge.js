@@ -446,6 +446,7 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
   // 注意:发给 LLM 的指令不在此表,保持中文。
   const BT_TABLE = {
     en: {
+      ...(typeof window !== "undefined" && window.PinvouMemoryRefusal ? window.PinvouMemoryRefusal.copy.en : {}),
       newChatFailed: "⚠️ Failed to create chat: ", loadChatFailed: "⚠️ Failed to load chat: ", deleteFailed: "⚠️ Delete failed: ",
       personaUnequipped: "🎴 Expert card removed: ",
       reviewFixHeader: "Apply the review notes below — **revise only the targeted sections, do not rewrite the whole document**:",
@@ -543,7 +544,7 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       rebindPickFolderTitle: "Choose the folder to rebind this project to",
       manageAddFolderTitle: "Choose a folder to add to the project",
       workspacePickFolderTitle: "Choose a workspace folder",
-      memoryWriteFailed: "Memory write failed: ", memoryIgnoreFailed: "Failed to ignore memory: ", memoryNeverFailed: "Failed to set \"never ask\": ", memoryProfileLabelRejected: "The profile label would be emptied after normalization — nothing was saved; shorten it or clear the field",
+      memoryWriteFailed: "Memory write failed: ", memoryIgnoreFailed: "Failed to ignore memory: ", memoryNeverFailed: "Failed to set \"never ask\": ",
       attachEmptyFile: "Empty files cannot be added", attachAddCancelled: "Attachment add canceled", attachInvalidResult: "Attachment add returned no valid result", deviceUploadFailed: "⚠️ Upload failed: ",
       planTicketInvalid: "⚠️ The plan credential is no longer valid. Regenerate the plan before executing.",
       remoteTurnSyncing: "⚠️ This chat is still syncing a turn finished on another device. Try again shortly.",
@@ -556,6 +557,7 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       newChatFallbackTitle: "New chat",
     },
     ja: {
+      ...(typeof window !== "undefined" && window.PinvouMemoryRefusal ? window.PinvouMemoryRefusal.copy.ja : {}),
       newChatFailed: "⚠️ 新規チャットの作成に失敗: ", loadChatFailed: "⚠️ チャットの読み込みに失敗: ", deleteFailed: "⚠️ 削除に失敗: ",
       personaUnequipped: "🎴 エキスパートカードを外しました: ",
       reviewFixHeader: "下のレビュー意見に従い、**該当するセクションのみを修正してください。全文の書き直しはしないでください**：",
@@ -653,7 +655,7 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       rebindPickFolderTitle: "このプロジェクトの再バインド先フォルダーを選択",
       manageAddFolderTitle: "プロジェクトに追加するフォルダーを選択",
       workspacePickFolderTitle: "ワークスペースフォルダーを選択",
-      memoryWriteFailed: "メモリの書き込みに失敗: ", memoryIgnoreFailed: "メモリの無視に失敗: ", memoryNeverFailed: "「今後表示しない」の設定に失敗: ", memoryProfileLabelRejected: "プロフィール名は正規化後に空になるため保存されませんでした。短くするか空にしてください",
+      memoryWriteFailed: "メモリの書き込みに失敗: ", memoryIgnoreFailed: "メモリの無視に失敗: ", memoryNeverFailed: "「今後表示しない」の設定に失敗: ",
       attachEmptyFile: "空のファイルは追加できません", attachAddCancelled: "添付ファイルの追加はキャンセルされました", attachInvalidResult: "添付ファイルの追加で有効な結果が返されませんでした", deviceUploadFailed: "⚠️ アップロードに失敗: ",
       planTicketInvalid: "⚠️ プランの資格情報が無効になりました。プランを再生成してから実行してください。",
       remoteTurnSyncing: "⚠️ このセッションは別の端末で完了したターンを同期中です。しばらくしてから再試行してください。",
@@ -666,6 +668,7 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       newChatFallbackTitle: "新しいチャット",
     },
     zh: {
+      ...(typeof window !== "undefined" && window.PinvouMemoryRefusal ? window.PinvouMemoryRefusal.copy.zh : {}),
       newChatFailed: "⚠️ 新建对话失败: ", loadChatFailed: "⚠️ 加载对话失败: ", deleteFailed: "⚠️ 删除失败: ",
       personaUnequipped: "🎴 已卸下专家卡牌: ",
       reviewFixHeader: "请按下面的检阅意见，**只定向修改对应段落，不要全文重写**：",
@@ -763,7 +766,7 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       rebindPickFolderTitle: "选择重绑定项目的新文件夹",
       manageAddFolderTitle: "选择要添加到项目的文件夹",
       workspacePickFolderTitle: "选择工作区文件夹",
-      memoryWriteFailed: "记忆写入失败：", memoryIgnoreFailed: "忽略记忆失败：", memoryNeverFailed: "设置不再提示失败：", memoryProfileLabelRejected: "该档案称呼经规范化后会被清空，未保存；请缩短称呼或清空该字段",
+      memoryWriteFailed: "记忆写入失败：", memoryIgnoreFailed: "忽略记忆失败：", memoryNeverFailed: "设置不再提示失败：",
       attachEmptyFile: "空文件无法添加", attachAddCancelled: "附件添加已取消", attachInvalidResult: "附件添加未返回有效结果", deviceUploadFailed: "⚠️ 上传失败: ",
       planTicketInvalid: "⚠️ 方案凭证已失效，请重新生成方案后再执行",
       remoteTurnSyncing: "⚠️ 该会话仍在同步另一端完成的回合，请稍后重试",
