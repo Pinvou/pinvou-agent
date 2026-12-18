@@ -111,6 +111,17 @@ const PROVIDER_SECTION_CACHE = new Map();
 // 缓存（结束态保留供重开查看，安装结束不再自动收起）。
 const INSTALL_LOG_CACHE = { log: null, phase: null };
 
+function keyringCleanupWarningText(warning, copy) {
+  if (!warning || !warning.count) return '';
+  const details = String(warning.details || '');
+  if (typeof copy.keyringCleanupWarning === 'function') {
+    return copy.keyringCleanupWarning(warning.count, details);
+  }
+  return String(copy.keyringCleanupWarning || '')
+    .replace('{count}', () => String(warning.count))
+    .replace('{details}', () => details);
+}
+
 /* eslint-disable sonarjs/cognitive-complexity -- composite view of three Agent tabs plus the install/import-export/delete flows;legacy view; tracked separately */
 export function ProvidersSection({ t }) {
   const copy = t.uiAcpProviders;
@@ -119,6 +130,9 @@ export function ProvidersSection({ t }) {
   const [status, setStatus] = useState(() => (PROVIDER_SECTION_CACHE.get('codex') || {}).status || null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const statusCleanupWarning = keyringCleanupWarningText(status?.keyring_cleanup_warning, copy);
+  const statusError = status?.error ? String(status.error) : '';
+  const displayedError = [...new Set([error, statusError].filter(Boolean))].join('\n');
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [deleteConfirm, setDeleteConfirm] = useState(null);
@@ -138,6 +152,10 @@ export function ProvidersSection({ t }) {
   };
   const busyOnAgent = busy !== '' && busyAgent === activeAgent;
   const [notice, setNotice] = useState('');
+  // 'ok' renders the green success toast; 'warn' renders an amber warning
+  // toast — the keyring-residue surfacing must not read as success
+  // (round-51 review). All other notify callers keep the default.
+  const [noticeKind, setNoticeKind] = useState('ok');
   const [exportOpen, setExportOpen] = useState(false);
   const [exportJson, setExportJson] = useState('');
   const [importOpen, setImportOpen] = useState(false);
@@ -249,8 +267,9 @@ export function ProvidersSection({ t }) {
     }
   };
 
-  const notify = message => {
+  const notify = (message, kind = 'ok') => {
     setNotice(message);
+    setNoticeKind(kind);
     if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
     noticeTimer.current = window.setTimeout(() => setNotice(''), 3200);
   };
@@ -516,19 +535,31 @@ export function ProvidersSection({ t }) {
 
   const remove = async () => {
     runBusy('delete');
+    const providerId = deleteConfirm?.id;
     // 点击确认即关闭弹窗：失败时不留滞，错误直接显示在红错区（与卸载一致）。
     setDeleteConfirm(null);
     try {
       // 删除当前 Provider 会触发后端自动恢复官方：官方默认模型无法预知，
       // 快照失效（传 null）；删非当前 Provider 不影响草稿快照
-      const deletingCurrent = Boolean(view && view.currentProviderId === deleteConfirm?.id);
-      await invokeTauri('delete_acp_provider', { agent: activeAgent, providerId: deleteConfirm?.id });
+      const deletingCurrent = Boolean(view && view.currentProviderId === providerId);
+      const result = await invokeTauri('delete_acp_provider', { agent: activeAgent, providerId });
       if (deletingCurrent) {
         reseedDraftControlsAfterProviderSwitch(activeAgent, null);
         // 删除当前 Provider 即回到官方：同样探一次拿官方真实模型列表。
         markAcpModelsProbePending(activeAgent);
       }
       notify(copy.deleted);
+      // 删除是提交先行的：keyring 删除失败无法让命令报错，只能随返回值在带
+      // 带回（keyringWarning）。必须如实提示——否则 UI 报告删除成功而系统
+      // 钥匙串里仍残留一条无人认领的密钥（CLI 侧渲染同一条警告）。前端用
+      // 三语 i18n 模板渲染，不直接把后端单语文案塞进 toast。
+      if (result?.keyringWarning) {
+        const warning = String(copy.providerKeyringWarning || '').replace(
+          '{provider}',
+          () => providerId || '',
+        );
+        if (warning) notify(warning, 'warn');
+      }
       await refresh(true);
     } catch (e) {
       setError(String(e));
@@ -563,6 +594,7 @@ export function ProvidersSection({ t }) {
       const pending = invokeTauri('install_acp_agent', { agent: activeAgent, action: action || null });
       await refresh(true);
       await pending;
+      setError('');
       // 结束态保留展示（不自动收起）：关设置窗口重开仍能看到结果。
       setInstallPhase('done');
     } catch (e) {
@@ -606,10 +638,15 @@ export function ProvidersSection({ t }) {
         agent: activeAgent,
         cleanup: uninstallConfirm?.cleanup,
       });
-      // 另一渠道仍有安装时后端通过 status.error 告知（「已卸载但仍有另一份」）
-      if (next && next.error) {
-        setError(String(next.error));
-      } else {
+      // 另一渠道仍有安装时后端通过 status.error 告知（「已卸载但仍有另一份」）；
+      // 凭据清理残留走结构化的 keyring_cleanup_warning（三语 i18n 模板），
+      // 两者可同时存在，都不能被静默吞掉。两者都由 status 派生渲染：不把
+      // 本地化警告复制进持久 error 状态（否则重装后/切换语言后残留旧文案，
+      // Retry 也清不掉）。
+      if (next) setStatus(next);
+      setError('');
+      const cleanupWarning = keyringCleanupWarningText(next?.keyring_cleanup_warning, copy);
+      if (!next?.error && !cleanupWarning) {
         notify(copy.uninstallDone);
       }
       await refresh(true);
@@ -714,20 +751,42 @@ export function ProvidersSection({ t }) {
 
       {/* 顶部提示区：红错 + 绿色通知统一吸顶（滚动到任何操作位置都可见）；
           同容器避免两者同时出现时各自吸顶互相重叠 */}
-      {(error || notice) && (
+      {(displayedError || statusCleanupWarning || notice) && (
         <div className="sticky top-0 z-10 space-y-2">
-          {error && (
+          {displayedError && (
             <div
               data-testid="acp-providers-error"
+              role="alert"
               className={`rounded-xl px-3 py-2.5 text-[12px] text-red-500 shadow-lg backdrop-blur-md bg-[#FEF2F2]/95 dark:bg-[#2A1A1A]/95`}
             >
-              {error}
+              {displayedError}
               <button type="button" onClick={() => refresh(true)} className="ml-2 underline">{copy.retry}</button>
             </div>
           )}
+          {statusCleanupWarning && (
+            <div
+              data-testid="acp-providers-keyring-warning"
+              role="status"
+              aria-live="polite"
+              className="flex items-start gap-1.5 rounded-xl px-3 py-2.5 text-[12px] shadow-lg backdrop-blur-md bg-[#FFFBEB]/95 text-amber-700 dark:bg-[#2A2110]/95 dark:text-amber-300"
+            >
+              <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+              <span>{statusCleanupWarning}</span>
+            </div>
+          )}
           {notice && (
-            <div className={`rounded-xl px-3 py-2.5 text-[12px] shadow-lg backdrop-blur-md bg-[#F0FDF4]/95 text-emerald-700 dark:bg-[#0F2A1A]/95 dark:text-emerald-300`}>
-              {notice}
+            <div
+              data-testid="acp-providers-notice"
+              role="status"
+              aria-live="polite"
+              className={
+                noticeKind === 'warn'
+                  ? `flex items-start gap-1.5 rounded-xl px-3 py-2.5 text-[12px] shadow-lg backdrop-blur-md bg-[#FFFBEB]/95 text-amber-700 dark:bg-[#2A2110]/95 dark:text-amber-300`
+                  : `rounded-xl px-3 py-2.5 text-[12px] shadow-lg backdrop-blur-md bg-[#F0FDF4]/95 text-emerald-700 dark:bg-[#0F2A1A]/95 dark:text-emerald-300`
+              }
+            >
+              {noticeKind === 'warn' && <AlertTriangle size={14} className="mt-0.5 shrink-0" />}
+              <span>{notice}</span>
             </div>
           )}
         </div>

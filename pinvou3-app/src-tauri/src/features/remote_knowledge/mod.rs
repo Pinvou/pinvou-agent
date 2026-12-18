@@ -24,6 +24,10 @@ use walkdir::{DirEntry, WalkDir};
 use crate::platform::credential_store::{
     CredentialReference, CredentialStore, SystemCredentialStore,
 };
+use crate::platform::prefs::{
+    CredentialRestore, CredentialRestoreFailure, PreviousCredential, capture_previous_credential,
+    restore_credential_after_failed_commit,
+};
 
 const CONNECTIONS_SCHEMA_VERSION: u32 = 3;
 const MAX_FOLDER_IMPORT_FILES: usize = 10_000;
@@ -447,29 +451,48 @@ impl RemoteKnowledgeService {
         reference: &CredentialReference,
         token: &str,
         error_prefix: &str,
+        fresh_slot: bool,
         persist: impl FnOnce() -> Result<RemoteConnection, String>,
         _persistence: &parking_lot::MutexGuard<'_, ()>,
     ) -> Result<RemoteConnection, String> {
-        let previous_token = self
-            .credentials
-            .get(reference)
-            .map_err(|error| error.user_message())?;
+        // Shared credential save contract: capture the previous value
+        // AUTHORITATIVELY (a cached read could restore a stale value over a
+        // peer rotation), fail closed on an unreadable/unverifiable previous
+        // secret before any keyring effect, and undo the write through the
+        // shared peer-guarded restore (restore previous / delete verified
+        // absence / leave a peer's committed value alone).
+        //
+        // `fresh_slot` carries the same first-key carve-out as the search
+        // and model lanes: a brand-new connection has nothing stored to
+        // verify, so an unreachable OS keyring (auto file fallback active)
+        // must not refuse its first write. Only a REPLACEMENT over an
+        // existing connection fails closed on an ambiguous miss.
+        let previous = match capture_previous_credential(&self.credentials, reference) {
+            PreviousCredential::Present(value) => Some(value),
+            PreviousCredential::Absent => None,
+            PreviousCredential::Unreachable if fresh_slot => None,
+            PreviousCredential::Unreachable => {
+                return Err(
+                    "系统凭据库不可达，无法确认现有远程知识库凭据，拒绝覆盖；请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 改用文件凭据后端后重试"
+                        .to_string(),
+                );
+            }
+            PreviousCredential::ReadFailed(message) => {
+                return Err(format!("读取远程知识库现有凭据失败：{message}"));
+            }
+        };
         self.credentials
             .set(reference, token)
             .map_err(|error| error.user_message())?;
+        let restore = CredentialRestore::for_write(reference.clone(), previous, token.to_string());
         let result = persist();
         if let Err(error) = &result {
-            let rollback = if let Some(previous_token) = previous_token {
-                self.credentials.set(reference, &previous_token)
-            } else {
-                self.credentials.delete(reference)
-            };
+            let rollback = restore_credential_after_failed_commit(&self.credentials, &restore)
+                .err()
+                .map(credential_restore_failure_message);
             return Err(match rollback {
-                Ok(()) => error.clone(),
-                Err(rollback) => format!(
-                    "{error_prefix}，且凭据回滚失败：{error}；{}",
-                    rollback.user_message()
-                ),
+                None => error.clone(),
+                Some(rollback) => format!("{error_prefix}，且凭据回滚失败：{error}；{rollback}"),
             });
         }
         result
@@ -493,10 +516,15 @@ impl RemoteKnowledgeService {
         };
         let _persistence = self.persistence.lock();
         let reference = credential_reference(&connection.server_id);
+        let fresh_slot = !self
+            .configured_connections()
+            .iter()
+            .any(|item| item.server_id == connection.server_id);
         self.set_credential_with_rollback(
             &reference,
             token,
             "保存本机所有者连接失败",
+            fresh_slot,
             || self.upsert_owner_connection(connection.clone(), true, &_persistence),
             &_persistence,
         )
@@ -813,12 +841,18 @@ impl RemoteKnowledgeService {
         })
         .map_err(|error| error.to_string())?;
         let reference = pending_join_credential_reference(&pending.request_id);
+        let restore = CredentialRestore::for_write(reference.clone(), None, secret.clone());
         self.credentials
             .set(&reference, &secret)
             .map_err(|error| error.user_message())?;
         if let Err(error) = self.save_pending_join(pending.clone()) {
-            let _ = self.credentials.delete(&reference);
-            return Err(error);
+            let rollback = restore_credential_after_failed_commit(&self.credentials, &restore)
+                .err()
+                .map(credential_restore_failure_message);
+            return Err(match rollback {
+                None => error,
+                Some(rollback) => format!("{error}；且清理待确认加入凭据失败：{rollback}"),
+            });
         }
         Ok(JoinOutcome {
             status: receipt.request.status,
@@ -888,11 +922,27 @@ impl RemoteKnowledgeService {
     }
 
     fn pending_join_secrets(&self, request_id: &str) -> Result<PendingJoinSecrets, String> {
-        let secret = self
+        let reference = pending_join_credential_reference(request_id);
+        // Plain `get` (not the authoritative bypass): this pending-join
+        // secret is written and consumed by this same process, and the UI
+        // polls the join status every 2s — an authoritative read here would
+        // hit the OS keychain on every poll (defeating the prompt-avoidance
+        // cache and possibly parking a Tokio worker on an ACL dialog). A
+        // miss on an unreachable keyring is still classified honestly below.
+        let secret = match self
             .credentials
-            .get(&pending_join_credential_reference(request_id))
+            .get(&reference)
             .map_err(|error| error.user_message())?
-            .ok_or_else(|| "加入申请的本机凭据缺失，请取消后重新申请".to_string())?;
+        {
+            Some(secret) => secret,
+            None if self.credentials.os_keyring_unreachable(&reference) => {
+                return Err(
+                    "系统凭据库不可达，无法读取加入申请的本机凭据；请修复系统凭据访问后重试"
+                        .to_string(),
+                );
+            }
+            None => return Err("加入申请的本机凭据缺失，请取消后重新申请".to_string()),
+        };
         serde_json::from_str(&secret).map_err(|_| "加入申请的本机凭据损坏".to_string())
     }
 
@@ -1092,6 +1142,7 @@ impl RemoteKnowledgeService {
             &reference,
             &paired.token,
             "保存远程知识库连接失败",
+            true,
             || self.upsert_owner_connection(connection.clone(), true, &_persistence),
             &_persistence,
         )
@@ -1350,6 +1401,14 @@ impl RemoteKnowledgeService {
 
 fn credential_reference(server_id: &str) -> CredentialReference {
     CredentialReference::for_remote_knowledge(server_id)
+}
+
+fn credential_restore_failure_message(failure: CredentialRestoreFailure) -> String {
+    match failure {
+        CredentialRestoreFailure::PeerCheck(message)
+        | CredentialRestoreFailure::Restore(message)
+        | CredentialRestoreFailure::Delete(message) => message,
+    }
 }
 
 fn pending_join_credential_reference(request_id: &str) -> CredentialReference {
