@@ -129,9 +129,14 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       latestDraftRef.current = projected;
       setDraft(projected);
     }
-    // 投影后的编辑若仍未落盘,登记进草稿缓存(带磁盘基线):此时卸载
-    // 且兜底保存失败,重挂面板才能恢复这段只存在于 DOM 的输入。
-    if (projected !== lastSavedRef.current) {
+    // 投影结果==磁盘基线(还原的草稿被改回已保存内容)时净零清理(审阅 P2
+    // 跟进 @754e5c983):与普通输入的净零不变式同款,缓存里遗留的旧
+    // pendingHtml/草稿记录必须随之作废,否则重开面板会把已被放弃的编辑
+    // 再次恢复出来。投影后的编辑仍未落盘时,登记进草稿缓存(带磁盘基线):
+    // 此时卸载且兜底保存失败,重挂面板才能恢复这段只存在于 DOM 的输入。
+    if (projected === lastSavedRef.current) {
+      discardMarkdownDraft(artifactPathRef.current);
+    } else {
       rememberMarkdownDraft(artifactPathRef.current, projected, lastSavedRef.current);
     }
     pendingDomEditRef.current = false;
