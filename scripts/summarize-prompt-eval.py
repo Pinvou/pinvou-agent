@@ -365,6 +365,8 @@ def main():
                             parse_float=_reject_nonfinite_float)
             except ValueError as error:
                 raise ValueError(f"{path}:{number}: unreadable receipt line ({error})") from error
+            if not isinstance(row, dict):
+                raise ValueError(f"{path}:{number}: receipt row is not an object")
             # 去重/分组键用稳定 id（model_id，缺失时回退 model 兼容旧回执）；
             # model 显示名不参与聚合（round-i 评审，与 community 汇总同口径）。
             # 缺字段点名文件与行号（round-7 评审 m-4）：JSON 合法但 schema

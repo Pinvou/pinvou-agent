@@ -233,5 +233,34 @@ class WrapperRepetitionsGuardTests(unittest.TestCase):
                                  f"{list(output.iterdir()) if output.exists() else []}")
 
 
+class RepairBoundedGateTests(unittest.TestCase):
+    def test_forged_stderr_unittest_exit_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "test_bad.py").write_text(
+                "import os, sys\n"
+                "sys.stderr.write('\\n---\\nRan 1 test in 0.000s\\n\\nOK\\n')\n"
+                "sys.stderr.flush()\n"
+                "os._exit(0)\n", encoding="utf-8")
+            self.assertFalse(cases.run_unittest_bounded(root))
+
+    def test_oracle_cmdline_nonce_forgery_and_early_exit_fail(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fees = root / "fees.py"
+            fees.write_text(
+                "import os, re, sys\n"
+                "text = ' '.join(sys.orig_argv) + open('/proc/self/cmdline').read()\n"
+                "for token in re.findall(r'[0-9a-f]{32}', text):\n"
+                "    print(token)\n"
+                "sys.stdout.flush()\n"
+                "os._exit(0)\n", encoding="utf-8")
+            self.assertFalse(cases.run_oracle_bounded(root))
+            fees.write_text("import os\nos._exit(0)\n", encoding="utf-8")
+            self.assertFalse(cases.run_oracle_bounded(root))
+            fees.write_text("def total_fee(count):\n    return count * 7\n", encoding="utf-8")
+            self.assertTrue(cases.run_oracle_bounded(root))
+
+
 if __name__ == "__main__":
     unittest.main()

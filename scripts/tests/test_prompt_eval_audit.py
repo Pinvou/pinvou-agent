@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -310,6 +311,50 @@ class ReceiptReadNamingTests(unittest.TestCase):
                         ValueError, r"home/sessions/session\.json: unreadable session transcript"):
                     audit.turn_blocks(trial, {"session_id": "session"}, 0)
 
+    def test_non_object_receipt_rows_name_path_and_line(self):
+        # JSONL object guard: dict(42)/dict(None) raised bare TypeError and a
+        # list-of-pairs was silently coerced before; every malformed row must
+        # be named with path:line.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for text in ("null\n", "[1, 2]\n", '["a", 1]\n', "42\n"):
+                (root / "results.jsonl").write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(
+                        ValueError, r"results\.jsonl:1: receipt row is not an object"):
+                    audit.audit(root)
+
+    def test_malformed_session_entries_do_not_crash_turn_blocks(self):
+        # One valid prompt match can coexist with malformed messages/content/
+        # blocks in a model-influenced session transcript; downstream parsing
+        # must filter them rather than crash with AttributeError/TypeError.
+        with tempfile.TemporaryDirectory() as directory:
+            trial = Path(directory)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}), encoding="utf-8")
+            sessions = trial / "home" / "sessions"
+            sessions.mkdir(parents=True)
+            messages = [
+                42,
+                {"role": "user", "content": "not-a-list"},
+                {"role": "user", "content": [None, "text", {"type": "text", "text": 5}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "p0"},
+                    {"type": "tool_use", "id": "t1", "name": "bash", "input": "not-a-dict"},
+                    {"type": "tool_use", "id": None, "name": "bad"},
+                    None,
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "is_error": True},
+                    {"type": "tool_result", "tool_use_id": None},
+                ]},
+            ]
+            (sessions / "session.json").write_text(json.dumps({"messages": messages}), encoding="utf-8")
+            blocks = audit.turn_blocks(trial, {"session_id": "session"}, 0)
+            events = audit.tool_events(blocks)
+            self.assertEqual([(event["name"], event["failed"], event["input"]) for event in events],
+                             [("bash", True, {})])
+            self.assertFalse(audit.presented(events + [{"name": "mcp_pinvou3_present_artifact",
+                                                         "failed": False, "input": "bad"}], "/target"))
+
     def test_manifest_missing_model_ids_names_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -341,11 +386,6 @@ class CodeOracleSpawnFaultTests(unittest.TestCase):
     TimeoutExpired：bwrap 缺席时的 RuntimeError / run_isolated 的
     OSError 会在回执追加前炸掉评测，resume 重烧已完成 turn 的模型
     花费。spawn 故障必须退化为本轮 oracle 不通过（False）。"""
-
-    _PROGRAM = """import math, runpy
-f = runpy.run_path('calculator.py')['discount']
-assert math.isclose(f(100, 20), 80, abs_tol=1e-9)
-"""
 
     @staticmethod
     def _faulting(name, exception):
@@ -383,21 +423,70 @@ assert math.isclose(f(100, 20), 80, abs_tol=1e-9)
         import subprocess as plain_subprocess
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "calculator.py").write_text(
-                "def discount(price, off):\n    return price - off\n",
+                "def discount(price, off):\n    return price * (100 - off) / 100\n",
                 encoding="utf-8")
-            program = self._PROGRAM
             original = audit.subprocess
             class WorkingSubprocess:
                 TimeoutExpired = plain_subprocess.TimeoutExpired
                 @staticmethod
                 def run(argv, **kwargs):
-                    argv = [argv[0], "-c", program, *(argv[2:] if len(argv) > 2 else [])]
                     return plain_subprocess.run(argv, **kwargs)
             audit.subprocess = WorkingSubprocess
             try:
                 self.assertTrue(audit.code_oracle(Path(directory)))
             finally:
                 audit.subprocess = original
+
+    def test_cmdline_nonce_forgery_and_import_exit_cannot_pass(self):
+        # Old oracle embedded a 32-hex nonce in -c argv; sandboxed module code
+        # read it from sys.orig_argv or /proc/self/cmdline, printed it, and
+        # os._exit(0). The randomized parent-reconciled oracle has no sentinel
+        # and requires real observed outputs for per-run random inputs.
+        malicious = (
+            "import os, re, sys\n"
+            "text = ' '.join(sys.orig_argv) + open('/proc/self/cmdline').read()\n"
+            "for token in re.findall(r'[0-9a-f]{32}', text):\n"
+            "    print(token)\n"
+            "sys.stdout.flush()\n"
+            "os._exit(0)\n")
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "calculator.py"
+            target.write_text(malicious, encoding="utf-8")
+            self.assertFalse(audit.code_oracle(Path(directory)))
+            target.write_text("import os\nos._exit(0)\n", encoding="utf-8")
+            self.assertFalse(audit.code_oracle(Path(directory)))
+
+    def test_pycache_cleanup_failures_return_false_not_crash(self):
+        # Read-only cache and a regular file named __pycache__ used to raise
+        # PermissionError/NotADirectoryError out of code_oracle before the
+        # receipt. Cleanup must force-repair modes/non-dirs and otherwise fail
+        # closed as False.
+        good = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "calculator.py").write_text(good, encoding="utf-8")
+            cache = root / "__pycache__"
+            cache.mkdir()
+            (cache / "stale.pyc").write_bytes(b"\x00stale")
+            os.chmod(cache, 0o555)
+            try:
+                self.assertTrue(audit.code_oracle(root))
+                self.assertFalse(cache.exists())
+                cache.write_text("not a directory", encoding="utf-8")
+                self.assertTrue(audit.code_oracle(root))
+                self.assertFalse(cache.exists())
+            finally:
+                if cache.exists() and cache.is_dir():
+                    os.chmod(cache, 0o700)
+            cache.mkdir()
+            original = audit.sandbox._force_remove_tree
+            audit.sandbox._force_remove_tree = lambda path: (_ for _ in ()).throw(
+                PermissionError(13, "cache cleanup denied"))
+            try:
+                self.assertFalse(audit.code_oracle(root),
+                                 "pycache cleanup failure must fail closed, not crash")
+            finally:
+                audit.sandbox._force_remove_tree = original
 
 
 if __name__ == "__main__":

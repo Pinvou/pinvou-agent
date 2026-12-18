@@ -137,6 +137,21 @@ def apply(rows, annotations, archive_run_id=None):
     return result
 
 
+def read_rows(path):
+    rows = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as error:
+            raise ValueError(f"{path}:{number}: unreadable JSONL line ({error})") from error
+        if not isinstance(row, dict):
+            raise ValueError(f"{path}:{number}: JSONL row is not an object")
+        rows.append(row)
+    return rows
+
+
 def verify_manifest_binding(receipts, row_runs):
     """回执身旁有运行 manifest 时，其 run_id 必须与回执行一致（round-16
     评审 P2）：选错目录时逐键相等仍会成立，清单身份拦得住。manifest 缺
@@ -171,8 +186,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     # 回执与人工评审注均含中文；写端钉 UTF-8，读端此前依赖 locale 默认编码，
     # 非 UTF-8 locale 下会 UnicodeDecodeError（round-f 复审 P3）。
-    rows = [json.loads(line) for path in args.receipts for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    annotations = [json.loads(line) for line in args.annotations.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [row for path in args.receipts for row in read_rows(path)]
+    annotations = read_rows(args.annotations)
     verify_manifest_binding(args.receipts, {row.get("run_id") for row in rows})
     # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：校准行含中文备注，C locale
     # 下会 UnicodeEncodeError 或被转写成替换符，下游按 UTF-8 读回即漂移。

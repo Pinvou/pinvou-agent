@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import socket
@@ -20,6 +21,69 @@ import threading
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+
+
+MAX_PROXY_BODY_BYTES = 32 * 1024 * 1024
+MAX_WIRE_SHAPES = 256
+MAX_WIRE_SHAPES_BYTES = 1024 * 1024
+MAX_PROXY_CONCURRENCY = 16
+HANDLER_TIMEOUT_SECONDS = 3
+PUBLIC_PARAMETERS = frozenset({
+    "model", "stream", "temperature", "top_p", "top_k", "max_tokens",
+    "max_completion_tokens", "reasoning_effort", "thinking", "enable_thinking",
+    "chat_template_kwargs", "presence_penalty", "frequency_penalty", "seed",
+    "tool_choice", "parallel_tool_calls",
+})
+
+
+class BoundedThreadingMixIn:
+    """Threading server mixin with a hard cap on concurrently handled request
+    threads. Rejected connections receive a clean 503 and are closed instead
+    of spawning an unbounded number of handler threads."""
+
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        self._handler_slots = threading.BoundedSemaphore(MAX_PROXY_CONCURRENCY)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._handler_slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        thread = threading.Thread(target=self._process_bounded_request,
+                                  args=(request, client_address))
+        thread.daemon = self.daemon_threads
+        try:
+            thread.start()
+        except BaseException:
+            self._handler_slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def _process_bounded_request(self, request, client_address):
+        try:
+            try:
+                self.finish_request(request, client_address)
+            except Exception:
+                self.handle_error(request, client_address)
+            finally:
+                self.shutdown_request(request)
+        finally:
+            self._handler_slots.release()
+
+
+class UnixHTTPServer(BoundedThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+class LocalHTTPServer(BoundedThreadingMixIn, ThreadingHTTPServer):
+    daemon_threads = True
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -73,9 +137,14 @@ class ModelProxy:
             raise ValueError("unsupported configured model transport")
         owner = self
         self.wire_shapes = []
+        self.wire_shapes_truncated = False
+        self._wire_shapes_bytes = 0
+        self._wire_shape_sizes = []
+        self._wire_shapes_lock = threading.Lock()
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = HANDLER_TIMEOUT_SECONDS
 
             def log_message(self, *_args):
                 pass
@@ -85,6 +154,30 @@ class ModelProxy:
 
             def do_POST(self):
                 self.forward()
+
+            def reject(self, code):
+                self.close_connection = True
+                try:
+                    self.send_error(code)
+                except OSError:
+                    pass
+
+            def content_length(self):
+                if self.headers.get_all("Transfer-Encoding"):
+                    return None, 400
+                values = self.headers.get_all("Content-Length")
+                if values is None or len(values) != 1:
+                    return None, 400
+                raw = values[0]
+                if not isinstance(raw, str) or re.fullmatch(r"[0-9]+", raw) is None:
+                    return None, 400
+                stripped = raw.lstrip("0") or "0"
+                if len(stripped) > len(str(MAX_PROXY_BODY_BYTES)):
+                    return None, 413
+                length = int(stripped)
+                if length > MAX_PROXY_BODY_BYTES:
+                    return None, 413
+                return length, 200
 
             def forward(self):
                 # compare_digest 的 str 形态要求两侧均为纯 ASCII：http.client
@@ -99,23 +192,34 @@ class ModelProxy:
                 if path not in {"/v1/chat/completions", "/v1/models", "/v1/responses"}:
                     self.send_error(404)
                     return
-                body = self.rfile.read(int(self.headers.get("Content-Length", "0"))) if self.command == "POST" else None
+                if self.headers.get_all("Transfer-Encoding"):
+                    self.reject(400)
+                    return
+                body = None
+                if self.command == "POST":
+                    length, status = self.content_length()
+                    if length is None:
+                        self.reject(status)
+                        return
+                    try:
+                        body = self.rfile.read(length)
+                    except (TimeoutError, socket.timeout, OSError):
+                        self.reject(408)
+                        return
+                    if len(body) != length:
+                        self.reject(400)
+                        return
                 if body:
                     try:
                         payload = json.loads(body)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         payload = None
                     # 合法 JSON 但非对象（[...]/42/null）按不可解析体处理：
                     # 只跳过 wire shape 记录、照常转发。payload.get 在非字典
                     # 上抛 AttributeError 会裸崩处理线程——round-c 给 extra_api
                     # 加过同类非字典守卫，代理的记录点是同一类的遗漏（round-h 评审 P3）。
                     if isinstance(payload, dict):
-                        public_parameters = {"model", "stream", "temperature", "top_p", "top_k", "max_tokens",
-                                             "max_completion_tokens", "reasoning_effort", "thinking", "enable_thinking",
-                                             "chat_template_kwargs", "presence_penalty", "frequency_penalty", "seed",
-                                             "tool_choice", "parallel_tool_calls"}
-                        owner.wire_shapes.append({"path": path, "model": payload.get("model"),
-                                                  "parameters": {k: v for k, v in payload.items() if k in public_parameters}})
+                        owner.record_wire_shape(path, payload)
                 # Forward protocol negotiation only; arbitrary client headers
                 # must not carry cookies or alternate credentials upstream.
                 headers = {k: v for k, v in self.headers.items() if k.lower() in {
@@ -235,14 +339,11 @@ class ModelProxy:
                     raise RuntimeError("proxy socket path is not a socket")
                 socket_path.unlink()
 
-            class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-                daemon_threads = True
-
             self.server = UnixHTTPServer(str(socket_path), Handler)
             socket_path.chmod(0o600)
             local_endpoint = "http://127.0.0.1:18000/v1"
         else:
-            self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            self.server = LocalHTTPServer(("127.0.0.1", 0), Handler)
             local_endpoint = f"http://127.0.0.1:{self.server.server_port}/v1"
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -257,6 +358,38 @@ class ModelProxy:
         clean["advanced"]["active_model_id"] = model_id
         clean["advanced"]["custom_base_url"] = local_endpoint
         self.settings = clean
+
+    def record_wire_shape(self, path, payload):
+        shape = {"path": path, "model": payload.get("model"),
+                 "parameters": {k: v for k, v in payload.items() if k in PUBLIC_PARAMETERS}}
+        try:
+            size = len(json.dumps(shape, ensure_ascii=False).encode("utf-8")) + 2
+        except (TypeError, ValueError, RecursionError):
+            size = MAX_WIRE_SHAPES_BYTES + 1
+        marker = {"truncated": True, "reason": "wire_shape_limit"}
+        marker_size = len(json.dumps(marker, ensure_ascii=False).encode("utf-8")) + 2
+        with self._wire_shapes_lock:
+            if (len(self.wire_shapes) < MAX_WIRE_SHAPES
+                    and 2 + self._wire_shapes_bytes + size <= MAX_WIRE_SHAPES_BYTES):
+                self.wire_shapes.append(shape)
+                self._wire_shape_sizes.append(size)
+                self._wire_shapes_bytes += size
+                return
+            self.wire_shapes_truncated = True
+            if any(isinstance(entry, dict) and entry.get("truncated") is True
+                   for entry in self.wire_shapes):
+                return
+            if marker_size > MAX_WIRE_SHAPES_BYTES:
+                return
+            if len(self.wire_shapes) >= MAX_WIRE_SHAPES:
+                self.wire_shapes.pop()
+                self._wire_shapes_bytes -= self._wire_shape_sizes.pop()
+            while self.wire_shapes and 2 + self._wire_shapes_bytes + marker_size > MAX_WIRE_SHAPES_BYTES:
+                self.wire_shapes.pop()
+                self._wire_shapes_bytes -= self._wire_shape_sizes.pop()
+            self.wire_shapes.append(marker)
+            self._wire_shape_sizes.append(marker_size)
+            self._wire_shapes_bytes += marker_size
 
     def close(self):
         self.server.shutdown()

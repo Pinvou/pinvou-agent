@@ -3,11 +3,12 @@
 import copy
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from prompt_eval_retest_calibration import apply, calibrate
+from prompt_eval_retest_calibration import apply, calibrate, read_rows
 
 
 class ProgressCalibrationTests(unittest.TestCase):
@@ -213,6 +214,20 @@ class RunBindingTests(unittest.TestCase):
         replayed = apply([dict(row, run_id=declared)],
                          [dict(annotation, run_id=declared)], archive_run_id=declared)
         self.assertEqual(replayed[0]["run_id"], declared)
+
+
+class JsonlReaderShapeTests(unittest.TestCase):
+    def test_non_object_rows_name_path_and_line(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "rows.jsonl"
+            for text in ("null\n", "[1, 2]\n", '["a", 1]\n', "42\n"):
+                path.write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(
+                        ValueError, rf"{path.name}:1: JSONL row is not an object"):
+                    read_rows(path)
+            path.write_text('{"ok": 1}\n\n{bad}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, rf"{path.name}:3: unreadable JSONL line"):
+                read_rows(path)
 
 
 if __name__ == "__main__":

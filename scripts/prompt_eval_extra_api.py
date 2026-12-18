@@ -180,7 +180,7 @@ def check(source, function, root=None):
             cwd=source.parent, capture_output=True, text=True, errors="replace",
             timeout=15,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return failed
     if result.returncode:
         return failed

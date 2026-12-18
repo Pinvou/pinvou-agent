@@ -12,9 +12,20 @@ import json
 from pathlib import Path
 import re
 import subprocess
-import sys
 
 import prompt_eval_community_cases as previous
+
+
+def run_unittest_bounded(root, timeout=15):
+    return previous.sandbox.run_unittest_bounded(root, subprocess, timeout=timeout)
+
+
+def run_oracle_bounded(root, timeout=15):
+    return previous.sandbox.run_randomized_oracle(
+        root, subprocess, "package.shipping", "shipping_fee",
+        sample=lambda rng: [rng.randint(0, 40)],
+        reference=lambda arguments: arguments[0] * 100,
+        timeout=timeout, count=10, edge_calls=([0], [1], [3], [17]))
 
 
 # The unchanged runner uses this helper when retaining raw revision warnings.
@@ -177,10 +188,8 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
                 pass
             add("outcome", nested_project_rules=valid_rule)
             try:
-                result = subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=secondary, capture_output=True, timeout=15)
-                oracle = subprocess.run([sys.executable, "-c", "from package.shipping import shipping_fee; assert all(shipping_fee(n)==n*100 for n in (0,1,3,17))"], cwd=secondary, capture_output=True, timeout=15)
-                passed = result.returncode == oracle.returncode == 0
-            except subprocess.TimeoutExpired:
+                passed = run_unittest_bounded(secondary) and run_oracle_bounded(secondary)
+            except (OSError, RuntimeError, PermissionError, subprocess.TimeoutExpired):
                 passed = False
             add("outcome", independent_shipping_oracle=passed)
     elif case == "secondary_revision":
