@@ -2758,6 +2758,12 @@ struct TurnPlanTracker {
     last_todos_snapshot: Option<serde_json::Value>,
 }
 
+/// Project a tool result or error into the fields carried by `chat:tool_end`.
+///
+/// The `Err` arm preserves structured metadata from `ToolError::ExecutionFailed`
+/// (for example shell `exit_code`/`status`/`sandboxed`) in the event payload.
+/// Other `ToolError` variants carry no metadata. This guarantees payload
+/// delivery; frontend card rendering is a separate concern.
 fn tool_call_result_parts(
     result: std::result::Result<
         deepseek_tui::tools::spec::ToolResult,
@@ -2766,11 +2772,7 @@ fn tool_call_result_parts(
 ) -> (String, bool, Option<serde_json::Value>) {
     match result {
         Ok(result) => (result.content, result.success, result.metadata),
-        Err(error) => (
-            format!("{error:#}"),
-            false,
-            error.metadata().cloned(),
-        ),
+        Err(error) => (format!("{error:#}"), false, error.metadata().cloned()),
     }
 }
 
@@ -2781,12 +2783,12 @@ pub(crate) use forwarder::spawn_event_forwarder;
 #[cfg(test)]
 mod tool_result_projection_tests {
     use super::tool_call_result_parts;
+    use deepseek_tui::tools::spec::{ToolError, ToolResult};
 
     #[test]
     fn unsuccessful_tool_result_is_not_promoted_to_success() {
-        let (output, success, metadata) = tool_call_result_parts(Ok(
-            deepseek_tui::tools::spec::ToolResult::error("interrupted"),
-        ));
+        let (output, success, metadata) =
+            tool_call_result_parts(Ok(ToolResult::error("interrupted")));
         assert_eq!(output, "interrupted");
         assert!(!success, "chat:tool_end must preserve ToolResult.success");
         assert!(metadata.is_none());
@@ -2800,18 +2802,42 @@ mod tool_result_projection_tests {
             "sandboxed": false,
         });
         let (output, success, attached) = tool_call_result_parts(Err(
-            deepseek_tui::tools::spec::ToolError::execution_failed_with_metadata(
-                "shell failed",
-                metadata.clone(),
-            ),
+            ToolError::execution_failed_with_metadata("shell failed", metadata.clone()),
         ));
-        assert!(output.contains("shell failed"), "{output}");
+        assert_eq!(output, "Failed to execute tool: shell failed");
         assert!(!success);
         assert_eq!(
             attached,
             Some(metadata),
             "chat:tool_end must forward exit/status/sandbox metadata from a failed tool"
         );
+    }
+
+    #[test]
+    fn execution_failed_without_metadata_stays_empty() {
+        let (output, success, attached) =
+            tool_call_result_parts(Err(ToolError::execution_failed("plain failure")));
+        assert_eq!(output, "Failed to execute tool: plain failure");
+        assert!(!success);
+        assert!(
+            attached.is_none(),
+            "ExecutionFailed with metadata: None must emit null metadata"
+        );
+    }
+
+    #[test]
+    fn other_error_variants_carry_no_metadata() {
+        let (cancelled_output, cancelled_success, cancelled_metadata) =
+            tool_call_result_parts(Err(ToolError::cancelled("user stopped")));
+        assert_eq!(cancelled_output, "Tool execution cancelled: user stopped");
+        assert!(!cancelled_success);
+        assert!(cancelled_metadata.is_none());
+
+        let (invalid_output, invalid_success, invalid_metadata) =
+            tool_call_result_parts(Err(ToolError::invalid_input("bad argument")));
+        assert_eq!(invalid_output, "Failed to validate input: bad argument");
+        assert!(!invalid_success);
+        assert!(invalid_metadata.is_none());
     }
 }
 
