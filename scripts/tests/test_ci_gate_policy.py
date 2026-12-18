@@ -6157,6 +6157,18 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             helper_text,
             "run_with_timeout must probe GNU-ness with `timeout --version`, not command -v existence (System32's timeout.exe rejects the GNU flags)",
         )
+        # Review P2 @a6d2a789a: without GNU timeout the wrapper must still
+        # honor the requested budget through the perl alarm deadline — the
+        # package's test:user-journey entry reaches two npm installations at
+        # 1800s with no outer CI job cap, and the pinned npm's fetch-timeout
+        # is a socket-IDLE bound installed only after connect. The fallback
+        # must apply the same deadline contract as npm-ci-bounded.sh, and a
+        # failed exec must not read as success.
+        self.assertIn(
+            "perl -e 'alarm shift; exec @ARGV or exit 127' \"$secs\" \"$@\"",
+            helper_text,
+            "run_with_timeout's no-GNU-timeout fallback must apply the perl alarm deadline over the requested budget (a failed exec exits 127, never success)",
+        )
 
 
 class PipCiBoundsPolicyTests(unittest.TestCase):

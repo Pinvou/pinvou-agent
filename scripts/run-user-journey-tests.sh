@@ -27,11 +27,21 @@ run_with_timeout() {
   local secs="$1"; shift
   if timeout --version >/dev/null 2>&1; then
     timeout --kill-after=15 "$secs" "$@"
+  elif command -v perl >/dev/null 2>&1; then
+    # No GNU timeout (macOS images): keep the requested budget with a perl
+    # alarm deadline covering the whole process lifetime including connection
+    # setup — the pinned npm's fetch-timeout is a socket-IDLE bound that the
+    # agent installs only after connect, so a registry stall during
+    # connection setup had no deadline and the package's test:user-journey
+    # entry (no outer CI job cap on local runs) burned its window (review P2
+    # @a6d2a789a). Command-neutral: the pip lane gets the same protection.
+    echo "warning: GNU timeout not found; running under a perl alarm deadline (${secs}s): $*" >&2
+    perl -e 'alarm shift; exec @ARGV or exit 127' "$secs" "$@"
   else
     # Command-neutral on purpose (review P3): this wrapper also bounds the
     # pip lane, so the degraded warning must not promise npm-specific fetch
     # bounds it does not apply.
-    echo "warning: GNU timeout not found; running without a total per-leg bound: $*" >&2
+    echo "warning: GNU timeout and perl unavailable; running without a total per-leg bound: $*" >&2
     "$@"
   fi
 }
