@@ -343,7 +343,7 @@ tauri = { version = "2.13", features = ["tray-icon"] }
 # Keep this aligned with Tauri's resolved tray-icon/muda versions: Tauri
 # forwards their native events. Direct access supplies the public GUID API
 # needed to query registration without losing Shell's S_FALSE success.
-tray-icon = { version = "0.27", default-features = false }
+tray-icon = { version = "0.28", default-features = false }
 # Win32_Graphics_Gdi: the in-repo monitor capture (computer_use) BitBlts the
 # desktop DC directly — xcap 0.9.8's capture_monitor leaked one GDI bitmap per
 # call (DeleteObject runs while the bitmap is still selected into the memory
