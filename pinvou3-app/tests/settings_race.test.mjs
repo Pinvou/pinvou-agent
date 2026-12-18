@@ -873,6 +873,23 @@ this.result = {
   );
 });
 
+test('manual-edit handlers renormalize with the same complete descriptor (review P2 @a087b1fe2)', () => {
+  // The rendered reasoning tier table already receives the explicit
+  // endpoint_mode; handleModelIdChange and handleBaseUrlChange renormalize
+  // against the SAME descriptor or an explicitly selected Responses route
+  // normalizes against the implicit chat route and clears a valid effort.
+  for (const handler of ['function handleModelIdChange(value) {', 'function handleBaseUrlChange(value) {']) {
+    const start = settingsViewSource.indexOf(handler);
+    assert.ok(start >= 0, `${handler} must stay extractable`);
+    const body = settingsViewSource.slice(start, start + 900);
+    assert.match(
+      body,
+      /renormalizeReasoningEffort\(\{[^}]*endpoint_mode: endpointMode/,
+      `${handler} must pass endpoint_mode in its renormalizeReasoningEffort descriptor (same complete descriptor as the rendered tier table)`,
+    );
+  }
+});
+
 test('batch closing floor: the discarded-read max fence and every-key present floor execute (round-8/14)', () => {
   const fenceStart = settingsViewSource.indexOf('const grantBatchClosingFloor = before => {');
   assert.ok(fenceStart > 0, 'grantBatchClosingFloor must stay extractable');
