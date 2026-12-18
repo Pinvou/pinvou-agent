@@ -4338,8 +4338,15 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
               <div className={`mb-2 rounded-2xl border shadow-lg backdrop-blur-xl overflow-hidden max-h-[40vh] overflow-y-auto ${'border-black/[0.06] bg-white/90 dark:border-white/10 dark:bg-[#161618]/90'}`}>
                 {queued.map((q, index) => (
                   <div key={q.id}
-                    className={`flex items-center gap-2 px-3 py-2 text-[12px] text-[#444746] dark:text-[#C4C7C5] ${index > 0 ? 'border-t border-black/[0.06] dark:border-white/10' : ''}`}>
+                    title={q.unconfirmed ? t.queuedUnconfirmedHint : undefined}
+                    className={`flex items-center gap-2 px-3 py-2 text-[12px] text-[#444746] dark:text-[#C4C7C5] ${index > 0 ? 'border-t border-black/[0.06] dark:border-white/10' : ''} ${q.unconfirmed ? 'bg-amber-50/70 dark:bg-amber-500/[0.06]' : ''}`}>
                     <span className="opacity-60 shrink-0">{t.queuedTag}</span>
+                    {q.unconfirmed && (
+                      <span data-testid={`queued-message-unconfirmed-${q.id}`}
+                        className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                        {t.queuedUnconfirmed}
+                      </span>
+                    )}
                     {queuedEdit && queuedEdit.id === q.id ? (
                       <textarea
                         data-testid={`queued-message-edit-${q.id}`}

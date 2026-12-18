@@ -574,6 +574,7 @@ export const dictEn = {
         sidebarCollapse: 'Collapse sidebar', sidebarExpand: 'Expand sidebar',
 
         queuedTag: 'Queued', queuedCancel: 'Remove', queuedPrioritize: 'Make next', queuedEdit: 'Edit queued message',
+        queuedUnconfirmed: 'Unconfirmed delivery', queuedUnconfirmedHint: 'Delivery could not be confirmed. Edit, make next, or remove this message, or check the transcript before sending it again.',
         queuedSave: 'Save', queuedEditCancel: 'Cancel editing', queuedActionFailed: 'The action did not complete; the queued message was left unchanged. Try again later.', queuedEmpty: 'Message cannot be empty', queuedEditInterrupted: 'The queued message left the queue before this edit was saved; the modified text was discarded',
         queueMsg: 'Send to chat', queueMsgTip: 'While generating: text goes into this turn when possible (otherwise queued); attachments always queue',
         interruptMsg: 'Interrupt & send', interruptMsgTip: 'Cancel current AI task and send immediately',

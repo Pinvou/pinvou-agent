@@ -41,12 +41,12 @@ const BT = {
   steerFailedQueuedUnconfirmed: 'steerFailedQueuedUnconfirmed',
 };
 
-function loadChatFeature(root) {
+function loadChatFeature(root, clock) {
   const context = vm.createContext({
     window: root,
     globalThis: root,
-    setTimeout,
-    clearTimeout,
+    setTimeout: clock ? clock.setTimeout : setTimeout,
+    clearTimeout: clock ? clock.clearTimeout : clearTimeout,
     console,
   });
   vm.runInContext(readNormalized('src', 'shared', 'bridge-shared-helpers.js'), context, {
@@ -58,15 +58,44 @@ function loadChatFeature(root) {
   return root.__PINVOU_TAURI_BRIDGE_FEATURES__.chat;
 }
 
+function createFakeClock() {
+  let now = 0;
+  let seq = 0;
+  const timers = new Map();
+  return {
+    setTimeout(fn, ms) {
+      const id = ++seq;
+      timers.set(id, { fn, at: now + (ms || 0) });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    advance(ms) {
+      now += ms;
+      while (true) {
+        let due = null;
+        for (const [id, timer] of timers) {
+          if (timer.at <= now && (!due || timer.at < due.timer.at || (timer.at === due.timer.at && id < due.id))) {
+            due = { id, timer };
+          }
+        }
+        if (!due) break;
+        timers.delete(due.id);
+        due.timer.fn();
+      }
+    },
+  };
+}
+
 // The send path needs the lane deps bridge.js injects in production; without
 // them flushQueued throws right after it has taken the queue head, which would
 // hide the very gate decision these tests read.
-function makeHarness() {
+function makeHarness(options = {}) {
   const state = {
     activeSessionId: 'A',
     composerDraft: '',
     draftEpoch: 0,
     queued: [],
+    attachments: [],
     busy: false,
     messages: [],
     chatItems: [],
@@ -74,12 +103,17 @@ function makeHarness() {
   };
   const sessionStates = {};
   const root = { __PINVOU_SESSION_MENTION__: { splitSessionMentionBlock } };
-  const factory = loadChatFeature(root);
+  const factory = loadChatFeature(root, options.clock);
   const invocations = [];
+  const calls = [];
   const api = factory({
     state,
     sessionStates,
-    invoke: (cmd) => { invocations.push(String(cmd)); return Promise.resolve({}); },
+    invoke: (cmd, args) => {
+      invocations.push(String(cmd));
+      calls.push({ cmd: String(cmd), args });
+      return options.invoke ? options.invoke(cmd, args) : Promise.resolve({});
+    },
     ensureSession: async () => 'A',
     notify() {},
     bt(key) { return BT[key] === undefined ? key : BT[key]; },
@@ -100,7 +134,7 @@ function makeHarness() {
   });
   const notices = () => state.chatItems.filter((i) => i && i.type === 'system').map((i) => i.text);
   const chats = () => invocations.filter((cmd) => cmd === 'chat').length;
-  return { state, sessionStates, notices, chats, api };
+  return { state, sessionStates, notices, chats, invocations, calls, api };
 }
 
 const REFS = [{ sessionId: 'abc123', title: '设计稿' }];
@@ -281,4 +315,237 @@ test('the backend rejection keeps the machine token the frontend classifies on',
     !transport[1].startsWith('steer_chat_not_enqueued:'),
     'the transport literal must never collide with the backend token prefix',
   );
+});
+
+const tick = () => new Promise((resolve) => { setTimeout(resolve, 0); });
+
+function heldBodyChip(text, id = 'q-held') {
+  return {
+    id,
+    text,
+    payloadText: null,
+    displayText: text,
+    attachments: [],
+    meta: null,
+    restrictTools: false,
+    payloadEnvelope: { before: '', after: '', blockAware: false },
+    metaPayloadEnvelope: null,
+    steered: false,
+    steerId: null,
+    cancelled: false,
+    unconfirmed: true,
+  };
+}
+
+function plainChip(text, id = 'q-plain') {
+  return {
+    id,
+    text,
+    payloadText: null,
+    displayText: text,
+    attachments: [],
+    meta: null,
+    restrictTools: false,
+    payloadEnvelope: { before: '', after: '', blockAware: false },
+    metaPayloadEnvelope: null,
+    steered: false,
+    steerId: null,
+    cancelled: false,
+  };
+}
+
+test('the occupied-composer branch also marks a transport timeout chip unconfirmed', async () => {
+  const harness = makeHarness();
+  const item = steerItem(BLOCK_AND_BODY);
+  harness.state.queued = [item];
+  harness.state.composerDraft = '用户正在输入';
+  harness.state.busy = false;
+  harness.api.onSteerFailure(item, 'A', { snapshot: null }, BLOCK_AND_BODY, new Error('steer_chat timed out'));
+  await tick();
+  assert.equal(item.steered, false);
+  assert.equal(item.steerId, null);
+  assert.equal(item.unconfirmed, true, 'the occupied-composer degrade must hold the chip');
+  assert.equal(harness.state.composerDraft, '用户正在输入', 'an occupied composer is never clobbered');
+  assert.ok(harness.notices().includes('⚠️ steerFailedQueuedUnconfirmed'), `got: ${JSON.stringify(harness.notices())}`);
+  harness.api.flushQueued('A');
+  await tick();
+  assert.equal(harness.chats(), 0, 'the held chip must not auto-send');
+});
+
+test('editing a held chip clears the hold and sends the edited text', async () => {
+  const harness = makeHarness();
+  const item = heldBodyChip('hello');
+  harness.state.queued = [item];
+  const ok = await harness.api.editQueued('A', item.id, 'hello edited');
+  await tick();
+  assert.equal(ok, true);
+  assert.equal(item.unconfirmed, undefined, 'successful edit clears the hold');
+  assert.equal(item.text, 'hello edited');
+  assert.equal(harness.chats(), 1, 'the edited held chip is released to flushQueued');
+  const chatCall = harness.calls.find((call) => call.cmd === 'chat');
+  assert.equal(chatCall.args.message, 'hello edited');
+});
+
+test('a no-op edit also clears the hold consistently', async () => {
+  const harness = makeHarness();
+  const item = heldBodyChip('hello');
+  harness.state.queued = [item];
+  const ok = await harness.api.editQueued('A', item.id, 'hello');
+  await tick();
+  assert.equal(ok, true);
+  assert.equal(item.unconfirmed, undefined, 'a no-op save still resolves the hold');
+  assert.equal(harness.chats(), 1);
+});
+
+test('a rejected edit keeps the hold and never auto-sends the unconfirmed chip', async () => {
+  const harness = makeHarness();
+  const item = heldBodyChip('hello');
+  harness.state.queued = [item];
+  const ok = await harness.api.editQueued('A', item.id, '   ');
+  await tick();
+  assert.equal(ok, false);
+  assert.equal(harness.state.queued[0], item, 'the rejected edit restores the original chip');
+  assert.equal(item.text, 'hello');
+  assert.equal(item.unconfirmed, true, 'validation failure must not clear the hold');
+  assert.equal(harness.chats(), 0, 'a rejected edit must not release the held chip to flushQueued');
+});
+
+test('prioritizing a held chip clears the hold', async () => {
+  const harness = makeHarness();
+  const held = heldBodyChip('held');
+  const other = plainChip('other', 'q-other');
+  harness.state.queued = [other, held];
+  harness.state.busy = true; // inspect queue state without flushing
+  const ok = await harness.api.prioritizeQueued('A', held.id);
+  assert.equal(ok, true);
+  assert.equal(harness.state.queued[0], held);
+  assert.equal(held.unconfirmed, undefined, 'explicit prioritize resolves the hold');
+  assert.equal(harness.chats(), 0);
+});
+
+test('removing a held chip flushes the followers when idle', async () => {
+  const harness = makeHarness();
+  const held = heldBodyChip('held');
+  const follower = plainChip('follower', 'q-follower');
+  harness.state.queued = [held, follower];
+  harness.state.busy = false;
+  harness.api.removeQueued(held.id);
+  await tick();
+  assert.equal(harness.chats(), 1, 'removing the held head drains the follower');
+  assert.equal(harness.state.queued.length, 0);
+  const chatCall = harness.calls.find((call) => call.cmd === 'chat');
+  assert.equal(chatCall.args.message, 'follower');
+});
+
+test('a held head does not starve queued followers', async () => {
+  const harness = makeHarness();
+  const held = heldBodyChip('held');
+  const follower = plainChip('follower', 'q-follower');
+  harness.state.queued = [held, follower];
+  harness.state.busy = false;
+  harness.api.flushQueued('A');
+  await tick();
+  assert.equal(harness.chats(), 1, 'the follower drains past the held chip');
+  assert.equal(harness.state.queued.length, 1);
+  assert.equal(harness.state.queued[0], held, 'the held chip keeps its queue place');
+  assert.equal(held.unconfirmed, true);
+  const chatCall = harness.calls.find((call) => call.cmd === 'chat');
+  assert.equal(chatCall.args.message, 'follower');
+});
+
+test('a fresh user send while idle is not blocked behind a held chip', async () => {
+  const harness = makeHarness();
+  const held = heldBodyChip('held');
+  harness.state.queued = [held];
+  harness.state.busy = false;
+  harness.state.composerDraft = 'fresh';
+  const accepted = await harness.api.sendMessage('fresh');
+  await tick();
+  assert.equal(accepted, true);
+  assert.equal(harness.chats(), 1, 'the fresh send drains while the held chip stays queued');
+  assert.equal(harness.state.queued.length, 1);
+  assert.equal(harness.state.queued[0], held);
+  const chatCall = harness.calls.find((call) => call.cmd === 'chat');
+  assert.equal(chatCall.args.message, 'fresh');
+});
+
+test('a late commit for a held chip links and removes it without a duplicate bubble', async () => {
+  const clock = createFakeClock();
+  let resolveSteer;
+  const harness = makeHarness({
+    clock,
+    invoke: (cmd) => {
+      if (cmd === 'steer_chat') return new Promise((resolve) => { resolveSteer = resolve; });
+      return Promise.resolve({});
+    },
+  });
+  harness.state.busy = true;
+  const accepted = await harness.api.sendMessage(REFS_ONLY_BLOCK);
+  assert.equal(accepted, true);
+  assert.equal(harness.state.queued.length, 1);
+  const chip = harness.state.queued[0];
+  assert.equal(chip.steered, true);
+  clock.advance(25000);
+  await tick();
+  assert.equal(chip.steered, false);
+  assert.equal(chip.unconfirmed, true);
+  assert.equal(harness.chats(), 0);
+  resolveSteer('late-steer-1');
+  await tick();
+  assert.equal(chip.steered, true, 'the late steer id links back to the held chip');
+  assert.equal(chip.steerId, 'late-steer-1');
+  assert.equal(chip.unconfirmed, undefined);
+  assert.ok(harness.invocations.includes('withdraw_steer'));
+  harness.api.settleSteerCommitted('A', 'late-steer-1');
+  await tick();
+  assert.equal(harness.state.queued.length, 0, 'the late commit removes the held chip');
+  const users = harness.state.chatItems.filter((item) => item && item.type === 'user');
+  assert.equal(users.length, 1, 'exactly one bubble renders for the late commit');
+  assert.equal(users[0].text, REFS_ONLY_BLOCK.trim());
+  assert.equal(harness.chats(), 0);
+});
+
+test('a late drop releases the hold and degrades the held chip', async () => {
+  const clock = createFakeClock();
+  let resolveSteer;
+  const harness = makeHarness({
+    clock,
+    invoke: (cmd) => {
+      if (cmd === 'steer_chat') return new Promise((resolve) => { resolveSteer = resolve; });
+      return Promise.resolve({});
+    },
+  });
+  harness.state.busy = true;
+  const accepted = await harness.api.sendMessage(REFS_ONLY_BLOCK);
+  assert.equal(accepted, true);
+  const chip = harness.state.queued[0];
+  clock.advance(25000);
+  await tick();
+  assert.equal(chip.unconfirmed, true);
+  resolveSteer('late-steer-2');
+  await tick();
+  assert.equal(chip.steerId, 'late-steer-2');
+  assert.equal(chip.steered, true);
+  harness.api.settleSteerDropped('A', 'late-steer-2');
+  await tick();
+  assert.equal(chip.steered, false, 'late drop degrades the chip to a local queue entry');
+  assert.equal(chip.steerId, null);
+  assert.equal(chip.unconfirmed, undefined, 'late drop releases the hold');
+  assert.ok(harness.notices().includes('⚠️ steerDroppedQueued'), `got: ${JSON.stringify(harness.notices())}`);
+  harness.state.busy = false;
+  harness.api.flushQueued('A');
+  await tick();
+  assert.equal(harness.chats(), 1, 'the released chip is sent once non-delivery is proven');
+  assert.equal(harness.state.queued.length, 0);
+});
+
+test('held chips expose a visible unconfirmed marker in all three locales', () => {
+  for (const locale of ['en', 'zh', 'ja']) {
+    const source = readNormalized('src', 'shared', 'i18n', `${locale}.js`);
+    assert.match(source, /queuedUnconfirmed:/, `${locale} must provide the held-chip marker copy`);
+    assert.match(source, /queuedUnconfirmedHint:/, `${locale} must provide the held-chip hint copy`);
+  }
+  const chatView = readNormalized('src', 'features', 'chat', 'ChatView.jsx');
+  assert.match(chatView, /q\.unconfirmed &&/, 'the queued chip must render a held marker');
+  assert.match(chatView, /queued-message-unconfirmed-/, 'the held marker must be addressable for tests/a11y');
 });
