@@ -293,6 +293,8 @@ const ATTACH_TOTAL_BUDGET_TOKENS: u32 = 16_000;
 /// 路径模式的开头预览:行数与字符双上限,先到为准。
 const ATTACH_PREVIEW_LINES: usize = 20;
 const ATTACH_PREVIEW_MAX_CHARS: usize = 1_500;
+const READ_ONLY_TOOLS_DIRECTIVE: &str =
+    "当前会话只有只读工具;不要请求 bash、代码执行、write 或 edit。";
 
 /// 把超限附件的转换产物写进指定的 workspace 相对目录(防重名递增),返回
 /// workspace 相对路径。普通对话的 text 仍直接使用原路径；scheduled 对话会复制
@@ -453,7 +455,9 @@ fn push_large_attachment_section(
     if extraction_degraded {
         // 退化附件不提供「把落盘产物当数据集分析」的引导；只保留工具形态约束。
         if read_only_tools {
-            out.push_str("- 当前会话只有只读工具;不要请求 bash、代码执行、write 或 edit\n");
+            out.push_str("- ");
+            out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
+            out.push('\n');
         } else {
             out.push_str(
                 "- 如需保存修改版本,用 `write` 以相对路径写到当前工作区(即每轮元信息的 \
@@ -461,10 +465,9 @@ fn push_large_attachment_section(
             );
         }
     } else if read_only_tools {
-        out.push_str(
-            "- 通读/定位:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n\
-             - 当前会话只有只读工具;不要请求 bash、代码执行、write 或 edit\n",
-        );
+        out.push_str("- 通读/定位:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n- ");
+        out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
+        out.push('\n');
     } else {
         out.push_str(
             "- 统计/筛选/聚合(尤其表格数据):优先用 `bash(command=...)` 写 awk 或 python,按工具声明的实际 shell 使用可用的解释器或原生命令,一次算出结果,不要逐页通读\n\
@@ -519,18 +522,18 @@ fn push_text_attachment_section(
                      完整内容请用 `read` 或 `file_search` 重新读取。**\n",
                 );
                 if read_only_tools {
-                    out.push_str(
-                        "当前会话只有只读工具;不要请求 write、edit、bash 或代码执行动作。\n",
-                    );
+                    out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
+                    out.push('\n');
                 }
                 if let Some(warning) = &a.warning {
                     out.push_str(&format!("⚠️ {warning}\n"));
                 }
             } else if read_only_tools {
                 out.push_str(
-                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\
-                     当前会话只有只读工具;不要请求 write、edit、bash 或代码执行动作。\n",
+                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**",
                 );
+                out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
+                out.push('\n');
             } else {
                 out.push_str(
                     "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\

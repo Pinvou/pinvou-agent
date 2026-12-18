@@ -723,6 +723,7 @@ pub struct WebAttachmentSummary {
     pub token_estimate: u32,
     pub byte_size: u64,
     pub warning: Option<String>,
+    pub extraction_incomplete: bool,
 }
 
 #[derive(Clone)]
@@ -1968,6 +1969,7 @@ impl RemoteControlManager {
             token_estimate: result.token_estimate,
             byte_size: result.byte_size,
             warning: result.warning.clone(),
+            extraction_incomplete: result.extraction_incomplete,
         };
         let mut inner = self.inner.lock();
         ensure_web_attachment_cache_room(&mut inner, bytes)?;
