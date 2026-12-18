@@ -2652,12 +2652,13 @@ function isShellExecutionTool(name) { return pinvouSharedweb().isShellExecutionT
   function latestShellToolIsWaitObserver() {
     for (let i = state.chatItems.length - 1; i >= 0; i--) {
       const item = state.chatItems[i];
+      const name = item && typeof item.name === "string" ? item.name.trim() : item && item.name;
       if (item && item.type === "tool" &&
-          (isShellExecutionTool(item.name) || SHELL_WAIT_TOOL_NAMES.includes(item.name))) {
+          (isShellExecutionTool(name) || SHELL_WAIT_TOOL_NAMES.includes(name))) {
         // Lowercase `bash` is canonical in v0.9.12. Uppercase `Bash` and the
         // dedicated wait names remain here for replayed legacy sessions.
-        return SHELL_WAIT_TOOL_NAMES.includes(item.name) ||
-          (item.name === "Bash" && item.args != null && item.args.action === "wait");
+        return SHELL_WAIT_TOOL_NAMES.includes(name) ||
+          (name === "Bash" && item.args != null && item.args.action === "wait");
       }
     }
     return false;

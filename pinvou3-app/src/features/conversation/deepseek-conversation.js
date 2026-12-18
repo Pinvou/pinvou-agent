@@ -4,7 +4,7 @@ import {
   isOperationItemType,
   presentConversationItems,
 } from './conversation-model.js';
-import { SHELL_TOOL_NAMES as SHELL_TOOLS } from '../../shared/shell-tools.mjs';
+import { isShellExecutionTool } from '../../shared/shell-tools.mjs';
 
 export function conversationItemsForMode(chatItems = []) {
   const items = Array.isArray(chatItems) ? chatItems : [];
@@ -47,14 +47,15 @@ function projectItem(item, index, copyOptions) {
   }
   if (item.type === 'tool') {
     const status = toolStatus(item);
+    const shell = isShellExecutionTool(item.name);
     return {
       id,
-      type: SHELL_TOOLS.has(item.name) ? 'command_execution' : 'tool',
+      type: shell ? 'command_execution' : 'tool',
       status,
       tool: {
         name: item.name || '',
         title: item.name || '工具',
-        kind: SHELL_TOOLS.has(item.name) ? 'execute' : 'tool',
+        kind: shell ? 'execute' : 'tool',
         rawInput: item.args,
         rawOutput: item.output,
         content: item.output,

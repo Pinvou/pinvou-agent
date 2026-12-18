@@ -4,6 +4,7 @@ import { RightDockPanel } from '../../components/layout/RightDock.jsx';
 import { bridge } from '../../hooks/useBridge.js';
 import { ConversationTimeline } from '../conversation/ConversationTimeline.jsx';
 import { commandExecutionDetails, terminalStatus } from '../conversation/conversation-model.js';
+import { isShellExecutionToolCall } from '../../shared/shell-tools.mjs';
 import { AppIcon } from '../personas/persona-shared.jsx';
 import {
   fileChangeStat,
@@ -45,15 +46,17 @@ function isSettledEntry(entry) {
 }
 
 /** Codex 式紧凑工具行：图标底 + 标题 + 一行 meta，点开看原始入出参。 */
-function CompactToolRow({ item, conversationCopy }) {
+export function CompactToolRow({ item, conversationCopy }) {
   const [open, setOpen] = useState(false);
   const c = conversationCopy;
   const tool = item.tool || {};
-  const state = terminalStatus(item.status);
+  const isShellRow = item.type === 'command_execution' || isShellExecutionToolCall(tool);
+  const shellDetails = isShellRow ? commandExecutionDetails(tool) : null;
+  const state = terminalStatus(item.status, shellDetails ? shellDetails.exitCode : null);
   let title = tool.title || tool.name || c.tool;
   let extra = '';
-  if (item.type === 'command_execution') {
-    title = commandExecutionDetails(tool).summary || c.shellCommand;
+  if (isShellRow) {
+    title = shellDetails.summary || c.shellCommand;
   } else if (item.type === 'file_change') {
     const location = tool.locations && tool.locations[0];
     if (location && location.path) title = location.path;
@@ -62,7 +65,7 @@ function CompactToolRow({ item, conversationCopy }) {
   }
   const label = item.type === 'file_change'
     ? c.fileChange
-    : item.type === 'command_execution' ? c.command : c.tool;
+    : isShellRow ? c.command : c.tool;
   const stateText = state === 'running'
     ? c.inProgress
     : state === 'failed' ? c.failed : c.executionFinished;

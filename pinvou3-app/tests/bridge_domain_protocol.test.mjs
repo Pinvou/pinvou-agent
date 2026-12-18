@@ -287,7 +287,11 @@ const expectedProtocolHashes = {
   // source: recovery metadata settles at chat:done, detached child recovery
   // keeps its routing, and the chat:done drain containment remains inside
   // the captured listener span. Event names and payload shapes stay unchanged.
-  chat: '130e34cae6c3d85dbc536f6c1803057ebb7acc05fcbfc22233152de828e4e531',
+  // Recomputed for PR #1039 review fixes: the backgrounded tool_end fast path
+  // now checks the shared shell predicate instead of a literal name list, and
+  // the shell wait observer trims item names (event names and payload shapes
+  // stay unchanged).
+  chat: 'a2b5c69c09bb93dc7d4054d1aa8d826003ee2baff10c7e9cfe76234bdda073e3',
 
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
