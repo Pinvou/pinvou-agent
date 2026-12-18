@@ -57,11 +57,29 @@ test('failure statistics preserve cancellation, interruption and wait exemptions
       const tool = { name: 'Bash', rawInput: { command: 'echo test' }, rawOutput: { exit_code: code, output: 'text' } };
       const expected = model.terminalStatus(status, model.commandExecutionDetails(tool).exitCode) === 'failed';
       assert.equal(model.countsAsFailedOperation({ type: 'command_execution', status, tool }), expected);
-      assert.equal(model.countsAsFailedOperation({ type: 'tool', status, tool }), status === 'failed');
+      assert.equal(
+        model.countsAsFailedOperation({ type: 'tool', status, tool }),
+        expected,
+        'raw shell tool rows must account for exit codes like projected command rows',
+      );
+      const nonShell = { name: 'read', rawInput: { path: 'README.md' }, rawOutput: { exit_code: code } };
+      assert.equal(
+        model.countsAsFailedOperation({ type: 'tool', status, tool: nonShell }),
+        status === 'failed',
+        'non-shell tool rows keep status-only failure semantics',
+      );
     }
     for (const [name, rawInput] of [['agent', { action: 'wait' }], ['agents/wait', {}]]) {
       assert.equal(model.countsAsFailedOperation({ type: 'command_execution', status, tool: { name, rawInput, rawOutput: { exit_code: 1 } } }), false);
     }
+  }
+  for (const name of ['bash', 'shell', 'exec_shell_interact', ' exec_interact ']) {
+    const tool = { name, rawInput: { command: 'exit 3' }, rawOutput: { exit_code: 3 } };
+    assert.equal(
+      model.countsAsFailedOperation({ type: 'tool', status: 'completed', tool }),
+      true,
+      `raw shell row ${JSON.stringify(name)} must count a nonzero exit as failed`,
+    );
   }
 });
 
@@ -124,7 +142,8 @@ test('failure counting avoids scanning large display output', async () => {
   const sizes = [];
   const instrumented = source.replace('export function stripTerminalControlSequences(value) {',
     'export function stripTerminalControlSequences(value) { globalThis.__exitCodeSizes.push(String(value ?? "").length);')
-    .replace("'../../shared/path-utils.js'", () => JSON.stringify(new URL('../src/shared/path-utils.js', import.meta.url).href));
+    .replace("'../../shared/path-utils.js'", () => JSON.stringify(new URL('../src/shared/path-utils.js', import.meta.url).href))
+    .replace("'../../shared/shell-tools.mjs'", () => JSON.stringify(new URL('../src/shared/shell-tools.mjs', import.meta.url).href));
   assert.notEqual(instrumented, source);
   globalThis.__exitCodeSizes = sizes;
   try {

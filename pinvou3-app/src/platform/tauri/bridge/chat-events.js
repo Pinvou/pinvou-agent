@@ -896,7 +896,7 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
 
     const backgroundTaskId = p.metadata && p.metadata.backgrounded === true &&
       p.metadata.status === "Running" && p.metadata.task_id;
-    if (meta && ["bash", "exec_shell", "Bash"].includes(meta.name) && backgroundTaskId) {
+    if (meta && isShellExecutionTool(meta.name) && backgroundTaskId) {
       markBackgroundToolItem(p.id, p.session_id, backgroundTaskId, p.output);
       delete context.toolMeta[p.id];
       flushPendingStreamRender(); // terminal path: emit final html before the reset
