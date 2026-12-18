@@ -115,6 +115,63 @@ class EvaluationOracleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 suite.load_receipts(path)
 
+    def test_load_receipts_rejects_non_object_rows_with_path_and_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            for text, line in (("null\n", 1), ("[]\n", 1), ("[{}, {}]\n", 1), ("[1, 2]\n", 1)):
+                path.write_bytes(b'{"turn": 0}\n' + text.encode())
+                with self.assertRaisesRegex(
+                        ValueError, rf"results\.jsonl:{line + 1}: receipt row is not an object"):
+                    suite.load_receipts(path)
+            # A valid non-object final line without newline is still rejected.
+            path.write_bytes(b"[1, 2]")
+            with self.assertRaisesRegex(
+                    ValueError, r"results\.jsonl:1: receipt row is not an object"):
+                suite.load_receipts(path)
+
+    def test_force_remove_pycache_repairs_modes_and_non_dirs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "package" / "__pycache__"
+            cache.mkdir(parents=True)
+            (cache / "stale.pyc").write_bytes(b"\x00stale")
+            os.chmod(cache, 0o555)
+            self.assertTrue(suite.sandbox.force_remove_pycache(root))
+            self.assertFalse(cache.exists())
+            # A regular file or symlink named __pycache__ must be unlinked,
+            # not passed to rmtree (which raised NotADirectoryError before).
+            (root / "package" / "__pycache__").write_text("not a directory")
+            self.assertTrue(suite.sandbox.force_remove_pycache(root))
+            self.assertFalse((root / "package" / "__pycache__").exists())
+            (root / "package" / "__pycache__").symlink_to(root / "package")
+            self.assertTrue(suite.sandbox.force_remove_pycache(root))
+            self.assertFalse((root / "package" / "__pycache__").exists())
+            self.assertTrue((root / "package").is_dir(),
+                            "symlink removal must not follow the link target")
+
+    def test_force_remove_pycache_cleanup_fault_returns_false(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "__pycache__"
+            cache.mkdir()
+            original = suite.sandbox._force_remove_tree
+            suite.sandbox._force_remove_tree = lambda path: (_ for _ in ()).throw(
+                PermissionError(13, "cache owned by another principal"))
+            try:
+                self.assertFalse(suite.sandbox.force_remove_pycache(root))
+            finally:
+                suite.sandbox._force_remove_tree = original
+
+    def test_trial_file_reads_are_size_capped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            (root / "primary" / "big.md").write_bytes(b"x" * 64)
+            self.assertIsNone(suite.sandbox.trial_file_text(root, "primary/big.md", limit=16))
+            self.assertIsNone(suite.sandbox.trial_file_bytes(root, "primary/big.md", limit=16))
+            self.assertEqual(suite.sandbox.trial_file_text(root, "primary/big.md", limit=64),
+                             "x" * 64)
+
     def test_request_metrics_tolerates_corrupt_timing_lines(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -695,13 +752,41 @@ class CheckCodeStaleBytecodeTests(unittest.TestCase):
             cache = root / "__pycache__"
             cache.mkdir()
             (cache / "stale.pyc").write_bytes(b"\x00stale\n")
-            original = suite._force_remove_tree
-            suite._force_remove_tree = lambda path: None
+            original = suite.sandbox._force_remove_tree
+            suite.sandbox._force_remove_tree = lambda path: None
             try:
-                with self.assertRaises(PermissionError):
-                    suite.check_code(root)
+                self.assertFalse(suite.check_code(root),
+                                 "surviving __pycache__ must fail closed, not grade")
             finally:
-                suite._force_remove_tree = original
+                suite.sandbox._force_remove_tree = original
+
+    def test_forged_stderr_report_and_import_exit_do_not_pass(self):
+        # Old checkpoint trusted child stderr `Ran N test` + `OK`; a module
+        # printing that to stderr and exiting 0 during import passed with zero
+        # tests. The parent-verified report protocol must reject it.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+            (root / "test_ok.py").write_text(
+                "import os, sys\n"
+                "sys.stderr.write('\\n---\\nRan 1 test in 0.000s\\n\\nOK\\n')\n"
+                "sys.stderr.flush()\n"
+                "os._exit(0)\n")
+            self.assertFalse(suite.check_code(root),
+                             "forged stderr Ran/OK with import-time exit must not pass")
+
+    def test_honest_module_still_passes_without_stderr_ran_line(self):
+        # The wrapper suppresses unittest's stderr summary; completion is the
+        # salt-bound parent-verified report instead of `Ran` in stderr.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+            (root / "test_ok.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        pass\n")
+            self.assertTrue(suite.check_code(root))
 
 class ResumeManifestShapeTests(unittest.TestCase):
     """round-10 评审（P1）：续跑清单读取端的损坏形状收口——JSON 合法但
