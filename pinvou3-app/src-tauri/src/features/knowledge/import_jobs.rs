@@ -1751,15 +1751,21 @@ mod tests {
     /// 修复后重导的过期警告必须被最新权威结果取代（审阅 P2 @82be7c6be）：
     /// 旧 done_with_errors 批次带 partial 警告，更新的批次把同一文件完整
     /// 索引（无警告）——general 轮询的警告面跟随最新终态批次，不再把旧批
-    /// 次的过期警告挂在最新状态上；failed_files 仍归旧任务。
+    /// 次的过期警告挂在最新状态上；failed_files 仍归旧任务。旧任务必须
+    /// 带真实 failed 行（审阅 P3 @5d86cf18d）：否则「failed-file lane 压过
+    /// 新批次」的选择只是恰好成立，控制不确定。
     #[test]
     fn terminal_shadow_suppresses_a_stale_warning_after_a_clean_reimport() {
         let (jobs, _l1, collection_id) = setup();
         let roots = vec![PathBuf::from("/tmp")];
 
-        // 旧任务 A：partial 警告 → done_with_errors（priority 2）。
+        // 旧任务 A：一个真实失败文件 + 一个 partial 警告文件 →
+        // done_with_errors（priority 2，由 failed 行实际建立）。
         let old_job = jobs.create(collection_id, &roots).unwrap();
-        let old_files = vec![PathBuf::from("/tmp/old-mixed.xlsx")];
+        let old_files = vec![
+            PathBuf::from("/tmp/old-mixed.xlsx"),
+            PathBuf::from("/tmp/old-broken.md"),
+        ];
         jobs.prepare_items(&old_job, &old_files).unwrap();
         let mut old_ids = Vec::new();
         while let Some(item) = jobs.claim_next(&old_job).unwrap() {
@@ -1773,6 +1779,11 @@ mod tests {
                     old_ids[0],
                     "部分工作表的值读取失败，3 个工作表仅余注记；正文不是文件完整内容"
                 ],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE knowledge_import_items SET state='failed',error='disk full' WHERE id=?1",
+                params![old_ids[1]],
             )
             .unwrap();
         }
@@ -1804,6 +1815,12 @@ mod tests {
             state.job_id.as_deref(),
             Some(old_job.as_str()),
             "the failed-file lane keeps selecting the older failed job"
+        );
+        assert_eq!(
+            state.failed_files.len(),
+            1,
+            "the failed row owns the failed-file list: {:?}",
+            state.failed_files
         );
         assert!(
             state.partial_warnings.is_empty(),
