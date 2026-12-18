@@ -4533,7 +4533,9 @@ mod tests {
         .expect_err("the en-locale snapshot must fold memory_enabled off and refuse the create");
         assert_eq!(error.exit_code(), crate::ExitCode::Failed, "{error}");
         assert!(
-            error.to_string().contains("scheduled_memory_organize_disabled"),
+            error
+                .to_string()
+                .contains("scheduled_memory_organize_disabled"),
             "the refusal must be the memory-disabled gate, not a degraded read: {error}"
         );
         assert_eq!(
