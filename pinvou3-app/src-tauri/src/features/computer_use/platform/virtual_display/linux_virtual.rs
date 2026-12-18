@@ -2105,18 +2105,38 @@ fn write_xauthority_with_fallback(
     session_dir: &Path,
     entry: &[u8],
 ) -> Result<(PathBuf, bool), ComputerUseError> {
-    match crate::platform::filesystem::atomic_write_private(preferred, entry) {
+    write_xauthority_with_fallback_using(
+        preferred,
+        authority_relocated,
+        session_dir,
+        entry,
+        crate::platform::filesystem::atomic_write_private,
+    )
+}
+
+/// Write seam for [`write_xauthority_with_fallback`]: the production call
+/// passes [`crate::platform::filesystem::atomic_write_private`], while tests
+/// can fail only the preferred write to pin the fallback cleanup call site.
+fn write_xauthority_with_fallback_using<F>(
+    preferred: &Path,
+    authority_relocated: bool,
+    session_dir: &Path,
+    entry: &[u8],
+    write: F,
+) -> Result<(PathBuf, bool), ComputerUseError>
+where
+    F: Fn(&Path, &[u8]) -> std::io::Result<()>,
+{
+    match write(preferred, entry) {
         Ok(()) => Ok((preferred.to_path_buf(), authority_relocated)),
         Err(preferred_error) if authority_relocated => {
             let in_dir = session_dir.join(AUTHORITY_FILE_NAME);
-            crate::platform::filesystem::atomic_write_private(&in_dir, entry).map_err(
-                |fallback_error| {
-                    ComputerUseError::failed(format!(
-                        "cannot write the virtual display Xauthority file: preferred \
-                         {preferred_error}; session fallback {fallback_error}"
-                    ))
-                },
-            )?;
+            write(&in_dir, entry).map_err(|fallback_error| {
+                ComputerUseError::failed(format!(
+                    "cannot write the virtual display Xauthority file: preferred \
+                     {preferred_error}; session fallback {fallback_error}"
+                ))
+            })?;
             log::warn!(
                 "[computer_use] virtual display: relocated cookie write failed \
                  ({preferred_error}); the display cookie falls back to {}",
@@ -2126,7 +2146,11 @@ fn write_xauthority_with_fallback(
             // behind; the session now tracks only the in-dir path, so Drop
             // and the crash sweep would never reclaim the old 0600 file.
             // Best-effort removal here (failure is a disclosed residue, not
-            // a fallback failure).
+            // a fallback failure). Unlike Drop and sweep_orphans, which keep
+            // the pidfile so a later pass retries the unlink, this path drops
+            // the stale location from session state; a failed unlink is
+            // unrecoverable by design and the file remains until the runtime
+            // tmpfs is cleared at logout.
             cleanup_stale_relocated_cookie(preferred);
             Ok((in_dir, false))
         }
@@ -2141,9 +2165,13 @@ fn cleanup_stale_relocated_cookie(preferred: &Path) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => {
+            // No sweeper reclaims this path after the pidfile points at the
+            // in-dir cookie; it is cleared only when the runtime tmpfs goes
+            // away at logout, not by any later cleanup pass.
             log::warn!(
                 "[computer_use] virtual display: cannot remove stale relocated cookie {} \
-                 after fallback ({error}); it stays for runtime-dir cleanup",
+                 after fallback ({error}); it remains until the runtime tmpfs is cleared \
+                 at logout",
                 preferred.display()
             );
         }
@@ -8185,6 +8213,47 @@ mod open_launch_tests {
         let mut permissions = std::fs::metadata(runtime.path()).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
         std::fs::set_permissions(runtime.path(), permissions).expect("restore runtime dir");
+    }
+
+    #[test]
+    fn write_xauthority_with_fallback_removes_the_stale_relocated_cookie_at_the_call_site() {
+        // Pin the cleanup call site, not just the helper: the relocated write
+        // fails while its directory stays writable, so a missing cleanup call
+        // leaves the stale 0600 cookie behind.
+        let session = tempfile::Builder::new()
+            .prefix("vd-auth-cleanup-call-session-")
+            .tempdir()
+            .expect("session tempdir");
+        let runtime = tempfile::Builder::new()
+            .prefix("vd-auth-cleanup-call-runtime-")
+            .tempdir()
+            .expect("runtime tempdir");
+        let relocated = runtime.path().join("vd-cookie-fixture");
+        std::fs::write(&relocated, b"stale cookie").expect("seed stale relocated cookie");
+        let entry = b"entry".to_vec();
+        let in_dir = session.path().join(AUTHORITY_FILE_NAME);
+
+        let (path, still_relocated) = write_xauthority_with_fallback_using(
+            &relocated,
+            true,
+            session.path(),
+            &entry,
+            |target, bytes| {
+                if target == relocated.as_path() {
+                    Err(std::io::Error::other("relocated store write failed"))
+                } else {
+                    crate::platform::filesystem::atomic_write_private(target, bytes)
+                }
+            },
+        )
+        .expect("the session fallback keeps the display alive");
+        assert_eq!(path, in_dir);
+        assert!(!still_relocated);
+        assert_eq!(std::fs::read(&in_dir).expect("session bytes"), entry);
+        assert!(
+            !relocated.exists(),
+            "fallback removes the stale relocated cookie through the call site"
+        );
     }
 
     #[test]
