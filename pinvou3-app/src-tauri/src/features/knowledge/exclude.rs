@@ -157,8 +157,9 @@ impl Excluder {
                 for (slot, byte) in buffer.iter_mut().zip(bytes) {
                     *slot = byte.to_ascii_lowercase();
                 }
-                let folded = std::str::from_utf8(&buffer[..bytes.len()])
-                    .expect("ASCII bytes are valid UTF-8");
+                let Ok(folded) = std::str::from_utf8(&buffer[..bytes.len()]) else {
+                    return set.contains(value);
+                };
                 return set.contains(folded);
             }
             return set.contains(value.to_ascii_lowercase().as_str());
