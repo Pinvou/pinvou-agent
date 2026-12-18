@@ -164,6 +164,110 @@ def _extract_consent_marker_read_targets(consent_test):
     return sorted(targets)
 
 
+def _strip_full_line_js_comments(source):
+    """Drop lines whose first non-blank characters open a // comment.
+
+    The limit-pin test files carry only full-line comments (no trailing //
+    after code), so this is exact there; it keeps comment prose that merely
+    mentions a read-shaped call from tripping the literal inventory below.
+    """
+    return "\n".join(
+        line for line in source.splitlines() if not line.lstrip().startswith("//")
+    )
+
+
+def _extract_limit_pin_read_targets(source):
+    """Derive every src-tauri read target of a limit-pin node test.
+
+    Two call shapes are used by the limit pins:
+
+    - `read('app', 'commands', 'chat.rs')` — a local helper that prefixes
+      `src-tauri/src`;
+    - `path.join(here, '..', 'src-tauri', 'src', 'features', ..., 'macos.rs')`
+      — an explicit join from the test directory.
+
+    Both normalize to a repo-relative `pinvou3-app/src-tauri/src/...` path.
+    Only `.rs` targets are returned: `readSrc(...)` reads the frontend tree,
+    which `pinvou3-app/src/**` already routes, and the local helper
+    definitions resolve to non-`.rs` paths.
+
+    Fail-closed three ways, mirroring _extract_contract_read_targets /
+    _extract_readme_claims_read_targets:
+
+    - every `read(...)` call must consist solely of quoted string literals:
+      template-literal, bare-variable, or computed arguments RAISE instead
+      of being silently skipped (a partial parse would mis-derive a bogus
+      target and misdirect whoever fixes the failure);
+    - a `path.join(...)` whose quoted parts include a `.rs` literal must be
+      fully literal except for the `here` base argument — a spread or other
+      identifier would expand to segments the extractor cannot see, so it
+      raises rather than silently mis-deriving;
+    - a literal inventory backstops shapes the call regex cannot see at all
+      (a renamed helper, nested parens, any computed path): every
+      filename-shaped quoted `.rs` literal in comment-stripped source must
+      be the final segment of some derived target, so a future read cannot
+      be added without either being routed or raising here. Literals with
+      whitespace are prose (message strings), not filenames, and exempt.
+    The caller additionally pins the derived count, so a refactor that
+    shrinks the derived set turns red.
+    """
+    stripped = _strip_full_line_js_comments(source)
+    targets = set()
+    for kind, call in re.findall(r"\b(read|path\.join)\(([^()]*)\)", stripped):
+        literals = re.findall(r"['\"]([^'\"]*)['\"]", call)
+        if kind == "path.join" and not any(
+            literal.endswith(".rs") for literal in literals
+        ):
+            # Helper definitions (`path.join(here, '..', 'src-tauri', 'src',
+            # ...segments)`) resolve to non-`.rs` prefixes; excluded above.
+            continue
+        residual = re.sub(r"['\"][^'\"]*['\"]", "", call)
+        if kind == "read":
+            # Every `read(` match is a genuine target call (the helper is
+            # defined as `const read = (...segments) =>`), so it must be all
+            # literals: anything left after removing them — template ticks,
+            # bare identifiers, computed expressions — raises.
+            if re.search(r"[^,'\s]", residual):
+                raise AssertionError(
+                    "limit-pin read 目标参数含非字面量(模板串/裸变量/计算值),"
+                    f"路由锁无法派生其读取目标: {call!r}"
+                )
+        else:
+            tokens = [token for token in re.split(r"[,\s]+", residual) if token]
+            unknown = [token for token in tokens if token != "here"]
+            if unknown:
+                raise AssertionError(
+                    "limit-pin path.join 目标参数含未允许的非字面量"
+                    f"(仅 here 基参可裸写): {call!r}"
+                )
+        if not literals:
+            raise AssertionError(
+                f"limit-pin {kind} 目标未解析出任何字符串字面量: {call!r}"
+            )
+        if "src-tauri" in literals:
+            relative = "/".join(literals[literals.index("src-tauri"):])
+        else:
+            relative = "src-tauri/src/" + "/".join(literals)
+        if relative.endswith(".rs"):
+            targets.add("pinvou3-app/" + relative)
+    inventory = {
+        literal
+        for literal in re.findall(r"['\"]([^'\"]*\.rs)['\"]", stripped)
+        if " " not in literal
+    }
+    unmatched = sorted(
+        literal
+        for literal in inventory
+        if not any(target.endswith("/" + literal) for target in targets)
+    )
+    if unmatched:
+        raise AssertionError(
+            "limit-pin 测试存在提取器无法派生的 .rs 读取(改回已知 read()/"
+            f"path.join() 字面量形态或同步本提取器): {unmatched}"
+        )
+    return sorted(targets)
+
+
 def _extract_readme_claims_read_targets(claims_test):
     """从 readme_connector_claims.test.js 源码派生全部仓库根 README 读取目标。
 
@@ -1090,6 +1194,56 @@ class CiGatePolicyTests(unittest.TestCase):
                 _is_covered_by_trigger(target, frontend_paths),
                 f"consent marker 契约测试读取的 {target} 未被 frontend filter 覆盖,"
                 "Rust-only 改动会静默跳过该 node 门禁",
+            )
+
+    def test_added_time_bounds_reads_fully_routed(self):
+        # added_time_bounds_source.test.mjs pins shipped timeout literals
+        # (steer 20s, rebind drain 60s, dbus-send 5s, GTK running-ack,
+        # browser waitFor clamp, settings image-probe 60s, private-file read
+        # cap, lib.rs log rotation) by reading the Rust sources directly.
+        # For the waitFor clamp, the GTK running-ack, the settings probe, the
+        # private-file read cap, and the lib.rs rotation those node pins are
+        # the only Linux-executed teeth; rebind drain 60s
+        # (rebind_baseline_drain_deadline_stays_at_60s) and dbus-send 5s
+        # (dbus_send_timeout_stays_at_5s) additionally carry Rust-side value
+        # pins (steer 20s in already-routed chat.rs is likewise Rust-pinned).
+        # A Rust-only change to any source it reads must not silently skip
+        # this node gate: derive the targets from the test source and assert
+        # the frontend filter covers each one.
+        self._assert_limit_pin_reads_fully_routed(
+            "added_time_bounds_source.test.mjs", 8
+        )
+
+    def test_macos_ui_tree_deadline_reads_fully_routed(self):
+        # macos_ui_tree_deadline.test.mjs pins the ui_tree 20s deadline by
+        # reading macos.rs directly; the Rust-side assert builds its deadline
+        # FROM the const inside a macOS-gated module, so it never executes on
+        # Linux CI and this node pin is the only Linux-executed tooth on the
+        # value. Same derive-and-assert contract as the sibling above.
+        self._assert_limit_pin_reads_fully_routed(
+            "macos_ui_tree_deadline.test.mjs", 1
+        )
+
+    def _assert_limit_pin_reads_fully_routed(self, name, expected):
+        # The count pin keeps a refactor that shrinks the derived set
+        # fail-closed; the extractor itself raises on call shapes it cannot
+        # parse and on filename-shaped .rs literals no derived target
+        # explains, so a future read cannot be added without either being
+        # routed or failing loudly (本套件在 fast-gate 每个 PR 必跑).
+        changes = _without_yaml_comments(_changes_block(self.pr_workflow))
+        frontend_paths = _extract_quoted_paths(_frontend_filter_paths(changes))
+        source = (ROOT / "pinvou3-app/tests" / name).read_text(encoding="utf-8")
+        targets = _extract_limit_pin_read_targets(source)
+        self.assertEqual(
+            len(targets),
+            expected,
+            f"{name}: derived src-tauri read targets drifted, parsed: {targets}",
+        )
+        for target in targets:
+            self.assertTrue(
+                _is_covered_by_trigger(target, frontend_paths),
+                f"{name} reads {target}, which the frontend filter does not "
+                "cover — a Rust-only change to it silently skips this node gate",
             )
 
     def test_readme_claims_reads_fully_routed(self):
