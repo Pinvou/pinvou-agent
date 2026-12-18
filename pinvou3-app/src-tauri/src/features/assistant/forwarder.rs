@@ -508,8 +508,12 @@ pub(crate) fn spawn_event_forwarder(
                     // before this serial forwarder can observe any delta or
                     // terminal event for the same turn. Reclaim uses the same
                     // emission gate, so it cannot overtake this pair.
-                    let admitted =
-                        turn_lifecycle.emit_started_admission(&app, &session_id, turn_id.clone());
+                    let admitted = turn_lifecycle.emit_started_admission(
+                        &app,
+                        &session_id,
+                        turn_id.clone(),
+                        submission_id.as_deref(),
+                    );
                     // 消费 pending_cancel（无论 admitted 与否，防止跨轮泄漏）。
                     // The engine has already installed this turn's bound
                     // token before `TurnStarted` runs; if a cancel armed its

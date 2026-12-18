@@ -449,6 +449,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       acceptPlanFailed: "⚠️ accept_plan failed: ",
       planDiscarded: "🚪 Plan discarded", discardPlanFailed: "⚠️ discard_plan failed: ", exitPlanFailed: "⚠️ Failed to exit Plan: ", switchModeFailed: "⚠️ Failed to switch mode: ", planContinueFailed: "⚠️ Failed to send continue instruction: ", modePersistFailed: "⚠️ Mode applied but NOT saved — a restart keeps whatever part was saved: ",modeAskPersistFailed: "The switch is effective, but the ask-on-guardrail setting failed to save: ", modeSyncFailedEffective: "The switch is effective, but the live engine sync failed; toggle the mode again to repair it: ", editResendSyncPending: "The last mode switch failed its live engine sync, so the edit resend is not accepted — toggle the mode again and retry", webPostureUnknown: "⚠️ Could not determine this session's approval posture — the request was not accepted, please retry", 
       replanRequested: "📋 Asking the AI to re-plan…",
+      sessionModeChanged: "The work mode changed or could not be confirmed. Check it and send again.",
       openFailed: "⚠️ Open failed: ", pasteImageFailed: "⚠️ Paste image failed: ",
       filePickUnavailable: "⚠️ File picker unavailable", filePickFailed: "⚠️ File selection failed: ",
       equipFailed: "⚠️ Equip failed: ",
@@ -586,6 +587,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       acceptPlanFailed: "⚠️ accept_plan に失敗: ",
       planDiscarded: "🚪 プランを破棄", discardPlanFailed: "⚠️ discard_plan に失敗: ", exitPlanFailed: "⚠️ Plan の終了に失敗: ", switchModeFailed: "⚠️ モード切替に失敗: ", planContinueFailed: "⚠️ 継続指示の送信に失敗: ", modePersistFailed: "⚠️ モードは反映されましたが未保存です——再起動後は保存できた部分が維持されます: ",modeAskPersistFailed: "モードは有効になりましたが、「ガードレール命中時に確認」の設定の保存に失敗しました: ", modeSyncFailedEffective: "モードは有効になりましたが、エンジンとの即時同期に失敗しました。再度切り替えると修復できます: ", editResendSyncPending: "前回のモード切り替えでエンジンとの同期に失敗したため、編集の再送は受理されません。もう一度モードを切り替えてから再試行してください", webPostureUnknown: "⚠️ このセッションの承認モードを確認できなかったため、リクエストは受理されませんでした。再試行してください", 
       replanRequested: "📋 AI にプランを出し直させています…",
+      sessionModeChanged: "作業モードが変更されたか、確認できませんでした。確認して再送信してください。",
       openFailed: "⚠️ 開けませんでした: ", pasteImageFailed: "⚠️ 画像の貼り付けに失敗: ",
       filePickUnavailable: "⚠️ ファイル選択を利用できません", filePickFailed: "⚠️ ファイル選択に失敗: ",
       equipFailed: "⚠️ 装備に失敗: ",
@@ -723,6 +725,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       acceptPlanFailed: "⚠️ accept_plan 失败: ",
       planDiscarded: "🚪 已放弃此方案", discardPlanFailed: "⚠️ discard_plan 失败: ", exitPlanFailed: "⚠️ 退出 Plan 失败: ", switchModeFailed: "⚠️ 切换模式失败: ", planContinueFailed: "⚠️ 发送继续执行指令失败: ", modePersistFailed: "⚠️ 模式已生效但未保存——重启后以已保存的部分为准： ",modeAskPersistFailed: "模式已生效，但 ask-on-guardrail 设置未保存： ", modeSyncFailedEffective: "模式已生效，但引擎实时同步失败；重新切换一次可修复： ", editResendSyncPending: "上一次模式切换与引擎实时同步失败，编辑重发暂不受理——请重新切换一次模式后再试", webPostureUnknown: "⚠️ 未能确定该会话的审批档位，本次未受理——请重试", 
       replanRequested: "📋 让 AI 重出方案…",
+      sessionModeChanged: "工作模式已变更或未能确认，请确认后重新发送。",
       openFailed: "⚠️ 打开失败: ", pasteImageFailed: "⚠️ 粘贴图片失败: ",
       filePickUnavailable: "⚠️ 文件选择不可用", filePickFailed: "⚠️ 选择文件失败: ",
       equipFailed: "⚠️ 加持失败: ",
@@ -1422,6 +1425,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
     const bg = sessionStates[sid]; if (!bg) return;
     touchSessionBuffer(sid, bg, isScheduledRunSession(sid));
     const realId = state.activeSessionId;
+    const { pinvouModal, pinvouSummoning } = state;
     const draftComposer = realId ? "" : (state.composerDraft || "");
     // A null active id no longer guarantees an empty draft: WebUI can already
     // be showing an optimistic first message while its Session is being
@@ -1442,6 +1446,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
       // its optimistic first message or unsent composer text.
       if (!realId) restoreBuffer.composerDraft = draftComposer;
       loadWorkingSetFrom(restoreBuffer);
+      Object.assign(state, { pinvouModal, pinvouSummoning });
     }
   }
   // 事件监听器统一入口:按 payload.session_id 路由同步逻辑;后台变更后补一次 notify 刷新列表。
@@ -2380,6 +2385,9 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       if (hasLivePresentation) {
         currentStreamId = mergeHydratedChatItems(liveChatItems, liveCurrentStreamId);
       } else {
+        // A Plan-stuck card is a live action even after a remote turn ends.
+        // The persisted transcript cannot reconstruct its retry state.
+        mergeHydratedChatItems(liveChatItems.filter((item) => item?.type === "plan_stuck"), 0);
         resetPendingAssistant();
         if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
       }
@@ -3607,8 +3615,13 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
   // - false        nothing dispatched and the text was NOT restored
   //                (notice-only early returns / admission rejected) — the
   //                caller owns putting the draft back.
+  function sendMessage(text, meta, voiceOwner, _composerMode, options) {
+    return window.PinvouBridgeShared.trackComposerSend(state, composerSource =>
+      sendComposerMessage(text, meta, voiceOwner, _composerMode, options, composerSource));
+  }
+
   // eslint-disable-next-line sonarjs/cognitive-complexity -- single send state machine mirroring the tauri lane (ownership guard + first-turn materialization + admission); split tracked separately
-  async function sendMessage(text, meta, voiceOwner) {let pinvouSharedwebN247496Cache = null;
+  async function sendComposerMessage(text, meta, voiceOwner, _composerMode, options, composerSource) {let pinvouSharedwebN247496Cache = null;
 function pinvouSharedwebN247496() {
   if (!pinvouSharedwebN247496Cache) pinvouSharedwebN247496Cache = window.PinvouBridgeShared.create("web:247496", { state, sid: { get value() { return sid; } } });
   return pinvouSharedwebN247496Cache;
@@ -3620,6 +3633,13 @@ function pinvouSharedwebN247496() {
     // current active session/draft as our owner (mirrors the tauri lane).
     if (voiceOwner && ((state.activeSessionId || null) !== voiceOwner.sessionId
       || (!voiceOwner.sessionId && Number(state.draftEpoch || 0) !== voiceOwner.draftEpoch))) return false;
+    function isVisibleModeAllowed() {
+      if (!options?.requiredVisibleMode || state.modeState.mode === options.requiredVisibleMode) return true;
+      addSystemItem(bt("sessionModeChanged"));
+      notify();
+      return false;
+    }
+    if (!isVisibleModeAllowed()) return false;
     text = (text || "").trim();
     const readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
     if (!text && readyAttachments.length === 0) return false;
@@ -3705,6 +3725,7 @@ function pinvouSharedwebN247496() {
       }
     }
     const sid = state.activeSessionId;
+    composerSource.sessionId = sid;
     // In-bridge submission gate (mirrors the tauri chat bridge): any future
     // dispatch path carrying a voice operation id parks here, so a cancel
     // racing the send waits for admission instead of recording a
@@ -3741,7 +3762,9 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     // refs-only message restores nothing: resolve false so the caller's
     // non-dispatch recovery keeps its chips armed (round-8 M1).
     function abandonToOwnSession() {
-      return restoreComposerText(sid, text) ? "restored" : false;
+      if (options?.restoreToDraft === false) return false;
+      if (!composerSource.deleted && restoreComposerText(sid, text)) return "restored";
+      return retainUnsentDraft(text) ? "restored" : false;
     }
     function queuePrepared(prepared) {
       state.queued.push(makeQueuedMessage(
@@ -3793,7 +3816,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     }
     if (activeTurnBuffer && activeTurnBuffer.remoteTurnActive &&
         !(await reconcileRemoteTurn(sid))) {
-      if (state.activeSessionId !== sid) {
+      if (composerSource.deleted || state.activeSessionId !== sid) {
         // The user navigated away during the hydrate: the text goes back to
         // the session it was typed in (buffer draft), never into the session
         // now on screen (issue #406).
@@ -3807,9 +3830,10 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     }
     // The authoritative hydrate above is asynchronous. Never let an input that
     // originated in Session A drift into Session B if the user navigated away.
-    if (state.activeSessionId !== sid) {
+    if (composerSource.deleted || state.activeSessionId !== sid) {
       return abandonToOwnSession();
     }
+    if (!isVisibleModeAllowed()) return false;
     // During the authoritative hydrate an admission may already be in flight / the queue may have piled up: queue like above, a direct send must not jump ahead.
     if (isBusyFor(sid) || state.queued.length > 0 || flushAdmissionSids.has(sid)) {
       const racedQueuePreparation = consumeUiTurnState();
@@ -3863,6 +3887,9 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
+    if (composerSource.deleted || state.activeSessionId !== sid) {
+      return abandonToOwnSession();
+    }
     // Admission rejected: nothing was dispatched, so the cleared composer
     // draft is the caller's to restore (issue #406 — it used to resolve
     // undefined here and the draft was silently lost). The Auto send-gate
@@ -3908,6 +3935,14 @@ function prefillComposer(text, append) { return pinvouSharedweb().prefillCompose
     const current = String(buffer.composerDraft || "");
     buffer.composerDraft = current ? current + "\n" + value : value;
     return true;
+  }
+
+  function retainUnsentDraft(text) {
+    return window.PinvouBridgeShared.retainUnsentDraft(state, stripMentionBlockForComposerRestore(text), notify);
+  }
+
+  function takeUnsentDraft(id, destination) {
+    return window.PinvouBridgeShared.takeUnsentDraft(state, id, notify, destination, setComposerDraft);
   }
 
   // Retained recovery for a task draft whose send was abandoned mid-await:
@@ -6111,7 +6146,12 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedweb().is
   // 灯泡 toggle：plan ↔ yolo
 async function setPlanModeNext() { return pinvouSharedweb().setPlanModeNext(); }
   // plan-stuck / fallback / execution-stuck 卡片动作
-async function planStuckReplan(itemId) { return pinvouSharedweb().planStuckReplan(itemId); }
+  async function planStuckReplan(itemId) {
+    return pinvouSharedweb().planStuckReplan(itemId, {
+      restoreToDraft: false,
+      requiredVisibleMode: "plan",
+    });
+  }
   async function planStuckGo(itemId, targetSessionId) {
     // Explicit target session (same contract as the tauri bridge): the
     // plan-stuck card's session is adjudicated in ChatView; no-arg legacy
@@ -7512,6 +7552,8 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
     retryFirstTurn,
     prefillComposer,
     restoreTaskDraft,
+    retainUnsentDraft,
+    takeUnsentDraft,
     removeQueued,
     prioritizeQueued,
     editQueued,

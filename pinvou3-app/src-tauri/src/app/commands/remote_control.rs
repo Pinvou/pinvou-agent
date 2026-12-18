@@ -1593,6 +1593,7 @@ async fn web_access_chat_for_session(
                 Some(attachments),
                 session_id.clone(),
                 restrict_tools,
+                None,
                 turn_reservation,
                 pool,
                 store,
