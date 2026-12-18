@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use include_dir::{Dir, include_dir};
 
-use crate::platform::paths;
+use crate::{features::marketplace::mcp_catalog, platform::paths};
 
 mod extraction;
 pub use extraction::Pinvou3Bundle;
@@ -443,8 +443,8 @@ static BUILTIN_SKILLS_DIR: Dir<'_> =
 /// pinvou3 版 base prompt，编译期内嵌。通过底座 `prompts::set_base_prompt_override`
 /// 注入，替换底座的上游 `BASE_PROMPT`。这样 pinvou3 的 prompt 定制活在 app,
 /// CodeWhale submodule 的 base.md 回退上游原文（fork drift 归零）。
-/// 注：base.md 已折叠为自述空壳，实际静态文案由本文件的 composer（见下）输出，
-/// 工具纪律与语言要求分别由 instructions.md 与 `LOCALE_PREAMBLE_*` 承载。
+/// 注：base.md 已折叠为自述空壳，实际静态文案由本文件的 composer（见下）输出，工具纪律与语言要求分别由
+/// instructions.md 与 `LOCALE_PREAMBLE_*` 承载；详细架构见 docs/base-prompt-override-阶段2.md。
 pub const BASE_PROMPT_MD: &str = include_str!("../../../../resources/common/bundle/base.md");
 
 /// pinvou3 版简体中文 locale 前导段（替换底座 `LOCALE_PREAMBLE_ZH_HANS`）。
@@ -476,9 +476,14 @@ pub const LOCALE_CLOSER_JA: &str = "## 言語再確認\n\n\
 ユーザーの最新メッセージの言語に従って返信してください。\
 判断できない場合は日本語。";
 
-/// Static Execute guidance follows the current turn's permission and mode
-/// posture. Per-turn reminders supply Plan and unattended constraints; this
-/// fragment preserves explicit authorization and refusal boundaries.
+/// pinvou3 版静态层 mode 块——Yolo（生产主路径,approval=Auto）。静态层跟随本轮
+/// `<turn_meta>` 的权限与沙箱姿态,Plan 段与无人值守约束由 `build_send_message_op`
+/// 每 turn `<system-reminder>` 注入;本块保留显式授权与拒绝后的恢复边界。
+///
+/// (史料,防重蹈:句尾曾有「phase rules」尾巴,是 phase 时代残留,删它属正确清理。
+/// 当年误判「删它致 GUI 首请求采歪」的真因是 gongwen MCP 工具与 phase 开关在
+/// git 二分里的状态不一致——移除 gongwen 即不漂、删 phase 也不漂,phase 是
+/// 被混淆的红鲱鱼;本注释自带完整因果,勿再引外部个人笔记。)
 pub const MODE_EXECUTE_MD: &str = "\
 ## Mode: Execute
 
@@ -681,6 +686,7 @@ fn install_work_mode_browser_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::features::marketplace::ENGINE_OWNED_MCP_SERVER_KEYS;
     use crate::platform::credential_store::{
         CredentialError, CredentialReference, CredentialStore,
@@ -2052,11 +2058,10 @@ mod tests {
             r#"{"servers":{"data_analysis":{"command":"python","args":["server.py"]},"weather":{"command":"python","args":["server.py"]}}}"#,
         )
         .unwrap();
-                crate::features::marketplace::scope::save_disabled_bundles_for(
-                    crate::features::marketplace::ConnectorScope::Plain,
-                    &["data_analysis".to_string(), "weather".to_string()],
-                )
-                .unwrap();
+                crate::features::marketplace::save_disabled_connectors(&[
+                    "data_analysis".to_string(),
+                    "weather".to_string(),
+                ]);
 
                 bundle.cleanup_removed_marketplace_tools().unwrap();
 
@@ -2072,9 +2077,7 @@ mod tests {
                     !mcp.contains("data_analysis"),
                     "mcp.json 不应残留 data_analysis server"
                 );
-                let disabled = crate::features::marketplace::scope::load_disabled_bundles_for(
-                    crate::features::marketplace::ConnectorScope::Plain,
-                );
+                let disabled = crate::features::marketplace::load_disabled_connectors();
                 assert!(
                     !disabled.contains(&"data_analysis".to_string()),
                     "disabled_connectors 不应残留 data_analysis"
@@ -2588,7 +2591,7 @@ mod tests {
     /// 失败 = set_static_prompt_composer_override fork patch 被合丢。
     #[test]
     fn forkguard_static_composer_takes_over_static_layers() {
-        install_prompt_overrides(); // OnceLock 幂等,谁先调都一样
+        install_prompt_overrides(); // idempotent: OnceLock slots, first setter wins
 
         // v0.8.57:上游删了 `system_prompt_for_mode(AppMode)`(prompt 改 mode-independent)。
         // 改用 mode-independent 入口;pinvou3 composer 以常量 Yolo 构造 ctx → 静态层 = base.md
@@ -2660,7 +2663,7 @@ mod tests {
     /// below; it was merged into this test as the strict superset.
     #[test]
     fn forkguard_locale_bookend_overrides_are_wired() {
-        install_prompt_overrides(); // idempotent: OnceLock slots, first setter wins
+        install_prompt_overrides(); // OnceLock 幂等,谁先调都一样
 
         assert!(deepseek_tui::prompts::static_prompt_composer_installed());
         let reject = |r: Result<(), String>| r.is_err();
@@ -2845,6 +2848,312 @@ mod tests {
                 }
             },
         );
+    }
+
+    #[test]
+    fn work_mcp_profiles_route_bundled_pptx_to_each_session_artifact_directory() {
+        crate::platform::test_support::with_temp_home("pinvou3-work-pptx-output", || {
+            let bundle = Pinvou3Bundle::paths();
+            std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+            let package = paths::bundle_mcp_package_dir("pptx").expect("literal id");
+            let script = package.join("server.py");
+            let site_packages = paths::marketplace_python_envs_dir()
+                .join("a".repeat(64))
+                .join("site-packages");
+            let base = serde_json::json!({"servers": {
+                "pptx": {"command": paths::python_command(), "url": null, "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script], "env": {"OTHER": "preserved"}},
+                "other": {"command": "other", "env": {"PINVOU3_SESSION_ARTIFACTS": "unchanged"}}
+            }});
+            std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+            // pptx 现在与 gongwen 同走安装版本核验（pre-flag 脚本会静默忽略
+            // 会话参数）——fixture 必须先释放核验过的脚本。
+            mcp_catalog::ensure_package_released("pptx").unwrap();
+
+            let mut configs = Vec::new();
+            for id in ["controlled-chat-a", "controlled-chat-b"] {
+                let profile = bundle.work_mode_mcp_config_path_for_session(id);
+                assert_ne!(profile, bundle.mcp_json);
+                let config: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
+                let args = config["servers"]["pptx"]["args"].as_array().unwrap();
+                assert_eq!(
+                    &args[..6],
+                    base["servers"]["pptx"]["args"].as_array().unwrap()
+                );
+                assert_eq!(
+                    args[6],
+                    format!(
+                        "--session-artifacts-dir={}",
+                        paths::session_artifacts_dir(id).display()
+                    )
+                );
+                assert_eq!(
+                    config["servers"]["pptx"]["env"],
+                    base["servers"]["pptx"]["env"]
+                );
+                assert_eq!(config["servers"]["other"], base["servers"]["other"]);
+                configs.push(profile);
+            }
+            assert_ne!(configs[0], configs[1]);
+            assert_eq!(
+                std::fs::read_to_string(&bundle.mcp_json).unwrap(),
+                base.to_string()
+            );
+
+            let mut custom = base;
+            custom["servers"]["pptx"]["args"] = serde_json::json!([script]);
+            std::fs::write(&bundle.mcp_json, custom.to_string()).unwrap();
+            let profile = bundle.work_mode_mcp_config_path_for_session("controlled-chat-a");
+            let config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(profile).unwrap()).unwrap();
+            assert_eq!(
+                config["servers"]["pptx"]["args"][1],
+                format!(
+                    "--session-artifacts-dir={}",
+                    paths::session_artifacts_dir("controlled-chat-a").display()
+                )
+            );
+
+            custom["servers"]["pptx"]["command"] = serde_json::json!("custom-ppt-launcher");
+            std::fs::write(&bundle.mcp_json, custom.to_string()).unwrap();
+            let profile = bundle.work_mode_mcp_config_path_for_session("controlled-chat-a");
+            let config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(profile).unwrap()).unwrap();
+            assert_eq!(config["servers"]["pptx"], custom["servers"]["pptx"]);
+        });
+    }
+
+    /// 中断升级/手改留下的旧 `--session-artifacts-dir=` 必须被剥掉：带着它
+    /// 进 profile 会把别的目录当本会话产物目录。剥掉后 6 参形状恢复可识别，
+    /// profile 里恰好只剩本会话的正确旗标（round-9 审 fail-open）。
+    #[test]
+    fn work_mcp_profile_strips_stale_session_artifacts_arg() {
+        crate::platform::test_support::with_temp_home("pinvou3-work-pptx-stale-arg", || {
+            let bundle = Pinvou3Bundle::paths();
+            std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+            mcp_catalog::ensure_package_released("pptx").unwrap();
+            let script = paths::bundle_mcp_package_dir("pptx")
+                .expect("literal id")
+                .join("server.py");
+            let site_packages = paths::marketplace_python_envs_dir()
+                .join("b".repeat(64))
+                .join("site-packages");
+            let mut base = serde_json::json!({"servers": {
+                "pptx": {"command": paths::python_command(), "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script]}
+            }});
+            base["servers"]["pptx"]["args"] = serde_json::json!([
+                "-I",
+                "-S",
+                "-B",
+                paths::bundle_mcp_python_runner(),
+                site_packages,
+                script,
+                "--session-artifacts-dir=/stale/other-session",
+            ]);
+            std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+
+            let profile = bundle.work_mode_mcp_config_path_for_session("stale-arg-a");
+            assert_ne!(profile, bundle.mcp_json);
+            let config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
+            let args = config["servers"]["pptx"]["args"].as_array().unwrap();
+            assert_eq!(args.len(), 7, "stale arg stripped, correct one appended");
+            assert_eq!(
+                args[6],
+                format!(
+                    "--session-artifacts-dir={}",
+                    paths::session_artifacts_dir("stale-arg-a").display()
+                )
+            );
+            assert!(
+                args.iter()
+                    .all(|arg| arg.as_str() != Some("/stale/other-session")),
+                "the stale directory must not survive into the profile"
+            );
+        });
+    }
+
+    /// 命令与脚本校验都通过但 argv 形状无法核验（多出一个无关参数）时，
+    /// 按 Err 收敛到 base + 披露（pptx_session_profile_unavailable），不再把
+    /// 「未核验 argv + 无产物隔离」静默装进 profile。
+    #[test]
+    fn work_mcp_profile_rejects_unrecognized_pptx_argv() {
+        crate::platform::test_support::with_temp_home("pinvou3-work-pptx-bad-argv", || {
+            let bundle = Pinvou3Bundle::paths();
+            std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+            mcp_catalog::ensure_package_released("pptx").unwrap();
+            let script = paths::bundle_mcp_package_dir("pptx")
+                .expect("literal id")
+                .join("server.py");
+            let site_packages = paths::marketplace_python_envs_dir()
+                .join("c".repeat(64))
+                .join("site-packages");
+            let base = serde_json::json!({"servers": {
+                "pptx": {"command": paths::python_command(), "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script, "--verbose"]}
+            }});
+            std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+
+            let profile = bundle.work_mode_mcp_config_path_for_session("bad-argv-a");
+            assert_eq!(
+                profile, bundle.mcp_json,
+                "unrecognized argv must fall back to base"
+            );
+            assert_eq!(
+                bundle
+                    .resolve_work_mode_mcp_fallback("bad-argv-a", &bundle.mcp_json)
+                    .err(),
+                Some("pptx_session_profile_unavailable")
+            );
+        });
+    }
+
+    /// pptx 现在与 gongwen 同走安装版本核验：盘上脚本与目录清单不符（陈旧
+    /// 部署）→ Err → base + 披露。pre-flag 脚本会静默忽略会话参数，所以
+    /// 「核验失败还追加旗标」等于无声的隔离丢失（round-9 审）。
+    #[test]
+    fn work_mcp_profile_rejects_stale_pptx_script_revision() {
+        crate::platform::test_support::with_temp_home("pinvou3-work-pptx-stale-script", || {
+            let bundle = Pinvou3Bundle::paths();
+            std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+            mcp_catalog::ensure_package_released("pptx").unwrap();
+            let script = paths::bundle_mcp_package_dir("pptx")
+                .expect("literal id")
+                .join("server.py");
+            // 篡改盘上脚本,模拟陈旧部署（核验以盘上内容为准）。
+            std::fs::write(&script, "print('stale')\n").unwrap();
+            let site_packages = paths::marketplace_python_envs_dir()
+                .join("d".repeat(64))
+                .join("site-packages");
+            let base = serde_json::json!({"servers": {
+                "pptx": {"command": paths::python_command(), "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script]}
+            }});
+            std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+
+            let profile = bundle.work_mode_mcp_config_path_for_session("stale-script-a");
+            assert_eq!(
+                profile, bundle.mcp_json,
+                "stale revision must fall back to base"
+            );
+            assert_eq!(
+                bundle
+                    .resolve_work_mode_mcp_fallback("stale-script-a", &bundle.mcp_json)
+                    .err(),
+                Some("pptx_session_profile_unavailable")
+            );
+        });
+    }
+
+    #[test]
+    fn work_mcp_profiles_route_bundled_gongwen_and_reject_unscoped_fallback() {
+        crate::platform::test_support::with_temp_home("pinvou3-work-gongwen-output", || {
+            let bundle = Pinvou3Bundle::paths();
+            std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+            mcp_catalog::ensure_package_released("gongwen").unwrap();
+            let script = paths::bundle_mcp_package_dir("gongwen")
+                .expect("literal id")
+                .join("server.py");
+            let site_packages = paths::marketplace_python_envs_dir()
+                .join("a".repeat(64))
+                .join("site-packages");
+            let base = serde_json::json!({"servers": {"gongwen": {
+                "command": paths::python_command(),
+                "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script],
+            }}});
+            std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+
+            for id in ["gongwen-remote-a", "gongwen-remote-b"] {
+                let profile = bundle.work_mode_mcp_config_path_for_session(id);
+                assert_ne!(profile, bundle.mcp_json);
+                let config: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(profile).unwrap()).unwrap();
+                let args = config["servers"]["gongwen"]["args"].as_array().unwrap();
+                assert_eq!(
+                    &args[..6],
+                    base["servers"]["gongwen"]["args"].as_array().unwrap()
+                );
+                assert_eq!(
+                    args[6],
+                    format!(
+                        "--session-artifacts-dir={}",
+                        paths::session_artifacts_dir(id).display()
+                    )
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(&bundle.mcp_json).unwrap(),
+                base.to_string()
+            );
+            let blocked_session = "gongwen-remote-blocked";
+            std::fs::create_dir_all(paths::browser_session_mcp_json(blocked_session)).unwrap();
+            let fallback = bundle.work_mode_mcp_config_path_for_session(blocked_session);
+            assert_eq!(fallback, bundle.mcp_json);
+            assert_eq!(
+                bundle.resolve_work_mode_mcp_fallback(blocked_session, &fallback),
+                Err("gongwen_session_profile_unavailable")
+            );
+
+            let mut legacy = base;
+            let legacy_script = paths::bundle_mcp_servers_dir().join("gongwen/server.py");
+            legacy["servers"]["gongwen"]["args"][5] = serde_json::json!(legacy_script);
+            std::fs::write(&bundle.mcp_json, legacy.to_string()).unwrap();
+            let upgraded_profile = bundle.work_mode_mcp_config_path_for_session("gongwen-legacy");
+            let config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(upgraded_profile).unwrap()).unwrap();
+            assert_eq!(
+                config["servers"]["gongwen"]["args"][5],
+                serde_json::json!(&script)
+            );
+            assert_eq!(
+                std::fs::read_to_string(&bundle.mcp_json).unwrap(),
+                legacy.to_string()
+            );
+
+            std::fs::write(
+                &script,
+                b"# Old script ignores the session directory argument.\n",
+            )
+            .unwrap();
+            let fallback = bundle.work_mode_mcp_config_path_for_session("gongwen-stale");
+            assert_eq!(fallback, bundle.mcp_json);
+            assert_eq!(
+                bundle.resolve_work_mode_mcp_fallback("gongwen-stale", &fallback),
+                Err("gongwen_session_profile_unavailable")
+            );
+        });
+    }
+
+    #[test]
+    fn work_mcp_rejects_global_pptx_fallback_when_session_profile_is_unwritable() {
+        crate::platform::test_support::with_temp_home("pinvou3-work-pptx-unwritable", || {
+            let bundle = Pinvou3Bundle::paths();
+            std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+            let base = serde_json::json!({"servers": {"pptx": {
+                "command": paths::python_command(),
+                "args": [paths::bundle_mcp_package_dir("pptx").expect("literal id").join("server.py")],
+            }}});
+            std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+            let profile_dir = paths::browser_session_mcp_dir();
+            std::fs::create_dir_all(profile_dir.parent().unwrap()).unwrap();
+            std::fs::write(&profile_dir, b"blocked profile directory").unwrap();
+            let profile = bundle.work_mode_mcp_config_path_for_session("controlled-chat-a");
+            assert_eq!(profile, bundle.mcp_json);
+            assert!(
+                bundle
+                    .resolve_work_mode_mcp_fallback("controlled-chat-a", &profile)
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read_to_string(&bundle.mcp_json).unwrap(),
+                base.to_string()
+            );
+            let mut disabled = base;
+            disabled["servers"]["pptx"]["enabled"] = serde_json::json!(false);
+            std::fs::write(&bundle.mcp_json, disabled.to_string()).unwrap();
+            assert_eq!(
+                bundle.resolve_work_mode_mcp_fallback("controlled-chat-a", &profile),
+                Ok(None)
+            );
+        });
     }
 
     /// Verifies the Browser MCP gate defined by the ADR:

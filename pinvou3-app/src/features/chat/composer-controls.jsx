@@ -286,7 +286,6 @@ const ComposerKbSelector = ({
     </div>
   );
 };
-/* eslint-enable sonarjs/cognitive-complexity -- dense mounted-state normalization / explicit-lane branches; legacy view; tracked separately */
 
 // [plan/auto/yolo] composer mode chip (tri-mode safety model): unbound drafts
 // fall back to Auto; the dropdown switches to Yolo (fully automatic, one-time

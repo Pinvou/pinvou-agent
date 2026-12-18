@@ -22,6 +22,137 @@ fn find_webkit_webdriver() -> Option<PathBuf> {
         .find(|candidate| crate::platform::filesystem::is_executable_file(candidate))
 }
 
+fn bind_work_session_artifact_output(
+    config: &mut serde_json::Value,
+    session_id: &str,
+    package: &str,
+    tool: &str,
+) -> Result<bool, ()> {
+    use crate::features::sessions::validators::validate_session_id;
+
+    if validate_session_id(session_id).is_err() {
+        return Ok(false);
+    }
+    let Some(server) = config
+        .get_mut("servers")
+        .and_then(|servers| servers.get_mut(package))
+        .and_then(|entry| entry.as_object_mut())
+    else {
+        return Ok(false);
+    };
+    // 中断的升级或手改会在 args 里留下旧的 `--session-artifacts-dir=`：带着它
+    // 进入会话 profile 会把别的会话（或共享目录）当成本会话产物目录——先把
+    // 既有同款参数剥掉，本函数追加的才是唯一一个（round-9 审 fail-open）。
+    if let Some(args) = server.get_mut("args").and_then(|args| args.as_array_mut()) {
+        args.retain(|arg| {
+            arg.as_str()
+                .is_none_or(|arg| !arg.starts_with("--session-artifacts-dir"))
+        });
+    }
+    let Ok(entry) = serde_json::from_value::<deepseek_tui::mcp::McpServerConfig>(
+        serde_json::Value::Object(server.clone()),
+    ) else {
+        return Ok(false);
+    };
+    let Some(command) = entry.command.as_deref() else {
+        return Ok(false);
+    };
+    if entry.url.is_some()
+        || !entry.is_enabled()
+        || !entry.is_tool_enabled(tool)
+        || (command != paths::python_command()
+            && paths::managed_python_command().ok().as_deref() != Some(command))
+        || entry
+            .env
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("PINVOU3_SESSION_ARTIFACTS"))
+    {
+        return Ok(false);
+    }
+    let python_runner = paths::bundle_mcp_python_runner();
+    let python_envs = paths::marketplace_python_envs_dir();
+    let script = match entry.args.as_slice() {
+        [script] => script,
+        [isolated, no_site, no_cache, runner, site_packages, script]
+            if isolated == "-I"
+                && no_site == "-S"
+                && no_cache == "-B"
+                && std::path::Path::new(runner) == python_runner.as_path()
+                && std::path::Path::new(site_packages)
+                    .strip_prefix(&python_envs)
+                    .ok()
+                    .and_then(|path| path.to_str())
+                    .is_some_and(|path| {
+                        let mut parts = path.split(['/', '\\']);
+                        parts.next().is_some_and(|key| {
+                            key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        }) && parts.next() == Some("site-packages")
+                            && parts.next().is_none()
+                    }) =>
+        {
+            script
+        }
+        // 命令/脚本校验都过了还落在这里 = 内置服务器的 argv 被改成无法核验的
+        // 形状。按 Ok(false) 放行会把「未核验的 argv + 无产物隔离」静默装进
+        // 会话 profile（fail-open）——现在按 Err 收敛到 base + 披露，与下方
+        // 版本核验失败同一出口（round-9 审）。
+        _ => return Err(()),
+    };
+    let script = std::path::Path::new(script);
+    // round-13 F-26：id 校验运行时化——None = id 不是单分量普通文件名
+    // （外部透传），派生路径不可信：按「非受管脚本」处理（与下方
+    // script != managed 分支同一出口——不追加会话隔离旗标，保持 base 行
+    // 为；release 下同样生效，不再只是 debug_assert）。
+    let managed = match paths::bundle_mcp_package_dir(package) {
+        Some(dir) => dir.join("server.py"),
+        None => return Ok(false),
+    };
+    let legacy = paths::bundle_mcp_servers_dir()
+        .join(package)
+        .join("server.py");
+    // The server name can also belong to a user-defined connector. Only
+    // entries targeting the installed or legacy bundled script are scoped.
+    if script != managed.as_path() && script != legacy.as_path() {
+        return Ok(false);
+    }
+    // An interrupted upgrade can leave the legacy registration or an
+    // outdated managed script in place. Pre-flag scripts (old Gongwen, and
+    // every pptx revision) silently ignore the session argument, so scoping
+    // an unverified on-disk script would append a flag that does nothing —
+    // only launch the verified installed revision, for both packages.
+    let pinned_managed_script = if matches!(package, "gongwen" | "pptx") {
+        let spec = mcp_catalog::spec_for_builtin_probe(package).ok_or(())?;
+        let installed_dir = managed.parent().ok_or(())?;
+        for (name, source) in spec.files {
+            let installed =
+                crate::platform::filesystem::read_private_data_file(&installed_dir.join(name))
+                    .map_err(|_| ())?;
+            if installed.as_str() != *source {
+                return Err(());
+            }
+        }
+        Some(managed.to_str().ok_or(())?)
+    } else {
+        None
+    };
+    let destination = paths::session_artifacts_dir(session_id);
+    let Some(destination) = destination.to_str() else {
+        return Ok(false);
+    };
+    // The engine expands ${...} in environment values. The launcher must
+    // receive this locally derived path literally, including such components.
+    let Some(args) = server.get_mut("args").and_then(|args| args.as_array_mut()) else {
+        return Ok(false);
+    };
+    if let Some(script) = pinned_managed_script {
+        *args.last_mut().ok_or(())? = serde_json::json!(script);
+    }
+    args.push(serde_json::json!(format!(
+        "--session-artifacts-dir={destination}"
+    )));
+    Ok(true)
+}
+
 #[derive(Debug, Clone)]
 pub struct Pinvou3Bundle {
     root: PathBuf,
@@ -1269,18 +1400,37 @@ impl Pinvou3Bundle {
     /// global configuration is unchanged. Concurrent Work-mode sessions rebuild the same
     /// deterministic file using an idempotent temporary-file-and-rename sequence.
     pub fn work_mode_mcp_config_path(&self) -> PathBuf {
-        self.write_work_mode_mcp_config(None)
+        self.write_work_mode_mcp_config(None).0
     }
 
     /// Returns a conversation-scoped Work-mode MCP configuration. It matches the global
-    /// Work-mode configuration, but the browser wrapper carries this conversation's
-    /// identity. Each Engine therefore has an isolated tool-routing context that another
-    /// conversation cannot change by switching pages.
+    /// Work-mode configuration, with this conversation's identity in the browser wrapper
+    /// and its private output directory in the bundled document servers' arguments.
     pub fn work_mode_mcp_config_path_for_session(&self, session_id: &str) -> PathBuf {
-        self.write_work_mode_mcp_config(Some(session_id))
+        self.write_work_mode_mcp_config(Some(session_id)).0
     }
 
-    fn write_work_mode_mcp_config(&self, session_id: Option<&str>) -> PathBuf {
+    /// Retry a global fallback at spawn time. Derive the path and failure
+    /// together, from the same snapshot that was used to prepare the profile.
+    pub(crate) fn resolve_work_mode_mcp_fallback(
+        &self,
+        session_id: &str,
+        config_path: &std::path::Path,
+    ) -> Result<Option<PathBuf>, &'static str> {
+        if config_path != self.mcp_json.as_path() {
+            return Ok(None);
+        }
+        let (path, missing_artifact_scope) = self.write_work_mode_mcp_config(Some(session_id));
+        if let Some(error) = missing_artifact_scope {
+            return Err(error);
+        }
+        Ok((path != self.mcp_json).then_some(path))
+    }
+
+    fn write_work_mode_mcp_config(
+        &self,
+        session_id: Option<&str>,
+    ) -> (PathBuf, Option<&'static str>) {
         let base = self.mcp_json.clone();
         let browser_entry = self.browser_mcp_entry_for_session(session_id);
         // Fall back to the global configuration when parsing fails (for example, a manual
@@ -1291,20 +1441,41 @@ impl Pinvou3Bundle {
         // preserves the global behavior. The read is the hardened private-data read
         // (see `open_private_data_file_within`): every spawned session reaches this path,
         // so it must not hang the spawn.
-        let mcp: serde_json::Value =
+        let mut mcp: serde_json::Value =
             match crate::platform::filesystem::read_private_data_file(&base)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             {
                 Some(v) if v.is_object() => v,
-                _ => return base,
+                _ => return (base, None),
             };
         let has_reserved_browser = mcp
             .get("servers")
             .and_then(serde_json::Value::as_object)
             .is_some_and(|servers| servers.contains_key("browser"));
-        if browser_entry.is_none() && !has_reserved_browser {
-            return base;
+        // Remote Chat inventories the actual controlled session's artifact directory.
+        // Scope document writers even when Browser MCP is unavailable.
+        let mut missing_artifact_scope = None;
+        if let Some(id) = session_id {
+            for (package, tool, unavailable) in [
+                ("pptx", "make_pptx", "pptx_session_profile_unavailable"),
+                (
+                    "gongwen",
+                    "make_gongwen",
+                    "gongwen_session_profile_unavailable",
+                ),
+            ] {
+                match bind_work_session_artifact_output(&mut mcp, id, package, tool) {
+                    Ok(true) => {
+                        missing_artifact_scope.get_or_insert(unavailable);
+                    }
+                    Ok(false) => {}
+                    Err(()) => return (base, Some(unavailable)),
+                }
+            }
+        }
+        if browser_entry.is_none() && !has_reserved_browser && missing_artifact_scope.is_none() {
+            return (base, None);
         }
         let work_path = session_id.map_or_else(paths::browser_work_mcp_json, |session_id| {
             paths::browser_session_mcp_json(session_id)
@@ -1354,7 +1525,7 @@ impl Pinvou3Bundle {
                     .map(|existing| existing == json)
                     .unwrap_or(false)
                 {
-                    return work_path;
+                    return (work_path, None);
                 }
                 // The content includes a full global mcp.json copy and may contain secrets
                 // in user-defined server environments. Create it as 0600 immediately and
@@ -1362,16 +1533,16 @@ impl Pinvou3Bundle {
                 if crate::platform::filesystem::atomic_write_private(&work_path, json.as_bytes())
                     .is_ok()
                 {
-                    return work_path;
+                    return (work_path, None);
                 }
                 // On write failure, return the global configuration. Returning the
                 // session-specific path could make the Engine load stale or missing data;
                 // the global fallback degrades by omitting browser tools instead of failing.
-                base
+                (base, missing_artifact_scope)
             }
             // Serialization of a Value should not fail, but use the same global fallback
             // as a write failure if it does.
-            Err(_) => base,
+            Err(_) => (base, missing_artifact_scope),
         }
     }
 
@@ -1860,6 +2031,13 @@ mod tests {
         assert!(
             script.ends_with("session-reader/mcp/server.py"),
             "the first arg is the released package script, got {script:?}"
+        );
+        assert_eq!(
+            args.iter()
+                .filter(|arg| arg.starts_with("--sessions-dir="))
+                .count(),
+            1,
+            "exactly one relocated-home --sessions-dir= arg (round-9 minor 15)"
         );
         assert_eq!(
             args.last().map(String::as_str),

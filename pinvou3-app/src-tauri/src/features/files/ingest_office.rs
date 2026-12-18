@@ -190,13 +190,18 @@ fn spreadsheet_ingest_result(
         Ok((body, true, unavailable)) if !body.trim().is_empty() => (
             Some(body),
             Some(format!(
-                "部分工作表的值读取失败，{unavailable} 个工作表仅余注记；正文不是文件完整内容"
+                "部分工作表未进入正文，{unavailable} 个工作表被量程守卫拦下或值读取失败；正文不是文件完整内容"
             )),
         ),
         other => {
             // Clone the original error instead of consuming `other` — the
             // diagnostics arm below still needs the extraction body.
             let fb_err = other.as_ref().err().cloned();
+            // round-13 F-36: an explicit guard refusal (including OverBound)
+            // must stay observable even when the CSV fallback succeeds.
+            if let Some(refusal) = &fb_err {
+                log::warn!("spreadsheet 解析被拒绝，回退 LibreOffice CSV: {refusal}");
+            }
             match csv_fallback() {
                 Ok(content) => (
                     Some(format!(
@@ -235,20 +240,35 @@ fn spreadsheet_all_sheets_text(path: &Path) -> Result<(String, bool, usize), Str
 /// round-20 review P2 要求回退资格据此判定）；usize = 混合工作簿的
 /// 「有值但不完整」信号（复审 workbook-completeness P2 要求与「有值」
 /// 分开携带，附件消费者据此不得把部分证据当完整内容）。
-fn spreadsheet_text_from_bytes(
+/// `pub(super)`：守卫单测（spreadsheet_structure）直接喂敌意 fixture 验证
+/// open 前拒绝（round-12 M-C）。
+pub(super) fn spreadsheet_text_from_bytes(
     bytes: &[u8],
     preserve_xlsx_structure: bool,
 ) -> Result<(String, bool, usize), String> {
     // DataType trait 提供 Data::is_empty()（calamine 0.26 是 trait 方法，非固有）。
     use calamine::{Data, DataType, Reader, open_workbook_auto_from_rs};
 
-    let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
-        .map_err(|e| format!("calamine 解析失败: {e}"))?;
-
     // calamine 对 XLSX 公式 Range 按公式格极值做稠密物化（见
     // spreadsheet_structure::MAX_FORMULA_SPAN_CELLS），必须先按内容预扫跨度；
-    // XLS/ODS 是打开时预构建、网格有界，返回 None 即无需守卫。
+    // XLS 是打开时预构建、网格有界（BIFF 65536×256），守卫返回
+    // NotApplicable 直接放行（见 FormulaSpanLimits 的适用性区分）。
+    // round-12 M-C：预扫必须在 open **之前**——ODS 的物化就发生在 open
+    // 内部（Ods::new 全表预构建，get_range 按 row-repeat × 非空包围盒展开
+    // 到 MAX_CELLS=1e8），per-sheet 量程门无效，超界的 ODS 在 open 前整
+    // 文件拒绝（响亮拒绝，绝不静默截断）。round-13：OverBound 的判定面
+    // 扩到全部 zip 形（content.xml 预扫不再依赖根 rels、声明尺寸门、
+    // 工作表声明数帽），错误文案同步去 ODS 专名化。
     let formula_span_limits = super::spreadsheet_structure::xlsx_formula_span_limits(bytes);
+    if matches!(
+        formula_span_limits,
+        super::spreadsheet_structure::FormulaSpanLimits::OverBound
+    ) {
+        return Err("表格内容跨度超过值量程策略，已拒绝解析（内容物化成本超限）".to_string());
+    }
+
+    let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("calamine 解析失败: {e}"))?;
 
     let cell = |c: &Data| -> String {
         if c.is_empty() {
@@ -266,6 +286,27 @@ fn spreadsheet_text_from_bytes(
     let mut unavailable_sheets = 0usize;
     let names: Vec<String> = wb.sheet_names().clone();
     for name in names {
+        // round-12 M-B：值路径与公式路径同一 DoS 类——`worksheet_range`
+        // 把走查的每个 `<c>` 推进 sparse 并按包围盒稠密物化，此前完全没有
+        // 量程：两个对角值格即可触发 ~99.6M 格（~3GB DataRef + ~4GB
+        // Range 转换，<1KB 敌意文件可达）。超限表响亮跳过（与公式的
+        // fail-closed 同向：该表值降级，其余表与 XLS/ODS 不受影响；
+        // Xlsb 形仍由 calamine 自身 1e8 上限兜底——见
+        // values_extraction_allowed 的披露）。「响亮」与 Err 分支同一契约：
+        // 计入不可用表数并留表头与注记（never drop one silently），守卫
+        // 重设计后超规行/超帽表在此分支缺席（unknown-span），不得静默。
+        if !super::spreadsheet_structure::values_extraction_allowed(&formula_span_limits, &name) {
+            log::warn!("spreadsheet sheet {name} skipped: cells span over the values policy cap");
+            // 守卫拦下的表同样计数进 partial 信号：该表没有进入值正文，
+            // 消费者不得把产物当完整内容（复审 workbook-completeness P2
+            // 对量程类的延伸——仅 log 不计数时，混合工作簿会伪装完整）。
+            unavailable_sheets += 1;
+            out.push_str("## 工作表：");
+            out.push_str(&name);
+            out.push('\n');
+            out.push_str("(values unavailable: cells span over the values policy cap)\n\n");
+            continue;
+        }
         let range = match wb.worksheet_range(&name) {
             Ok(r) => r,
             // calamine 0.37 turns some malformed cells (e.g. boolean text
@@ -308,19 +349,21 @@ fn spreadsheet_text_from_bytes(
             out.push('\n');
         }
         out.push('\n');
-        let formula_span = formula_span_limits
-            .as_ref()
-            .and_then(|limits| limits.get(&name));
-        if formula_span.is_none_or(|&(rows, cols)| {
-            rows.saturating_mul(cols) <= super::spreadsheet_structure::MAX_FORMULA_SPAN_CELLS
-        }) {
+        // Fail-closed: an OOXML package whose limit is absent (guard could
+        // not run, or this sheet's entry was dropped by a read failure)
+        // must block formula extraction, not unlock it — `worksheet_formula`
+        // is the dense-materialization surface the span guard exists to
+        // gate. Non-OOXML bytes (XLS/ODS) are guard-exempt by design:
+        // calamine's formula ranges for those readers are prebuilt at open
+        // time and grid-bounded.
+        if super::spreadsheet_structure::formula_extraction_allowed(&formula_span_limits, &name) {
             match wb.worksheet_formula(&name) {
                 Ok(formulas) => append_formula_annotations(&mut out, &name, &formulas),
                 Err(error) => log::warn!("spreadsheet formula extraction failed: {error}"),
             }
         } else {
             log::warn!(
-                "spreadsheet formula extraction skipped for sheet {name}: formula cell span exceeds limit"
+                "spreadsheet formula extraction skipped for sheet {name}: formula cell span exceeds limit or could not be computed"
             );
         }
     }
@@ -492,18 +535,22 @@ mod tests {
     }
 
     #[test]
-    fn distant_formula_span_sheet_keeps_values_without_formulas() {
-        // 规范内极限跨度（row 1048576 × XFD）必须被跨度守卫拦截：值路径
-        // 不受影响，公式注记整段跳过。守卫被移除时 calamine 0.39 起自带
-        // （现锁 0.40）的 1e8 格上限会把公式物化 fail-closed（Err → warn），
-        // 输出相同——
-        // 守卫是不依赖上游限额的先行防线；守卫本身的探测算术由
-        // spreadsheet_structure 的 xlsx_formula_span_limits 钉测试守护。
+    fn distant_formula_span_sheet_degrades_whole_sheet() {
+        // 守卫缺席时，calamine 0.39 起（现锁 0.40）会按该 fixture 的极值跨度做一次约
+        // 2.4 GB 的稠密分配（越过其 1e8 格上限则为干净错误）。round-12
+        // M-B 后值路径与公式路径同受量程策略约束——该表的极值 bbox 对
+        // `worksheet_range` 同样是 ~99.6M 格的稠密物化（<1KB 敌意文件
+        // 可达 ~3GB DataRef + ~4GB Range 转换），因此值与公式注记一同
+        // 响亮降级：整表跳过，其余表不受影响，绝不静默。
         let bytes = super::super::spreadsheet_structure::distant_formula_fixture();
         let (txt, values_sheets, _unavailable) =
             spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
-        assert!(values_sheets, "规范内极限表格应保留值路径: {txt}");
-        assert!(txt.contains("## 工作表：Map"), "值路径不受守卫影响");
+        assert!(
+            txt.contains("## 工作表：Map")
+                && txt.contains("(values unavailable: cells span over the values policy cap)"),
+            "超限量程的表整表降级但照常宣布（值与公式同弃，never drop one silently）: {txt}"
+        );
+        assert!(!values_sheets, "整表降级后不应报告值工作表: {txt}");
         assert!(
             !txt.contains("### 工作表公式"),
             "超限公式的注记应整段跳过: {txt}"
@@ -512,26 +559,29 @@ mod tests {
 
     #[test]
     fn overspec_row_sheet_is_skipped_not_crashing() {
-        // 行号越出 XLSX 规范上限（2^32-1）：calamine 0.40（0.39 起加固）对
-        // 整张表 fail-closed（"row number overflow"）。抽取器必须安全跳过该表
-        // 并继续（warn 日志，见 spreadsheet_text_from_bytes 的 skip 分支
-        // "never drop one silently"），绝不 panic——0.38 会尝试物化而
-        // 守卫拦截公式路径后值路径仍可用，0.39 起整表跳过是既定语义。
+        // 行号越出 XLSX 规范上限（2^32-1）：round-12 M-B 起量程预扫描先于
+        // calamine 读取——Map 的声明跨度（2^32-1 × 16384）超过值策略上限，
+        // 值与公式路径同弃（整表降级，与 distant_formula_span 姊妹测试同一
+        // 语义）；calamine 0.40 的 "row number overflow" fail-closed 退居
+        // 第二道防线。抽取器绝不 panic，也绝不产出越规表的部分值。
         let bytes = super::super::spreadsheet_structure::overspec_row_fixture();
-        // 本分支的抽取器返回 (正文, 有值表存在, 不可用表数)：越规行号让
-        // calamine 0.40 整表拒读——标题与「值不可用」注记保留（never drop
-        // one silently），计数进 unavailable，但整表的真实值不得出现。
+        // 本分支的抽取器返回 (正文, 有值表存在, 不可用表数)：守卫在读取前
+        // 拦下该表，因此不进 calamine 的错误计数，也不走「值不可用」注记
+        // 分支——该表自正文整体降级消失。
         let (txt, values_sheets, unavailable) =
             spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
-        assert_eq!(unavailable, 1, "越规行表的值读取必须计数: {txt}");
-        assert!(!values_sheets, "整表值读取溢出，不得标记有值: {txt}");
+        assert_eq!(
+            unavailable, 1,
+            "守卫在读取前拦下，partial 信号必须覆盖该表: {txt}"
+        );
+        assert!(!values_sheets, "整表降级后不应报告值工作表: {txt}");
         assert!(
             txt.contains("## 工作表：Map"),
-            "标题与注记保留（不静默丢表）: {txt}"
+            "守卫拦下的表与 Err 分支同一契约：表头保留（never drop one silently）: {txt}"
         );
         assert!(
-            txt.contains("(values unavailable: "),
-            "值不可用注记必须在场: {txt}"
+            txt.contains("(values unavailable: cells span over the values policy cap)"),
+            "量程拦截必须以专属原因注记宣布: {txt}"
         );
         assert!(!txt.contains("SUM(1)"), "越规表不得产出任何公式值: {txt}");
     }
@@ -548,8 +598,9 @@ mod tests {
         assert_eq!(unavailable, 1, "Map 表的值读取溢出必须计数: {txt}");
         assert!(txt.contains("cpu-a | 83.6"), "有值表的内容照常抽出: {txt}");
         assert!(
-            txt.contains("(values unavailable: "),
-            "溢出表仍以注记宣布: {txt}"
+            txt.contains("## 工作表：Map")
+                && txt.contains("(values unavailable: cells span over the values policy cap)"),
+            "Map 表由量程守卫拦下：表头与专属原因注记照常宣布（同一契约）: {txt}"
         );
 
         // 裁决层：混合工作簿按成功返回（保留值内容），但 warning 必须声明
@@ -560,8 +611,8 @@ mod tests {
             });
         assert_eq!(markdown.as_deref(), Some(txt.as_str()));
         let warning = warning.expect("混合工作簿必须携带不完整 warning");
-        assert!(warning.contains("部分工作表的值读取失败"), "{warning}");
-        assert!(warning.contains("1 个工作表仅余注记"), "{warning}");
+        assert!(warning.contains("部分工作表未进入正文"), "{warning}");
+        assert!(warning.contains("1 个工作表"), "{warning}");
         assert!(warning.contains("不是文件完整内容"), "{warning}");
     }
 

@@ -1,23 +1,73 @@
 //! Test helpers shared across features (every item is `#[cfg(test)]` and
 //! never ships in release artifacts).
 //!
-//! Process-level env (PINVOU3_HOME / DEEPSEEK_* etc.) is the hard isolation
-//! constraint under parallel `cargo test`: every test that mutates env must
-//! first hold `platform::paths::tests::ENV_LOCK` (the crate's single env
-//! lock — this module does not add another lock source, it only reuses that
-//! one) and restore the original values on exit (including the panic path).
-//! This module consolidates the two high-frequency scaffolds — "run a
-//! closure with PINVOU3_HOME pointed at a clean temp dir" and
-//! "snapshot/restore a set of env vars" — into a single implementation for
-//! reuse by tests in assistant / connectors / marketplace and other modules,
-//! avoiding subtle drift from per-file copies.
+//! 进程级 env（PINVOU3_HOME / DEEPSEEK_* 等）是 cargo test 并行执行下的隔离
+//! 硬约束：所有改写 env 的测试必须先持有 `platform::paths::tests::ENV_LOCK`
+//! （crate 唯一 env 锁——本模块不另立锁源，只复用它），并在退出（含 panic
+//! 路径）时恢复原值。本模块把「PINVOU3_HOME 指向干净临时目录跑闭包」（
+//! `with_temp_home`，叠加 keyring hermeticity 三件套）与「快照/恢复一组 env」（
+//! `EnvRestore` / `locked_env`）两个高频脚手架收敛为单一实现，供 assistant /
+//! connectors / marketplace / sessions 等各特性测试复用，避免逐文件复制出细微漂移。
 //!
 //! The module is declared in `platform/mod.rs`
 //! (`#[cfg(test)] pub(crate) mod test_support;`) and never ships in release
 //! artifacts.
 
-#[cfg(test)]
 use std::ffi::OsString;
+
+/// POSIX mode bits of `path`, or `None` where the platform has none.
+///
+/// Permission assertions belong to the platform layer: a feature test that
+/// writes its own `#[cfg(unix)]` block puts an OS conditional outside an
+/// adapter (architecture guard `rust_target_cfg_outside_adapter`), and every
+/// such copy drifts on its own. Callers assert `Some(0o600)` and skip on
+/// `None`.
+#[cfg(test)]
+pub(crate) fn permission_bits(path: &std::path::Path) -> Option<u32> {
+    crate::platform::filesystem::permission_bits(path)
+        .ok()
+        .flatten()
+}
+
+/// Loosens `path` to 0644 the way a pre-hardening build's umask left it, so a
+/// test can prove the next write tightens it. No-op (and reports `false`)
+/// where the platform has no mode bits.
+#[cfg(test)]
+pub(crate) fn loosen_to_world_readable_for_test(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Bounded-refusal assertion for an operation that must fail fast on a
+/// planted non-regular target (FIFO/device) instead of hanging: runs `f` on
+/// a worker thread and requires it to report `true` within 5 seconds. On
+/// timeout the test panics while the abandoned worker (holding no lock) is
+/// left to finish or die on its own, so the red does not cascade; a `false`
+/// result within the bound is a plain refusal-assertion failure. The repo
+/// convention for the hardened private-data primitives.
+#[cfg(test)]
+pub(crate) fn assert_refused_without_hanging(
+    label: &str,
+    f: impl FnOnce() -> bool + Send + 'static,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    let refused = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_else(|_| panic!("{label} must refuse without hanging (5s bound)"));
+    worker.join().unwrap();
+    assert!(refused, "{label} must be refused");
+}
 
 /// Runs the closure with PINVOU3_HOME pointed at a clean temp dir, then
 /// restores and removes the dir. The caller supplies the dir-name prefix
@@ -120,11 +170,10 @@ pub(crate) fn managed_connector_bin_dir_or_assert_unsupported() -> Option<std::p
     dir
 }
 
-/// RAII snapshot/restore for a set of env vars: `capture` records the
-/// current values and `Drop` (including the panic path) restores each one.
-/// Caller tests must hold `platform::paths::tests::ENV_LOCK` before
-/// capturing, so env writes stay serialized under the lock for their
-/// entire lifetime.
+/// RAII 快照/恢复一组环境变量：`capture` 记录现值，`Drop`（含 panic 路径）
+/// 逐一恢复。调用方测试必须先持有 `platform::paths::tests::ENV_LOCK` 再
+/// capture，保证 env 写全程在锁内串行。
+
 #[cfg(test)]
 pub(crate) struct EnvRestore {
     saved: Vec<(&'static str, Option<OsString>)>,
@@ -185,7 +234,6 @@ impl Drop for EnvRestore {
 /// runner). The returned guard restores 0755 on drop, including panic
 /// unwinding, so the temp home stays cleanable even when an assertion fires
 /// while the directory is unreadable.
-#[cfg(test)]
 pub(crate) fn make_dir_unreadable_for_test(dir: &std::path::Path) -> Option<UnreadableDirForTest> {
     #[cfg(unix)]
     {
@@ -212,13 +260,11 @@ pub(crate) fn make_dir_unreadable_for_test(dir: &std::path::Path) -> Option<Unre
 
 /// Restore pairing for [`make_dir_unreadable_for_test`]: restores 0755 (test
 /// directories are created by `create_dir_all` with default permissions) on
-/// drop, in the `EnvRestore` house pattern. Only ever constructed on Unix.
-#[cfg(test)]
+/// drop, in the RAII guard house pattern. Only ever constructed on Unix.
 pub(crate) struct UnreadableDirForTest {
     dir: std::path::PathBuf,
 }
 
-#[cfg(test)]
 impl Drop for UnreadableDirForTest {
     fn drop(&mut self) {
         #[cfg(unix)]
@@ -279,60 +325,6 @@ pub(crate) fn dir_read_only_or_skip(dir: &std::path::Path, test: &str) -> bool {
         return false;
     }
     true
-}
-
-/// POSIX mode bits of `path`, or `None` where the platform has none.
-///
-/// Permission assertions belong to the platform layer: a feature test that
-/// writes its own `#[cfg(unix)]` block puts an OS conditional outside an
-/// adapter (architecture guard `rust_target_cfg_outside_adapter`), and every
-/// such copy drifts on its own. Callers assert `Some(0o600)` and skip on
-/// `None`.
-#[cfg(test)]
-pub(crate) fn permission_bits(path: &std::path::Path) -> Option<u32> {
-    crate::platform::filesystem::permission_bits(path)
-        .ok()
-        .flatten()
-}
-
-/// Loosens `path` to 0644 the way a pre-hardening build's umask left it, so a
-/// test can prove the next write tightens it. No-op (and reports `false`)
-/// where the platform has no mode bits.
-#[cfg(test)]
-pub(crate) fn loosen_to_world_readable_for_test(path: &std::path::Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).is_ok()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        false
-    }
-}
-
-/// Bounded-refusal assertion for an operation that must fail fast on a
-/// planted non-regular target (FIFO/device) instead of hanging: runs `f` on
-/// a worker thread and requires it to report `true` within 5 seconds. On
-/// timeout the test panics while the abandoned worker (holding no lock) is
-/// left to finish or die on its own, so the red does not cascade; a `false`
-/// result within the bound is a plain refusal-assertion failure. The repo
-/// convention for the hardened private-data primitives.
-#[cfg(test)]
-pub(crate) fn assert_refused_without_hanging(
-    label: &str,
-    f: impl FnOnce() -> bool + Send + 'static,
-) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
-    let refused = rx
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap_or_else(|_| panic!("{label} must refuse without hanging (5s bound)"));
-    worker.join().unwrap();
-    assert!(refused, "{label} must be refused");
 }
 
 /// Bounded-run containment for a worker that may hold a cross-process lock
@@ -404,10 +396,9 @@ pub(crate) fn write_test_zip(prefix: &str, entries: &[(&str, Vec<u8>)]) -> std::
 /// architecture guard keeps platform selectors in adapter layers), so the
 /// selector lives here and callers skip the mode assertions when this
 /// returns `false` (Windows/fallback have no 0600 semantics to repair).
-/// (Round-6 review: a former read-side counterpart `private_file_mode`
-/// duplicated the existing [`permission_bits`] semantics; two names would
-/// only drift, so it was removed — the read side always uses
-/// [`permission_bits`], the write side uses this function.)
+/// (Round-6 复审:曾经的读侧伴生 `private_file_mode` 与既有
+/// [`permission_bits`] 语义相同,两个名字只会漂移,已删除——读侧一律用
+/// [`permission_bits`],写侧用本函数。)
 #[cfg(test)]
 pub(crate) fn force_private_file_mode(path: &std::path::Path, mode: u32) -> bool {
     #[cfg(unix)]

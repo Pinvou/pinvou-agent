@@ -254,8 +254,8 @@ const EXPECTED_SURFACE = {
   // shared sendMessageToSession queued arms) read only `notify` and
   // `flushQueued` — both already destructured deps the consuming clusters
   // (web, tauriChat) pass for the arms' previous bare calls; no cluster
-  // literal gains a dep — count only (+2 → 340 after the main rebase).
-  sharedFnCount: 340,
+  // literal gains a dep — count only (+2 → 343 after the merged rebase).
+  sharedFnCount: 342,
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement
@@ -398,6 +398,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'pendingAssistantText',
     'personaPlaceholderTitles',
     'recordAuthoritySyncDiagnostic',
+    'reportSidecarReadFailure',
     'rerenderFromMessages',
     'resetPendingAssistant',
     'restoreSteeredWorkingSet',
@@ -691,19 +692,28 @@ const EXPECTED_FORWARDER_DEP_NAMES = [
   'createNewSession',
   'extractArtifactPaths',
   'flushAssistantMessageToHistory',
+  'freshBuffer',
   'getBuffer',
+  'hydratedMessageKey',
   'invalidateScheduledRecentRunsForSession',
   'isBusyFor',
   'isDefaultChatTitle',
   'isDeliverable',
   'isScheduledRunSession',
   'isScheduledRunTerminal',
+  'loadMemoryOverview',
   'loadScheduledTaskRecentRuns',
+  'loadWorkingSetFrom',
+  'messageHasToolBlock',
+  'parseToolResultPayload',
+  'pollMonitor',
   'prefillComposer',
   'rememberScheduledRunOwner',
   'runOnSession',
+  'saveWorkingSetTo',
   'setScheduledTaskError',
   'startThinking',
+  'summonPinvou',
   'timeStr',
   'touchSessionBuffer',
   'userMessageDisplayText',

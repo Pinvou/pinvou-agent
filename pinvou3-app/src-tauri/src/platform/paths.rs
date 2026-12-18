@@ -233,6 +233,27 @@ pub fn bundle_skills_dir() -> PathBuf {
 pub fn bundles_root() -> PathBuf {
     pinvou3_home().join("bundles")
 }
+
+/// Released executable files for one marketplace MCP package.
+/// round-12 L10-4 / round-13 F-26：id 必须是单分量普通文件名——`../` 形
+/// id 会让派生路径逃出 `bundles/`。校验改为**运行时生效**（round-12 只有
+/// `debug_assert!`，release 构建零防护，f3462230c 提交信息「rejects
+/// path-escaping ids」名不副实）：非法 id 返回 `None`，调用方显式处理。
+pub(crate) fn bundle_mcp_package_dir(id: &str) -> Option<PathBuf> {
+    let valid = !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && id != ".pinvou3";
+    if !valid {
+        return None;
+    }
+    Some(bundles_root().join(id).join("mcp"))
+}
+pub(crate) fn marketplace_python_envs_dir() -> PathBuf {
+    pinvou3_home().join("marketplace").join("python-envs")
+}
 pub fn bundle_mcp_json() -> PathBuf {
     bundle_root().join("mcp.json")
 }
@@ -638,6 +659,13 @@ fn sanitize_memory_runtime_id(raw: &str) -> String {
     } else {
         sanitized
     }
+}
+
+/// `~/.pinvou3/updates/` — the app-local update staging directory (download
+/// and install handoff files live here rather than in tmpfs, so a staged
+/// update survives a reboot).
+pub fn updates_dir() -> PathBuf {
+    pinvou3_home().join("updates")
 }
 
 /// `~/.pinvou3/feedback/`.

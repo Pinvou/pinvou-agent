@@ -650,9 +650,13 @@ def _publish_claim(pending, directory, stem, ext):
     free name and the last replace silently overwrites the first artifact,
     both reporting the same path. os.link turns probe+claim into one atomic
     step — an EEXIST (a dangling symlink occupying the name included) moves to
-    the next suffix in _safe_join's sequence instead of overwriting, and on a
-    filesystem without hard links it falls back to os.replace (availability
-    first, original behavior). Returns the published path.
+    the next suffix in _safe_join's sequence instead of overwriting. On a
+    filesystem without hard links the claim failure surfaces as EPERM, not
+    EEXIST, so link cannot tell "name taken" apart there: probe explicitly
+    before the os.replace fallback and move on to the next suffix when the
+    name is occupied — never overwrite the earlier same-name export
+    (review P2: sequential same-title exports used to lose the first
+    artifact). Returns the published path.
     """
     n = 0
     while True:
@@ -665,6 +669,8 @@ def _publish_claim(pending, directory, stem, ext):
         except FileExistsError:
             continue
         except OSError:
+            if os.path.lexists(out):
+                continue
             os.replace(pending, out)
             return out
 

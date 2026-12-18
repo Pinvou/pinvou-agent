@@ -1249,6 +1249,11 @@ function Write-TauriOverlay {
   Write-Utf8Atomically -Path $generatedConfigPath -Content (Get-TauriOverlayContent -StageId $StageId)
 }
 
+# Test-StageInventory removed (round-4 m-2/F2): the `.verified-stage.json`
+# fast path was written by no script in this tree and read by no caller —
+# dead-but-pinned port residue. Stage reuse is served by
+# Test-VerifiedStageReusable / Test-StageManifest below.
+
 function Test-VerifiedStageReusable {
   param($Manifest, [scriptblock]$PythonDependencyProbe)
 

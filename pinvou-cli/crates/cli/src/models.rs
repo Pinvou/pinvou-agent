@@ -1445,6 +1445,13 @@ fn add<S: CredentialStore>(
         has_secret: false,
         credential_action: None,
         first_run_synthesized: false,
+        // Editor-intent flags are incoming GUI-request markers, never row
+        // semantics: a machine-created `models add` row is a fresh record, not
+        // an editor round-trip on an existing one (the same posture every
+        // programmatic constructor in src-tauri uses).
+        preserve_context_window_tokens: false,
+        context_window_edit_requested: false,
+        reasoning_effort_only: false,
     };
     // Captured before the move into the transaction closure (review P2):
     // the rollback must address the credential that was actually written,
@@ -12009,6 +12016,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: true,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             });
             prefs.advanced.active_model_id = Some("default".to_owned());
             Ok(())

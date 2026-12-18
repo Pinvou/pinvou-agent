@@ -10,7 +10,8 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
-import { splitScenePayload } from '../src/features/chat/scene-payload.js';
+import { sceneTitleSource, splitScenePayload, stripSceneProvenanceMark } from '../src/features/chat/scene-payload.js';
+import { markSceneComposerBody } from '../src/shared/scene-attachment-prompt-copy.js';
 import {
   SUFFIX_SCENE_ROUTES,
   createDataVisualizationMessageMeta,
@@ -19,7 +20,7 @@ import {
 } from '../src/features/chat/work-scene-routes.js';
 import { createVisualPosterMessageMeta } from '../src/features/chat/visual-poster-scene.js';
 import { createPersonalWorkbenchMessageMeta } from '../src/features/chat/personal-workbench-scene.js';
-import { buildSessionMentionBlock } from '../src/features/chat/session-mention.js';
+import { buildSessionMentionBlock, splitSessionMentionBlock } from '../src/features/chat/session-mention.js';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (...parts) => fs.readFileSync(path.join(appRoot, ...parts), 'utf8');
@@ -32,7 +33,14 @@ function loadAdmission(runtime, { publisher = false } = {}) {
   const window = {};
   const context = vm.createContext({ window, console });
   vm.runInContext(read('src', 'shared', 'bridge-messages.js'), context, { filename: 'bridge-messages.js' });
-  if (publisher) window.__PINVOU_SCENE_PAYLOAD__ = { splitScenePayload };
+  // Mirror the real publishers (features/chat/scene-payload.js and
+  // features/chat/session-mention.js) key-for-key, so the lane's own
+  // provenance-mark stripping and mention split run against the shipped
+  // implementations instead of a partial stub.
+  if (publisher) {
+    window.__PINVOU_SCENE_PAYLOAD__ = { splitScenePayload, sceneTitleSource, stripSceneProvenanceMark };
+    window.__PINVOU_SESSION_MENTION__ = { buildSessionMentionBlock, splitSessionMentionBlock };
+  }
   const source = read(...(runtime === 'web'
     ? ['src', 'platform', 'web', 'bridge.js']
     : ['src', 'platform', 'tauri', 'bridge', 'chat-events.js']));
@@ -68,6 +76,20 @@ function loadAdmission(runtime, { publisher = false } = {}) {
     timeStr: () => '12:00',
     addChatItem(item) { item.id = state.chatItems.length + 1; state.chatItems.push(item); },
   });
+  // The provenance-mark stripper is a standalone function right above the
+  // admission handler; lift its real source too — it is part of the shipped
+  // admission path (the bubble text must never carry the machine mark).
+  const helperSignature = '  function remoteSceneBubbleText(sceneText) {';
+  const helperStart = source.indexOf(helperSignature);
+  const helperEnd = source.indexOf('\n  function ', helperStart + helperSignature.length);
+  assert.ok(
+    helperStart > 0 && helperEnd > helperStart,
+    `${runtime}: remoteSceneBubbleText must stay a standalone function above applyRemoteUserMessageEvent`,
+  );
+  context.remoteSceneBubbleText = vm.runInContext(
+    `(${source.slice(helperStart, helperEnd).trim()})`,
+    context,
+  );
   const apply = vm.runInContext(`(${source.slice(start, end).trim()})`, context);
   return {
     // Each admission resets the lane, so none is dropped as a duplicate.
@@ -91,6 +113,49 @@ const sceneSends = [
   ['视觉海报', createVisualPosterMessageMeta('做一张发布会海报'), '做一张发布会海报'],
   ['个人工作台', createPersonalWorkbenchMessageMeta('运动'), '运动'],
 ];
+
+// 桥侧发送把 scheduled-task 引导文案拼在场景包装之外（chat.js / web bridge:
+// guide + "\n\n" + payload）——重放载荷的 composer 标记因此落在载荷中段，
+// 头部 startsWith 剥离曾把机器标记漏进气泡与题名（round-10 审 M-10）。
+const guidePrefix = '请补全下面任务所需的信息：';
+const guideMarkedPayload = createDocumentWritingMessageMeta('写一份通知')
+  .pinvouPayloadText.replace('写一份通知', () => markSceneComposerBody('写一份通知', '(附件)'));
+const guidePromptPayload = createDocumentWritingMessageMeta('写一份通知')
+  .pinvouPayloadText.replace('写一份通知', () => markSceneComposerBody('', '(附件)'));
+
+for (const runtime of ['tauri', 'web']) {
+  test(`${runtime}: a guide-prefixed scene send keeps the machine mark out of the bubble`, () => {
+    const h = loadAdmission(runtime, { publisher: true });
+    assert.equal(h.admit(`${guidePrefix}\n\n${guideMarkedPayload}`), true, 'the admission is accepted');
+    const bubble = h.lastBubble();
+    assert.ok(bubble && bubble.text.includes('写一份通知'), 'the user words survive: ' + JSON.stringify(bubble && bubble.text));
+    assert.ok(
+      bubble && !bubble.text.includes('⟦pinvu:'),
+      `the machine mark must not reach the bubble: ${JSON.stringify(bubble && bubble.text)}`,
+    );
+    // round-13 F-74r（B14 审）：把重放气泡钉到逐字值。实际值 =
+    // 引导前缀 + 未标记 payload 全文——scheduled 引导前缀仍留在重放气泡
+    // 里（发送端只显示用户正文，重放侧发散）是已披露残差（引导剥离
+    // “随其消费方落地”）；逐字钉让残差可见，任何一端变化都必须有意。
+    // 实际值：admission 的场景拆分把气泡收敛为「引导前缀 + 用户正文」
+    // （payload 的路由/自检段不进气泡）；引导前缀仍在 = B14 披露的残差。
+    const expected = `${guidePrefix}\n\n写一份通知`;
+    assert.equal(
+      bubble && bubble.text,
+      expected,
+      'the exact replay text changed — if the guide-prefix leak was fixed (or grew), update this pin deliberately',
+    );
+  });
+}
+
+test('sceneTitleSource strips a mid-text composer mark and keeps the prompt classification', () => {
+  const composer = sceneTitleSource(`${guidePrefix}\n\n${guideMarkedPayload}`);
+  assert.ok(composer, 'the marked payload still classifies as a composer scene');
+  assert.ok(!composer.text.includes('⟦pinvu:'), `title must not carry the mark: ${JSON.stringify(composer.text)}`);
+  assert.ok(composer.text.includes('写一份通知'), 'the composer words survive');
+  const prompt = sceneTitleSource(`${guidePrefix}\n\n${guidePromptPayload}`);
+  assert.ok(prompt && prompt.text === '', 'the auto-attachment-prompt leg stays empty-body even mid-text');
+});
 
 for (const runtime of ['tauri', 'web']) {
   test(`${runtime}: a scene payload admitted from another device renders as the user's own words`, () => {

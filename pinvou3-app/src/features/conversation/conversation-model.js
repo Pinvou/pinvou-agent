@@ -152,7 +152,7 @@ export function isShrinkClampedToBottom(element, lastScrollHeight, epsilon = 1) 
 export function captureConversationScrollPosition(element, stickToBottom = false) {
   if (!element) return null;
   return {
-    stickToBottom,
+    stickToBottom: Boolean(stickToBottom),
     bottomGap: Math.max(0, element.scrollHeight - element.scrollTop - element.clientHeight),
   };
 }
@@ -172,9 +172,9 @@ export function restoreConversationScrollPosition(element, snapshot) {
  */
 export function stripTerminalControlSequences(value) {
   return String(value ?? '')
-    .replaceAll(OSC_SEQUENCE, '')
-    .replaceAll(CSI_SEQUENCE, '')
-    .replaceAll(SINGLE_ESCAPE_SEQUENCE, '');
+    .replace(OSC_SEQUENCE, '')
+    .replace(CSI_SEQUENCE, '')
+    .replace(SINGLE_ESCAPE_SEQUENCE, '');
 }
 
 function searchToolName(tool) {
@@ -307,8 +307,9 @@ export function fetchToolDetails(tool) {
     const parsed = new URL(url);
     hostname = parsed.hostname.replace(/^www\./, '');
     const path = parsed.pathname === '/' ? '' : parsed.pathname;
-    target = path.length > 36 ? `${hostname}${path.slice(0, 36)}…` : `${hostname}${path}`;
-  } catch { /* invalid URL: show the original text as-is */ }
+    const displayPath = path.length > 36 ? `${path.slice(0, 36)}…` : path;
+    target = `${hostname}${displayPath}`;
+  } catch { /* no-op by design; see surrounding context */ }
   const statusValue = payload.status;
   const status = statusValue == null || statusValue === '' ? null : Number(statusValue);
   const content = typeof payload.content === 'string' ? payload.content : '';
