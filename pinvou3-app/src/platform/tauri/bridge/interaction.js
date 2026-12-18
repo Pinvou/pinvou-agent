@@ -997,7 +997,10 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
     resetPendingAssistant();
     state.chatItems = [];
     rerenderFromMessages({ keepItemIdSequence: true });
-    state.chatItems.push(...previous.chatItems.filter(item => globalThis.PinvouModelRecovery?.isActiveChildRecoveryNotice?.(item)));
+    // The optimistic edit keeps live waiting notices (foreground too) so a
+    // rejected edit rolls back with the same identity state; regular sends
+    // still clear foreground waits because a new user turn supersedes them.
+    state.chatItems.push(...previous.chatItems.filter(item => globalThis.PinvouModelRecovery?.isActiveRecoveryNotice?.(item)));
     state.busy = true;
     startThinking();
     context.currentStreamText = "";

@@ -109,3 +109,37 @@ for (const lane of ['web', 'tauriMain']) {
   shared.rerenderFromMessagesCore(replay);
   assert.equal(replay.itemIdSeq.value, 0, lane);
 }
+
+// Shared bridge recorder (web/tauri chat-events parity) produces the persisted
+// model_recovery row shape with ts and never records child receipts.
+{
+  const state = { activeTurnTimelineId: 'turn-bridge', turnTimeline: [] };
+  const recorded = hydrationWindow.PinvouBridgeShared.recordModelRecoveryTimeline(state, null, base);
+  assert.ok(recorded);
+  assert.equal(recorded.turn_id, 'turn-bridge');
+  assert.equal(recorded.event, 'model_recovery');
+  assert.equal(recorded.model_recovery, base);
+  assert.equal(recorded.ts, new Date(recorded.timestamp).toISOString());
+  assert.equal(state.turnTimeline.length, 1);
+  assert.equal(state.turnTimeline[0].turn_id, 'turn-bridge');
+  assert.equal(
+    hydrationWindow.PinvouBridgeShared.recordModelRecoveryTimeline(state, null, { ...base, agent_id: 'child-r' }),
+    null,
+  );
+  assert.equal(state.turnTimeline.length, 1, 'child receipts stay off the foreground timeline');
+  const openState = { activeTurnTimelineId: null, turnTimeline: [] };
+  const fromOpen = hydrationWindow.PinvouBridgeShared.recordModelRecoveryTimeline(
+    openState, { turn_id: 'turn-open', ui_turn_index: 2 }, base,
+  );
+  assert.equal(fromOpen.turn_id, 'turn-open');
+  assert.equal(hydrationWindow.PinvouBridgeShared.recordModelRecoveryTimeline({ turnTimeline: [] }, null, base), null);
+  for (const relative of ['src/platform/tauri/bridge/chat-events.js', 'src/platform/web/bridge.js']) {
+    const source = fs.readFileSync(new URL(`../${relative}`, import.meta.url), 'utf8');
+    assert.ok(source.includes('recordModelRecoveryTimeline('), `${relative} must use the shared recorder`);
+    assert.ok(!source.includes('event: "model_recovery"'), `${relative} must not carry an inline recorder`);
+  }
+  for (const relative of ['src/platform/tauri/bridge/sessions.js', 'src/platform/web/bridge.js']) {
+    const source = fs.readFileSync(new URL(`../${relative}`, import.meta.url), 'utf8');
+    assert.ok(source.includes('isActiveRecoveryNotice'), `${relative} cached restore preserves foreground waits`);
+  }
+}

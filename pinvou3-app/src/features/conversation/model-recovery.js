@@ -1,19 +1,232 @@
 import { dict, languageFromLocaleTags } from '../../shared/i18n.js';
 
 export function isActiveRecoveryNotice(item) {
-  return Boolean(!item?.legacyConversationOnly && item?.modelRecovery?.state === 'waiting');
+  return !item?.legacyConversationOnly && item?.modelRecovery?.state === 'waiting';
 }
 
 export function isActiveChildRecoveryNotice(item) {
   return Boolean(isActiveRecoveryNotice(item) && item.modelRecovery.agent_id);
 }
 
+function recoveryAgentId(receipt) {
+  return receipt && receipt.agent_id != null && receipt.agent_id !== '' ? String(receipt.agent_id) : null;
+}
+
+function recoveryOperationId(receipt) {
+  return receipt && receipt.operation_id != null && receipt.operation_id !== ''
+    ? String(receipt.operation_id)
+    : null;
+}
+
+function recoveryAttempt(receipt) {
+  return receipt && receipt.attempt != null && receipt.attempt !== ''
+    ? String(receipt.attempt)
+    : null;
+}
+
+function recoveryMaxAttempts(receipt) {
+  return receipt && receipt.max_attempts != null && receipt.max_attempts !== ''
+    ? String(receipt.max_attempts)
+    : null;
+}
+
+function recoveryAttemptSignature(receipt) {
+  const attempt = recoveryAttempt(receipt);
+  if (!attempt) return null;
+  return [recoveryAgentId(receipt) || '', attempt, recoveryMaxAttempts(receipt) || ''].join('\u0000');
+}
+
+function recoveryReceiptKey(receipt, turnId) {
+  if (!receipt) return null;
+  const agent = recoveryAgentId(receipt) || '';
+  const operationId = recoveryOperationId(receipt);
+  if (operationId) return `op\u0000${agent}\u0000${operationId}`;
+  const attempt = recoveryAttempt(receipt);
+  if (turnId && attempt) return `turn\u0000${agent}\u0000${turnId}\u0000${attempt}`;
+  return null;
+}
+
+export function sameRecoveryReceiptIdentity(left, right) {
+  if (!left || !right) return false;
+  if (recoveryAgentId(left) !== recoveryAgentId(right)) return false;
+  const leftOperation = recoveryOperationId(left);
+  const rightOperation = recoveryOperationId(right);
+  if (leftOperation && rightOperation) return leftOperation === rightOperation;
+  const leftAttempt = recoveryAttempt(left);
+  const rightAttempt = recoveryAttempt(right);
+  if (!leftAttempt || leftAttempt !== rightAttempt) return false;
+  const leftMax = recoveryMaxAttempts(left);
+  const rightMax = recoveryMaxAttempts(right);
+  return !leftMax || !rightMax || leftMax === rightMax;
+}
+
+export function analyzeRecoveryTimeline(events = []) {
+  const entries = [];
+  const byKey = new Map();
+  const byTurn = new Map();
+  const byAgent = new Map();
+  const byAttempt = new Map();
+  const closedAgents = new Set();
+  const activeForeground = new Set();
+
+  function addToMap(map, key, entry) {
+    if (!key) return;
+    let group = map.get(key);
+    if (!group) {
+      group = new Set();
+      map.set(key, group);
+    }
+    group.add(entry);
+  }
+
+  function addAttempt(entry) {
+    addToMap(byAttempt, recoveryAttemptSignature(entry.receipt), entry);
+  }
+
+  function closeEntry(entry) {
+    entry.closed = true;
+    activeForeground.delete(entry);
+  }
+
+  function applyUserStart(turnId) {
+    for (const entry of activeForeground) {
+      if (String(entry.turnId || '') !== turnId) closeEntry(entry);
+    }
+  }
+
+  function applyAssistantDone(turnId) {
+    const group = byTurn.get(turnId);
+    if (!group) return;
+    for (const entry of group) {
+      if (!recoveryAgentId(entry.receipt)) closeEntry(entry);
+    }
+  }
+
+  function applyRecoveryTerminal(agentId) {
+    closedAgents.add(agentId);
+    const group = byAgent.get(agentId);
+    if (!group) return;
+    for (const entry of group) closeEntry(entry);
+    byAgent.delete(agentId);
+  }
+
+  function updateEntryTurn(entry, turnId) {
+    if (!turnId) return;
+    if (entry.turnId) {
+      const oldGroup = byTurn.get(entry.turnId);
+      if (oldGroup) oldGroup.delete(entry);
+    }
+    entry.turnId = turnId;
+    addToMap(byTurn, turnId, entry);
+  }
+
+  function updateRecoveryEntry(entry, receipt, turnId) {
+    entry.receipt = receipt;
+    updateEntryTurn(entry, turnId);
+    entry.closed = receipt.state !== 'waiting';
+    if (entry.closed) activeForeground.delete(entry);
+    else if (!recoveryAgentId(receipt)) activeForeground.add(entry);
+    addAttempt(entry);
+  }
+
+  function applyRecoveryReceipt(receipt, turnId) {
+    const key = recoveryReceiptKey(receipt, turnId);
+    const entry = key ? byKey.get(key) : null;
+    if (entry) {
+      updateRecoveryEntry(entry, receipt, turnId);
+      return;
+    }
+    const created = { receipt, turnId, closed: receipt.state !== 'waiting' };
+    entries.push(created);
+    if (key) byKey.set(key, created);
+    addToMap(byTurn, turnId, created);
+    addToMap(byAgent, recoveryAgentId(receipt), created);
+    addAttempt(created);
+    if (!created.closed && !recoveryAgentId(receipt)) activeForeground.add(created);
+  }
+
+  function applyEvent(event) {
+    if (!event) return;
+    const turnId = event.turn_id ? String(event.turn_id) : null;
+    if (event.event === 'user_start' && turnId) {
+      applyUserStart(turnId);
+      return;
+    }
+    if (event.event === 'assistant_done' && turnId) {
+      applyAssistantDone(turnId);
+      return;
+    }
+    if (event.event === 'model_recovery_terminal' && event.agent_id) {
+      applyRecoveryTerminal(String(event.agent_id));
+      return;
+    }
+    if (event.event === 'model_recovery' && event.model_recovery) {
+      applyRecoveryReceipt(event.model_recovery, turnId);
+    }
+  }
+
+  for (const event of Array.isArray(events) ? events : []) applyEvent(event);
+
+  function matchEntry(receipt, turnId) {
+    if (!receipt) return null;
+    for (const key of [recoveryReceiptKey(receipt, turnId), recoveryReceiptKey(receipt, null)]) {
+      if (!key) continue;
+      const direct = byKey.get(key);
+      if (direct) return direct;
+    }
+    const signature = recoveryAttemptSignature(receipt);
+    if (!signature) return null;
+    const operationId = recoveryOperationId(receipt);
+    const agentId = recoveryAgentId(receipt);
+    const candidates = [...(byAttempt.get(signature) || [])].filter(entry => {
+      if (recoveryAttemptSignature(entry.receipt) !== signature) return false;
+      if (recoveryAgentId(entry.receipt) !== agentId) return false;
+      const entryOperation = recoveryOperationId(entry.receipt);
+      if (operationId && entryOperation) return operationId === entryOperation;
+      if (turnId && entry.turnId && String(turnId) !== String(entry.turnId)) return false;
+      return true;
+    });
+    return candidates.length === 1 ? candidates[0] : null;
+  }
+
+  return {
+    entries,
+    matchEntry,
+    isReceiptClosed(receipt, turnId) {
+      const entry = matchEntry(receipt, turnId);
+      if (entry) return entry.closed || entry.receipt.state !== 'waiting';
+      const agentId = recoveryAgentId(receipt);
+      return Boolean(agentId && closedAgents.has(agentId));
+    },
+    waitingForegroundReceipts() {
+      return entries
+        .filter(entry => !entry.closed && entry.receipt.state === 'waiting' && !recoveryAgentId(entry.receipt))
+        .map(entry => entry.receipt);
+    },
+  };
+}
+
+export function waitingRecoveryReceiptsFromTimeline(events = []) {
+  return analyzeRecoveryTimeline(events).waitingForegroundReceipts();
+}
+
 export function restoreChildRecoveryNotices(previous, current) {
-  const key = item => JSON.stringify([item.modelRecovery.agent_id, item.modelRecovery.operation_id]);
-  const latest = new Map(current.filter(item => item?.modelRecovery?.agent_id).map(item => [key(item), item]));
-  const restored = previous.map(item => {
-    if (!item?.modelRecovery?.agent_id) return item;
-    const identity = key(item);
+  const key = (item, index) => {
+    const receipt = item.modelRecovery;
+    const agent = receipt.agent_id || '';
+    const operationId = recoveryOperationId(receipt);
+    if (operationId) return `op\u0000${agent}\u0000${operationId}`;
+    const attempt = recoveryAttempt(receipt);
+    if (attempt) return `attempt\u0000${agent}\u0000${attempt}\u0000${recoveryMaxAttempts(receipt) || ''}`;
+    return `incomplete\u0000${index}`;
+  };
+  const latest = new Map();
+  current.forEach((item, index) => {
+    if (item?.modelRecovery) latest.set(key(item, index), item);
+  });
+  const restored = previous.map((item, index) => {
+    if (!item?.modelRecovery) return item;
+    const identity = key(item, index);
     const notice = latest.get(identity) || item;
     latest.delete(identity);
     return notice;
@@ -47,7 +260,7 @@ export function upsertRecoveryNotice(receipt, items, addItem, language) {
   let existing = null;
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index];
-    if (item?.modelRecovery && item.modelRecovery.agent_id === receipt.agent_id && item.modelRecovery.operation_id === receipt.operation_id) {
+    if (item?.modelRecovery && sameRecoveryReceiptIdentity(item.modelRecovery, receipt)) {
       existing = item;
       break;
     }
@@ -85,4 +298,15 @@ export function settleRecoveryEvent(payload = {}, state = {}) {
 }
 
 // Classic desktop/web bridges share this feature with the React native lane.
-globalThis.PinvouModelRecovery = { recoveryNotice, upsertRecoveryNotice, settleRecoveryNotices, settleRecoveryEvent, isActiveRecoveryNotice, isActiveChildRecoveryNotice, restoreChildRecoveryNotices };
+globalThis.PinvouModelRecovery = {
+  recoveryNotice,
+  upsertRecoveryNotice,
+  settleRecoveryNotices,
+  settleRecoveryEvent,
+  isActiveRecoveryNotice,
+  isActiveChildRecoveryNotice,
+  restoreChildRecoveryNotices,
+  sameRecoveryReceiptIdentity,
+  analyzeRecoveryTimeline,
+  waitingRecoveryReceiptsFromTimeline,
+};

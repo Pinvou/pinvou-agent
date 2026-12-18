@@ -356,6 +356,56 @@ test('Web recovery slow disk hydration retains the cached child notice of a term
   assert.equal(rt.view().chatItems.filter(modelRecovery.isActiveChildRecoveryNotice).length, 1);
 });
 
+test('Web recovery bridge records foreground model_recovery rows with ts and skips child receipts', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
+  await rt.sessions.switchToSession('parent');
+  rt.emit('chat:turn_started', { session_id: 'parent' });
+  const receipt = {
+    state: 'waiting', operation_id: 'web-fg-operation', attempt: 2, max_attempts: 20,
+    next_retry_at_ms: 1900000000000,
+  };
+  rt.emit('chat:transient_error', {
+    session_id: 'parent', error: 'Rate limit exceeded: fixture', model_recovery: receipt,
+  });
+  const recorded = rt.view().turnTimeline.find(event => event.event === 'model_recovery');
+  assert.ok(recorded, 'foreground recovery event must be recorded on the turn timeline');
+  assert.equal(recorded.model_recovery.operation_id, 'web-fg-operation');
+  assert.equal(recorded.ts, new Date(recorded.timestamp).toISOString());
+  const timelineLength = rt.view().turnTimeline.length;
+  rt.emit('chat:transient_error', childRecoveryPayload('parent'));
+  assert.equal(rt.view().turnTimeline.length, timelineLength,
+    'child recovery must not be recorded on the foreground timeline');
+  rt.emit('chat:done', { session_id: 'parent', status: 'completed' });
+});
+
+test('Web recovery slow disk hydration retains the cached foreground waiting notice', async () => {
+  const rt = bootWebBridge();
+  let durableLoads = 0;
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => {
+    durableLoads += 1;
+    return savedWithParentTurn(id);
+  });
+  await rt.sessions.switchToSession('scheduled-foreground');
+  rt.emit('chat:transient_error', {
+    session_id: 'scheduled-foreground',
+    error: 'Rate limit exceeded: fixture',
+    model_recovery: {
+      state: 'waiting', operation_id: 'fg-cached', attempt: 2, max_attempts: 20,
+      next_retry_at_ms: 1900000000000,
+    },
+  });
+  await rt.sessions.switchToSession('other');
+  const before = durableLoads;
+  assert.equal(await rt.flat.openScheduledRunChat({
+    sessionId: 'scheduled-foreground', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  assert.ok(durableLoads > before, 'reopening must take the slow disk path');
+  const kept = rt.view().chatItems.filter(item => item.modelRecovery?.operation_id === 'fg-cached');
+  assert.equal(kept.length, 1, 'cached restore must keep the foreground waiting notice');
+  assert.equal(kept[0].modelRecovery.state, 'waiting');
+});
+
 test('web cold replay preserves first duplicate tool matching and cached session navigation', async () => {
   const rt = bootWebBridge();
   const loaded = [];

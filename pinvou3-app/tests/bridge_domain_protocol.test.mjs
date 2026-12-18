@@ -287,11 +287,10 @@ const expectedProtocolHashes = {
   // source: recovery metadata settles at chat:done, detached child recovery
   // keeps its routing, and the chat:done drain containment remains inside
   // the captured listener span. Event names and payload shapes stay unchanged.
-  // Recomputed for PR #1039 review fixes (the backgrounded tool_end fast path
-  // checks the shared shell predicate and the shell wait observer trims item
-  // names) combined with PR #1026 (the approval-resolved listener consumes the
-  // shared decision allowlist/tombstone tracker; same event surface).
-  chat: '323a0d4a769f0f4aea45626a560d1ae2fe4a1d165678c5b8f505622af2a74851',
+  // Recomputed for main's merged #1026/#1036/#1040 surface combined with PR
+  // #1037 (recovery hydration notice replay text and the shared
+  // recordModelRecoveryTimeline call inside the chat-events listeners).
+  chat: '52d37d294e9347de0ff424ee46d25f4792088efd1c5d479e7307a8823fa007da',
 
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
@@ -507,7 +506,10 @@ const expectedProtocolHashes = {
   // the tombstone outside the session working set and clears the indexed
   // notice; chat:done sweeps waiting notices + tombstones ids; the admission
   // comment was corrected. No new command or event surface.
-  webWireSurface: '9e4525463292b9d72b2af2b81ca7f5a0983835b8fc49629af5b29fbb8f93fa0d',
+  // Recomputed for PR #1037: the web bridge now records the shared
+  // foreground model_recovery timeline row on chat:transient_error and keeps
+  // foreground waiting notices across cached restore / optimistic edit.
+  webWireSurface: '53857118d4b56fdf1001c63365152a121bcb94624bb774e1c95bd10be69b0872',
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {

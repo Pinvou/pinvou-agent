@@ -6831,6 +6831,25 @@
       },
     });
   }
+  // web+tauriChatEvents 共享：foreground model_recovery 时间线记录。此前两地各存
+  // 一份逐字副本；集中到静态面后 turn/ts 形状不会漂移（ts 是 parse_timeline_line
+  // 读回持久化事件所必需）。
+  function recordModelRecoveryTimeline(state, openStart, receipt) {
+    if (!receipt || receipt.agent_id) return null;
+    const turnId = state.activeTurnTimelineId || (openStart && openStart.turn_id);
+    if (!turnId) return null;
+    const timestamp = Date.now();
+    const record = {
+      turn_id: turnId,
+      event: "model_recovery",
+      timestamp,
+      ts: new Date(timestamp).toISOString(),
+      model_recovery: receipt,
+    };
+    state.turnTimeline = [...(state.turnTimeline || []), record];
+    return record;
+
+  }
 
   root.PinvouBridgeShared = Object.freeze({
     create: function (cluster, deps) {
@@ -6846,6 +6865,9 @@
     isApprovalResolutionDecision,
     createApprovalTombstoneTracker,
     createStateApprovalTombstoneTracker,
+    // 同一静态面上的时间线记录器：foreground model_recovery（无 deps）。
+    recordModelRecoveryTimeline,
+
   });
 // eslint-disable-next-line unicorn/no-this-outside-of-class -- UMD root reference
 })(typeof window === "undefined" ? this : window);

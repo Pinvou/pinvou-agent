@@ -1,4 +1,4 @@
-import { isActiveRecoveryNotice, recoveryNotice, upsertRecoveryNotice, settleRecoveryNotices } from '../conversation/model-recovery.js';
+import { analyzeRecoveryTimeline, recoveryNotice, sameRecoveryReceiptIdentity, upsertRecoveryNotice, settleRecoveryNotices } from '../conversation/model-recovery.js';
 // 代码模块原生（品悟 Engine）会话的本地会话车道。
 //
 // ACP 会话由后端维护 timeline（get_codex_acp_timeline）；原生会话复用主聊天的
@@ -233,11 +233,26 @@ function visibleUserTurnIndex(lane) {
   return Math.max(0, count - 1);
 }
 
+const timelineOpenCache = new WeakMap();
+
 function openTimelineStart(lane, withinMs = 0) {
-  const open = [...lane.timeline]
-    .reverse()
-    .find(event => event.event === 'user_start'
-      && lane.timeline.every(other => !(other.event === 'assistant_done' && other.turn_id === event.turn_id)));
+  const events = Array.isArray(lane.timeline) ? lane.timeline : [];
+  let cache = timelineOpenCache.get(lane);
+  if (!cache || cache.events !== events || cache.length > events.length) {
+    cache = { events, length: 0, completed: new Set(), starts: [] };
+    timelineOpenCache.set(lane, cache);
+  }
+  for (let index = cache.length; index < events.length; index += 1) {
+    const event = events[index];
+    if (!event) continue;
+    if (event.event === 'assistant_done') cache.completed.add(event.turn_id);
+    else if (event.event === 'user_start') cache.starts.push(event);
+  }
+  cache.length = events.length;
+  while (cache.starts.length && cache.completed.has(cache.starts[cache.starts.length - 1].turn_id)) {
+    cache.starts.pop();
+  }
+  const open = cache.starts[cache.starts.length - 1] || null;
   if (!open) return null;
   if (withinMs > 0 && Math.abs(Date.now() - Number(open.timestamp || 0)) > withinMs) return null;
   return open;
@@ -525,10 +540,12 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         if (!p.model_recovery.agent_id) {
           const open = openTimelineStart(lane);
           if (open) {
+            const timestamp = Date.now();
             lane.timeline.push({
               turn_id: open.turn_id,
               event: 'model_recovery',
-              timestamp: Date.now(),
+              timestamp,
+              ts: new Date(timestamp).toISOString(),
               model_recovery: p.model_recovery,
             });
           }
@@ -876,6 +893,54 @@ function userMessageText(blocks) {
 // context update) are persisted as role=user for the parent model's context
 // and must never render as user bubbles.
 
+function isPreservableLiveRecoveryNotice(item) {
+  if (!item?.modelRecovery || item.legacyConversationOnly) return false;
+  return item.modelRecovery.state === 'waiting' || item.modelRecovery.state === 'interrupted';
+}
+
+function timelineEventKey(event) {
+  if (!event) return null;
+  if (event.event === 'model_recovery' && event.model_recovery) {
+    const receipt = event.model_recovery;
+    const agent = receipt.agent_id || '';
+    if (receipt.operation_id != null && receipt.operation_id !== '') {
+      return `model_recovery:op:${agent}\u0000${receipt.operation_id}`;
+    }
+    return `model_recovery:turn:${agent}\u0000${event.turn_id || ''}\u0000${receipt.attempt == null ? '' : receipt.attempt}`;
+  }
+  if (event.event === 'user_start' || event.event === 'assistant_done') {
+    return `${event.event}:${event.turn_id || ''}`;
+  }
+  return `${event.event || ''}:${event.turn_id || ''}:${event.timestamp || ''}`;
+}
+
+function mergeRecoveryTimeline(fetched, live) {
+  const merged = Array.isArray(fetched) ? [...fetched] : [];
+  const prior = Array.isArray(live) ? live : [];
+  if (!prior.length) return merged;
+  const keys = new Set();
+  let latest = 0;
+  let hasSnapshot = false;
+  for (const event of merged) {
+    if (!event) continue;
+    const key = timelineEventKey(event);
+    if (key) keys.add(key);
+    const timestamp = Number(event.timestamp);
+    if (Number.isFinite(timestamp) && timestamp > latest) latest = timestamp;
+    hasSnapshot = true;
+  }
+  for (const event of prior) {
+    if (!event) continue;
+    const key = timelineEventKey(event);
+    if (key && keys.has(key)) continue;
+    const timestamp = Number(event.timestamp);
+    if (hasSnapshot && Number.isFinite(timestamp) && timestamp < latest) continue;
+    merged.push(event);
+    if (key) keys.add(key);
+  }
+  return merged;
+}
+
 /// SavedSession messages → lane.items（hydration 是 rerenderFromMessages 的精简版：
 /// 覆盖 user / assistant text / thinking / tool_use+tool_result / request_user_input /
 /// plan 工具的历史方案卡；persona、成品卡等主聊天专属形态不在代码会话出现，不做还原）。
@@ -883,37 +948,6 @@ function userMessageText(blocks) {
 /// 后端没有按会话查询待批方案快照的接口（mode_state 只有 pending_plan_id，work 侧也不读），
 /// 待批方案跨 remount 不再可点批准，用户让 AI 重出方案即可。
 // eslint-disable-next-line sonarjs/cognitive-complexity -- session message hydration: restore each persisted shape by category; splitting would lose paired-state semantics
-function waitingRecoveryReceiptsFromTimeline(events = []) {
-  const entries = new Map();
-  for (const event of Array.isArray(events) ? events : []) {
-    if (!event) continue;
-    if (event.event === 'model_recovery' && event.model_recovery) {
-      const receipt = event.model_recovery;
-      const key = JSON.stringify([receipt.agent_id || null, receipt.operation_id || null]);
-      entries.set(key, {
-        receipt,
-        turnId: event.turn_id || null,
-        closed: receipt.state !== 'waiting',
-      });
-      continue;
-    }
-    if (event.event === 'model_recovery_terminal' && event.agent_id) {
-      for (const entry of entries.values()) {
-        if (entry.receipt.agent_id === event.agent_id) entry.closed = true;
-      }
-      continue;
-    }
-    if (event.event === 'assistant_done' && event.turn_id) {
-      for (const entry of entries.values()) {
-        if (!entry.receipt.agent_id && entry.turnId === event.turn_id) entry.closed = true;
-      }
-    }
-  }
-  return [...entries.values()]
-    .filter(entry => !entry.closed && entry.receipt.state === 'waiting')
-    .map(entry => entry.receipt);
-}
-
 export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}) {
   // 同窗口切回正在跑的会话时，lane 已被 chat:* 事件推进过：磁盘快照（只落已提交
   // 内容）会滞后于实时状态，hydration 后保留 busy，由后续事件继续推进；冷启动
@@ -939,9 +973,16 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     .filter(item => item && item.type === 'system'
       && (item.toolGateDecision || item.guardrailDenied || item.durabilityNotice))
     .map(item => ({ ...item }));
-  const liveRecoveryNotices = lane.items
-    .filter(isActiveRecoveryNotice)
+  const priorTimeline = Array.isArray(lane.timeline) ? [...lane.timeline] : [];
+  const fetchedTimeline = Array.isArray(timelineEvents) ? timelineEvents : [];
+  const recoveryTimeline = analyzeRecoveryTimeline(fetchedTimeline);
+  const liveRecoveryItems = lane.items
+    .filter(item => item && item.modelRecovery)
     .map(item => ({ ...item }));
+  const liveRecoveryNotices = liveRecoveryItems
+    .filter(isPreservableLiveRecoveryNotice)
+    .filter(item => item.modelRecovery.state !== 'waiting'
+      || !recoveryTimeline.isReceiptClosed(item.modelRecovery));
   const resultById = {};
   for (const message of messages) {
     const blocks = Array.isArray(message && message.content) ? message.content : [];
@@ -1109,20 +1150,23 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
   for (const notice of liveRecoveryNotices) {
     lane.items.push({ ...notice, id: nextId(lane) });
   }
-  lane.timeline = Array.isArray(timelineEvents) ? [...timelineEvents] : [];
-  // Reload persisted waiting recovery rows (docs: native code conversations
-  // reload saved recovery rows when reopened) unless a live item already
-  // carries the same operation identity. A later terminal/model_recovery
-  // state or assistant_done for the same turn closes the saved wait.
-  const existingRecoveryKeys = new Set(lane.items
-    .filter(item => item?.modelRecovery)
-    .map(item => JSON.stringify([item.modelRecovery.agent_id || null, item.modelRecovery.operation_id || null])));
-  for (const receipt of waitingRecoveryReceiptsFromTimeline(lane.timeline)) {
-    const key = JSON.stringify([receipt.agent_id || null, receipt.operation_id || null]);
-    if (existingRecoveryKeys.has(key)) continue;
+  // Merge events appended to the live lane while loadSession was awaiting the
+  // disk snapshot (notably a local model_recovery event), so the later terminal
+  // can still adopt recoveryOperationId. Then reload persisted foreground
+  // waiting rows that the fetched timeline leaves open; child agent rows stay
+  // in their independent group and never attach to a foreground turn.
+  lane.timeline = mergeRecoveryTimeline(fetchedTimeline, priorTimeline);
+  const unmatchedLiveRecovery = [...liveRecoveryItems];
+  for (const receipt of recoveryTimeline.waitingForegroundReceipts()) {
+    const matchIndex = unmatchedLiveRecovery.findIndex(item => (
+      sameRecoveryReceiptIdentity(item.modelRecovery, receipt)
+    ));
+    if (matchIndex >= 0) {
+      unmatchedLiveRecovery.splice(matchIndex, 1);
+      continue;
+    }
     const text = recoveryNotice(receipt, options && options.language);
     if (!text) continue;
-    existingRecoveryKeys.add(key);
     lane.items.push({
       id: nextId(lane),
       type: 'system',
