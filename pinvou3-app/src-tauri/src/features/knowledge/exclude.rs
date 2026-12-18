@@ -86,44 +86,103 @@ const ALLOW_EXTS: &[&str] = &[
     "epub", "mobi", "azw3", "fb2",
 ];
 
+const ASCII_FOLD_STACK_LEN: usize = 256;
+
 pub struct Excluder {
-    names: HashSet<&'static str>,
-    exts: HashSet<&'static str>,
-    secrets: HashSet<&'static str>,
+    names: HashSet<String>,
+    exts: HashSet<String>,
+    secrets: HashSet<String>,
     /// 仅索引这些扩展名的文件(白名单)。
-    allow: HashSet<&'static str>,
+    allow: HashSet<String>,
+    /// Whether basenames/extensions match through the host volume's case
+    /// fold. When true, both the constants and lookup inputs fold with the
+    /// shared `volume_fold_spelling` primitive (ASCII case plus ſ→s, K→k,
+    /// ı→i), so uppercase and non-ASCII aliases like `.SSH`/`NODE_MODULES`/
+    /// `id_rſa` cannot bypass the privacy/churn exclusion on NTFS/APFS.
+    fold_case: bool,
 }
 
 impl Default for Excluder {
     fn default() -> Self {
-        Self {
-            names: SKIP_NAMES.iter().copied().collect(),
-            exts: SKIP_EXTS.iter().copied().collect(),
-            secrets: SKIP_SECRET_FILES.iter().copied().collect(),
-            allow: ALLOW_EXTS.iter().copied().collect(),
-        }
+        Self::with_case_folding(crate::platform::os::host_filesystem_names_case_insensitive())
     }
 }
 
 impl Excluder {
+    fn with_case_folding(fold_case: bool) -> Self {
+        Self {
+            names: Self::folded_set(SKIP_NAMES, fold_case),
+            exts: Self::folded_set(SKIP_EXTS, fold_case),
+            secrets: Self::folded_set(SKIP_SECRET_FILES, fold_case),
+            allow: Self::folded_set(ALLOW_EXTS, fold_case),
+            fold_case,
+        }
+    }
+
+    /// Pre-fold every constant once at construction. Mixed-case entries such
+    /// as `.Trash-1000` must fold too, or even their exact spelling would
+    /// miss the folded set on a case-insensitive volume.
+    fn folded_set(entries: &[&'static str], fold_case: bool) -> HashSet<String> {
+        entries
+            .iter()
+            .map(|entry| {
+                if fold_case {
+                    crate::platform::os::volume_fold_spelling(*entry)
+                } else {
+                    (*entry).to_string()
+                }
+            })
+            .collect()
+    }
+
     /// `true` = 该 entry 应被排除。`ext` 传小写无点扩展名（目录传 None）。
     /// 用于 walkdir `filter_entry`：祖先已被剪枝，只需看 basename。
+    ///
+    /// The stored constants are already folded; only the lookup value needs
+    /// folding. ASCII lowercase values (extensions are lowercased by
+    /// `scanner::ext_of`) hit the set directly, uppercase ASCII basenames
+    /// lower into a stack buffer, and only non-ASCII spellings (rare) take
+    /// the allocating `volume_fold_spelling` slow path.
+    fn set_contains(&self, set: &HashSet<String>, value: &str) -> bool {
+        if !self.fold_case {
+            return set.contains(value);
+        }
+        if value.is_ascii() && !value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return set.contains(value);
+        }
+        if value.is_ascii() {
+            let bytes = value.as_bytes();
+            if bytes.len() <= ASCII_FOLD_STACK_LEN {
+                let mut buffer = [0u8; ASCII_FOLD_STACK_LEN];
+                for (slot, byte) in buffer.iter_mut().zip(bytes) {
+                    *slot = byte.to_ascii_lowercase();
+                }
+                let Ok(folded) = std::str::from_utf8(&buffer[..bytes.len()]) else {
+                    return set.contains(value);
+                };
+                return set.contains(folded);
+            }
+            return set.contains(value.to_ascii_lowercase().as_str());
+        }
+        set.contains(crate::platform::os::volume_fold_spelling(value).as_str())
+    }
+
     pub fn is_skipped(&self, name: &str, is_dir: bool, ext: Option<&str>) -> bool {
         if name.is_empty() {
             return true;
         }
-        if self.names.contains(name) || self.secrets.contains(name) {
+        if self.set_contains(&self.names, name) || self.set_contains(&self.secrets, name) {
             return true;
         }
         if let Some(e) = ext {
-            if self.exts.contains(e) {
+            if self.set_contains(&self.exts, e) {
                 return true;
             }
         }
         // 类型白名单：目录照常下探(不判)；文件的扩展名不在白名单(含无扩展名)→ 排除。
         if !is_dir {
             match ext {
-                Some(e) if self.allow.contains(e) => {}
+                Some(e) if self.set_contains(&self.allow, e) => {}
                 _ => return true,
             }
         }
@@ -134,7 +193,7 @@ impl Excluder {
     /// of component-level judgment).
     #[allow(dead_code)] // watcher is library-first: only tests and the unwired watcher reference this before wiring
     pub fn is_excluded_name(&self, name: &str) -> bool {
-        self.names.contains(name) || self.secrets.contains(name)
+        self.set_contains(&self.names, name) || self.set_contains(&self.secrets, name)
     }
 
     /// Component-level exclusion: the path is excluded when **any** level's
@@ -311,6 +370,137 @@ mod tests {
         assert!(ex.is_skipped(".bash_history", false, None));
         assert!(ex.is_skipped(".git-credentials", false, None));
         assert!(ex.is_skipped(".viminfo", false, None));
+    }
+
+    #[test]
+    fn default_excluder_matches_host_volume_case_semantics() {
+        let ex = Excluder::default();
+        let folds = crate::platform::os::host_filesystem_names_case_insensitive();
+        assert!(ex.is_excluded_name(".ssh"));
+        assert!(ex.is_skipped("node_modules", true, None));
+        assert_eq!(ex.is_excluded_name(".SSH"), folds);
+        assert_eq!(ex.is_excluded_name("NODE_MODULES"), folds);
+        assert_eq!(ex.is_excluded_name("ID_RSA"), folds);
+        assert_eq!(ex.is_excluded_name(".ENV"), folds);
+        assert_eq!(
+            ex.is_excluded_path(Path::new("/home/u/PROJECT/NODE_MODULES/pkg/report.pdf")),
+            folds
+        );
+        // Mixed-case constants must survive folded construction: the exact
+        // `.Trash-1000` spelling always matches, while its all-lowercase
+        // alias follows the host fold.
+        assert!(ex.is_excluded_name(".Trash-1000"));
+        assert!(ex.is_skipped(".Trash-1000", true, None));
+        assert_eq!(ex.is_excluded_name(".trash-1000"), folds);
+    }
+
+    #[test]
+    fn every_blocklist_entry_matches_in_both_case_modes() {
+        let folded = Excluder::with_case_folding(true);
+        let sensitive = Excluder::with_case_folding(false);
+
+        for name in SKIP_NAMES.iter().chain(SKIP_SECRET_FILES.iter()).copied() {
+            for variant in [
+                name.to_string(),
+                name.to_ascii_lowercase(),
+                name.to_ascii_uppercase(),
+            ] {
+                assert!(
+                    folded.is_excluded_name(&variant),
+                    "folded basename {variant} must match {name}"
+                );
+                assert!(
+                    folded.is_skipped(&variant, true, None),
+                    "folded directory {variant} must be skipped ({name})"
+                );
+                let exact = variant.as_str() == name;
+                assert_eq!(
+                    sensitive.is_excluded_name(&variant),
+                    exact,
+                    "case-sensitive basename {variant} vs {name}"
+                );
+                assert_eq!(
+                    sensitive.is_skipped(&variant, true, None),
+                    exact,
+                    "case-sensitive directory {variant} vs {name}"
+                );
+            }
+        }
+
+        for ext in SKIP_EXTS.iter().copied() {
+            for variant in [
+                ext.to_string(),
+                ext.to_ascii_lowercase(),
+                ext.to_ascii_uppercase(),
+            ] {
+                assert!(
+                    folded.set_contains(&folded.exts, &variant),
+                    "folded extension {variant} must match {ext}"
+                );
+                assert_eq!(
+                    sensitive.set_contains(&sensitive.exts, &variant),
+                    variant.as_str() == ext,
+                    "case-sensitive extension {variant} vs {ext}"
+                );
+            }
+            // Realistic contract: scanner::ext_of hands is_skipped lowercase
+            // dotless extensions, so blocked extensions apply everywhere.
+            assert!(folded.is_skipped(&format!("secret.{ext}"), false, Some(ext)));
+            assert!(sensitive.is_skipped(&format!("secret.{ext}"), false, Some(ext)));
+        }
+
+        for ext in ALLOW_EXTS.iter().copied() {
+            for variant in [ext.to_string(), ext.to_ascii_uppercase()] {
+                assert!(
+                    folded.set_contains(&folded.allow, &variant),
+                    "folded allowlist extension {variant} must match {ext}"
+                );
+                assert_eq!(
+                    sensitive.set_contains(&sensitive.allow, &variant),
+                    variant.as_str() == ext,
+                    "case-sensitive allowlist extension {variant} vs {ext}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn folded_excluder_matches_non_ascii_volume_case_aliases() {
+        let folded = Excluder::with_case_folding(true);
+        let sensitive = Excluder::with_case_folding(false);
+        // Unicode simple case folding (APFS) folds ſ→s and Kelvin K→k; NTFS
+        // $UpCase additionally folds ı→I. These aliases name the same on-disk
+        // entry as their ASCII blocklist spelling, so a fold that only
+        // lowercases ASCII would reopen the bypass.
+        for alias in [
+            ".\u{017F}sh",
+            "ID_R\u{017F}A",
+            "\u{0131}d_rsa",
+            "node_module\u{017F}",
+            "\u{212A}nown_hosts",
+        ] {
+            assert!(
+                folded.is_excluded_name(alias),
+                "folded basename alias must match: {alias}"
+            );
+            assert!(
+                folded.is_skipped(alias, true, None),
+                "folded directory alias must be skipped: {alias}"
+            );
+            assert!(
+                !sensitive.is_excluded_name(alias),
+                "case-sensitive platform must not fold alias: {alias}"
+            );
+            assert!(
+                !sensitive.is_skipped(alias, true, None),
+                "case-sensitive platform must not skip alias: {alias}"
+            );
+        }
+        assert!(folded.is_excluded_path(Path::new("/home/u/proj/ID_R\u{017F}A")));
+        assert!(
+            folded.is_excluded_path(Path::new("/home/u/proj/NODE_MODULE\u{017F}/pkg/report.pdf"))
+        );
+        assert!(!sensitive.is_excluded_path(Path::new("/home/u/proj/ID_R\u{017F}A")));
     }
 
     #[test]

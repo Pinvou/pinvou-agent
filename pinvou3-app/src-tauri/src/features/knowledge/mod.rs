@@ -931,6 +931,22 @@ impl KnowledgeService {
 /// 但显式导入把非白名单根（如源码树）剪空时，此前只有幸存数可见——拒绝
 /// 计数随任务状态一并披露（round-51 limits audit）。目录整株剪枝时其下
 /// 文件不可枚举，计数为下界；显式选中的单文件根绕过 Excluder（原行为）。
+fn roots_may_overlap(roots: &[PathBuf]) -> bool {
+    if roots.len() < 2 {
+        return false;
+    }
+    let keys: Vec<String> = roots
+        .iter()
+        .map(|root| crate::platform::os::filesystem_path_identity_key(&root.to_string_lossy()))
+        .collect();
+    keys.iter().enumerate().any(|(index, key)| {
+        keys[index + 1..].iter().any(|other| {
+            crate::platform::os::path_identity_is_same_or_nested(key, other)
+                || crate::platform::os::path_identity_is_same_or_nested(other, key)
+        })
+    })
+}
+
 fn expand_import_roots(
     roots: &[PathBuf],
     cancel: &AtomicBool,
@@ -944,13 +960,10 @@ fn expand_import_roots(
     // `filesystem_path_identity_key`, so overlapping roots (`/docs` and
     // `/docs/sub`) must not count the SAME rejected path twice — the
     // disclosure is the number the GUI and CLI print, not a per-root tally.
-    // One root cannot double-count (walkdir yields each entry once), so the
-    // key set is only maintained for multi-root walks, which spares the
-    // common single-root path a key per rejected entry; a rejected-heavy
-    // multi-root walk transiently holds one such key per distinct rejected
-    // entry (same order as the survivor set `unique_existing_files` already
-    // builds), freed at walk end.
-    let dedup_skips = roots.len() > 1;
+    // Only same/nested roots can double-count; disjoint multi-root walks use
+    // the plain counter without retaining an identity key per rejected entry
+    // (which could vastly outnumber the survivors).
+    let dedup_skips = roots_may_overlap(roots);
     let mut counted_skips: HashSet<String> = HashSet::new();
     // Round-37 review MAJOR: tick the job row while the walk runs. Nothing
     // else observable moves during the walk (items are only staged
@@ -2410,6 +2423,20 @@ mod tests {
         assert_eq!(files.len(), 2, "only allowlisted files survive the walk");
         assert_eq!(skipped, 3, "every directly rejected file is counted");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn roots_may_overlap_detects_same_and_nested_roots_only() {
+        let path = |value: &str| std::path::PathBuf::from(value);
+        assert!(!roots_may_overlap(&[path("/docs")]));
+        assert!(!roots_may_overlap(&[path("/docs"), path("/pictures")]));
+        assert!(
+            !roots_may_overlap(&[path("/docs/foo"), path("/docs/foobar")]),
+            "component boundary must not treat a sibling prefix as nested"
+        );
+        assert!(roots_may_overlap(&[path("/docs"), path("/docs")]));
+        assert!(roots_may_overlap(&[path("/docs"), path("/docs/sub")]));
+        assert!(roots_may_overlap(&[path("/docs/sub"), path("/docs")]));
     }
 
     /// r5 review: a root whose own basename an exclusion rule matches

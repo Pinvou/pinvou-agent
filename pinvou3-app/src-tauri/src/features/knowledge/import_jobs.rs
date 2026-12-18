@@ -652,13 +652,17 @@ fn read_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, i64, Strin
 /// remote_knowledge domains; a bare string key would import different
 /// spellings of the same file as duplicates.
 pub(super) fn unique_existing_files(files: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let mut files: Vec<_> = files.into_iter().filter(|p| p.is_file()).collect();
-    files.sort_by_key(|a| crate::platform::os::filesystem_path_identity_key(&a.to_string_lossy()));
-    files.dedup_by(|a, b| {
-        crate::platform::os::filesystem_path_identity_key(&a.to_string_lossy())
-            == crate::platform::os::filesystem_path_identity_key(&b.to_string_lossy())
-    });
-    files
+    let mut keyed: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .filter(|p| p.is_file())
+        .map(|path| {
+            let key = crate::platform::os::filesystem_path_identity_key(&path.to_string_lossy());
+            (key, path)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.dedup_by(|a, b| a.0 == b.0);
+    keyed.into_iter().map(|(_, path)| path).collect()
 }
 
 #[cfg(test)]
