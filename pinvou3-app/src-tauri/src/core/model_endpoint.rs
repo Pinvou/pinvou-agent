@@ -1560,6 +1560,55 @@ fn is_docker_model_runner_port(base_url: &str) -> bool {
         == Some(12434)
 }
 
+/// Ollama endpoint gate by its default management port (11434) — the same
+/// port convention the discovery ladder probes (`app::commands::monitor`'s
+/// `local_port_of` → `Some(11434) => probe_ollama_models`). Identity needs
+/// the predicate at
+/// save time, where no probe result exists yet, so the port is the only
+/// signal available; it deliberately targets the same default-port signal
+/// as the probe. (REVIEW round-7 wording: the former "the two cannot drift"
+/// overclaimed — the probe ladder's `local_port_of` parses by string
+/// surgery while this predicate goes through `reqwest::Url::parse`, so the
+/// two agree on ordinary spellings but diverge on degenerate ones
+/// (`?query`/`#fragment` tails, `http://:11434`). Degenerate URLs cannot
+/// connect, so the probe's kind-keyed arm decides by server response
+/// anyway; the divergence is disclosed, not guaranteed away.)
+///
+/// Scope (REVIEW fixwave, stated precisely): this predicate matches ONLY an
+/// explicit `:11434`. The probe ladder itself classifies Ollama on ANY port
+/// (kind-keyed `probe_ollama_tags`: 200 + non-empty `/api/tags`), so a
+/// custom-port (`OLLAMA_HOST=:11500`), default-port, or https-proxy Ollama
+/// endpoint still resolves the tagless alias at PROBE time but keeps two
+/// admissible rows at save time — the alias fold this predicate feeds does
+/// not reach those shapes. Conversely, a non-Ollama exact-id gateway
+/// deliberately served on `:11434` gets the alias fold (both directions
+/// pinned in the prefs identity test). Widening the gate needs a save-time
+/// kind probe, which is a product decision, not a constant edit.
+///
+/// Disclosed drift (round-7 review): on MALFORMED authorities the WHATWG
+/// url crate and the JS hand-parser (`isOllamaEndpoint` in
+/// endpoint-model-picker-logic.js) disagree. Multi-colon port shapes
+/// (`a:b:11434` — the crate parses the port from the FIRST colon),
+/// forbidden host code points (`<`, `|`, NUL), `%40`-encoded `@` in the
+/// host, and IPv6 zones answer FALSE here while the JS gate answers true —
+/// an over-block on a save this layer would admit. The inverse cell
+/// `http:\\localhost:11434` (WHATWG treats `\` as an authority separator
+/// for special schemes) answers TRUE here and false in JS — a missed
+/// pre-block whose backend refusal still surfaces. Both directions are
+/// guard-level UX only (no identity or route hazard); the cells are pinned
+/// per layer (`ollama_gate_rejects_malformed_authorities` below and the
+/// JS mirror test) and the family is registered in #992.
+///
+/// Shared by [`ollama_canonical_name`] consumers: the Ollama naming
+/// convention (`llama3` ≡ `llama3:latest`) is a property of the ENDPOINT,
+/// not of the preset a record happens to carry.
+pub(crate) fn is_ollama_endpoint(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|url| url.port_or_known_default())
+        == Some(11434)
+}
+
 /// Docker Model Runner management API root: the management endpoint lives at
 /// the host root (`/models`), not under the OpenAI-compatible prefix. Strip
 /// trailing prefixes in the order `/engines/v1` → `/engines` → `/v1`
@@ -2231,6 +2280,48 @@ pub(crate) mod tests {
         assert!(
             scrubbed.contains("[REDACTED]"),
             "the bearer token must be token-redacted: {scrubbed}"
+        );
+    }
+
+    /// Round-7 review: the Ollama gate's malformed-authority boundary,
+    /// pinned on the RUST side (previously reasoned-only). Most of these
+    /// cells answer TRUE on the JS hand-parser — a disclosed cross-layer
+    /// drift family (see the predicate's doc comment and #992); the
+    /// backslash cell answers true here and FALSE in JS — so the test
+    /// name's "rejects" covers six of the seven cells and the seventh pins
+    /// the disclosed inverse (ACCEPT-side) drift rather than a rejection
+    /// (round-8 wording note). If the url crate ever changes any cell
+    /// (e.g. gains IPv6-zone support), this pin is the tripwire that forces
+    /// the disclosure to be re-examined.
+    #[test]
+    fn ollama_gate_rejects_malformed_authorities() {
+        assert!(
+            !is_ollama_endpoint("http://a:b:11434"),
+            "port parses from the FIRST colon: b is not a port"
+        );
+        assert!(
+            !is_ollama_endpoint("http://localhost:11434:11434"),
+            "the second :11434 is part of an invalid port"
+        );
+        assert!(
+            !is_ollama_endpoint("http://local<host:11434"),
+            "< is a forbidden host code point"
+        );
+        assert!(
+            !is_ollama_endpoint("http://local|host:11434"),
+            "| is a forbidden host code point"
+        );
+        assert!(
+            !is_ollama_endpoint("http://user%40localhost:11434"),
+            "%40 decodes to @, forbidden in a host"
+        );
+        assert!(
+            !is_ollama_endpoint("http://[fe80::1%25eth0]:11434"),
+            "IPv6 zone ids are not supported by the url crate"
+        );
+        assert!(
+            is_ollama_endpoint("http:\\localhost:11434"),
+            "WHATWG treats \\ as an authority separator for special schemes"
         );
     }
 

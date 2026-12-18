@@ -39,12 +39,13 @@ vm.runInContext(
   `this.alwaysThinkingSpecForModel = alwaysThinkingSpecForModel;\n` +
   `this.localReasoningTiers = localReasoningTiers;\n` +
   `this.reasoningEffortDisplayForTiers = reasoningEffortDisplayForTiers;\n` +
+  `this.reasoningProviderForModel = reasoningProviderForModel;\n` +
   `this.catalogImageCapableForModel = catalogImageCapableForModel;\n`,
   ctx,
   { filename: srcPath },
 );
 
-const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers } = ctx;
+const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers, reasoningProviderForModel } = ctx;
 
 // i18n 测试替身:复刻实际字典里会用到的字段
 const t = {
@@ -431,6 +432,12 @@ test('2026-11-03 catalog refresh lands in their provider groups (preset recognit
   // slip through (the Rust arm is pinned Rust-side; 2026-11-05 review).
   assert.strictEqual(reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: 'https://api.moonshot.cn/v1' }), null, 'cleared vendor on the official moonshot route attaches the no-control contract');
   assert.strictEqual(normalizeStoredReasoningEffort({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/v1' }, 'off'), null, 'cleared vendor on the official Kimi Code route normalizes the stored effort away');
+  assert.strictEqual(normalizeStoredReasoningEffort({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.ai/coding/v1' }, 'off'), null, 'the overseas api.kimi.ai alias is an official Kimi Code route too');
+  assert.strictEqual(reasoningEffortTiersForModel(k31('k3.1-pro', 'https://api.kimi.ai/coding/v1')), null, 'Kimi Code K3.1 overseas alias: no tier control');
+  // Unicode Kelvin homoglyph must not fold onto the K3.1 vendor/model contract
+  // (Rust to_ascii_lowercase keeps it distinct).
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31Relay('\u212Aimi'))], ['off', 'high'], 'Kelvin vendor homoglyph stays unrecognized');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel({ preset: 'kimi', vendor: 'kimi', model: '\u212Aimi-k3.1-pro', base_url: 'https://api.moonshot.cn/v1' })], ['off', 'high'], 'Kelvin model homoglyph stays outside the K3.1 contract');
   // The exact-K3 ladder itself is untouched.
   assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.cn/v1'))], ['low', 'high', 'max']);
   // MiniMax: the GA rename carries the retired Preview spelling as a
@@ -903,18 +910,21 @@ test('reasoningEffortTiersForModel 按 provider 暴露有实际区别的档位',
   // 官方 deepseek base_url 推断：openai_compatible 且无 vendor，但 base_url 指向官方端点 → deepseek 档位
   const deepseekByUrl = { preset: 'openai_compatible', model: 'my-deepseek', base_url: 'https://api.deepseek.com/v1' };
   assert.deepStrictEqual(tiers(deepseekByUrl), ['off', 'low', 'high', 'max']);
-  // /beta is still the official endpoint (aligned with Rust
-  // is_official_deepseek_base_url, including the repeated-suffix
-  // stripping semantics: trim_end_matches strips consecutive /beta, /v1);
+  // /beta is its own official surface (round-11 finding 5) but still the
+  // Deepseek Chat provider — the union predicate (is_some over both
+  // surfaces) answers it and the tiers stay. The COMPOSED spellings
+  // (/v1/beta etc.) left the official family with the foundation alignment,
+  // so they no longer count (the former trim_end_matches fixpoint is
+  // rescinded).
+  const deepseekBeta = { preset: 'openai_compatible', model: 'my-deepseek', base_url: 'https://api.deepseek.com/beta' };
+  assert.deepStrictEqual(tiers(deepseekBeta), ['off', 'low', 'high', 'max']);
+  const deepseekComposedSuffix = { preset: 'openai_compatible', model: 'my-deepseek', base_url: 'https://api.deepseek.com/v1/beta/beta' };
+  assert.strictEqual(reasoningEffortTiersForModel(deepseekComposedSuffix), null, 'a /v1/beta composition left the official family with the foundation alignment — no deepseek tiers');
   // api.deepseeki.com
   // is an unofficial domain (never listed in the official documentation; the
   // community reports it does not resolve,
   // awesome-deepseek-agent#311) and is no longer treated as official → no
   // deepseek four tiers.
-  const deepseekBeta = { preset: 'openai_compatible', model: 'my-deepseek', base_url: 'https://api.deepseek.com/beta' };
-  assert.deepStrictEqual(tiers(deepseekBeta), ['off', 'low', 'high', 'max']);
-  const deepseekRepeatedSuffix = { preset: 'openai_compatible', model: 'my-deepseek', base_url: 'https://api.deepseek.com/v1/beta/beta' };
-  assert.deepStrictEqual(tiers(deepseekRepeatedSuffix), ['off', 'low', 'high', 'max'], 'repeated /beta suffixes must count as the official endpoint exactly like Rust trim_end_matches');
   const deepseeki = { preset: 'openai_compatible', model: 'my-deepseek', base_url: 'https://api.deepseeki.com' };
   assert.strictEqual(reasoningEffortTiersForModel(deepseeki), null, 'deepseeki.com is an unofficial domain and must not fall back to the deepseek tiers');
   // volcengine：底座把 low/medium 归一为 high，仅 off/high/max 有区别
@@ -977,10 +987,9 @@ test('OpenAI 档位路由：Responses wire 家族切 openai_responses 表，Chat
 test('reasoningEffortTiersForModel：精确路由语义对齐底座 is_exact_https_route', () => {
   const tiers = model => [...reasoningEffortTiersForModel(model) || []];
   const mkZai = baseUrl => ({ preset: 'glm', vendor: 'glm', model: 'glm-5.2', base_url: baseUrl });
-  // 一个尾斜杠无意义（底座 strip_suffix('/')），仍为精确端点
+  // 尾斜杠全部无意义（底座 trim_end_matches('/')），仍为精确端点
   assert.deepStrictEqual(tiers(mkZai('https://api.z.ai/api/paas/v4/')), ['off', 'high', 'max']);
-  // 两个尾斜杠：底座只删一个，path 变成 api/paas/v4/，与官方 path 不等 → fail-closed
-  assert.strictEqual(reasoningEffortTiersForModel(mkZai('https://api.z.ai/api/paas/v4//')), null);
+  assert.deepStrictEqual(tiers(mkZai('https://api.z.ai/api/paas/v4//')), ['off', 'high', 'max']);
   // path 大小写敏感：API/paas/v4 是相邻路由，不是官方端点
   assert.strictEqual(reasoningEffortTiersForModel(mkZai('https://api.z.ai/API/paas/v4')), null);
   // host/scheme 大小写不敏感
@@ -1763,5 +1772,372 @@ test('OpenAI Responses wire 谓词的前缀集跨语言一致（bridge.rs ↔ mo
   assert.deepStrictEqual(jsPrefixes, rustPrefixes);
 });
 
+// Round-11 finding 5 receipt: isOfficialDeepseekBaseUrl (the twin
+// reasoningProviderForModel consumes) must fold the same spellings the
+// backend predicate folds — the foundation's canonical tables, no :443
+// strip, no /beta+/v1 fixpoint — or the GUI reasoning-tier surface splits
+// from backend dispatch (an openai_compatible record would show deepseek
+// tiers while dispatch falls to the preset arm, or the reverse).
+test('reasoningProviderForModel folds official deepseek spellings like the backend', () => {
+  for (const url of [
+    'https://api.deepseek.com',
+    // /beta is its own official surface but still the Deepseek Chat
+    // provider (bridge provider() pins deepseek on the whole family): the
+    // union predicate answers it. Dropping the beta half from the union
+    // goes red here.
+    'https://api.deepseek.com/beta',
+    'https://api.deepseek.com/beta/',
+    'https://api.deepseek.com/V1',
+    'https://api.deepseek.com/BETA',
+    'https://api.deepseek.com/v1/chat/completions',
+    // Round-10 (982 P2-6): the strip loop must re-trim the whitespace each
+    // strip EXPOSES (the Rust per-iteration trim(), whitespace first then
+    // the slashes) — the interior NEL/space sits between the /v1 base and
+    // the suffix, so only a per-iteration whitespace re-trim folds these
+    // (the entry trim cannot reach it). The loop used to re-trim slashes
+    // only and answered null — the tier surface fell to the preset arm
+    // while dispatch rode the official wire.
+    'https://api.deepseek.com/v1\n/chat/completions',
+    'https://api.deepseek.com/v1 \t/chat/completions',
+  ]) {
+    assert.equal(
+      reasoningProviderForModel({ base_url: url, preset: 'openai_compatible' }),
+      'deepseek',
+      `${url} must expose deepseek reasoning tiers (backend dispatch agrees)`,
+    );
+  }
+  // RESCINDED cells (round-11 finding 5): the former option-B :443 strip
+  // and /beta+/v1 fixpoint folded these spellings while the foundation
+  // never treated them as official — the aligned layers answer false, and
+  // the route falls to the record's preset arm (here: an unstamped
+  // openai_compatible record gets no tiers). Restoring the fixpoint loop
+  // or the :443 strip goes red on this loop.
+  for (const url of [
+    'https://api.deepseek.com:443',
+    'https://api.deepseek.com:443/beta',
+    'https://api.deepseek.com:443/v1/chat/completions',
+    'https://api.deepseek.com/beta/v1',
+    'https://api.deepseek.com/v1/beta',
+    'https://api.deepseek.com:443/beta/v1/chat/completions',
+    'https://api.deepseek.com/v1//beta',
+    'https://api.deepseek.com:443//beta/v1',
+    'https://api.deepseek.com/beta///v1',
+  ]) {
+    assert.equal(
+      reasoningProviderForModel({ base_url: url, preset: 'openai_compatible' }),
+      null,
+      `${url} left the official family with the foundation alignment (route falls to the preset arm)`,
+    );
+  }
+  assert.equal(
+    reasoningProviderForModel({ base_url: 'https://api.deepseek.com:8443', preset: 'openai_compatible' }),
+    null,
+    'a non-default port stays off the official arm in both layers',
+  );
+  // REVIEW round-7: the twin's fold is ASCII-only (Rust to_ascii_lowercase) —
+  // a U+212A KELVIN homoglyph host must not expose deepseek tiers (Unicode
+  // toLowerCase used to fold it onto the official arm while the backend
+  // kept the host distinct).
+  assert.equal(
+    reasoningProviderForModel({ base_url: 'https://api.deepsee\u212A.com/v1', preset: 'openai_compatible' }),
+    null,
+    'a U+212A homoglyph host stays off the official arm — the fold is ASCII-only',
+  );
+  // REVIEW round-8 (review MAJOR follow-up): the VENDOR fold is ASCII-only
+  // too — Unicode toLowerCase folded a `gro<K-212A>` stamp onto the grok
+  // vendor and exposed the xai tier table while the backend kept the vendor
+  // unrecognized and rode the preset fallback. The real vendor answers xai
+  // (positive control), the homoglyph answers nothing.
+  assert.equal(
+    reasoningProviderForModel({ base_url: 'https://api.x.ai/v1', vendor: 'grok', model: 'grok-4.7', preset: 'openai_compatible' }),
+    'xai',
+    'the real grok vendor still exposes the xai tiers (positive control)',
+  );
+  assert.equal(
+    reasoningProviderForModel({ base_url: 'https://api.x.ai/v1', vendor: 'gro\u212A', model: 'grok-4.7', preset: 'openai_compatible' }),
+    null,
+    'a U+212A homoglyph vendor stays unrecognized — the vendor fold is ASCII-only',
+  );
+});
+
+// Round-38 review (finding 6b): the arm order mirrors the ENGINE composite —
+// engine_route_provider = uses_responses_wire() FIRST, provider() second
+// (bridge.rs) — so the openai_responses preset gate and the GPT×Responses
+// remap run BEFORE the vendor fold, and `local_vllm` is a preset arm AFTER
+// the vendor fold (bridge.rs provider() resolves the vendor before ANY
+// preset arm). The former order ran local_vllm first and the Responses
+// gates last.
+test('reasoningProviderForModel mirrors the engine composite arm order (round-38 finding 6b)', () => {
+  // ⑤ local_vllm is a preset arm: a stale vendor stamp routes by VENDOR
+  // first, exactly like bridge.rs provider(). Reverting the reorder (the
+  // early `local_vllm` return) answers 'vllm' here and goes red.
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'local_vllm', vendor: 'kimi', model: 'llama3' }),
+    'moonshot',
+    'a recognized vendor stamp routes before the local_vllm preset arm (provider() order)',
+  );
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'local_vllm', vendor: '', model: 'qwen36_35b_256k' }),
+    'vllm',
+    'positive control: no vendor stamp reaches the local_vllm preset arm',
+  );
+  // ① the openai_responses preset gate precedes the vendor fold (the same
+  // ① savedModelEffectiveRoute books the identity with). Reverting answers
+  // 'anthropic' here and goes red.
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'openai_responses', vendor: 'claude', model: 'my-aggregator-model' }),
+    'openai_responses',
+    'the openai_responses preset gate runs before the vendor fold (uses_responses_wire first)',
+  );
+  // ② the GPT×Responses remap (is_openai_route = the literal openai preset
+  // or openai vendor stamp) also runs before the vendor fold.
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'openai', vendor: 'claude', model: 'gpt-6.1-sol' }),
+    'openai_responses',
+    'the GPT×Responses remap runs before the vendor fold (engine_route_provider order)',
+  );
+  // Vendor before openai_responses is PRESERVED where Rust puts it: an
+  // unrecognized vendor on the Responses preset still rides the preset gate
+  // (the vendor fold falls through), and the deepseek base still suppresses
+  // the Responses remap.
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'openai_responses', vendor: 'mystery-relay', model: 'my-aggregator-model' }),
+    'openai_responses',
+    'an unrecognized vendor falls through to the preset gate (vendor→preset fallback)',
+  );
+  assert.strictEqual(
+    reasoningProviderForModel({ base_url: 'https://api.deepseek.com', preset: 'openai_responses', vendor: 'kimi', model: 'kimi-k3' }),
+    'deepseek',
+    'the official deepseek base pins the provider and suppresses the Responses remap (responses_wire_suppressed)',
+  );
+});
+
+// Round-38 review (finding 6c): the mirror-path identity trims use the exact
+// Rust str::trim set — U+0085 (NEL) strips like Rust, U+FEFF (BOM) does NOT
+// (JS .trim() was the reverse on both cells).
+test('the catalog mirror trims identity strings with the Rust str::trim set (round-38 finding 6c)', () => {
+  // NEL edges: str::trim strips them, so the official deepseek predicate
+  // must answer true — JS .trim() used to keep the NEL and answer null.
+  assert.strictEqual(
+    reasoningProviderForModel({ base_url: '\u0085https://api.deepseek.com\u0085', preset: 'openai_compatible' }),
+    'deepseek',
+    'a NEL-padded official deepseek URL folds like Rust str::trim',
+  );
+  // BOM edges: str::trim does NOT strip U+FEFF, so the URL keeps its BOM and
+  // the predicate answers false in BOTH layers — JS .trim() used to strip
+  // the BOM and over-fold onto the official arm.
+  assert.strictEqual(
+    reasoningProviderForModel({ base_url: '\uFEFFhttps://api.deepseek.com', preset: 'openai_compatible' }),
+    null,
+    'a BOM-prefixed URL stays off the official arm like Rust (str::trim keeps U+FEFF)',
+  );
+});
+
+// Round-11 finding 10 (backend + FE aligned): the K3.1 no-control
+// attachment consumes the APP-side vendor-own gate
+// (prefs/mod.rs is_official_kimi_route_base_url), which since the backend
+// alignment uses the foundation is_exact_https_route comparison exactly —
+// scheme+authority ASCII case-insensitive, PATH case-sensitive, all
+// trailing slashes insignificant — the same semantics as the
+// foundation-family twins. A mixed-case path is the neighboring relay
+// route on BOTH sides, so neither layer attaches the contract there.
+test('the K3.1 attachment arm keeps path case like is_official_kimi_route_base_url (round-11 finding 10)', () => {
+  const tiers = (model) => [...(reasoningEffortTiersForModel(model) || [])];
+  // Mixed-case PATH: the backend attachment gate no longer folds it (the
+  // foundation comparison keeps the path exact), so the stored effort
+  // passes through and the FE must keep exposing the generic ladder
+  // (['off','high']) — a null here would HIDE a control the engine keeps,
+  // the one direction this surface must never drift. A whole-URL
+  // lowercase revert goes red on the first two legs.
+  for (const url of ['https://Api.Kimi.AI/CODING/V1/', 'https://api.moonshot.cn/V1/']) {
+    assert.deepStrictEqual(
+      tiers({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
+      ['off', 'high'],
+      `the mixed-case path spelling of ${url} is a neighboring route on both sides — no contract attach`,
+    );
+  }
+  // Mixed-case AUTHORITY (or scheme) still folds: the path is exact and
+  // trailing slashes are insignificant, so the backend attaches (drops
+  // the stored effort, omits the wire control) and the FE must expose no
+  // control either (null).
+  for (const url of ['https://API.KIMI.COM/coding/v1/', 'https://api.moonshot.ai/v1/']) {
+    assert.strictEqual(
+      reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
+      null,
+      `the official spelling of ${url} (authority case + trailing slash) attaches the contract on both sides`,
+    );
+  }
+  // A non-canonical path is NOT the official endpoint on either side: the
+  // generic moonshot ladder stays (positive direction control).
+  assert.deepStrictEqual(
+    tiers({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: 'https://Api.Kimi.AI/coding/OTHER' }),
+    ['off', 'high'],
+    'a non-canonical path does not attach the K3.1 contract on either side',
+  );
+  // The per-host/model K3 tiered ladder shares the foundation's
+  // path-sensitive semantics: a mixed-case path is a neighboring route
+  // there (is_exact_https_route), not the official endpoint.
+  assert.deepStrictEqual(
+    tiers({ preset: 'openai_compatible', vendor: 'kimi', model: 'k3', base_url: 'https://api.kimi.com/CODING/v1' }),
+    ['off', 'high'],
+    'the K3 tiered ladder stays path case-sensitive (foundation is_exact_https_route mirror)',
+  );
+  assert.deepStrictEqual(
+    tiers({ preset: 'openai_compatible', vendor: 'kimi', model: 'k3', base_url: 'https://api.kimi.com/coding/v1/' }),
+    ['low', 'high', 'max'],
+    'the K3 tiered ladder still fires on the canonical spelling with trailing slashes',
+  );
+});
+
+// Round-10 (982 P2-5): the bare official moonshot hosts dial the SAME
+// documented endpoint as their `/v1` spelling (the transport appends `/v1`
+// to a version-less base), and the backend gate's bare arms
+// (is_bare_https_authority in is_official_kimi_route_base_url) attach the
+// K3.1 contract there — dropping the stored `off`. The FE tier twins must
+// attach exactly where the backend drops: a bare-host record exposes NO
+// effort control (null), while every fail-closed neighbor (:443, /v2,
+// HTTP) keeps the generic ladder — the FE must never hide a control the
+// engine keeps in passthrough.
+test('the bare moonshot hosts attach the K3.1 contract like the Rust bare arms (round-10 982 P2-5)', () => {
+  const tiers = (model) => [...(reasoningEffortTiersForModel(model) || [])];
+  // Bare hosts (plain, trailing slashes, authority case, whitespace edge)
+  // attach the K3.1 no-control contract on an unstamped record.
+  for (const url of [
+    'https://api.moonshot.ai',
+    'https://api.moonshot.cn/',
+    'https://api.moonshot.ai///',
+    'HTTPS://API.MOONSHOT.CN',
+    '  https://api.moonshot.cn  ',
+  ]) {
+    assert.strictEqual(
+      reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
+      null,
+      `the bare-host spelling ${JSON.stringify(url)} attaches the K3.1 no-control contract on both sides`,
+    );
+  }
+  // Fail-closed controls: the bare comparison has no port strip and no
+  // path — these neighbors keep the generic ladder in BOTH layers.
+  for (const url of ['https://api.moonshot.ai:443', 'https://api.moonshot.ai/v2', 'http://api.moonshot.ai']) {
+    assert.deepStrictEqual(
+      tiers({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
+      ['off', 'high'],
+      `the neighbor spelling ${url} stays outside the bare family on both sides`,
+    );
+  }
+  // The per-host/model K3 tiered ladder consumes the same foundation
+  // platform route (is_exact_moonshot_platform_route, bare arms included):
+  // a bare-host kimi-k3 record rides the tiered low/high/max ladder, not
+  // the generic one — exposing generic here would mis-shape the stored
+  // value the engine's tiered shaper expects.
+  assert.deepStrictEqual(
+    tiers({ preset: 'openai_compatible', vendor: 'kimi', model: 'kimi-k3', base_url: 'https://api.moonshot.ai' }),
+    ['low', 'high', 'max'],
+    'a bare-host kimi-k3 record rides the K3 tiered ladder (foundation platform route, bare arms included)',
+  );
+  assert.deepStrictEqual(
+    tiers({ preset: 'openai_compatible', vendor: 'kimi', model: 'kimi-k3', base_url: 'https://api.moonshot.ai:443' }),
+    ['off', 'high'],
+    'the K3 tiered ladder stays fail-closed on the :443 spelling',
+  );
+  // The Kimi Code hosts keep NO bare arm (the foundation grants none
+  // there): the bare Kimi Code host stays generic.
+  assert.deepStrictEqual(
+    tiers({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com' }),
+    ['off', 'high'],
+    'the bare Kimi Code host stays fail-closed (no bare arm in either layer)',
+  );
+});
+
+test('isOfficialKimiRouteBaseUrl stays mechanically equal to the Rust gate arms (round-11 finding 10)', () => {
+  const rustSrc = fs.readFileSync(
+    path.join(__dirname, '..', 'src-tauri', 'src', 'platform', 'prefs', 'mod.rs'),
+    'utf8',
+  );
+  const fnStart = rustSrc.indexOf('fn is_official_kimi_route_base_url(');
+  assert.notStrictEqual(fnStart, -1, 'prefs/mod.rs is_official_kimi_route_base_url moved — update this guard');
+  const fnBody = rustSrc.slice(fnStart, rustSrc.indexOf('\n}', fnStart));
+  // The gate's arm spellings, in EITHER shape: whole quoted URLs (the
+  // pre-alignment form), (authority, path) pairs handed to the foundation
+  // comparison is_exact_https_route_base_url, or bare authorities handed to
+  // is_bare_https_authority_base_url (round-10 982 P2-5, rebuilt as the
+  // pathless https://authority spelling) — all rebuild to the same
+  // canonical URL set, so this guard stays green and meaningful across the
+  // alignment while still catching a host added on one side only.
+  const rustUrls = [];
+  for (const match of fnBody.matchAll(/"(https:\/\/[^"]+)"/g)) rustUrls.push(match[1]);
+  for (const match of fnBody.matchAll(/is_exact_https_route_base_url\([^,]+,\s*"([^"]+)",\s*"([^"]+)"\)/g)) {
+    rustUrls.push(`https://${match[1]}/${match[2]}`);
+  }
+  for (const match of fnBody.matchAll(/is_bare_https_authority_base_url\([^,]+,\s*"([^"]+)"\)/g)) {
+    rustUrls.push(`https://${match[1]}`);
+  }
+  const jsSource = fs.readFileSync(srcPath, 'utf8');
+  const fnJsStart = jsSource.indexOf('function isOfficialKimiRouteBaseUrl(');
+  assert.notStrictEqual(fnJsStart, -1, 'isOfficialKimiRouteBaseUrl moved — update this guard');
+  const fnJsBody = jsSource.slice(fnJsStart, jsSource.indexOf('\n}', fnJsStart));
+  const jsUrls = [];
+  for (const match of fnJsBody.matchAll(/'(https:[^']+)'/g)) jsUrls.push(match[1]);
+  for (const match of fnJsBody.matchAll(/isExactHttpsRoute\([^,]+,\s*'([^']+)',\s*'([^']+)'\)/g)) {
+    jsUrls.push(`https://${match[1]}/${match[2]}`);
+  }
+  for (const match of fnJsBody.matchAll(/isBareHttpsAuthorityBaseUrl\([^,]+,\s*'([^']+)'\)/g)) {
+    jsUrls.push(`https://${match[1]}`);
+  }
+  assert.ok(rustUrls.length >= 6, `rust gate arms parsed: ${rustUrls.join(', ')}`);
+  assert.deepStrictEqual(
+    [...jsUrls].sort((a, b) => a.localeCompare(b)),
+    [...new Set(rustUrls)].sort((a, b) => a.localeCompare(b)),
+    'the K3-family official URL set (bare arms included) must match the Rust gate arms',
+  );
+});
+
+// Round-11 review: MiniMax bare official hosts ride the same first-party M3
+// route as /v1, and the tier UI mirrors the foundation/engine arms; the M3
+// alias set matches canonical_minimax_model_id.
+test('MiniMax bare hosts and M3 aliases expose the M3 tiers (round-11 review)', () => {
+  for (const url of ['https://api.minimax.io', 'https://api.minimaxi.com', 'https://api.minimax.io/v1']) {
+    assert.deepEqual(
+      [...(reasoningEffortTiersForModel({ preset: 'minimax', vendor: 'minimax', model: 'MiniMax-M3', base_url: url }) || [])],
+      ['off', 'high'],
+      `bare/v1 host ${url} exposes the M3 tiers`,
+    );
+    assert.deepEqual(
+      [...(reasoningEffortTiersForModel({ preset: 'minimax', vendor: 'minimax', model: 'minimax-m-3', base_url: url }) || [])],
+      ['off', 'high'],
+      `canonical M3 alias works on ${url}`,
+    );
+  }
+  for (const url of ['https://api.minimax.io:443', 'http://api.minimax.io', 'https://api.minimax.io/v2']) {
+    assert.strictEqual(
+      reasoningEffortTiersForModel({ preset: 'minimax', vendor: 'minimax', model: 'MiniMax-M3', base_url: url }),
+      null,
+      `neighbor ${url} stays fail-closed`,
+    );
+  }
+});
+
+// Round-11 review: explicit endpoint_mode wins before the Responses gates,
+// matching bridge::uses_responses_wire/provider.
+test('explicit endpoint_mode chat suppresses the openai_responses tier table (round-11 review)', () => {
+  const tiers = (model) => reasoningEffortTiersForModel(model);
+  assert.deepEqual(
+    [...(tiers({ preset: 'openai_responses', vendor: 'claude', model: 'claude-sonnet-5', base_url: 'https://relay.example/v1', endpoint_mode: 'chat' }) || [])],
+    [...(tiers({ preset: 'openai', vendor: 'claude', model: 'claude-sonnet-5', base_url: 'https://relay.example/v1' }) || [])],
+    'explicit chat mode must match the vendor Anthropic table, not Responses',
+  );
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'openai_responses', vendor: 'claude', model: 'x', base_url: 'https://relay.example/v1', endpoint_mode: 'chat' }),
+    'anthropic',
+    'explicit chat mode falls through to vendor resolution',
+  );
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'openai_responses', vendor: '', model: 'x', base_url: 'https://relay.example/v1' }),
+    'openai_responses',
+    'no explicit mode keeps the Responses group',
+  );
+});
+
+// The summary prints AFTER the last test (review round-5: it used to run
+// before the final pin, undercounting the total).
 console.log(`\nmodel_catalog_grouping: ${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

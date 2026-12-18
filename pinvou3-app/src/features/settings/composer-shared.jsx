@@ -149,14 +149,33 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         // Explicit edit intent (review P2): this mutates the selected
         // EXISTING model — without editIntent both bridges send false and
         // the native writer treats it as an Add: when the selected A was
-        // removed and its identity recreated as B, the keyless identity
-        // hit returns B idempotently and drops the chosen tier; with no
-        // identity match it can even recreate the deleted A.
+        // removed and its identity recreated as B, an Add would hit the
+        // occupied-identity refusal naming B (#982: the keyless add used to
+        // resolve onto B idempotently; it is now a surfaced refusal, and
+        // nothing lands on B either way — round-8 comment correction: the
+        // former "editIntent is what keeps the edit landing on B at all" was
+        // false, the edit lane refuses with the removed-record message and
+        // the editor stays open) — and with no identity match an Add can
+        // even recreate the deleted A. editIntent is what routes the save
+        // into that accurate refusal instead.
         bridge.models.saveModel(next, { editIntent: true })
           .then(() => { setOpen(false); setEffortSaveError(''); })
           .catch((error) => {
-            const message = (error && error.message) ? error.message : t.saveModelFailed;
-            setEffortSaveError(message);
+            // Normalize FIRST, null-safe like the SettingsView siblings
+            // (`String(e && e.message ? e.message : e)`, with the fallback
+            // arm kept floor-true): the Tauri lane rejects with a plain
+            // STRING (the Rust command returns Result<(), String>), so
+            // probing error.message saw undefined and the backend's real
+            // refusal text (e.g. the occupied-identity "already exists"
+            // message the edit-intent lane surfaces) could never render —
+            // only the generic floor did. A truthy non-string message is
+            // stringified instead of throwing on .trim(); object/absent
+            // rejections without a usable message keep the localized
+            // generic floor (stringifying the object would render
+            // '[object Object]'/'undefined' garbage the old floor avoided).
+            const message = error && typeof error === 'object' ? error.message : error;
+            const raw = typeof message === 'string' ? message.trim() : '';
+            setEffortSaveError(raw || t.saveModelFailed);
           });
       }
       if (!savedModels.length) return null;

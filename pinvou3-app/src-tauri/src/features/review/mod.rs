@@ -921,7 +921,7 @@ async fn model_review(
         .build()
         .context("build reqwest client")?;
     let base_url = bridge.base_url();
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let url = review_chat_completions_url(&base_url);
     // Local vLLM: correct the model name against the server's served list
     // (resolve_served_model) — after a server-side --served-model-name change
     // the configured name would 404 model_not_found (review issues its own
@@ -1109,27 +1109,149 @@ fn review_model_preset(bridge: &Pinvou3Bridge) -> ModelPreset {
 /// Behavior-equivalent mirror of the foundation's exact-route predicate
 /// `is_exact_https_route`（CodeWhale crates/config/src/provider.rs）: scheme
 /// and host compare ASCII case-insensitively, the path is case-sensitive, and
-/// exactly one trailing slash is insignificant（端口属于 authority，故
-/// `ollama.com:443` 是另一 authority）。
+/// ALL trailing slashes are insignificant — the transport trims them all
+/// before dialing (`trim_end_matches('/')`), so a repeated-trailing-slash
+/// spelling still reaches the exact endpoint. Round-11 finding 10: the
+/// former single-slash `strip_suffix('/')` drifted from that foundation
+/// semantics (and from the prefs twin). 端口属于 authority，故
+/// `ollama.com:443` 是另一 authority。Round-10 review 整合：语义与
+/// `prefs::is_exact_https_route_base_url` 逐字段一致（trim 集合、scheme+host
+/// ASCII 折叠、path 大小写敏感、尾斜杠全剪、参数序相同），本体收敛为委托，
+/// 镜像契约由 prefs 单点维护。
 fn is_exact_https_host_path(base_url: &str, host: &str, path: &str) -> bool {
+    crate::platform::prefs::is_exact_https_route_base_url(base_url, host, path)
+}
+
+/// Exact https authority match for the Kimi family URL sniff below, without
+/// the lookalike loophole of a raw `base.contains("api.kimi.ai")` substring
+/// (a custom relay path or `api.kimi.ai.proxy.example` host must not acquire
+/// Kimi thinking fields). Paths and query are ignored; the host is compared
+/// ASCII-case-insensitively and ports remain distinct authorities.
+fn base_url_authority_matches_host(base_url: &str, expected_host: &str) -> bool {
     let trimmed = base_url.trim();
-    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    scheme.eq_ignore_ascii_case("https") && authority.eq_ignore_ascii_case(expected_host)
+}
+
+/// Mirror of the foundation chat-completions URL resolution
+/// (`CodeWhale/crates/tui/src/client.rs` `api_url_with_suffix` for
+/// `chat/completions`): append `/v1` to a version-less base, leave a versioned
+/// base alone, and route a `/beta` base's ordinary chat request to the
+/// standard `/v1` surface (the `/beta` path is only for strict tools). The
+/// one-shot review lane must dial the same URL as the engine main line for
+/// bare official hosts and DeepSeek `/beta` records.
+fn review_chat_completions_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    // The DeepSeek special surface keys on the bare version-like `beta`
+    // segment (review P2 @47eb2e46d): an authored compatibility path whose
+    // terminal component merely ENDS in "beta" (e.g. `…/web-search-beta`)
+    // must keep its own path — the old `ends_with("beta")` probe ran before
+    // the path-preservation arm and bolted `/v1` onto such bases even though
+    // `unversioned_base_url` never stripped that component.
+    if trimmed.rsplit('/').next().is_some_and(is_beta_segment) {
+        return format!(
+            "{}/v1/chat/completions",
+            unversioned_base_url(trimmed).trim_end_matches('/')
+        );
+    }
+    // Path-bearing compatibility bases keep their own path: the shipped
+    // Gemini base ends in `/v1beta/openai` and DeepInfra's in `/v1/openai` —
+    // the version-suffix check only recognizes bare version segments, so
+    // appending `/v1` there built `/v1beta/openai/v1/chat/completions` on a
+    // lane that never served that surface (review P2 @a087b1fe2). The prior
+    // lane behavior appended `/chat/completions` to whatever path the base
+    // carried; `/v1` stays a bare-host-only surface. Version-suffix bases
+    // (`/v1`, `/v2`) yield the same URL through either arm.
+    if base_url_has_path(trimmed) {
+        return format!("{trimmed}/chat/completions");
+    }
+    format!("{}/chat/completions", versioned_base_url(trimmed))
+}
+
+/// The version-like beta path component (`/beta`, the DeepSeek strict-tools
+/// surface). Case-insensitive like `is_version_segment`; a component that
+/// merely ends in "beta" (`/web-search-beta`, `/v1beta`) is an authored path
+/// and does not match.
+fn is_beta_segment(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("beta")
+}
+
+/// True when the URL carries a path beyond the authority (`scheme://host/…`).
+fn base_url_has_path(trimmed: &str) -> bool {
+    match trimmed.find("://") {
+        Some(at) => trimmed[at + 3..].contains('/'),
+        None => trimmed.contains('/'),
+    }
+}
+
+fn versioned_base_url(trimmed: &str) -> String {
+    if base_url_has_version_suffix(trimmed) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1")
+    }
+}
+
+fn unversioned_base_url(trimmed: &str) -> String {
     trimmed
-        .split_once("://")
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
-        .and_then(|(_, rest)| rest.split_once('/'))
-        .is_some_and(|(url_host, url_path)| url_host.eq_ignore_ascii_case(host) && url_path == path)
+        .rsplit_once('/')
+        .filter(|(_, segment)| is_version_segment(segment))
+        .map(|(base, _)| base)
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn base_url_has_version_suffix(trimmed: &str) -> bool {
+    trimmed.rsplit('/').next().is_some_and(is_version_segment)
+}
+
+fn is_version_segment(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("beta")
+        || segment
+            .strip_prefix('v')
+            .or_else(|| segment.strip_prefix('V'))
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
 }
 
 /// Moonshot 的两个 K3 路由（底座 config.rs 守卫逐字镜像）：Kimi Code 会员端点
-/// 是精确 `api.kimi.com/coding/v1`；直连按量平台是精确 `api.moonshot.ai|cn /v1`。
+/// 是精确 `api.kimi.com/coding/v1` 或官方海外别名 `api.kimi.ai/coding/v1`
+/// （底座 `is_exact_kimi_code_route` 的双臂 — round-11 finding 10 补齐
+/// api.kimi.ai parity hunk，round-10 review 落地 942bfe371 "fix(prefs):
+/// align official DeepSeek and Kimi parity"）；直连按量平台是精确
+/// `api.moonshot.ai|cn /v1`。
 fn is_exact_kimi_code_route(base_url: &str) -> bool {
     is_exact_https_host_path(base_url, "api.kimi.com", "coding/v1")
+        || is_exact_https_host_path(base_url, "api.kimi.ai", "coding/v1")
 }
 
+/// 底座 `is_exact_moonshot_platform_route`（config/provider.rs）四臂逐字镜像：
+/// 精确 `api.moonshot.ai|cn /v1` **加裸 authority 臂** `https://api.moonshot.ai`
+/// /`https://api.moonshot.cn`（无 path）。客户端对无版本号的 base URL 追加
+/// `/v1`，裸 host 与其 `/v1` 拼写拨同一文档端点，按量平台不再判成网关
+/// （round-10 review 补齐漏掉的裸臂——此前裸 host 的 kimi-k3 记录审查线发
+/// `max_tokens` 而引擎主对话发 `max_completion_tokens`，劈开逐字节同线契约）。
+/// 端口、其他 path、http 降级仍 fail-closed。
 fn is_exact_moonshot_platform_route(base_url: &str) -> bool {
     is_exact_https_host_path(base_url, "api.moonshot.ai", "v1")
         || is_exact_https_host_path(base_url, "api.moonshot.cn", "v1")
+        || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.moonshot.ai")
+        || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.moonshot.cn")
+}
+
+/// 底座 `is_exact_minimax_chat_route`（config/provider.rs）URL 侧四臂镜像
+/// （kind 由 `ApiProvider::Minimax` 承担）：精确 `api.minimax.io|minimaxi.com
+/// /v1` **加裸 authority 臂** `https://api.minimax.io`/`https://api.minimaxi.com`
+/// ——客户端对无版本号 base 追加 `/v1`，裸 host 拨同一端点（round-10 review
+/// 补齐；此前裸 host 的 M3 记录 token 字段/adaptive thinking 在审查线双双
+/// 缺席）。端口、其他 path、http 降级仍 fail-closed。
+fn is_exact_minimax_chat_route_base_url(base_url: &str) -> bool {
+    is_exact_https_host_path(base_url, "api.minimax.io", "v1")
+        || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1")
+        || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.minimax.io")
+        || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.minimaxi.com")
 }
 
 /// 底座 `modelstudio_model_is_thinking_only`（client/chat.rs）名单逐字镜像：
@@ -1638,15 +1760,34 @@ fn openai_reasoning_family_model(model_lower: &str) -> bool {
 /// 身份按引擎同源 ApiProvider 分类（见 model_review 注）：`kimi`/`moonshotai`/
 /// `MoonShot` 等拼写都归一 Moonshot kind，不再有原文比较劈开字段决策的洞
 /// （2026-11-07 r3 审 M7）；MiniMax 类先做底座同款型号规范化
-/// （`canonical_minimax_model_id` M3 收敛分支，M8）。
+/// （`canonical_minimax_model_id` M3 收敛分支，M8）。两个第一方路由门的
+/// 裸 authority 臂（无 path 的 `https://api.moonshot.ai|cn`、
+/// `https://api.minimax.io|minimaxi.com`——客户端补 `/v1` 拨同一端点）与底座
+/// `is_exact_moonshot_platform_route` / `is_exact_minimax_chat_route` 的四臂
+/// 同形（round-10 review 补齐），文档注 "逐字镜像" 重新为真、含裸臂。
+fn direct_moonshot_max_completion_model(model_lower: &str) -> bool {
+    // Foundation mirror: `MOONSHOT_DIRECT_PLATFORM_MODELS` union
+    // `MOONSHOT_KIMI_K31_MODELS` (`CodeWhale/crates/tui/src/config.rs`
+    // `is_exact_direct_moonshot_supported_route`). Membership is trimmed and
+    // ASCII-case-insensitive; Kimi Code membership ids stay on `max_tokens`.
+    matches!(
+        model_lower,
+        "kimi-k3"
+            | "kimi-k2.6"
+            | "kimi-k2.7-code"
+            | "kimi-k2.7-code-highspeed"
+            | "kimi-k3.1-pro"
+            | "kimi-k3.1-pro-highspeed"
+    )
+}
+
 fn review_max_tokens_field(api: ApiProvider, base_url: &str, model: &str) -> &'static str {
     let model_lower = model.trim().to_ascii_lowercase();
     let direct_moonshot_k3 = api == ApiProvider::Moonshot
         && is_exact_moonshot_platform_route(base_url)
-        && model_lower == "kimi-k3";
+        && direct_moonshot_max_completion_model(&model_lower);
     let exact_minimax_m3 = api == ApiProvider::Minimax
-        && (is_exact_https_host_path(base_url, "api.minimax.io", "v1")
-            || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1"))
+        && is_exact_minimax_chat_route_base_url(base_url)
         && canonical_minimax_model_is_m3(model);
     if api == ApiProvider::XiaomiMimo
         || (api == ApiProvider::Openai && openai_reasoning_family_model(&model_lower))
@@ -1861,7 +2002,8 @@ fn apply_review_thinking_controls(
         || preset == ModelPreset::Kimi
         || base.contains("moonshot.cn")
         || base.contains("moonshot.ai")
-        || base.contains("api.kimi.com");
+        || base_url_authority_matches_host(base_url, "api.kimi.com")
+        || base_url_authority_matches_host(base_url, "api.kimi.ai");
     if kimi_family {
         // K3.1 家族：引擎刻意零字段（omission=文档有效形态，见 helper 注），
         // 先于一切 thinking 写入。
@@ -1964,8 +2106,7 @@ fn apply_review_thinking_controls(
         // M3 路由另发底座 low 档的 adaptive（规范化型号判定，M8）。
         body["reasoning_split"] = json!(true);
         if api == ApiProvider::Minimax
-            && (is_exact_https_host_path(base_url, "api.minimax.io", "v1")
-                || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1"))
+            && is_exact_minimax_chat_route_base_url(base_url)
             && canonical_minimax_model_is_m3(model)
         {
             body["thinking"] = json!({ "type": "adaptive" });
@@ -3166,6 +3307,119 @@ mod tests {
         );
     }
 
+    /// Round-11 finding 10: the exact-route helper mirrors the foundation's
+    /// `is_exact_https_route` — ALL trailing slashes are insignificant (the
+    /// transport trims them all; the former single-slash
+    /// `strip_suffix('/')` drifted), the path stays case-sensitive, and the
+    /// authority (including an explicit port) does not fold.
+    #[test]
+    fn review_exact_route_helper_folds_every_trailing_slash_keeps_path_case() {
+        assert!(is_exact_https_host_path(
+            "https://ollama.com/v1/",
+            "ollama.com",
+            "v1"
+        ));
+        assert!(is_exact_https_host_path(
+            "https://ollama.com/v1///",
+            "ollama.com",
+            "v1"
+        ));
+        assert!(!is_exact_https_host_path(
+            "https://ollama.com/V1",
+            "ollama.com",
+            "v1"
+        ));
+        assert!(!is_exact_https_host_path(
+            "http://ollama.com/v1",
+            "ollama.com",
+            "v1"
+        ));
+        assert!(!is_exact_https_host_path(
+            "https://ollama.com:443/v1",
+            "ollama.com",
+            "v1"
+        ));
+    }
+
+    #[test]
+    fn review_chat_completions_url_mirrors_foundation_versioned_base() {
+        // Bare official/version-less bases append /v1 like the engine.
+        assert_eq!(
+            review_chat_completions_url("https://api.moonshot.ai"),
+            "https://api.moonshot.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            review_chat_completions_url("https://api.minimax.io/"),
+            "https://api.minimax.io/v1/chat/completions"
+        );
+        assert_eq!(
+            review_chat_completions_url("http://127.0.0.1:8000"),
+            "http://127.0.0.1:8000/v1/chat/completions"
+        );
+        // Versioned bases are kept (trailing slashes trimmed).
+        assert_eq!(
+            review_chat_completions_url("https://api.moonshot.ai/v1/"),
+            "https://api.moonshot.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            review_chat_completions_url("https://relay.example/v2"),
+            "https://relay.example/v2/chat/completions"
+        );
+        // DeepSeek /beta uses the standard /v1 chat surface for ordinary chat.
+        assert_eq!(
+            review_chat_completions_url("https://api.deepseek.com/beta"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        // Path-bearing compatibility bases keep their own path (review P2
+        // @a087b1fe2): the shipped Gemini and DeepInfra shapes never served
+        // an appended /v1 segment.
+        assert_eq!(
+            review_chat_completions_url("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            review_chat_completions_url("https://api.deepinfra.com/v1/openai"),
+            "https://api.deepinfra.com/v1/openai/chat/completions"
+        );
+        // The beta special-case keys on the bare version-like segment only
+        // (review P2 @47eb2e46d): an authored path whose terminal component
+        // merely ends in "beta" keeps its path — no /v1 bolted on.
+        assert_eq!(
+            review_chat_completions_url("https://relay.example/web-search-beta"),
+            "https://relay.example/web-search-beta/chat/completions"
+        );
+        // `/v1beta` is likewise an authored path component, not the bare
+        // beta surface.
+        assert_eq!(
+            review_chat_completions_url("https://relay.example/v1beta"),
+            "https://relay.example/v1beta/chat/completions"
+        );
+    }
+
+    #[test]
+    fn review_kimi_url_sniff_requires_exact_host_authority() {
+        assert!(base_url_authority_matches_host(
+            "https://api.kimi.ai/CODING/v1",
+            "api.kimi.ai"
+        ));
+        assert!(base_url_authority_matches_host(
+            "https://API.KIMI.AI/coding/v1",
+            "api.kimi.ai"
+        ));
+        assert!(!base_url_authority_matches_host(
+            "https://api.kimi.ai.proxy.example/v1",
+            "api.kimi.ai"
+        ));
+        assert!(!base_url_authority_matches_host(
+            "https://relay.example/api.kimi.ai/v1",
+            "api.kimi.ai"
+        ));
+        assert!(!base_url_authority_matches_host(
+            "http://api.kimi.ai/coding/v1",
+            "api.kimi.ai"
+        ));
+    }
+
     /// r3 审修复波新增的身份/路由钉：引擎同源 ApiProvider 归一（别名/大小写/
     /// 规范 slug）、K3.1 零字段、GLM forced-thinking 档位、Modelstudio shaper
     /// 镜像、聚合商四 slug、Inkling 例外、canonical env-pin 家族、Meta/Google、
@@ -3193,6 +3447,18 @@ mod tests {
                 "kimi-k3.1-pro-highspeed",
             ),
             ("moonshot", "https://api.kimi.com/coding/v1", "k3.1-pro"),
+            // Round-11 finding 10: the overseas alias is an official Kimi
+            // Code route (df0357a83/5b74f0c5d's parity hunk stopped at
+            // api.kimi.com; the foundation's is_exact_kimi_code_route has
+            // both arms) — the K3.1 zero-field contract attaches there,
+            // through the URL arm alone (an Openai identity) and with the
+            // authority case-folded plus every trailing slash trimmed.
+            ("openai", "https://api.kimi.ai/coding/v1", "k3.1-pro"),
+            (
+                "openai",
+                "https://API.KIMI.AI/coding/v1///",
+                "kimi-k3.1-pro",
+            ),
         ] {
             let mut k31 = json!({});
             apply_review_thinking_controls(
@@ -3219,6 +3485,30 @@ mod tests {
         assert!(
             k31_unattached.as_object().expect("body object").is_empty(),
             "非附加 K3.1 组合零字段: {k31_unattached}"
+        );
+
+        // Round-11 finding 10 negative leg: a mixed-case PATH is a
+        // neighboring relay route, not the official endpoint — the K3.1
+        // zero-field contract does NOT attach (the prefs gate keeps path
+        // case too). The record still family-classifies through the host
+        // sniff (the documented widening) and takes the generic moonshot
+        // arm, not the K3.1 omission.
+        let mut k31_path_case = json!({});
+        apply_review_thinking_controls(
+            &mut k31_path_case,
+            review_api("openai"),
+            ModelPreset::OpenaiCompatible,
+            "https://api.kimi.ai/CODING/v1",
+            "k3.1-pro",
+        );
+        assert_eq!(
+            k31_path_case["thinking"],
+            json!({ "type": "enabled" }),
+            "a mixed-case path keeps the generic family arm: {k31_path_case}"
+        );
+        assert!(
+            k31_path_case.get("reasoning_effort").is_none(),
+            "the generic arm does not add a tier: {k31_path_case}"
         );
 
         // GLM forced-thinking（r3 审 M1 头条钉）：GLM preset 默认路由
@@ -3626,6 +3916,36 @@ mod tests {
             "规范收敛 M3 精确路由 adaptive: {m3_alias}"
         );
 
+        // Round-10 review:裸 authority 臂与 token 字段门同一四臂镜像——裸
+        // `https://api.minimax.io` 宿主的 M3 记录同样拿到 adaptive;显式
+        // `:443`/http 仍 fail-closed(只 split,无 thinking)。
+        let mut m3_bare = json!({});
+        apply_review_thinking_controls(
+            &mut m3_bare,
+            review_api("minimax"),
+            ModelPreset::OpenaiCompatible,
+            "https://api.minimax.io",
+            "minimax-m-3",
+        );
+        assert_eq!(m3_bare["reasoning_split"], json!(true), "{m3_bare}");
+        assert_eq!(
+            m3_bare["thinking"],
+            json!({ "type": "adaptive" }),
+            "裸 host M3 必须与 /v1 拼写同线 adaptive: {m3_bare}"
+        );
+        let mut m3_port = json!({});
+        apply_review_thinking_controls(
+            &mut m3_port,
+            review_api("minimax"),
+            ModelPreset::OpenaiCompatible,
+            "https://api.minimax.io:443/v1",
+            "minimax-m-3",
+        );
+        assert!(
+            m3_port.get("thinking").is_none(),
+            "显式端口仍 fail-closed: {m3_port}"
+        );
+
         // r6 审 m5：底座 google 路由门整 URL 小写（含 path）——大写 path 变体
         // （Gemini 文档偶见 `V1Beta` 手写）引擎算官方路由，审查必须同形；旧版
         // 误用 path 敏感轴时此形静默零字段劈线。
@@ -3876,8 +4196,25 @@ mod tests {
                 "https://api.moonshot.cn/v1",
                 "kimi-k2.6"
             ),
-            "max_tokens"
+            "max_completion_tokens",
+            "direct Moonshot roster includes kimi-k2.6 (foundation is_exact_direct_moonshot_supported_route)"
         );
+        for model in [
+            "kimi-k2.7-code",
+            "kimi-k2.7-code-highspeed",
+            "kimi-k3.1-pro",
+            "kimi-k3.1-pro-highspeed",
+        ] {
+            assert_eq!(
+                review_max_tokens_field(
+                    review_api("moonshot"),
+                    "https://api.moonshot.ai/v1",
+                    model
+                ),
+                "max_completion_tokens",
+                "direct Moonshot roster must mirror the foundation for {model}"
+            );
+        }
         assert_eq!(
             review_max_tokens_field(
                 review_api("moonshot"),
@@ -3999,6 +4336,66 @@ mod tests {
             ),
             "max_tokens",
             "端口变体是另一 authority，不算直连 K3 路由"
+        );
+    }
+
+    /// Round-10 review P2-2 born-red: the foundation's exact-route guards own
+    /// bare-host arms — the client appends `/v1` to a version-less base URL,
+    /// so bare `https://api.moonshot.ai|cn` / `https://api.minimax.io`
+    /// dial the same documented endpoint as their `/v1` spelling and count
+    /// as first-party. The review twins must agree or a bare-host kimi-k3
+    /// record wires `max_tokens` here while the engine main line sends
+    /// `max_completion_tokens`, splitting the byte-identical contract.
+    /// Neighboring spellings (explicit port, http downgrade, other path,
+    /// Kimi Code bare host) stay fail-closed.
+    #[test]
+    fn review_max_tokens_field_matches_foundation_bare_host_arms() {
+        assert_eq!(
+            review_max_tokens_field(review_api("moonshot"), "https://api.moonshot.ai", "kimi-k3"),
+            "max_completion_tokens",
+            "裸海外 host 与 /v1 拼写拨同一端点——直连平台换名"
+        );
+        assert_eq!(
+            review_max_tokens_field(review_api("moonshot"), "https://api.moonshot.cn", "kimi-k3"),
+            "max_completion_tokens",
+            "裸国内 host 同样换名"
+        );
+        assert_eq!(
+            review_max_tokens_field(
+                review_api("minimax"),
+                "https://api.minimax.io",
+                "MiniMax-M3"
+            ),
+            "max_completion_tokens",
+            "裸 minimax host 是同一第一方 Chat 路由——M3 换名"
+        );
+        assert_eq!(
+            review_max_tokens_field(
+                review_api("moonshot"),
+                "https://api.moonshot.ai:443",
+                "kimi-k3"
+            ),
+            "max_tokens",
+            "显式端口是另一 authority——裸臂不认"
+        );
+        assert_eq!(
+            review_max_tokens_field(review_api("moonshot"), "http://api.moonshot.ai", "kimi-k3"),
+            "max_tokens",
+            "http 降级 fail-closed"
+        );
+        assert_eq!(
+            review_max_tokens_field(
+                review_api("moonshot"),
+                "https://api.moonshot.ai/v2",
+                "kimi-k3"
+            ),
+            "max_tokens",
+            "邻 path 不是文档端点"
+        );
+        assert_eq!(
+            review_max_tokens_field(review_api("moonshot"), "https://api.kimi.com", "kimi-k3"),
+            "max_tokens",
+            "Kimi Code 会员端点没有裸臂——只有 coding/v1 精确拼写"
         );
     }
 
