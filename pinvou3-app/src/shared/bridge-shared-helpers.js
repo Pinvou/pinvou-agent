@@ -2580,7 +2580,8 @@
 
   // web+tauriTerminal 共享
   function isShellExecutionTool(name) {
-    return SHELL_TOOL_NAMES.value.includes(name);
+    const normalized = typeof name === "string" ? name.trim() : name;
+    return SHELL_TOOL_NAMES.value.includes(normalized);
   }
 
   // web+tauriTerminal 共享

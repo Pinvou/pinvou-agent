@@ -262,6 +262,42 @@ try {
     'command output must not render ANSI colors or OSC hyperlinks as garbage',
   );
 
+  // Raw ACP tool rows carry title/kind/rawInput and no tool.name. A shell call
+  // missing kind must still normalize to a command execution row, account for
+  // its nonzero exit code, and not fabricate a name for non-alias titles.
+  const rawShellEvents = [
+    event(40, 'user_message', { content: [{ type: 'text', text: '跑测试' }] }, 'turn-raw-shell'),
+    event(41, 'turn_started', { status: 'running' }, 'turn-raw-shell'),
+    event(42, 'tool_call', { update: {
+      toolCallId: 'raw-shell-title',
+      title: 'Bash',
+      status: 'completed',
+      rawInput: { command: 'npm test' },
+      rawOutput: { exit_code: 2, formatted_output: 'failed' },
+    } }, 'turn-raw-shell'),
+    event(43, 'tool_call', { update: {
+      toolCallId: 'raw-shell-command',
+      title: 'Run project checks',
+      status: 'completed',
+      rawInput: { command: 'npm run lint' },
+      rawOutput: { exit_code: 0 },
+    } }, 'turn-raw-shell'),
+    event(44, 'turn_completed', { status: 'Completed', error: null }, 'turn-raw-shell'),
+  ];
+  const rawShellTurn = projectAcpTimeline(rawShellEvents).turns[0];
+  assert.deepEqual(rawShellTurn.items.map(item => item.type), ['command_execution', 'command_execution']);
+  const [shellByTitle, shellByCommand] = rawShellTurn.items;
+  assert.equal(shellByTitle.tool.kind, 'execute');
+  assert.equal(shellByTitle.tool.name, 'Bash');
+  assert.equal(shellByTitle.tool.title, 'Bash');
+  assert.equal(commandExecutionDetails(shellByTitle.tool).command, 'npm test');
+  assert.equal(commandExecutionDetails(shellByTitle.tool).exitCode, 2);
+  assert.equal(shellByCommand.tool.kind, 'execute');
+  assert.equal(Object.hasOwn(shellByCommand.tool, 'name'), false, 'non-alias title must not fabricate tool.name');
+  assert.equal(commandExecutionDetails(shellByCommand.tool).command, 'npm run lint');
+  assert.equal(rawShellTurn.operationCount, 2);
+  assert.equal(rawShellTurn.failedOperationCount, 1, 'raw shell rows must account for nonzero exit codes');
+
   assert.equal(workspaceMarkdownResource('docs/report.md'), 'docs/report.md');
   assert.equal(workspaceMarkdownResource('file:///workspace/report.md'), 'file:///workspace/report.md');
   assert.equal(workspaceMarkdownResource('https://example.com/report.md'), '');

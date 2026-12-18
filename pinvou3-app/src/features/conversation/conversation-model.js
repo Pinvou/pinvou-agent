@@ -1,4 +1,5 @@
 import { pathBasename } from '../../shared/path-utils.js';
+import { isShellExecutionTool, isShellExecutionToolCall } from '../../shared/shell-tools.mjs';
 
 const ESC = String.fromCodePoint(0x1b);
 const BEL = String.fromCodePoint(0x07);
@@ -379,9 +380,13 @@ export function commandExecutionExitCode(tool) {
 function readCommandExecution(tool, forDisplay) {
   const rawInput = tool && tool.rawInput;
   const rawOutput = tool && tool.rawOutput;
-  const command = rawInput && typeof rawInput === 'object' && rawInput.command != null
+  const hasInputCommand = rawInput && typeof rawInput === 'object' && rawInput.command != null;
+  const titleFallback = hasInputCommand ? '' : (tool && tool.title);
+  const titleIsCommandAlias = titleFallback === (tool && tool.name)
+    || isShellExecutionTool(titleFallback);
+  const command = hasInputCommand
     ? stripTerminalControlSequences(rawInput.command)
-    : stripTerminalControlSequences(tool && tool.title !== tool.name ? tool.title : '');
+    : stripTerminalControlSequences(titleIsCommandAlias ? '' : titleFallback);
   const cwd = rawInput && typeof rawInput === 'object' && rawInput.cwd != null
     ? stripTerminalControlSequences(rawInput.cwd)
     : '';
@@ -413,7 +418,10 @@ function readCommandExecution(tool, forDisplay) {
     cwd,
     output,
     exitCode: normalizedExitCode,
-    summary: commandLines.length === 0 && summary === tool?.name ? '' : summary,
+    summary: commandLines.length === 0
+      && (summary === tool?.name || isShellExecutionTool(summary))
+      ? ''
+      : summary,
     commandCount: commandLines.length,
   };
 }
@@ -447,8 +455,10 @@ export function countsAsFailedOperation(item) {
   const tool = item && item.tool || {};
   const input = tool.rawInput ?? (item && item.legacyItem && item.legacyItem.args);
   if (isAgentWaitCall(tool.name, input)) return false;
-  const exitCode = item && item.type === 'command_execution'
-    ? commandExecutionExitCode(tool)
-    : null;
+  const shellOperation = !!item && (
+    item.type === 'command_execution'
+    || (item.type === 'tool' && isShellExecutionToolCall(tool))
+  );
+  const exitCode = shellOperation ? commandExecutionExitCode(tool) : null;
   return terminalStatus(item && item.status, exitCode) === 'failed';
 }

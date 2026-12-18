@@ -287,8 +287,9 @@ const expectedProtocolHashes = {
   // source: recovery metadata settles at chat:done, detached child recovery
   // keeps its routing, and the chat:done drain containment remains inside
   // the captured listener span. Event names and payload shapes stay unchanged.
-  // User-confirmed native steering now carries the originating turn's generation.
-  chat: '9356969eb4a358e7ee90668e462bdd8bcb4ef0af025af58f0522d855fb367366',
+  // Combined native steering generation binding with PR #1039's shared
+  // shell predicate and wait observer update; event names and shapes remain.
+  chat: 'd73429723d618bc76b6e5c0b9fe335894948739c46abbb87ed385f5e111eb006',
 
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
