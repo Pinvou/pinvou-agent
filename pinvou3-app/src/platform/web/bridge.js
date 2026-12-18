@@ -2345,8 +2345,11 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     state.scheduledTaskPendingGuide = null;
     state.activeSessionId = saved.metadata.id;
     const cachedBuffer = sessionStates[id];
+    // Preserve live foreground and detached-child waiting notices across the
+    // cached restore. Cold reopen reconstructs native persisted rows only;
+    // classic lanes keep saved receipts in the timing log for turn cards.
     const childRecoveryNotices = (cachedBuffer?.chatItems || []).filter(function (item) {
-      return globalThis.PinvouModelRecovery?.isActiveChildRecoveryNotice?.(item);
+      return globalThis.PinvouModelRecovery?.isActiveRecoveryNotice?.(item);
     });
     if (hydrateLiveSession) {
       const liveBuffer = cachedBuffer || freshBuffer();
@@ -5209,6 +5212,10 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
     onSessionEvent(e, function () {
       if (!childRecovery && e.payload?.session_id) turnUsageDirty[e.payload.session_id] = true; // 重试轮 usage 含重发请求
       const error = e.payload && e.payload.error;
+      if (e.payload && e.payload.model_recovery) {
+        window.PinvouBridgeShared.recordModelRecoveryTimeline(
+          state, latestOpenTimelineStart(), e.payload.model_recovery);
+      }
       if (error) {
         const messages = bridgeMessages();
         if (!(typeof messages.addModelServiceErrorNotice === "function" && messages.addModelServiceErrorNotice(e.payload || {}, state, addSystemItem, false))) {
@@ -6272,7 +6279,10 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
     resetPendingAssistant();
     state.chatItems = [];
     rerenderFromMessages({ keepItemIdSequence: true });
-    state.chatItems.push(...previous.chatItems.filter(item => globalThis.PinvouModelRecovery?.isActiveChildRecoveryNotice?.(item)));
+    // The optimistic edit keeps live waiting notices (foreground too) so a
+    // rejected edit rolls back with the same identity state; regular sends
+    // still clear foreground waits because a new user turn supersedes them.
+    state.chatItems.push(...previous.chatItems.filter(item => globalThis.PinvouModelRecovery?.isActiveRecoveryNotice?.(item)));
     state.busy = true;
     startThinking();
     currentStreamText = "";

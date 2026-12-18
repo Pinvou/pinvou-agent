@@ -1488,6 +1488,10 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
       if (!childRecovery && e.payload?.session_id) turnUsageDirty[e.payload.session_id] = true; // 重试轮 usage 含重发请求
       const error = e.payload && e.payload.error;
       refreshEffectiveModelConfigAfterAuthError(error);
+      if (e.payload && e.payload.model_recovery) {
+        window.PinvouBridgeShared.recordModelRecoveryTimeline(
+          state, latestOpenTimelineStart(), e.payload.model_recovery);
+      }
       if (error) {
         const messages = bridgeMessages();
         const addedModelServiceNotice = typeof messages.addModelServiceErrorNotice === "function" &&

@@ -287,7 +287,7 @@ const expectedProtocolHashes = {
   // source: recovery metadata settles at chat:done, detached child recovery
   // keeps its routing, and the chat:done drain containment remains inside
   // the captured listener span. Event names and payload shapes stay unchanged.
-  chat: '130e34cae6c3d85dbc536f6c1803057ebb7acc05fcbfc22233152de828e4e531',
+  chat: '5f8f3833a474f5ba67a1d04da7791817a96bc872ac444d75e56aa2a1a6c23567',
 
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
@@ -499,7 +499,7 @@ const expectedProtocolHashes = {
   // web twin): the web success arm no longer books the response payload —
   // all arms route through the shared settle-retry reconcile helper
   // (get_mode_defaults) exactly like the tauri lane.
-  webWireSurface: '8605b32773b521d741eebe92a15c0f3d01c5f70e1afc7a6a4c844f3e6b7b9ad0',
+  webWireSurface: 'c237222721224f3d6637810c716b974eda8c6a043af6817a5cbb696833ff33bd',
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {

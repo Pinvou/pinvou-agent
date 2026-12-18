@@ -16,14 +16,14 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { isActiveChildRecoveryNotice } from '../src/features/conversation/model-recovery.js';
+import { isActiveChildRecoveryNotice, isActiveRecoveryNotice } from '../src/features/conversation/model-recovery.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const bridgeDir = path.join(here, '..', 'src', 'platform', 'tauri', 'bridge');
 
 /** vm 装载 sessions.js factory，注入最小依赖面。 */
 function loadSessionsFeature(overrides) {
-  const root = { PinvouModelRecovery: { isActiveChildRecoveryNotice } };
+  const root = { PinvouModelRecovery: { isActiveChildRecoveryNotice, isActiveRecoveryNotice } };
   const src = fs.readFileSync(path.join(bridgeDir, 'sessions.js'), 'utf8');
   vm.runInNewContext(fs.readFileSync(path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js'), 'utf8') + '\n' + src, { window: root, globalThis: root, setTimeout, clearTimeout });
   const factory = root.__PINVOU_TAURI_BRIDGE_FEATURES__.sessions;

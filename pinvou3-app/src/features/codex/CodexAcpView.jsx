@@ -2174,7 +2174,9 @@ export function CodexAcpView({
         ]);
         if (sessionLoadRequestRef.current !== requestId) return null;
         const lane = getNativeLane(id);
-        hydrateNativeLane(lane, saved, sessionTimeline || []);
+        hydrateNativeLane(lane, saved, sessionTimeline || [], {
+          language: nativeEventContextRef.current && nativeEventContextRef.current.language,
+        });
         // lane 随组件卸载销毁，chat:user_input_required 不重发：经后端 pending
         // 登记还原挂起的确认卡（applyNativeChatEvent 按 toolCallId 幂等去重），
         // 并顺带恢复 turn 进行中的 busy 展示。

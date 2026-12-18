@@ -6333,7 +6333,7 @@
   function liveChatItemKeptForHydration(item) {
     if (!item || item.type === "user") return false;
     if (item.type === "assistant") return item.interruptedDisplayOnly === true;
-    if (globalThis.PinvouModelRecovery?.isActiveChildRecoveryNotice?.(item)) return true;
+    if (globalThis.PinvouModelRecovery?.isActiveRecoveryNotice?.(item)) return true;
     if (item.turnErrorNotice && !item.legacyConversationOnly) return false;
     // 后台 Shell 在 chat:done 后仍继续运行；持久化 transcript 只有工具结果文本，
     // 没有 taskId/background/liveOutput，权威重载时必须保留实时卡片并按 toolId 合并。
@@ -6633,6 +6633,25 @@
     return record;
   }
 
+  // web+tauriChatEvents 共享：foreground model_recovery 时间线记录。此前两地各存
+  // 一份逐字副本；集中到静态面后 turn/ts 形状不会漂移（ts 是 parse_timeline_line
+  // 读回持久化事件所必需）。
+  function recordModelRecoveryTimeline(state, openStart, receipt) {
+    if (!receipt || receipt.agent_id) return null;
+    const turnId = state.activeTurnTimelineId || (openStart && openStart.turn_id);
+    if (!turnId) return null;
+    const timestamp = Date.now();
+    const record = {
+      turn_id: turnId,
+      event: "model_recovery",
+      timestamp,
+      ts: new Date(timestamp).toISOString(),
+      model_recovery: receipt,
+    };
+    state.turnTimeline = [...(state.turnTimeline || []), record];
+    return record;
+  }
+
   root.PinvouBridgeShared = Object.freeze({
     create: function (cluster, deps) {
       const factory = CLUSTERS[cluster];
@@ -6643,6 +6662,8 @@
     STATE_SLICE_FIELDS,
     // F-FE13-2：assistant_done 时间线记录构建器（无 deps，静态共享）。
     buildAssistantDoneTimelineRecord,
+    // 同一静态面上的时间线记录器：foreground model_recovery（无 deps）。
+    recordModelRecoveryTimeline,
   });
 // eslint-disable-next-line unicorn/no-this-outside-of-class -- UMD root reference
 })(typeof window === "undefined" ? this : window);
