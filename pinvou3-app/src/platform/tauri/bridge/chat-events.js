@@ -1325,53 +1325,26 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
       return item && item.type === "approval" && item.approvalId === approvalId;
     });
   }
-  // Approval replay tombstones (review P2): while a get_pending_approvals snapshot is in its
-  // await, the same approval may already have settled from another surface — the live
-  // chat:approval_resolved arrives first with no card to settle (snapshot in flight / background
-  // working set not yet replayed), and the stale snapshot's return would re-insert it as an active card.
-  // When a resolved lands empty the id goes into this session's tombstone; approval_required insertion and sessions.js's replay check the same key, so a late cross-await snapshot no longer resurrects decided approvals.
-  // Key includes the sid: approval ids are engine-assigned, never assumed
-  // globally unique. Cap = 512 oldest-first eviction. Dropping beyond the
-  // cap is safe because a tombstone only serves the in-flight snapshot
-  // window and the backend registry no longer re-presents the id — EXCEPT
-  // for tombstones created inside that window (reviewer P3): a
-  // get_pending_approvals snapshot issued on session switch may still
-  // contain a just-resolved approval whose tombstone is the only evidence
-  // blocking the late snapshot return; enough unrelated resolutions (absent
-  // card + nonterminal target turn, where the terminal-seq fence does not
-  // apply) can evict it before the return and resurrect a decided approval
-  // as an actionable card the backend never reauthorizes. Tombstones created
-  // while a snapshot is in flight are therefore pinned (sessions.js maintains
-  // the approvalReplayInFlight counter at snapshot issue/return and releases
-  // approvalReplayPinnedTombstones per sid when the window closes); eviction
-  // skips pinned entries, and the map may temporarily exceed the cap when
-  // every entry is pinned — the excess is reclaimed at window close
-  // (sessions.js trims the oldest unpinned entries back to the cap once the
-  // pins are released; the single-evict insert below alone would never
-  // shrink an oversized map back down).
-  function approvalTombstoneMap() {
-    if (!state.approvalReplayTombstones) state.approvalReplayTombstones = new Map();
-    return state.approvalReplayTombstones;
+  // Approval replay tombstones (review P2 / shared-tracker extraction): while
+  // a get_pending_approvals snapshot is in its await, the same approval may
+  // already have settled from another surface — the live
+  // chat:approval_resolved arrives first with no card to settle (snapshot in
+  // flight / background working set not yet replayed), and the stale
+  // snapshot's return would re-insert it as an active card. When a resolved
+  // lands empty the id goes into this session's tombstone; approval_required
+  // insertion and sessions.js's replay check the same key. The key format
+  // (sid\0approvalId), decision allowlist, 512-entry hard cap, in-flight pin
+  // handling, and window-close trim live once in the shared bridge helper
+  // (window.PinvouBridgeShared.createStateApprovalTombstoneTracker); sessions.js
+  // consumes the same tracker for its replay filter/pin release/trim.
+  function approvalTombstoneTracker() {
+    return window.PinvouBridgeShared.createStateApprovalTombstoneTracker(state);
   }
   function tombstoneApproval(sid, approvalId) {
-    const map = approvalTombstoneMap();
-    const key = String(sid) + "\u0000" + String(approvalId);
-    const inFlight = (state.approvalReplayInFlight && state.approvalReplayInFlight.get(String(sid))) || 0;
-    if (inFlight > 0) {
-      if (!state.approvalReplayPinnedTombstones) state.approvalReplayPinnedTombstones = new Set();
-      state.approvalReplayPinnedTombstones.add(key);
-    }
-    if (map.size >= 512) {
-      for (const oldest of map.keys()) {
-        if (state.approvalReplayPinnedTombstones && state.approvalReplayPinnedTombstones.has(oldest)) continue;
-        map.delete(oldest);
-        break;
-      }
-    }
-    map.set(key, true);
+    approvalTombstoneTracker().tombstone(sid, approvalId);
   }
   function approvalIsTombstoned(sid, approvalId) {
-    return !!approvalId && approvalTombstoneMap().has(String(sid) + "\u0000" + String(approvalId));
+    return approvalTombstoneTracker().isTombstoned(sid, approvalId);
   }
   listen("chat:approval_required", function (e) { onSessionEvent(e, function () {
     const p = e.payload || {};
@@ -1415,7 +1388,7 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
     const approvalId = String(p.approval_id || "");
     if (!approvalId) return;
     const decision = String(p.decision || "");
-    if (!["deny", "allow", "allow_for_session", "unknown"].includes(decision)) return;
+    if (!window.PinvouBridgeShared.isApprovalResolutionDecision(decision)) return;
     let changed = false;
     state.chatItems.forEach(function (item) {
       if (item && item.type === "approval" && item.approvalId === approvalId && !item.resolved) {

@@ -406,36 +406,52 @@ try {
         '基线：被挤掉的墓碑拦不住迟到快照（复现活卡插回）');
     }
 
-    // 在途窗口：墓碑被 pin，无关决议冲刷后仍幸存并继续拦截。
+    // 在途窗口：墓碑被 pin（硬 512 上界内）；pinned 条目优先于更老的未钉
+    // 条目被保留，且 map/pin 集合都受硬上界约束。
     {
       const pinnedState = pinState;
       pinnedState.approvalReplayTombstones = new Map();
+      pinnedState.approvalReplayPinnedTombstones = new Set();
+      pinnedState.approvalReplayInFlight = new Map();
       pinnedState.chatItems.length = 0;
+      // 预置 511 条窗口外墓碑：ap-old 最老，后续 pre-* 保持未钉。
+      laneEmit('chat:approval_resolved', { approval_id: 'ap-old', decision: 'deny' });
+      for (let i = 0; i < 510; i++) {
+        laneEmit('chat:approval_resolved', { approval_id: `ap-pre-${i}`, decision: 'allow' });
+      }
+      assert.equal(pinnedState.approvalReplayTombstones.size, 511);
       pinnedState.approvalReplayInFlight = new Map([['s1', 1]]); // sessions.js 快照在途
-      laneEmit('chat:approval_resolved', { approval_id: 'ap-pinned', decision: 'deny' });
-      assert.ok(pinnedState.approvalReplayPinnedTombstones.has(tombstoneKey('ap-pinned')),
-        '在途窗口内落下的墓碑必须被 pin');
-      for (let i = 0; i < 560; i++) {
+      // 窗口内对旧 id 的重复决议把它转钉（保持最老插入位）。
+      laneEmit('chat:approval_resolved', { approval_id: 'ap-old', decision: 'allow' });
+      assert.ok(pinnedState.approvalReplayPinnedTombstones.has(tombstoneKey('ap-old')),
+        '在途窗口内落下的决议必须 pin 对应墓碑');
+      laneEmit('chat:approval_resolved', { approval_id: 'ap-window-1', decision: 'allow' });
+      assert.equal(pinnedState.approvalReplayTombstones.size, 512);
+      laneEmit('chat:approval_resolved', { approval_id: 'ap-window-2', decision: 'allow' });
+      assert.equal(pinnedState.approvalReplayTombstones.size, 512,
+        '硬上界：窗口内全部被钉时 map 仍保持 512，不无限增长');
+      assert.ok(pinnedState.approvalReplayTombstones.has(tombstoneKey('ap-old')),
+        'pinned 的最老墓碑在存在未钉条目时优先幸存');
+      assert.ok(!pinnedState.approvalReplayTombstones.has(tombstoneKey('ap-pre-0')),
+        '未钉的最老条目被淘汰');
+      assert.ok(pinnedState.approvalReplayPinnedTombstones.size <= 512,
+        'pin 集合同样受硬上界约束');
+      // 窗口内洪泛：两表仍保持硬上界，最新决议继续受保护。
+      for (let i = 0; i < 600; i++) {
         laneEmit('chat:approval_resolved', { approval_id: `ap-flood-b-${i}`, decision: 'allow' });
       }
-      assert.ok(pinnedState.approvalReplayTombstones.has(tombstoneKey('ap-pinned')),
-        '无关决议冲刷 512 上限后，被钉墓碑必须幸存');
-      laneEmit('chat:approval_required', { approval_id: 'ap-pinned', tool_name: 'shell_exec' });
-      assert.ok(!pinnedState.chatItems.some(item => item.type === 'approval' && item.approvalId === 'ap-pinned'),
-        '被钉墓碑必须拦住在途快照回程的活卡插回');
-      // 窗口内 pin 优先于容量上界：窗口内落下的墓碑全部被钉（它们都可能是
-      // 某个在途快照的回程证据），map 暂时超限；sessions.js 在最后一个在途
-      // 快照回程的 finally 释放 pin 并把 map 修剪回上界（见下方的窗口关闭
-      // 回收回归；对照组已证明无 pin 时淘汰语义完好）。
-      assert.ok(pinnedState.approvalReplayTombstones.size > 512,
-        '窗口内 pin 优先于容量上界（暂时超限，窗口关闭释放后恢复淘汰）');
+      assert.equal(pinnedState.approvalReplayTombstones.size, 512,
+        '在途窗口内洪泛后 tombstone map 仍为 512 上界');
+      assert.ok(pinnedState.approvalReplayPinnedTombstones.size <= 512,
+        '在途窗口内洪泛后 pin 集合仍不超过 512 上界');
+      assert.ok(pinnedState.approvalReplayTombstones.has(tombstoneKey('ap-flood-b-599')),
+        '最新决议墓碑在场');
+      laneEmit('chat:approval_required', { approval_id: 'ap-flood-b-599', tool_name: 'shell_exec' });
+      assert.ok(!pinnedState.chatItems.some(item => item.type === 'approval' && item.approvalId === 'ap-flood-b-599'),
+        '最新被钉墓碑拦住在途快照回程的活卡插回');
 
-      // 窗口关闭回收（评审 5748578652）：>512 全被钉的窗口关闭后，sessions.js
-      // 必须在释放 pin 的同一 finally 里把 map 修剪回 512 上界——单条淘汰的
-      // 插入路径永远不会把超限 map 缩回去。其他会话（s2）仍在途窗口内的被钉
-      // 墓碑保持保护；窗口内被钉的条目释放后重新可淘汰。走真实回程路径：
-      // sessions.js 的 switchToSessionInternal 快路径 → replayPendingApprovals
-      // 的 finally（release + reclaim）。
+      // 窗口关闭回收（评审 5748578652）：释放 pin 同一 finally 里 trim 把
+      // 超限（此处外部/遗留态）map 剪回 512，且保留其他会话仍在途的 pin。
       {
         const sessionsSource = read('src', 'shared', 'bridge-shared-helpers.js') + '\n'
           + read('src', 'platform', 'tauri', 'bridge', 'sessions.js');
@@ -451,23 +467,25 @@ try {
           timeStr: () => '12:00',
           invoke: async (name) => {
             if (name === 'get_pending_approvals') {
-              // 快照已发出（s1 计数=1）：真实在途窗口内落下墓碑——s2 的另一
-              // 窗口墓碑（最老）+ 560 条 s1 洪泛，窗口内全部被钉，map 暂时超限。
+              // 快照已发出（s1 计数=1）：在途窗口内落下 s2 的墓碑（另一
+              // 会话窗口在途），并模拟一张遗留超限表（514 条全被钉）。
               laneListeners.get('chat:approval_resolved')({
                 event: 'chat:approval_resolved',
                 payload: { session_id: 's2', approval_id: 'ap-s2-pin', decision: 'allow' },
               });
-              for (let i = 0; i < 560; i++) {
-                laneEmit('chat:approval_resolved', { approval_id: `ap-flood-c-${i}`, decision: 'allow' });
+              assert.ok(pinState.approvalReplayPinnedTombstones.has('s2\u0000ap-s2-pin'),
+                's2 在途窗口内落下的墓碑被 pin');
+              for (let i = 0; i < 513; i++) {
+                const key = `s1\u0000ap-oversized-${i}`;
+                pinState.approvalReplayTombstones.set(key, true);
+                pinState.approvalReplayPinnedTombstones.add(key);
               }
-              assert.equal(pinState.approvalReplayTombstones.size, 561,
-                '在途窗口内 pin 优先于容量上界（561 条全部在册）');
-              assert.equal(pinState.approvalReplayPinnedTombstones.size, 561,
-                '在途窗口内落下的墓碑全部被钉');
+              assert.ok(pinState.approvalReplayTombstones.size > 512,
+                '前置：遗留超限 map 待关窗 trim');
             }
             return null; // 空登记表：回程走 finally 的释放 + 回收
           },
-          sessionStates: { s1: { loadedFromDisk: true, messages: [], chatItems: [], artifacts: [] } }, // 快路径缓冲（loadWorkingSetFrom 会把 buffer 字段拷回 state）
+          sessionStates: { s1: { loadedFromDisk: true, messages: [], chatItems: [], artifacts: [] } },
           runSyncOnSession(_sid, callback) { callback(); },
           addChatItem(item) { pinState.chatItems.push(item); },
           addSystemItem() {},
@@ -497,9 +515,9 @@ try {
         const switched = await sessionsApi.switchToSessionInternal('s1');
         assert.equal(switched, true, '快路径切换必须完成在途重放（含窗口关闭回收）');
         assert.equal(pinState.approvalReplayTombstones.size, 512,
-          '窗口关闭即回收：释放 pin 后超限 map 修剪回 512 上界');
-        assert.ok(!pinState.approvalReplayTombstones.has(tombstoneKey('ap-flood-c-0')),
-          '窗口内被钉的条目释放后重新可淘汰（最老者被回收）');
+          '关窗回收把超限 map 修剪回 512 上界');
+        assert.ok(!pinState.approvalReplayTombstones.has('s1\u0000ap-oversized-0'),
+          's1 窗口释放 pin 后最老者被裁剪');
         assert.ok(pinState.approvalReplayTombstones.has(s2Key),
           '其他会话仍在途窗口内的被钉墓碑不参与回收');
         assert.ok(pinState.approvalReplayPinnedTombstones.has(s2Key),
@@ -512,8 +530,8 @@ try {
           '窗口关闭后墓碑照常落下');
         assert.ok(pinState.approvalReplayTombstones.size <= 512,
           '下一个插入后 map 仍在 512 上界内');
-        assert.ok(!pinState.approvalReplayTombstones.has(tombstoneKey('ap-flood-c-49')),
-          '次老的窗口期条目被下一个插入照常挤出（淘汰语义恢复）');
+        assert.ok(!pinState.approvalReplayTombstones.has('s1\u0000ap-oversized-2'),
+          '最老未钉条目被下一个插入照常挤出');
       }
     }
 
@@ -571,19 +589,18 @@ try {
         pinState.chatItems.length = 0;
         pinState.activeSessionId = null; // 快路径要求目标会话 != 当前会话
       };
-      // 在途窗口内构造「>512 且全部被钉」的关窗前态：511 条窗口内决议入图
-      // 入钉（此时 map 512 不触发插入淘汰），老墓碑 ap-old 对自身 id 的重复
-      // 决议（resolve 回声收敛场景）在窗口内转钉且保持最老插入位，再 1 条
-      // 决议已无可淘汰的未钉条目 → map 513 全钉，只能靠关窗回收缩回。
+      // 在途窗口内构造「512 且全部被钉」的关窗前态：510 条窗口内决议入图
+      // 入钉，老墓碑 ap-old 对自身 id 的重复决议（resolve 回声收敛场景）
+      // 在窗口内转钉且保持最老插入位，再 1 条决议填满硬上界 512（全被钉）。
       const floodInWindow = (prefix, oldId) => {
-        for (let i = 0; i < 511; i++) {
+        for (let i = 0; i < 510; i++) {
           laneEmit('chat:approval_resolved', { approval_id: `${prefix}-${i}`, decision: 'allow' });
         }
         laneEmit('chat:approval_resolved', { approval_id: oldId, decision: 'allow' });
         laneEmit('chat:approval_resolved', { approval_id: `${prefix}-extra`, decision: 'allow' });
-        assert.equal(pinState.approvalReplayTombstones.size, 513,
-          '关窗前态：513 条全被钉（511 洪泛 + 老墓碑转钉 + 1 超额，插入淘汰无可淘汰项）');
-        assert.equal(pinState.approvalReplayPinnedTombstones.size, 513,
+        assert.equal(pinState.approvalReplayTombstones.size, 512,
+          '关窗前态：硬上界内 512 条全被钉（510 洪泛 + 老墓碑转钉 + 1 条）');
+        assert.equal(pinState.approvalReplayPinnedTombstones.size, 512,
           '关窗前态：窗口内全部墓碑被 pin（含老墓碑的窗口内重复决议）');
       };
       const snapshotFor = oldId => [
@@ -644,8 +661,8 @@ try {
           '非最后回程：窗口未关，老墓碑仍在场拦住活卡');
         assert.equal(pinState.approvalReplayInFlight.get('s1'), 1,
           '计数>0：窗口不关，清理留给最后的在途回程');
-        assert.equal(pinState.approvalReplayTombstones.size, 513,
-          '窗口未关：map 保持超限（不提前回收）');
+        assert.equal(pinState.approvalReplayTombstones.size, 512,
+          '窗口未关：map 保持硬上界');
         assert.ok(pinState.approvalReplayPinnedTombstones.size > 0, '窗口未关：pin 保持');
       }
 
@@ -1142,7 +1159,10 @@ try {
   // round-4：未知/缺失决策值先按 no-op 早退（fail-neutral）——审批面上的
   // 畸形载荷不得把未决卡映射成 "allowed"。宿主 P2：权威 "unknown" 处置
   // 加入白名单（落 unknown 态），其余未知值仍是畸形 no-op。
-  assert.match(chatEvents, /listen\("chat:approval_resolved", function \(e\) \{ onSessionEvent\(e, function \(\) \{[\s\S]{0,560}?!\["deny", "allow", "allow_for_session", "unknown"\]\.includes\(decision\)[\s\S]{0,260}?item\.type === "approval" && item\.approvalId === approvalId && !item\.resolved[\s\S]{0,300}?decision === "deny" \? "denied"[\s\S]{0,120}?"allowed_session"/,
+  assert.match(read('src', 'shared', 'bridge-shared-helpers.js'),
+    /const APPROVAL_RESOLUTION_DECISIONS = \["deny", "allow", "allow_for_session", "unknown"\];/,
+    '审批决策白名单必须收敛到共享助手（双车道同一词汇表）');
+  assert.match(chatEvents, /listen\("chat:approval_resolved", function \(e\) \{ onSessionEvent\(e, function \(\) \{[\s\S]{0,560}?!window\.PinvouBridgeShared\.isApprovalResolutionDecision\(decision\)[\s\S]{0,260}?item\.type === "approval" && item\.approvalId === approvalId && !item\.resolved[\s\S]{0,300}?decision === "deny" \? "denied"[\s\S]{0,120}?"allowed_session"/,
     '收敛广播处理器拒识别未知决策、只落未决卡并映射三终态');
   // round-2 M5：decideApproval 的失败恢复不得覆盖终态清扫已落的 cancelled
   // （await 期间 chat:done 先到 → catch 恢复让位 resolved）。宿主 P2：
@@ -1237,8 +1257,11 @@ try {
     }
     // 后端广播源钉在 interaction.rs 的 ordering pin（cargo 侧）；这里钉
     // 主车道/原生车道两枚监听器都认 "unknown" 决策值（缺一处即红）。
-    assert.match(chatEvents, /\["deny", "allow", "allow_for_session", "unknown"\]\.includes\(decision\)/,
-      '主车道收敛监听器必须认 unknown 决策值');
+    assert.match(read('src', 'shared', 'bridge-shared-helpers.js'),
+      /const APPROVAL_RESOLUTION_DECISIONS = \["deny", "allow", "allow_for_session", "unknown"\];/,
+      '共享决策白名单必须认 unknown 决策值（主车道/Web 同源）');
+    assert.match(chatEvents, /window\.PinvouBridgeShared\.isApprovalResolutionDecision\(decision\)/,
+      '主车道收敛监听器必须经共享白名单认 unknown 决策值');
     const nativeLaneSource = read('src', 'features', 'codex', 'code-native-lane.js');
     assert.match(nativeLaneSource, /\['deny', 'allow', 'allow_for_session', 'unknown'\]\.includes\(decision\)/,
       '原生车道收敛分支必须认 unknown 决策值');
@@ -1436,14 +1459,25 @@ try {
   {
     const web = read('src', 'platform', 'web', 'bridge.js');
     // 去重键 = 会话 id + approval id：不同会话合法复用同一 approval id，
-    // 全局 id-only Set 会吞掉第二个会话的等待说明；有界 Map（最旧逐出），
-    // 因为 web 不监听 chat:approval_resolved，没有可清除的收敛事件。
+    // 全局 id-only Set 会吞掉第二个会话的等待说明；有界 Map（最旧逐出）。
+    // chat:approval_resolved 清除等待通告并落同键 tombstone（有界 + 在途快照钉住），
+    // 阻止晚到补读快照把已决审批复活成等待通告。
     assert.match(web, /const dedupKey = String\(p\.session_id \|\| ""\) \+ "\\u0000" \+ approvalId;/,
       'web 审批通告去重必须按 会话+approval id 复合键（全局 id-only 键跨会话吞通告）');
     assert.match(web, /webApprovalNoticeIds = new Map\(\)/,
       'web 审批通告去重必须是有界 Map 而非无界 Set');
     assert.match(web, /webApprovalNoticeIds\.size > WEB_APPROVAL_NOTICE_CAP/,
-      'web 审批通告去重必须有界（无 resolve 收敛事件可清除）');
+      'web 审批通告去重必须有界');
+    assert.match(web, /listen\("chat:approval_resolved", function \(e\) \{[\s\S]{0,900}?window\.PinvouBridgeShared\.isApprovalResolutionDecision\(decision\)[\s\S]{0,200}?tombstoneWebApproval\(sid, approvalId\);/,
+      'web 审批面必须监听 chat:approval_resolved，用共享白名单识别决策并在 onSessionEvent 外记录 tombstone');
+    assert.match(web, /webApprovalTombstones = new Map\(\)/,
+      'web 审批 resolved tombstone 必须是有界 Map');
+    assert.match(web, /webApprovalTombstoneTracker = window\.PinvouBridgeShared\.createApprovalTombstoneTracker\(\{[\s\S]{0,300}?cap: WEB_APPROVAL_TOMBSTONE_CAP/,
+      'web 审批 resolved tombstone 必须走共享有界 tracker（512 硬上界，双车道同实现）');
+    assert.match(web, /sweepWebApprovalNoticesForSession\(sid\);\s*\n\s*const doneBuffer = sid \? getBuffer\(sid\) : null;/,
+      'chat:done 终态必须清扫 webApprovalUnsupported 等待通告并 tombstone 其 id');
+    assert.match(web, /if \(webApprovalNoticeIds\.has\(dedupKey\)\) return;\s*\n\s*if \(webApprovalIsTombstoned\(p\.session_id, approvalId\)\) return;/,
+      'live approval_required 必须检查 tombstone，已决 id 不得重新落等待通告');
     // 受理前姿态门：Auto 档在受理前显式拒绝该不受支持的执行路径——
     // 事后通告不是完成态；姿态命令查找失败 fail-closed（可重试拒绝，
     // review P2：旧 fail-open 会在 posture 未知时受理，受理后才暴露
@@ -1480,8 +1514,12 @@ try {
     // 的 Plan 卡 mode === "plan" 门检放行、却以 Auto 执行，而审批卡在 Web 面
     // 无决策面。门经后端投影 post_accept_mode 拒绝，且只对 acceptPlan 开
     // （doSendFor/editLastTurn 的当前档语义不变）。
-    assert.match(web, /opts && opts\.requireExecutablePostAccept && modeState\.post_accept_mode === "auto"[\s\S]{0,200}?webAutoNoticeAndThrow\(sid\);/,
+    assert.match(web, /if \(opts && opts\.requireExecutablePostAccept\) \{\s*\n\s*if \(modeState\.post_accept_mode === "auto"\) \{\s*\n\s*webAutoNoticeAndThrow\(sid\);\s*\n\s*\}/,
       'acceptPlan 必须校验 post_accept_mode（将恢复的执行模式）并走同一拒绝面');
+    assert.match(web, /if \(modeState\.mode !== "plan" && modeState\.mode !== "yolo"\) \{\s*\n\s*webPostureUnknownAndThrow\(sid\);/,
+      'web 姿态门必须白名单可执行档位：缺失/未知 mode 必须 fail-closed 为 posture-unknown（不得放行到服务端 Auto）');
+    assert.match(web, /if \(modeState\.post_accept_mode !== "plan" && modeState\.post_accept_mode !== "yolo"\) \{\s*\n\s*webPostureUnknownAndThrow\(sid\);/,
+      'post_accept_mode 缺失/未知同样必须 fail-closed 为 posture-unknown');
     assert.match(web, /async function acceptPlan\(itemId, planMarkdown, echo, planId\) \{[\s\S]{0,3200}?return await webAutoAdmissionGate\(sid, function \(\) \{\s*\n\s*return acceptPlanAdmitted\(sid, itemId, planMarkdown, echo, planId, admissionToken\);\s*\n\s*\}, \{ requireExecutablePostAccept: true \}\);[\s\S]{0,120}?\} finally \{\s*\n\s*releaseAdmission\(sid, admissionToken\);\s*\n\s*(?:\/\/[^\n]*\n\s*)*try \{\s*\n\s*flushQueued\(sid\);/,
       'acceptPlan 必须携带 requireExecutablePostAccept 进入姿态门,并在受理拥有者持有下过门（finally 释放 + 补排空;round-24 M1 起补排空重抛就地收容）');
     assert.match(web, /webAutoSendNoticeSids = new Map\(\)/,
@@ -1828,10 +1866,19 @@ try {
     assert.match(sessionsBridge, /releaseApprovalReplayPins\(sid\);[\s\S]{0,120}?reclaimApprovalReplayTombstones\(\);/,
       '窗口关闭释放 pin 后必须在同一 finally 回收超限墓碑（map 回到 512 上界）');
     const chatEvents = read('src', 'platform', 'tauri', 'bridge', 'chat-events.js');
-    assert.match(chatEvents, /const inFlight = \(state\.approvalReplayInFlight && state\.approvalReplayInFlight\.get\(String\(sid\)\)\) \|\| 0;[\s\S]{0,200}?state\.approvalReplayPinnedTombstones\.add\(key\);/,
-      '在途快照窗口内落下的墓碑必须被 pin（淘汰不得丢弃活证据）');
-    assert.match(chatEvents, /if \(map\.size >= 512\) \{[\s\S]{0,300}?if \(state\.approvalReplayPinnedTombstones && state\.approvalReplayPinnedTombstones\.has\(oldest\)\) continue;/,
-      '512 逐条淘汰必须跳过被在途快照钉住的墓碑');
+    const sharedTrackerSource = read('src', 'shared', 'bridge-shared-helpers.js');
+    assert.match(chatEvents, /function approvalTombstoneTracker\(\) \{\s*\n\s*return window\.PinvouBridgeShared\.createStateApprovalTombstoneTracker\(state\);/,
+      'desktop chat-events 必须消费共享审批 tombstone tracker（与 web 同一实现，防漂移）');
+    assert.match(sessionsBridge, /function approvalTombstoneTracker\(\) \{\s*\n\s*return window\.PinvouBridgeShared\.createStateApprovalTombstoneTracker\(state\);/,
+      'desktop sessions 必须消费共享审批 tombstone tracker');
+    assert.match(sharedTrackerSource, /if \(isInFlight\(String\(sid\)\) && pinned\) pinned\.add\(key\);/,
+      '共享 tracker：在途快照窗口内落下的墓碑必须被 pin（淘汰不得丢弃活证据）');
+    assert.match(sharedTrackerSource, /if \(!map\.has\(key\) && map\.size >= cap\) \{[\s\S]{0,400}?if \(pinned\.has\(oldest\)\) continue;/,
+      '共享 tracker：512 硬上界逐条淘汰必须跳过被在途快照钉住的墓碑（全钉时也硬截断）');
+    assert.match(sessionsBridge, /function releaseApprovalReplayPins\(sid\) \{\s*\n\s*approvalTombstoneTracker\(\)\.releasePins\(sid\);/,
+      'desktop 关窗释放 pin 必须走共享 tracker');
+    assert.match(sessionsBridge, /function reclaimApprovalReplayTombstones\(\) \{\s*\n\s*approvalTombstoneTracker\(\)\.trim\(\);/,
+      'desktop 关窗 trim 必须走共享 tracker');
     // round-10 收紧：此前只断言标识符出现（purge 助手自身也含该标识符，
     // 删掉 bump 语句依旧全绿）——现钉到确切的 bump 语句（与 codex 车道的
     // 精确钉同款）。

@@ -470,7 +470,7 @@ async function connectWithCapabilities(events, listener) {
 // original result from its persistent RPC ledger instead of creating another
 // session or sending the message again.
 {
-  const command = 'web_access_create_session_and_chat';
+  const command = 'web_access_chat';
   const harness = bootClient({ allowed_commands: [command], allowed_events: [] });
   const { window, MockWebSocket, timers } = harness;
   const client = window.PinvouWebClient;
@@ -550,7 +550,7 @@ async function connectWithCapabilities(events, listener) {
 // Structured error codes must reach the Bridge so it can tell a safely
 // retryable timeout from an unknown-outcome failure.
 {
-  const command = 'web_access_create_session_and_chat';
+  const command = 'web_access_chat';
   const harness = bootClient({ allowed_commands: [command], allowed_events: [] });
   const client = harness.window.PinvouWebClient;
   await client.policyPromise;
