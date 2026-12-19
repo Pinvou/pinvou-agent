@@ -114,6 +114,8 @@ pub(crate) fn parse_entry_output_limit(item: &serde_json::Value) -> Option<u32> 
 /// voice)统一走
 /// [`crate::core::endpoint_discovery::read_json_body_bounded`] 的同一限长
 /// 读取器,超限 body 返回 `Unusable` 并按各自语义折叠(探测未命中/解析失败)。
+/// `pub(crate)`：`features::monitor::model_probe` 的 `/v1/models` 探测上限
+/// 直接由该预算派生，两处 JSON 读取帽不会各自漂移。
 pub(crate) const BOUNDED_JSON_BODY_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 /// 通用 OpenAI 兼容 `/models` 探测。探测地址与云端 probe / 连接测试同一口径
