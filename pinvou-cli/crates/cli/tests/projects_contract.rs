@@ -1879,9 +1879,8 @@ fn projects_rebind_keeps_a_current_to_lane_baseline_across_a_rerun() {
 #[test]
 fn projects_delete_exposes_auto_grouped_members_and_refuses_a_corrupt_index() {
     let _lock = env_lock();
-    let home = HomeGuard::new("projects", "delete-pin", Isolation::ProductHome);
-    let root = home.path().join("proj-root");
-    std::fs::create_dir_all(&root).expect("project root");
+    let _home = HomeGuard::new("projects", "delete-pin", Isolation::ProductHome);
+    let root = make_root_dir("delete-pin-root");
 
     // Create the project through the CLI itself (the lane the pin
     // exercises) and keep the generated id.
@@ -1914,8 +1913,7 @@ fn projects_delete_exposes_auto_grouped_members_and_refuses_a_corrupt_index() {
     // Corrupt-index refusal: a second project + member, then break the
     // agent index before the delete.
     let home2 = HomeGuard::new("projects", "delete-corrupt", Isolation::ProductHome);
-    let root2 = home2.path().join("proj-root-2");
-    std::fs::create_dir_all(&root2).expect("project root 2");
+    let root2 = make_root_dir("delete-corrupt-root");
     let created2 = create_project("cli-delete-corrupt", &[&root2]);
     let project_id2 = created2["id"].as_str().unwrap().to_owned();
     let _ = bind_code_session(&root2);
@@ -1935,11 +1933,9 @@ fn projects_delete_exposes_auto_grouped_members_and_refuses_a_corrupt_index() {
 #[test]
 fn projects_update_roots_expels_auto_grouped_members() {
     let _lock = env_lock();
-    let home = HomeGuard::new("projects", "update-expel", Isolation::ProductHome);
-    let kept_root = home.path().join("kept-root");
-    let dropped_root = home.path().join("dropped-root");
-    std::fs::create_dir_all(&kept_root).expect("kept project root");
-    std::fs::create_dir_all(&dropped_root).expect("dropped project root");
+    let _home = HomeGuard::new("projects", "update-expel", Isolation::ProductHome);
+    let kept_root = make_root_dir("update-expel-kept");
+    let dropped_root = make_root_dir("update-expel-dropped");
 
     let created = create_project("cli-update-expel", &[&kept_root, &dropped_root]);
     let project_id = created["id"].as_str().unwrap().to_owned();

@@ -98,6 +98,16 @@ function record(name, pass, detail = '') {
   assert.ok(pass, name);
 }
 
+// Bound an in-page send promise (round-19 review minor 11): a wedged send
+// leg (an evaluate that never settles) otherwise stalls the journey
+// silently until the transport's 180s rpc timeout — every other wait in
+// this file fails loudly at a 10s budget, so mirror that here.
+const withSendBudget = (promise, label) => Promise.race([
+  promise,
+  new Promise((_, reject) => setTimeout(() => reject(new Error(
+    `${label}: the send leg never settled within 10s (fail loudly instead of stalling the journey)`)), 10_000)),
+]);
+
 function waitForOutput(child, pattern, timeoutMs = 8_000) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`relay startup timeout: ${pattern}`)), timeoutMs);
@@ -123,6 +133,42 @@ function openSocket() {
   });
 }
 
+// The relay journey stubs a configured local model so the journeys must not
+// depend on onboarding-specific navigation. The stub shapes anticipate the
+// closed tree whose later sync parts ship neither a served model list nor an
+// effective-config payload yet; this open tree already implements both
+// commands (app/commands/settings.rs), so re-derive the stubs from the live
+// commands once the sync completes. Forward-port note:
+// `default_model_ref` below is likewise forward-port-only. The fields the
+// exercised UI reads (models/active_model_id/requires_user_api_key/
+// credential_state/env_overrides plus the local preset/loopback
+// gate-avoidance semantics) match the live contract — for a keyless local
+// vLLM route the live command derives requires_user_api_key=false with
+// credential_state "missing", which suppresses the API-key gate twice over
+// (flag off + local-model exemption); if a future UI branch reads other
+// fields of these responses, complete the stubs from the real commands
+// first.
+const LOCAL_MODEL = {
+  id: 'webui-smoke-local',
+  name: 'WebUI smoke local',
+  preset: 'local_vllm',
+  model: 'webui-smoke-local',
+  base_url: 'http://127.0.0.1:8000/v1',
+  // Always-serialized SavedModel tail + ModelListItem wrappers (round-7
+  // review m): the list_models row on the live wire always carries these,
+  // so the stub row carries them at their live values instead of leaning
+  // on undefined-reads-falsey. image_capability_override is the enum
+  // default (Pinvou, snake_case); credential_state 'missing' is
+  // CredentialState::Missing; readonly/system are constant false in the
+  // From<SavedModel> impl; kind: Option is skipped when None and omitted
+  // here on that same rule.
+  image_capability_override: 'pinvou',
+  credential_state: 'missing',
+  has_secret: false,
+  readonly: false,
+  system: false,
+};
+
 function minimalRpcResult(command, args = {}) {
   switch (command) {
     case 'get_settings':
@@ -130,7 +176,28 @@ function minimalRpcResult(command, args = {}) {
     case 'get_app_version':
       return 'webui-smoke-v2';
     case 'list_models':
-      return { models: [], active_model_id: null };
+      return {
+        models: [LOCAL_MODEL], active_model_id: LOCAL_MODEL.id,
+        default_model_ref: { source: 'LOCAL_CONFIG', saved_model_id: LOCAL_MODEL.id },
+      };
+    case 'get_effective_model_config':
+      // Shaped to the live wire format (EffectiveModelConfig): no id/name
+      // extras the live command never serializes (r3 review minor). The
+      // stub carries exactly the fields the exercised readers consume —
+      // providerLabelFrom (falls through to preset/model as it does
+      // against the live response), shouldShowApiKeyGate
+      // (requires_user_api_key + credential_state), and the SettingsView
+      // env_overrides reader (round-4 review comment fix: providerLabelFrom
+      // is not the only reader); the journeys also read the saved-model
+      // name/id off LOCAL_MODEL for list rendering. The live command
+      // additionally serializes
+      // api_key/has_secret/provider/provider_kind/vendor/endpoint_mode
+      // (no skip_serializing_if); omitting them is behavior-identical for
+      // every exercised read. "missing" is the truthful keyless-local
+      // state (r2 review minors).
+      return { model: LOCAL_MODEL.model, preset: LOCAL_MODEL.preset,
+               base_url: LOCAL_MODEL.base_url, requires_user_api_key: false,
+               credential_state: 'missing', env_overrides: [] };
     case 'get_backend_status':
       return { vllm_online: false, max_model_len: 32768 };
     case 'get_disabled_connectors':
@@ -138,6 +205,11 @@ function minimalRpcResult(command, args = {}) {
     case 'web_access_list_sessions':
     case 'web_access_list_archived_sessions':
       return [];
+    // Tri-mode round-12: the first turn materializes its session
+    // (`web_access_create_session`) before the gated `web_access_chat`
+    // send — the retired atomic `web_access_create_session_and_chat`
+    // fast path remains only for the unreachable legacy submission face.
+    case 'web_access_create_session':
     case 'web_access_create_session_and_chat':
       return {
         id: `session-smoke-${Date.now()}`,
@@ -177,16 +249,39 @@ function minimalRpcResult(command, args = {}) {
       }
       return { path: 'C:\\Users\\smoke', parent: 'C:\\Users', roots, entries: [] };
     }
-    case 'get_effective_model_config':
     case 'find_resumable_run':
     case 'get_active_persona':
     case 'get_session_model_id':
     case 'session_mounted_collection':
       return null;
     default:
-      if (/^(list_|kb_collection_list$|kb_documents$)/.test(command)) return [];
-      if (/^(get_|read_)/.test(command)) return null;
-      return { ok: true };
+      if (/^(list_|web_access_list_|kb_collection_list$|kb_documents$)/.test(command)) return [];
+      if (/^(get_|read_|web_access_get_|web_access_read_)/.test(command)) return null;
+      // Round-13 review: unknown WRITE commands must not silently succeed —
+      // a masked `{ok:true}` default is the same masking class the round-12
+      // rework fixed for `web_access_create_session` (a whitelisted but
+      // unmodeled command sailed through green). Enumerate the two
+      // fire-and-forget writers the journeys exercise (the send result is
+      // binary-accepted and unused — doSendForAdmitted ignores it; the
+      // discard is await-free cleanup); anything else is a sim gap and must
+      // fail loudly, not answer ok.
+      if (command === 'web_access_chat') return { ok: true };
+      if (command === 'web_access_discard_attachment') return { ok: true };
+      // Fire-and-forget authority-sync telemetry (post-admission, result
+      // unused); surfaced by this fail-loud arm on its first run.
+      if (command === 'record_authority_sync_diagnostics') return { ok: true };
+      // Read-side status probes that predate the get_/read_ naming (each
+      // surfaced by this arm on first run): skills availability per channel
+      // and the tool inventory.
+      if (/_skills_state$/.test(command)) return { ready: false };
+      // Knowledge-collection reads (the singular `session_mounted_collection`
+      // case above returns null; the boot snapshot plural rides the same
+      // read semantics).
+      if (/^session_mounted_collections?/.test(command)) return null;
+      if (command === 'tool_search') return [];
+      throw new Error(
+        `webui smoke sim: unmodeled RPC command "${command}" — add an explicit case or a justified fire-and-forget entry`,
+      );
   }
 }
 
@@ -203,7 +298,23 @@ class SimulatedDesktop {
 
   deferNextRpc(command) {
     let resolveSeen;
-    const seen = new Promise(resolve => { resolveSeen = resolve; });
+    let failSeen;
+    const seen = new Promise((resolve, reject) => {
+      resolveSeen = value => { clearTimeout(timer); resolve(value); };
+      failSeen = reject;
+    });
+    // Bound the wait: every other wait in this file carries an explicit
+    // timeout, and an unbounded `seen` is the exact round-12 hang class — a
+    // regression that aborts the send closure before the command reaches the
+    // desktop left the runner pending forever, so CI reported a bare
+    // 25-minute job timeout instead of the failing journey. Fail loudly at
+    // the same 10s budget SimulatedDesktop.waitFor uses; a resolve settles
+    // first and clears the timer, and the pre-attached catch keeps an
+    // unused deferred from surfacing an unhandled rejection.
+    const timeoutMs = 10_000;
+    let timer = setTimeout(() => failSeen(new Error(
+      `${command}: the desktop never saw the deferred rpc within ${timeoutMs}ms — the send leg likely aborted before dispatch (fail loudly instead of hanging the runner)`)), timeoutMs);
+    seen.catch(() => {});
     const deferred = { command, request: null, resolveSeen };
     this.deferredRpc.set(command, deferred);
     return {
@@ -573,7 +684,14 @@ async function main() {
     await waitFor(() => rowNames().includes('D:'));
     const rootsAfterUp = rowNames();
     document.querySelector('.pinvou-host-picker-actions .pinvou-host-picker-button').click();
-    await pickerPromise;
+    // Bound the hand-back like every wait here: a picker whose selection
+    // event never resolves must fail this journey, not hang the evaluate
+    // (and with it the whole runner — the round-12 hang class).
+    await Promise.race([
+      pickerPromise,
+      new Promise((_, reject) => setTimeout(
+        () => reject(new Error('host file picker never resolved after selection')), 10_000)),
+    ]);
     return { homeLabel, rootNames, driveNames, rootsAfterUp };
   });
   record('远程文件选择器动态列出盘符，盘根目录上一级返回此电脑',
@@ -1032,27 +1150,33 @@ async function main() {
       && explicitRpc?.id
       && explicitRpc.client_request_id === explicitRpc.id);
 
-  const firstTurnCommand = 'web_access_create_session_and_chat';
+  // Tri-mode round-12: the first-turn wire contract is materialize-then-gate
+  // — `web_access_create_session` materializes the draft (applying the lane
+  // default), then `web_access_chat` carries the gated first turn through
+  // doSendFor. The retired atomic create-and-chat fast path (its
+  // `first_turn_` request-id vocabulary and its failed-bubble retry button)
+  // is gone from the production send path; these scenarios follow the live
+  // sequence, and a rejected send now removes the optimistic bubble and
+  // posts a turn-error notice (retrying means sending again with a fresh
+  // request id).
+  const createSessionCommand = 'web_access_create_session';
+  const chatSendCommand = 'web_access_chat';
   const optimisticText = '首条消息立即显示测试';
   const firstTurnPayload = `${optimisticText}\n\n---\nPinvou 场景路由测试`;
-  const deferredFirstTurn = desktop.deferNextRpc(firstTurnCommand);
-  await mobilePage.evaluate(
+  const deferredMaterialize = desktop.deferNextRpc(createSessionCommand);
+  const deferredFirstTurn = desktop.deferNextRpc(chatSendCommand);
+  // The live sendMessage awaits materialization inline (no optimistic
+  // early return like the retired fast path), so the send promise must not
+  // be awaited before the deferred desktop responses land.
+  const firstTurnSend = mobilePage.evaluate(
     ({ text, payload }) => window.TauriBridge.chat.sendMessage(text, { pinvouPayloadText: payload }),
     { text: optimisticText, payload: firstTurnPayload },
   );
-  const firstTurnRequest = await deferredFirstTurn.seen;
-  await mobilePage.waitForFunction(text => (
-    document.body.innerText.includes(text)
-      && !!document.querySelector('[data-testid="message-delivery-sending"]')
-      && !document.querySelector('[data-testid="chat-greeting"]')
-  ), { timeout: 5_000 }, optimisticText);
-  record('WebUI 新对话首条消息不等待桌面 RPC 即刻显示',
-    firstTurnRequest.command === firstTurnCommand
-      && /^first_turn_/.test(firstTurnRequest.client_request_id || '')
-      && firstTurnRequest.args?.message === firstTurnPayload);
-
+  const materializeRequest = await deferredMaterialize.seen;
+  record('WebUI 新对话首条消息先物化会话',
+    materializeRequest.command === createSessionCommand);
   const optimisticSessionId = 'session-optimistic-smoke';
-  deferredFirstTurn.respond({
+  deferredMaterialize.respond({
     id: optimisticSessionId,
     title: '新对话',
     created_at: new Date().toISOString(),
@@ -1060,11 +1184,20 @@ async function main() {
     message_count: 0,
     transcript_revision: 'empty-optimistic-revision',
   });
-  await mobilePage.waitForFunction(sessionId => (
-    window.TauriBridge.state.get('sessions').activeSessionId === sessionId
-      && !!document.querySelector('[data-testid="message-delivery-accepted"]')
-  ), { timeout: 5_000 }, optimisticSessionId);
-
+  // The optimistic bubble renders once the session exists (the
+  // materialization leg itself has no UI trace, and the live send path
+  // adds no delivery badge) but before the desktop answers the gated
+  // chat admission.
+  await mobilePage.waitForFunction(text => (
+    document.body.innerText.includes(text)
+      && !document.querySelector('[data-testid="chat-greeting"]')
+  ), { timeout: 5_000 }, optimisticText);
+  const firstTurnRequest = await deferredFirstTurn.seen;
+  record('WebUI 物化后受门发送携带原 payload 与新会话 id',
+    firstTurnRequest.command === chatSendCommand
+      && firstTurnRequest.args?.message === firstTurnPayload
+      && firstTurnRequest.args?.sessionId === optimisticSessionId);
+  deferredFirstTurn.respond({});
   desktop.send({
     type: 'event',
     lease_id: desktop.leaseId,
@@ -1078,6 +1211,14 @@ async function main() {
       base_transcript_revision: 'empty-optimistic-revision',
     },
   });
+  await withSendBudget(firstTurnSend, 'first turn send');
+  // The authoritative event lands the user item without a delivery badge on
+  // the live send path — acceptance is observable as the bubble in the
+  // now-active session.
+  await mobilePage.waitForFunction((sessionId, text) => (
+    window.TauriBridge.state.get('sessions').activeSessionId === sessionId
+      && document.body.innerText.includes(text)
+  ), { timeout: 5_000 }, optimisticSessionId, optimisticText);
   await mobilePage.waitForFunction(id => {
     const cursor = JSON.parse(sessionStorage.getItem(`pinvou.web.cursor.${id}`) || '{}');
     return cursor.after_seq === 1;
@@ -1090,13 +1231,26 @@ async function main() {
   await mobilePage.evaluate(() => window.TauriBridge.sessions.createNewSession());
   await mobilePage.waitForSelector('[data-testid="chat-greeting"]', { timeout: 5_000 });
   const failedText = '首条消息失败重试测试';
-  const deferredFailure = desktop.deferNextRpc(firstTurnCommand);
-  await mobilePage.evaluate(text => window.TauriBridge.chat.sendMessage(text), failedText);
+  const deferredMaterialize2 = desktop.deferNextRpc(createSessionCommand);
+  const deferredFailure = desktop.deferNextRpc(chatSendCommand);
+  const failedSend = mobilePage.evaluate(text => window.TauriBridge.chat.sendMessage(text), failedText);
+  const materializeRequest2 = await deferredMaterialize2.seen;
+  const failedSessionId = 'session-failed-smoke';
+  deferredMaterialize2.respond({
+    id: failedSessionId,
+    title: '新对话',
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    message_count: 0,
+    transcript_revision: 'empty-failed-revision',
+  });
+
   const failedRequest = await deferredFailure.seen;
 
-  // The previous Session may still stream while the next draft is waiting for
-  // its atomic create-and-chat response. Its background event must not replace
-  // the visible draft working set with a fresh empty buffer.
+  // The previous Session may still stream while the second draft waits for
+  // its gated chat admission. Its background event must not replace the
+  // visible draft working set with a fresh empty buffer. (The chat RPC
+  // arriving proves the optimistic item already rendered.)
   desktop.send({
     type: 'event',
     lease_id: desktop.leaseId,
@@ -1117,40 +1271,52 @@ async function main() {
       userTexts: chat.chatItems
         .filter(item => item && item.type === 'user')
         .map(item => item.text),
-      sending: !!document.querySelector('[data-testid="message-delivery-sending"]'),
       greeting: !!document.querySelector('[data-testid="chat-greeting"]'),
       expectedText: text,
     };
   }, failedText);
   record('旧会话迟到事件不会清空第二个新对话的乐观消息',
-    preservedSecondDraft.activeSessionId === null
+    preservedSecondDraft.activeSessionId === failedSessionId
       && preservedSecondDraft.userTexts.includes(failedText)
-      && preservedSecondDraft.sending
       && !preservedSecondDraft.greeting,
     JSON.stringify(preservedSecondDraft));
 
+  // Rejection under the materialize-then-gate contract: the optimistic
+  // bubble is removed and a turn-error notice is posted.
   deferredFailure.reject('simulated first-turn rejection', 'command_failed');
-  await mobilePage.waitForSelector('[data-testid="message-delivery-failed"] button', { timeout: 5_000 });
+  await withSendBudget(failedSend.catch(() => {}), 'failed send');
+  await mobilePage.waitForFunction(text => (
+    document.body.innerText.includes('simulated first-turn rejection')
+      && !document.body.innerText.includes(text)
+  ), { timeout: 5_000 }, failedText);
+  record('WebUI 受拒发送移除乐观气泡并落错误通告',
+    failedRequest.args?.sessionId === failedSessionId);
 
-  const deferredRetry = desktop.deferNextRpc(firstTurnCommand);
-  await mobilePage.click('[data-testid="message-delivery-failed"] button');
+  const deferredRetry = desktop.deferNextRpc(chatSendCommand);
+  const retrySend = mobilePage.evaluate(text => window.TauriBridge.chat.sendMessage(text), failedText);
   const retryRequest = await deferredRetry.seen;
-  const retrySessionId = 'session-retry-smoke';
-  deferredRetry.respond({
-    id: retrySessionId,
-    title: '新对话',
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-    message_count: 0,
-    transcript_revision: 'empty-retry-revision',
+  deferredRetry.respond({});
+  desktop.send({
+    type: 'event',
+    lease_id: desktop.leaseId,
+    event: 'chat:user_message',
+    stream_epoch: streamEpoch,
+    seq: 3,
+    payload: {
+      session_id: failedSessionId,
+      content: failedText,
+      operation: 'append',
+      base_transcript_revision: 'empty-failed-revision',
+    },
   });
-  await mobilePage.waitForFunction(sessionId => (
+  await withSendBudget(retrySend.catch(() => {}), 'retry send');
+  await mobilePage.waitForFunction((sessionId, text) => (
     window.TauriBridge.state.get('sessions').activeSessionId === sessionId
-      && !!document.querySelector('[data-testid="message-delivery-accepted"]')
-  ), { timeout: 5_000 }, retrySessionId);
-  record('确定性失败保留消息并允许使用新幂等 ID 重试',
-    failedRequest.client_request_id !== retryRequest.client_request_id
-      && /^first_turn_/.test(retryRequest.client_request_id || ''));
+      && document.body.innerText.includes(text)
+  ), { timeout: 5_000 }, failedSessionId, failedText);
+  record('重试发送携带全新幂等请求 ID 且落入同一会话',
+    retryRequest.client_request_id !== failedRequest.client_request_id
+      && retryRequest.args?.sessionId === failedSessionId);
 
   await mobilePage.evaluate(() => window.TauriBridge.sessions.createNewSession());
   await mobilePage.evaluate(async () => {
@@ -1186,12 +1352,11 @@ async function main() {
     window.TauriBridge.state.get('chat').attachments
       .find(attachment => attachment.status === 'ready').result.handle
   ));
-  const deferredBackgroundSuccess = desktop.deferNextRpc(firstTurnCommand);
-  await mobilePage.evaluate(text => window.TauriBridge.chat.sendMessage(text), '切页附件消费测试');
-  const backgroundRequest = await deferredBackgroundSuccess.seen;
-  await mobilePage.evaluate(() => window.TauriBridge.sessions.createNewSession());
-  await mobilePage.waitForSelector('[data-testid="chat-greeting"]', { timeout: 5_000 });
-  deferredBackgroundSuccess.respond({
+  const deferredBackgroundMaterialize = desktop.deferNextRpc(createSessionCommand);
+  const deferredBackgroundSuccess = desktop.deferNextRpc(chatSendCommand);
+  const backgroundSend = mobilePage.evaluate(text => window.TauriBridge.chat.sendMessage(text), '切页附件消费测试');
+  const backgroundMaterializeRequest = await deferredBackgroundMaterialize.seen;
+  deferredBackgroundMaterialize.respond({
     id: 'session-background-attachment-smoke',
     title: '新对话',
     created_at: new Date().toISOString(),
@@ -1199,6 +1364,11 @@ async function main() {
     message_count: 0,
     transcript_revision: 'empty-background-attachment-revision',
   });
+  const backgroundRequest = await deferredBackgroundSuccess.seen;
+  await mobilePage.evaluate(() => window.TauriBridge.sessions.createNewSession());
+  await mobilePage.waitForSelector('[data-testid="chat-greeting"]', { timeout: 5_000 });
+  deferredBackgroundSuccess.respond({});
+  await withSendBudget(backgroundSend.catch(() => {}), 'background send');
   await mobilePage.waitForFunction(() => (
     window.TauriBridge.state.get('chat').attachments.length === 0
   ), { timeout: 5_000 });
@@ -1208,7 +1378,8 @@ async function main() {
     greeting: !!document.querySelector('[data-testid="chat-greeting"]'),
   }));
   record('首轮发送期间切页不会把已消费附件遗留给新草稿',
-    backgroundRequest.args?.attachmentHandles?.includes(consumedHandle)
+    backgroundMaterializeRequest.command === createSessionCommand
+      && backgroundRequest.args?.attachmentHandles?.includes(consumedHandle)
       && backgroundSuccessState.activeSessionId === null
       && backgroundSuccessState.attachments === 0
       && backgroundSuccessState.greeting,
@@ -1226,25 +1397,27 @@ async function main() {
     lease_id: desktop.leaseId,
     event: 'chat:delta',
     stream_epoch: streamEpoch,
-    seq: 3,
+    seq: 4,
     payload: { session_id: 'webui-smoke', text: 'stream-event-smoke' },
   });
-  await mobilePage.waitForFunction(() => window.__webuiSmokeEvents?.length === 1);
+  // Round-33 review MINOR 9: every wait in this file fails loudly at an
+  // explicit budget — this one silently fell back to puppeteer's 30s default.
+  await mobilePage.waitForFunction(() => window.__webuiSmokeEvents?.length === 1, { timeout: 10000 });
   const cursor = await mobilePage.evaluate(id => (
     JSON.parse(sessionStorage.getItem(`pinvou.web.cursor.${id}`) || '{}')
   ), endpointId);
-  assert.deepEqual(cursor, { stream_epoch: streamEpoch, after_seq: 3 });
+  assert.deepEqual(cursor, { stream_epoch: streamEpoch, after_seq: 4 });
 
   const reconnectStart = desktop.messages.length;
   await mobilePage.reload({ waitUntil: 'networkidle0' });
   const resumed = await desktop.waitFor(message => (
     message.type === 'web_client_connected'
       && message.stream_epoch === streamEpoch
-      && message.after_seq === 3
+      && message.after_seq === 4
   ), reconnectStart, 15_000);
   await waitForSharedUi(mobilePage, 390, 844);
   record('事件序号写入游标并在页面重连时续传',
-    resumed.stream_epoch === streamEpoch && resumed.after_seq === 3);
+    resumed.stream_epoch === streamEpoch && resumed.after_seq === 4);
 
   const credentialLeak = relayHttpRequestTargets.find(target => (
     target.includes('#')

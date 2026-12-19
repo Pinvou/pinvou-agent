@@ -24,6 +24,9 @@ cpSync(
   path.join(dir, 'shared', 'i18n'),
   { recursive: true },
 );
+for (const file of ['memory-refusal.js', 'memory-refusal.mjs']) {
+  copyFileSync(path.join(here, '..', 'src', 'shared', file), path.join(dir, 'shared', file));
+}
 // zh moved behind i18n.js's lazy loader (startup budget): seed the staged
 // copy synchronously so the imported module reads a filled dict.zh.
 {

@@ -36,6 +36,7 @@ export const staticRuntimeScripts = new Set([
   'shared/format-utils.js',
   'shared/legacy-polyfills.js',
   'shared/markdown-bridge-fallback.js',
+  'shared/memory-refusal.js',
   'shared/model-service-errors.js',
   'shared/theme-boot.js',
 ]);
