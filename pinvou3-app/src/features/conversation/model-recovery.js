@@ -140,6 +140,46 @@ export function analyzeRecoveryTimeline(events = []) {
     addAttempt(entry);
   }
 
+  // Receipt identity transition (no-op ↔ op) must keep ONE analyzer entry per
+  // lineage. A receipt that gains an operation_id mid-wait (heartbeat persisted
+  // without the id, terminal persisted with it) would otherwise split the
+  // lineage into a turn-keyed and an op-keyed entry: matchEntry's ambiguity
+  // fallback then fails to identify closure on cold remount and a stale
+  // "waiting, retrying" card resurrects for a dead turn (mixed-form heartbeats
+  // restore duplicate waiting cards the same way). Adopt-at-ingest: a byKey
+  // miss whose attempt signature + agent matches an existing entry of the
+  // opposite operation-id form merges into that entry instead of creating a
+  // second one.
+  function adoptReceiptEntry(receipt, turnId, key) {
+    const signature = recoveryAttemptSignature(receipt);
+    if (!signature) return false;
+    const agentId = recoveryAgentId(receipt);
+    const operationId = recoveryOperationId(receipt);
+    const candidate = [...(byAttempt.get(signature) || [])].find(entryCandidate => (
+      recoveryAttemptSignature(entryCandidate.receipt) === signature
+      && recoveryAgentId(entryCandidate.receipt) === agentId
+      && Boolean(recoveryOperationId(entryCandidate.receipt)) !== Boolean(operationId)
+      && (!turnId || !entryCandidate.turnId || String(entryCandidate.turnId) === String(turnId))
+    ));
+    if (!candidate) return false;
+    if (!operationId) {
+      // Mirror shape: the newer event lost the operation id. Update the
+      // op-keyed entry in place — newer event state wins, operation id (and
+      // therefore the byKey mapping) is preserved.
+      updateRecoveryEntry(candidate, { ...receipt, operation_id: recoveryOperationId(candidate.receipt) }, turnId);
+      return true;
+    }
+    // Op transition: re-key the adopted entry from its turn key to the op key.
+    // updateRecoveryEntry recomputes closed/activeForeground membership (and
+    // keeps the entry's creation/turnId when the event carries none) but not
+    // byKey, so the old key is dropped here first.
+    const oldKey = recoveryReceiptKey(candidate.receipt, candidate.turnId);
+    if (oldKey && byKey.get(oldKey) === candidate) byKey.delete(oldKey);
+    byKey.set(key, candidate);
+    updateRecoveryEntry(candidate, receipt, turnId);
+    return true;
+  }
+
   function applyRecoveryReceipt(receipt, turnId) {
     const key = recoveryReceiptKey(receipt, turnId);
     const entry = key ? byKey.get(key) : null;
@@ -147,6 +187,7 @@ export function analyzeRecoveryTimeline(events = []) {
       updateRecoveryEntry(entry, receipt, turnId);
       return;
     }
+    if (adoptReceiptEntry(receipt, turnId, key)) return;
     const created = { receipt, turnId, closed: receipt.state !== 'waiting' };
     entries.push(created);
     if (key) byKey.set(key, created);
