@@ -39,12 +39,13 @@ vm.runInContext(
   `this.alwaysThinkingSpecForModel = alwaysThinkingSpecForModel;\n` +
   `this.localReasoningTiers = localReasoningTiers;\n` +
   `this.reasoningEffortDisplayForTiers = reasoningEffortDisplayForTiers;\n` +
-  `this.catalogImageCapableForModel = catalogImageCapableForModel;\n`,
+  `this.catalogImageCapableForModel = catalogImageCapableForModel;\n` +
+  `this.isExactKimiCodeBaseUrl = isExactKimiCodeBaseUrl;\n`,
   ctx,
   { filename: srcPath },
 );
 
-const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers } = ctx;
+const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers, isExactKimiCodeBaseUrl } = ctx;
 
 // i18n 测试替身:复刻实际字典里会用到的字段
 const t = {
@@ -1060,6 +1061,12 @@ test('reasoningEffortTiersForModel：Kimi/Moonshot 路由 fixtures 与底座/ Ru
     assert.deepStrictEqual(k3Direct(base), genericMoonshot, `negative direct fixture must fail closed: ${base}`);
   }
   for (const base of [
+    // 裸 authority（无 /coding/v1 路径）必须 fail-closed：底座 foundation 不把
+    // 裸 https://api.kimi.com|ai 视为 Kimi-Code 路由（直连平台 moonshot 的裸
+    // host 是有意豁免，Kimi Code 会员路由没有对应豁免）。此前无测试钉住该语义，
+    // 误把 isBareHttpsAuthority 豁免加进 isExactKimiCodeBaseUrl 能全绿通过。
+    'https://api.kimi.com',
+    'https://api.kimi.ai',
     'https://api.kimi.ai/CODING/v1',
     'https://api.kimi.ai/coding/V1',
     'https://api.kimi.ai/coding',
@@ -1081,6 +1088,11 @@ test('reasoningEffortTiersForModel：Kimi/Moonshot 路由 fixtures 与底座/ Ru
   assert.deepStrictEqual(k3Membership('https://api.\u212Aimi.ai/coding/v1'), genericMoonshot, 'Kelvin sign must not fold to ASCII k');
   assert.deepStrictEqual(k3Direct('\uFEFFhttps://api.moonshot.ai/v1'), genericMoonshot, 'BOM is not Rust whitespace and must not be trimmed');
   assert.deepStrictEqual(k3Membership('\uFEFFhttps://api.kimi.ai/coding/v1'), genericMoonshot, 'BOM-prefixed membership route must not match');
+  // 裸 authority 语义的直接钉死（谓词级）：isExactKimiCodeBaseUrl 只认带
+  // /coding/v1 路径的官方端点，裸 https://api.kimi.com|ai 必须 fail closed
+  // （M6 变异：误加 isBareHttpsAuthority('api.kimi.ai') 豁免时这两条会红）。
+  assert.strictEqual(isExactKimiCodeBaseUrl('https://api.kimi.ai'), false, 'bare api.kimi.ai authority must fail closed (no /coding/v1 path)');
+  assert.strictEqual(isExactKimiCodeBaseUrl('https://api.kimi.com'), false, 'bare api.kimi.com authority must fail closed (no /coding/v1 path)');
 });
 
 test('reasoningEffortTiersForModel：精确路由语义对齐底座 is_exact_https_route', () => {
