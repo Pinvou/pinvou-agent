@@ -6840,7 +6840,11 @@
   // 一份逐字副本；集中到静态面后 turn/ts 形状不会漂移（ts 是 parse_timeline_line
   // 读回持久化事件所必需）。
   function recordModelRecoveryTimeline(state, openStart, receipt) {
-    if (!receipt || receipt.agent_id) return null;
+    // Agent presence must match the analyzer's recoveryAgentId semantics
+    // (model-recovery.js): agent_id 0 is a real id, only null/undefined/''
+    // mean a foreground receipt. A truthy check would route an agent_id 0
+    // child receipt onto the foreground turn timeline.
+    if (!receipt || (receipt.agent_id != null && receipt.agent_id !== '')) return null;
     const turnId = state.activeTurnTimelineId || (openStart && openStart.turn_id);
     if (!turnId) return null;
     const timestamp = Date.now();
