@@ -109,6 +109,33 @@ class RustDiskTests(unittest.TestCase):
                         DISK.prepare_disk(self.workspace)
                 self.assertTrue(self.sdk.exists())
 
+    def test_self_hosted_check_only_preserves_sdks_and_build_outputs(self):
+        with patch.dict(os.environ, {"RUNNER_ENVIRONMENT": "self-hosted"}), patch.object(DISK, "resolve_sdk_paths") as scan, patch.object(DISK.shutil, "rmtree") as remove:
+            DISK.prepare_disk(self.workspace, check_only=True)
+            scan.assert_not_called()
+            remove.assert_not_called()
+        self.assertTrue(self.sdk.exists())
+        self.assertEqual(self.keep.read_bytes(), b"keep")
+
+    def test_self_hosted_check_only_still_rejects_insufficient_capacity(self):
+        with patch.dict(os.environ, {"RUNNER_ENVIRONMENT": "self-hosted"}), patch.object(DISK.shutil, "rmtree") as remove:
+            with self.assertRaisesRegex(RuntimeError, "at least 24 GiB"):
+                DISK.prepare_disk(self.workspace, check_only=True, min_free_gib=24)
+            remove.assert_not_called()
+        self.assertTrue(self.sdk.exists())
+
+    def test_check_only_refuses_aggressive_cleanup(self):
+        with patch.dict(os.environ, {"RUNNER_ENVIRONMENT": "self-hosted"}):
+            with self.assertRaisesRegex(RuntimeError, "cannot be combined"):
+                DISK.prepare_disk(self.workspace, check_only=True, aggressive=True)
+        self.assertTrue(self.sdk.exists())
+
+    def test_check_only_cli_enforces_capacity_without_deletion(self):
+        with patch.dict(os.environ, {"RUNNER_ENVIRONMENT": "self-hosted", "GITHUB_WORKSPACE": str(self.workspace)}):
+            self.assertEqual(DISK.main(["--check-only"]), 0)
+            self.assertEqual(DISK.main(["--check-only", "--min-free-gib", "24"]), 1)
+        self.assertTrue(self.sdk.exists())
+
     def test_rejects_workspace_overlap_before_any_deletion(self):
         for unsafe in (self.workspace, self.workspace / "target", self.root):
             with self.subTest(unsafe=unsafe), patch.object(DISK, "BASE_SDK_PATHS", (self.sdk, unsafe)):

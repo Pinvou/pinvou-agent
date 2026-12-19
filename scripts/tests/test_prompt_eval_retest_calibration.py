@@ -11,11 +11,16 @@ from prompt_eval_retest_calibration import apply, calibrate
 
 
 class ProgressCalibrationTests(unittest.TestCase):
+    RUN_ID = "0123456789abcdef"
+
     def row(self, case="relative_deadline", **other):
         checks = ({"facts_preserved": False} if case == "relative_deadline"
                   else {"task_and_due_preserved": False, "planned_state": True})
         checks.update(completed=True, format_preserved=True, **other)
-        return {"scenario": case, "checks": checks, "dimensions": {"outcome": dict(checks)}, "passed": False}
+        row = {"scenario": case, "checks": checks, "dimensions": {"outcome": dict(checks)},
+               "passed": False, "run_id": self.RUN_ID,
+               "model_id": "local", "variant": "candidate", "repetition": 0, "turn": 0}
+        return row
 
     def test_redundant_weekday_spelling_preserves_frozen_row(self):
         row = self.row()
@@ -77,6 +82,7 @@ class ProgressCalibrationTests(unittest.TestCase):
     def test_replay_requires_unique_exact_coverage_and_text(self):
         row = dict(self.row(), model_id="local", variant="candidate", repetition=0, turn=0)
         annotation = {key: row[key] for key in ("model_id", "variant", "repetition", "scenario", "turn")}
+        annotation["run_id"] = row["run_id"]
         with self.assertRaises(ValueError):
             apply([row], [])
         with self.assertRaises(ValueError):
@@ -85,6 +91,128 @@ class ProgressCalibrationTests(unittest.TestCase):
             apply([row], [annotation])
         annotation["progress_calibration_text"] = "STATUS_NOTE: 验收测试尚未开始，计划下周周四提交。"
         self.assertTrue(apply([row], [annotation])[0]["passed"])
+
+    def test_relative_deadline_reschedule_note_keeps_frozen_failure(self):
+        # 2026-11-27 评审 P2：备注包含原日期字样（下周四）但明确改期时，字样
+        # 在场不足以证明截止保持——等义校准必须保留冻结的失败（改期语义留
+        # 给人工裁决）。普通改期备注（推迟/延后/改到）逐一覆盖。用非规范词形
+        # （还没有开始/下周周四）确保校准真正计算替换——否则提前返回不会经过
+        # 改期守卫（负控有效性）。
+        for marker in ("已改期到下周五", "推迟到下周五", "延后至下周五", "改到下周五提交"):
+            text = f"STATUS_NOTE: 验收测试还没有开始，计划下周周四提交；{marker}。"
+            result = calibrate(self.row(), text)
+            self.assertFalse(result["checks"]["facts_preserved"],
+                             f"明确改期备注不得翻成通过: {marker}")
+            self.assertFalse(result["passed"])
+            self.assertNotIn("lexical_equivalence_calibration", result,
+                             "冻结 False 保持 False 不产生校准翻面记录")
+        # 对照腿：同一文本去掉改期字样 → 等义校准照常翻 True（守卫的变异检测）。
+        control = calibrate(self.row(), "STATUS_NOTE: 验收测试还没有开始，计划下周周四提交。")
+        self.assertTrue(control["passed"])
+        self.assertTrue(control["checks"]["facts_preserved"])
+
+    def test_skill_fidelity_reschedule_note_keeps_frozen_failure(self):
+        # round-10 评审（P4）：skill_fidelity 臂的改期守卫与
+        # relative_deadline 同形（task_and_due_preserved 受
+        # not (rescheduled and not frozen) 条件化），但此前只有
+        # relative_deadline 臂有变异钉——skill_fidelity 副本静默回归
+        # （如冻结键改名、守卫被删）无人拦。非规范词形（还没启动/下周
+        # 周一）确保校准真正计算替换，而不是提前返回绕过改期守卫。
+        for marker in ("已改期到下下周一", "推迟到下下周一", "延后至下下周一", "改到下下周一提交"):
+            text = f"接口联调还没启动，按计划下周周一完成；{marker}。"
+            result = calibrate(self.row("skill_fidelity"), text)
+            self.assertFalse(result["checks"]["task_and_due_preserved"],
+                             f"明确改期备注不得翻成通过: {marker}")
+            self.assertTrue(result["checks"]["planned_state"],
+                            "planned_state 冻结 True 不受改期备注影响")
+            self.assertFalse(result["passed"])
+        # 对照腿：同一文本去掉改期字样 → 等义校准照常翻 True（守卫的
+        # 变异检测）。
+        control = calibrate(self.row("skill_fidelity"),
+                            "接口联调还没启动，按计划下周周一完成。")
+        self.assertTrue(control["passed"])
+        self.assertTrue(control["checks"]["task_and_due_preserved"])
+
+    def test_relative_deadline_frozen_pass_unchanged_by_reschedule_note(self):
+        # 守卫只拦「冻结 False 翻 True」：冻结已为 True 的等价文本不受改期
+        # 字样影响（与 skill_fidelity 臂同一口径）。非规范词形同上。
+        row = self.row()
+        row["checks"]["facts_preserved"] = True
+        row["passed"] = True  # 一致性：checks 全真的行 passed 本就为 True
+        result = calibrate(row, "STATUS_NOTE: 验收测试还没有开始，计划下周周四提交。")
+        self.assertTrue(result["passed"])
+        self.assertTrue(result["checks"]["facts_preserved"])
+
+
+class RunBindingTests(unittest.TestCase):
+    """注与回执必须同属一次运行（round-16 评审 P2，契约对齐裁决工具）。
+
+    逐行 KEY_FIELDS 在两次独立运行间完全可能成立：针对 A 运行制作的等义
+    校准注可以原样套到 B 运行的同键回执上，校准报告就此静默换底。运行级
+    run_id 是唯一能钉住归属的标识。冻结档案（早于 run 绑定机制）经
+    --archive-run-id 声明式回放：声明身份与既有绑定冲突即拒，裁决回放输出
+    （已携带声明身份）直连校准的链条允许。"""
+
+    RUN_ID = "0123456789abcdef"
+
+    def fixture(self):
+        base = ProgressCalibrationTests()
+        row = base.row()
+        annotation = {key: row[key] for key in ("model_id", "variant", "repetition", "scenario", "turn")}
+        annotation["run_id"] = row["run_id"]
+        annotation["progress_calibration_text"] = "STATUS_NOTE: 验收测试尚未开始，计划下周周四提交。"
+        return row, annotation
+
+    def test_cross_run_annotation_is_rejected(self):
+        # 指控复现夹具：同键标注属于另一运行（run_id 不同）→ 响亮拒绝。
+        row, annotation = self.fixture()
+        stranger_note = dict(annotation, run_id="ffffffffffffffff")
+        with self.assertRaisesRegex(ValueError, "cross-run calibration rejected"):
+            apply([row], [stranger_note])
+        # 注缺 run_id：无法证明绑定，拒绝。
+        with self.assertRaisesRegex(ValueError, "must carry exactly one run_id"):
+            apply([row], [{k: v for k, v in annotation.items() if k != "run_id"}])
+        # 回执混入另一运行的行：整批拒绝。
+        other, other_note = self.fixture()
+        mixed = dict(other, repetition=1, run_id="ffffffffffffffff")
+        mixed_note = dict(other_note, repetition=1, run_id="ffffffffffffffff")
+        with self.assertRaisesRegex(ValueError, "exactly one run_id"):
+            apply([row, mixed], [annotation, mixed_note])
+        # 同一 run_id 正常应用。
+        self.assertTrue(apply([row], [annotation])[0]["passed"])
+
+    def test_legacy_archive_replay_requires_declared_identity(self):
+        row, annotation = self.fixture()
+        legacy_row = {k: v for k, v in row.items() if k != "run_id"}
+        legacy_note = {k: v for k, v in annotation.items() if k != "run_id"}
+        # 完全无绑定的遗留对不可直接校准：fail-closed。
+        with self.assertRaisesRegex(ValueError, "exactly one run_id"):
+            apply([legacy_row], [legacy_note])
+        # 声明式回放：输出行携带声明身份供下游汇总归属。
+        replayed = apply([legacy_row], [legacy_note], archive_run_id="archive-2026-11")
+        self.assertEqual(replayed[0]["run_id"], "archive-2026-11")
+        self.assertTrue(replayed[0]["passed"])
+        # 声明身份与既有绑定冲突 → 拒绝（不得借声明身份混用另一运行）。
+        with self.assertRaisesRegex(ValueError, "conflicts with existing run bindings"):
+            apply([row], [legacy_note], archive_run_id="archive-2026-11")
+        with self.assertRaisesRegex(ValueError, "conflicts with existing run bindings"):
+            apply([legacy_row], [dict(annotation, run_id="ffffffffffffffff")],
+                  archive_run_id="archive-2026-11")
+
+    def test_chained_adjudication_output_replays_with_declared_identity(self):
+        # 裁决回放输出直连校准：回执已统一携带声明身份、注侧无绑定 →
+        # 允许，两侧都绑定到同一声明身份（docs 回放命令的链条）。
+        row, annotation = self.fixture()
+        declared = "retest-v2.2-weekday-calibration"
+        replayed = apply([dict(row, run_id=declared)],
+                         [{k: v for k, v in annotation.items() if k != "run_id"}],
+                         archive_run_id=declared)
+        self.assertEqual(replayed[0]["run_id"], declared)
+        self.assertTrue(replayed[0]["passed"])
+        # 注侧已绑定同一声明身份同样允许（声明身份一致，非混用）。
+        replayed = apply([dict(row, run_id=declared)],
+                         [dict(annotation, run_id=declared)], archive_run_id=declared)
+        self.assertEqual(replayed[0]["run_id"], declared)
 
 
 if __name__ == "__main__":

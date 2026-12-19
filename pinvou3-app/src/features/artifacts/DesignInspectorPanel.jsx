@@ -123,6 +123,21 @@ const DesignInspectorPanel = ({ t, selectedElement, changes = EMPTY_CHANGES, onA
   const style = (selectedElement && selectedElement.computedStyle) || {};
   const [textDraft, setTextDraft] = useState('');
   const [changesExpanded, setChangesExpanded] = useState(false);
+  // r17 review G-4: rows whose CSS truncate clips a long value toggle to
+  // full-width on click/Enter/Space (pointer + keyboard parity); screen
+  // readers already read the full text content and the native title covers
+  // hover.
+  const [expandedValues, setExpandedValues] = useState(() => new Set());
+  const toggleValue = (id) =>
+    setExpandedValues((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
   const [fontMenuOpen, setFontMenuOpen] = useState(false);
   const [colorMenu, setColorMenu] = useState(null);
   const [colorDraft, setColorDraft] = useState('');
@@ -613,21 +628,52 @@ const DesignInspectorPanel = ({ t, selectedElement, changes = EMPTY_CHANGES, onA
               type="button"
               onClick={() => setChangesExpanded((value) => !value)}
               data-testid="design-changes-toggle"
+              aria-expanded={changesExpanded}
+              aria-controls="design-changes-log-body"
               className="flex w-full items-center justify-between text-left font-semibold"
             >
               <span>{L.diChangesLog(changes.length)}</span>
               <span>{changesExpanded ? L.diCollapse : L.diExpand}</span>
             </button>
             {changesExpanded && (
-              <div className="mt-1 max-h-48 overflow-y-auto space-y-2">
-                {Object.values(groupedChanges).slice(-8).map((group) => (
+              // 全量渲染:容器 max-h-48 滚动,slice(-8)/slice(-6) 会让更早的
+              // 变更组/条目永远不可达(头部计数还在、内容却滚不到)。
+              <div id="design-changes-log-body" className="mt-1 max-h-48 overflow-y-auto space-y-2">
+                {Object.values(groupedChanges).map((group) => (
                   <div key={group.key} className="rounded-[8px] p-2 bg-white dark:bg-white/[0.04]">
                     <div className="mb-1 truncate font-semibold">{group.label} · {group.items.length}</div>
-                    {group.items.slice(-6).map((change) => (
-                      <div key={change.id} className="truncate">
-                        {change.type === 'text' ? L.diChangeTypeText : change.property}: {change.oldValue || L.diEmpty} -&gt; {change.newValue || L.diEmpty}
-                      </div>
-                    ))}
+                    {group.items.map((change) => {
+                      // Full-length values must be readable by every user
+                      // class (r17 review G-4): the text content carries the
+                      // full value for screen readers (CSS truncate never
+                      // clips the accessible name), the native title covers
+                      // pointer hover, and keyboard-only sighted users get
+                      // the row focused — the outline marks focus (kb
+                      // collection-card pattern) and focus lifts the
+                      // whitespace clip so the whole value is visually there.
+                      const fullValue = `${change.oldValue || ''} -> ${change.newValue || ''}`;
+                      const expanded = expandedValues.has(change.id);
+                      return (
+                        /* biome-ignore lint/a11y/useSemanticElements: a native <button> would force block layout on every locale's inline log row; the row is a real reveal toggle (click/Enter/Space), not an action button */
+                        <div
+                          key={change.id}
+                          role="button"
+                          tabIndex={0}
+                          aria-expanded={expanded}
+                          className={expanded ? 'whitespace-normal break-all rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0B57D0]/60' : 'truncate rounded-sm cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0B57D0]/60'}
+                          title={fullValue}
+                          onClick={() => toggleValue(change.id)}
+                          onKeyDown={(event) => {
+                            if (event.target !== event.currentTarget) return;
+                            if (event.key !== 'Enter' && event.key !== ' ') return;
+                            event.preventDefault();
+                            toggleValue(change.id);
+                          }}
+                        >
+                          {change.type === 'text' ? L.diChangeTypeText : change.property}: {change.oldValue || L.diEmpty} -&gt; {change.newValue || L.diEmpty}
+                        </div>
+                      );
+                    })}
                   </div>
                 ))}
               </div>

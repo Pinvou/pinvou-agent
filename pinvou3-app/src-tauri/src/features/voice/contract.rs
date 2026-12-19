@@ -18,6 +18,14 @@
 //! to the next env candidate), the native/external transcribe lanes, and the
 //! CLI's deterministic subset of the reasoning controls.
 //!
+//! Constants beyond that mirrored subset are exposed here:
+//! `VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS` (the external-CLI ASR lane's default
+//! wait budget), `VOICE_NATIVE_ASR_TIMEOUT_SECS` (the native engine lane's
+//! wait budget), and `VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES` (the
+//! external-CLI lane's per-stream output cap). The lanes' command resolution
+//! and transcription logic stay unexported; only the budgets/bounds both
+//! surfaces must agree on are shared.
+//!
 //! One verdict-level divergence the CLI inherited with this module (round-3
 //! review): on targets outside linux/macOS/windows the re-exported platform
 //! adapters answer the app's stub verdicts — engine name `sense-voice-main`
@@ -31,6 +39,30 @@ use std::time::Duration;
 pub use super::platform::engine_binary_name;
 pub use super::voice_asr::{AsrModelSpec, asr_dir, asr_download_max_bytes, current_model_spec};
 pub use crate::core::reasoning_dialect::kimi_supports_disabled_thinking;
+
+/// Wait budget (seconds) for the external-CLI ASR lane: the `asr --model
+/// --lang --input` protocol both surfaces drive through the
+/// `PINVOU3_ASR_CMD` / `PINVOU3_DEEPSPEECH2_CMD` / `PADDLESPEECH_BIN`
+/// fallback chain. It matches the native lane's own generous budget ("long
+/// recordings can take minutes", `voice_asr::transcribe`): a 60 s cut turns
+/// a legitimate multi-minute transcription into a spurious `asr_timeout` on
+/// whichever surface still carries it. Both surfaces honor the same
+/// `PINVOU3_ASR_TIMEOUT_SECS` / `PINVOU3_DEEPSPEECH2_TIMEOUT_SECS` override
+/// on top of this default (an invalid or non-positive value falls back to
+/// it).
+pub const VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS: u64 = 300;
+
+/// Native engine lane's wait budget, shared by GUI and CLI so the two
+/// surfaces cannot drift when the transcription budget changes.
+pub const VOICE_NATIVE_ASR_TIMEOUT_SECS: u64 = 300;
+
+/// Size bound for one captured output stream (stdout or stderr) of the
+/// external-CLI ASR lane, shared by the GUI capture bound and CLI drain
+/// loops. The native
+/// engine lane captures through `platform::process`, whose own
+/// `MAX_CAPTURE_BYTES` bound is 4 MiB; this constant covers only the
+/// `asr --model --lang --input` protocol lanes.
+pub const VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 
 pub(crate) fn normalize_voice_postprocess_mode(mode: &str) -> &'static str {
     match mode.trim() {
@@ -234,8 +266,8 @@ pub fn voice_postprocess_max_tokens(mode: &str, retry: bool) -> u32 {
     // The budget is sized for the worst-case output of typical input (short
     // sentences up to a few hundred characters): edit must fit a full draft
     // rewrite, dictation/task must fit the restructured list. It does not
-    // cover the full expansion of the worst-case CJK output under the
-    // 4000-character input cap — oversized inputs instead take the safe
+    // cover the full expansion of the worst-case CJK output under the full
+    // input cap — oversized inputs instead take the safe
     // degradation chain of "reject → retry (+512) → fall back to the
     // rule-corrected text" via finish_reason=length, so a half-finished
     // rewrite is never silently written back, but smart restructuring does not
@@ -250,13 +282,42 @@ pub fn voice_postprocess_max_tokens(mode: &str, retry: bool) -> u32 {
 }
 
 /// Input truncation cap (characters) before the LLM: neither the ASR text nor
-/// the input-box draft should be passed through unbounded.
-pub const VOICE_POSTPROCESS_MAX_INPUT_CHARS: usize = 4000;
+/// the input-box draft should be passed through unbounded. It bounds the
+/// payload; it does NOT bound what the edit lane can rewrite. The edit prompt
+/// must emit the whole rewritten draft, so the usable draft length is capped
+/// by `voice_postprocess_max_tokens("edit")` (2048, 2560 on retry) long
+/// before this cap is reached, and a draft whose rewrite does not fit comes
+/// back `truncated` and is refused (dictation cannot approach this cap at
+/// all — minutes of continuous speech stay in the hundreds of characters).
+/// Three honest limits ride with the cap: anything it clips is reported via
+/// the response's `truncated` flag (`postprocess_voice_text` and the CLI
+/// lane both OR input clipping into it) so the frontend's
+/// postprocess_truncated fallback refuses the write-back instead of letting
+/// a rewrite covering only the prefix destroy the draft tail; the wall-clock
+/// budget (`voice_postprocess_timeout`) is NOT scaled with this cap — a
+/// near-cap draft must finish its rewrite in the same 12s edit window, so
+/// oversized inputs usually end in a timeout error (safe: no write-back)
+/// rather than a completed rewrite; and the output budget is not scaled with
+/// it either: a draft becomes editable exactly when its whole rewrite fits
+/// that unchanged budget — tokenization decides where that boundary sits
+/// (dense ASCII carries roughly four characters per token, CJK roughly one)
+/// — and drafts whose rewrite exceeds the budget are still refused visibly.
+/// Scaling the output budget and the wall clock with the cap (cost
+/// and latency) or lowering the cap to what the edit budget can honor is a
+/// product trade-off, not a constant choice.
+pub const VOICE_POSTPROCESS_MAX_INPUT_CHARS: usize = 16000;
 
 pub fn truncate_voice_postprocess_input(text: &str) -> String {
     text.chars()
         .take(VOICE_POSTPROCESS_MAX_INPUT_CHARS)
         .collect()
+}
+
+/// Whether `text` exceeds the input cap and would be clipped by
+/// [`truncate_voice_postprocess_input`]. Call it on the untruncated string
+/// BEFORE truncating: the clipping itself must stay visible to the caller.
+pub fn voice_postprocess_input_clipped(text: &str) -> bool {
+    text.chars().count() > VOICE_POSTPROCESS_MAX_INPUT_CHARS
 }
 
 pub fn sanitize_voice_postprocess_output(text: &str) -> String {

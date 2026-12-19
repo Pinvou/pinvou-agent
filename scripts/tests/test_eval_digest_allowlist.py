@@ -67,5 +67,43 @@ class EvaluationDigestAllowlist(unittest.TestCase):
             self.assertEqual(next(row for row in findings if row["File"] != "unrelated.json")["StartLine"], 3)
 
 
+class DigestTraceability(unittest.TestCase):
+    """Allowlist traceability needs no gitleaks binary — it is pure stdlib —
+    so it must run in every lane, not only the armed secret-scan leg
+    (review r1: the traceability guard previously slept inside the opt-in
+    class and silently skipped everywhere else)."""
+
+    def test_every_registered_digest_traces_to_a_manifest_recorded_value(self):
+        # 评审 P3 收口：原字节核对只 exercises 4 个登记 digest 中的 1 个。
+        # 此处对全部登记 digest 逐个核对——每个都必须恰好等于某个被豁免
+        # manifest 里登记的评估语料摘要值（哈希是内容指纹，非凭据）。
+        config = tomllib.loads((REPO / ".gitleaks.toml").read_text())
+        allowlist = next(row for row in config["allowlists"]
+                         if row["description"].startswith("Audited evaluation content digests"))
+        registered = sorted({match for regex in allowlist["regexes"]
+                             for match in re.findall(r"[0-9a-f]{64}", regex)})
+        self.assertEqual(len(registered), 4, "count pin: 4 audited digests")
+        manifests = sorted((REPO / "docs/prompt-optimization-evaluation").glob("*.json"))
+        recorded = set()
+
+        def walk(node):
+            if isinstance(node, dict):
+                for child in node.values():
+                    walk(child)
+            elif isinstance(node, list):
+                for child in node:
+                    walk(child)
+            elif isinstance(node, str):
+                recorded.add(node)
+
+        for manifest_path in manifests:
+            walk(json.loads(manifest_path.read_text()))
+        for digest in registered:
+            with self.subTest(digest=digest[:12]):
+                self.assertIn(digest, recorded,
+                              "allowlist 登记的 digest 必须逐字节等于某个被豁免 manifest "
+                              "登记的评估语料摘要；无主 digest 属于扫描面变化，必须显式更新")
+
+
 if __name__ == "__main__":
     unittest.main()

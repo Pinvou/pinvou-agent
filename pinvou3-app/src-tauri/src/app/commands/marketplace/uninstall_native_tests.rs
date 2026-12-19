@@ -81,7 +81,7 @@ fn with_native_pool(
     + 'static,
 ) {
     // Keep Wry creation and the isolated home on the same dedicated thread.
-    std::thread::spawn(move || {
+    crate::platform::test_support::run_on_engine_thread("native-uninstall-harness", move || {
         crate::platform::test_support::with_temp_home("pinvou-native-uninstall", || {
             let mut context = tauri::generate_context!();
             context.config_mut().app.windows.clear();
@@ -103,14 +103,13 @@ fn with_native_pool(
             app.manage(pool.clone());
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
+                .thread_stack_size(16 * 1024 * 1024)
                 .enable_all()
                 .build()
                 .unwrap();
             check(&app, &store, &pool, &runtime);
         });
-    })
-    .join()
-    .unwrap();
+    });
 }
 
 #[test]
@@ -401,7 +400,7 @@ fn upload_uninstall_native_waits_for_an_evicted_real_engine() {
 fn upload_uninstall_native_command_uses_the_real_pool_and_preserves_retry_and_next_use() {
     // Wry needs its event loop to be created on one dedicated thread. No
     // windows, plugins, user application data or external model calls are used.
-    std::thread::spawn(|| {
+    crate::platform::test_support::run_on_engine_thread("native-uninstall-harness", || {
         crate::platform::test_support::with_temp_home("pinvou-native-uninstall", || {
             let mut context = tauri::generate_context!();
             context.config_mut().app.windows.clear();
@@ -423,6 +422,7 @@ fn upload_uninstall_native_command_uses_the_real_pool_and_preserves_retry_and_ne
             app.manage(pool.clone());
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
+                .thread_stack_size(16 * 1024 * 1024)
                 .enable_all()
                 .build()
                 .unwrap();
@@ -765,7 +765,5 @@ fn upload_uninstall_native_command_uses_the_real_pool_and_preserves_retry_and_ne
                 pool.evict(&cold_session.metadata.id).await;
             });
         });
-    })
-    .join()
-    .unwrap();
+    });
 }

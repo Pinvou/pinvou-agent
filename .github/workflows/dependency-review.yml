@@ -24,12 +24,17 @@ jobs:
     timeout-minutes: 10
     steps:
       # Checkout exists only so the shared memory setup script can run; the
-      # dependency review itself works purely through the API.
+      # dependency review itself works purely through the API. Running
+      # ci-memory-setup here is a repo-wide convention for ubuntu jobs, not a
+      # memory need of this job. Both are gated off on merge_group, where the
+      # workflow only reports the queue status (same shape as secret-scan).
       - uses: actions/checkout@v7
+        if: github.event_name != 'merge_group'
 
       - name: Set up zram and swap
+        if: github.event_name != 'merge_group'
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: 确认队列中的 PR 已通过依赖审查
         if: github.event_name == 'merge_group'
@@ -37,7 +42,7 @@ jobs:
 
       - name: Review dependency changes
         if: github.event_name == 'pull_request'
-        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
           vulnerability-check: true

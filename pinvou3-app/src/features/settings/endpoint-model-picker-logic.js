@@ -61,14 +61,373 @@ export function factSourceLabelKey(source) {
 
 const normalizeBaseUrlKey = baseUrl => {
   // while + endsWith instead of a /\/+$/ regex: sonarjs/super-linear-regex
-  // flags the trailing-slash strip and the loop is just as clear. Lowercase
-  // folds the URL so SavedModel records and probe rows dedup case-blind
-  // (hosts are case-insensitive; a path-casing difference is never a
-  // different endpoint for dedup purposes).
+  // flags the trailing-slash strip and the loop is just as clear. The
+  // scheme+authority lowercases at the end of this function (hosts are
+  // case-insensitive); the path keeps its case — see the fold at the
+  // bottom for the RFC 3986 contract.
   let text = String(baseUrl || '').trim();
   while (text.endsWith('/')) text = text.slice(0, -1);
-  return text.toLowerCase();
+  // Mirror the Rust persistence normalization (strip_chat_completions_suffix,
+  // src-tauri/src/platform/prefs/model.rs): upsert_model rewrites a
+  // /chat/completions-suffixed URL to its base before the record is ever
+  // listed, so the dedup key must fold the same suffix or a booking made from
+  // the raw form URL can never match its own canonical listed record — the
+  // false already-exists guard would then survive the record's deletion for
+  // the whole session (review P2: full-URL → canonical list → delete →
+  // re-add). The suffix matches case-insensitively on a folded copy with the
+  // prefix case preserved. IDEMPOTENT fold (review P2, the triple-suffix
+  // witness): the native pipeline strips at several stages
+  // (normalize_model_record, upsert_model's record pass, the whole-list save
+  // pass), so a single strip let a `.../chat/completions/chat/completions/
+  // chat/completions` form key judge an INTERMEDIATE url while persistence
+  // landed at the bare /v1 identity — loop to the suffix-free form, the same
+  // contract as the Rust arm.
+  while (text.toLowerCase().endsWith('/chat/completions')) {
+    text = text.slice(0, -'/chat/completions'.length);
+    // The strip exposes a fresh trailing slash (a repeated separator before
+    // the completion path, "/v1//chat/completions") — re-trim before the
+    // next suffix check so the key matches the canonical listed identity.
+    while (text.endsWith('/')) text = text.slice(0, -1);
+  }
+  // Mirror the Rust persistence migration (migrated_minimax_base_url,
+  // src-tauri/src/platform/prefs/model.rs): the deprecated api.minimax.chat
+  // origin is rewritten to api.minimaxi.com at save AND load, so a
+  // legacy-origin form URL and its migrated listed record are ONE endpoint
+  // in the persisted identity space — without this fold the second
+  // legacy-form save passes the guard and lands a duplicate pair (review
+  // P2: a legacy endpoint and its replacement compare as different
+  // identities here while the native writer normalizes both to the same
+  // endpoint and inserts by record id). Byte-identical swap: exact-origin
+  // match, or legacy prefix with a following '/', remainder case preserved
+  // (the Rust comparison also ASCII-lowercases; the trailing lowercase
+  // below folds the key either way).
+  const minimaxLegacyOrigin = 'https://api.minimax.chat';
+  if (text.length >= minimaxLegacyOrigin.length) {
+    const probe = text.slice(0, minimaxLegacyOrigin.length).toLowerCase();
+    if (probe === minimaxLegacyOrigin
+      && (text.length === minimaxLegacyOrigin.length || text.charAt(minimaxLegacyOrigin.length) === '/')) {
+      text = 'https://api.minimaxi.com' + text.slice(minimaxLegacyOrigin.length);
+    }
+  }
+  // Preserve case-sensitive userinfo and paths. Only scheme/host are
+  // case-folded; an explicit default port is the same transport endpoint.
+  const schemeEnd = text.indexOf('://');
+  if (schemeEnd === -1) return text.toLowerCase();
+  const scheme = text.slice(0, schemeEnd).toLowerCase();
+  const authorityStart = schemeEnd + 3;
+  const slash = text.indexOf('/', authorityStart);
+  const authorityEnd = slash === -1 ? text.length : slash;
+  const authority = text.slice(authorityStart, authorityEnd);
+  const hostStart = authority.lastIndexOf('@') + 1;
+  let hostPort = authority.slice(hostStart).toLowerCase();
+  const defaultPort = scheme === 'http' ? '80' : (scheme === 'https' ? '443' : '');
+  const bracketEnd = hostPort.startsWith('[') ? hostPort.indexOf(']') : -1;
+  const hostColon = hostPort.lastIndexOf(':');
+  const hasSingleHostColon = hostPort.indexOf(':') === hostColon;
+  const hostLength = hostPort.startsWith('[')
+    ? (bracketEnd === -1 ? hostPort.length : bracketEnd + 1)
+    : (hasSingleHostColon && hostColon !== -1 ? hostColon : hostPort.length);
+  const validAuthority = !hostPort.startsWith('[') || bracketEnd !== -1;
+  if (defaultPort && validAuthority && (hostPort.startsWith('[') || hasSingleHostColon)
+    && hostPort.slice(hostLength) === `:${defaultPort}`) {
+    hostPort = hostPort.slice(0, hostLength);
+  }
+  return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;
 };
+
+/**
+ * Mirror of bridge.rs `openai_responses_wire_model` (string-taking; the
+ * model-catalog.js twin `isOpenaiResponsesWireModel` takes the record):
+ * GPT ids for which the official OpenAI endpoint rides the Responses wire.
+ * Hand-typed ids outside the prefix set keep the Chat wire. This module
+ * must stay import-free (the vm logic tests load it directly), so the
+ * prefix list is kept equal to the Rust/bridge list by
+ * endpoint_model_picker.test.mjs instead of by a shared import.
+ * @param {string|null|undefined} modelId Wire model id.
+ * @returns {boolean} Whether the id matches the catalog Responses prefix set.
+ */
+/**
+ * Vendor stamps the engine dispatch resolves BEFORE the preset match
+ * (prefs/model.rs `vendor_provider`, consumed by bridge.rs
+ * `Bridge::provider`): the value is the identity route key the record
+ * actually rides (`''` = a Chat provider; `'anthropic_messages'` = the
+ * native Messages arm). A vendor MISSING from this map is unrecognized —
+ * the dispatch maps it to `None` and continues to the preset match, so
+ * the identity fold takes the same preset fallback (Jensen 16:18Z P2;
+ * booking every nonempty stamp as Chat falsely collides an unknown relay
+ * on an Anthropic preset with a vendorless Chat sibling at the same
+ * (model, base_url)). The siliconflow CN/COM fork is resolved from the
+ * base URL by the dispatch; both spellings ride Chat either way, so one
+ * entry covers it. Mechanical cross-language pin:
+ * endpoint_model_picker.test.mjs extracts the Rust match-arm spellings
+ * and compares them with this map's keys.
+ */
+export const VENDOR_ROUTE_BY_PROVIDER_GROUP = {
+  deepseek: '',
+  kimi: '',
+  moonshot: '',
+  glm: '',
+  zai: '',
+  zhipu: '',
+  minimax: '',
+  openrouter: '',
+  siliconflow: '',
+  mimo: '',
+  xiaomi: '',
+  'xiaomi-mimo': '',
+  doubao: '',
+  volcengine: '',
+  anthropic: 'anthropic_messages',
+  claude: 'anthropic_messages',
+  xai: '',
+  grok: '',
+  qwen: '',
+  tencent: '',
+  openai: '',
+  gemini: '',
+  google: '',
+};
+
+const RECOGNIZED_EXPLICIT_MODES = new Set([
+  'openai_responses',
+  'chat',
+  'full_chat_completions',
+  'anthropic',
+  'anthropic_messages',
+]);
+
+export function isOpenaiResponsesWireModelId(modelId) {
+  const lower = String(modelId || '').trim().toLowerCase();
+  return lower.startsWith('gpt-6')
+    || lower.startsWith('gpt-5.6')
+    || lower.startsWith('gpt-5.5')
+    || lower.startsWith('gpt-5.4-mini');
+}
+
+/**
+ * Mirror of bridge.rs `is_official_openai_base_url`: trim, strip every
+ * trailing slash, lowercase, then strip `/v1` suffixes, and require the
+ * official host. The lowercase runs AFTER the slash strip and BEFORE the
+ * `/v1` strip (same order as the Rust arm), so `https://api.openai.com/V1/`
+ * normalizes to the official form. Aggregator or private hosts keep the
+ * Chat wire — a hand-edited `preset = "openai"` record must not silently
+ * change protocol just because its id looks like a GPT model.
+ * @param {string|null|undefined} baseUrl Endpoint base URL.
+ * @returns {boolean} Whether the URL is the official OpenAI endpoint.
+ */
+export function isOfficialOpenaiBaseUrl(baseUrl) {
+  // Loop form, not regex: trim_end_matches strips the suffix REPEATEDLY
+  // (Rust semantics — `…/v1/v1` folds to the official host), and the
+  // sonar super-linear guard rejects the equivalent quantified pattern.
+  let normalized = String(baseUrl || '').trim();
+  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  // Round-16b (zhuowp P2): the form side feeds this predicate the RAW
+  // endpoint input, which may be the full completion URL
+  // (`…/v1/chat/completions`) — persistence rewrites that to its base
+  // (strip_chat_completions_suffix, prefs/model.rs) before the record is
+  // ever listed, and the dedup URL key already folds the same suffix
+  // (normalizeBaseUrlKey). Fold it here too (idempotent loop — the native
+  // pipeline strips at several stages, each re-trimming the slash), or an
+  // official GPT entry typed by its completion URL derives a Chat route on
+  // the form side while the saved record derives Responses, and the
+  // identity splits around the same wire. The Rust arm needs no fold: it
+  // only ever sees the persistence-normalized stored base_url. The loop
+  // mirrors the Rust fold's shape: tail slashes first, then suffix strips
+  // that re-trim the exposed separator each round.
+  while (normalized.toLowerCase().endsWith('/chat/completions')) {
+    normalized = normalized.slice(0, -'/chat/completions'.length);
+    while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  }
+  normalized = normalized.toLowerCase();
+  while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -3);
+  return normalized === 'https://api.openai.com';
+}
+
+/**
+ * Official-DeepSeek endpoint check — the JS mirror of the Rust
+ * `prefs::model::is_official_deepseek_base_url` (verbatim normalization
+ * order: trailing slashes, then the case-sensitive `/beta` and `/v1`
+ * strips, then lowercase). This is the bridge provider selection's FIRST
+ * arm: on the official base the provider is pinned to deepseek before any
+ * vendor metadata is read and the Responses remap stays suppressed, so
+ * the identity fold must converge `vendor = claude`
+ * `openai_compatible` records and Deepseek-preset records on the same
+ * DeepSeek Chat key instead of growing two selectable rows for one
+ * runtime route.
+ * @param {string|null|undefined} baseUrl Endpoint base URL.
+ * @returns {boolean} Whether the URL is the official DeepSeek endpoint.
+ */
+export function isOfficialDeepSeekBaseUrl(baseUrl) {
+  // Loop form, not regex: trim_end_matches strips the suffix REPEATEDLY
+  // (Rust semantics), and the sonar super-linear guard rejects the
+  // equivalent quantified pattern.
+  let normalized = String(baseUrl || '').trim();
+  while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  while (normalized.toLowerCase().endsWith('/chat/completions')) {
+    normalized = normalized.slice(0, -'/chat/completions'.length);
+    while (normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  }
+  while (normalized.endsWith('/beta')) normalized = normalized.slice(0, -'/beta'.length);
+  while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -'/v1'.length);
+  return normalized.toLowerCase() === 'https://api.deepseek.com';
+}
+
+/**
+ * Effective wire route of a model configuration (review P2 r10): the
+ * identity's protocol dimension is the ACTUAL wire, not endpoint_mode as a
+ * proxy. endpoint_mode is authoritative when set; otherwise the preset
+ * selects the wire — `openai_responses` runs the Responses protocol
+ * (openai_responses_wire_model) while every other preset (including the
+ * custom `openai_compatible`) runs Chat Completions. The two custom catalog
+ * choices both leave endpoint_mode empty, so deriving from the preset is
+ * what lets a Chat and a Responses configuration coexist for the same
+ * gateway base URL/model.
+ *
+ * Round-16 (zhuowp P2): the official OpenAI catalog entry is NOT a Chat
+ * configuration. The engine remaps `preset = "openai"` × a Responses wire
+ * model × the official host to the Responses wire
+ * (bridge.rs `uses_responses_wire`), so the identity must fold the same
+ * three facts — otherwise the official `gpt-6.1-sol` entry and the same
+ * destination added through the custom Responses form save as two rows
+ * for one wire. Non-GPT ids and aggregator hosts stay Chat, and the
+ * recognized explicit endpoint_mode still wins over the derived arm. This form-side
+ * fold takes the four UI inputs only; the vendor-stamped leg of the
+ * engine's route check is carried by the record fold below
+ * (savedModelEffectiveRoute), which mirrors SavedModel::effective_route.
+ * @param {string|null|undefined} endpointMode Persisted endpoint_mode ('' = derive from preset).
+ * @param {string|null|undefined} preset SavedModel preset id.
+ * @param {string|null|undefined} [modelId] Wire model id (Responses-arm gate).
+ * @param {string|null|undefined} [baseUrl] Endpoint base URL (Responses-arm gate).
+ * @returns {string} Route key ('' = default Chat Completions wire).
+ */
+export function effectiveRouteKey(endpointMode, preset, modelId, baseUrl, vendor) {
+  const explicit = (endpointMode || '').trim().toLowerCase();
+  if (explicit) {
+    // Recognized declarations map to the actual vendor/preset wire.
+    // Unknown metadata falls through to the derived compatibility path.
+    if (explicit === 'openai_responses') return 'openai_responses';
+    if (RECOGNIZED_EXPLICIT_MODES.has(explicit)) {
+      const mapped = (vendor || '').trim().toLowerCase();
+      const recognized = Object.prototype.hasOwnProperty.call(
+        VENDOR_ROUTE_BY_PROVIDER_GROUP,
+        mapped,
+      )
+        ? VENDOR_ROUTE_BY_PROVIDER_GROUP[mapped]
+        : undefined;
+      if (recognized !== undefined) return recognized;
+      return preset === 'anthropic' ? 'anthropic_messages' : '';
+    }
+    // Unknown metadata follows the derived route for backward compatibility.
+  }
+  // Three-protocol fold (review P2): the Responses preset runs the
+  // Responses wire, the anthropic preset runs the native Messages wire,
+  // and every other preset runs Chat Completions. Messages and Chat are
+  // two legal configurations for one (model, base_url), so the identity
+  // must carry the effective protocol.
+  if (preset === 'openai_responses') return 'openai_responses';
+  if (preset === 'anthropic') return 'anthropic_messages';
+  // Round-16 (zhuowp P2): official OpenAI catalog entries ride the
+  // Responses wire for catalog GPT ids (bridge.rs uses_responses_wire) —
+  // the identity has to say so or the official entry and the custom
+  // Responses form collapse into two rows for the same destination.
+  if (preset === 'openai'
+    && isOpenaiResponsesWireModelId(modelId)
+    && isOfficialOpenaiBaseUrl(baseUrl)) {
+    return 'openai_responses';
+  }
+  return '';
+}
+
+/**
+ * Effective wire route of a saved record (the same fold as the Rust
+ * SavedModel::effective_route — the native resolver/upsert/destination
+ * checks compare this dimension). The record fold carries one input the
+ * form side never sees: a `vendor = "openai"` stamp outside the openai
+ * preset (engine is_openai_route's second leg). UI lanes cannot produce
+ * that pairing — vendor stamps come from catalog groups where the openai
+ * vendor implies the openai preset — but CLI/native-created records can,
+ * so the record-derived key books mirror the engine fold exactly.
+ *
+ * Recognized explicit modes are resolved before the derived arms. Unknown
+ * values retain the derived routing used before explicit modes were honored.
+ * @param {{endpoint_mode?: string|null, preset?: string|null, model?: string|null, base_url?: string|null, vendor?: string|null}} model SavedModel-shaped record.
+ * @returns {string} Route key ('' = default Chat Completions wire).
+ */
+export function savedModelEffectiveRoute(model) {
+  const record = model || {};
+  // Official DeepSeek override FIRST (zhuowp 03:29Z P2 + JensenChen28
+  // 03:47Z P2 independent witness, mirror of the Rust effective_route's first arm): the dispatch pins provider=deepseek
+  // on the official base before reading endpoint_mode or vendor metadata,
+  // and the Responses remap is suppressed there — every record on this
+  // base rides the DeepSeek Chat wire, so the identity converges on the
+  // empty Chat key regardless of a retained claude stamp, an
+  // openai_responses preset, or an explicit mode spelling.
+  if (isOfficialDeepSeekBaseUrl(record.base_url)) return '';
+  if ((record.endpoint_mode || '').trim()) {
+    const explicit = record.endpoint_mode.trim().toLowerCase();
+    if (RECOGNIZED_EXPLICIT_MODES.has(explicit)) {
+      return effectiveRouteKey(explicit, record.preset, record.model, record.base_url, record.vendor);
+    }
+  }
+  // Omitted-mode arm mirrors the ENGINE'S FULL COMPOSITE (Jensen 18:51Z P2
+  // + the two follow-ups): engine_route_provider = uses_responses_wire()
+  // FIRST, provider() second. So: ① the openai_responses preset's gate
+  // precedes any vendor fold (a claude stamp on it rides the Responses
+  // wire — the explicit-`chat` sibling is the genuinely-Messages config);
+  // ② the catalog remap's openai participant is the LITERAL openai stamp
+  // or the openai preset (canonical aliases that merely map to the openai
+  // provider do not qualify); ③ only then does the recognized-vendor fold
+  // apply — the same fold the explicit arm books, so a vendor-owned
+  // Messages record and its retained-`chat` sibling converge on one
+  // identity. Own-property membership keeps inherited names
+  // ('constructor'/'__proto__') unrecognized.
+  if (record.preset === 'openai_responses') return 'openai_responses';
+  const mappedVendor = (typeof record.vendor === 'string' ? record.vendor : '').trim().toLowerCase();
+  const vendorRoute = Object.prototype.hasOwnProperty.call(
+    VENDOR_ROUTE_BY_PROVIDER_GROUP,
+    mappedVendor,
+  )
+    ? VENDOR_ROUTE_BY_PROVIDER_GROUP[mappedVendor]
+    : undefined;
+  if ((record.preset === 'openai' || mappedVendor === 'openai')
+    && isOpenaiResponsesWireModelId(record.model)
+    && isOfficialOpenaiBaseUrl(record.base_url)) {
+    return 'openai_responses';
+  }
+  if (vendorRoute !== undefined) return vendorRoute;
+  return effectiveRouteKey(null, record.preset, record.model, record.base_url);
+}
+
+/**
+ * Effective wire route of a FORM DRAFT (round-16b, zhuowp P2): the same
+ * fold as the saved record (savedModelEffectiveRoute) applied to the five
+ * inputs the form retains — endpoint_mode, preset, model, base_url AND the
+ * retained vendor stamp. The vendor-stamped leg only fires for records
+ * whose vendor says openai while the preset does not (CLI/native-created
+ * records can carry that pairing; UI catalog groups cannot), but editing
+ * such a record in the UI is a normal lane — and the draft must be judged
+ * through the SAME fold the save will land, or a vendor-stamped Responses
+ * entry is compared as Chat and can phantom-conflict with an unrelated
+ * Chat entry on the same (model, base_url), disabling Save for a legal
+ * edit. With an empty vendor this is exactly effectiveRouteKey (the vendor
+ * leg cannot fire), so every non-vendor draft keeps its existing key.
+ * @param {string|null|undefined} endpointMode Draft endpoint_mode ('' = derive from preset).
+ * @param {string|null|undefined} preset Draft preset id.
+ * @param {string|null|undefined} modelId Draft wire model id.
+ * @param {string|null|undefined} baseUrl Draft base URL (raw form input; the
+ *   official-host gate folds the completion-URL suffix itself).
+ * @param {string|null|undefined} vendor Retained vendor stamp (may be '').
+ * @returns {string} Route key ('' = default Chat Completions wire).
+ */
+export function draftEffectiveRoute(endpointMode, preset, modelId, baseUrl, vendor) {
+  return savedModelEffectiveRoute({
+    endpoint_mode: endpointMode || null,
+    preset: preset || null,
+    model: modelId,
+    base_url: baseUrl,
+    vendor: vendor || null,
+  });
+}
 
 /**
  * Dedup key for one model entry: (model id + base_url), case-insensitive on
@@ -76,29 +435,127 @@ const normalizeBaseUrlKey = baseUrl => {
  * batch dedup rule; ids already fold via toLowerCase, the URL folds here).
  * '\n' separates the parts so an id can never collide across base URLs.
  *
- * Ollama fold (round-2 review minor-17): the Rust enrichment matcher resolves
- * a bare name to its canonical `{name}:latest` (ollama_canonical_name), so a
- * saved `llama3` and a discovery row `llama3:latest` are the SAME model and
- * must dedup as one — exactly one trailing `:latest` is stripped on BOTH
- * sides (this same function hashes saved keys and row keys, so the fold is
- * symmetric). Tradeoff: a literal non-Ollama pair `x` vs `x:latest` now
- * over-dedupes into one entry — accepted, mirroring the Rust matcher; any
- * other tag (`x:v1`) or a deeper `:latest` never folds (a different tag is a
- * different model).
- * @param {string} modelId Wire model id.
+ * URL canonical fold (review P2): a /chat/completions suffix is stripped
+ * exactly like the Rust persistence arm (normalize_provider_metadata), so a
+ * raw-form key and the canonical listed record share one key — dedup,
+ * in-flight bookings, and the settled-book retirement all compare the same
+ * identity space Rust persists.
+ *
+ * Ollama fold (round-2 review minor-17, scoped by review P2): the alias is
+ * defined by the LOCAL lane only — its probe enricher resolves a bare name
+ * to the canonical `{name}:latest` (ollama_canonical_name), so a saved
+ * local `llama3` and a discovery row `llama3:latest` dedup as one. The
+ * fold runs through `foldLatestForPreset` with the id's OWN preset:
+ * custom/cloud gateways keep exact IDs (a registry proxy may serve `x`
+ * and `x:latest` as two different models), and any other tag (`x:v1`) or
+ * a deeper `:latest` never folds (a different tag is a different model).
+ * @param {string} modelId Wire model id (folded here per the preset).
  * @param {string} baseUrl Endpoint base URL the model was found on / saved with.
+ * @param {string} [route] Effective wire route (see effectiveRouteKey; ''
+ *   = default Chat Completions). A gateway can serve the same model at the
+ *   same base URL under different protocols, so the route is part of the
+ *   persisted identity (review P2; preset-derived since r10).
+ * @param {string|null|undefined} [preset] Preset the id belongs to — the
+ *   caller passes its own record's/selection's preset.
  */
-export function modelDuplicationKey(modelId, baseUrl) {
-  let id = (modelId || '').trim().toLowerCase();
-  if (id.endsWith(':latest')) id = id.slice(0, -':latest'.length);
-  return `${id}\n${normalizeBaseUrlKey(baseUrl)}`;
+/**
+ * Scope the Ollama `:latest` alias to the lane that defines the
+ * equivalence (review P2): the local family (`local_vllm` — the only lane
+ * whose probe enricher resolves a bare name to the canonical
+ * `{name}:latest`, matching `ollama_canonical_name`). Custom/cloud
+ * gateways define their own ID semantics — a registry proxy can serve `x`
+ * and `x:latest` as two different models, and exact-match gateways (e.g.
+ * FastChat) register `Foo` and `foo` as distinct ids and validate exact —
+ * so custom IDs keep their exact case bytes (round-34 review P2); only
+ * the local family folds.
+ * @param {string} modelId Wire model id.
+ * @param {string|null|undefined} preset SavedModel preset id.
+ * @returns {string} Canonical id: trimmed; the local family additionally
+ *   lowercases and strips one trailing `:latest`; custom/cloud keep exact
+ *   case.
+ */
+export function foldLatestForPreset(modelId, preset) {
+  const raw = (modelId || '').trim();
+  if (preset !== 'local_vllm') return raw;
+  const id = raw.toLowerCase();
+  if (id.endsWith(':latest')) {
+    return id.slice(0, -':latest'.length);
+  }
+  return id;
+}
+
+export function modelDuplicationKey(modelId, baseUrl, route, preset) {
+  const id = foldLatestForPreset(modelId, preset);
+  const routeKey = (route || '').trim().toLowerCase();
+  return `${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
+}
+
+/**
+/**
+ * EXACT key: byte-equal wire id at the same endpoint and route. Cross-form
+ * guarantee (round-35 review P2): the SAME wire id spelled identically is
+ * ONE configuration even across forms — a Local `MiXeD` and an OpenAI
+ * Compatible `MiXeD` at the same endpoint/route are the same model+route
+ * identity (the native resolver/upsert treat them as one), so the manual
+ * guard must block the second save even though the lane folds differ.
+ */
+export function exactModelKey(modelId, baseUrl, route) {
+  // Round-36 review (J P2, namespace): the exact channel carries its own
+  // `E:` tag — a custom id literally named `L:foo` would otherwise produce
+  // the byte-identical string as a saved local Foo's tagged canonical key
+  // (zhuowp: the same witness with `L:mixer`). Both channels are
+  // unreachable from raw id bytes.
+  const id = (modelId || '').trim();
+  const routeKey = (route || '').trim().toLowerCase();
+  return `E:${id}\n${normalizeBaseUrlKey(baseUrl)}\n${routeKey}`;
+}
+
+/**
+ * BOTH identity keys for one candidate/record (round-35 review P2): the
+ * lane-canonical key (modelDuplicationKey — local case/:latest aliases fold,
+ * custom stays exact) AND the exact key. Two configurations collide iff
+ * their endpoint+route match AND (ids are byte-equal OR both sides are the
+ * local family and their canonical ids fold together) — expressed as: the
+ * key sets intersect. This preserves the scoped custom case variants
+ * (`Foo` vs `foo` custom stays two records) while closing the cross-form
+ * exact duplicate.
+ * @returns {Set<string>} One or two keys (deduped when they coincide).
+ */
+export function modelDuplicationKeys(modelId, baseUrl, route, preset) {
+  // Round-35 review J P2: the canonical line is LANE-TAGGED (`L:`) — the
+  // fold applies exclusively between two local-family sides. A blind
+  // untagged intersection made saved Local `Foo` (canonical `foo`) falsely
+  // block a custom `foo` whose exact bytes differ; with the tag, a
+  // non-local candidate simply has no `L:` line to meet.
+  // Both channels are tag-prefixed (`E:`/`L:`), so raw id bytes can never
+  // cross from one domain into the other.
+  const keys = new Set([exactModelKey(modelId, baseUrl, route)]);
+  if (preset === 'local_vllm') {
+    keys.add(`L:${modelDuplicationKey(modelId, baseUrl, route, preset)}`);
+  }
+  return keys;
+}
+
+/**
+ * Whether ANY of the candidate's identity keys is present in the key set.
+ * @param {Set<string>} keys Keys from modelDuplicationKeys.
+ * @param {Set<string>} keySet Saved/registered key set (carries both keys per record).
+ * @returns {boolean}
+ */
+export function keysHit(keys, keySet) {
+  if (!(keys instanceof Set) || !(keySet instanceof Set)) return false;
+  for (const key of keys) {
+    if (keySet.has(key)) return true;
+  }
+  return false;
 }
 
 /**
  * Key set of already-saved models, used to tag/disable picker rows and to
  * dedupe the "add all" batch.
- * @param {Array<{model?: string, id?: string, base_url?: string}>} savedModels SavedModel records.
- * @returns {Set<string>} Keys as produced by modelDuplicationKey.
+ * @param {Array<{model?: string, id?: string, base_url?: string, endpoint_mode?: string|null, preset?: string|null}>} savedModels SavedModel records.
+ * @returns {Set<string>} BOTH keys per record (exact + lane-canonical,
+ *   round-35 review P2) as produced by modelDuplicationKeys.
  */
 export function savedModelKeys(savedModels) {
   const keys = new Set();
@@ -106,9 +563,68 @@ export function savedModelKeys(savedModels) {
     if (!model) continue;
     const wireId = model.model || model.id;
     if (!wireId) continue;
-    keys.add(modelDuplicationKey(wireId, model.base_url));
+    for (const key of modelDuplicationKeys(wireId, model.base_url, savedModelEffectiveRoute(model), model.preset)) {
+      keys.add(key);
+    }
   }
   return keys;
+}
+
+/**
+ * The identity PAIR of one candidate/record: both collision lines (exact
+ * bytes + lane-canonical) plus the lane flag and the key triple parts, so a
+ * PAIRWISE conflict test can apply the fold exclusively between two
+ * local-family sides (round-36 review J+zhuowp P2, legacy edits).
+ * @returns {{exact: string, canonical: string, local: boolean}}
+ */
+export function identityPair(modelId, baseUrl, route, preset) {
+  const exact = exactModelKey(modelId, baseUrl, route);
+  return {
+    exact,
+    canonical: modelDuplicationKey(modelId, baseUrl, route, preset),
+    local: preset === 'local_vllm',
+    url: normalizeBaseUrlKey(baseUrl),
+    route: (route || '').trim().toLowerCase(),
+  };
+}
+
+/**
+ * Pairwise conflict: same endpoint+route AND (byte-equal ids OR both sides
+ * local with folded-equal canonical ids) — the exact JS mirror of the
+ * native identity_ids_conflict.
+ */
+export function pairConflict(a, b) {
+  return (a.exact === b.exact)
+    || (a.local && b.local && a.canonical === b.canonical);
+}
+
+/**
+ * Identity pairs of already-saved models (round-36 review J+zhuowp P2):
+ * per-record pairs let the form guard run the pairwise introduced-conflict
+ * test against every other record instead of a flat string-key set that
+ * cannot tell WHICH record a shared key belongs to.
+ * @param {Array<{model?: string, id?: string, base_url?: string, endpoint_mode?: string|null, preset?: string|null}>} savedModels SavedModel records.
+ * @returns {Array<{exact: string, canonical: string, local: boolean}>}
+ */
+export function savedIdentityPairs(savedModels) {
+  const pairs = [];
+  for (const model of Array.isArray(savedModels) ? savedModels : []) {
+    if (!model) continue;
+    const wireId = model.model || model.id;
+    if (!wireId) continue;
+    const pair = identityPair(wireId, model.base_url, savedModelEffectiveRoute(model), model.preset);
+    // Round-36 review (zhuowp P2-1): the PERSISTED record id rides the pair
+    // — a rename keeps its id across the list refresh, so excluding the
+    // edited record by id (not by its opening identity) works in both the
+    // live list and the confirmed mirror.
+    pair.id = model.id;
+    // Round-36 review (zhuowp P2-2): the stock first-run row rides its
+    // migration provenance — the form guard exempts a conflict whose only
+    // source is this row (the native first-run add replaces it).
+    pair.firstRun = model.first_run_synthesized === true;
+    pairs.push(pair);
+  }
+  return pairs;
 }
 
 /**
@@ -159,16 +675,25 @@ export function filterModelRows(rows, query) {
 
 /**
  * Split a discovered listing into the "add all" batch:
- * rows already saved (same model id + base_url) are skipped, duplicate ids
- * inside one listing collapse to the first occurrence, and the batch caps at
- * `limit` entries with a `truncated` flag for the confirm copy (spec §2.6).
+ * rows already saved (same model id + base_url + effective route) are
+ * skipped, duplicate ids inside one listing collapse to the first occurrence,
+ * and the batch caps at `limit` entries with a `truncated` flag for the
+ * confirm copy (spec §2.6).
  * @param {Array<{id: string}>} rows - Normalized picker rows.
  * @param {Set<string>} savedKeys - Keys from savedModelKeys.
  * @param {string} baseUrl - The base URL the batch would be saved with.
+ * @param {string} [endpointMode] - Persisted endpoint_mode of the save;
+ *   each row derives its own effective route through effectiveRouteKey
+ *   (round-13 zhuowp P2; '' = derive from the preset).
+ * @param {string} [preset] - Preset the batch would be saved under (drives
+ *   the scoped :latest fold; review P2).
  * @param {number} [limit] - Batch cap (default ADD_ALL_BATCH_LIMIT).
+ * @param {string} [vendor] - Retained vendor stamp the batch would save
+ *   with (round-16b zhuowp P2: the route fold must carry the same vendor
+ *   metadata the save lands — see draftEffectiveRoute).
  * @returns {{addable: Array, truncated: boolean, duplicates: number}} Batch plan; duplicates counts skipped rows.
  */
-export function splitBatchAdd(rows, savedKeys, baseUrl, limit = ADD_ALL_BATCH_LIMIT) {
+export function splitBatchAdd(rows, savedKeys, baseUrl, endpointMode = '', preset = '', limit = ADD_ALL_BATCH_LIMIT, vendor = '') {
   const all = Array.isArray(rows) ? rows : [];
   const saved = savedKeys instanceof Set ? savedKeys : new Set();
   const seenInBatch = new Set();
@@ -176,12 +701,16 @@ export function splitBatchAdd(rows, savedKeys, baseUrl, limit = ADD_ALL_BATCH_LI
   let duplicates = 0;
   for (const row of all) {
     if (!row || !row.id) continue;
-    const key = modelDuplicationKey(row.id, baseUrl);
-    if (saved.has(key) || seenInBatch.has(key)) {
+    // Round-13 (zhuowp P2): the route is PER-ROW now — the official OpenAI
+    // preset rides the Responses wire for GPT ids on the official host
+    // while non-GPT ids at the same URL keep the Chat wire.
+    const route = draftEffectiveRoute(endpointMode, preset, row.id, baseUrl, vendor);
+    const keys = modelDuplicationKeys(row.id, baseUrl, route, preset);
+    if (keysHit(keys, saved) || keysHit(keys, seenInBatch)) {
       duplicates += 1;
       continue;
     }
-    seenInBatch.add(key);
+    for (const key of keys) seenInBatch.add(key);
     unique.push(row);
   }
   return {
