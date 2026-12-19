@@ -192,11 +192,12 @@ export function rewindUndoBodyText(copy, state) {
 }
 
 export function rewindNoticeText(copy, result, keepTurns, conversationOnlyRequested = false) {
-  const base = result?.restoredCheckpoint
-    ? copy.rewindNoticeRestored(keepTurns)
-    : result?.degraded
-      ? (conversationOnlyRequested ? copy.rewindNoticeConversationOnly : copy.rewindNoticeDegraded)
-      : copy.rewindNoticeConversationOnly;
+  let base = copy.rewindNoticeConversationOnly;
+  if (result?.restoredCheckpoint) {
+    base = copy.rewindNoticeRestored(keepTurns);
+  } else if (result?.degraded) {
+    base = conversationOnlyRequested ? copy.rewindNoticeConversationOnly : copy.rewindNoticeDegraded;
+  }
   return result?.hadCompaction ? `${base} ${copy.rewindNoticeCompaction}` : base;
 }
 
