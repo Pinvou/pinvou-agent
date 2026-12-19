@@ -32,7 +32,7 @@ use super::validators::{
 };
 use super::{
     CodeSessionPredicate, ExecutionRootResolver, SessionDeletedHook, SessionKind,
-    SessionPurgedHook, SessionRoots, SessionStore, session_roots_for,
+    SessionMessagesShrunkHook, SessionPurgedHook, SessionRoots, SessionStore, session_roots_for,
 };
 use crate::core::mode_state::SerializableMode;
 use crate::platform::prefs::UserPrefs;
@@ -367,6 +367,7 @@ impl SessionStore {
             code_permission: Arc::new(RwLock::new(code_permission_snapshot)),
             mode_defaults: Arc::new(RwLock::new(mode_defaults_snapshot)),
             session_purged_hooks: Arc::new(RwLock::new(Vec::new())),
+            messages_shrunk_hooks: Arc::new(RwLock::new(Vec::new())),
             session_deleted_hooks: Arc::new(RwLock::new(Vec::new())),
             #[cfg(feature = "benchmark-hooks")]
             retention_eviction_observer: Arc::new(Mutex::new(None)),
@@ -937,6 +938,15 @@ impl SessionStore {
     /// clones share the same Arc, so injection takes effect immediately.
     pub fn register_session_purged_hook(&self, hook: SessionPurgedHook) {
         self.session_purged_hooks.write().push(hook);
+    }
+
+    /// Register a messages-shrunk hook (r21 M1 dependency inversion, see
+    /// [`SessionMessagesShrunkHook`]): fires when an engine-state persist
+    /// REPLACES the transcript with strictly fewer messages (compaction is the
+    /// only shrinking writer on this path). Fired inside the persist lock —
+    /// handlers must defer store re-entry to their own thread.
+    pub fn register_messages_shrunk_hook(&self, hook: SessionMessagesShrunkHook) {
+        self.messages_shrunk_hooks.write().push(hook);
     }
 
     /// Register a durable-session-deleted hook. Runtime hooks are intentionally
@@ -1645,6 +1655,11 @@ impl SessionStore {
             .manager
             .load_session_snapshot(id)
             .with_context(|| format!("load chat session {id} for engine persistence"))?;
+        // Notify shrunk hooks after persistence when compaction replaces the
+        // transcript with strictly fewer messages so checkpoint ledgers can
+        // invalidate truncated-branch turn entries asynchronously.
+        let messages_before = session.messages.len();
+        let shrunk = state.messages.len() < messages_before;
         session.metadata.updated_at = Utc::now();
         session.metadata.message_count = state.messages.len();
         session.metadata.model = state.model.clone();
@@ -1657,6 +1672,12 @@ impl SessionStore {
             || format!("persist chat engine state for {id}"),
             "committed engine state save",
         )?;
+        if shrunk {
+            let hooks = self.messages_shrunk_hooks.read().clone();
+            for hook in hooks {
+                hook(id, &state.messages);
+            }
+        }
         committed(&session);
         Ok(Some(session))
     }

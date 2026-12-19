@@ -5479,6 +5479,59 @@ fn retention_purge_also_updates_multi_agent_flags() {
     );
 }
 
+/// Messages-shrunk hook fires only when an engine-state persist shrinks the
+/// transcript (compaction); initial and growing persists must not fire it.
+#[test]
+fn messages_shrunk_hook_fires_on_compaction_shrink_only() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let id = session.metadata.id.clone();
+    let fired: std::sync::Arc<std::sync::Mutex<Vec<usize>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = fired.clone();
+    store.register_messages_shrunk_hook(std::sync::Arc::new(move |_id, messages: &_| {
+        sink.lock().expect("sink").push(messages.len());
+    }));
+    let state = |n: usize| crate::features::sessions::scheduled::ChatEngineState {
+        messages: (0..n)
+            .map(|i| {
+                if i % 2 == 0 {
+                    user_text(&format!("u{i}"))
+                } else {
+                    assistant_text(&format!("a{i}"))
+                }
+            })
+            .collect(),
+        system_prompt: None,
+        model: "/model".into(),
+        workspace: std::env::temp_dir(),
+    };
+    store
+        .persist_chat_engine_state_with_commit(&id, &state(4), || true, |_| {})
+        .expect("grow persist");
+    assert!(
+        fired.lock().expect("f1").is_empty(),
+        "initial persist must not trigger shrink hook"
+    );
+    store
+        .persist_chat_engine_state_with_commit(&id, &state(6), || true, |_| {})
+        .expect("grow persist");
+    assert!(
+        fired.lock().expect("f2").is_empty(),
+        "growing persist must not trigger shrink hook"
+    );
+    store
+        .persist_chat_engine_state_with_commit(&id, &state(2), || true, |_| {})
+        .expect("shrink persist");
+    assert_eq!(
+        fired.lock().expect("f3").as_slice(),
+        &[2usize],
+        "compaction shrink must trigger hook with the new message slice"
+    );
+}
+
 /// Round-13 review: the ask-on-guardrail override purge block inside
 /// `purge_session_side_maps` had no test — deleting the block (or dropping
 /// the durable mutation call) compiled green, silently reopening the
