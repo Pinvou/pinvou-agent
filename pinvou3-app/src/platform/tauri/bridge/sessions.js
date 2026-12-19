@@ -1120,7 +1120,7 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     // Preserve live foreground and detached-child waiting notices across the
     // cached restore. Cold reopen reconstructs native persisted rows only;
     // classic lanes keep saved receipts in the timing log for turn cards.
-    const childRecoveryNotices = (cachedBuffer?.chatItems || []).filter(function (item) {
+    const recoveryNotices = (cachedBuffer?.chatItems || []).filter(function (item) {
       return globalThis.PinvouModelRecovery?.isActiveRecoveryNotice?.(item);
     });
     if (hydrateLiveSession) {
@@ -1154,7 +1154,7 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
         context.currentStreamId = mergeHydratedChatItems(liveChatItems, liveCurrentStreamId);
       } else {
         resetPendingAssistant();
-        if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
+        if (recoveryNotices.length) mergeHydratedChatItems(recoveryNotices, 0);
       }
       saveWorkingSetTo(liveBuffer);
     } else {
@@ -1174,7 +1174,7 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       state.artifacts = mergeHydratedArtifacts(saved.artifacts, []);
       state.artifacts = filterSessionArtifacts(state.artifacts, state.activeSessionId);
       rerenderFromMessages();
-      if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
+      if (recoveryNotices.length) mergeHydratedChatItems(recoveryNotices, 0);
     }
     await syncModeState();
     await syncActivePersona();

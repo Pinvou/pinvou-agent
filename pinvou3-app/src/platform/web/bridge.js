@@ -2348,7 +2348,7 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     // Preserve live foreground and detached-child waiting notices across the
     // cached restore. Cold reopen reconstructs native persisted rows only;
     // classic lanes keep saved receipts in the timing log for turn cards.
-    const childRecoveryNotices = (cachedBuffer?.chatItems || []).filter(function (item) {
+    const recoveryNotices = (cachedBuffer?.chatItems || []).filter(function (item) {
       return globalThis.PinvouModelRecovery?.isActiveRecoveryNotice?.(item);
     });
     if (hydrateLiveSession) {
@@ -2381,7 +2381,7 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
         currentStreamId = mergeHydratedChatItems(liveChatItems, liveCurrentStreamId);
       } else {
         resetPendingAssistant();
-        if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
+        if (recoveryNotices.length) mergeHydratedChatItems(recoveryNotices, 0);
       }
       liveBuffer.loadedFromDisk = true;
       liveBuffer.sessionRevision = String(saved.transcript_revision || saved.transcriptRevision || "");
@@ -2403,7 +2403,7 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       state.artifacts = mergeHydratedArtifacts(saved.artifacts, []);
       state.artifacts = filterSessionArtifacts(state.artifacts, state.activeSessionId);
       rerenderFromMessages();
-      if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
+      if (recoveryNotices.length) mergeHydratedChatItems(recoveryNotices, 0);
     }
     // The full-load path rebuilds tool cards after the active workspace is
     // selected. Start Shell reconciliation only after that rebuild; polling
