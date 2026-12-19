@@ -598,12 +598,14 @@ assert.match(fpTauriInteraction, /state\.modeState = \{ \.\.\.state\.modeState, 
   'tauri interaction failed read clears only the unconfirmed mode');
 
 // web: bootstrap restore, syncModeState catch, mapModeState, authoritative convergence.
-assert.match(fpWebBridge, /: \{ mode: "auto", multiAgent: false, askOnGuardrail: true \}/,
-  'web bootstrap absence fallback must be the auto shape');
-assert.match(fpWebBridge, /mode: \(ms && ms\.mode\) \|\| "auto"/,
-  'web mapModeState fallback must display auto');
-assert.match(fpWebBridge, /mode: st\.mode \|\| "auto"/,
-  'web authoritative convergence fallback must display auto');
+assert.match(fpWebBridge, /state\.modeState = mapModeState\(mode\.ok \? mode\.value : null\)/,
+  'web bootstrap must use the authoritative mapper for unknown modes');
+assert.match(fpWebBridge, /function confirmedWebMode\(mode\) \{\s*return \["plan", "auto", "yolo"\]\.includes\(mode\) \? mode : null;/,
+  'web mode mapper must leave an unknown mode unconfirmed');
+assert.match(fpWebBridge, /mode: confirmedWebMode\(ms\?\.mode\)/,
+  'web read must use the authoritative mode mapper');
+assert.match(fpWebBridge, /mode: confirmedWebMode\(st\.mode\)/,
+  'web authoritative events must use the same mode mapper');
 assert.doesNotMatch(fpWebBridge, /\(ms && ms\.mode\) \|\| "yolo"/,
   'web mapModeState fallback must never fall back to yolo');
 assert.doesNotMatch(fpWebBridge, /st\.mode \|\| "yolo"/,

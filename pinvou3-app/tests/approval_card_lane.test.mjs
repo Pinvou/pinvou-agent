@@ -1450,10 +1450,10 @@ try {
     // Web 端无法完成的流程）。
     assert.match(web, /invoke\("get_mode_state", \{ sessionId: sid \}\)/,
       'web 发送受理前必须解析会话姿态');
-    assert.match(web, /let modeState = await invoke\("get_mode_state", \{ sessionId: sid \}\)\.catch\(function \(\) \{ return null; \}\);\s*\n\s*if \(!modeState\) \{\s*\n\s*modeState = await invoke\("get_mode_state"/,
+    assert.match(web, /let modeState = await invoke\("get_mode_state", \{ sessionId: sid \}\)\.catch\(function \(\) \{ return null; \}\);\s*\n\s*if \(!confirmedWebMode\(modeState\?\.mode\)\) \{\s*\n\s*modeState = await invoke\("get_mode_state"/,
       '姿态查找失败必须先即时重试一次（瞬态远程 RPC 失败是常态）');
-    assert.match(web, /if \(!modeState\) \{\s*\n\s*webPostureUnknownAndThrow\(sid\);\s*\n\s*\}\s*\n\s*if \(modeState\.mode === "auto"\)/,
-      '重试后仍未知必须受理前 fail-closed 拒绝（webPostureUnknown 可重试文案），Auto 门检在非空 modeState 上进行');
+    assert.match(web, /if \(!confirmedWebMode\(modeState\?\.mode\)\) \{\s*\n\s*webPostureUnknownAndThrow\(sid\);\s*\n\s*\}\s*\n\s*if \(modeState\.mode === "auto"\)/,
+      '重试后模式仍未知必须受理前 fail-closed 拒绝（webPostureUnknown 可重试文案），Auto 门检在有效 modeState 上进行');
     assert.match(web, /modeState\.mode === "auto"[\s\S]{0,120}webAutoNoticeAndThrow\(sid\);/,
       'Auto 姿态必须在受理前显式拒绝（经共享拒绝助手，webAutoSendBlocked 三语文案）');
     assert.match(web, /function webPostureUnknownAndThrow\(sid\) \{[\s\S]{0,400}?addSystemItem\(bt\("webPostureUnknown"\)\);[\s\S]{0,200}?throw new Error\(bt\("webPostureUnknown"\)\);/,
