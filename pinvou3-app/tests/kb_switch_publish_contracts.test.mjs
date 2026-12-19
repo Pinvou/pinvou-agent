@@ -12,14 +12,6 @@ const remoteView = read('src', 'features', 'remote-knowledge', 'RemoteKnowledgeV
 const publishQueue = read('src', 'features', 'remote-knowledge', 'publishEnumeration.js');
 const knowledgeMod = read('src-tauri', 'src', 'features', 'knowledge', 'mod.rs');
 const knowledgeL1 = read('src-tauri', 'src', 'features', 'knowledge', 'l1.rs');
-const remoteControlManager = read(
-  'src-tauri',
-  'src',
-  'features',
-  'remote_control',
-  'manager',
-  'mod.rs',
-);
 
 test('review P2 stale rows: loadDocs stamps the in-flight target at entry', () => {
   assert.match(
@@ -99,12 +91,16 @@ test('limits-audit P2: preparePublish consumes ONE kb_documents_for_publish snap
 
   // r18 review: the enumeration values themselves had no pin (every shape
   // assertion is written against the constants), so 200→2 / 100→1 shipped
-  // green. The old 200×100 product duplicated the Rust cap; now the derived
-  // cap is shared across JS/Rust and pinned against the 2 MiB RPC budget.
+  // green. The old 200×100 product duplicated the Rust cap; now the cap is
+  // shared across JS/Rust and pinned to the audited 20,000-row maximum. The
+  // publish lane is desktop-only (the web relay RPC policy denies
+  // kb_documents_for_publish, anti-pinned in tests/web_access_contract.test.mjs),
+  // so the retired 2 MiB relay response budget no longer derives the cap —
+  // the wire-budget derivation must stay deleted rather than silently return.
   assert.equal(
     KB_PUBLISH_SNAPSHOT_CAP,
-    7936,
-    'the publish snapshot cap must match the Rust-derived Web-safe bound',
+    20000,
+    'the publish snapshot cap must equal the audited desktop maximum',
   );
   assert.match(
     remoteView,
@@ -113,43 +109,32 @@ test('limits-audit P2: preparePublish consumes ONE kb_documents_for_publish snap
   );
   assert.match(
     publishQueue,
-    /export const KB_PUBLISH_SNAPSHOT_CAP = 7936;/,
-    'the shared JS cap must equal the Rust derivation (7,936 rows)',
-  );
-  assert.match(
-    remoteControlManager,
-    /const MAX_RPC_RESPONSE_BYTES: usize = 2 \* 1024 \* 1024;/,
-    'the RPC response ceiling mirrored by the snapshot budget must stay 2 MiB',
+    /export const KB_PUBLISH_SNAPSHOT_CAP = 20000;/,
+    'the shared JS cap must mirror the Rust ceiling (20,000 rows)',
   );
   assert.match(
     knowledgeMod,
-    /const KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES: usize = 2 \* 1024 \* 1024;/,
-    'the snapshot budget must mirror the 2 MiB RPC response ceiling',
+    /const KB_PUBLISH_SNAPSHOT_MAX_CAP: usize = 20_000;/,
+    'the Rust ceiling must be the audited literal, not a derivation from the retired 2 MiB relay budget',
   );
-  assert.match(
+  assert.doesNotMatch(
     knowledgeMod,
-    /const KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES: usize =\n\s*KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES - 64 \* 1024;/,
-    'the snapshot wire budget must leave 64 KiB of envelope headroom under the RPC ceiling',
+    /KB_PUBLISH_SNAPSHOT_(RPC_RESPONSE|WIRE_BUDGET|ROW_WIRE)_BYTES/,
+    'the relay-RPC wire-budget constants must stay deleted (no reachable caller is governed by the retired 2 MiB relay ceiling; the byte-trim absence is pinned in Rust against the collector body)',
   );
-  assert.match(
-    knowledgeMod,
-    /const KB_PUBLISH_SNAPSHOT_ROW_WIRE_BYTES: usize = 256;/,
-    'the conservative per-row serialized budget must stay pinned',
+  // The valuable cross-language invariant: Rust and JS agree numerically.
+  const rustCap = Number(
+    knowledgeMod.match(/const KB_PUBLISH_SNAPSHOT_MAX_CAP: usize = ([\d_]+);/)[1].replace(/_/g, ''),
   );
-  assert.match(
-    knowledgeMod,
-    /const KB_PUBLISH_SNAPSHOT_MAX_CAP: usize =\n\s*KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES \/ KB_PUBLISH_SNAPSHOT_ROW_WIRE_BYTES;/,
-    'the row cap must be derived from the Web RPC wire budget',
+  assert.equal(
+    rustCap,
+    KB_PUBLISH_SNAPSHOT_CAP,
+    'the Rust and JS publish snapshot caps must stay numerically equal',
   );
   assert.match(
     knowledgeL1,
     /pub\(super\) const MAX_DOCUMENTS_SNAPSHOT_ROWS: usize = super::KB_PUBLISH_SNAPSHOT_MAX_CAP;/,
     'the storage layer must share the command ceiling instead of duplicating a literal',
-  );
-  assert.equal(
-    ((2 * 1024 * 1024) - (64 * 1024)) / 256,
-    KB_PUBLISH_SNAPSHOT_CAP,
-    'the JS cap must equal (2 MiB - envelope headroom) / row budget',
   );
 });
 
@@ -221,7 +206,7 @@ test('preparePublishQueue: a capped snapshot refuses with {count} and {cap} subs
     error => {
       assert.equal(
         error.message,
-        'stopped after 200 documents (cap 7936)',
+        'stopped after 200 documents (cap 20000)',
         'the capped refusal must quote the truncated row count and the total cap',
       );
       return true;

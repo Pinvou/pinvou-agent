@@ -1466,68 +1466,20 @@ pub struct KbPublishEnumeration {
     pub capped: bool,
 }
 
-/// Web RPC response ceiling mirrored from
-/// `remote_control::manager::MAX_RPC_RESPONSE_BYTES` (2 MiB). Kept local
-/// rather than importing the remote_control feature (avoids a new
-/// cross-feature edge); `tests/kb_switch_publish_contracts.test.mjs` pins the
-/// two values together.
-const KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES: usize = 2 * 1024 * 1024;
-/// Leave 64 KiB for the JSON response envelope around the result payload.
-const KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES: usize =
-    KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES - 64 * 1024;
-/// Conservative serialized size of one minimal `Document` JSON row
-/// (~130-250 bytes today; 256 covers the audited minimal shape).
-const KB_PUBLISH_SNAPSHOT_ROW_WIRE_BYTES: usize = 256;
-/// Derived hard cap for the publish enumeration: 7,936 rows at 256 B/row fit
-/// the 2 MiB Web RPC response budget with envelope headroom. Storage
-/// (`l1::list_documents_snapshot`) re-clamps to this same ceiling as
-/// defense-in-depth, and `fit_publish_snapshot_to_wire_budget` trims
-/// pathological long-path rows so a snapshot can never hit the generic RPC
-/// `response_too_large` rejection. Only `None` falls back to this bound;
-/// production frontends pass it explicitly.
-const KB_PUBLISH_SNAPSHOT_MAX_CAP: usize =
-    KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES / KB_PUBLISH_SNAPSHOT_ROW_WIRE_BYTES;
+/// 一次发布枚举快照的审计硬上界（runaway guard）：单次快照最多 20,000 行。
+/// 远程知识发布是桌面专用面——web 中转 RPC 策略不含 `kb_documents_for_publish`
+/// （`tests/web_access_contract.test.mjs` 反钉 desktop-only），中转的 2 MiB
+/// 响应上限不再约束任何可达调用方，因此本值恢复为审计上限 20,000，不再从
+/// 中转响应预算派生（曾经的 7,936 派生值见 git 历史；JS 侧镜像
+/// `KB_PUBLISH_SNAPSHOT_CAP` 由 `tests/kb_switch_publish_contracts.test.mjs`
+/// 钉等值）。存储层（`l1::list_documents_snapshot`）以同一常量再钳制，
+/// 防御 `usize::MAX` 把 LIMIT 退化为无界整表物化。仅 `None` 回退到此界；
+/// 生产前端显式传值。
+const KB_PUBLISH_SNAPSHOT_MAX_CAP: usize = 20_000;
 
 fn clamp_publish_snapshot_cap(cap: Option<usize>) -> usize {
     cap.unwrap_or(KB_PUBLISH_SNAPSHOT_MAX_CAP)
         .min(KB_PUBLISH_SNAPSHOT_MAX_CAP)
-}
-
-/// Trim the snapshot to the RPC wire budget while keeping the deterministic
-/// `(name, id)` prefix. Returns `capped = true` whenever either the row cap or
-/// the serialized byte budget omitted rows, so the caller refuses instead of
-/// publishing a partial snapshot.
-fn fit_publish_snapshot_to_wire_budget(
-    mut documents: Vec<Document>,
-    mut capped: bool,
-) -> (Vec<Document>, bool) {
-    // Base envelope uses the longer `false` spelling so the final result fits
-    // under either capped value.
-    let mut total = serde_json::to_vec(&KbPublishEnumeration {
-        documents: Vec::new(),
-        capped: false,
-    })
-    .map(|encoded| encoded.len())
-    .unwrap_or(usize::MAX);
-    let mut kept = 0usize;
-    for document in &documents {
-        let row = match serde_json::to_vec(document) {
-            Ok(encoded) => encoded.len(),
-            Err(_) => usize::MAX,
-        };
-        let added = row.saturating_add(if kept > 0 { 1 } else { 0 });
-        if total.saturating_add(added) > KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES {
-            capped = true;
-            break;
-        }
-        total += added;
-        kept += 1;
-    }
-    if kept < documents.len() {
-        documents.truncate(kept);
-        capped = true;
-    }
-    (documents, capped)
 }
 
 fn collect_publish_snapshot(
@@ -1539,7 +1491,6 @@ fn collect_publish_snapshot(
     let (documents, capped) = l1
         .list_documents_snapshot(collection_id, cap)
         .map_err(|error| error.to_string())?;
-    let (documents, capped) = fit_publish_snapshot_to_wire_budget(documents, capped);
     Ok(KbPublishEnumeration { documents, capped })
 }
 
@@ -1547,10 +1498,9 @@ fn collect_publish_snapshot(
 /// review P2）。此前的 publish 走逐页 `kb_documents` keyset 分页——每页独立
 /// 快照，页间「删一加一」会让队列保留已删源、混入或遗漏其替换行，却仍以
 /// 短页证明「枚举完整」。单查询快照在存储互斥保护下构成一致读，成员漂移
-/// 形态在构造上消失；`cap` 与序列化字节预算溢出均经 `capped` 如实上报。
-/// 展示表分页继续走 [`kb_documents`]。远程知识页为桌面专用（不在 Web 策略
-/// 中），字节预算仍作为防御性上限，避免未来误开场时落入通用
-/// `response_too_large`。
+/// 形态在构造上消失；超过 [`KB_PUBLISH_SNAPSHOT_MAX_CAP`] 的请求经 `capped`
+/// 如实上报。展示表分页继续走 [`kb_documents`]。远程知识页为桌面专用（不在
+/// Web 策略中，CI 反钉），此面无中转 2 MiB 响应预算约束，上限即审计值。
 pub async fn kb_documents_for_publish(
     state: State<'_, KnowledgeService>,
     collection_id: i64,
@@ -1658,26 +1608,12 @@ mod tests {
     }
 
     #[test]
-    fn publish_snapshot_cap_is_clamped_and_derived_from_the_rpc_budget() {
-        assert_eq!(
-            KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES,
-            2 * 1024 * 1024,
-            "mirror of remote_control::manager::MAX_RPC_RESPONSE_BYTES"
-        );
-        assert!(
-            KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES < KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES,
-            "the snapshot result budget must leave room for the response envelope"
-        );
-        assert_eq!(
-            KB_PUBLISH_SNAPSHOT_MAX_CAP,
-            KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES / KB_PUBLISH_SNAPSHOT_ROW_WIRE_BYTES
-        );
-        assert!(
-            KB_PUBLISH_SNAPSHOT_MAX_CAP * KB_PUBLISH_SNAPSHOT_ROW_WIRE_BYTES
-                <= KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES,
-            "the derived row cap must fit the Web RPC wire budget"
-        );
-        assert_eq!(KB_PUBLISH_SNAPSHOT_MAX_CAP, 7_936);
+    fn publish_snapshot_cap_is_clamped_to_the_audited_maximum() {
+        // 审计值钉：20,000 行是发布快照的既定上界。发布面为桌面专用（web
+        // 中转 RPC 策略反钉 `kb_documents_for_publish`），不再派生自已退役的
+        // 中转 2 MiB 响应预算；JS 侧镜像由
+        // tests/kb_switch_publish_contracts.test.mjs 钉等值。
+        assert_eq!(KB_PUBLISH_SNAPSHOT_MAX_CAP, 20_000);
         assert_eq!(
             clamp_publish_snapshot_cap(None),
             KB_PUBLISH_SNAPSHOT_MAX_CAP
@@ -1693,70 +1629,6 @@ mod tests {
             clamp_publish_snapshot_cap(Some(KB_PUBLISH_SNAPSHOT_MAX_CAP + 1)),
             KB_PUBLISH_SNAPSHOT_MAX_CAP
         );
-    }
-
-    #[test]
-    fn publish_snapshot_trims_to_the_rpc_wire_budget_at_the_boundary() {
-        let row = Document {
-            id: 1,
-            collection_id: 1,
-            coll_name: Some("c".repeat(64)),
-            path: format!("/{}/doc.md", "p".repeat(512)),
-            name: "doc.md".to_string(),
-            ext: Some("md".to_string()),
-            size: 1024,
-            mtime: 1_700_000_000,
-            parse_status: "parsed".to_string(),
-            n_chunks: 3,
-        };
-        let row_bytes = serde_json::to_vec(&row).expect("serialize row").len();
-        let base = serde_json::to_vec(&KbPublishEnumeration {
-            documents: Vec::new(),
-            capped: false,
-        })
-        .expect("serialize empty snapshot")
-        .len();
-        let max_rows = (KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES - base + 1) / (row_bytes + 1);
-
-        let fitting = vec![row.clone(); max_rows];
-        let (kept, capped) = fit_publish_snapshot_to_wire_budget(fitting, false);
-        assert_eq!(
-            kept.len(),
-            max_rows,
-            "the exact boundary prefix must be kept"
-        );
-        assert!(!capped, "a snapshot within the wire budget stays complete");
-        let exact_len = serde_json::to_vec(&KbPublishEnumeration {
-            documents: kept,
-            capped,
-        })
-        .expect("serialize exact boundary snapshot")
-        .len();
-        assert!(exact_len <= KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES);
-        assert!(
-            exact_len + row_bytes + 1 > KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES,
-            "the next row must be the one that would overflow the RPC budget"
-        );
-
-        let overflow = vec![row; max_rows + 1];
-        let (kept, capped) = fit_publish_snapshot_to_wire_budget(overflow, false);
-        assert!(
-            capped,
-            "a snapshot over the byte budget must report capped=true"
-        );
-        assert_eq!(
-            kept.len(),
-            max_rows,
-            "the over-budget result keeps the deterministic prefix"
-        );
-        let final_len = serde_json::to_vec(&KbPublishEnumeration {
-            documents: kept,
-            capped,
-        })
-        .expect("serialize trimmed snapshot")
-        .len();
-        assert!(final_len <= KB_PUBLISH_SNAPSHOT_WIRE_BUDGET_BYTES);
-        assert!(final_len < KB_PUBLISH_SNAPSHOT_RPC_RESPONSE_BUDGET_BYTES);
     }
 
     #[test]
@@ -1812,7 +1684,10 @@ mod tests {
             .expect("collector body must close");
         let collector_body = &source[collector_start..collector_start + collector_end];
         assert!(collector_body.contains("clamp_publish_snapshot_cap(cap)"));
-        assert!(collector_body.contains("fit_publish_snapshot_to_wire_budget(documents, capped)"));
+        assert!(
+            !collector_body.contains("fit_publish_snapshot_to_wire_budget"),
+            "the relay-RPC byte trim must stay deleted: no reachable caller is governed by the retired 2 MiB relay response ceiling"
+        );
     }
 
     /// 导入补载的门控契约：模型未安装、已在位或不支持本地嵌入时不发起加载
