@@ -1705,7 +1705,10 @@
     }
     const enqueue = () => runSyncOnSession(sid, function () {
       const item = makeQueuedMessage(++itemIdSeq.value, content, content, content, [], meta || null, false);
-      if (expectedMode !== undefined) item.expectedMode = expectedMode;
+      if (expectedMode !== undefined) {
+        item.expectedMode = expectedMode;
+        item.requiredVisibleMode = expectedMode;
+      }
       state.queued.push(item);
     });
     await ensureSessionBufferLoaded(sid);

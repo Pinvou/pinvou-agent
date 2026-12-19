@@ -3225,6 +3225,21 @@ mod usage_occupancy_pins {
     //! needle).
 
     #[test]
+    fn turn_started_forwards_the_engine_submission_identity() {
+        let flattened: String = super::transcript_persist_pins::forwarder_body()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let started = flattened
+            .split_once("Event::TurnStarted{")
+            .expect("TurnStarted arm must exist")
+            .1;
+        assert!(started.contains(
+            "turn_lifecycle.emit_started_admission(&app,&session_id,turn_id.clone(),submission_id.as_deref(),)"
+        ));
+    }
+
+    #[test]
     fn turn_usage_tracks_the_freshest_reported_parent_input() {
         let flattened: String = super::transcript_persist_pins::forwarder_body()
             .chars()

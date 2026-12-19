@@ -2832,7 +2832,9 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
     // asynchronously and its outcome is unknown now — if the retry also
     // fails, flush's internal catch silently re-queues the chip, and a
     // conditional notice would leave the user with zero feedback.
-    if (!isBusyFor(sid)) flushQueued(sid);
+    // The entry arm parks the queue head before rethrowing a subscriber
+    // error. Contain that throw so callers still receive the failure result.
+    if (!isBusyFor(sid)) flushQueuedContainingThrow(sid);
     return false;
   }
 

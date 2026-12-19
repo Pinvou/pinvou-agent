@@ -3663,7 +3663,7 @@ async function interruptQueuedSteeredChipWithdrawsBeforeSending() {
   );
 }
 
-async function interruptQueuedFailureRestoresChipToQueue() {
+async function interruptQueuedFailureRestoresChipToQueue(throwDuringDrain = false) {
   const harness = createBridgeHarness();
   const bridge = harness.bridge;
   assert.strictEqual(await bridge.sessions.switchToSession("chat-queue-zap-fail"), true);
@@ -3678,8 +3678,28 @@ async function interruptQueuedFailureRestoresChipToQueue() {
   await tick();
   const queuedId = bridge.state.getMany(['sessions', 'chat', 'scheduled']).queued[0].id;
 
-  const result = await bridge.chat.interruptAndSendQueued("chat-queue-zap-fail", queuedId);
+  let sawRestoredChip = false;
+  let subscriberThrew = false;
+  const unsubscribe = throwDuringDrain
+    ? bridge.state.subscribe("chat", function (snapshot) {
+      const restored = snapshot.queued.some(item => item.id === queuedId && !item.steered);
+      if (restored) sawRestoredChip = true;
+      if (sawRestoredChip && !restored && !subscriberThrew) {
+        subscriberThrew = true;
+        throw new Error("compensating drain subscriber failure");
+      }
+    })
+    : () => {};
+  let result;
+  try {
+    result = await bridge.chat.interruptAndSendQueued("chat-queue-zap-fail", queuedId);
+  } finally {
+    unsubscribe();
+  }
   assert.strictEqual(result, false, "zap failure returns false");
+  if (throwDuringDrain) {
+    assert.ok(subscriberThrew, "the subscriber interrupted the compensating drain");
+  }
   await tick();
   await tick();
   const view = bridge.state.getMany(['sessions', 'chat', 'scheduled']);
@@ -7544,6 +7564,16 @@ async function desktopBackgroundReplyUsesNativeSessionMode() {
   const explicit = await bridge.chat.sendMessageToSession(sid, 'explicit Plan reply', null, 'plan');
   assert.equal((await explicit.completion).ok, true);
   assert.equal(submissions[1].expectedMode, 'plan');
+  const pending = await bridge.chat.sendMessageToSession(sid, 'queued Plan reply', null, 'plan');
+  assert.equal(pending.queued, true);
+  await bridge.sessions.switchToSession(sid);
+  const item = bridge.state.get('chat').queued.find(entry => entry.text === 'queued Plan reply');
+  assert.equal(item.requiredVisibleMode, 'plan');
+  assert.equal(await bridge.chat.interruptAndSendQueued(sid, item.id, 'yolo'), false);
+  assert.equal(submissions.length, 2, 'a mismatched queue zap must not submit the reply');
+  assert.equal(harness.calls.filter(call => call.cmd === 'cancel_generation').length, 0,
+    'a mismatched queue zap must not cancel the running turn');
+  assert.ok(bridge.state.get('chat').queued.some(entry => entry.id === item.id));
 }
 
 async function desktopRejectionRestoresItsOwningDraft(errorCode) {
@@ -10937,7 +10967,8 @@ Promise.resolve()
   .then(prioritizeQueuedSteerPromotesVisuallyWithoutWithdrawal)
   .then(prioritizeQueuedSteerBehindSteerRefuses)
   .then(interruptQueuedSteeredChipWithdrawsBeforeSending)
-  .then(interruptQueuedFailureRestoresChipToQueue)
+  .then(() => interruptQueuedFailureRestoresChipToQueue())
+  .then(() => interruptQueuedFailureRestoresChipToQueue(true))
   .then(interruptQueuedWhileIdleSendsWithoutCancel)
   .then(steerInvokeHangTimesOutAndRestoresInput)
   .then(interruptQueuedFailureLeavesFlushableChip)

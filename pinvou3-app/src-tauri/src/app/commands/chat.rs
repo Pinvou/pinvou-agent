@@ -494,17 +494,18 @@ fn checked_steer_refusal(checked: bool, reason: String) -> String {
 ///   failure-recovery path
 /// - engine idle (no active turn to accept the steer) → Err; the frontend
 ///   takes its failure-recovery path
-/// - with an expected generation, a changed turn or a full steer channel
-///   rejects the request without waiting for channel capacity
+/// - with an expected generation, the request waits for the session turn
+///   gate within STEER_CHAT_TIMEOUT, then rejects a changed turn or a full
+///   steer channel without waiting for channel capacity
 /// - callers without a generation keep the legacy capacity wait. The
 ///   foundation checks the target again before binding the request. A wedged
 ///   engine task that never drains is now bounded server-side too
 ///   (STEER_CHAT_TIMEOUT): the command settles Err with the specific
 ///   nothing-enqueued diagnosis (the `steer_chat_not_enqueued:` prefix,
 ///   `STEER_NOT_ENQUEUED` below) before the frontend's own 25s fallback has
-///   given up. The timeout
-///   cancels the future at the `reserve_owned()` await, i.e. BEFORE a permit
-///   or registration exists — nothing was enqueued, so no `chat:steer_dropped`
+///   given up. The timeout can occur while acquiring the session gate or
+///   waiting for admission, before a permit or registration exists —
+///   nothing was enqueued, so no `chat:steer_dropped`
 ///   event is owed. Because non-delivery is PROVEN, the frontend's shipped
 ///   reaction for this verdict (`classifySteerFailure` →
 ///   `backend_not_enqueued`) degrades the chip back to a queued entry and
@@ -564,8 +565,8 @@ pub async fn steer_chat(
             // backend_not_enqueued (degrade + auto-resend), prefixed with
             // the machine token it classifies on.
             let secs = STEER_CHAT_TIMEOUT.as_secs();
-            log::warn!("[pinvou3][chat] steer_chat timed out after {secs}s waiting for engine channel capacity sid={sid}");
-            format!("{STEER_NOT_ENQUEUED} timed out after {secs}s waiting for engine channel capacity; nothing was enqueued")
+            log::warn!("[pinvou3][chat] steer_chat timed out after {secs}s waiting for steer admission sid={sid}");
+            format!("{STEER_NOT_ENQUEUED} timed out after {secs}s waiting for steer admission; nothing was enqueued")
         })?
         .map_err(|e| checked_steer_refusal(checked, format!("steer_chat: {e:#}")))
 }
@@ -732,6 +733,26 @@ mod mode_admission_tests {
         let dispatch = body.find("chat_with_reservation(").unwrap();
         let reply = body.find("Ok(turn_generation)").unwrap();
         assert!(generation < dispatch && dispatch < reply);
+    }
+
+    #[test]
+    fn checked_steer_command_preserves_the_not_enqueued_verdict() {
+        let body = command_body("\npub async fn steer_chat(");
+        assert!(body.contains("let checked = expected_turn_generation.is_some();"));
+        assert!(
+            body.contains("checked_steer_refusal( checked, \"empty steer content\".to_string(), )")
+        );
+        assert!(body.contains(".map_err(|reason| checked_steer_refusal(checked, reason))?;"));
+        assert!(
+            body.contains(
+                "checked_steer_refusal(checked, \"invalid turn generation\".to_string())"
+            )
+        );
+        assert!(body.contains("pool.steer_for_turn(&sid, content, expected_turn_generation)"));
+        assert!(body.contains("{STEER_NOT_ENQUEUED} timed out after {secs}s waiting for steer admission; nothing was enqueued"));
+        assert!(body.contains(
+            ".map_err(|e| checked_steer_refusal(checked, format!(\"steer_chat: {e:#}\")))"
+        ));
     }
 
     #[test]
