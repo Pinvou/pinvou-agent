@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -18,12 +18,14 @@ mkdirSync(sharedDir, { recursive: true });
 writeFileSync(path.join(temp, 'package.json'), '{"type":"module"}\n');
 const modulePath = path.join(moduleDir, 'acp-state.js');
 copyFileSync(source, modulePath);
-for (const file of ['conversation-model.js', 'deepseek-conversation.js']) {
+for (const file of ['conversation-model.js', 'deepseek-conversation.js', 'model-recovery.js']) {
   copyFileSync(
     path.join(root, 'src', 'features', 'conversation', file),
     path.join(conversationDir, file),
   );
 }
+copyFileSync(path.join(root, 'src', 'shared', 'i18n.js'), path.join(sharedDir, 'i18n.js'));
+cpSync(path.join(root, 'src', 'shared', 'i18n'), path.join(sharedDir, 'i18n'), { recursive: true });
 copyFileSync(
   path.join(root, 'src', 'shared', 'shell-tools.mjs'),
   path.join(sharedDir, 'shell-tools.mjs'),
@@ -259,6 +261,42 @@ try {
     'Unknown JSON field: \"baseRefOid\"\nworktree /workspace/pinvou3\n',
     'command output must not render ANSI colors or OSC hyperlinks as garbage',
   );
+
+  // Raw ACP tool rows carry title/kind/rawInput and no tool.name. A shell call
+  // missing kind must still normalize to a command execution row, account for
+  // its nonzero exit code, and not fabricate a name for non-alias titles.
+  const rawShellEvents = [
+    event(40, 'user_message', { content: [{ type: 'text', text: '跑测试' }] }, 'turn-raw-shell'),
+    event(41, 'turn_started', { status: 'running' }, 'turn-raw-shell'),
+    event(42, 'tool_call', { update: {
+      toolCallId: 'raw-shell-title',
+      title: 'Bash',
+      status: 'completed',
+      rawInput: { command: 'npm test' },
+      rawOutput: { exit_code: 2, formatted_output: 'failed' },
+    } }, 'turn-raw-shell'),
+    event(43, 'tool_call', { update: {
+      toolCallId: 'raw-shell-command',
+      title: 'Run project checks',
+      status: 'completed',
+      rawInput: { command: 'npm run lint' },
+      rawOutput: { exit_code: 0 },
+    } }, 'turn-raw-shell'),
+    event(44, 'turn_completed', { status: 'Completed', error: null }, 'turn-raw-shell'),
+  ];
+  const rawShellTurn = projectAcpTimeline(rawShellEvents).turns[0];
+  assert.deepEqual(rawShellTurn.items.map(item => item.type), ['command_execution', 'command_execution']);
+  const [shellByTitle, shellByCommand] = rawShellTurn.items;
+  assert.equal(shellByTitle.tool.kind, 'execute');
+  assert.equal(shellByTitle.tool.name, 'Bash');
+  assert.equal(shellByTitle.tool.title, 'Bash');
+  assert.equal(commandExecutionDetails(shellByTitle.tool).command, 'npm test');
+  assert.equal(commandExecutionDetails(shellByTitle.tool).exitCode, 2);
+  assert.equal(shellByCommand.tool.kind, 'execute');
+  assert.equal(Object.hasOwn(shellByCommand.tool, 'name'), false, 'non-alias title must not fabricate tool.name');
+  assert.equal(commandExecutionDetails(shellByCommand.tool).command, 'npm run lint');
+  assert.equal(rawShellTurn.operationCount, 2);
+  assert.equal(rawShellTurn.failedOperationCount, 1, 'raw shell rows must account for nonzero exit codes');
 
   assert.equal(workspaceMarkdownResource('docs/report.md'), 'docs/report.md');
   assert.equal(workspaceMarkdownResource('file:///workspace/report.md'), 'file:///workspace/report.md');
@@ -697,8 +735,56 @@ try {
     && runtime.includes('cancel_without_active_prompt')
     && runtime.includes('runtime.busy.load(Ordering::Acquire)'),
   'app restart and stale stop must close orphaned ACP turns without cancelling an idle runtime');
-  assert.ok(runtime.includes('LoadSessionRequest::new(saved_id.clone(), workspace.clone())'));
-  assert.ok(runtime.includes('NewSessionRequest::new(workspace)'));
+  // session/load is bounded by ACP_SESSION_LOAD_TIMEOUT: the load await sits
+  // inside tokio::time::timeout. Pinned with a whitespace- and comma-tolerant
+  // regex: trailing commas are tolerated after every argument and after both
+  // closing parens, so every rustfmt reflow shape matches — one-arg-per-line
+  // inside `new`, the whole call on one line, and `send_request`'s argument
+  // broken onto its own line with a trailing comma (r5 review; the string-
+  // includes pin this replaces was layout-shaped and desynced from the code
+  // it guards when the load-session block got reflowed onto one line as part
+  // of commit e92afbb39f's ~114-line reflow of this file, turning this suite
+  // red with no behavior change on the Rust side).
+  assert.ok(
+    /tokio::time::timeout\(\s*ACP_SESSION_LOAD_TIMEOUT,\s*connection\s*\.send_request\(\s*LoadSessionRequest::new\(\s*saved_id\.clone\(\),?\s*workspace\.clone\(\),?\s*\),?\s*\)\s*\.block_task\(\)\s*,?\s*\)/.test(runtime),
+    'the saved-session load await must stay wrapped in the ACP_SESSION_LOAD_TIMEOUT bound',
+  );
+  // The bound VALUES are part of the shipped contract (docs/multi-agent-acp.md
+  // documents 120s/120s/30s); pin the literals so a silent 120→60 or 30→10
+  // revert turns red — the wrap regex above pins the shape, not the numbers.
+  assert.ok(
+    /const ACP_SESSION_LOAD_TIMEOUT:\s*std::time::Duration\s*=\s*std::time::Duration::from_secs\(120\)/.test(runtime),
+    'ACP session/load bound must stay at 120s',
+  );
+  assert.ok(
+    /const ACP_SESSION_NEW_TIMEOUT:\s*std::time::Duration\s*=\s*std::time::Duration::from_secs\(120\)/.test(runtime),
+    'ACP session/new bound must stay at 120s',
+  );
+  assert.ok(
+    /const ACP_CONFIG_REQUEST_TIMEOUT:\s*std::time::Duration\s*=\s*std::time::Duration::from_secs\(30\)/.test(runtime),
+    'ACP config/mode request bound must stay at 30s',
+  );
+  assert.ok(
+    /NewSessionRequest::new\(\s*workspace\s*\)/.test(runtime),
+    'a missing saved session must rebuild through session/new on the same workspace',
+  );
+  // The session/new and config/mode WRAPS join the load pin (r9 review):
+  // removing either `tokio::time::timeout(...)` wrap compiles and leaves
+  // every const-literal pin above green — the constants stay referenced by
+  // their own timeout messages — so the wiring itself needs pins. Mutation
+  // evidence: the session/new wrap was removed, the suite stayed green.
+  assert.ok(
+    /tokio::time::timeout\(\s*ACP_SESSION_NEW_TIMEOUT,\s*connection\s*\.send_request\(\s*NewSessionRequest::new\(\s*workspace\s*\),?\s*\)\s*\.block_task\(\)\s*,?\s*\)/.test(runtime),
+    'the fresh session/new await must stay wrapped in the ACP_SESSION_NEW_TIMEOUT bound',
+  );
+  assert.ok(
+    /tokio::time::timeout\(\s*ACP_CONFIG_REQUEST_TIMEOUT,\s*connection\s*\.send_request\(\s*SetSessionConfigOptionRequest::new\(/.test(runtime),
+    'set_config_option must stay wrapped in the ACP_CONFIG_REQUEST_TIMEOUT bound',
+  );
+  assert.ok(
+    /tokio::time::timeout\(\s*ACP_CONFIG_REQUEST_TIMEOUT,\s*connection\s*\.send_request\(\s*SetSessionModeRequest::new\(/.test(runtime),
+    'set_mode must stay wrapped in the ACP_CONFIG_REQUEST_TIMEOUT bound',
+  );
   assert.ok(runtime.includes('会话绑定的项目目录已不可用'), 'missing projects must not silently fall back');
   assert.ok(runtime.includes('apply_saved_mode('), 'saved Full Access mode must be restored after new/load');
   // Commit 22559510e extracted the repeated permission+elicitation settlement
@@ -1231,14 +1317,18 @@ try {
     && composerControls.includes("if (collection.source === 'remote') {")
     && composerControls.includes('if (onMount) onMount(collection.id);')
     && composerControls.includes('if (onUnmount) onUnmount();')
-    && composerControls.includes('if (onSwitch) { onSwitch(target, { isPlan, busy }); return; }'),
-  'extracted controls must keep explicit Code mounts local while preserving the bridge fallback');
+    && composerControls.includes('if (!onSwitch) return;')
+    && composerControls.includes('onSwitch(target, { isPlan, busy });')
+    && !composerControls.includes('bridge.interaction.setPlanModeNext')
+    && !composerControls.includes('bridge.interaction.exitPlanToYolo'),
+  'extracted controls must keep explicit Code mounts local while dispatching only through the gate-owning onSwitch (the old bridge fallback bypassed the ChatView Yolo gate — #445 R9 parity, review 5812242993)');
   // 等值守卫：点击已激活模式必须早退，避免代码车道 onSwitch 路径每次点击都触发
   // 冗余 refreshNativeControls（3 次 invoke）；ChatView bridge 路径同样受益。
-  assert.ok(composerControls.includes("(target === 'plan' && isPlan) || (target === 'yolo' && !isPlan)"),
+  // tri-mode：三档（yolo/auto/plan）后早退收敛为单比较 target === activeMode。
+  assert.ok(composerControls.includes('if (target === activeMode) return;'),
   'ComposerModeChip must early-return when the clicked mode equals the active mode');
   const sharedModeSwitch = composerControls.slice(
-    composerControls.indexOf('async function switchTo(target)'),
+    composerControls.indexOf('function switchTo(target)'),
     composerControls.indexOf('const optCls'),
   );
   const nativeModeSwitch = codexView.slice(

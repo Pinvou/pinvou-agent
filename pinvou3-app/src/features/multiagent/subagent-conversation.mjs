@@ -20,6 +20,7 @@ import { isNeutralEndingStatus } from './overlay-model.mjs';
 // not put raw provider bodies (potentially credential-bearing) on screen.
 import { timelineDisplayError, timelineUserError } from '../conversation/deepseek-conversation.js';
 import { isInternalUserMessage } from '../../shared/internal-message.mjs';
+import { isShellExecutionTool } from '../../shared/shell-tools.mjs';
 
 const FILE_CHANGE_TOOLS = new Set([
   'write',
@@ -29,16 +30,6 @@ const FILE_CHANGE_TOOLS = new Set([
   'append_file',
   'apply_patch',
   'fim_edit',
-]);
-const COMMAND_TOOLS = new Set([
-  'bash',
-  'exec_shell',
-  'exec_shell_wait',
-  'exec_shell_interact',
-  'exec_wait',
-  'exec_interact',
-  'task_shell_start',
-  'Bash',
 ]);
 const OPERATION_TYPES = new Set(['command_execution', 'file_change', 'tool']);
 
@@ -64,7 +55,7 @@ function toolItemType(name, input) {
     return ['write', 'edit', 'patch'].includes(action) ? 'file_change' : 'tool';
   }
   if (FILE_CHANGE_TOOLS.has(name)) return 'file_change';
-  if (COMMAND_TOOLS.has(name)) return 'command_execution';
+  if (isShellExecutionTool(name)) return 'command_execution';
   return 'tool';
 }
 

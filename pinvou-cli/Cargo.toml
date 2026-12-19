@@ -3,13 +3,19 @@ members = ["crates/*"]
 # Virtual workspaces default to resolver "1" regardless of member editions,
 # so this explicit key is load-bearing: "3" is the MSRV-aware resolver that
 # src-tauri/knowledge get from their edition-2024 package manifests —
-# `cargo update` here respects rust-version = 1.90 and holds back crates
+# `cargo update` here respects rust-version = 1.94 and holds back crates
 # needing a newer rustc when a compatible version exists.
 resolver = "3"
 
+# rustls hold pointer: this workspace has no direct rustls requirement (the
+# crate reaches the graph transitively via pinvou3-lib/reqwest). The 0.23.46
+# hold and its ring default_provider rationale are documented on
+# pinvou3-app/src-tauri/Cargo.toml's rustls entry, and
+# scripts/tests/test_rustls_hold.py machine-guards this lock at 0.23.46.
+
 [workspace.package]
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.94"
 license = "MIT"
 
 [workspace.dependencies]

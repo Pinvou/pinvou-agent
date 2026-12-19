@@ -15,13 +15,16 @@
 //!   the divergence note in `features::voice::contract`), with the same
 //!   expected byte size, and the same `PINVOU3_ASR_CMD` / `PINVOU3_DEEPSPEECH2_CMD` /
 //!   `PADDLESPEECH_BIN` external-CLI fallback chain with the same `asr
-//!   --model --lang --input` protocol, 60 s default timeout and exit-code-6
+//!   --model --lang --input` protocol, 300 s default timeout and exit-code-6
 //!   "no speech" convention.
-//! - the NATIVE engine lane's wait budget is GUI parity by default: 300 s,
-//!   mirroring the app's `features::voice::voice_asr::transcribe` ("long
-//!   recordings can take minutes", voice_asr.rs), while the external-CLI
-//!   protocol lane keeps the 60 s default of the app's `run_local_asr_cli`;
-//!   both lanes honor the same `PINVOU3_ASR_TIMEOUT_SECS` /
+//! - both engine lanes' wait budgets default to 300 s ("long recordings can
+//!   take minutes", voice_asr.rs): the native lane mirrors the app's
+//!   `features::voice::voice_asr::transcribe` GUI parity, and the external-CLI
+//!   protocol lane shares the contract's
+//!   `VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS` with the app's `run_local_asr_cli`
+//!   so a legitimate long-recording transcription cannot die as a spurious
+//!   `asr_timeout` on either surface; both honor the same
+//!   `PINVOU3_ASR_TIMEOUT_SECS` /
 //!   `PINVOU3_DEEPSPEECH2_TIMEOUT_SECS` override (round-50 review: the
 //!   native lane previously borrowed the external lane's 60 s default
 //!   without disclosure).
@@ -96,11 +99,14 @@ use std::time::{Duration, Instant};
 use crate::support::{family_lock, file_is_sha256, render, success};
 use crate::{CliError, CliOutcome, OutputMode};
 use pinvou3_lib::features::voice::contract::{
-    asr_dir, asr_download_max_bytes, current_model_spec, engine_binary_name,
-    kimi_supports_disabled_thinking, sanitize_voice_postprocess_output,
-    truncate_voice_postprocess_input, voice_postprocess_max_tokens, voice_postprocess_prompt,
-    voice_postprocess_retry_prompt, voice_postprocess_timeout, voice_postprocess_user_content,
+    VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES, VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS,
+    VOICE_NATIVE_ASR_TIMEOUT_SECS, asr_dir, asr_download_max_bytes, current_model_spec,
+    engine_binary_name, kimi_supports_disabled_thinking, sanitize_voice_postprocess_output,
+    truncate_voice_postprocess_input, voice_postprocess_input_clipped,
+    voice_postprocess_max_tokens, voice_postprocess_prompt, voice_postprocess_retry_prompt,
+    voice_postprocess_timeout, voice_postprocess_user_content,
 };
+use pinvou3_lib::platform::{DRAIN_GRACE, collect_capped_drains, spawn_capped_drains};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VoiceCommand {
@@ -1558,7 +1564,7 @@ fn native_engine_transcribe(wav: &Path, ffmpeg: bool) -> Result<String, CliError
     // pid-recycling-scale misdirect, and connectors/code make the opposite
     // release-before-drain trade for their own drain shapes.
     let _supervised_engine = crate::support::supervise::GroupGuard::arm(child.id());
-    let (stdout_rx, stderr_rx) = spawn_capped_drains(&mut child);
+    let (stdout_rx, stderr_rx) = spawn_capped_drains(&mut child, MAX_ENGINE_OUTPUT_BYTES);
 
     let timeout = native_engine_timeout_secs();
     let status = wait_asr_child(
@@ -1574,8 +1580,7 @@ fn native_engine_transcribe(wav: &Path, ffmpeg: bool) -> Result<String, CliError
     // (the same hazard the probe and login lanes bound). A straggler is left
     // alone for the reaped-pid reason above, so the drains may come back
     // short and surface as the usual parse failure instead of a hang.
-    let stdout = drain_with_grace(stdout_rx);
-    let stderr = drain_with_grace(stderr_rx);
+    let (stdout, stderr) = collect_capped_drains(stdout_rx, stderr_rx, DRAIN_GRACE);
     let _ = std::fs::remove_file(&normalized);
     let status = status?;
     if !status.success() {
@@ -1604,12 +1609,17 @@ fn asr_timeout_env_override_secs() -> Option<u64> {
         .filter(|secs| *secs > 0)
 }
 
-/// External-CLI protocol lane's wait budget: the module header scopes this
-/// lane as a mirror of the app's `run_local_asr_cli`, whose
-/// `local_asr_timeout` (`app/commands/voice.rs`) defaults to 60 s under the
-/// same env override.
+/// External-CLI protocol lane's wait budget, shared with the app: this lane
+/// and the app's `run_local_asr_cli` drive the same
+/// `asr --model --lang --input` protocol, so both default to the contract's
+/// [`VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS`] — a 60 s cut turns a legitimate
+/// long-recording transcription into a spurious `asr_timeout` on whichever
+/// surface still carries it (the same failure the native lane's round-50
+/// raise fixed). The env override still wins.
+const EXTERNAL_CLI_TIMEOUT_SECS: u64 = VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS;
+
 fn asr_timeout_secs() -> u64 {
-    asr_timeout_env_override_secs().unwrap_or(60)
+    asr_timeout_env_override_secs().unwrap_or(EXTERNAL_CLI_TIMEOUT_SECS)
 }
 
 /// Native engine lane's wait budget, GUI parity: the app's native lane
@@ -1617,11 +1627,10 @@ fn asr_timeout_secs() -> u64 {
 /// 300 s "because long recordings can take minutes" (voice_asr.rs) — a
 /// 60 s cut there turns a legitimate long-recording transcription into a
 /// spurious timeout, which is exactly what this lane silently did before
-/// round-50 by reusing the external-CLI lane's default. The app constant is
-/// a literal inside a `pub(crate)` module the CLI cannot import, so it is
-/// mirrored here as a named constant; the same env override still wins over
-/// it.
-const NATIVE_ENGINE_TIMEOUT_SECS: u64 = 300;
+/// round-50 by reusing the external-CLI lane's default. Both surfaces now
+/// derive the native budget from the shared contract constant; the same env
+/// override still wins over it.
+const NATIVE_ENGINE_TIMEOUT_SECS: u64 = VOICE_NATIVE_ASR_TIMEOUT_SECS;
 
 /// The native engine lane's wait budget: the env override first (see
 /// [`asr_timeout_env_override_secs`]), then the GUI-parity default
@@ -1633,62 +1642,7 @@ fn native_engine_timeout_secs() -> u64 {
 /// Size bound for one captured ASR stream (stdout or stderr): a chatty
 /// engine must not buffer unbounded output for the whole timeout window
 /// (every other capture in the CLI is size-capped too).
-const MAX_ENGINE_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Drains one child output pipe, KEEPING at most [`MAX_ENGINE_OUTPUT_BYTES`]
-/// and decoding lossily, so a chatty engine neither buffers without bound nor
-/// fails the whole transcription over an invalid byte.
-///
-/// The bytes past the cap are read and discarded rather than left in the
-/// pipe: a `take(cap)` that simply stops reading leaves the write end full,
-/// so the engine blocks in `write()` until its wait budget fires — turning a
-/// merely verbose engine into a full-budget stall reported as a timeout.
-/// The keep-cap-but-drain-to-EOF loop is the shared
-/// [`drain_capped_to_eof`](crate::support::drain_capped_to_eof) (hoisted
-/// from code.rs, round-50 review); the GUI's equivalent
-/// (`app/commands/voice.rs`) reads to EOF for the same reason. The shared
-/// helper keeps a `cap + 1` window (code.rs's truncation-bookkeeping
-/// convention); this lane's documented bound is exactly
-/// [`MAX_ENGINE_OUTPUT_BYTES`], so the extra byte is trimmed before the
-/// lossy decode — behavior-identical to the previous local loop.
-fn drain_capped<R: std::io::Read>(pipe: Option<R>) -> String {
-    let (mut kept, _) = crate::support::drain_capped_to_eof(pipe, MAX_ENGINE_OUTPUT_BYTES);
-    kept.truncate(MAX_ENGINE_OUTPUT_BYTES as usize);
-    String::from_utf8_lossy(&kept).into_owned()
-}
-
-/// Collects one capped pipe drain through a bounded grace instead of an
-/// unbounded join: a descendant that inherited the pipe's write end can keep
-/// it open past the engine's exit, and `read_to_end` never sees EOF. On
-/// grace expiry the straggler is left alone — this process exits right
-/// after, closing the read end, and the shortfall surfaces as the usual
-/// parse/length failure instead of a hang.
-fn drain_with_grace(rx: std::sync::mpsc::Receiver<String>) -> String {
-    rx.recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap_or_default()
-}
-
-/// Spawns the two size-capped drain threads for a just-spawned ASR child —
-/// the identical scaffolding (pipe take, channel pair, one thread per pipe)
-/// both the native and the external lane run before their bounded wait.
-fn spawn_capped_drains(
-    child: &mut std::process::Child,
-) -> (
-    std::sync::mpsc::Receiver<String>,
-    std::sync::mpsc::Receiver<String>,
-) {
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
-    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = stdout_tx.send(drain_capped(stdout_pipe));
-    });
-    std::thread::spawn(move || {
-        let _ = stderr_tx.send(drain_capped(stderr_pipe));
-    });
-    (stdout_rx, stderr_rx)
-}
+const MAX_ENGINE_OUTPUT_BYTES: u64 = VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES;
 
 /// The bounded wait both ASR lanes share, parameterized only by the lane's
 /// timeout and its three error texts; the loop and its kill/reap rule live
@@ -1783,7 +1737,7 @@ fn external_cli_transcribe(command: &Path, wav: &Path) -> Result<String, CliErro
     // The supervised bracket for this spawn, pairing registration with the
     // forget on every exit below (see the local-engine lane).
     let _supervised_cli = crate::support::supervise::GroupGuard::arm(child.id());
-    let (stdout_rx, stderr_rx) = spawn_capped_drains(&mut child);
+    let (stdout_rx, stderr_rx) = spawn_capped_drains(&mut child, MAX_ENGINE_OUTPUT_BYTES);
 
     // The bounded wait carries the shared kill/reap rule (see
     // `wait_asr_child`); the lane-specific fact it must not erase: a
@@ -1800,8 +1754,7 @@ fn external_cli_transcribe(command: &Path, wav: &Path) -> Result<String, CliErro
     // A pipe-inheriting descendant can hold EOF open past the CLI's exit, so
     // collect through the bounded grace instead of an unbounded join (see the
     // local-engine lane).
-    let stdout = drain_with_grace(stdout_rx);
-    let stderr = drain_with_grace(stderr_rx);
+    let (stdout, stderr) = collect_capped_drains(stdout_rx, stderr_rx, DRAIN_GRACE);
     let status = status?;
     if !status.success() {
         if status.code() == Some(6) {
@@ -2002,9 +1955,15 @@ fn postprocess(
         CliError::usage("voice postprocess requires exactly one of --text or --text-file")
     })?;
     // Same input hygiene as the ASR text: regular files only, 64 KiB cap,
-    // then the app's 4000-character model-input truncation
-    // (`truncate_voice_postprocess_input` is applied to the draft there too).
+    // then the app's `VOICE_POSTPROCESS_MAX_INPUT_CHARS` model-input
+    // truncation (`truncate_voice_postprocess_input` is applied to the draft
+    // there too).
     let draft_input = read_source(draft, draft_file, "draft")?;
+    // Clip detection on the UNtruncated draft, taken before `draft_text`
+    // consumes the raw string below.
+    let draft_clipped = draft_input
+        .as_deref()
+        .is_some_and(|draft| voice_postprocess_input_clipped(draft.trim()));
     let draft_text = draft_input
         .map(|draft| truncate_voice_postprocess_input(draft.trim()))
         .filter(|draft| !draft.is_empty());
@@ -2019,25 +1978,34 @@ fn postprocess(
         ));
     }
     let raw_text = truncate_voice_postprocess_input(raw_input.trim());
+    // GUI parity (`app/commands/voice.rs`): detect clipping on the UNtruncated
+    // strings and OR it into the reported `truncated` flag — a rewrite
+    // computed from a clipped prefix must never print `Truncated: false`. The
+    // draft is the rewrite target only in edit mode; outside edit mode it is
+    // reference context, so its clipping must not flag the result.
+    let input_clipped = voice_postprocess_input_clipped(raw_input.trim())
+        || (matches!(mode, PostprocessMode::Edit) && draft_clipped);
     if raw_text.is_empty() {
         // Mirror of the GUI early return: pure-noise input short-circuits to
-        // an empty result without touching the model.
+        // an empty result without touching the model. `truncated` still
+        // carries input clipping (edit mode can clip a non-empty draft).
         let value = serde_json::json!({
             "text": "",
             "mode": mode.as_str(),
             "source": "empty",
-            "truncated": false,
+            "truncated": input_clipped,
             "omitted_stages": POSTPROCESS_OMITTED_STAGES,
         });
         // The empty short-circuit discloses the omitted GUI stages exactly
         // like the model path does: same JSON field, same line set (the
-        // `Truncated: false` line keeps the human schema branch-independent,
+        // `Truncated:` line keeps the human schema branch-independent,
         // mirroring the model path below), same trailing Note line.
         return Ok(success(render(
             output,
             format!(
-                "Mode: {}\nSource: empty\nTruncated: false\nText:\n{}",
+                "Mode: {}\nSource: empty\nTruncated: {}\nText:\n{}",
                 mode.as_str(),
+                input_clipped,
                 POSTPROCESS_NOTE
             ),
             &value,
@@ -2138,17 +2106,20 @@ fn postprocess(
         async move { work.await.map_err(std::convert::Into::into) }
     })
     .map_err(|error| CliError::failed(format!("voice postprocess failed: {error:#}")))?;
+    // Input clipping ORs into the reported flag (see above): the model output
+    // itself may be complete, but it was computed from a clipped prefix.
+    let truncated = host_result.truncated || input_clipped;
     let value = serde_json::json!({
         "text": host_result.text,
         "mode": mode_str,
         "source": "llm",
-        "truncated": host_result.truncated,
+        "truncated": truncated,
         "omitted_stages": POSTPROCESS_OMITTED_STAGES,
     });
     let human = format!(
         "Mode: {}\nSource: llm\nTruncated: {}\nText: {}\n{}",
         mode_str,
-        host_result.truncated,
+        truncated,
         // The text is model output parsing an untrusted document: the same
         // ESC/bidi block sanitizer as the transcribe lane applies (JSON mode
         // keeps the verbatim bytes via serde).
@@ -2538,6 +2509,7 @@ mod transcript_tests {
 #[cfg(test)]
 mod review_fix_tests {
     use super::*;
+    use pinvou3_lib::platform::drain_capped_text;
 
     /// Round-21 review finding (the asr-install readiness gate): a steps-empty
     /// run must not print "ASR already ready" while the engine binary is
@@ -2716,7 +2688,7 @@ mod review_fix_tests {
     /// and the user gets a full-budget stall reported as a timeout instead of
     /// a bounded read. The bytes past the cap must be consumed and discarded
     /// (the same contract as the shared
-    /// `support::drain_capped_to_eof`, hoisted from code.rs).
+    /// `platform::drain_capped_to_eof` primitive).
     #[test]
     fn drain_capped_keeps_the_cap_but_still_reads_to_eof() {
         struct Chatty {
@@ -2738,10 +2710,13 @@ mod review_fix_tests {
         }
         let consumed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let total = MAX_ENGINE_OUTPUT_BYTES + 3 * 1024 * 1024;
-        let drained = drain_capped(Some(Chatty {
-            remaining: total,
-            consumed: std::sync::Arc::clone(&consumed),
-        }));
+        let drained = drain_capped_text(
+            Some(Chatty {
+                remaining: total,
+                consumed: std::sync::Arc::clone(&consumed),
+            }),
+            MAX_ENGINE_OUTPUT_BYTES,
+        );
         assert_eq!(
             drained.len() as u64,
             MAX_ENGINE_OUTPUT_BYTES,
@@ -2833,8 +2808,8 @@ mod tests {
         anthropic_stop_reason_says_truncated, apply_postprocess_reasoning_controls,
         asr_download_max_bytes, asr_preflight, asr_timeout_secs, download_to, execute,
         native_engine_timeout_secs, postprocess_anthropic_body, postprocess_chat_body,
-        postprocess_http_exchange, transcribe_with, voice_postprocess_max_tokens,
-        voice_postprocess_prompt,
+        postprocess_http_exchange, transcribe_with, voice_postprocess_input_clipped,
+        voice_postprocess_max_tokens, voice_postprocess_prompt,
     };
 
     /// Serves `body` exactly once on a loopback `std::net::TcpListener` (no
@@ -2979,8 +2954,8 @@ content-length: {}\r\n\r\n{}",
     /// (`voice_asr.rs`, "long recordings can take minutes") — borrowing
     /// the external-CLI lane's 60 s default cut legitimate long-recording
     /// transcriptions into spurious `asr_engine_error` timeouts, undisclosed.
-    /// The external-CLI lane keeps its own 60 s default, and the env override
-    /// (`PINVOU3_ASR_TIMEOUT_SECS`, falling back to
+    /// The external-CLI lane aligns with the same 300 s default, and the env
+    /// override (`PINVOU3_ASR_TIMEOUT_SECS`, falling back to
     /// `PINVOU3_DEEPSPEECH2_TIMEOUT_SECS`) wins over either lane's default,
     /// with invalid values falling through.
     #[test]
@@ -2999,8 +2974,8 @@ content-length: {}\r\n\r\n{}",
             );
             assert_eq!(
                 asr_timeout_secs(),
-                60,
-                "the external-CLI lane keeps its scoped 60 s default"
+                300,
+                "the external-CLI lane aligns with the native 300 s default"
             );
         }
         {
@@ -3037,8 +3012,33 @@ content-length: {}\r\n\r\n{}",
                 300,
                 "an invalid override must fall through to the lane default"
             );
-            assert_eq!(asr_timeout_secs(), 60);
+            assert_eq!(asr_timeout_secs(), 300);
         }
+    }
+
+    /// The external-CLI lane's budget must DERIVE from the shared contract
+    /// constant, not restate a value. A `= NATIVE_ENGINE_TIMEOUT_SECS` (or
+    /// any same-value literal) revert compiles, passes every value pin, and
+    /// silently severs GUI/CLI parity the next time the contract moves — a
+    /// value assert cannot see it (both spellings are 300), so the
+    /// derivation itself is pinned at the source level. The check is
+    /// line-anchored (`contains` over the whole file would find its own
+    /// needle literal inside this test and can never fail), and the
+    /// constant must stay on one line for it to read (rustfmt keeps a
+    /// 59-char const unwrapped).
+    #[test]
+    fn external_cli_budget_derives_from_the_shared_contract_constant() {
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/voice.rs"));
+        let line = source
+            .lines()
+            .find(|l| l.starts_with("const EXTERNAL_CLI_TIMEOUT_SECS:"))
+            .expect("the external-CLI lane's wait-budget constant must exist");
+        assert!(
+            line.trim_end()
+                .ends_with("= VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS;"),
+            "the external-CLI lane's wait budget must derive from the shared \
+             contract constant, not from a same-value restate: {line}",
+        );
     }
 
     /// The band arithmetic must be the app twin's exact formula
@@ -3691,6 +3691,69 @@ content-length: {}\r\n\r\n{}",
             error.to_string().contains("--text"),
             "the refusal must name the text-source options: {error}"
         );
+    }
+
+    /// r8 review: the r6 waiver declined a test for the clip-OR composition
+    /// on the model path (host-gated), but the empty-input short-circuit is
+    /// host-free — `execute` runs it without config or a model, so the OR's
+    /// edit-mode gating is directly assertable. Dropping the `Edit` gate
+    /// (the exact one-token slip the r2 wave fixed in the GUI — dictation
+    /// flagged for reference-context clipping) or dropping the OR itself
+    /// both turn this red.
+    #[test]
+    fn empty_input_carries_the_clip_flag_with_edit_mode_gating() {
+        let clipped_draft = "d".repeat(20_000);
+        assert!(
+            voice_postprocess_input_clipped(&clipped_draft),
+            "the fixture must actually clip (guards against a silent cap raise past the fixture)"
+        );
+
+        // Edit mode: a clipped draft is the rewrite target — its clipping
+        // must OR into `truncated` on the empty short-circuit.
+        let edit = execute(
+            VoiceCommand::Postprocess {
+                mode: PostprocessMode::Edit,
+                text: Some("   \n\t".to_string()),
+                text_file: None,
+                draft: Some(clipped_draft.clone()),
+                draft_file: None,
+            },
+            OutputMode::Json,
+        )
+        .expect("the empty short-circuit must succeed without a host");
+        assert!(
+            edit.stdout.contains("\"source\":\"empty\""),
+            "{}",
+            edit.stdout
+        );
+        assert!(
+            edit.stdout.contains("\"truncated\":true"),
+            "edit-mode draft clipping must flag the empty result: {}",
+            edit.stdout
+        );
+
+        // Task mode: the same clipped draft is reference context only —
+        // the Edit gate must keep `truncated` false.
+        let task = execute(
+            VoiceCommand::Postprocess {
+                mode: PostprocessMode::Task,
+                text: Some("   \n\t".to_string()),
+                text_file: None,
+                draft: Some(clipped_draft),
+                draft_file: None,
+            },
+            OutputMode::Json,
+        )
+        .expect("the empty short-circuit must succeed without a host");
+        assert!(
+            task.stdout.contains("\"truncated\":false"),
+            "reference-context clipping must NOT flag the empty result: {}",
+            task.stdout
+        );
+        // (The first OR leg — raw-text clipping — cannot reach the empty
+        // short-circuit: a clipped raw text truncates to a non-empty
+        // prefix, so the model path runs instead. Only the draft leg can
+        // contribute here, which is exactly what the two cases above pin.)
     }
 }
 

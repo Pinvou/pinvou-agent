@@ -397,8 +397,14 @@ mod tests {
         maintenance.wait_for_shutdown().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn upload_uninstall_preserves_dequeued_terminal_until_host_finishes() {
+    #[test]
+    fn upload_uninstall_preserves_dequeued_terminal_until_host_finishes() {
+        crate::platform::test_support::run_engine_test(
+            upload_uninstall_preserves_dequeued_terminal_until_host_finishes_body,
+        );
+    }
+
+    async fn upload_uninstall_preserves_dequeued_terminal_until_host_finishes_body() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = deepseek_tui::core::engine::EngineConfig {
             workspace: directory.path().to_owned(),
@@ -472,8 +478,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn upload_uninstall_receipt_does_not_retain_engine_event_queue() {
+    #[test]
+    fn upload_uninstall_receipt_does_not_retain_engine_event_queue() {
+        crate::platform::test_support::run_engine_test(
+            upload_uninstall_receipt_does_not_retain_engine_event_queue_body,
+        );
+    }
+
+    async fn upload_uninstall_receipt_does_not_retain_engine_event_queue_body() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = deepseek_tui::core::engine::EngineConfig {
             workspace: directory.path().to_owned(),
@@ -602,8 +614,14 @@ for line in sys.stdin:
         }
     }
 
-    #[tokio::test]
-    async fn upload_uninstall_waits_for_live_mcp_cwd_before_moving_package() {
+    #[test]
+    fn upload_uninstall_waits_for_live_mcp_cwd_before_moving_package() {
+        crate::platform::test_support::run_engine_test(
+            upload_uninstall_waits_for_live_mcp_cwd_before_moving_package_body,
+        );
+    }
+
+    async fn upload_uninstall_waits_for_live_mcp_cwd_before_moving_package_body() {
         let fixture = live_mcp(false);
         let snapshot = tokio::time::timeout(RELEASE_TIMEOUT, fixture.handle.bootstrap_mcp())
             .await
@@ -633,8 +651,14 @@ for line in sys.stdin:
         assert!(fixture.recycled.join("mcp/server.py").is_file());
     }
 
-    #[tokio::test]
-    async fn upload_uninstall_waits_for_mcp_that_is_still_starting() {
+    #[test]
+    fn upload_uninstall_waits_for_mcp_that_is_still_starting() {
+        crate::platform::test_support::run_engine_test(
+            upload_uninstall_waits_for_mcp_that_is_still_starting_body,
+        );
+    }
+
+    async fn upload_uninstall_waits_for_mcp_that_is_still_starting_body() {
         let fixture = live_mcp(true);
         tokio::time::timeout(RELEASE_TIMEOUT, async {
             while !fixture.ready.is_file() {

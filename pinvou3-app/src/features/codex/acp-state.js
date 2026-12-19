@@ -4,6 +4,10 @@ import {
   presentConversationItems,
 } from '../conversation/conversation-model.js';
 import { timelineDisplayError } from '../conversation/deepseek-conversation.js';
+import {
+  isShellExecutionTool,
+  isShellExecutionToolCall,
+} from '../../shared/shell-tools.mjs';
 
 export function updateAcpAttachmentDraft(drafts, attachmentId, update) {
   for (const [owner, attachments] of Object.entries(drafts || {})) {
@@ -43,6 +47,22 @@ function mergeTool(current, update) {
   };
 }
 
+function normalizeShellTool(tool) {
+  if (!tool || typeof tool !== 'object') return tool;
+  const kind = String(tool.kind || '').trim().toLowerCase();
+  if (kind && kind !== 'other') return tool;
+  if (!isShellExecutionToolCall(tool)) return tool;
+  const changes = { kind: 'execute' };
+  const title = typeof tool.title === 'string' ? tool.title.trim() : '';
+  const command = tool.rawInput && typeof tool.rawInput === 'object'
+    && typeof tool.rawInput.command === 'string'
+    ? tool.rawInput.command.trim()
+    : '';
+  if (!title && command) changes.title = command;
+  else if (!tool.name && isShellExecutionTool(title)) changes.name = title;
+  return { ...tool, ...changes };
+}
+
 function emptyTurn(id) {
   return {
     id,
@@ -77,9 +97,9 @@ function isTerminalToolStatus(status) {
 }
 
 function toolItemType(tool) {
-  const kind = String(tool && tool.kind || '').toLowerCase();
-  if (kind === 'execute') return 'command_execution';
+  const kind = String(tool && tool.kind || '').trim().toLowerCase();
   if (['edit', 'delete', 'move', 'write'].includes(kind)) return 'file_change';
+  if (isShellExecutionToolCall(tool)) return 'command_execution';
   return 'tool';
 }
 
@@ -219,7 +239,7 @@ export function projectAcpTimeline(input, options = {}) {
       const existingAt = turn.toolIndex[id];
       if (existingAt == null) {
         turn.toolIndex[id] = turn.tools.length;
-        const tool = mergeTool(null, update);
+        const tool = normalizeShellTool(mergeTool(null, update));
         turn.tools.push(tool);
         turn.toolBlockIndex[id] = turn.blocks.length;
         turn.blocks.push({
@@ -232,7 +252,7 @@ export function projectAcpTimeline(input, options = {}) {
           completedAt: isTerminalToolStatus(tool.status) ? envelope.timestamp : null,
         });
       } else {
-        const tool = mergeTool(turn.tools[existingAt], update);
+        const tool = normalizeShellTool(mergeTool(turn.tools[existingAt], update));
         turn.tools[existingAt] = tool;
         const block = turn.blocks[turn.toolBlockIndex[id]];
         block.tool = tool;
@@ -516,6 +536,7 @@ export function resolveAcpSessionControls(info) {
     : [];
   const configIds = new Set(configOptions.map(option => String(option.id || '')));
   const modeOption = configOptions.find(option => option.id === 'mode');
+  const directModels = Array.isArray(info && info.models) ? info.models : [];
 
   return {
     configOptions,
@@ -526,7 +547,7 @@ export function resolveAcpSessionControls(info) {
     ),
     fallbackModels: configIds.has('model')
       ? []
-      : (Array.isArray(info && info.models) ? info.models : []),
+      : directModels,
     fallbackModes: configIds.has('mode')
       ? null
       : (info && info.modes || null),

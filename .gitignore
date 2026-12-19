@@ -104,3 +104,6 @@ pinvou3-app/src-tauri/resources/platforms/macos/codex-bridge/acp/
 pinvou3-app/src-tauri/resources/platforms/macos/codex-bridge/manifest.json
 pinvou3-app/src-tauri/resources/platforms/macos/.codex-bridge-build.*/
 .codewhale-worktrees/
+
+# 评审工作区的 lane 本地 cargo 目标目录,不提交
+target-pr*/

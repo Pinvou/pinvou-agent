@@ -133,7 +133,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 pub use self::import::{SessionImportFailure, SessionImportSummary};
-pub use crate::core::mode_state::SerializableMode;
+pub use self::mode_state::{LaneModeDefaultJournal, apply_lane_mode_default};
+pub use crate::core::mode_state::{ModeLane, SerializableMode};
 use crate::platform::paths;
 use crate::platform::prefs::{CodePermissionPrefs, ModeDefaultPrefs};
 use parking_lot::{Mutex, RwLock};
@@ -158,6 +159,16 @@ pub use self::scheduled::{
 // Only the benchmark-gated headless runner (agentic_task) mints headless ids
 // and warns about retention eviction, so both re-exports follow its gate.
 // Retention itself reaches `store` directly and needs neither.
+/// Re-export the cross-process rewind-backup flock for the rewind
+/// orchestration's operation-level admission token (limits-audit review P2):
+/// `rewind_to_turn` takes it before the backup precheck and holds it across
+/// precheck → restore → truncate, and `undo_last_rewind` takes it before the
+/// undoability precheck and holds it across precheck → code restore →
+/// transcript restore. `pub` (not `pub(crate)`) because the product CLI is a
+/// separate crate and its `code checkpoints rewind/undo` entries must take
+/// the same admission before mutating the workspace. The rewind module
+/// itself stays private.
+pub use self::rewind::lock_rewound_turns_file;
 /// Re-export the headless session id prefix: the runner mints ids from it and
 /// retention keys the separate headless eviction budget on it, so the two must
 /// not drift into separate literals.
@@ -170,11 +181,12 @@ pub(crate) use self::store::HEADLESS_SESSION_PREFIX;
 pub(crate) use self::store::MAX_HEADLESS_SESSIONS;
 /// Re-exported for the observer-filter test: the same sweep can also evict
 /// from the chat budget, and the test must pin that such evictions are NOT
-/// reported as headless ones. Gated to the same cfg as its only consumer
-/// (the `agentic_task` tests module) — a plain `#[cfg(test)]` re-export is
-/// unused, and therefore a `[lints]`-denied error, in every test build that
-/// compiles without `benchmark-hooks` (plain `cargo test`, rust-lint).
-#[cfg(all(test, feature = "benchmark-hooks"))]
+/// reported as headless ones. Consumers are the `agentic_task` tests module
+/// and the `session_creation` budget-gate tests (both `#[cfg(test)]`, no
+/// feature gate), so the re-export is a plain `#[cfg(test)]` one — a feature
+/// gate would leave it unused in plain `cargo test` builds, which is a
+/// `[lints]`-denied error.
+#[cfg(test)]
 pub(crate) use self::store::MAX_SESSIONS_PER_KIND;
 /// Re-export the new-chat placeholder sentinel: the auto-rename trigger in
 /// the command layer must compare against the same value GUI-created and kept
@@ -364,7 +376,8 @@ pub struct SessionStore {
     /// the RMW under the cache's write lock, but the sweep side's batch removal
     /// was previously lock-free — interleaving loses updates.
     session_models_io: Arc<Mutex<()>>,
-    /// Persistence mutex for `_session_mode_states.json` (same contract as
+    /// Persistence mutex for `_session_mode_states.json` and, since the
+    /// tri-mode waves, the `_ask_on_guardrail.json` RMWs (same contract as
     /// `pinned_sessions_io`): shared by set_mode / set_mode_and_persist / the
     /// retention sweep.
     session_mode_states_io: Arc<Mutex<()>>,
@@ -376,6 +389,17 @@ pub struct SessionStore {
     /// staging). Imports are rare user actions; whole-import serialization
     /// is the honest cheap shape.
     session_import_lane: Arc<Mutex<()>>,
+    /// In-memory mirror of `_ask_on_guardrail.json`: every explicit
+    /// per-session toggle, **including sessions that have no materialized
+    /// mode entry yet** (the toggle command records intent there without
+    /// pinning a mode). Consulted by the seeding point
+    /// (`ask_on_guardrail_seed`) at every fresh-entry mint, so a toggle
+    /// written before materialization survives it and survives restart;
+    /// without this map an override for an entry-less session was silently
+    /// dropped at mint/boot-merge time. Kept in sync by
+    /// `set_ask_on_guardrail` and populated at boot by
+    /// `load_ask_on_guardrail_overrides`.
+    ask_on_guardrail_overrides: Arc<RwLock<HashMap<String, bool>>>,
     /// In-process snapshot cache of `manager.list_sessions()`. Every upstream
     /// call does a full-directory read_dir + per-file prefix parsing, and the
     /// startup paths (boot restore / retention policy / AcpPool metadata) plus
@@ -403,6 +427,12 @@ pub struct SessionStore {
     /// during the miss must not be backfilled (a resurrected stale snapshot
     /// would linger until the next write). See store.rs.
     pub(crate) list_cache_generation: Arc<AtomicU64>,
+    /// Start instant of the last retention sweep this store started from the
+    /// save path, used to throttle it to
+    /// `retention::RETENTION_SWEEP_MIN_INTERVAL`. `None` = no save-path sweep
+    /// has run yet in this process; the boot sweep and the explicit
+    /// `reconcile_retention` calls do not stamp it.
+    pub(crate) last_retention_sweep_at: Arc<Mutex<Option<std::time::Instant>>>,
     /// Session-purged hook (dependency inversion): see
     /// [`SessionPurgedHook`]. None = nobody registered (tests/early
     /// startup); deletion proceeds and only the process-level state goes
