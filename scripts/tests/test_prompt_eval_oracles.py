@@ -162,6 +162,36 @@ class EvaluationOracleTests(unittest.TestCase):
             finally:
                 suite.sandbox._force_remove_tree = original
 
+    def test_force_remove_pycache_survives_adversarial_depth_fail_closed(self):
+        # _force_remove_tree 按目录层级递归：对抗性 __pycache__/a/a/… 深链会
+        # 以 RecursionError 出局（except OSError 拦不住），check_code 在回执
+        # 追加前崩溃、resume 重耗真实模型调用。清理必须失败关闭（False）。
+        # 用真实深树钉（深度超过递归限额，构造廉价且确定性越限；限额被调高
+        # 的宿主上深度随 getrecursionlimit() 上浮，PATH_MAX 内封顶）。
+        original_limit = sys.getrecursionlimit()
+        depth = min(original_limit + 100, 1600)
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                root = Path(directory)
+                cache = root / "__pycache__"
+                node = cache
+                node.mkdir()
+                # 逐层 mkdir（Path.mkdir(parents=True) 自身按缺失祖先递归，
+                # 会在测试搭建阶段先炸）：迭代构造真实的对抗性深链。
+                for _ in range(depth):
+                    node = node / "a"
+                    node.mkdir()
+                (node / "stale.pyc").write_bytes(b"\x00stale")
+                self.assertFalse(suite.sandbox.force_remove_pycache(root),
+                                 "deep chain must fail closed, not crash before the receipt")
+                self.assertTrue(cache.exists(), "failed cleanup must report False honestly")
+            finally:
+                # 判负后残留的深树仍要由 TemporaryDirectory 拆除，其
+                # shutil.rmtree（fd 路径）同样按层级递归：抬高限额让清理
+                # 必达（含断言失败时的残树），块外恢复。
+                sys.setrecursionlimit(depth * 4 + 2000)
+        sys.setrecursionlimit(original_limit)
+
     def test_trial_file_reads_are_size_capped(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

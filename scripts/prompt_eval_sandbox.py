@@ -160,12 +160,15 @@ def force_remove_pycache(root):
     none remain. Symlinks and non-directory entries named __pycache__ are
     unlinked instead of passed to rmtree, and all cleanup faults are reported
     as False so grading callers fail closed without crashing before a receipt
-    is written."""
+    is written. _force_remove_tree recurses per directory level, so an
+    adversarially deep __pycache__/a/a/... chain surfaces as RecursionError —
+    caught here alongside OSError: a crash before the receipt append would
+    re-burn completed model turns on resume."""
     try:
         for cache in _iter_pycache(root):
             _force_remove_tree(cache)
         return not _iter_pycache(root)
-    except OSError:
+    except (OSError, RecursionError):
         return False
 
 
