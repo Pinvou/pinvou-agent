@@ -13,6 +13,13 @@ use super::IngestResult;
 use super::estimate_tokens;
 use super::ingest_deps::{read_capped_text, system_tools};
 
+/// .eml 正文解析失败（未知 charset / 损坏 MIME）时的内联注记标记。单一常量
+/// 同时注入内嵌 python 脚本（format! 编译期校验花括号）与 Rust 完整度检测，
+/// 避免两侧文案漂移：stdout 注记供模型内联理解失败原因，stderr 同一标记供
+/// Rust 判定「正文缺失」——脚本成功路径里只有失败分支会写 stderr，邮件
+/// 正文/表头都不经过 stderr，不会误伤正常邮件。
+const EMAIL_BODY_PARSE_FAILURE_MARK: &str = "正文解析失败";
+
 /// 邮件（.eml / .msg）：.eml 直接用 python 标准库 email 模块解出收发件人/主题/
 /// 日期/正文/附件名；.msg 在 Windows 走 Rust 原生解析，非 Windows 保留 msgconvert 转 .eml。
 pub(super) fn ingest_email(
@@ -97,7 +104,14 @@ pub(super) fn ingest_email(
     };
 
     match parsed {
-        Ok(text) => mk(Some(text), None),
+        Ok((text, body_parse_failed)) => {
+            let mut result = mk(Some(text), None);
+            // 正文解析失败（未知 charset / 损坏 MIME）时 python 仍以 0 退出、
+            // 注记留在 markdown 里——但正文整段缺失，必须标记不完整，防止
+            // 上层 prompt 把残缺正文声明成「文件完整内容」。
+            result.extraction_incomplete |= body_parse_failed;
+            result
+        }
         Err(e) => mk(None, Some(e)),
     }
 }
@@ -432,8 +446,17 @@ fn collapse_text(value: &str) -> String {
 /// 50 MiB 输入量级，超 4 MiB 捕获上限）；附件段也走文件而非 stdout，让
 /// Rust 侧能按「表头 → 正文 → 附件」的原始顺序拼装——正文若直接拼在
 /// stdout 之后，附件名单会跑到正文前面（评审 Jensen P3）。
-fn parse_eml_via_python(path: &Path) -> Result<String, String> {
-    const SCRIPT: &str = r#"
+///
+/// 返回 `(markdown, body_parse_failed)`：正文解码失败（未知 charset / 损坏
+/// MIME）时脚本仍退出 0、把 [`EMAIL_BODY_PARSE_FAILURE_MARK`] 注记写进
+/// stdout（模型内联可见）并同步写 stderr，Rust 据此返回
+/// `body_parse_failed = true`，由调用方把完整度翻转为不完整。脚本成功路径
+/// 中 stderr 只有该失败分支会写，邮件正文不经过 stderr，判定不会误伤。
+fn parse_eml_via_python(path: &Path) -> Result<(String, bool), String> {
+    // {mark} 由 EMAIL_BODY_PARSE_FAILURE_MARK 注入；花括号由 format! 在编译
+    // 期校验（脚本内不得出现未转义的字面花括号）。
+    let script = format!(
+        r#"
 import sys, email
 from email import policy
 with open(sys.argv[1], 'rb') as f:
@@ -454,12 +477,15 @@ try:
         with open(sys.argv[2], 'w', encoding='utf-8') as out:
             out.write(body.get_content())
 except Exception as e:
-    print('\n(正文解析失败:', e, ')')
+    print('\n({mark}:', e, ')')
+    sys.stderr.write('{mark}: %s\n' % e)
 atts = [p.get_filename() for p in msg.iter_attachments() if p.get_filename()]
 if atts:
     with open(sys.argv[3], 'w', encoding='utf-8') as tail:
         tail.write('\n附件: ' + ', '.join(atts) + '\n')
-"#;
+"#,
+        mark = EMAIL_BODY_PARSE_FAILURE_MARK,
+    );
     let program = crate::platform::paths::python_command();
     // 本地纯解析脚本，正常毫秒级返回；卡死（损坏的 .eml、杀软占用）按超时
     // kill-tree，避免上传永久转圈。
@@ -471,7 +497,7 @@ if atts:
     let mut command = crate::platform::process::HiddenCommand::new(&program);
     command
         .arg("-c")
-        .arg(SCRIPT)
+        .arg(&script)
         .arg(path)
         .arg(&body_path)
         .arg(&tail_path);
@@ -481,6 +507,10 @@ if atts:
     )
     .map_err(|e| format!("Python 调用失败({program}): {e}"))?;
     if out.status.success() {
+        // 正文解析失败注记：stdout 注记随 markdown 内联返回（模型可见），
+        // 完整度判定读 stderr 的同一标记。
+        let body_parse_failed =
+            String::from_utf8_lossy(&out.stderr).contains(EMAIL_BODY_PARSE_FAILURE_MARK);
         let mut markdown = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
         // 脚本仅在成功提取正文时写 argv[2]，仅有附件时写 argv[3]；解析
         // 失败分支只留 stdout 提示。拼装顺序 = 原始 stdout 顺序。
@@ -492,7 +522,7 @@ if atts:
             markdown.push('\n');
             markdown.push_str(&read_capped_text(&tail_path)?);
         }
-        Ok(markdown.trim_end().to_string())
+        Ok((markdown.trim_end().to_string(), body_parse_failed))
     } else {
         Err(format!(
             "邮件解析失败: {}",
@@ -580,7 +610,7 @@ mod tests {
         );
         std::fs::write(&eml, raw).unwrap();
 
-        let parsed = parse_eml_via_python(&eml).unwrap();
+        let parsed = parse_eml_via_python(&eml).unwrap().0;
 
         std::fs::remove_dir_all(&dir).ok();
         assert!(parsed.contains("alice@example.com"));
@@ -630,12 +660,63 @@ mod tests {
         );
         std::fs::write(&eml, raw).unwrap();
 
-        let parsed = parse_eml_via_python(&eml).unwrap();
+        let parsed = parse_eml_via_python(&eml).unwrap().0;
 
         std::fs::remove_dir_all(&dir).ok();
         assert!(parsed.contains("正文:"), "{parsed:.200}");
         assert!(!parsed.contains("output exceeded"), "{parsed:.200}");
         let marker = line.trim_end();
         assert!(parsed.contains(marker), "{parsed:.200}");
+    }
+
+    /// 正文解码失败（未知 charset）：脚本仍退出 0、注记留在 stdout，旧行为把
+    /// 这种「表头看似成功、正文整段缺失」的邮件声明成完整内容——必须标记
+    /// 不完整，同时保留表头与内联失败注记。
+    #[test]
+    fn eml_undecodable_body_marks_extraction_incomplete_when_python_available() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("pinvou3-eml-badbody-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let eml = dir.join("bad.eml");
+        // 未知 charset 使 get_content() 抛 LookupError，确定性地命中脚本失败
+        // 分支（stdout 注记 + stderr 标记，退出码仍为 0）。
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: charset broken\r\n",
+            "Date: Thu, 25 Jun 2026 10:00:00 +0800\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/plain; charset=\"x-undecodable-charset\"\r\n\r\n",
+            "body should not decode\r\n",
+        );
+        std::fs::write(&eml, raw).unwrap();
+
+        let result = ingest_email(
+            &eml,
+            "bad.eml".into(),
+            eml.to_string_lossy().into_owned(),
+            std::fs::metadata(&eml).unwrap().len(),
+            "eml",
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            result.extraction_incomplete,
+            "正文解析失败必须标记不完整: warning={:?}",
+            result.warning
+        );
+        let markdown = result.markdown.expect("失败注记应随 markdown 内联返回");
+        assert!(
+            markdown.contains("alice@example.com") && markdown.contains("charset broken"),
+            "表头必须保留: {markdown}"
+        );
+        assert!(
+            markdown.contains(EMAIL_BODY_PARSE_FAILURE_MARK),
+            "内联失败注记必须保留: {markdown}"
+        );
     }
 }
