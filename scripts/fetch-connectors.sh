@@ -54,13 +54,24 @@ if [[ ! -f "$lock" ]]; then
 fi
 
 required_commands=(node curl tar install mktemp)
-# ZIP artifacts exist only for windows-x64, and GNU tar cannot read them; check
-# unzip up front with the other dependencies rather than after the download.
+windows_zip_tar=""
+# Git Bash may lack unzip. Windows' system tar uses libarchive and can extract
+# ZIP files even when the tar on Git Bash's PATH is GNU tar.
 # --check only re-hashes files already on disk, so it never needs an extractor.
 # Scope the probe to the url field, which is what extract_archive keys off; any
 # other value ending in .zip (a name, a version) must not demand an extractor.
 if ! "$check_only" && grep -qE '"url"[[:space:]]*:[[:space:]]*"[^"]*\.zip"' "$lock"; then
-  required_commands+=(unzip)
+  windows_root="${SYSTEMROOT:-${SystemRoot:-}}"
+  if [[ "${OS:-}" == Windows_NT && -n "$windows_root" ]] &&
+    ! command -v unzip >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
+    native_tar="$(cygpath -u "$windows_root")/System32/tar.exe"
+    if [[ -x "$native_tar" ]]; then
+      windows_zip_tar="$native_tar"
+    fi
+  fi
+  if [[ -z "$windows_zip_tar" ]]; then
+    required_commands+=(unzip)
+  fi
 fi
 for command_name in "${required_commands[@]}"; do
   command -v "$command_name" >/dev/null || {
@@ -134,7 +145,7 @@ trap 'rm -rf -- "$work_dir"' EXIT
 fetch_archive() {
   local url="$1" archive="$2" expected="$3"
   if ! verify_file "$archive" "$expected" >/dev/null 2>&1; then
-    curl --fail --location --retry 4 --retry-all-errors --output "$archive.part" "$url"
+    curl --fail --location --retry 4 --retry-all-errors --connect-timeout 15 --max-time 600 --output "$archive.part" "$url"
     verify_file "$archive.part" "$expected"
     mv "$archive.part" "$archive"
   fi
@@ -144,7 +155,11 @@ extract_archive() {
   local archive="$1" dest="$2"
   mkdir -p "$dest"
   if [[ "$archive" == *.zip ]]; then
-    unzip -q -o "$archive" -d "$dest"
+    if [[ -n "$windows_zip_tar" ]]; then
+      "$windows_zip_tar" -xf "$(cygpath -aw "$archive")" -C "$(cygpath -aw "$dest")"
+    else
+      unzip -q -o "$archive" -d "$dest"
+    fi
   else
     tar xzf "$archive" -C "$dest"
   fi

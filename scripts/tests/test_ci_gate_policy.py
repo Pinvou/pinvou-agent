@@ -100,6 +100,32 @@ def _without_inline_comments(block):
     return "\n".join(stripped_lines)
 
 
+_RUST_MIN_STACK_ASSIGNMENT = re.compile(
+    r"""(?mx)
+    (?:
+        ^[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?['"]?RUST_MIN_STACK['"]?[ \t]*[:=]
+      | [\{,][ \t]*['"]?RUST_MIN_STACK['"]?[ \t]*:
+      | (?:^|[\s;&|])(?:export[ \t]+)?['"]?RUST_MIN_STACK['"]?[ \t]*=
+    )
+    """
+)
+
+
+def _rust_min_stack_assignments(block):
+    """Return active RUST_MIN_STACK key/assignment lines in a YAML block.
+
+    Comments are stripped first so explanatory workflow comments are not
+    mistaken for active env settings. Covers block-mapping keys (bare or
+    quoted), flow-mapping keys, and shell assignment lines.
+    """
+    active = _without_inline_comments(block)
+    return [
+        line.strip()
+        for line in active.splitlines()
+        if _RUST_MIN_STACK_ASSIGNMENT.search(line)
+    ]
+
+
 def _is_covered_by_trigger(entry, trigger_paths):
     """entry 被 trigger path 覆盖:完全相同,或 trigger 是其上层 `/**` 目录 glob。
 
@@ -161,6 +187,110 @@ def _extract_consent_marker_read_targets(consent_test):
             targets.add("pinvou3-app/" + literal)
         else:
             targets.add("pinvou3-app/src-tauri/src/features/" + literal)
+    return sorted(targets)
+
+
+def _strip_full_line_js_comments(source):
+    """Drop lines whose first non-blank characters open a // comment.
+
+    The limit-pin test files carry only full-line comments (no trailing //
+    after code), so this is exact there; it keeps comment prose that merely
+    mentions a read-shaped call from tripping the literal inventory below.
+    """
+    return "\n".join(
+        line for line in source.splitlines() if not line.lstrip().startswith("//")
+    )
+
+
+def _extract_limit_pin_read_targets(source):
+    """Derive every src-tauri read target of a limit-pin node test.
+
+    Two call shapes are used by the limit pins:
+
+    - `read('app', 'commands', 'chat.rs')` — a local helper that prefixes
+      `src-tauri/src`;
+    - `path.join(here, '..', 'src-tauri', 'src', 'features', ..., 'macos.rs')`
+      — an explicit join from the test directory.
+
+    Both normalize to a repo-relative `pinvou3-app/src-tauri/src/...` path.
+    Only `.rs` targets are returned: `readSrc(...)` reads the frontend tree,
+    which `pinvou3-app/src/**` already routes, and the local helper
+    definitions resolve to non-`.rs` paths.
+
+    Fail-closed three ways, mirroring _extract_contract_read_targets /
+    _extract_readme_claims_read_targets:
+
+    - every `read(...)` call must consist solely of quoted string literals:
+      template-literal, bare-variable, or computed arguments RAISE instead
+      of being silently skipped (a partial parse would mis-derive a bogus
+      target and misdirect whoever fixes the failure);
+    - a `path.join(...)` whose quoted parts include a `.rs` literal must be
+      fully literal except for the `here` base argument — a spread or other
+      identifier would expand to segments the extractor cannot see, so it
+      raises rather than silently mis-deriving;
+    - a literal inventory backstops shapes the call regex cannot see at all
+      (a renamed helper, nested parens, any computed path): every
+      filename-shaped quoted `.rs` literal in comment-stripped source must
+      be the final segment of some derived target, so a future read cannot
+      be added without either being routed or raising here. Literals with
+      whitespace are prose (message strings), not filenames, and exempt.
+    The caller additionally pins the derived count, so a refactor that
+    shrinks the derived set turns red.
+    """
+    stripped = _strip_full_line_js_comments(source)
+    targets = set()
+    for kind, call in re.findall(r"\b(read|path\.join)\(([^()]*)\)", stripped):
+        literals = re.findall(r"['\"]([^'\"]*)['\"]", call)
+        if kind == "path.join" and not any(
+            literal.endswith(".rs") for literal in literals
+        ):
+            # Helper definitions (`path.join(here, '..', 'src-tauri', 'src',
+            # ...segments)`) resolve to non-`.rs` prefixes; excluded above.
+            continue
+        residual = re.sub(r"['\"][^'\"]*['\"]", "", call)
+        if kind == "read":
+            # Every `read(` match is a genuine target call (the helper is
+            # defined as `const read = (...segments) =>`), so it must be all
+            # literals: anything left after removing them — template ticks,
+            # bare identifiers, computed expressions — raises.
+            if re.search(r"[^,'\s]", residual):
+                raise AssertionError(
+                    "limit-pin read 目标参数含非字面量(模板串/裸变量/计算值),"
+                    f"路由锁无法派生其读取目标: {call!r}"
+                )
+        else:
+            tokens = [token for token in re.split(r"[,\s]+", residual) if token]
+            unknown = [token for token in tokens if token != "here"]
+            if unknown:
+                raise AssertionError(
+                    "limit-pin path.join 目标参数含未允许的非字面量"
+                    f"(仅 here 基参可裸写): {call!r}"
+                )
+        if not literals:
+            raise AssertionError(
+                f"limit-pin {kind} 目标未解析出任何字符串字面量: {call!r}"
+            )
+        if "src-tauri" in literals:
+            relative = "/".join(literals[literals.index("src-tauri"):])
+        else:
+            relative = "src-tauri/src/" + "/".join(literals)
+        if relative.endswith(".rs"):
+            targets.add("pinvou3-app/" + relative)
+    inventory = {
+        literal
+        for literal in re.findall(r"['\"]([^'\"]*\.rs)['\"]", stripped)
+        if " " not in literal
+    }
+    unmatched = sorted(
+        literal
+        for literal in inventory
+        if not any(target.endswith("/" + literal) for target in targets)
+    )
+    if unmatched:
+        raise AssertionError(
+            "limit-pin 测试存在提取器无法派生的 .rs 读取(改回已知 read()/"
+            f"path.join() 字面量形态或同步本提取器): {unmatched}"
+        )
     return sorted(targets)
 
 
@@ -381,6 +511,31 @@ def _frontend_filter_paths(changes):
     )[0]
 
 
+def _dorny_filter_group_names(changes):
+    """changes 映射内组层（12 空格缩进）的全部组名：从 filters: | 字面块
+    起按映射边界结构化枚举——异缩进的「新组」落不进字面块、也就不构成
+    组；文件别处的同缩进键不会被扫成幽灵组（round-9 评审：全文件 12 空
+    格键正则扫捕同时有这两类盲区）。"""
+    lines = changes.splitlines()
+    start = None
+    for number, line in enumerate(lines):
+        if re.fullmatch(r" {10}filters: \|(?:\s*)", line):
+            start = number + 1
+            break
+    if start is None:
+        raise AssertionError("dorny filters literal block not found")
+    names = []
+    for line in lines[start:]:
+        if line.strip() and not line.startswith(" " * 12):
+            break  # dedent ends the literal block
+        match = re.fullmatch(r" {12}(\S+):\s*", line)
+        if match:
+            names.append(match.group(1))
+    if not names:
+        raise AssertionError("no route groups found under the filters block")
+    return names
+
+
 def _dorny_filter_group(changes, group):
     """按 12 空格缩进锚定 dorny filter 组,只取该组的条目行。"""
     return re.search(
@@ -539,6 +694,36 @@ _CLI_LEG_JOB_IF = (
     ")\n"
     "}}"
 )
+# cli-lint 与 cli-test 同形,外加 cli_dependencies 腿:dependency-policy-only
+# PR(deny.toml/guard 脚本/pr-check.yml)必须在合并前到达 cargo-deny 步,
+# 与 rust-lint 的"deny.toml 策略改动不静默漏检"契约同构(2026-12-11 评审:
+# 此前 job 触发落后于步级门)。
+_CLI_LINT_JOB_IF = (
+    "${{\n"
+    "!cancelled() &&\n"
+    "github.event.action != 'closed' &&\n"
+    "(\n"
+    "github.event_name == 'push' ||\n"
+    "(\n"
+    "github.event_name == 'merge_group' &&\n"
+    "(\n"
+    "needs.changes.outputs.cli_rust == 'true' ||\n"
+    "needs.changes.outputs.rust_full == 'true' ||\n"
+    "needs.changes.outputs.cli_dependencies == 'true'\n"
+    ")\n"
+    ") ||\n"
+    "(\n"
+    "github.event_name == 'pull_request' &&\n"
+    "github.event.pull_request.draft == false &&\n"
+    "(\n"
+    "needs.changes.outputs.cli_rust == 'true' ||\n"
+    "needs.changes.outputs.rust_full == 'true' ||\n"
+    "needs.changes.outputs.cli_dependencies == 'true'\n"
+    ")\n"
+    ")\n"
+    ")\n"
+    "}}"
+)
 # rust-loongarch64-check 的路由与 cli-test/macos-cli-check 同形(push 无条件、
 # merge_group/ready PR 按 rust_full/cli_rust/knowledge_rust),差异只在输出
 # 集合:该 leg 交叉检查三个 workspace,所以知识库变更也触发它。
@@ -680,7 +865,7 @@ GATE_JOB_LEVEL_IFS = {
         "}}"
     ),
     "cli-test": _CLI_LEG_JOB_IF,
-    "cli-lint": _CLI_LEG_JOB_IF,
+    "cli-lint": _CLI_LINT_JOB_IF,
     "windows-rust-test": _RUST_FULL_JOB_IF,
     "macos-rust-check": _RUST_FULL_JOB_IF,
     "macos-codex-runtime-test": (
@@ -1035,6 +1220,56 @@ class CiGatePolicyTests(unittest.TestCase):
                 _is_covered_by_trigger(target, frontend_paths),
                 f"consent marker 契约测试读取的 {target} 未被 frontend filter 覆盖,"
                 "Rust-only 改动会静默跳过该 node 门禁",
+            )
+
+    def test_added_time_bounds_reads_fully_routed(self):
+        # added_time_bounds_source.test.mjs pins shipped timeout literals
+        # (steer 20s, rebind drain 60s, dbus-send 5s, GTK running-ack,
+        # browser waitFor clamp, settings image-probe 60s, private-file read
+        # cap, lib.rs log rotation) by reading the Rust sources directly.
+        # For the waitFor clamp, the GTK running-ack, the settings probe, the
+        # private-file read cap, and the lib.rs rotation those node pins are
+        # the only Linux-executed teeth; rebind drain 60s
+        # (rebind_baseline_drain_deadline_stays_at_60s) and dbus-send 5s
+        # (dbus_send_timeout_stays_at_5s) additionally carry Rust-side value
+        # pins (steer 20s in already-routed chat.rs is likewise Rust-pinned).
+        # A Rust-only change to any source it reads must not silently skip
+        # this node gate: derive the targets from the test source and assert
+        # the frontend filter covers each one.
+        self._assert_limit_pin_reads_fully_routed(
+            "added_time_bounds_source.test.mjs", 8
+        )
+
+    def test_macos_ui_tree_deadline_reads_fully_routed(self):
+        # macos_ui_tree_deadline.test.mjs pins the ui_tree 20s deadline by
+        # reading macos.rs directly; the Rust-side assert builds its deadline
+        # FROM the const inside a macOS-gated module, so it never executes on
+        # Linux CI and this node pin is the only Linux-executed tooth on the
+        # value. Same derive-and-assert contract as the sibling above.
+        self._assert_limit_pin_reads_fully_routed(
+            "macos_ui_tree_deadline.test.mjs", 1
+        )
+
+    def _assert_limit_pin_reads_fully_routed(self, name, expected):
+        # The count pin keeps a refactor that shrinks the derived set
+        # fail-closed; the extractor itself raises on call shapes it cannot
+        # parse and on filename-shaped .rs literals no derived target
+        # explains, so a future read cannot be added without either being
+        # routed or failing loudly (本套件在 fast-gate 每个 PR 必跑).
+        changes = _without_yaml_comments(_changes_block(self.pr_workflow))
+        frontend_paths = _extract_quoted_paths(_frontend_filter_paths(changes))
+        source = (ROOT / "pinvou3-app/tests" / name).read_text(encoding="utf-8")
+        targets = _extract_limit_pin_read_targets(source)
+        self.assertEqual(
+            len(targets),
+            expected,
+            f"{name}: derived src-tauri read targets drifted, parsed: {targets}",
+        )
+        for target in targets:
+            self.assertTrue(
+                _is_covered_by_trigger(target, frontend_paths),
+                f"{name} reads {target}, which the frontend filter does not "
+                "cover — a Rust-only change to it silently skips this node gate",
             )
 
     def test_readme_claims_reads_fully_routed(self):
@@ -1417,6 +1652,7 @@ class CiGatePolicyTests(unittest.TestCase):
             "rust_dependencies",
             "rust_full",
             "cli_rust",
+            "cli_dependencies",
             "knowledge_rust",
             "knowledge_dependencies",
             "release_contract",
@@ -2941,7 +3177,8 @@ class CiGatePolicyTests(unittest.TestCase):
             rust_test,
         )
         self.assertIn(
-            'sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash'
+            'sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,'
+            'RUNNER_ENVIRONMENT bash'
             ' "${{ github.workspace }}/scripts/ci-memory-setup.sh"',
             rust_test,
         )
@@ -2992,12 +3229,14 @@ class CiGatePolicyTests(unittest.TestCase):
             # identical structure at every call site.
             self.assertIn(
                 "run: timeout --kill-after=15 240 sudo"
-                " --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash"
+                " --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,"
+                "RUNNER_ENVIRONMENT bash"
                 ' "${{ github.workspace }}/scripts/ci-memory-setup.sh"',
                 job,
                 f"ubuntu job '{job_name}' must hard-cap ci-memory-setup with"
                 " 'timeout --kill-after=15 240' (userspace hang backstop) and"
-                " pass GITHUB_ACTIONS and PINVOU3_CI_DISABLE_ZRAM through sudo",
+                " pass GITHUB_ACTIONS, PINVOU3_CI_DISABLE_ZRAM and"
+                " RUNNER_ENVIRONMENT through sudo",
             )
             self.assertIn(
                 '|| echo "::warning::ci-memory-setup',
@@ -3005,6 +3244,233 @@ class CiGatePolicyTests(unittest.TestCase):
                 f"ubuntu job '{job_name}' must keep ci-memory-setup non-fatal"
                 " (degrade to stock runner memory with a ::warning)",
             )
+
+    def test_d9_merged_shared_gates_are_load_bearing(self):
+        # 2026-12-01 closed-side sync merge (D9 shard): the shared hardening
+        # points merged into pr-check.yml must stay wired. Each assertion
+        # pins one merged point: routing (script-only PRs must reach the legs
+        # that execute them), test-thread stack shape, CLI apt build inputs,
+        # the document-anchor gate, and the PR-time macOS scheduled spool
+        # regression. Written against the open workflow's merged shape.
+        changes = _changes_block(self.pr_workflow)
+        # (1) scripts/ci-memory-setup.sh is executed by seven filter groups'
+        # legs; a script-only edit must route to every leg that runs it
+        # (r2 review minor: the round-1 fixwave legs were unpinned, so
+        # deleting any routing entry stayed green). Judged on
+        # extractor-extracted entries, not raw group text (round-8 review):
+        # a 14-space comment spelling the literal must not keep a deleted
+        # entry green.
+        for group in ("rust_code", "rust_full", "cli_rust", "knowledge_rust",
+                      "release_contract", "frontend", "relay"):
+            self.assertIn(
+                "scripts/ci-memory-setup.sh",
+                _extract_quoted_paths(_dorny_filter_group(changes, group)),
+                f"the {group} filter must route scripts/ci-memory-setup.sh",
+            )
+        # (2) the lockfile registry guard is executed by the rust-test leg, so
+        # the script itself routes to rust_full; its behavior regression suite
+        # is NOT routed — rust-test never executes that unittest module
+        # (fast-gate's unconditional `unittest discover` does), and a route
+        # would re-trigger this leg's full compile for no behavioral delta
+        # (round-4 review). r2 review minor: also pin the guard step's
+        # PRESENCE in the rust-test job — nothing else fails if the step is
+        # deleted.
+        rust_full_filter = _dorny_filter_group(changes, "rust_full")
+        # Extracted entries, not raw text (round-8 review): a 14-space
+        # comment spelling the literal must not keep a deleted entry green.
+        self.assertIn(
+            "scripts/test-registry-guard.py",
+            _extract_quoted_paths(rust_full_filter),
+        )
+        # Round-6 review m-8: the suite file is fast-gate-only — keep it out
+        # of EVERY route group, not just rust_full (a sneak into another leg
+        # would re-run a full compile for no behavioral delta).
+        route_groups = _dorny_filter_group_names(changes)
+        for group in route_groups:
+            self.assertNotIn(
+                "scripts/tests/test_registry_guard.py",
+                _dorny_filter_group(changes, group),
+                f"the suite file is fast-gate-only; routing it into {group} "
+                "re-runs that leg for nothing",
+            )
+        # (2b) scripts/ci-rust-disk.py is executed by the rust-test, cli-test,
+        # and rust-loongarch64-check legs (round-7 review M-1: it was the one
+        # executed script with NO changes-filter route, so a script-only PR
+        # ran no leg that exercises the real sudo-env/disk-threshold wiring —
+        # fast-gate's unittest covers logic, not wiring). Route it into
+        # exactly the three groups whose legs run it: rust_full (rust-test +
+        # the loongarch OR-arm), cli_rust (cli-test + the loongarch OR-arm),
+        # knowledge_rust (the loongarch OR-arm only — the knowledge-rust job
+        # itself never executes the script). Every other group's legs are
+        # linux-windows-macos legs that never run it; a sneak re-runs a full
+        # compile for no behavioral delta. Presence pins judge
+        # extractor-extracted entries, not raw group text (round-8 review) —
+        # a comment spelling the literal must not keep a deleted entry green.
+        for group in ("rust_full", "cli_rust", "knowledge_rust"):
+            self.assertIn(
+                "scripts/ci-rust-disk.py",
+                _extract_quoted_paths(_dorny_filter_group(changes, group)),
+                f"the {group} filter must route scripts/ci-rust-disk.py",
+            )
+        for group in route_groups:
+            if group in ("rust_full", "cli_rust", "knowledge_rust"):
+                continue
+            self.assertNotIn(
+                "scripts/ci-rust-disk.py",
+                _dorny_filter_group(changes, group),
+                f"no {group} leg executes scripts/ci-rust-disk.py; routing it "
+                "there re-runs that leg for nothing",
+            )
+        self.assertIn(
+            "python3 scripts/test-registry-guard.py",
+            _extract_job_block(self.pr_workflow, "rust-test"),
+            "the rust-test job must keep running the registry guard step",
+        )
+        # (3) fast-gate runs the document-anchor gate against the wired
+        # script (a stale doc anchor must fail the gate, not rot silently).
+        fast_gate_block = _extract_job_block(self.pr_workflow, "fast-gate")
+        anchors_step = _step_named(fast_gate_block, "文档锚点门禁")
+        self.assertIn("python3 scripts/check-doc-anchors.py", anchors_step)
+        self.assertTrue(
+            (ROOT / "scripts" / "check-doc-anchors.py").is_file(),
+            "the wired document-anchor gate script must exist",
+        )
+        # (4)/(5) RUST_MIN_STACK must stay scoped to compile-time rustc via
+        # RUSTC_WRAPPER; a workflow/job/step-wide value leaks into every
+        # libtest thread and child runtime process. Check the whole workflow
+        # (not just three job blocks) for block/quoted/flow keys and shell
+        # assignments, then pin the compensating wrapper and 16 MiB harness
+        # so removing one side cannot silently drop stack support.
+        self.assertEqual(
+            _rust_min_stack_assignments(self.pr_workflow),
+            [],
+            "no active RUST_MIN_STACK assignment may appear anywhere in"
+            " pr-check.yml (workflow/job/step env or run scripts)",
+        )
+        wrappers = {
+            "rust-test": "pinvou3-app/src-tauri/scripts/rustc-stack-wrapper",
+            "windows-rust-test": "pinvou3-app/src-tauri/scripts/rustc-stack-wrapper.exe",
+            "macos-rust-check": "pinvou3-app/src-tauri/scripts/rustc-stack-wrapper",
+        }
+        self.assertTrue(
+            (ROOT / "pinvou3-app" / "src-tauri" / "scripts" / "rustc-stack-wrapper").is_file(),
+            "the rustc stack wrapper script must exist",
+        )
+        for job, wrapper in wrappers.items():
+            job_block = _without_inline_comments(
+                _extract_job_block(self.pr_workflow, job)
+            )
+            self.assertIn(
+                "RUSTC_WRAPPER: ${{ github.workspace }}/" + wrapper,
+                job_block,
+                f"the {job} job must keep the compile-time-only RUSTC_WRAPPER",
+            )
+        test_support = (
+            ROOT / "pinvou3-app" / "src-tauri" / "src" / "platform" / "test_support.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn("pub(crate) fn run_engine_test", test_support)
+        self.assertIn(
+            "stack_size(16 * 1024 * 1024)",
+            test_support,
+            "the shared real-engine test harness must keep its 16 MiB stack",
+        )
+        route_wire_tests = (
+            ROOT
+            / "pinvou3-app"
+            / "src-tauri"
+            / "src"
+            / "features"
+            / "assistant"
+            / "route_wire_cap_tests.rs"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn(
+            "#[tokio::test",
+            route_wire_tests,
+            "real-engine route-wire tests must run on the 16 MiB harness, not"
+            " on a libtest-current-thread runtime",
+        )
+        self.assertGreaterEqual(
+            route_wire_tests.count("run_engine_test("),
+            3,
+            "all three real-engine route-wire tests must use the harness",
+        )
+        multiagent_tests = (
+            ROOT
+            / "pinvou3-app"
+            / "src-tauri"
+            / "src"
+            / "features"
+            / "assistant"
+            / "multiagent_regression_tests.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn("run_engine_test(", multiagent_tests)
+        marketplace_uninstall_tests = (
+            ROOT
+            / "pinvou3-app"
+            / "src-tauri"
+            / "src"
+            / "features"
+            / "assistant"
+            / "engine_pool"
+            / "marketplace_uninstall.rs"
+        ).read_text(encoding="utf-8")
+        self.assertGreaterEqual(
+            marketplace_uninstall_tests.count("run_engine_test("),
+            4,
+            "all real-engine marketplace uninstall tests must use the harness",
+        )
+        for relative in (
+            "pinvou3-app/src-tauri/src/features/assistant/forwarder_native_tests.rs",
+            "pinvou3-app/src-tauri/src/app/commands/marketplace/uninstall_native_tests.rs",
+        ):
+            source = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn(
+                "thread_stack_size(16 * 1024 * 1024)",
+                source,
+                f"{relative} must give its tokio workers the 16 MiB stack floor",
+            )
+            self.assertIn(
+                "run_on_engine_thread(",
+                source,
+                f"{relative} must give its harness thread the 16 MiB stack floor",
+            )
+        # (6) the Linux CLI legs install libclang-dev (libspa-sys bindgen
+        # build input) and tzdata (named-zone data for DST contracts), and
+        # assert the zone file actually landed.
+        for job in ("cli-test", "cli-lint"):
+            job_block = _extract_job_block(self.pr_workflow, job)
+            self.assertIn(
+                "build-essential pkg-config cmake libclang-dev tzdata",
+                job_block,
+                f"the {job} apt list must carry libclang-dev and tzdata",
+            )
+            self.assertIn(
+                "test -r /usr/share/zoneinfo/America/New_York",
+                job_block,
+                f"the {job} setup must assert named-zone data is present",
+            )
+            self.assertIn(
+                "DEBIAN_FRONTEND=noninteractive",
+                job_block,
+                f"the {job} apt install must stay non-interactive",
+            )
+        # (7) a scheduled spool regression runs at PR time on macOS (the
+        # surface previously only executed after merge), with a hard
+        # exactly-once guard. The non-UTF-8 premise is Linux-only by
+        # construction (APFS EILSEQ; #819) — the Linux rust-test leg and the
+        # test-registry guard cover it — so the macOS step pins the closest
+        # macOS-runnable sibling of the same starvation surface instead.
+        macos_block = _extract_job_block(self.pr_workflow, "macos-rust-check")
+        spool_step = _step_named(
+            macos_block, "macOS scheduled spool entry-handling regression"
+        )
+        self.assertIn(
+            "features::scheduled::tasks::creation_requests::tests::"
+            "vanished_ghost_skipped_and_dangling_link_answered_terminally",
+            spool_step,
+        )
+        self.assertIn("github.event_name == 'pull_request'", spool_step)
+        self.assertIn("test result: ok. 1 passed; 0 failed;", spool_step)
 
     def test_memory_setup_wrapped_at_every_call_site(self):
         # The wrapper contract is repo-wide, not just pr-check.yml: every
@@ -3022,6 +3488,11 @@ class CiGatePolicyTests(unittest.TestCase):
             for line in text.splitlines():
                 if "scripts/ci-memory-setup.sh" not in line:
                     continue
+                # paths-filter routing entries (e.g. pr-check.yml's changes
+                # job routes the script into the rust legs) list the path but
+                # never invoke it; only `run:` lines are call sites.
+                if line.lstrip().startswith("- '"):
+                    continue
                 call_sites += 1
                 self.assertIn(
                     "timeout --kill-after=15 240",
@@ -3036,14 +3507,27 @@ class CiGatePolicyTests(unittest.TestCase):
                 # the script's ::warning annotations, and strips the
                 # PINVOU3_CI_DISABLE_ZRAM opt-out when a workflow sets it
                 # through `env:`. Every call site must pass both through.
+                # Some call sites additionally pass RUNNER_ENVIRONMENT (the
+                # shared script short-circuits on `RUNNER_ENVIRONMENT ==
+                # self-hosted`, and sudo's env_reset would strip it too) —
+                # that extension is accepted, but GITHUB_ACTIONS and
+                # PINVOU3_CI_DISABLE_ZRAM must never be dropped from the
+                # preserve-env list and the invocation must stay on the
+                # workspace-absolute script path.
                 self.assertIn(
-                    "sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM"
-                    ' bash "${{ github.workspace }}/scripts/ci-memory-setup.sh"',
+                    "sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM",
                     line,
                     f"{workflow.name}: the ci-memory-setup.sh call must pass"
                     " GITHUB_ACTIONS and PINVOU3_CI_DISABLE_ZRAM through sudo"
                     " (env_reset would strip them, silently disabling the"
                     " ::warning annotations and the zram opt-out)",
+                )
+                self.assertIn(
+                    'bash "${{ github.workspace }}/scripts/ci-memory-setup.sh"',
+                    line,
+                    f"{workflow.name}: the ci-memory-setup.sh call must"
+                    " invoke the shared script via an absolute workspace"
+                    " path on the same run line",
                 )
                 self.assertIn(
                     '|| echo "::warning::ci-memory-setup',
@@ -3710,9 +4194,13 @@ df() { :; }
         # Anchor on the 12-space-indented dorny filter key (not the 8-space outputs
         # mapping) and capture only the entry lines of that one filter group, so
         # moving the ps1 route into another filter fails this assertion.
-        windows_codex_filter = _dorny_filter_group(changes, "windows_codex")
+        # Extracted entries, not raw text (round-8 review): a comment spelling
+        # the literal must not keep a deleted entry green.
+        windows_codex_filter = _extract_quoted_paths(
+            _dorny_filter_group(changes, "windows_codex")
+        )
         self.assertIn(
-            "windows_python_dependency_contract.ps1",
+            "pinvou3-app/tests/windows_python_dependency_contract.ps1",
             windows_codex_filter,
         )
         # The VC++ temp-preflight pins inside windows_runtime_packaging_contract.test.js
@@ -3740,7 +4228,11 @@ df() { :; }
             "windows_rustup_repair: ${{ steps.filter.outputs.windows_rustup_repair }}",
             changes,
         )
-        repair_filter = _dorny_filter_group(changes, "windows_rustup_repair")
+        # Extracted entries, not raw text (round-8 review): a comment spelling
+        # a trigger literal must not keep a deleted entry green.
+        repair_filter = _extract_quoted_paths(
+            _dorny_filter_group(changes, "windows_rustup_repair")
+        )
         for trigger in (
             ".github/workflows/pr-check.yml",
             "pinvou3-app/scripts/ci/**",
@@ -3853,6 +4345,53 @@ df() { :; }
         self.assertNotIn("github.event.merge_group.base_sha", dependency_review)
         self.assertNotIn("github.event.merge_group.head_sha", dependency_review)
 
+    def test_merge_group_noop_workflows_skip_checkout_and_memory_setup(self):
+        # dco.yml and dependency-review.yml report on merge_group through a
+        # no-op echo step; real work runs only on pull_request. Checkout
+        # exists only so ci-memory-setup can run, so both must be gated off
+        # on merge_group (secret-scan parity) instead of doing a full
+        # checkout + root memory setup on every queue entry.
+        cases = (
+            (
+                "dco.yml",
+                "signoff",
+                "确认队列中的 PR 已通过 DCO",
+                "Verify DCO sign-offs",
+            ),
+            (
+                "dependency-review.yml",
+                "dependency-review",
+                "确认队列中的 PR 已通过依赖审查",
+                "Review dependency changes",
+            ),
+        )
+        for filename, job_name, queue_step_name, pr_step_name in cases:
+            workflow = (
+                ROOT / ".github" / "workflows" / filename
+            ).read_text(encoding="utf-8")
+            job = _extract_job_block(workflow, job_name)
+            self.assertRegex(
+                job,
+                r"(?m)- uses: actions/checkout@v7\n"
+                r"\s+if:\s*(?:\$\{\{\s*)?"
+                r"github\.event_name != 'merge_group'"
+                r"(?:\s*\}\})?\s*$",
+                f"{filename}: checkout must be skipped on merge_group",
+            )
+            for step_name, condition in (
+                ("Set up zram and swap", "github.event_name != 'merge_group'"),
+                (queue_step_name, "github.event_name == 'merge_group'"),
+                (pr_step_name, "github.event_name == 'pull_request'"),
+            ):
+                step = _step_named(job, step_name)
+                self.assertRegex(
+                    step,
+                    r"(?m)^\s+if:\s*(?:\$\{\{\s*)?"
+                    + re.escape(condition)
+                    + r"(?:\s*\}\})?\s*$",
+                    f"{filename}: {step_name!r} must carry {condition}",
+                )
+
     def test_secret_scan_guard_and_cutoff_are_load_bearing(self):
         # The empty-scan guard must demand positive evidence of a non-zero
         # commit count: it is an inverted grep, so an empty log (gitleaks logs
@@ -3861,11 +4400,23 @@ df() { :; }
         # step instead of going green. The scan range must share the same
         # LEGACY_HISTORY_CUTOFF as the commit-message gate; drifting either
         # side alone would shift the trust boundary between secret scanning
-        # and the commit convention.
+        # and the commit convention. The range also carries
+        # --diff-merges=first-parent: `git log -p` never shows merge patches,
+        # so content introduced only in a merge result (evil merge, manual
+        # merge bypassing the queue) would otherwise be invisible to this
+        # scan; first-parent diffs also cover the queue's combination
+        # commits. Dropping the flag would silently reopen that blind spot,
+        # so it is pinned as part of the load-bearing shape.
         secret_scan = (
             ROOT / ".github/workflows/secret-scan.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn('HEAD" 2>&1', secret_scan)
+        self.assertIn(
+            "HEAD --diff-merges=first-parent\" 2>&1",
+            secret_scan,
+            "secret-scan.yml must scan merge-introduced content"
+            " (--diff-merges=first-parent keeps evil/manual merges and"
+            " queue combination commits inside the scan range)",
+        )
         guard = re.search(
             r'if ! grep -Eq "([^"]+)" /tmp/gitleaks\.log', secret_scan
         )
@@ -4209,7 +4760,9 @@ df() { :; }
             "node setup is only consumed by the bundle_chain-gated smoke; "
             "gating it the same way stops paying npm ci on unrelated pushes",
         )
-        self.assertIn("node-version: '24'", node_step)
+        # 2026-12-11 (#973): the bundle smoke moved to node 26 alongside every
+        # other frontend leg; the pin tracks the workflow quoting exactly.
+        self.assertIn('node-version: "26"', node_step)
         self.assertIn(
             "cache-dependency-path: pinvou3-app/package-lock.json", node_step
         )
@@ -4223,7 +4776,11 @@ df() { :; }
             "github.event_name == 'push' && needs.changes.outputs.bundle_chain == 'true'",
             npm_step,
         )
-        self.assertIn("npm ci", npm_step)
+        # The r8 wave routed the bounded install through
+        # scripts/ci/npm-ci-bounded.sh — on this macOS leg a bare `timeout`
+        # prefix exits 127 (the image ships no GNU timeout), so the helper
+        # call IS the npm ci invocation; both forms satisfy the fold pin.
+        self.assertRegex(npm_step, r"(npm ci|npm-ci-bounded\.sh)")
         # The dual rustup targets feed the same universal build (lipo needs
         # both arches); they are smoke-only provisioning too, so they carry
         # the identical gate — otherwise unrelated pushes pay rustup while
@@ -4247,11 +4804,12 @@ df() { :; }
         self.assertIn('MACOSX_DEPLOYMENT_TARGET: "11.0"', macos_job)
 
     def test_cargo_deny_installs_stay_version_pinned(self):
-        # cargo-deny is a hard dependency gate on two jobs (knowledge-rust
-        # and rust-lint). install-action defaults to the tool's latest
+        # cargo-deny is a hard dependency gate on three jobs (knowledge-rust,
+        # rust-lint and cli-lint — the third added 2026-12-11, #973).
+        # install-action defaults to the tool's latest
         # release when the version is unversioned, so an upstream CLI or
         # lint-semantics change would flip a hard gate nondeterministically
-        # (same rationale as the cargo-shear pin). The two call sites keep
+        # (same rationale as the cargo-shear pin). The three call sites keep
         # in sync by comment only, so pin the exact set of live cargo-deny
         # install lines across ALL workflow files; the value catcher is a
         # regex, so quoted or oddly-spelled values are still collected and
@@ -4268,10 +4826,102 @@ df() { :; }
                     deny_lines.append((path.name, match.group(1).strip()))
         self.assertEqual(
             deny_lines,
-            [("pr-check.yml", "cargo-deny@0.20.2")] * 2,
-            "exactly the knowledge-rust and rust-lint call sites must "
-            "install cargo-deny, both at exactly the pinned version, "
+            [("pr-check.yml", "cargo-deny@0.20.2")] * 3,
+            "exactly the knowledge-rust, rust-lint and cli-lint call sites "
+            "must install cargo-deny, all at exactly the pinned version, "
             "and no other workflow may install it at all",
+        )
+
+    def test_cargo_shear_hard_gate_pins_three_workspace_run_lines(self):
+        # 2026-12-11 (#973): the shear hard-gate step was renamed and extended
+        # to all three workspaces — that extension closed the gap that let
+        # yanked p521 0.14.0 ride in the CLI lock. The routing test pins the
+        # step NAME, but an edit that keeps the name and deletes the
+        # `pinvou-cli` line re-opens the exact gap while every other pin
+        # stays green. Pin the run lines themselves (and the pinned install
+        # that feeds them), so dropping a workspace from the hard gate fails
+        # here.
+        rust_lint = _extract_job_block(
+            _without_yaml_comments(self.pr_workflow), "rust-lint"
+        )
+        shear_step = _step_named(
+            rust_lint, "cargo shear (hard gate, three workspaces)"
+        )
+        self.assertListEqual(
+            [
+                "cargo shear --deny-warnings pinvou3-app/src-tauri",
+                "cargo shear --deny-warnings pinvou-knowledge",
+                "cargo shear --deny-warnings pinvou-cli",
+            ],
+            [
+                line.strip()
+                for line in shear_step.splitlines()
+                if line.strip().startswith("cargo shear")
+            ],
+            "the three-workspace shear hard gate must run over exactly the "
+            "app, knowledge and CLI graphs — removing a line silently "
+            "re-opens the lock-skew gap this step exists to close",
+        )
+        install_step = _step_named(rust_lint, "Install cargo-shear")
+        self.assertIn("cargo-shear@1.14.0", install_step)
+        # Provisioning must precede the gate it feeds.
+        self.assertLess(
+            rust_lint.index("- name: Install cargo-shear"),
+            rust_lint.index("- name: cargo shear (hard gate, three workspaces)"),
+        )
+
+    def test_cli_dependencies_filter_and_deny_wiring_is_pinned(self):
+        # 2026-12-11 (#973): cli-lint gained the cargo-deny pair gated on a
+        # new `cli_dependencies` paths-filter output. The job-level `if:` is
+        # pinned verbatim by GATE_JOB_LEVEL_IFS; this test pins the wiring
+        # that feeds it — the output mapping and the filter group's
+        # membership — because deleting either makes `cli_dependencies`
+        # permanently empty: the deny gate then never fires on
+        # dependency-policy-only PRs while every other pin stays green.
+        changes = _without_yaml_comments(_changes_block(self.pr_workflow))
+        self.assertIn(
+            "cli_dependencies: ${{ steps.filter.outputs.cli_dependencies }}",
+            changes,
+            "the output mapping must exist or the filter can never gate "
+            "cli-lint's deny pair",
+        )
+        cli_paths = _dorny_filter_group(changes, "cli_dependencies")
+        for entry in (
+            "- 'scripts/guard-webpki-roots-exception.py'",
+            "- 'scripts/tests/test_webpki_roots_exception.py'",
+            "- 'pinvou-cli/Cargo.toml'",
+            "- 'pinvou-cli/Cargo.lock'",
+            "- 'pinvou3-app/src-tauri/deny.toml'",
+            "- '.github/workflows/pr-check.yml'",
+        ):
+            self.assertIn(entry, cli_paths)
+        cli_lint = _extract_job_block(
+            _without_yaml_comments(self.pr_workflow), "cli-lint"
+        )
+        deny_condition = "needs.changes.outputs.cli_dependencies == 'true'"
+        for step_name in (
+            "cargo-deny",
+            "Python for dependency exception guard",
+            "cargo deny check",
+        ):
+            self.assertIn(
+                deny_condition,
+                _step_named(cli_lint, step_name),
+                f"the {step_name!r} step must stay gated on cli_dependencies; "
+                "ungating it makes dependency-policy PRs pay the resolve on "
+                "every unrelated change",
+            )
+        deny_check = _step_named(cli_lint, "cargo deny check")
+        self.assertIn(
+            "python3 scripts/guard-webpki-roots-exception.py", deny_check
+        )
+        self.assertIn(
+            "cargo deny --locked --manifest-path pinvou-cli/Cargo.toml "
+            "--config pinvou3-app/src-tauri/deny.toml check advisories "
+            "licenses bans sources",
+            deny_check,
+            "the CLI deny scan must keep the guard-first, --locked, shared-"
+            "config shape of the other two deny legs",
         )
 
     def test_macos_lld_linker_wiring_is_pinned(self):
@@ -5030,6 +5680,746 @@ exit 0
         calls = self._configure_calls()
         self.assertEqual(len(calls), 1, calls)
         self.assertIn("dpkg admin state repaired (configure attempt 1)", proc.stdout)
+
+
+class WorkflowWorkingDirectoryPolicyTests(unittest.TestCase):
+    """Every `working-directory:` in the CI workflows names a path that exists.
+
+    Round-37 shipped a `pinvoy3-app/...` filter entry (dead), and the r6
+    fixwave shipped `working-directory: pinvoy3-app` in all five release
+    build jobs at once — GitHub fails a step whose working-directory does
+    not exist and none of those steps is continue-on-error, so every
+    release leg died at 安装前端依赖 before producing artifacts. The r8
+    sweep widened the pin from release-packages.yml to every CI workflow:
+    the same first-segment typo class in pr-check.yml would kill PR legs
+    the same way, and PR CI does not exercise the release workflow at all,
+    so only an in-repo pin can hold the class dead. Top-level segments of
+    the build-time paths (…/target/release/bundle/…) cannot be checked
+    deeper than the checkout, so the pin asserts the first path segment of
+    every working-directory exists in the repository — exactly the
+    granularity this typo class has bitten at, twice.
+    """
+
+    WORKFLOW_FILES = tuple(
+        sorted((ROOT / ".github/workflows").glob("*.yml"))
+        + sorted((ROOT / ".github/workflows").glob("*.yaml"))
+    )
+
+    def test_workflow_working_directories_resolve_to_real_paths(self):
+        for workflow in self.WORKFLOW_FILES:
+            text = workflow.read_text(encoding="utf-8")
+            for raw in re.findall(r"working-directory:[ \t]*([^\n#]+)", text):
+                path = raw.strip().strip("\"'")
+                first = path.split("/")[0]
+                # A `./`-prefixed segment names the same directory as the
+                # bare form; strip the prefix so the r6 typo class cannot
+                # hide behind it (`./pinvou3-app` must resolve too).
+                if first.startswith("./"):
+                    first = first[2:] or "."
+                self.assertTrue(
+                    bool(first) and (ROOT / first).exists(),
+                    f"{workflow.name}: working-directory names a path that does not exist: {path!r}",
+                )
+
+
+def _invocation_lines(path):
+    """The shared lane scanner for the npm/pip bounds walkers: comment
+    lines dropped first, backslash continuations joined, whitespace runs
+    squeezed (see NpmCiBoundsPolicyTests._npm_ci_scan_text for the r14
+    rationale; the pip walker adopted it in the r15 review)."""
+    code = "\n".join(
+        line
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if not line.strip().startswith("#")
+    )
+    joined = re.sub(r"\\\n", " ", code)
+    return [re.sub(r"[ \t]+", " ", line.strip()) for line in joined.splitlines()]
+
+
+# The npm `ci` lane shape, shared by the walkers and the r16 probe pin.
+# After `npm`, only dash-prefixed flag tokens may precede the `ci` token —
+# so `npm run ci` never matches — but each flag's value is consumed in BOTH
+# attachment forms: attached (`--prefix=x`) and space-separated
+# (`--prefix <dir>`, the form of the seven live workflow/journey lanes).
+# The r15 dash-flag-generic rewrite accepted only the attached form and
+# silently dropped every space-form lane from walker coverage (r16-M1).
+# The r18 wave closes the catastrophic-backtracking class CodeQL 739/740
+# measured: unguarded, a token after a flag parsed BOTH as that flag's
+# space-form value and as the next flag, so a failing line
+# (`npm -! -! …` with no `ci`) made the engine enumerate a Fibonacci
+# number of partitions, and one crafted line in any walked file wedged
+# the walker. Two independent defenses:
+#   * `(?!-)` keeps value tokens and flag tokens in disjoint classes —
+#     a dash-prefixed token is always a flag, never a value — so the
+#     partition ambiguity is gone at the language level. The narrowed
+#     corner (a dash-prefixed space-form value that is not itself a
+#     valid flag, e.g. `npm --prefix - ci`) is rejected by npm itself
+#     and pinned below.
+#   * `(?!ci\b)` plus the possessive `*+` loop keep the greedy parse
+#     committed: without the ci guard a value could swallow the ` ci`
+#     token the trailing anchor needs and possessive matching could not
+#     give it back; with it, the committed parse is the only viable one.
+#     The possessive form is also CodeQL's documented remediation for
+#     py/redos, so the rule stays closed (the guarded but backtracking
+#     form kept the alert open on e12238aff). Possessive quantifiers
+#     need Python 3.11+; CI pins 3.12/3.x and the dev floor is 3.12.
+_NPM_CI_LANE_RX = r"\bnpm(?: --?[^\s=]+(?:=\S+|\s+(?!-)(?!ci\b)\S+)?)*+ ci\b"
+# The per-leg bound that must END the head before a matched lane:
+# an inline GNU timeout with --kill-after, or the journey helper.
+_LANE_HEAD_BOUND_RX = r"(?:timeout --kill-after=\d+ \d+|run_with_timeout \d+)\s*$"
+
+# The pip `install` lane shape, shared by the pip walker and its probe pin.
+# Accepts both interpreter spellings (`python3 -m pip` and `python -m pip` —
+# the bare spelling was a latent evasion) and both module spellings
+# (`pip install` / `-mpip install`); `pip list`-style non-install uses stay
+# unmatched. The bound must END the head, so a decoy invocation followed by
+# `true && pip …` cannot satisfy the anchor.
+_PIP_INSTALL_LANE_RX = r"(?:python3? (?:-m ?)?)?(?:mpip3?|pip3?) install\b"
+
+
+# The bounds walkers' shared file discovery (the npm ci, pip install and
+# curl walkers below all walk this exact list). Workflows plus the
+# operational shell lanes, extended (r17 review) with the script-source
+# extensions a lane could otherwise hide behind: scripts/**/*.py, *.ps1
+# (e.g. build-windows-ota.ps1) and *.mjs were all outside the original
+# *.sh-only walks. scripts/tests/ stays excluded — the policy tests' own
+# probe strings are not lanes, and walking them would make every walker
+# false-red on its own pin.
+_BOUNDS_SCRIPT_SOURCE_GLOBS = ("*.py", "*.ps1", "*.mjs")
+
+
+def _bounds_walker_paths(root=ROOT):
+    """Every file the timeout/bounds walkers must scan, deterministic order."""
+    workflow_paths = sorted((root / ".github/workflows").glob("*.yml")) + sorted(
+        (root / ".github/workflows").glob("*.yaml")
+    )
+    shell_paths = (
+        sorted((root / "scripts").glob("*.sh"))
+        + sorted((root / "scripts/ci").glob("*.sh"))
+        + sorted((root / "scripts/asr").glob("*"))
+        + sorted((root / "pinvou3-app/scripts").glob("*.sh"))
+    )
+    source_paths = sorted(
+        path
+        for extension in _BOUNDS_SCRIPT_SOURCE_GLOBS
+        for path in (root / "scripts").rglob(extension)
+        if (root / "scripts" / "tests") not in path.parents
+    )
+    return workflow_paths + shell_paths + source_paths
+
+
+# The curl lane shape, shared by the curl walker and its probe pin. `curl`
+# must be followed by an argument-shaped token (dash flag, quoted string,
+# shell variable, or URL): requirement lists (`for command_name in curl
+# tar`), install lines ending in a bare `curl`, and quoted prose stay
+# unmatched, while command-prefix shapes (`sudo curl`, `xargs curl`) still
+# match because the token AFTER curl decides, not the token before it.
+_CURL_LANE_RX = r"\bcurl\s+(?=[\"'$-]|https?://)"
+# The per-transfer bounds every curl lane must carry, in either attachment
+# form (`--flag <n>` — the shape of all live lanes — or `--flag=<n>`), any
+# order relative to each other. Literal seconds only, like the npm/pip
+# head bounds: a variable-shaped value fails closed and must extend the pin.
+_CURL_CONNECT_TIMEOUT_RX = r"--connect-timeout(?:=|\s)\d+\b"
+_CURL_MAX_TIME_RX = r"--max-time(?:=|\s)\d+\b"
+
+
+def _curl_lane_violation(line):
+    """Violation message for one comment-stripped, continuation-joined lane
+    line, or None when the line is not a curl lane or carries both
+    per-transfer bounds (a wedged-registry-grade hang in one curl cannot
+    ship while this returns None)."""
+    if not re.search(_CURL_LANE_RX, line):
+        return None
+    missing = [
+        name
+        for name, bound_rx in (
+            ("--connect-timeout <n>", _CURL_CONNECT_TIMEOUT_RX),
+            ("--max-time <n>", _CURL_MAX_TIME_RX),
+        )
+        if not re.search(bound_rx, line)
+    ]
+    if not missing:
+        return None
+    return "curl lane missing " + " and ".join(missing) + ": " + repr(line)
+
+
+class NpmCiBoundsPolicyTests(unittest.TestCase):
+    """Every npm ci lane in CI and the journey script carries a per-leg timeout bound.
+
+    The r4 wave bounded the journey and frontend-test lanes and the r6 wave
+    closed the last two stragglers (relay-test, release-contract-test); a
+    lane regressing to a bare `npm ci` re-opens the exact wedged-registry
+    hang this policy exists for ("fails the leg, not the job window").
+
+    The r8 wave added the guarded-helper shape for the non-Linux lanes
+    (scripts/ci/npm-ci-bounded.sh): the macOS images ship no GNU timeout and
+    the Windows pwsh lanes resolve `timeout` to System32's sleep utility, so
+    a bare `timeout` prefix there failed the leg (exit 127 / "Invalid
+    syntax") before npm even started. Those lanes call the helper under
+    `bash`, so they carry no in-file `npm ci` line for the lane pin below to
+    see — test_non_linux_npm_ci_legs_use_the_guarded_helper pins them
+    explicitly instead.
+    """
+
+    # Enumerated from the workflows at pin time; a NEW workflow file with an
+    # npm ci lane is picked up automatically by the all-workflows pin below,
+    # and its non-Linux jobs must call the helper to satisfy this class.
+    BOUNDED_FILES = (
+        ROOT / ".github/workflows/pr-check.yml",
+        ROOT / ".github/workflows/release-packages.yml",
+        ROOT / "scripts/run-user-journey-tests.sh",
+    )
+
+    # (file, exact count of helper invocations, the jobs the calls belong to)
+    HELPER_SITES = (
+        (ROOT / ".github/workflows/pr-check.yml", 2,
+         "macos-rust-check universal-bundle smoke + windows-codex-runtime-test"),
+        (ROOT / ".github/workflows/release-packages.yml", 2,
+         "build-windows-x64 + build-macos-universal"),
+    )
+
+    def test_every_npm_ci_lane_is_timeout_bounded(self):
+        # `run:` blocks carry the bound inline on the invocation line; the
+        # journey script carries it via run_with_timeout on the same line.
+        # Comment lines are skipped so prose mentioning npm ci cannot
+        # satisfy (or trip) the pin. The --prefix form is matched by the
+        # same regex — an earlier draft keyed on the literal substring
+        # "npm ci", which `npm --prefix X ci` does not contain, and the
+        # mutation probe against a stripped prefix lane stayed green.
+        # The r8 wave tightened the bound check from a bare "timeout"
+        # substring (a trailing `# add timeout later` comment could satisfy
+        # it while the lane stayed unbounded) to requiring an actual timeout
+        # invocation between the line head and the npm token.
+        for path in self.BOUNDED_FILES:
+            self._assert_lanes_bounded(path)
+
+    def test_every_workflow_npm_ci_lane_is_covered(self):
+        # The lane pin above enumerates a fixed file list, so a brand-new
+        # workflow file could grow an unbounded npm ci lane invisibly.
+        # This pin walks every workflow file in the repo with the same
+        # assertion, so new files are covered the moment they appear.
+        # The walk is *.yml + *.yaml — the same both-extension shape the
+        # working-directory and pip walkers use, so a future .yaml workflow
+        # cannot slip past just this walker (r11 review minor).
+        workflows = sorted(
+            list((ROOT / ".github/workflows").glob("*.yml"))
+            + list((ROOT / ".github/workflows").glob("*.yaml"))
+        )
+        self.assertTrue(workflows, "no workflow files found")
+        for path in workflows:
+            self._assert_lanes_bounded(path)
+
+    def _npm_ci_scan_text(self, path):
+        # Comment lines are dropped FIRST (a `# note \` comment must not
+        # swallow the next code line), backslash continuations are joined
+        # (a `timeout … npm \` + newline + `ci …` wrap is one invocation —
+        # the r14 review found the unjoined line-based matcher let a pure
+        # reflow disarm the policy), and whitespace runs are squeezed so an
+        # indent-shifted `npm   ci` cannot dodge the token match either.
+        # Shared with the pip walker since the r15 review (its unjoined
+        # scanner false-red on the same reflow class).
+        return _invocation_lines(path)
+
+    def _assert_lanes_bounded(self, path):
+        for stripped in self._npm_ci_scan_text(path):
+            npm_match = re.search(_NPM_CI_LANE_RX, stripped)
+            if not npm_match:
+                continue
+            head = stripped[:npm_match.start()]
+            self.assertRegex(
+                head,
+                _LANE_HEAD_BOUND_RX,
+                f"{path.name}: npm ci lane without a timeout bound before the invocation: {stripped!r}",
+            )
+
+    def test_shell_script_npm_ci_lanes_are_bounded(self):
+        # The r14 review found the last two unbounded npm ci lanes in the
+        # maintainer release scripts (release-deb.sh / release-macos.sh).
+        # This walker covers every file in the shared bounds-walker
+        # discovery — workflows, the operational scripts under scripts/,
+        # scripts/ci/, scripts/asr/ and pinvou3-app/scripts/, and (r17
+        # review) the script-source extensions scripts/**/*.py, *.ps1 and
+        # *.mjs a lane could otherwise hide behind — so a future lane
+        # cannot regress invisibly.
+        # Two per-file exclusions, each with its own dedicated pin:
+        # npm-ci-bounded.sh IS the bound mechanism (its unbounded tail is
+        # the documented loud degrade to the job cap);
+        # prepare-codex-bridge-runtime.sh invokes npm indirectly through an
+        # args array pinned by test_bridge_prep_npm_ci_lanes_are_bounded,
+        # and its prose WARNING line names "npm ci" without being a lane —
+        # walking it here false-reds on that echo, so the bridge-prep test
+        # stays the npm pin for that file (its curl lane is still walked by
+        # CurlBoundsPolicyTests).
+        excluded_names = ("npm-ci-bounded.sh", "prepare-codex-bridge-runtime.sh")
+        script_files = [
+            p for p in _bounds_walker_paths() if p.name not in excluded_names
+        ]
+        self.assertGreaterEqual(len(script_files), 20, "scripts walk lost its coverage")
+        for path in script_files:
+            self._assert_lanes_bounded(path)
+
+    def test_npm_lane_matcher_holds_space_form_flag_values(self):
+        # r16-M1 regression pin: the r15 dash-flag-generic rewrite of the
+        # lane matcher consumed only attached flag values (`--prefix=x`)
+        # and silently dropped all seven live space-form lanes
+        # (`npm --prefix <dir> ci` — pr-check.yml 753/861/895/1469/1477 and
+        # the journey script's two lanes) from walker coverage, so a
+        # bound-strip on any of them shipped this whole suite green. The
+        # matcher must accept the flag value in both attachment forms and
+        # still demand the bound at the head end in every matched shape,
+        # while `npm run ci` (and a flag-valued `run`) stays unmatched.
+        def lane(line, message):
+            match = re.search(_NPM_CI_LANE_RX, line)
+            self.assertIsNotNone(match, f"{message}: lane not matched: {line!r}")
+            self.assertRegex(
+                line[: match.start()],
+                _LANE_HEAD_BOUND_RX,
+                f"{message}: bound not required at the head end: {line!r}",
+            )
+
+        # The shipped space-form shapes (the exact r16-M1 escape class):
+        lane("timeout --kill-after=15 600 npm --prefix pinvou3-app ci", "workflow space-form")
+        lane(
+            "timeout --kill-after=15 300 npm --prefix ../remote-control-relay ci"
+            " --prefer-offline --no-audit",
+            "workflow space-form with post-ci flags",
+        )
+        lane("run_required run_with_timeout 1800 npm --prefix pinvou3-app ci", "journey space-form")
+        # Attached-value and plain forms keep matching:
+        lane("timeout --kill-after=15 600 npm --prefix=x ci", "attached value form")
+        lane("timeout --kill-after=15 600 npm ci --prefer-offline --no-audit", "plain form")
+        # Unbounded variants must FAIL the head check (a stripped bound is red):
+        for stripped_line in (
+            "npm --prefix pinvou3-app ci",
+            "npm --prefix=x ci",
+            "npm ci --prefer-offline",
+            # A bare `timeout` without --kill-after is not an accepted bound.
+            "timeout 600 npm --prefix pinvou3-app ci",
+        ):
+            match = re.search(_NPM_CI_LANE_RX, stripped_line)
+            self.assertIsNotNone(match, f"decoy lane not matched: {stripped_line!r}")
+            with self.assertRaises(AssertionError):
+                self.assertRegex(stripped_line[: match.start()], _LANE_HEAD_BOUND_RX)
+        # Not lanes: the flag group only consumes dash-prefixed tokens.
+        self.assertIsNone(re.search(_NPM_CI_LANE_RX, "npm run ci"))
+        self.assertIsNone(re.search(_NPM_CI_LANE_RX, "npm --prefix pinvou3-app run ci"))
+        # The `(?!-)` value guard pins the r18 matcher: a dash-prefixed
+        # token in the space-form value slot parses as a flag instead, and
+        # a lone-dash value (`npm --prefix - ci` — rejected by npm itself)
+        # is not a lane at all, while a real dash-prefixed flag after a
+        # flag keeps matching.
+        self.assertIsNone(re.search(_NPM_CI_LANE_RX, "npm --prefix - ci"))
+        lane(
+            "timeout --kill-after=15 600 npm --prefix pinvou3-app --no-audit ci",
+            "flag after a space-form value",
+        )
+        # A flag directly before `ci` must match: under the possessive
+        # loop this is exactly the shape a dropped `(?!ci\b)` value guard
+        # breaks (the committed value would swallow the ` ci` anchor).
+        lane("timeout --kill-after=15 600 npm --no-audit ci", "flag directly before ci")
+
+    def test_npm_lane_matcher_stays_linear_on_flag_token_runs(self):
+        # CodeQL 739/740 pin: the unguarded matcher parsed a dash-prefixed
+        # token after a flag BOTH as the flag's space-form value and as the
+        # next flag, so a failing line (`npm -! -! …` with no `ci`) made the
+        # backtracking engine enumerate a Fibonacci number of partitions —
+        # 28 tokens already cost 60ms, doubling per +2 tokens, and one such
+        # line in any walked file would wedge the walker. The `(?!-)` guard
+        # makes value and flag tokens disjoint and the possessive loop
+        # commits the single viable parse, so these runs are linear by
+        # construction. At this size the unguarded matcher cannot finish
+        # before the job cap, so completing with these verdicts is the
+        # regression signal for a dropped guard — no wall-clock assertion
+        # needed. (Dropping only the possessive keeps runtime linear; that
+        # regression re-opens the CodeQL alert and is caught by the scan,
+        # not by this pin.)
+        unbounded = "npm" + " -!" * 20000
+        self.assertIsNone(re.search(_NPM_CI_LANE_RX, unbounded))
+        bounded = "timeout --kill-after=15 600 " + "npm" + " -!" * 20000 + " ci"
+        match = re.search(_NPM_CI_LANE_RX, bounded)
+        self.assertIsNotNone(match, "bounded flag-token run lane not matched")
+        self.assertRegex(
+            bounded[: match.start()],
+            _LANE_HEAD_BOUND_RX,
+            "bound not required at the head end of the flag-token run",
+        )
+
+    def test_release_script_npm_ci_lanes_use_the_guarded_helper(self):
+        # The release scripts run on maintainer machines, including macOS
+        # hosts where a bare `timeout` prefix is the exact exit-127 shape
+        # the r8 wave fixed for the CI lanes — so the lanes must go through
+        # the helper, not an inline timeout. The helper call leaves no
+        # `npm ci` token for the lane walker, so pin the call count here
+        # (dropping the helper or falling back to a bare timeout reds).
+        for name in ("release-deb.sh", "release-macos.sh"):
+            path = ROOT / "scripts" / name
+            code = "\n".join(self._npm_ci_scan_text(path))
+            count = code.count("npm-ci-bounded.sh")
+            self.assertEqual(
+                count, 1,
+                f"{name}: expected exactly 1 npm-ci-bounded.sh call, found {count}",
+            )
+            self.assertNotIn(
+                "npm ci", code,
+                f"{name}: npm ci must run through the bounded helper, not a raw invocation",
+            )
+
+    def test_non_linux_npm_ci_legs_use_the_guarded_helper(self):
+        # The four non-Linux npm ci legs carry no `npm ci` line (they call
+        # the helper), so the lane pins cannot see them. Pin the exact
+        # helper-invocation count per file instead: dropping a call (falling
+        # back to a bare `timeout`, which is what exited 127 / "Invalid
+        # syntax" on macOS and pwsh) or deleting the helper handoff turns
+        # this red. The count runs over comment-stripped lines (r12 review):
+        # a raw substring count let a prose comment naming the helper red the
+        # gate, and let a call line turned into a comment keep the count
+        # green with an unbounded leg.
+        for path, expected, jobs in self.HELPER_SITES:
+            code_lines = [
+                line
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if not line.strip().startswith("#")
+            ]
+            count = "\n".join(code_lines).count("npm-ci-bounded.sh")
+            self.assertEqual(
+                count, expected,
+                f"{path.name}: expected {expected} npm-ci-bounded.sh call(s) ({jobs}), found {count}",
+            )
+        self.assertTrue(
+            (ROOT / "scripts/ci/npm-ci-bounded.sh").exists(),
+            "scripts/ci/npm-ci-bounded.sh is missing — the non-Linux npm ci legs call it",
+        )
+        # The helper's guard must probe GNU-ness, not mere existence (r12
+        # review): on Windows images System32's `timeout.exe` resolves on
+        # PATH ahead of Git's coreutils and rejects `--version`, so an
+        # existence-only probe could silently become the exact "Invalid
+        # syntax" failure the helper exists to prevent if the image PATH
+        # order changes.
+        helper_text = (ROOT / "scripts/ci/npm-ci-bounded.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "timeout --version >/dev/null 2>&1",
+            helper_text,
+            "npm-ci-bounded.sh must probe GNU-ness with `timeout --version`, not just command -v existence",
+        )
+
+    def test_bridge_prep_npm_ci_lanes_are_bounded(self):
+        # The bridge-prep lanes run `npm ci` from inside scripts the
+        # workflow-level pins cannot see (r12 review): the macOS runtime-test
+        # job calls prepare-codex-bridge-runtime.sh directly, and the release
+        # deb/macos/windows legs reach codex-bridge.js's spawnSync npm ci via
+        # build.js. Both now carry the same per-leg budget discipline as the
+        # workflow lanes; a regression to an unbounded npm ci in either file
+        # turns this red (the header contract in npm-ci-bounded.sh — "every
+        # npm ci lane in CI carries a per-leg bound" — covers these lanes
+        # too).
+        prepare = (ROOT / "pinvou3-app/scripts/prepare-codex-bridge-runtime.sh")
+        prepare_text = prepare.read_text(encoding="utf-8")
+        self.assertIn(
+            'timeout --kill-after=15 "$NPM_CI_BUDGET_SECS"',
+            prepare_text,
+            "bridge-prep npm ci must run under the bounded runner",
+        )
+        self.assertIn(
+            "timeout --version >/dev/null 2>&1",
+            prepare_text,
+            "the bridge-prep bound must probe GNU-ness, not mere existence",
+        )
+        self.assertIn(
+            "--connect-timeout 15 --max-time 600",
+            prepare_text,
+            "the Node runtime tarball download must carry a whole-transfer cap",
+        )
+        bridge = (ROOT / "pinvou3-app/scripts/tauri/codex-bridge.js")
+        bridge_text = bridge.read_text(encoding="utf-8")
+        self.assertIn(
+            "timeout: npmCiBudgetSecs * 1000",
+            bridge_text,
+            "the Windows bridge-prep spawnSync npm ci must carry a timeout",
+        )
+        self.assertIn(
+            'killSignal: "SIGKILL"',
+            bridge_text,
+            "the bounded npm ci must hard-kill on expiry (npm spawns children)",
+        )
+        self.assertIn(
+            "throw new Error(`${label}失败：${result.error.message ?? result.error}`)",
+            bridge_text,
+            "checkedSpawn must re-label spawn errors — a budget expiry surfaces as a bare ETIMEDOUT with a null exit code, never reaching the labeled status branch (r13 review)",
+        )
+
+    def test_journey_timeout_helper_body_is_bounded(self):
+        # The lane pins above only see `run_with_timeout <secs>` at the CALL
+        # sites; the bound itself lives in the helper body (r13 review). A
+        # body stripped down to a bare `"$@"` kept every lane pin green while
+        # every journey npm/pip lane ran unbounded — the exact gap the r12
+        # review closed for the bridge-prep lanes — and an existence-only
+        # `command -v` probe let Windows hosts select System32's
+        # reject-everything `timeout.exe` and abort the script before the
+        # first lane ran. Pin the body's bound line and its GNU-ness probe so
+        # both regressions turn red; call-site refactors cannot silence this
+        # because the pins target the helper's own source.
+        helper_text = (ROOT / "scripts/run-user-journey-tests.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            'timeout --kill-after=15 "$secs" "$@"',
+            helper_text,
+            "run_with_timeout must actually bound its command — it is the only per-leg bound the journey npm/pip lanes have",
+        )
+        self.assertIn(
+            "timeout --version >/dev/null 2>&1",
+            helper_text,
+            "run_with_timeout must probe GNU-ness with `timeout --version`, not command -v existence (System32's timeout.exe rejects the GNU flags)",
+        )
+
+
+class PipCiBoundsPolicyTests(unittest.TestCase):
+    """Every pip install lane in CI and the journey script carries a per-leg timeout bound.
+
+    The r6 wave bounded the pip lanes under their job caps (pr-check 300s,
+    journey 1800s) in the same wedged-registry hang class the npm lanes
+    cover, but only the npm lanes got a gate walker — the r10 review showed
+    stripping the pip timeout kept the gate suite green. This class mirrors
+    NpmCiBoundsPolicyTests' walker for the pip lanes: a lane regressing to a
+    bare `pip install` re-opens the hang, and a new workflow or journey lane
+    is covered the moment it appears (the lane-count pin forces this class to
+    be extended, not silently bypassed, when a new lane ships).
+    """
+
+    def test_every_pip_install_lane_is_timeout_bounded(self):
+        # The r16 review closed the npm walker's lone-lane asymmetry: this
+        # walker now covers every file in the shared bounds-walker
+        # discovery — workflows, scripts/, scripts/ci/, scripts/asr/ (the
+        # journey lane lives there), pinvou3-app/scripts/, and (r17 review)
+        # the script-source extensions scripts/**/*.py, *.ps1 and *.mjs —
+        # so a future script lane is covered the moment it appears.
+        paths = _bounds_walker_paths()
+        self.assertGreaterEqual(len(paths), 20, "pip walker lost its scripts coverage")
+        seen = 0
+        for path in paths:
+            self.assertTrue(path.exists(), f"{path} is missing")
+            for stripped in _invocation_lines(path):
+                # The match consumes the `python3 -m` prefix (and accepts the
+                # `-mpip` spelling), so the bound must END the head: a decoy
+                # invocation followed by `true && pip …` cannot satisfy the
+                # anchor. The r15 review found the previous any-in-head
+                # search accepted `env timeout … 300 true && pip install …`
+                # with pip running unbounded, and the unjoined line scanner
+                # false-red on a legitimately reflowed lane.
+                pip_match = re.search(_PIP_INSTALL_LANE_RX, stripped)
+                if not pip_match:
+                    continue
+                seen += 1
+                head = stripped[:pip_match.start()]
+                self.assertRegex(
+                    head,
+                    _LANE_HEAD_BOUND_RX,
+                    f"{path.name}: pip install lane without a timeout bound before the invocation: {stripped!r}",
+                )
+        self.assertEqual(
+            seen, 2,
+            "expected exactly 2 pip install lanes (pr-check fast-gate + journey); "
+            "a new lane must carry the same per-leg bound and extend this pin",
+        )
+
+    def test_pip_lane_matcher_holds_both_interpreter_spellings(self):
+        # r16 review NIT (companion to the npm space-form probe): the bare
+        # `python -m pip` spelling and a script lane outside the old walk
+        # were both latent evasions. The matcher must match both interpreter
+        # spellings and demand the bound at the head end; non-install pip
+        # uses stay unmatched.
+        def lane(line, message):
+            match = re.search(_PIP_INSTALL_LANE_RX, line)
+            self.assertIsNotNone(match, f"{message}: lane not matched: {line!r}")
+            self.assertRegex(
+                line[: match.start()],
+                _LANE_HEAD_BOUND_RX,
+                f"{message}: bound not required at the head end: {line!r}",
+            )
+
+        lane("timeout --kill-after=15 300 python3 -m pip install --quiet x", "python3 form")
+        lane("run_required run_with_timeout 1800 python -m pip install --quiet x", "bare python form")
+        lane("timeout --kill-after=15 300 python3 -mpip install x", "-mpip form")
+        for stripped_line in (
+            "python3 -m pip install --quiet x",
+            "python -m pip install --quiet x",
+            "timeout 300 python3 -m pip install --quiet x",
+        ):
+            match = re.search(_PIP_INSTALL_LANE_RX, stripped_line)
+            self.assertIsNotNone(match, f"decoy lane not matched: {stripped_line!r}")
+            with self.assertRaises(AssertionError):
+                self.assertRegex(stripped_line[: match.start()], _LANE_HEAD_BOUND_RX)
+        self.assertIsNone(re.search(_PIP_INSTALL_LANE_RX, "python3 -m pip list"))
+        self.assertIsNone(re.search(_PIP_INSTALL_LANE_RX, "pip --version"))
+
+
+class CurlBoundsPolicyTests(unittest.TestCase):
+    """Every curl lane in CI and the scripts carries both per-transfer time bounds.
+
+    The r15/r16 fixwaves added `--connect-timeout` + `--max-time` to every
+    live curl site, but no test enforced it: the only pinned lane was the
+    bridge-prep download (test_bridge_prep_npm_ci_lanes_are_bounded), so
+    reverting any single curl to unbounded shipped this suite green — the
+    same wedged-endpoint hang class the npm/pip walkers exist for, one
+    regressible lane at a time. This walker walks the shared bounds-walker
+    discovery (same file sets as the npm/pip walkers) and requires BOTH
+    bounds on every curl lane, in either flag attachment form, any order.
+    """
+
+    # (file, count) of curl lanes the discovery must see; a new lane must
+    # carry both bounds (the walker enforces that by itself) and extend
+    # this inventory so the pin cannot rot into a silent no-op.
+    EXPECTED_LANE_COUNT = 13
+
+    def test_every_curl_lane_is_double_time_bounded(self):
+        paths = _bounds_walker_paths()
+        self.assertGreaterEqual(len(paths), 50, "curl walker lost its coverage")
+        seen = 0
+        for path in paths:
+            for stripped in _invocation_lines(path):
+                violation = _curl_lane_violation(stripped)
+                if violation is not None:
+                    self.fail(f"{path.name}: {violation}")
+                if re.search(_CURL_LANE_RX, stripped):
+                    seen += 1
+        self.assertEqual(
+            seen, self.EXPECTED_LANE_COUNT,
+            "expected exactly 13 curl lanes (pr-check x2, release-packages, "
+            "secret-scan, fetch-connectors, loongarch64-sysroot x3, "
+            "loongarch64-toolchain, ci-libpipewire-build, setup-sensevoice x2, "
+            "prepare-codex-bridge-runtime); a new lane must carry both bounds "
+            "and extend this pin",
+        )
+
+    def test_curl_lane_matcher_holds_both_flag_attachment_forms(self):
+        # r17 review regression pin, in the shape of the npm/pip matcher
+        # probes: the live lane shapes (space form, attached `=` form, any
+        # flag order, continuation-joined wraps) pass only with BOTH bounds;
+        # every stripped-bound variant must red; and the non-lane mentions
+        # the repo actually contains (requirement lists, apt install lines,
+        # quoted prose) must stay unmatched so the walker cannot false-red
+        # on them and get muted.
+        # Bounded live shapes (both forms, any order):
+        self.assertIsNone(_curl_lane_violation(
+            "curl --retry 3 --connect-timeout 15 --max-time 120 -fsSL"
+            ' -o /tmp/gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/x.tgz"'
+        ))
+        self.assertIsNone(_curl_lane_violation(
+            "curl --proto '=https' --tlsv1.2 --location --silent --show-error --fail"
+            " --retry 3 --retry-delay 2 --max-time 600 --connect-timeout 15"
+            ' -o "$release_file" "$release_url"'
+        ))
+        self.assertIsNone(_curl_lane_violation(
+            "curl --max-time=600 --connect-timeout=15 -fsSL https://example.com/x.tgz"
+        ))
+        self.assertIsNone(_curl_lane_violation(
+            "if curl --fail --location --retry 2 --connect-timeout 15 --max-time 600"
+            ' "$base_url/$node_archive" --output "$node_archive_path"; then'
+        ))
+        # Unbounded variants must red, naming the missing bound:
+        self.assertEqual(
+            _curl_lane_violation("curl -fsSL https://example.com/model.tgz"),
+            "curl lane missing --connect-timeout <n> and --max-time <n>:"
+            " 'curl -fsSL https://example.com/model.tgz'",
+        )
+        self.assertEqual(
+            _curl_lane_violation("curl --connect-timeout 15 -fsSL https://example.com"),
+            "curl lane missing --max-time <n>:"
+            " 'curl --connect-timeout 15 -fsSL https://example.com'",
+        )
+        self.assertEqual(
+            _curl_lane_violation("curl --max-time 120 -fsSL https://example.com"),
+            "curl lane missing --connect-timeout <n>:"
+            " 'curl --max-time 120 -fsSL https://example.com'",
+        )
+        # Command-prefix shapes still match (and their bounds are demanded):
+        self.assertIsNotNone(
+            re.search(_CURL_LANE_RX, "sudo curl -fsSL https://example.com"),
+            "sudo-prefixed curl must stay a lane",
+        )
+        self.assertIsNotNone(
+            _curl_lane_violation("xargs curl -fsSL https://example.com"),
+            "xargs-fed curl must stay a lane",
+        )
+        # Not lanes — the non-invocation mentions in the live repo:
+        self.assertIsNone(
+            _curl_lane_violation("for command_name in curl tar sha256sum strings; do"),
+            "a requirement list is not a curl lane",
+        )
+        self.assertIsNone(
+            _curl_lane_violation("required_commands=(node curl tar install mktemp)"),
+            "a dependency list is not a curl lane",
+        )
+        self.assertIsNone(
+            _curl_lane_violation(
+                "sudo apt-get install -y --no-install-recommends meson"
+                " ninja-build ca-certificates curl"
+            ),
+            "an install line ending in the bare word curl is not a lane",
+        )
+        self.assertIsNone(
+            _curl_lane_violation(
+                'echo "缺少 $t — 请先: sudo apt install build-essential git curl" >&2'
+            ),
+            "quoted prose naming curl is not a lane",
+        )
+
+    def test_bounds_walker_discovery_covers_script_source_extensions(self):
+        # r17 review: every bounds walker scanned only workflows + *.sh
+        # lanes, so a lane inside scripts/**/*.py, *.ps1 (e.g.
+        # build-windows-ota.ps1) or *.mjs escaped all of them. Prove the
+        # shared discovery now returns those extensions and that the
+        # walkers catch synthetic lanes inside them (scripts/tests/ itself
+        # stays excluded — these probe strings must not become lanes).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ops_dir = root / "scripts/ops"
+            ops_dir.mkdir(parents=True)
+            py_lane = ops_dir / "fetch-model.py"
+            py_lane.write_text(
+                "SUBPROCESS = 'npm --prefix pinvou3-app ci'\n"
+                "run('curl -fsSL https://example.com/model.tgz')\n",
+                encoding="utf-8",
+            )
+            ps1_lane = ops_dir / "build-windows-ota.ps1"
+            ps1_lane.write_text(
+                "Invoke-Expression 'curl -fsSL -o ota.zip https://example.com/ota.zip'\n",
+                encoding="utf-8",
+            )
+            mjs_lane = ops_dir / "check-lanes.mjs"
+            mjs_lane.write_text(
+                "const CMD = 'python3 -m pip install --quiet wheel';\n",
+                encoding="utf-8",
+            )
+
+            paths = _bounds_walker_paths(root)
+            for lane_file in (py_lane, ps1_lane, mjs_lane):
+                self.assertIn(lane_file, paths, f"discovery missed {lane_file.name}")
+
+            # The .py file's two lanes are visible to the npm and curl
+            # walkers, and the npm walker reds on the unbounded npm lane.
+            py_lines = _invocation_lines(py_lane)
+            self.assertTrue(
+                any(re.search(_NPM_CI_LANE_RX, line) for line in py_lines),
+                "npm walker matcher must see lanes inside .py script sources",
+            )
+            self.assertEqual(
+                sum(_curl_lane_violation(line) is not None for line in py_lines), 1,
+                "curl walker must flag the unbounded .py lane",
+            )
+            with self.assertRaises(AssertionError):
+                NpmCiBoundsPolicyTests()._assert_lanes_bounded(py_lane)
+            # The .ps1 and .mjs lanes are visible to the curl and pip
+            # matchers respectively.
+            ps1_lines = _invocation_lines(ps1_lane)
+            self.assertTrue(
+                any(_curl_lane_violation(line) is not None for line in ps1_lines),
+                "curl walker must flag the unbounded .ps1 lane",
+            )
+            self.assertTrue(
+                any(re.search(_PIP_INSTALL_LANE_RX, line) for line in _invocation_lines(mjs_lane)),
+                "pip walker matcher must see lanes inside .mjs script sources",
+            )
 
 
 if __name__ == "__main__":

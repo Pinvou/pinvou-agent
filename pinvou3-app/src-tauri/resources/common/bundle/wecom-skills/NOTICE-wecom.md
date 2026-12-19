@@ -448,3 +448,24 @@ rebase 纳入 main #724「模型侧文案复审」四项(doc-manage/message desc
 1. **wecomcli-meeting/SKILL.md 规则 1 删 open_vid≡userid 等价句**：原第 4 条「`open_vid` 和 `userid` 是同一概念的不同叫法，其他系统返回的 `open_vid` 可直接作为 `userid` 使用」与本包「userid（`wo` 前缀）」「参会人一律经 wecomcli-contact 搜索解析、禁止拼接/编造」口径矛盾（同款等价句已在 2026-08-27 smartpage 审计中整句删除）。改写为：`userid` 只经 wecomcli-contact 搜索解析获取（上下文中已有的合法 userid（`wo` 前缀）可直接使用，对齐 meeting-create/meeting-update reference 的跳过搜索口径），其他系统用户标识（如 `open_vid`）不是同一概念、不能替代或按形态拼接。
 2. **wecomcli-contact / wecomcli-doc / wecomcli-doc-manage 各补「业务失败处理」节**（对照 dws SKILL.md「错误处理」节与本包 meeting 技能「规则 6: 错误重试上限」风格，不过度承诺）：同一操作失败最多重试 2 次、仍失败如实报告等人工介入；自动重试仅限读取类操作，网络超时可重试、权限不足/参数错误不重试；写操作超时属结果不明（2026-11-03 复审两次收紧）：接口无调用级凭据，读回/名称检索均不能归因到本次调用（同文可能早已存在、同名新 docid 可能来自其他用户、原请求也可能延迟生效）——一律停止自动操作并如实报告「结果未知」，由用户人工核对确认后才可补写一次（计入上限），禁止自动判定成败或自行补写，避免 append 等非幂等写重复落地或漏写谎报成功。contact 补无命中不编造 userid、`hint` 限制如实说明；doc 补 `docid` 无效按使用规则重新获取、导入 `task_status` 非 `succ` 如实提示，append/overwrite 参考文档各补「超时与结果不明」核对流程；doc-manage 补搜索无结果走「无候选必须追问用户」、写操作失败如实告知且写超时先核对再补做。
 3. **wecomcli-contact/SKILL.md 返回表 `users[].userid` 补前缀标注**（2026-11-02 复审补充，非审计项）：说明改为「用户唯一标识（企微通讯录内部成员为 `wo` 前缀）」，与 meeting/calendar 包「userid（`wo` 前缀）」口径对齐——meeting 规则 1 的新句子经 contact 搜索解析 userid 时，解析来源包自身不再缺少前缀标注。
+
+## wecomcli-pptx 截图预览 fontconfig 注入（2026-12-01,下次 sync 需重放）
+
+`wecomcli-pptx/scripts/pptx2image.py` 新增本地函数 `_xml_escape`、
+`_FONTCONFIG_CONFIG_TEMPLATE`、`_prepare_macos_fontconfig_env`（上游 MR !77 的
+脚本无此机制）：macOS 上 `soffice --headless` 携带的 fontconfig 以
+`/usr/local/etc/fonts` 为编译期默认配置前缀，该目录不存在 → 枚举不到任何系统
+字体，soffice 只剩自带西文字体，栅格预览（soffice→pdf→pypdfium2→Pillow 接触
+表）整段丢 CJK 字形。脚本现于 darwin 上为 soffice 子进程注入 `FONTCONFIG_FILE`
+（已设置且指向现存文件时尊重现值不覆盖）：生成与 Rust 适配器逐字节一致的配置
+（`pinvou3-app/src-tauri/src/platform/os/macos/macos_system.rs` 的
+`libreoffice_fontconfig_config_content`——同 `<dir>` 列表：系统四目录 +
+Font6/Font7/Font8 三代按需资产目录；同 `~/.pinvou3/cache/fontconfig` cachedir；
+同 XML 转义顺序），内容漂移（陈旧/损坏）时重写、一致时复用，同目录
+`.tmp-<pid>` 临时文件 + `os.replace` 原子落盘，失败路径清理临时文件并打印
+WARN 退化为无注入（转换照常）。两侧内容一致性由 `macos_system.rs` 的
+`fontconfig_config_python_skill_lists_same_dirs` 源码钉（目录列表/环境键/
+转义顺序）与 `fontconfig_config_python_template_byte_matches_rust` 逐字节钉
+共同守护（任一侧模板漂移即红）；skill 树不在 bundle 内容哈希内，交付靠
+`BUNDLE_VERSION` 0.36 → 0.37 槽位升级（见
+`runtime_bundle/platform/mod.rs`）。此为本地修改，下次上游 sync 需重放。

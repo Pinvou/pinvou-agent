@@ -11,6 +11,8 @@ mod service;
 mod store;
 #[cfg(windows)]
 mod windows_private_acl;
+#[cfg(any(windows, test))]
+mod windows_private_acl_policy;
 
 pub use adapter::BenchmarkAdapter;
 pub use contracts::*;

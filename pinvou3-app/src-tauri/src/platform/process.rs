@@ -41,6 +41,13 @@ pub(crate) const CAPTURE_TIMEOUT_ANCHOR: &str = " timed out after ";
 /// call's capture bound). Same producer/consumer contract as
 /// [`CAPTURE_TIMEOUT_ANCHOR`].
 pub(crate) const CAPTURE_OVERFLOW_ANCHOR: &str = "output exceeded";
+/// The spawn-failure clause this module's fixed error shape opens with
+/// (`spawn {program} failed: {error}`). Same producer/consumer contract as
+/// [`CAPTURE_TIMEOUT_ANCHOR`]: the pip lane classifies "python3 missing"
+/// by this prefix (an unbounded or reworded spawn message would silently
+/// reroute timeout kills into the missing-Python arm), so the prefix lives
+/// here as a shared constant instead of a string literal on both sides.
+pub(crate) const SPAWN_FAILURE_PREFIX: &str = "spawn ";
 
 pub(crate) struct HiddenCommand;
 
@@ -299,7 +306,7 @@ fn output_with_timeout_inner(
         .stderr(Stdio::from(stderr_target));
     let mut child = command
         .spawn()
-        .map_err(|error| format!("spawn {program} failed: {error}"))?;
+        .map_err(|error| format!("{SPAWN_FAILURE_PREFIX}{program} failed: {error}"))?;
 
     let started = Instant::now();
     let status = loop {
@@ -394,6 +401,55 @@ fn output_with_timeout_inner(
     }
 }
 
+/// Bounded temporary-file capture for a child whose stdout/stderr both need
+/// concurrent draining without pipes. The child inherits duplicate handles to
+/// these regular files, so it can neither block on a full pipe nor keep the
+/// launcher waiting for EOF when a detached descendant inherits the handles;
+/// readback opens a fresh handle (the same reopen invariant as
+/// [`read_capture`]) and clips to the caller's byte bound.
+pub(crate) struct TempOutputCapture {
+    stdout: tempfile::NamedTempFile,
+    stderr: tempfile::NamedTempFile,
+}
+
+impl TempOutputCapture {
+    pub(crate) fn create() -> std::io::Result<Self> {
+        Ok(Self {
+            stdout: tempfile::NamedTempFile::new()?,
+            stderr: tempfile::NamedTempFile::new()?,
+        })
+    }
+
+    /// Wires a command's stdout/stderr to fresh clones of the capture files.
+    /// The caller keeps owning stdin and the spawn.
+    pub(crate) fn wire(&self, command: &mut Command) -> std::io::Result<()> {
+        let stdout = self.stdout.as_file().try_clone()?;
+        let stderr = self.stderr.as_file().try_clone()?;
+        command.stdout(Stdio::from(stdout));
+        command.stderr(Stdio::from(stderr));
+        Ok(())
+    }
+
+    pub(crate) fn exceeded(&self, limit: u64) -> bool {
+        capture_limit_exceeded(self.stdout.as_file(), limit)
+            || capture_limit_exceeded(self.stderr.as_file(), limit)
+    }
+
+    /// Reads both captures back, each clipped to `limit` bytes and decoded
+    /// lossily as UTF-8. A capture that cannot be reopened is an error.
+    pub(crate) fn read_text(&self, limit: u64) -> std::io::Result<(String, String)> {
+        let read = |file: &tempfile::NamedTempFile| -> std::io::Result<String> {
+            match read_capture(file, limit) {
+                CaptureReadback::Complete(bytes) | CaptureReadback::Clipped(bytes) => {
+                    Ok(String::from_utf8_lossy(&bytes).into_owned())
+                }
+                CaptureReadback::Failed(error) => Err(error),
+            }
+        };
+        Ok((read(&self.stdout)?, read(&self.stderr)?))
+    }
+}
+
 /// Termination claim and kill note for an overflow error. `root_reaped`
 /// tells whether the root process was already observed exited — both
 /// overflow sites can reach that state (the poll-loop check via a
@@ -437,10 +493,10 @@ fn overflow_kill_notes(root_reaped: bool, pid: u32) -> (String, String) {
 /// a blocking `wait()` could hang the caller past its own timeout budget.
 /// Bounded reaping trades that unbounded hang for a bounded, reported
 /// leak.
-pub(crate) const REAP_GRACE: Duration = Duration::from_secs(2);
+pub const REAP_GRACE: Duration = Duration::from_secs(2);
 
 /// Outcome of [`reap_killed_child`].
-pub(crate) enum Reap {
+pub enum Reap {
     /// Child exited and was reaped.
     Reaped,
     /// Grace elapsed without an observed exit; the child may linger.
@@ -457,7 +513,7 @@ pub(crate) enum Reap {
 /// spent even on a still-live child. Note that `wait_timeout` silently
 /// takes and drops a piped stdin, closing it; callers that feed the
 /// child a pipe must not rely on the handle surviving the reap.
-pub(crate) fn reap_killed_child(child: &mut Child, grace: Duration) -> Reap {
+pub fn reap_killed_child(child: &mut Child, grace: Duration) -> Reap {
     match child.wait_timeout(grace) {
         Ok(Some(_)) => Reap::Reaped,
         Ok(None) => Reap::Abandoned,
@@ -487,6 +543,119 @@ fn kill_note_suffix(result: std::io::Result<()>) -> String {
         .err()
         .map(|error| format!("; kill tree request failed: {error}"))
         .unwrap_or_default()
+}
+
+/// Grace budget shared by both pipe-drain collectors when a descendant keeps
+/// the pipes open past the child's exit. The deadline is one budget for the
+/// pair, not one per stream.
+pub const DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// The shared bounded pipe drain, stated once: KEEP the first `cap + 1`
+/// bytes of one stream, but keep reading — and DISCARDING — everything past
+/// the cap until true EOF, and report the total bytes seen. Draining past
+/// the cap is the load-bearing half of the invariant: a `take(cap)` that
+/// simply stops reading leaves the write end full, so a child that
+/// outproduces the cap blocks in `write()` forever instead of finishing.
+/// The keep window is `cap + 1` (not `cap`) so a caller can hold one byte
+/// past its reporting cap, and `total` is the truncation signal
+/// (`total > cap` means the stream was cut). A missing pipe (`None` — the
+/// child died before the fd could be taken) drains to an empty buffer.
+pub fn drain_capped_to_eof<R: std::io::Read>(pipe: Option<R>, cap: u64) -> (Vec<u8>, u64) {
+    let mut pipe = match pipe {
+        Some(pipe) => pipe,
+        None => return (Vec::new(), 0),
+    };
+    let mut kept = Vec::new();
+    let mut total: u64 = 0;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                if (kept.len() as u64) <= cap {
+                    // Saturate so a u64::MAX cap ("unbounded") neither panics
+                    // in debug nor wraps the keep window to zero in release.
+                    let remaining =
+                        cap.saturating_add(1).saturating_sub(kept.len() as u64) as usize;
+                    kept.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+            // A signal arriving before any byte is retryable, not an end of
+            // stream — treating it as EOF ended the drain early, truncated the
+            // capture and under-reported `total` while the child was still
+            // writing.
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            // A non-EINTR read error is indistinguishable from EOF here —
+            // `Read` reports both through `Err`, and this loop has no error
+            // channel, so the error keeps the break-with-current-semantics and
+            // the child may then block in `write(2)` on a full pipe. The
+            // window is narrow: the spawned children run under SA_RESTART on
+            // the targets we support, so a signal usually retries the read
+            // in-kernel and this arm only sees genuine stream errors.
+            Err(_) => break,
+        }
+    }
+    (kept, total)
+}
+
+/// Drains one pipe as lossy UTF-8, keeping at most `cap` bytes while still
+/// reading to EOF (see [`drain_capped_to_eof`]). The keep window's extra probe
+/// byte is trimmed to the documented cap before decoding.
+pub fn drain_capped_text<R: std::io::Read>(pipe: Option<R>, cap: u64) -> String {
+    let (mut kept, _) = drain_capped_to_eof(pipe, cap);
+    kept.truncate(usize::try_from(cap).unwrap_or(usize::MAX));
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+/// Spawns one capped drain thread per child pipe. The receivers are
+/// collected through [`collect_capped_drains`].
+pub fn spawn_capped_drains(
+    child: &mut Child,
+    cap: u64,
+) -> (
+    std::sync::mpsc::Receiver<String>,
+    std::sync::mpsc::Receiver<String>,
+) {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = stdout_tx.send(drain_capped_text(stdout_pipe, cap));
+    });
+    std::thread::spawn(move || {
+        let _ = stderr_tx.send(drain_capped_text(stderr_pipe, cap));
+    });
+    (stdout_rx, stderr_rx)
+}
+
+fn recv_drain_until(rx: std::sync::mpsc::Receiver<String>, deadline: Instant) -> String {
+    match rx.try_recv() {
+        Ok(text) => return text,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => return String::new(),
+        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return String::new();
+    }
+    rx.recv_timeout(remaining).unwrap_or_default()
+}
+
+/// Collects both capped drains through ONE shared `grace` deadline (~`grace`
+/// total, not per stream). A stream that already sent its result is taken
+/// even after the deadline expires, so a straggler on the other pipe cannot
+/// discard a completed capture.
+pub fn collect_capped_drains(
+    stdout_rx: std::sync::mpsc::Receiver<String>,
+    stderr_rx: std::sync::mpsc::Receiver<String>,
+    grace: Duration,
+) -> (String, String) {
+    let deadline = Instant::now() + grace;
+    let stdout = recv_drain_until(stdout_rx, deadline);
+    let stderr = recv_drain_until(stderr_rx, deadline);
+    (stdout, stderr)
 }
 
 /// True once the capture file has grown past `limit`. The child's own file
@@ -715,7 +884,7 @@ pub(crate) fn std_process_group_leader(command: &mut Command) {
 /// kill(2) 对 0 与 -1 有特殊语义（0 = 调用方所在整组，-1 = 当前用户全部
 /// 进程），`as i32` 回绕出的负 pid 同理。边界在本函数自检，不依赖调用方
 /// 审计。
-pub(crate) fn kill_process_tree(pid: u32) -> std::io::Result<()> {
+pub fn kill_process_tree(pid: u32) -> std::io::Result<()> {
     if crate::platform::capabilities::is_windows() {
         // taskkill 自身也可能卡死（WMI/RPC 停摆）：它无界，本模块所有"有界"
         // 等待的超时路径都会汇入这里，等于把预算重新变成无界。给它 2s 预算
@@ -849,6 +1018,26 @@ mod tests {
         );
     }
 
+    /// r10 review: the pip lane classifies "python3 missing" by the
+    /// spawn-failure prefix, so the error shape this module emits for a
+    /// failed `Command::spawn` must keep opening with
+    /// [`SPAWN_FAILURE_PREFIX`] — a reword here would silently reroute
+    /// every spawn failure into the consumer's missing-Python arm. Runs
+    /// the real helper against a nonexistent program; no process is
+    /// spawned, so this is deterministic on every platform.
+    #[test]
+    fn spawn_failure_error_opens_with_the_shared_prefix() {
+        let error = output_with_timeout_and_kill_tree(
+            Command::new("pinvou3-nonexistent-program-for-spawn-prefix-pin"),
+            Duration::from_secs(10),
+        )
+        .expect_err("a nonexistent program must fail to spawn");
+        assert!(
+            error.starts_with(SPAWN_FAILURE_PREFIX),
+            "spawn-failure errors must open with SPAWN_FAILURE_PREFIX: {error:?}"
+        );
+    }
+
     /// The Abandoned branch is induced deterministically by a zero grace
     /// budget on a live child: no SIGKILL-surviving process is needed. Only
     /// the Failed branch is not inducible in-process (std caches the exit
@@ -876,6 +1065,88 @@ mod tests {
             matches!(reap_killed_child(&mut child, REAP_GRACE), Reap::Reaped),
             "cleanup kill must reap the child"
         );
+    }
+
+    /// The shared capped drain keeps at most `cap` bytes while consuming the
+    /// rest of the stream to EOF, so a chatty child is neither buffered
+    /// without bound nor blocked on a full pipe.
+    #[test]
+    fn drain_capped_text_keeps_the_cap_and_consumes_the_rest_of_the_stream() {
+        struct Chatty {
+            remaining: u64,
+            consumed: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        }
+        impl std::io::Read for Chatty {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let take = (buf.len() as u64).min(self.remaining) as usize;
+                buf[..take].fill(b'a');
+                self.remaining -= take as u64;
+                self.consumed
+                    .fetch_add(take as u64, std::sync::atomic::Ordering::Relaxed);
+                Ok(take)
+            }
+        }
+        let consumed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let total = 10_000u64;
+        let cap = 64u64;
+        let drained = drain_capped_text(
+            Some(Chatty {
+                remaining: total,
+                consumed: std::sync::Arc::clone(&consumed),
+            }),
+            cap,
+        );
+        assert_eq!(drained.len() as u64, cap, "kept bytes must stay capped");
+        assert_eq!(
+            consumed.load(std::sync::atomic::Ordering::Relaxed),
+            total,
+            "bytes past the cap must still be read and discarded to EOF"
+        );
+        assert_eq!(
+            drain_capped_text(None::<std::io::Empty>, cap),
+            "",
+            "a missing pipe drains empty"
+        );
+    }
+
+    /// The two drain receivers share ONE grace deadline: two blocked streams
+    /// must cost about `grace` total, not `grace` each.
+    #[test]
+    fn collect_capped_drains_uses_one_shared_grace_deadline() {
+        let (_stdout_tx, stdout_rx) = std::sync::mpsc::channel::<String>();
+        let (_stderr_tx, stderr_rx) = std::sync::mpsc::channel::<String>();
+        let grace = Duration::from_millis(400);
+        let started = Instant::now();
+        let (stdout, stderr) = collect_capped_drains(stdout_rx, stderr_rx, grace);
+        let elapsed = started.elapsed();
+        assert!(stdout.is_empty() && stderr.is_empty());
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "collection must wait out the grace deadline (took {elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "both streams must share one deadline, not pay grace sequentially (took {elapsed:?})"
+        );
+    }
+
+    /// A completed stream is collected even when the other pipe stalls until
+    /// the shared deadline expires.
+    #[test]
+    fn collect_capped_drains_keeps_a_completed_stream_when_the_other_stalls() {
+        let (_stdout_tx, stdout_rx) = std::sync::mpsc::channel::<String>();
+        let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<String>();
+        stderr_tx.send("stderr text".to_string()).unwrap();
+        let started = Instant::now();
+        let (stdout, stderr) =
+            collect_capped_drains(stdout_rx, stderr_rx, Duration::from_millis(150));
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, "stderr text");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        drop(stderr_tx);
     }
 
     const OUTPUT_FIXTURE_ENV: &str = "PINVOU_PROCESS_OUTPUT_FIXTURE";

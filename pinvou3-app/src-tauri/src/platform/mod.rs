@@ -17,13 +17,16 @@ pub mod paths;
 pub mod prefs;
 pub(crate) mod process;
 pub(crate) mod process_resources;
-// Targeted re-export: the module itself stays crate-private, but the CLI's
-// Windows kill tree needs `external_command` across the crate boundary
-// (`pinvou3_lib::platform::external_command`) so both surfaces resolve a
-// bare name identically. Item-level `pub` inside a `pub(crate)` module is
-// capped at crate visibility, so without this re-export the external
-// consumer cannot name the path.
-pub use process::external_command;
+// Targeted re-exports: the module itself stays crate-private, but the CLI
+// reaches the shared process/drain primitives across the crate boundary
+// (`pinvou3_lib::platform::...`) so both surfaces resolve commands, kill
+// trees, reap children, and drain capped output identically. Item-level `pub`
+// inside a `pub(crate)` module is capped at crate visibility, so without these
+// re-exports the external consumer cannot name the paths.
+pub use process::{
+    DRAIN_GRACE, REAP_GRACE, Reap, collect_capped_drains, drain_capped_text, drain_capped_to_eof,
+    external_command, kill_process_tree, reap_killed_child, spawn_capped_drains,
+};
 // Same crate-boundary shape as `external_command` above: the headless CLI
 // verifies downloaded artifacts (connector CLI binaries, staged voice
 // models) with the app's own sha256 rather than a drifting copy.

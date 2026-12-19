@@ -12,6 +12,7 @@ import { copyClipboardText } from '../../shared/clipboard.js';
 import { formatBytes } from '../../shared/format-number.js';
 import { pathBasename } from '../../shared/path-utils.js';
 import { applyDocumentDelta, stableAccentColor } from '../../shared/knowledge-utils.js';
+import { preparePublishQueue } from './publishEnumeration.js';
 import remoteKnowledgeHeroImage from '../../assets/remote-knowledge/remote-knowledge-hero.webp';
 
 const panel = 'border border-[#ececf1] bg-white dark:border-white/10 dark:bg-[#1E1F20]';
@@ -1100,15 +1101,28 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
     pollTimedOut: false,
   })));
 
+  // Publish enumeration bound (review P2, one-shot snapshot): publish
+  // preparation reads the whole collection in ONE `kb_documents_for_publish`
+  // query — a consistent snapshot under the store's own mutex. The paged
+  // enumerations (positional OFFSET, then the keyset cursor) read each page
+  // as an independent snapshot, so a removal + re-import between pages
+  // could keep the removed source in the queue while including or omitting
+  // its replacement, yet still report the enumeration complete. `cap` is
+  // the audited runaway guard, total rows across the whole enumeration.
+  const KB_PUBLISH_PAGE_SIZE = 200;
+  const KB_PUBLISH_PAGE_CAP = 100;
   async function preparePublish() {
     const localCollection = localCollections.find(item => String(item.id) === String(publishCollectionId));
     if (!localCollection || !selectedServerId) return;
     const prepared = await run('prepare-publish', async () => {
-      const localDocuments = await invokeTauri('kb_documents', {
+      // 空集与溢出都在共享消费器里如实拒绝（后端 capped 标志判定截断），
+      // 绝不按「完整」准备发布。
+      const localDocuments = await preparePublishQueue(invokeTauri, {
         collectionId: localCollection.id,
-        limit: 0,
+        cap: KB_PUBLISH_PAGE_CAP * KB_PUBLISH_PAGE_SIZE,
+        emptyMessage: t.remoteKbPublishEmpty,
+        cappedMessage: t.remoteKbPublishEnumerationCapped,
       });
-      if (!localDocuments?.length) throw new Error(t.remoteKbPublishEmpty);
       return { localCollection, localDocuments };
     });
     if (!prepared) return;
@@ -1396,7 +1410,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
       serverId,
       collectionIds: [collectionId],
       query: query.trim(),
-      limit: 8,
+      limit: 24,
     }));
     if (next
       && requestId === searchRequestRef.current
@@ -1419,6 +1433,8 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
   }
 
   const activeShares = ownerShares.filter(item => !item.stoppedAt && item.expiresAt > Date.now() / 1000); // eslint-disable-line react-hooks/purity -- expiry is computed relative to the current time; the list only renders while the panel is open
+  const ownerModelStatusInk = ownerModelStatus?.error ? 'text-[#d63a3a] dark:text-[#ff8a80]' : muted;
+  const hostModelStatusInk = isLocalHostOwner && !localEmbedReady ? muted : ownerModelStatusInk;
 
   return (
     <div
@@ -2146,7 +2162,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
                             后端原始诊断——宿主面板的下载入口本就被能力门隐藏，
                             残留目录的加载失败只是同一事实的英文回声，不该用
                             诊断文本顶掉用户语言里的解释（其余场景诊断仍优先）。 */}
-                        <p className={`mt-1 text-[13px] leading-5 ${isLocalHostOwner && !localEmbedReady ? muted : (ownerModelStatus?.error ? 'text-[#d63a3a] dark:text-[#ff8a80]' : muted)}`}>{isLocalHostOwner && !localEmbedReady ? t.kbEmbedUnsupported : (ownerModelStatus?.error || (ownerModelStatus?.ready ? t.remoteKbModelReady : ownerModelStatus?.downloading ? t.remoteKbModelDownloading : t.remoteKbModelMissing))}</p>
+                        <p className={`mt-1 text-[13px] leading-5 ${hostModelStatusInk}`}>{isLocalHostOwner && !localEmbedReady ? t.kbEmbedUnsupported : (ownerModelStatus?.error || (ownerModelStatus?.ready ? t.remoteKbModelReady : ownerModelStatus?.downloading ? t.remoteKbModelDownloading : t.remoteKbModelMissing))}</p>
                       </div>
                       {/* 下载入口被 localEmbedReady 隐藏时（本机平台无本地嵌入，下载
                           在宿主侧也注定被拒），状态行改用平台不支持说明而不是让

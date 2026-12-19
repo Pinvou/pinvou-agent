@@ -50,6 +50,13 @@ pub fn libreoffice_tool_path() -> PathBuf {
     PathBuf::from("soffice")
 }
 
+/// Headless LibreOffice conversions need no injected fontconfig environment on
+/// non-macOS platforms (Linux ships a working /etc/fonts; the adapter on macOS
+/// is the one that generates a config).
+pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
+    Vec::new()
+}
+
 pub fn ocr_tool_path() -> PathBuf {
     PathBuf::from("tesseract")
 }
@@ -199,7 +206,8 @@ pub fn validate_upload_location(canon: &Path) -> Result<(), String> {
 // 消费（未被显式 re-export 遮蔽），转发计为已用。
 #[cfg(unix)]
 pub use super::posix::{
-    path_component_eq, path_component_prefix, path_component_suffix, python_command,
+    host_filesystem_names_case_insensitive, path_component_eq, path_component_prefix,
+    path_component_suffix, python_command,
 };
 
 // macOS 经 macos_path 直接 re-export posix 实现（经 mod.rs 显式 re-export 遮蔽
@@ -212,6 +220,13 @@ pub use super::posix::platform_compat_path;
 // 同上：macOS 由 macos_path re-export posix 实现遮蔽，本转发仅服务兜底目标。
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use super::posix::filesystem_path_identity_key;
+
+/// Unsupported targets assume a case-sensitive default volume (fail-exact
+/// rather than guessing a fold for an unknown filesystem).
+#[cfg(not(unix))]
+pub fn host_filesystem_names_case_insensitive() -> bool {
+    false
+}
 
 #[cfg(not(unix))]
 pub fn path_component_eq(component: &OsStr, expected: &str) -> bool {
@@ -283,7 +298,11 @@ pub fn disable_super_permission() -> Result<(), String> {
 }
 
 pub fn super_permission_turn_reminder() -> &'static str {
-    "当前系统不支持超级权限开关。**禁止用 sudo**(应用内会被 execpolicy 直接拒绝)。需要管理员权限的操作,请引导用户在系统终端手动执行,不要尝试提权变通。"
+    // Posture-scoped sudo claim (reviewer P3, mirroring the Linux/macOS
+    // reminders): the sudo command-word block is a Sensitive face of the Full
+    // profile only, so a Yolo session (Floor profile) has no mechanical sudo
+    // gate here either; only the sudoers floor stays gated on every posture.
+    "当前系统不支持超级权限开关。**禁止用 sudo**(应用内 Plan/Auto 档被 execpolicy 直接拒绝,开启「守卫命中时询问」时改弹审批卡由用户决定;Yolo 全自动档不设这道门,仅 `visudo` 等 sudoers 底线命令在关闭「守卫命中时询问」时仍拒绝、开启时弹卡由用户决定)。需要管理员权限的操作,请引导用户在系统终端手动执行,不要尝试提权变通。"
 }
 
 /// Unsupported platforms have no bundled Node.js runtime; consumers fall back to PATH.
@@ -338,12 +357,22 @@ mod tests {
 
     /// The reminder states the real contract (sudo is execpolicy-denied here
     /// — safety_deny_rules always emits the sudo deny rules when the
-    /// platform hardcodes the switch off) and must not claim a Linux-only
-    /// toggle exists. Pin the anchors.
+    /// platform hardcodes the switch off; the deny face defaults to hard
+    /// deny and becomes an approval card only when the session arms
+    /// ask-on-guardrail — scoped to the Plan/Auto postures: Yolo drops the
+    /// sudo face with the Floor profile, reviewer P3) and must not claim a
+    /// Linux-only toggle exists. Pin the anchors.
     #[test]
     fn super_permission_reminder_pins_sudo_denied_contract() {
         let reminder = super_permission_turn_reminder();
-        for anchor in ["禁止用 sudo", "execpolicy 直接拒绝", "系统终端"] {
+        for anchor in [
+            "禁止用 sudo",
+            "execpolicy 直接拒绝",
+            "守卫命中时询问",
+            "Plan/Auto 档被 execpolicy 直接拒绝",
+            "Yolo 全自动档不设这道门",
+            "系统终端",
+        ] {
             assert!(
                 reminder.contains(anchor),
                 "reminder lost `{anchor}`: {reminder}"
