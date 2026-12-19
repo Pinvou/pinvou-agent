@@ -508,8 +508,12 @@ pub(crate) fn spawn_event_forwarder(
                     // before this serial forwarder can observe any delta or
                     // terminal event for the same turn. Reclaim uses the same
                     // emission gate, so it cannot overtake this pair.
-                    let admitted =
-                        turn_lifecycle.emit_started_admission(&app, &session_id, turn_id.clone());
+                    let admitted = turn_lifecycle.emit_started_admission(
+                        &app,
+                        &session_id,
+                        turn_id.clone(),
+                        submission_id.as_deref(),
+                    );
                     // 消费 pending_cancel（无论 admitted 与否，防止跨轮泄漏）。
                     // The engine has already installed this turn's bound
                     // token before `TurnStarted` runs; if a cancel armed its
@@ -3219,6 +3223,21 @@ mod usage_occupancy_pins {
     //! other forwarder wiring pins above; no test drives the event loop,
     //! and the comment stripper keeps prose mentions from satisfying a
     //! needle).
+
+    #[test]
+    fn turn_started_forwards_the_engine_submission_identity() {
+        let flattened: String = super::transcript_persist_pins::forwarder_body()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let started = flattened
+            .split_once("Event::TurnStarted{")
+            .expect("TurnStarted arm must exist")
+            .1;
+        assert!(started.contains(
+            "turn_lifecycle.emit_started_admission(&app,&session_id,turn_id.clone(),submission_id.as_deref(),)"
+        ));
+    }
 
     #[test]
     fn turn_usage_tracks_the_freshest_reported_parent_input() {

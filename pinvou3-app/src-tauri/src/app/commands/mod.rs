@@ -44,6 +44,8 @@ pub(crate) mod updater;
 pub(crate) mod voice;
 
 #[cfg(test)]
+mod native_test_support;
+#[cfg(test)]
 mod protocol_tests;
 #[cfg(test)]
 mod tests;

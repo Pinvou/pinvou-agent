@@ -42,8 +42,8 @@ use tokio::net::{TcpListener, TcpStream};
 const EXPECTED_WIRE_MAX_TOKENS: u64 = 64_000;
 
 #[derive(Default)]
-struct WireCapProbe {
-    bodies: Mutex<Vec<String>>,
+pub(crate) struct WireCapProbe {
+    pub(crate) bodies: Mutex<Vec<String>>,
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<String> {
@@ -125,7 +125,8 @@ async fn serve_wire_cap_connection(
     stream.shutdown().await
 }
 
-async fn start_wire_cap_probe() -> (String, Arc<WireCapProbe>, tokio::task::JoinHandle<()>) {
+pub(crate) async fn start_wire_cap_probe()
+-> (String, Arc<WireCapProbe>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind wire-cap probe");

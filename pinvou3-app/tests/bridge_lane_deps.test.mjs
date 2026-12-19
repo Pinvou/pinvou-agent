@@ -255,7 +255,9 @@ const EXPECTED_SURFACE = {
   // `flushQueued` — both already destructured deps the consuming clusters
   // (web, tauriChat) pass for the arms' previous bare calls; no cluster
   // literal gains a dep — count only (+2 → 340 after the main rebase).
-  sharedFnCount: 340,
+  // Keep the mode-refusal and review-transfer helpers in the composed shared lane.
+  // Two retained #969 shared helpers: isModeRejection and reviewTransferPrompt.
+  sharedFnCount: 342,
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement
@@ -377,6 +379,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'pushUserEcho',
     'runSyncOnSession',
     'sendMessage',
+    'sessionStates',
     'setDraftMode',
     'state',
   ],
@@ -509,6 +512,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'evictedSessionDrafts',
     'historyRefreshPending',
     'historyRefreshTimer',
+    'initialSessionMode',
     'invalidateScheduledRecentRunsForSession',
     'invoke',
     'itemIdSeq',
