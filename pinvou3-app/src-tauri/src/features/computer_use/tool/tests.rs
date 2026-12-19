@@ -611,6 +611,37 @@ fn benign_element(x: i32, y: i32, width: i32, height: i32) -> ElementInfo {
 // Parameter validation
 // ---------------------------------------------------------------------------
 
+/// (r9) The parser's range must carry the INTERFACE constants (64/10000)
+/// the schema declares, not the stacks' effective ceilings (24/2000):
+/// hardcoding the narrower clamp into `opt_u32_range`'s arguments would
+/// re-split parser from schema — the exact accept-vs-schema gap the parity
+/// test names — while staying green under every existing ui_tree test
+/// (they all parse small trees). Boundary-only behavioral coverage, no
+/// backend involved.
+#[test]
+fn ui_tree_parser_accepts_up_to_the_interface_maximums_and_rejects_above() {
+    for (depth, nodes) in [(24u32, 2000u32), (25, 2001), (64, 10_000)] {
+        let input = json!({"action": "ui_tree", "max_depth": depth, "max_nodes": nodes});
+        assert!(
+            parse_action(&input).is_ok(),
+            "the parser must accept the interface domain ({depth} depth / \
+             {nodes} nodes)"
+        );
+    }
+    for (depth, nodes) in [(65u32, 100u32), (24u32, 10_001u32), (65u32, 10_001u32)] {
+        let input = json!({"action": "ui_tree", "max_depth": depth, "max_nodes": nodes});
+        let err = parse_action(&input)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            !err.is_empty(),
+            "the parser must reject above the interface maximums ({depth} \
+             depth / {nodes} nodes)"
+        );
+    }
+}
+
 #[test]
 fn rejects_coordinate_for_key() {
     let err = parse_action(&json!({"action": "key", "text": "ctrl+s", "x": 1, "y": 2}));
@@ -4791,7 +4822,7 @@ fn prune_sweeps_stale_atomic_write_temps() {
     // just-now mtime from the write above.
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     // Method form only: the std::fs::set_times free function is stable
-    // since Rust 1.99, past this workspace's MSRV (1.90).
+    // since Rust 1.99, past this workspace's MSRV (1.94).
     std::fs::File::options()
         .write(true)
         .open(&stale)
@@ -5692,6 +5723,58 @@ async fn open_action_executes_through_the_backend_and_reports_the_pid() {
     assert!(
         mock.captured >= 1,
         "open must capture the follow-up screenshot (the receipt says it is attached)"
+    );
+}
+
+/// The Linux virtual stack reports an app that exits right after launch as
+/// a backend warning, never an `Err` (the note quotes the program's own
+/// output, and error text lands in the audit log verbatim). The receipt is
+/// then the one place the model learns WHY nothing appeared — pinned at the
+/// tool layer, where the drain happens. Without it the model saw "spawned
+/// … (pid N)" plus a black screenshot and relaunched the same app forever.
+#[tokio::test]
+async fn open_receipt_carries_the_backends_early_exit_note() {
+    let (fixture, _restore) = fixture();
+    fixture.mock.lock().display_target = DisplayTarget::Virtual;
+    fixture.shared.grant_session("s-test");
+    // The backend records the note while `open_app` runs; the tool layer
+    // drains it once the action has executed.
+    let note = "the program exited 50 ms after launch (exit status: 46) and is not \
+               running on the display. Its last output: cannot track application \
+               process";
+    fixture.mock.lock().pending_warnings.push(note.to_string());
+    let result = fixture
+        .tool
+        .execute(
+            json!({"action": "open", "program": "chromium", "args": ["about:blank"]}),
+            &context(&fixture.workspace),
+        )
+        .await;
+    let content = result
+        .ok()
+        .map(|r| r.content)
+        .expect("a spawn that exited is still a successful spawn");
+    assert!(
+        content.contains("spawned chromium with 1 arg(s) (pid 4321)"),
+        "the spawn receipt stays: {content}"
+    );
+    assert!(
+        content.contains(&format!("\nwarning: {note}")),
+        "the early-exit note must follow the receipt verbatim: {content}"
+    );
+    // Drained exactly once: the next action's receipt must not repeat it.
+    fixture.mock.lock().display_target = DisplayTarget::Virtual;
+    let again = fixture
+        .tool
+        .execute(
+            json!({"action": "cursor_position"}),
+            &context(&fixture.workspace),
+        )
+        .await;
+    let again = again.ok().map(|r| r.content).unwrap_or_default();
+    assert!(
+        !again.contains("exited 50 ms"),
+        "the note rides one receipt only: {again}"
     );
 }
 
@@ -6789,5 +6872,103 @@ async fn failed_action_drains_backend_warnings_off_the_next_receipt() {
     assert!(
         text.contains("packaged app"),
         "a successful action's advisory must render on its receipt: {text}"
+    );
+}
+
+/// The physical-input lock's dispatch skip (virtual targets) is safe only
+/// with the mint path re-locking — the coupling doc in `run` prescribes
+/// exactly that now the hidden-desktop stack answers the accessibility
+/// queries with a real tree (its Input actions CAN mint a pending). The
+/// mint path has no runtime seam on the CI legs (no virtual stack, no
+/// physical co-session), so the wiring is pinned at source level — BOTH
+/// halves: the binding exists, and the lock call INSIDE it actually runs
+/// (r5: a mutant keeping the binding but substituting a no-op for
+/// `lock_physical_input()` previously passed everything).
+#[test]
+fn mint_path_restores_the_physical_input_lock_for_virtual_targets() {
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/features/computer_use/tool.rs"
+    ))
+    .expect("tool.rs readable");
+    assert!(
+        src.contains("let _mint_lock_guard = if target_is_virtual {"),
+        "the mint site must take the physical-input lock for virtual targets \
+         — the dialog-under-injection window the lock exists to close reopens \
+         if a virtual session can mint outside it"
+    );
+    assert_eq!(
+        src.matches(".lock_physical_input()").count(),
+        2,
+        "exactly two lock acquisitions: the dispatch skip's input-class \
+         guard and the mint site's own take — a mint site that keeps the \
+         binding but drops the call reopens the dialog-under-injection \
+         window with every count and gate still green"
+    );
+    assert_eq!(
+        src.matches(".map_err(|rejection| rejection.message())?,")
+            .count(),
+        1,
+        "the mint binding's Some arm must END in the lock acquisition's own \
+         error mapping (an arm that returns a no-op guard compiles but \
+         never serializes the mint against physical input). Single-line \
+         anchors only: Windows runners check out CRLF, so a `\\n` anchor \
+         counts 0 there while every Linux gate stays green (r5 fixwave)"
+    );
+    assert_eq!(
+        src.matches(".then(|| parts.shared.lock_physical_input())")
+            .count(),
+        1,
+        "the dispatch-side skip must stay the OTHER lock consumer (the \
+         complement that makes the mint re-take necessary)"
+    );
+}
+
+/// The ui_tree parser caps, the schema maximums, and the backends' hard
+/// ceilings must state ONE value (r6 pin; r7 extended it to actually pin
+/// the backend leg): the r5 fixwave aligned the schema to 24/2000 but left
+/// the parser at 64/10000 — a schema-validating client could never exceed
+/// 24/2000 while a non-validating one was silently shrunk by the backend
+/// clamp, so a model re-requesting "larger" per the truncation footer
+/// would loop. The parser constants must equal the schema's declared
+/// maximums AND the backend ceilings (helpers.rs MAX_TREE_DEPTH/
+/// MAX_TREE_NODES — asserted directly here since r7; before that the
+/// docstring claimed this leg was pinned while no assertion read it, so a
+/// backend drift re-silenced the exact accept-then-shrink gap this pin
+/// names).
+#[test]
+fn ui_tree_parser_caps_match_the_schema_maximums_and_backend_ceilings() {
+    // Interface maximums (review P2): the parser and schema stay at the
+    // historical 64/10000 — the unchanged Linux AT-SPI writer feeds these
+    // values straight into its TreeWriter with no clamp, so tightening the
+    // INTERFACE removed previously legal Linux requests. The per-stack
+    // EFFECTIVE ceilings are narrower and separately pinned below; the
+    // truncation footer is cap-aware so an at-ceiling walk no longer
+    // advises larger values (the r6 loop's driver), keeping the
+    // accept-then-silently-shrink gap closed without narrowing the
+    // interface.
+    assert_eq!(MAX_UI_TREE_DEPTH, 64, "interface depth cap");
+    assert_eq!(MAX_UI_TREE_NODES, 10_000, "interface node cap");
+    let src = include_str!("../tool.rs");
+    assert!(
+        src.contains("\"maximum\": 64,") && src.contains("\"maximum\": 10000,"),
+        "the schema must declare the same maximums the parser enforces — \
+         a schema/parser drift reopens the accept-vs-schema gap \
+         (the trailing comma makes the needle exact: the old prefix form \
+         also matched \"maximum\": 640)"
+    );
+    // The effective-stack leg (r7, kept): every backend's clamp applies
+    // (`tree_budget` and its physical inlining read these exact
+    // constants). A drift here would silently change the disclosed
+    // effective cap. The platform's `helpers` module is private, so the
+    // ceiling DECLARATIONS are pinned at their source instead of through a
+    // widened import.
+    let helpers = include_str!("../platform/helpers.rs");
+    assert!(
+        helpers.contains("MAX_TREE_DEPTH: u32 = 24")
+            && helpers.contains("MAX_TREE_NODES: u32 = 2000"),
+        "the backend ceilings must stay at the disclosed 24/2000 — \
+         they are what the macOS/Windows clamps apply and what the \
+         description and cap-aware footer disclose"
     );
 }

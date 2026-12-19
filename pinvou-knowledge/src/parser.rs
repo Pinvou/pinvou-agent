@@ -184,6 +184,11 @@ fn parse_spreadsheet(path: &Path) -> Result<String, String> {
 fn cell_text(value: &Data) -> String {
     match value {
         Data::Empty => String::new(),
+        // calamine 0.40 起 ODS 错误单元格不再伪装成 Data::String，而是
+        // Data::Error(CellErrorType)。按错误渲染其标记（"#DIV/0!" 等；未识别
+        // 的本地化错误文本经 CellErrorType::Other 原样保留），使错误在抽取
+        // 文本中保持可见，不再把错误单元格当普通字符串。
+        Data::Error(_) => value.to_string(),
         _ => value.to_string(),
     }
 }
@@ -278,7 +283,8 @@ fn read_bounded(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_text_bytes;
+    use super::{cell_text, decode_text_bytes};
+    use calamine::{CellErrorType, Data};
 
     #[test]
     fn decodes_utf16_with_bom_and_without_bom_when_byte_order_is_clear() {
@@ -287,5 +293,23 @@ mod tests {
             "AB"
         );
         assert_eq!(decode_text_bytes(vec![0, b'A', 0, b'B']).unwrap(), "AB");
+    }
+
+    #[test]
+    fn renders_error_cells_as_their_markers_not_plain_strings() {
+        // calamine 0.40 起 ODS 错误单元格由 Data::Error 承载；钉住 cell_text
+        // 按错误标记渲染（含本地化文本经 Other 原样保留），防止后续重构把它
+        // 退化成空串或丢弃。
+        assert_eq!(cell_text(&Data::Error(CellErrorType::Div0)), "#DIV/0!");
+        assert_eq!(cell_text(&Data::Error(CellErrorType::NA)), "#N/A");
+        assert_eq!(cell_text(&Data::Error(CellErrorType::Ref)), "#REF!");
+        assert_eq!(
+            cell_text(&Data::Error(CellErrorType::Other(
+                "#ERR! 本地化文本".to_string()
+            ))),
+            "#ERR! 本地化文本"
+        );
+        assert_eq!(cell_text(&Data::Empty), "");
+        assert_eq!(cell_text(&Data::Bool(true)), "true");
     }
 }

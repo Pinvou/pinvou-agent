@@ -7,6 +7,7 @@ import { trayLabels } from './tray/en.js';
 
 /* eslint-disable sonarjs/no-nested-template-literals, sonarjs/no-unenclosed-multiline-block -- compact i18n dictionary: nested templates mirror the copy structure one-to-one; credential field names are false-positive secrets */
 import { browserEn } from './browser.js';
+import { MEMORY_REFUSAL_COPY } from '../memory-refusal.mjs';
 
 const conversationEn = {
   completed:'Completed', failed:'Failed', interrupted:'Interrupted', cancelled:'Cancelled', limitReached:'Limit reached', processing:'Processing', processingActive:'Processing',
@@ -14,7 +15,7 @@ const conversationEn = {
   goLatest:label=>`${label}. Go to latest message`,
   elapsed:milliseconds=>{ const seconds=Math.max(0,Math.floor(milliseconds/1000)); if(seconds<60)return `${seconds}s`; const minutes=Math.floor(seconds/60); const remaining=seconds%60; return remaining?`${minutes}m ${remaining}s`:`${minutes}m`; },
   segments:count=>`${count} commands`, running:'Running', executionFailed:'Execution failed', executionFinished:'Finished',
-  command:'Command', workingDirectory:'Working directory', output:'Output', webContent:'Web content', iwencaiNews:'iWenCai News', webSearch:'Web search', search:'Search', textContent:'Text', webPage:'Web page', shellCommand:'Run shell command',
+  command:'Command', workingDirectory:'Working directory', output:'Output', webContent:'Web content', iwencaiNews:'iWenCai News', webSearch:'Web search', search:'Search', textContent:'Text', webPage:'Web page', shellCommand:'Terminal command',
   results:count=>`${count} results`, recognizedResults:count=>`${count} results found`, returnedResults:'Results returned', inProgress:'In progress',
   searchCompacted:'Search results were passed to the Agent; no stable entries could be extracted from the compacted result.',
   resultSummaryOnly:'Only recognizable result summaries are shown to reduce context usage.', collapseRaw:'Hide raw data', viewRaw:'View raw data', rawData:'Raw data',
@@ -43,6 +44,9 @@ const codexEn = {
   branchSwitchCommitPlaceholder:'Commit message (required)',
   branchSwitchCommitPrompt:(branch)=>`Commit all uncommitted changes on the current branch, then switch to "${branch}":`,
   branchSwitchBusyError:'The Agent is running. Wait for the current task to finish before switching branches',
+  modePersistFailed:'Mode applied but NOT saved — a restart keeps whatever part was saved: ',
+  modeAskPersistFailed:'The switch is effective, but the ask-on-guardrail setting failed to save: ',
+  modeSyncFailedEffective:'The switch is effective, but the live engine sync failed; toggle the mode again to repair it: ',
   recreatePrefix:'The original project directory no longer exists. ', recreate:'Recreate session',
   welcomeTitle:'Use a coding Agent for coding tasks',
   activeHint:'Tool calls, reasoning, plans, and permission requests are shown with their original ACP semantics, separate from Pinvou work-session messages.',
@@ -91,6 +95,13 @@ const codexEn = {
   nativePlanApproved:'✅ Approved', nativePlanDiscarded:'🚪 Plan discarded',
   nativePlanSuperseded:'📜 Superseded by a newer plan', nativePlanHistorical:'📜 Past plan',
   nativePlanAcceptFailed:'⚠️ accept_plan failed: ', nativePlanDiscardFailed:'⚠️ discard_plan failed: ',
+  nativeApprovalDecisionFailed:'⚠️ approval decision failed: ',
+  nativeModeSwitchFailed:'⚠️ Failed to switch mode: ',
+  // tri-mode approval card terminal states / guardrail hard-deny notice (reason keys mapped on the frontend).
+  nativeApprovalAllowed:'✅ Allowed', nativeApprovalAllowedSession:'✅ Allowed for this session', nativeApprovalDenied:'🚫 Denied', nativeApprovalCancelled:'✕ Cancelled', nativeApprovalShowFullInput:'Show full input',
+  nativeApprovalOutcomeUnknown:'⚠️ Outcome unknown - check the session for the actual result',
+  nativeGuardrailDenied:'Guardrail denied', nativeGuardrailDeniedSession:'This exact operation was denied in this session (a changed request asks again)',
+  nativeGuardrailDeniedPlan:'Plan mode is read-only; denied', nativeGuardrailDeniedAskOff:'Ask-on-guardrail is off; denied outright',
   addAttachment:'Add attachment', commandsAvailable:'Commands reported by the Agent', commandsAfterSession:'Agent commands sync after a session is created',
   connectedSuffix:'connected', notReadySuffix:'not ready',
   notSet:'Not set', choiceTitle:'The Agent needs your choice', submit:'Submit', cancel:'Cancel', submitted:'Submitted', canceled:'Canceled', inputExpired:'This input request has expired',
@@ -197,7 +208,7 @@ export const dictEn = {
         remoteKbDesc: 'Create shared knowledge on this device, or join your team’s existing library.', remoteKbRefresh: 'Refresh', remoteKbConnectTitle: 'Join shared knowledge',  remoteKbDeviceName: 'Enter your name', remoteKbConnect: 'Connect', remoteKbConnected: 'Joined shared knowledge', remoteKbServers: 'Shared knowledge', remoteKbNoServers: 'No shared knowledge yet', remoteKbReady: 'Available', remoteKbNotReady: 'Search unavailable', remoteKbOffline: 'Offline', remoteKbManage: 'Manage', remoteKbReadOnly: 'Read only',  remoteKbShowTrash: 'Show trash', remoteKbDisconnect: 'Disconnect', remoteKbRemoveConfirm: 'Disconnecting removes this connection and all chat attachments on this device. Continue?', remoteKbCollections: 'Shared collections', remoteKbCollectionName: 'New collection name', remoteKbCreate: 'Create', remoteKbCollectionCreated: 'Collection created', remoteKbNoCollections: 'No collections yet', remoteKbDocuments: 'documents', remoteKbChunks: 'chunks', remoteKbRestore: 'Restore', remoteKbTrash: 'Move to trash', remoteKbTrashConfirm: 'Move this collection to trash? Its documents remain recoverable.', remoteKbFiles: 'Documents', remoteKbUpload: 'Upload files',  remoteKbNoDocuments: 'No documents in this collection', remoteKbStatusPending: 'Processing', remoteKbStatusReady: 'Available', remoteKbStatusFailed: 'Processing failed', remoteKbStatusUnknown: 'Unknown status', remoteKbDownload: 'Download original', remoteKbDownloaded: 'File downloaded', remoteKbTestSearch: 'Test search', remoteKbSearchPlaceholder: 'Enter a question or keywords', remoteKbSearch: 'Search', remoteKbDesktopOnly: 'Shared knowledge requires the PINVOU desktop app.',
         remoteKbAddServer: 'Join shared knowledge',  remoteKbNewCollection: 'New collection', remoteKbCancel: 'Cancel', remoteKbClose: 'Close', remoteKbCollapse: 'Hide', remoteKbDone: 'Done', remoteKbUploading: 'Processing…', remoteKbUploadTitle: 'Upload documents', remoteKbStartUpload: 'Upload', remoteKbRetryFailed: 'Retry failed', remoteKbUploadingFile: 'Uploading', remoteKbUploadDone: 'Done', remoteKbUploadPendingIndex: 'Processing', remoteKbUploadStillIndexing: 'Still processing', remoteKbUploadIndexFailed: 'Processing failed', remoteKbUploadFailed: 'Upload failed', remoteKbUploadSuccess: '{count} documents uploaded',  remoteKbUploadRefreshFailed: 'Could not refresh the list: {error}', remoteKbFileName: 'Name', remoteKbStatus: 'Status', remoteKbSize: 'Size',
         remoteKbReplace: 'Update document', remoteKbReplaced: 'Document updated', remoteKbLoadMoreDocuments: 'Load more', remoteKbLoadingMoreDocuments: 'Loading…',
-        remoteKbNearby: 'Nearby shared knowledge', remoteKbDiscovering: 'Securely checking nearby shared knowledge…', remoteKbNearbyEmpty: 'No available LAN knowledge servers found', remoteKbManualConnect: 'Connect manually', remoteKbVerify: 'Check identity', remoteKbVerifyIdentityDesc: 'Compare this code with “Service and maintenance” on the host. Request access only when the codes match exactly.', remoteKbIdentityCode: 'Service identity code', remoteKbConfirmIdentity: 'Codes match — request access', remoteKbBack: 'Back', remoteKbLan: 'LAN', remoteKbTailnet: 'Tailscale', remoteKbHostIdentity: 'Service identity', remoteKbHostIdentityDesc: 'When a new device connects for the first time, compare this code on both devices.', remoteKbPublishLocal: 'Publish local collection', remoteKbPublishDesc: 'Copy the selected collection and its source documents. Local and shared copies remain independent.', remoteKbPublishChoose: 'Choose a local collection', remoteKbPublishContinue: 'Prepare', remoteKbPublishEmpty: 'This local collection has no documents yet', remoteKbNoLocalCollections: 'No local collections are available to publish',
+        remoteKbNearby: 'Nearby shared knowledge', remoteKbDiscovering: 'Securely checking nearby shared knowledge…', remoteKbNearbyEmpty: 'No available LAN knowledge servers found', remoteKbManualConnect: 'Connect manually', remoteKbVerify: 'Check identity', remoteKbVerifyIdentityDesc: 'Compare this code with “Service and maintenance” on the host. Request access only when the codes match exactly.', remoteKbIdentityCode: 'Service identity code', remoteKbConfirmIdentity: 'Codes match — request access', remoteKbBack: 'Back', remoteKbLan: 'LAN', remoteKbTailnet: 'Tailscale', remoteKbHostIdentity: 'Service identity', remoteKbHostIdentityDesc: 'When a new device connects for the first time, compare this code on both devices.', remoteKbPublishLocal: 'Publish local collection', remoteKbPublishDesc: 'Copy the selected collection and its source documents. Local and shared copies remain independent.', remoteKbPublishChoose: 'Choose a local collection', remoteKbPublishContinue: 'Prepare', remoteKbPublishEmpty: 'This local collection has no documents yet', remoteKbPublishEnumerationCapped: 'Publish preparation stopped at the enumeration safety cap after reading {count} documents (cap {cap}); the queue would be incomplete, so nothing was prepared. Split the collection or raise the cap to publish it fully', remoteKbNoLocalCollections: 'No local collections are available to publish',
         remoteKbJoinSource: 'Share link or private address', remoteKbJoinSourcePlaceholder: 'Paste a share link or enter 192.168.1.20:3210', remoteKbJoinHint: 'Supports LAN addresses, Tailscale 100.x addresses, and *.ts.net:port. Private direct connections require identity verification first.',  remoteKbJoinRequested: 'Join request sent', remoteKbPendingTitle: 'Waiting for approval', remoteKbPendingDesc: 'PINVOU joins automatically after owner approval.', remoteKbCancelRequest: 'Cancel', remoteKbOwner: 'Owner', remoteKbGovern: 'Manage', remoteKbGovernTitle: 'Sharing and members', remoteKbPeopleTab: 'People and invites', remoteKbServiceTab: 'Service and maintenance',
         remoteKbShareTitle: 'Invite your team', remoteKbShareDesc: 'Share links are valid for 24 hours by default and can accept multiple requests.', remoteKbCreateShare: 'Create link', remoteKbAutoApproveRead: 'Auto-approve read-only requests while this link is active', remoteKbCopy: 'Copy link', remoteKbLinkCopied: 'Share link copied', remoteKbRecoveryCopied: 'Recovery code copied', remoteKbCopyFailed: 'Copy failed. Select the text and copy it manually.',  remoteKbRequestsTitle: 'Join requests', remoteKbNoRequests: 'No pending requests', remoteKbApproveRead: 'Read only', remoteKbApproveManage: 'Manage', remoteKbReject: 'Reject', remoteKbStopShare: 'Stop', remoteKbAutoReadShort: 'Auto read-only', remoteKbMembersTitle: 'Members', remoteKbThisDevice: 'This device', remoteKbRevoked: 'Revoked', remoteKbRestoreAccess: 'Restore', remoteKbRevokeAccess: 'Revoke', remoteKbMemberAccess: 'Member access', remoteKbRemoveMember: 'Remove member “{name}”', remoteKbRemoveMemberAction: 'Remove member', remoteKbRemoveMemberConfirm: 'Permanently remove “{name}”?',
         remoteKbPromoteOwner: 'Make owner', remoteKbDemoteOwner: 'Remove owner', remoteKbPromoteOwnerConfirm: 'Make “{name}” an owner? They can manage sharing and members.', remoteKbDemoteOwnerConfirm: 'Remove owner access from “{name}”?', remoteKbModelTitle: 'Semantic search model', remoteKbModelReady: 'Available', remoteKbModelMissing: 'Not downloaded', remoteKbModelDownloading: 'Downloading; this continues after PINVOU closes', remoteKbDownloadModel: 'Download', remoteKbModelDownloadingAction: 'Downloading', remoteKbPermanentDelete: 'Delete permanently', remoteKbPermanentDeleteConfirm: 'Permanently delete “{name}”? This cannot be undone.',
@@ -206,13 +217,16 @@ export const dictEn = {
         outputs: 'Outputs',
         kbMount: 'Knowledge', kbMountTitle: 'Manage collections attached to this chat', kbMountPick: 'Pick a collection', kbMountNone: 'No collections yet — create or connect one in Knowledge', kbMountRemove: 'Remove all', kbMountRemoveOne: 'Remove this collection', kbMountEnable: 'Enable', kbMountDisable: 'Disable', kbMountEnabled: 'Enabled', kbMountDisabled: 'Disabled', kbMountCount: n => `${n} knowledge bases`,  kbMountNoModel: 'Install the embedding model first (Knowledge → Local Knowledge) to attach a local collection', kbMountNotReady: 'The embedding model is still loading or failed to load, so collections cannot be attached yet',
         modeYolo: 'YOLO', modePlan: 'Plan', modeSwitchTitle: 'Switch mode', modeYoloDesc: 'Act directly', modePlanDesc: 'Plan first, then execute',
-        modeYoloConfirmTitle: 'Switch to YOLO mode?', modeYoloConfirmBody: 'In this mode the model reads and writes your project directory fully automatically and can run shell commands, without step-by-step approvals.', modeYoloConfirmHint: 'Remembered globally once confirmed — you will not be asked again.', modeYoloConfirmOk: 'Confirm', modeYoloConfirmCancel: 'Cancel',
+        modeAuto: 'Auto', modeAutoDesc: 'Asks per ordinary operation; workspace file writes skip confirmation',
+        modeAutoUnsupportedHint: 'The web app cannot show approval cards: Auto is unavailable as the default for new chats, and chats that are already created cannot switch to it',
+        modeAskOnGuardrail: 'Ask on guardrail hits', modeAskOnGuardrailDesc: 'When off, guardrail hits are denied outright without prompting',
+        modeYoloConfirmTitle: 'Switch to YOLO mode?', modeYoloConfirmBody: 'In this mode the model reads and writes your project directory fully automatically and can run shell commands, without step-by-step approvals.', modeYoloConfirmHint: 'Remembered globally once confirmed — you will not be asked again.', modeYoloConfirmHintWeb: 'The web face cannot store this confirmation yet — you will be asked again on each entry.', modeYoloConfirmOk: 'Confirm', modeYoloConfirmCancel: 'Cancel',
  
         kbRescan: 'Rescan', kbScanning: 'Scanning',  kbScanNow: 'Scan this PC',
   
  
         kbSearchPlaceholder: 'Try: pdf from last week, videos over 10mb', 
- kbNoResults: 'No matching files', kbScanningHint: 'Indexing… scanned',
+ kbNoResults: 'No matching files', kbScanningHint: 'Indexing… scanned', kbFilesShowingFirst: n => `Showing first ${n} files`, kbLoadMore: 'Load more',
         kbEmptyHint: 'No index yet. Scan this PC to instantly search all files and find duplicates.',
  
   
@@ -242,8 +256,13 @@ export const dictEn = {
         kbStReady: 'Ready', kbStIndexing: 'Parsing', kbStPending: 'Pending',
         kbImportInterrupted: 'Unfinished import found', kbImportInterruptedHint: 'Progress from the previous run was saved. Continue from the unfinished file or chunk.', kbResumeImport: 'Continue import', kbCancelImport: 'Cancel task',
         kbImportProgress: 'File progress', kbCurrentFile: 'Current file:', kbChunkProgress: 'Chunk progress', kbFailedFiles: 'Failed files', kbRetryFile: 'Retry', kbImportErrors: 'failed', kbImportDoneWithErrors: 'Import finished with errors',
+        kbImportDoneSkipped: 'Import finished — some files were skipped by index rules', kbSkippedByExcluder: (n) => `${n} file(s) skipped by index rules (unsupported types; folders matched by exclusion rules are not descended into)`,
         kbResumeImportFailed: 'Failed to continue import', kbCancelImportFailed: 'Failed to cancel import', kbRetryImportFailed: 'Failed to retry file',
         kbLoadMoreFailedFiles: 'Load more failed files', kbLoadingFailedFiles: 'Loading…', kbLoadFailedFilesFailed: 'Failed to load failed files',
+        kbDocsShowingFirst: n => `Showing first ${n} documents`,
+        kbLoadMoreDocs: 'Load more documents',
+        kbDocsRefreshFailed: 'The document list could not be refreshed; what is shown may be incomplete',
+        kbDocsRetryRefresh: 'Retry refresh',
         kbDeleteColl: 'Delete collection', kbRemove: 'Remove', kbCollEmpty: 'No documents yet. Click "Add files".', kbNoCollFiles: 'No files in any knowledge base yet', kbAllColls: 'All', kbDelCollConfirm: 'Delete collection "{n}"?', kbDelCollWarn: 'Only removes the index for its {c} documents. Your original files on disk are NOT deleted.', kbDelete: 'Delete', kbRemoveDocConfirm: 'Remove "{n}" from the knowledge base?', kbRemoveDocWarn: 'Only deletes its index here. Your original file on disk is not affected.', kbRemoveFailed: 'Could not remove document', 
           kbCollNamePh: 'Collection name', kbCollCatPh: 'Category (optional)', kbCancel: 'Cancel', kbCreate: 'Create',
         kbEmbedOn: 'Semantic search on', kbEmbedOff: 'Semantic search off · full-text only', kbEmbedUnsupported: 'Local embedding models are not supported on this platform',
@@ -351,7 +370,7 @@ export const dictEn = {
           virtualStateDisabled:'Off — the agent uses your real screen.',
           virtualStatePhysicalLive:'A session is currently using your real screen.',
           virtualStatePhysicalNextVirtual:'New sessions will use the isolated display.',
-          virtualNoteWindows:'On Windows the virtual display is a headless session: some apps may render with reduced fidelity inside it (fonts, GPU effects). Apps launched through a system broker can open a real window on your screen and keep running, the headless desktop shares your clipboard with your real one, and its apps are stopped only when the session is fully closed. Keyboard input inside it is message-level: shell-managed shortcuts like Alt+Tab and typed dialog keys like Enter/Tab do not fire.',
+          virtualNoteWindows:'On Windows the virtual display is a headless session: some apps may render with reduced fidelity inside it (fonts, GPU effects). Apps launched through a system broker can open a real window on your screen and keep running, the headless desktop shares your clipboard with your real one, pressing Stop or revoking the grant ends the apps the agent opened there immediately — unsaved work in them is lost — and any remaining processes in the display end when the session is fully closed. Keyboard input inside it is message-level: shell-managed shortcuts like Alt+Tab and typed dialog keys like Enter/Tab do not fire.',
           virtualNoteMacos:'Running an isolated virtual display on macOS is experimental: apps the agent opens start in your session and are moved into the display best-effort (the front window only) — without the Accessibility permission their windows can stay visible on your desktop, an app whose window cannot be found is left on your desktop undrivable, and they keep running after the session ends. In the rare case the display joins a mirror set, its captures can include your desktop and agent content can be visible on your screen until it is undone. Placing the display beside your others may move your main display to the top-left corner for the rest of the login session (it stays put when another display already sits there), and the applied placement is always verified overlap-free. It shares this account\'s clipboard with your real one (the pasteboard is per login session, not per display): what the agent copies or cuts inside an opened app reaches your real clipboard, and what you hold on yours reaches the session\'s apps. The display is created and placed as soon as the agent first acts in the session — screenshots need no confirmation dialog, and input actions create it before the consent dialog is answered — so the placement can apply even if you deny the session\'s grant, and it lasts for the rest of the login session. Screen Recording is shared with the normal capture path (recent macOS asks to re-confirm it periodically). Pressing Stop does not close the apps opened in the display, and if this app exits while a click or drag is mid-gesture, that press may stay held in the target app. macOS may show a Screen Mirroring prompt for the new display: the session waits briefly for you to choose "Extend" for it under Control Center → Screen Mirroring (or System Settings → Displays if the choice was remembered); if the prompt is missed, a new session raises it again. Concurrent sessions share a pool of at most four virtual display identities — quitting this app releases all of them — and a refused start recovers by starting a new session.',
           virtualNoteLinux:'Virtual displays run on a local Xvfb server. A rare app that speaks raw Wayland directly (outside the common toolkits) could still show its window on your screen. Pressing Stop ends its opened apps immediately as a group — unsaved work in them is lost.',
           virtualNoteUnknownPlatform:'This platform\'s isolation limits could not be verified, so the note for its virtual-display stack is unavailable — the isolated display may have limits that are not listed here.',
@@ -370,10 +389,10 @@ export const dictEn = {
           grantTitle:'The agent requests control of your computer',
           grantTitleVirtual:'The agent requests an isolated virtual display',
           grantDesc:'If you allow it, the agent can see your screen and operate the mouse and keyboard for this session. Only allow this if you trust the current task; consequential actions ask for confirmation one by one — screening is best-effort, and an action whose target the app cannot read still runs without one.',
-          grantDescVirtual:'If you allow it, the agent works inside an isolated virtual display that never shows on your screen; your own desktop, mouse and keyboard stay untouched for this session. Inside that display there are no per-action confirmations (its apps cannot be screened), and apps the agent launches there run with your account\'s normal file, network, audio and camera access. Only allow this if you trust the current task.',
+          grantDescVirtual:'If you allow it, the agent works inside an isolated virtual display that never shows on your screen; your own desktop, mouse and keyboard stay untouched for this session. On the Windows hidden-desktop stack the structural queries answer with a real UI tree, so a consequential target there can still raise a per-action confirmation; stacks whose display cannot be read answer unreadable, which executes without confirmation, and apps the agent launches there run with your account\'s normal file, network, audio and camera access. Only allow this if you trust the current task.',
           grantMacCaveat:'On this Mac, apps the agent opens start in your session first and are moved into the display best-effort (the front window only); without the Accessibility permission their windows can stay visible on your desktop, an app whose window cannot be found is left on your desktop undrivable, and apps opened there keep running after the session ends. In the rare case the display joins a mirror set, its captures can include your desktop and agent content can be visible on your screen until it is undone. Placing the display beside your others may move your main display to the top-left corner for the rest of the login session (it stays put when another display already sits there), and the applied placement is always verified overlap-free. The display also shares this account\'s clipboard with your real one (the pasteboard is per login session, not per display): what the agent copies or cuts inside an opened app reaches your real clipboard, and what you hold on yours reaches the session\'s apps. Creating and placing the display happens as soon as the agent first acts in the session — a screenshot needs no dialog, and an input action creates it before this dialog is answered — so the placement can apply even if you deny this request, and it lasts for the rest of the login session. Pressing Stop does not close the apps opened in the display, and if this app exits while a click or drag is mid-gesture, that press may stay held in the target app. macOS may show a Screen Mirroring prompt for the new display: the session waits briefly for you to choose "Extend" for it under Control Center → Screen Mirroring (or System Settings → Displays if the choice was remembered); if the prompt is missed, a new session raises it again. Concurrent sessions share a pool of at most four virtual display identities — quitting this app releases all of them — and a refused start recovers by starting a new session.',
           grantLinuxCaveat:'On Linux, a rare app that speaks raw Wayland directly (outside the common toolkits) could still show its window on your screen. Pressing Stop ends its opened apps immediately as a group, without a grace period — unsaved work in them is lost.',
-          grantWindowsCaveat:'On Windows, apps that launch through a system broker (for example a store-app stub) can open their real window on your screen and keep running after the session ends. The headless desktop also shares your clipboard with your real one, and pressing Stop does not close its apps — they end only when the session is fully closed. Keyboard input there is message-level too: shell-managed shortcuts (like Alt+Tab) and dialog keys (like Enter/Tab) do not fire.',
+          grantWindowsCaveat:'On Windows, apps that launch through a system broker (for example a store-app stub) can open their real window on your screen and keep running after the session ends. The headless desktop also shares your clipboard with your real one; pressing Stop or revoking the grant ends the apps the agent opened there immediately, without a grace period — unsaved work in them is lost; the opened apps themselves end immediately, while child processes those apps spawned keep running until the session is fully closed (the display\'s cleanup job reclaims them then) — only apps that escaped through a system broker outlive even the session\'s close. Keyboard input there is message-level too: shell-managed shortcuts (like Alt+Tab) and dialog keys (like Enter/Tab) do not fire.',
           grantUnknownPlatformCaveat:'This platform\'s isolation limits could not be verified — an app the agent opens there may appear on your screen.',
           grantAllow:'Allow control for this session',
           grantDeny:'Deny',
@@ -454,7 +473,7 @@ export const dictEn = {
           quoteDuplicate:'This selection is already quoted and will not be added again',
         },
         uiHomeMode: { work:'Work', code:'Code', providerSettings:'Provider settings' },
-        uiAttachments: { parsing:'Parsing', failed:'Failed', remove:name=>`Remove attachment ${name}`, dropRelease:'Drop to attach', dropWebTitle:'Add anything', dropWebHint:'Drop any file here to add it to the conversation', fileTooLarge:'The file exceeds the 50 MB attachment limit and cannot be added', archiveTooManyEntries:'The archive contains more than 50 entries and cannot be added', archiveExpandedTooLarge:'The archive expands beyond 100 MB and cannot be added', archiveUnsafeEntry:'The archive contains unsafe links or paths and cannot be added' },
+        uiAttachments: { parsing:'Parsing', failed:'Failed', remove:name=>`Remove attachment ${name}`, dropRelease:'Drop to attach', dropWebTitle:'Add anything', dropWebHint:'Drop any file here to add it to the conversation', fileTooLarge:mb=>`The file exceeds the ${mb} MB attachment limit and cannot be added`, archiveTooManyEntries:'The archive contains more than 200 entries and cannot be added', archiveExpandedTooLarge:'The archive expands beyond 100 MB and cannot be added', archiveUnsafeEntry:'The archive contains unsafe links or paths and cannot be added' },
         uiCodex: codexEn,
         uiAcpProviders: acpProvidersEn,
         uiProjects: { convertToProject:'Convert to project', projectNamePlaceholder:'Project name', renameProject:'Rename project', deleteProject:'Delete project', deleteConfirmLabel:'Delete this project?', deleteProjectHint:'Conversations are kept and return to ungrouped', moveToProject:'Move to project…', moveToUngrouped:'Move to ungrouped', alreadyUngrouped:'Already ungrouped', folderUnavailable:'Folder unavailable', rebindFolder:'Rebind', moveConfirmTitle:'Move conversation into this project?', moveConfirmBody:(project, folder)=>`The conversation moves into "${project}". Its folder ${folder} stays outside the project; only this conversation is filed.`, moveConfirm:'Move', searchPlaceholder:'Search projects', noProjects:'No projects yet', currentProject:'Current project', movedNotice:'Conversation moved', movedNoticeWithFolder:folder=>`Conversation moved; folder ${folder} joined the project (this conversation's access is unchanged)`, noMatchProject:'No matching projects', opFailed:'Project operation failed' , manageFolders:'Manage folders', newSessionHere:'New conversation', rebindTitle:'Rebind project folder', rebindConfirm:'Move and rebind', rebindSessionsHint:()=>'Every session under this folder will switch to the new directory', rebindSuccess:n=>`Rebound ${n} session(s)`, rebindUpToDate:'No sessions needed rebinding', rebindOldExistsWarn:'The original folder still exists; the two locations will point to different directories. Continue anyway?', rebindPartial:(ok, failed)=>`Rebound ${ok} sessions; ${failed} failed - retry the rest`, rebindBusyAfter:n=>`${n} sessions started a new turn during the rebind; if they misbehave, retry once when idle`  , rebindCarryoverPending:n=>`${n} session(s) were moved but their runtime could not be switched yet; retry once when idle`, rebindRetryRemaining:'Retry remaining', rebindFailedSessions:'Failed sessions', rebindInProgress:'Another folder rebind is already in progress' , rebindBusyHint:'Those sessions are still running a turn. Wait for them to go idle, then retry', rebindToRoot:'That destination is the filesystem root. Pick an ordinary folder instead', rebindToNested:'The two folders cannot sit inside one another', rebindToUnusable:'That destination folder cannot be used. Pick another one', rebindRootsConflict:'That folder would nest with the project’s own folders. Pick one outside the project’s existing folders' , rebindRootsPersist:'Could not save the rebind to disk. Check free space and permissions, then retry' , rebindRuntimeStarting:'An agent process is starting up; session state could not be checked yet. Retry in a moment' , rebindLegacyTableUnsynced:'Nothing was moved: the session records could not be synced. Make the folder writable and retry' , rebindLegacyTableCorrupt:'Nothing was moved: the legacy session table is corrupt. Repair or remove it, then retry', rebindRootsExpand:'Show all unavailable folders', rebindRootsCollapse:'Show only the first unavailable folder', },
@@ -556,6 +575,7 @@ export const dictEn = {
         sidebarCollapse: 'Collapse sidebar', sidebarExpand: 'Expand sidebar',
 
         queuedTag: 'Queued', queuedCancel: 'Remove', queuedPrioritize: 'Make next', queuedEdit: 'Edit queued message',
+        queuedUnconfirmed: 'Unconfirmed delivery', queuedUnconfirmedHint: 'Delivery could not be confirmed. Edit, make next, or remove this message, or check the transcript before sending it again.',
         queuedSave: 'Save', queuedEditCancel: 'Cancel editing', queuedActionFailed: 'The action did not complete; the queued message was left unchanged. Try again later.', queuedEmpty: 'Message cannot be empty', queuedEditInterrupted: 'The queued message left the queue before this edit was saved; the modified text was discarded',
         queueMsg: 'Send to chat', queueMsgTip: 'While generating: text goes into this turn when possible (otherwise queued); attachments always queue',
         interruptMsg: 'Interrupt & send', interruptMsgTip: 'Cancel current AI task and send immediately',
@@ -608,7 +628,13 @@ export const dictEn = {
 
         stuckPlanPre: '⚠️ In Plan mode the AI called', stuckPlanPost: 'but the whitelist blocked it. Plan mode is discussion-only. Two ways out:',
         handled: 'Handled',
-        stuckReplan: '📋 Ask AI to re-plan',  stuckGo: 'Just do it (skip planning)',
+        stuckReplan: '📋 Ask AI to re-plan',
+        stuckGoAuto: 'Continue (Auto)', stuckGoYolo: 'Continue (YOLO)',
+        approvalTitle: 'Tool call awaiting your approval', approvalIntent: 'Model intent',
+        approvalAllow: 'Allow', approvalAllowSession: 'Allow for this session', approvalDeny: 'Deny',
+        approvalAllowed: '✅ Allowed', approvalAllowedSession: '✅ Allowed for this session', approvalDenied: '🚫 Denied', approvalSubmitting: 'Submitting…',
+        approvalShowFullInput: 'Show full input',
+        approvalOutcomeUnknown: '⚠️ Outcome unknown - the engine may still commit this decision late; check the session for the actual result',
         // Pinvou review card. 品/悟 glyphs are brand marks, kept; surrounding text follows language.
         pvLoadingPin: 'Pinvou 品 · Review', pvLoadingWu: 'Pinvou 悟 · Explore',
         pvLoadingPinSub: 'Checking point by point, hunting for issues', pvLoadingWuSub: 'Comparing completeness dimensions, finding gaps',
@@ -838,6 +864,7 @@ currentFolder: path => `Current folder: ${path}`, selectedCount: n => `${n} sele
 thisComputer: 'This PC', home: 'Home', emptyFolder: 'Nothing to select in this folder',
 loadFailed: err => `Failed to read: ${err}`, workspaceNotAuthorized: 'Allow remote access to local folders on the desktop first', alreadyOpen: 'A file picker is already open',
 listingFailed: 'Listing desktop files failed. Please try again.',
+listingTruncated: 'This directory is very large — only the first entries are shown',
   },
   webClientErrors: {
 stateNotReady: 'Remote control state is not ready; desktop events cannot be processed yet',
@@ -873,9 +900,11 @@ dictEn.uiSettingsView = {
   detectFailed: 'Detection failed',
   modelLabel: 'Model',
   codingPlanModelIdPlaceholder: 'e.g. glm-5',
+  searchProviderBing: 'Bing',
   searchProviderMetaso: 'Metaso',
   searchProviderBocha: 'Bocha',
   searchProviderBaidu: 'Baidu',
+  searchProviderTavily: 'Tavily',
 };
 
 dictEn.uiArtifacts = {
@@ -1061,7 +1090,8 @@ dictEn.uiChatWorkspace = {
   // a working directory (mirrors uiCodex modeYoloConfirm*, but says "working
   // directory" instead of "project directory", hence separate keys).
   yoloConfirmTitle:'Switch to YOLO mode?', yoloConfirmBody:'In this mode the model reads and writes your working directory fully automatically and can run shell commands, without step-by-step approvals.',
-  yoloConfirmHint:'Remembered globally once confirmed — you will not be asked again.', yoloConfirmOk:'Confirm', yoloConfirmCancel:'Cancel',
+  yoloConfirmHint:'Remembered globally once confirmed — you will not be asked again.',
+  yoloConfirmHintWeb:'The web face cannot store this confirmation yet — you will be asked again on each entry.', yoloConfirmOk:'Confirm', yoloConfirmCancel:'Cancel',
 };
 
 // Session "more" menu's workspace viewer (features/projects/SessionWorkspaceDialog.jsx):
@@ -1076,9 +1106,10 @@ dictEn.uiSessionWorkspace = {
 
 dictEn.uiSettingsDetail.memoryLoadFailed = 'Failed to load memory profile. Please try again.';
 
-dictEn.uiSettingsDetail.memorySaveFailed = 'Failed to save memory profile. Please try again.';
 
 dictEn.uiSettingsDetail.memoryDeleteFailed = 'Failed to delete memory. Please try again.';
+dictEn.uiSettingsDetail.memorySaveFailed = 'Failed to save memory profile. Please try again.';
+Object.assign(dictEn.uiSettingsDetail, MEMORY_REFUSAL_COPY.en);
 
 dictEn.uiSettingsDetail.memorySourceUnavailable = 'Some memory sources are temporarily unavailable. The last successfully loaded content is preserved.';
 
@@ -1144,6 +1175,9 @@ Object.assign(dictEn.uiSettingsDetail, {
   imageCapabilityTestError:'Test failed. Check the connection and API Key first',
   imageCapabilityTestReply:summary=>`Model reply: ${summary}`,
   imageCapabilityTestEnableHint:'You can set image input to “Supports images” above',
+  imageCapabilityTestResponseTimeout:'Reading the test response timed out. Check the network and try again',
+  imageCapabilityTestResponseInterrupted:'The test response was interrupted. Check the network and try again',
+  imageCapabilityTestResponseTooLarge:'The test response was too large to check',
   imageCapabilitySaveFailed:error=>`Save failed: ${error}`,
   visionModelProbing:'Testing image input…',
   visionModelProbeError:summary=>`This model failed the image recognition probe and cannot be used as a vision model. Check its configuration and retry${summary ? `: ${summary}` : ''}`,
@@ -1304,6 +1338,8 @@ Object.assign(dictEn.uiSettingsDetail, {
   factSourceEndpoint:'endpoint', factSourceCatalog:'catalog',
   filledFromEndpoint:'Filled from the endpoint probe',
   modelAlreadySaved:'Saved',
+  modelDuplicateExists:'A model with the same model ID and service URL already exists — no need to save again',
+  modelDuplicateExistsEdit:'Another entry with the same model ID and service URL already exists — remove the duplicate or change this entry to save',
   fetchUnavailable:'This build cannot fetch model lists yet',
   modelListFilterEmpty:'No models match this filter',
   modelListTruncated:'Endpoint response or context lookups stopped early; results may be incomplete',
@@ -1314,3 +1350,14 @@ Object.assign(dictEn.uiAcpProviders, {
   fetchModels:'Fetch models', fetchingModels:'Fetching models…',
   fetchUnavailable:'This build cannot fetch model lists yet',
 });
+
+Object.assign(dictEn.uiChat, {
+  modelRecoveryWaiting: 'Model service rate limited, {attempt}/{max} attempts. Next attempt: {time}. Use Stop to cancel waiting.',
+  modelRecoveryChildWaiting: 'Model service rate limited, {attempt}/{max} attempts. Next attempt: {time}. Waiting for recovery.',
+  modelRecoveryInterrupted: 'Automatic rate-limit recovery ended after {attempt}/{max} attempts. Reported retry time is {time}.',
+  modelRecoveryUnknownTime: 'unknown',
+});
+
+Object.assign(dictEn.uiChat, { modelRecoveryAgent: 'Subtask {agent}: ' });
+
+Object.assign(dictEn.uiChat, { modelRecoveryChildStopped: 'Rate-limit waiting ended.', modelRecoveryCancelled: 'Rate-limit waiting cancelled.', modelRecoveryStopped: 'Rate-limit waiting ended. See this turn’s result.' });

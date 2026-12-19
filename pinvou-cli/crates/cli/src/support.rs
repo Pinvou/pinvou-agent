@@ -1170,144 +1170,30 @@ pub fn set_process_group(command: &mut std::process::Command) {
     }
 }
 
-/// Kills a timed-out vendor CLI child **and its descendants**: unix takes the
-/// whole process group (the child was spawned with [`set_process_group`]);
-/// Windows uses `taskkill /T`, mirroring the app's `kill_pid_tree`.
+/// Kills a timed-out vendor CLI child **and its descendants**: delegates to
+/// the app's shared `platform::process` kill tree (Unix group kill via
+/// kill(2), Windows bounded `taskkill /T /F`) and then the direct single-PID
+/// `child.kill()` fallback plus a bounded reap. Sharing the primitive keeps
+/// GUI and CLI on one implementation and keeps the timeout path bounded even
+/// when a child cannot exit promptly.
 pub(crate) fn kill_process_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        // The two guards below are NOT defensive padding; they are the
-        // primitive's contract, copied from the source of truth this helper
-        // mirrors (`platform::os::posix::kill_pid_tree`, documented in
-        // `platform/os/unsupported.rs`). kill(2) gives pid 0 and -1 special
-        // meanings — 0 is the caller's own group, -1 is *every* process the
-        // user may signal — so a pgid floor of 1 is what keeps a stray
-        // `kill(-1, SIGKILL)` from taking the developer's whole desktop
-        // session down (it has happened; see the posix doc comment). The
-        // `try_from` is the second half: a pid above `i32::MAX` wraps
-        // negative under `as i32`, and negating a negative yields a
-        // *positive* pid, i.e. SIGKILL to an unrelated process.
-        if let Some(group) = i32::try_from(child.id()).ok().filter(|group| *group > 1) {
-            // SAFETY: libc::kill is a direct kill(2) wrapper; no memory is
-            // touched. The child was put in its own group at spawn time by
-            // `set_process_group`. ESRCH (already gone) is fine to ignore.
-            unsafe {
-                libc::kill(-group, libc::SIGKILL);
-            }
-        }
-        // The single-pid leg of the app's helper is the `child.kill()`
-        // below, which runs on every branch — including the one where the
-        // guards refused the group kill.
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // Resolved through the app's own kill path, consumed via the
-        // targeted `pinvou3_lib::platform::external_command` re-export (the
-        // `process` module itself stays crate-private). The point is
-        // resolution parity: the same bare name resolves exactly as it does
-        // for the GUI's own kill_process_tree — this lane deliberately does
-        // not invent a stricter PATH policy the GUI does not have — and the
-        // hidden-window wrapping matches the app's detached spawn. The 2s
-        // budget is the part that matters here and is reproduced directly. A
-        // wedged WMI/RPC must not stall the caller's own timeout path, so
-        // taskkill itself is killed when its budget expires. Null stdio
-        // keeps the helper's streams off ours (a bare spawn would inherit
-        // them), like the app's detached spawn.
-        const TASKKILL_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
-        let spawned = pinvou3_lib::platform::external_command(std::path::Path::new("taskkill"))
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        if let Ok(mut taskkill) = spawned {
-            let deadline = std::time::Instant::now() + TASKKILL_BUDGET;
-            loop {
-                match taskkill.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if std::time::Instant::now() >= deadline => {
-                        let _ = taskkill.kill();
-                        let _ = taskkill.wait();
-                        break;
-                    }
-                    Ok(None) => {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                    Err(_) => break,
-                }
-            }
-        } else {
-            // Round-43 review: a taskkill that never ran (not on PATH, AV
-            // interference) must not be silent — the direct child kill below
-            // still lands, but the descendants survive with no trace of why.
-            crate::note!(
-                "pinvou: warning: could not spawn taskkill for process-group cleanup of pid {}; \
-                 descendant processes may outlive this run",
-                child.id()
-            );
-        }
+    if let Err(error) = pinvou3_lib::platform::kill_process_tree(child.id()) {
+        crate::note!(
+            "pinvou: warning: process-tree cleanup for pid {} failed ({error}); \
+             descendant processes may outlive this run",
+            child.id()
+        );
     }
     let _ = child.kill();
-    let _ = child.wait();
+    let _ = pinvou3_lib::platform::reap_killed_child(child, pinvou3_lib::platform::REAP_GRACE);
 }
 
-/// The shared bounded pipe drain, stated once: KEEP the first `cap + 1`
-/// bytes of one stream, but keep reading — and DISCARDING — everything past
-/// the cap until true EOF, and report the total bytes seen. Draining past
-/// the cap is the load-bearing half of the invariant: a `take(cap)` that
-/// simply stops reading leaves the write end full, so a child that
-/// outproduces the cap blocks in `write()` forever instead of finishing.
-/// The keep window is `cap + 1` (not `cap`) so a caller can hold one byte
-/// past its reporting cap, and `total` is the truncation signal
-/// (`total > cap` means the stream was cut). A missing pipe (`None` — the
-/// child died before the fd could be taken) drains to an empty buffer.
-///
-/// Moved verbatim from code.rs's `read_capped_to_eof` (round-50 review):
-/// the loop math, the `cap + 1` accounting and the `(kept, total)` return
-/// are byte-for-byte the code.rs original; the `Option`-tolerant pipe is
-/// the defensive piece reconciled in from voice.rs's local copy. voice.rs
-/// and code.rs call this; connectors.rs keeps its own exact-cap variant.
-pub(crate) fn drain_capped_to_eof<R: std::io::Read>(pipe: Option<R>, cap: u64) -> (Vec<u8>, u64) {
-    let mut pipe = match pipe {
-        Some(pipe) => pipe,
-        None => return (Vec::new(), 0),
-    };
-    let mut kept = Vec::new();
-    let mut total: u64 = 0;
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        match pipe.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                total += n as u64;
-                if (kept.len() as u64) <= cap {
-                    // Round-45-review parity with the byte-read twin
-                    // `read_bytes_capped`: saturate so a u64::MAX cap
-                    // ("unbounded") neither panics in debug nor wraps the
-                    // keep window to zero in release.
-                    let remaining =
-                        cap.saturating_add(1).saturating_sub(kept.len() as u64) as usize;
-                    kept.extend_from_slice(&chunk[..n.min(remaining)]);
-                }
-            }
-            // Round-52 review: a signal arriving before any byte is
-            // retryable, not an end of stream — treating it as EOF ended
-            // the drain early, truncated the capture and under-reported
-            // `total` while the child was still writing.
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            // Stated plainly: a non-EINTR read error is indistinguishable
-            // from EOF here — `Read` reports both through `Err`, and this
-            // loop has no error channel, so the error keeps the
-            // break-with-current-semantics and the child may then block in
-            // `write(2)` on a full pipe. The window is narrow: the spawned
-            // children run under SA_RESTART on the targets we support, so
-            // a signal usually retries the read in-kernel and this arm
-            // only sees genuine stream errors.
-            Err(_) => break,
-        }
-    }
-    (kept, total)
-}
+/// The shared bounded pipe drain, re-exported from `platform::process`:
+/// KEEP the first `cap + 1` bytes of one stream while reading — and
+/// DISCARDING — everything past the cap to true EOF, reporting the total
+/// bytes seen. A missing pipe drains to an empty buffer. `platform::process`
+/// is the single implementation used across the GUI and CLI.
+pub(crate) use pinvou3_lib::platform::drain_capped_to_eof;
 
 /// Serializes `value` for `--output json` (single line) and renders `human`
 /// verbatim otherwise.

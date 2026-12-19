@@ -8,7 +8,7 @@ pinvou3 在 macOS 上支持 **Apple Silicon (arm64) + Intel (x86_64)**（Univers
 |------|------|
 | 处理器 | Apple Silicon (arm64) + Intel (x86_64)，Universal 二进制通吃 |
 | macOS 版本 | 11.0 (Big Sur) 或更高 |
-| 磁盘空间 | 应用本体（不再打包语音引擎、不再按需下载语音模型；macOS 走系统 Speech 框架） |
+| 磁盘空间 | 安装包（Universal dmg）约 150 MB，安装后磁盘占用更高（不再打包语音引擎、不再按需下载语音模型；macOS 走系统 Speech 框架） |
 
 > 语音识别改用 macOS 系统 Speech 框架（系统自带，无需安装）。应用会按当前语言和系统识别器的运行时能力选择路径：支持端上识别时强制在本机处理，否则由 Apple Speech 在线服务处理。该能力不由 Apple Silicon / Intel 架构单独决定。当前 dmg 为 Universal 二进制（arm64 + x86_64），两类 Mac 均可直接运行。
 
@@ -50,7 +50,7 @@ brew install --cask libreoffice
 | PDF 渲染预览 | poppler (`pdftoppm`) | Homebrew / 官网 | https://poppler.freedesktop.org |
 | Office 文档转换 | LibreOffice | Homebrew cask / 官网 | https://www.libreoffice.org/download |
 | Markdown/文档转换 | pandoc | Homebrew / 官网 | https://pandoc.org/installing.html |
-| OCR（扫描件识别） | tesseract | Homebrew / 官网 | https://tesseract-ocr.github.io/tessdoc/Installation.html |
+| OCR（扫描件识别） | tesseract + tesseract-lang（中文语言包，中文识别必需） | Homebrew / 官网 | https://tesseract-ocr.github.io/tessdoc/Installation.html |
 | 压缩包解压 | 7-Zip (`7z`) | Homebrew (`p7zip`) / 官网 | https://www.7-zip.org |
 | 语音输入 | macOS 系统 Speech 框架 | 系统自带（无需安装） | — |
 | 邮件解析 (.msg) | msgconvert (Perl 模块) | `sudo cpan -i Email::Outlook::Message` | — |
@@ -107,7 +107,7 @@ xcode-select --install
   ```
   Developer ID + 公证（notarization）凭证将在后续 PR 接入，届时可省去此步并启用 Hardened Runtime（路线见 `pinvou3-app/src-tauri/packaging/macos/entitlements.plist` 顶部注释）。
 
-- **应用内更新为占位实现（OTA 尚未启用）**：本仓的应用内更新为占位实现——更新检查恒返回无可用更新，下载/安装返回「当前平台暂不支持应用内更新」，当前不存在线上 OTA 通道。本地打包校验脚本（`scripts/run-mac-verify.sh`）覆盖本地编译、单测、依赖探测与 bundle/plist 字段校验（含 CFBundleIdentifier / PlistBuddy），但不做任何 OTA / manifest / 签名校验；`latest.json` manifest 机制在 `features/updater/mod.rs` 中仅为历史设计（未实施）。将来启用 OTA（如经 pinvou.com 分发域名下发 manifest + dmg）时，需引入 manifest 离线签名（minisign / Developer ID）+ 客户端验签，不能仅靠 sha256 自校验——否则攻击者若控制分发域名，理论上可投递伪造的更新。
+- **应用内更新为占位实现（OTA 尚未启用）**：本仓的应用内更新为占位实现——更新检查恒返回无可用更新，下载/安装返回 `in-app updates are not supported on this platform`（`features/updater/platform/unsupported.rs` 的后端原文，无中文文案），当前不存在线上 OTA 通道。本地打包校验脚本（`scripts/run-mac-verify.sh`）覆盖本地编译、单测、依赖探测与 bundle/plist 字段校验（含 CFBundleIdentifier / PlistBuddy），但不做任何 OTA / manifest / 签名校验；`latest.json` manifest 机制在 `features/updater/mod.rs` 中仅为历史设计（未实施）。将来启用 OTA（如经 pinvou.com 分发域名下发 manifest + dmg）时，需引入 manifest 离线签名（minisign / Developer ID）+ 客户端验签，不能仅靠 sha256 自校验——否则攻击者若控制分发域名，理论上可投递伪造的更新。
 
 - **Keychain 授权提示**：macOS 与 Linux/Windows 采用同一安全策略，API Key 优先写入系统凭据存储（macOS Keychain）；仅在系统凭据存储确实不可用时回退文件存储。当前 ad-hoc 签名的开发/测试构建身份不稳定，重建后可能再次触发 Keychain 授权提示；接入稳定签名身份后可改善这一体验。
 

@@ -187,7 +187,7 @@ assert.ok(
   'scheduled selection must live above the remounted ScheduledTasksView'
 );
 assert.ok(
-  /refreshScheduledTaskData\(20\)\.catch\(\(\) => \{\}\);[\s\S]{0,200}useIntervalWhen\(\(\) => \{[\s\S]{0,160}refreshScheduledTaskData\(20\)\.catch\(\(\) => \{\}\);[\s\S]{0,40}\}, 3000, !!\(bridge && bridge\.scheduled\.refreshScheduledTaskData\)\)/.test(indexHtml),
+  /refreshScheduledTaskData\(100\)\.catch\(\(\) => \{\}\);[\s\S]{0,200}useIntervalWhen\(\(\) => \{[\s\S]{0,160}refreshScheduledTaskData\(100\)\.catch\(\(\) => \{\}\);[\s\S]{0,40}\}, 3000, !!\(bridge && bridge\.scheduled\.refreshScheduledTaskData\)\)/.test(indexHtml),
   'the three-second fallback (shared useIntervalWhen since #817 B3) must refresh tasks, selected detail, and runs through one bridge transaction, gated on the bridge capability'
 );
 // r3 复审:创建表单的窗口级 Escape 与迁移后的确认层同视图共存,IME 组合中的
@@ -291,7 +291,7 @@ assert.ok(
 );
 assert.ok(
   /scheduled_task:run_updated[\s\S]{0,180}scheduleScheduledRunRefresh\(\)/.test(tauriBridge) &&
-    /function scheduleScheduledRunRefresh\([\s\S]{0,900}refreshScheduledTaskData\(20\)[\s\S]{0,320}loadScheduledTaskRecentRuns\(\)/.test(tauriBridge) &&
+    /function scheduleScheduledRunRefresh\([\s\S]{0,900}refreshScheduledTaskData\(100\)[\s\S]{0,320}loadScheduledTaskRecentRuns\(\)/.test(tauriBridge) &&
     /async function init\(\)[\s\S]{0,1200}loadScheduledTasks\(\)\.catch/.test(tauriBridge),
   'run updates should debounce a global task and run refresh regardless of the current page'
 );
@@ -5632,8 +5632,9 @@ async function steerTimeoutWhileSwitchedAwayUnblocksBackgroundQueue() {
   await tick();
   await tick();
 
-  // The original session's background queue: the chip must be degraded
-  // (non-steered) and the (new session's) composer untouched.
+  // The original session's background queue: the chip must be degraded and
+  // held because transport timeout leaves delivery unproven. The new
+  // session's composer stays untouched.
   const other = bridge.state.getMany(['chat']);
   assert.strictEqual(other.composerDraft, "", "recovery must not write the old session's text into the active session's composer");
   assert.strictEqual(await bridge.sessions.switchToSession("chat-bg-steer"), true);
@@ -5641,18 +5642,25 @@ async function steerTimeoutWhileSwitchedAwayUnblocksBackgroundQueue() {
   let view = bridge.state.getMany(['sessions', 'chat', 'scheduled']);
   assert.strictEqual(view.queued.length, 1, "the chip stays in the original session's queue");
   assert.strictEqual(view.queued[0].steered, false, "after the timeout recovery the chip is degraded to non-steered");
+  assert.strictEqual(view.queued[0].unconfirmed, true, "the transport-timeout chip is held for explicit user settlement");
 
-  // The degraded chip no longer blocks flushQueued: it is sent normally
-  // after the turn terminal, un-sticking the background queue.
+  // A later turn terminal must not auto-resend the unconfirmed chip. An
+  // explicit edit resolves the hold and releases it to the idle queue drain.
   harness.emit("chat:done", { session_id: "chat-bg-steer", generation: 1 });
   await tick();
   await tick();
   view = bridge.state.getMany(['sessions', 'chat', 'scheduled']);
-  assert.strictEqual(view.queued.length, 0, "after chat:done the flush consumes the degraded chip (the background queue is no longer stuck)");
+  assert.strictEqual(view.queued.length, 1, "chat:done preserves the unconfirmed chip instead of duplicating delivery");
+  assert.strictEqual(harness.calls.filter(function (call) { return call.cmd === "chat"; }).length, 0);
+  assert.strictEqual(await bridge.chat.editQueued("chat-bg-steer", view.queued[0].id, "用户确认后重发"), true);
+  await tick();
+  await tick();
+  view = bridge.state.getMany(['sessions', 'chat', 'scheduled']);
+  assert.strictEqual(view.queued.length, 0, "explicit user release drains the held chip");
   assert.strictEqual(
     harness.calls.filter(function (call) { return call.cmd === "chat"; }).length,
     1,
-    "the degraded chip is sent normally by flushQueued"
+    "the explicitly released chip is sent once"
   );
 }
 
@@ -7446,7 +7454,7 @@ async function scheduledUnreadPollingRaceBehavior() {
   harness.handlers.list_scheduled_tasks = function () { return staleTasks.promise; };
   harness.handlers.read_scheduled_task = function () { return staleDetail.promise; };
   harness.handlers.list_scheduled_task_runs = function () { return staleRuns.promise; };
-  const staleRefresh = bridge.scheduled.refreshScheduledTaskData(20);
+  const staleRefresh = bridge.scheduled.refreshScheduledTaskData(100);
   await tick();
 
   assert.strictEqual(await bridge.scheduled.openScheduledRunChat(run, task), true);
@@ -7641,8 +7649,8 @@ async function scheduledRefreshDoesNotOverlap() {
   harness.handlers.list_scheduled_task_runs = function () { counts.runs += 1; return pendingRuns.promise; };
   harness.bridge.scheduled.selectScheduledTask("automation-b");
 
-  const first = harness.bridge.scheduled.refreshScheduledTaskData(20);
-  const overlapping = harness.bridge.scheduled.refreshScheduledTaskData(20);
+  const first = harness.bridge.scheduled.refreshScheduledTaskData(100);
+  const overlapping = harness.bridge.scheduled.refreshScheduledTaskData(100);
   await tick();
   assert.deepStrictEqual(counts, { tasks: 1, detail: 1, runs: 1 }, "overlapping polls must share one refresh");
   pendingTasks.resolve([{ id: "automation-b", name: "B" }]);
@@ -7653,7 +7661,7 @@ async function scheduledRefreshDoesNotOverlap() {
   harness.handlers.list_scheduled_tasks = function () { counts.tasks += 1; return [{ id: "automation-b", name: "B2" }]; };
   harness.handlers.read_scheduled_task = function () { counts.detail += 1; return { id: "automation-b", name: "B2" }; };
   harness.handlers.list_scheduled_task_runs = function () { counts.runs += 1; return [{ id: "run-b2", automationId: "automation-b" }]; };
-  await harness.bridge.scheduled.refreshScheduledTaskData(20);
+  await harness.bridge.scheduled.refreshScheduledTaskData(100);
   assert.deepStrictEqual(counts, { tasks: 2, detail: 2, runs: 2 }, "the next poll should run after the prior one settles");
 }
 

@@ -189,8 +189,9 @@ def content_json(response: dict) -> dict:
 #     goes" (kimi_parameters_empty_enum_fails_closed_in_the_validator), so
 #     the mirror keeps it too and the walk's own non-empty check flags it.
 #   - The fail-closed set keeps the whole-tool drop: pattern, format,
-#     $schema, prefixItems, exclusive bounds, and every other unlisted
-#     keyword ("暂不支持使用 prefixItems 或 unevaluatedItems
+#     $schema, prefixItems, exclusive bounds, the inclusive bounds
+#     (minLength/maxLength/minimum/maximum/minItems/maxItems, since
+#     CodeWhale #176), and every other unlisted keyword ("暂不支持使用 prefixItems 或 unevaluatedItems
 #     等方式模拟实现元组（Tuple）", "暂不支持如 exclusiveMinimum，
 #     exclusiveMaximum，minContains, maxContains 等复杂校验定义", "暂不支持
 #     Meta-Schemas"), and a silent drop is the same failure for every
@@ -303,20 +304,20 @@ _MFJS_ALLOWED_KEYWORDS = frozenset((
 ))
 # The advisory keywords the specification does not list and the engine
 # strips from the wire before validation (strip_mfjs_advisory_keywords,
-# schema_sanitize.rs): annotations (semantics-lossless; "暂不支持 title、
-# $comment 等描述性元数据"), the document identity keyword $id, and the
-# min/max bound keywords (soft constraints the model may violate anyway).
-# Removal keeps the tool shippable, so the mirror strips them too — a
-# schema carrying them is compliant here because on the constrained route
-# they never reach the validator, while other providers still receive the
-# full schema. Everything unlisted and unstrippable (pattern, format,
-# $schema, prefixItems, exclusive bounds, oneOf, allOf) fails closed here
-# — see the fail-closed bullet above for the engine's partial equivalents
-# the mirror deliberately does not rely on.
-_MFJS_ADVISORY_KEYWORDS = (
-    "title", "$comment", "$id", "minLength", "maxLength",
-    "minimum", "maximum", "minItems", "maxItems",
-)
+# schema_sanitize.rs): annotations only (semantics-lossless; "暂不支持
+# title、$comment 等描述性元数据") plus the document identity keyword $id.
+# Since CodeWhale #176 the inclusive bound keywords (minLength/maxLength/
+# minimum/maximum/minItems/maxItems) are NOT stripped any more: the engine
+# keeps them as real constraints and fails closed at validation
+# (kimi_parameters_rejects_bounds_instead_of_stripping_real_constraints),
+# so the mirror leaves them outside this advisory set, the keyword
+# whitelist then drops the whole tool here too, and a schema carrying them
+# is non-compliant on the constrained route while other providers still
+# receive the full schema. Everything else unlisted (pattern, format,
+# $schema, prefixItems, exclusive bounds, oneOf, allOf) fails closed as
+# well — see the fail-closed bullet above for the engine's partial
+# equivalents the mirror deliberately does not rely on.
+_MFJS_ADVISORY_KEYWORDS = ("title", "$comment", "$id")
 
 
 def _strip_mfjs_advisory_keywords(schema):
