@@ -398,6 +398,8 @@ fn download_verified(artifact: &Artifact, destination: &Path) -> Result<String, 
         &artifact_download_urls(artifact),
         destination,
         &localize,
+        // 连接器归档通道没有整条通道预算,保持单次下载上限常量本身。
+        crate::platform::download::ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT,
     ) {
         Ok(hit) => Ok(hit),
         Err(crate::platform::download::BlockingDownloadError::ClientBuild(e)) => {

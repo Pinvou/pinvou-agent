@@ -303,18 +303,23 @@ pub(crate) struct BlockingArtifactDownload<'a> {
 /// Exhausted`]。候选逐个失败时的 `log::warn!` 在本函数内发出,与原两实现的
 /// 「失败即记日志再试下一候选」时序一致;失败汇集原文同时返回给调用方组装
 /// 汇总错误(release 构建无 logger,汇总错误是用户能看到失败原因的唯一渠道)。
+/// `total_timeout` 是下载客户端的总时长上限,由调用方传入:connectors 归档
+/// 通道传 [`ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT`] 本身;marketplace 的 wheel 通道
+/// 钳到整条通道预算的剩余时长(`python_dependencies::wheel_download_budget`,
+/// `WHEEL_PREP_TOTAL_BUDGET`),使整条 wheel 通道有界。
 pub(crate) fn download_verified_blocking(
     spec: &BlockingArtifactDownload<'_>,
     candidates: &[String],
     destination: &Path,
     localize: &dyn Fn(&BlockingDownloadFailure) -> String,
+    total_timeout: std::time::Duration,
 ) -> Result<String, BlockingDownloadError> {
     // reqwest 的 Policy 闭包要求 'static:先把 fn 指针拷出(副本无借用),
     // 闭包内只触这个指针,不借 `spec`。
     let redirect_guard = spec.redirect_guard;
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT)
+        .timeout(total_timeout)
         .redirect(reqwest::redirect::Policy::custom(
             move |attempt| match redirect_guard(attempt.previous().len(), attempt.url()) {
                 Some(reason) => attempt.error(reason),
@@ -1401,6 +1406,7 @@ mod tests {
             &candidates,
             &destination,
             &test_localize,
+            ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT,
         );
         let Err(BlockingDownloadError::Exhausted(failures)) = result else {
             panic!("expected Exhausted, got {result:?}");
@@ -1496,6 +1502,7 @@ mod tests {
             &candidates,
             &destination,
             &test_localize,
+            ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT,
         );
         let Err(BlockingDownloadError::Exhausted(failures)) = result else {
             panic!("expected Exhausted, got {result:?}");
@@ -1527,6 +1534,7 @@ mod tests {
             &[],
             &destination,
             &test_localize,
+            ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT,
         );
         let Err(BlockingDownloadError::Exhausted(failures)) = result else {
             panic!("expected Exhausted, got {result:?}");

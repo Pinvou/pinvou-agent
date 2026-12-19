@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 
+use crate::platform::download::ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT;
 use crate::platform::hashing::sha256_file;
 
 /// Per-wheel download cap. Integrity is guaranteed by the sha256 pin, so this
@@ -33,6 +34,13 @@ const MAX_WHEEL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ENVIRONMENT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_WHEEL_ENTRIES: usize = 50_000;
 const PYTHON_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 整条 wheel 准备通道（逐个 wheel 的校验 + 下载 + 解压）的总墙钟预算，与 pip
+/// 通道的 `PIP_INSTALL_TOTAL_BUDGET` 同值（1800 s，保持一致）。没有这条总预算，
+/// 最坏情形是 wheel 数 × 2 个候选 URL × [`ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT`]
+/// （900 s）串行——而且整段时间都持有 [`INSTALL_LOCK`]，先前还会把等待 prune
+/// 的卸载写事务一并卡住。每个 wheel 下载的单次上限会被钳到通道剩余预算
+/// （`wheel_download_budget`），解压上限仍由 4 GiB checked-add 约束。
+const WHEEL_PREP_TOTAL_BUDGET: Duration = Duration::from_secs(1800);
 const COMPLETE_MARKER: &str = "environment.json";
 /// Automatic retry cooldown after a failed startup-repair download. Without it, offline
 /// or blocked machines replay the whole serial download timeout chain on the setup path at every startup, stalling engine pool init.
@@ -204,10 +212,24 @@ pub(super) fn ensure_installed(
 
     let result: Result<(), String> = (|| {
         let mut extracted_bytes = 0_u64;
+        // 整条 wheel 通道共用一个截止时刻：每个 wheel 开始前重查剩余预算并
+        // 把单次下载上限钳到它（`wheel_download_budget`），最坏情形是
+        // WHEEL_PREP_TOTAL_BUDGET 总量，而不是 wheel 数 × 候选数 ×
+        // ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT 的无界串行。预算耗尽时经既有
+        // 错误路径清理 staging 并进入重试冷却。
+        let lane_deadline = std::time::Instant::now() + WHEEL_PREP_TOTAL_BUDGET;
         for wheel in &target.wheels {
+            let Some(download_budget) =
+                wheel_download_budget(lane_deadline, std::time::Instant::now())
+            else {
+                return Err(format!(
+                    "wheel lane budget of {}s exhausted",
+                    WHEEL_PREP_TOTAL_BUDGET.as_secs()
+                ));
+            };
             validate_wheel(wheel, target)?;
             let cached = cache_root.join(format!("{}.whl", wheel.sha256));
-            ensure_cached(wheel, &cached)?;
+            ensure_cached(wheel, &cached, download_budget)?;
             extract_wheel(&cached, &staging, &mut extracted_bytes)?;
         }
         verify_environment(python_command, target, &staging.join("site-packages"))?;
@@ -702,7 +724,29 @@ fn write_marker(
         .map_err(|e| format!("failed to write the Python environment marker: {e}"))
 }
 
-fn ensure_cached(wheel: &PythonWheel, destination: &Path) -> Result<(), String> {
+/// 单次下载预算：整条 wheel 通道的剩余时长，钳到单次下载上限
+/// [`ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT`]；通道截止时刻已过则返回 `None`
+/// （预算耗尽）。与 pip 通道的 `pip_attempt_budget` 同构（deadline + now →
+/// Option<Duration>），纯函数以便离线单测钳制与耗尽两个分支。注：钳制按
+/// 「每次调用 download_verified_blocking」计——同一 wheel 的两个候选 URL
+/// 各自最多消耗该值，因此单个 wheel 最坏可超出剩余预算一次单次下载上限；
+/// 后续 wheel 由循环开头的重查兜住。
+fn wheel_download_budget(
+    lane_deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> Option<Duration> {
+    let remaining = lane_deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(remaining.min(ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT))
+}
+
+fn ensure_cached(
+    wheel: &PythonWheel,
+    destination: &Path,
+    download_budget: Duration,
+) -> Result<(), String> {
     #[cfg(test)]
     if FAIL_NEXT_DOWNLOAD.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return Err(format!(
@@ -732,6 +776,9 @@ fn ensure_cached(wheel: &PythonWheel, destination: &Path) -> Result<(), String> 
         &wheel_download_urls(wheel),
         destination,
         &localize,
+        // 下载客户端的总时长上限钳到整条通道的剩余预算：离线最坏情形
+        // 不再是 wheel 数 × 候选数 × 900 s 的无界串行。
+        download_budget,
     ) {
         Ok(_) => Ok(()),
         Err(crate::platform::download::BlockingDownloadError::ClientBuild(e)) => Err(format!(
@@ -1343,7 +1390,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let destination = root.join("x.whl");
-        let error = ensure_cached(&wheel, &destination).unwrap_err();
+        let error =
+            ensure_cached(&wheel, &destination, ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT).unwrap_err();
         assert_eq!(
             error,
             "Python dependency pyfoo download failed (1 candidate source(s) exhausted): \
@@ -1612,6 +1660,105 @@ mod tests {
                 "once the lock is free, the next prune must reclaim the orphan"
             );
         });
+    }
+
+    /// MAJOR（round-2 review）：整条 wheel 通道必须有总预算（否则最坏情形是
+    /// wheel 数 × 2 候选 × 900 s 串行下载，全程持有 INSTALL_LOCK）。 shipped
+    /// 值与 pip 通道的 `PIP_INSTALL_TOTAL_BUDGET` 一致（1800 s）；下载预算
+    /// 钳制/耗尽两分支是纯函数，离线钉住：剩余大于单次上限时钳到
+    /// [`ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT`]，小于时取剩余，截止已过则 `None`。
+    /// 行为接线（循环内逐 wheel 预检 + 钳后预算传下载）由
+    /// `wheel_lane_wiring_pins_deadline_precheck_and_clamped_download_budget`
+    /// 的源码形状钉住——纯预算行为无法在不联网的前提下端到端驱动到超时。
+    #[test]
+    fn wheel_lane_budget_holds_shipped_value_and_clamps_downloads() {
+        assert_eq!(
+            WHEEL_PREP_TOTAL_BUDGET,
+            std::time::Duration::from_secs(1800)
+        );
+        let now = std::time::Instant::now();
+        assert_eq!(
+            wheel_download_budget(now + std::time::Duration::from_secs(3600), now),
+            Some(ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT),
+            "remaining lane budget above the per-download cap must clamp to the cap"
+        );
+        assert_eq!(
+            wheel_download_budget(now + std::time::Duration::from_secs(120), now),
+            Some(std::time::Duration::from_secs(120)),
+            "remaining lane budget below the per-download cap is used as-is"
+        );
+        assert_eq!(
+            wheel_download_budget(now, now),
+            None,
+            "the lane deadline having just passed must read as budget exhausted"
+        );
+        assert_eq!(
+            wheel_download_budget(now, now + std::time::Duration::from_secs(1)),
+            None
+        );
+    }
+
+    /// 源码接线钉（模式同 connectors.rs 的
+    /// `pip_ladder_wiring_pins_budget_precheck_terminal_arm_and_attempt_timeout`，
+    /// 空白折叠以免疫 rustfmt 换行）：预算预检必须位于 wheel 循环内每个
+    /// wheel 的 validate/download/extract 之前，且钳后的预算必须真正传到
+    /// 下载骨架并被其消费（作为参数而非内部常量）。变异（删掉预检、或让
+    /// ensure_cached/download 骨架退回无界常量）时 helper 值单测仍然全绿，
+    /// 唯有此钉能拦住。
+    #[test]
+    fn wheel_lane_wiring_pins_deadline_precheck_and_clamped_download_budget() {
+        let source = include_str!("python_dependencies.rs");
+        let production = &source[..source
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("test module boundary must exist")];
+        let compact =
+            |text: &str| -> String { text.chars().filter(|ch| !ch.is_whitespace()).collect() };
+
+        let deadline_at = production
+            .find("let lane_deadline = std::time::Instant::now() + WHEEL_PREP_TOTAL_BUDGET;")
+            .expect("lane deadline declaration must exist");
+        let loop_start = production[deadline_at..]
+            .find("for wheel in &target.wheels {")
+            .map(|offset| deadline_at + offset)
+            .expect("the wheel loop must follow the lane deadline");
+        let loop_end = production[loop_start..]
+            .find(r#"verify_environment(python_command, target, &staging.join("site-packages"))?;"#)
+            .map(|offset| loop_start + offset)
+            .expect("the wheel loop must end at the environment verification");
+        let wheel_loop = compact(&production[loop_start..loop_end]);
+
+        let budget_at = wheel_loop
+            .find("wheel_download_budget(lane_deadline,std::time::Instant::now())")
+            .expect("each wheel must re-check the remaining lane budget");
+        let exhausted_at = wheel_loop[budget_at..]
+            .find("wheellanebudgetof{}sexhausted")
+            .expect("the exhaustion branch must carry the lane-budget diagnostic");
+        let ensure_at = wheel_loop
+            .find("ensure_cached(wheel,&cached,download_budget)?")
+            .expect("ensure_cached must receive the clamped download budget");
+        assert!(
+            budget_at < exhausted_at && budget_at < ensure_at,
+            "the budget precheck must guard every wheel before validate/download/extract"
+        );
+        assert!(
+            !wheel_loop.contains("ensure_cached(wheel,&cached)?"),
+            "an unclamped ensure_cached call must not remain"
+        );
+
+        // 下载骨架必须真的消费调用方传入的总时长上限，而不是退回内部常量。
+        let dl_compact = compact(include_str!("../../platform/download.rs"));
+        assert!(
+            dl_compact.contains("total_timeout:std::time::Duration"),
+            "download_verified_blocking must take total_timeout as a parameter"
+        );
+        assert!(
+            dl_compact.contains(".timeout(total_timeout)"),
+            "the download client must apply the caller-supplied total_timeout"
+        );
+        assert!(
+            !dl_compact.contains(".timeout(ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT)"),
+            "the download skeleton must not fall back to the constant timeout"
+        );
     }
 
     #[test]
