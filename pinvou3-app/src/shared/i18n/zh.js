@@ -578,7 +578,7 @@ export const dictZh = {
 
         unsentDraftsTitle: '未发送的消息', restoreUnsentDraftHere: '放入当前草稿', discardUnsentDraft: '丢弃',
         queuedTag: '排队中', queuedModeChanged: '待确认模式', confirmQueuedMode: '确认模式', queuedCancel: '撤销', queuedPrioritize: '置顶为下一条', queuedEdit: '编辑排队消息',
-        queuedUnconfirmed: '送达未确认', queuedUnconfirmedHint: '送达结果未能确认。可编辑、置顶或撤销这条消息，或先查看会话记录再重发。',
+        queuedUnconfirmed: '送达未确认', queuedUnconfirmedHint: '送达结果未能确认，此消息不会自动发送。请先核对会话记录，再决定是否移除并重新发送。',
         queuedSave: '保存', queuedEditCancel: '取消编辑', queuedActionFailed: '操作未完成，排队消息保持原样，请稍后重试', queuedEmpty: '消息内容不能为空', queuedEditInterrupted: '排队消息在编辑保存前离开队列，修改内容未生效',
         queueMsg: '发送到当前对话', queueMsgTip: '生成期间，追加文字可能保留在「未发送的消息」中。带附件的消息会排队。',
         interruptMsg: '插队发送', interruptMsgTip: '立刻打断 AI 当前任务并发送',

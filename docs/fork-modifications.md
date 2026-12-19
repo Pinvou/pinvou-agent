@@ -157,6 +157,10 @@
 - 定时任务删除后的归档契约与锁顺序：CodeWhale `AutomationManager::delete_automation` 在持有 `<root>/.mutation.lock` 时把终态运行写入 `<root>/archive/<id>/` 并移除 live runs 与定义；父仓在该定义移除后通过 `list_archived_runs`（同一底座变更锁）读取归档，把缺失的运行并入父仓 `history-archive.json` 后才删除重复的 `<root>/archive/<id>/`。父仓按任务持有的操作锁覆盖整个删除流程；目录删除发生在 `.mutation.lock` 之外，是已提交删除后的最佳努力清理，且在父仓缺少历史条目/快照时跳过删除以免历史丢失。该路径复刻底座 `ensure_safe_storage_id` 的单 `Normal` 组件校验，支持遗留/Unicode id 并拒绝遍历与绝对路径。底座的归档目录布局与清理契约暂无 foundation-owned 删除 API，上游提供后应迁出父仓直删。
 - 指纹与回归：`scripts/fork-guard.sh` 增加对应 APP 指纹（审批回执目录、工具保留、删除清理与失败删除重试历史保留）；新增/更新测试覆盖审批回执目录对齐与 reserved 规则匹配（含 `mcp_*`）、引擎归档清理边界/遍历目标/Unicode id、删除流程接线、幂等重试清理、无父仓历史时保留归档，以及失败删除重试后合并引擎归档运行。
 
+### 2026-12-19 已校验追问绑定（父仓 [pinvou-agent#1041](https://github.com/Pinvou/pinvou-agent/pull/1041)，不改 CodeWhale gitlink）
+
+- 父仓桌面已校验追问路径现消费 CodeWhale #211 新增的 `EngineHandle::try_steer_turn` 入口。宿主在派发前绑定目标会话、原始申请模式和引擎回合代际；引擎核验实际进行中的回合后，接收带关联标识的追问或返回拒绝。拒绝时保留草稿；送达结果未知时保持待确认，等待关联回执或用户主动处理。用户应先核对会话记录，再决定是否手动重发。未绑定回合（包括桌面宠物发起的回合）不支持已校验插入。现有未校验 steer 入口继续供原调用者使用。原生 checked-steer 与前端恢复测试覆盖这些行为。
+
 ### 2026-12-11 公开维护头对齐（2 提交，`75b08f7e4`→`285d1d99b`；来源 PR [pinvou-agent#972](https://github.com/Pinvou/pinvou-agent/pull/972)）
 
 - 公共门禁仍要求父仓 gitlink 等于公开维护头。公开维护分支沿 2 个带 DCO 签署的提交从 `75b08f7e4` 推进到 `285d1d99b`：[CodeWhale#205](https://github.com/Pinvou/CodeWhale/pull/205) 把上游已发布的 `serde_json` 1.0.157 版本与校验和回移到 fork 根 `Cargo.lock`（清 RUSTSEC-2026-0649、RUSTSEC-2026-0650、RUSTSEC-2026-0659；fork 侧无源码改动，依赖图不变）；[#207](https://github.com/Pinvou/CodeWhale/pull/207) 对新建凭据目录的 WRITE_DAC 打开在 AV/索引器瞬态持锁时按上限 5 次重试（windows-heavy 15/16/06 连续三帧 6/6 打开失败的实际观测，见该 PR）；本批按既定过渡规则只更新消费点，保留 r3 标签及全部门禁；基线 `75b08f7e4` 仍是新头祖先。
