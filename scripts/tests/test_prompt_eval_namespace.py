@@ -426,6 +426,77 @@ class IsolationGateTests(unittest.TestCase):
         sandbox.isolation_available.cache_clear()
 
 
+class DefaultRunnerSandboxingTests(unittest.TestCase):
+    """缺省 runner 与两个独立生产入口的沙箱接线钉（round-2 评审 MAJOR）。
+
+    判分沙箱自己的 VerifierSubprocess 曾声明「缺省必须失败关闭、模型生成
+    代码绝不能静默到达无沙箱全环境执行」，但 run_unittest_bounded/
+    run_randomized_oracle 的缺省 runner 是裸 subprocess，且两个独立生产
+    入口（eval-prompt-suite 的判分、audit-prompt-eval 的审计 oracle）都
+    显式传裸 subprocess。钉三件事：生产入口调用点显式传 VerifierSubprocess
+    （可 grep，与三个 driver 同口径）；省略 runner 的调用默认沙箱化；
+    隔离不可用（unsupported/probe_failed）时沙箱分支响亮抛 RuntimeError
+    点名补救措施，绝不静默回退。
+    """
+
+    def test_production_entries_pass_the_sandboxed_verifier_explicitly(self):
+        pins = {
+            "eval-prompt-suite.py":
+                "sandbox.run_unittest_bounded(root, sandbox.VerifierSubprocess, timeout=15)",
+            "audit-prompt-eval.py":
+                'root, sandbox.VerifierSubprocess, "calculator", "discount",',
+        }
+        for filename, needle in pins.items():
+            source = (SCRIPTS / filename).read_text(encoding="utf-8")
+            self.assertIn(needle, source,
+                          f"{filename} must pass VerifierSubprocess explicitly at the call site")
+        # 负控：裸 subprocess 实参不得在任何生产入口复活。
+        for filename, forbidden in (("eval-prompt-suite.py", "run_unittest_bounded(root, subprocess"),
+                                    ("audit-prompt-eval.py", "root, subprocess, ")):
+            self.assertNotIn(forbidden, (SCRIPTS / filename).read_text(encoding="utf-8"),
+                             f"{filename} must not pass bare subprocess to the sandboxed runners")
+
+    def test_omitted_runner_passes_benign_workspace_inside_real_namespace(self):
+        # 缺省 runner 行为钉（armed）：省略 runner 的 run_unittest_bounded
+        # 在诚实工作区上必须经由真实挂载命名空间通过。bwrap 不可用的宿主
+        # 按响亮跳过公约跳过（CI 上 ::warning:: 注解）。
+        if not sandbox.isolation_available():
+            sandbox.warn_isolation_skipped()
+            self.skipTest("default-runner check skipped: runner forbids "
+                          "unprivileged mount namespaces (bwrap)")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+            (root / "test_ok.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n        pass\n")
+            self.assertTrue(sandbox.run_unittest_bounded(root),
+                            "omitted runner must default to the sandboxed verifier")
+
+    def test_unsupported_isolation_fails_loudly_never_unsandboxed(self):
+        # 三态钉：unsupported/probe_failed 下 VerifierSubprocess.run 必须
+        # 响亮 RuntimeError（点名 bubblewrap 补救），且底层 subprocess.run
+        # 绝不被触达（无静默无沙箱回退）；run_unittest_bounded（省略
+        # runner）经 spawn-fault 口径退化为 False，而非崩溃或无沙箱判分。
+        for status in ("unsupported", "probe_failed"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "test_ok.py").write_text(
+                    "import unittest\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n        pass\n")
+                with patch.object(sandbox, "isolation_status", return_value=status), \
+                        patch.object(sandbox.subprocess, "run") as guard:
+                    with self.assertRaisesRegex(RuntimeError, "bubblewrap"):
+                        sandbox.VerifierSubprocess.run(
+                            [sys.executable, "-c", "print('must never execute')"],
+                            cwd=root, capture_output=True, text=True, timeout=10)
+                    guard.assert_not_called()
+                    self.assertFalse(sandbox.run_unittest_bounded(root),
+                                     "unsupported isolation must fail closed, not grade")
+
+
 class ProxyContractTests(unittest.TestCase):
     def test_client_cancellation_closes_streaming_upstream(self):
         cancelled = threading.Event()

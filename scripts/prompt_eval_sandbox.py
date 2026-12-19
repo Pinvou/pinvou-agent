@@ -193,19 +193,29 @@ _stdout.flush()
 def run_unittest_bounded(root, runner=None, timeout=15):
     """Run the workspace unittest suite with a parent-verified report line.
 
-    The old gate trusted child stderr (`Ran N test` / `OK`), which untrusted
-    workspace code can print before exiting 0 without running a test. The
-    runner now drives unittest in-process and receives the per-run salt over
-    stdin (not argv or /proc/self/cmdline), then emits exactly one salt-bound
-    stdout report; the parent requires that line, returncode 0, and at least
-    one genuinely executed test. An import-time os._exit(0)/sys.exit(0)
-    produces no report and fails. Same-interpreter code can still introspect
-    the running frame (the irreducible trust boundary already documented for
-    visible_tests_pass); independent functional oracles stay parent-reconciled.
+    The runner defaults to VerifierSubprocess (sandboxed, networkless,
+    read-only project): omitting it sandboxes model-written code by default,
+    and passing the plain subprocess module is an explicit opt-out reserved
+    for trusted host-side callers. On hosts without usable bubblewrap the
+    sandboxed spawn raises a loud RuntimeError instead of executing anything
+    unsandboxed. The old gate trusted child stderr (`Ran N test` / `OK`),
+    which untrusted workspace code can print before exiting 0 without running
+    a test. The runner now drives unittest in-process and receives the
+    per-run salt over stdin (not argv or /proc/self/cmdline), then emits
+    exactly one salt-bound stdout report; the parent requires that line,
+    returncode 0, and at least one genuinely executed test. An import-time
+    os._exit(0)/sys.exit(0) produces no report and fails. Same-interpreter
+    code can still introspect the running frame (the irreducible trust
+    boundary already documented for visible_tests_pass); independent
+    functional oracles stay parent-reconciled.
     """
     if not force_remove_pycache(root):
         return False
-    runner = subprocess if runner is None else runner
+    # 缺省 runner 是 VerifierSubprocess（fail closed）：省略 runner 的调用点
+    # 得到沙箱化执行；裸 subprocess 实参成为显式、可 grep 的选择退出项，
+    # 只允许受信宿主侧场景使用。隔离不可用时沙箱分支响亮抛 RuntimeError
+    # （经 spawn-fault 口径退化为判负），绝不静默落入无沙箱全环境执行。
+    runner = VerifierSubprocess if runner is None else runner
     salt = secrets.token_hex(16)
     try:
         result = runner.run([sys.executable, "-B", "-c", _UNITTEST_PROGRAM], cwd=root,
@@ -252,16 +262,21 @@ def run_randomized_oracle(root, runner, module, function, sample, reference,
                           timeout=15, count=8, edge_calls=()):
     """Parent-reconciled code oracle for a single callable contract.
 
-    Inputs are drawn per run in the parent; only those raw arguments enter the
-    child, which reports each observed result. The parent computes expected
-    results with its own reference implementation and reconciles every entry.
-    No sentinel secret is placed in argv or /proc/self/cmdline, and an
-    import-time os._exit(0)/forged report cannot supply the randomized results
-    without actually implementing the contract.
+    ``runner`` defaults to VerifierSubprocess (sandboxed): a None runner
+    never degrades to unsandboxed execution, and hosts without usable
+    bubblewrap fail closed through a loud RuntimeError. Inputs are drawn per
+    run in the parent; only those raw arguments enter the child, which
+    reports each observed result. The parent computes expected results with
+    its own reference implementation and reconciles every entry. No sentinel
+    secret is placed in argv or /proc/self/cmdline, and an import-time
+    os._exit(0)/forged report cannot supply the randomized results without
+    actually implementing the contract.
     """
     if not force_remove_pycache(root):
         return False
-    runner = subprocess if runner is None else runner
+    # 与 run_unittest_bounded 同口径：None 时的缺省 runner 是沙箱化的
+    # VerifierSubprocess，裸 subprocess 只能显式传入（round-2 评审 MAJOR）。
+    runner = VerifierSubprocess if runner is None else runner
     rng = random.Random()
     calls = [list(arguments) for arguments in edge_calls]
     calls.extend(list(sample(rng)) for _ in range(max(0, count - len(calls))))
@@ -426,6 +441,17 @@ class VerifierSubprocess:
         if not argv:
             raise ValueError("generated-code verifier requires a non-empty argv")
         if argv[0] == sys.executable:
+            # 沙箱分支先确认非特权挂载命名空间可用（探测结果缓存一次）。
+            # unsupported（bwrap 缺失或内核拒绝 unshare）与 probe_failed（探测
+            # 基础设施故障）都必须响亮抛 RuntimeError——模型生成代码在隔离缺失
+            # 宿主上的正确结局是「不执行」，绝不是静默回退到无沙箱全环境执行。
+            # 调用方的 spawn-fault 口径（OSError/RuntimeError → 判负）随后失败
+            # 关闭；报错点名补救措施（安装 bwrap 或换支持命名空间的宿主）。
+            status = isolation_status()
+            if status != "available":
+                raise RuntimeError(
+                    "sandboxed verifier requires bubblewrap; install bwrap or "
+                    f"run on a namespace-capable host (isolation probe: {status})")
             project = kwargs.pop("cwd", None)
             if project is None and str(argv[-1]).endswith(".py"):
                 project = Path(argv[-1]).parent

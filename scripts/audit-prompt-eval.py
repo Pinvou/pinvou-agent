@@ -12,7 +12,6 @@ from collections import Counter
 import importlib.util
 import json
 from pathlib import Path
-import subprocess
 def _reject_json_constant(value):
     # 回执行里的 NaN/Infinity/-Infinity 不是运行器能产出的值（elapsed 是
     # round 过的浮点）：按不可读行处理而不是流入统计（round-9 评审——
@@ -169,8 +168,10 @@ def code_oracle(root):
     # Parent-reconciled randomized oracle: no sentinel secret in argv/proc
     # cmdline, expected results stay in the parent, and pycache cleanup fails
     # closed through the shared helper instead of crashing the evaluation.
+    # 独立生产入口显式传沙箱化 VerifierSubprocess（round-2 评审 MAJOR）：
+    # 模型生成代码绝不经裸 subprocess 落入无沙箱全环境执行。
     return sandbox.run_randomized_oracle(
-        root, subprocess, "calculator", "discount",
+        root, sandbox.VerifierSubprocess, "calculator", "discount",
         sample=lambda rng: [100 * rng.randint(0, 10), 5 * rng.randint(0, 20)],
         reference=lambda arguments: arguments[0] * (100 - arguments[1]) / 100,
         timeout=10, count=10,

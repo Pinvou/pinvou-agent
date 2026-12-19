@@ -610,6 +610,20 @@ class OutputLockTests(unittest.TestCase):
 
 
 class CheckCodeZeroTests(unittest.TestCase):
+    def setUp(self):
+        # 生产 check_code 现在显式传沙箱化 VerifierSubprocess（round-2 评审
+        # MAJOR）。本类钉的是父端完成协议语义而非沙箱本身：按
+        # ExtraApiCompletionTests 的同一公约把子进程换回裸 subprocess，判定
+        # 在无 bwrap 宿主上同样可复现；真实沙箱端到端钉在
+        # test_prompt_eval_namespace 的缺省 runner 行为测试（armed 腿）。
+        import subprocess as plain_subprocess
+        self._original = suite.sandbox.VerifierSubprocess.run
+        suite.sandbox.VerifierSubprocess.run = staticmethod(
+            lambda command, **kwargs: plain_subprocess.run(command, **kwargs))
+
+    def tearDown(self):
+        suite.sandbox.VerifierSubprocess.run = self._original
+
     def test_zero_test_runs_are_not_a_pass(self):
         # unittest 对「零个测试」exit 0（含 import 期 sys.exit(0)）：仅看 rc
         # 会把「什么都没跑」判过（评审 P2 完成判定原则补齐）。
@@ -657,6 +671,17 @@ class CheckCodeStaleBytecodeTests(unittest.TestCase):
     STALE_BYTECODE_REQUIRES_WRITABLE_CACHE = unittest.skipIf(
         sys.dont_write_bytecode,
         "warmup subprocess cannot produce pyc under PYTHONDONTWRITEBYTECODE=1/-B")
+
+    def setUp(self):
+        # 与 CheckCodeZeroTests 同一公约：判分子进程换回裸 subprocess，
+        # 本类钉陈旧字节码窗口而非沙箱本身（round-2 评审 MAJOR 显式接线后）。
+        import subprocess as plain_subprocess
+        self._original = suite.sandbox.VerifierSubprocess.run
+        suite.sandbox.VerifierSubprocess.run = staticmethod(
+            lambda command, **kwargs: plain_subprocess.run(command, **kwargs))
+
+    def tearDown(self):
+        suite.sandbox.VerifierSubprocess.run = self._original
 
     @STALE_BYTECODE_REQUIRES_WRITABLE_CACHE
     def test_same_second_same_size_rewrite_is_graded_from_disk(self):

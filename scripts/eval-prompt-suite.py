@@ -306,7 +306,10 @@ def check_code(root):
     # 不够——预先存在的 pyc 仍会被 import 系统信任。-B 使判分运行本身
     # 不再落新的 pyc。共享 helper 统一负责 chmod 修复、非目录条目与失败
     # 关闭（清理失败 = 拒绝判分 False，不在回执追加前崩溃）。
-    if not sandbox.run_unittest_bounded(root, subprocess, timeout=15):
+    # 模型生成代码必须显式走沙箱化 VerifierSubprocess（round-2 评审 MAJOR）：
+    # 裸 subprocess 会在独立生产入口里把工作区代码送进无沙箱全环境执行。
+    # bwrap 不可用时沙箱分支响亮 RuntimeError，经 spawn-fault 口径判负。
+    if not sandbox.run_unittest_bounded(root, sandbox.VerifierSubprocess, timeout=15):
         return False
     # 模型可写工作区内的读取统一走可信根入口：裸 read_text 会跟随植入的
     # 符号链接把宿主文件内容拖进评分文本（review 5957730968 item 5）。

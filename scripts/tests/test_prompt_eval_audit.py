@@ -380,62 +380,40 @@ class ReceiptReadNamingTests(unittest.TestCase):
 class CodeOracleSpawnFaultTests(unittest.TestCase):
     """round-10 评审 MAJOR-1：code_oracle 是 grade() 调用路径上的第三个
     verifier spawn——round-9 的 spawn-fault 退化口径只落到了 merge_oracle
-    与 visible-tests，本读取点（audit.code_oracle，经
-    eval-prompt-community.py:44 的 audit.subprocess = VerifierSubprocess
-    接线，code_fix/multi_code/plan_execute 触达）此前 except 只有
-    TimeoutExpired：bwrap 缺席时的 RuntimeError / run_isolated 的
-    OSError 会在回执追加前炸掉评测，resume 重烧已完成 turn 的模型
-    花费。spawn 故障必须退化为本轮 oracle 不通过（False）。"""
-
-    @staticmethod
-    def _faulting(name, exception):
-        import subprocess as plain_subprocess
-
-        class FaultingSubprocess:
-            TimeoutExpired = plain_subprocess.TimeoutExpired
-
-            @staticmethod
-            def run(argv, **kwargs):
-                raise exception
-
-        FaultingSubprocess.__name__ = name
-        return FaultingSubprocess
+    与 visible-tests。本读取点（audit.code_oracle，round-2 评审 MAJOR 后
+    在调用点显式传沙箱化 VerifierSubprocess，code_fix/multi_code/
+    plan_execute 触达）此前 except 只有 TimeoutExpired：bwrap 缺席时的
+    RuntimeError / run_isolated 的 OSError 会在回执追加前炸掉评测，
+    resume 重烧已完成 turn 的模型花费。spawn 故障必须退化为本轮 oracle
+    不通过（False）。故障注入点随显式接线更新为 VerifierSubprocess.run。"""
 
     def test_spawn_faults_degrade_to_failed_oracle(self):
         faults = (
-            self._faulting("FaultingOSError", OSError(2, "bwrap vanished mid-run")),
-            self._faulting("FaultingRuntimeError", RuntimeError("no sandboxed argv without bwrap")),
+            OSError(2, "bwrap vanished mid-run"),
+            RuntimeError("sandboxed verifier requires bubblewrap"),
         )
-        for faulting in faults:
+        for exception in faults:
             with tempfile.TemporaryDirectory() as directory:
-                original = audit.subprocess
-                audit.subprocess = faulting
-                try:
+                with patch.object(audit.sandbox.VerifierSubprocess, "run",
+                                  side_effect=exception):
                     self.assertFalse(
                         audit.code_oracle(Path(directory)),
-                        f"{faulting.__name__} must degrade to a failed oracle, not abort")
-                finally:
-                    audit.subprocess = original
+                        f"{type(exception).__name__} must degrade to a failed "
+                        "oracle, not abort")
 
     def test_working_oracle_still_passes(self):
-        # 对照腿：退化口径不得吞掉真实通过——同一 code_oracle 在可用
-        # subprocess + 正确实现下仍返回 True。
+        # 对照腿：退化口径不得吞掉真实通过——code_oracle 在可用 runner +
+        # 正确实现下仍返回 True。按 ExtraApiCompletionTests 同一公约把
+        # VerifierSubprocess.run 换回裸 subprocess：本钉守的是父端对账
+        # 协议，不依赖 bwrap（真实沙箱端到端钉在缺省 runner 行为测试）。
         import subprocess as plain_subprocess
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "calculator.py").write_text(
                 "def discount(price, off):\n    return price * (100 - off) / 100\n",
                 encoding="utf-8")
-            original = audit.subprocess
-            class WorkingSubprocess:
-                TimeoutExpired = plain_subprocess.TimeoutExpired
-                @staticmethod
-                def run(argv, **kwargs):
-                    return plain_subprocess.run(argv, **kwargs)
-            audit.subprocess = WorkingSubprocess
-            try:
+            with patch.object(audit.sandbox.VerifierSubprocess, "run",
+                              side_effect=plain_subprocess.run):
                 self.assertTrue(audit.code_oracle(Path(directory)))
-            finally:
-                audit.subprocess = original
 
     def test_cmdline_nonce_forgery_and_import_exit_cannot_pass(self):
         # Old oracle embedded a 32-hex nonce in -c argv; sandboxed module code
@@ -460,7 +438,9 @@ class CodeOracleSpawnFaultTests(unittest.TestCase):
         # Read-only cache and a regular file named __pycache__ used to raise
         # PermissionError/NotADirectoryError out of code_oracle before the
         # receipt. Cleanup must force-repair modes/non-dirs and otherwise fail
-        # closed as False.
+        # closed as False. 通过腿按同一公约把 VerifierSubprocess.run 换回裸
+        # subprocess（钉清理语义，不依赖 bwrap）。
+        import subprocess as plain_subprocess
         good = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -470,11 +450,13 @@ class CodeOracleSpawnFaultTests(unittest.TestCase):
             (cache / "stale.pyc").write_bytes(b"\x00stale")
             os.chmod(cache, 0o555)
             try:
-                self.assertTrue(audit.code_oracle(root))
-                self.assertFalse(cache.exists())
-                cache.write_text("not a directory", encoding="utf-8")
-                self.assertTrue(audit.code_oracle(root))
-                self.assertFalse(cache.exists())
+                with patch.object(audit.sandbox.VerifierSubprocess, "run",
+                                  side_effect=plain_subprocess.run):
+                    self.assertTrue(audit.code_oracle(root))
+                    self.assertFalse(cache.exists())
+                    cache.write_text("not a directory", encoding="utf-8")
+                    self.assertTrue(audit.code_oracle(root))
+                    self.assertFalse(cache.exists())
             finally:
                 if cache.exists() and cache.is_dir():
                     os.chmod(cache, 0o700)
