@@ -186,11 +186,16 @@ class ModelProxy:
                 auth = self.headers.get("Authorization", "")
                 if not hmac.compare_digest(auth.encode("utf-8", "surrogatepass"),
                                            ("Bearer " + owner._capability).encode()):
-                    self.send_error(403)
+                    # 403/404 都在读取请求体之前返回：send_error 虽写出
+                    # 「Connection: close」却不会置 self.close_connection
+                    # （CPython 行为），keep-alive 循环会把未读的 POST 体
+                    # 字节当下一个请求解析（管线 desync，round-2 评审）。
+                    # 与下方 400/408/413 同走 reject()：先终结连接再回错。
+                    self.reject(403)
                     return
                 path = urlsplit(self.path).path
                 if path not in {"/v1/chat/completions", "/v1/models", "/v1/responses"}:
-                    self.send_error(404)
+                    self.reject(404)
                     return
                 if self.headers.get_all("Transfer-Encoding"):
                     self.reject(400)

@@ -770,6 +770,50 @@ class ProxyBoundsTests(unittest.TestCase):
                 chunks.append(chunk)
             return b"".join(chunks)
 
+    def _raw_pipeline(self, proxy, first, second, timeout=3):
+        # 两条原始请求在同一连接上背靠背发送（管线），读至 EOF/超时。
+        with socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=timeout) as sock:
+            sock.sendall(first + second)
+            sock.settimeout(timeout)
+            chunks = []
+            while True:
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+    def test_early_rejects_with_unread_body_end_the_pipelined_exchange(self):
+        # 403/404 都在读取请求体之前返回：send_error 写出「Connection: close」
+        # 却不置 self.close_connection（CPython 行为），keep-alive 循环曾把
+        # 未读的 POST 体连同后续请求字节当下一个请求解析（管线 desync，
+        # round-2 评审）。修复后两个早拒都经 reject() 终结连接：同一连接上
+        # 恰好一个状态行（该拒绝本身），随后 EOF——第二个合法请求绝不被解释
+        # （buggy 形状会多出 501/400/502 等后续状态行）。
+        proxy = self._proxy()
+        try:
+            capability = proxy.settings["advanced"]["saved_models"][0]["api_key"]
+            second = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      f"Authorization: Bearer {capability}\r\nContent-Length: 2\r\n\r\n{{}}").encode("ascii")
+            for first, expected in (
+                    ("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                     "Authorization: Bearer wrong-capability\r\nContent-Length: 2\r\n\r\n{}",
+                     b"HTTP/1.1 403 "),
+                    ("POST /v1/embeddings HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                     f"Authorization: Bearer {capability}\r\nContent-Length: 2\r\n\r\n{{}}",
+                     b"HTTP/1.1 404 ")):
+                with self.subTest(expected=expected):
+                    response = self._raw_pipeline(proxy, first.encode("ascii"), second)
+                    status_lines = [line for line in response.split(b"\r\n")
+                                    if line.startswith(b"HTTP/1.1 ")]
+                    self.assertEqual(len(status_lines), 1, response[:400])
+                    self.assertTrue(status_lines[0].startswith(expected), response[:200])
+        finally:
+            proxy.close()
+
     def test_content_length_is_strict_and_rejects_framing_ambiguity(self):
         proxy = self._proxy()
         try:
