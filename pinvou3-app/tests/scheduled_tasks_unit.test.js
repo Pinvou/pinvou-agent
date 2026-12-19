@@ -6929,8 +6929,8 @@ async function desktopSteerBindsTheCapturedNativeTurn() {
   await tick();
   assert.equal(steers.length, 1);
   assert.deepEqual(
-    Object.keys(steers[0]).sort(),
-    ['content', 'expectedTurnGeneration', 'sessionId'],
+    new Set(Object.keys(steers[0])),
+    new Set(['content', 'expectedTurnGeneration', 'sessionId']),
     'checked steer sends precisely the native command payload',
   );
   assert.equal(steers[0].sessionId, sid);
