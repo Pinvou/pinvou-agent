@@ -711,6 +711,72 @@ test('setSessionMode 较新结算后，陈旧 setAskOnGuardrail 失败不得回�
     'the stale ask failure must not issue a reconcile read');
 });
 
+// ── round-2 review：守卫释放语义 ────────────────────────────────────
+// set_ask_on_guardrail 的成功只热同步引擎的安全姿态，从不重发布会话模式；
+// 它的结算必须走守卫保全变体（settleModeSwitchSuccessPreservingGuard）——
+// 否则一条失败的 setSessionMode（编辑重发守卫已武装）会被一次成功的 ask
+// 翻转悄悄解除，editLastTurn 便向模式姿态从未确认的引擎重发。
+test('setAskOnGuardrail 成功不得解除 setSessionMode 失败武装的编辑守卫', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.modeState = { mode: 'plan', multiAgent: false, askOnGuardrail: true };
+  const modeFail = Promise.withResolvers();
+  const modeOk = Promise.withResolvers();
+  const askOk = Promise.withResolvers();
+  const modeRead = rt.defer('get_mode_state');          // 失败切换的权威重读
+  rt.invokeQueue = {
+    set_session_mode: [modeFail.promise, modeOk.promise],
+    set_ask_on_guardrail: [askOk.promise],
+  };
+  const p1 = rt.api.setSessionMode('chat-a', 'yolo');   // 引擎发布失败
+  modeFail.reject(new Error('engine publish failed'));
+  await new Promise(resolve => { setImmediate(resolve); });
+  assert.equal(rt.sharedBridge.editResendSyncBlocked('chat-a'), true,
+    '失败的模式发布必须在重读在途期间已武装编辑重发守卫（armed-before-await）');
+  modeRead.reject(new Error('bridge down'));            // 重读失败：守卫保持
+  await p1;
+  assert.equal(rt.sharedBridge.editResendSyncBlocked('chat-a'), true,
+    '失败的重读从不证明同步已修复，守卫保持武装');
+  assert.equal(rt.errorItems.length, 1, '失败切换恰好落一条提示');
+  // ask 翻转成功：只热同步安全姿态，不重发布模式
+  const askP = rt.api.setAskOnGuardrail('chat-a', true);
+  askOk.resolve({ mode: 'plan', ask_on_guardrail: true });
+  await askP;
+  assert.equal(rt.state.modeState.askOnGuardrail, true, 'ask 翻转自身成功落盘');
+  assert.equal(rt.sharedBridge.editResendSyncBlocked('chat-a'), true,
+    'ask 成功不得解除模式守卫（只有新的模式发布结算才可释放）');
+  // 一笔成功的 setSessionMode（全新模式发布）解除守卫
+  const p2 = rt.api.setSessionMode('chat-a', 'yolo');
+  modeOk.resolve({ mode: 'yolo', ask_on_guardrail: true });
+  await p2;
+  assert.equal(rt.state.modeState.mode, 'yolo', '后续成功的模式切换按权威态落盘');
+  assert.equal(rt.sharedBridge.editResendSyncBlocked('chat-a'), false,
+    '新的成功模式发布结算解除编辑重发守卫');
+});
+
+// ── round-2 review：失败回滚基线必须重读最新确认值 ──────────────────
+// 派发后、结算前在途窗口内落地的权威广播更新了确认基线；随后的失败回滚
+// 兜底表达式必须消费重读的 confirmed（广播值），而非派发时刻捕获的乐观
+// previousAsk——两条路径仅在广播滞后于派发时分歧（既有用例的广播都在
+// 派发前，基线恒等于 previousAsk，无法判别）。
+test('setAskOnGuardrail 在途回广播落地后失败：回滚跟随广播确认值', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: false };
+  rt.broadcastModeState('chat-a', { mode: 'yolo', ask_on_guardrail: false }); // 播种确认基线 false
+  const setAsk = Promise.withResolvers();
+  const reRead = Promise.withResolvers();
+  rt.invokeQueue = { set_ask_on_guardrail: [setAsk.promise], get_mode_state: [reRead.promise] };
+  const p = rt.api.setAskOnGuardrail('chat-a', true);    // 乐观翻转 true；previousAsk = false
+  rt.broadcastModeState('chat-a', { mode: 'yolo', ask_on_guardrail: true }); // 在途窗口内广播确认 true
+  setAsk.reject(new Error('persist failed'));
+  await new Promise(resolve => { setImmediate(resolve); });
+  assert.equal(rt.state.modeState.askOnGuardrail, true,
+    '回滚必须消费重读的确认基线（广播值 true），不得回到派发前乐观值 false');
+  reRead.reject(new Error('read failed'));               // 重读也失败：兜底值留存
+  await p;
+  assert.equal(rt.state.modeState.askOnGuardrail, true,
+    '重读失败后兜底值仍是广播确认值，而非 previousAsk');
+});
+
 // ── round-10 补钉：modeDefaultsEpoch 纪律（round-8 L7-2 / round-9 写响应序）──
 // 在途 get_mode_defaults 与陈旧的 set_mode_default 响应都不得覆盖更新的
 // 草稿默认写。此前的护栏完全无测试：删掉 epoch bump 或两处比较，全套保持绿。

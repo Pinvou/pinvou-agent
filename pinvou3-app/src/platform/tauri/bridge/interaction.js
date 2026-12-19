@@ -793,8 +793,12 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
     try {
       const st = await invoke("set_ask_on_guardrail", { sessionId: sid, enabled: !!enabled });
       // Stale success: a newer switch/ask settlement already owns the session;
-      // drop the response and its notify.
-      if (!shared.settleModeSwitchSuccess(sid, switchAttempt)) return;
+      // drop the response and its notify. Guard-preserving settlement (the
+      // settleModeSwitchSuccess contract minus the guard release): this
+      // toggle hot-syncs the engine's safety posture only — it never
+      // re-publishes the session mode, so a failed mode switch's unresolved
+      // edit-resend guard must stay armed until a fresh mode publish settles.
+      if (!shared.settleModeSwitchSuccessPreservingGuard(sid, switchAttempt)) return;
       shared.rememberConfirmedAskOnGuardrail(sid, st && st.ask_on_guardrail);
       applyAuthoritativeModeState(sid, st);
       notify();

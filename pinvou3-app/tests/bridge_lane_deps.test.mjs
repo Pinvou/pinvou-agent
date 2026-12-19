@@ -255,11 +255,16 @@ const EXPECTED_SURFACE = {
   // `flushQueued` — both already destructured deps the consuming clusters
   // (web, tauriChat) pass for the arms' previous bare calls; no cluster
   // literal gains a dep — count only (+2 → 340 after the main rebase).
-  sharedFnCount: 344,
+  sharedFnCount: 345,
   // PR #1040 review fixes (+4): settleModeSwitchFailure, isModeSwitchAttemptStale,
   // rememberConfirmedAskOnGuardrail, lastConfirmedAskOnGuardrail are pure base-local
   // helpers over the module-scope mode fence/confirmed-ask maps — no cluster literal
   // gains a dep; tauriMain + tauriInteraction export the new names.
+  // Round-2 review (+1 → 345): settleModeSwitchSuccessPreservingGuard is the
+  // guard-preserving settle-success twin for the ask-on-guardrail toggle —
+  // same staleness settlement over the same module-scope fence maps, minus
+  // the guard release; no cluster literal gains a dep; tauriInteraction
+  // exports the new name.
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement
