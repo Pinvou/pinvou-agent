@@ -247,6 +247,12 @@ const expectedProtocolHashes = {
   // chat:transcript_committed guard clause in the same body (chat-events.js).
   // Event names, invoke shapes and authoritative payload handling remain
   // unchanged; publication timing is intentional.
+  // Recomputed for the r41 minor-1 pre-swap invalidation: the chat:compaction
+  // handler now computes the shrink/ownership classification AND drops the
+  // cached buffer BEFORE onSessionEvent (inside runSyncOnSession's swap the
+  // invalidation's active leg would clear a background working set's array
+  // references — notices pushed into detached arrays). Same event set, no new
+  // invoke/listen entries — only the captured handler body changed.
   // Recomputed for the repo-wide stale-comment cleanup: wording-only comment
   // edits inside the captured chat-events.js listener spans (stale tool_start
   // line number, three deleted English captions) — chat.js spans and the
@@ -277,6 +283,14 @@ const expectedProtocolHashes = {
   // baseline; implemented in bridge-messages next to the other counter
   // primitives). Same event surface — no new invoke or listen entries; the
   // edit lives inside the existing listen(...) body.
+  // Recomputed for the round-52 main integration (main #889 dedup sweep +
+  // release 1.0.3 rebased on the r52 fix wave): the compaction listener
+  // registration shell is restored per lane (pre-capture + hooks delegation
+  // to the shared handler — PR r40-M1/r41-minor-1/r46-MAJOR-3 pre-capture
+  // ported onto the #889 shared-module refactor); invoke payloads and event
+  // names are unchanged. Recomputed again when the registration shell's
+  // comment wording moved to English per CONTRIBUTING (listener bodies and
+  // comment wording are part of the digest).
   // Recomputed for the debtsweep L4 dedup rebased on the streaming htmlSource
   // addition: the payload bodies moved verbatim into bridge-shared-helpers.js
   // while the delta listener gained the htmlSource provenance cell; both
@@ -291,7 +305,9 @@ const expectedProtocolHashes = {
   // now checks the shared shell predicate instead of a literal name list, and
   // the shell wait observer trims item names (event names and payload shapes
   // stay unchanged).
-  chat: 'a2b5c69c09bb93dc7d4054d1aa8d826003ee2baff10c7e9cfe76234bdda073e3',
+  // Recomputed for the #946 stack merge onto the updated
+  // fix/frontend-turn-projection-parity head (now carrying main).
+  chat: 'b5d539187313b999c5d00c2de0397fcec9d011138ae3621dabd0bee0b89ddee0',
 
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
@@ -503,7 +519,9 @@ const expectedProtocolHashes = {
   // web twin): the web success arm no longer books the response payload —
   // all arms route through the shared settle-retry reconcile helper
   // (get_mode_defaults) exactly like the tauri lane.
-  webWireSurface: '8605b32773b521d741eebe92a15c0f3d01c5f70e1afc7a6a4c844f3e6b7b9ad0',
+  // Recomputed for the #946 stack merge onto the updated
+  // fix/frontend-turn-projection-parity head (now carrying main).
+  webWireSurface: 'e57676beee32882f9d12f906d74d2c552cf2416ed1db5b66220af12e14629238',
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {
@@ -628,6 +646,20 @@ for (const [domain, methods] of Object.entries(desktopBridgeApi)) {
   assert.deepEqual(Object.keys(api[domain]).sort(), methods.sort(), `${domain} API surface changed`); // eslint-disable-line unicorn/require-array-sort-compare -- lexicographic string order is the assertion's expectation
 }
 assert.equal(api.sendMessage, undefined, 'flat compatibility facade must not return');
+// r42 minor 10: the r8 incident class - a Proxy-stub surface cannot notice a
+// dropped factory-return entry. This suite executes the REAL bridge factory,
+// so asserting the callable pins the chat-side notice landing pad the same
+// way the sessions twins are pinned by session_nav_race.
+assert.equal(typeof api.chat.addSystemItem, 'function',
+  'chat factory must export callable addSystemItem (r8 incident class / r42 minor 10)');
+// r47 minor 3 (checkpoints review): the curated-map VALUES for the two
+// sessions functions are pinned callable the same way - the presence-only
+// key assert above cannot see the r8 shape where the factory exports the
+// function but the curated map points at `undefined`.
+assert.equal(typeof api.sessions.switchToSessionInternal, 'function',
+  'sessions factory must export callable switchToSessionInternal (r47 minor 3)');
+assert.equal(typeof api.sessions.invalidateSessionBuffer, 'function',
+  'sessions factory must export callable invalidateSessionBuffer (r47 minor 3)');
 assert.equal(api.getState, undefined, 'flat state facade must not return');
 
 function sourceFiles(directory) {
