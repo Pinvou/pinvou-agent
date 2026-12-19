@@ -1816,21 +1816,22 @@ const CLOUD_MODEL_PROVIDERS = MODEL_CATALOG.cloud;
 // Rust `str::trim()` follows Unicode White_Space but does NOT strip U+FEFF
 // (JavaScript `String.trim()` does), so route matching trims exactly the Rust
 // set to keep parity on BOM-prefixed input.
-const RUST_WHITESPACE_TRIM_RE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+// eslint-disable-next-line sonarjs/super-linear-regex -- mirrors Rust str::trim's Unicode White_Space set exactly; inputs are bounded config strings (base URLs), not untrusted bulk text
+const RUST_WHITESPACE_TRIM_RE = /^[\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+|[\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+$/g;
 function trimRustWhitespace(value) {
-  return String(value || '').replace(RUST_WHITESPACE_TRIM_RE, '');
+  return String(value || '').replaceAll(RUST_WHITESPACE_TRIM_RE, '');
 }
 // ASCII-only folding, matching Rust `eq_ignore_ascii_case`/`to_ascii_lowercase`:
 // full Unicode `toLowerCase()` folds lookalikes such as the Kelvin sign (U+212A).
 function foldAsciiLower(value) {
-  return String(value || '').replace(/[A-Z]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 32));
+  return String(value || '').replaceAll(/[A-Z]/g, ch => String.fromCodePoint(ch.codePointAt(0) + 32));
 }
 // Linear trailing-slash strip (avoids `/\/+$/` backtracking and matches Rust
 // `trim_end_matches('/')`).
 function stripTrailingSlashes(value) {
   const text = String(value || '');
   let end = text.length;
-  while (end > 0 && text.charCodeAt(end - 1) === 0x2f) end -= 1;
+  while (end > 0 && text.codePointAt(end - 1) === 0x2f) end -= 1;
   return text.slice(0, end);
 }
 function normalizeEndpointUrl(value) {
