@@ -703,7 +703,12 @@ fn git_raw_status_changes(
     arguments: &[&str],
 ) -> Result<Vec<CheckpointChange>> {
     let spill = git_diff_spilled(repo, work_tree, arguments, "git diff --raw 清单生成失败")?;
-    let file = fs::File::open(spill.path()).context("open checkpoint raw-status spill")?;
+    // 加固打开（O_NOFOLLOW/O_NONBLOCK + regular-file 门）：raw-status spill
+    // 是回退确认的权威清单，账本对 agent 可见，预埋的链接/FIFO 必须拒绝而
+    // 不是被跟随。spill 大小本就不设上限（溢出到磁盘正是为了不让巨型清单
+    // 进 RSS），所以走无 cap 的 open 变体，流式解析保持不变。
+    let file = crate::platform::filesystem::open_private_data_file(spill.path())
+        .context("open checkpoint raw-status spill")?;
     read_raw_status_changes(std::io::BufReader::new(file))
 }
 
@@ -766,7 +771,9 @@ fn git_diff_capped(
     let output_path = spill.path();
     let file_len = fs::metadata(output_path)?.len();
     let truncated = file_len > cap as u64;
-    let mut file = fs::File::open(output_path)?;
+    // 与 raw-status spill 同款的无 cap 加固打开：patch spill（未过滤内容）
+    // 本就可以任意大，只加 open 门不加读上限，take(cap) 的流式截断保持不变。
+    let mut file = crate::platform::filesystem::open_private_data_file(output_path)?;
     let mut buf = Vec::new();
     if truncated {
         (&mut file).take(cap as u64 + 1).read_to_end(&mut buf)?;
@@ -951,15 +958,67 @@ fn ensure_repo(ledger_root: &Path, execution_root: &Path) -> Result<PathBuf> {
     Ok(repo)
 }
 
+/// Checkpoint index read cap. The index is a small JSON manifest (entries are
+/// LRU-capped), so 32 MiB — the same scale as the rewind sidecar's read cap —
+/// is generous against every legitimate writer while bounding the read+parse
+/// allocation a planted multi-GB `index.json` would otherwise force: this
+/// read runs under the per-ledger index lock (and, on the rewind paths, the
+/// admission flock), where an allocation spike stalls every queued peer
+/// writer, not just this call.
+const CHECKPOINT_INDEX_READ_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The hardened open's refusals that must reach the quarantine path rather
+/// than a hard error: `InvalidData` covers the regular-file gate (planted
+/// FIFO/device/directory) and both over-cap gates, and the `O_NOFOLLOW`
+/// symlink refusal is matched platform-side by
+/// [`crate::platform::filesystem::is_nofollow_refusal`]（errno 属平台细节，
+/// 判定与 target cfg 都留在 platform adapter 层）.
+fn is_index_hardening_refusal(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::InvalidData
+        || crate::platform::filesystem::is_nofollow_refusal(error)
+}
+
 fn load_index(ledger_root: &Path) -> Result<CheckpointIndex> {
     let path = index_path(ledger_root);
-    let bytes = match fs::read(&path) {
+    // 与 sidecar 同款的加固私有数据读取：O_NOFOLLOW（绝不跟随符号链接指向的
+    // 目标）、O_NONBLOCK（预埋的 FIFO 不能阻塞 open）、open 后 regular-file
+    // 门，以及读前字节上限（open 时 stat 快速失败，read_capped 关闭追加
+    // 窗口）。此前这里是裸 fs::read——index 与 transcript 同住 agent 可见的
+    // 临时账本目录（本模块注释即言「agent 的工具可能写坏它」），一个数 GB
+    // 的 index.json 会被整读+整解析。
+    let bytes = match crate::platform::filesystem::read_private_data_file_bytes_within(
+        &path,
+        CHECKPOINT_INDEX_READ_MAX_BYTES,
+    ) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(CheckpointIndex {
-                version: 1,
-                entries: Vec::new(),
-            });
+            return Ok(empty_index());
+        }
+        Err(error) if is_index_hardening_refusal(&error) => {
+            // InvalidData 有两种来源：超 cap 的常规文件（open 时 stat 与
+            // read_capped 双门槛都报），以及加固门对非常规路径（FIFO/设备/
+            // 目录）的拒绝；ELOOP（O_NOFOLLOW 对符号链接的拒绝，判定见
+            // is_index_hardening_refusal）同理。两者都走隔离+空重建而不是
+            // 硬错误——agent 可见账本内的预埋链接/FIFO 与超 cap 破坏同理，
+            // 不得让本会话的 checkpoint 功能永久失效。悬空链接在 open 时即
+            // 报 ENOENT，落入上面的 missing 分支。
+            match fs::symlink_metadata(&path) {
+                // 竞态：被拒 open 与本次 stat 之间条目消失——与 missing 同款。
+                Err(stat_error) if stat_error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(empty_index());
+                }
+                Ok(metadata) if metadata.file_type().is_file() => quarantine_refused_index(
+                    &path,
+                    &format!(
+                        "checkpoint index over the {CHECKPOINT_INDEX_READ_MAX_BYTES}-byte read cap"
+                    ),
+                ),
+                _ => quarantine_refused_index(
+                    &path,
+                    "non-regular checkpoint index entry (symlink or FIFO) refused by the hardened open",
+                ),
+            }
+            return Ok(empty_index());
         }
         Err(error) => {
             return Err(error)
@@ -982,19 +1041,33 @@ fn load_index(ledger_root: &Path) -> Result<CheckpointIndex> {
             // sidecar persist logs. The ledger root in context already
             // identifies the write, and the evidence stays in the quarantined
             // file for inspection.
-            match crate::platform::filesystem::quarantine_corrupt_file(&path) {
-                Ok(_) => eprintln!(
-                    "[checkpoints] corrupt checkpoint index quarantined; rebuilt from an empty index"
-                ),
-                Err(_) => eprintln!(
-                    "[checkpoints] failed to quarantine the corrupt index (scene not preserved); rebuilt from an empty index"
-                ),
-            }
-            Ok(CheckpointIndex {
-                version: 1,
-                entries: Vec::new(),
-            })
+            quarantine_refused_index(&path, "corrupt checkpoint index");
+            Ok(empty_index())
         }
+    }
+}
+
+/// The quarantine+log tail shared by every refused-index path (parse
+/// corruption, over-cap, non-regular entry). `refusal` is the subject of the
+/// quarantined line — a distinct reason for the operator, none of which
+/// carries the path or the refused bytes (same cleartext-logging surface as
+/// the sidecar persist logs); the evidence stays in the quarantined file for
+/// inspection. The rename removes a planted symlink/FIFO entry itself
+/// (rename(2) never follows links).
+fn quarantine_refused_index(path: &Path, refusal: &str) {
+    match crate::platform::filesystem::quarantine_corrupt_file(path) {
+        Ok(_) => eprintln!("[checkpoints] {refusal} quarantined; rebuilt from an empty index"),
+        Err(_) => eprintln!(
+            "[checkpoints] failed to quarantine the corrupt index (scene not preserved); rebuilt from an empty index"
+        ),
+    }
+}
+
+/// The missing/quarantined rebuild state: a version-1 empty manifest.
+fn empty_index() -> CheckpointIndex {
+    CheckpointIndex {
+        version: 1,
+        entries: Vec::new(),
     }
 }
 
@@ -2964,6 +3037,118 @@ mod tests {
                     .starts_with("index.json.corrupt-")
             });
         assert!(quarantined);
+        assert!(!index_path(ledger.path()).exists());
+        // 快照能力恢复。
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        assert_eq!(list_checkpoints(ledger.path()).unwrap().len(), 1);
+    }
+
+    /// 评审 fixwave M1 回归（超 cap）：合法 JSON + 尾部空格填充、恰好越过
+    /// 32 MiB 读上限的 index 走隔离+空重建，而不是整读+成功解析。填充空格在
+    /// JSON 尾部合法，因此退回裸 fs::read 的突变体会把整文件读入并成功解析
+    /// 且不隔离——隔离断言即活突变钉。测试内只分配 cap+1 字节（不分配
+    /// cap×2）。
+    #[test]
+    fn oversized_index_is_quarantined_and_rebuilt_empty() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("oversize-ledger");
+        let exec = TestDir::new("oversize-exec");
+        exec.write("a.txt", "a\n");
+        fs::create_dir_all(checkpoints_dir(ledger.path())).unwrap();
+        let cap = CHECKPOINT_INDEX_READ_MAX_BYTES as usize;
+        let mut blob = Vec::with_capacity(cap + 1);
+        blob.extend_from_slice(br#"{"version":1,"entries":[]}"#);
+        blob.resize(cap + 1, b' ');
+        fs::write(index_path(ledger.path()), &blob).unwrap();
+
+        let index = load_index(ledger.path()).expect("over-cap index quarantined");
+        assert!(index.entries.is_empty());
+        let quarantined = fs::read_dir(checkpoints_dir(ledger.path()))
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("index.json.corrupt-")
+            });
+        assert!(
+            quarantined,
+            "the over-cap index must be quarantined, not parsed"
+        );
+        assert!(!index_path(ledger.path()).exists());
+        // 快照能力恢复。
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        assert_eq!(list_checkpoints(ledger.path()).unwrap().len(), 1);
+    }
+
+    /// 评审 fixwave M1 回归（符号链接）：index 位置的预埋链接被 O_NOFOLLOW
+    /// 拒绝后同样走隔离路径（rename 只动链接本身，绝不跟随），不是硬错误——
+    /// agent 可见账本内的预埋不得让本会话的 checkpoint 功能永久失效。链接
+    /// 指向合法 index，因此退回裸 fs::read 的突变体会跟随链接成功读出目标
+    /// 内容且不隔离——隔离断言即活突变钉。
+    // 符号链接经系统 `ln -s` 子进程创建、平台判定走运行时 OS 常量：
+    // 架构守卫要求 target cfg 留在 adapter 层，测试体里不出现 unix-only
+    // 导入或 cfg 属性。Windows 没有 O_NOFOLLOW 等价物（见 platform 家族
+    // 文档的遗留面），运行时跳过。
+    #[test]
+    fn symlinked_index_is_quarantined_not_a_hard_error() {
+        if std::env::consts::OS == "windows" {
+            return;
+        }
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("symlink-ledger");
+        let exec = TestDir::new("symlink-exec");
+        exec.write("a.txt", "a\n");
+        fs::create_dir_all(checkpoints_dir(ledger.path())).unwrap();
+        let target = checkpoints_dir(ledger.path()).join("planted-target.json");
+        fs::write(&target, br#"{"version":1,"entries":[]}"#).unwrap();
+        let output = std::process::Command::new("ln")
+            .arg("-s")
+            .arg(&target)
+            .arg(index_path(ledger.path()))
+            .output()
+            .expect("the ln fixture binary must exist on unix-like hosts");
+        assert!(
+            output.status.success(),
+            "the symlink fixture must be created: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let index = load_index(ledger.path())
+            .expect("a planted symlink must quarantine+rebuild, not hard-error");
+        assert!(index.entries.is_empty());
+        let quarantined = fs::read_dir(checkpoints_dir(ledger.path()))
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("index.json.corrupt-")
+            });
+        assert!(
+            quarantined,
+            "the planted symlink itself must be renamed aside"
+        );
         assert!(!index_path(ledger.path()).exists());
         // 快照能力恢复。
         create_checkpoint(

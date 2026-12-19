@@ -530,12 +530,17 @@ pub(crate) fn open_private_lock_file(path: &Path) -> io::Result<std::fs::File> {
 /// atomic rename-replace (`MoveFileEx` persist) is never blocked by this
 /// reader. The post-open gate is platform-general: it refuses anything that is not a
 /// regular file (a FIFO or device node would otherwise feed the reader
-/// forever — `/dev/zero` is an unbounded read) plus anything larger than the
-/// caller's size bound ([`MAX_PRIVATE_DATA_READ_BYTES`] for the state-file
-/// family). The open-time size check is the fail-fast half: it refuses at
-/// one `stat` before any read; `read_capped` below closes the
-/// append-after-gate window and bounds the allocation either way.
-/// Unlike the lock file this is read-intent: no create, no mode tightening.
+/// forever — `/dev/zero` is an unbounded read). Unlike the lock file this is
+/// read-intent: no create, no mode tightening.
+///
+/// No size bound at this level: callers that stream a handle of legitimately
+/// unbounded size take this variant directly (the checkpoint spill
+/// read-backs — a spilled diff exists precisely so a huge listing costs
+/// disk in the git child, never RSS in this process, so any open-time cap
+/// below the spiller's own budget would refuse legitimate output). The
+/// state-file family adds the open-time size check through
+/// [`open_private_data_file_within`]; its `read_capped` half still closes
+/// the append-after-gate window and bounds the allocation.
 ///
 /// Cohort note: a state file that is itself a symlink —
 /// a dotfile manager pointing it at a synced store — previously read
@@ -547,14 +552,7 @@ pub(crate) fn open_private_lock_file(path: &Path) -> io::Result<std::fs::File> {
 /// instead. Windows has no `O_NOFOLLOW` equivalent; the same documented
 /// residual applies (profile-directory ACL reliance, consistent with the
 /// rest of the application data tree).
-///
-/// The state-file callers use the default cap; with a caller-chosen size
-/// bound, the marketplace same-content comparison reads landed package
-/// payloads whose legitimate size is the import package budget, not the
-/// state-file cap — bounding the disk read below what the importer accepts
-/// would make an identical re-import of a large package report conflicting
-/// content.
-fn open_private_data_file_within(path: &Path, max_bytes: u64) -> io::Result<std::fs::File> {
+pub(crate) fn open_private_data_file(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -575,8 +573,23 @@ fn open_private_data_file_within(path: &Path, max_bytes: u64) -> io::Result<std:
         options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     }
     let file = options.open(path)?;
-    let metadata = refuse_non_regular_file(&file, path)?;
-    if metadata.len() > max_bytes {
+    refuse_non_regular_file(&file, path)?;
+    Ok(file)
+}
+
+/// [`open_private_data_file`] with a caller-chosen size bound: the open-time
+/// size check is the fail-fast half — one extra `fstat` on the already-gated
+/// handle, refused before any read; `read_capped` below closes the
+/// append-after-gate window and bounds the allocation either way.
+/// The state-file callers use the default cap ([`MAX_PRIVATE_DATA_READ_BYTES`]
+/// via [`read_private_data_file_bytes`]); with a caller-chosen size bound, the
+/// marketplace same-content comparison reads landed package payloads whose
+/// legitimate size is the import package budget, not the state-file cap —
+/// bounding the disk read below what the importer accepts would make an
+/// identical re-import of a large package report conflicting content.
+fn open_private_data_file_within(path: &Path, max_bytes: u64) -> io::Result<std::fs::File> {
+    let file = open_private_data_file(path)?;
+    if file.metadata()?.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -601,6 +614,24 @@ fn refuse_non_regular_file(file: &std::fs::File, path: &Path) -> io::Result<std:
         ));
     }
     Ok(metadata)
+}
+
+/// Whether an io error is the `O_NOFOLLOW` symlink refusal of the hardened
+/// opens above: on Unix the open fails with `ELOOP`. std's io_error_more
+/// `FilesystemLoop` mapping for that errno is unstable on this toolchain, so
+/// the raw errno is matched; on Windows the opens carry no `O_NOFOLLOW`
+/// equivalent and never produce this refusal (the family doc's profile-ACL
+/// residual). `pub(crate)` so feature callers can route the refusal without
+/// a target cfg outside the platform adapter (the errno is a platform
+/// detail; the architecture guard requires target cfgs to stay here).
+pub(crate) fn is_nofollow_refusal(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        if error.raw_os_error() == Some(platform_libc::ELOOP) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Upper bound for one private-state data read. The regular-file gate
