@@ -771,32 +771,27 @@ impl SessionStore {
             // 不回吐则幻影记录经 records.last() 永久卡死 undo（「回退后已
             // 产生新轮次」条件恒不满足）并污染下一次回退的陈旧快照作废。
             // best-effort 回吐；只弹标记精确匹配的自己那条。r45 MAJOR-2：
-            // 回吐块补齐跨进程 flock（与推入同款锁纪律）——进程内锁盖不住
+            // 回吐块需要跨进程 flock（与推入同款锁纪律）——进程内锁盖不住
             // CLI×GUI 的推入竞争，缺 flock 的 load→pop→persist 会对对端的
-            // 并发推入做 last-writer-wins。flock 失败按「放弃回吐」处理：
-            // 幻影记录留待下轮条件②拒绝，原始错误仍是主失败原因。
+            // 并发推入做 last-writer-wins。limits-audit review P2 起本变体由
+            // 调用方持有同一把准入 flock（贯穿预检→恢复→截断），跨进程纪律
+            // 已由 `admission` 保证：此处再取必然与同进程已持描述符冲突（自我
+            // 10s 超时），故不再自取。
             {
                 let _backup_guard = REWIND_BACKUP_LOCK.lock();
-                match lock_rewound_turns_file() {
-                    Ok(_cross_process) => {
-                        if let Ok(mut backups) = load_rewound_turns_map() {
-                            let pop = backups.get_mut(id).is_some_and(|records| {
-                                records
-                                    .last()
-                                    .is_some_and(|record| record.rewound_at == rewound_marker)
-                            });
-                            if pop
-                                && backups
-                                    .get_mut(id)
-                                    .is_some_and(|records| records.pop().is_some())
-                            {
-                                let _ = persist_rewound_turns_map(&backups);
-                            }
-                        }
+                if let Ok(mut backups) = load_rewound_turns_map() {
+                    let pop = backups.get_mut(id).is_some_and(|records| {
+                        records
+                            .last()
+                            .is_some_and(|record| record.rewound_at == rewound_marker)
+                    });
+                    if pop
+                        && backups
+                            .get_mut(id)
+                            .is_some_and(|records| records.pop().is_some())
+                    {
+                        let _ = persist_rewound_turns_map(&backups);
                     }
-                    Err(lock_error) => eprintln!(
-                        "[sessions] rewind backup rollback skipped (cross-process lock unavailable: {lock_error:#}); the phantom record will be refused by undo's condition re-check"
-                    ),
                 }
             }
             return Err(error);
