@@ -23,6 +23,28 @@
   // biome-ignore lint/suspicious/noRedundantUseStrict: verbatim classic-script artifact; strict mode is part of the payload
   "use strict";
 
+  // Mode-switch fence state — ONE owner at module scope (review P2,
+  // cross-surface coordinator): every base instance created by this script
+  // load (tauriSessions, tauriInteraction, web, …) shares these Maps, so a
+  // switch dispatched through one factory is fenced against switches and
+  // edit-resend guards dispatched through another. The per-instance begin/
+  // settle/failure functions close over this state.
+  const modeSyncUnresolvedSids = new Set();
+  // Round-24 review L05-4a: attempt ids are a process-global monotonic
+  // sequence, never a per-sid counter. A deleted session's fence maps are
+  // swept (purgeModeSyncStateForSession), so a per-sid counter restarts at 1
+  // for a recreated same-id session (archive import preserves ids) — an old
+  // instance's in-flight completion carrying the same small attempt id would
+  // then be accepted by the recreated fence (`> attempt` accepts equal). A
+  // global sequence makes every attempt id unique, so once the recreated
+  // epoch has settled, every cross-epoch completion is strictly stale (an
+  // old-epoch completion arriving BEFORE any new-epoch settlement still
+  // lands once — settled was purged — and the newer receipt overwrites it,
+  // so the final state converges); all `>` comparisons keep their meaning.
+  let modeSyncAttemptSeq = 0;
+  const modeSyncSettled = new Map();
+  const modeSyncUnresolvedArmedBy = new Map();
+
   // 12 个依赖在 web lane 以 get 单元格传入、tauri lane 以普通值传入；合并后的函数体统一按 .value 读取。
   // ensureCells 只在这 12 个名字上补齐单元格：已是单元格（对象且含 value 属性）原样透传，
   // 普通值包一层只读单元格 —— lane 侧 deps 字面量保持零改动。
@@ -59,7 +81,7 @@
     scheduled: ["scheduledRunContext", "scheduledTaskAutoOpenId", "scheduledTaskBusyAction", "scheduledTaskCreationSessionId", "scheduledTaskDetail", "scheduledTaskError", "scheduledTaskErrorKind", "scheduledTaskLoading", "scheduledTaskPendingGuide", "scheduledTaskRecentRuns", "scheduledTaskRuns", "scheduledTasks", "scheduledTaskSelectionGeneration", "selectedScheduledTaskId"],
     monitor: ["monitor", "monitorError"],
     settings: ["settings", "selectedPet"],
-    models: ["activeModelId", "currentSessionModelId", "effectiveModelConfig", "savedModels"],
+    models: ["activeModelId", "currentSessionModelId", "effectiveModelConfig", "savedModels", "modelsListLoadFailed", "lastConfirmedModels"],
     vllm: [],
     interaction: ["pinvouModal", "pinvouReviews", "pinvouSummoning", "superPermEnabled"],
     computerUse: ["computerUse"],
@@ -531,15 +553,15 @@
   }
 
   // web+tauriMain 共享
-  // options.deferBackgroundNotify: stream deltas schedule their own coalesced
-  // publication, so the per-event background notify is skipped for them.
+  // Background stream deltas can defer publication with deferBackgroundNotify.
+  // Child recovery receipts can update presentation with presentationOnly.
   function onSessionEvent(e, fn, options) {
     const sid = (e && e.payload && e.payload.session_id) || state.activeSessionId;
     if (sid) {
       const eventBuffer = getBuffer(sid);
       const eventName = String((e && e.event) || "");
       const isTurnEvent = /chat:(user_message|turn_started|delta|reasoning_start|reasoning_delta|reasoning_done|tool_start|tool_end|user_input_required|transient_error)$/.test(eventName);
-      if (eventBuffer && !eventBuffer.localTurnOwned && (eventBuffer.busy || isTurnEvent)) {
+      if (!options?.presentationOnly && eventBuffer && !eventBuffer.localTurnOwned && (eventBuffer.busy || isTurnEvent)) {
         markRemoteTurn(sid, eventBuffer, false, "event:" + eventName);
       }
     }
@@ -695,7 +717,10 @@
       remoteCommittedRevision: "",
       sessionRevision: "",
       planSnapshot: { plan: null, todos: null },
-      modeState: { mode: "yolo" },
+      // Fresh buffers start at the lane default ("auto") like the bridge's
+      // own state init — a stray event materializing this buffer before the
+      // awaited sync lands must not display full-auto (round-8 L7-6).
+      modeState: { mode: "auto" },
       thinking: { active: false, phase: "thinking", toolName: "", startedAt: 0 },
       tokens: { input: 0, max: state.tokens.max },
       activePersona: null, // 卡片池: 该 session 加持的专家面具(挂件用)
@@ -894,7 +919,7 @@
       // Refresh task badges/detail first, then replace the global run list from
       // the same retained backend state. The aggregate request has its own stale
       // response guard, so a concurrent archive/delete cannot resurrect a row.
-      Promise.resolve(refreshScheduledTaskData(20))
+      Promise.resolve(refreshScheduledTaskData(100))
         .catch(function () {})
         .then(function () { return loadScheduledTaskRecentRuns(); })
         .catch(function () {});
@@ -1397,7 +1422,7 @@
     const requests = [loadScheduledTasks()];
     if (selectedId) {
       requests.push(readScheduledTask(selectedId));
-      requests.push(loadScheduledTaskRuns(selectedId, limit || 20));
+      requests.push(loadScheduledTaskRuns(selectedId, limit || 100));
     }
     const promise = Promise.all(requests).finally(function () {
       if (scheduledTaskRefreshInFlight.value && scheduledTaskRefreshInFlight.value.promise === promise) {
@@ -1648,6 +1673,30 @@
     return messageHasToolBlock("tool_use", toolCallId);
   }
 
+  // web+tauriChat 共享（round-34 review M2，与两条 lane 的 queuePrepared /
+  // flushQueuedContainingThrow 同族）：sendMessageToSession 的两个 queued 臂
+  // 在 notify/drain 之前已经受理（accepted）——订阅者异常不得把已受理的发送
+  // 变成失败回执（调用方的 catch 会把刚入队的文本塞回输入框，重发即重复
+  // 一轮；队首副本仍会在下一个触发点派发）。
+  function notifyContained() {
+    try {
+      notify();
+    } catch {
+      /* queued chip renders on the next notify */
+    }
+  }
+
+  // Round-33 review M1 family: the drain's entry arm parks the head before
+  // rethrowing a subscriber exception; that rethrow must not escape an
+  // accepted enqueue. The parked head waits for the next flush trigger.
+  function flushQueuedContainingThrow(targetSid) {
+    try {
+      flushQueued(targetSid);
+    } catch {
+      /* head parked by the entry arm; next trigger re-drives */
+    }
+  }
+
   // web+tauriChat 共享（DI：itemIdSeq 由两条 lane 以 get/set 单元格传入）
   async function sendMessageToSession(sessionId, text, meta) {
     const sid = String(sessionId || "").trim();
@@ -1666,8 +1715,8 @@
           ++itemIdSeq.value, content, content, content, [], meta || null, false
         ));
       });
-      notify();
-      if (!isBusyFor(sid)) flushQueued(sid);
+      notifyContained();
+      if (!isBusyFor(sid)) flushQueuedContainingThrow(sid);
       return { accepted: true, queued: true };
     }
     if (targetBuffer && targetBuffer.remoteTurnActive && !(await reconcileRemoteTurn(sid))) {
@@ -1683,8 +1732,8 @@
           ++itemIdSeq.value, content, content, content, [], meta || null, false
         ));
       });
-      notify();
-      if (!isBusyFor(sid)) flushQueued(sid);
+      notifyContained();
+      if (!isBusyFor(sid)) flushQueuedContainingThrow(sid);
       return { accepted: true, queued: true };
     }
     const completion = doSendFor(sid, content, content, [], meta || null, false, true)
@@ -2169,6 +2218,13 @@
     if (state.activeSessionId !== id) return;
     state.activeSessionId = null;
     loadWorkingSetFrom(freshBuffer());
+    // freshBuffer's modeState is the generic default (auto); the draft
+    // display must be overridden with this lane's global default — otherwise
+    // delete/archive of the open session lands on a chip reading Yolo while
+    // the backend resolves the unbound draft to the lane default (Auto),
+    // exactly the display-vs-behavior divergence the tri-mode draft work
+    // eliminated elsewhere.
+    state.modeState = currentDraftModeState();
   }
 
   // web+tauriSessions 共享
@@ -2186,6 +2242,7 @@
   }
   function applyDeletedSession(id) {
     if (typeof id !== "string" || !id) return false;
+    purgeModeSyncStateForSession(id);
     invalidateScheduledRecentRunsForSession(id);
     purgeSessionBuffer(id);
     state.sessions = state.sessions.filter(function (session) { return session.id !== id; });
@@ -2537,7 +2594,8 @@
 
   // web+tauriTerminal 共享
   function isShellExecutionTool(name) {
-    return SHELL_TOOL_NAMES.value.includes(name);
+    const normalized = typeof name === "string" ? name.trim() : name;
+    return SHELL_TOOL_NAMES.value.includes(normalized);
   }
 
   // web+tauriTerminal 共享
@@ -3872,18 +3930,118 @@
   }
 
   // web+tauriSettings 共享
+  // modelsListLoadFailed: set when the catch arm swallows a list_models
+  // failure and clears the list, cleared on the next successful read.
+  // Consumers (the SettingsView saved-identity guards) use it to tell the
+  // empty list handed over by a failed read from a genuinely empty list —
+  // the empty list is not an authoritative result and confirmed identities
+  // must not be retracted (review P2: Edge reproduced one identity under
+  // two record ids).
+  // lastConfirmedModels: the identities of the LAST SUCCESSFUL read, owned
+  // by this shared loader rather than by any component. A failed read
+  // empties savedModels (display semantics unchanged) but leaves this
+  // snapshot intact, so the saved-identity guards can still seed their
+  // mirror when the failure lands BEFORE the consumer first mounts — the
+  // component-owned freeze alone starts from an empty mirror there and
+  // would re-open a confirmed identity for a duplicate save (review P2,
+  // pre-mount boundary, two independent reviewer reproductions). The next
+  // successful read — including a real deletion's refresh — replaces it,
+  // which is what keeps a genuinely deleted model re-addable.
+  // publishedModelsSeq: 最近一次**受理**写入所用的读取序号(r11 复审 P2)。
+  // 被作废的读取不发布任何东西,链尾 state 仍可能反映 upsert 之前的旧世界
+  // ——调用方(保存链裁定)拿「发布代际 vs 自己的请求序号」区分两种情形:
+  // published > requested ⇒ 链尾列表已是 upsert 之后的受理观察(缺席=已删,
+  // 可作裁定证据);published ≤ requested ⇒ 仍是旧世界(superseded,入簿
+  // present-only 保护)。0=尚无受理发布。
+  let publishedModelsSeq = 0;
+  // Round-36 review (J+zhuowp P2, round two): the last SUCCESSFUL read's
+  // seq+list, tracked independently of the display state — the fallback and
+  // catch paths clear state.savedModels yet still advance
+  // publishedModelsSeq, so the published evidence alone cannot distinguish
+  // a confirmed deletion from a swallowed display failure. The save facades
+  // reconcile their reservations against THIS evidence.
+  const lastSuccessfulModelsRead = { seq: 0, models: [] };
   async function loadModels() {
     const seq = ++modelsLoadSeq.value;
     try {
       const v = await invoke("list_models");
-      if (seq !== modelsLoadSeq.value) return;
+      if (seq !== modelsLoadSeq.value) {
+        return { accepted: false, requestedSeq: seq, publishedSeq: publishedModelsSeq, publishedModels: state.savedModels, publishedFailed: state.modelsListLoadFailed === true };
+      }
+      // 读取降级(r13 复审 P2):后端 list_models 在 settings.json 存在但读
+      // 不出(非 NotFound)或内容不可解析时,以成功响应回退安全默认值并打
+      // fallback 标记——该(空)列表不是权威观察,按失败等价处理(r3 lane G
+      // /r7 冻结):清显示列表、保留 lastConfirmedModels、置失败标记冻结
+      // 守卫;**不发布代际**(publishedModelsSeq 不动——降级列表里的缺席
+      // 不是删除证据,链尾裁定走 failed 臂入簿无证据)。
+      if (v && v.fallback === true) {
+        state.savedModels = []; state.activeModelId = null;
+        state.modelsListLoadFailed = true;
+        notify();
+        // Round-36 review (J P2, round seven): the failed read's own START
+        // seq still fences the write that launched this chain — the save
+        // pipeline books it so evidence newer than it can prove deletion.
+        return { accepted: true, failed: true, requestedSeq: seq };
+      }
       state.savedModels = (v && v.models) || [];
+      state.lastConfirmedModels = [...((v && v.models) || [])];
       state.activeModelId = (v && v.active_model_id) || null;
+      state.modelsListLoadFailed = false;
+      publishedModelsSeq = seq;
+      lastSuccessfulModelsRead.seq = seq;
+      lastSuccessfulModelsRead.models = state.savedModels;
+      notify();
+      // 受理状态随返回值外显(r10 复审 P2):被并发更新请求作废的读取
+      // (accepted:false)没有发布任何东西——链尾 state 仍反映 upsert 之前
+      // 的世界,调用方不得把它当"落库后的确认观察"用(saveModel 的裁定
+      // 与缺席退休地板都以此为前提)。
+      // Round-36 review (J P2, round seven): the accepted read's own START
+      // seq is the save pipeline's post-upsert evidence fence — saveModel
+      // carries it into every ordinary verdict so the UI books a boundary
+      // known to precede all post-write reads (the settlement-time global
+      // counter could already name a newer in-flight read).
+      return { accepted: true, models: state.savedModels, requestedSeq: seq };
     } catch {
-      if (seq !== modelsLoadSeq.value) return;
+      if (seq !== modelsLoadSeq.value) {
+        return { accepted: false, requestedSeq: seq, publishedSeq: publishedModelsSeq, publishedModels: state.savedModels, publishedFailed: state.modelsListLoadFailed === true };
+      }
       state.savedModels = []; state.activeModelId = null;
+      state.modelsListLoadFailed = true;
+      publishedModelsSeq = seq;
+      notify();
+      return { accepted: true, failed: true, requestedSeq: seq };
     }
-    notify();
+  }
+
+  // web+tauriSettings 共享
+  // 链尾活体受理证据(r12 复审 P2):作废返回携带的 published* 是读取
+  // **返回时点**的快照,保存链在 get_settings/get_effective_model_config
+  // 之后再分类——尾部 await 期间受理的发布(刷新链自己的后续读取、用户的
+  // 删除等)对快照不可见,「N 作废先返回,N+1 与删除都落在尾部之后」的原
+  // 日程照旧搁浅。分类须在**链完成时点**读取当前受理状态:本函数只回读
+  // 共享闭包现值,不发起读取、不动请求序号、不打扰在飞请求。seq 单调
+  // (publishedModelsSeq 只增),活体值不劣于快照值,快照臂无需并存。
+  function readPublishedModelsEvidence() {
+    return { seq: publishedModelsSeq, models: state.savedModels, failed: state.modelsListLoadFailed === true };
+  }
+
+  // web+tauriSettings 共享
+  // 最后一次成功读取的证据(round-36 review J+zhuowp P2):fallback/catch
+  // 路径清显示列表但不发布代际,却仍推进 publishedModelsSeq 并清空
+  // state.savedModels——对账预订生命周期必须用这份**独立于显示失败**的
+  // 成功证据,而不是被失败污染的显示状态。
+  function readLastSuccessfulModelsEvidence() {
+    return { seq: lastSuccessfulModelsRead.seq, models: lastSuccessfulModelsRead.models };
+  }
+
+  // web+tauriSettings 共享
+  // 读取**开始**边界(round-36 review zhuowp P2-3):loadModels 在入口就
+  // 取号(modelsLoadSeq 自增),成功证据里的 seq 恰是该读取自己的开始序号
+  // ——受理读取的发布序号=开始序号。写入方在 ack 时点用本回执记录边界:
+  // 一次**在 ack 前就开始**的读取哪怕在 ack 之后才成功发布,其列表也
+  // 不含该写入,不得当作缺席(删除)证据。
+  function readModelsReadGeneration() {
+    return modelsLoadSeq.value;
   }
 
   // web+tauriSettings 共享
@@ -4328,7 +4486,11 @@
       await loadMemoryOverview();
       notify();
     } catch (e) {
-      if (sid === state.activeSessionId) addSystemItem(bt(errorKey) + e);
+      const refusalKey = window.PinvouMemoryRefusal.memoryLabelRefusalKey(e);
+      const detail = window.PinvouMemoryRefusal.unwrapErrorMessage(e);
+      if (sid === state.activeSessionId) {
+        addSystemItem(refusalKey ? bt(refusalKey) : bt(errorKey) + detail);
+      }
     }
   }
 
@@ -4355,16 +4517,177 @@
   }
 
   // web+tauriInteraction 共享
+  // Sessions whose LAST mode switch failed its engine hot-sync (review P2,
+  // receipt-equals-effective): the switch command rejects on the publish
+  // failure AFTER the in-memory mode has landed — the chip would stay on
+  // the pre-click mode while the next turn runs under the new one. The
+  // convergence helper re-reads the authoritative state so the receipt
+  // tracks the effective mode, and the mark makes an edit resend refuse
+  // until a successful switch re-publishes (the re-read sees the store, not
+  // the engine's live posture — only a fresh publish can clear the mark).
+  // The fence state itself lives at module scope (see below): one owner
+  // shared by every base instance in this script load, so a switch
+  // dispatched through one factory is fenced against switches dispatched
+  // through another.
+  // Dispatch-sequence fence state (review P2, delayed-response ordering):
+  // the attempt identity is allocated when the command is DISPATCHED, not
+  // when its response arrives. Each per-sid sequence number strictly
+  // increases per dispatched switch, and `modeSyncSettled` records the
+  // sequence of the last result that actually settled. A settlement
+  // (success or failure) whose dispatch sequence predates an
+  // already-settled result is stale — dropped wholesale, so a late
+  // rejection can neither re-arm a newer switch's repaired session nor
+  // clear a newer failure's marker, and a late success can neither retract
+  // a newer failure's recovery. Module scope on purpose: the desktop lane
+  // materializes a session's lane default through its own factory instance
+  // while chip switches and edit-resend run through the interaction
+  // instance — closure-per-instance Maps would make the fence blind across
+  // those surfaces, so one owner is shared by every instance of this
+  // script load (the state itself lives at the top of this script; the
+  // begin/settle/failure functions below close over it).
+  function beginModeSwitchAttempt() {
+    // The returned seq id IS the attempt identity (L05-4a): the fence
+    // comparisons run against modeSyncSettled, and the per-sid attempt map
+    // this write used to feed was never read anywhere — removed (sonarjs
+    // no-unused-collection), not disabled.
+    const next = ++modeSyncAttemptSeq;
+    return next;
+  }
+  // Settlement acceptance (review P2, delayed-success ordering): returns
+  // whether THIS attempt is still the newest unsettled result. Callers must
+  // consult it BEFORE any projection, notice, card completion or follow-up
+  // send — a stale success's effects (old state write-back, obsolete
+  // durability notice, card commit, queued follow-up turn) must not land
+  // after a newer switch already settled. The fence and the projection run
+  // in the same synchronous continuation, so acceptance and effects are
+  // atomic with respect to other switch tasks.
+  function settleModeSwitchSuccess(sid, attempt) {
+    if ((modeSyncSettled.get(sid) || 0) > attempt) return false;
+    modeSyncSettled.set(sid, attempt);
+    modeSyncUnresolvedSids.delete(sid);
+    modeSyncUnresolvedArmedBy.delete(sid);
+    return true;
+  }
+  async function handleModeSwitchFailure(sid, error, failCopy, attempt, preMode, requestedMode) {
+    // A stale rejection (a newer-dispatched result already settled) is
+    // dropped wholesale: the newer settlement's own receipt governs the
+    // display, and re-arming here would re-block a repaired session.
+    if ((modeSyncSettled.get(sid) || 0) > attempt) return;
+    modeSyncSettled.set(sid, attempt);
+    // Arm BEFORE awaiting anything (review P2): the failed engine hot-sync
+    // is known at catch time, so the edit-resend guard must hold at once —
+    // while the readback is still pending — and stay armed if the readback
+    // itself fails (a failed lookup never proves the sync repaired).
+    modeSyncUnresolvedSids.add(sid);
+    // First writer wins: a second failure while an older marker is still
+    // held must NOT re-stamp the arming attempt — the rejection arm's
+    // own-marker release would then wrongly discharge the older guard.
+    if (!modeSyncUnresolvedArmedBy.has(sid)) modeSyncUnresolvedArmedBy.set(sid, attempt);
+    try {
+      const currentMode = await invoke("get_mode_state", { sessionId: sid });
+      // Fence: a newer-dispatched settlement supersedes this recovery —
+      // the newer settlement's own receipt governs, and re-applying a
+      // stale read here would misreport the session's effective state.
+      if ((modeSyncSettled.get(sid) || 0) > attempt) return;
+      // Pre-write rejection vs same-mode post-write publication failure
+      // (review P2, same-mode contrast): the mode commands' store write is
+      // unconditional and precedes the fallible publish, so an unchanged
+      // readback alone proves nothing — a same-mode request can land its
+      // write and still fail the publish with the label unchanged, and the
+      // guard must NOT release in that shape. The release therefore
+      // additionally requires the caller's requested target to DIFFER from
+      // the pre-dispatch mode: only then does an unchanged readback prove
+      // the store was never touched (a landed write would read back the
+      // requested mode), so the command rejected BEFORE landing — the
+      // receipt is the plain failure (no "effective" claim) and only the
+      // attempt that armed the marker may release it, so an older failure's
+      // genuine guard survives. Same-mode requests and faces without a
+      // pinned target keep the guard armed (conservative: a later
+      // successful switch clears it) with the plain failure copy. A CHANGED
+      // readback is the hot-sync failure shape: the mode landed, the
+      // receipt tracks the effective state, and the guard stays.
+      const effectiveMode = currentMode && (currentMode.mode || "auto");
+      const rejectionProven = preMode != null && requestedMode != null &&
+        requestedMode !== preMode && effectiveMode === preMode;
+      if (rejectionProven) {
+        if (modeSyncUnresolvedArmedBy.get(sid) === attempt) {
+          modeSyncUnresolvedSids.delete(sid);
+          modeSyncUnresolvedArmedBy.delete(sid);
+        }
+        addSystemItemFor(sid, failCopy + error);
+        return;
+      }
+      if (effectiveMode === preMode) {
+        // Ambiguous unchanged readback (same-mode target, or a face whose
+        // target could not be pinned): the write may have landed while the
+        // publish failed, so the guard stays and the receipt is the plain
+        // failure copy — no "effective" claim is possible when nothing
+        // demonstrably changed.
+        addSystemItemFor(sid, failCopy + error);
+        return;
+      }
+      if (requestedMode != null && effectiveMode !== requestedMode) {
+        // Third-mode readback on an ANCHORED face (JensenChen28 10:52Z P2,
+        // same contract as the receipt classifier): the session now sits at
+        // a mode this failed dispatch never requested — that is ANOTHER
+        // switch's landed write, not this command's effect, so claiming
+        // "effective" would credit the rejected target for someone else's
+        // switch. The guard stays armed and the plain failure copy renders.
+        // The no-anchor face (target could not be pinned) keeps the
+        // changed-readback effective arm below — the documented asymmetry:
+        // the chip-ownership classifier has anchors there and is tighter.
+        addSystemItemFor(sid, failCopy + error);
+        return;
+      }
+      applyAuthoritativeModeState(sid, currentMode);
+      addSystemItemFor(sid, bt("modeSyncFailedEffective") + error);
+    } catch {
+      // The re-read failed too — the session is gone or the bridge is down;
+      // neither means the sync repaired, so the marker stays armed and the
+      // plain failure copy stands (no "effective" claim without a read).
+      if ((modeSyncSettled.get(sid) || 0) > attempt) return;
+      addSystemItemFor(sid, failCopy + error);
+    }
+  }
+  function editResendSyncBlocked(sid) { return modeSyncUnresolvedSids.has(sid); }
+  // Deletion sweep (round-16 review): the four per-sid tables above are
+  // per-lane closure state the host-side purge hook cannot reach; without
+  // this a deleted session leaves a permanent slot in each map for the
+  // life of the tab. applyDeletedSession is the ONE path that observes
+  // every deleted id, so it sweeps here; the tauri interaction cluster
+  // (no applyDeletedSession caller) sweeps through the host
+  // onSessionBufferPurged hook instead.
+  function purgeModeSyncStateForSession(sid) {
+    modeSyncUnresolvedSids.delete(sid);
+    modeSyncSettled.delete(sid);
+    modeSyncUnresolvedArmedBy.delete(sid);
+  }
+
+  // web+tauriInteraction 共享
   async function setPlanModeNext() {
     // Draft state: do not materialize a session; rewrite this lane's global
     // default (two-lane semantics; the old implementation called ensureSession
     // first — clicking Plan on the draft page conjured an empty session).
     const sid = state.activeSessionId;
     if (!sid) { await setDraftMode("plan"); return; }
+    const switchAttempt = beginModeSwitchAttempt();
+    let preSwitchMode = null;
+    runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
     try {
-      const st = await invoke("set_plan_mode_next", { sessionId: sid });
+      const outcome = await invoke("set_plan_mode_next", { sessionId: sid });
+      // Settlement acceptance BEFORE any projection or notice (review P2):
+      // a stale success — a newer switch already settled — must not write
+      // its old state back or emit its durability note; the settle fence and
+      // the effects below run in one synchronous continuation.
+      if (!settleModeSwitchSuccess(sid, switchAttempt)) { notify(); return; }
+      const st = outcome && outcome.state ? outcome.state : outcome;
       applyAuthoritativeModeState(sid, st);
-    } catch (e) { addSystemItemFor(sid, bt("switchModeFailed") + e); }
+      if (outcome && outcome.persist_error) {
+        // Durability signal (review round-r8 P2): effective now, not
+        // persisted — an unsaved note, not a failure.
+        addSystemItemFor(sid, bt("modePersistFailed") + outcome.persist_error);
+      }
+    } catch (e) { await handleModeSwitchFailure(sid, e, bt("switchModeFailed"), switchAttempt, preSwitchMode, "plan"); }
     notify();
   }
 
@@ -4431,14 +4754,23 @@
     // Draft state: do not materialize a session; rewrite this lane's global
     // default (two-lane semantics).
     if (!sid) { await setDraftMode("yolo"); return; }
+    const switchAttempt = beginModeSwitchAttempt();
+    let preSwitchMode = null;
+    runSyncOnSession(sid, function () { preSwitchMode = state.modeState && state.modeState.mode; });
     try {
       // The invoke targets sid directly at issue time; after the await, the
-      // result is written back to the same sid (the protocol fingerprint is
-      // computed from the call text; parameterizing it requires recomputing the
-      // interaction-feature digest in step).
-      const st = await invoke("exit_plan_to_yolo", { sessionId: sid });
+      // result is written back to the same sid and modeSyncSeq is bumped.
+      const outcome = await invoke("exit_plan_to_yolo", { sessionId: sid });
+      // Settlement acceptance BEFORE any projection or notice (review P2):
+      // a stale success — a newer switch already settled — must not write
+      // its old state back or emit its durability note.
+      if (!settleModeSwitchSuccess(sid, switchAttempt)) { notify(); return; }
+      const st = outcome && outcome.state ? outcome.state : outcome;
       applyAuthoritativeModeState(sid, st);
-    } catch (e) { addSystemItemFor(sid, bt("exitPlanFailed") + e); }
+      if (outcome && outcome.persist_error) {
+        addSystemItemFor(sid, bt("modePersistFailed") + outcome.persist_error);
+      }
+    } catch (e) { await handleModeSwitchFailure(sid, e, bt("exitPlanFailed"), switchAttempt, preSwitchMode, "yolo"); }
     notify();
   }
 
@@ -4553,7 +4885,7 @@
     const raw = await invoke(wantsSkipped ? "list_deliverable_index_v2" : "list_deliverable_index");
     const legacyArray = Array.isArray(raw);
     const disk = legacyArray ? raw : (raw && Array.isArray(raw.rows) ? raw.rows : []);
-    const skipped = legacyArray ? [] : (raw && Array.isArray(raw.skipped) ? raw.skipped : []);
+    const skipped = legacyArray || !(raw && Array.isArray(raw.skipped)) ? [] : raw.skipped;
     const byPath = {};
     disk.forEach(function (x) { if (x && x.path) byPath[x.path] = x; });
     const mem = currentMemoryArtifacts().filter(function (x) { return x.path && !byPath[x.path]; });
@@ -5726,7 +6058,8 @@
       const item = firstToolItemById.get(toolId);
       return item ? applyToolItemResult(item, output, success) : null;
     }
-    lane.itemIdSeq.value = 0;
+    // Local edits can keep live rows and restore earlier rows on rejection.
+    if (!opts?.keepItemIdSequence) lane.itemIdSeq.value = 0;
     // Replay rebuilds toolMeta only for historical tool_uses that still have a
     // matching tool_result to backfill (write/patch's large args otherwise
     // duplicate the whole transcript inside the 32-entry all-session LRU).
@@ -6060,6 +6393,7 @@
   function liveChatItemKeptForHydration(item) {
     if (!item || item.type === "user") return false;
     if (item.type === "assistant") return item.interruptedDisplayOnly === true;
+    if (globalThis.PinvouModelRecovery?.isActiveChildRecoveryNotice?.(item)) return true;
     if (item.turnErrorNotice && !item.legacyConversationOnly) return false;
     // 后台 Shell 在 chat:done 后仍继续运行；持久化 transcript 只有工具结果文本，
     // 没有 taskId/background/liveOutput，权威重载时必须保留实时卡片并按 toolId 合并。
@@ -6215,7 +6549,8 @@
     if (deps[name] !== undefined) forwarderSetters[name](deps[name]);
   }
 
-    return {bt, textMatchesBtKey, isDefaultChatTitle, authoritySyncBufferSnapshot, normalizePinvouScene, pinvouSceneStorageKey, normalizePinvouSceneEvents, loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession, recordPinvouSceneForMessage, pinvouSceneForMessagePos, getBuffer, freshBuffer, stashEvictedSessionDraft, hydratedMessageKey, mergeHydratedArtifacts, isProtectedScheduledBuffer, touchSessionBuffer, registerScheduledRunOwner, scheduledRunOwnerVisibleRank, scheduledRunOwnerPriority, pruneScheduledRunSessionOwners, isScheduledRunTerminal, rememberScheduledRunOwner, scheduledRunBuffer, markScheduledInitialTurnActive, markScheduledInitialTurnTerminal, beginScheduledOpenActivation, rollbackScheduledOpenActivation, markRemoteTurn, onSessionEvent, isScheduledRunSession, defineSubscriptionStateProperty, copySubscriptionStateObject, subscriptionStateValue, loadScheduledTaskTemplateSources, rememberScheduledTaskTemplateSource, attachScheduledTaskTemplateSource, attachAndPruneScheduledTaskTemplateSources, upsertScheduledTask, applyScheduledRunViewed, invalidateScheduledTaskReads, invalidateScheduledRecentRuns, invalidateScheduledRecentRunsForSession, scheduleScheduledRunRefresh, scheduledTaskErrorText, setScheduledTaskError, dismissScheduledTaskError, clearScheduledTaskLoadError, beginScheduledTaskLoad, endScheduledTaskLoad, scheduledTaskRequestStamp, isCurrentScheduledTaskRequest, selectScheduledTask, clearScheduledTaskSelection, extractBalancedJsonObject, parseLooseJsonObject, parseScheduledTaskDraftFromText, normalizeScheduledTaskDraft, activeScheduledTaskModelConfig, lockScheduledTaskDraftModel, scheduledTaskInputFromDraft, autoCreateScheduledTaskDraft, createScheduledTask, loadScheduledTasks, readScheduledTask, mergeScheduledTaskRecentRuns, loadScheduledTaskRuns, upsertRecentRunRow, loadScheduledTaskRecentRuns, refreshScheduledTaskData, refreshScheduledRunShortcutUntilLinked, upsertScheduledTaskRun, runScheduledTaskAction, updateScheduledTask, pauseScheduledTask, resumeScheduledTask, toggleScheduledTaskPinned, deleteScheduledTask, runScheduledTaskNow, startScheduledTaskChat, messageHasToolBlock, toolCallAlreadyStarted, sendMessageToSession, toolCallAlreadyFinished, hasChatItemForTool, addSystemItem, addAuthoritySyncNotice, compactPruneRollupText, removeCompactionStartItem, addOrMergePruneCompaction, handleChatUsageEvent, handleChatCompactionEvent, handleChatPlanSnapshotEvent, handleChatPlanReadyEvent, handleChatPlanResolvedEvent, timeStr, createNewSession, reportSessionSwitchFailure, loadWorkingSetFrom, saveWorkingSetTo, loadPersonaEventsForSession, loadPinvouReviewsForSession, raisePinvouSummonHighwater, scheduleHistoryRefresh, mergeHydratedMessages, hydratedChatItemKey, switchToSession, openScheduledRunChat, exitScheduledRunChat, recentScheduledRunForSession, leaveSessionView, applyDeletedSession, onSessionDeleted, renameSession, toggleSessionPinned, archiveSession, restoreArchivedSession, toolResultText, stripInternalToolRuntimeSuffix, toolResultDisplayContent, escapeHtml, renderMarkdown, parsePlanSnapshot, parseUserAnswers, parseCarefulBlocked, userMessageInputProvenance, isInternalUserMessageProvenance, userMessageDisplayText, persistMessagesFor, isShellExecutionTool, utf8Length, formatShellSnapshot, shellCommandForItem, shellSnapshotKey, terminalShellHistoryMatch, applyShellSnapshots, scheduleShellPoll, runShellPoll, patchLastItem, hasUnresolvedItem, updateToolItem, basename, isAbsPath, normalizedPath, applyWorkspaceReboundMark, sessionRecentlyRebound, rebaseArtifactPathsForRebind, pathIsRebindStale, noteArtifactChange, isSharedMcpArtifactPath, artifactBelongsToSession, filterSessionArtifacts, isTmpPath, isDeliverable, markTurnDirtyArtifact, untrackArtifact, findPresentedArtifact, updatePresentedArtifact, pushArtifactPath, extractArtifactPath, extractArtifactPaths, reconcileArtifacts, fileMutationAction, composePlanMarkdown, isBusyFor, formatAttachmentDisplayText, queuedPayloadEnvelope, stripMentionBlockForComposerRestore, makeQueuedMessage, rebuiltQueuedPayload, rebuiltQueuedMetaPayload, getComposerDraft, setComposerDraft, prefillComposer, inspectPinvou, recordPinvouReview, dismissPinvouReview, summonPinvou, resolvePinvouReview, persistPinvouReviews, planCardHydrationKey, reasoningEventIndex, streamingReasoningItem, finalizeStreamingReasoning, visibleUserTurnIndex, latestOpenTimelineStart, recordTurnStarted, cancelPendingStreamNotify, preserveInterruptedAssistantPresentation, startReasoningBlock, appendReasoningBlock, flushAssistantMessageToHistory, isPresentArtifactTool, artifactPathFromToolOutput, shouldUseToolOutputAsArtifact, presentArtifactAbsPath, parseToolResultPayload, numOr0, adjustCounters, startMonitorPolling, stopMonitorPolling, pollMonitor, loadSettings, loadSelectedPet, setSelectedPet, enqueueSettingsWrite, submitFeedback, discoverLocalVllm, loadEffectiveModelConfig, getImageInputCapability, loadModels, revealModelApiKey, switchModel, testModelConnection, testImageInputCapability, probeEndpointModels, refreshSuperPerm, toggleSuperPerm, setModeLane, patchItemById, runOnSession, addSystemItemFor, patchItemByIdFor, candidateCardPatcher, memoryWriteLabel, memoryWriteStatusLabel, normalizeMemoryCandidateText, handleMemoryWrite, orderedMemoryWarnings, applyMemoryProfileState, applyMemoryWriteState, upsertMemoryValue, upsertPendingMemoryCandidate, rehydratePendingMemoryCandidates, discardStaleLoad, loadOrganizeHistory, applyMemoryOverview, loadMemoryOverview, updateMemoryItem, deleteMemoryItem, resolveMemoryCandidate, startThinking, thinkingTool, thinkingIdle, stopThinking, isActionablePlanCard, setPlanModeNext, discardPlan, exitPlanToYolo, planStuckReplan, submitUserInput, openContainingFolder, revealSessionFolder, openScheduledTaskFolder, deliverableCategory, sessionTitleById, currentMemoryArtifacts, listDeliverableIndex, conversationAttachmentArgs, pickAndAttach, loadPersonas, refreshPersonas, createPersona, updatePersona, deletePersona, personaName, recordPersonaEvent, equipPersona, postCardCreatorIntro, normalizeMountedCollections, applyMountedCollections, mountedCollectionTargetAtEnqueue, updateMountedCollections, mountCollection, setCollectionEnabled, removeCollection, checkForUpdate, checkDependencies, setVoiceInputStatus, emitVoiceDiagnostic, voiceFlowError, normalizeVoiceError, requestVoiceMedia, mergeFloatChunks, downsamplePcm, closeVoiceAsrSetup, downloadKbModel, cancelKbModel, cancelVoiceInput, appendVoiceText, trackVoiceTerminal, rememberVoiceOperation, getVoiceOperationId, beginVoiceSubmission, voiceOperationSessionId, hasVoiceSubmissionPending, rebindVoiceOperationToDraft, completeVoiceSubmission, encodeWav, interruptedDisplayRange, emitPersonaAt, rerenderFromMessagesCore, liveChatItemKeptForHydration, commitReconciledWorkingSet, restoreUiTurnState, rememberDraftWorkspaceRecent, maybePruneFailedWorkspaceRecent, forgetDraftWorkspaceRecent, auxChatEnsure, auxChatSend, auxChatSnapshot, auxChatReset,scheduledTaskDraftCronReject };}
+    return {bt, textMatchesBtKey, isDefaultChatTitle, authoritySyncBufferSnapshot, normalizePinvouScene, pinvouSceneStorageKey, normalizePinvouSceneEvents, loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession, recordPinvouSceneForMessage, pinvouSceneForMessagePos, getBuffer, freshBuffer, stashEvictedSessionDraft, hydratedMessageKey, mergeHydratedArtifacts, isProtectedScheduledBuffer, touchSessionBuffer, registerScheduledRunOwner, scheduledRunOwnerVisibleRank, scheduledRunOwnerPriority, pruneScheduledRunSessionOwners, isScheduledRunTerminal, rememberScheduledRunOwner, scheduledRunBuffer, markScheduledInitialTurnActive, markScheduledInitialTurnTerminal, beginScheduledOpenActivation, rollbackScheduledOpenActivation, markRemoteTurn, onSessionEvent, isScheduledRunSession, defineSubscriptionStateProperty, copySubscriptionStateObject, subscriptionStateValue, loadScheduledTaskTemplateSources, rememberScheduledTaskTemplateSource, attachScheduledTaskTemplateSource, attachAndPruneScheduledTaskTemplateSources, upsertScheduledTask, applyScheduledRunViewed, invalidateScheduledTaskReads, invalidateScheduledRecentRuns, invalidateScheduledRecentRunsForSession, scheduleScheduledRunRefresh, scheduledTaskErrorText, setScheduledTaskError, dismissScheduledTaskError, clearScheduledTaskLoadError, beginScheduledTaskLoad, endScheduledTaskLoad, scheduledTaskRequestStamp, isCurrentScheduledTaskRequest, selectScheduledTask, clearScheduledTaskSelection, extractBalancedJsonObject, parseLooseJsonObject, parseScheduledTaskDraftFromText, normalizeScheduledTaskDraft, activeScheduledTaskModelConfig, lockScheduledTaskDraftModel, scheduledTaskInputFromDraft, autoCreateScheduledTaskDraft, createScheduledTask, loadScheduledTasks, readScheduledTask, mergeScheduledTaskRecentRuns, loadScheduledTaskRuns, upsertRecentRunRow, loadScheduledTaskRecentRuns, refreshScheduledTaskData, refreshScheduledRunShortcutUntilLinked, upsertScheduledTaskRun, runScheduledTaskAction, updateScheduledTask, pauseScheduledTask, resumeScheduledTask, toggleScheduledTaskPinned, deleteScheduledTask, runScheduledTaskNow, startScheduledTaskChat, messageHasToolBlock, toolCallAlreadyStarted, sendMessageToSession, toolCallAlreadyFinished, hasChatItemForTool, addSystemItem, addAuthoritySyncNotice, compactPruneRollupText, removeCompactionStartItem, addOrMergePruneCompaction, handleChatUsageEvent, handleChatCompactionEvent, handleChatPlanSnapshotEvent, handleChatPlanReadyEvent, handleChatPlanResolvedEvent, timeStr, createNewSession, reportSessionSwitchFailure, loadWorkingSetFrom, saveWorkingSetTo, loadPersonaEventsForSession, loadPinvouReviewsForSession, raisePinvouSummonHighwater, scheduleHistoryRefresh, mergeHydratedMessages, hydratedChatItemKey, switchToSession, openScheduledRunChat, exitScheduledRunChat, recentScheduledRunForSession, leaveSessionView, applyDeletedSession, onSessionDeleted, renameSession, toggleSessionPinned, archiveSession, restoreArchivedSession, toolResultText, stripInternalToolRuntimeSuffix, toolResultDisplayContent, escapeHtml, renderMarkdown, parsePlanSnapshot, parseUserAnswers, parseCarefulBlocked, userMessageInputProvenance, isInternalUserMessageProvenance, userMessageDisplayText, persistMessagesFor, isShellExecutionTool, utf8Length, formatShellSnapshot, shellCommandForItem, shellSnapshotKey, terminalShellHistoryMatch, applyShellSnapshots, scheduleShellPoll, runShellPoll, patchLastItem, hasUnresolvedItem, updateToolItem, basename, isAbsPath, normalizedPath, applyWorkspaceReboundMark, sessionRecentlyRebound, rebaseArtifactPathsForRebind, pathIsRebindStale, noteArtifactChange, isSharedMcpArtifactPath, artifactBelongsToSession, filterSessionArtifacts, isTmpPath, isDeliverable, markTurnDirtyArtifact, untrackArtifact, findPresentedArtifact, updatePresentedArtifact, pushArtifactPath, extractArtifactPath, extractArtifactPaths, reconcileArtifacts, fileMutationAction, composePlanMarkdown, isBusyFor, formatAttachmentDisplayText, queuedPayloadEnvelope, stripMentionBlockForComposerRestore, makeQueuedMessage, rebuiltQueuedPayload, rebuiltQueuedMetaPayload, getComposerDraft, setComposerDraft, prefillComposer, inspectPinvou, recordPinvouReview, dismissPinvouReview, summonPinvou, resolvePinvouReview, persistPinvouReviews, planCardHydrationKey, reasoningEventIndex, streamingReasoningItem, finalizeStreamingReasoning, visibleUserTurnIndex, latestOpenTimelineStart, recordTurnStarted, cancelPendingStreamNotify, preserveInterruptedAssistantPresentation, startReasoningBlock, appendReasoningBlock, flushAssistantMessageToHistory, isPresentArtifactTool, artifactPathFromToolOutput, shouldUseToolOutputAsArtifact, presentArtifactAbsPath, parseToolResultPayload, numOr0, adjustCounters, startMonitorPolling, stopMonitorPolling, pollMonitor, loadSettings, loadSelectedPet, setSelectedPet, enqueueSettingsWrite, submitFeedback, discoverLocalVllm, loadEffectiveModelConfig, getImageInputCapability, loadModels, readPublishedModelsEvidence,
+    readModelsReadGeneration, readLastSuccessfulModelsEvidence, revealModelApiKey, switchModel, testModelConnection, testImageInputCapability, probeEndpointModels, refreshSuperPerm, toggleSuperPerm, setModeLane, patchItemById, runOnSession, addSystemItemFor, patchItemByIdFor, candidateCardPatcher, memoryWriteLabel, memoryWriteStatusLabel, normalizeMemoryCandidateText, handleMemoryWrite, orderedMemoryWarnings, applyMemoryProfileState, applyMemoryWriteState, upsertMemoryValue, upsertPendingMemoryCandidate, rehydratePendingMemoryCandidates, discardStaleLoad, loadOrganizeHistory, applyMemoryOverview, loadMemoryOverview, updateMemoryItem, deleteMemoryItem, resolveMemoryCandidate, startThinking, thinkingTool, thinkingIdle, stopThinking, isActionablePlanCard, setPlanModeNext, discardPlan, exitPlanToYolo, planStuckReplan, submitUserInput, beginModeSwitchAttempt, settleModeSwitchSuccess, handleModeSwitchFailure, editResendSyncBlocked, purgeModeSyncStateForSession, openContainingFolder, revealSessionFolder, openScheduledTaskFolder, deliverableCategory, sessionTitleById, currentMemoryArtifacts, listDeliverableIndex, conversationAttachmentArgs, pickAndAttach, loadPersonas, refreshPersonas, createPersona, updatePersona, deletePersona, personaName, recordPersonaEvent, equipPersona, postCardCreatorIntro, normalizeMountedCollections, applyMountedCollections, mountedCollectionTargetAtEnqueue, updateMountedCollections, mountCollection, setCollectionEnabled, removeCollection, checkForUpdate, checkDependencies, setVoiceInputStatus, emitVoiceDiagnostic, voiceFlowError, normalizeVoiceError, requestVoiceMedia, mergeFloatChunks, downsamplePcm, closeVoiceAsrSetup, downloadKbModel, cancelKbModel, cancelVoiceInput, appendVoiceText, trackVoiceTerminal, rememberVoiceOperation, getVoiceOperationId, beginVoiceSubmission, voiceOperationSessionId, hasVoiceSubmissionPending, rebindVoiceOperationToDraft, completeVoiceSubmission, encodeWav, interruptedDisplayRange, emitPersonaAt, rerenderFromMessagesCore, liveChatItemKeptForHydration, commitReconciledWorkingSet, restoreUiTurnState, rememberDraftWorkspaceRecent, maybePruneFailedWorkspaceRecent, forgetDraftWorkspaceRecent, auxChatEnsure, auxChatSend, auxChatSnapshot, auxChatReset,scheduledTaskDraftCronReject };}
   // 嵌套 cluster（<base>:<offset>）：web/tauri 两侧正文逐字相同，每对共用一个工厂并注册在两个 key 下。
   const nestedInterruptedDisplayRange = function (deps) {
     const b = sharedBridgeBase(ensureCells(deps));
@@ -6236,14 +6571,15 @@
     "web": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
 
-      return Object.freeze({bt: b.bt, textMatchesBtKey: b.textMatchesBtKey, isDefaultChatTitle: b.isDefaultChatTitle, authoritySyncBufferSnapshot: b.authoritySyncBufferSnapshot, normalizePinvouScene: b.normalizePinvouScene, pinvouSceneStorageKey: b.pinvouSceneStorageKey, normalizePinvouSceneEvents: b.normalizePinvouSceneEvents, loadPinvouSceneEventsForSession: b.loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession: b.savePinvouSceneEventsForSession, recordPinvouSceneForMessage: b.recordPinvouSceneForMessage, pinvouSceneForMessagePos: b.pinvouSceneForMessagePos, getBuffer: b.getBuffer, freshBuffer: b.freshBuffer, stashEvictedSessionDraft: b.stashEvictedSessionDraft, hydratedMessageKey: b.hydratedMessageKey, mergeHydratedArtifacts: b.mergeHydratedArtifacts, isProtectedScheduledBuffer: b.isProtectedScheduledBuffer, touchSessionBuffer: b.touchSessionBuffer, registerScheduledRunOwner: b.registerScheduledRunOwner, scheduledRunOwnerVisibleRank: b.scheduledRunOwnerVisibleRank, scheduledRunOwnerPriority: b.scheduledRunOwnerPriority, pruneScheduledRunSessionOwners: b.pruneScheduledRunSessionOwners, isScheduledRunTerminal: b.isScheduledRunTerminal, rememberScheduledRunOwner: b.rememberScheduledRunOwner, scheduledRunBuffer: b.scheduledRunBuffer, markScheduledInitialTurnActive: b.markScheduledInitialTurnActive, markScheduledInitialTurnTerminal: b.markScheduledInitialTurnTerminal, beginScheduledOpenActivation: b.beginScheduledOpenActivation, rollbackScheduledOpenActivation: b.rollbackScheduledOpenActivation, markRemoteTurn: b.markRemoteTurn, onSessionEvent: b.onSessionEvent, isScheduledRunSession: b.isScheduledRunSession, defineSubscriptionStateProperty: b.defineSubscriptionStateProperty, copySubscriptionStateObject: b.copySubscriptionStateObject, subscriptionStateValue: b.subscriptionStateValue, rerenderFromMessagesCore: b.rerenderFromMessagesCore, liveChatItemKeptForHydration: b.liveChatItemKeptForHydration, commitReconciledWorkingSet: b.commitReconciledWorkingSet, loadScheduledTaskTemplateSources: b.loadScheduledTaskTemplateSources, rememberScheduledTaskTemplateSource: b.rememberScheduledTaskTemplateSource, attachScheduledTaskTemplateSource: b.attachScheduledTaskTemplateSource, attachAndPruneScheduledTaskTemplateSources: b.attachAndPruneScheduledTaskTemplateSources, upsertScheduledTask: b.upsertScheduledTask, applyScheduledRunViewed: b.applyScheduledRunViewed, invalidateScheduledTaskReads: b.invalidateScheduledTaskReads, invalidateScheduledRecentRuns: b.invalidateScheduledRecentRuns, invalidateScheduledRecentRunsForSession: b.invalidateScheduledRecentRunsForSession, scheduleScheduledRunRefresh: b.scheduleScheduledRunRefresh, scheduledTaskErrorText: b.scheduledTaskErrorText, setScheduledTaskError: b.setScheduledTaskError, dismissScheduledTaskError: b.dismissScheduledTaskError, clearScheduledTaskLoadError: b.clearScheduledTaskLoadError, beginScheduledTaskLoad: b.beginScheduledTaskLoad, endScheduledTaskLoad: b.endScheduledTaskLoad, scheduledTaskRequestStamp: b.scheduledTaskRequestStamp, isCurrentScheduledTaskRequest: b.isCurrentScheduledTaskRequest, selectScheduledTask: b.selectScheduledTask, clearScheduledTaskSelection: b.clearScheduledTaskSelection, extractBalancedJsonObject: b.extractBalancedJsonObject, parseLooseJsonObject: b.parseLooseJsonObject, parseScheduledTaskDraftFromText: b.parseScheduledTaskDraftFromText, normalizeScheduledTaskDraft: b.normalizeScheduledTaskDraft, activeScheduledTaskModelConfig: b.activeScheduledTaskModelConfig, lockScheduledTaskDraftModel: b.lockScheduledTaskDraftModel, scheduledTaskInputFromDraft: b.scheduledTaskInputFromDraft, autoCreateScheduledTaskDraft: b.autoCreateScheduledTaskDraft, createScheduledTask: b.createScheduledTask, loadScheduledTasks: b.loadScheduledTasks, readScheduledTask: b.readScheduledTask, mergeScheduledTaskRecentRuns: b.mergeScheduledTaskRecentRuns, loadScheduledTaskRuns: b.loadScheduledTaskRuns, loadScheduledTaskRecentRuns: b.loadScheduledTaskRecentRuns, refreshScheduledTaskData: b.refreshScheduledTaskData, refreshScheduledRunShortcutUntilLinked: b.refreshScheduledRunShortcutUntilLinked, upsertScheduledTaskRun: b.upsertScheduledTaskRun, runScheduledTaskAction: b.runScheduledTaskAction, updateScheduledTask: b.updateScheduledTask, pauseScheduledTask: b.pauseScheduledTask, resumeScheduledTask: b.resumeScheduledTask, toggleScheduledTaskPinned: b.toggleScheduledTaskPinned, deleteScheduledTask: b.deleteScheduledTask, runScheduledTaskNow: b.runScheduledTaskNow, startScheduledTaskChat: b.startScheduledTaskChat, toolCallAlreadyFinished: b.toolCallAlreadyFinished, hasChatItemForTool: b.hasChatItemForTool, toolCallAlreadyStarted: b.toolCallAlreadyStarted, sendMessageToSession: b.sendMessageToSession, addSystemItem: b.addSystemItem, addAuthoritySyncNotice: b.addAuthoritySyncNotice, compactPruneRollupText: b.compactPruneRollupText, removeCompactionStartItem: b.removeCompactionStartItem, addOrMergePruneCompaction: b.addOrMergePruneCompaction, handleChatUsageEvent: b.handleChatUsageEvent, handleChatCompactionEvent: b.handleChatCompactionEvent, handleChatPlanSnapshotEvent: b.handleChatPlanSnapshotEvent, handleChatPlanReadyEvent: b.handleChatPlanReadyEvent, handleChatPlanResolvedEvent: b.handleChatPlanResolvedEvent, timeStr: b.timeStr, createNewSession: b.createNewSession, reportSessionSwitchFailure: b.reportSessionSwitchFailure, loadWorkingSetFrom: b.loadWorkingSetFrom, saveWorkingSetTo: b.saveWorkingSetTo, loadPersonaEventsForSession: b.loadPersonaEventsForSession, loadPinvouReviewsForSession: b.loadPinvouReviewsForSession, raisePinvouSummonHighwater: b.raisePinvouSummonHighwater, scheduleHistoryRefresh: b.scheduleHistoryRefresh, mergeHydratedMessages: b.mergeHydratedMessages, hydratedChatItemKey: b.hydratedChatItemKey, switchToSession: b.switchToSession, openScheduledRunChat: b.openScheduledRunChat, exitScheduledRunChat: b.exitScheduledRunChat, recentScheduledRunForSession: b.recentScheduledRunForSession, leaveSessionView: b.leaveSessionView, applyDeletedSession: b.applyDeletedSession, onSessionDeleted: b.onSessionDeleted, renameSession: b.renameSession, toggleSessionPinned: b.toggleSessionPinned, archiveSession: b.archiveSession, restoreArchivedSession: b.restoreArchivedSession, toolResultText: b.toolResultText, toolResultDisplayContent: b.toolResultDisplayContent, escapeHtml: b.escapeHtml, renderMarkdown: b.renderMarkdown, parsePlanSnapshot: b.parsePlanSnapshot, parseUserAnswers: b.parseUserAnswers, parseCarefulBlocked: b.parseCarefulBlocked, userMessageInputProvenance: b.userMessageInputProvenance, isInternalUserMessageProvenance: b.isInternalUserMessageProvenance, userMessageDisplayText: b.userMessageDisplayText, persistMessagesFor: b.persistMessagesFor, isShellExecutionTool: b.isShellExecutionTool, utf8Length: b.utf8Length, updateToolItem: b.updateToolItem, formatShellSnapshot: b.formatShellSnapshot, shellCommandForItem: b.shellCommandForItem, shellSnapshotKey: b.shellSnapshotKey, terminalShellHistoryMatch: b.terminalShellHistoryMatch, applyShellSnapshots: b.applyShellSnapshots, scheduleShellPoll: b.scheduleShellPoll, runShellPoll: b.runShellPoll, patchLastItem: b.patchLastItem, hasUnresolvedItem: b.hasUnresolvedItem, basename: b.basename, isAbsPath: b.isAbsPath, normalizedPath: b.normalizedPath, applyWorkspaceReboundMark: b.applyWorkspaceReboundMark, sessionRecentlyRebound: b.sessionRecentlyRebound, rebaseArtifactPathsForRebind: b.rebaseArtifactPathsForRebind, pathIsRebindStale: b.pathIsRebindStale, noteArtifactChange: b.noteArtifactChange, isSharedMcpArtifactPath: b.isSharedMcpArtifactPath, artifactBelongsToSession: b.artifactBelongsToSession, filterSessionArtifacts: b.filterSessionArtifacts, isDeliverable: b.isDeliverable, markTurnDirtyArtifact: b.markTurnDirtyArtifact, untrackArtifact: b.untrackArtifact, findPresentedArtifact: b.findPresentedArtifact, updatePresentedArtifact: b.updatePresentedArtifact, pushArtifactPath: b.pushArtifactPath, extractArtifactPath: b.extractArtifactPath, extractArtifactPaths: b.extractArtifactPaths, reconcileArtifacts: b.reconcileArtifacts, fileMutationAction: b.fileMutationAction, composePlanMarkdown: b.composePlanMarkdown, isBusyFor: b.isBusyFor, formatAttachmentDisplayText: b.formatAttachmentDisplayText, queuedPayloadEnvelope: b.queuedPayloadEnvelope, stripMentionBlockForComposerRestore: b.stripMentionBlockForComposerRestore, makeQueuedMessage: b.makeQueuedMessage, rebuiltQueuedPayload: b.rebuiltQueuedPayload, rebuiltQueuedMetaPayload: b.rebuiltQueuedMetaPayload, getComposerDraft: b.getComposerDraft, setComposerDraft: b.setComposerDraft, prefillComposer: b.prefillComposer, inspectPinvou: b.inspectPinvou, recordPinvouReview: b.recordPinvouReview, dismissPinvouReview: b.dismissPinvouReview, summonPinvou: b.summonPinvou, resolvePinvouReview: b.resolvePinvouReview, persistPinvouReviews: b.persistPinvouReviews, planCardHydrationKey: b.planCardHydrationKey, reasoningEventIndex: b.reasoningEventIndex, streamingReasoningItem: b.streamingReasoningItem, finalizeStreamingReasoning: b.finalizeStreamingReasoning, visibleUserTurnIndex: b.visibleUserTurnIndex, latestOpenTimelineStart: b.latestOpenTimelineStart, recordTurnStarted: b.recordTurnStarted, cancelPendingStreamNotify: b.cancelPendingStreamNotify, preserveInterruptedAssistantPresentation: b.preserveInterruptedAssistantPresentation, startReasoningBlock: b.startReasoningBlock, appendReasoningBlock: b.appendReasoningBlock, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, isPresentArtifactTool: b.isPresentArtifactTool, artifactPathFromToolOutput: b.artifactPathFromToolOutput, shouldUseToolOutputAsArtifact: b.shouldUseToolOutputAsArtifact, presentArtifactAbsPath: b.presentArtifactAbsPath, parseToolResultPayload: b.parseToolResultPayload, numOr0: b.numOr0, adjustCounters: b.adjustCounters, startMonitorPolling: b.startMonitorPolling, stopMonitorPolling: b.stopMonitorPolling, pollMonitor: b.pollMonitor, loadSettings: b.loadSettings, loadSelectedPet: b.loadSelectedPet, setSelectedPet: b.setSelectedPet, enqueueSettingsWrite: b.enqueueSettingsWrite, submitFeedback: b.submitFeedback, discoverLocalVllm: b.discoverLocalVllm, getImageInputCapability: b.getImageInputCapability, loadModels: b.loadModels, revealModelApiKey: b.revealModelApiKey, switchModel: b.switchModel, testModelConnection: b.testModelConnection, testImageInputCapability: b.testImageInputCapability, probeEndpointModels: b.probeEndpointModels, refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, handleMemoryWrite: b.handleMemoryWrite, orderedMemoryWarnings: b.orderedMemoryWarnings, applyMemoryProfileState: b.applyMemoryProfileState, applyMemoryWriteState: b.applyMemoryWriteState, upsertMemoryValue: b.upsertMemoryValue, rehydratePendingMemoryCandidates: b.rehydratePendingMemoryCandidates, discardStaleLoad: b.discardStaleLoad, loadOrganizeHistory: b.loadOrganizeHistory, applyMemoryOverview: b.applyMemoryOverview, loadMemoryOverview: b.loadMemoryOverview, updateMemoryItem: b.updateMemoryItem, deleteMemoryItem: b.deleteMemoryItem, resolveMemoryCandidate: b.resolveMemoryCandidate, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, discardPlan: b.discardPlan, exitPlanToYolo: b.exitPlanToYolo, planStuckReplan: b.planStuckReplan, submitUserInput: b.submitUserInput, openContainingFolder: b.openContainingFolder, revealSessionFolder: b.revealSessionFolder, openScheduledTaskFolder: b.openScheduledTaskFolder, deliverableCategory: b.deliverableCategory, sessionTitleById: b.sessionTitleById, currentMemoryArtifacts: b.currentMemoryArtifacts, listDeliverableIndex: b.listDeliverableIndex, conversationAttachmentArgs: b.conversationAttachmentArgs, pickAndAttach: b.pickAndAttach, loadPersonas: b.loadPersonas, createPersona: b.createPersona, updatePersona: b.updatePersona, deletePersona: b.deletePersona, personaName: b.personaName, recordPersonaEvent: b.recordPersonaEvent, equipPersona: b.equipPersona, postCardCreatorIntro: b.postCardCreatorIntro, normalizeMountedCollections: b.normalizeMountedCollections, applyMountedCollections: b.applyMountedCollections, mountedCollectionTargetAtEnqueue: b.mountedCollectionTargetAtEnqueue, updateMountedCollections: b.updateMountedCollections, mountCollection: b.mountCollection, setCollectionEnabled: b.setCollectionEnabled, removeCollection: b.removeCollection, checkForUpdate: b.checkForUpdate, checkDependencies: b.checkDependencies, setVoiceInputStatus: b.setVoiceInputStatus, emitVoiceDiagnostic: b.emitVoiceDiagnostic, voiceFlowError: b.voiceFlowError, normalizeVoiceError: b.normalizeVoiceError, requestVoiceMedia: b.requestVoiceMedia, mergeFloatChunks: b.mergeFloatChunks, downsamplePcm: b.downsamplePcm, closeVoiceAsrSetup: b.closeVoiceAsrSetup, downloadKbModel: b.downloadKbModel, cancelVoiceInput: b.cancelVoiceInput, appendVoiceText: b.appendVoiceText, trackVoiceTerminal: b.trackVoiceTerminal, rememberVoiceOperation: b.rememberVoiceOperation, getVoiceOperationId: b.getVoiceOperationId, beginVoiceSubmission: b.beginVoiceSubmission, voiceOperationSessionId: b.voiceOperationSessionId, hasVoiceSubmissionPending: b.hasVoiceSubmissionPending, rebindVoiceOperationToDraft: b.rebindVoiceOperationToDraft, completeVoiceSubmission: b.completeVoiceSubmission, encodeWav: b.encodeWav, loadEffectiveModelConfig: b.loadEffectiveModelConfig,scheduledTaskDraftCronReject: b.scheduledTaskDraftCronReject });},
+      return Object.freeze({bt: b.bt, textMatchesBtKey: b.textMatchesBtKey, isDefaultChatTitle: b.isDefaultChatTitle, authoritySyncBufferSnapshot: b.authoritySyncBufferSnapshot, normalizePinvouScene: b.normalizePinvouScene, pinvouSceneStorageKey: b.pinvouSceneStorageKey, normalizePinvouSceneEvents: b.normalizePinvouSceneEvents, loadPinvouSceneEventsForSession: b.loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession: b.savePinvouSceneEventsForSession, recordPinvouSceneForMessage: b.recordPinvouSceneForMessage, pinvouSceneForMessagePos: b.pinvouSceneForMessagePos, getBuffer: b.getBuffer, freshBuffer: b.freshBuffer, stashEvictedSessionDraft: b.stashEvictedSessionDraft, hydratedMessageKey: b.hydratedMessageKey, mergeHydratedArtifacts: b.mergeHydratedArtifacts, isProtectedScheduledBuffer: b.isProtectedScheduledBuffer, touchSessionBuffer: b.touchSessionBuffer, registerScheduledRunOwner: b.registerScheduledRunOwner, scheduledRunOwnerVisibleRank: b.scheduledRunOwnerVisibleRank, scheduledRunOwnerPriority: b.scheduledRunOwnerPriority, pruneScheduledRunSessionOwners: b.pruneScheduledRunSessionOwners, isScheduledRunTerminal: b.isScheduledRunTerminal, rememberScheduledRunOwner: b.rememberScheduledRunOwner, scheduledRunBuffer: b.scheduledRunBuffer, markScheduledInitialTurnActive: b.markScheduledInitialTurnActive, markScheduledInitialTurnTerminal: b.markScheduledInitialTurnTerminal, beginScheduledOpenActivation: b.beginScheduledOpenActivation, rollbackScheduledOpenActivation: b.rollbackScheduledOpenActivation, markRemoteTurn: b.markRemoteTurn, onSessionEvent: b.onSessionEvent, isScheduledRunSession: b.isScheduledRunSession, defineSubscriptionStateProperty: b.defineSubscriptionStateProperty, copySubscriptionStateObject: b.copySubscriptionStateObject, subscriptionStateValue: b.subscriptionStateValue, rerenderFromMessagesCore: b.rerenderFromMessagesCore, liveChatItemKeptForHydration: b.liveChatItemKeptForHydration, commitReconciledWorkingSet: b.commitReconciledWorkingSet, loadScheduledTaskTemplateSources: b.loadScheduledTaskTemplateSources, rememberScheduledTaskTemplateSource: b.rememberScheduledTaskTemplateSource, attachScheduledTaskTemplateSource: b.attachScheduledTaskTemplateSource, attachAndPruneScheduledTaskTemplateSources: b.attachAndPruneScheduledTaskTemplateSources, upsertScheduledTask: b.upsertScheduledTask, applyScheduledRunViewed: b.applyScheduledRunViewed, invalidateScheduledTaskReads: b.invalidateScheduledTaskReads, invalidateScheduledRecentRuns: b.invalidateScheduledRecentRuns, invalidateScheduledRecentRunsForSession: b.invalidateScheduledRecentRunsForSession, scheduleScheduledRunRefresh: b.scheduleScheduledRunRefresh, scheduledTaskErrorText: b.scheduledTaskErrorText, setScheduledTaskError: b.setScheduledTaskError, dismissScheduledTaskError: b.dismissScheduledTaskError, clearScheduledTaskLoadError: b.clearScheduledTaskLoadError, beginScheduledTaskLoad: b.beginScheduledTaskLoad, endScheduledTaskLoad: b.endScheduledTaskLoad, scheduledTaskRequestStamp: b.scheduledTaskRequestStamp, isCurrentScheduledTaskRequest: b.isCurrentScheduledTaskRequest, selectScheduledTask: b.selectScheduledTask, clearScheduledTaskSelection: b.clearScheduledTaskSelection, extractBalancedJsonObject: b.extractBalancedJsonObject, parseLooseJsonObject: b.parseLooseJsonObject, parseScheduledTaskDraftFromText: b.parseScheduledTaskDraftFromText, normalizeScheduledTaskDraft: b.normalizeScheduledTaskDraft, activeScheduledTaskModelConfig: b.activeScheduledTaskModelConfig, lockScheduledTaskDraftModel: b.lockScheduledTaskDraftModel, scheduledTaskInputFromDraft: b.scheduledTaskInputFromDraft, autoCreateScheduledTaskDraft: b.autoCreateScheduledTaskDraft, createScheduledTask: b.createScheduledTask, loadScheduledTasks: b.loadScheduledTasks, readScheduledTask: b.readScheduledTask, mergeScheduledTaskRecentRuns: b.mergeScheduledTaskRecentRuns, loadScheduledTaskRuns: b.loadScheduledTaskRuns, loadScheduledTaskRecentRuns: b.loadScheduledTaskRecentRuns, refreshScheduledTaskData: b.refreshScheduledTaskData, refreshScheduledRunShortcutUntilLinked: b.refreshScheduledRunShortcutUntilLinked, upsertScheduledTaskRun: b.upsertScheduledTaskRun, runScheduledTaskAction: b.runScheduledTaskAction, updateScheduledTask: b.updateScheduledTask, pauseScheduledTask: b.pauseScheduledTask, resumeScheduledTask: b.resumeScheduledTask, toggleScheduledTaskPinned: b.toggleScheduledTaskPinned, deleteScheduledTask: b.deleteScheduledTask, runScheduledTaskNow: b.runScheduledTaskNow, startScheduledTaskChat: b.startScheduledTaskChat, toolCallAlreadyFinished: b.toolCallAlreadyFinished, hasChatItemForTool: b.hasChatItemForTool, toolCallAlreadyStarted: b.toolCallAlreadyStarted, sendMessageToSession: b.sendMessageToSession, addSystemItem: b.addSystemItem, addAuthoritySyncNotice: b.addAuthoritySyncNotice, compactPruneRollupText: b.compactPruneRollupText, removeCompactionStartItem: b.removeCompactionStartItem, addOrMergePruneCompaction: b.addOrMergePruneCompaction, handleChatUsageEvent: b.handleChatUsageEvent, handleChatCompactionEvent: b.handleChatCompactionEvent, handleChatPlanSnapshotEvent: b.handleChatPlanSnapshotEvent, handleChatPlanReadyEvent: b.handleChatPlanReadyEvent, handleChatPlanResolvedEvent: b.handleChatPlanResolvedEvent, timeStr: b.timeStr, createNewSession: b.createNewSession, reportSessionSwitchFailure: b.reportSessionSwitchFailure, loadWorkingSetFrom: b.loadWorkingSetFrom, saveWorkingSetTo: b.saveWorkingSetTo, loadPersonaEventsForSession: b.loadPersonaEventsForSession, loadPinvouReviewsForSession: b.loadPinvouReviewsForSession, raisePinvouSummonHighwater: b.raisePinvouSummonHighwater, scheduleHistoryRefresh: b.scheduleHistoryRefresh, mergeHydratedMessages: b.mergeHydratedMessages, hydratedChatItemKey: b.hydratedChatItemKey, switchToSession: b.switchToSession, openScheduledRunChat: b.openScheduledRunChat, exitScheduledRunChat: b.exitScheduledRunChat, recentScheduledRunForSession: b.recentScheduledRunForSession, leaveSessionView: b.leaveSessionView, applyDeletedSession: b.applyDeletedSession, onSessionDeleted: b.onSessionDeleted, renameSession: b.renameSession, toggleSessionPinned: b.toggleSessionPinned, archiveSession: b.archiveSession, restoreArchivedSession: b.restoreArchivedSession, toolResultText: b.toolResultText, toolResultDisplayContent: b.toolResultDisplayContent, escapeHtml: b.escapeHtml, renderMarkdown: b.renderMarkdown, parsePlanSnapshot: b.parsePlanSnapshot, parseUserAnswers: b.parseUserAnswers, parseCarefulBlocked: b.parseCarefulBlocked, userMessageInputProvenance: b.userMessageInputProvenance, isInternalUserMessageProvenance: b.isInternalUserMessageProvenance, userMessageDisplayText: b.userMessageDisplayText, persistMessagesFor: b.persistMessagesFor, isShellExecutionTool: b.isShellExecutionTool, utf8Length: b.utf8Length, updateToolItem: b.updateToolItem, formatShellSnapshot: b.formatShellSnapshot, shellCommandForItem: b.shellCommandForItem, shellSnapshotKey: b.shellSnapshotKey, terminalShellHistoryMatch: b.terminalShellHistoryMatch, applyShellSnapshots: b.applyShellSnapshots, scheduleShellPoll: b.scheduleShellPoll, runShellPoll: b.runShellPoll, patchLastItem: b.patchLastItem, hasUnresolvedItem: b.hasUnresolvedItem, basename: b.basename, isAbsPath: b.isAbsPath, normalizedPath: b.normalizedPath, applyWorkspaceReboundMark: b.applyWorkspaceReboundMark, sessionRecentlyRebound: b.sessionRecentlyRebound, rebaseArtifactPathsForRebind: b.rebaseArtifactPathsForRebind, pathIsRebindStale: b.pathIsRebindStale, noteArtifactChange: b.noteArtifactChange, isSharedMcpArtifactPath: b.isSharedMcpArtifactPath, artifactBelongsToSession: b.artifactBelongsToSession, filterSessionArtifacts: b.filterSessionArtifacts, isDeliverable: b.isDeliverable, markTurnDirtyArtifact: b.markTurnDirtyArtifact, untrackArtifact: b.untrackArtifact, findPresentedArtifact: b.findPresentedArtifact, updatePresentedArtifact: b.updatePresentedArtifact, pushArtifactPath: b.pushArtifactPath, extractArtifactPath: b.extractArtifactPath, extractArtifactPaths: b.extractArtifactPaths, reconcileArtifacts: b.reconcileArtifacts, fileMutationAction: b.fileMutationAction, composePlanMarkdown: b.composePlanMarkdown, isBusyFor: b.isBusyFor, formatAttachmentDisplayText: b.formatAttachmentDisplayText, queuedPayloadEnvelope: b.queuedPayloadEnvelope, stripMentionBlockForComposerRestore: b.stripMentionBlockForComposerRestore, makeQueuedMessage: b.makeQueuedMessage, rebuiltQueuedPayload: b.rebuiltQueuedPayload, rebuiltQueuedMetaPayload: b.rebuiltQueuedMetaPayload, getComposerDraft: b.getComposerDraft, setComposerDraft: b.setComposerDraft, prefillComposer: b.prefillComposer, inspectPinvou: b.inspectPinvou, recordPinvouReview: b.recordPinvouReview, dismissPinvouReview: b.dismissPinvouReview, summonPinvou: b.summonPinvou, resolvePinvouReview: b.resolvePinvouReview, persistPinvouReviews: b.persistPinvouReviews, planCardHydrationKey: b.planCardHydrationKey, reasoningEventIndex: b.reasoningEventIndex, streamingReasoningItem: b.streamingReasoningItem, finalizeStreamingReasoning: b.finalizeStreamingReasoning, visibleUserTurnIndex: b.visibleUserTurnIndex, latestOpenTimelineStart: b.latestOpenTimelineStart, recordTurnStarted: b.recordTurnStarted, cancelPendingStreamNotify: b.cancelPendingStreamNotify, preserveInterruptedAssistantPresentation: b.preserveInterruptedAssistantPresentation, startReasoningBlock: b.startReasoningBlock, appendReasoningBlock: b.appendReasoningBlock, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, isPresentArtifactTool: b.isPresentArtifactTool, artifactPathFromToolOutput: b.artifactPathFromToolOutput, shouldUseToolOutputAsArtifact: b.shouldUseToolOutputAsArtifact, presentArtifactAbsPath: b.presentArtifactAbsPath, parseToolResultPayload: b.parseToolResultPayload, numOr0: b.numOr0, adjustCounters: b.adjustCounters, startMonitorPolling: b.startMonitorPolling, stopMonitorPolling: b.stopMonitorPolling, pollMonitor: b.pollMonitor, loadSettings: b.loadSettings, loadSelectedPet: b.loadSelectedPet, setSelectedPet: b.setSelectedPet, enqueueSettingsWrite: b.enqueueSettingsWrite, submitFeedback: b.submitFeedback, discoverLocalVllm: b.discoverLocalVllm, getImageInputCapability: b.getImageInputCapability, loadModels: b.loadModels, readPublishedModelsEvidence: b.readPublishedModelsEvidence,
+    readLastSuccessfulModelsEvidence: b.readLastSuccessfulModelsEvidence, readModelsReadGeneration: b.readModelsReadGeneration, revealModelApiKey: b.revealModelApiKey, switchModel: b.switchModel, testModelConnection: b.testModelConnection, testImageInputCapability: b.testImageInputCapability, probeEndpointModels: b.probeEndpointModels, refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, handleMemoryWrite: b.handleMemoryWrite, orderedMemoryWarnings: b.orderedMemoryWarnings, applyMemoryProfileState: b.applyMemoryProfileState, applyMemoryWriteState: b.applyMemoryWriteState, upsertMemoryValue: b.upsertMemoryValue, rehydratePendingMemoryCandidates: b.rehydratePendingMemoryCandidates, discardStaleLoad: b.discardStaleLoad, loadOrganizeHistory: b.loadOrganizeHistory, applyMemoryOverview: b.applyMemoryOverview, loadMemoryOverview: b.loadMemoryOverview, updateMemoryItem: b.updateMemoryItem, deleteMemoryItem: b.deleteMemoryItem, resolveMemoryCandidate: b.resolveMemoryCandidate, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, discardPlan: b.discardPlan, exitPlanToYolo: b.exitPlanToYolo, planStuckReplan: b.planStuckReplan, submitUserInput: b.submitUserInput, beginModeSwitchAttempt: b.beginModeSwitchAttempt, settleModeSwitchSuccess: b.settleModeSwitchSuccess, handleModeSwitchFailure: b.handleModeSwitchFailure, editResendSyncBlocked: b.editResendSyncBlocked, openContainingFolder: b.openContainingFolder, revealSessionFolder: b.revealSessionFolder, openScheduledTaskFolder: b.openScheduledTaskFolder, deliverableCategory: b.deliverableCategory, sessionTitleById: b.sessionTitleById, currentMemoryArtifacts: b.currentMemoryArtifacts, listDeliverableIndex: b.listDeliverableIndex, conversationAttachmentArgs: b.conversationAttachmentArgs, pickAndAttach: b.pickAndAttach, loadPersonas: b.loadPersonas, createPersona: b.createPersona, updatePersona: b.updatePersona, deletePersona: b.deletePersona, personaName: b.personaName, recordPersonaEvent: b.recordPersonaEvent, equipPersona: b.equipPersona, postCardCreatorIntro: b.postCardCreatorIntro, normalizeMountedCollections: b.normalizeMountedCollections, applyMountedCollections: b.applyMountedCollections, mountedCollectionTargetAtEnqueue: b.mountedCollectionTargetAtEnqueue, updateMountedCollections: b.updateMountedCollections, mountCollection: b.mountCollection, setCollectionEnabled: b.setCollectionEnabled, removeCollection: b.removeCollection, checkForUpdate: b.checkForUpdate, checkDependencies: b.checkDependencies, setVoiceInputStatus: b.setVoiceInputStatus, emitVoiceDiagnostic: b.emitVoiceDiagnostic, voiceFlowError: b.voiceFlowError, normalizeVoiceError: b.normalizeVoiceError, requestVoiceMedia: b.requestVoiceMedia, mergeFloatChunks: b.mergeFloatChunks, downsamplePcm: b.downsamplePcm, closeVoiceAsrSetup: b.closeVoiceAsrSetup, downloadKbModel: b.downloadKbModel, cancelVoiceInput: b.cancelVoiceInput, appendVoiceText: b.appendVoiceText, trackVoiceTerminal: b.trackVoiceTerminal, rememberVoiceOperation: b.rememberVoiceOperation, getVoiceOperationId: b.getVoiceOperationId, beginVoiceSubmission: b.beginVoiceSubmission, voiceOperationSessionId: b.voiceOperationSessionId, hasVoiceSubmissionPending: b.hasVoiceSubmissionPending, rebindVoiceOperationToDraft: b.rebindVoiceOperationToDraft, completeVoiceSubmission: b.completeVoiceSubmission, encodeWav: b.encodeWav, loadEffectiveModelConfig: b.loadEffectiveModelConfig,scheduledTaskDraftCronReject: b.scheduledTaskDraftCronReject });},
     "tauriMain": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
       return Object.freeze({ authoritySyncBufferSnapshot: b.authoritySyncBufferSnapshot, bt: b.bt, textMatchesBtKey: b.textMatchesBtKey, isDefaultChatTitle: b.isDefaultChatTitle, normalizePinvouScene: b.normalizePinvouScene, pinvouSceneStorageKey: b.pinvouSceneStorageKey, normalizePinvouSceneEvents: b.normalizePinvouSceneEvents, loadPinvouSceneEventsForSession: b.loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession: b.savePinvouSceneEventsForSession, recordPinvouSceneForMessage: b.recordPinvouSceneForMessage, pinvouSceneForMessagePos: b.pinvouSceneForMessagePos, markRemoteTurn: b.markRemoteTurn, onSessionEvent: b.onSessionEvent, isScheduledRunSession: b.isScheduledRunSession, rerenderFromMessagesCore: b.rerenderFromMessagesCore, liveChatItemKeptForHydration: b.liveChatItemKeptForHydration, planCardHydrationKey: b.planCardHydrationKey, defineSubscriptionStateProperty: b.defineSubscriptionStateProperty, copySubscriptionStateObject: b.copySubscriptionStateObject, subscriptionStateValue: b.subscriptionStateValue, userMessageDisplayText: b.userMessageDisplayText, persistMessagesFor: b.persistMessagesFor, toolResultText: b.toolResultText, toolResultDisplayContent: b.toolResultDisplayContent, escapeHtml: b.escapeHtml, renderMarkdown: b.renderMarkdown, parsePlanSnapshot: b.parsePlanSnapshot, parseUserAnswers: b.parseUserAnswers, parseCarefulBlocked: b.parseCarefulBlocked, userMessageInputProvenance: b.userMessageInputProvenance, isInternalUserMessageProvenance: b.isInternalUserMessageProvenance, patchLastItem: b.patchLastItem, hasUnresolvedItem: b.hasUnresolvedItem, composePlanMarkdown: b.composePlanMarkdown, commitReconciledWorkingSet: b.commitReconciledWorkingSet });
     },
     "tauriSessions": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
-      return Object.freeze({ getBuffer: b.getBuffer, freshBuffer: b.freshBuffer, stashEvictedSessionDraft: b.stashEvictedSessionDraft, hydratedMessageKey: b.hydratedMessageKey, mergeHydratedArtifacts: b.mergeHydratedArtifacts, isProtectedScheduledBuffer: b.isProtectedScheduledBuffer, touchSessionBuffer: b.touchSessionBuffer, registerScheduledRunOwner: b.registerScheduledRunOwner, scheduledRunOwnerVisibleRank: b.scheduledRunOwnerVisibleRank, scheduledRunOwnerPriority: b.scheduledRunOwnerPriority, pruneScheduledRunSessionOwners: b.pruneScheduledRunSessionOwners, isScheduledRunTerminal: b.isScheduledRunTerminal, rememberScheduledRunOwner: b.rememberScheduledRunOwner, scheduledRunBuffer: b.scheduledRunBuffer, markScheduledInitialTurnActive: b.markScheduledInitialTurnActive, markScheduledInitialTurnTerminal: b.markScheduledInitialTurnTerminal, beginScheduledOpenActivation: b.beginScheduledOpenActivation, rollbackScheduledOpenActivation: b.rollbackScheduledOpenActivation, createNewSession: b.createNewSession, reportSessionSwitchFailure: b.reportSessionSwitchFailure, loadWorkingSetFrom: b.loadWorkingSetFrom, saveWorkingSetTo: b.saveWorkingSetTo, loadPersonaEventsForSession: b.loadPersonaEventsForSession, loadPinvouReviewsForSession: b.loadPinvouReviewsForSession, raisePinvouSummonHighwater: b.raisePinvouSummonHighwater, scheduleHistoryRefresh: b.scheduleHistoryRefresh, mergeHydratedMessages: b.mergeHydratedMessages, hydratedChatItemKey: b.hydratedChatItemKey, switchToSession: b.switchToSession, openScheduledRunChat: b.openScheduledRunChat, exitScheduledRunChat: b.exitScheduledRunChat, recentScheduledRunForSession: b.recentScheduledRunForSession, leaveSessionView: b.leaveSessionView, applyDeletedSession: b.applyDeletedSession, onSessionDeleted: b.onSessionDeleted, renameSession: b.renameSession, toggleSessionPinned: b.toggleSessionPinned, archiveSession: b.archiveSession, restoreArchivedSession: b.restoreArchivedSession, applyWorkspaceReboundMark: b.applyWorkspaceReboundMark, rememberDraftWorkspaceRecent: b.rememberDraftWorkspaceRecent, maybePruneFailedWorkspaceRecent: b.maybePruneFailedWorkspaceRecent });
+      return Object.freeze({ getBuffer: b.getBuffer, freshBuffer: b.freshBuffer, stashEvictedSessionDraft: b.stashEvictedSessionDraft, hydratedMessageKey: b.hydratedMessageKey, mergeHydratedArtifacts: b.mergeHydratedArtifacts, isProtectedScheduledBuffer: b.isProtectedScheduledBuffer, touchSessionBuffer: b.touchSessionBuffer, registerScheduledRunOwner: b.registerScheduledRunOwner, scheduledRunOwnerVisibleRank: b.scheduledRunOwnerVisibleRank, scheduledRunOwnerPriority: b.scheduledRunOwnerPriority, pruneScheduledRunSessionOwners: b.pruneScheduledRunSessionOwners, isScheduledRunTerminal: b.isScheduledRunTerminal, rememberScheduledRunOwner: b.rememberScheduledRunOwner, scheduledRunBuffer: b.scheduledRunBuffer, markScheduledInitialTurnActive: b.markScheduledInitialTurnActive, markScheduledInitialTurnTerminal: b.markScheduledInitialTurnTerminal, beginScheduledOpenActivation: b.beginScheduledOpenActivation, rollbackScheduledOpenActivation: b.rollbackScheduledOpenActivation, createNewSession: b.createNewSession, reportSessionSwitchFailure: b.reportSessionSwitchFailure, loadWorkingSetFrom: b.loadWorkingSetFrom, saveWorkingSetTo: b.saveWorkingSetTo, loadPersonaEventsForSession: b.loadPersonaEventsForSession, loadPinvouReviewsForSession: b.loadPinvouReviewsForSession, raisePinvouSummonHighwater: b.raisePinvouSummonHighwater, scheduleHistoryRefresh: b.scheduleHistoryRefresh, mergeHydratedMessages: b.mergeHydratedMessages, hydratedChatItemKey: b.hydratedChatItemKey, switchToSession: b.switchToSession, openScheduledRunChat: b.openScheduledRunChat, exitScheduledRunChat: b.exitScheduledRunChat, recentScheduledRunForSession: b.recentScheduledRunForSession, leaveSessionView: b.leaveSessionView, applyDeletedSession: b.applyDeletedSession, onSessionDeleted: b.onSessionDeleted, renameSession: b.renameSession, toggleSessionPinned: b.toggleSessionPinned, archiveSession: b.archiveSession, restoreArchivedSession: b.restoreArchivedSession, applyWorkspaceReboundMark: b.applyWorkspaceReboundMark, rememberDraftWorkspaceRecent: b.rememberDraftWorkspaceRecent, maybePruneFailedWorkspaceRecent: b.maybePruneFailedWorkspaceRecent, beginModeSwitchAttempt: b.beginModeSwitchAttempt, settleModeSwitchSuccess: b.settleModeSwitchSuccess, handleModeSwitchFailure: b.handleModeSwitchFailure });
     },
     "tauriScheduled": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
@@ -6277,11 +6613,12 @@
     },
     "tauriSettings": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
-      return Object.freeze({ loadSettings: b.loadSettings, loadSelectedPet: b.loadSelectedPet, setSelectedPet: b.setSelectedPet, enqueueSettingsWrite: b.enqueueSettingsWrite, submitFeedback: b.submitFeedback, discoverLocalVllm: b.discoverLocalVllm, getImageInputCapability: b.getImageInputCapability, loadModels: b.loadModels, revealModelApiKey: b.revealModelApiKey, switchModel: b.switchModel, testModelConnection: b.testModelConnection, testImageInputCapability: b.testImageInputCapability, probeEndpointModels: b.probeEndpointModels, loadEffectiveModelConfig: b.loadEffectiveModelConfig });
+      return Object.freeze({ loadSettings: b.loadSettings, loadSelectedPet: b.loadSelectedPet, setSelectedPet: b.setSelectedPet, enqueueSettingsWrite: b.enqueueSettingsWrite, submitFeedback: b.submitFeedback, discoverLocalVllm: b.discoverLocalVllm, getImageInputCapability: b.getImageInputCapability, loadModels: b.loadModels, readPublishedModelsEvidence: b.readPublishedModelsEvidence,
+    readLastSuccessfulModelsEvidence: b.readLastSuccessfulModelsEvidence, readModelsReadGeneration: b.readModelsReadGeneration, revealModelApiKey: b.revealModelApiKey, switchModel: b.switchModel, testModelConnection: b.testModelConnection, testImageInputCapability: b.testImageInputCapability, probeEndpointModels: b.probeEndpointModels, loadEffectiveModelConfig: b.loadEffectiveModelConfig });
     },
     "tauriInteraction": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
-      return Object.freeze({ refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, discardPlan: b.discardPlan, exitPlanToYolo: b.exitPlanToYolo, planStuckReplan: b.planStuckReplan, submitUserInput: b.submitUserInput });
+      return Object.freeze({ refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, planStuckReplan: b.planStuckReplan, discardPlan: b.discardPlan, exitPlanToYolo: b.exitPlanToYolo, submitUserInput: b.submitUserInput, beginModeSwitchAttempt: b.beginModeSwitchAttempt, settleModeSwitchSuccess: b.settleModeSwitchSuccess, handleModeSwitchFailure: b.handleModeSwitchFailure, editResendSyncBlocked: b.editResendSyncBlocked, purgeModeSyncStateForSession: b.purgeModeSyncStateForSession });
     },
     "tauriMemory": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));

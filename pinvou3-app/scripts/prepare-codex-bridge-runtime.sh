@@ -30,12 +30,12 @@ fi
 # 同一个版本钉住全部目标。官方 nodejs.org 不发布 linux-loong64；该架构由
 # unofficial-builds 提供同版本构建（下载源见下方 node_dist_urls），sha256 单独
 # 钉在 node_sha256 中，来自该 release 的 SHASUMS256.txt。
-NODE_VERSION="24.22.1"
-CODEX_ACP_VERSION="2.2.2"
+NODE_VERSION="24.24.0"
+CODEX_ACP_VERSION="2.13.0"
 CODEX_ACP_PACKAGE="@agentclientprotocol/codex-acp"
-CLAUDE_ACP_VERSION="0.95.0"
+CLAUDE_ACP_VERSION="0.116.0"
 CLAUDE_ACP_PACKAGE="@agentclientprotocol/claude-agent-acp"
-CLAUDE_SDK_VERSION="0.3.309"
+CLAUDE_SDK_VERSION="0.3.337"
 BRIDGE_PACKAGE_DIR="$SCRIPT_DIR/codex-bridge-runtime"
 
 # Print one string field of manifest.json on stdout.
@@ -280,14 +280,18 @@ node_archive_ext() {
 }
 
 node_sha256() {
+  # Hashes are per-archive-format: linux entries are the tar.xz rows and
+  # darwin entries the tar.gz rows of the same SHASUMS256.txt (matching
+  # node_archive_ext below) — cross-checking a darwin hash against the
+  # tar.xz row will not match by design.
   case "$1" in
-    linux-x64) echo "6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6" ;;
-    linux-arm64) echo "dbabf7a1cbf947e6059ffad2c27b80041db97dea1e553b62afdee7f13fca336e" ;;
-    # 来自 https://unofficial-builds.nodejs.org/download/release/v24.22.1/SHASUMS256.txt
+    linux-x64) echo "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17" ;;
+    linux-arm64) echo "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31" ;;
+    # 来自 https://unofficial-builds.nodejs.org/download/release/v24.24.0/SHASUMS256.txt
     # （并已通过下载 tar.xz 复核）。
-    linux-loong64) echo "5653027bb2f60b88771997000bb27c2983ae46176d35c26da352dc71ee6b6b58" ;;
-    darwin-x64) echo "d132557e7ee2b85af08b0c8c34338e65c6430f2238d01f727728ef42dc83b035" ;;
-    darwin-arm64) echo "89c682593d76cd44233fa53b1563264e7de9cbb189cad169135c5b4fadfbc0a7" ;;
+    linux-loong64) echo "d190bfc0421dc23ac04cfc4d97780a335c967eabd059954a119f16be5cf353d8" ;;
+    darwin-x64) echo "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272" ;;
+    darwin-arm64) echo "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14" ;;
     *) return 1 ;;
   esac
 }
@@ -344,7 +348,7 @@ for node_target in "${NODE_TARGETS[@]}"; do
   node_archive_path="$BUILD_DIR/$node_archive"
   downloaded=false
   for base_url in $(node_dist_urls "$node_target"); do
-    if curl --fail --location --retry 2 --connect-timeout 15 \
+    if curl --fail --location --retry 2 --connect-timeout 15 --max-time 600 \
       "$base_url/$node_archive" --output "$node_archive_path"; then
       downloaded=true
       break
@@ -386,7 +390,22 @@ npm_ci_for_target() {
   # here during a cross build (ENOEXEC). Dependency resolution is governed by
   # --os/--cpu/--libc above, not by the interpreter. Outside cross builds
   # NPM_NODE_ROOT equals NODE_DIST_ROOT, so nothing changes.
-  PATH="$NPM_NODE_ROOT/bin:$PATH" "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
+  # Per-leg bound (r12 review), the same discipline as
+  # scripts/ci/npm-ci-bounded.sh: a wedged registry must fail this step at
+  # its own budget, not burn the job's timeout-minutes window. Where GNU
+  # timeout exists it is used with the same --kill-after discipline; where it
+  # does not (macOS images), the step degrades loudly to the job cap — the
+  # helper's documented pattern. The double probe (command -v, then
+  # --version) keeps Windows' System32 sleep utility, which resolves on PATH
+  # but rejects GNU flags, out of the bounded branch.
+  NPM_CI_BUDGET_SECS="${NPM_CI_BUDGET_SECS:-900}"
+  if command -v timeout >/dev/null 2>&1 && timeout --version >/dev/null 2>&1; then
+    PATH="$NPM_NODE_ROOT/bin:$PATH" timeout --kill-after=15 "$NPM_CI_BUDGET_SECS" \
+      "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
+  else
+    echo "::warning::GNU timeout unavailable on $(uname -s); bridge-prep npm ci runs without a per-leg bound (under CI the job's timeout-minutes cap still applies)"
+    PATH="$NPM_NODE_ROOT/bin:$PATH" "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
+  fi
 }
 
 npm_ci_for_target "$ACP_ROOT" "$NODE_OS" "$NODE_CPU"

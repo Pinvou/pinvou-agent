@@ -9,16 +9,27 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::core::model_endpoint::{is_anthropic_endpoint, models_probe_url, strip_v1_suffix};
+use crate::core::model_endpoint::{
+    BOUNDED_JSON_BODY_CAP_BYTES, is_anthropic_endpoint, models_probe_url, strip_v1_suffix,
+};
 use crate::platform::credential_store::{CredentialStore, SystemCredentialStore};
 use crate::platform::prefs::{ModelPreset, SavedModel, UserPrefs};
 
-/// Upper bound on a buffered `/metrics` body. The poll runs at ~1 Hz and
-/// reqwest buffers the whole response in `text()`, so a misbehaving local
-/// endpoint must not balloon memory; a real vLLM export is tens to a few
-/// hundred KiB. Applies to the declared `Content-Length` only — chunked
-/// responses are bounded by the 3 s request timeout instead.
+/// Upper bound on the buffered `/metrics` text body. The poll runs at ~1 Hz,
+/// so a misbehaving endpoint must not balloon memory; a real vLLM metrics
+/// export is tens to a few hundred KiB. Enforced twice: on the declared
+/// `Content-Length` before reading, and by streaming chunked bodies through
+/// [`read_bounded_chunks`] (no `Content-Length` to pre-check there — `text()`
+/// would have read them unbounded until the 3 s request timeout).
 const MAX_METRICS_BODY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Upper bound on the `/v1/models` JSON body. Parsed into `serde_json::Value`
+/// (~30-40x memory expansion), so it is derived from
+/// [`BOUNDED_JSON_BODY_CAP_BYTES`] — the same 8 MiB JSON budget as the core
+/// `/models` probes — instead of the larger metrics text allowance. Enforced
+/// on the declared `Content-Length` and by streaming chunks through
+/// [`read_bounded_chunks`].
+const MAX_MODELS_BODY_BYTES: u64 = BOUNDED_JSON_BODY_CAP_BYTES as u64;
 
 /// 当前模型运行态 + 本地 vLLM 指标。字段名暂保留 vllm 兼容前端。
 #[derive(Debug, Clone, Default, Serialize)]
@@ -409,7 +420,12 @@ async fn snapshot_for_model_config(
     };
 
     let (served_model, mut max_model_len, listed_entries) = match models_resp {
-        Some(r) => match r.json::<serde_json::Value>().await.ok() {
+        // Bounded like the `/metrics` leg below (r18 limits audit follow-up):
+        // this sibling body in the same poll was the probe's last unbounded
+        // read — `json()` buffers whatever the endpoint sends until the 3 s
+        // request timeout. A refused body degrades to "no probe facts", the
+        // same outcome a parse failure already had.
+        Some(r) => match read_bounded_models_body(r).await {
             Some(v) => {
                 // Roster size for the native follow-up's attribution gate
                 // (a configured=None snapshot may only follow a
@@ -463,7 +479,9 @@ async fn snapshot_for_model_config(
     let metrics_text = match metrics_resp {
         Some(r) if r.status().is_success() => match r.content_length() {
             Some(n) if n > MAX_METRICS_BODY_BYTES => None,
-            _ => r.text().await.ok(),
+            // Chunked responses carry no Content-Length: stream the body
+            // under the same bound instead of the unbounded `text()`.
+            _ => read_bounded_metrics_body(r).await,
         },
         _ => None,
     };
@@ -609,6 +627,86 @@ fn transport_class(err: &reqwest::Error) -> &'static str {
         err.is_connect(),
         &err.to_string(),
     )
+}
+
+/// Stream a `/metrics` body under [`MAX_METRICS_BODY_BYTES`]: chunked
+/// responses have no `Content-Length`, so the pre-check cannot bound them
+/// and an unbounded `text()` would read whatever the endpoint sends until
+/// the 3 s request timeout. Accumulate through `bytes_stream` and degrade to
+/// `None` (metrics unavailable) as soon as the accumulated body crosses the
+/// cap — the same streamed shape as the ima connector's JSON read, and the
+/// same outcome as an over-cap `Content-Length`. Decoding is lossy (as the
+/// old `text()` path was): a stray invalid byte must degrade one metric line,
+/// not the whole probe.
+async fn read_bounded_metrics_body(response: reqwest::Response) -> Option<String> {
+    let capacity = response
+        .content_length()
+        .map(|n| n.min(MAX_METRICS_BODY_BYTES) as usize)
+        .unwrap_or(0);
+    let bytes =
+        read_bounded_chunks(response.bytes_stream(), MAX_METRICS_BODY_BYTES, capacity).await?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The `/v1/models` twin of [`read_bounded_metrics_body`]: the same
+/// `Content-Length` pre-check plus a streamed chunk read, but bounded by
+/// [`MAX_MODELS_BODY_BYTES`] (the 8 MiB core JSON budget) instead of the
+/// larger metrics text allowance.
+async fn read_bounded_models_body(response: reqwest::Response) -> Option<serde_json::Value> {
+    let declared_len = response.content_length();
+    if declared_len.is_some_and(|n| n > MAX_MODELS_BODY_BYTES) {
+        return None;
+    }
+    let capacity = declared_len
+        .map(|n| n.min(MAX_MODELS_BODY_BYTES) as usize)
+        .unwrap_or(0);
+    read_bounded_models_chunks(response.bytes_stream(), MAX_MODELS_BODY_BYTES, capacity).await
+}
+
+/// The parse half of [`read_bounded_models_body`], generic over the chunk
+/// stream so tests can drive the cap and decode paths without constructing an
+/// HTTP response. `capacity` is only an allocation hint (clamped to `cap`);
+/// production passes the declared `Content-Length` so a normal poll reserves
+/// once instead of growing through several reallocations. Decoding is
+/// `from_slice`, NOT a lossy string: the old `json()` refused a body carrying
+/// invalid UTF-8 inside a string, and a replacement-char decode would silently
+/// accept a corrupted listing.
+async fn read_bounded_models_chunks<T, E, S>(
+    stream: S,
+    cap: u64,
+    capacity: usize,
+) -> Option<serde_json::Value>
+where
+    S: futures_util::Stream<Item = Result<T, E>>,
+    T: std::ops::Deref<Target = [u8]>,
+{
+    let bytes = read_bounded_chunks(stream, cap, capacity).await?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The accumulation half of both bounded body reads, generic over the chunk
+/// stream so tests can drive the cap and error paths without constructing an
+/// HTTP response (r5 review: this enforcement point shipped untested — a
+/// regression to an unbounded read would have stayed green). `capacity` is an
+/// allocation hint clamped to `cap`, so a hostile or inaccurate declared
+/// length cannot trigger an over-cap allocation before the stream is read.
+/// Returns raw bytes: each caller owns its own decoding policy.
+async fn read_bounded_chunks<T, E, S>(stream: S, cap: u64, capacity: usize) -> Option<Vec<u8>>
+where
+    S: futures_util::Stream<Item = Result<T, E>>,
+    T: std::ops::Deref<Target = [u8]>,
+{
+    use futures_util::StreamExt;
+    let mut body: Vec<u8> = Vec::with_capacity(capacity.min(cap as usize));
+    futures_util::pin_mut!(stream);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        if body.len().saturating_add(chunk.len()) as u64 > cap {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
 }
 
 fn parse_models_response(
@@ -1081,6 +1179,189 @@ mod tests {
     use crate::platform::paths::tests::ENV_LOCK;
     use crate::platform::prefs::ModelPreset;
 
+    #[tokio::test]
+    async fn bounded_metrics_read_rejects_an_over_cap_stream() {
+        // r5 review: the streaming cap shipped with no test — a regression to
+        // an unbounded read would have stayed green. Half-cap chunks: two
+        // pass, the third crosses the line and the read degrades to None
+        // (metrics unavailable), the same outcome as an over-cap
+        // Content-Length.
+        let half = (MAX_METRICS_BODY_BYTES / 2) as usize;
+        let over: Vec<Result<Vec<u8>, ()>> = vec![
+            Ok(vec![b'a'; half]),
+            Ok(vec![b'b'; half]),
+            Ok(vec![b'c'; 8]),
+        ];
+        assert_eq!(
+            read_bounded_chunks(futures_util::stream::iter(over), MAX_METRICS_BODY_BYTES, 0).await,
+            None
+        );
+        // At-cap stays Some with the full body.
+        let at_cap: Vec<Result<Vec<u8>, ()>> = vec![Ok(vec![b'a'; half]), Ok(vec![b'b'; half])];
+        let body = read_bounded_chunks(
+            futures_util::stream::iter(at_cap),
+            MAX_METRICS_BODY_BYTES,
+            0,
+        )
+        .await
+        .expect("at-cap body must decode");
+        assert_eq!(body.len() as u64, MAX_METRICS_BODY_BYTES);
+        // A mid-stream error degrades to None like an over-cap body.
+        let broken: Vec<Result<Vec<u8>, ()>> = vec![Ok(b"hello".to_vec()), Err(())];
+        assert_eq!(
+            read_bounded_chunks(
+                futures_util::stream::iter(broken),
+                MAX_METRICS_BODY_BYTES,
+                0
+            )
+            .await,
+            None
+        );
+    }
+
+    fn padded_models_body(total_len: usize) -> Vec<u8> {
+        let prefix = b"{\"data\":[{\"id\":\"m\"}],\"pad\":\"";
+        let suffix = b"\"}";
+        assert!(total_len >= prefix.len() + suffix.len());
+        let mut body = Vec::with_capacity(total_len);
+        body.extend_from_slice(prefix);
+        body.resize(total_len - suffix.len(), b'a');
+        body.extend_from_slice(suffix);
+        body
+    }
+
+    /// Boundary pin for the 8 MiB `/v1/models` JSON cap: a valid listing at
+    /// exactly the cap parses, while one byte past it is refused. The helper is
+    /// driven with the production cap, so both ends of `n <= cap` stay pinned.
+    #[tokio::test]
+    async fn bounded_models_read_enforces_the_exact_json_boundary() {
+        let at_cap = padded_models_body(MAX_MODELS_BODY_BYTES as usize);
+        let value = read_bounded_models_chunks(
+            futures_util::stream::iter(vec![Ok::<Vec<u8>, ()>(at_cap)]),
+            MAX_MODELS_BODY_BYTES,
+            0,
+        )
+        .await
+        .expect("an exact-cap /v1/models listing must parse");
+        assert_eq!(
+            value.get("data").and_then(|d| d.as_array()).map(Vec::len),
+            Some(1)
+        );
+
+        let over = padded_models_body(MAX_MODELS_BODY_BYTES as usize + 1);
+        assert_eq!(
+            read_bounded_models_chunks(
+                futures_util::stream::iter(vec![Ok::<Vec<u8>, ()>(over)]),
+                MAX_MODELS_BODY_BYTES,
+                0,
+            )
+            .await,
+            None,
+            "an 8 MiB + 1 /v1/models body must be refused, not parsed"
+        );
+    }
+
+    /// r18 limits audit follow-up: the sibling `/v1/models` body in the same
+    /// poll was still read unbounded while `/metrics` was capped. The
+    /// over-cap body here is VALID JSON, so a `None` can only come from the
+    /// cap and not from a parse failure — without the cap the read returns a
+    /// parsed value and this goes red.
+    #[tokio::test]
+    async fn bounded_models_read_rejects_an_over_cap_stream() {
+        let half = (MAX_MODELS_BODY_BYTES / 2) as usize;
+        let mut padded = b"{\"pad\":\"".to_vec();
+        padded.resize(padded.len() + half, b'a');
+        let over: Vec<Result<Vec<u8>, ()>> =
+            vec![Ok(padded), Ok(vec![b'a'; half]), Ok(b"\"}".to_vec())];
+        assert_eq!(
+            read_bounded_models_chunks(futures_util::stream::iter(over), MAX_MODELS_BODY_BYTES, 0)
+                .await,
+            None,
+            "an over-cap /v1/models body must be refused, not parsed"
+        );
+        // A body well under the cap still parses (proves the None above is
+        // the cap, not a decode failure).
+        let ok: Vec<Result<Vec<u8>, ()>> = vec![Ok(br#"{"data":[{"id":"m"}]}"#.to_vec())];
+        let value =
+            read_bounded_models_chunks(futures_util::stream::iter(ok), MAX_MODELS_BODY_BYTES, 0)
+                .await
+                .expect("an under-cap listing must parse");
+        assert_eq!(
+            value.get("data").and_then(|d| d.as_array()).map(Vec::len),
+            Some(1)
+        );
+        // Invalid UTF-8 inside a string stays a refusal, as the old
+        // `json()` path was: a lossy decode would accept a corrupted listing.
+        let bad: Vec<Result<Vec<u8>, ()>> = vec![Ok(b"{\"id\":\"\xff\"}".to_vec())];
+        assert_eq!(
+            read_bounded_models_chunks(futures_util::stream::iter(bad), MAX_MODELS_BODY_BYTES, 0)
+                .await,
+            None
+        );
+    }
+
+    /// Pins the cap split at both production call sites: `/metrics` keeps the
+    /// 16 MiB text cap on its Content-Length pre-check and streamed reader,
+    /// while `/v1/models` uses the 8 MiB JSON cap (derived from core) on both.
+    /// The behavioural boundary tests above drive the helpers; this guards the
+    /// constants and call-site wiring against a swapped or unbounded read.
+    #[test]
+    fn probe_body_caps_split_metrics_text_from_models_json() {
+        assert_eq!(MAX_METRICS_BODY_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_MODELS_BODY_BYTES, 8 * 1024 * 1024);
+        assert_eq!(
+            MAX_MODELS_BODY_BYTES,
+            crate::core::model_endpoint::BOUNDED_JSON_BODY_CAP_BYTES as u64
+        );
+        let source = include_str!("model_probe.rs");
+        let prod_end = source.find("mod tests {").expect("tests module present");
+        let prod = &source[..prod_end];
+        let compact = |text: &str| -> String {
+            text.chars()
+                .filter(|c| !c.is_whitespace() && *c != ',')
+                .collect()
+        };
+        let prod_compact = compact(prod);
+        assert!(
+            prod_compact.contains(&compact("Some(n) if n > MAX_METRICS_BODY_BYTES => None,")),
+            "the /metrics Content-Length pre-check must use the 16 MiB text cap"
+        );
+        assert!(
+            prod_compact.contains(&compact(
+                "read_bounded_chunks(response.bytes_stream(), MAX_METRICS_BODY_BYTES, capacity)"
+            )),
+            "the /metrics streamed read must use the 16 MiB text cap"
+        );
+        assert!(
+            prod_compact.contains(&compact(".is_some_and(|n| n > MAX_MODELS_BODY_BYTES)")),
+            "the /v1/models Content-Length pre-check must use the 8 MiB JSON cap"
+        );
+        assert!(
+            prod_compact.contains(&compact(
+                "read_bounded_models_chunks(response.bytes_stream(), MAX_MODELS_BODY_BYTES, capacity)"
+            )),
+            "the /v1/models streamed read must use the 8 MiB JSON cap"
+        );
+    }
+
+    /// The bounded `/v1/models` read must stay wired at the call site: the
+    /// behavioural test above drives the helper, this pins the probe to it
+    /// (the unbounded `json()` call must not come back).
+    #[test]
+    fn models_probe_body_read_stays_bounded() {
+        let source = include_str!("model_probe.rs");
+        let prod_end = source.find("mod tests {").expect("tests module present");
+        let prod = &source[..prod_end];
+        assert!(
+            prod.contains("read_bounded_models_body(r).await"),
+            "the /v1/models leg must go through the bounded reader"
+        );
+        assert!(
+            !prod.contains(".json::<serde_json::Value>()"),
+            "the /v1/models leg must not buffer the body unbounded again"
+        );
+    }
+
     #[test]
     fn vllm_target_kind_classifies_by_host() {
         // 本地推理引擎:环回 + 私有 IP 段
@@ -1468,6 +1749,119 @@ mod tests {
             "keyless servers must not receive an Authorization header"
         );
         assert_eq!(snap.status, VllmStatus::Busy);
+    }
+
+    /// models 腿对「声明长度超帽」应答的优雅降级钉(round-3 review 改名与
+    /// 改述,原 M3):声明 Content-Length 超过 MAX_MODELS_BODY_BYTES 的
+    /// /models 应答不得 panic、不得污染 snapshot——served model 落 None,
+    /// snapshot 照常返回,端点只被打一次。注:这不是预检与流式帽的判别钉
+    /// ——mock 在 body 中途断开,即使删掉 Content-Length 预检,截断错误
+    /// 经流式帽同样落到 None,黑盒 seam 观察不到「读 body 前」被拒(两者
+    /// 对外结果冗余,只差实际消耗的字节);预检只是免去每次 ~1Hz 轮询缓冲
+    /// 最多 8 MiB。metrics 腿的预检在 Response seam 上仍无测试。
+    #[tokio::test]
+    async fn models_probe_degrades_a_hostile_declared_length_body() {
+        use crate::core::model_endpoint::models_mock;
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mock = models_mock::spawn_truncated(
+            "/models",
+            200,
+            r#"{"data":[{"id":"served-model","max_model_len":131072}]}"#,
+            MAX_MODELS_BODY_BYTES as usize + 1,
+        );
+        let snap = snapshot_for_model_config(
+            &mock.base_url,
+            Some("served-model".to_string()),
+            ModelPreset::LocalVllm,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("snapshot completes despite the over-cap listing");
+        assert_eq!(
+            mock.hits_for("/models"),
+            1,
+            "the probe must reach the models endpoint exactly once"
+        );
+        assert_eq!(
+            snap.model, None,
+            "a hostile declared-length listing must degrade to no served model, not panic"
+        );
+    }
+
+    /// The `/metrics` leg keeps its 16 MiB text allowance while `/v1/models`
+    /// is on the 8 MiB JSON cap: a 9 MiB `/metrics` body (above the JSON cap,
+    /// below the text cap) must still parse and surface Busy. Swapping either
+    /// metrics leg to `MAX_MODELS_BODY_BYTES` turns this red.
+    #[tokio::test]
+    async fn metrics_probe_parses_a_body_above_the_models_json_cap() {
+        use crate::core::model_endpoint::models_mock;
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut metrics = String::from("vllm:num_requests_running 1\n");
+        metrics.push_str(&"#".repeat(9 * 1024 * 1024));
+        let mock = models_mock::spawn(&[
+            (
+                "/models",
+                200,
+                r#"{"data":[{"id":"served-model","max_model_len":131072}]}"#.into(),
+            ),
+            ("/metrics", 200, metrics),
+        ]);
+        let snap = snapshot_for_model_config(
+            &mock.base_url,
+            Some("served-model".to_string()),
+            ModelPreset::LocalVllm,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("snapshot completes with an over-8 MiB metrics body");
+        assert_eq!(
+            snap.status,
+            VllmStatus::Busy,
+            "a >8 MiB /metrics body must still parse under the 16 MiB text cap"
+        );
+        assert_eq!(snap.model.as_deref(), Some("served-model"));
+    }
+
+    /// Behavioural over-cap pin at the snapshot seam: an actual 9 MiB
+    /// `/v1/models` listing (Content-Length and body both >8 MiB) must
+    /// degrade to no served model instead of being parsed under the 16 MiB
+    /// metrics allowance.
+    #[tokio::test]
+    async fn models_probe_rejects_a_nine_mib_listing() {
+        use crate::core::model_endpoint::models_mock;
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let listing = format!(
+            "{{\"data\":[{{\"id\":\"oversized-model\",\"max_model_len\":131072}}],\"pad\":\"{}\"}}",
+            "a".repeat(9 * 1024 * 1024)
+        );
+        assert!(listing.len() as u64 > MAX_MODELS_BODY_BYTES);
+        let mock = models_mock::spawn(&[
+            ("/models", 200, listing),
+            ("/metrics", 200, "vllm:num_requests_running 0\n".to_string()),
+        ]);
+        let snap = snapshot_for_model_config(
+            &mock.base_url,
+            Some("oversized-model".to_string()),
+            ModelPreset::LocalVllm,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("snapshot completes despite the over-cap listing");
+        assert_eq!(
+            mock.hits_for("/models"),
+            1,
+            "the probe must reach the models endpoint exactly once"
+        );
+        assert_eq!(
+            snap.model, None,
+            "a 9 MiB /v1/models listing must be refused, not parsed"
+        );
     }
 
     /// The happy-path snapshot surfaces the parsed queue gauges under the
@@ -3248,6 +3642,7 @@ vllm:time_to_first_token_seconds_sum{engine=\"0\",model_name=\"qwen36_35b_256k\"
             credential_state: crate::platform::credential_store::CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         };
         model.auth_mode = Some("none".to_string());
         // SAFETY: ENV_LOCK 由 locked_env() 持有,env 写入已串行。

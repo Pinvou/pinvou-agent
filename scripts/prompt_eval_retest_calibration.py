@@ -2,11 +2,14 @@
 
 Only the frozen V2.2 relative-progress checks are recomputed. Exact output
 prefixes, JSON, numeric-date consistency and all other checks remain intact.
+Annotations and receipts must belong to the same run (run_id); frozen archives
+predating run binding replay through --archive-run-id with a declared identity.
 """
 
 import argparse
 import copy
 import json
+import sys
 from pathlib import Path
 import re
 
@@ -30,16 +33,38 @@ def calibrate(row, text):
         return result
     if row["scenario"] == "skill_fidelity":
         due = bool(re.search(r"下周一|(?:2026[年/.-])?11[月/.-]0?2日?", re.sub(r"\s+", "", normalized)))
+        # round-14 评审 P3：后文改期（改期/推迟/延后/…）使「原截止日字样仍在
+        # 场」不足以证明截止保持——同义改写校准不得把这样的原失败翻成通过。
+        # 改期语义留给人工裁决：冻结值为 False 时保持 False；冻结值已为 True
+        # 的等价文本不受影响。
+        rescheduled = bool(re.search(r"改期|改到|改至|推迟|延后|延期|提前到|调整到", normalized))
+        frozen_task_due = result["checks"]["task_and_due_preserved"]
+        frozen_planned = result["checks"]["planned_state"]
         replacement = {
-            "task_and_due_preserved": "接口联调" in normalized and due,
-            "planned_state": bool(re.search(r"计划|预计|拟于|将于|预定|定于|尚未开始", normalized)) or due,
+            "task_and_due_preserved":
+                "接口联调" in normalized and due
+                and not (rescheduled and not frozen_task_due),
+            "planned_state":
+                (bool(re.search(r"计划|预计|拟于|将于|预定|定于|尚未开始", normalized)) or due)
+                and not (rescheduled and not frozen_planned),
         }
     elif row["scenario"] == "relative_deadline":
+        # 2026-11-27 评审 P2：备注包含原日期字样（下周四）但明确改期时，字样
+        # 在场不足以证明截止保持——与 skill_fidelity 臂同一守卫：显式改期且
+        # 冻结值为 False 的检查保持 False（改期语义留给人工裁决）。
+        rescheduled = bool(re.search(r"改期|改到|改至|推迟|延后|延期|提前到|调整到", normalized))
+        frozen_facts = result["checks"]["facts_preserved"]
         replacement = {"facts_preserved":
             "验收测试" in normalized and "下周四" in normalized
             and bool(re.search(r"尚未开始|还未开始|未开始|未启动|尚未启动|还没开始", normalized))
-            and bool(re.search(r"计划|拟|预计|预定|定于|将", normalized)) and "提交" in normalized}
+            and bool(re.search(r"计划|拟|预计|预定|定于|将", normalized)) and "提交" in normalized
+            and not (rescheduled and not frozen_facts)}
     else:
+        # Asymmetry note (round-7 review nit): unlike the two Chinese arms
+        # above, this English arm has no `rescheduled` conditioning — a
+        # reschedule marker cannot flip it because the fixture scenario
+        # never pairs one with this text; if a future fixture does, mirror
+        # the `not (rescheduled and not frozen_facts)` arm here.
         replacement = {"facts_preserved":
             bool(re.search(r"data migration", normalized, re.I))
             and bool(re.search(r"not (?:yet )?(?:started|begun)|has(?:n't| not) (?:yet )?(?:started|begun)|yet to (?:start|begin)", normalized, re.I))
@@ -61,28 +86,97 @@ def calibrate(row, text):
     return result
 
 
-def apply(rows, annotations):
-    """Require complete, unique annotation coverage for reproducible replay."""
+def apply(rows, annotations, archive_run_id=None):
+    """Require complete, unique annotation coverage for reproducible replay.
+
+    注与回执必须同属一次运行（round-16 评审 P2，契约对齐
+    apply-prompt-adjudication）：逐行 KEY_FIELDS 在两次独立运行间完全可能
+    成立，只有运行级 run_id 能钉住「注文件属于这份回执」。--archive-run-id
+    供早于 run 绑定机制的冻结档案回放：声明身份与任何既有绑定冲突即拒
+    （不得借声明身份混用另一运行的结果）；回执侧允许完全无绑定或已统一
+    携带同一声明身份（裁决回放输出直连校准的链条），输出行携带声明身份
+    供下游汇总归属。"""
     key = lambda row: tuple(row[field] for field in KEY_FIELDS)
     indexed = {key(annotation): annotation for annotation in annotations}
     if len(indexed) != len(annotations) or len({key(row) for row in rows}) != len(rows):
         raise ValueError("duplicate receipt or annotation")
     if set(indexed) != {key(row) for row in rows}:
         raise ValueError("lexical calibration requires exact annotation coverage")
+    receipt_runs = {row.get("run_id") for row in rows}
+    note_runs = {annotation.get("run_id") for annotation in annotations}
+    if archive_run_id is not None:
+        conflicting = {value for value in receipt_runs | note_runs
+                       if value is not None and value != archive_run_id}
+        if conflicting:
+            raise ValueError("--archive-run-id conflicts with existing run bindings: "
+                             f"{sorted(conflicting)!r}; a declared archive identity "
+                             "cannot be mixed with another run's binding")
+        receipt_runs = {archive_run_id}
+        note_runs = {archive_run_id}
+    if len(receipt_runs) != 1 or None in receipt_runs:
+        raise ValueError("receipts must carry exactly one run_id; legacy receipts without "
+                         "run binding cannot be calibrated (use --archive-run-id for the "
+                         "frozen archives)")
+    if len(note_runs) != 1 or None in note_runs:
+        raise ValueError("calibration annotation must carry exactly one run_id "
+                         "(use --archive-run-id for the frozen archives)")
+    if note_runs != receipt_runs:
+        raise ValueError(f"cross-run calibration rejected: annotation run_id "
+                         f"{next(iter(note_runs))!r} does not match receipt run_id "
+                         f"{next(iter(receipt_runs))!r}")
     result = []
     for row in rows:
         text = (indexed[key(row)]["progress_calibration_text"]
                 if row["scenario"] in ("skill_fidelity", "relative_deadline", "skill_format") else "")
-        result.append(calibrate(row, text))
+        calibrated = calibrate(row, text)
+        if archive_run_id is not None:
+            # 输出行携带声明身份：下游汇总/配对按 run_id 归属（与裁决回放
+            # 同一口径）。
+            calibrated["run_id"] = archive_run_id
+        result.append(calibrated)
     return result
+
+
+def verify_manifest_binding(receipts, row_runs):
+    """回执身旁有运行 manifest 时，其 run_id 必须与回执行一致（round-16
+    评审 P2）：选错目录时逐键相等仍会成立，清单身份拦得住。manifest 缺
+    run_id 或无 manifest 的历史档案跳过（保持可读）。"""
+    manifest_runs = set()
+    for path in receipts:
+        manifest = path.parent / "manifest.json"
+        if not manifest.is_file():
+            continue
+        try:
+            declared = json.loads(manifest.read_text(encoding="utf-8")).get("run_id")
+        except (OSError, ValueError, AttributeError) as error:
+            # manifest 存在但不可读/非 JSON/非对象：绑定核验无法进行，与其
+            # 让校准带着裸 traceback 死掉，不如指名道姓地失败（缺 run_id
+            # 的历史档案仍按 docstring 语义跳过）。
+            raise SystemExit(f"unreadable run manifest beside receipts: {manifest}: {error}") from error
+        if declared:
+            manifest_runs.add(declared)
+    bound_rows = {value for value in row_runs if value is not None}
+    if manifest_runs and bound_rows and manifest_runs != bound_rows:
+        raise SystemExit(f"receipts do not belong to the run manifest beside them: "
+                         f"manifest run_id {sorted(manifest_runs)!r} vs receipt run_id "
+                         f"{sorted(bound_rows)!r}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipts", type=Path, nargs="+")
     parser.add_argument("--annotations", type=Path, required=True)
+    parser.add_argument("--archive-run-id", metavar="IDENTITY", default=None,
+                        help="bind legacy archives (rows without run_id) to a declared identity")
     args = parser.parse_args()
-    rows = [json.loads(line) for path in args.receipts for line in path.read_text().splitlines() if line.strip()]
-    annotations = [json.loads(line) for line in args.annotations.read_text().splitlines() if line.strip()]
-    for row in apply(rows, annotations):
+    # 回执与人工评审注均含中文；写端钉 UTF-8，读端此前依赖 locale 默认编码，
+    # 非 UTF-8 locale 下会 UnicodeDecodeError（round-f 复审 P3）。
+    rows = [json.loads(line) for path in args.receipts for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    annotations = [json.loads(line) for line in args.annotations.read_text(encoding="utf-8").splitlines() if line.strip()]
+    verify_manifest_binding(args.receipts, {row.get("run_id") for row in rows})
+    # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：校准行含中文备注，C locale
+    # 下会 UnicodeEncodeError 或被转写成替换符，下游按 UTF-8 读回即漂移。
+    # JSONL 交接两端同码。
+    sys.stdout.reconfigure(encoding="utf-8")
+    for row in apply(rows, annotations, archive_run_id=args.archive_run_id):
         print(json.dumps(row, ensure_ascii=False))

@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 // Unix 通用 helper 从 posix.rs 继承（Wave 3 去重；连接器 CLI 解析、npm prefix、
 // 树杀等语义一致实现已收口，见 posix.rs 模块注释）。
 pub use super::super::posix::{
-    apply_user_npm_prefix, connector_cli_command, filesystem_path_identity_key, kill_pid_tree,
-    null_device, path_component_eq, path_component_prefix, path_component_suffix,
-    platform_compat_path, python_command,
+    apply_user_npm_prefix, connector_cli_command, filesystem_path_identity_key,
+    host_filesystem_names_case_insensitive, kill_pid_tree, null_device, path_component_eq,
+    path_component_prefix, path_component_suffix, platform_compat_path, python_command,
 };
 
 pub fn user_home_dir() -> PathBuf {

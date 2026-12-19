@@ -79,6 +79,11 @@ const protocolSources = {
   multiAgent: ['bridge/multiagent.js'],
   projects: ['bridge/projects.js'],
   computerUse: ['bridge/computer_use.js'],
+  // Round-11 review: the web lane's wire surface had no hash at all (the
+  // per-domain hashes above cover only tauri-lane files + the shared base),
+  // so a web invoke/listen span change would not redden any contract. One
+  // whole-file entry pins the web bridge's full invoke/listen surface.
+  webWireSurface: ['../web/bridge.js'],
 };
 
 const expectedProtocolHashes = {
@@ -292,7 +297,18 @@ const expectedProtocolHashes = {
   // recomputations are combined below. Re-verified on the usage-meter
   // occupancy fix rebased on top: the per-request context_input_tokens
   // consumption rides in the shared payload body, so no lane signature moved.
-  chat: 'd20512971494971c792d8f8d814e8cbe70100da4f22b7271e1c00c18a95097f6',
+  // Recomputed on the merged recovery-integration and round-33 containment
+  // source: recovery metadata settles at chat:done, detached child recovery
+  // keeps its routing, and the chat:done drain containment remains inside
+  // the captured listener span. Event names and payload shapes stay unchanged.
+  // Recomputed for PR #1039 review fixes: the backgrounded tool_end fast path
+  // now checks the shared shell predicate instead of a literal name list, and
+  // the shell wait observer trims item names (event names and payload shapes
+  // stay unchanged).
+  // Recomputed for the #946 stack merge onto the updated
+  // fix/frontend-turn-projection-parity head (now carrying main).
+  chat: 'b5d539187313b999c5d00c2de0397fcec9d011138ae3621dabd0bee0b89ddee0',
+
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
   // Recomputed for #445 round-8: exitPlanToYolo accepts an explicit target
@@ -307,7 +323,17 @@ const expectedProtocolHashes = {
   // moved verbatim into bridge-shared-helpers.js, taking their
   // discard_plan / get_mode_state / exit_plan_to_yolo invoke texts with them
   // (now hashed under the shared base). Same command surface.
-  interaction: '89d53712e66ea8577052281a37915a092a58b1763765d4ebccd55ee800920440',
+  // Recomputed for the round-33 review: the edit_last_turn invoke carries
+  // the captured sid instead of the live-active projection (same value
+  // today — the re-check and the invoke sit in one synchronous block — but
+  // robust against a future await inserted between them).
+  // r121 recompute (conscious, zhuowp 6345648133 P1 read-authority): the
+  // success arm no longer books the response payload — every arm routes
+  // through the shared settle-retry reconcile helper (get_mode_defaults),
+  // and the two approval-flow forwards move to the platform AppEventBus
+  // seam (JensenChen28 6345685640 decision) — the interaction domain's
+  // signature list changes accordingly.
+  interaction: 'bdc44fb99579980b4361be20af5e1d23652a5a620da820c72bda9dc19a7f9aa2',
   // Recomputed for the shared-helper dedup (see batch note above).
   knowledge: 'f9e241acb18d04c8d5d7d71b18d3d0350c3264bbc50e896b0f21b0e036286868',
   // memory recomputed for the memory-maintenance feature: organize_memory +
@@ -383,7 +409,13 @@ const expectedProtocolHashes = {
   // main's sidecar-helper wave (#596), aux-session surface and the
   // #713/#735/#701 lane merges; the pin below is the extractor's output on
   // the merged bridge/sessions.js (rebase onto main @ 88bff8582).
-  sessions: 'acee7f6975f19302026d6619618aadf8619e51684b271d024aa705e6c1efcd17',
+  // Recomputed for the round-24 fix wave: the materialization legs read the
+  // CURRENT get_mode_defaults from the backend at create time (round-24
+  // review L07-F2, stale-copy guard, fail-soft to the cached copy) — one new
+  // invoke entry in the sessions lane's call set; the abort-leg outcome
+  // notices (round-24 M2) reuse the existing set_plan_mode_next /
+  // exit_plan_to_yolo / set_session_mode commands, no other surface change.
+  sessions: '9963384442fa858e598f8e38249dc28740a9b00df4d4c59de433ad1fdfbf626d',
   // Recomputed for the dead-code cleanup: the dead saveSettingsAndRestart
   // wrapper (save_settings_and_restart invoke) was removed — no production
   // caller; the plain saveSettings + restart_app path stays the update route.
@@ -407,7 +439,13 @@ const expectedProtocolHashes = {
   // invoke payload gains `noAuth` (the form's keyless posture suppresses the
   // retained form key and the saved-credential fallback for the automatic
   // probe, same caliber as the two test commands).
-  settings: 'cded938320d66a29d605f1a3c2fb0f880f489409861bfc7c24d741f1c6e67fd1',
+  // Recomputed for the edit-intent parameter (review P2): save_model's
+  // invoke payload gains `editIntent` (the editor's edit-vs-add intent —
+  // an edit whose selected id has vanished must be rejected by the native
+  // writer, not folded into an identity hit). The key is camelCase per
+  // Tauri's top-level command-argument contract; a snake_case key decodes
+  // as absent and the guard never fires.
+  settings: 'e9b72a9e38f13b04a45d0048de3f021f3f153a4c92d860fb1bc51f3fe884e1b9',
   // Recomputed for the reintroduced update:progress listener: the 200 ms
   // download-progress coalescing machinery (trailing throttle, completion
   // flush, cancel/failure cleanup) is back as the frontend contract for the
@@ -437,7 +475,54 @@ const expectedProtocolHashes = {
   // ensure_folder_projects / update_project(roots, lastPrimaryRoot) /
   // projects_set_never_materialize / align_session_to_project
   // (bridge/projects.js).
-  projects: 'b7b41e3f15a938ab4a5cad8e28e70efe031f382cdced92a4022badf9119027d1',};
+  projects: 'b7b41e3f15a938ab4a5cad8e28e70efe031f382cdced92a4022badf9119027d1',
+  // Round-11 review: first registration — the web lane's invoke/listen
+  // surface (whole web/bridge.js file, see webWireSurface above). A span
+  // change in the web bridge now reddens this pin like the tauri domains.
+  // Recomputed for the rebase onto the post-#887 main: the merged web
+  // bridge carries main's own web-side evolution (the kb_model_cancel
+  // facade entry and the streaming htmlSource provenance fields) alongside
+  // the tri-mode admission/guardrail surface; this branch adds no web
+  // change of its own in the window — no new command or event surface.
+  // Recomputed for the rebase onto the #894-era main: main's usage-meter
+  // occupancy fix (#892) rewrote the chat:usage listener body (the
+  // per-request context_input_tokens reading is consumed ahead of the
+  // cumulative-input dirty guard); the extracted call set is unchanged
+  // (98 invoke/listen entries both sides) — no new command or event
+  // surface.
+  // Recomputed for the round-32 review fix wave: the flushQueued entry-arm
+  // throw-safety try/catch, the turn-scoped guardrail notice dedup (per-sid
+  // key registry cleared at the terminal bump), and the web-local per-sid
+  // table sweep on applyDeletedSession — string/closure edits only, the
+  // invoke/listen call surface is unchanged (no new command or event).
+  // Recomputed for the round-24 fix wave: the four recursive top-up drain
+  // containment sites (round-24 review M1), the truthful abort-leg outcome
+  // notices (M2), the fresh get_mode_defaults read (L07-F2), and the
+  // corrected stale comments — the extracted invoke/listen call set gains
+  // the new get_mode_defaults invoke; whole-file hash, no new event surface.
+  // Recomputed for the CI lint wave: the materialization-abort leg moved
+  // into the registerAbortedMaterialization helper (sonarjs
+  // cognitive-complexity) — the SAME invoke set, reordered (the helper
+  // declares before the IIFE); no command or event added or removed.
+  // Recomputed for the round-33 M1 containment wave: the chat:mode_changed
+  // and chat:done listener bodies gained the drain-containment comments
+  // inside the captured whole-file call spans (no command or event added or
+  // removed); queuePrepared/tokenless-requeue notify containment comments
+  // sit inside sendMessage's body, outside any captured call span.
+  // Round-19 recompute on the merged recovery-integration source: the web
+  // twin's setDraftMode gained the same epoch-guarded get_mode_defaults
+  // reconcile as the tauri bridge; no event surface changed. (The hash below
+  // initially pinned the pre-twin file — the stale-receipt arm now actually
+  // carries that reconcile, one get_mode_defaults invoke richer.)
+  // Recomputed after the main rebase for the combined model-evidence and
+    // r121 recompute (conscious, zhuowp 6345648133 P1 read-authority, the
+  // web twin): the web success arm no longer books the response payload —
+  // all arms route through the shared settle-retry reconcile helper
+  // (get_mode_defaults) exactly like the tauri lane.
+  // Recomputed for the #946 stack merge onto the updated
+  // fix/frontend-turn-projection-parity head (now carrying main).
+  webWireSurface: 'e57676beee32882f9d12f906d74d2c552cf2416ed1db5b66220af12e14629238',
+};
 
 for (const [domain, files] of Object.entries(protocolSources)) {
   const signatures = files.flatMap(file => {
@@ -502,7 +587,7 @@ for (const [domain, files] of Object.entries(protocolSources)) {
 // wave rebased on top: the probeEndpointModels shared facade joined the
 // settings cluster of the shared base (invoke-only; the usage-meter
 // occupancy fix's per-request consumption carries no signatures).
-const expectedSharedBaseHash = '0f07e50533c4249489dafc58df1dadb5f1c82a589a07b5bb3b746c81f4727851';
+const expectedSharedBaseHash = 'c46da23d2f9ee5826e6a4d36bf9128434544d0dad9ceac17c75ebd537a472447';
 const sharedBaseSource = fs.readFileSync(path.join(root, 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
 const sharedBaseSignatures = [
   ...extractCalls(sharedBaseSource, 'invoke').map(call => `shared/bridge-shared-helpers.js:invoke:${call}`),

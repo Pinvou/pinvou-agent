@@ -66,6 +66,7 @@ Use **Codex, Claude Code, or Kimi** through [ACP](docs/multi-agent-acp.md) in th
 ### 🔌 Real tools and connectors
 
 - **Unified tool store** for local MCP servers, remote MCP servers, CLI tools, and API connectors
+- Shell tool cards display **Terminal command** as their tool label. Expand the entry to inspect the available input and result.
 - **OAuth / SSO authorization** where supported — no manual key pasting
 - Ready-made connectors for **Feishu (Lark), DingTalk, WeCom, Tencent Meeting, Tencent Docs, Tencent ima, Obsidian**, plus QCC, PatSnap, Canva, AMap Weather, and more
 - **Remote control** — scan a QR code from your phone to view and steer the running workspace
@@ -122,7 +123,10 @@ Endpoints, model names, and API keys can also be managed directly in the applica
 ### Prerequisites
 
 - Git with submodule support
-- Node.js and npm
+- Node.js and npm (22.22.2+ on the 22 line, or 24.15.0+, for the app
+  toolchain — the locked dev graph requires it; the relay accepts Node
+  20+, the bundled bridge runtime Node 22+ — claude-agent-acp declares
+  >=22)
 - A current Rust toolchain
 - The [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/) for your platform
 - An accessible OpenAI-compatible model endpoint

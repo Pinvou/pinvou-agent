@@ -9,6 +9,16 @@ name: release-packages
 #   Environment 只是发布边界,不含分支保护规则),非 main ref 手动触发时产出 4/5 平台。
 # 普通 PR 不进入本工作流；版本/打包脚本的轻量契约由 pr-check.yml 验证。
 #
+# 资产命名 = 全平台统一前缀 pinvou-agent_<version>- + 平台各自生态的传统架构名:
+#   linux-{amd64,arm64,loong64}.deb — 架构段用 dpkg 架构名(deb 的消费方是 apt/dpkg
+#     世界,x86-64 在 Debian 系的传统名是 amd64;"x64" 只属于 Windows 生态);
+#   windows-x64-setup.exe — 微软生态的传统名 x64(.NET RID win-x64 同源) + NSIS
+#     安装器惯例 -setup 后缀;
+#   macos-universal.dmg — Apple 对 Intel+Apple Silicon 通用二进制的官方称呼
+#     Universal(Universal 2)。
+# CI artifact zip 名与资产名同源:资产名去扩展名、并把版本后的 `_` 换成 `-`
+# (pinvou-agent-<version>-<platform-token>)。
+#
 # 版本号单一事实来源 = 根目录 VERSION 文件。gate job 先跑
 # scripts/sync-version.mjs --check,把该脚本登记的每个版本文件逐一与 VERSION 比对
 # (打进安装包的是 pinvou3-app 的 tauri.conf.json / Cargo.toml / Cargo.lock /
@@ -66,12 +76,12 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
 
       - name: 版本同步脚本测试
         run: node --test scripts/tests/sync-version.test.mjs
@@ -91,15 +101,22 @@ jobs:
           echo "build_required=true" >> "$GITHUB_OUTPUT"
           echo "version=$V" >> "$GITHUB_OUTPUT"
 
-  # ── Job 2: Linux x86_64 deb ─────────────────────────────────────────
+  # ── Job 2: Linux amd64 deb ──────────────────────────────────────────
   build-linux-x64:
-    name: 构建 Linux x86_64 deb
+    name: 构建 Linux amd64 deb
     needs: check-version-bump
     if: needs.check-version-bump.outputs.build_required == 'true'
     # Linux 发布基线是 Ubuntu 22.04 (glibc 2.35)。发布二进制链接构建机的 glibc,
     # 在更新的 Ubuntu runner(当前 latest 指向 24.04/glibc 2.39)上构建会引入
     # 22.04 没有的 GLIBC_2.3x+ 符号引用,导致 22.04 用户启动即崩。runner 必须钉在
     # ubuntu-22.04,升级前先确认新基线决策(配套 glibc 下限守护步骤见构建尾部)。
+    # KEEP 22.04 (do not bump this job to a newer runner image): this job
+    # builds the distributable deb, whose glibc floor equals the build
+    # runner's glibc. The README declares Linux release artifacts support
+    # Ubuntu 22.04+ (glibc 2.35); building on a newer image (24.04 ships
+    # glibc 2.39) would silently raise the floor and break the minimum-system
+    # claim. Enforced by the glibc floor guard step below and
+    # scripts/tests/test_release_linux_floor_policy.py.
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
@@ -155,7 +172,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       # Hosted runners are single-disk (/ and /mnt share one ext4). The ENOSPC
       # record (2026-09-13): with the then-16G /mnt swapfile in place, x64
@@ -214,7 +231,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           # No npm cache. setup-node cannot be told not to save, so keeping
           # cache: 'npm' re-mints a main-scope single-lockfile entry
           # whenever the previous one is gone — evicted, or displaced by a
@@ -230,7 +247,10 @@ jobs:
 
       - name: 安装前端依赖
         working-directory: pinvou3-app
-        run: npm ci --prefer-offline --no-audit
+        # Wedged-registry bound, same class as the pr-check frontend lane:
+        # 900s fails the leg long before any of these release jobs' 90-360
+        # minute caps can fire.
+        run: timeout --kill-after=15 900 npm ci --prefer-offline --no-audit
 
       # build.js 自动注入 config/platforms/linux overlay,并自动准备 codex bridge。
       # 只打 deb(config overlay 的 targets 也只列了 deb)。
@@ -247,13 +267,13 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/scripts/repack-deb-xz.sh" "pinvou3_${VERSION}_amd64.deb"
 
       # tauri deb 产物默认名 pinvou3_<version>_amd64.deb,重命名为统一全平台命名
-      # pinvou-agent_<version>-linux-x64.deb(与制品 zip 名对齐)。
+      # pinvou-agent_<version>-linux-amd64.deb(与制品 zip 名对齐)。
       - name: 校验产物 + 统一命名 + sha256
         working-directory: pinvou3-app/src-tauri/target/release/bundle/deb
         run: |
           set -euo pipefail
           SRC="pinvou3_${VERSION}_amd64.deb"
-          DST="pinvou-agent_${VERSION}-linux-x64.deb"
+          DST="pinvou-agent_${VERSION}-linux-amd64.deb"
           test -f "$SRC" || { echo "❌ deb 产物不存在: $SRC"; ls -la; exit 1; }
           mv "$SRC" "$DST"
           SHA=$(sha256sum "$DST" | awk '{print $1}')
@@ -267,15 +287,15 @@ jobs:
       # 的 node + knowledge-host 的 pinvou-knowledge-server + ASR 引擎
       # sense-voice-main(knowledge-host 的 helper 是 shell、连接器 CLI 首用下载)。
       - name: glibc 下限守护 (Ubuntu 22.04 = glibc 2.35)
-        run: ./scripts/check-linux-glibc-floor.sh "pinvou3-app/src-tauri/target/release/bundle/deb/pinvou-agent_${VERSION}-linux-x64.deb" amd64
+        run: ./scripts/check-linux-glibc-floor.sh "pinvou3-app/src-tauri/target/release/bundle/deb/pinvou-agent_${VERSION}-linux-amd64.deb" amd64
 
       - name: 上传 deb artifact
         uses: actions/upload-artifact@v7
         with:
-          name: pinvou-agent-${{ needs.check-version-bump.outputs.version }}-linux-x64
+          name: pinvou-agent-${{ needs.check-version-bump.outputs.version }}-linux-amd64
           path: |
-            pinvou3-app/src-tauri/target/release/bundle/deb/pinvou-agent_${{ needs.check-version-bump.outputs.version }}-linux-x64.deb
-            pinvou3-app/src-tauri/target/release/bundle/deb/pinvou-agent_${{ needs.check-version-bump.outputs.version }}-linux-x64.deb.sha256
+            pinvou3-app/src-tauri/target/release/bundle/deb/pinvou-agent_${{ needs.check-version-bump.outputs.version }}-linux-amd64.deb
+            pinvou3-app/src-tauri/target/release/bundle/deb/pinvou-agent_${{ needs.check-version-bump.outputs.version }}-linux-amd64.deb.sha256
           retention-days: 90
           if-no-files-found: error
 
@@ -286,6 +306,9 @@ jobs:
     if: needs.check-version-bump.outputs.build_required == 'true'
     # 与 build-linux-x64 同理:Linux 发布基线是 Ubuntu 22.04 (glibc 2.35),
     # runner 钉在 ubuntu-22.04-arm,升级前先确认新基线决策。
+    # KEEP 22.04-arm (do not bump this job to a newer runner image): same
+    # reason as build-linux-x64 — the distributable deb links the build
+    # runner's glibc and the README floor is Ubuntu 22.04+ (glibc 2.35).
     runs-on: ubuntu-22.04-arm
     # 2026-10 实测:近 19 次完全成功的 release 构建 37m12s–46m22s
     # (历史观测峰值 48m14s 出自一次被取消 run 中的 arm64 job),
@@ -330,7 +353,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       # The ARM64 image has ample headroom (72G-era ~34G; the 2026-10-01
       # probe measured 79-102G free at job start on x64/arm), so the base
@@ -378,7 +401,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           # No npm cache — same policy and rationale as the first
           # setup-node above (dropping it stops the per-release main-scope
           # re-mint; the lost warmth is seconds of npm ci), pinned by
@@ -386,7 +409,10 @@ jobs:
 
       - name: 安装前端依赖
         working-directory: pinvou3-app
-        run: npm ci --prefer-offline --no-audit
+        # Wedged-registry bound, same class as the pr-check frontend lane:
+        # 900s fails the leg long before any of these release jobs' 90-360
+        # minute caps can fire.
+        run: timeout --kill-after=15 900 npm ci --prefer-offline --no-audit
 
       # 连接器 CLI 不在构建期下载或打入安装包；用户首次连接时，应用按
       # connectors.lock.json 在线下载、校验并安装到用户目录。
@@ -429,9 +455,9 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  # ── Job 4: Linux loongarch64 deb(x86_64 runner 全程交叉,GitHub 无 loong64 runner) ──
+  # ── Job 4: Linux loong64 deb(x86_64 runner 全程交叉,GitHub 无 loong64 runner) ──
   build-linux-loongarch64:
-    name: 构建 Linux loongarch64 deb
+    name: 构建 Linux loong64 deb
     needs: check-version-bump
     # 触发合同:只有手动触发或 push 到 main 才进入这个重交叉构建。
     # gate 无条件置 build_required=true;一旦本 workflow 的触发面扩大
@@ -451,6 +477,15 @@ jobs:
     # 实测上界(46m22s)的 ~1.2x——"交叉构建显著慢于原生"的旧假设偏悲观。
     # timeout 仍按 arm64 上限的 ~1.5x 放大(120 → 180,policy test 按联动
     # 公式钉住),对实测 ~3.3x 余量;样本尚少(n=1),先保持策略比率。
+    # KEEP 22.04 (do not bump this job to a newer runner image): it builds
+    # the distributable loong64 deb. The artifact's glibc floor comes from
+    # the sha256-pinned cross toolchain + deepin glibc-2.38 sysroot, not from
+    # the host runner's glibc, so it is not floor-coupled the way x64/arm64
+    # are; it stays on 22.04 conservatively because the host-side setup pins
+    # apt.llvm.org's jammy suite (llvm-toolchain-jammy-18 / libclang-18-dev),
+    # the shared cache keys carry the jammy name, and
+    # scripts/tests/test_release_loongarch64_policy.py pins this runner.
+    # Any image move must re-verify those three together.
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     env:
@@ -488,7 +523,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       # 同 build-linux-x64:ENOSPC 事故(2026-09-13)时旧 16G swapfile 下仅
       # ~13-14G 空闲(2026-10-01 探针:启动空闲 79-102G,见 ci-memory-setup.sh);
@@ -547,7 +582,7 @@ jobs:
           set -euo pipefail
           sudo mkdir -p /etc/apt/keyrings
           curl --proto '=https' --tlsv1.2 --location --silent --show-error --fail \
-            --retry 3 --retry-delay 2 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 https://apt.llvm.org/llvm-snapshot.gpg.key \
             | sudo gpg --dearmor --yes -o /etc/apt/keyrings/pinvou-llvm.gpg
           echo "deb [signed-by=/etc/apt/keyrings/pinvou-llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" \
             | sudo tee /etc/apt/sources.list.d/pinvou-llvm-18.list > /dev/null
@@ -576,7 +611,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           # No npm cache — same policy and rationale as the first
           # setup-node above (dropping it stops the per-release main-scope
           # re-mint; the lost warmth is seconds of npm ci), pinned by
@@ -584,7 +619,10 @@ jobs:
 
       - name: 安装前端依赖
         working-directory: pinvou3-app
-        run: npm ci --prefer-offline --no-audit
+        # Wedged-registry bound, same class as the pr-check frontend lane:
+        # 900s fails the leg long before any of these release jobs' 90-360
+        # minute caps can fire.
+        run: timeout --kill-after=15 900 npm ci --prefer-offline --no-audit
 
       # 全流程编排(scripts/ci-build-linux-loongarch64.sh,每步失败即停):
       # knowledge server 交叉 cargo build → SenseVoice 引擎交叉 cmake →
@@ -630,9 +668,9 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  # ── Job 5: Windows x86_64 nsis(仅受保护的 main 上下文) ─────────────
+  # ── Job 5: Windows x64 nsis(仅受保护的 main 上下文) ────────────────
   build-windows-x64:
-    name: 构建 Windows x86_64 nsis
+    name: 构建 Windows x64 nsis
     needs: check-version-bump
     if: github.ref == 'refs/heads/main' && needs.check-version-bump.outputs.build_required == 'true'
     runs-on: windows-latest
@@ -727,7 +765,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           # No npm cache — same policy and rationale as the first
           # setup-node above (dropping it stops the per-release main-scope
           # re-mint; the lost warmth is seconds of npm ci), pinned by
@@ -735,7 +773,14 @@ jobs:
 
       - name: 安装前端依赖
         working-directory: pinvou3-app
-        run: npm ci --prefer-offline --no-audit
+        # Wedged-registry bound, same class as the pr-check frontend lane:
+        # 900s fails the leg long before any of these release jobs' 90-360
+        # minute caps can fire. Through the guarded helper: Git Bash's
+        # coreutils availability differs across runner images, and a bare
+        # `timeout` that is absent kills the release leg at its first step
+        # instead of bounding it. The helper path is relative to this
+        # step's working-directory.
+        run: bash ../scripts/ci/npm-ci-bounded.sh 900
 
       - name: 初始化 Windows 独立运行时
         working-directory: pinvou3-app
@@ -858,7 +903,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           # No npm cache — same policy and rationale as the first
           # setup-node above (dropping it stops the per-release main-scope
           # re-mint; the lost warmth is seconds of npm ci), pinned by
@@ -866,7 +911,13 @@ jobs:
 
       - name: 安装前端依赖
         working-directory: pinvou3-app
-        run: npm ci --prefer-offline --no-audit
+        # Wedged-registry bound, same class as the pr-check frontend lane:
+        # 900s fails the leg long before any of these release jobs' 90-360
+        # minute caps can fire. Through the guarded helper: the macos-15
+        # image ships no GNU timeout, so a bare `timeout` here exits 127
+        # at this release leg's first step and no dmg is produced. The
+        # helper path is relative to this step's working-directory.
+        run: bash ../scripts/ci/npm-ci-bounded.sh 900
 
       - name: 构建 dmg
         working-directory: pinvou3-app

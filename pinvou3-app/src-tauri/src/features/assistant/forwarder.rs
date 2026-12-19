@@ -10,6 +10,58 @@ use super::*;
 use crate::features::assistant::engine_pool::{EnginePool, stamp_steer_generation};
 use deepseek_tui::session_manager::SavedSession;
 
+type RecoveryReceipt = deepseek_tui::core::events::RecoveryReceipt;
+type ChildRecoveryReceipts = std::collections::HashMap<String, RecoveryReceipt>;
+
+struct ChildRecoveryObservations<F: FnMut(&RecoveryReceipt)> {
+    pending: ChildRecoveryReceipts,
+    publish_stopped: F,
+}
+
+impl<F: FnMut(&RecoveryReceipt)> Drop for ChildRecoveryObservations<F> {
+    fn drop(&mut self) {
+        // Reclaim can abort the forwarder without closing the event stream
+        // normally. End its waiting notices without claiming the workers exited.
+        for (_, mut receipt) in self.pending.drain() {
+            receipt.state = "stopped".into();
+            receipt.next_retry_at_ms = None;
+            (self.publish_stopped)(&receipt);
+        }
+    }
+}
+
+fn finish_child_recovery(
+    observations: &mut ChildRecoveryReceipts,
+    agent_id: &str,
+    status: deepseek_tui::tools::subagent::AgentWorkerStatus,
+) -> Option<RecoveryReceipt> {
+    use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
+    if !status.is_terminal() {
+        return None;
+    }
+    let mut receipt = observations.remove(agent_id)?;
+    receipt.state = match status {
+        Status::Completed => "recovered",
+        Status::Cancelled => "cancelled",
+        _ => "stopped",
+    }
+    .into();
+    receipt.next_retry_at_ms = None;
+    Some(receipt)
+}
+
+fn publish_model_recovery(
+    app: &tauri::AppHandle,
+    store: &SessionStore,
+    session_id: &str,
+    receipt: &RecoveryReceipt,
+) {
+    crate::features::assistant::timing::record_model_recovery(store, session_id, receipt);
+    let payload = json!({ "session_id": session_id, "error": "Rate limit exceeded: model recovery state changed", "model_recovery": receipt });
+    let _ = app.emit("chat:transient_error", payload.clone());
+    crate::features::remote_control::forward_app_event(app, "chat:transient_error", payload);
+}
+
 /// Own persistence and notification on the blocking worker, rather than on
 /// the cancellable forwarder awaiting it. Reclaim can retire queued saves;
 /// once admitted, a save always publishes its exact durable revision before
@@ -276,6 +328,31 @@ fn persist_mcp_boot_receipt(
     }
 }
 
+/// Build the `chat:tool_end` payload emitted to Tauri and remote control.
+///
+/// `metadata` is forwarded verbatim, so a failed shell
+/// (`ToolError::ExecutionFailed`) delivers its structured facts as a JSON
+/// object. Frontend consumers currently read only
+/// `task_id`/`backgrounded`/`status` and `safety_level`/`blocked`; this helper
+/// guarantees event-payload delivery rather than a new shell-card UI.
+fn tool_end_payload(
+    session_id: &str,
+    id: &str,
+    name: &str,
+    output: String,
+    success: bool,
+    metadata: Option<serde_json::Value>,
+) -> serde_json::Value {
+    json!({
+        "session_id": session_id,
+        "id": id,
+        "name": name,
+        "output": output,
+        "success": success,
+        "metadata": metadata,
+    })
+}
+
 /// 后台 task：持续读 rx_event 转 Tauri emit。
 ///
 /// 关键点：监听 `Event::ApprovalRequired` 并主动 `approve_tool_call`。
@@ -300,6 +377,7 @@ pub(crate) fn spawn_event_forwarder(
     store: SessionStore,
     bridge: Pinvou3Bridge,
     execution_workspace: PathBuf,
+    instance_workspace_generation: Option<u64>,
     session_id: String,
     turn_events: broadcast::Sender<EngineTurnSignal>,
     scheduled_profile: Option<ScheduledRunProfile>,
@@ -322,6 +400,18 @@ pub(crate) fn spawn_event_forwarder(
     tauri::async_runtime::spawn(async move {
         let mut tool_inputs: std::collections::HashMap<String, (String, serde_json::Value)> =
             std::collections::HashMap::new();
+        // This instance's emitting workspace generation (reviews JensenChen28 5764675531 and zhuowp
+        // 5766212059/5766526920, semantics per round-4 P2 sub-gap a): the forwarder runs one task per engine
+        // incarnation, and **at spawn time** the caller captures that instance's identity generation at the same
+        // synchronous point that pins `engine_config.workspace`, passing it in
+        // with spawn (parameter, signature above). The async body must not read `workspace_generation`
+        // live — the task's first execution may already be past the rebind bind-commit-point
+        // generation advance, and a live read then would stamp the directory-A cold-start instance with generation B,
+        // letting card raises and decisions pass the atomic comparison and write the old directory's grants/denials into new-generation memory. The card-raise
+        // registration (ApprovalRequired → record) carries the passed-in identity generation; decision writes do the
+        // atomic invalidation comparison against the card's registered generation (remember_grant/denial): the old instance's cards are refused
+        // whole under the new generation (fail-safe re-ask), while the new instance's (new cwd) cards carry
+        // the advanced generation and land as usual.
         let mut turn_tracker = TurnCompletionTracker::default();
         let mut scheduled_engine_total_tokens = 0_u64;
         let mut scheduled_persistence_error: Option<String> = None;
@@ -380,6 +470,10 @@ pub(crate) fn spawn_event_forwarder(
             .try_state::<EnginePool>()
             .map(|pool| pool.inner().clone());
         let mut current_turn_id: Option<String> = None;
+        let mut child_recovery_observations = ChildRecoveryObservations {
+            pending: ChildRecoveryReceipts::new(),
+            publish_stopped: |receipt| publish_model_recovery(&app, &store, &session_id, receipt),
+        };
         let mut startup_first_output_recorded = false;
         // Dedupe memory for MCP boot receipts: the engine re-reports on every
         // real turn, so only failure-set changes are persisted (see
@@ -592,7 +686,8 @@ pub(crate) fn spawn_event_forwarder(
                             }),
                         );
                     }
-                    // 携带 metadata 让前端识别 careful hook 拦截 (safety_level=="dangerous")
+                    // 携带 metadata：失败工具保留结构化字段，前端也据此识别
+                    // careful hook 拦截 (safety_level=="dangerous")。
                     let (output, success, metadata) = tool_call_result_parts(result);
                     #[cfg(feature = "benchmark-hooks")]
                     if crate::features::assistant::timing::eval_observation_enabled(&session_id) {
@@ -711,14 +806,8 @@ pub(crate) fn spawn_event_forwarder(
                             payload,
                         );
                     }
-                    let payload = json!({
-                        "session_id": session_id,
-                        "id": id,
-                        "name": name,
-                        "output": output,
-                        "success": success,
-                        "metadata": metadata,
-                    });
+                    let payload =
+                        tool_end_payload(&session_id, &id, &name, output, success, metadata);
                     // request_user_input 收口：submit/cancel 已由底座转为工具结果。
                     if name == "request_user_input" {
                         crate::features::assistant::pending_user_input::clear(&session_id, &id);
@@ -738,6 +827,28 @@ pub(crate) fn spawn_event_forwarder(
                             if let Err(error) = h.cancel_user_input(id).await {
                                 eprintln!(
                                     "[pinvou3-app] cancel scheduled user input failed: {error:#}"
+                                );
+                            }
+                        });
+                    } else if crate::features::assistant::windowless_host::is_windowless_host() {
+                        // round-11 review: the same funnel as the ApprovalRequired windowless arm
+                        // above — a windowless host (headless / benchmark / evaluation
+                        // boot lane) has no one to answer a typed ask, so registering a pending entry and
+                        // emitting an input-confirmation event would only pin the unattended task to the whole-task timeout (run
+                        // reports timeout instead of an explainable result). Semantics per safety-modes §5
+                        // "windowless host deterministic decline": the base funnels the cancellation into a
+                        // tool result, the model can reroute and continue, and the task completes (the fail-safe
+                        // direction). No pending registration, no event: a confirmation card no one can answer
+                        // must not be minted.
+                        eprintln!(
+                            "[pinvou3-app] declining user input id={} (windowless host has no input consumer)",
+                            id
+                        );
+                        let h = approve_handle.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = h.cancel_user_input(id).await {
+                                eprintln!(
+                                    "[pinvou3-app] windowless user-input decline failed: {error:#}"
                                 );
                             }
                         });
@@ -882,44 +993,180 @@ pub(crate) fn spawn_event_forwarder(
                 Event::ApprovalRequired {
                     id,
                     tool_name,
+                    description,
+                    input,
+                    approval_key,
+                    approval_grouping_key,
+                    intent_summary,
                     approval_force_prompt,
-                    ..
                 } => {
                     // 多智能体会话与普通对话共用同一套审批语义（ADR-0006）：
                     // 只有无人值守的初始定时执行使用任务保存的批准策略；
-                    // 其余会话按普通对话处理。
-                    let should_approve = if scheduled_profile.is_some()
-                        && scheduled_unattended.load(Ordering::Acquire)
-                    {
-                        scheduled_tool_should_auto_approve(
+                    // All other sessions go through the tri-mode interactive approval surface (silent approval / hard-deny / card).
+                    if scheduled_profile.is_some() && scheduled_unattended.load(Ordering::Acquire) {
+                        let should_approve = scheduled_tool_should_auto_approve(
                             scheduled_profile.as_ref(),
                             approval_force_prompt,
-                        )
+                        );
+                        eprintln!(
+                            "[pinvou3-app] {} tool {} id={}",
+                            if should_approve {
+                                "auto-approving"
+                            } else {
+                                "denying"
+                            },
+                            tool_name,
+                            id
+                        );
+                        let h = approve_handle.clone();
+                        let id_clone = id.clone();
+                        tokio::spawn(async move {
+                            let result = if should_approve {
+                                h.approve_tool_call(id_clone).await
+                            } else {
+                                h.deny_tool_call(id_clone).await
+                            };
+                            if let Err(e) = result {
+                                eprintln!(
+                                    "[pinvou3-app] scheduled approval decision failed: {e:#}"
+                                );
+                            }
+                        });
+                    } else if crate::features::assistant::windowless_host::is_windowless_host() {
+                        // Review P2: windowless hosts (`pinvou agent run` / benchmark /
+                        // evaluation boot lanes) have no decision consumer — no window, no approval surface,
+                        // while the shared pool's turn posture (auto-approve) + storage arming would raise the
+                        // promptable surfaces (repo-law hold / typed ask / sandbox escalation /
+                        // execpolicy denial escalation / force_prompt hold) as interactive approvals.
+                        // A card no one can answer pins the task to the deadline. The semantic choice (same
+                        // direction as safety-modes §3.4 "deterministic allow/deny never raises a card"):
+                        // deterministic decline — the tool does not run, the model sees the denial and can
+                        // reroute, and the task completes. Declining is the fail-safe direction
+                        // (granting would equal silently executing work nobody approved); a force_prompt
+                        // hold also declines — it asks for a human, and there is none here.
+                        // No pending registration, no approval event: a card no one can answer must not be minted,
+                        // and the decline enters the transcript only through the engine's own tool denial. Unattended
+                        // scheduled runs keep the task-preservation arm above (non-force tools
+                        // can still be deterministically allowed), so this arm sits after it.
+                        eprintln!(
+                            "[pinvou3-app] declining tool {} id={} (windowless host has no approval consumer)",
+                            tool_name, id
+                        );
+                        let h = approve_handle.clone();
+                        let id_clone = id.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = h.deny_tool_call(id_clone).await {
+                                eprintln!("[pinvou3-app] windowless decline failed: {error:#}");
+                            }
+                        });
                     } else {
-                        true
-                    };
-                    eprintln!(
-                        "[pinvou3-app] {} tool {} id={}",
-                        if should_approve {
-                            "auto-approving"
-                        } else {
-                            "denying"
-                        },
-                        tool_name,
-                        id
-                    );
-                    let h = approve_handle.clone();
-                    let id_clone = id.clone();
-                    tokio::spawn(async move {
-                        let result = if should_approve {
-                            h.approve_tool_call(id_clone).await
-                        } else {
-                            h.deny_tool_call(id_clone).await
+                        use crate::features::assistant::pending_approvals::{
+                            ApprovalSurfaceDecision, approval_surface_decision,
                         };
-                        if let Err(e) = result {
-                            eprintln!("[pinvou3-app] scheduled approval decision failed: {e:#}");
+                        let mode_state = store.mode_state(&session_id);
+                        // Branch order (see the approval_surface_decision docs):
+                        // denial cache (exact key) > Plan defense > grant cache (grouping key)
+                        // > tri-mode stance. The grant/denial read paths carry the session dimension — the caches are
+                        // session-level memory and must not allow/implicate across sessions.
+                        let decision = approval_surface_decision(
+                            mode_state.mode,
+                            mode_state.ask_on_guardrail,
+                            approval_force_prompt,
+                            crate::features::assistant::pending_approvals::session_granted(
+                                &session_id,
+                                &approval_grouping_key,
+                            ),
+                            crate::features::assistant::pending_approvals::session_denied(
+                                &session_id,
+                                &approval_key,
+                            ),
+                        );
+                        match decision {
+                            ApprovalSurfaceDecision::ApproveSilently => {
+                                eprintln!(
+                                    "[pinvou3-app] session-granted auto-approving tool {} id={}",
+                                    tool_name, id
+                                );
+                                let h = approve_handle.clone();
+                                let id_clone = id.clone();
+                                tokio::spawn(async move {
+                                    if let Err(error) = h.approve_tool_call(id_clone).await {
+                                        eprintln!(
+                                            "[pinvou3-app] granted approval decision failed: {error:#}"
+                                        );
+                                    }
+                                });
+                                // No event: a silent approval has no card to raise, and ToolCallStarted already showed the call.
+                            }
+                            ApprovalSurfaceDecision::Deny(reason) => {
+                                eprintln!(
+                                    "[pinvou3-app] denying tool {} id={} reason={}",
+                                    tool_name,
+                                    id,
+                                    reason.reason_key()
+                                );
+                                let h = approve_handle.clone();
+                                let id_clone = id.clone();
+                                tokio::spawn(async move {
+                                    if let Err(error) = h.deny_tool_call(id_clone).await {
+                                        eprintln!(
+                                            "[pinvou3-app] guardrail deny decision failed: {error:#}"
+                                        );
+                                    }
+                                });
+                                // Hard-deny notice: reason is a stable English key (reason_key); the frontend
+                                // i18n maps the copy from it. No raw input, keeping sensitive arguments out of the event stream.
+                                // The payload goes through the single constructor (pending_approvals); its field set is pinned.
+                                let payload = crate::features::assistant::pending_approvals::guardrail_denied_payload(
+                                    &session_id,
+                                    &tool_name,
+                                    reason.reason_key(),
+                                );
+                                let _ = app.emit("chat:guardrail_denied", payload.clone());
+                                // Platform app-event bus (JensenChen28 6345685640 decision): the
+                                // approval-flow forwards ride the generic publisher composed with
+                                // the remote transport at lib.rs, keeping delivery/allowlist policy
+                                // in features/remote_control instead of a new direct feature edge.
+                                crate::platform::app_events::forward_app_event(
+                                    &app,
+                                    "chat:guardrail_denied",
+                                    payload,
+                                );
+                            }
+                            ApprovalSurfaceDecision::ShowCard => {
+                                // Register as pending, for decide_approval to settle and for the frontend to restore the card on remount.
+                                // The event payload is constructed from the same source as the registry (single constructor + key-set pin,
+                                // round-8 L3-F2) — field drift is no longer a two-place hand sync.
+                                let pending = crate::features::assistant::pending_approvals::PendingApproval {
+                                    approval_id: id.clone(),
+                                    tool_name: tool_name.clone(),
+                                    description: description.clone(),
+                                    input: input.clone(),
+                                    intent_summary: intent_summary.clone(),
+                                    approval_key: approval_key.clone(),
+                                    approval_grouping_key: approval_grouping_key.clone(),
+                                    force_prompt: approval_force_prompt,
+                                    created_at_ms: crate::features::assistant::pending_approvals::now_ms(),
+                                    // record stamps the registered generation via the third argument: this instance's
+                                    // emitting workspace generation snapshotted at spawn; the construction side leaves it empty.
+                                    request_workspace_generation: None,
+                                };
+                                crate::features::assistant::pending_approvals::record(
+                                    &session_id,
+                                    pending.clone(),
+                                    instance_workspace_generation,
+                                );
+                                let payload = crate::features::assistant::pending_approvals::approval_required_payload(&session_id, &pending);
+                                let _ = app.emit("chat:approval_required", payload.clone());
+                                // Platform app-event bus — same seam as the guardrail-deny forward above.
+                                crate::platform::app_events::forward_app_event(
+                                    &app,
+                                    "chat:approval_required",
+                                    payload,
+                                );
+                            }
                         }
-                    });
+                    }
                     // 不重复 emit chat:tool_start —— 上游 ToolCallStarted（带完整 input）
                     // 已先于 ApprovalRequired fire，前端已收到正确的 args。
                     // 之前在此 emit 会用 args=null 覆盖前端 toolMeta，导致产物路径丢失。
@@ -993,6 +1240,21 @@ pub(crate) fn spawn_event_forwarder(
                     activity,
                     ..
                 } if owner_session_id == session_id => {
+                    if let Some(receipt) = finish_child_recovery(
+                        &mut child_recovery_observations.pending,
+                        &id,
+                        activity.worker_status,
+                    ) {
+                        publish_model_recovery(&app, &store, &session_id, &receipt);
+                        crate::features::assistant::timing::record_agent_recovery_terminal(
+                            &store,
+                            &session_id,
+                            &id,
+                            deepseek_tui::tools::subagent::agent_worker_status_name(
+                                activity.worker_status,
+                            ),
+                        );
+                    }
                     let payload = json!({
                         "session_id": session_id,
                         "agent_id": id,
@@ -1024,6 +1286,28 @@ pub(crate) fn spawn_event_forwarder(
                     // 审计是应用账本：绑了项目目录的原生代码会话写会话私有目录，
                     // 不污染用户项目；其余会话账本根与执行根相同，行为不变。
                     let ws = bridge.audit_workspace(&session_id, &execution_workspace);
+                    let terminal_status = match &message {
+                        MM::Completed { .. } => Some(AgentWorkerStatus::Completed),
+                        MM::Failed { .. } => Some(AgentWorkerStatus::Failed),
+                        MM::Interrupted { .. } => Some(AgentWorkerStatus::Interrupted),
+                        MM::Cancelled { .. } => Some(AgentWorkerStatus::Cancelled),
+                        _ => None,
+                    };
+                    if let Some(status) = terminal_status {
+                        if let Some(receipt) = finish_child_recovery(
+                            &mut child_recovery_observations.pending,
+                            message.agent_id(),
+                            status,
+                        ) {
+                            publish_model_recovery(&app, &store, &session_id, &receipt);
+                            crate::features::assistant::timing::record_agent_recovery_terminal(
+                                &store,
+                                &session_id,
+                                message.agent_id(),
+                                deepseek_tui::tools::subagent::agent_worker_status_name(status),
+                            );
+                        }
+                    }
                     match message {
                         MM::Started { agent_id, .. } => {
                             if let Some(turn_id) = current_turn_id.as_deref() {
@@ -1889,23 +2173,27 @@ pub(crate) fn spawn_event_forwarder(
                     );
                 }
                 Event::ModelRecovery { receipt } => {
-                    // Bounded model rate-limit recovery (CodeWhale#141): the
-                    // engine retries the throttled request itself and reports
-                    // each autonomous recovery step. The turn stays alive and
-                    // the terminal events keep flowing, so this only surfaces
-                    // as an operational log line here, mirroring the engine's
-                    // parity face field-for-field (its Status message drops
-                    // the identity fields too); a dedicated UI surface that
-                    // also carries agent_id/turn_id would be a follow-up
-                    // product decision.
-                    log::info!(
-                        "[pinvou3][chat] model recovery sid={}: {} attempt {}/{} next_retry_at_ms={:?}",
-                        session_id,
-                        receipt.state,
-                        receipt.attempt,
-                        receipt.max_attempts,
-                        receipt.next_retry_at_ms
-                    );
+                    if receipt
+                        .turn_id
+                        .as_deref()
+                        .is_some_and(|turn_id| current_turn_id.as_deref() != Some(turn_id))
+                    {
+                        continue;
+                    }
+                    if let Some(agent_id) = &receipt.agent_id {
+                        if receipt.state == "waiting" {
+                            child_recovery_observations
+                                .pending
+                                .insert(agent_id.clone(), receipt.clone());
+                        } else if child_recovery_observations
+                            .pending
+                            .get(agent_id)
+                            .is_some_and(|pending| pending.operation_id == receipt.operation_id)
+                        {
+                            child_recovery_observations.pending.remove(agent_id);
+                        }
+                    }
+                    publish_model_recovery(&app, &store, &session_id, &receipt);
                 }
                 Event::Status { message } => {
                     log::debug!(
@@ -2013,8 +2301,154 @@ fn should_spawn_memory_review(enabled: bool, session_id: &str, capture_present: 
 }
 
 #[cfg(test)]
+#[path = "forwarder_native_tests.rs"]
+mod native_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{memory_review_in_scope, should_spawn_memory_review};
+
+    #[test]
+    fn model_recovery_child_terminal_closes_only_that_live_observation() {
+        use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
+        let mut observations = super::ChildRecoveryReceipts::new();
+        let receipt = super::RecoveryReceipt {
+            agent_id: Some("child-a".into()),
+            operation_id: Some("operation-a".into()),
+            turn_id: None,
+            attempt: 2,
+            max_attempts: 20,
+            next_retry_at_ms: Some(1900000000000),
+            state: "waiting".into(),
+        };
+        observations.insert("child-a".into(), receipt.clone());
+        let mut second = receipt;
+        second.agent_id = Some("child-b".into());
+        observations.insert("child-b".into(), second);
+        assert!(
+            super::finish_child_recovery(&mut observations, "child-a", Status::Running).is_none()
+        );
+        let terminal =
+            super::finish_child_recovery(&mut observations, "child-a", Status::Cancelled).unwrap();
+        assert_eq!(terminal.state, "cancelled");
+        assert_eq!(terminal.operation_id.as_deref(), Some("operation-a"));
+        assert_eq!(terminal.attempt, 2);
+        assert!(terminal.next_retry_at_ms.is_none());
+        assert!(observations.contains_key("child-b"));
+        assert!(
+            super::finish_child_recovery(&mut observations, "child-a", Status::Completed).is_none()
+        );
+        let stopped = super::finish_child_recovery(&mut observations, "child-b", Status::Failed)
+            .expect("failed child must close its live recovery observation");
+        assert_eq!(stopped.state, "stopped");
+        assert!(stopped.next_retry_at_ms.is_none());
+        assert!(observations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_recovery_forwarder_abort_settles_only_waiting_children() {
+        use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (stopped_tx, mut stopped_rx) = tokio::sync::mpsc::unbounded_channel();
+        let observer = tokio::spawn(async move {
+            let mut observations = super::ChildRecoveryObservations {
+                pending: super::ChildRecoveryReceipts::new(),
+                publish_stopped: |receipt: &super::RecoveryReceipt| {
+                    let _ = stopped_tx.send(receipt.clone());
+                },
+            };
+            let waiting = super::RecoveryReceipt {
+                agent_id: Some("waiting-child".into()),
+                operation_id: Some("waiting-operation".into()),
+                turn_id: None,
+                attempt: 3,
+                max_attempts: 20,
+                next_retry_at_ms: Some(1900000000000),
+                state: "waiting".into(),
+            };
+            let mut completed = waiting.clone();
+            completed.agent_id = Some("completed-child".into());
+            completed.operation_id = Some("completed-operation".into());
+            observations.pending.insert("waiting-child".into(), waiting);
+            observations
+                .pending
+                .insert("completed-child".into(), completed);
+            assert!(
+                super::finish_child_recovery(
+                    &mut observations.pending,
+                    "completed-child",
+                    Status::Completed,
+                )
+                .is_some()
+            );
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        ready_rx.await.unwrap();
+        observer.abort();
+        assert!(observer.await.unwrap_err().is_cancelled());
+        let stopped = stopped_rx.try_recv().unwrap();
+        assert_eq!(stopped.agent_id.as_deref(), Some("waiting-child"));
+        assert_eq!(stopped.operation_id.as_deref(), Some("waiting-operation"));
+        assert_eq!(stopped.state, "stopped");
+        assert_eq!(stopped.attempt, 3);
+        assert_eq!(stopped.max_attempts, 20);
+        assert!(stopped.next_retry_at_ms.is_none());
+        assert!(stopped_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tool_end_payload_emits_failed_error_metadata_as_object() {
+        use deepseek_tui::tools::spec::ToolError;
+
+        let metadata = serde_json::json!({
+            "exit_code": 7,
+            "status": "Failed",
+            "sandboxed": false,
+        });
+        let (output, success, attached) = super::super::tool_call_result_parts(Err(
+            ToolError::execution_failed_with_metadata("shell failed", metadata.clone()),
+        ));
+        let payload =
+            super::tool_end_payload("session-1", "tool-1", "shell", output, success, attached);
+        assert_eq!(payload["session_id"], "session-1");
+        assert_eq!(payload["id"], "tool-1");
+        assert_eq!(payload["name"], "shell");
+        assert_eq!(payload["output"], "Failed to execute tool: shell failed");
+        assert_eq!(payload["success"], serde_json::Value::Bool(false));
+        assert!(
+            payload["metadata"].is_object(),
+            "chat:tool_end metadata must be a JSON object: {payload}"
+        );
+        assert_eq!(payload["metadata"], metadata);
+    }
+
+    #[test]
+    fn tool_end_payload_success_path_is_unchanged() {
+        use deepseek_tui::tools::spec::ToolResult;
+
+        let metadata = serde_json::json!({
+            "status": "Completed",
+            "exit_code": 0,
+        });
+        let result = ToolResult::success("done").with_metadata(metadata.clone());
+        let (output, success, attached) = super::super::tool_call_result_parts(Ok(result));
+        let payload =
+            super::tool_end_payload("session-1", "tool-2", "shell", output, success, attached);
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "session_id": "session-1",
+                "id": "tool-2",
+                "name": "shell",
+                "output": "done",
+                "success": true,
+                "metadata": metadata,
+            })
+        );
+    }
 
     /// Round-15 MAJOR-4: aux sessions are out of scope for the global memory
     /// review; every other session class keeps the existing behavior.
@@ -2550,6 +2984,146 @@ mod transcript_persist_pins {
         }
         out.push_str(rest);
         out
+    }
+
+    /// Review 5764675531 (P2-a) as tightened by 5766477612 / 5766212059 /
+    /// 5766526920 (P2-b): the pending-approval card must be stamped with the
+    /// EMITTING INSTANCE's workspace generation, and that identity must be
+    /// CAPTURED AT THE SPAWN SITE — the same await-free sync block that
+    /// resolves the roots and fixes `engine_config.workspace` in
+    /// `AppEngine::spawn_for_session` — then handed into this forwarder as a
+    /// spawn parameter. The async body must NOT re-read
+    /// `workspace_generation`: its first execution may already be past a
+    /// rebind's binding-commit advance, so a current-read would stamp a
+    /// cold-started A-directory instance with the B generation, pass the
+    /// decision-time comparison, and let A-directory memory land in the B
+    /// era. Mutation: moving the capture back into this async body (the
+    /// defect shape) fails the no-current-read assert and the engine-side
+    /// spawn-site anchor; dropping the parameter breaks the signature and
+    /// record asserts (store-side behavioral coverage in
+    /// pending_approvals::forkguard_pending_card_stamps_emitting_instance_generation
+    /// and forkguard_coldstart_identity_survives_rebind_before_first_mint).
+    #[test]
+    fn approval_card_stamps_the_spawn_captured_instance_generation() {
+        let body = forwarder_body();
+        let flattened: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        // The identity arrives as a spawn parameter, never as a body read:
+        // the async body must contain no `workspace_generation(` call at all
+        // (`instance_workspace_generation` alone does not match this needle,
+        // the `::` guard keeps the parameter name from satisfying it).
+        assert_eq!(
+            flattened.matches("::workspace_generation(").count(),
+            0,
+            "the forwarder async body must not re-read the session generation; \
+             the identity is captured at the spawn site and passed in"
+        );
+        assert!(
+            flattened.contains("instance_workspace_generation:Option<u64>,"),
+            "the forwarder must receive the spawn-site captured identity as a parameter"
+        );
+        assert_eq!(
+            flattened.matches("instance_workspace_generation").count(),
+            2,
+            "the parameter appears exactly twice: signature and record argument"
+        );
+        assert!(
+            flattened.contains("record(&session_id,pending.clone(),instance_workspace_generation,"),
+            "the pending card must be stamped with the spawn-captured instance generation"
+        );
+    }
+
+    /// Engine-side anchor for the same review chain (P2-b as tightened by
+    /// the second round, reviews 5768924092 / 5768948485 P2-a): the
+    /// identity capture must go through the detect-retry protocol
+    /// (`pending_approvals::capture_workspace_identity`) — a single
+    /// `workspace_generation(` read is forbidden because the generation
+    /// store lock and the SessionStore roots lock share no critical
+    /// section, so a rebind commit on another thread can tear a lone
+    /// read pair into "A-directory runtime + B-generation stamp". The
+    /// helper call must sit in `AppEngine::spawn_for_session`'s await-free
+    /// sync block, materialized after the workspace is fixed
+    /// (`let workspace = engine_config.workspace.clone()`) and before the
+    /// engine/forwarder spawns, must compare against the roots that fed
+    /// `engine_config.workspace` (`identity_expected_roots`), and its
+    /// generation must flow into `spawn_event_forwarder`. Mutation:
+    /// replacing the helper call with a direct `workspace_generation(`
+    /// read fails the no-single-read assert; deleting the capture (or
+    /// moving it anywhere after the spawn) fails the ordering anchors;
+    /// the protocol semantics live in pending_approvals' behavioral tests.
+    #[test]
+    fn spawn_site_captures_instance_identity_next_to_workspace_fixation() {
+        let src = include_str!("engine.rs");
+        let signature = "pub(crate) async fn spawn_for_session(";
+        let start = src.find(signature).expect("spawn_for_session must exist");
+        let rest = &src[start + signature.len()..];
+        let end = [
+            "\n    pub async fn ",
+            "\n    pub fn ",
+            "\n    pub(crate) async fn ",
+            "\n    pub(crate) fn ",
+        ]
+        .iter()
+        .filter_map(|marker| rest.find(marker))
+        .min()
+        .map_or(src.len(), |offset| start + signature.len() + offset);
+        let body: String = src[start..end]
+            .split('\n')
+            .map(|line| {
+                line.split("//")
+                    .next()
+                    .expect("split always yields one item")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let flattened: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        // No direct single generation read may survive in the spawn body:
+        // the capture must run the detect-retry protocol instead (the `::`
+        // guard keeps the `instance_workspace_generation` parameter name
+        // from satisfying the needle).
+        assert_eq!(
+            flattened.matches("::workspace_generation(").count(),
+            0,
+            "spawn_for_session must not single-read workspace_generation; \
+             the identity capture must go through the detect-retry protocol"
+        );
+        let capture = "crate::features::assistant::pending_approvals::capture_workspace_identity(";
+        assert_eq!(
+            flattened.matches(capture).count(),
+            1,
+            "spawn_for_session must capture the instance identity through the \
+             detect-retry helper exactly once"
+        );
+        assert!(
+            flattened.contains("&Some(identity_expected_roots)"),
+            "the protocol must compare against the roots that fed \
+             engine_config.workspace (both tear directions rejected)"
+        );
+        let fixation = flattened
+            .find("letworkspace=engine_config.workspace.clone();")
+            .expect("workspace fixation must be materialized in spawn_for_session");
+        let engine_spawn = flattened
+            .find("lethandle=spawn_engine(engine_config,&dt_config);")
+            .expect("the engine spawn must stay in the sync block");
+        let capture_at = flattened
+            .find(capture)
+            .expect("the capture statement must exist");
+        assert!(
+            fixation < capture_at && capture_at < engine_spawn,
+            "the identity capture must sit between workspace fixation and the \
+             engine spawn (one await-free sync block)"
+        );
+        assert!(
+            flattened.contains("workspace.clone(),instance_workspace_generation,"),
+            "the captured identity must be handed to the forwarder spawn"
+        );
+        // The whole capture..spawn tail must be await-free so the capture
+        // and the workspace fixation are one atomic snapshot.
+        let tail = &flattened[fixation..engine_spawn];
+        assert!(
+            !tail.contains(".await"),
+            "no await may interleave workspace fixation, the identity capture, \
+             and the spawns"
+        );
     }
 
     #[test]

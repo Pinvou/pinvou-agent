@@ -1797,7 +1797,7 @@ test('steer-notice keys exist exactly once per locale in the BT table (round-15 
   for (const key of [
     'steerDropped', 'steerDroppedQueued', 'steerFailed', 'steerFailedQueued', 'steerFailedUnconfirmed',
     'steerFailedLost', 'steerDroppedDuringEdit', 'steerEditRestored',
-    'steerFailedTimedOut', 'steerFailedQueuedTimedOut',
+    'steerFailedTimedOut', 'steerFailedQueuedTimedOut', 'steerFailedQueuedUnconfirmed',
   ]) {
     const occurrences = bridgeSource.split(`\n      ${key}:`).length - 1;
     assert.equal(occurrences, 3, `${key} must appear exactly once per locale (en/ja/zh), got ${occurrences}`);

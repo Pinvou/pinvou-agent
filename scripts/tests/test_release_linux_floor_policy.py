@@ -154,8 +154,13 @@ class ReleaseLinuxFloorPolicyTests(unittest.TestCase):
         # deb 统一名横跨 重命名→守护→上传 手工同步(重命名/守护用 ${VERSION},
         # 上传用 needs 输出表达式);失配只能在 90 分钟构建后的发布 run 末尾
         # 暴露(guard usage exit 2 或 upload 找不到文件),契约层直接钉住。
+        # artifact zip 名是同一契约的第 5 处(全连字符形式),但 zip 名失配不会
+        # 让 run 变红——artifact 照样上传成功,只是人类拿到错名的 zip,所以
+        # 契约层是唯一闸门。loong64 的 zip 名另由 test_release_loongarch64_
+        # policy 的 test_artifact_and_deb_use_the_unified_loong64_name 钉住,
+        # 此处 belt-and-braces。
         for job, arch in (
-            (self.x64_job, "x64"),
+            (self.x64_job, "amd64"),
             (self.arm64_job, "arm64"),
             (self.loong64_job, "loong64"),
         ):
@@ -164,11 +169,18 @@ class ReleaseLinuxFloorPolicyTests(unittest.TestCase):
                 "pinvou-agent_${{ needs.check-version-bump.outputs.version }}"
                 "-linux-" + arch + ".deb"
             )
+            zip_name = (
+                "pinvou-agent-${{ needs.check-version-bump.outputs.version }}"
+                "-linux-" + arch
+            )
             self.assertEqual(
                 job.count(local_name), 2, f"{arch}: unified deb name must appear in rename and guard"
             )
             self.assertEqual(
                 job.count(upload_name), 2, f"{arch}: unified deb name must appear in both upload paths"
+            )
+            self.assertEqual(
+                job.count(zip_name), 1, f"{arch}: artifact zip name must use the unified token"
             )
 
     def test_x64_rename_uses_literal_name_with_fail_loud_guard(self):
@@ -202,6 +214,33 @@ class ReleaseLinuxFloorPolicyTests(unittest.TestCase):
         self.assertIn('amd64|arm64) glibc_floor="${glibc_floor:-2.35}" ;;', source)
         self.assertIn('loongarch64) glibc_floor="${glibc_floor:-2.38}" ;;', source)
         self.assertIn("check-linux-elf-policy.sh", source)
+        # Pre-extraction arch equality gate (r1 review: fail closed before
+        # dpkg-deb -x when the deb control field disagrees with the caller's
+        # expected arch; loong family spellings normalize). The gate pins and
+        # the ordering indexes judge the inline-comment-stripped source
+        # (round-8 review corrected the helper: whole-line-only stripping let
+        # a deleted gate line survive as a trailing comment on another live
+        # line and keep the pin green — the opposite of the r3 intent, which
+        # is _without_inline_comments' documented purpose): a gate disabled
+        # by commenting out its lines must turn the pin red, not ride on
+        # comment text (demonstrated live against the raw-text variant
+        # before the fix).
+        live = _without_inline_comments(source)
+        self.assertIn('package_arch="$(dpkg-deb -f "$deb_path" Architecture)"', live)
+        self.assertIn('normalize_arch() { case "$1" in loongarch64) echo loong64 ;; *) echo "$1" ;; esac; }', live)
+        self.assertIn('[ "$(normalize_arch "$package_arch")" = "$(normalize_arch "$expected_arch")" ] || {', live)
+        self.assertIn('dpkg-deb -x "$deb_path" "$extract_dir"', live)
+        # Pre-extraction ordering is the point of the gate (r2 review
+        # minor): presence pins alone pass even if the extraction moved
+        # above the equality check, so pin the index order explicitly.
+        ordering = [
+            live.index('package_arch="$(dpkg-deb -f "$deb_path" Architecture)"'),
+            live.index('normalize_arch() { case "$1" in loongarch64) echo loong64 ;; *) echo "$1" ;; esac; }'),
+            live.index('[ "$(normalize_arch "$package_arch")" = "$(normalize_arch "$expected_arch")" ] || {'),
+            live.index('dpkg-deb -x "$deb_path" "$extract_dir"'),
+        ]
+        self.assertEqual(ordering, sorted(ordering),
+                         "arch equality gate must run before dpkg-deb -x")
         policy = ELF_POLICY_SCRIPT.read_text(encoding="utf-8")
         self.assertIn('default_glibc_floor="2.35"', policy)
         self.assertIn('loongarch64) expected_machine="LoongArch";', policy)

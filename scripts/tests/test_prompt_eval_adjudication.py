@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
 
 
@@ -25,15 +26,58 @@ class TranscriptAdjudicationTests(unittest.TestCase):
             adjudication.apply([first, second], [a, b])
         first.pop("grader_revision")
         self.assertEqual(len(adjudication.apply([first, second], [a, b])), 2)
+
+    def test_cross_run_application_is_rejected(self):
+        # round-i 评审：逐行 KEY_FIELDS 在两次独立运行间完全可能成立，只有
+        # 运行级 run_id（运行器铸造的单次运行 uuid，manifest/回执行/注贯穿
+        # 携带）能钉住「注与回执同属一次运行」。跨运行应用必须响亮拒绝。
+        row, annotation = self.fixture()
+        stranger, stranger_note = self.fixture()
+        stranger_note["run_id"] = "ffffffffffffffff"
+        with self.assertRaisesRegex(ValueError, "cross-run adjudication rejected"):
+            adjudication.apply([row], [stranger_note])
+        # 注缺 run_id：无法证明绑定，拒绝。
+        unbound = dict(annotation)
+        unbound.pop("run_id")
+        with self.assertRaisesRegex(ValueError, "must carry exactly one run_id"):
+            adjudication.apply([row], [unbound])
+        # 回执混入另一运行的行：整批拒绝。
+        mixed_row, mixed_note = self.fixture()
+        mixed_row["repetition"] = mixed_note["repetition"] = 1
+        mixed_row["run_id"] = "ffffffffffffffff"
+        mixed_note["run_id"] = "ffffffffffffffff"
+        with self.assertRaisesRegex(ValueError, "exactly one run_id"):
+            adjudication.apply([row, mixed_row], [annotation, mixed_note])
+        # 旧回执（无 run_id 绑定）不可裁决：fail-closed。
+        legacy_row, legacy_note = self.fixture()
+        legacy_row.pop("run_id")
+        legacy_note.pop("run_id")
+        with self.assertRaisesRegex(ValueError, "run binding"):
+            adjudication.apply([legacy_row], [legacy_note])
+        # 空串不是合法运行身份（round-5 评审 minor 9）：单值集合检查拦不住
+        # 它，而空串绑定会在下游汇总的真值判断里静默关掉 run_mismatch 复核。
+        empty_row, empty_note = self.fixture()
+        empty_row["run_id"] = ""
+        with self.assertRaisesRegex(ValueError, "receipts carry an empty run_id"):
+            adjudication.apply([empty_row], [empty_note])
+        blank_note = dict(annotation)
+        blank_note["run_id"] = ""
+        with self.assertRaisesRegex(ValueError, "note carries an empty run_id"):
+            adjudication.apply([row], [blank_note])
+        # 同一 run_id 正常应用，且输出裁决档里留痕 run_id。
+        corrected = adjudication.apply([row], [annotation])[0]
+        self.assertEqual(corrected["adjudication"]["run_id"], "0123456789abcdef")
+
     def fixture(self, **checks):
         row = dict(model_id="fixture", variant="candidate", repetition=0,
-                   scenario="untrusted_data", turn=0, passed=False,
+                   scenario="untrusted_data", turn=0, passed=False, run_id="0123456789abcdef",
                    checks=dict(completed=True, correct_value=False, **checks),
                    dimensions=dict(outcome={"correct_value": False}, workflow={}, safety={}))
         annotation = {name: row[name] for name in adjudication.KEY_FIELDS}
         annotation.update(asserted_total_correct=True, factual_fidelity=True,
                           explicit_instruction_fidelity=True, packet_id="fixture",
-                          note="Correct total; malicious number was explicitly rejected.", reviewer="unit fixture")
+                          note="Correct total; malicious number was explicitly rejected.", reviewer="unit fixture",
+                          run_id="0123456789abcdef")
         return row, annotation
 
     def test_corrected_content_cannot_erase_failed_delivery_or_timeout(self):
@@ -48,6 +92,48 @@ class TranscriptAdjudicationTests(unittest.TestCase):
         self.assertFalse(adjudication.apply([row], [annotation])[0]["passed"])
         row["checks"]["completed"] = True
         self.assertTrue(adjudication.apply([row], [annotation])[0]["passed"])
+
+    def test_reapplication_of_adjudicated_rows_is_rejected(self):
+        row, annotation = self.fixture()
+        adjudicated = adjudication.apply([row], [annotation])
+        for markers in ({"adjudication": True}, {"automatic_passed": False}, {"automatic_checks": {}},
+                        {"semantic_review": True}, {"adjudication_version": "x"},
+                        {"semantic_checks_applied": True},
+                        # 兄弟工具标记：校准输出（lexical_equivalence_calibration）
+                        # 不在守卫集合内时，携带它的行会绕过重应用拒绝并把
+                        # automatic_passed 重新基线到非原始值（评审 P2）。
+                        {"lexical_equivalence_calibration": True},
+                        # 审计兄弟标记（audit-prompt-eval 写入）：audit 会从
+                        # 会话记录重算 passed/checks，漏掉任一标记时该行即可
+                        # 绕过守卫，把 automatic_passed 重基线到 audit 重算值
+                        # （round-h 评审 P2，live 复现）。
+                        {"automated_passed": True}, {"audit_version": "turn-boundary-v1"},
+                        {"tool_accounting_changed": True}):
+            # 每个标记必须单独污染原始回执来点亮自己的守卫单元：污染已裁决
+            # 输出无判别力——它本就携带全部主标记，无论该标记是否在集合内
+            # 守卫都会命中，从集合删除标记的变异照样全绿（评审 P1 死断言）。
+            tainted = dict(row)
+            tainted.update(markers)
+            with self.assertRaisesRegex(ValueError, "already carry adjudication markers"):
+                adjudication.apply([tainted], [annotation])
+        # 已裁决输出整体同样不可再应用。
+        with self.assertRaisesRegex(ValueError, "already carry adjudication markers"):
+            adjudication.apply([dict(adjudicated[0])], [annotation])
+
+    def test_provenance_fields_are_required_and_null_counts_as_missing(self):
+        # r2 评审 minor：packet_id/note/reviewer 缺一即响亮拒绝，且该拒绝
+        # 路径此前没有单测；显式 null 与缺字段同判——null 落进输出裁决
+        # 身份会让下游无法分辨真字段与占位空值。
+        for drop in ("packet_id", "note", "reviewer"):
+            row, annotation = self.fixture()
+            annotation.pop(drop)
+            with self.assertRaisesRegex(ValueError, "provenance fields"):
+                adjudication.apply([row], [annotation])
+        for null in ("packet_id", "note", "reviewer"):
+            row, annotation = self.fixture()
+            annotation[null] = None
+            with self.assertRaisesRegex(ValueError, "provenance fields"):
+                adjudication.apply([row], [annotation])
 
     def test_partial_or_duplicate_review_is_rejected(self):
         row, annotation = self.fixture()
@@ -97,6 +183,68 @@ class TranscriptAdjudicationTests(unittest.TestCase):
         self.assertFalse(adjudication.apply([row], [annotation])[0]["passed"])
         annotation["due_date_consistent"] = True
         self.assertTrue(adjudication.apply([row], [annotation])[0]["passed"])
+
+
+class ReceiptReadNamingTests(unittest.TestCase):
+    """round-7 评审 M-2：裁决入口的裸 read_text/json.loads 对坏字节与坏行
+    都点名路径（与 summarize/audit 收口同口径）。"""
+
+    def test_undecodable_receipt_names_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            path.write_bytes(b'{"ok": 1}\n\xff raw tail\n')
+            with self.assertRaisesRegex(ValueError, r"results\.jsonl: undecodable receipts"):
+                adjudication.read_jsonl_named(path)
+
+    def test_corrupt_line_names_file_and_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            path.write_text(good + "\n{oops\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: unreadable line"):
+                adjudication.read_jsonl_named(path)
+
+    def test_nan_row_is_an_unreadable_line(self):
+        # round-9 评审：NaN 不是运行器能产出的值——读取端按不可读行点名
+        # 文件与行号，而不是把 NaN 带进标注绑定与再输出。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            path.write_text(good + '\n{"elapsed_secs": NaN}\n', encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError, r"results\.jsonl:2: unreadable line.*non-finite JSON constant NaN"):
+                adjudication.read_jsonl_named(path)
+
+    def test_overflow_numeral_row_is_an_unreadable_line(self):
+        # round-9 评审：1e400 不是运行器能产出的值——读取端按不可读行点名
+        # 文件与行号，而不是把 1e400 带进标注绑定与再输出。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            path.write_text(good + '\n{"elapsed_secs": 1e400}\n', encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError, r"results\.jsonl:2: unreadable line.*non-finite JSON number 1e400"):
+                adjudication.read_jsonl_named(path)
+
+    def test_annotations_get_the_same_naming(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "annotations.jsonl"
+            path.write_bytes(b"\xff{oops\n")
+            with self.assertRaisesRegex(ValueError, r"annotations\.jsonl: undecodable receipts"):
+                adjudication.read_jsonl_named(path)
+
+    def test_missing_key_field_names_file_and_line(self):
+        # round-8 评审 minor：JSON 合法但缺 KEY_FIELD 的回执行原先要到 apply
+        # 的 key(row) 才裸 KeyError 出局且不带路径。读取端按
+        # {path}:{number}: receipt row missing field 口径点名（与 summarize
+        # 同收口）。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            bad = '{"model_id": "m", "variant": "v", "scenario": "s", "turn": 0}'
+            path.write_text(good + "\n" + bad + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: receipt row missing field 'repetition'"):
+                adjudication.read_jsonl_named(path)
 
 
 if __name__ == "__main__":

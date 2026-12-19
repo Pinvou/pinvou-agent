@@ -136,8 +136,25 @@ enum MonitorEmission {
     },
 }
 
-pub(super) fn is_shell_execution_tool(name: &str) -> bool {
-    matches!(name, "bash" | "exec_shell" | "task_shell_start" | "Bash")
+/// Canonical shell tool names shared with the frontend `SHELL_TOOL_NAMES` set
+/// (`pinvou3-app/src/shared/shell-tools.mjs`). Retired interactive aliases
+/// (`exec_shell_interact` / `exec_interact`) are display-only frontend history
+/// names and are not tracked as active runtime shell jobs. Keep this list in
+/// sync with the frontend copy; the cross-language parity test in
+/// `shell_task_projection.test.mjs` pins them together.
+pub(crate) const SHELL_TOOL_NAMES: &[&str] = &[
+    "bash",
+    "exec_shell",
+    "exec_shell_wait",
+    "exec_wait",
+    "task_shell_start",
+    "task_shell_wait",
+    "shell",
+    "Bash",
+];
+
+pub(crate) fn is_shell_execution_tool(name: &str) -> bool {
+    SHELL_TOOL_NAMES.contains(&name.trim())
 }
 
 impl ShellOutputMonitor {
@@ -560,13 +577,19 @@ mod tests {
 
     #[test]
     fn tracks_v0912_bash_and_keeps_replay_aliases() {
-        for name in ["bash", "exec_shell", "task_shell_start", "Bash"] {
+        for name in SHELL_TOOL_NAMES {
             assert!(
                 is_shell_execution_tool(name),
                 "shell tool not tracked: {name}"
             );
+            assert!(
+                is_shell_execution_tool(&format!(" {name} ")),
+                "trimmed shell tool not tracked: {name}"
+            );
         }
         assert!(!is_shell_execution_tool("read"));
+        assert!(!is_shell_execution_tool("exec_shell_interact"));
+        assert!(!is_shell_execution_tool("exec_interact"));
     }
 
     #[test]
