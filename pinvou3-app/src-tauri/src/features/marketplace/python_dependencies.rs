@@ -236,10 +236,23 @@ pub(super) fn ensure_installed(
 
 /// Removes isolated environments and wheel caches no longer referenced by any installed MCP. When files are held by a running MCP,
 /// the caller logs the error and retries on the next uninstall.
+///
+/// 非阻塞（try_lock）：prune 在 uninstall/repair 调用方持有的市场写事务临界区内
+/// 运行，而首次安装会横跨整条 wheel 下载通道持有 [`INSTALL_LOCK`]——若在此阻塞
+/// 等锁，所有市场写者都会排在那次安装后面。锁被占用时以固定的
+/// `"INSTALL_LOCK busy"` 错误延期：两个调用方（卸载收尾与启动修复收尾）都已
+/// 按既定契约记日志并继续，下一次 uninstall/repair 会补做本次 prune。
 pub(super) fn prune_unused(active_locks: &[PythonDependencyLock]) -> Result<(), String> {
-    let _guard = INSTALL_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = match INSTALL_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(
+                "INSTALL_LOCK busy; prune deferred to the next uninstall/repair".to_string(),
+            );
+        }
+        // 与原 `.lock()` 的中毒恢复同口径：取回守卫数据继续执行。
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    };
     let mut environment_keys = HashSet::new();
     let mut wheel_hashes = HashSet::new();
     for lock in active_locks {
@@ -1553,6 +1566,51 @@ mod tests {
                     .is_file()
             );
             assert!(cache_root.join("README.txt").is_file());
+        });
+    }
+
+    /// MAJOR 回归（round-2 review）：uninstall/repair 在市场写事务内调用 prune，
+    /// 而首次安装横跨整条 wheel 通道持有 [`INSTALL_LOCK`]——prune 若阻塞等锁，
+    /// 所有市场写者都会排在那次安装后面。prune 现在是非阻塞的：锁被占用时
+    /// 必须立刻以固定的 "INSTALL_LOCK busy" 错误返回且不触碰任何 prune 目标
+    /// （延期语义，由调用方记日志后下次重试）；锁释放后再调用则正常完成清理。
+    /// 变异检查：把 try_lock 换回阻塞 `.lock()` 时，本测试在同一持有锁的线程上
+    /// 重入加锁 → 自死锁挂起（cargo test 以挂起失败），无法满足“持锁期间返回”
+    /// 断言。
+    #[test]
+    fn prune_unused_defers_when_install_lock_is_busy() {
+        crate::platform::test_support::with_temp_home("pinvou-python-prune-busy", || {
+            // 一个会被 prune 回收的孤儿环境目录（sha256 命名且无任何引用）。
+            let orphan = environments_root().join("e".repeat(64));
+            fs::create_dir_all(&orphan).unwrap();
+
+            // 以首次安装的方式持有 INSTALL_LOCK（std Mutex 不可重入，同线程
+            // 再次加锁即观察到 WouldBlock，无需第二个线程）。
+            let _install_lane = INSTALL_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let started = std::time::Instant::now();
+            let busy = prune_unused(&[]).unwrap_err();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "prune must return immediately while the lock is still held, not block"
+            );
+            assert!(
+                busy.contains("INSTALL_LOCK busy"),
+                "the deferred outcome must be the distinct non-fatal busy error: {busy}"
+            );
+            assert!(
+                orphan.is_dir(),
+                "a deferred prune must not touch its targets"
+            );
+
+            drop(_install_lane);
+            prune_unused(&[]).unwrap();
+            assert!(
+                !orphan.exists(),
+                "once the lock is free, the next prune must reclaim the orphan"
+            );
         });
     }
 
