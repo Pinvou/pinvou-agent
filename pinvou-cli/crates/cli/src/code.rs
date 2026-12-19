@@ -5993,7 +5993,23 @@ fn checkpoints_rewind(
             keep_turns,
             &current_revision,
         )? {
-            checkpoints::clear_pending_rewind(&ledger);
+            // Review P2 (JensenChen28): the completion arm must not claim a
+            // cleared marker on a best-effort delete. `clear_pending_rewind`
+            // only logs lock/removal failures, so a readable marker that
+            // survives the call (a Windows read-only file or sharing
+            // violation, or a lock we cannot take) leaves the new undo guard
+            // refusing with pending_rewind_conflict while this arm still
+            // returned success with `degraded: false`. Use the checked clear
+            // and report the retained marker honestly; the committed restore
+            // is never replayed here.
+            if !checkpoints::try_clear_pending_rewind(&ledger) {
+                return Err(CliError::failed(format!(
+                    "pending_rewind_cleanup_failed: the interrupted rewind of {session} is \
+                     committed (transcript and workspace are already at turn {keep_turns}) but \
+                     the pending marker could not be removed; remove pending_rewind.json in the \
+                     session's checkpoint ledger (or retry) before rewinding or undoing",
+                )));
+            }
             if let Err(error) = checkpoints::invalidate_turn_checkpoints_after(&ledger, keep_turns)
             {
                 note!(
