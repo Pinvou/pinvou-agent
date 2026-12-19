@@ -263,6 +263,10 @@ export function analyzeRecoveryTimeline(events = []) {
   };
 }
 
+// Deprecated one-shot wrapper (zero in-repo callers): use
+// analyzeRecoveryTimeline(events).waitingForegroundReceipts() directly. The
+// export is kept because it is listed on the frozen globalThis.PinvouModelRecovery
+// contract consumed by the classic bridges; do not add new callers.
 export function waitingRecoveryReceiptsFromTimeline(events = []) {
   return analyzeRecoveryTimeline(events).waitingForegroundReceipts();
 }
@@ -384,6 +388,8 @@ globalThis.PinvouModelRecovery = {
   restoreChildRecoveryNotices,
   sameRecoveryReceiptIdentity,
   analyzeRecoveryTimeline,
+  // Deprecated (no in-repo callers) — kept only for the frozen classic-bridge
+  // global contract; see the comment on the function itself.
   waitingRecoveryReceiptsFromTimeline,
   isRecoveryNoticeClosedInTimeline,
   filterUnclosedRecoveryItems,
