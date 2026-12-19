@@ -606,10 +606,21 @@ test('the classic bridge copies match shared/shell-tools.mjs', () => {
     path.join(appRoot, 'src', 'shared', 'shell-tools.mjs'),
     'utf8',
   );
-  const moduleMatch = moduleSource.match(/SHELL_TOOL_NAMES = new Set\(\[([^\]]*)\]\)/);
-  assert.ok(moduleMatch, 'shared shell-tools carries the canonical literal');
+  // Anchor to the exported active declaration: an unanchored
+  // `SHELL_TOOL_NAMES = new Set([` also matches inside the
+  // LEGACY_SHELL_TOOL_NAMES declaration, so reordering the module would
+  // silently pin the retired aliases instead of the active set. Requiring
+  // exactly one anchored match keeps that failure loud at this assertion.
+  const moduleMatches = [
+    ...moduleSource.matchAll(/^export const SHELL_TOOL_NAMES = new Set\(\[([^\]]*)\]\)/gm),
+  ];
+  assert.equal(
+    moduleMatches.length,
+    1,
+    'exactly one anchored active SHELL_TOOL_NAMES declaration',
+  );
   const moduleNames = new Set(
-    moduleMatch[1]
+    moduleMatches[0][1]
       .split(',')
       .map((name) => name.trim().replace(/^["']|["']$/g, ''))
       .filter(Boolean),
