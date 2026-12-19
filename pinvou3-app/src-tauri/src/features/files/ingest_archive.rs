@@ -173,10 +173,13 @@ fn archive_member_section(rel: &str, result: &IngestResult) -> (String, bool) {
     };
     (
         format!("### {rel} ({})\n{body}\n", result.kind),
-        // 内层失败（如缺工具/无法抽取）常是 markdown=None + warning，不能只
-        // 依赖 extraction_incomplete；无正文即视为不完整。警告统一进聚合
-        // warning，不在每段正文重复 ⚠️（避免双份/措辞漂移）。
-        result.extraction_incomplete || result.markdown.is_none(),
+        // 内层失败（如缺工具/无法抽取/损坏编码）常是 markdown=None + warning，
+        // 不能只依赖 extraction_incomplete，需一并视为不完整。但图片成员是良性
+        // 占位（IngestResult::placeholder：markdown=None、warning=None，看图由
+        // image_analyze 另行完成），并非抽取失败——「无正文」且「无警告」时不
+        // 标记，避免一包健康图片把整包误判成不完整。警告统一进聚合 warning，
+        // 不在每段正文重复 ⚠️（避免双份/措辞漂移）。
+        result.extraction_incomplete || (result.markdown.is_none() && result.warning.is_some()),
     )
 }
 
@@ -575,6 +578,75 @@ mod tests {
         assert!(!incomplete);
         assert!(section.contains("GB18030 decoded"));
         assert!(!section.contains("⚠️"));
+    }
+
+    #[test]
+    fn image_placeholder_member_does_not_flag_archive_incomplete() {
+        // 图片成员走 IngestResult::placeholder（markdown=None、warning=None、
+        // extraction_incomplete=false）：看图由 image_analyze 另行完成，不是
+        // 抽取失败，不得把整包标记为不完整。
+        let placeholder =
+            IngestResult::placeholder("image", "photo.png", Path::new("/tmp/photo.png"), 64);
+        let (section, incomplete) = archive_member_section("photo.png", &placeholder);
+        assert!(
+            !incomplete,
+            "良性图片占位（无警告）不得视为不完整: {section}"
+        );
+        assert!(section.contains(ARCHIVE_NO_TEXT_PLACEHOLDER));
+        assert!(!section.contains("⚠️"));
+    }
+
+    /// 标准 1x1 PNG（67 字节），仅用于让成员具备合法图片扩展名——图片摄入
+    /// 只登记元数据、不解码像素，但真实 PNG 头让用例语义自明。
+    fn minimal_png_bytes() -> &'static [u8] {
+        &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
+
+    /// 端到端：一包健康图片必须保持「完整 + 无警告」。图片成员是良性占位
+    /// （markdown=None、warning=None，看图交给 image_analyze），回归点是
+    /// 旧条件「无正文即视为不完整」把这类整包误标成抽取不完整。
+    #[test]
+    fn image_only_archive_stays_complete_without_warnings() {
+        if !system_tools().sevenzip {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-image-test");
+        let png = sandbox.0.join("photo.png");
+        std::fs::write(&png, minimal_png_bytes()).unwrap();
+        let outer_zip = sandbox.0.join("outer.zip");
+        let _ = std::process::Command::new("7z")
+            .arg("a")
+            .arg(&outer_zip)
+            .arg(&png)
+            .output();
+        if !outer_zip.exists() {
+            return;
+        }
+        let result = ingest_archive(
+            &outer_zip,
+            "outer.zip".into(),
+            outer_zip.to_string_lossy().into_owned(),
+            std::fs::metadata(&outer_zip).unwrap().len(),
+        )
+        .expect("合法压缩包不应被限制拒绝");
+        assert!(
+            !result.extraction_incomplete,
+            "纯图片成员的压缩包必须保持完整: warning={:?}",
+            result.warning
+        );
+        assert!(
+            result.warning.is_none(),
+            "良性图片成员不得聚合出 ⚠ 警告: {:?}",
+            result.warning
+        );
+        let markdown = result.markdown.expect("压缩包应有汇总正文");
+        assert!(markdown.contains("photo.png"), "{markdown}");
     }
 
     #[test]
