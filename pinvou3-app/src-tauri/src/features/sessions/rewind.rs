@@ -69,12 +69,16 @@ static REWIND_BACKUP_LOCK: Mutex<()> = Mutex::new(());
 /// in-process lock and held across precheck → restore → truncate (forward)
 /// and precheck → code restore → transcript restore (undo), so a
 /// concurrent second rewind is refused at the precheck entry — before any
-/// irreversible change — instead of after the workspace restore. Stale
-/// checkpoint reconciliation and abandoned-branch invalidation run their
-/// checkpoint-index RMW under the per-ledger index lock while the admission
-/// guard is held, but defer their slow external git `update-ref`/`gc`
-/// cleanup until after the admission guard drops, so a 120 s git subprocess
-/// cannot park unrelated rewinds/undos past the 10 s admission wait. The two
+/// irreversible change — instead of after the workspace restore. The
+/// admission guard is held across the whole orchestration — INCLUDING the
+/// code restore's 120 s-budgeted git subprocesses (`restore_checkpoint`:
+/// PreRestore snapshot, read-tree, checkout-index, clean) — so a slow
+/// restore CAN park unrelated rewinds/undos up to their bounded 10 s
+/// admission wait; only the stale-checkpoint reconciliation and
+/// abandoned-branch invalidation (whose checkpoint-index RMW runs under the
+/// per-ledger index lock while the guard is held) defer their slow external
+/// git `update-ref`/`gc` cleanup until after the admission guard drops, so
+/// THOSE subprocesses cannot extend a hold past the restore itself. The two
 /// orders cannot cycle into an unbounded deadlock: the admission holder's
 /// later in-process acquisitions only meet peers whose own flock wait is
 /// bounded ([`REWIND_BACKUP_LOCK_WAIT`]) or who degrade on `try_lock`
@@ -114,7 +118,7 @@ pub fn lock_rewound_turns_file() -> Result<std::fs::File> {
             Err(std::fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
                     bail!(
-                        "等待回退备份锁超时（{} 秒）：另一写方长期持有（可能已挂起），已中止本次操作: {}",
+                        "等待回退备份锁超时（{} 秒）：另一写方长期持有（可能已挂起，或正在执行较慢的恢复），已中止本次操作: {}",
                         REWIND_BACKUP_LOCK_WAIT.as_secs(),
                         path.display()
                     );
