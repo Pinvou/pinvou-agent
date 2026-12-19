@@ -404,6 +404,26 @@ for (const runtime of ['tauri', 'web']) {
     });
   }
 
+  for (const legacyAlias of ['exec_interact', 'exec_shell_interact']) {
+    test(`${runtime}: a trailing ${legacyAlias} row does not disarm the wait observer`, () => {
+      // Retired interactive aliases are display-only: the backward scan must
+      // walk past a trailing legacy row to the older wait card. If the scan
+      // short-circuited on the alias, the guard would stay disarmed and the
+      // unmatched terminal snapshot would be appended as a synthetic card.
+      const items = [{
+        type: 'tool', toolId: 'wait', name: 'exec_shell_wait',
+        state: 'done', output: 'observed',
+      }, {
+        type: 'tool', toolId: 'legacy-interact', name: legacyAlias,
+        state: 'done', output: 'legacy interactive session',
+      }];
+      const harness = createTerminal(items, runtime);
+      assert.equal(harness.terminal.applyShellSnapshots('session-current', [snapshot()]), false);
+      assert.deepEqual(harness.chatItems, items);
+      assert.equal(harness.notifications(), 0);
+    });
+  }
+
   test(`${runtime}: an existing task binding takes precedence over another origin card`, () => {
     const origin = {
       type: 'tool', toolId: 'origin-call', name: 'Bash', state: 'done',
