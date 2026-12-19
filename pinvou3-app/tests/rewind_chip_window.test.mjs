@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(
-  path.join(here, '..', 'src', 'features', 'codex', 'RewindChip.jsx'),
+  // #949 split the rewind surfaces out of features/codex: the windowed
+  // file list now lives in the shared dialogs module.
+  path.join(here, '..', 'src', 'features', 'conversation', 'RewindDialogs.jsx'),
   'utf8',
 );
 
