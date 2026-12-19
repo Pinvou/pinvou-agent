@@ -1522,6 +1522,81 @@ try {
     'single timeline error card must replace the recovery notice after hydration race');
 }
 
+// ── Round-2 MAJOR: receipt identity transition keeps one analyzer lineage ───
+{
+  // Direct analyzer assertions: the harness copies the real model-recovery.js
+  // into the temp module dir, so analyzeRecoveryTimeline is importable here.
+  const { analyzeRecoveryTimeline, upsertRecoveryNotice: directUpsert } = await import(
+    `${pathToFileURL(path.join(temp, 'features', 'conversation', 'model-recovery.js')).href}?t=${Date.now()}`
+  );
+  const persistedUser = { messages: [{ role: 'user', content: [{ type: 'text', text: 'lineage turn' }] }] };
+
+  // Cold-remount mixed forms: a turn interrupted during a recovery wait
+  // persists a heartbeat WITHOUT the operation id and a terminal WITH it, and
+  // no assistant_done ever lands. The op transition must adopt the turn-keyed
+  // entry (one lineage), not split it — otherwise the ambiguity fallback in
+  // matchEntry fails and a stale "waiting, retrying" card resurrects.
+  const noOpHeartbeat = { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 1900000000000 };
+  const opTerminal = { ...noOpHeartbeat, operation_id: 'lineage-op-1', state: 'recovered', next_retry_at_ms: null };
+  const mixedTimeline = [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: noOpHeartbeat },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1002, model_recovery: opTerminal },
+  ];
+  const lineage = analyzeRecoveryTimeline(mixedTimeline);
+  assert.equal(lineage.entries.length, 1, 'op transition must adopt the turn-keyed entry, not split the lineage');
+  assert.equal(lineage.isReceiptClosed(opTerminal, 'turn-1'), true, 'op-form receipt must read closed');
+  assert.equal(lineage.isReceiptClosed(noOpHeartbeat, 'turn-1'), true,
+    'no-op-form receipt must read closed through the adopted entry');
+  assert.deepEqual(lineage.waitingForegroundReceipts(), [],
+    'a recovered lineage must not restore a stale waiting card');
+  const staleLane = createNativeLane();
+  hydrateNativeLane(staleLane, persistedUser, mixedTimeline, { language: 'en' });
+  assert.equal(staleLane.items.filter(item => item.modelRecovery).length, 0,
+    'cold remount of the mixed-form lineage restores no waiting card');
+
+  // Mirror shape: a no-op heartbeat replayed after the op-keyed identity
+  // updates that entry in place (newer state wins, operation id preserved) so
+  // mixed-form heartbeats do not duplicate the waiting card.
+  const opHeartbeat = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000, operation_id: 'mirror-op-1' };
+  const lateNoOpHeartbeat = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000001 };
+  const mirror = analyzeRecoveryTimeline([
+    { turn_id: 'turn-2', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-2', event: 'model_recovery', timestamp: 1001, model_recovery: opHeartbeat },
+    { turn_id: 'turn-2', event: 'model_recovery', timestamp: 1002, model_recovery: lateNoOpHeartbeat },
+  ]);
+  assert.equal(mirror.entries.length, 1, 'a late no-op heartbeat must merge into the op-keyed entry');
+  assert.equal(mirror.entries[0].receipt.operation_id, 'mirror-op-1', 'merged entry keeps the operation identity');
+  assert.equal(mirror.entries[0].receipt.next_retry_at_ms, 1900000000001, 'newer event state wins in the merge');
+  assert.deepEqual(mirror.waitingForegroundReceipts().map(receipt => receipt.operation_id), ['mirror-op-1'],
+    'mirror merge keeps one waiting foreground card, not duplicates');
+  const mirrorLane = createNativeLane();
+  hydrateNativeLane(mirrorLane, persistedUser, [
+    { turn_id: 'turn-2', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-2', event: 'model_recovery', timestamp: 1001, model_recovery: opHeartbeat },
+    { turn_id: 'turn-2', event: 'model_recovery', timestamp: 1002, model_recovery: lateNoOpHeartbeat },
+  ], { language: 'en' });
+  assert.equal(mirrorLane.items.filter(item => item.modelRecovery).length, 1,
+    'mixed-form heartbeats reload one waiting card');
+
+  // M7 direct: upsertRecoveryNotice mixed-identity — a live null-op receipt
+  // dedupes into the persisted op receipt instead of adding a second card.
+  const persistedOpReceipt = { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 1900000000000, operation_id: 'persisted-op-9' };
+  const upsertItems = [{ id: 1, type: 'system', text: 'persisted waiting text', modelRecovery: persistedOpReceipt, turnErrorNotice: true }];
+  const added = [];
+  const upsertChanged = directUpsert(
+    { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 1900000000001 },
+    upsertItems,
+    (text, extra) => added.push({ text, extra }),
+    'en',
+  );
+  assert.equal(upsertChanged, true);
+  assert.equal(added.length, 0, 'live null-op notice must dedupe into the persisted op receipt');
+  assert.equal(upsertItems.length, 1, 'no second card is added for the mixed identity');
+  assert.equal(upsertItems[0].modelRecovery.attempt, 2, 'the persisted card carries the newer live receipt');
+  assert.notEqual(upsertItems[0].text, 'persisted waiting text', 'the dedupe refreshes the notice text in place');
+}
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });
