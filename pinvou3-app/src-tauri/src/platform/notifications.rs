@@ -174,11 +174,11 @@ fn send_notify_send(title: &str, body: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    // 不再自建局部 ENV_LOCK:改借 crate 级唯一的 bridge::paths::tests::ENV_LOCK,
+    // 不再自建局部 ENV_LOCK:改借 crate 级唯一的 platform::paths::tests::ENV_LOCK,
     // 与所有 mutate PINVOU3_HOME 的测试共享同一把锁,消除并发数据竞争。
 
     fn with_temp_pinvou3_home(test_name: &str, f: impl FnOnce(std::path::PathBuf)) {
-        let _guard = crate::bridge::paths::tests::ENV_LOCK
+        let _guard = crate::platform::paths::tests::ENV_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let old_home = std::env::var_os("PINVOU3_HOME");

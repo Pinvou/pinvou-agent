@@ -11,13 +11,15 @@ use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
     AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
     EqualSid, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
-    INHERITED_ACE, InitializeAcl, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+    InitializeAcl, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
     SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
     UNPROTECTED_DACL_SECURITY_INFORMATION, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+use crate::windows_private_acl_policy::{MAX_TRUSTEES, unique_candidate_indices, verify_acl_bytes};
 
 pub fn ace_flags(directory: bool) -> u32 {
     if directory {
@@ -32,27 +34,50 @@ pub fn apply_and_verify(path: &Path, directory: bool) -> Result<(), ()> {
     let current = current_user_sid()?;
     let system = well_known_sid(WinLocalSystemSid)?;
     let administrators = well_known_sid(WinBuiltinAdministratorsSid)?;
-    let sids = [
+    // TokenUser is the account SID, so under LocalSystem it equals the
+    // LocalSystem well-known SID and would duplicate that ACE. An elevated
+    // Administrators token still carries the user's account SID here rather
+    // than the BuiltinAdministrators group SID (groups live in the token's
+    // group list), so that overlap is not expected, but deduplicating all
+    // three candidates keeps the DACL and its expectation aligned for any
+    // token whose user SID matches a well-known trustee.
+    let candidate_sids: [PSID; MAX_TRUSTEES] = [
         current.as_psid(),
         system.as_psid(),
         administrators.as_psid(),
     ];
-    let expected = [
-        current.as_bytes().to_vec(),
-        system.as_bytes().to_vec(),
-        administrators.as_bytes().to_vec(),
+    let candidate_bytes: [&[u8]; MAX_TRUSTEES] = [
+        current.as_bytes(),
+        system.as_bytes(),
+        administrators.as_bytes(),
     ];
-    let acl = build_acl(&sids, ace_flags(directory))?;
+    let unique = unique_candidate_indices(&candidate_bytes);
+    let sids: Vec<PSID> = unique.iter().map(|&index| candidate_sids[index]).collect();
+    let expected: Vec<Vec<u8>> = unique
+        .iter()
+        .map(|&index| candidate_bytes[index].to_vec())
+        .collect();
+    let acl = build_acl(&sids, ace_flags(directory), FILE_ALL_ACCESS)?;
     let previous = SecuritySnapshot::read(&wide)?;
+    // An owner can rewrite its DACL without WRITE_OWNER. Requesting ownership
+    // again would reject ordinary owned files that inherit only Modify access.
+    let change_owner = unsafe { EqualSid(previous.owner, current.as_psid()) } == 0;
+    let owner_information = if change_owner {
+        OWNER_SECURITY_INFORMATION
+    } else {
+        0
+    };
 
     let result = unsafe {
         SetNamedSecurityInfoW(
             wide.as_ptr(),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION
-                | DACL_SECURITY_INFORMATION
-                | PROTECTED_DACL_SECURITY_INFORMATION,
-            current.as_psid(),
+            owner_information | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            if change_owner {
+                current.as_psid()
+            } else {
+                std::ptr::null_mut()
+            },
             std::ptr::null_mut(),
             acl.as_acl(),
             std::ptr::null(),
@@ -68,14 +93,14 @@ pub fn apply_and_verify(path: &Path, directory: bool) -> Result<(), ()> {
     Ok(())
 }
 
-fn verify(wide: &[u16], directory: bool, expected: &[Vec<u8>; 3], owner: PSID) -> Result<(), ()> {
+fn verify(wide: &[u16], directory: bool, expected: &[Vec<u8>], owner: PSID) -> Result<(), ()> {
     let snapshot = SecuritySnapshot::read(wide)?;
     if snapshot.control & SE_DACL_PROTECTED == 0 || unsafe { EqualSid(snapshot.owner, owner) } == 0
     {
         return Err(());
     }
     let acl = copy_acl_bytes(snapshot.dacl)?;
-    verify_acl_bytes(&acl, directory, expected)
+    verify_acl_bytes(&acl, ace_flags(directory) as u8, FILE_ALL_ACCESS, expected)
 }
 
 fn copy_acl_bytes(acl: *mut ACL) -> Result<Vec<u8>, ()> {
@@ -95,7 +120,8 @@ fn copy_acl_bytes(acl: *mut ACL) -> Result<Vec<u8>, ()> {
             AclSizeInformation,
         )
     } == 0
-        || info.AceCount != 3
+        || info.AceCount == 0
+        || info.AceCount as usize > MAX_TRUSTEES
         || info.AclBytesInUse < size_of::<ACL>() as u32
         || info.AclBytesInUse > u16::MAX as u32
     {
@@ -105,78 +131,6 @@ fn copy_acl_bytes(acl: *mut ACL) -> Result<Vec<u8>, ()> {
         std::slice::from_raw_parts(acl.cast::<u8>(), info.AclBytesInUse as usize).to_vec()
     };
     Ok(bytes)
-}
-
-fn verify_acl_bytes(acl: &[u8], directory: bool, expected: &[Vec<u8>; 3]) -> Result<(), ()> {
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-    if acl.len() < size_of::<ACL>()
-        || read_u16(acl, 2)? as usize != acl.len()
-        || read_u16(acl, 4)? != 3
-    {
-        return Err(());
-    }
-    let expected_flags = ace_flags(directory) as u8;
-    let mut matched = [false; 3];
-    let mut offset = size_of::<ACL>();
-    for _ in 0..3 {
-        let header_end = offset.checked_add(4).ok_or(())?;
-        let header = acl.get(offset..header_end).ok_or(())?;
-        let ace_size = u16::from_le_bytes([header[2], header[3]]) as usize;
-        let ace_end = offset.checked_add(ace_size).ok_or(())?;
-        let ace = acl.get(offset..ace_end).ok_or(())?;
-        if header[0] != ACCESS_ALLOWED_ACE_TYPE
-            || header[1] & INHERITED_ACE as u8 != 0
-            || header[1] != expected_flags
-            || ace.len() < 16
-            || read_u32(ace, 4)? != FILE_ALL_ACCESS
-        {
-            return Err(());
-        }
-        let sid = ace.get(8..).ok_or(())?;
-        let sub_authorities = *sid.get(1).ok_or(())? as usize;
-        if sid.first() != Some(&1)
-            || 8_usize
-                .checked_add(sub_authorities.checked_mul(4).ok_or(())?)
-                .ok_or(())?
-                != sid.len()
-        {
-            return Err(());
-        }
-        let Some(position) = expected
-            .iter()
-            .position(|expected_sid| expected_sid.as_slice() == sid)
-        else {
-            return Err(());
-        };
-        if matched[position] {
-            return Err(());
-        }
-        matched[position] = true;
-        offset = ace_end;
-    }
-    if offset == acl.len() && matched.into_iter().all(|value| value) {
-        Ok(())
-    } else {
-        Err(())
-    }
-}
-
-fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, ()> {
-    let raw: [u8; 2] = bytes
-        .get(offset..offset + 2)
-        .ok_or(())?
-        .try_into()
-        .map_err(|_| ())?;
-    Ok(u16::from_le_bytes(raw))
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, ()> {
-    let raw: [u8; 4] = bytes
-        .get(offset..offset + 4)
-        .ok_or(())?
-        .try_into()
-        .map_err(|_| ())?;
-    Ok(u32::from_le_bytes(raw))
 }
 
 struct SecuritySnapshot {
@@ -350,7 +304,7 @@ impl AclBuffer {
     }
 }
 
-fn build_acl(sids: &[PSID; 3], flags: u32) -> Result<AclBuffer, ()> {
+fn build_acl(sids: &[PSID], flags: u32, mask: u32) -> Result<AclBuffer, ()> {
     let fixed_ace = size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>();
     let bytes = size_of::<ACL>()
         + sids
@@ -364,10 +318,7 @@ fn build_acl(sids: &[PSID; 3], flags: u32) -> Result<AclBuffer, ()> {
         return Err(());
     }
     for sid in sids {
-        if unsafe {
-            AddAccessAllowedAceEx(acl.as_acl(), ACL_REVISION, flags, FILE_ALL_ACCESS, *sid)
-        } == 0
-        {
+        if unsafe { AddAccessAllowedAceEx(acl.as_acl(), ACL_REVISION, flags, mask, *sid) } == 0 {
             return Err(());
         }
     }
@@ -383,18 +334,102 @@ fn wide_path(path: &Path) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::verify_acl_bytes;
+    use super::*;
+    use windows_sys::Win32::Storage::FileSystem::WRITE_OWNER;
+
+    struct OwnedFixture {
+        root: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+
+    impl OwnedFixture {
+        fn without_write_owner(directory: bool) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "benchmark-private-acl-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let fixture = Self {
+                path: root.join("owned-entry"),
+                root,
+            };
+            if directory {
+                std::fs::create_dir(&fixture.path).unwrap();
+            } else {
+                std::fs::write(&fixture.path, b"private fixture").unwrap();
+            }
+            let current = current_user_sid().unwrap();
+            let system = well_known_sid(WinLocalSystemSid).unwrap();
+            let administrators = well_known_sid(WinBuiltinAdministratorsSid).unwrap();
+            // The DACL omits WRITE_OWNER from every granted trustee's mask
+            // (an ungranted right checks as denied); only the current user's
+            // right is load-bearing for the owner-skip decision, and the
+            // SYSTEM/Administrators masks are irrelevant on a throwaway
+            // fixture. Building directly with the reduced mask keeps the
+            // fixture free of raw ACE-pointer derefs (round-3 CodeQL
+            // remediation).
+            let acl = build_acl(
+                &[
+                    current.as_psid(),
+                    system.as_psid(),
+                    administrators.as_psid(),
+                ],
+                ace_flags(directory),
+                FILE_ALL_ACCESS & !WRITE_OWNER,
+            )
+            .unwrap();
+
+            let wide = wide_path(&fixture.path);
+            let previous = SecuritySnapshot::read(&wide).unwrap();
+            let change_owner = unsafe { EqualSid(previous.owner, current.as_psid()) } == 0;
+            assert_eq!(
+                unsafe {
+                    SetNamedSecurityInfoW(
+                        wide.as_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION
+                            | PROTECTED_DACL_SECURITY_INFORMATION
+                            | if change_owner {
+                                OWNER_SECURITY_INFORMATION
+                            } else {
+                                0
+                            },
+                        if change_owner {
+                            current.as_psid()
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        std::ptr::null_mut(),
+                        acl.as_acl(),
+                        std::ptr::null(),
+                    )
+                },
+                ERROR_SUCCESS
+            );
+            let snapshot = SecuritySnapshot::read(&wide).unwrap();
+            assert_ne!(unsafe { EqualSid(snapshot.owner, current.as_psid()) }, 0);
+            fixture
+        }
+    }
+
+    impl Drop for OwnedFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
 
     #[test]
-    fn truncated_ace_is_rejected_without_reading_past_the_acl() {
-        let mut acl = vec![0_u8; 12];
-        let acl_len = acl.len() as u16;
-        acl[2..4].copy_from_slice(&acl_len.to_le_bytes());
-        acl[4..6].copy_from_slice(&1_u16.to_le_bytes());
-        acl[8] = 0;
-        acl[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+    fn already_owned_directory_without_write_owner_hardens_and_verifies() {
+        let fixture = OwnedFixture::without_write_owner(true);
+        assert_eq!(apply_and_verify(&fixture.path, true), Ok(()));
+        assert_eq!(apply_and_verify(&fixture.path, true), Ok(()));
+    }
 
-        let expected = [Vec::new(), Vec::new(), Vec::new()];
-        assert!(verify_acl_bytes(&acl, false, &expected).is_err());
+    #[test]
+    fn already_owned_file_without_write_owner_hardens_and_verifies() {
+        let fixture = OwnedFixture::without_write_owner(false);
+        assert_eq!(apply_and_verify(&fixture.path, false), Ok(()));
+        assert_eq!(apply_and_verify(&fixture.path, false), Ok(()));
     }
 }

@@ -1,3 +1,9 @@
+// age 0.13 弃用经典 x25519 身份/接收方（新密钥建议 age::pq）。当前兼容
+// 策略：存量共享知识身份串与既有备份是该线格式，必须保持可解密——因此本
+// 文件保留 legacy 类型并显式压掉 deprecated。此文件级压制仅覆盖本兼容面；
+// 模块演化若出现无关弃用，应改回窄化而非扩大豁免。
+#![allow(deprecated)]
+
 use std::{io::Write, path::PathBuf, str::FromStr, time::Duration};
 
 use age::secrecy::ExposeSecret;

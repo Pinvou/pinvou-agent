@@ -2,7 +2,7 @@
 // code-native-lane.js 的纯逻辑回归：chat:* 事件推进、SavedSession hydration、投影。
 // 风格对齐 deepseek_conversation_timeline.test.mjs：把模块复制到临时 type:module 目录再导入。
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -16,7 +16,7 @@ mkdirSync(path.join(temp, 'features', 'conversation'), { recursive: true });
 mkdirSync(path.join(temp, 'features', 'codex'), { recursive: true });
 mkdirSync(path.join(temp, 'features', 'multiagent'), { recursive: true });
 mkdirSync(path.join(temp, 'shared'), { recursive: true });
-for (const file of ['conversation-model.js', 'deepseek-conversation.js']) {
+for (const file of ['conversation-model.js', 'deepseek-conversation.js', 'model-recovery.js']) {
   copyFileSync(path.join(root, 'src', 'features', 'conversation', file), path.join(temp, 'features', 'conversation', file));
 }
 copyFileSync(path.join(root, 'src', 'features', 'codex', 'code-native-lane.js'), path.join(temp, 'features', 'codex', 'code-native-lane.js'));
@@ -25,6 +25,12 @@ copyFileSync(path.join(root, 'src', 'features', 'multiagent', 'spawn-aggregation
 copyFileSync(path.join(root, 'src', 'shared', 'internal-message.mjs'), path.join(temp, 'shared', 'internal-message.mjs'));
 copyFileSync(path.join(root, 'src', 'shared', 'shell-tools.mjs'), path.join(temp, 'shared', 'shell-tools.mjs'));
 copyFileSync(path.join(root, 'src', 'shared', 'path-utils.js'), path.join(temp, 'shared', 'path-utils.js'));
+
+copyFileSync(path.join(root, 'src', 'shared', 'i18n.js'), path.join(temp, 'shared', 'i18n.js'));
+cpSync(path.join(root, 'src', 'shared', 'i18n'), path.join(temp, 'shared', 'i18n'), { recursive: true });
+for (const file of ['memory-refusal.js', 'memory-refusal.mjs']) {
+  copyFileSync(path.join(root, 'src', 'shared', file), path.join(temp, 'shared', file));
+}
 
 try {
   const {
@@ -121,6 +127,21 @@ try {
     assert.equal(classicMessages.isCompactionCheckpointBlocks(blocks), expected.loose, `classic loose predicate: ${label}`);
     assert.equal(classicMessages.isGeneratedCompactionCheckpointBlocks(blocks), expected.generated, `classic generated predicate: ${label}`);
     assert.equal(classicMessages.isInternalUserMessage(blocks), expected.internal, `classic message classifier: ${label}`);
+  }
+
+  const { ensureLanguage } = await import(pathToFileURL(path.join(temp, 'shared', 'i18n.js')).href);
+  await ensureLanguage('en');
+  for (const [status, error, settled] of [['Interrupted', null, 'cancelled'], ['Failed', 'network failure', 'stopped'], ['Completed', null, 'recovered']]) {
+    const waiting = createNativeLane();
+    appendLocalUserMessage(waiting, 'native recovery probe');
+    applyNativeChatEvent(waiting, 'chat:turn_started', { turn_id: 'recovery-turn' });
+    const options = { language: 'en' };
+    applyNativeChatEvent(waiting, 'chat:transient_error', { error: 'Rate limit exceeded: fixture', model_recovery: { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 1900000000000, operation_id: 'recovery-call' } }, options);
+    assert.ok(waiting.items.some(item => item.modelRecovery?.state === 'waiting'));
+    applyNativeChatEvent(waiting, 'chat:done', { status, error }, options);
+    const receiptItem = waiting.items.find(item => item.modelRecovery);
+    assert.equal(receiptItem.modelRecovery.state, settled);
+    assert.ok(!JSON.stringify(projectNativeLane(waiting, 'recovery-session', options)).includes('Next attempt'));
   }
 
   // ── 发送 + 流式回合 ─────────────────────────────────────────────
@@ -718,6 +739,29 @@ try {
   assert.equal(replayedGateNotices[0].toolId, 'gate-tool-1');
   assert.equal(replayedGateNotices[0].risk, 'high');
 
+  // round-10 补钉：guardrail 硬拒通告与 tool-gate 同享 live-only 保留（round-9
+  // 引入的 `|| item.guardrailDenied` 分支此前无任何测试，删掉该分支全套保持
+  // 绿——审计丢失回归不可见）。
+  applyNativeChatEvent(lane7, 'chat:guardrail_denied', {
+    session_id: 's7',
+    tool_name: 'write_file',
+    reason: 'guardrail_ask_off',
+  });
+  const guardrailNotice = lane7.items.at(-1);
+  assert.equal(guardrailNotice.type, 'system');
+  assert.equal(guardrailNotice.guardrailDenied, true);
+  assert.equal(guardrailNotice.toolName, 'write_file');
+  assert.equal(guardrailNotice.reason, 'guardrail_ask_off');
+  hydrateNativeLane(lane7, { messages: [] }, []);
+  const replayedGuardrail = lane7.items.filter(item => item.guardrailDenied);
+  assert.equal(replayedGuardrail.length, 1,
+    'SavedSession rehydrate must retain the live guardrail hard-deny audit (round-9 preserve)');
+  assert.equal(replayedGuardrail[0].toolName, 'write_file');
+  assert.equal(replayedGuardrail[0].reason, 'guardrail_ask_off');
+  // 两条 live 审计项并存时同时保留。
+  const bothPreserved = lane7.items.filter(item => item.toolGateDecision || item.guardrailDenied);
+  assert.equal(bothPreserved.length, 2, 'gate + guardrail audit items survive the same rehydrate');
+
   // A completed compaction refreshes usage without waiting for the next chat:usage event.
   const lane7b = createNativeLane();
   lane7b.tokens = { input: 98000, max: 262144 };
@@ -1184,6 +1228,58 @@ try {
   const happyCard = swarmHappyLane.items.find(item => item.toolId === 'ag-ok1');
   assert.equal(happyCard.state, 'done');
   assert.equal(happyCard.success, true, 'the sweep must not downgrade an already-settled tool');
+
+  // Root completion cannot hide a detached child's still-current wait when
+  // there is no new child event until the long server minimum expires.
+  const detachedLane = createNativeLane();
+  appendLocalUserMessage(detachedLane, 'start an independent child');
+  const detachedReceipt = { agent_id: 'detached-child', operation_id: 'detached-call', state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000 };
+  applyNativeChatEvent(detachedLane, 'chat:transient_error', { model_recovery: detachedReceipt }, { language: 'en' });
+  applyNativeChatEvent(detachedLane, 'chat:done', { status: 'Completed' }, { language: 'en' });
+  const detachedNotice = detachedLane.items.find(item => item.modelRecovery);
+  assert.equal(detachedNotice.modelRecovery.state, 'waiting');
+  assert.ok(!detachedNotice.legacyConversationOnly);
+  assert.ok(JSON.stringify(projectNativeLane(detachedLane, 'detached-session')).includes('Next attempt'));
+  // Switching away and back rehydrates the cached lane from a disk snapshot
+  // without child-only notices. Preserve the live wait, without claiming a turn.
+  const unrelatedLane = createNativeLane();
+  hydrateNativeLane(unrelatedLane, { messages: [] }, []);
+  assert.equal(unrelatedLane.items.some(item => item.modelRecovery), false);
+  for (let reload = 0; reload < 2; reload += 1) {
+    hydrateNativeLane(detachedLane, { messages: [] }, []);
+    assert.equal(detachedLane.busy, false);
+    const waiting = detachedLane.items.filter(item => item.modelRecovery);
+    assert.equal(waiting.length, 1, 'repeated hydration must not duplicate a child wait');
+    assert.equal(waiting[0].modelRecovery.agent_id, detachedReceipt.agent_id);
+    assert.equal(waiting[0].modelRecovery.operation_id, detachedReceipt.operation_id);
+    assert.ok(JSON.stringify(projectNativeLane(detachedLane, 'detached-session')).includes('Next attempt'));
+  }
+  applyNativeChatEvent(detachedLane, 'chat:transient_error', { model_recovery: { ...detachedReceipt, operation_id: 'unrelated-call', state: 'stopped' } }, { language: 'en' });
+  assert.ok(JSON.stringify(projectNativeLane(detachedLane, 'detached-session')).includes('Next attempt'));
+  applyNativeChatEvent(detachedLane, 'chat:transient_error', { model_recovery: { ...detachedReceipt, state: 'recovered' } }, { language: 'en' });
+  assert.ok(!JSON.stringify(projectNativeLane(detachedLane, 'detached-session')).includes('Next attempt'));
+  hydrateNativeLane(detachedLane, { messages: [] }, []);
+  assert.ok(!JSON.stringify(projectNativeLane(detachedLane, 'detached-session')).includes('Next attempt'), 'hydration must not revive a recovered child');
+
+  const liveParentLane = createNativeLane();
+  appendLocalUserMessage(liveParentLane, 'parent still running');
+  applyNativeChatEvent(liveParentLane, 'chat:transient_error', { model_recovery: detachedReceipt }, { language: 'en' });
+  hydrateNativeLane(liveParentLane, { messages: [] }, []);
+  assert.equal(liveParentLane.busy, true, 'keeping a child wait must preserve the existing foreground state');
+  assert.equal(liveParentLane.items.filter(item => item.modelRecovery).length, 1);
+
+  // Off-turn child recovery belongs to its agent/operation across later user turns.
+  const lateChildLane = createNativeLane();
+  appendLocalUserMessage(lateChildLane, 'parent prompt');
+  applyNativeChatEvent(lateChildLane, 'chat:done', { status: 'Completed' });
+  const lateChild = { agent_id: 'late-child', operation_id: 'late-operation', state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 1900000000000 };
+  applyNativeChatEvent(lateChildLane, 'chat:transient_error', { model_recovery: lateChild }, { language: 'en' });
+  appendLocalUserMessage(lateChildLane, 'unrelated new turn');
+  applyNativeChatEvent(lateChildLane, 'chat:transient_error', { model_recovery: { ...lateChild, state: 'cancelled', next_retry_at_ms: null } }, { language: 'en' });
+  const childNotices = lateChildLane.items.filter(item => item.modelRecovery);
+  assert.equal(childNotices.length, 1);
+  assert.equal(childNotices[0].modelRecovery.state, 'cancelled');
+  assert.ok(!JSON.stringify(projectNativeLane(lateChildLane, 'late-child-session')).includes('Next attempt'));
 
   // Subscription manifest invariant: NATIVE_CHAT_EVENTS must map one-to-one
   // onto every chat:* branch of applyNativeChatEvent. A manifest entry
