@@ -127,6 +127,18 @@ for (const lane of ['web', 'tauriMain']) {
     null,
   );
   assert.equal(state.turnTimeline.length, 1, 'child receipts stay off the foreground timeline');
+  // Agent presence mirrors the analyzer's recoveryAgentId semantics:
+  // agent_id 0 is a real id, so it routes as a child, not as a foreground
+  // receipt (a truthy check would put it on the foreground timeline).
+  assert.equal(
+    hydrationWindow.PinvouBridgeShared.recordModelRecoveryTimeline(state, null, { ...base, agent_id: 0 }),
+    null,
+  );
+  assert.equal(state.turnTimeline.length, 1, 'agent_id 0 routes as a child');
+  const emptyAgentRecord = hydrationWindow.PinvouBridgeShared.recordModelRecoveryTimeline(
+    { activeTurnTimelineId: 'turn-empty-agent', turnTimeline: [] }, null, { ...base, agent_id: '' },
+  );
+  assert.ok(emptyAgentRecord, 'an empty-string agent_id is no agent: the receipt routes as foreground');
   const openState = { activeTurnTimelineId: null, turnTimeline: [] };
   const fromOpen = hydrationWindow.PinvouBridgeShared.recordModelRecoveryTimeline(
     openState, { turn_id: 'turn-open', ui_turn_index: 2 }, base,
