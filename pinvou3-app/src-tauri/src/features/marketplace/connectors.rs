@@ -133,6 +133,19 @@ fn pip_attempt_failure_is_terminal(error: &str) -> bool {
         || error.contains(crate::platform::process::CAPTURE_OVERFLOW_ANCHOR)
 }
 
+/// 终止性错误的首行裁决事实（"python3 timed out after Ns" /
+/// "python3 output exceeded N bytes…"）：bounded runner 的错误形如
+/// `"{fact}: {captured detail}"`，本函数取第一个 `": "` 之前的头部逐字返回。
+/// 之前把整个错误交给 [`pip_failure_tail`] 时，嘈杂的 pip 输出会让首行被
+/// "…(earlier N lines omitted)" 标记顶掉，用户看到的终端错误丢掉了
+/// "timed out after Ns" 这一关键事实；现在头部提到 20 行尾部截断之外，
+/// 尾部继续承载被截断的输出明细。首段（程序名 + 锚点 + kill 注记）不含
+/// `": "`，因此首个 `": "` 恰为头部与明细的分界。
+fn pip_terminal_error_head(error: &str) -> String {
+    let head_end = error.find(": ").unwrap_or(error.len());
+    error[..head_end].trim().to_string()
+}
+
 /// Remaining budget for the next pip attempt, or `None` once the whole-lane
 /// deadline has expired or only a sub-second sliver remains (skip the doomed
 /// `timed out after 0s` attempt). Whole seconds are rounded UP so the timeout
@@ -394,8 +407,9 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
                             format!("; {}", context.join("; "))
                         };
                         return Err(format!(
-                            "pip dependency install failed on {round_label} ({}): {}; lane budget {}s{context}",
+                            "pip dependency install failed on {round_label} ({}): {}: {}; lane budget {}s{context}",
                             extra.join(" "),
+                            pip_terminal_error_head(&e),
                             pip_failure_tail(&e),
                             PIP_INSTALL_TOTAL_BUDGET.as_secs()
                         ));
@@ -2019,6 +2033,10 @@ mod pip_rounds_tests {
             "the terminal arm must route the runner detail through pip_failure_tail"
         );
         assert!(
+            terminal_branch.contains("pip_terminal_error_head(&e)"),
+            "the terminal arm must hoist the timeout/overflow head fact outside the tail (a >20-line capture must not bury 'timed out after Ns' under the omission marker)"
+        );
+        assert!(
             terminal_branch.contains("previousattemptin"),
             "the terminal diagnostic must retain same-round last_err context"
         );
@@ -2048,6 +2066,50 @@ mod pip_rounds_tests {
         assert!(tail.contains("line 6\n"), "{tail}");
         assert!(tail.ends_with("line 25"), "{tail}");
         assert!(!tail.contains("line 5\n"), "{tail}");
+    }
+
+    /// round-2 review MINOR 回归：被 kill 的 pip 若输出嘈杂（>20 行），把整个
+    /// runner 错误交给 `pip_failure_tail` 会让首行裁决事实
+    /// ("timed out after Ns") 被省略标记顶掉。终端臂现在用
+    /// `pip_terminal_error_head` 把首行事实提到尾部截断之外——组装出的
+    /// 完整诊断必须在 >20 行捕获下仍然报告超时事实。
+    #[test]
+    fn pip_terminal_head_keeps_timeout_fact_outside_a_truncated_tail() {
+        let chatter = (1..=30)
+            .map(|n| format!("resolve backtrace line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let timed_out = format!("python3 timed out after 300s: {chatter}");
+
+        let head = pip_terminal_error_head(&timed_out);
+        assert_eq!(head, "python3 timed out after 300s", "{head}");
+
+        let diagnostic = format!(
+            "pip dependency install failed on default index (--user): {}: {}; lane budget 1800s",
+            pip_terminal_error_head(&timed_out),
+            pip_failure_tail(&timed_out)
+        );
+        assert!(
+            diagnostic.contains("timed out after 300s"),
+            "the timeout fact must survive a >20-line capture: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("…(earlier 10 lines omitted)"),
+            "the tail must still carry its omission marker: {diagnostic}"
+        );
+
+        // 溢出终止臂的头部同样成立（含 kill 注记，注记内无 ": "）。
+        let overflow =
+            "python3 output exceeded 4194304 bytes; subprocess tree termination requested: detail";
+        assert_eq!(
+            pip_terminal_error_head(&overflow),
+            "python3 output exceeded 4194304 bytes; subprocess tree termination requested"
+        );
+        // 无 ": " 的错误（wait error 形状）整体作为头部，不丢内容。
+        assert_eq!(
+            pip_terminal_error_head("python3 wait error: connection died"),
+            "python3 wait error"
+        );
     }
 
     /// The default-index round must run first as a whole round (respecting the
