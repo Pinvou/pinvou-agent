@@ -1597,6 +1597,46 @@ try {
   assert.notEqual(upsertItems[0].text, 'persisted waiting text', 'the dedupe refreshes the notice text in place');
 }
 
+// ── Round-2 MINOR: live turn start closes stale foreground waits ────────────
+{
+  // A foreground turn dies mid-recovery without any terminal (no chat:done —
+  // the live chat:done sweep settles only the current turn's slice). The next
+  // live turn start must not let the stale "waiting, retrying" card survive,
+  // mirroring the analyzer's applyUserStart on the reload path; child waits
+  // stay untouched (they outlive the foreground turn).
+  const deadTurnLane = createNativeLane();
+  appendLocalUserMessage(deadTurnLane, 'turn dies mid-wait');
+  applyNativeChatEvent(deadTurnLane, 'chat:transient_error', { model_recovery: { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000 } }, { language: 'en' });
+  applyNativeChatEvent(deadTurnLane, 'chat:transient_error', { model_recovery: { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000, agent_id: 'child-live-1', operation_id: 'child-op-1' } }, { language: 'en' });
+  const liveBefore = deadTurnLane.items.filter(item => item.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly);
+  assert.equal(liveBefore.length, 2, 'sanity: foreground and child waits are both live before the next turn');
+  appendLocalUserMessage(deadTurnLane, 'next live turn');
+  const liveAfter = deadTurnLane.items.filter(item => item.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly);
+  assert.equal(liveAfter.length, 1, 'a live turn start closes the prior turn\'s foreground wait');
+  assert.equal(liveAfter[0].modelRecovery.agent_id, 'child-live-1', 'child waits outlive the foreground turn');
+  const deadProjection = projectNativeLane(deadTurnLane, 'dead-turn-session', { language: 'en' });
+  assert.equal(deadProjection.turns.some(turn => turn.presentation.some(item => (
+    item.legacyItem?.modelRecovery?.state === 'waiting' && !item.legacyItem.modelRecovery.agent_id
+  ))), false, 'the stale foreground wait no longer renders after the next live turn start');
+  assert.equal(deadProjection.turns.some(turn => turn.presentation.some(item => (
+    item.legacyItem?.modelRecovery?.agent_id === 'child-live-1'
+  ))), true, 'the child wait still renders');
+
+  // The chat:user_message echo push path (a remote turn from another window)
+  // sweeps too: the hydrated prior user item carries no local echo, so the
+  // remote text starts a real new turn. chat:turn_started is deliberately not
+  // a sweep site — its 60-second reuse window can re-announce the still-open
+  // turn instead of starting a new one.
+  const echoSweepLane = createNativeLane();
+  hydrateNativeLane(echoSweepLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'prior turn' }] }] }, [], { language: 'en' });
+  applyNativeChatEvent(echoSweepLane, 'chat:transient_error', { model_recovery: { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000 } }, { language: 'en' });
+  assert.equal(echoSweepLane.items.filter(item => item.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly).length, 1,
+    'sanity: the stale wait is live before the remote echo');
+  applyNativeChatEvent(echoSweepLane, 'chat:user_message', { content: 'remote turn' }, { language: 'en' });
+  assert.equal(echoSweepLane.items.filter(item => item.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly).length, 0,
+    'a chat:user_message turn start closes the prior foreground wait');
+}
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });

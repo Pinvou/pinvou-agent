@@ -258,6 +258,35 @@ function openTimelineStart(lane, withinMs = 0) {
   return open;
 }
 
+/// Live mirror of the analyzer's applyUserStart (model-recovery.js): a new
+/// user turn's start closes foreground waiting notices that belong to prior
+/// turns, so a turn that died without any terminal (no chat:done — the live
+/// chat:done sweep settles only the current turn's slice) does not keep its
+/// stale "waiting, retrying" card alive once the lane keeps running. The
+/// reload path gets the same semantics from analyzeRecoveryTimeline (user_start
+/// closes other-turn foreground entries before waitingForegroundReceipts
+/// reloads), and the classic bridge sweeps stale turnErrorNotice items in its
+/// send path; only the native lane's live path missed it. Called from the two
+/// paths that actually begin a new user turn (appendLocalUserMessage and the
+/// chat:user_message echo push path) — deliberately NOT from chat:turn_started,
+/// whose 60-second reuse window means it can re-announce the still-open turn
+/// instead of starting a new one. Child-agent notices are excluded: they
+/// outlive the foreground turn and are settled only by their own
+/// recovery/terminal receipt (same exclusions as settleRecoveryNotices / the
+/// analyzer's foreground-only membership). The notices are hidden in place
+/// (legacyConversationOnly) instead of removed — the timeline already carries
+/// the lineage and hydration reconciles it.
+function closeStaleForegroundRecoveryNotices(lane) {
+  const start = currentTurnStart(lane);
+  for (let i = 0; i < start; i += 1) {
+    const item = lane.items[i];
+    if (item && item.modelRecovery && !item.legacyConversationOnly
+        && !item.modelRecovery.agent_id && item.modelRecovery.state === 'waiting') {
+      item.legacyConversationOnly = true;
+    }
+  }
+}
+
 function recordTurnStarted(lane, turnId) {
   // Two turns within the same millisecond (automation / rapid-fire)
   // collide on Date.now() ids: the second user_start would be mistaken by
@@ -317,6 +346,7 @@ function finalizeReasoning(lane) {
 export function appendLocalUserMessage(lane, text) {
   const id = nextId(lane);
   lane.items.push({ id, type: 'user', text: String(text || ''), localEchoTs: Date.now() });
+  closeStaleForegroundRecoveryNotices(lane);
   recordTurnStarted(lane);
   lane.busy = true;
   lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
@@ -368,6 +398,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
           return changed;
         }
       lane.items.push({ id: nextId(lane), type: 'user', text: content });
+      closeStaleForegroundRecoveryNotices(lane);
       recordTurnStarted(lane);
       lane.busy = true;
       lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
