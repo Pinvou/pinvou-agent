@@ -2646,6 +2646,11 @@ function emitPersonaAt(atOrAfter, isTail) { return pinvouSharedwebN189622().emit
 
 function isShellExecutionTool(name) { return pinvouSharedweb().isShellExecutionTool(name); }
 
+  // The scanned predicate resolves to the ACTIVE-only copies above (shared
+  // helper for isShellExecutionTool, the wait-name list for the union
+  // clause), so the retired interactive aliases (exec_shell_interact,
+  // exec_interact) cannot match: a trailing legacy row never short-circuits
+  // this backward scan before an older wait card.
   function latestShellToolIsWaitObserver() {
     for (let i = state.chatItems.length - 1; i >= 0; i--) {
       const item = state.chatItems[i];
