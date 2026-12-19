@@ -11,6 +11,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { isActiveChildRecoveryNotice } from '../src/features/conversation/model-recovery.js';
+import { clearDraftMaterialization, materializationCarry, recordDraftMaterialization } from '../src/features/chat/session-mention.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -544,6 +545,59 @@ assert.match(
   /if \(!accepted\) restoreRejectedText\(\);/,
   'handleSend 的 !accepted 恢复分支必须保留 empty-vs-typed 区分',
 );
+
+{
+  // Execute the actual nested restore function, rather than only pinning
+  // its call site. Text typed after dispatch belongs to the live draft.
+  const start = chatViewSource.indexOf('function restoreRejectedText()');
+  const end = chatViewSource.indexOf('// The verdict/ledger tail', start);
+  assert.ok(start >= 0 && end > start, 'restoreRejectedText implementation exists');
+  for (const { draft, current, mounted, limit, carry, expected, retained, draftKeyAtSend = 'session:A' } of [
+    { draft: '', current: { activeSessionId: 'A' }, mounted: true, expected: 'rejected' },
+    { draft: 'typed later', current: { activeSessionId: 'A' }, mounted: true, expected: 'typed later\nrejected' },
+    { draft: 'typed later', current: null, mounted: true, expected: 'typed later\nrejected' },
+    { draft: 'other session', current: { activeSessionId: 'B' }, mounted: true, retained: 'rejected' },
+    { draft: 'typed later', current: { activeSessionId: 'A' }, mounted: false, retained: 'rejected' },
+    { draft: 'typed later', current: { activeSessionId: 'A' }, mounted: true, limit: true, retained: 'rejected' },
+    { draft: 'materialized text', current: { activeSessionId: 'B' }, mounted: true, draftKeyAtSend: 'draft:7',
+      carry: { reported: true, target: 'session:B' }, expected: 'materialized text\nrejected' },
+    { draft: 'unrelated text', current: { activeSessionId: 'B' }, mounted: true, draftKeyAtSend: 'draft:8',
+      carry: { reported: false, target: 'session:B' }, retained: 'rejected' },
+    { draft: 'unrelated text', current: { activeSessionId: 'B' }, mounted: true, draftKeyAtSend: 'draft:9',
+      carry: { reported: true, target: 'session:C' }, retained: 'rejected' },
+  ]) {
+    const writes = [];
+    const unsent = [];
+    const sandbox = {
+      text: 'rejected',
+      draftKeyAtSend,
+      chatViewMountedRef: { current: mounted },
+      inputTextRef: { current: current ? 'stale component draft' : draft },
+      bridge: {
+        state: { get: () => current },
+        chat: {
+          getComposerDraft: () => draft,
+          retainUnsentDraft: text => { unsent.push(text); return true; },
+        },
+      },
+      materializationCarry,
+      constrainChatInput: () => ({ truncated: Boolean(limit) }),
+      setInputText: text => { writes.push(text); },
+    };
+    try {
+      if (carry) {
+        recordDraftMaterialization(draftKeyAtSend, carry.target, [], carry.reported);
+        assert.equal(materializationCarry(draftKeyAtSend)?.reported, carry.reported);
+      }
+      vm.runInNewContext(chatViewSource.slice(start, end) + '\nrestoreRejectedText();', sandbox);
+      assert.deepEqual(writes, expected === undefined ? [] : [expected]);
+      assert.deepEqual(unsent, retained === undefined ? [] : [retained]);
+    } finally {
+      clearDraftMaterialization(draftKeyAtSend);
+    }
+  }
+}
+
 
 {
   const start = chatViewSource.indexOf('function restoreUnsentDraft(draft)');

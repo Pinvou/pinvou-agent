@@ -6928,6 +6928,13 @@ async function desktopSteerBindsTheCapturedNativeTurn() {
   }), true);
   await tick();
   assert.equal(steers.length, 1);
+  assert.deepEqual(
+    Object.keys(steers[0]).sort(),
+    ['content', 'expectedTurnGeneration', 'sessionId'],
+    'checked steer sends precisely the native command payload',
+  );
+  assert.equal(steers[0].sessionId, sid);
+  assert.equal(steers[0].content, 'matching follow-up');
   assert.equal(steers[0].expectedTurnGeneration, '17');
   await harness.emit('chat:steer_committed', { session_id: sid, steer_id: 'steer-1' });
   await harness.emit('chat:done', { session_id: sid, status: 'Completed' });

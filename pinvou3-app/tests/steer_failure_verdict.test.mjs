@@ -482,6 +482,11 @@ test('a late commit for a held chip links and removes it without a duplicate bub
   harness.state.busy = true;
   const accepted = await harness.api.sendMessage(REFS_ONLY_BLOCK);
   assert.equal(accepted, true);
+  const call = harness.calls.find(({ cmd }) => cmd === 'steer_chat');
+  assert.ok(call);
+  assert.deepEqual(Object.keys(call.args).sort(), ['content', 'sessionId']);
+  assert.equal(call.args.sessionId, 'A');
+  assert.equal(call.args.content, REFS_ONLY_BLOCK.trim());
   assert.equal(harness.state.queued.length, 1);
   const chip = harness.state.queued[0];
   assert.equal(chip.steered, true);

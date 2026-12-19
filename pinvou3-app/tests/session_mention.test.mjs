@@ -1814,6 +1814,8 @@ test('pre-dispatch abandon paths resolve on the restore verdict (round-8 M1)', (
   const admissionStart = webSource.indexOf('accepted = await doSendFor(');
   assert.ok(admissionStart > 0);
   const webBeforeAdmission = webSource.slice(0, admissionStart);
+  assert.equal((chatSource.match(/return abandonToOwnSession\(\);/g) || []).length, 5);
+  assert.equal((webSource.match(/return abandonToOwnSession\(\);/g) || []).length, 3);
   assert.equal((chatSource.match(/if \(composerSource\.deleted \|\| state\.activeSessionId !== sid\) \{\s*return abandonToOwnSession\(\);/g) || []).length, 4);
   assert.equal((webBeforeAdmission.match(/if \(composerSource\.deleted \|\| state\.activeSessionId !== sid\) \{\s*(?:(?:\/\/[^\n]*)\n\s*)*return abandonToOwnSession\(\);/g) || []).length, 2);
   assert.match(chatSource, /function abandonToOwnSession\(\) \{\s*abandonPreparedAttachments\(\);\s*if \(options\?\.restoreToDraft === false\) return false;\s*if \(!composerSource\.deleted && restoreSteerText\(sid, text\)\) return "restored";\s*return retainUnsentDraft\(text\) \? "restored" : false;/);

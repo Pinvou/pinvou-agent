@@ -87,6 +87,11 @@ assert.equal(
   4,
   'every navigation-interrupted send branch must release attachments and route its return on the restore verdict (#406; round-8 M1 — refs-only resolves false so the caller keeps the chips armed), leaving no stale chip for the next session',
 );
+assert.equal(
+  (tauriChatBridgeSource.match(/return abandonToOwnSession\(\);/g) || []).length,
+  5,
+  'all four navigation guards and the post-admission rejection branch must use the cleanup/restore helper',
+);
 assert.match(desktopUploadSource, /workspace\.join\("attachments"\)/);
 assert.match(desktopUploadSource, /draft_attachment_workspace/);
 assert.match(desktopUploadSource, /adopt_draft_upload/);
