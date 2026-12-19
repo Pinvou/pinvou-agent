@@ -4,6 +4,12 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import {
+  LEGACY_SHELL_TOOL_NAMES,
+  SHELL_TOOL_NAMES,
+  isShellExecutionTool,
+  isShellExecutionToolCall,
+} from '../src/shared/shell-tools.mjs';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const terminalPath = path.join(appRoot, 'src', 'platform', 'tauri', 'bridge', 'terminal.js');
@@ -379,6 +385,7 @@ test('identified completed subagent jobs without their origin card stay visible'
 for (const runtime of ['tauri', 'web']) {
   for (const observer of [
     { name: 'exec_shell_wait' },
+    { name: ' exec_shell_wait ' },
     { name: 'Bash', args: { action: 'wait', task_id: 'observed-task' } },
   ]) {
     test(`${runtime}: ${observer.name} wait observer suppresses an unmatched terminal snapshot`, () => {
@@ -542,7 +549,7 @@ test('the web bridge keeps the same stale-completion guard', () => {
   // keeps the wait names recognized next to the legacy Bash action=wait lane.
   assert.match(
     webBridge,
-    /\(isShellExecutionTool\(item\.name\) \|\| SHELL_WAIT_TOOL_NAMES\.includes\(item\.name\)\)/,
+    /\(isShellExecutionTool\(name\) \|\| SHELL_WAIT_TOOL_NAMES\.includes\(name\)\)/,
   );
   assert.match(
     webBridge,
@@ -551,7 +558,7 @@ test('the web bridge keeps the same stale-completion guard', () => {
   // Legacy Bash action=wait recognition must exist on both bridges.
   assert.match(
     webBridge,
-    /item\.name === "Bash" && item\.args != null && item\.args\.action === "wait"/,
+    /name === "Bash" && item\.args != null && item\.args\.action === "wait"/,
   );
   assert.match(webBridge, /const SHELL_TOOL_NAMES = \["bash",/);
   assert.match(
@@ -593,4 +600,39 @@ test('the classic bridge copies match shared/shell-tools.mjs', () => {
   );
   assert.deepEqual(parseLiteral(terminalSource, 'tauri terminal.js'), moduleNames);
   assert.deepEqual(parseLiteral(webBridge, 'web bridge.js'), moduleNames);
+  const rustSource = fs.readFileSync(
+    path.join(appRoot, 'src-tauri', 'src', 'features', 'assistant', 'shell_output.rs'),
+    'utf8',
+  );
+  const rustMatch = rustSource.match(/const SHELL_TOOL_NAMES: &\[&str\] = &\[([^\]]*)\]/);
+  assert.ok(rustMatch, 'Rust shell_output carries the canonical SHELL_TOOL_NAMES literal');
+  const rustNames = new Set([...rustMatch[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]));
+  assert.deepEqual(rustNames, moduleNames);
+});
+
+test('tauri chat-events shell fast path uses the shared predicate', () => {
+  const source = fs.readFileSync(
+    path.join(appRoot, 'src', 'platform', 'tauri', 'bridge', 'chat-events.js'),
+    'utf8',
+  );
+  assert.match(source, /if \(meta && isShellExecutionTool\(meta\.name\) && backgroundTaskId\)/);
+  assert.doesNotMatch(source, /\["bash", "exec_shell", "Bash"\]\.includes\(meta\.name\)/);
+});
+
+test('shared shell helper trims names and keeps legacy replay aliases display-only', () => {
+  for (const name of SHELL_TOOL_NAMES) {
+    assert.equal(isShellExecutionTool(name), true, name);
+    assert.equal(isShellExecutionTool(` \t${name} `), true, `trimmed ${name}`);
+  }
+  for (const name of LEGACY_SHELL_TOOL_NAMES) {
+    assert.equal(isShellExecutionTool(name), true, `${name} must project as a terminal row`);
+    assert.equal(SHELL_TOOL_NAMES.has(name), false, `${name} must stay out of active runtime copies`);
+  }
+  assert.equal(isShellExecutionTool('read'), false);
+  assert.equal(isShellExecutionTool(null), false);
+  assert.equal(isShellExecutionTool(), false);
+  assert.equal(isShellExecutionToolCall({ title: 'Bash', rawInput: { command: 'ls' } }), true);
+  assert.equal(isShellExecutionToolCall({ title: 'Run project checks', rawInput: { command: 'npm test' } }), true);
+  assert.equal(isShellExecutionToolCall({ kind: 'read', title: 'Bash', rawInput: { command: 'ls' } }), false);
+  assert.equal(isShellExecutionToolCall({ title: 'Run project checks', rawInput: { path: 'README.md' } }), false);
 });

@@ -8,6 +8,7 @@ import { trayLabels } from './tray/zh.js';
 
 /* eslint-disable sonarjs/no-nested-template-literals, sonarjs/no-unenclosed-multiline-block -- compact i18n dictionary: nested templates mirror the copy structure one-to-one; credential field names are false-positive secrets */
 import { browserZh } from './browser.js';
+import { MEMORY_REFUSAL_COPY } from '../memory-refusal.mjs';
 
 const conversationZh = {
   completed:'已完成', failed:'失败', interrupted:'已中断', cancelled:'已取消', limitReached:'达到限制', processing:'处理中', processingActive:'正在处理',
@@ -15,7 +16,7 @@ const conversationZh = {
   goLatest:label=>`${label}，前往最新消息`,
   elapsed:milliseconds=>{ const seconds=Math.max(0,Math.floor(milliseconds/1000)); if(seconds<60)return `${seconds}秒`; const minutes=Math.floor(seconds/60); const remaining=seconds%60; return remaining?`${minutes}分${remaining}秒`:`${minutes}分`; },
   segments:count=>`${count} 段`, running:'执行中', executionFailed:'执行失败', executionFinished:'执行结束',
-  command:'命令', workingDirectory:'工作目录', output:'输出', webContent:'网页内容', iwencaiNews:'同花顺新闻', webSearch:'网页搜索', search:'搜索', textContent:'文本', webPage:'网页', shellCommand:'执行 Shell 命令',
+  command:'命令', workingDirectory:'工作目录', output:'输出', webContent:'网页内容', iwencaiNews:'同花顺新闻', webSearch:'网页搜索', search:'搜索', textContent:'文本', webPage:'网页', shellCommand:'终端命令',
   results:count=>`${count} 条结果`, recognizedResults:count=>`识别到 ${count} 条结果`, returnedResults:'已返回结果', inProgress:'进行中',
   searchCompacted:'搜索结果已交给 Agent 处理；当前压缩结果中没有可稳定提取的条目。',
   resultSummaryOnly:'为控制上下文长度，这里只展示可识别的结果摘要。', collapseRaw:'收起原始数据', viewRaw:'查看原始数据', rawData:'原始数据',
@@ -44,6 +45,9 @@ const codexZh = {
   branchSwitchCommitPlaceholder:'提交信息（必填）',
   branchSwitchCommitPrompt:(branch)=>`将全部未提交更改提交到当前分支，然后切换到「${branch}」：`,
   branchSwitchBusyError:'Agent 正在运行，请等待当前任务完成后再切换分支',
+  modePersistFailed:'模式已生效但未保存——重启后以已保存的部分为准： ',
+  modeAskPersistFailed:'模式已生效，但「守卫命中时询问」设置未保存： ',
+  modeSyncFailedEffective:'模式已生效，但引擎实时同步失败；重新切换一次可修复： ',
   recreatePrefix:'原项目目录已不存在，', recreate:'重新创建会话',
   welcomeTitle:'使用代码 Agent 处理代码任务',
   activeHint:'工具调用、思考、计划和权限请求会按 ACP 原始语义展示，不进入品悟原有工作会话消息框架。',
@@ -97,6 +101,13 @@ const codexZh = {
   nativePlanApproved:'✅ 已批准', nativePlanDiscarded:'🚪 已放弃此方案',
   nativePlanSuperseded:'📜 已被新方案覆盖', nativePlanHistorical:'📜 历史方案',
   nativePlanAcceptFailed:'⚠️ accept_plan 失败: ', nativePlanDiscardFailed:'⚠️ discard_plan 失败: ',
+  nativeApprovalDecisionFailed:'⚠️ 审批决策失败: ',
+  nativeModeSwitchFailed:'⚠️ 模式切换失败: ',
+  // tri-mode 审批卡终态 / 守卫硬拒通知（reason 稳定键在前端按键映射）。
+  nativeApprovalAllowed:'✅ 已允许', nativeApprovalAllowedSession:'✅ 本会话允许', nativeApprovalDenied:'🚫 已拒绝', nativeApprovalCancelled:'✕ 已取消', nativeApprovalShowFullInput:'查看完整输入',
+  nativeApprovalOutcomeUnknown:'⚠️ 结果未知——请以会话中的实际执行结果为准',
+  nativeGuardrailDenied:'守卫拦截', nativeGuardrailDeniedSession:'该会话已拒绝此操作（换参数需重新请批）',
+  nativeGuardrailDeniedPlan:'Plan 模式为只读，已拒绝', nativeGuardrailDeniedAskOff:'守卫询问已关闭，已直接拒绝',
   addAttachment:'添加附件', commandsAvailable:'Agent 上报的命令', commandsAfterSession:'创建会话后同步 Agent 命令',
   connectedSuffix:'已连接', notReadySuffix:'未就绪',
   notSet:'未设置', choiceTitle:'Agent 需要你的选择', submit:'提交', cancel:'取消', submitted:'已提交', canceled:'已取消', inputExpired:'该输入请求已过期',
@@ -203,7 +214,7 @@ export const dictZh = {
         remoteKbDesc: '在自己的设备上创建，或加入团队已有的共享知识库。', remoteKbRefresh: '刷新', remoteKbConnectTitle: '加入共享知识库',  remoteKbDeviceName: '输入姓名', remoteKbConnect: '连接', remoteKbConnected: '已加入共享知识库', remoteKbServers: '共享知识库', remoteKbNoServers: '还没有共享知识库', remoteKbReady: '可用', remoteKbNotReady: '检索不可用', remoteKbOffline: '离线', remoteKbManage: '可管理', remoteKbReadOnly: '只读',  remoteKbShowTrash: '显示回收站', remoteKbDisconnect: '断开', remoteKbRemoveConfirm: '断开后将移除本机连接和所有对话挂载，确定继续吗？', remoteKbCollections: '共享知识集', remoteKbCollectionName: '新知识集名称', remoteKbCreate: '创建', remoteKbCollectionCreated: '知识集已创建', remoteKbNoCollections: '暂无知识集', remoteKbDocuments: '份文档', remoteKbChunks: '片段', remoteKbRestore: '恢复', remoteKbTrash: '移入回收站', remoteKbTrashConfirm: '将该知识集移入回收站？文档会保留，可恢复。', remoteKbFiles: '文档', remoteKbUpload: '上传文件',  remoteKbNoDocuments: '该知识集暂无文档', remoteKbStatusPending: '处理中', remoteKbStatusReady: '可用', remoteKbStatusFailed: '处理失败', remoteKbStatusUnknown: '状态未知', remoteKbDownload: '下载原文件', remoteKbDownloaded: '文件已下载', remoteKbTestSearch: '测试检索', remoteKbSearchPlaceholder: '输入问题或关键词', remoteKbSearch: '检索', remoteKbDesktopOnly: '共享知识库需要 PINVOU 桌面端。',
         remoteKbAddServer: '加入共享知识库',  remoteKbNewCollection: '新建知识集', remoteKbCancel: '取消', remoteKbClose: '关闭', remoteKbCollapse: '收起', remoteKbDone: '完成', remoteKbUploading: '处理中…', remoteKbUploadTitle: '上传文档', remoteKbStartUpload: '上传', remoteKbRetryFailed: '重试失败项', remoteKbUploadingFile: '上传中', remoteKbUploadDone: '已完成', remoteKbUploadPendingIndex: '处理中', remoteKbUploadStillIndexing: '仍在处理', remoteKbUploadIndexFailed: '处理失败', remoteKbUploadFailed: '上传失败', remoteKbUploadSuccess: '{count} 个文档已上传',  remoteKbUploadRefreshFailed: '列表刷新失败：{error}', remoteKbFileName: '名称', remoteKbStatus: '状态', remoteKbSize: '大小',
         remoteKbReplace: '更新文档', remoteKbReplaced: '文档已更新', remoteKbLoadMoreDocuments: '加载更多', remoteKbLoadingMoreDocuments: '正在加载…',
-        remoteKbNearby: '附近的共享知识库', remoteKbDiscovering: '正在安全检测附近的共享知识库…', remoteKbNearbyEmpty: '暂未发现可连接的局域网知识库', remoteKbManualConnect: '手动连接', remoteKbVerify: '检测身份', remoteKbVerifyIdentityDesc: '请在共享知识库主机的“服务与维护”中核对身份码。只有完全一致时才申请加入。', remoteKbIdentityCode: '服务身份码', remoteKbConfirmIdentity: '身份码一致，申请加入', remoteKbBack: '返回', remoteKbLan: '局域网', remoteKbTailnet: 'Tailscale', remoteKbHostIdentity: '服务身份', remoteKbHostIdentityDesc: '新设备首次连接时，请在两台设备上核对这个身份码。', remoteKbPublishLocal: '发布本地知识集', remoteKbPublishDesc: '复制所选知识集及其源文档。发布后，本地与共享副本互不影响。', remoteKbPublishChoose: '选择本地知识集', remoteKbPublishContinue: '准备发布', remoteKbPublishEmpty: '这个本地知识集还没有文档', remoteKbNoLocalCollections: '还没有可发布的本地知识集',
+        remoteKbNearby: '附近的共享知识库', remoteKbDiscovering: '正在安全检测附近的共享知识库…', remoteKbNearbyEmpty: '暂未发现可连接的局域网知识库', remoteKbManualConnect: '手动连接', remoteKbVerify: '检测身份', remoteKbVerifyIdentityDesc: '请在共享知识库主机的“服务与维护”中核对身份码。只有完全一致时才申请加入。', remoteKbIdentityCode: '服务身份码', remoteKbConfirmIdentity: '身份码一致，申请加入', remoteKbBack: '返回', remoteKbLan: '局域网', remoteKbTailnet: 'Tailscale', remoteKbHostIdentity: '服务身份', remoteKbHostIdentityDesc: '新设备首次连接时，请在两台设备上核对这个身份码。', remoteKbPublishLocal: '发布本地知识集', remoteKbPublishDesc: '复制所选知识集及其源文档。发布后，本地与共享副本互不影响。', remoteKbPublishChoose: '选择本地知识集', remoteKbPublishContinue: '准备发布', remoteKbPublishEmpty: '这个本地知识集还没有文档', remoteKbPublishEnumerationCapped: '发布准备在读完 {count} 篇文档后触及枚举安全帽（上限 {cap}）；继续排队的队列将不完整，因此未准备任何内容。请拆分该知识集或上调上限后完整发布', remoteKbNoLocalCollections: '还没有可发布的本地知识集',
         remoteKbJoinSource: '共享链接或私网地址', remoteKbJoinSourcePlaceholder: '粘贴共享链接，或输入 192.168.1.20:3210', remoteKbJoinHint: '支持局域网地址、Tailscale 100.x 地址或 *.ts.net:端口；私网直连需先核对服务身份。',  remoteKbJoinRequested: '加入申请已发送', remoteKbPendingTitle: '等待加入确认', remoteKbPendingDesc: '所有者批准后会自动加入。', remoteKbCancelRequest: '取消申请', remoteKbOwner: '所有者', remoteKbGovern: '管理', remoteKbGovernTitle: '共享与成员', remoteKbPeopleTab: '成员与邀请', remoteKbServiceTab: '服务与维护',
         remoteKbShareTitle: '邀请团队加入', remoteKbShareDesc: '共享链接默认 24 小时有效，可供多人提交申请。', remoteKbCreateShare: '生成链接', remoteKbAutoApproveRead: '链接有效期内自动批准只读加入', remoteKbCopy: '复制链接', remoteKbLinkCopied: '共享链接已复制', remoteKbRecoveryCopied: '恢复码已复制', remoteKbCopyFailed: '复制失败，请手动选择并复制',  remoteKbRequestsTitle: '加入申请', remoteKbNoRequests: '暂无待处理申请', remoteKbApproveRead: '只读加入', remoteKbApproveManage: '管理加入', remoteKbReject: '拒绝', remoteKbStopShare: '停止', remoteKbAutoReadShort: '自动只读', remoteKbMembersTitle: '成员', remoteKbThisDevice: '本设备', remoteKbRevoked: '已撤销', remoteKbRestoreAccess: '恢复', remoteKbRevokeAccess: '撤销', remoteKbMemberAccess: '成员权限', remoteKbRemoveMember: '移除成员“{name}”', remoteKbRemoveMemberAction: '移除成员', remoteKbRemoveMemberConfirm: '永久移除成员“{name}”？',
         remoteKbPromoteOwner: '设为所有者', remoteKbDemoteOwner: '取消所有者', remoteKbPromoteOwnerConfirm: '将“{name}”设为所有者？该成员将可以管理共享与成员。', remoteKbDemoteOwnerConfirm: '取消“{name}”的所有者权限？', remoteKbModelTitle: '语义检索模型', remoteKbModelReady: '已可用', remoteKbModelMissing: '尚未下载', remoteKbModelDownloading: '正在下载，关闭 PINVOU 后仍会继续', remoteKbDownloadModel: '下载', remoteKbModelDownloadingAction: '下载中', remoteKbPermanentDelete: '永久删除', remoteKbPermanentDeleteConfirm: '永久删除“{name}”？此操作无法撤销。',
@@ -212,13 +223,16 @@ export const dictZh = {
         outputs: '产出物',
         kbMount: '知识库', kbMountTitle: '管理本对话挂载的知识集', kbMountPick: '选择知识集', kbMountNone: '还没有知识集，前往「知识库」创建或连接', kbMountRemove: '移除全部', kbMountRemoveOne: '移除此知识集', kbMountEnable: '启用', kbMountDisable: '停用', kbMountEnabled: '已启用', kbMountDisabled: '已停用', kbMountCount: n => `${n} 个知识库`,  kbMountNoModel: '需先安装 Embedding 模型：前往「知识库 → 本地知识库」下载后即可挂载', kbMountNotReady: 'Embedding 模型正在加载或加载失败，暂时无法挂载知识集',
         modeYolo: 'YOLO', modePlan: 'Plan', modeSwitchTitle: '切换工作模式', modeYoloDesc: '直接动手执行', modePlanDesc: '先出方案，确认后执行',
-        modeYoloConfirmTitle: '切换到 YOLO 模式？', modeYoloConfirmBody: '该模式下模型将对你的项目目录全自动读写、可执行 shell 命令，无逐步审批。', modeYoloConfirmHint: '确认后全局记住，以后切换不再提示。', modeYoloConfirmOk: '确认切换', modeYoloConfirmCancel: '取消',
+        modeAuto: 'Auto', modeAutoDesc: '普通操作逐项询问确认，工作区内文件写入免确认',
+        modeAutoUnsupportedHint: '网页端没有审批决策卡：Auto 不能作为新会话的默认模式，已创建的会话也无法切换到 Auto',
+        modeAskOnGuardrail: '守卫命中时询问', modeAskOnGuardrailDesc: '关闭后守卫命中将直接拒绝，不再弹卡询问',
+        modeYoloConfirmTitle: '切换到 YOLO 模式？', modeYoloConfirmBody: '该模式下模型将对你的项目目录全自动读写、可执行 shell 命令，无逐步审批。', modeYoloConfirmHint: '确认后全局记住，以后切换不再提示。', modeYoloConfirmHintWeb: '网页端暂不能保存这次确认——每次进入 YOLO 都会再次提示。', modeYoloConfirmOk: '确认切换', modeYoloConfirmCancel: '取消',
  
         kbRescan: '重新扫描', kbScanning: '扫描中',  kbScanNow: '扫描本机',
   
  
         kbSearchPlaceholder: '试试：上周的 pdf、大于10mb的视频', 
- kbNoResults: '没有匹配的文件', kbScanningHint: '正在建立索引，已扫描',
+ kbNoResults: '没有匹配的文件', kbScanningHint: '正在建立索引，已扫描', kbFilesShowingFirst: n => `仅显示前 ${n} 个文件`, kbLoadMore: '加载更多',
         kbEmptyHint: '还没建立索引。扫描本机后即可秒搜全盘文件、找出重复。',
  
   
@@ -248,8 +262,13 @@ export const dictZh = {
         kbStReady: '已就绪', kbStIndexing: '解析中', kbStPending: '待索引',
         kbImportInterrupted: '发现未完成的导入任务', kbImportInterruptedHint: '应用上次退出前的进度已保存，可从未完成的文件或分块继续。', kbResumeImport: '继续导入', kbCancelImport: '取消任务',
         kbImportProgress: '文件进度', kbCurrentFile: '当前文件：', kbChunkProgress: '分块进度', kbFailedFiles: '失败文件', kbRetryFile: '重试', kbImportErrors: '失败', kbImportDoneWithErrors: '导入完成，部分文件失败',
+        kbImportDoneSkipped: '导入完成——部分文件被索引规则跳过', kbSkippedByExcluder: (n) => `${n} 个文件被索引规则跳过（不支持的类型；命中排除规则的文件夹不展开）`,
         kbResumeImportFailed: '继续导入失败', kbCancelImportFailed: '取消导入失败', kbRetryImportFailed: '重试文件失败',
         kbLoadMoreFailedFiles: '加载更多失败文件', kbLoadingFailedFiles: '加载中…', kbLoadFailedFilesFailed: '加载失败文件失败',
+        kbDocsShowingFirst: n => `仅显示前 ${n} 个文档`,
+        kbLoadMoreDocs: '加载更多文档',
+        kbDocsRefreshFailed: '文档列表刷新失败,当前显示可能不完整',
+        kbDocsRetryRefresh: '重试刷新',
         kbDeleteColl: '删除知识集', kbRemove: '移除', kbCollEmpty: '还没有文档，点「添加文件」加入。', kbNoCollFiles: '知识库里还没有文件', kbAllColls: '全部', kbDelCollConfirm: '确定删除知识集「{n}」？', kbDelCollWarn: '仅移除该知识集的索引（{c} 个文档的解析数据）；你磁盘上的原文件不会被删除。', kbDelete: '删除', kbRemoveDocConfirm: '从知识库移除「{n}」？', kbRemoveDocWarn: '仅删除该文件在知识库中的索引；磁盘上的原文件不受影响。', kbRemoveFailed: '移除失败', 
           kbCollNamePh: '知识集名称', kbCollCatPh: '分类（可选）', kbCancel: '取消', kbCreate: '创建',
         kbEmbedOn: '语义检索已启用', kbEmbedOff: '语义检索未配置 · 全文模式', kbEmbedUnsupported: '当前平台暂不支持本地向量嵌入模型',
@@ -358,7 +377,7 @@ export const dictZh = {
           virtualStateDisabled:'已关闭——助手将使用你的真实屏幕。',
           virtualStatePhysicalLive:'当前有会话正在使用你的真实屏幕。',
           virtualStatePhysicalNextVirtual:'新会话将使用隔离显示器。',
-          virtualNoteWindows:'Windows 上的虚拟显示器为无头会话：部分应用在其中的渲染保真度可能降低（字体、GPU 特效等）。通过系统中转启动的应用可能把真实窗口显示到你的屏幕上并继续运行；无头桌面与你的真实桌面共享剪贴板；其中的应用只会在会话完全关闭时结束。其中的键盘输入是消息级的：由外壳管理的组合键（如 Alt+Tab）和对话框按键（如回车/Tab）不会生效。',
+          virtualNoteWindows:'Windows 上的虚拟显示器为无头会话：部分应用在其中的渲染保真度可能降低（字体、GPU 特效等）。通过系统中转启动的应用可能把真实窗口显示到你的屏幕上并继续运行；无头桌面与你的真实桌面共享剪贴板；按下“停止”或撤销授权会立即结束助手在其中打开的应用——未保存的工作会丢失——显示器中其余的进程只会在会话完全关闭时结束。其中的键盘输入是消息级的：由外壳管理的组合键（如 Alt+Tab）和对话框按键（如回车/Tab）不会生效。',
           virtualNoteMacos:'在 macOS 上运行隔离虚拟显示器属于实验性能力：助手打开的应用会先在你的会话中启动，再尽力移入隔离显示器（仅移动最前面的窗口）；未授予辅助功能权限时，其窗口可能一直停留在你的桌面上，找不到窗口的应用会被留在你的桌面上且无法驱动，且会话结束后应用仍会继续运行。极少数情况下，若该显示器加入镜像集合，其截屏可能包含你的桌面内容，助手的操作内容也可能显示到你的屏幕上（直到镜像解除）。将显示器放置到你的其他显示器旁边时，可能会把你的主显示器移动到屏幕左上角并持续到注销登录（该位置已有显示器时则保持不动），实际摆放始终会验证为不重叠。该显示器与本账户的真实剪贴板共享（剪贴板按登录会话划分，而非按显示器划分）：助手在已打开应用中的复制或剪切会进入你的真实剪贴板，你剪贴板中的内容也会进入该会话的应用。显示器会在助手于本会话中首次执行操作时立即创建并摆放——截屏无需确认对话框，输入操作会在授权对话框被回答之前创建它——因此即使你拒绝授权，摆放也可能已经生效，并持续到注销登录。屏幕录制权限与常规截屏共用（新版 macOS 会定期要求再次确认）。按下“停止”不会关闭在显示器中打开的应用；若本应用在点击或拖拽进行到一半时退出，该按键动作可能会在目标应用中保持按下状态。系统可能为新显示器弹出「屏幕镜像」询问：会话会稍作等待，请在 控制中心 → 屏幕镜像 中为该显示器选择「扩展」（若系统已记住选择，可在 系统设置 → 显示器 中修改）；错过询问时新开会话即可再选。并发会话共享最多 4 块虚拟显示器的身份池，占满时退出本应用即可全部释放；启动被拒绝时按提示新开会话恢复。',
           virtualNoteLinux:'虚拟显示器运行在本地 Xvfb 服务器上。极少数直接使用 raw Wayland（绕过常见工具包）的应用仍可能把窗口显示到你的屏幕上。按下“停止”会立即按进程组结束其中打开的应用——应用里未保存的工作会丢失。',
           virtualNoteUnknownPlatform:'无法验证此平台的隔离限制，因此其虚拟显示栈的说明不可用——该隔离显示器可能存在此处未列出的限制。',
@@ -377,10 +396,10 @@ export const dictZh = {
           grantTitle:'助手请求控制你的电脑',
           grantTitleVirtual:'助手请求使用隔离的虚拟显示器',
           grantDesc:'允许后，助手可以在本次会话中查看你的屏幕并操作鼠标和键盘。请确认你信任当前任务；高危操作原则上会逐项请求确认——确认是尽力而为的，无法判定的目标仍会直接执行。',
-          grantDescVirtual:'允许后，助手将在隔离的虚拟显示器中工作：画面不会出现在你的屏幕上，本次会话也不会影响你自己的桌面、鼠标和键盘。该隔离显示器内没有逐项操作确认（其中的应用无法被筛查），助手在其中启动的应用将以你账户的正常文件、网络以及音频/摄像头权限运行。请确认你信任当前任务。',
+          grantDescVirtual:'允许后，助手将在隔离的虚拟显示器中工作：画面不会出现在你的屏幕上，本次会话也不会影响你自己的桌面、鼠标和键盘。Windows 隐藏桌面栈的结构性查询会返回真实的 UI 树，因此其中的关键目标仍可能触发逐项操作确认；无法读取的栈会如实报告不可读并不经确认直接执行，助手在其中启动的应用将以你账户的正常文件、网络以及音频/摄像头权限运行。请确认你信任当前任务。',
           grantMacCaveat:'在这台 Mac 上：助手打开的应用会先在你的会话中启动，再尽力移入隔离显示器（仅移动最前面的窗口）；未授予辅助功能权限时，其窗口可能一直停留在你的桌面上，找不到窗口的应用会被留在你的桌面上且无法驱动，且这些应用在会话结束后会继续运行。极少数情况下，若该显示器加入镜像集合，其截屏可能包含你的桌面内容，助手的操作内容也可能显示到你的屏幕上（直到镜像解除）。将显示器放置到你的其他显示器旁边时，可能会把你的主显示器移动到屏幕左上角并持续到注销登录（该位置已有显示器时则保持不动），实际摆放始终会验证为不重叠。该显示器同样与本账户的真实剪贴板共享（剪贴板按登录会话划分，而非按显示器划分）：助手在已打开应用中的复制或剪切会进入你的真实剪贴板，你剪贴板中的内容也会进入该会话的应用。显示器会在助手于本会话中首次执行操作时立即创建并摆放——截屏无需对话框，输入操作会在本对话框被回答之前创建它——因此即使你拒绝本请求，摆放也可能已经生效，并持续到注销登录。按下“停止”不会关闭在显示器中打开的应用；若本应用在点击或拖拽进行到一半时退出，该按键动作可能会在目标应用中保持按下状态。系统可能为新显示器弹出「屏幕镜像」询问：会话会稍作等待，请在 控制中心 → 屏幕镜像 中为该显示器选择「扩展」（若系统已记住选择，可在 系统设置 → 显示器 中修改）；错过询问时新开会话即可再选。并发会话共享最多 4 块虚拟显示器的身份池，占满时退出本应用即可全部释放；启动被拒绝时按提示新开会话恢复。',
           grantLinuxCaveat:'在 Linux 上：极少数直接使用 raw Wayland（绕过常见工具包）的应用仍可能把窗口显示到你的屏幕上。按下“停止”会立即按进程组结束打开的应用，不设宽限期——应用里未保存的工作会丢失。',
-          grantWindowsCaveat:'在 Windows 上：通过系统中转（例如商店应用的存根）启动的应用，可能会把真实窗口显示到你的屏幕上，并在会话结束后继续运行。无头桌面还会与你的真实桌面共享剪贴板；按下“停止”不会关闭其中的应用——它们只会在会话完全关闭时结束。其中的键盘输入同样是消息级的：外壳管理的组合键（如 Alt+Tab）与对话框按键（如回车/Tab）不会生效。',
+          grantWindowsCaveat:'在 Windows 上：通过系统中转（例如商店应用的存根）启动的应用，可能会把真实窗口显示到你的屏幕上，并在会话结束后继续运行。无头桌面还会与你的真实桌面共享剪贴板；按下“停止”或撤销授权会立即结束助手在其中打开的应用，没有宽限期——未保存的工作会丢失；被打开的应用本身会立即结束，而这些应用派生的子进程会继续运行、直到会话完全关闭（显示器的清理任务届时回收它们）——只有经系统中转脱离的应用才能在会话关闭之后继续存活。其中的键盘输入同样是消息级的：外壳管理的组合键（如 Alt+Tab）与对话框按键（如回车/Tab）不会生效。',
           grantUnknownPlatformCaveat:'无法验证此平台的隔离限制——助手在其中打开的应用可能会出现在你的屏幕上。',
           grantAllow:'允许本次会话控制',
           grantDeny:'拒绝',
@@ -461,7 +480,7 @@ export const dictZh = {
           quoteDuplicate:'这段内容已在引用列表中，不会重复添加',
         },
         uiHomeMode: { work:'工作', code:'代码', providerSettings:'Provider 配置' },
-        uiAttachments: { parsing:'解析中', failed:'失败', remove:name=>`移除附件 ${name}`, dropRelease:'松开即可添加', dropWebTitle:'添加任意内容', dropWebHint:'将任意文件拖放到此处，以将其添加到对话中', fileTooLarge:'文件超过 50 MB 附件上限，无法添加', archiveTooManyEntries:'压缩包包含超过 50 个条目，无法添加', archiveExpandedTooLarge:'压缩包解压后超过 100 MB，无法添加', archiveUnsafeEntry:'压缩包包含不安全的链接或路径，无法添加' },
+        uiAttachments: { parsing:'解析中', failed:'失败', remove:name=>`移除附件 ${name}`, dropRelease:'松开即可添加', dropWebTitle:'添加任意内容', dropWebHint:'将任意文件拖放到此处，以将其添加到对话中', fileTooLarge:mb=>`文件超过 ${mb} MB 附件上限，无法添加`, archiveTooManyEntries:'压缩包包含超过 200 个条目，无法添加', archiveExpandedTooLarge:'压缩包解压后超过 100 MB，无法添加', archiveUnsafeEntry:'压缩包包含不安全的链接或路径，无法添加' },
         uiCodex: codexZh,
         uiAcpProviders: acpProvidersZh,
         uiProjects: { convertToProject:'转为项目', projectNamePlaceholder:'项目名称', renameProject:'重命名项目', deleteProject:'删除项目', deleteConfirmLabel:'确认删除项目？', deleteProjectHint:'对话不会被删除，将回到未分组', moveToProject:'移动到项目…', moveToUngrouped:'移到未分组', alreadyUngrouped:'已在未分组', folderUnavailable:'文件夹不可用', rebindFolder:'重新绑定', moveConfirmTitle:'移动对话到此项目？', moveConfirmBody:(project, folder)=>`对话将移入「${project}」。其所在文件夹 ${folder} 不会加入项目，仅该对话归档。`, moveConfirm:'移动', searchPlaceholder:'搜索项目', noProjects:'暂无项目', currentProject:'当前项目', movedNotice:'已移动对话', movedNoticeWithFolder:folder=>`已移动对话；文件夹 ${folder} 已加入项目（本对话的可访问范围不变）`, noMatchProject:'没有匹配的项目', opFailed:'项目操作失败' , manageFolders:'管理文件夹', newSessionHere:'新建会话', rebindTitle:'重新绑定项目文件夹', rebindConfirm:'移动并重绑定', rebindSessionsHint:()=>'该文件夹下的所有会话都会改用新目录', rebindSuccess:n=>`已重新绑定 ${n} 个会话`, rebindUpToDate:'没有需要重绑定的会话', rebindOldExistsWarn:'原文件夹仍存在，切换后两处将指向不同目录，确认继续？', rebindPartial:(ok, failed)=>`已重新绑定 ${ok} 个会话，${failed} 个失败，可对剩余会话重试`, rebindBusyAfter:n=>`${n} 个会话在重绑定期间开始了新回合，如目录表现异常请让其空闲后重试一次`  , rebindCarryoverPending:n=>`${n} 个会话已迁移但其运行时尚未完成切换，请空闲后重试一次`, rebindRetryRemaining:'重试剩余会话', rebindFailedSessions:'失败会话', rebindInProgress:'另一个目录重绑定正在进行中' , rebindBusyHint:'这些会话仍在回合中，等待其空闲后重试', rebindToRoot:'目标不能是文件系统根目录，请改选普通文件夹', rebindToNested:'新目录与旧目录不能相互嵌套', rebindToUnusable:'目标文件夹不可用，请重新选择', rebindRootsConflict:'新目录会使项目自身的文件夹互相嵌套，请选择项目现有文件夹之外的目录' , rebindRootsPersist:'无法把重绑定结果写入磁盘，请检查磁盘空间与权限后重试' , rebindRuntimeStarting:'有智能体进程正在启动，暂时无法检查会话状态，请稍后重试' , rebindLegacyTableUnsynced:'未移动任何内容：会话记录同步失败。请将该目录设为可写后重试' , rebindLegacyTableCorrupt:'未移动任何内容：旧版会话记录表已损坏。请修复或删除该文件后重试', rebindRootsExpand:'展开全部失效文件夹', rebindRootsCollapse:'只保留第一个失效文件夹' },
@@ -563,6 +582,7 @@ export const dictZh = {
         sidebarCollapse: '收起侧边栏', sidebarExpand: '展开侧边栏',
 
         queuedTag: '排队中', queuedCancel: '撤销', queuedPrioritize: '置顶为下一条', queuedEdit: '编辑排队消息',
+        queuedUnconfirmed: '送达未确认', queuedUnconfirmedHint: '送达结果未能确认。可编辑、置顶或撤销这条消息，或先查看会话记录再重发。',
         queuedSave: '保存', queuedEditCancel: '取消编辑', queuedActionFailed: '操作未完成，排队消息保持原样，请稍后重试', queuedEmpty: '消息内容不能为空', queuedEditInterrupted: '排队消息在编辑保存前离开队列，修改内容未生效',
         queueMsg: '发送到当前对话', queueMsgTip: '生成中发送：文字优先注入本轮（不可用时排队），附件一律排队',
         interruptMsg: '插队发送', interruptMsgTip: '立刻打断 AI 当前任务并发送',
@@ -615,7 +635,13 @@ export const dictZh = {
 
         stuckPlanPre: '⚠️ AI 在 Plan 模式调用了', stuckPlanPost: '但被白名单挡掉。Plan 模式只能讨论方案,不能动手。给你两个出路:',
         handled: '已处理',
-        stuckReplan: '📋 让 AI 重出方案',  stuckGo: '直接动手(跳过方案)',
+        stuckReplan: '📋 让 AI 重出方案',
+        stuckGoAuto: '继续 (Auto)', stuckGoYolo: '继续 (YOLO)',
+        approvalTitle: '需要你审批的工具调用', approvalIntent: '模型意图',
+        approvalAllow: '允许', approvalAllowSession: '本会话允许', approvalDeny: '拒绝',
+        approvalAllowed: '✅ 已允许', approvalAllowedSession: '✅ 本会话允许', approvalDenied: '🚫 已拒绝', approvalSubmitting: '提交中…',
+        approvalShowFullInput: '查看完整输入',
+        approvalOutcomeUnknown: '⚠️ 决策结果未知——引擎可能稍后才应用这次决策；请稍后在会话中核对这次决策的实际结果',
         // 品悟检阅卡(PinvouSummonCard/Rows/Loading)。品/悟 字形是品牌、保留;周边文案随语言。
         pvLoadingPin: 'Pinvou 品·查错检阅', pvLoadingWu: 'Pinvou 悟·发散补全',
         pvLoadingPinSub: '正在逐条核对、揪问题', pvLoadingWuSub: '正在比对完整性维度、发散补点',
@@ -872,6 +898,7 @@ currentFolder: path => `当前文件夹：${path}`, selectedCount: n => `已选�
 thisComputer: '此电脑', home: '用户目录', emptyFolder: '此目录中没有可选内容',
 loadFailed: err => `读取失败：${err}`, workspaceNotAuthorized: '请先在桌面端允许远程访问本机目录', alreadyOpen: '已有文件选择器正在打开',
 listingFailed: '读取桌面端文件列表失败，请重试。',
+listingTruncated: '目录过大，仅显示部分条目',
   },
   // platform/web/bootstrap.js 的 invoke 拒绝错误文案,由 React 入口挂到
   // window.PinvouWebClientStrings(纯脚本无法 import ES module,bootstrap 内置中文兜底)。
@@ -911,9 +938,11 @@ dictZh.uiSettingsView = {
   detectFailed: '检测失败',
   modelLabel: '模型',
   codingPlanModelIdPlaceholder: '例如 glm-5',
+  searchProviderBing: 'Bing',
   searchProviderMetaso: '秘塔',
   searchProviderBocha: '博查',
   searchProviderBaidu: '百度',
+  searchProviderTavily: 'Tavily',
 };
 
 
@@ -1109,7 +1138,8 @@ dictZh.uiChatWorkspace = {
   // 绑定工作目录会话首切 YOLO 的一次性确认卡（语义对齐 code 模式 uiCodex 的
   // modeYoloConfirm*，但措辞是「工作目录」而非「项目目录」，故独立成键）。
   yoloConfirmTitle:'切换到 YOLO 模式？', yoloConfirmBody:'该模式下模型将对你的工作目录全自动读写、可执行 shell 命令，无逐步审批。',
-  yoloConfirmHint:'确认后全局记住，以后切换不再提示。', yoloConfirmOk:'确认切换', yoloConfirmCancel:'取消',
+  yoloConfirmHint:'确认后全局记住，以后切换不再提示。',
+  yoloConfirmHintWeb:'网页端暂不能保存这次确认——每次进入 YOLO 都会再次提示。', yoloConfirmOk:'确认切换', yoloConfirmCancel:'取消',
 };
 
 // 会话「更多」菜单的查看工作区弹窗（features/projects/SessionWorkspaceDialog.jsx）：
@@ -1125,9 +1155,10 @@ dictZh.uiSessionWorkspace = {
 // personas-i18n.js 的 window.PERSONA_I18N 同款模式。唯一可译源在本文件。
 dictZh.uiSettingsDetail.memoryLoadFailed = '记忆资料加载失败，请重试';
 
-dictZh.uiSettingsDetail.memorySaveFailed = '记忆资料保存失败，请重试';
 
 dictZh.uiSettingsDetail.memoryDeleteFailed = '记忆删除失败，请重试';
+dictZh.uiSettingsDetail.memorySaveFailed = '保存记忆档案失败，请重试';
+Object.assign(dictZh.uiSettingsDetail, MEMORY_REFUSAL_COPY.zh);
 
 dictZh.uiSettingsDetail.memorySourceUnavailable = '部分记忆资料暂时不可用，已保留上次成功加载的内容';
 
@@ -1157,6 +1188,9 @@ Object.assign(dictZh.uiSettingsDetail, {
   imageCapabilityTestError:'测试失败，请先确认连接与 API Key 可用',
   imageCapabilityTestReply:summary=>`模型回复：${summary}`,
   imageCapabilityTestEnableHint:'可在上方将图片输入能力设为“支持图片”',
+  imageCapabilityTestResponseTimeout:'测试响应读取超时，请检查网络后重试',
+  imageCapabilityTestResponseInterrupted:'测试响应中途中断，请检查网络后重试',
+  imageCapabilityTestResponseTooLarge:'测试响应过大，无法完成检测',
   imageCapabilitySaveFailed:error=>`保存失败：${error}`,
   visionModelProbing:'正在测试图片能力…',
   visionModelProbeError:summary=>`该模型未能通过图片识别探测，无法作为视觉模型，请检查模型配置后重试${summary ? `：${summary}` : ''}`,
@@ -1205,6 +1239,8 @@ Object.assign(dictZh.uiSettingsDetail, {
   factSourceEndpoint:'端点', factSourceCatalog:'模型目录',
   filledFromEndpoint:'已从端点探测填入',
   modelAlreadySaved:'已保存',
+  modelDuplicateExists:'已存在相同模型 ID 和服务地址的模型，无需重复保存',
+  modelDuplicateExistsEdit:'已存在相同模型 ID 和服务地址的其他条目，删除重复项或修改本条目后才能保存',
   fetchUnavailable:'当前版本暂不支持获取模型列表',
   modelListFilterEmpty:'没有符合筛选条件的模型',
   modelListTruncated:'端点响应或上下文查询提前停止，结果可能不完整',
@@ -1215,3 +1251,14 @@ Object.assign(dictZh.uiAcpProviders, {
   fetchModels:'获取模型列表', fetchingModels:'正在获取模型列表…',
   fetchUnavailable:'当前版本暂不支持获取模型列表',
 });
+
+Object.assign(dictZh.uiChat, {
+  modelRecoveryWaiting: '模型服务限流，已尝试 {attempt}/{max} 次；下次尝试：{time}。可点击停止取消等待。',
+  modelRecoveryChildWaiting: '模型服务限流，已尝试 {attempt}/{max} 次；下次尝试：{time}。正在等待恢复。',
+  modelRecoveryInterrupted: '自动限流恢复已结束（已尝试 {attempt}/{max} 次）。记录的重试时间为 {time}。',
+  modelRecoveryUnknownTime: '未知',
+});
+
+Object.assign(dictZh.uiChat, { modelRecoveryAgent: '子任务 {agent}：' });
+
+Object.assign(dictZh.uiChat, { modelRecoveryChildStopped: '限流等待已结束。', modelRecoveryCancelled: '限流等待已取消。', modelRecoveryStopped: '限流等待已结束，请查看本轮结果。' });

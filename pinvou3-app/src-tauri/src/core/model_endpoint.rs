@@ -107,13 +107,16 @@ pub(crate) fn parse_entry_output_limit(item: &serde_json::Value) -> Option<u32> 
     direct.chain(top_provider).min()
 }
 
-/// 通用探测/列表读取的限长上限:8 MiB,与发现阶梯的
+/// 通用直连 JSON 响应的限长上限:8 MiB,与发现阶梯的
 /// `LISTING_BODY_CAP_BYTES` 同一量级。超时只约束时间,敌意环回端点可在
 /// 时限内推流数 GB,而 serde_json Value 树的内存放大 ~30-40 倍——本模块的
-/// 探测读取(round-3 审 minor)统一走
-/// [`crate::core::endpoint_discovery::read_json_body_bounded`] 的同一 chunk
-/// 循环,超限 body 解析失败按「探测未命中」折叠(与 json() 错误同路)。
-const PROBE_JSON_BODY_CAP_BYTES: usize = 8 * 1024 * 1024;
+/// 探测读取(round-3 审 minor)与 feature 层的单发辅助响应(review / memory /
+/// voice)统一走
+/// [`crate::core::endpoint_discovery::read_json_body_bounded`] 的同一限长
+/// 读取器,超限 body 返回 `Unusable` 并按各自语义折叠(探测未命中/解析失败)。
+/// `pub(crate)`：`features::monitor::model_probe` 的 `/v1/models` 探测上限
+/// 直接由该预算派生，两处 JSON 读取帽不会各自漂移。
+pub(crate) const BOUNDED_JSON_BODY_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 /// 通用 OpenAI 兼容 `/models` 探测。探测地址与云端 probe / 连接测试同一口径
 /// （`models_probe_url`）：upstream 不带 `/v1` 也不补——glm `/paas/v4`、火山方舟
@@ -133,7 +136,7 @@ pub async fn probe_openai_models(base_url: &str) -> Option<OpenAiModelsProbe> {
     if !resp.status().is_success() {
         return None;
     }
-    let v = read_json_body_bounded(&mut resp, PROBE_JSON_BODY_CAP_BYTES)
+    let v = read_json_body_bounded(&mut resp, BOUNDED_JSON_BODY_CAP_BYTES)
         .await
         .ok()?;
     Some(OpenAiModelsProbe {
@@ -399,7 +402,7 @@ pub async fn probe_ollama_models(
             .and_then(|r| r.error_for_status())
         {
             Ok(mut resp) => {
-                match read_json_body_bounded(&mut resp, PROBE_JSON_BODY_CAP_BYTES).await {
+                match read_json_body_bounded(&mut resp, BOUNDED_JSON_BODY_CAP_BYTES).await {
                     Ok(v) => (parse_ollama_ps_names(&v), parse_ollama_ps_contexts(&v)),
                     Err(_) => Default::default(),
                 }
@@ -446,7 +449,7 @@ pub async fn fetch_ollama_contexts(
     }
     // 限长读取（round-4 审 M2）：超限 / 断流 / 解析失败按旧 json() Err 折叠
     // 为 None（非 Ollama 形状 → 不补查 /api/show）。
-    let v = read_json_body_bounded(&mut resp, PROBE_JSON_BODY_CAP_BYTES)
+    let v = read_json_body_bounded(&mut resp, BOUNDED_JSON_BODY_CAP_BYTES)
         .await
         .ok()?;
     let ollama_shaped = v.get("models").and_then(|m| m.as_array()).is_some();
@@ -490,7 +493,7 @@ pub(crate) async fn probe_ollama_show_context(
         if !resp.status().is_success() {
             return None;
         }
-        let v = read_json_body_bounded(&mut resp, PROBE_JSON_BODY_CAP_BYTES)
+        let v = read_json_body_bounded(&mut resp, BOUNDED_JSON_BODY_CAP_BYTES)
             .await
             .ok()?;
         Some(parse_ollama_show_context(v))
@@ -1357,7 +1360,7 @@ async fn probe_lmstudio_v0_only(base_url: &str, bearer: Option<&str>) -> Option<
         .await
         .and_then(|r| r.error_for_status())
         .ok()?;
-    let v = read_json_body_bounded(&mut resp, PROBE_JSON_BODY_CAP_BYTES)
+    let v = read_json_body_bounded(&mut resp, BOUNDED_JSON_BODY_CAP_BYTES)
         .await
         .ok()?;
     Some(OpenAiModelsProbe {
@@ -1425,7 +1428,7 @@ pub(crate) async fn fetch_v1_models(
         }
         _ => return None,
     };
-    read_json_body_bounded(&mut resp, PROBE_JSON_BODY_CAP_BYTES)
+    read_json_body_bounded(&mut resp, BOUNDED_JSON_BODY_CAP_BYTES)
         .await
         .ok()
 }
@@ -1444,7 +1447,7 @@ async fn fetch_ollama_tag_names(
         .await
         .and_then(|r| r.error_for_status())
         .ok()?;
-    let value = read_json_body_bounded(&mut resp, PROBE_JSON_BODY_CAP_BYTES)
+    let value = read_json_body_bounded(&mut resp, BOUNDED_JSON_BODY_CAP_BYTES)
         .await
         .ok()?;
     Some(parse_ollama_tag_names(value))
@@ -1486,7 +1489,7 @@ async fn probe_koboldcpp_version(base_url: &str, bearer: Option<&str>) -> bool {
     };
     // 限长读取（round-4 审 M2）：超限 / 断流 / 解析失败按旧 json() Err 折叠
     // 为 false（探测未命中）。
-    let Ok(v) = read_json_body_bounded(&mut resp, PROBE_JSON_BODY_CAP_BYTES).await else {
+    let Ok(v) = read_json_body_bounded(&mut resp, BOUNDED_JSON_BODY_CAP_BYTES).await else {
         return false;
     };
     v.get("result")
@@ -1516,7 +1519,7 @@ async fn probe_llamacpp_props(base_url: &str, bearer: Option<&str>) -> bool {
     };
     // 限长读取（round-4 审 M2）：超限 / 断流 / 解析失败按旧 json() Err 折叠
     // 为 false（探测未命中）。
-    let Ok(v) = read_json_body_bounded(&mut resp, PROBE_JSON_BODY_CAP_BYTES).await else {
+    let Ok(v) = read_json_body_bounded(&mut resp, BOUNDED_JSON_BODY_CAP_BYTES).await else {
         return false;
     };
     v.as_object().is_some_and(|obj| {
@@ -1544,7 +1547,7 @@ async fn probe_sglang_server_info(base_url: &str, bearer: Option<&str>) -> bool 
     };
     // 限长读取（round-4 审 M2）：超限 / 断流 / 解析失败按旧 json() Err 折叠
     // 为 false（探测未命中）。
-    let Ok(v) = read_json_body_bounded(&mut resp, PROBE_JSON_BODY_CAP_BYTES).await else {
+    let Ok(v) = read_json_body_bounded(&mut resp, BOUNDED_JSON_BODY_CAP_BYTES).await else {
         return false;
     };
     v.get("version").and_then(Value::as_str).is_some()
@@ -1603,7 +1606,7 @@ async fn probe_docker_model_runner(base_url: &str, bearer: Option<&str>) -> bool
     };
     // 限长读取（round-4 审 M2）：超限 / 断流 / 解析失败按旧 json() Err 折叠
     // 为 false（探测未命中）。
-    read_json_body_bounded(&mut resp, PROBE_JSON_BODY_CAP_BYTES)
+    read_json_body_bounded(&mut resp, BOUNDED_JSON_BODY_CAP_BYTES)
         .await
         .ok()
         .is_some_and(|v| v.is_array())
@@ -1828,8 +1831,10 @@ pub async fn post_anthropic_messages(
         conversation_key,
     );
     let resp = req.send().await.context("post anthropic messages")?;
-    let resp = error_for_status_with_body(resp, "anthropic messages status").await?;
-    let value: Value = resp.json().await.context("parse anthropic messages json")?;
+    let mut resp = error_for_status_with_body(resp, "anthropic messages status").await?;
+    let value: Value = read_json_body_bounded(&mut resp, BOUNDED_JSON_BODY_CAP_BYTES)
+        .await
+        .map_err(|fail| anyhow::anyhow!("parse anthropic messages json: {}", fail.json_detail()))?;
     let text =
         anthropic_messages_text(&value).context("no text block in anthropic messages response")?;
     Ok(AnthropicCompletion {
@@ -3261,19 +3266,19 @@ pub(crate) mod tests {
     }
 
     /// round-4 审 M2 钉：kind 判别端点吐出超限 body（> 8 MiB）→ 限长读取在
-    /// cap 处停读、解析失败按「探测未命中」折叠为 false → SGLang 不识别
-    /// （其余签名端点默认 404，整体落 Generic），绝不无界吃内存，也绝不把
-    /// 半截 body 当命中。旧的无界 `json()` 读取会把整个 body 推进内存；
-    /// 换用 [`read_json_body_bounded`] 后由超大 fixture 守住不回退。fixture
-    /// **整体是合法 JSON**(version 字段可解析):限长读取在 cap 处截断后必
-    /// 解析失败、折叠为未命中;若有人退回无界的 resp.json(),全量解析会
-    /// 成功、探测误命中,本钉立即变红——这正是 M2 要挡的「超时窗口内敌意
-    /// 端点撑爆内存」路径的可观察面。
+    /// 超限时拒读并按「探测未命中」折叠为 false → SGLang 不识别（其余签名
+    /// 端点默认 404，整体落 Generic），绝不无界吃内存，也绝不把半截 body 当
+    /// 命中。旧的无界 `json()` 读取会把整个 body 推进内存；换用
+    /// [`read_json_body_bounded`] 后由超大 fixture 守住不回退。fixture
+    /// **整体是合法 JSON**(version 字段可解析):限长读取超限拒绝、折叠为
+    /// 未命中;若有人退回无界的 resp.json(),全量解析会成功、探测误命中,
+    /// 本钉立即变红——这正是 M2 要挡的「超时窗口内敌意端点撑爆内存」路径
+    /// 的可观察面。
     #[test]
-    fn probe_body_cap_bytes_is_pinned() {
+    fn bounded_json_body_cap_bytes_is_pinned() {
         // 8 MiB: the bounded-IO ceiling every kind-probe read shares with
         // the discovery listing cap's sibling pin (round-5 review minor).
-        assert_eq!(PROBE_JSON_BODY_CAP_BYTES, 8 * 1024 * 1024);
+        assert_eq!(BOUNDED_JSON_BODY_CAP_BYTES, 8 * 1024 * 1024);
     }
     #[tokio::test]
     async fn kind_probe_folds_oversized_body_to_miss() {
@@ -4186,6 +4191,109 @@ pub(crate) mod tests {
         assert!(
             completion.stop_reason.is_none(),
             "absent stop_reason stays None (unknown, never treated as truncated)"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_anthropic_messages_accepts_exact_cap_body() {
+        // The suffix must close the text string it sits behind (`"`) before
+        // the content object / array / root object, or the assembled body is
+        // unterminated JSON and parsing can never satisfy the acceptance
+        // assertion below (review P2 @a0c2d2ca).
+        let prefix = r#"{"content":[{"type":"text","text":""#;
+        let suffix = r#""}]}"#;
+        let pad = BOUNDED_JSON_BODY_CAP_BYTES - prefix.len() - suffix.len();
+        let body = format!("{prefix}{}{suffix}", "a".repeat(pad));
+        assert_eq!(body.len(), BOUNDED_JSON_BODY_CAP_BYTES);
+        let mock = models_mock::spawn(&[("/v1/messages", 200, body)]);
+        let completion = post_anthropic_messages(
+            &reqwest::Client::new(),
+            &mock.base_url,
+            "key",
+            "claude-x",
+            "sys",
+            "user",
+            64,
+            "messages-test",
+        )
+        .await
+        .expect("a body of exactly cap bytes must be accepted");
+        assert_eq!(completion.text.len(), pad);
+    }
+
+    #[tokio::test]
+    async fn post_anthropic_messages_rejects_oversized_content_length() {
+        let oversized = BOUNDED_JSON_BODY_CAP_BYTES + 1;
+        let mock = models_mock::spawn_truncated("/v1/messages", 200, "", oversized);
+        let err = post_anthropic_messages(
+            &reqwest::Client::new(),
+            &mock.base_url,
+            "key",
+            "claude-x",
+            "sys",
+            "user",
+            64,
+            "messages-test",
+        )
+        .await
+        .expect_err("an over-cap declared length must be rejected before reading");
+        assert_eq!(
+            err.to_string(),
+            "parse anthropic messages json: response too large or invalid JSON"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_anthropic_messages_reports_mid_stream_failures() {
+        let truncated = models_mock::spawn_truncated("/v1/messages", 200, "{\"content\":", 512);
+        let err = post_anthropic_messages(
+            &reqwest::Client::new(),
+            &truncated.base_url,
+            "key",
+            "claude-x",
+            "sys",
+            "user",
+            64,
+            "messages-test",
+        )
+        .await
+        .expect_err("mid-stream disconnect must error");
+        assert_eq!(
+            err.to_string(),
+            "parse anthropic messages json: response stream interrupted"
+        );
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let head = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 512\r\nconnection: close\r\n\r\n{\"content\":";
+                let _ = stream.write_all(head).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let err = post_anthropic_messages(
+            &client,
+            &format!("http://{addr}"),
+            "key",
+            "claude-x",
+            "sys",
+            "user",
+            64,
+            "messages-test",
+        )
+        .await
+        .expect_err("mid-stream timeout must error");
+        assert_eq!(
+            err.to_string(),
+            "parse anthropic messages json: response timed out"
         );
     }
 

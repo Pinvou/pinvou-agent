@@ -628,15 +628,17 @@ pub(super) async fn send_memory_llm_request(
     .send()
     .await
     .with_context(|| format!("post memory {label} chat/completions"))?;
-    let resp = crate::core::model_endpoint::error_for_status_with_body(
+    let mut resp = crate::core::model_endpoint::error_for_status_with_body(
         resp,
         &format!("memory {label} chat/completions status"),
     )
     .await?;
-    let value: Value = resp
-        .json()
-        .await
-        .with_context(|| format!("parse memory {label} response json"))?;
+    let value: Value = crate::core::endpoint_discovery::read_json_body_bounded(
+        &mut resp,
+        crate::core::model_endpoint::BOUNDED_JSON_BODY_CAP_BYTES,
+    )
+    .await
+    .map_err(|fail| anyhow!("parse memory {label} response json: {}", fail.json_detail()))?;
     if value
         .get("choices")
         .and_then(Value::as_array)

@@ -79,9 +79,13 @@ class BenchmarkIsolationPolicyTests(unittest.TestCase):
             "    pub tool_name: Option<String>,",
             timing,
         )
-        self.assertIn(
-            'let is_base_event = matches!(event, "user_start" | "assistant_done" | "context_snapshot");',
+        # Recovery events are product diagnostics. Benchmark observations
+        # still use the separate feature-gated path asserted below.
+        self.assertRegex(
             timing,
+            r'let is_base_event = matches!\(\s*event,\s*"user_start"\s*\|'
+            r'\s*"assistant_done"\s*\|\s*"context_snapshot"\s*\|'
+            r'\s*"model_recovery"\s*\|\s*"model_recovery_terminal"\s*\);',
         )
         self.assertIn(
             '#[cfg(not(any(feature = "benchmark-hooks", test)))]\n'

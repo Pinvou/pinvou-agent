@@ -412,7 +412,9 @@ pub fn transcribe(wav: &Path) -> Result<String, String> {
                 .args(["-t", "4", "-l", "auto", "-itn"]);
             command
         },
-        std::time::Duration::from_secs(300),
+        std::time::Duration::from_secs(
+            crate::features::voice::contract::VOICE_NATIVE_ASR_TIMEOUT_SECS,
+        ),
     );
     let _ = std::fs::remove_file(&norm);
     let out = out.map_err(|e| format!("启动语音识别引擎失败: {e}"))?;

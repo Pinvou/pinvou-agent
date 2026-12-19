@@ -26,6 +26,11 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import importX from 'eslint-plugin-import-x';
 import jsdoc from 'eslint-plugin-jsdoc';
 import unicorn from 'eslint-plugin-unicorn';
+// TypeScript 6/7 hold (2026-12 deps sweep): ts-api-utils (pulled in by
+// eslint-plugin-sonarjs) and madge/typescript-estree fail at module load on
+// TypeScript 6.1+/7.x (6.0.x still loads inside the ecosystem's <6.1.0 peer
+// range); the JS tooling ecosystem pins the TS5 API. Stay on the TS
+// 5.x line until those packages declare support for the new majors.
 import sonarjs from 'eslint-plugin-sonarjs';
 import nPlugin from 'eslint-plugin-n';
 import eslintReact from '@eslint-react/eslint-plugin';
@@ -123,11 +128,12 @@ export default defineConfig([
       // cycle graph instead of one edge at a time.
 
       // ---- jsdoc: check what exists, don't demand new prose ----
-      // eslint-plugin-jsdoc is pinned exactly (65.3.2) in package.json: 65.4.x
-      // switches @es-joy/jsdoccomment to ~1.0.0 and adds @es-joy/escodegen,
-      // dragging in three lagging duplicate families (@es-joy/jsdoccomment,
-      // comment-parser, jsdoc-type-pratt-parser) for a lint-only minor. Bump
-      // it deliberately and recount lock duplicates when you do.
+      // eslint-plugin-jsdoc is pinned exactly in package.json (65.7.5 since
+      // 2026-12-11, #973; was 65.3.2). The caution below was heeded at the
+      // bump: the @es-joy/escodegen tree (plus nested source-map/get-tsconfig
+      // copies) did arrive, but the three lagging duplicate families
+      // (@es-joy/jsdoccomment, comment-parser, jsdoc-type-pratt-parser)
+      // kept their copy counts. Recount lock duplicates on any further bump.
       ...jsdoc.configs['recommended-typescript-flavor'].rules,
       'jsdoc/require-jsdoc': 'off', // retrofitting ~1.9k doc blocks is churn, not signal
       'jsdoc/require-param': 'off',
@@ -249,11 +255,12 @@ export default defineConfig([
     plugins: { n: nPlugin, jsdoc, unicorn, sonarjs, 'import-x': importX },
     settings: {
       'import-x/resolver': { node: { extensions: ['.js', '.mjs'] } },
-      // CI runs Node 24; local dev tracks latest 22.x (>= 22.16, where
-      // import.meta.dirname landed). Pinning the n plugin to that dev floor
-      // stops it from falling back to its built-in >=16 floor and flagging
-      // every modern builtin.
-      n: { version: '>=22.16.0 <23' },
+      // CI runs Node 26; local dev tracks the 22 line at the manifest's
+      // engines floor (>= 22.22.2 — the locked tool graph's minimum; that
+      // floor is also where import.meta.dirname is available). Pinning the
+      // n plugin to that dev floor stops it from falling back to its
+      // built-in >=16 floor and flagging every modern builtin.
+      n: { version: '>=22.22.2 <23' },
     },
     rules: {
       ...js.configs.recommended.rules,

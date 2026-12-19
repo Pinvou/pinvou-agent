@@ -132,10 +132,12 @@ const AX_MESSAGING_TIMEOUT_SECS: f32 = 2.0;
 /// Overall traversal time limit for `ui_tree`. A single AX call is bounded by
 /// [`AX_MESSAGING_TIMEOUT_SECS`], but the worst-case total for a whole tree
 /// (default 400 nodes × up to 7 attribute reads per node) has no upper bound
-/// (it can pin the worker thread for about 1.5 hours); when the limit hits,
+/// (it can pin the worker thread for a very long time); when the limit hits,
 /// traversal aborts and sets truncated — the partially generated tree remains
-/// valid.
-const AX_TREE_TIME_LIMIT: Duration = Duration::from_secs(10);
+/// valid. 20s matches the Linux lane's `A11Y_TREE_DEADLINE`: legitimately
+/// heavy trees (browsers/Electron at a few ms per read) were being cut at 10s
+/// well below the node budget.
+const AX_TREE_TIME_LIMIT: Duration = Duration::from_secs(20);
 /// Abort threshold for consecutive `AXError::CannotComplete` (the target
 /// process is unresponsive/hung). This error should not occur consecutively
 /// in a healthy tree; consecutive occurrences mean the target is hung, and
@@ -1348,6 +1350,15 @@ struct TreeWriter {
     next_index: u32,
     remaining: u32,
     truncated: bool,
+    /// The walk returned at the depth limit (descendants at the limit were
+    /// not explored). The depth-limit return is free of attribute reads —
+    /// whether the unexplored subtree has children is unknown — so this
+    /// flags "not explored beyond max_depth" rather than a positive
+    /// omission, the same semantics the shared footer's depth line
+    /// reports for the Windows stacks (r10: without the flag a deep tree
+    /// was cut silently, the only truncation shape the macOS footer never
+    /// disclosed).
+    truncated_by_depth: bool,
     /// Overall traversal deadline (absolute instant). The per-call message
     /// timeout only bounds a single IPC; the total for hundreds of nodes
     /// needs its own bound, otherwise the worker thread can be pinned for a
@@ -1469,6 +1480,11 @@ fn write_tree_node(
         return Ok(());
     }
     if depth >= max_depth {
+        // Descendants beyond the caller's depth budget are not explored
+        // (reading their children would cost the attribute read this early
+        // return exists to skip); flag it so the payload's footer discloses
+        // the depth cut instead of ending silently (r10).
+        writer.truncated_by_depth = true;
         return Ok(());
     }
     match ax_array(element, &names.children) {
@@ -2192,6 +2208,7 @@ impl ComputerUseBackend for MacosComputerUseBackend {
             next_index: 0,
             remaining: max_nodes,
             truncated: false,
+            truncated_by_depth: false,
             // Aggregate deadline: hundreds of nodes × multiple attribute
             // reads have a worst-case total far beyond a single message
             // timeout.
@@ -2201,19 +2218,64 @@ impl ComputerUseBackend for MacosComputerUseBackend {
         write_tree_node(&root, 0, max_depth, &names, &mut writer, &mut out)?;
         if writer.truncated {
             // Label the abort reason faithfully: the target hung (consecutive
-            // CannotComplete) / timeout / node budget exhausted.
-            let reason = if writer.errors.poisoned {
-                "the focused application stopped responding"
+            // CannotComplete) / timeout / node budget exhausted. The hint must
+            // match the reason: raising max_nodes only helps when the node
+            // budget tripped; a deadline-tripped tree needs a SMALLER walk
+            // (fewer nodes/levels) to finish inside the time budget; and a
+            // hung app needs to recover first — it fails via CannotComplete
+            // at any walk size, so "smaller walk" would misattribute the
+            // failure (r5 review).
+            let (reason, hint) = if writer.errors.poisoned {
+                (
+                    "the focused application stopped responding",
+                    "retry after the application recovers (e.g. re-focus it or wait), not with a smaller walk — an unresponsive app fails regardless of max_depth/max_nodes",
+                )
             } else if Instant::now() >= writer.deadline {
-                "the traversal time budget was exceeded"
+                (
+                    "the traversal time budget was exceeded",
+                    "retry with a smaller max_depth/max_nodes so the walk completes within the time budget",
+                )
             } else {
-                "the node budget was exhausted"
+                // Cap-aware advice (review P3, sibling of the shared footer,
+                // wording updated r9 with it): at the stack's own 2000-node
+                // clamp a larger max_nodes is no longer a parse error — the
+                // interface maximums are 64/10000 and this stack still clamps
+                // them to the same ceiling — so name the clamp instead of
+                // advising a value that would change nothing here.
+                let hint = if writer.next_index >= super::helpers::MAX_TREE_NODES {
+                    "the node budget reached this stack's hard ceiling; larger max_nodes values are accepted but clamped to this same ceiling here"
+                } else {
+                    "pass a larger max_nodes to see more"
+                };
+                ("the node budget was exhausted", hint)
             };
             let _ = writeln!(
                 out,
-                "... (truncated after {} nodes: {reason}; pass a larger max_nodes to see more)",
+                "... (truncated after {} nodes: {reason}; {hint})",
                 writer.next_index
             );
+        }
+        if writer.truncated_by_depth {
+            // The depth cut gets its own footer line — the r5-era shared
+            // footer's contract (helpers::append_tree_truncation_footers),
+            // which this stack's inline footer mirrors (its node line
+            // carries the reason triage the shared builder has no room
+            // for). Below the depth ceiling, raising max_depth is real
+            // advice; at the ceiling it is accepted-then-clamped. Both
+            // lines reuse the shared builder's exact bytes (r11 — the
+            // below-ceiling separator drifted from it before; the depth
+            // cut itself used to end the payload silently until r10).
+            if max_depth >= super::helpers::MAX_TREE_DEPTH {
+                let _ = writeln!(
+                    out,
+                    "... (truncated by depth — this stack's hard ceiling; larger max_depth values are accepted but clamped to this same ceiling here)"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "... (truncated by depth; pass a larger max_depth to see more)"
+                );
+            }
         }
         Ok(out)
     }
@@ -2670,6 +2732,7 @@ mod tests {
             next_index: 0,
             remaining: 2,
             truncated: false,
+            truncated_by_depth: false,
             deadline: Instant::now() + AX_TREE_TIME_LIMIT,
             errors: AttrErrors::new(),
         };
@@ -2685,6 +2748,7 @@ mod tests {
             next_index: 0,
             remaining: 10,
             truncated: false,
+            truncated_by_depth: false,
             // Instant subtraction panics on overflow instead of wrapping, so
             // checked_sub builds the past instant.
             deadline: Instant::now()

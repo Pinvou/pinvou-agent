@@ -52,8 +52,20 @@ def scrub(value):
 
 class ModelProxy:
     def __init__(self, cli, home_template, model_id, socket_path=None):
-        config = json.loads((home_template / "settings.json").read_text())
+        config = json.loads((home_template / "settings.json").read_text(encoding="utf-8"))
         profile = next(p for p in config["advanced"]["saved_models"] if p["id"] == model_id)
+        # 稳定模型身份（resume 冻结用）：在 scrub/本地端点覆写之前从活设置
+        # 原始 profile 提取路由口径字段。绝不含凭据值（api_key/secret），
+        # 也绝不含每进程铸造的能力令牌——那些进指纹会让跨进程 resume 永远
+        # 失败，同时让指纹对真实上游漂移失明。
+        self.model_identity = {
+            "id": profile.get("id"),
+            "model": profile.get("model"),
+            "preset": profile.get("preset"),
+            "base_url": profile["base_url"].rstrip("/"),
+            "endpoint_mode": profile.get("endpoint_mode"),
+            "credential_ref": profile.get("credential_ref"),
+        }
         self._key = resolve_key(cli, home_template, model_id)
         self._capability = secrets.token_urlsafe(32)
         base_url = profile["base_url"].rstrip("/")
@@ -75,8 +87,12 @@ class ModelProxy:
                 self.forward()
 
             def forward(self):
+                # compare_digest 的 str 形态要求两侧均为纯 ASCII：http.client
+                # 允许 latin-1 可编码的头部值，非 ASCII 直接 TypeError 会让
+                # 处理线程裸崩、连接硬断而非干净 403（round-h 评审 P3）。
                 auth = self.headers.get("Authorization", "")
-                if not hmac.compare_digest(auth, "Bearer " + owner._capability):
+                if not hmac.compare_digest(auth.encode("utf-8", "surrogatepass"),
+                                           ("Bearer " + owner._capability).encode()):
                     self.send_error(403)
                     return
                 path = urlsplit(self.path).path
@@ -87,14 +103,19 @@ class ModelProxy:
                 if body:
                     try:
                         payload = json.loads(body)
+                    except ValueError:
+                        payload = None
+                    # 合法 JSON 但非对象（[...]/42/null）按不可解析体处理：
+                    # 只跳过 wire shape 记录、照常转发。payload.get 在非字典
+                    # 上抛 AttributeError 会裸崩处理线程——round-c 给 extra_api
+                    # 加过同类非字典守卫，代理的记录点是同一类的遗漏（round-h 评审 P3）。
+                    if isinstance(payload, dict):
                         public_parameters = {"model", "stream", "temperature", "top_p", "top_k", "max_tokens",
                                              "max_completion_tokens", "reasoning_effort", "thinking", "enable_thinking",
                                              "chat_template_kwargs", "presence_penalty", "frequency_penalty", "seed",
                                              "tool_choice", "parallel_tool_calls"}
                         owner.wire_shapes.append({"path": path, "model": payload.get("model"),
                                                   "parameters": {k: v for k, v in payload.items() if k in public_parameters}})
-                    except ValueError:
-                        pass
                 # Forward protocol negotiation only; arbitrary client headers
                 # must not carry cookies or alternate credentials upstream.
                 headers = {k: v for k, v in self.headers.items() if k.lower() in {
@@ -154,6 +175,18 @@ class ModelProxy:
                         response = build_opener(NoRedirect(), ForwardHTTP(), ForwardHTTPS()).open(request, timeout=240)
                     except HTTPError as error:
                         response = error
+                    except (OSError, URLError, http.client.HTTPException):
+                        # 上游在响应开始前失败（连接拒绝/重置/RemoteDisconnected）：
+                        # 客户端还连着、头部尚未发出，可交付干净的 502。若落到
+                        # 外层 ConnectionResetError 裸 return，沙箱内 agent 会挂
+                        # 到自身超时（评审 P2：RemoteDisconnected 兼具
+                        # ConnectionResetError 与 HTTPException 双重身份）。
+                        self.close_connection = True
+                        try:
+                            self.send_error(502, "configured model transport unavailable")
+                        except OSError:
+                            pass
+                        return
                     responses.append(response)
                     with response:
                         self.send_response_only(response.code)
@@ -163,14 +196,30 @@ class ModelProxy:
                         self.send_header("Transfer-Encoding", "chunked")
                         self.end_headers()
                         reader = getattr(response, "read1", response.read)
-                        while chunk := reader(65536):
+                        while True:
+                            try:
+                                chunk = reader(65536)
+                            except (ConnectionResetError, http.client.HTTPException):
+                                # 上游流式中途断连/重置/截断（IncompleteRead 等不是
+                                # OSError 子类）：不在此捕获会穿透到
+                                # socketserver.handle_error 打印堆栈且无任何交代。
+                                # 块状体内补写的 502 行客户端解析为畸形块、回合
+                                # 响亮失败——好过静默挂到自身超时。
+                                self.close_connection = True
+                                try:
+                                    self.send_error(502, "configured model transport unavailable")
+                                except OSError:
+                                    pass
+                                return
+                            if not chunk:
+                                break
                             self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
                             self.wfile.flush()
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
-                    return
-                except (OSError, URLError):
+                    return  # 客户端写侧断开：无处可回 502
+                except (OSError, URLError, http.client.HTTPException):
                     self.close_connection = True
                     try:
                         self.send_error(502, "configured model transport unavailable")

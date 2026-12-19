@@ -29,7 +29,9 @@ new output. Backward selections, ranges with an endpoint in another message, and
 while the conversation contains a noncollapsed selection, including the auxiliary panel’s parent follow effect; rendering continues.
 
 This change retains the existing parser, sanitizer, streaming throttle and final
-text flush. It introduces no dependency or platform-specific application branch.
+text flush. The repo aligns `marked` to the source baseline (`^16.4.2`) for the
+parser metadata used above; it introduces no new dependency or platform-specific
+application branch.
 
 Run the deterministic DOM checks and Chromium interaction regression with:
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CodeWhale v0.9.12 clean re-fork guard: 128 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
+# CodeWhale v0.9.12 clean re-fork guard: 170 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,8 +15,32 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # 0.43 line and eslint 10; engine surfaces: bounded rate-limit recovery,
 # host model HTTP policies, idle engine retirement, shared route budget)
 # merged.
-EXPECTED_HEAD="44142616aa4aeeb1332c1f4496ea502baf880a29"
-EXPECTED_COMMITS=128
+# and CodeWhale#181/#182/#186/#189/#190 (OAuth response issuer validation,
+# WHATWG base-URL authority, quota retention across OAuth refresh, image
+# tool results kept on the wire, Plan-mode terminal-tool hiding), and
+# CodeWhale#191 (structured foreground-execution failure results), and
+# CodeWhale#81/#82/#85/#154/#202/#176/#179 (skill-install safety
+# primitive sharing, sensitive-note refusal at write time, terminal run
+# archive on delete, repo-wide limits audit incl. the 256 KiB File write
+# cap, nonexistent DeepSeek compat host removal, Moonshot tool contracts,
+# and the provider-neutral tool schema policy split) merged.
+# and CodeWhale#205 (backport of the published serde_json 1.0.157 into
+# the fork's own lock, clearing RUSTSEC-2026-0649/-0650/-0659),
+# CodeWhale#207 (Windows owned-credentials dir open retry under transient
+# AV locks), and CodeWhale#206 (Windows credentials dir DACL retry with
+# verified-owner check before applying the protected ACL) merged, plus the
+# 2026-12 fork-carried Bing search hardening batch
+# (rss-first dual channel, ensearch relevance retry, challenge short-circuit,
+# deadline-anchored retry cut, round-4 disclosure follow-up, domain-gated
+# batch acceptance/replacement and probe budget) reviewed on CodeWhale#192,
+# and CodeWhale#209 (embed host config concentration and automation
+# reservation/receipt reuse), plus CodeWhale#211 (host steer input bound
+# to its exact turn), #210 (host tool availability, MCP tool policy and
+# session policy integration), #212 (isolated shell glob rejection
+# fixtures), and #203 (custom-endpoint model-id namespaces in runtime
+# API, subagent, and fleet) merged.
+EXPECTED_HEAD="a4ece58d9ef761a4e3ed00ee5198ef3600cb0af7"
+EXPECTED_COMMITS=170
 # Published maintenance base of this integration.
 MAINTENANCE_BASE="11cba403dc6bd6ca5c4dca55042785b03449ac8e"
 # The immutable r1 closure must remain an ancestor of the registered head.
@@ -78,6 +102,63 @@ fi
 bold "── 第 1 层：登记主题与父仓适配指纹 ──"
 # 格式：主题|说明|文件（相对父仓根）|grep -F 固定串
 fingerprints=(
+  "T2|宽松 schema 投影独立工具选择       |CodeWhale/crates/tui/src/core/engine/tool_catalog.rs|ToolSchemaPolicy::Relaxed =>"
+  "T2|宽松 schema 不改工具选择回归       |CodeWhale/crates/tui/src/core/engine/tests.rs|tool_schema_policy_controls_strict_projection_without_changing_tool_choice"
+  "T2|Moonshot Chat 保留注册目录回归     |CodeWhale/crates/tui/src/client.rs|relaxed_schema_policy_preserves_registry_catalog_on_moonshot_chat_wire"
+  "T2|子代理小工具面保持精简目录回归     |CodeWhale/crates/tui/src/tools/subagent/tests.rs|small_surface_starts_with_only_pi_head_and_search"
+  "T1|宿主模型传输约束接口|CodeWhale/crates/tui/src/config.rs|pub trait ModelHttpPolicy"
+  "T1|主模型与 HTTP/1 回退应用宿主约束|CodeWhale/crates/tui/src/client.rs|policy.configure(builder, &base_url)"
+  "T1|Host HTTP policy covers primary fallback and vision|CodeWhale/crates/tui/src/client/transport_policy_tests.rs|fn forkguard_host_http_policy_reaches_primary_fallback_and_vision"
+  "T1|Host HTTP policy construction denial is closed|CodeWhale/crates/tui/src/client/transport_policy_tests.rs|fn forkguard_host_http_policy_construction_denial_fails_closed"
+  "T1|Host HTTP policy cannot be installed through TOML|CodeWhale/crates/tui/src/config/host_http_policy_tests.rs|fn forkguard_host_http_policy_cannot_be_supplied_by_toml"
+  "T1|Vision public registry accepts original config fields|CodeWhale/crates/tui/tests/host_http_policy_public_api.rs|fn forkguard_host_http_policy_public_registry_accepts_original_three_field_literal"
+  "T1|终态错误来源随真实选中结果传递     |CodeWhale/crates/tui/src/core/events.rs|error_source: Option<TurnErrorSource>,"
+  "T1|普通路由本地准备失败保持运行时来源 |CodeWhale/crates/tui/src/core/engine/tests.rs|ordinary_route_preparation_failure_is_runtime_without_sending_http"
+  "T2|待办缺省状态契约保持内容必填       |CodeWhale/crates/tui/src/tools/todo.rs|todo_item_status_is_optional_with_a_pending_default"
+  "T2|待办缺省执行结果保持 pending       |CodeWhale/crates/tui/src/tools/todo.rs|work_update_treats_a_missing_status_as_pending"
+  "T2|会话读取面归入只读助手精确名匹配   |CodeWhale/crates/tui/src/core/engine/tool_preparation.rs|\"mcp_session-reader_read_session\""
+  "T2|会话列举面归入只读助手精确名匹配   |CodeWhale/crates/tui/src/core/engine/tool_preparation.rs|\"mcp_session-reader_list_sessions\""
+  "T1|宿主输出预算复用真实组合导出       |CodeWhale/crates/tui/src/core/engine.rs|pub use context::route_effective_max_output_tokens;"
+  "T1|输出预算导出覆盖真实组合结果       |CodeWhale/crates/tui/src/core/engine/context.rs|route_effective_max_output_tokens_matches_the_transport_composition"
+  "T1|Terminal error producer is explicit|CodeWhale/crates/tui/src/core/events.rs|pub enum TurnErrorSource"
+  "T1|Chosen failure owns its provenance|CodeWhale/crates/tui/src/core/engine/turn_loop.rs|struct TurnFailure"
+  # The host-side execution-root pins (bridge.rs/engine.rs workspace_roots
+  # sync + redaction regressions) ride with the sync part that lands the
+  # host feature; the open tree only carries the CodeWhale-side half below.
+  "T1|空根/多根 SyncSession 线协议回归   |CodeWhale/crates/protocol/src/op.rs|fn sync_session_workspace_roots_ride_the_wire_only_when_present()"
+  "T1|真实 Session 同步替换根集合回归    |CodeWhale/crates/tui/src/core/engine/tests.rs|async fn sync_session_replaces_workspace_roots_for_the_next_turn()"
+  "T2|单 primary 根退化与去重回归       |CodeWhale/crates/core/src/lib.rs|fn normalize_workspace_roots_puts_cwd_first_and_dedups()"
+  "T2|空/相对根与无效 cwd fail-closed    |CodeWhale/crates/core/src/lib.rs|fn normalize_workspace_roots_drops_empty_and_relative_entries()"
+  "T2|真实工具权限物化兼容单根回归       |CodeWhale/crates/tui/src/core/engine/tests.rs|fn tool_context_for_turn_materializes_session_workspace_roots()"
+  "T2|文件系统 super-root 不授可写权限   |CodeWhale/crates/tui/src/sandbox/policy.rs|fn workspace_write_drops_a_root_that_canonicalizes_to_the_filesystem_root()"
+  "T2|单根缺失路径与 symlink cwd 判定    |CodeWhale/crates/tui/src/core/engine/tests.rs|fn exec_judged_cwd_resolves_absent_interior_behind_symlink()"
+  "T1|Web 逐附加根复用既有路径脱敏       |pinvou3-app/src-tauri/src/app/commands/codex.rs|*root = std::path::PathBuf::from(redact_workspace_path_for_web(&root.to_string_lossy()));"
+  "T1|同模型请求保留宿主冻结限制回归     |CodeWhale/crates/tui/src/client.rs|fn model_aware_same_model_request_keeps_host_declared_route_limits()"
+  "T1|同模型重绑定保留宿主冻结限制回归   |CodeWhale/crates/tui/src/client.rs|fn rebinding_the_same_model_keeps_host_declared_route_limits()"
+  "T1|同模型真实生产请求使用冻结路由限制 |CodeWhale/crates/tui/src/client.rs|if request.model.trim() == self.default_model {"
+  "T2|历史 r6 容器修复现行生产实现       |CodeWhale/crates/tui/src/core/engine/dispatch.rs|pub(super) fn normalize_schema_json_containers("
+  "T2|历史 r6 容器修复现行工具执行接线   |CodeWhale/crates/tui/src/core/engine/turn_loop.rs|normalize_schema_json_containers("
+  "T2|现行嵌套容器真实工具校验回归       |CodeWhale/crates/tui/src/core/engine/dispatch.rs|fn decodes_nested_containers_and_passes_tool_validation()"
+  "T2|现行原语错误类型及超限保护回归     |CodeWhale/crates/tui/src/core/engine/dispatch.rs|fn leaves_primitives_wrong_types_and_unbounded_strings_unchanged()"
+  "T1|宿主模型调用幂等仅显式路由启用    |CodeWhale/crates/tui/src/config.rs|pub request_idempotency_header: Option<String>"
+  "T1|模型调用身份跨传输重试边界         |CodeWhale/crates/tui/src/core/runtime_contract/model.rs|async fn create_message_stream_for_operation("
+  "T1|模型调用身份按实际 wire 事实区分   |CodeWhale/crates/tui/src/client.rs|fn stream_operation_identity("
+  "T1|HTTP 重试与独立相同调用结果回归    |CodeWhale/crates/tui/src/client/operation_tests.rs|fn forkguard_model_operation_http_retry_and_new_calls"
+  "T1|普通路由及 header 安全边界回归     |CodeWhale/crates/tui/src/client/operation_tests.rs|fn forkguard_model_operation_opt_in_and_wire_identity"
+  "T1|引擎内外两层流重试身份结果回归     |CodeWhale/crates/tui/src/core/engine/operation_tests.rs|fn forkguard_model_operation_inner_and_outer_stream_retries"
+  "T1|工具后继模型调用新身份结果回归     |CodeWhale/crates/tui/src/core/engine/operation_tests.rs|fn forkguard_model_operation_tool_followup_gets_new_id"
+  "T1|保留部分输出改变调用身份结果回归   |CodeWhale/crates/tui/src/core/engine/operation_tests.rs|fn forkguard_model_operation_preserved_partial_changes_call"
+  "T1|幂等账户调用不走进程内正文缓存     |CodeWhale/crates/tui/src/client.rs|let cacheable = self.request_idempotency_header.is_none()"
+  "T1|HTTP1 流式发送保持调用身份回归     |CodeWhale/crates/tui/src/client/operation_tests.rs|fn forkguard_model_operation_http1_stream_keeps_id"
+  "T1|子代理外层重试保持调用身份回归     |CodeWhale/crates/tui/src/tools/subagent/tests/operation_identity.rs|fn forkguard_model_operation_child_retries_keep_id"
+  "T1|视觉 HTTP 重试保持调用身份回归    |CodeWhale/crates/tui/src/vision/tools.rs|fn forkguard_model_operation_vision_http_retry_keeps_id"
+  # 2026-10-29: consume the existing #114/#125 behavior regressions.
+  "T1|Partial input reuse preserves parser and mirror semantics|CodeWhale/crates/tui/src/core/engine/partial_input_differential_tests.rs|fn partial_input_differential_prefixes_preserve_parser_disposition_and_mirror"
+  "T1|Partial input invalidation preserves final mutations|CodeWhale/crates/tui/src/core/engine/partial_input_differential_tests.rs|fn partial_input_differential_invalidation_preserves_terminal_mutations_and_late_delta"
+  "T3|Skill discovery upgrade preserves user edits|CodeWhale/crates/tui/src/skills/system/tests.rs|fn forkguard_skill_upgrade_refreshes_shipped_mcp_discovery_and_preserves_user_edits"
+  "T3|Configured skill prompt preserves a stable discovery root|CodeWhale/crates/tui/src/skills/tests.rs|fn configured_skill_prompt_uses_a_stable_root_in_entries_and_warnings"
+  # 2026-10-27 批次：回流 pinvou-agent#757，登记公开 #118（a96fdec8e，此前已由 gitlink 6e1ee88ee 消费）
+  # 已集成的输出恢复边界与守护指纹。
   "T2|Test metadata summary loss requests recovery|CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_run_tests_metadata_summary_cut_requests_recovery"
   "T2|Child report artifact retains exact bytes and ids|CodeWhale/crates/tui/src/tools/subagent/tests.rs|fn forkguard_subagent_report_artifact_keeps_exact_bytes"
   "T2|Deferred subagent report names explicit activation fallback|CodeWhale/crates/tui/src/tools/subagent/tests.rs|fn stamp_subagent_summary_truncates_when_over_budget"
@@ -142,9 +223,6 @@ fingerprints=(
   "T2|Windows PowerShell temp-script form end-to-end|CodeWhale/crates/tui/src/tools/shell/tests.rs|fn forkguard_powershell_temp_script_form_runs_a_non_ascii_payload"
   "T1|宿主 facade 公开 Automation        |CodeWhale/crates/tui/src/lib.rs|pub mod automation_manager;"
   "T1|宿主显式 route limits              |CodeWhale/crates/tui/src/route_runtime.rs|pub fn resolve_runtime_route_with_limits("
-  "T1|同模型请求保留冻结宿主额度           |CodeWhale/crates/tui/src/client.rs|if request.model.trim() == self.default_model {"
-  "T1|同模型 model-aware 请求额度回归     |CodeWhale/crates/tui/src/client.rs|fn model_aware_same_model_request_keeps_host_declared_route_limits"
-  "T1|同模型子客户端 rebind 额度回归      |CodeWhale/crates/tui/src/client.rs|fn rebinding_the_same_model_keeps_host_declared_route_limits"
   "T1|只读 worker ledger                |CodeWhale/crates/tui/src/tools/subagent/mod.rs|pub fn read_persisted_agent_worker_records("
   "T1|可靠 steer 返回关联 id             |CodeWhale/crates/tui/src/core/engine/handle.rs|pub async fn steer(&self, content: impl Into<String>) -> Result<String>"
   "T1|steer 撤回有界回归                 |CodeWhale/crates/tui/src/core/engine/tests.rs|forkguard_steer_lifecycle_withdrawal_is_bounded_and_prevents_commit"
@@ -166,9 +244,9 @@ fingerprints=(
 
   "T2|宿主额外工具入口                  |CodeWhale/crates/tui/src/core/engine.rs|pub struct ExtraTools("
   "T2|宿主 MCP secret resolver          |CodeWhale/crates/tui/src/mcp.rs|pub fn install_mcp_secret_resolver("
-  "T2|File 写入 64 KiB 硬上限           |CodeWhale/crates/tui/src/tools/file.rs|const WRITE_FILE_MAX_CONTENT_BYTES: usize = 64 * 1024;"
-  "T2|write primitive 64 KiB 边界回归   |CodeWhale/crates/tui/src/tools/file/tests.rs|forkguard_write_primitive_enforces_the_64kib_boundary"
-  "T2|write_file 64 KiB 边界回归        |CodeWhale/crates/tui/src/tools/file/tests.rs|forkguard_write_file_enforces_the_64kib_boundary"
+  "T2|File 写入 256 KiB 硬上限          |CodeWhale/crates/tui/src/tools/file.rs|const WRITE_FILE_MAX_CONTENT_BYTES: usize = 256 * 1024;"
+  "T2|write primitive 256 KiB 边界回归  |CodeWhale/crates/tui/src/tools/file/tests.rs|forkguard_write_primitive_enforces_the_256kib_boundary"
+  "T2|write_file 256 KiB 边界回归       |CodeWhale/crates/tui/src/tools/file/tests.rs|forkguard_write_file_enforces_the_256kib_boundary"
   "T2|逐轮安全策略                      |CodeWhale/crates/tui/src/core/ops.rs|pub struct TurnToolSecurityPolicy"
   "T2|精确最终分发 fail-closed          |CodeWhale/crates/tui/src/core/engine/tool_execution.rs|forkguard_exact_dispatch_rejects_forged_backends"
   "T2|只读最终分发 fail-closed          |CodeWhale/crates/tui/src/core/engine/tool_execution.rs|forkguard_read_only_turn_rejects_write_at_final_dispatch"
@@ -180,6 +258,11 @@ fingerprints=(
   "T2|禁用 MCP 与未知工具错误不可区分       |CodeWhale/crates/tui/src/core/engine/turn_loop.rs|forkguard_denied_mcp_tool_error_matches_the_unknown_tool_error"
   "T2|API 搜索后备链直接落到 Bing          |CodeWhale/crates/tui/src/tools/web/backend.rs|forkguard_api_provider_chain_tail_is_bing"
   "T2|搜索全失败提供可操作配置提示          |CodeWhale/crates/tui/src/tools/web/backend.rs|all_unavailable_returns_actionable_error_without_private_details"
+  # 2026-12-03 批次：Bing 搜索面硬化随 gitlink 推进登记——RSS-first 双通道、
+  # ensearch 定向相关性重试、挑战检测短路及后续评审轮；指纹钉七条行为回归。
+  "T2|Bing RSS 通道首选失败回退 HTML        |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_rss_channel_is_tried_first"
+  "T2|ensearch 相关性重试写入 degraded 收据 |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_relevance_retry_records_receipt"
+  "T2|Bing 挑战短路可操作错误不回退         |CodeWhale/crates/tui/src/tools/web_search.rs|fn forkguard_bing_challenge_is_actionable_not_silent"
   "T2|宿主 Shell owner+session 入口      |CodeWhale/crates/tui/src/tools/shell.rs|pub fn execute_with_options_env_for_owner_and_session("
   "T2|评测控制默认关闭且显式启用          |CodeWhale/crates/tui/src/core/ops.rs|forkguard_benchmark_controls_are_explicit_and_default_off"
   "T2|评测只修复无歧义只读调用            |CodeWhale/crates/tui/src/core/engine/turn_loop.rs|forkguard_benchmark_repairs_only_unambiguous_read_actions"
@@ -209,6 +292,38 @@ fingerprints=(
   "T2|shell 指引与执行同一 dispatcher    |CodeWhale/crates/tui/src/tools/shell/guidance.rs|pub(super) fn runtime_command_guidance()"
   "T2|指引对齐 catalog 一致性回归        |CodeWhale/crates/tui/src/tools/shell/tests.rs|fn forkguard_shell_catalog_guidance_matches_execution"
   "T2|computer-use zoom 子栅格换算       |CodeWhale/plugins/computer-use/src/raster.mjs|export function zoomChildRaster(prev, region)"
+  "T2|Armed forced hold under Full Access resolves to prompt |CodeWhale/crates/tui/src/core/authority.rs|fn forkguard_armed_full_access_forced_hold_resolves_to_prompt"
+  "T2|Authority transition renders the host change |CodeWhale/crates/tui/src/core/authority.rs|fn forkguard_authority_transition_between_renders_the_host_change"
+  "T2|Armed deny face becomes guardrail prompt |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_armed_deny_face_becomes_guardrail_prompt_unarmed_stays_block"
+  "T2|Turn meta authority transition renders only on change |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_turn_meta_authority_transition_renders_only_on_change"
+  "T2|Live turn meta builder reads the pending transition |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_live_turn_meta_builder_reads_the_pending_transition"
+  "T2|Armed Full Access hold prompts instead of blocking |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_armed_full_access_hold_prompts_instead_of_blocking"
+  "T2|Armed child refuses delegated typed ask under auto approve |CodeWhale/crates/tui/src/tools/subagent/tests.rs|fn forkguard_armed_child_refuses_delegated_typed_ask_even_under_auto_approve"
+  "T2|Armed sandbox escalation prompts instead of failing closed |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_armed_sandbox_escalation_prompts_instead_of_failing_closed"
+  "T2|Armed typed ask rule prompts instead of auto running |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_armed_full_access_typed_ask_rule_prompts_instead_of_auto_running"
+  "T2|Armed repo-law hold prompts instead of blocking |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_armed_repo_law_hold_prompts_instead_of_blocking"
+  "T2|Preview manifest hashes the wire authority transition |CodeWhale/crates/tui/src/core/engine/preview/tests.rs|fn forkguard_preview_manifest_hashes_the_same_authority_transition_line_the_wire_sends"
+  "T2|Turn authority install never rolls back published arming |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_turn_authority_install_never_rolls_back_published_arming"
+  "T2|ChangeMode status suffixes report arming changes |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_apply_change_mode_status_suffixes_report_the_arming_change"
+  "T2|Turn start detector records and renders transition once |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_turn_start_detector_records_the_posture_and_renders_the_transition_once"
+  "T2|Pending arming survives arming-free publishes |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_pending_arming_survives_arming_free_authority_publishes"
+  "T2|Armed composer shell keeps the hard deny face |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_armed_composer_shell_keeps_the_hard_deny_face"
+  "T2|Armed Auto-Review escalation stays fail closed |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_armed_auto_review_escalation_stays_fail_closed"
+  "T2|Preview transition uses the planned posture |CodeWhale/crates/tui/src/core/engine/preview/tests.rs|fn forkguard_preview_transition_uses_the_planned_posture_not_the_stale_session"
+  "T2|Pump never auto approves a force prompt hold |CodeWhale/crates/tui/src/runtime_threads/tests.rs|fn forkguard_pump_never_auto_approves_a_force_prompt_hold"
+  "T2|Not-started turn keeps the pending transition |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_a_not_started_turn_neither_consumes_nor_records_the_transition"
+  "T2|Sync clears the recorded posture |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_sync_session_clears_the_recorded_turn_meta_posture"
+  "T2|Isolated turn keeps the pending transition |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_an_isolated_turn_neither_consumes_nor_records_the_transition"
+  "T2|Narrowed turn keeps the standing baseline |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_a_provenance_narrowed_turn_neither_emits_the_host_line_nor_pollutes_the_baseline"
+  "T2|Auto-Review narrowing carries its receipt |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_an_auto_review_turn_narrowed_by_provenance_still_records_its_narrowing"
+  "T2|Authority transition model notice line |CodeWhale/crates/tui/src/core/authority.rs|Authority transition (host): {} -> {}; reason: {}"
+  # Round-9 minor: the host-side unknown-outcome classifier matches this
+  # engine Display wording by substring (pending_approvals.rs); if the base
+  # rewords it, unknown outcomes silently flip into the determinate-refusal
+  # arm and a possibly-consumed approval is restored as retryable. This
+  # production-literal fingerprint makes the drift a guard red today (the
+  # CodeWhale#131 follow-up to export a marker constant remains open).
+  "T2|Approval unknown-outcome classifier wording |CodeWhale/crates/tui/src/core/engine/handle.rs|approval decision outcome is unknown"
 
   # Review 5871983071 (2026-11-12): the #148 todo schema deviation is
   # registered fork-distinct (docs/fork-modifications.md §3) but had no
@@ -229,12 +344,14 @@ fingerprints=(
   # 可执行回归仍由对应 forkguard_* 测试行承载。
   "T3|技能索引 Usage 补 tool_search 激活兜底|CodeWhale/crates/tui/src/skills/mod.rs|activate it via \`tool_search\` if available. If discovery cannot provide it and access was not denied, try \`load_skill\` directly once"
   "T3|技能索引 Usage 回归                 |CodeWhale/crates/tui/src/skills/tests.rs|fn forkguard_skill_index_usage_names_tool_search_activation"
-  "T3|子代理技能段走 tool_search 发现        |CodeWhale/crates/tui/src/tools/subagent/mod.rs|If \`load_skill\` is not in your tool list, activate it via \`tool_search\` if available"
+  "T3|子代理技能段探测受权限拒绝约束|CodeWhale/crates/tui/src/tools/subagent/mod.rs|If discovery cannot provide it and access was not denied, try \`load_skill\` directly once"
   "T3|子代理技能目录回归                  |CodeWhale/crates/tui/src/tools/subagent/tests.rs|fn forkguard_subagent_skill_catalog_uses_tool_search_discovery"
+  "T3|worker 记录共享 handle_read 激活提示 |CodeWhale/crates/tui/src/tools/subagent/mod.rs|if \`handle_read\` is not in your tool list, activate it via \`tool_search\` when available; if discovery cannot provide it and access was not denied, try calling \`handle_read\` directly once"
+  "T3|子代理技能段走 tool_search 发现        |CodeWhale/crates/tui/src/tools/subagent/mod.rs|If \`load_skill\` is not in your tool list, activate it via \`tool_search\` if available"
+  "T3|发现技能不可用或拒绝时明确回退|CodeWhale/crates/tui/assets/skills/mcp-discovery/SKILL.md|If unavailable or denied, explain"
   "T3|发现技能幻影命令自条件             |CodeWhale/crates/tui/assets/skills/mcp-discovery/SKILL.md|run \`tool_search\` first to activate it when available"
   "T3|宿主内置能力优先于 Registry 默认路径|CodeWhale/crates/tui/src/core/engine.rs|Follow host-declared built-in capability entry points and discovery exceptions;"
   "T3|registry-first 指令与注册名互钉       |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_registry_first_instruction_names_registered_tool_specs"
-  "T3|Registry start preserves bounded fallback|CodeWhale/crates/tui/assets/skills/mcp-discovery/SKILL.md|try \`start_registry_mcp_server\` directly once"
   "T3|Schema receipt licenses one retry|CodeWhale/crates/tui/src/core/engine.rs|\`retry_required: true\` licenses one retry"
   "T3|Registry defines a plausible core match|CodeWhale/crates/tui/src/core/engine.rs|Treat a returned server as a match when it plausibly covers the core capability"
   "T3|Registry inspects before local alternative|CodeWhale/crates/tui/src/core/engine.rs|inspect its tools before considering a local alternative"
@@ -246,31 +363,31 @@ fingerprints=(
   "T3|mcp-discovery 命令自条件回归        |CodeWhale/crates/tui/src/skills/tests.rs|fn forkguard_mcp_discovery_skill_conditions_registry_commands"
   "T3|tool_search 缺失态诚实兜底          |CodeWhale/crates/tui/src/skills/mod.rs|If unavailable or denied, stop and report the limitation; do not repeat failed probes or guess other names"
   "T3|目标续轮点名 tool_search 激活       |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_goal_continuation_names_tool_search_activation"
+  "T3|start 工具独立激活与一次直呼探测     |CodeWhale/crates/tui/src/core/engine.rs|activate it via \`tool_search\` as well when available. If discovery cannot provide it and access was not denied, one direct call to \`start_registry_mcp_server\` may surface its schema"
+  "T3|registry-first 指令补激活路径        |CodeWhale/crates/tui/src/core/engine.rs|run \`tool_search\` first to activate it when available; if discovery cannot provide it and access was not denied, try \`registry_sync\` directly once"
   "T3|技能索引省略尾行守护               |CodeWhale/crates/tui/src/skills/tests.rs|fn forkguard_omitted_skills_line_stays_short"
   "T3|捆绑技能退役名清扫回归             |CodeWhale/crates/tui/src/skills/system/tests.rs|fn forkguard_bundled_skills_cite_no_hidden_or_retired_tool_names"
   "T3|best-of-n 目标工具自条件回归        |CodeWhale/crates/tui/src/skills/system/tests.rs|fn forkguard_best_of_n_goal_tool_is_availability_gated"
-  # 2026-10-20 批次 #112 撤下了 pdf 技能里 "built-in read 工具可抽取 PDF 文本" 的失实声明，
-  # 可靠工具清单改为 bash 侧 pdftotext/pdfinfo/qpdf/mutool——指纹随 #112 的真实措辞重钉；
-  # 反幻影名意图仍由 forkguard_bundled_skills_cite_no_hidden_or_retired_tool_names 可执行回归承载。
+  "T3|pdf 技能改引 read 活工具           |CodeWhale/crates/tui/assets/skills/pdf/SKILL.md|Identify the PDF operation: read, extract"
   "T3|pdf 技能改引 bash 侧活工具         |CodeWhale/crates/tui/assets/skills/pdf/SKILL.md|\`pdftotext\` for text extraction"
   "T3|best-of-n 目标门控文案             |CodeWhale/crates/tui/assets/skills/best-of-n/SKILL.md|\`create_goal\` is in your tool list"
   "T3|mcp-discovery 前言如实披露 pool 依赖 |CodeWhale/crates/tui/assets/skills/mcp-discovery/SKILL.md|the start tool once the host's MCP pool is initialized"
   "T3|Start discovery shares step-1 receipt rules|CodeWhale/crates/tui/assets/skills/mcp-discovery/SKILL.md|schema-receipt and refusal rules. When callable, use"
+  "T3|start 工具仅按确切名称有界探测|CodeWhale/crates/tui/assets/skills/mcp-discovery/SKILL.md|try \`start_registry_mcp_server\` directly once"
   "T3|start 工具两段式激活门控           |CodeWhale/crates/tui/assets/skills/mcp-discovery/SKILL.md|\`tool_search\` when available, as in step 1"
   "T3|best-of-n 补 tool_search 激活路径    |CodeWhale/crates/tui/assets/skills/best-of-n/SKILL.md|if it is not, run \`tool_search\` first"
   "T3|父上下文提示只点名活工具          |CodeWhale/crates/tui/src/core/engine/context.rs|verify side effects with \`read\` or \`bash\`"
   "T3|Permissions 窄 100 KiB 预算       |CodeWhale/crates/tui/src/prompts.rs|forkguard_instruction_fragment_preserves_explicit_host_budget"
   "T3|内部 reminder 不污染 working set  |CodeWhale/crates/tui/src/working_set.rs|forkguard_working_set_ignores_leading_system_reminder_paths"
-  "T3|registry-first 指令补激活路径        |CodeWhale/crates/tui/src/core/engine.rs|run \`tool_search\` first to activate it when available; if discovery cannot provide it and access was not denied, try \`registry_sync\` directly once"
-  "T3|start 工具独立激活与一次直呼探测     |CodeWhale/crates/tui/src/core/engine.rs|activate it via \`tool_search\` as well when available. If discovery cannot provide it and access was not denied, one direct call to \`start_registry_mcp_server\` may surface its schema"
+  "T3|registry-first 探测受权限拒绝约束|CodeWhale/crates/tui/src/core/engine.rs|if discovery cannot provide it and access was not denied, try \`registry_sync\` directly once"
+  "T3|start 工具独立 schema 探测披露|CodeWhale/crates/tui/src/core/engine.rs|one direct call to \`start_registry_mcp_server\` may surface its schema"
   "T3|sync 结果提示补 start 激活          |CodeWhale/crates/tui/src/tools/mcp_registry.rs|run tool_search first to activate it"
   "T3|sync 结果提示激活回归               |CodeWhale/crates/tui/src/tools/mcp_registry.rs|fn forkguard_registry_first_prompt_teaches_start_tool_activation"
-  "T3|worker 记录共享 handle_read 激活提示 |CodeWhale/crates/tui/src/tools/subagent/mod.rs|if \`handle_read\` is not in your tool list, activate it via \`tool_search\` when available; if discovery cannot provide it and access was not denied, try calling \`handle_read\` directly once"
+  "T3|worker 不将 schema 回执当作记录证据|CodeWhale/crates/tui/src/tools/subagent/mod.rs|a schema receipt is not transcript evidence"
   "T3|worker 记录激活提示回归             |CodeWhale/crates/tui/src/tools/subagent/tests.rs|fn forkguard_worker_record_hints_teach_handle_read_activation"
-  # #125 新增的两条可执行回归：宿主过滤掉发现工具时父级 deferred 工具仍按名可达；
-  # 技能升级刷新随附 mcp-discovery 正文并保留用户自定义字节（混合 peer 刷新推进 marker、无 peer 不动）。
+  # #125：宿主过滤掉发现工具时父级 deferred 工具仍按名可达（技能升级的
+  # 孪生回归已在上文 T3 块登记，此处保留 deferred 可达性这半边）。
   "T3|父级 deferred 工具无需发现即可达回归  |CodeWhale/crates/tui/src/core/engine/tests.rs|fn forkguard_parent_deferred_tools_remain_reachable_without_discovery"
-  "T3|技能升级刷新 mcp-discovery 并保留用户编辑回归|CodeWhale/crates/tui/src/skills/system/tests.rs|fn forkguard_skill_upgrade_refreshes_shipped_mcp_discovery_and_preserves_user_edits"
   "T3|目标续轮直呼兜底                   |CodeWhale/crates/tui/src/prompts/text.rs|call \`update_goal\` directly anyway"
   "T3|父上下文提示直呼兜底                |CodeWhale/crates/tui/src/core/engine/context.rs|Use \`handle_read\` on \`transcript_handle\` for bounded transcript slices"
   "T3|fetch 溢出证据可取回标记            |CodeWhale/crates/tui/src/tools/fetch_url.rs|\"evidence_available\": true,"
@@ -281,7 +398,7 @@ fingerprints=(
   "T3|/agent 简报补直呼兜底                |CodeWhale/crates/tui/src/commands/groups/core/agent.rs|Use \`handle_read\` on a sub-agent transcript handle if you need more detail"
   "T3|幻影清单锚定 canonical 退役名        |CodeWhale/crates/tui/src/skills/system/tests.rs|fn forkguard_phantom_denylist_covers_canonical_lists"
 
-  "T4|Automation 稳定 conversation key |CodeWhale/crates/tui/src/automation_manager.rs|add_task_with_conversation_key(new_task, Some(automation.id.clone()))"
+  "T4|Automation 稳定 conversation key |CodeWhale/crates/tui/src/automation_manager.rs|add_task_with_id_and_conversation_key(new_task, task_id, Some(automation.id.clone()))"
   "T4|离线不补跑且同一任务不重叠          |CodeWhale/crates/tui/src/automation_manager.rs|forkguard_scheduler_skips_offline_backfill_and_overlapping_runs"
   "T4|过期一次性任务精确入队一次            |CodeWhale/crates/tui/src/automation_manager.rs|forkguard_once_schedule_missed_while_offline_enqueues_exactly_one_run"
   "T4|Pinvou 历史 v4 schema 窄兼容       |CodeWhale/crates/tui/src/task_manager.rs|const PINVOU_LEGACY_TASK_SCHEMA_VERSION: u32 = 4;"
@@ -298,6 +415,18 @@ fingerprints=(
   "T5|artifacts 包含/排除回归            |CodeWhale/crates/tui/src/session_export.rs|forkguard_session_archive_includes_artifacts_and_respects_skip"
   "T5|短读 member fail-closed 回归      |CodeWhale/crates/tui/src/session_export.rs|forkguard_session_archive_rejects_artifact_shorter_than_recorded_size"
 
+  "T6|Host forwarder settles child waiting on abort|pinvou3-app/src-tauri/src/features/assistant/forwarder.rs|fn model_recovery_forwarder_abort_settles_only_waiting_children"
+  "T6|Unknown quota classification|CodeWhale/crates/tui/src/client/rate_limit_tests.rs|fn forkguard_rate_limit_unknown_quota_sender_and_billing_boundary"
+  "T6|Short-lived clients retain shared episode|CodeWhale/crates/tui/src/client/rate_limit_tests.rs|fn forkguard_rate_limit_episode_survives_last_auxiliary_client_drop"
+  "T6|Cancelled receipts retain FIFO order|CodeWhale/crates/tui/src/llm_client/rate_limit/tests.rs|fn cancelled_observation_cannot_overtake_same_operation_reopen"
+  "T6|Sealed parent retains typed child terminal|CodeWhale/crates/tui/src/tools/subagent/tests.rs|fn forkguard_rate_limit_detached_cancel_survives_a_sealed_parent_mailbox"
+  "T6|HTTP recovery policy|CodeWhale/crates/tui/src/config.rs|pub struct RateLimitRetryPolicy"
+  "T6|Shared cooldown queue recheck|CodeWhale/crates/tui/src/client/rate_limit_tests.rs|fn forkguard_rate_limit_rechecks_cooldown_after_admission_queues"
+  "T6|HTTP scope identity|CodeWhale/crates/tui/src/client/rate_limit_tests.rs|fn forkguard_rate_limit_identity_uses_effective_accounts_and_normalized_headers"
+  "T6|OAuth rotation preserves provider cooldown|CodeWhale/crates/tui/src/client/rate_limit_tests.rs|fn forkguard_rate_limit_codex_oauth_rotation_preserves_quota_and_saved_deadline"
+  "T6|Stream recovery budget and receipts|CodeWhale/crates/tui/src/core/engine/operation_tests.rs|fn forkguard_rate_limit_stream_reopen_keeps_budget_identity_and_receipts"
+  "T6|Provider pause preserves owned children|CodeWhale/crates/tui/src/core/engine/operation_tests.rs|fn forkguard_rate_limit_terminal_barrier_parks_children_and_honors_cancel"
+  "APP|Recovery receipt timeline roundtrip|pinvou3-app/src-tauri/src/features/assistant/timing.rs|fn model_recovery_roundtrips_on_current_timing_turn"
   "T6|可缩容 launch gate 模块            |CodeWhale/crates/tui/src/core/capacity.rs|pub(crate) struct DynamicGate"
   "T6|限流 AIMD 治理器                   |CodeWhale/crates/tui/src/tools/subagent/governor.rs|pub(crate) struct RateLimitGovernor"
   "T6|fleet 治理器接线全部 spawn 路径    |CodeWhale/crates/tui/src/tools/subagent/mod.rs|runtime.governor = Some(Arc::clone(&self.governor));"
@@ -324,6 +453,8 @@ fingerprints=(
   "APP|Unavailable browser external-process boundary|pinvou3-app/src-tauri/resources/common/bundle/instructions-work.md|不启动外部 Chrome 或切换到截图流"
   "APP|spawn 前安装 Engine session id   |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|cfg.session_id = Some(session_id.to_string());"
   "APP|产品白名单复用原生 allowed_tools |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|allowed_tools: Some(crate::features::assistant::tool_policy::allowed_tool_names())"
+  "APP|宽松 schema 独立于自动工具选择   |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|tool_schema_policy: ToolSchemaPolicy::Relaxed,"
+  "APP|宽松 schema 保留自动工具选择回归 |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|fn forkguard_relaxed_tool_schema_preserves_automatic_tool_choice()"
   "APP|宿主申报输出事实抵达钢丝回归        |pinvou3-app/src-tauri/src/features/assistant/route_wire_cap_tests.rs|fn host_declared_output_fact_reaches_the_wire_for_both_wire_policies"
   "APP|审查线材预算与主对话同链钉        |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|fn main_wire_max_output_tokens_matches_engine_budget_for_k3"
   "APP|审查思考永不关闭档位表钉        |pinvou3-app/src-tauri/src/features/review/mod.rs|fn review_thinking_controls_pick_lowest_tier_never_off"
@@ -355,12 +486,23 @@ fingerprints=(
   "APP|turn gate 持锁副作用 await 上界   |pinvou3-app/src-tauri/src/features/assistant/engine.rs|fn forkguard_reclaimed_persistence_join_detaches_task_that_outlives_budget"
   "APP|turn gate 持锁副作用 await 上界   |pinvou3-app/src-tauri/src/features/assistant/engine_pool.rs|async fn bounded_teardown_shutdown<S, Fut>"
   "APP|turn gate 持锁副作用 await 上界   |pinvou3-app/src-tauri/src/features/assistant/engine_pool.rs|fn forkguard_spawn_failure_teardown_shutdown_bounded_and_retried"
+  "APP|Unknown mode preserves Responses routing|pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|fn explicit_endpoint_mode_wins_on_the_responses_wire"
+  "APP|Effective-wire mode aliases share identity|pinvou3-app/src-tauri/src/platform/prefs/mod.rs|fn upsert_identity_uses_effective_route_for_mode_aliases"
+  "APP|Explicit default ports share model identity|pinvou3-app/src-tauri/src/platform/prefs/mod.rs|fn upsert_folds_explicit_default_ports"
+  "APP|URL userinfo stays case sensitive|pinvou3-app/src-tauri/src/platform/prefs/mod.rs|fn upsert_preserves_case_sensitive_url_userinfo"
   "APP|resolved route 由宿主统一解析     |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|pub fn resolve_runtime_route_for_model("
   "APP|GLM 小写存量配置解析到规范模型    |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|fn forkguard_zai_direct_route_survives_model_casing_mismatch"
   "APP|128K/256K compaction 合约        |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|fn forkguard_compaction_128k_scenarios"
   "APP|事件按 owner session 隔离         |pinvou3-app/src-tauri/src/features/assistant/forwarder.rs|owner_session_id == session_id"
   "APP|定时任务报告 ThreadCreated        |pinvou3-app/src-tauri/src/features/scheduled/executor.rs|TaskExecutionEvent::ThreadCreated"
   "APP|定时任务复用 shared run API      |pinvou3-app/src-tauri/src/features/scheduled/tasks.rs|run_now_shared(&self.automations"
+  "APP|审批回执目录对齐会话根          |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|host.host_approval_receipts_dir = Some(crate::platform::paths::sessions_root());"
+  "APP|审批回执随会话删除回归          |pinvou3-app/src-tauri/src/features/sessions/tests.rs|fn delete_session_removes_engine_approval_receipts()"
+  "APP|宿主保留工具规则回归              |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|fn engine_config_confines_approval_receipts_and_reserves_product_tools()"
+  "APP|引擎归档运行合并                  |pinvou3-app/src-tauri/src/features/scheduled/tasks.rs|fn merge_archived_runs("
+  "APP|删除后吸收并清理引擎归档          |pinvou3-app/src-tauri/src/features/scheduled/tasks.rs|async fn cleanup_engine_automation_archive("
+  "APP|引擎归档清理边界回归              |pinvou3-app/src-tauri/src/features/scheduled/tasks.rs|fn engine_automation_archive_removal_is_scoped_and_safe()"
+  "APP|失败删除重试保留历史回归          |pinvou3-app/src-tauri/src/features/scheduled/tasks.rs|fn failed_delete_retry_preserves_engine_archived_runs()"
   "APP|多智能体面板只读 live worker     |pinvou3-app/src-tauri/src/features/multiagent/transcripts.rs|read_persisted_agent_worker_records(workspace)"
   "APP|Ordinary presenter preserves code denial|pinvou3-app/src-tauri/src/features/assistant/tool_policy.rs|fn artifact_delivery_is_loaded_without_widening_code_mode_tools"
   "APP|Unattended questions are denied|pinvou3-app/src-tauri/src/features/assistant/engine.rs|fn unattended_turn_denies_scheduled_task_write_family"
@@ -460,6 +602,26 @@ fi
 echo
 bold "── 第 2 层：CodeWhale forkguard 回归 ──"
 ( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked forkguard_ -- --test-threads=1 ) || fail=1
+# `cargo test --exact` exits 0 on zero matches, so a renamed or deleted
+# pinned test would pass this layer silently — pin both with the "1 passed"
+# discipline (r2 review minor), same as run_pinned_session_reader_tests.
+# r3 review minor: bare '1 passed' substring-matches '11 passed', so the
+# pin judges the whole result line — exactly one passed and zero failed.
+run_pinned_client_route_tests() {
+  local test output
+  for test in \
+    client::tests::model_aware_same_model_request_keeps_host_declared_route_limits \
+    client::tests::rebinding_the_same_model_keeps_host_declared_route_limits; do
+    output=$( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked \
+      "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
+    if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
+      printf '%s\n' "$output"
+      red "❌ pinned test $test did not run (renamed or deleted?)"
+      return 1
+    fi
+  done
+}
+run_pinned_client_route_tests || fail=1
 ( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked --features benchmark-eval-controls forkguard_benchmark_ -- --test-threads=1 ) || fail=1
 # The #148 todo schema tests are not forkguard_-named, so the filters
 # above never select them; `cargo test <filter>` also exits 0 on zero
@@ -467,12 +629,15 @@ bold "── 第 2 层：CodeWhale forkguard 回归 ──"
 # discipline: a rename or deletion is a loud failure, not a silent no-op.
 run_pinned_todo_schema_tests() {
   local test output
+  # --exact + full test path（round-10 评审）：裸名子串过滤下，后缀改名
+  # （NAME_cases）仍被子串命中并报 "1 passed"——改名逃逸。--exact 需要全
+  # 路径（fb0b7c9d92 实测解析：tools::todo::tests）。
   for test in \
-    todo_item_status_is_optional_with_a_pending_default \
-    work_update_treats_a_missing_status_as_pending; do
+    tools::todo::tests::todo_item_status_is_optional_with_a_pending_default \
+    tools::todo::tests::work_update_treats_a_missing_status_as_pending; do
     output=$( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked \
-      "$test" -- --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
-    if ! grep -q '1 passed' <<<"$output"; then
+      "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
+    if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
       printf '%s\n' "$output"
       red "❌ pinned test $test did not run (renamed or deleted?)"
       return 1
@@ -480,6 +645,43 @@ run_pinned_todo_schema_tests() {
   done
 }
 run_pinned_todo_schema_tests || fail=1
+
+run_pinned_tool_schema_policy_tests() {
+  local test output
+  for test in \
+    core::engine::tests::tool_schema_policy_controls_strict_projection_without_changing_tool_choice \
+    client::tests::relaxed_schema_policy_preserves_registry_catalog_on_moonshot_chat_wire \
+    tools::subagent::tests::small_surface_starts_with_only_pi_head_and_search; do
+    output=$( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked \
+      "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
+    if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
+      printf '%s\n' "$output"
+      red "❌ pinned test $test did not run (renamed or deleted?)"
+      return 1
+    fi
+  done
+}
+run_pinned_tool_schema_policy_tests || fail=1
+
+# #157 session-reader 只读分类不新增测试函数，而是扩展两个既有测试的表驱动
+# 条目；同样不落入 forkguard_ 过滤器，按名钉住防止改名或删除后静默 no-op。
+run_pinned_session_reader_tests() {
+  local test output
+  # --exact + 全路径（round-10 评审，与 todo 对同口径）：子串过滤的后缀
+  # 改名逃逸在此同样成立（fb0b7c9d92 实测解析：tools::registry::tests）。
+  for test in \
+    tools::registry::tests::mcp_read_helpers_remain_auto_and_eagerly_loaded \
+    tools::registry::tests::mcp_actions_require_approval_with_exact_helper_matching; do
+    output=$( cd "$CODEWHALE" && cargo test -p codewhale-tui --lib --locked \
+      "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
+    if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
+      printf '%s\n' "$output"
+      red "❌ pinned test $test did not run (renamed or deleted?)"
+      return 1
+    fi
+  done
+}
+run_pinned_session_reader_tests || fail=1
 
 echo
 bold "── 第 3 层：pinvou3-app forkguard 回归 ──"
@@ -497,13 +699,40 @@ run_pinned_cap_test() {
   output=$( cd "$APP" && cargo test --lib --locked --features benchmark-hooks \
     features::assistant::platform::bridge::tests::engine_config_has_no_tool_call_cap \
     -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
-  if ! grep -q '1 passed' <<<"$output"; then
+  # 与 todo/session-reader 兄弟同口径的整行判定（round-10 评审）：裸
+  # '1 passed' 会放过 "11 passed" 形态；--exact 下今日不可能，但兄弟
+  # 已收紧，此处消除复制粘贴回的形状差。
+  if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
     printf '%s\n' "$output"
     red "❌ pinned test engine_config_has_no_tool_call_cap did not run (renamed or deleted?)"
     return 1
   fi
 }
 run_pinned_cap_test || fail=1
+run_pinned_identity_and_recovery_tests() {
+  local test output
+  # forwarder.rs is mounted as `mod forwarder` inside `engine`
+  # (engine.rs `#[path = "forwarder.rs"]`), so --exact requires the
+  # engine::forwarder::tests:: full path. The bare
+  # features::assistant::forwarder:: path matches 0 tests and the
+  # result-line guard would fail before reaching the remaining pins.
+  for test in \
+    features::assistant::platform::bridge::tests::explicit_endpoint_mode_wins_on_the_responses_wire \
+    platform::prefs::tests::upsert_identity_uses_effective_route_for_mode_aliases \
+    platform::prefs::tests::upsert_folds_explicit_default_ports \
+    platform::prefs::tests::upsert_preserves_case_sensitive_url_userinfo \
+    features::assistant::engine::forwarder::tests::model_recovery_forwarder_abort_settles_only_waiting_children \
+    features::assistant::timing::tests::model_recovery_roundtrips_on_current_timing_turn; do
+    output=$( cd "$APP" && cargo test --lib --locked --features benchmark-hooks \
+      "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
+    if ! grep -Eq 'test result: ok\. 1 passed; 0 failed' <<<"$output"; then
+      printf '%s\n' "$output"
+      red "❌ pinned test $test did not run (renamed or deleted?)"
+      return 1
+    fi
+  done
+}
+run_pinned_identity_and_recovery_tests || fail=1
 ( cd "$APP" && cargo test --lib --locked --features benchmark-hooks headless_bridge_contract_tests:: -- --test-threads=1 ) || fail=1
 
 echo
