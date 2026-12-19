@@ -1849,7 +1849,7 @@ pub async fn run_image_capability_probe(
     // 协议判定与 Anthropic Messages URL 拼接(原始 base_url 若保留
     // /chat/completions 后缀,anthropic_messages_url 会拼出 404 路径)。
     let base_url_stripped = crate::platform::prefs::model::strip_chat_completions_suffix(base_url);
-    let url = format!("{base_url_stripped}/chat/completions");
+    let url = crate::core::model_endpoint::chat_completions_url(&base_url_stripped);
     let parsed_url = match reqwest::Url::parse(&url) {
         Ok(url) => url,
         Err(e) => {

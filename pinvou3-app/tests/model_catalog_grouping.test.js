@@ -433,6 +433,27 @@ test('2026-11-03 catalog refresh lands in their provider groups (preset recognit
   assert.strictEqual(normalizeStoredReasoningEffort({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/v1' }, 'off'), null, 'cleared vendor on the official Kimi Code route normalizes the stored effort away');
   // The exact-K3 ladder itself is untouched.
   assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.cn/v1'))], ['low', 'high', 'max']);
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.ai'))], ['low', 'high', 'max'], 'bare Moonshot authority is an exact direct platform route');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('k3', 'https://api.kimi.ai/coding/v1'))], ['low', 'high', 'max'], 'overseas Kimi Code alias is an exact membership route');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('k3', 'https://api.kimi.com/coding/v1/'))], ['low', 'high', 'max'], 'trailing slash is insignificant on the membership route');
+  assert.strictEqual(reasoningEffortTiersForModel(k31('k3.1-pro', 'https://api.kimi.ai/coding/v1')), null, 'overseas Kimi Code K3.1 carries the no-control contract');
+  assert.strictEqual(reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.ai/coding/v1' }), null, 'cleared vendor on overseas Kimi Code route attaches the no-control contract');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('k3', 'https://api.kimi.ai/coding/v1//'))], ['low', 'high', 'max'], 'repeated trailing slashes are insignificant on the membership route');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.ai/v1//'))], ['low', 'high', 'max'], 'repeated trailing slashes are insignificant on the direct platform route');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.ai/v1/preview'))], ['off', 'high'], 'neighboring path is not an exact direct platform route');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.cn'))], ['low', 'high', 'max'], 'bare China Moonshot authority is an exact direct platform route too');
+  // Bare official Moonshot authorities classify into their regional provider
+  // groups and labels (not just tier gating).
+  const bareGlobal = mkCloud('kimi', 'kimi', 'https://api.moonshot.ai', 'kimi-k3');
+  assert.strictEqual(findCloudProviderForModel(bareGlobal)?.key, 'kimi_global', 'bare api.moonshot.ai classifies into Kimi Global');
+  assert.strictEqual(providerLabelForModel(bareGlobal, t), 'Kimi 国际版 / Kimi Global');
+  const bareChina = mkCloud('kimi', 'kimi', 'https://api.moonshot.cn', 'kimi-k3');
+  assert.strictEqual(findCloudProviderForModel(bareChina)?.key, 'kimi', 'bare api.moonshot.cn classifies into Kimi China');
+  assert.strictEqual(providerLabelForModel(bareChina, t), 'Kimi 中国版 / Kimi China');
+  const bareGlobalSlash = mkCloud('kimi', 'kimi', 'https://API.Moonshot.AI/', 'kimi-k3');
+  assert.strictEqual(findCloudProviderForModel(bareGlobalSlash)?.key, 'kimi_global', 'bare authority matching folds ASCII host case and trailing slash');
+  assert.strictEqual(isPresetModel(bareGlobal), true);
+  assert.strictEqual(isPresetModel(bareChina), true);
   // MiniMax: the GA rename carries the retired Preview spelling as a
   // legacyAlias on both regional groups.
   assert.strictEqual(isPresetModel(mkCloud('minimax', 'minimax', 'https://api.minimaxi.com/v1', 'MiniMax-M3.1-Flash')), true);
@@ -974,13 +995,100 @@ test('OpenAI 档位路由：Responses wire 家族切 openai_responses 表，Chat
   });
 });
 
+test('reasoningEffortTiersForModel：Kimi/Moonshot 路由 fixtures 与底座/ Rust 镜像一致（含负边界与 Unicode 折叠）', () => {
+  const tiers = model => [...reasoningEffortTiersForModel(model) || []];
+  const mk = (model, base) => ({ preset: 'kimi', vendor: 'kimi', model, base_url: base });
+  const k3Direct = base => tiers(mk('kimi-k3', base));
+  const k3Membership = base => tiers(mk('k3', base));
+  const k31Cleared = base => reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: base });
+  const directK3 = ['low', 'high', 'max'];
+  const genericMoonshot = ['off', 'high'];
+  for (const base of [
+    'https://api.moonshot.ai/v1',
+    'https://api.moonshot.cn/v1',
+    'HTTPS://API.MOONSHOT.AI/v1/',
+    'https://api.moonshot.ai/v1//',
+    '  https://api.moonshot.ai/v1  ',
+    '\t https://api.moonshot.cn/v1 \n',
+  ]) {
+    assert.deepStrictEqual(k3Direct(base), directK3, `positive direct platform fixture: ${JSON.stringify(base)}`);
+  }
+  for (const base of [
+    'https://api.moonshot.ai',
+    'https://api.moonshot.ai/',
+    'https://api.moonshot.ai///',
+    'https://api.moonshot.cn',
+    'HTTPS://API.MOONSHOT.AI',
+  ]) {
+    assert.deepStrictEqual(k3Direct(base), directK3, `bare direct platform fixture: ${JSON.stringify(base)}`);
+    assert.strictEqual(k31Cleared(base), null, `K3.1 attaches on bare direct route: ${JSON.stringify(base)}`);
+  }
+  for (const base of [
+    'https://api.kimi.com/coding/v1',
+    'https://api.kimi.com/coding/v1/',
+    'https://api.kimi.com/coding/v1//',
+    'https://api.kimi.ai/coding/v1',
+    'https://api.kimi.ai/coding/v1/',
+    'https://api.kimi.ai/coding/v1//',
+    'HTTPS://API.KIMI.AI/coding/v1/',
+  ]) {
+    assert.deepStrictEqual(k3Membership(base), directK3, `positive membership fixture: ${base}`);
+    assert.strictEqual(k31Cleared(base), null, `K3.1 attaches on official membership route: ${base}`);
+  }
+  for (const base of [
+    'https://api.moonshot.ai/V1',
+    'https://api.moonshot.ai/v2',
+    'https://api.moonshot.ai/other',
+    'http://api.moonshot.ai/v1',
+    'https://api.moonshot.ai:443/v1',
+    'https://api.moonshot.ai:443',
+    'https://api.moonshot.ai/v1?preview=1',
+    'https://api.moonshot.ai/v1#fragment',
+    'https://api.moonshot.ai?preview=1',
+    'https://api.moonshot.ai/v1/chat/completions',
+    'https://api.moonshot.ai.evil.com',
+    'https://api.moonshot.ai.evil.com/v1',
+    'https://api.moonshot.ai.evil.example/v1',
+    'https://api.moonshot.ai@evil.example/v1',
+    'https://user@api.moonshot.ai',
+    'https://api.moonshot.cn.evil.com',
+    'https://api.moonshot.cn:443',
+    'http://api.moonshot.cn',
+    'https://api.moonshot.cn/v2',
+    'https://evil.example/api.moonshot.ai/v1',
+  ]) {
+    assert.deepStrictEqual(k3Direct(base), genericMoonshot, `negative direct fixture must fail closed: ${base}`);
+  }
+  for (const base of [
+    'https://api.kimi.ai/CODING/v1',
+    'https://api.kimi.ai/coding/V1',
+    'https://api.kimi.ai/coding',
+    'http://api.kimi.ai/coding/v1',
+    'https://api.kimi.ai:443/coding/v1',
+    'https://api.kimi.ai/coding/v1?preview=1',
+    'https://api.kimi.ai/coding/v1#fragment',
+    'https://user@api.kimi.ai/coding/v1',
+    'https://api.kimi.ai.evil.example/coding/v1',
+    'https://api.kimi.ai@evil.example/coding/v1',
+    'https://api.kimi.com.example/coding/v1',
+    'https://evil.example/api.kimi.ai/coding/v1',
+  ]) {
+    assert.deepStrictEqual(k3Membership(base), genericMoonshot, `negative membership fixture must fail closed: ${base}`);
+    assert.deepStrictEqual([...(k31Cleared(base) || [])], genericMoonshot, `K3.1 must not attach on lookalike: ${base}`);
+  }
+  // Unicode folding parity with Rust: ASCII-only case folding (Kelvin sign
+  // U+212A must not fold to 'k'), and Rust `trim()` does not strip BOM U+FEFF.
+  assert.deepStrictEqual(k3Membership('https://api.\u212Aimi.ai/coding/v1'), genericMoonshot, 'Kelvin sign must not fold to ASCII k');
+  assert.deepStrictEqual(k3Direct('\uFEFFhttps://api.moonshot.ai/v1'), genericMoonshot, 'BOM is not Rust whitespace and must not be trimmed');
+  assert.deepStrictEqual(k3Membership('\uFEFFhttps://api.kimi.ai/coding/v1'), genericMoonshot, 'BOM-prefixed membership route must not match');
+});
+
 test('reasoningEffortTiersForModel：精确路由语义对齐底座 is_exact_https_route', () => {
   const tiers = model => [...reasoningEffortTiersForModel(model) || []];
   const mkZai = baseUrl => ({ preset: 'glm', vendor: 'glm', model: 'glm-5.2', base_url: baseUrl });
-  // 一个尾斜杠无意义（底座 strip_suffix('/')），仍为精确端点
+  // All trailing slashes are insignificant (base trims them before dialing).
   assert.deepStrictEqual(tiers(mkZai('https://api.z.ai/api/paas/v4/')), ['off', 'high', 'max']);
-  // 两个尾斜杠：底座只删一个，path 变成 api/paas/v4/，与官方 path 不等 → fail-closed
-  assert.strictEqual(reasoningEffortTiersForModel(mkZai('https://api.z.ai/api/paas/v4//')), null);
+  assert.deepStrictEqual(tiers(mkZai('https://api.z.ai/api/paas/v4//')), ['off', 'high', 'max']);
   // path 大小写敏感：API/paas/v4 是相邻路由，不是官方端点
   assert.strictEqual(reasoningEffortTiersForModel(mkZai('https://api.z.ai/API/paas/v4')), null);
   // host/scheme 大小写不敏感

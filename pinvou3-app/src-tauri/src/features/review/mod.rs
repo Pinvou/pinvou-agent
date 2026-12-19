@@ -940,7 +940,7 @@ async fn model_review_with_client(
     user_content: &str,
 ) -> Result<ModelReview> {
     let base_url = bridge.base_url();
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let url = crate::core::model_endpoint::chat_completions_url(&base_url);
     // Local vLLM: correct the model name against the server's served list
     // (resolve_served_model) — after a server-side --served-model-name change
     // the configured name would 404 model_not_found (review issues its own
@@ -1130,30 +1130,29 @@ fn review_model_preset(bridge: &Pinvou3Bridge) -> ModelPreset {
         .unwrap_or_else(|| bridge.prefs.advanced.model_preset.unwrap_or_default())
 }
 
-/// Behavior-equivalent mirror of the foundation's exact-route predicate
-/// `is_exact_https_route`（CodeWhale crates/config/src/provider.rs）: scheme
-/// and host compare ASCII case-insensitively, the path is case-sensitive, and
-/// exactly one trailing slash is insignificant（端口属于 authority，故
-/// `ollama.com:443` 是另一 authority）。
+/// Foundation exact-route predicate wrapper: scheme and host compare ASCII
+/// case-insensitively, the path is case-sensitive, and ALL trailing slashes
+/// are insignificant (the transport trims them before dialing; a port is part
+/// of the authority, so `ollama.com:443` is a different authority).
 fn is_exact_https_host_path(base_url: &str, host: &str, path: &str) -> bool {
-    let trimmed = base_url.trim();
-    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
-    trimmed
-        .split_once("://")
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
-        .and_then(|(_, rest)| rest.split_once('/'))
-        .is_some_and(|(url_host, url_path)| url_host.eq_ignore_ascii_case(host) && url_path == path)
+    codewhale_config::provider::is_exact_https_route(base_url, host, path)
 }
 
-/// Moonshot 的两个 K3 路由（底座 config.rs 守卫逐字镜像）：Kimi Code 会员端点
-/// 是精确 `api.kimi.com/coding/v1`；直连按量平台是精确 `api.moonshot.ai|cn /v1`。
+/// Moonshot 的两个 K3 路由，直接复用底座公开守卫（不重抄解析器）：
+/// Kimi Code 会员端点是精确 `api.kimi.com|ai/coding/v1`；直连按量平台是精确
+/// `api.moonshot.ai|cn /v1` 或裸官方 authority（客户端会补 `/v1`）。
 fn is_exact_kimi_code_route(base_url: &str) -> bool {
-    is_exact_https_host_path(base_url, "api.kimi.com", "coding/v1")
+    codewhale_config::provider::is_exact_kimi_code_route(
+        codewhale_config::ProviderKind::Moonshot,
+        base_url,
+    )
 }
 
 fn is_exact_moonshot_platform_route(base_url: &str) -> bool {
-    is_exact_https_host_path(base_url, "api.moonshot.ai", "v1")
-        || is_exact_https_host_path(base_url, "api.moonshot.cn", "v1")
+    codewhale_config::provider::is_exact_moonshot_platform_route(
+        codewhale_config::ProviderKind::Moonshot,
+        base_url,
+    )
 }
 
 /// 底座 `modelstudio_model_is_thinking_only`（client/chat.rs）名单逐字镜像：
@@ -1655,26 +1654,37 @@ fn openai_reasoning_family_model(model_lower: &str) -> bool {
 
 /// 引擎 Chat Completions 线的 token 上限字段换名（`apply_provider_token_limit`，
 /// CodeWhale client/chat.rs）逐字镜像：四类路由发 `max_completion_tokens` 而非
-/// `max_tokens`——XiaomiMimo、OpenAI 推理家族、精确 MiniMax-M3 第一方路由、直连
-/// Moonshot K3。Kimi Code 会员端点（api.kimi.com/coding/v1）**不在**换名集合：
-/// 2026-09-30 实测线材就是 `max_tokens`。审查镜像同一换名，一次性请求才与主对话
-/// 逐字节同线（旧线在所有路由都发 `max_tokens`，对这些路由是静默错配）。
+/// `max_tokens`——XiaomiMimo、OpenAI 推理家族、精确 MiniMax-M3 第一方路由、
+/// 直连 Moonshot 受支持型号名单（`is_exact_direct_moonshot_supported_route`：
+/// kimi-k3 / kimi-k2.6 / kimi-k2.7-code / kimi-k2.7-code-highspeed /
+/// kimi-k3.1-pro / kimi-k3.1-pro-highspeed）。Kimi Code 会员端点
+/// （api.kimi.com|ai/coding/v1）**不在**换名集合：2026-09-30 实测线材就是
+/// `max_tokens`。审查镜像同一换名，一次性请求才与主对话逐字节同线（旧线在所有
+/// 路由都发 `max_tokens`，对这些路由是静默错配）。
 /// 身份按引擎同源 ApiProvider 分类（见 model_review 注）：`kimi`/`moonshotai`/
 /// `MoonShot` 等拼写都归一 Moonshot kind，不再有原文比较劈开字段决策的洞
 /// （2026-11-07 r3 审 M7）；MiniMax 类先做底座同款型号规范化
 /// （`canonical_minimax_model_id` M3 收敛分支，M8）。
 fn review_max_tokens_field(api: ApiProvider, base_url: &str, model: &str) -> &'static str {
+    const DIRECT_MOONSHOT_SUPPORTED_MODELS: [&str; 6] = [
+        "kimi-k3",
+        "kimi-k2.6",
+        "kimi-k2.7-code",
+        "kimi-k2.7-code-highspeed",
+        "kimi-k3.1-pro",
+        "kimi-k3.1-pro-highspeed",
+    ];
     let model_lower = model.trim().to_ascii_lowercase();
-    let direct_moonshot_k3 = api == ApiProvider::Moonshot
+    let direct_moonshot_supported = api == ApiProvider::Moonshot
         && is_exact_moonshot_platform_route(base_url)
-        && model_lower == "kimi-k3";
+        && DIRECT_MOONSHOT_SUPPORTED_MODELS.contains(&model_lower.as_str());
     let exact_minimax_m3 = api == ApiProvider::Minimax
         && (is_exact_https_host_path(base_url, "api.minimax.io", "v1")
             || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1"))
         && canonical_minimax_model_is_m3(model);
     if api == ApiProvider::XiaomiMimo
         || (api == ApiProvider::Openai && openai_reasoning_family_model(&model_lower))
-        || direct_moonshot_k3
+        || direct_moonshot_supported
         || exact_minimax_m3
     {
         "max_completion_tokens"
@@ -1732,9 +1742,9 @@ fn review_chat_wire_api(wire_api: ApiProvider, route_provider: &str, model: &str
 ///   thinking 关 + json_object；k3 的组合不迁移）；若网关拒绝，以 HTTP 错误浮出。
 /// - K3 双路由特例（先于通用 Kimi 臂；底座用路由层在通用臂之后改写同一线材，
 ///   这里直接归类、字段只写一次，线材等价）：
-///   Kimi Code 会员端点（精确 api.kimi.com/coding/v1 × k3|k3-256k）发嵌套
+///   Kimi Code 会员端点（精确 api.kimi.com|ai/coding/v1 × k3|k3-256k）发嵌套
 ///   `thinking:{enabled,effort:low}`（`apply_kimi_code_k3_reasoning_effort`）；
-///   直连按量平台（精确 api.moonshot.ai|cn /v1 × kimi-k3）always-thinking、只接受
+///   直连按量平台（精确 api.moonshot.ai|cn /v1 或裸 authority × kimi-k3）always-thinking、只接受
 ///   顶层 `reasoning_effort`，发 `reasoning_effort=low` 且不发 `thinking`
 ///   （`apply_direct_moonshot_k3_reasoning_effort`："a generic Moonshot `thinking`
 ///   payload is not truthful for this route"；服务端缺省档是 max，漏发档位 = 档位
@@ -1742,8 +1752,8 @@ fn review_chat_wire_api(wire_api: ApiProvider, route_provider: &str, model: &str
 ///   `[1m]` 声明后缀）在通用臂**前**发零字段：引擎 send-path 刻意把 K3.1 effort
 ///   解析为 None，omission 即文档有效形态（prefs/mod.rs K3.1 契约；
 ///   `review_model_is_moonshot_k31` 镜像同一附加条件与型号名单）。
-/// - Kimi 全家族（Moonshot kind / Kimi preset / moonshot.cn|.ai、api.kimi.com
-///   URL 嗅探——路由方言跟端点走，身份无关的已记载拓宽）：`thinking.enabled`——
+/// - Kimi 全家族（Moonshot kind / Kimi preset / moonshot.cn|.ai、api.kimi.com|ai
+///   host 嗅探——路由方言跟端点走，身份无关的已记载拓宽）：`thinking.enabled`——
 ///   官方接入要求思考常开（底座 #3024、image_capability 名单同口径）。底座通用
 ///   Moonshot 臂对 dashscope URL 照发 enabled（thinking-only 名单抑制按身份门控
 ///   在 Modelstudio 臂），审查同形，不再自行按 URL 抑制。
@@ -1815,7 +1825,7 @@ fn review_chat_wire_api(wire_api: ApiProvider, route_provider: &str, model: &str
 ///   Stepfun/Sakana/LongCat/OpencodeGo/Zen、Mistral（low 档底座实发为空）、
 ///   Telecomjs/Edenai/Concentrate、Antigravity 墓碑等）：底座 low 档零字段 →
 ///   审查零字段。（旧注把 DeepseekAnthropic 列在零字段臂——不准：Deepseek 臂
-///   的 base 含 api.deepseek.com 判定会先吃掉官方 /anthropic 基址，审查发
+///   的 host 含 api.deepseek.com 判定会先吃掉官方 /anthropic 基址，审查发
 ///   effort+enabled；但该路由审查本就拼 {base}/chat/completions 会 404、字段
 ///   无从生效，且仅 `DEEPSEEK_PROVIDER` env pin 可达——非可观测线材分歧，
 ///   r9 审 NIT 订正。）
@@ -1831,7 +1841,6 @@ fn apply_review_thinking_controls(
     base_url: &str,
     model: &str,
 ) {
-    let base = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
     // 本地路由：与引擎本地处理完全一致——本地 ollama 只有 boolean think；托管
     // ollama.com/v1 与 `DEEPSEEK_PROVIDER=ollama-cloud` 在引擎侧都是 OllamaCloud
     // （reasoning_effort 线）；vLLM/Tachyon 走 always-thinking 知识表（NoControl
@@ -1872,7 +1881,7 @@ fn apply_review_thinking_controls(
     }
     if matches!(api, ApiProvider::Deepseek | ApiProvider::DeepseekCN)
         || preset == ModelPreset::Deepseek
-        || base.contains("api.deepseek.com")
+        || crate::core::reasoning_dialect::base_url_host_matches(base_url, &["api.deepseek.com"])
     {
         body["reasoning_effort"] = json!("low");
         body["thinking"] = json!({ "type": "enabled" });
@@ -1883,9 +1892,10 @@ fn apply_review_thinking_controls(
     // 端点走，与 preset/provider 身份无关）。
     let kimi_family = api == ApiProvider::Moonshot
         || preset == ModelPreset::Kimi
-        || base.contains("moonshot.cn")
-        || base.contains("moonshot.ai")
-        || base.contains("api.kimi.com");
+        || crate::core::reasoning_dialect::base_url_host_matches(
+            base_url,
+            &["moonshot.cn", "moonshot.ai", "api.kimi.com", "api.kimi.ai"],
+        );
     if kimi_family {
         // K3.1 家族：引擎刻意零字段（omission=文档有效形态，见 helper 注），
         // 先于一切 thinking 写入。
@@ -1941,15 +1951,21 @@ fn apply_review_thinking_controls(
     // 拓宽**，与 Kimi 家族同性质：路由方言跟端点走，与身份/preset 无关——
     // OpenaiCompatible preset 直指官方端点（无 vendor 戳）时身份落 Openai，
     // 底座零字段，但官方端点真实方言就是思考字段（底座注释"URL 嗅探变体"测试
-    // 同口径钉住，2026-11-09 审 m3 补记载）。嗅探含子串匹配的固有近似
-    // （lookalike 主机/路径片段可提前命中本臂）；本宿主自有模块
-    // `core::reasoning_dialect::reasoning_dialect_from_base_url` 同语义（非底座
-    // heritage——r5 审 NIT 澄清出处）。
+    // 同口径钉住，2026-11-09 审 m3 补记载）。嗅探与 `core::reasoning_dialect`
+    // 共用结构化 host 解析（按 host 精确/子域匹配，忽略 port/userinfo/path/query，
+    // 不做子串匹配，lookalike 主机/路径片段不会命中；r5 审 NIT 澄清出处非底座
+    // heritage）。
     if preset == ModelPreset::Doubao
         || api == ApiProvider::Volcengine
-        || base.contains("volces.com")
-        || base.contains("volcengine")
-        || base.contains("byteplus.com")
+        || crate::core::reasoning_dialect::base_url_host_matches(
+            base_url,
+            &[
+                "volces.com",
+                "volcengine.com",
+                "volcengine.cn",
+                "byteplus.com",
+            ],
+        )
     {
         body["reasoning_effort"] = json!("high");
         body["thinking"] = json!({ "type": "enabled" });
@@ -1957,8 +1973,7 @@ fn apply_review_thinking_controls(
     }
     if api == ApiProvider::Zai
         || preset == ModelPreset::Glm
-        || base.contains("bigmodel.cn")
-        || base.contains("z.ai")
+        || crate::core::reasoning_dialect::base_url_host_matches(base_url, &["bigmodel.cn", "z.ai"])
     {
         // 底座路由层 fail-close：非精确第一方端点剥离两字段（"A compatible
         // gateway owns its own request dialect"）；精确端点上未知 GLM id 也剥离
@@ -1974,15 +1989,17 @@ fn apply_review_thinking_controls(
     }
     if api == ApiProvider::XiaomiMimo
         || preset == ModelPreset::Mimo
-        || base.contains("xiaomimimo.com")
+        || crate::core::reasoning_dialect::base_url_host_matches(base_url, &["xiaomimimo.com"])
     {
         body["thinking"] = json!({ "type": "enabled" });
         return;
     }
     if api == ApiProvider::Minimax
         || preset == ModelPreset::Minimax
-        || base.contains("minimax.chat")
-        || base.contains("minimaxi.com")
+        || crate::core::reasoning_dialect::base_url_host_matches(
+            base_url,
+            &["minimax.chat", "minimaxi.com"],
+        )
     {
         // split 全线保留 = 审查线特例（非流式 + json 解析，见块注）；精确第一方
         // M3 路由另发底座 low 档的 adaptive（规范化型号判定，M8）。
@@ -2443,7 +2460,7 @@ mod tests {
     /// 引擎本地处理（always_thinking 归一）一致。
     #[test]
     fn review_thinking_controls_pick_lowest_tier_never_off() {
-        // Kimi Code 会员 K3（精确 api.kimi.com/coding/v1 × k3|k3-256k）：嵌套
+        // Kimi Code 会员 K3（精确 api.kimi.com|ai/coding/v1 × k3|k3-256k）：嵌套
         // effort 线（底座 apply_kimi_code_k3_reasoning_effort），无顶层档位；
         // 尾斜杠按底座语义忽略。
         // r5 审 NIT：两个拼写全钉（k3-256k 未钉时，删掉臂成员的突变全绿，
@@ -2468,7 +2485,7 @@ mod tests {
             );
         }
 
-        // 直连按量平台 K3（精确 api.moonshot.cn|ai /v1 × kimi-k3）：always-thinking
+        // 直连按量平台 K3（精确 api.moonshot.cn|ai /v1 或裸 authority × kimi-k3）：always-thinking
         // 路由只收顶层 reasoning_effort → low，且**不发 thinking**（底座
         // apply_direct_moonshot_k3_reasoning_effort；Kimi preset 默认路由走这里）。
         let mut k3direct = json!({});
@@ -2560,6 +2577,61 @@ mod tests {
             json!({ "type": "enabled", "effort": "low" }),
             "{k3_url_only}"
         );
+        // api.kimi.ai 海外会员端点 URL-only：与 api.kimi.com 同嵌套 effort 线；
+        // 非 vacuous（base 无此 host 嗅探/路由时落零字段，删 predicate 即红）。
+        let mut k3_url_only_kimi_ai = json!({});
+        apply_review_thinking_controls(
+            &mut k3_url_only_kimi_ai,
+            review_api("openai"),
+            ModelPreset::OpenaiCompatible,
+            "https://api.kimi.ai/coding/v1",
+            "k3",
+        );
+        assert_eq!(
+            k3_url_only_kimi_ai["thinking"],
+            json!({ "type": "enabled", "effort": "low" }),
+            "{k3_url_only_kimi_ai}"
+        );
+        // 裸 Moonshot authority URL-only：直连 K3 的顶层 effort 线（不是通用
+        // enabled），钉住裸路由连接判定与 /v1 等价。
+        let mut k3_direct_bare_url_only = json!({});
+        apply_review_thinking_controls(
+            &mut k3_direct_bare_url_only,
+            review_api("openai"),
+            ModelPreset::OpenaiCompatible,
+            "https://api.moonshot.ai",
+            "kimi-k3",
+        );
+        assert_eq!(
+            k3_direct_bare_url_only["reasoning_effort"],
+            json!("low"),
+            "{k3_direct_bare_url_only}"
+        );
+        assert!(
+            k3_direct_bare_url_only.get("thinking").is_none(),
+            "bare direct K3 must not emit thinking: {k3_direct_bare_url_only}"
+        );
+        // Structural host sniffing: lookalike/userinfo/path-fragment URLs must
+        // not be shaped as an official Kimi endpoint.
+        for lookalike in [
+            "https://api.kimi.ai.evil.example/coding/v1",
+            "https://api.kimi.ai@evil.example/coding/v1",
+            "https://evil.example/api.kimi.ai/coding/v1",
+            "https://api.moonshot.ai.evil.example/v1",
+        ] {
+            let mut body = json!({});
+            apply_review_thinking_controls(
+                &mut body,
+                review_api("openai"),
+                ModelPreset::OpenaiCompatible,
+                lookalike,
+                "k3",
+            );
+            assert!(
+                body.as_object().expect("body object").is_empty(),
+                "{lookalike} must not be shaped as official Kimi: {body}"
+            );
+        }
         // moonshot.cn URL-only（provider/preset 都不带家族信息时）归 Kimi 臂。
         let mut moonshot_cn_url = json!({});
         apply_review_thinking_controls(
@@ -3217,6 +3289,7 @@ mod tests {
                 "kimi-k3.1-pro-highspeed",
             ),
             ("moonshot", "https://api.kimi.com/coding/v1", "k3.1-pro"),
+            ("openai", "https://api.moonshot.ai", "kimi-k3.1-pro"),
         ] {
             let mut k31 = json!({});
             apply_review_thinking_controls(
@@ -3229,6 +3302,36 @@ mod tests {
             assert!(
                 k31.as_object().expect("body object").is_empty(),
                 "K3.1 ({model}) 必须零字段: {k31}"
+            );
+        }
+        // api.kimi.ai 海外会员路由的 K3.1 附加必须可观测：openai 身份下空 body
+        // 无法区分「附件成功零字段」与「未识别路由落零字段」（旧两行是 vacuous
+        // 用例，删掉路由仍绿）；直接钉 helper 的附加结果与 lookalike 否例。
+        assert!(
+            review_model_is_moonshot_k31(
+                review_api("openai"),
+                "https://api.kimi.ai/coding/v1",
+                "k3.1-pro"
+            ),
+            "overseas Kimi Code alias must attach the K3.1 no-control contract"
+        );
+        assert!(
+            review_model_is_moonshot_k31(
+                review_api("openai"),
+                "https://api.moonshot.ai",
+                "kimi-k3.1-pro"
+            ),
+            "bare Moonshot authority must attach the K3.1 no-control contract"
+        );
+        for lookalike in [
+            "https://api.kimi.ai.evil.example/coding/v1",
+            "https://api.kimi.ai@evil.example/coding/v1",
+            "https://evil.example/api.kimi.ai/coding/v1",
+            "https://api.moonshot.ai.evil.example/v1",
+        ] {
+            assert!(
+                !review_model_is_moonshot_k31(review_api("openai"), lookalike, "k3.1-pro"),
+                "{lookalike} must not attach the K3.1 contract"
             );
         }
         // 非附加组合（Openai 身份 + 非官方 URL）：同样不进 K3.1/kimi 臂，零字段。
@@ -3881,9 +3984,12 @@ mod tests {
     }
 
     /// 引擎 token 上限字段换名判定逐字钉（`apply_provider_token_limit` 四类：
-    /// XiaomiMimo / OpenAI 推理家族 / 精确 MiniMax-M3 路由 / 直连 Moonshot K3）；
-    /// Kimi Code 会员端点（api.kimi.com/coding/v1）明确**不**换——那是
-    /// 2026-09-30 实测过的 `max_tokens` 线。
+    /// XiaomiMimo / OpenAI 推理家族 / 精确 MiniMax-M3 路由 / 直连 Moonshot 受支持
+    /// 型号名单 `is_exact_direct_moonshot_supported_route`——kimi-k3、kimi-k2.6、
+    /// kimi-k2.7-code、kimi-k2.7-code-highspeed、kimi-k3.1-pro、
+    /// kimi-k3.1-pro-highspeed）；Kimi Code 会员端点
+    /// （api.kimi.com|ai/coding/v1）明确**不**换——那是 2026-09-30 实测过的
+    /// `max_tokens` 线。
     #[test]
     fn review_max_tokens_field_mirrors_engine_swap() {
         assert_eq!(
@@ -3897,11 +4003,68 @@ mod tests {
         assert_eq!(
             review_max_tokens_field(
                 review_api("moonshot"),
-                "https://api.moonshot.cn/v1",
-                "kimi-k2.6"
+                "https://api.moonshot.ai/",
+                "kimi-k3"
             ),
-            "max_tokens"
+            "max_completion_tokens",
+            "bare official Moonshot authority behaves as the /v1 direct platform route"
         );
+        // Full direct Moonshot roster (engine is_exact_direct_moonshot_supported_route):
+        // all six ids swap on both /v1 and bare official authorities, for both hosts.
+        for model in [
+            "kimi-k3",
+            "kimi-k2.6",
+            "kimi-k2.7-code",
+            "kimi-k2.7-code-highspeed",
+            "kimi-k3.1-pro",
+            "kimi-k3.1-pro-highspeed",
+            "KIMI-K2.6",
+        ] {
+            for base in [
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.cn/v1",
+                "https://api.moonshot.ai",
+                "https://api.moonshot.cn/",
+                "https://api.moonshot.ai//",
+            ] {
+                assert_eq!(
+                    review_max_tokens_field(review_api("moonshot"), base, model),
+                    "max_completion_tokens",
+                    "{model} @ {base} is in the direct Moonshot supported roster"
+                );
+            }
+        }
+        for model in [
+            "kimi-k2.5",
+            "kimi-k2.7",
+            "kimi-k3.1-pro[1m]",
+            "kimi-for-coding",
+            "kimi-for-coding-highspeed",
+        ] {
+            assert_eq!(
+                review_max_tokens_field(
+                    review_api("moonshot"),
+                    "https://api.moonshot.ai/v1",
+                    model
+                ),
+                "max_tokens",
+                "{model} is outside the direct Moonshot supported roster"
+            );
+        }
+        // Membership route keeps max_tokens for every model, including ids that
+        // swap on the direct platform.
+        for model in ["k3", "k3-256k", "kimi-k2.6", "kimi-k3.1-pro"] {
+            for base in [
+                "https://api.kimi.com/coding/v1",
+                "https://api.kimi.ai/coding/v1",
+            ] {
+                assert_eq!(
+                    review_max_tokens_field(review_api("moonshot"), base, model),
+                    "max_tokens",
+                    "Kimi Code membership route must keep max_tokens ({model} @ {base})"
+                );
+            }
+        }
         assert_eq!(
             review_max_tokens_field(
                 review_api("moonshot"),
@@ -4071,6 +4234,12 @@ mod tests {
             "model_review must decide the token-limit field via \
              review_max_tokens_field (the engine's max_completion_tokens \
              swap); a literal here silently mismatches the swapped routes"
+        );
+        assert!(
+            region.contains("chat_completions_url("),
+            "model_review must build its chat/completions URL via \
+             chat_completions_url so bare official Moonshot authorities dial \
+             the /v1 endpoint instead of 404ing"
         );
         assert!(
             region.contains("post_anthropic_messages("),

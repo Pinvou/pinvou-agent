@@ -523,8 +523,8 @@ pub(crate) fn legacy_official_deepseek_base_url(base_url: &str) -> bool {
 }
 
 /// K3.1 family spellings on the official Kimi routes (moonshot platform
-/// `https://api.moonshot.ai|cn/v1` and Kimi Code
-/// `https://api.kimi.com/coding/v1`), case-insensitive on the model string
+/// `https://api.moonshot.ai|cn/v1` (or their bare authorities) and Kimi Code
+/// `https://api.kimi.com|ai/coding/v1`), case-insensitive on the model string
 /// and bracket-tolerant on the documented `[1m]` 1M declaration suffix
 /// (2026-11-04 review round 4). The contract attaches when the record
 /// carries a kimi/moonshot vendor
@@ -569,21 +569,26 @@ pub(crate) fn is_moonshot_k31_route(vendor: &Option<String>, base_url: &str, mod
     )
 }
 
-/// The vendor's own K3-family endpoints (mirrors the frontend
-/// `isExactMoonshotPlatformBaseUrl` / `isExactKimiCodeBaseUrl` and the
-/// foundation's exact-route gates). The normalization here is deliberately
-/// looser than the frontend mirror (all trailing slashes stripped and the
-/// whole URL lowercased, vs the frontend's single-slash strip and
-/// scheme/authority-only case folding), so the Rust attach set is a
-/// superset of the FE one: the FE can only hide the tier control for a
-/// record this side also treats, never the reverse — and the wire arm keys
-/// off this same predicate, so no illegal shape can slip through either
-/// way.
+/// The vendor's own K3-family endpoints. Delegates directly to the
+/// foundation's public exact-route predicates (no hand-written parser):
+/// - `is_exact_moonshot_platform_route`: `/v1` or bare authority on
+///   `api.moonshot.ai` / `api.moonshot.cn`
+/// - `is_exact_kimi_code_route`: `api.kimi.com` / `api.kimi.ai` with path
+///   `coding/v1`
+///
+/// Both predicates fold scheme/authority ASCII case-insensitively, keep the
+/// path case-sensitive, and ignore all trailing slashes (the transport trims
+/// them before dialing). The frontend mirror (`isExactMoonshotPlatformBaseUrl`
+/// / `isExactKimiCodeBaseUrl`) pins the same fixture set, so the Rust and FE
+/// attachment sets agree on every listed spelling and negative boundary.
 fn is_official_kimi_route_base_url(base_url: &str) -> bool {
-    let normalized = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
-    normalized == "https://api.moonshot.ai/v1"
-        || normalized == "https://api.moonshot.cn/v1"
-        || normalized == "https://api.kimi.com/coding/v1"
+    codewhale_config::provider::is_exact_moonshot_platform_route(
+        codewhale_config::ProviderKind::Moonshot,
+        base_url,
+    ) || codewhale_config::provider::is_exact_kimi_code_route(
+        codewhale_config::ProviderKind::Moonshot,
+        base_url,
+    )
 }
 
 pub(crate) fn legacy_local_route_base_url(base_url: &str) -> bool {
@@ -4382,6 +4387,65 @@ mod tests {
         k3.reasoning_effort = Some("off".into());
         k3.normalize_route_limits();
         assert_eq!(k3.reasoning_effort, Some("off".into()));
+    }
+
+    #[test]
+    fn official_kimi_route_predicate_mirrors_foundation_exact_routes() {
+        for base in [
+            "https://api.moonshot.ai/v1",
+            "https://api.moonshot.cn/v1",
+            "https://api.moonshot.ai",
+            "https://api.moonshot.ai/",
+            "https://api.moonshot.ai///",
+            "https://api.moonshot.cn/",
+            "HTTPS://API.MOONSHOT.AI",
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.com/coding/v1/",
+            "https://api.kimi.ai/coding/v1",
+            "https://api.kimi.ai/coding/v1//",
+            "https://api.moonshot.ai/v1//",
+            "HTTPS://API.KIMI.AI/coding/v1/",
+        ] {
+            assert!(
+                is_official_kimi_route_base_url(base),
+                "expected official route: {base}"
+            );
+        }
+        for base in [
+            // Path case is significant.
+            "https://api.kimi.ai/CODING/v1",
+            "https://api.kimi.ai/coding/V1",
+            "https://api.moonshot.ai/V1",
+            "https://api.kimi.ai/coding",
+            // Scheme, port, query, fragment, userinfo, and lookalike hosts
+            // stay fail-closed (same negative boundaries as the foundation
+            // and frontend fixture sets).
+            "http://api.kimi.ai/coding/v1",
+            "https://api.kimi.ai:443/coding/v1",
+            "https://api.kimi.ai/coding/v1?preview=1",
+            "https://api.kimi.ai/coding/v1#fragment",
+            "https://user@api.kimi.ai/coding/v1",
+            "https://api.moonshot.ai/other",
+            "https://api.moonshot.ai/v2",
+            "https://api.moonshot.ai/v1?preview=1",
+            "https://api.moonshot.ai/v1#fragment",
+            "https://api.moonshot.ai:443/v1",
+            "https://api.moonshot.ai:443",
+            "https://api.moonshot.ai?preview=1",
+            "https://user@api.moonshot.ai",
+            "http://api.moonshot.ai",
+            "https://api.moonshot.ai/v1/chat/completions",
+            "https://api.kimi.ai.evil.example/coding/v1",
+            "https://api.kimi.ai@evil.example/coding/v1",
+            "https://api.kimi.com.example/coding/v1",
+            "https://api.moonshot.ai.example/v1",
+            "https://api.moonshot.cn.evil.com/v1",
+        ] {
+            assert!(
+                !is_official_kimi_route_base_url(base),
+                "custom/non-exact route must not attach K3.1: {base}"
+            );
+        }
     }
 
     /// LocalVllm no longer forces a 24K output (stays None when not
