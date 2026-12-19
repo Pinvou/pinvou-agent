@@ -521,25 +521,56 @@ fn append_recovery_event(store: &SessionStore, session_id: &str, entry: serde_js
     }
 }
 
+/// Resolve the timeline group of a recovery row: children own the stable
+/// `agent:<id>` group, a foreground row belongs to the session's front-most
+/// active turn. Resolution is time-sensitive: call it at the moment the
+/// receipt is observed (event time), not when the row is written.
+/// 解析 recovery 行的 timeline 分组:子代理固定 `agent:<id>`,前台行归属该会话
+/// 最前台的在途 turn。分组随时刻变化,必须在观察到回执的时刻(事件时刻)解析。
+pub(crate) fn resolve_model_recovery_turn_id(
+    session_id: &str,
+    agent_id: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = agent_id {
+        return Some(format!("agent:{id}"));
+    }
+    active_turns().lock().ok().and_then(|map| {
+        map.get(session_id)
+            .and_then(|q| q.back())
+            .map(|t| t.turn_id.clone())
+    })
+}
+
 /// Persist content-free recovery receipts beside the existing resumable transcript.
 pub fn record_model_recovery(
     store: &SessionStore,
     session_id: &str,
     receipt: &deepseek_tui::core::events::RecoveryReceipt,
 ) {
+    // Direct synchronous callers resolve at their own event time, so they pass
+    // no pre-resolved group.
+    record_model_recovery_with_turn(store, session_id, receipt, None)
+}
+
+/// Same as [`record_model_recovery`], but carries a group resolved at event
+/// time by the enqueueing event-loop thread. The ordered persistence writer
+/// runs later (it serializes the global mutation lock behind transcript
+/// persists and rewinds), so it must not re-resolve: a delayed writer could
+/// otherwise stamp a foreground row with the next turn's id and misattribute
+/// the restored rate-limit banner.
+/// 与 [`record_model_recovery`] 相同,但携带事件循环线程在事件时刻解析好的
+/// 分组。有序写线程执行更晚,不得按写入时刻重新解析,否则跨 turn 延迟会把
+/// 前台行归到新 turn,恢复横幅在重建时间线时挂错轮次。
+pub fn record_model_recovery_with_turn(
+    store: &SessionStore,
+    session_id: &str,
+    receipt: &deepseek_tui::core::events::RecoveryReceipt,
+    turn_id: Option<String>,
+) {
     // Background/off-turn children own a stable observation group, independent
     // of whichever foreground user turn happens to be active when they report.
-    let turn_id = receipt
-        .agent_id
-        .as_ref()
-        .map(|id| format!("agent:{id}"))
-        .or_else(|| {
-            active_turns().lock().ok().and_then(|map| {
-                map.get(session_id)
-                    .and_then(|q| q.back())
-                    .map(|t| t.turn_id.clone())
-            })
-        });
+    let turn_id =
+        turn_id.or_else(|| resolve_model_recovery_turn_id(session_id, receipt.agent_id.as_deref()));
     let Some(turn_id) = turn_id else {
         return;
     };

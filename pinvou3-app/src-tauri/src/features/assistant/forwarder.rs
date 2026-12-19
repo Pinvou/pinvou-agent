@@ -296,7 +296,15 @@ impl ChildRecoveryReceipts {
 }
 
 enum RecoveryPersistenceJob {
-    Receipt(RecoveryReceipt),
+    Receipt {
+        receipt: RecoveryReceipt,
+        /// Timeline group resolved on the event-loop thread at enqueue time.
+        /// The writer thread runs later and must not re-resolve: a delayed
+        /// write would stamp a foreground row with the next turn's id.
+        /// 事件循环线程在入队时刻解析的 timeline 分组;写线程执行更晚,
+        /// 不得重新解析,否则跨 turn 延迟会把前台行归到新 turn。
+        turn_id: Option<String>,
+    },
     Terminal {
         agent_id: String,
         status: &'static str,
@@ -319,25 +327,28 @@ struct RecoveryPersistence {
     join: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+/// The single persistence path shared by the production writer and tests:
+/// receipts keep their event-time group, terminals keep their child group.
+/// 生产写线程与测试共用的一份落盘逻辑:回执携带事件时刻分组落盘,
+/// 终态行保持子代理分组。
+fn persist_recovery_job(store: &SessionStore, session_id: &str, job: RecoveryPersistenceJob) {
+    match job {
+        RecoveryPersistenceJob::Receipt { receipt, turn_id } => {
+            crate::features::assistant::timing::record_model_recovery_with_turn(
+                store, session_id, &receipt, turn_id,
+            );
+        }
+        RecoveryPersistenceJob::Terminal { agent_id, status } => {
+            crate::features::assistant::timing::record_agent_recovery_terminal(
+                store, session_id, &agent_id, status,
+            );
+        }
+    }
+}
+
 impl RecoveryPersistence {
     fn spawn(store: SessionStore, session_id: String) -> std::sync::Arc<Self> {
-        Self::spawn_with(move |job| match job {
-            RecoveryPersistenceJob::Receipt(receipt) => {
-                crate::features::assistant::timing::record_model_recovery(
-                    &store,
-                    &session_id,
-                    &receipt,
-                );
-            }
-            RecoveryPersistenceJob::Terminal { agent_id, status } => {
-                crate::features::assistant::timing::record_agent_recovery_terminal(
-                    &store,
-                    &session_id,
-                    &agent_id,
-                    status,
-                );
-            }
-        })
+        Self::spawn_with(move |job| persist_recovery_job(&store, &session_id, job))
     }
 
     fn spawn_with<F>(mut persist: F) -> std::sync::Arc<Self>
@@ -358,8 +369,14 @@ impl RecoveryPersistence {
                 }
             })
             .ok();
+        // If the writer thread failed to start, the receiver is gone with the
+        // closure; dropping this side of the channel makes later enqueues fail
+        // fast and keeps `flush_async` from awaiting a reply forever.
+        // 写线程启动失败时接收端随闭包一起消失;这里同步丢弃发送端,
+        // 让后续入队立即失败,`flush_async` 不再无限等待回复。
+        let sender = join.is_some().then_some(sender);
         std::sync::Arc::new(Self {
-            sender: std::sync::Mutex::new(Some(sender)),
+            sender: std::sync::Mutex::new(sender),
             join: std::sync::Mutex::new(join),
         })
     }
@@ -374,10 +391,20 @@ impl RecoveryPersistence {
             .is_some_and(|sender| sender.send(command).is_ok())
     }
 
-    fn enqueue_receipt(&self, receipt: &RecoveryReceipt) {
-        let _ = self.enqueue(RecoveryWriterCommand::Job(RecoveryPersistenceJob::Receipt(
-            receipt.clone(),
-        )));
+    fn enqueue_receipt(&self, session_id: &str, receipt: &RecoveryReceipt) {
+        // Resolve the group here, on the event-loop thread, at the same instant
+        // as the emitted live event. The writer only persists what it receives.
+        // 在事件循环线程、与 live 事件同一时刻解析分组;写线程只负责落盘。
+        let turn_id = crate::features::assistant::timing::resolve_model_recovery_turn_id(
+            session_id,
+            receipt.agent_id.as_deref(),
+        );
+        let _ = self.enqueue(RecoveryWriterCommand::Job(
+            RecoveryPersistenceJob::Receipt {
+                receipt: receipt.clone(),
+                turn_id,
+            },
+        ));
     }
 
     fn enqueue_terminal(&self, agent_id: String, status: &'static str) {
@@ -481,7 +508,7 @@ fn publish_recovery_receipt(
     receipt: &RecoveryReceipt,
 ) {
     publish_model_recovery_event(app, session_id, receipt);
-    persistence.enqueue_receipt(receipt);
+    persistence.enqueue_receipt(session_id, receipt);
 }
 
 /// Foreground receipts must belong to the turn this forwarder is displaying.
@@ -2763,7 +2790,7 @@ mod tests {
 
     fn job_label(job: &super::RecoveryPersistenceJob) -> (String, String) {
         match job {
-            super::RecoveryPersistenceJob::Receipt(receipt) => (
+            super::RecoveryPersistenceJob::Receipt { receipt, .. } => (
                 receipt.agent_id.clone().unwrap_or_default(),
                 receipt.state.clone(),
             ),
@@ -3200,8 +3227,8 @@ mod tests {
         });
         let waiting = recovery_receipt(Some("child-a"), Some("op-1"), None, "waiting");
         let recovered = recovery_receipt(Some("child-a"), Some("op-1"), None, "recovered");
-        writer.enqueue_receipt(&waiting);
-        writer.enqueue_receipt(&recovered);
+        writer.enqueue_receipt("session-a", &waiting);
+        writer.enqueue_receipt("session-a", &recovered);
         writer.enqueue_terminal("child-a".into(), "cancelled");
         writer.flush_async().await;
         {
@@ -3242,7 +3269,7 @@ mod tests {
         );
         let task = tokio::spawn(async move {
             task_notices.lock().unwrap().push(waiting.clone());
-            task_writer.enqueue_receipt(&waiting);
+            task_writer.enqueue_receipt("session-a", &waiting);
             let _ = ready_tx.send(());
             task_writer.flush_async().await;
         });
@@ -3281,7 +3308,7 @@ mod tests {
             pending: super::ChildRecoveryReceipts::new(),
             publish_stopped: move |receipt: &super::RecoveryReceipt| {
                 publish_notices.lock().unwrap().push(receipt.clone());
-                publish_writer.enqueue_receipt(receipt);
+                publish_writer.enqueue_receipt("session-a", receipt);
             },
         };
         let waiting = recovery_receipt(Some("child-a"), Some("op-a"), None, "waiting");
@@ -3291,7 +3318,7 @@ mod tests {
                 .insert_waiting(waiting.clone())
                 .is_some()
         );
-        writer.enqueue_receipt(&waiting);
+        writer.enqueue_receipt("session-a", &waiting);
         observations.finalize(&writer).await;
         assert_eq!(notices.lock().unwrap().len(), 1);
         assert_eq!(notices.lock().unwrap()[0].state, "stopped");
@@ -3326,7 +3353,7 @@ mod tests {
             pending: super::ChildRecoveryReceipts::new(),
             publish_stopped: move |receipt: &super::RecoveryReceipt| {
                 publish_notices.lock().unwrap().push(receipt.clone());
-                publish_writer.enqueue_receipt(receipt);
+                publish_writer.enqueue_receipt("session-a", receipt);
             },
         };
         let waiting_b = recovery_receipt(Some("child-b"), Some("op-b"), None, "waiting");
@@ -3337,14 +3364,14 @@ mod tests {
                 .insert_waiting(waiting_b.clone())
                 .is_some()
         );
-        writer.enqueue_receipt(&waiting_b);
+        writer.enqueue_receipt("session-a", &waiting_b);
         assert!(
             observations
                 .pending
                 .insert_waiting(waiting_a.clone())
                 .is_some()
         );
-        writer.enqueue_receipt(&waiting_a);
+        writer.enqueue_receipt("session-a", &waiting_a);
         drop(observations);
         drop(writer);
         let noticed: Vec<_> = notices
@@ -3395,8 +3422,8 @@ mod tests {
                 let writer = super::RecoveryPersistence::spawn(store.clone(), session_id.clone());
                 let waiting = recovery_receipt(Some("child-a"), Some("op-1"), None, "waiting");
                 let recovered = recovery_receipt(Some("child-a"), Some("op-1"), None, "recovered");
-                writer.enqueue_receipt(&waiting);
-                writer.enqueue_receipt(&recovered);
+                writer.enqueue_receipt(&session_id, &waiting);
+                writer.enqueue_receipt(&session_id, &recovered);
                 writer.enqueue_terminal("child-a".into(), "cancelled");
                 writer.flush_async().await;
                 let observed: Vec<_> =
@@ -3420,6 +3447,135 @@ mod tests {
             });
             crate::features::assistant::timing::clear_session(&session_id);
         });
+    }
+
+    /// Round-2 MAJOR: a foreground recovery row must carry the turn group that
+    /// was active when its receipt was ENQUEUED, not whichever turn is active
+    /// when the ordered writer finally persists it. The writer serializes the
+    /// global `scheduled_mutation` lock behind transcript persists/rewinds, so
+    /// its write can land after a turn boundary; a write-time re-resolution
+    /// would stamp the row with the next turn's id and misattribute the
+    /// restored rate-limit banner.
+    /// Round-2 MAJOR:前台 recovery 行必须携带入队时刻的 turn 分组,而不是写线程
+    /// 真正落盘时恰好活跃的 turn。写线程在 transcript 持久化/回卷持有的全局
+    /// `scheduled_mutation` 锁后排队,落盘可能跨过 turn 边界;按写入时刻重新
+    /// 解析会把行归到新 turn,恢复横幅在重建时间线时挂错轮次。
+    #[test]
+    fn foreground_recovery_row_keeps_enqueue_time_turn() {
+        crate::platform::test_support::with_temp_home("forwarder-recovery-event-turn", || {
+            let home = crate::platform::paths::pinvou3_home();
+            let store =
+                super::SessionStore::boot_with_scheduled_root(home.join("scheduled")).unwrap();
+            let session = store
+                .create_new("recovery-turn-owner".into(), None, home)
+                .unwrap();
+            let session_id = session.metadata.id;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let enqueue_turn = crate::features::assistant::timing::start_turn(&session_id);
+                // Gate the shared production persistence body so the writer
+                // observes no turn state until the boundary has moved; this
+                // makes the attribution deterministic in both directions.
+                // 用门闩挡住共用的生产落盘体,写线程在边界移动前看不到任何
+                // turn 状态,两个方向上的归属判定都是确定性的。
+                let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+                let writer = {
+                    let store = store.clone();
+                    let session_id = session_id.clone();
+                    super::RecoveryPersistence::spawn_with(move |job| {
+                        let _ = gate_rx.recv();
+                        super::persist_recovery_job(&store, &session_id, job);
+                    })
+                };
+                let waiting = recovery_receipt(None, Some("fg-op-1"), None, "waiting");
+                writer.enqueue_receipt(&session_id, &waiting);
+                // The writer is delayed past the turn boundary (as it can be
+                // behind a transcript persist or rewind holding the mutation
+                // lock), then released to persist.
+                let next_turn = crate::features::assistant::timing::start_turn(&session_id);
+                drop(gate_tx);
+                writer.flush_async().await;
+                let observed: Vec<_> =
+                    crate::features::assistant::timing::read_timeline(&session_id)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|row| row.event == "model_recovery")
+                        .map(|row| row.turn_id)
+                        .collect();
+                assert_eq!(observed, vec![enqueue_turn.clone()]);
+                assert_ne!(observed[0], next_turn);
+            });
+            crate::features::assistant::timing::clear_session(&session_id);
+        });
+    }
+
+    /// The real `spawn` composition: a foreground receipt enqueued during an
+    /// active turn persists under that turn's group (the carried value is not
+    /// dropped, and the row is not silently discarded).
+    /// 真实 `spawn` 组合:活跃 turn 期间入队的前台回执按该 turn 分组落盘
+    /// (携带值不被丢弃,行也不被静默忽略)。
+    #[test]
+    fn foreground_recovery_row_persists_under_active_turn_via_writer() {
+        crate::platform::test_support::with_temp_home("forwarder-recovery-fg-writer", || {
+            let home = crate::platform::paths::pinvou3_home();
+            let store =
+                super::SessionStore::boot_with_scheduled_root(home.join("scheduled")).unwrap();
+            let session = store
+                .create_new("recovery-fg-writer".into(), None, home)
+                .unwrap();
+            let session_id = session.metadata.id;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let turn = crate::features::assistant::timing::start_turn(&session_id);
+                let writer = super::RecoveryPersistence::spawn(store.clone(), session_id.clone());
+                let waiting = recovery_receipt(None, Some("fg-op-2"), None, "waiting");
+                writer.enqueue_receipt(&session_id, &waiting);
+                writer.flush_async().await;
+                let observed: Vec<_> =
+                    crate::features::assistant::timing::read_timeline(&session_id)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|row| row.event == "model_recovery")
+                        .map(|row| row.turn_id)
+                        .collect();
+                assert_eq!(observed, vec![turn]);
+            });
+            crate::features::assistant::timing::clear_session(&session_id);
+        });
+    }
+
+    /// After a writer-thread spawn failure there is no consumer: enqueue must
+    /// fail fast and `flush_async` must return instead of awaiting a reply
+    /// forever. (The spawn-failure branch itself cannot be forced
+    /// deterministically — `Builder::spawn` needs an OS-level refusal — so the
+    /// sender-less state the branch installs is exercised directly.)
+    /// 写线程启动失败后没有消费者:入队必须立即失败,`flush_async` 必须直接
+    /// 返回而不是永久等待回复。(启动失败分支本身无法确定性触发——需要 OS
+    /// 拒绝创建线程——因此直接演练该分支留下的无发送端状态。)
+    #[tokio::test]
+    async fn flush_async_returns_without_writer_thread() {
+        let writer = super::RecoveryPersistence {
+            sender: std::sync::Mutex::new(None),
+            join: std::sync::Mutex::new(None),
+        };
+        assert!(
+            !writer.enqueue(super::RecoveryWriterCommand::Job(
+                super::RecoveryPersistenceJob::Terminal {
+                    agent_id: "child-a".into(),
+                    status: "stopped",
+                },
+            )),
+            "enqueue without a writer thread must fail fast"
+        );
+        tokio::time::timeout(std::time::Duration::from_millis(500), writer.flush_async())
+            .await
+            .expect("flush_async returns without a writer thread");
     }
 
     /// Round-15 MAJOR-4: aux sessions are out of scope for the global memory
