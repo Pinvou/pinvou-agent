@@ -21,7 +21,7 @@ run_required() {
 # `set -euo pipefail`, aborting the whole script — before the command starts;
 # stock macOS ships no coreutils `timeout` at all, where a bare `timeout`
 # would exit 127 for the same effect. Hosts with perl keep their budget
-# through the alarm-deadline branch below; only hosts missing both run
+# through the polling-deadline branch below; only hosts missing both run
 # unbounded, with a loud warning. --kill-after escalates to SIGKILL for
 # children that ignore SIGTERM (the repo-wide timeout convention).
 run_with_timeout() {
@@ -30,14 +30,35 @@ run_with_timeout() {
     timeout --kill-after=15 "$secs" "$@"
   elif command -v perl >/dev/null 2>&1; then
     # No GNU timeout (macOS images): keep the requested budget with a perl
-    # alarm deadline covering the whole process lifetime including connection
+    # deadline covering the whole process lifetime including connection
     # setup — the pinned npm's fetch-timeout is a socket-IDLE bound that the
     # agent installs only after connect, so a registry stall during
     # connection setup had no deadline and the package's test:user-journey
     # entry (no outer CI job cap on local runs) burned its window (review P2
-    # @a6d2a789a). Command-neutral: the pip lane gets the same protection.
-    echo "warning: GNU timeout not found; running under a perl alarm deadline (${secs}s): $*" >&2
-    perl -e 'alarm shift; exec @ARGV or exit 127' "$secs" "$@"
+    # @a6d2a789a). The deadline is enforced by waitpid polling + SIGKILL,
+    # NOT by alarm: perlport marks alarm across exec unreliable on native
+    # Win32 perl builds, measurable on the supported Windows Git Bash lane
+    # (review P2 @1b2e4ce53: a 1s budget returned success after ~3s under
+    # the previous alarm one-liner there). Polling only needs
+    # fork/exec/waitpid/kill, which behave the same on POSIX, MSYS and
+    # Win32-emulated (perlfork) perls. Command-neutral: the pip lane gets
+    # the same protection.
+    echo "warning: GNU timeout not found; running under a perl polling deadline (${secs}s): $*" >&2
+    perl -e '
+use POSIX qw(WNOHANG);
+my $secs = shift;
+my $pid = fork();
+if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 }
+if ($pid == 0) { exec(@ARGV) or exit 127 }
+my $deadline = time() + $secs;
+for (;;) {
+  my $done = waitpid($pid, WNOHANG);
+  if ($done == $pid) { my $rc = $?; exit(($rc & 127) ? 128 + ($rc & 127) : $rc >> 8) }
+  if ($done < 0) { exit 127 }
+  if (time() >= $deadline) { kill 9, $pid; waitpid($pid, 0); exit 124 }
+  select undef, undef, undef, 0.05;
+}
+' "$secs" "$@"
   else
     # Command-neutral on purpose (review P3): this wrapper also bounds the
     # pip lane, so the degraded warning must not promise npm-specific fetch
@@ -92,11 +113,11 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
 fi
 
 # Portable fetch bound for the npm ci lanes below (the npm-ci-bounded.sh
-# rationale): on hosts without GNU timeout the perl-alarm branch bounds the
-# whole leg, but its SIGALRM leaves npm's own fetch bookkeeping no cleaner
-# than a kill, and on hosts missing both timeout and perl the leg runs
-# unbounded — either way npm's own --fetch-timeout/--fetch-retries must ride
-# every lane as the inner bound. A 0-valued NPM_FETCH_TIMEOUT_MS reaches npm verbatim and
+# rationale): on hosts without GNU timeout the perl polling-deadline branch
+# bounds the whole leg, but its SIGKILL leaves npm's own fetch bookkeeping no
+# cleaner than any kill, and on hosts missing both timeout and perl the leg
+# runs unbounded — either way npm's own --fetch-timeout/--fetch-retries must
+# ride every lane as the inner bound. A 0-valued NPM_FETCH_TIMEOUT_MS reaches npm verbatim and
 # npm-registry-fetch coerces it (`timeout: opts.timeout || 30 * 1000`) to a
 # 30s idle bound — silently replacing the intended bound with an arbitrary
 # tighter one; leading zero forms (00, 000) are numeric-cased by npm to the

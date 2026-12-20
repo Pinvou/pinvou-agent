@@ -5538,7 +5538,7 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
 
     Behavioral arm (review P2 @7eaa9415a): on hosts without a GNU timeout
     the degrade branch must still enforce the invocation's own budget
-    through the perl alarm — exercised with a fake npm child that outlives
+    through the perl polling deadline — exercised with a fake npm child that outlives
     the budget, via a PATH shim that fails the `timeout --version` probe so
     the branch is reached deterministically on every host.
     """
@@ -5567,7 +5567,7 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
         env.pop("NPM_FETCH_RETRIES", None)
         # The killed bash's orphaned `sleep` grandchild inherits any stdout/
         # stderr pipes and would keep subprocess.run's readers blocked until
-        # IT exits — drain timing must measure the alarm, not the pipe.
+        # IT exits — drain timing must measure the deadline, not the pipe.
         # Redirect both streams to a file instead.
         out_path = os.path.join(tmp, "out.log")
         started = time.monotonic()
@@ -5591,10 +5591,10 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
         self.assertLess(
             elapsed,
             4.0,
-            f"the alarm must fire at the 1s budget; the helper ran {elapsed:.2f}s",
+            f"the polling deadline must fire at the 1s budget; the helper ran {elapsed:.2f}s",
         )
         self.assertIn(
-            "perl alarm deadline",
+            "perl polling deadline",
             output_text,
             "the degrade branch must announce the deadline it actually applies",
         )
@@ -5962,7 +5962,7 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             len(exec_lines),
             3,
             "npm-ci-bounded.sh must keep exactly its three exec lanes (the "
-            "timeout branch, the perl-alarm deadline branch, and the "
+            "timeout branch, the perl polling-deadline branch, and the "
             "perl-missing degrade branch); extend this pin when a branch is "
             "added",
         )
@@ -6028,7 +6028,7 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             len(npm_invocations),
             3,
             "prepare-codex-bridge-runtime.sh must keep exactly its three npm "
-            "invocations (timeout branch + perl-alarm deadline branch + "
+            "invocations (timeout branch + perl polling-deadline branch + "
             f"perl-missing degrade branch): {npm_invocations!r}",
         )
         for line in npm_invocations:
@@ -6158,17 +6158,25 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             "run_with_timeout must probe GNU-ness with `timeout --version`, not command -v existence (System32's timeout.exe rejects the GNU flags)",
         )
         # Review P2 @a6d2a789a: without GNU timeout the wrapper must still
-        # honor the requested budget through the perl alarm deadline — the
+        # honor the requested budget through the perl polling deadline — the
         # package's test:user-journey entry reaches two npm installations at
         # 1800s with no outer CI job cap, and the pinned npm's fetch-timeout
         # is a socket-IDLE bound installed only after connect. The fallback
         # must apply the same deadline contract as npm-ci-bounded.sh, and a
         # failed exec must not read as success.
-        self.assertIn(
-            "perl -e 'alarm shift; exec @ARGV or exit 127' \"$secs\" \"$@\"",
-            helper_text,
-            "run_with_timeout's no-GNU-timeout fallback must apply the perl alarm deadline over the requested budget (a failed exec exits 127, never success)",
-        )
+        # Review P2 @1b2e4ce53: the fallback must enforce the deadline by
+        # waitpid polling + SIGKILL, not by alarm — perlport marks alarm
+        # across exec unreliable on native Win32 perl builds, and that was
+        # measured as a real miss on the supported Windows Git Bash lane (a
+        # 1s budget returned success after ~3s under the alarm one-liner).
+        # Pin the polling markers so a regression back to alarm semantics
+        # (or a dropped kill/124) turns red.
+        for marker in ("use POSIX qw(WNOHANG);", "waitpid($pid, WNOHANG)", "kill 9, $pid;", "exit 124", "exec(@ARGV) or exit 127"):
+            self.assertIn(
+                marker,
+                helper_text,
+                f"run_with_timeout's no-GNU-timeout fallback must enforce the perl polling deadline ({marker!r} missing): fork + waitpid polling + SIGKILL at the budget, exit 124 on expiry, 127 on failed exec",
+            )
 
 
 class PipCiBoundsPolicyTests(unittest.TestCase):

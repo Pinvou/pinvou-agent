@@ -430,13 +430,27 @@ npm_ci_for_target() {
     # Node/npm (24.24.0/11.21.3): the agent installs the timer only after
     # the connection and TLS handshake complete, so a registry stall during
     # connection setup has no deadline and would burn the job window
-    # (review P2). Wrap the invocation in a perl alarm deadline that covers
-    # the whole process lifetime including connection setup — the pending
-    # alarm survives exec and the default SIGALRM disposition terminates
-    # npm; degrade loudly only if perl itself is missing.
+    # (review P2). Wrap the invocation in a perl deadline that covers the
+    # whole process lifetime including connection setup. The deadline is
+    # enforced by waitpid polling + SIGKILL, NOT by alarm: perlport marks
+    # alarm across exec unreliable on native Win32 perl builds, measurable
+    # on the supported Windows Git Bash lane (review P2 @1b2e4ce53: a 1s
+    # budget returned success after ~3s under the previous alarm one-liner
+    # there). Polling only needs fork/exec/waitpid/kill, which behave the
+    # same on POSIX, MSYS and Win32-emulated (perlfork) perls; degrade
+    # loudly only if perl itself is missing.
     if command -v perl >/dev/null 2>&1; then
-      echo "::warning::GNU timeout unavailable on $(uname -s); bridge-prep npm ci runs under a perl alarm deadline (${NPM_CI_BUDGET_SECS}s, covering connection setup; fetch-timeout stays an idle bound for stalls after connect)"
-      PATH="$NPM_NODE_ROOT/bin:$PATH" perl -e 'alarm shift; exec @ARGV or exit 127' "$NPM_CI_BUDGET_SECS" \
+      echo "::warning::GNU timeout unavailable on $(uname -s); bridge-prep npm ci runs under a perl polling deadline (${NPM_CI_BUDGET_SECS}s, covering connection setup; fetch-timeout stays an idle bound for stalls after connect)"
+      PATH="$NPM_NODE_ROOT/bin:$PATH" perl -e 'use POSIX qw(WNOHANG); my $secs = shift; my $pid = fork();' \
+        -e 'if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 }' \
+        -e 'if ($pid == 0) { exec(@ARGV) or exit 127 }' \
+        -e 'my $deadline = time() + $secs;' \
+        -e 'while (1) { my $done = waitpid($pid, WNOHANG);' \
+        -e 'if ($done == $pid) { my $rc = $?; exit(($rc & 127) ? 128 + ($rc & 127) : $rc >> 8) }' \
+        -e 'if ($done < 0) { exit 127 }' \
+        -e 'if (time() >= $deadline) { kill 9, $pid; waitpid($pid, 0); exit 124 }' \
+        -e 'select undef, undef, undef, 0.05 }' \
+        "$NPM_CI_BUDGET_SECS" \
         "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
     else
       echo "::warning::GNU timeout and perl unavailable on $(uname -s); bridge-prep npm ci runs without a total per-leg bound and fetch-timeout only bounds stalls after connect (the job's timeout-minutes cap remains the outer bound)"

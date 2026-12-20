@@ -60,15 +60,29 @@ fi
 # pinned npm (11.21.3) — the agent installs the timer only after the
 # connection and TLS handshake, so a registry stall during connection setup
 # has no deadline and the macOS smoke/release jobs that pass 600s/900s here
-# would burn the job window. Wrap npm in a perl alarm deadline covering the
-# whole process lifetime including connection setup (the pending alarm
-# survives exec; the default SIGALRM disposition terminates npm); degrade
-# loudly only if perl itself is missing. A failed exec must not read as
-# success (review P3): `exec @ARGV or exit 127` keeps the classic
-# fall-through-after-failed-exec pitfall closed.
+# would burn the job window. Wrap npm in a perl deadline covering the whole
+# process lifetime including connection setup. The deadline is enforced by
+# waitpid polling + SIGKILL, NOT by alarm: perlport marks alarm across exec
+# unreliable on native Win32 perl builds, and that is measurable on the
+# supported Windows Git Bash lane (review P2 @1b2e4ce53: a 1s budget returned
+# success after ~3s under the previous alarm one-liner there). Polling only
+# needs fork/exec/waitpid/kill, which behave the same on POSIX, MSYS and
+# Win32-emulated (perlfork) perls; degrade loudly only if perl itself is
+# missing. A failed exec must not read as success (review P3): the child's
+# `exec @ARGV or exit 127` keeps the classic fall-through-after-failed-exec
+# pitfall closed and the polling parent propagates the 127.
 if command -v perl >/dev/null 2>&1; then
-  echo "::warning::GNU timeout unavailable on $(uname -s); npm ci runs under a perl alarm deadline (${secs}s, covering connection setup; fetch-timeout stays an idle bound for stalls after connect)"
-  exec perl -e 'alarm shift; exec @ARGV or exit 127' "$secs" \
+  echo "::warning::GNU timeout unavailable on $(uname -s); npm ci runs under a perl polling deadline (${secs}s, covering connection setup; fetch-timeout stays an idle bound for stalls after connect)"
+  exec perl -e 'use POSIX qw(WNOHANG); my $secs = shift; my $pid = fork();' \
+    -e 'if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 }' \
+    -e 'if ($pid == 0) { exec(@ARGV) or exit 127 }' \
+    -e 'my $deadline = time() + $secs;' \
+    -e 'while (1) { my $done = waitpid($pid, WNOHANG);' \
+    -e 'if ($done == $pid) { my $rc = $?; exit(($rc & 127) ? 128 + ($rc & 127) : $rc >> 8) }' \
+    -e 'if ($done < 0) { exit 127 }' \
+    -e 'if (time() >= $deadline) { kill 9, $pid; waitpid($pid, 0); exit 124 }' \
+    -e 'select undef, undef, undef, 0.05 }' \
+    "$secs" \
     npm ci --prefer-offline --no-audit \
     --fetch-timeout="$NPM_FETCH_TIMEOUT_MS" --fetch-retries="$NPM_FETCH_RETRIES" "$@"
 fi
