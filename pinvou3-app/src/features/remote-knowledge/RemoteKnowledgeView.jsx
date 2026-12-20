@@ -1108,8 +1108,8 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
   // as an independent snapshot, so a removal + re-import between pages
   // could keep the removed source in the queue while including or omitting
   // its replacement, yet still report the enumeration complete. `cap` is
-  // the shared runaway guard (KB_PUBLISH_SNAPSHOT_CAP, derived from the
-  // 2 MiB RPC response ceiling), total rows across the whole enumeration.
+  // the shared runaway guard (KB_PUBLISH_SNAPSHOT_CAP, the audited desktop
+  // 20,000-row maximum), total rows across the whole enumeration.
   async function preparePublish() {
     const localCollection = localCollections.find(item => String(item.id) === String(publishCollectionId));
     if (!localCollection || !selectedServerId) return;

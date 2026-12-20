@@ -20,10 +20,11 @@ use pinvou_knowledge::embedding::{Embedder, blob_to_vec, cosine, vec_to_blob};
 
 use super::now;
 
-/// Hard row ceiling for `list_documents_snapshot` (publish enumeration).
-/// Single source shared with `super::KB_PUBLISH_SNAPSHOT_MAX_CAP`; storage
-/// re-clamps so a raw `usize::MAX` caller can never turn the LIMIT into an
-/// unbounded full-table materialization.
+/// Hard row ceiling for `list_documents_snapshot` (desktop-only publish
+/// enumeration, audited 20,000-row maximum). Single source shared with
+/// `super::KB_PUBLISH_SNAPSHOT_MAX_CAP`; storage re-clamps so a raw
+/// `usize::MAX` caller can never turn the LIMIT into an unbounded full-table
+/// materialization.
 pub(super) const MAX_DOCUMENTS_SNAPSHOT_ROWS: usize = super::KB_PUBLISH_SNAPSHOT_MAX_CAP;
 /// chunk 切块参数：~512 token ≈ 中文 600 字符；15% 重叠保留上下文。
 const CHUNK_CHARS: usize = 600;

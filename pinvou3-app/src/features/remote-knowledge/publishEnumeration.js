@@ -16,11 +16,11 @@
 
 // Publish enumeration runaway guard, shared with the Rust command's
 // `KB_PUBLISH_SNAPSHOT_MAX_CAP` (pinned equal by
-// tests/kb_switch_publish_contracts.test.mjs). Derived from the 2 MiB Web RPC
-// response ceiling: (2 MiB - 64 KiB envelope headroom) / ~256 bytes per
-// minimal `Document` row = 7,936 rows. The backend additionally trims
-// pathological long-path rows to the same wire budget before responding.
-export const KB_PUBLISH_SNAPSHOT_CAP = 7936;
+// tests/kb_switch_publish_contracts.test.mjs). The remote knowledge publish
+// lane is desktop-only (the Web access policy has no publish entries), so the
+// bound is the audited desktop total-row maximum of 20,000 (the old
+// 100 pages × 200 rows product folded into a one-shot snapshot).
+export const KB_PUBLISH_SNAPSHOT_CAP = 20000;
 
 /**
  * Consume ONE backend snapshot as the publish upload queue's source list,
