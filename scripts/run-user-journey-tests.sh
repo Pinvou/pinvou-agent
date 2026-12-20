@@ -46,7 +46,14 @@ run_with_timeout() {
     # that port uses the documented system(1, LIST) background-spawn
     # contract whose returned pid IS the real process and accepts
     # kill/waitpid; POSIX, MSYS and Cygwin perls have real fork and take the
-    # fork/exec arm. Command-neutral: the pip lane gets the same protection.
+    # fork/exec arm. The expiry kill is TREE-wide (review P2 @61f8bdd80):
+    # a direct-child-only SIGKILL orphans npm's own install children, which
+    # would keep working after the caller already reported the deadline
+    # failure. On the fork arm the child becomes its own process-group
+    # leader (setpgrp(0,0)) and expiry kills the whole group (-pid, direct
+    # pid as the setpgrp-failure fallback); on the native arm taskkill /T
+    # /F terminates the documented process tree. Command-neutral: the pip
+    # lane gets the same protection.
     echo "warning: GNU timeout not found; running under a perl polling deadline (${secs}s): $*" >&2
     perl -e '
 use POSIX qw(WNOHANG);
@@ -59,14 +66,19 @@ if ($win) {
 } else {
   $pid = fork();
   if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 }
-  if ($pid == 0) { exec(@ARGV) or exit 127 }
+  if ($pid == 0) { setpgrp(0, 0); exec(@ARGV) or exit 127 }
 }
 my $deadline = time() + $secs;
 for (;;) {
   my $done = waitpid($pid, WNOHANG);
   if ($done == $pid) { my $rc = $?; exit(($rc & 127) ? 128 + ($rc & 127) : $rc >> 8) }
   if ($done < 0) { exit 127 }
-  if (time() >= $deadline) { kill 9, $pid; waitpid($pid, 0); exit 124 }
+  if (time() >= $deadline) {
+    if ($win) { system("taskkill", "/T", "/F", "/PID", $pid) } else { kill 9, -$pid }
+    kill 9, $pid;
+    waitpid($pid, 0);
+    exit 124;
+  }
   select undef, undef, undef, 0.05;
 }
 ' "$secs" "$@"

@@ -78,12 +78,12 @@ if command -v perl >/dev/null 2>&1; then
   echo "::warning::GNU timeout unavailable on $(uname -s); npm ci runs under a perl polling deadline (${secs}s, covering connection setup; fetch-timeout stays an idle bound for stalls after connect)"
   exec perl -e 'use POSIX qw(WNOHANG); my $secs = shift; my $win = ($^O eq "MSWin32"); my $pid;' \
     -e 'if ($win) { $pid = system 1, @ARGV; if (!$pid) { print STDERR "spawn failed: $!\n"; exit 127 } }' \
-    -e 'else { $pid = fork(); if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 } if ($pid == 0) { exec(@ARGV) or exit 127 } }' \
+    -e 'else { $pid = fork(); if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 } if ($pid == 0) { setpgrp(0, 0); exec(@ARGV) or exit 127 } }' \
     -e 'my $deadline = time() + $secs;' \
     -e 'while (1) { my $done = waitpid($pid, WNOHANG);' \
     -e 'if ($done == $pid) { my $rc = $?; exit(($rc & 127) ? 128 + ($rc & 127) : $rc >> 8) }' \
     -e 'if ($done < 0) { exit 127 }' \
-    -e 'if (time() >= $deadline) { kill 9, $pid; waitpid($pid, 0); exit 124 }' \
+    -e 'if (time() >= $deadline) { if ($win) { system("taskkill", "/T", "/F", "/PID", $pid) } else { kill 9, -$pid } kill 9, $pid; waitpid($pid, 0); exit 124 }' \
     -e 'select undef, undef, undef, 0.05 }' \
     "$secs" \
     npm ci --prefer-offline --no-audit \

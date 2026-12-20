@@ -5558,8 +5558,15 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             handle.write("#!/usr/bin/env bash\nexit 1\n")
         os.chmod(timeout_shim, 0o755)
         npm_shim = os.path.join(shim, "npm")
+        grandchild_pid_path = os.path.join(tmp, "grandchild.pid")
         with open(npm_shim, "w", encoding="utf-8") as handle:
-            handle.write("#!/usr/bin/env bash\nsleep 5\nexit 0\n")
+            handle.write(
+                "#!/usr/bin/env bash\n"
+                "( sleep 30 ) &\n"
+                f"echo $! > '{grandchild_pid_path}'\n"
+                "sleep 5\n"
+                "exit 0\n"
+            )
         os.chmod(npm_shim, 0o755)
         env = dict(os.environ)
         env["PATH"] = shim + os.pathsep + env.get("PATH", "")
@@ -5597,6 +5604,27 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             "perl polling deadline",
             output_text,
             "the degrade branch must announce the deadline it actually applies",
+        )
+        # Review P2 @61f8bdd80: the deadline kill must cover the whole tree.
+        # The fake npm spawned a 30s grandchild before stalling; after the
+        # wrapper reports 124, that grandchild must be gone too — a
+        # direct-child-only kill would leave it installing for another ~29s
+        # while the caller already failed the step. Poll briefly for the
+        # SIGKILL propagation, then hard-assert.
+        grandchild_pid = int(open(grandchild_pid_path, encoding="utf-8").read().strip())
+        deadline = time.monotonic() + 5.0
+        still_alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except OSError:
+                still_alive = False
+                break
+            time.sleep(0.1)
+        self.assertFalse(
+            still_alive,
+            f"the deadline kill must terminate npm's process tree, not just the direct child "
+            f"(grandchild {grandchild_pid} outlived the deadline report)",
         )
 
     # The r8 wave added the guarded-helper shape for the non-Linux lanes
@@ -6183,6 +6211,12 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             # system(1, LIST) background-spawn contract there.
             'my $win = ($^O eq "MSWin32");',
             "system 1, @ARGV;",
+            # Review P2 @61f8bdd80: the deadline kill must be TREE-wide — a
+            # direct-child-only SIGKILL orphans npm's install children, which
+            # keep working after the caller reports the deadline failure.
+            "setpgrp(0, 0);",
+            "kill 9, -$pid",
+            'system("taskkill", "/T", "/F", "/PID", $pid)',
         ):
             self.assertIn(
                 marker,

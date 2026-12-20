@@ -443,17 +443,24 @@ npm_ci_for_target() {
     # documented system(1, LIST) background-spawn contract whose returned
     # pid IS the real process and accepts kill/waitpid; POSIX, MSYS and
     # Cygwin perls have real fork and take the fork/exec arm; degrade
+    # The expiry kill is TREE-wide (review P2 @61f8bdd80): a
+    # direct-child-only SIGKILL orphans npm's own install children, which
+    # would keep working after the caller already reported the deadline
+    # failure. On the fork arm the child becomes its own process-group
+    # leader (setpgrp(0,0)) and expiry kills the whole group (-pid, direct
+    # pid as the setpgrp-failure fallback); on the native arm taskkill /T
+    # /F terminates the documented process tree.
     # loudly only if perl itself is missing.
     if command -v perl >/dev/null 2>&1; then
       echo "::warning::GNU timeout unavailable on $(uname -s); bridge-prep npm ci runs under a perl polling deadline (${NPM_CI_BUDGET_SECS}s, covering connection setup; fetch-timeout stays an idle bound for stalls after connect)"
       PATH="$NPM_NODE_ROOT/bin:$PATH" perl -e 'use POSIX qw(WNOHANG); my $secs = shift; my $win = ($^O eq "MSWin32"); my $pid;' \
         -e 'if ($win) { $pid = system 1, @ARGV; if (!$pid) { print STDERR "spawn failed: $!\n"; exit 127 } }' \
-        -e 'else { $pid = fork(); if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 } if ($pid == 0) { exec(@ARGV) or exit 127 } }' \
+        -e 'else { $pid = fork(); if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 } if ($pid == 0) { setpgrp(0, 0); exec(@ARGV) or exit 127 } }' \
         -e 'my $deadline = time() + $secs;' \
         -e 'while (1) { my $done = waitpid($pid, WNOHANG);' \
         -e 'if ($done == $pid) { my $rc = $?; exit(($rc & 127) ? 128 + ($rc & 127) : $rc >> 8) }' \
         -e 'if ($done < 0) { exit 127 }' \
-        -e 'if (time() >= $deadline) { kill 9, $pid; waitpid($pid, 0); exit 124 }' \
+        -e 'if (time() >= $deadline) { if ($win) { system("taskkill", "/T", "/F", "/PID", $pid) } else { kill 9, -$pid } kill 9, $pid; waitpid($pid, 0); exit 124 }' \
         -e 'select undef, undef, undef, 0.05 }' \
         "$NPM_CI_BUDGET_SECS" \
         "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
