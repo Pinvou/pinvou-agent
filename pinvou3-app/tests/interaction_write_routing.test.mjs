@@ -64,6 +64,7 @@ function loadInteractionRuntime() {
     invokeCalls: [],
     errorItems: [],
     notifyCount: 0,
+    notifyThrowAt: 0,
     nextChatItemId: () => ++itemIdSeq,
     defer(name) {
       deferred[name] = deferred[name] || {};
@@ -97,7 +98,12 @@ function loadInteractionRuntime() {
   runtime.api = factory({
     state,
     userMessageDisplayText: sharedUserMessageDisplayText,
-    notify() { runtime.notifyCount += 1; },
+    notify() {
+      runtime.notifyCount += 1;
+      if (runtime.notifyThrowAt && runtime.notifyCount === runtime.notifyThrowAt) {
+        throw new Error('subscriber boom');
+      }
+    },
     bt(key) { return key; },
     addSystemItem(text) { runtime.errorItems.push(String(text)); },
     addAuthoritySyncNotice() {},
@@ -683,6 +689,22 @@ test('setAskOnGuardrail 与 setSessionMode 共享派发序：陈旧模式响应�
     'older setSessionMode response must be dropped after a newer ask toggle settled');
   assert.equal(rt.state.modeState.askOnGuardrail, true);
   assert.equal(rt.errorItems.length, 0);
+});
+
+test('setAskOnGuardrail 成功回执后的 notify 订阅者异常不得被当成写失败', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: false };
+  rt.notifyThrowAt = 2; // call 1 = optimistic notify; call 2 = post-success notify
+  const setAsk = rt.defer('set_ask_on_guardrail');
+  const p = rt.api.setAskOnGuardrail('chat-a', true);
+  setAsk.resolve({ mode: 'yolo', ask_on_guardrail: true });
+  await assert.rejects(p, /subscriber boom/);
+  assert.equal(rt.state.modeState.askOnGuardrail, true,
+    'a subscriber throw after the success receipt must keep the accepted state');
+  assert.equal(rt.errorItems.length, 0,
+    'a subscriber throw must not append switchModeFailed after a successful write');
+  assert.ok(!rt.invokeCalls.some(call => call.name === 'get_mode_state'),
+    'a subscriber throw must not trigger the failure reconcile read');
 });
 
 test('setSessionMode 较新结算后，陈旧 setAskOnGuardrail 失败不得回滚、提示或 notify', async () => {

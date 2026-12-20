@@ -797,7 +797,6 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
       if (!shared.settleModeSwitchSuccess(sid, switchAttempt)) return;
       shared.rememberConfirmedAskOnGuardrail(sid, st && st.ask_on_guardrail);
       applyAuthoritativeModeState(sid, st);
-      notify();
     } catch (e) {
       // Stale failure: no rollback, notice, reconcile read or notify.
       if (!shared.settleModeSwitchFailure(sid, switchAttempt)) return;
@@ -832,8 +831,13 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
           applyAuthoritativeModeState(sid, ms);
         }
       } catch { /* keep the optimistic rollback value */ }
-      notify();
     }
+    // Success notification sits outside the settings-write failure catch:
+    // notify() deliberately rethrows subscriber errors, and a subscriber
+    // throw after a successful backend receipt must not be misread as a
+    // failed write (which would append switchModeFailed and trigger a
+    // reconcile readback).
+    notify();
   }
   // Approval-card decision round-trip (decide_approval): sid is captured at entry (the user may switch
   // sessions during the await; writes must be targeted back to the triggering session — the acceptPlan
