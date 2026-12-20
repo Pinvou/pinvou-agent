@@ -5538,7 +5538,7 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
 
     Behavioral arm (review P2 @7eaa9415a): on hosts without a GNU timeout
     the degrade branch must still enforce the invocation's own budget
-    through the perl polling deadline — exercised with a fake npm child that outlives
+    through the perl polling deadline (fork on POSIX/MSYS, the documented system(1, LIST) spawn on native Win32 perl) — exercised with a fake npm child that outlives
     the budget, via a PATH shim that fails the `timeout --version` probe so
     the branch is reached deterministically on every host.
     """
@@ -6171,11 +6171,23 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
         # 1s budget returned success after ~3s under the alarm one-liner).
         # Pin the polling markers so a regression back to alarm semantics
         # (or a dropped kill/124) turns red.
-        for marker in ("use POSIX qw(WNOHANG);", "waitpid($pid, WNOHANG)", "kill 9, $pid;", "exit 124", "exec(@ARGV) or exit 127"):
+        for marker in (
+            "use POSIX qw(WNOHANG);",
+            "waitpid($pid, WNOHANG)",
+            "kill 9, $pid;",
+            "exit 124",
+            "exec(@ARGV) or exit 127",
+            # Review P2 @28b3a416c: native Win32 perl's fork returns a
+            # pseudo-process whose ID is not the real exec'd command
+            # (perlfork#exec), so the port branch must select the documented
+            # system(1, LIST) background-spawn contract there.
+            'my $win = ($^O eq "MSWin32");',
+            "system 1, @ARGV;",
+        ):
             self.assertIn(
                 marker,
                 helper_text,
-                f"run_with_timeout's no-GNU-timeout fallback must enforce the perl polling deadline ({marker!r} missing): fork + waitpid polling + SIGKILL at the budget, exit 124 on expiry, 127 on failed exec",
+                f"run_with_timeout's no-GNU-timeout fallback must enforce the perl polling deadline ({marker!r} missing): fork + waitpid polling + SIGKILL at the budget, exit 124 on expiry, 127 on failed exec, and the MSWin32 system-1 spawn branch",
             )
 
 

@@ -65,17 +65,20 @@ fi
 # waitpid polling + SIGKILL, NOT by alarm: perlport marks alarm across exec
 # unreliable on native Win32 perl builds, and that is measurable on the
 # supported Windows Git Bash lane (review P2 @1b2e4ce53: a 1s budget returned
-# success after ~3s under the previous alarm one-liner there). Polling only
-# needs fork/exec/waitpid/kill, which behave the same on POSIX, MSYS and
-# Win32-emulated (perlfork) perls; degrade loudly only if perl itself is
-# missing. A failed exec must not read as success (review P3): the child's
-# `exec @ARGV or exit 127` keeps the classic fall-through-after-failed-exec
-# pitfall closed and the polling parent propagates the 127.
+# success after ~3s under the previous alarm one-liner there). The spawn side
+# is port-branchd ($^O): on native Win32 perl ($^O "MSWin32") fork returns a
+# pseudo-process whose ID is NOT the real exec'd command (perlfork#exec;
+# killing it hits the waiting pseudo-process — review P2 @28b3a416c), so that
+# port uses the documented system(1, LIST) background-spawn contract whose
+# returned pid IS the real process and accepts kill/waitpid; POSIX, MSYS and
+# Cygwin perls have real fork and take the fork/exec arm; degrade loudly only
+# if perl itself is missing. A failed exec/spawn must not read as success
+# (review P3): both arms answer 127 and the polling parent propagates it.
 if command -v perl >/dev/null 2>&1; then
   echo "::warning::GNU timeout unavailable on $(uname -s); npm ci runs under a perl polling deadline (${secs}s, covering connection setup; fetch-timeout stays an idle bound for stalls after connect)"
-  exec perl -e 'use POSIX qw(WNOHANG); my $secs = shift; my $pid = fork();' \
-    -e 'if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 }' \
-    -e 'if ($pid == 0) { exec(@ARGV) or exit 127 }' \
+  exec perl -e 'use POSIX qw(WNOHANG); my $secs = shift; my $win = ($^O eq "MSWin32"); my $pid;' \
+    -e 'if ($win) { $pid = system 1, @ARGV; if (!$pid) { print STDERR "spawn failed: $!\n"; exit 127 } }' \
+    -e 'else { $pid = fork(); if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 } if ($pid == 0) { exec(@ARGV) or exit 127 } }' \
     -e 'my $deadline = time() + $secs;' \
     -e 'while (1) { my $done = waitpid($pid, WNOHANG);' \
     -e 'if ($done == $pid) { my $rc = $?; exit(($rc & 127) ? 128 + ($rc & 127) : $rc >> 8) }' \

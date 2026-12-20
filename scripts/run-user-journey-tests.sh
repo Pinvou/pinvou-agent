@@ -39,17 +39,28 @@ run_with_timeout() {
     # NOT by alarm: perlport marks alarm across exec unreliable on native
     # Win32 perl builds, measurable on the supported Windows Git Bash lane
     # (review P2 @1b2e4ce53: a 1s budget returned success after ~3s under
-    # the previous alarm one-liner there). Polling only needs
-    # fork/exec/waitpid/kill, which behave the same on POSIX, MSYS and
-    # Win32-emulated (perlfork) perls. Command-neutral: the pip lane gets
-    # the same protection.
+    # the previous alarm one-liner there). The spawn side is port-branchd
+    # ($^O): on native Win32 perl ($^O "MSWin32") fork returns a
+    # pseudo-process whose ID is NOT the real exec'd command (perlfork#exec;
+    # killing it hits the waiting pseudo-process — review P2 @28b3a416c), so
+    # that port uses the documented system(1, LIST) background-spawn
+    # contract whose returned pid IS the real process and accepts
+    # kill/waitpid; POSIX, MSYS and Cygwin perls have real fork and take the
+    # fork/exec arm. Command-neutral: the pip lane gets the same protection.
     echo "warning: GNU timeout not found; running under a perl polling deadline (${secs}s): $*" >&2
     perl -e '
 use POSIX qw(WNOHANG);
 my $secs = shift;
-my $pid = fork();
-if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 }
-if ($pid == 0) { exec(@ARGV) or exit 127 }
+my $win = ($^O eq "MSWin32");
+my $pid;
+if ($win) {
+  $pid = system 1, @ARGV;
+  if (!$pid) { print STDERR "spawn failed: $!\n"; exit 127 }
+} else {
+  $pid = fork();
+  if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 }
+  if ($pid == 0) { exec(@ARGV) or exit 127 }
+}
 my $deadline = time() + $secs;
 for (;;) {
   my $done = waitpid($pid, WNOHANG);
