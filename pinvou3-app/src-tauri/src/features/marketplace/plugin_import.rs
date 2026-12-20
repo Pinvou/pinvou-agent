@@ -371,8 +371,8 @@ pub(crate) fn read_zip_entry_bounded(
 ///   等价性钉登记；
 /// - unix_mode 文件类型位 = symlink，拒绝（底座 `entry_type_is_link` 的 zip
 ///   面：tar 面底座自用，zip 面按底座契约在条目 unix 位上判定）；
-/// - 头部声明大小累计复用底座 `skills::install::add_entry_size`（饱和累加 +
-///   严格大于才拒绝，与旧内联实现逐点等价，见等价性测试；真实解压字节由各自
+/// - 头部声明大小累计复用底座 `skills::install::add_entry_size`（checked 累加，
+///   溢出即拒绝，严格大于才拒绝；真实解压字节由各自
 ///   pass2 的有界读取兜底计量——头部声明可被伪造）。
 /// 返回净化后的条目路径（分隔符归一为 `/`），并把本条目声明大小累进
 /// `declared_total`。
@@ -1985,8 +1985,8 @@ mod tests {
     ];
 
     /// 底座安装安全原语复用的等价性钉：旧内联「饱和累加 + 严格大于才拒绝」
-    /// 的大小闸 vs `deepseek_tui::skills::install::add_entry_size`，含 `== max`
-    /// 放行边界与 u64 饱和边界。委托实现的错误路径不再把新累计值写回
+    /// 的大小闸 vs `deepseek_tui::skills::install::add_entry_size`（`checked_add`，
+    /// 溢出返回错误），含 `== max` 放行边界与 u64 溢出边界。委托实现的错误路径不再把新累计值写回
     /// `declared_total`（旧实现先写回再返回 Err）——错误会直接中止导入，累计
     /// 值随之作废，无可观察差异。
     ///
