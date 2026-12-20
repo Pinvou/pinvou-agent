@@ -397,19 +397,33 @@ impl RecoveryPersistence {
 impl Drop for RecoveryPersistence {
     fn drop(&mut self) {
         // Close the queue first: the writer drains every accepted job before
-        // `recv` returns `None`, and `join` makes that drain teardown-visible.
+        // `recv` returns `None`. Closing the sender is a cheap non-blocking
+        // operation, so it may run inline (even on a runtime worker), and
+        // accepted jobs remain durable in FIFO order.
         self.sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(handle) = self
+        let Some(handle) = self
             .join
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-        {
-            let _ = handle.join();
-        }
+        else {
+            return;
+        };
+        // The join can block behind the timing-store mutation lock or
+        // synchronous file IO. Drop may run on a tokio runtime worker when
+        // the forwarder task is aborted (cancel/abort teardown), and a
+        // synchronous join there stalls that worker for the whole drain.
+        // Hand the wait to a dedicated blocking teardown thread instead;
+        // dropping the JoinHandle on spawn failure detaches the writer
+        // thread, which still drains every accepted job before exiting.
+        let _ = std::thread::Builder::new()
+            .name("pinvou-recovery-persistence-teardown".into())
+            .spawn(move || {
+                let _ = handle.join();
+            });
     }
 }
 
@@ -3288,6 +3302,8 @@ mod tests {
             );
         }
         drop(writer);
+        // All jobs were already drained by the flush above; the background
+        // teardown thread only closes and joins the writer.
         assert_eq!(sunk.lock().unwrap().len(), 3);
     }
 
@@ -3336,6 +3352,53 @@ mod tests {
         );
         drop(writer);
         assert!(job_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_does_not_block_concurrent_workers_on_the_persistence_drain() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (drained_tx, drained_rx) = std::sync::mpsc::channel::<()>();
+        let writer = super::RecoveryPersistence::spawn_with(move |_job| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            let _ = drained_tx.send(());
+        });
+        let waiting = recovery_receipt(Some("child-blocked"), Some("op-blocked"), None, "waiting");
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        // The forwarder task owns the only Arc: aborting it drops the last
+        // handle (and the writer) on whichever worker polls the abort.
+        let task = tokio::spawn(async move {
+            writer.enqueue_receipt(&waiting);
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        ready_rx.await.unwrap();
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        task.abort();
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+        let elapsed = started.elapsed();
+        // Always release the blocked writer before asserting so a failing
+        // run cannot leave the writer thread parked forever.
+        let released = joined.is_ok();
+        release_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || drained_rx.recv().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            released,
+            "aborting the forwarder must not block the runtime worker on the persistence drain"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "abort teardown must return promptly, took {elapsed:?}"
+        );
+        let cancelled = joined.unwrap().unwrap_err();
+        assert!(cancelled.is_cancelled());
     }
 
     #[tokio::test]
@@ -3417,6 +3480,7 @@ mod tests {
         );
         writer.enqueue_receipt(&waiting_a);
         drop(observations);
+        writer.flush_async().await;
         drop(writer);
         let noticed: Vec<_> = notices
             .lock()
