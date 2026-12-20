@@ -595,9 +595,9 @@ fingerprints=(
 
   # 2026-12-07 批次：CodeWhale #183 把 DeepSeek/xAI strict schema 整形面登记为
   # fork-retained（docs/fork-modifications.md「CodeWhale #183」节）。本组按名钉住该面
-  # 在 PR 头 `3981a176c9` 上真实存在的结果式行为钉——改名或删除立即响红；是否真的执行
+  # 在当前 PR 头 `604db98ed3` 上真实存在的结果式行为钉——改名或删除立即响红；是否真的执行
   # 由第 2 层的 `forkguard_` 过滤器与 run_pinned_strict_pattern_tests 的「1 passed」
-  # 纪律验证。每一行都在该头逐条核对过（源码命中 + `cargo test <名>` 恰好 1 passed）。
+  # 纪律验证。每一行都在该头逐条核对过（源码命中）。
   # 注意：路径相对父仓根解析，随父仓 gitlink 抬到含 #183 的头之后才转绿；在 gitlink
   # 仍钉在旧头的过渡窗口内它们是红的（与 Layer 0 同因）。
   # 订正记录：本批次早先钉的是 `tests/schema_sanitize_forkguard.rs` 与 Split A 的十条
@@ -744,7 +744,7 @@ run_pinned_session_reader_tests || fail=1
 # forkguard_ prefix and are selected by the generic filter). Pin them by
 # name with the same "1 passed" discipline: a rename or deletion is a loud
 # failure, not a silent no-op. Every name below was verified against the PR
-# head `3981a176c9` (source hit + exactly one test run).
+# head `604db98ed3` (source hit; the runner supplies the execution check).
 run_pinned_strict_pattern_tests() {
   local test output
   for test in \
