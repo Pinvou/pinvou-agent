@@ -11,6 +11,7 @@ import {
 const labels = {
   visualWarningTruncatedPages: 'Preview truncated to the first 30 pages.',
   visualWarningConvertFailed: 'Document conversion failed.',
+  visualWarningPreviewTooLarge: 'This file is too large to preview.',
 };
 
 test('known warning codes map to the localized label', () => {
@@ -21,6 +22,10 @@ test('known warning codes map to the localized label', () => {
   assert.equal(
     localizedVisualWarning({ warning: '中文原始文案', warning_code: 'convertFailed' }, labels),
     labels.visualWarningConvertFailed,
+  );
+  assert.equal(
+    localizedVisualWarning({ warning: '中文原始文案', warning_code: 'previewTooLarge' }, labels),
+    labels.visualWarningPreviewTooLarge,
   );
 });
 
@@ -34,6 +39,7 @@ test('unknown or missing code falls back, never to the raw string', () => {
 test('only the LibreOffice conversion path offers the dependency shortcut', () => {
   assert.equal(visualWarningNeedsDependencyCheck({ warning_code: 'convertFailed' }), true);
   assert.equal(visualWarningNeedsDependencyCheck({ warning_code: 'truncatedPages' }), false);
+  assert.equal(visualWarningNeedsDependencyCheck({ warning_code: 'previewTooLarge' }), false);
   assert.equal(visualWarningNeedsDependencyCheck({ warning: 'LibreOffice 转换失败' }), false);
   assert.equal(visualWarningNeedsDependencyCheck(null), false);
 });
