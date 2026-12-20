@@ -841,7 +841,7 @@ test('web approval：chat:done 终态清扫移除等待通告并 tombstone', asy
     'terminal-swept approval id must be tombstoned against late replays');
 });
 
-test('web approval：tombstone 512 硬上界（在途窗口内全钉也截断，最新保留最老淘汰）', async () => {
+test('web approval：tombstone 512 硬上界（在途窗口内全钉也截断，受影响重放窗口整体作废）', async () => {
   const rt = bootWebBridge();
   rt.setHandler('web_access_load_session_chunk', () => emptyTranscript('chat-cap'));
   const pending = rt.defer('get_pending_approvals');
@@ -857,11 +857,11 @@ test('web approval：tombstone 512 硬上界（在途窗口内全钉也截断，
   ]);
   for (let tick = 0; tick < 5; tick++) await new Promise(r => { setTimeout(r, 0); });
   const view = rt.view();
-  assert.ok(view.chatItems.some(item => item && item.webApprovalUnsupported && item.approvalId === 'ap-cap-0'),
-    'oldest tombstone evicted at the hard 512 cap (snapshot may resurrect ap-cap-0)');
+  assert.ok(!view.chatItems.some(item => item && item.webApprovalUnsupported && item.approvalId === 'ap-cap-0'),
+    'evicting a pinned tombstone must invalidate the in-flight replay window: the resolved entry stays suppressed');
   assert.ok(!view.chatItems.some(item => item && item.webApprovalUnsupported && item.approvalId === 'ap-cap-599'),
     'newest 512 tombstones survive the in-flight flood');
-  assert.equal(view.busy, true, 'only the non-tombstoned snapshot entry raises busy');
+  assert.equal(view.busy, false, 'an invalidated snapshot must not restore busy');
   rt.emit('chat:approval_required', {
     session_id: 'chat-cap', approval_id: 'ap-cap-599', tool_name: 'write_file',
   });

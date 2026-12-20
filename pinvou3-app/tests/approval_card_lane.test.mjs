@@ -535,6 +535,37 @@ try {
       }
     }
 
+    // ── 评审 P2（Jensen 2026-12-18）：全钉满 512 时淘汰最老 pinned 墓碑
+    // 不能只是忘掉证据——那会让在途快照把已决议审批重新插回活卡。淘汰
+    // 一个 pinned 墓碑必须推进该会话的回放终态代（失效整个在途窗口），
+    // 而未钉淘汰（普通 LRU）不得误脉冲终态代。
+    {
+      const trackerSource = read('src', 'shared', 'bridge-shared-helpers.js');
+      const trackerWin = {};
+      vm.runInContext(trackerSource, vm.createContext({ window: trackerWin, globalThis: trackerWin, console, Date, String }),
+        { filename: 'approval-card-lane-tombstone-evict-invalidate.js' });
+      // 1) 全钉满 512 → 新插入淘汰最老 pinned → 推进在途会话的终态代。
+      const state = { approvalReplayInFlight: new Map([['s1', 1]]) };
+      const tracker = trackerWin.PinvouBridgeShared.createStateApprovalTombstoneTracker(state);
+      tracker.tombstone('s1', 'ap-evict-pinned');
+      for (let i = 0; i < 511; i++) tracker.tombstone('s1', `ap-pin-${i}`);
+      assert.equal(state.approvalReplayTombstones.size, 512, '前置：512 硬上界全钉');
+      assert.equal((state.approvalReplayTerminalSeq && state.approvalReplayTerminalSeq.get('s1')) || 0, 0,
+        '前置：窗口内未发生 pinned 淘汰前终态代不动');
+      tracker.tombstone('s1', 'ap-new');
+      assert.equal(state.approvalReplayTombstones.size, 512, '淘汰后仍守 512 硬上界');
+      assert.ok(!state.approvalReplayTombstones.has('s1\u0000ap-evict-pinned'),
+        '最老 pinned 墓碑被淘汰');
+      assert.equal(state.approvalReplayTerminalSeq.get('s1'), 1,
+        '淘汰 pinned 墓碑必须推进该会话的回放终态代，使在途快照整批作废');
+      // 2) 普通未钉淘汰不得推进终态代。
+      const plainState = {};
+      const plainTracker = trackerWin.PinvouBridgeShared.createStateApprovalTombstoneTracker(plainState);
+      for (let i = 0; i < 513; i++) plainTracker.tombstone('s2', `ap-plain-${i}`);
+      assert.ok(!plainState.approvalReplayTerminalSeq || !plainState.approvalReplayTerminalSeq.has('s2'),
+        '未钉墓碑的普通 LRU 淘汰不得误伤回放终态代');
+    }
+
     // ── reviewer P2（评审 5749588942 / 5749912714）：窗口关闭回收不得早于
     // 返回快照的消费 ── 3f8f6a4d1 把「释放 pin + 回收」放进读回程的
     // finally，而 pending 的消费（approvalIsTombstoned 过滤）在其后：窗口外

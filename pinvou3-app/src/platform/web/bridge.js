@@ -4579,6 +4579,11 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
     pinned: webApprovalTombstonePinned,
     cap: WEB_APPROVAL_TOMBSTONE_CAP,
     isInFlight: function (sid) { return !!webPendingApprovalsInFlight[String(sid)]; },
+    // Evicting a pinned tombstone while its session's snapshot is in flight
+    // forgets the only per-id replay evidence; bump the terminal generation
+    // so that stale snapshot is invalidated wholesale (no resurrected notice,
+    // no restored busy). bumpWebApprovalReplayTerminalSeq is hoisted.
+    invalidateReplay: function (sid) { bumpWebApprovalReplayTerminalSeq(sid); },
   });
   function webApprovalTombstoneKey(sid, approvalId) {
     return String(sid || "") + "\u0000" + String(approvalId || "");

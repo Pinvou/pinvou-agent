@@ -6661,8 +6661,26 @@
     const isInFlight = typeof opts.isInFlight === "function"
       ? opts.isInFlight
       : function () { return false; };
+    // Evicting a pinned tombstone removes the only per-id replay evidence an
+    // outstanding snapshot consumer could still consult. The lane supplies
+    // this hook to invalidate the affected replay window (bump its terminal
+    // generation) before the evidence is gone, so a stale in-flight snapshot
+    // is dropped wholesale instead of resurrecting the resolved approval.
+    const invalidateReplay = typeof opts.invalidateReplay === "function"
+      ? opts.invalidateReplay
+      : function () {};
     function keyFor(sid, approvalId) {
       return String(sid) + "\u0000" + String(approvalId);
+    }
+    function evictVictim(map, pinned, victim) {
+      if (victim === null || victim === undefined) return;
+      const wasPinned = !!(pinned && pinned.has(victim));
+      map.delete(victim);
+      if (pinned) pinned.delete(victim);
+      if (wasPinned) {
+        const sep = victim.indexOf("\u0000");
+        invalidateReplay(sep >= 0 ? victim.slice(0, sep) : victim);
+      }
     }
     function tombstone(sid, approvalId) {
       if (!sid || !approvalId) return;
@@ -6684,10 +6702,7 @@
           const oldest = map.keys().next().value;
           if (oldest !== undefined) victim = oldest;
         }
-        if (victim !== null) {
-          map.delete(victim);
-          if (pinned) pinned.delete(victim);
-        }
+        evictVictim(map, pinned, victim);
       }
       map.set(key, true);
     }
@@ -6729,8 +6744,7 @@
           if (oldest !== undefined) victim = oldest;
         }
         if (victim === null) break;
-        map.delete(victim);
-        if (pinned) pinned.delete(victim);
+        evictVictim(map, pinned, victim);
       }
     }
     function sweepSession(sid) {
@@ -6767,6 +6781,21 @@
       },
       isInFlight: function (sid) {
         return ((state.approvalReplayInFlight && state.approvalReplayInFlight.get(String(sid))) || 0) > 0;
+      },
+      invalidateReplay: function (sid) {
+        if (!sid) return;
+        if (!state.approvalReplayTerminalSeq) state.approvalReplayTerminalSeq = new Map();
+        const map = state.approvalReplayTerminalSeq;
+        const key = String(sid);
+        map.set(key, (map.get(key) || 0) + 1);
+        if (map.size > 512) {
+          for (const candidate of map.keys()) {
+            if (state.approvalReplayInFlight &&
+                (state.approvalReplayInFlight.get(candidate) || 0) > 0) continue;
+            map.delete(candidate);
+            break;
+          }
+        }
       },
     });
   }
