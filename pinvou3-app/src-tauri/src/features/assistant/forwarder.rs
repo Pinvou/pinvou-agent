@@ -296,7 +296,17 @@ impl ChildRecoveryReceipts {
 }
 
 enum RecoveryPersistenceJob {
-    Receipt(RecoveryReceipt),
+    Receipt {
+        receipt: RecoveryReceipt,
+        /// Foreground turn group captured when the job was ADMITTED (the
+        /// newest active turn queued for the session at that instant). The
+        /// writer drains the queue asynchronously, and the forwarder's
+        /// terminal handling (`finish_turn`) pops/advances the active-turn
+        /// map independently before the flush; re-reading the map at write
+        /// time could drop the receipt or attribute it to a newer turn.
+        /// Child receipts stay on their stable `agent:<id>` group.
+        foreground_turn_id: Option<String>,
+    },
     Terminal {
         agent_id: String,
         status: &'static str,
@@ -322,11 +332,15 @@ struct RecoveryPersistence {
 impl RecoveryPersistence {
     fn spawn(store: SessionStore, session_id: String) -> std::sync::Arc<Self> {
         Self::spawn_with(move |job| match job {
-            RecoveryPersistenceJob::Receipt(receipt) => {
-                crate::features::assistant::timing::record_model_recovery(
+            RecoveryPersistenceJob::Receipt {
+                receipt,
+                foreground_turn_id,
+            } => {
+                crate::features::assistant::timing::record_model_recovery_with_group(
                     &store,
                     &session_id,
                     &receipt,
+                    foreground_turn_id.as_deref(),
                 );
             }
             RecoveryPersistenceJob::Terminal { agent_id, status } => {
@@ -375,9 +389,20 @@ impl RecoveryPersistence {
     }
 
     fn enqueue_receipt(&self, receipt: &RecoveryReceipt) {
-        let _ = self.enqueue(RecoveryWriterCommand::Job(RecoveryPersistenceJob::Receipt(
-            receipt.clone(),
-        )));
+        self.enqueue_receipt_with_group(receipt, None);
+    }
+
+    fn enqueue_receipt_with_group(
+        &self,
+        receipt: &RecoveryReceipt,
+        foreground_turn_id: Option<String>,
+    ) {
+        let _ = self.enqueue(RecoveryWriterCommand::Job(
+            RecoveryPersistenceJob::Receipt {
+                receipt: receipt.clone(),
+                foreground_turn_id,
+            },
+        ));
     }
 
     fn enqueue_terminal(&self, agent_id: String, status: &'static str) {
@@ -495,7 +520,16 @@ fn publish_recovery_receipt(
     receipt: &RecoveryReceipt,
 ) {
     publish_model_recovery_event(app, session_id, receipt);
-    persistence.enqueue_receipt(receipt);
+    // Capture the foreground turn group at ADMISSION time for a foreground
+    // receipt; the writer runs asynchronously after the forwarder's terminal
+    // handling may already have popped/advanced the active-turn map. Child
+    // receipts (agent_id present) keep their own stable group.
+    let foreground_turn_id = receipt
+        .agent_id
+        .is_none()
+        .then(|| crate::features::assistant::timing::current_foreground_turn_id(session_id))
+        .flatten();
+    persistence.enqueue_receipt_with_group(receipt, foreground_turn_id);
 }
 
 /// Foreground receipts must belong to the turn this forwarder is displaying.
@@ -2797,7 +2831,7 @@ mod tests {
 
     fn job_label(job: &super::RecoveryPersistenceJob) -> (String, String) {
         match job {
-            super::RecoveryPersistenceJob::Receipt(receipt) => (
+            super::RecoveryPersistenceJob::Receipt { receipt, .. } => (
                 receipt.agent_id.clone().unwrap_or_default(),
                 receipt.state.clone(),
             ),

@@ -521,11 +521,40 @@ fn append_recovery_event(store: &SessionStore, session_id: &str, entry: serde_js
     }
 }
 
+/// The foreground turn group that would own a foreground recovery receipt
+/// admitted at this instant (the newest active turn queued for the session).
+/// Callers that enqueue persistence asynchronously capture this at admission
+/// time so a later terminal `finish_turn` (which pops the active queue) or a
+/// newer turn cannot drop or re-attribute an already-admitted receipt.
+pub fn current_foreground_turn_id(session_id: &str) -> Option<String> {
+    active_turns().lock().ok().and_then(|map| {
+        map.get(session_id)
+            .and_then(|q| q.back())
+            .map(|t| t.turn_id.clone())
+    })
+}
+
 /// Persist content-free recovery receipts beside the existing resumable transcript.
 pub fn record_model_recovery(
     store: &SessionStore,
     session_id: &str,
     receipt: &deepseek_tui::core::events::RecoveryReceipt,
+) {
+    record_model_recovery_with_group(store, session_id, receipt, None);
+}
+
+/// Same as [`record_model_recovery`], but a foreground receipt uses the
+/// `admitted_turn_id` captured when the persistence job was admitted instead
+/// of consulting the then-current active-turn map. This keeps FIFO-persisted
+/// receipts attributed to the turn that owned them even when the forwarder's
+/// terminal handling has since popped/advanced the active queue. Child
+/// receipts keep their stable `agent:<id>` group; `None` falls back to the
+/// legacy active-turn lookup.
+pub fn record_model_recovery_with_group(
+    store: &SessionStore,
+    session_id: &str,
+    receipt: &deepseek_tui::core::events::RecoveryReceipt,
+    admitted_turn_id: Option<&str>,
 ) {
     // Background/off-turn children own a stable observation group, independent
     // of whichever foreground user turn happens to be active when they report.
@@ -533,13 +562,8 @@ pub fn record_model_recovery(
         .agent_id
         .as_ref()
         .map(|id| format!("agent:{id}"))
-        .or_else(|| {
-            active_turns().lock().ok().and_then(|map| {
-                map.get(session_id)
-                    .and_then(|q| q.back())
-                    .map(|t| t.turn_id.clone())
-            })
-        });
+        .or_else(|| admitted_turn_id.map(str::to_string))
+        .or_else(|| current_foreground_turn_id(session_id));
     let Some(turn_id) = turn_id else {
         return;
     };
@@ -994,6 +1018,41 @@ mod tests {
             assert_eq!(
                 recovery["model_recovery"]["next_retry_at_ms"],
                 1900000000000_i64
+            );
+            clear_session(sid);
+        });
+    }
+
+    #[test]
+    fn model_recovery_group_captured_at_admission_survives_terminal_finish() {
+        crate::platform::test_support::with_temp_home("model-recovery-admitted-group", || {
+            let (store, id) = create_recovery_fixture();
+            let sid = id.as_str();
+            let admitted = start_turn(sid);
+            let receipt = deepseek_tui::core::events::RecoveryReceipt {
+                agent_id: None,
+                operation_id: Some("operation-admitted".into()),
+                turn_id: None,
+                attempt: 1,
+                max_attempts: 20,
+                next_retry_at_ms: None,
+                state: "waiting".into(),
+            };
+            // Admission point: the active turn queue owns the foreground group.
+            let captured = current_foreground_turn_id(sid);
+            assert_eq!(captured.as_deref(), Some(admitted.as_str()));
+            // The forwarder terminal handling pops/finishes the active turn
+            // before the persistence writer drains the admitted job.
+            finish_turn(sid, "Interrupted", Some("fixture terminal"));
+            record_model_recovery_with_group(&store, sid, &receipt, captured.as_deref());
+            let events = read_timeline(sid).unwrap();
+            let recovery = events
+                .iter()
+                .find(|event| event.event == "model_recovery")
+                .expect("admitted foreground receipt must persist under its captured group");
+            assert_eq!(
+                recovery.turn_id, admitted,
+                "the admitted foreground group must survive the terminal finish (legacy lookup would drop it)"
             );
             clear_session(sid);
         });
