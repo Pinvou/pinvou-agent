@@ -1058,7 +1058,11 @@ mod tests {
                 "render_pdf_pages(path, &tmpdir, 150, PDF_OCR_MAX_PAGES.saturating_add(1))"
             )
         );
-        assert!(production.contains("pages.iter().take(visible_count)"));
+        assert!(
+            production.contains("page_cap_window(pages.len(), PDF_OCR_MAX_PAGES)")
+                && production.contains(".take(visible_count)"),
+            "the OCR loop must window pages to visible_count so the extra rendered page detects truncation"
+        );
         assert!(
             production.contains("render_pdf_pages(&pdf, tmpdir, 110, max_pages.saturating_add(1))")
         );
