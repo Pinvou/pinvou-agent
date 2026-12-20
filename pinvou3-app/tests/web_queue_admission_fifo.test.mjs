@@ -1548,7 +1548,7 @@ const sharedStripped = readSharedHelpers()
   .replace(/\/\*[\s\S]*?\*\//g, ' ')
   .replace(/\/\/[^\n]*/g, ' ');
 assert.equal(
-  (sharedStripped.match(/try \{\s*notify\(\);\s*\} catch \{/g) || []).length,
+  (sharedStripped.match(/function notifyContained\(\) \{\s*try \{\s*notify\(\);\s*\} catch \{/g) || []).length,
   1,
   '共享体 notifyContained 必须以 try/catch 收容订阅者异常（round-34 M2）'
 );
