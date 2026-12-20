@@ -1340,7 +1340,7 @@ test('secondary send surfaces ride the composer refs (welcome card / plan option
       stashSessionMentionDraft,
       restoreSessionMentionDraft,
       sessionRefs: REFS,
-      sendChatMessage: async (outgoing) => { calls.sent.push(outgoing); return accepted; },
+      sendChatMessage: async (outgoing, options) => { calls.sent.push(outgoing); calls.recoveryText = options?.unsentDraftText; return accepted; },
       setSessionRefs: (value) => { live.refs = typeof value === 'function' ? value(live.refs) : value; },
       console,
     };
@@ -1352,6 +1352,7 @@ test('secondary send surfaces ride the composer refs (welcome card / plan option
     const verdict = await sandbox.sendWithSessionRefs('总结一下当前进度');
     assert.equal(verdict, true);
     assert.equal(calls.sent[0], buildSessionMentionBlock(REFS) + '总结一下当前进度');
+    assert.equal(calls.recoveryText, '总结一下当前进度');
     assert.deepEqual([...live.refs], [], 'an accepted secondary send consumes the serialized refs');
   }
   {
@@ -1818,8 +1819,8 @@ test('pre-dispatch abandon paths resolve on the restore verdict (round-8 M1)', (
   assert.equal((webSource.match(/return abandonToOwnSession\(\);/g) || []).length, 3);
   assert.equal((chatSource.match(/if \(composerSource\.deleted \|\| state\.activeSessionId !== sid\) \{\s*return abandonToOwnSession\(\);/g) || []).length, 4);
   assert.equal((webBeforeAdmission.match(/if \(composerSource\.deleted \|\| state\.activeSessionId !== sid\) \{\s*(?:(?:\/\/[^\n]*)\n\s*)*return abandonToOwnSession\(\);/g) || []).length, 2);
-  assert.match(chatSource, /function abandonToOwnSession\(\) \{\s*abandonPreparedAttachments\(\);\s*if \(options\?\.restoreToDraft === false\) return false;\s*if \(!composerSource\.deleted && restoreSteerText\(sid, text\)\) return "restored";\s*return retainUnsentDraft\(text\) \? "restored" : false;/);
-  assert.match(webSource, /function abandonToOwnSession\(\) \{\s*if \(options\?\.restoreToDraft === false\) return false;\s*if \(!composerSource\.deleted && restoreComposerText\(sid, text\)\) return "restored";\s*return retainUnsentDraft\(text\) \? "restored" : false;/);
+  assert.match(chatSource, /function abandonToOwnSession\(\) \{\s*abandonPreparedAttachments\(\);\s*if \(options\?\.restoreToDraft === false\) return false;\s*if \(!composerSource\.deleted && restoreSteerText\(sid, text\)\) return "restored";\s*return retainComposerUnsentDraft\(text, options\) \? "restored" : false;/);
+  assert.match(webSource, /function abandonToOwnSession\(\) \{\s*if \(options\?\.restoreToDraft === false\) return false;\s*if \(!composerSource\.deleted && restoreComposerText\(sid, text\)\) return "restored";\s*return retainComposerUnsentDraft\(text, options\) \? "restored" : false;/);
   // Materialize abort: the scoped recovery restores the stripped body, and
   // a refs-only message (nothing restorable) resolves "restored" as well —
   // the abort semantics are unchanged and the caller's failure tail needs
@@ -3241,7 +3242,7 @@ test('the plain send lane carries a real meta object through the whole funnel: t
   const handleSendFn = extractChatViewFunction('async function handleSend()');
   const recordFn = extractChatViewFunction('const recordSendMaterialization = (draftKey, meta) => {');
   const sendChatMessageFn = extractChatViewFunction('const sendChatMessage = useCallback(async (text, voiceContext) => {');
-  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner) => {');
+  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner, unsentDraftReservation, unsentDraftText) => {');
   const scrubKeys = () => {
     for (const key of ['draft:3', 'session:NEW']) {
       clearDraftMaterialization(key);
@@ -3570,7 +3571,7 @@ test('an accepted send settling while unmounted keeps the carry in the stash (ro
   const handleSendFn = extractChatViewFunction('async function handleSend()');
   const recordFn = extractChatViewFunction('const recordSendMaterialization = (draftKey, meta) => {');
   const sendChatMessageFn = extractChatViewFunction('const sendChatMessage = useCallback(async (text, voiceContext) => {');
-  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner) => {');
+  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner, unsentDraftReservation, unsentDraftText) => {');
   const store = recordingDraftStore();
   const keyRef = { current: null };
   const refsRef = { current: [] };
@@ -3863,7 +3864,7 @@ test('mid-await navigation then a committed create re-records the ledger target;
   const handleSendFn = extractChatViewFunction('async function handleSend()');
   const recordFn = extractChatViewFunction('const recordSendMaterialization = (draftKey, meta) => {');
   const sendChatMessageFn = extractChatViewFunction('const sendChatMessage = useCallback(async (text, voiceContext) => {');
-  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner) => {');
+  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner, unsentDraftReservation, unsentDraftText) => {');
   const store = recordingDraftStore();
   const keyRef = { current: null };
   const refsRef = { current: [] };
@@ -4017,7 +4018,7 @@ test('a reported-less failure after mid-await navigation keeps the chips on the 
   const handleSendFn = extractChatViewFunction('async function handleSend()');
   const recordFn = extractChatViewFunction('const recordSendMaterialization = (draftKey, meta) => {');
   const sendChatMessageFn = extractChatViewFunction('const sendChatMessage = useCallback(async (text, voiceContext) => {');
-  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner) => {');
+  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner, unsentDraftReservation, unsentDraftText) => {');
   const store = recordingDraftStore();
   const keyRef = { current: null };
   const refsRef = { current: [] };

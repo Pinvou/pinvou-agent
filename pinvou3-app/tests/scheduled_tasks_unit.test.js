@@ -7071,6 +7071,46 @@ async function desktopCheckedSteerRecoveryDoesNotResend() {
   }
 }
 
+async function desktopCheckedDropKeepsChipWhenRecoveryIsFull() {
+  const harness = createBridgeHarness(null, {
+    setTimeout() { return 1; },
+    clearTimeout() {},
+  });
+  const { bridge, handlers } = harness;
+  const sid = 'checked-steer-full-recovery';
+  const sends = [];
+  handlers.get_mode_state = () => ({ mode: 'auto' });
+  handlers.chat = args => {
+    sends.push(args.message);
+    return '17';
+  };
+  handlers.steer_chat = () => 'steer-full-recovery';
+  await bridge.sessions.switchToSession(sid);
+  assert.equal(await bridge.chat.sendMessage('running turn', {}, null, 'auto'), true);
+  assert.equal(await bridge.chat.sendMessage('checked follow-up', { followUpSessionId: sid }, null, 'auto', {
+    steerTarget: bridge.chat.captureSteerTarget(sid),
+  }), true);
+  await tick();
+  bridge.chat.setComposerDraft('occupied composer');
+  for (let index = 0; index < 256; index++) {
+    assert.equal(bridge.chat.retainUnsentDraft('old recovery ' + index), true);
+  }
+  await harness.emit('chat:steer_dropped', { session_id: sid, steer_id: 'steer-full-recovery' });
+  await tick();
+  const { queued, unsentDrafts } = bridge.state.get('chat');
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].text, 'checked follow-up');
+  assert.equal(queued[0].unconfirmed, true);
+  assert.equal(unsentDrafts.length, 256);
+  assert.equal(unsentDrafts[0].text, 'old recovery 0');
+  assert.equal(unsentDrafts.at(-1).text, 'old recovery 255');
+  assert.equal(bridge.chat.getComposerDraft(), 'occupied composer');
+  await harness.emit('chat:done', { session_id: sid, status: 'Completed' });
+  await tick();
+  assert.deepEqual(sends, ['running turn']);
+  assert.equal(bridge.state.get('chat').queued[0].text, 'checked follow-up');
+}
+
 async function desktopQueueRefusalPreservesOrderAfterHeldChipSettles() {
   const timers = [];
   const { bridge, handlers, emit } = createBridgeHarness(null, {
@@ -11039,6 +11079,7 @@ Promise.resolve()
   .then(desktopSendChecksTheDisplayedMode)
   .then(desktopSteerBindsTheCapturedNativeTurn)
   .then(desktopCheckedSteerRecoveryDoesNotResend)
+  .then(desktopCheckedDropKeepsChipWhenRecoveryIsFull)
   .then(desktopQueueRefusalPreservesOrderAfterHeldChipSettles)
   .then(desktopCheckedWatchdogUsesLiveQueue)
   .then(desktopDirectModeRefusalWakesOrdinaryQueue)

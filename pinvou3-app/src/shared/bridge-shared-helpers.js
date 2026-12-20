@@ -6722,11 +6722,71 @@
   }
 
   let unsentDraftId = 0;
+  const MAX_UNSENT_DRAFTS = 256;
+  const MAX_UNSENT_DRAFT_CHARS = 1000000;
+  const pendingUnsentDrafts = new WeakMap();
 
-  function retainUnsentDraft(state, text, notify) {
+  function unsentDraftUsage(state, reservations, except) {
+    const drafts = state.unsentDrafts || [];
+    let count = drafts.length;
+    let chars = drafts.reduce((total, draft) => total + String(draft.text || "").length, 0);
+    for (const [token, reservation] of reservations || []) {
+      if (token === except) continue;
+      count++;
+      chars += reservation.chars;
+    }
+    return { count, chars };
+  }
+
+  // Reserve before a send can clear the source or await navigation. An
+  // accepted in-flight send must have room to restore its text if needed.
+  function reserveUnsentDraft(state, text, originSessionId = state.activeSessionId || null) {
+    if (!text) return null;
+    let reservations = pendingUnsentDrafts.get(state);
+    const usage = unsentDraftUsage(state, reservations);
+    if (usage.count >= MAX_UNSENT_DRAFTS || usage.chars + text.length > MAX_UNSENT_DRAFT_CHARS) return false;
+    if (!reservations) {
+      reservations = new Map();
+      pendingUnsentDrafts.set(state, reservations);
+    }
+    const token = {};
+    reservations.set(token, { chars: text.length, originSessionId });
+    return token;
+  }
+
+  function fitUnsentDraftReservation(state, token, text) {
+    const reservations = pendingUnsentDrafts.get(state);
+    const reservation = reservations?.get(token);
+    if (!reservation) return false;
+    if (text.length <= reservation.chars) return true;
+    const usage = unsentDraftUsage(state, reservations, token);
+    if (usage.chars + text.length > MAX_UNSENT_DRAFT_CHARS) return false;
+    reservation.chars = text.length;
+    return true;
+  }
+
+  function releaseUnsentDraft(state, token) {
+    const reservations = pendingUnsentDrafts.get(state);
+    if (!reservations) return;
+    reservations.delete(token);
+    if (!reservations.size) pendingUnsentDrafts.delete(state);
+  }
+
+  function retainUnsentDraft(state, text, notify, reservationToken) {
     if (!text) return false;
-    state.unsentDrafts = [...(state.unsentDrafts || []), { id: ++unsentDraftId, text }];
-    notify();
+    const token = reservationToken || reserveUnsentDraft(state, text);
+    if (!token || !fitUnsentDraftReservation(state, token, text)) return false;
+    const reservation = pendingUnsentDrafts.get(state).get(token);
+    releaseUnsentDraft(state, token);
+    state.unsentDrafts = [...(state.unsentDrafts || []), {
+      id: ++unsentDraftId, text, originSessionId: reservation.originSessionId,
+    }];
+    try {
+      notify();
+    } catch {
+      // The draft is already retained; a subscriber error must not report a
+      // failed restore or cause the same text to be recovered twice.
+    }
     return true;
   }
 
@@ -6758,6 +6818,9 @@
     // F-FE13-2：assistant_done 时间线记录构建器（无 deps，静态共享）。
     buildAssistantDoneTimelineRecord,
     trackComposerSend,
+    reserveUnsentDraft,
+    fitUnsentDraftReservation,
+    releaseUnsentDraft,
     retainUnsentDraft,
     takeUnsentDraft,
   });

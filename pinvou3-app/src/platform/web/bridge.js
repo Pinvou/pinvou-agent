@@ -449,6 +449,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       acceptPlanFailed: "⚠️ accept_plan failed: ",
       planDiscarded: "🚪 Plan discarded", discardPlanFailed: "⚠️ discard_plan failed: ", exitPlanFailed: "⚠️ Failed to exit Plan: ", switchModeFailed: "⚠️ Failed to switch mode: ", planContinueFailed: "⚠️ Failed to send continue instruction: ", modePersistFailed: "⚠️ Mode applied but NOT saved — a restart keeps whatever part was saved: ",modeAskPersistFailed: "The switch is effective, but the ask-on-guardrail setting failed to save: ", modeSyncFailedEffective: "The switch is effective, but the live engine sync failed; toggle the mode again to repair it: ", editResendSyncPending: "The last mode switch failed its live engine sync, so the edit resend is not accepted — toggle the mode again and retry", webPostureUnknown: "⚠️ Could not determine this session's approval posture — the request was not accepted, please retry", 
       replanRequested: "📋 Asking the AI to re-plan…",
+      unsentDraftLimitReached: "Unsent draft storage is full. Restore or discard an existing draft before trying again.",
       sessionModeChanged: "The work mode changed or could not be confirmed. Check it and send again.",
       openFailed: "⚠️ Open failed: ", pasteImageFailed: "⚠️ Paste image failed: ",
       filePickUnavailable: "⚠️ File picker unavailable", filePickFailed: "⚠️ File selection failed: ",
@@ -587,6 +588,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       acceptPlanFailed: "⚠️ accept_plan に失敗: ",
       planDiscarded: "🚪 プランを破棄", discardPlanFailed: "⚠️ discard_plan に失敗: ", exitPlanFailed: "⚠️ Plan の終了に失敗: ", switchModeFailed: "⚠️ モード切替に失敗: ", planContinueFailed: "⚠️ 継続指示の送信に失敗: ", modePersistFailed: "⚠️ モードは反映されましたが未保存です——再起動後は保存できた部分が維持されます: ",modeAskPersistFailed: "モードは有効になりましたが、「ガードレール命中時に確認」の設定の保存に失敗しました: ", modeSyncFailedEffective: "モードは有効になりましたが、エンジンとの即時同期に失敗しました。再度切り替えると修復できます: ", editResendSyncPending: "前回のモード切り替えでエンジンとの同期に失敗したため、編集の再送は受理されません。もう一度モードを切り替えてから再試行してください", webPostureUnknown: "⚠️ このセッションの承認モードを確認できなかったため、リクエストは受理されませんでした。再試行してください", 
       replanRequested: "📋 AI にプランを出し直させています…",
+      unsentDraftLimitReached: "未送信の下書きが上限に達しました。既存の下書きを復元または破棄してから、もう一度お試しください。",
       sessionModeChanged: "作業モードが変更されたか、確認できませんでした。確認して再送信してください。",
       openFailed: "⚠️ 開けませんでした: ", pasteImageFailed: "⚠️ 画像の貼り付けに失敗: ",
       filePickUnavailable: "⚠️ ファイル選択を利用できません", filePickFailed: "⚠️ ファイル選択に失敗: ",
@@ -725,6 +727,7 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       acceptPlanFailed: "⚠️ accept_plan 失败: ",
       planDiscarded: "🚪 已放弃此方案", discardPlanFailed: "⚠️ discard_plan 失败: ", exitPlanFailed: "⚠️ 退出 Plan 失败: ", switchModeFailed: "⚠️ 切换模式失败: ", planContinueFailed: "⚠️ 发送继续执行指令失败: ", modePersistFailed: "⚠️ 模式已生效但未保存——重启后以已保存的部分为准： ",modeAskPersistFailed: "模式已生效，但 ask-on-guardrail 设置未保存： ", modeSyncFailedEffective: "模式已生效，但引擎实时同步失败；重新切换一次可修复： ", editResendSyncPending: "上一次模式切换与引擎实时同步失败，编辑重发暂不受理——请重新切换一次模式后再试", webPostureUnknown: "⚠️ 未能确定该会话的审批档位，本次未受理——请重试", 
       replanRequested: "📋 让 AI 重出方案…",
+      unsentDraftLimitReached: "未发送草稿已达上限。请先恢复或丢弃已有草稿，再重试。",
       sessionModeChanged: "工作模式已变更或未能确认，请确认后重新发送。",
       openFailed: "⚠️ 打开失败: ", pasteImageFailed: "⚠️ 粘贴图片失败: ",
       filePickUnavailable: "⚠️ 文件选择不可用", filePickFailed: "⚠️ 选择文件失败: ",
@@ -3630,8 +3633,20 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
   // Web retains its fresh RPC posture admission; it does not claim the
   // desktop native expected-mode reservation contract.
   function sendMessage(text, meta, voiceOwner, _composerMode, options) {
+    const supplied = options?.unsentDraftReservation;
+    const originSessionId = meta?.followUpSessionId || (voiceOwner ? voiceOwner.sessionId : state.activeSessionId || null);
+    const recoveryText = options?.unsentDraftText ?? stripMentionBlockForComposerRestore(text);
+    const reservation = supplied || (options?.restoreToDraft === false ? null : reserveUnsentDraft(recoveryText, originSessionId));
+    if (reservation === false) return Promise.resolve(false);
+    if (supplied && !window.PinvouBridgeShared.fitUnsentDraftReservation(
+      state, supplied, recoveryText)) {
+      reportUnsentDraftLimit();
+      return Promise.resolve(false);
+    }
     return window.PinvouBridgeShared.trackComposerSend(state, composerSource =>
-      sendComposerMessage(text, meta, voiceOwner, _composerMode, options, composerSource));
+      sendComposerMessage(text, meta, voiceOwner, _composerMode,
+        { ...options, unsentDraftReservation: reservation }, composerSource))
+      .finally(() => { if (!supplied) releaseUnsentDraft(reservation); });
   }
 
   // eslint-disable-next-line sonarjs/cognitive-complexity -- single send state machine mirroring the tauri lane (ownership guard + first-turn materialization + admission); split tracked separately
@@ -3778,7 +3793,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     function abandonToOwnSession() {
       if (options?.restoreToDraft === false) return false;
       if (!composerSource.deleted && restoreComposerText(sid, text)) return "restored";
-      return retainUnsentDraft(text) ? "restored" : false;
+      return retainComposerUnsentDraft(text, options) ? "restored" : false;
     }
     function queuePrepared(prepared) {
       state.queued.push(makeQueuedMessage(
@@ -3951,8 +3966,35 @@ function prefillComposer(text, append) { return pinvouSharedweb().prefillCompose
     return true;
   }
 
-  function retainUnsentDraft(text) {
-    return window.PinvouBridgeShared.retainUnsentDraft(state, stripMentionBlockForComposerRestore(text), notify);
+  function reportUnsentDraftLimit() {
+    try {
+      addSystemItem(bt("unsentDraftLimitReached"));
+      notify();
+    } catch {
+      // The refusal is already determined; a subscriber cannot admit it.
+    }
+  }
+
+  function reserveUnsentDraft(text, originSessionId = state.activeSessionId || null) {
+    const token = window.PinvouBridgeShared.reserveUnsentDraft(state, text, originSessionId);
+    if (token === false) reportUnsentDraftLimit();
+    return token;
+  }
+
+  function releaseUnsentDraft(token) {
+    window.PinvouBridgeShared.releaseUnsentDraft(state, token);
+  }
+
+  function retainUnsentDraft(text, token, raw = false) {
+    const body = raw ? text : stripMentionBlockForComposerRestore(text);
+    const retained = window.PinvouBridgeShared.retainUnsentDraft(state, body, notify, token);
+    if (body && !retained) reportUnsentDraftLimit();
+    return retained;
+  }
+
+  function retainComposerUnsentDraft(text, options) {
+    const raw = options?.unsentDraftText;
+    return retainUnsentDraft(raw ?? text, options?.unsentDraftReservation, raw !== undefined);
   }
 
   function takeUnsentDraft(id, destination) {
@@ -7574,6 +7616,8 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
     retryFirstTurn,
     prefillComposer,
     restoreTaskDraft,
+    reserveUnsentDraft,
+    releaseUnsentDraft,
     retainUnsentDraft,
     takeUnsentDraft,
     removeQueued,

@@ -94,8 +94,35 @@ function setComposerDraft(value) { return pinvouSharedtauriChat().setComposerDra
     return true;
   }
 
-  function retainUnsentDraft(text) {
-    return window.PinvouBridgeShared.retainUnsentDraft(state, stripMentionBlockForComposerRestore(text), notify);
+  function reportUnsentDraftLimit() {
+    try {
+      addSystemItem(bt("unsentDraftLimitReached"), { turnErrorNotice: true });
+      notify();
+    } catch {
+      // The refusal is already determined; a subscriber cannot admit it.
+    }
+  }
+
+  function reserveUnsentDraft(text, originSessionId = state.activeSessionId || null) {
+    const token = window.PinvouBridgeShared.reserveUnsentDraft(state, text, originSessionId);
+    if (token === false) reportUnsentDraftLimit();
+    return token;
+  }
+
+  function releaseUnsentDraft(token) {
+    window.PinvouBridgeShared.releaseUnsentDraft(state, token);
+  }
+
+  function retainUnsentDraft(text, token, raw = false) {
+    const body = raw ? text : stripMentionBlockForComposerRestore(text);
+    const retained = window.PinvouBridgeShared.retainUnsentDraft(state, body, notify, token);
+    if (body && !retained) reportUnsentDraftLimit();
+    return retained;
+  }
+
+  function retainComposerUnsentDraft(text, options) {
+    const raw = options?.unsentDraftText;
+    return retainUnsentDraft(raw ?? text, options?.unsentDraftReservation, raw !== undefined);
   }
 
   function takeUnsentDraft(id, destination) {
@@ -678,17 +705,28 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
 
   function retainCheckedSteerText(sid, text) {
     if (state.activeSessionId === sid && String(state.composerDraft || "").trim() === "" && restoreSteerText(sid, text)) {
-      return;
+      return true;
     }
     const body = stripMentionBlockForComposerRestore(text) || text;
-    window.PinvouBridgeShared.retainUnsentDraft(state, body, () => {});
+    const token = window.PinvouBridgeShared.reserveUnsentDraft(state, body, sid);
+    return !!token && window.PinvouBridgeShared.retainUnsentDraft(state, body, () => {}, token);
+  }
+
+  function recoverCheckedSteer(sid, item, queue, index, text) {
+    if (retainCheckedSteerText(sid, text)) {
+      queue.splice(index, 1);
+      return true;
+    }
+    // Storage is full. Preserve the existing chip for explicit user action;
+    // a refused bound follow-up must never become an automatic new send.
+    degradeFailedSteerChip(sid, item, true, null);
+    return false;
   }
 
   function settleCheckedSteerRecovery(sid, item, queue, noticeKey) {
     const index = queue.indexOf(item);
     if (index < 0) return;
-    queue.splice(index, 1);
-    retainCheckedSteerText(sid, item.text);
+    if (!recoverCheckedSteer(sid, item, queue, index, item.text)) noticeKey = "unsentDraftLimitReached";
     try {
       runSyncOnSession(sid, () => addSystemItem("⚠️ " + bt(noticeKey)));
       notify();
@@ -698,7 +736,9 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     if (!isBusyFor(sid)) flushQueuedContainingThrow(sid);
   }
 
-  function steerFailureNoticeKey(kind, restored) {
+  function steerFailureNoticeKey(kind, restored, checkedRefused, capacityBlocked) {
+    if (capacityBlocked) return "unsentDraftLimitReached";
+    if (checkedRefused) return "followUpRequiresResend";
     if (kind === "transport_timeout") {
       // Delivery unproven: the restored variant reports the restore; the
       // queued variant must not promise an automatic send.
@@ -794,6 +834,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     // Whether restoreSteerText actually handed the text back (a refs-only
     // steer strips to nothing): routes the failure notice below.
     let steerFailureNoticeRestored;
+    let unsentCapacityBlocked = false;
     if (failureIndex >= 0 && checkedSteer) {
       if (steerTimedOut && !lateCheckedRefused) {
         // Delivery is unknown. Keep the checked chip held for late identity
@@ -801,8 +842,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
         degradeFailedSteerChip(sid, queuedItem, true, lateSteerId);
       } else {
         // Proven refusal of a bound follow-up cannot become a fresh turn.
-        failureQueue.splice(failureIndex, 1);
-        retainCheckedSteerText(sid, steerInputText);
+        unsentCapacityBlocked = !recoverCheckedSteer(sid, queuedItem, failureQueue, failureIndex, steerInputText);
       }
     } else if (failureIndex >= 0 && state.activeSessionId === sid &&
         String(state.composerDraft || "").trim() === "") {
@@ -848,9 +888,9 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
       // timed-out variants instead of misattributing the failure — the
       // backend's nothing-enqueued bound included, which is the whole point
       // of its 5s head start (chat.rs STEER_CHAT_TIMEOUT).
-      const steerFailedKey = checkedSteer && (!steerTimedOut || lateCheckedRefused)
-        ? "followUpRequiresResend"
-        : steerFailureNoticeKey(steerFailureKind, steerFailureNoticeRestored);
+      const steerFailedKey = steerFailureNoticeKey(
+        steerFailureKind, steerFailureNoticeRestored,
+        checkedSteer && (!steerTimedOut || lateCheckedRefused), unsentCapacityBlocked);
       // Round-34 review (steer containment, M1 family): the notice is the
       // failure verdict — addSystemItem notifies after adding the item, and
       // that exception must not escape the settlement callback either. The
@@ -918,8 +958,20 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat
     const steerTarget = Object.prototype.hasOwnProperty.call(options || {}, "steerTarget")
       ? options.steerTarget
       : (meta?.followUpSessionId ? null : captureSteerTarget(state.activeSessionId));
+    const supplied = options?.unsentDraftReservation;
+    const originSessionId = meta?.followUpSessionId || (voiceOwner ? voiceOwner.sessionId : state.activeSessionId || null);
+    const recoveryText = options?.unsentDraftText ?? stripMentionBlockForComposerRestore(text);
+    const reservation = supplied || (options?.restoreToDraft === false ? null : reserveUnsentDraft(recoveryText, originSessionId));
+    if (reservation === false) return Promise.resolve(false);
+    if (supplied && !window.PinvouBridgeShared.fitUnsentDraftReservation(
+      state, supplied, recoveryText)) {
+      reportUnsentDraftLimit();
+      return Promise.resolve(false);
+    }
     return window.PinvouBridgeShared.trackComposerSend(state, composerSource =>
-      sendComposerMessage(text, meta, voiceOwner, composerMode, { ...options, steerTarget }, composerSource));
+      sendComposerMessage(text, meta, voiceOwner, composerMode,
+        { ...options, steerTarget, unsentDraftReservation: reservation }, composerSource))
+      .finally(() => { if (!supplied) releaseUnsentDraft(reservation); });
   }
 
   // eslint-disable-next-line sonarjs/cognitive-complexity -- single send state machine (ownership guard + first-turn materialization + busy steer); split tracked separately
@@ -947,7 +999,7 @@ function pinvouSharedtauriChatN31666() {
     const expectedMode = requiredVisibleMode ?? (composerMode === undefined ? state.modeState?.mode : composerMode);
     text = (text || "").trim();
     if (meta?.followUpSessionId && state.activeSessionId !== meta.followUpSessionId) {
-      return options?.restoreToDraft !== false && retainUnsentDraft(text) ? "restored" : false;
+      return options?.restoreToDraft !== false && retainComposerUnsentDraft(text, options) ? "restored" : false;
     }
     const readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
     if (!text && readyAttachments.length === 0) return false;
@@ -964,11 +1016,10 @@ function pinvouSharedtauriChatN31666() {
     function holdUnverifiedFollowUp() {
       // Without a matching native admission, keep the follow-up available
       // for an explicit resend instead of targeting another turn.
-      const body = stripMentionBlockForComposerRestore(text);
-      if (options?.restoreToDraft === false || !body) return false;
+      const body = options?.unsentDraftText ?? stripMentionBlockForComposerRestore(text);
+      if (options?.restoreToDraft === false || !body.trim()) return false;
       addSystemItem(bt("followUpRequiresResend"), { turnErrorNotice: true });
-      window.PinvouBridgeShared.retainUnsentDraft(state, body, notify);
-      return "restored";
+      return retainComposerUnsentDraft(text, options) ? "restored" : false;
     }
     function boundSteerGeneration(sid) {
       const target = options.steerTarget;
@@ -1057,7 +1108,7 @@ function pinvouSharedtauriChatN31666() {
       abandonPreparedAttachments();
       if (options?.restoreToDraft === false) return false;
       if (!composerSource.deleted && restoreSteerText(sid, text)) return "restored";
-      return retainUnsentDraft(text) ? "restored" : false;
+      return retainComposerUnsentDraft(text, options) ? "restored" : false;
     }
     try {
       await adoptManagedAttachments(readyAttachments, sid);
@@ -2902,6 +2953,8 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
       retryFirstTurn,
       prefillComposer,
       restoreTaskDraft,
+      reserveUnsentDraft,
+      releaseUnsentDraft,
       retainUnsentDraft,
       takeUnsentDraft,
       removeQueued,

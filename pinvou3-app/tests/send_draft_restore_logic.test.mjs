@@ -11,7 +11,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { isActiveChildRecoveryNotice } from '../src/features/conversation/model-recovery.js';
-import { clearDraftMaterialization, materializationCarry, recordDraftMaterialization } from '../src/features/chat/session-mention.js';
+import { buildSessionMentionBlock, clearDraftMaterialization, materializationCarry, recordDraftMaterialization } from '../src/features/chat/session-mention.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -418,8 +418,17 @@ const chatViewSource = read('src', 'features', 'chat', 'ChatView.jsx');
       return admission;
     },
   });
-  const send = feature.sendMessage('unsent source text', null);
+  const raw = '  unsent source text  ';
+  const oldDraft = 'x'.repeat(1000000 - raw.length);
+  assert.equal(feature.retainUnsentDraft(oldDraft, undefined, true), true);
+  const token = feature.reserveUnsentDraft(raw);
+  assert.ok(token);
+  const outgoing = buildSessionMentionBlock([{ sessionId: 's1', title: 'source' }]) + raw;
+  const send = feature.sendMessage(outgoing, null, null, undefined, {
+    unsentDraftReservation: token, unsentDraftText: raw,
+  });
   await waitFor(() => sentSessionId === 's1', 'the native request reached the source');
+  assert.equal(feature.reserveUnsentDraft('competing'), false);
   state.activeSessionId = 's2';
   state.composerDraft = 'destination text';
   delete sessionStates.s1;
@@ -427,11 +436,14 @@ const chatViewSource = read('src', 'features', 'chat', 'ChatView.jsx');
 
   assert.equal(await send, 'restored');
   assert.equal(state.composerDraft, 'destination text');
-  const [draft] = state.unsentDrafts;
-  assert.equal(draft.text, 'unsent source text');
+  const [existing, draft] = state.unsentDrafts;
+  assert.equal(existing.text, oldDraft);
+  assert.equal(draft.text, raw);
+  assert.equal(draft.originSessionId, 's1');
+  feature.releaseUnsentDraft(token);
   assert.equal(feature.takeUnsentDraft(draft.id), true);
   assert.equal(feature.takeUnsentDraft(draft.id), false);
-  assert.equal(state.unsentDrafts.length, 0);
+  assert.equal(state.unsentDrafts.length, 1);
 }
 
 // ── web 行为 ──────────────────────────────────────────────────────────
@@ -530,14 +542,73 @@ const chatViewSource = read('src', 'features', 'chat', 'ChatView.jsx');
   assert.equal(web.chatState().messages.length, 1, 'web user 消息必须进入 transcript');
 }
 
+// A full recovery buffer refuses new sends before dispatch, and pending
+// reservations count toward capacity on both actual bridge lanes.
+{
+  const desktop = createTauriChat();
+  const web = createWebBridge();
+  for (const [chat, snapshot] of [
+    [desktop.feature, () => desktop.state],
+    [web.api.chat, web.chatState],
+  ]) {
+    for (let index = 0; index < 256; index++) {
+      assert.equal(chat.retainUnsentDraft("retained " + index), true);
+    }
+    const old = snapshot().unsentDrafts.map(item => item.text);
+    const before = snapshot().chatItems.filter(item => item.type === "system").length;
+    assert.equal(await chat.sendMessage("refused before dispatch", null), false);
+    assert.equal(snapshot().messages.length, 0);
+    assert.equal(snapshot().chatItems.filter(item => item.type === "system").length, before + 1);
+    assert.equal(JSON.stringify(snapshot().unsentDrafts.map(item => item.text)), JSON.stringify(old));
+    assert.equal(chat.takeUnsentDraft(snapshot().unsentDrafts[0].id), true);
+    const token = chat.reserveUnsentDraft("pending recovery");
+    assert.ok(token);
+    assert.equal(chat.reserveUnsentDraft("competing reservation"), false);
+    assert.equal(chat.retainUnsentDraft("pending recovery", token), true);
+    assert.equal(snapshot().unsentDrafts.length, 256);
+    assert.equal(snapshot().unsentDrafts.at(-1).text, "pending recovery");
+    assert.equal(snapshot().unsentDrafts[0].text, "retained 1");
+
+    for (const item of [...snapshot().unsentDrafts]) assert.equal(chat.takeUnsentDraft(item.id), true);
+    const nearlyFull = "fixture".repeat(142857); // 999,999 characters.
+    const longToken = chat.reserveUnsentDraft(nearlyFull);
+    assert.ok(longToken);
+    assert.equal(chat.reserveUnsentDraft("ab"), false);
+    assert.equal(chat.retainUnsentDraft(nearlyFull, longToken), true);
+    const shortToken = chat.reserveUnsentDraft("x");
+    assert.ok(shortToken);
+    assert.equal(chat.reserveUnsentDraft("y"), false);
+    chat.releaseUnsentDraft(shortToken);
+    assert.equal(chat.retainUnsentDraft("y"), true);
+    assert.equal(snapshot().unsentDrafts[0].text.length, 999999);
+    assert.equal(snapshot().unsentDrafts[1].text, "y");
+    assert.equal(chat.retainUnsentDraft("z"), false);
+
+    for (const item of [...snapshot().unsentDrafts]) assert.equal(chat.takeUnsentDraft(item.id), true);
+    const original = "  hello  ";
+    const outgoing = buildSessionMentionBlock([{ sessionId: 's1', title: 'source' }]) + original;
+    assert.equal(chat.retainUnsentDraft("x".repeat(999995), undefined, true), true);
+    assert.equal(chat.reserveUnsentDraft(original), false);
+    assert.equal(await chat.sendMessage(outgoing, null, null, undefined, { unsentDraftText: original }), false);
+    assert.equal(snapshot().unsentDrafts.length, 1);
+    assert.equal(snapshot().unsentDrafts[0].text.length, 999995);
+  }
+}
+
 // ── ChatView 源码契约 ─────────────────────────────────────────────────
 // dispatch must preserve the three-state protocol: handleSend restores
 // only on false, while the voice task lane distinguishes "restored" (text
 // returned, not accepted) from a genuine acceptance.
 assert.match(
   chatViewSource,
-  /dispatchResult = await bridge\.chat\.sendMessage\(visibleOutgoing, meta, voiceOwner, composerMode, \{\s*steerTarget: voiceMeta\?\.steerTarget \?\? null,\s*\}\);[\s\S]*?return dispatchResult;/,
+  /dispatchResult = await bridge\.chat\.sendMessage\(visibleOutgoing, meta, voiceOwner, composerMode, \{\s*steerTarget: voiceMeta\?\.steerTarget \?\? null,\s*unsentDraftReservation,\s*unsentDraftText,\s*\}\);[\s\S]*?return dispatchResult;/,
   'dispatchChatMessage 必须保留 sendMessage 的三态返回协议',
+);
+// Reserve the raw composer body, including whitespace, before clearing it.
+assert.match(
+  chatViewSource,
+  /const unsentDraftReservation = bridge\.chat\.reserveUnsentDraft\?\.\(text\);\s*if \(unsentDraftReservation === false\) return;[\s\S]*?setInputText\(''\);/,
+  'handleSend must reject before clearing the raw composer draft',
 );
 // handleSend 的恢复必须保留 empty-vs-typed 区分（空输入框整体还原，非空降级为 append prefill）。
 assert.match(
@@ -568,8 +639,10 @@ assert.match(
   ]) {
     const writes = [];
     const unsent = [];
+    const unsentDraftReservation = {};
     const sandbox = {
       text: 'rejected',
+      unsentDraftReservation,
       draftKeyAtSend,
       chatViewMountedRef: { current: mounted },
       inputTextRef: { current: current ? 'stale component draft' : draft },
@@ -577,7 +650,12 @@ assert.match(
         state: { get: () => current },
         chat: {
           getComposerDraft: () => draft,
-          retainUnsentDraft: text => { unsent.push(text); return true; },
+          retainUnsentDraft: (text, token, raw) => {
+            assert.equal(token, unsentDraftReservation);
+            assert.equal(raw, true);
+            unsent.push(text);
+            return true;
+          },
         },
       },
       materializationCarry,
