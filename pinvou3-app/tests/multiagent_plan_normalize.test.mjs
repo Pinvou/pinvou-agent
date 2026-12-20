@@ -1856,6 +1856,32 @@ test('refreshModeDefaults：草稿态按当前 lane 默认刷新显示', async (
   assert.equal(rt.state.modeState.mode, 'plan', 'the code lane draft shows its own global default');
 });
 
+// Tool-result carrier variants (e.g. tool_search_tool_result) are not user task instructions.
+{
+  const projection = projectSubagentTranscript({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '起点' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'ts1', name: 'tool_search', input: {} }],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_search_tool_result', tool_use_id: 'ts1', content: 'results' },
+          { type: 'text', text: '<image path="/tmp/shot.png">' },
+        ],
+      },
+    ],
+    agent: { agentId: 'a1', role: 'scout', done: true, failed: false, error: null },
+  });
+  assert.equal(
+    projection.turns[0].userText,
+    '起点',
+    'tool-result carrier variants must not be concatenated into task instructions',
+  );
+}
+
 test('transcript 适配：共享 shell 工具集合投影为 command_execution', () => {
   const { turns } = projectSubagentTranscript({
     messages: [

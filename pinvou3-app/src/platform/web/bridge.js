@@ -5764,6 +5764,8 @@ function setModeLane(lane) { return pinvouSharedweb().setModeLane(lane); }
   // (patchItemByIdFor) and was removed (round-15 review D fix wave; the shared implementation still serves other lanes).
   function pushUserEcho(text, persist) {
     const item = { type: "user", text, time: timeStr() };
+    // Non-persisted frontend echoes (e.g. card answers) are not backend turns.
+    if (!persist) item.frontendEcho = true;
     let message = null;
     addChatItem(item);
     if (persist) {

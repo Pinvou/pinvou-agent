@@ -230,6 +230,8 @@ const EXPECTED_SURFACE = {
   // window.PinvouBridgeMessages readers above; its sole caller
   // rerenderFromMessagesCore resolves it as a base-local declaration —
   // count only.
+  // +1 shared helper (`isImageMarkerTextBlock`) for tool-result carrier projection.
+  sharedFnCount: 341,
   // readPublishedModelsEvidence (r12 review P2: the superseded verdict's
   // live-evidence getter) reads only the shared closure's publishedModelsSeq
   // and state — no invoke, no cluster-visible dependency. The consuming
@@ -255,7 +257,6 @@ const EXPECTED_SURFACE = {
   // `flushQueued` — both already destructured deps the consuming clusters
   // (web, tauriChat) pass for the arms' previous bare calls; no cluster
   // literal gains a dep — count only (+2 → 340 after the main rebase).
-  sharedFnCount: 340,
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement
