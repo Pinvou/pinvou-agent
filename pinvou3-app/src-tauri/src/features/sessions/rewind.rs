@@ -1,3 +1,4 @@
+// architecture-guard: allow-target-cfg -- the purge rewrite-fault regression uses cfg(unix) to gate a chmod-0o555 fault-injection test: PermissionsExt/from_mode do not exist on Windows and no platform selection leaks into shared code.
 //! 代码模式「改动随对话回退」的对话侧：把 transcript 截断到第 N 个用户 turn 末尾。
 //!
 //! 设计文档 `docs/code-mode-改动随对话回退-设计.md` §4：
@@ -1021,34 +1022,47 @@ impl SessionStore {
                 return;
             }
         };
-        let result = load_rewound_turns_map().and_then(|mut map| {
-            let mut changed = false;
-            for id in ids {
-                changed |= map.remove(id).is_some();
+        // A failed rewrite is NOT an unusable sidecar: the map was read
+        // successfully and only the removed sessions were filtered out. The
+        // atomic writer failing leaves the valid original intact, so the
+        // failure must stay best-effort (log and skip) — unlinking the whole
+        // sidecar here would discard every OTHER session's undo history.
+        // Only an unreadable/corrupt/oversized input (the load result) keeps
+        // the last-resort discard below.
+        let mut map = match load_rewound_turns_map() {
+            Ok(map) => map,
+            Err(error) => {
+                eprintln!("[sessions] purge rewound-turns backups load failed: {error:#}");
+                // Last-resort discard for an unusable sidecar: purge runs
+                // after a session deletion and must never leave an
+                // unreadable/oversized map pinning every future rewind/undo.
+                // Quarantine already ran inside the load for the normal
+                // unusable cases; if it (or a read) failed, the deleted
+                // session's cleanup best-effort removes the active path so
+                // the next write starts clean.
+                let path = rewound_turns_path();
+                match std::fs::remove_file(&path) {
+                    Ok(()) => eprintln!(
+                        "[sessions] purge discarded an unusable rewind backup: {}",
+                        path.display()
+                    ),
+                    Err(remove_error) if remove_error.kind() == ErrorKind::NotFound => {}
+                    Err(remove_error) => eprintln!(
+                        "[sessions] purge could not discard the unusable rewind backup: {remove_error:#}"
+                    ),
+                }
+                return;
             }
-            if changed {
-                persist_rewound_turns_map(&map)?;
-            }
-            Ok(())
-        });
-        if let Err(error) = result {
-            eprintln!("[sessions] purge rewound-turns backups failed: {error:#}");
-            // Last-resort discard for an unusable sidecar: purge runs after a
-            // session deletion and must never leave an unreadable/oversized
-            // map pinning every future rewind/undo. Quarantine already ran
-            // inside the load for the normal unusable cases; if it (or a read)
-            // failed, the deleted session's cleanup best-effort removes the
-            // active path so the next write starts clean.
-            let path = rewound_turns_path();
-            match std::fs::remove_file(&path) {
-                Ok(()) => eprintln!(
-                    "[sessions] purge discarded an unusable rewind backup: {}",
-                    path.display()
-                ),
-                Err(remove_error) if remove_error.kind() == ErrorKind::NotFound => {}
-                Err(remove_error) => eprintln!(
-                    "[sessions] purge could not discard the unusable rewind backup: {remove_error:#}"
-                ),
+        };
+        let mut changed = false;
+        for id in ids {
+            changed |= map.remove(id).is_some();
+        }
+        if changed {
+            if let Err(error) = persist_rewound_turns_map(&map) {
+                eprintln!(
+                    "[sessions] purge rewound-turns backup rewrite failed; leaving sidecar intact (orphaned entries are the documented worst case): {error:#}"
+                );
             }
         }
     }
@@ -1955,6 +1969,78 @@ mod tests {
         assert!(
             !path.exists(),
             "purge must leave no active oversized sidecar behind"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Review P2 regression: a FAILED purge rewrite must not discard the
+    /// whole shared sidecar. The map loads fine and only the removed session
+    /// is filtered; the atomic writer failing leaves the valid original
+    /// intact, so other sessions' Undo history must survive (the old common
+    /// error arm unlinked the active path and lost unrelated records).
+    #[cfg(unix)]
+    #[test]
+    fn purge_rewrite_failure_preserves_unrelated_undo_records() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_lock, _env, tmp) = isolated_home();
+        let _store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let path = rewound_turns_path();
+        let parent = path
+            .parent()
+            .expect("sessions root has a parent")
+            .to_path_buf();
+        std::fs::create_dir_all(&parent).expect("create sessions root");
+        let mut seeded = HashMap::new();
+        seeded.insert(
+            "sess-doomed".to_string(),
+            vec![padded_rewound_record("2026-01-01T00:00:00+00:00", 8)],
+        );
+        seeded.insert(
+            "sess-other".to_string(),
+            vec![padded_rewound_record("2026-01-01T00:01:00+00:00", 8)],
+        );
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&seeded).expect("serialize seed"),
+        )
+        .expect("seed sidecar");
+
+        let original_mode = std::fs::metadata(&parent).unwrap().permissions().mode();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555))
+            .expect("read-only sessions dir");
+        let fault_induced = std::fs::write(parent.join(".purge-fault-probe"), b"x").is_err();
+        SessionStore::purge_rewound_turns_backups(&["sess-doomed".to_string()]);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(original_mode))
+            .expect("restore permissions");
+        if !fault_induced {
+            eprintln!(
+                "skipping purge rewrite-fault test: chmod read-only not enforced on this host"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        assert!(
+            path.exists(),
+            "a failed rewrite must leave the valid original sidecar intact"
+        );
+        let persisted: HashMap<String, Vec<RewoundTurnsRecord>> =
+            serde_json::from_slice(&std::fs::read(&path).expect("read sidecar")).expect("parse");
+        assert!(
+            persisted.contains_key("sess-other"),
+            "another session's Undo history must survive a failed purge rewrite"
+        );
+        assert!(
+            persisted.contains_key("sess-doomed"),
+            "the failed rewrite leaves the original snapshot as-is (orphaned entry is the documented worst case)"
+        );
+        // A later purge under a writable dir still removes the record normally.
+        SessionStore::purge_rewound_turns_backups(&["sess-doomed".to_string()]);
+        let persisted: HashMap<String, Vec<RewoundTurnsRecord>> =
+            serde_json::from_slice(&std::fs::read(&path).expect("read sidecar")).expect("parse");
+        assert!(
+            !persisted.contains_key("sess-doomed") && persisted.contains_key("sess-other"),
+            "the later healthy purge removes only the doomed session"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
