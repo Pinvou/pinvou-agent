@@ -5612,17 +5612,37 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
         # while the caller already failed the step. Poll briefly for the
         # SIGKILL propagation, then hard-assert.
         grandchild_pid = int(open(grandchild_pid_path, encoding="utf-8").read().strip())
-        deadline = time.monotonic() + 5.0
-        still_alive = True
-        while time.monotonic() < deadline:
+
+        def grandchild_completed():
+            # Non-destructive completion check. Native Windows Python's
+            # os.kill(pid, 0) is not observational: any non-CTRL signal goes
+            # through TerminateProcess, so the test would supply the cleanup
+            # it is meant to verify. Probe in the pid namespace that recorded
+            # the pid (the fake npm is a bash child, so $! is an MSYS pid) via
+            # bash's signal-0 `kill`, which only tests existence and never
+            # delivers a terminating signal; POSIX hosts use os.kill(pid, 0),
+            # which is observational there.
+            if os.name == "nt":
+                probe = subprocess.run(
+                    ["bash", "-c", f"kill -0 {grandchild_pid} 2>/dev/null"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                return probe.returncode != 0
             try:
                 os.kill(grandchild_pid, 0)
-            except OSError:
-                still_alive = False
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            return False
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if grandchild_completed():
                 break
             time.sleep(0.1)
-        self.assertFalse(
-            still_alive,
+        self.assertTrue(
+            grandchild_completed(),
             f"the deadline kill must terminate npm's process tree, not just the direct child "
             f"(grandchild {grandchild_pid} outlived the deadline report)",
         )
