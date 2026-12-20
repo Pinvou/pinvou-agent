@@ -1022,35 +1022,22 @@ impl SessionStore {
                 return;
             }
         };
-        // A failed rewrite is NOT an unusable sidecar: the map was read
-        // successfully and only the removed sessions were filtered out. The
-        // atomic writer failing leaves the valid original intact, so the
-        // failure must stay best-effort (log and skip) — unlinking the whole
-        // sidecar here would discard every OTHER session's undo history.
-        // Only an unreadable/corrupt/oversized input (the load result) keeps
-        // the last-resort discard below.
+        // Best-effort cleanup contract: a failed load or rewrite leaves the
+        // active sidecar in place (orphaned entries for the deleted session
+        // are the documented worst case). Positive classification of an
+        // unusable sidecar (corrupt JSON / over-cap) is handled INSIDE the
+        // loader, which quarantines the evidence and continues from an empty
+        // map — purge then rewrites an empty map. An ordinary I/O refusal
+        // (permissions, transient read error, non-regular path refusal) does
+        // NOT establish that valid unrelated Undo records may be discarded,
+        // so this path never unlinks the shared file on an unclassified read
+        // failure.
         let mut map = match load_rewound_turns_map() {
             Ok(map) => map,
             Err(error) => {
-                eprintln!("[sessions] purge rewound-turns backups load failed: {error:#}");
-                // Last-resort discard for an unusable sidecar: purge runs
-                // after a session deletion and must never leave an
-                // unreadable/oversized map pinning every future rewind/undo.
-                // Quarantine already ran inside the load for the normal
-                // unusable cases; if it (or a read) failed, the deleted
-                // session's cleanup best-effort removes the active path so
-                // the next write starts clean.
-                let path = rewound_turns_path();
-                match std::fs::remove_file(&path) {
-                    Ok(()) => eprintln!(
-                        "[sessions] purge discarded an unusable rewind backup: {}",
-                        path.display()
-                    ),
-                    Err(remove_error) if remove_error.kind() == ErrorKind::NotFound => {}
-                    Err(remove_error) => eprintln!(
-                        "[sessions] purge could not discard the unusable rewind backup: {remove_error:#}"
-                    ),
-                }
+                eprintln!(
+                    "[sessions] purge rewound-turns backups load failed; leaving sidecar intact (orphaned entries are the documented worst case): {error:#}"
+                );
                 return;
             }
         };
@@ -2041,6 +2028,70 @@ mod tests {
         assert!(
             !persisted.contains_key("sess-doomed") && persisted.contains_key("sess-other"),
             "the later healthy purge removes only the doomed session"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Review P2 regression: an UNCLASSIFIED read refusal (e.g. an
+    /// unreadable sidecar whose directory is writable) must NOT unlink the
+    /// shared sidecar. The old common-error arm removed the whole file on
+    /// any load-or-persist error, discarding unrelated sessions' Undo
+    /// records without a preserved copy; only positively classified
+    /// corrupt/oversized input (quarantined inside the loader) is recovered.
+    #[cfg(unix)]
+    #[test]
+    fn purge_unclassified_read_refusal_keeps_sidecar_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_lock, _env, tmp) = isolated_home();
+        let _store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
+            .expect("create sessions root");
+        let mut seeded = HashMap::new();
+        seeded.insert(
+            "sess-doomed".to_string(),
+            vec![padded_rewound_record("2026-01-01T00:00:00+00:00", 8)],
+        );
+        seeded.insert(
+            "sess-other".to_string(),
+            vec![padded_rewound_record("2026-01-01T00:01:00+00:00", 8)],
+        );
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&seeded).expect("serialize seed"),
+        )
+        .expect("seed sidecar");
+        let original_mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+            .expect("make sidecar unreadable");
+        let fault_induced = std::fs::read(&path).is_err();
+        SessionStore::purge_rewound_turns_backups(&["sess-doomed".to_string()]);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(original_mode))
+            .expect("restore permissions");
+        if !fault_induced {
+            eprintln!(
+                "skipping unclassified read-refusal test: chmod 0o000 not enforced on this host"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+        assert!(
+            path.exists(),
+            "an unclassified read refusal must keep the shared sidecar intact"
+        );
+        let persisted: HashMap<String, Vec<RewoundTurnsRecord>> =
+            serde_json::from_slice(&std::fs::read(&path).expect("read sidecar")).expect("parse");
+        assert!(
+            persisted.contains_key("sess-other"),
+            "unrelated Undo records must survive an unclassified read refusal"
+        );
+        // Positively classified corrupt content (quarantined inside the
+        // loader) still leaves no active sidecar behind.
+        std::fs::write(&path, b"{not json").expect("write corrupt sidecar");
+        SessionStore::purge_rewound_turns_backups(&["sess-x".to_string()]);
+        assert!(
+            !path.exists(),
+            "corrupt sidecar is quarantined by the loader and leaves no active file"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
