@@ -1961,6 +1961,7 @@ fn apply_review_thinking_controls(
             base_url,
             &[
                 "volces.com",
+                "cn-volces.com",
                 "volcengine.com",
                 "volcengine.cn",
                 "byteplus.com",
@@ -2882,6 +2883,31 @@ mod tests {
         );
         assert_eq!(volces["reasoning_effort"], json!("high"), "{volces}");
         assert_eq!(volces["thinking"], json!({ "type": "enabled" }), "{volces}");
+        // Regional Volcengine host family (cn-volces.com) belongs to the same
+        // structured host family as the shared reasoning_dialect classifier.
+        for host in [
+            "https://ark.cn-volces.com/api/v3",
+            "https://ark.cn-beijing.volces.com/api/v3",
+        ] {
+            let mut regional = json!({});
+            apply_review_thinking_controls(
+                &mut regional,
+                review_api("openai"),
+                ModelPreset::OpenaiCompatible,
+                host,
+                "doubao-pro",
+            );
+            assert_eq!(
+                regional["reasoning_effort"],
+                json!("high"),
+                "{host}: {regional}"
+            );
+            assert_eq!(
+                regional["thinking"],
+                json!({ "type": "enabled" }),
+                "{host}: {regional}"
+            );
+        }
 
         // GLM/z.ai、Mimo：显式 enabled（GLM 带 clear_thinking=false）。
         let mut glm = json!({});
