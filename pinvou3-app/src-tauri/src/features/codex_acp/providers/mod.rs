@@ -1527,14 +1527,6 @@ impl ProviderManager {
         // KeepExisting fresh-key arm): restores the previous value / deletes
         // a verified-absent write through the shared peer-guarded restore.
         let mut written_restore: Option<CredentialRestore> = None;
-        // The key value to apply to the CLI config for the CURRENT-provider
-        // arm, captured while the credential work runs BEFORE the lock, so
-        // the authoritative keychain read no longer sits inside the
-        // cross-process section flock (a parked prompt would hold every
-        // peer's save/switch/delete past SECTION_LOCK_TIMEOUT). The pointer
-        // and value are re-validated against the fresh record under the
-        // lock; a concurrent pointer move falls back to a fresh read.
-        let mut carried_key: Option<(CredentialReference, Option<String>)> = None;
         // Round-1 review M2 (the post-merge P2 reviewer's "preserve or
         // restore" mandate, its Delete case): a Delete destroys the owned
         // key BEFORE the upsert is attempted — if that upsert (or the
@@ -1587,7 +1579,6 @@ impl ProviderManager {
                     previous,
                     key.to_string(),
                 ));
-                carried_key = Some((reference.clone(), Some(key.to_string())));
                 Some(reference.clone())
             }
             CredentialEditAction::KeepExisting => {
@@ -1615,10 +1606,7 @@ impl ProviderManager {
                 // falls through to the fresh-add arms below.
                 let keep_named_pointer = match stored_pointer.as_ref() {
                     Some(pointer) => match self.credentials.get_authoritative(pointer)? {
-                        Some(value) => {
-                            carried_key = Some((pointer.clone(), Some(value)));
-                            true
-                        }
+                        Some(_) => true,
                         None if self.credentials.os_keyring_unreachable(pointer) => {
                             anyhow::bail!(
                                 "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝保留/写入；请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 改用文件凭据后端后重试"
@@ -1659,16 +1647,12 @@ impl ProviderManager {
                                 previous,
                                 key.to_string(),
                             ));
-                            carried_key = Some((reference.clone(), Some(key.to_string())));
                             Some(reference.clone())
                         }
                         None => {
                             let existing_pointer = existing
                                 .as_ref()
                                 .and_then(|record| record.credential.clone());
-                            if let Some(pointer) = existing_pointer.as_ref() {
-                                carried_key = Some((pointer.clone(), None));
-                            }
                             existing_pointer
                         }
                     }
@@ -1898,46 +1882,40 @@ impl ProviderManager {
             // pointer names the real secret while the synthesized slot may
             // hold an unrelated sentinel.
             //
-            // The value is carried from the pre-lock credential work
-            // (begin/shift round-52 review): Replace/KeepExisting-fresh
-            // wrote it, KeepExisting-named read it AUTHORITATIVELY before
-            // the lock, Delete/keyless knows it is None. That keeps the
-            // keychain read off the cross-process section flock — a parked
-            // keychain prompt would otherwise hold every peer's
-            // save/switch/delete past SECTION_LOCK_TIMEOUT. The carried
-            // pointer is re-validated against the fresh record under the
-            // lock (divergence guard / keep-existing carry); only the rare
-            // concurrent pointer move (fresh pointer not the carried one)
-            // falls back to an authoritative read under the lock. That
-            // fallback's prompt risk is the remaining residual, and a read
-            // failure takes back any just-written key rather than exiting
-            // bare.
+            // The value is read AUTHORITATIVELY here, under the held
+            // section lock. Pointer equality against the pre-lock record
+            // only proves the slot identity, not that the value in the
+            // slot is still what the pre-lock work saw: a peer Replace
+            // landing in the pre-lock window rotates the value at the SAME
+            // pointer, so applying a value carried from before the lock
+            // would write an obsolete secret into the current provider's
+            // CLI config. This keeps the baseline Save freshness
+            // guarantee (the keychain read sits inside the section, whose
+            // degrade remains the bounded safety valve); a read failure
+            // takes back any just-written key rather than exiting bare.
             let key = match record.credential.as_ref() {
                 None => None,
-                Some(pointer) => match carried_key.as_ref() {
-                    Some((carried_pointer, value)) if carried_pointer == pointer => value.clone(),
-                    _ => match self.record_api_key(&record) {
-                        Ok(key) => key,
-                        Err(error) => {
-                            let surviving_owner = surviving_owner_under_lock(&fresh_record, agent);
-                            let take_back_warning = self.take_back_written_credential(
-                                &mut written_restore,
-                                written_credential.as_ref(),
-                                written_key_value.as_deref(),
-                                surviving_owner,
-                            );
-                            let restore_error = self.restore_deleted_key_after_failed_save(
-                                stored_pointer.as_ref(),
-                                deleted_key_value.as_deref(),
-                                surviving_owner,
-                            );
-                            return Err(combine_save_warnings(
-                                error,
-                                take_back_warning,
-                                restore_error,
-                            ));
-                        }
-                    },
+                Some(_) => match self.record_api_key(&record) {
+                    Ok(key) => key,
+                    Err(error) => {
+                        let surviving_owner = surviving_owner_under_lock(&fresh_record, agent);
+                        let take_back_warning = self.take_back_written_credential(
+                            &mut written_restore,
+                            written_credential.as_ref(),
+                            written_key_value.as_deref(),
+                            surviving_owner,
+                        );
+                        let restore_error = self.restore_deleted_key_after_failed_save(
+                            stored_pointer.as_ref(),
+                            deleted_key_value.as_deref(),
+                            surviving_owner,
+                        );
+                        return Err(combine_save_warnings(
+                            error,
+                            take_back_warning,
+                            restore_error,
+                        ));
+                    }
                 },
             };
             let writer = self.writer_for(agent)?;
@@ -4941,6 +4919,93 @@ mod tests {
                 .as_deref(),
             Some("sk-round51-sentinel"),
             "the synthesized sentinel must stay untouched"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Review P2 regression: current-provider Save must apply the credential
+    /// value read AUTHORITATIVELY under the section lock, not a value carried
+    /// from the pre-lock credential work. Pointer equality only proves the
+    /// slot identity; a peer Replace can rotate the value at the same pointer
+    /// while the save is parked between the pre-lock read and the fresh
+    /// re-read. Applying the carried pre-lock value would write an obsolete
+    /// secret into the current provider's CLI config; the under-lock read
+    /// sees the peer's committed rotation. With the carried-key branch
+    /// restored this pin turns red (the config lands on the stale value).
+    #[test]
+    fn current_save_applies_the_under_lock_rotated_value() {
+        let (_lock, _env, home) = locked_provider_env("save-fresh-credential");
+        let settings_path = home.join(".claude").join("settings.json");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+
+        let bootstrap = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
+        let created = bootstrap
+            .save(
+                "claude",
+                None,
+                "Fresh Credential".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                claude_pointer_test_slots(),
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-round52-prelock".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        bootstrap
+            .store()
+            .set_current("claude", Some(&created.id))
+            .expect("make the provider current");
+        let reference = CredentialReference::for_acp_provider("claude", &created.id);
+
+        let created_id = created.id.clone();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<Arc<DivergenceGate>>();
+        let worker = std::thread::spawn(move || {
+            // Armed gate: the save parks after its pre-lock credential work
+            // (which read the pre-lock value) and before its under-lock fresh
+            // record re-read.
+            let (worker_manager, gate) =
+                ProviderManager::new_with_armed_divergence_gate(SystemCredentialStore::new());
+            gate_tx.send(gate).unwrap();
+            worker_manager.save(
+                "claude",
+                Some(&created_id),
+                "Fresh Credential".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                claude_pointer_test_slots(),
+                None,
+                ProviderWireApi::Openai,
+                None,
+                CredentialEditAction::KeepExisting,
+            )
+        });
+
+        let gate = gate_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("worker must hand over the gate");
+        assert!(
+            gate.wait_until_arrived(std::time::Duration::from_secs(10)),
+            "the save must reach the divergence window within the deadline"
+        );
+        // Peer Replace at the SAME stored pointer inside the parked window:
+        // the slot identity is unchanged, only its value moved.
+        SystemCredentialStore::new()
+            .set(&reference, "sk-round52-peer-rotated")
+            .expect("peer keychain rotation");
+        gate.release();
+
+        worker
+            .join()
+            .unwrap()
+            .expect("the keep-existing save succeeds");
+        let config: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(
+            config["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(),
+            Some("sk-round52-peer-rotated"),
+            "the current-provider save must apply the authoritative under-lock value, not the pre-lock carried one: {config}"
         );
         let _ = fs::remove_dir_all(&home);
     }
