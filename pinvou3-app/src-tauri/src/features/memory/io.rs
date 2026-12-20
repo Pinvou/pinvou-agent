@@ -69,8 +69,7 @@ pub const PREFERENCE_TEXT_MAX_CHARS: usize = 120;
 pub const WORK_CONTEXT_TEXT_MAX_CHARS: usize = 160;
 pub const TIMED_TEXT_MAX_CHARS: usize = 180;
 
-/// The pending-queue content cap applied by `pending_item_from_suggestion`
-/// (and the never-pattern comparison in `blocked_by_never_memory_unlocked`).
+/// The pending-queue content cap applied by `pending_item_from_suggestion`.
 /// `pub` + re-exported from `features::memory` for the CLI's add/never
 /// lanes: they must measure the submitted text against the cap the store
 /// really applies, so a local literal would silently mis-report the
@@ -2073,7 +2072,12 @@ fn write_preference_unlocked(item: &PendingMemoryItem) -> io::Result<()> {
 }
 
 fn blocked_by_never_memory_unlocked(content: &str) -> io::Result<bool> {
-    let content = clean_text(content, PENDING_CONTENT_MAX_CHARS);
+    // Compare the full final sanitized content, never a 120-char prefix: the
+    // work_context and timed stores retain up to 160 / 180 chars, so a never
+    // rule matching only the retained tail must still block here (callers
+    // pass content already bounded by its destination store's cap). The
+    // stored patterns themselves stay bounded by `load_never_memory_unlocked`.
+    let content = clean_text(content, usize::MAX);
     if content.is_empty() {
         return Ok(false);
     }

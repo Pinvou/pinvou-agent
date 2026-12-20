@@ -3280,6 +3280,62 @@ fn review_apply_blocks_never_matched_content_on_every_auto_write_path() {
     assert!(load_pending_memory().unwrap().is_empty());
 }
 
+#[test]
+fn review_apply_blocks_never_pattern_in_retained_tail_beyond_pending_cap() {
+    let _home = IsolatedPinvouHome::new("review-never-tail-guard");
+    enable_memory_for_tests();
+    let blocked_pattern = "不再提示这个主题";
+    write_never_memory_unlocked(&[NeverMemoryItem {
+        id: "never-tail".to_string(),
+        pattern: blocked_pattern.to_string(),
+        reason: "test".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    }])
+    .unwrap();
+    let filler = "持续维护稳定的发布流程与文档体系".repeat(8);
+    assert!(filler.chars().count() > PENDING_CONTENT_MAX_CHARS);
+    let work_content = format!("{filler}{blocked_pattern}");
+    let timed_content = format!("{filler}正在推进{blocked_pattern}后续计划");
+    assert!(work_content.chars().count() <= crate::features::memory::WORK_CONTEXT_TEXT_MAX_CHARS);
+    assert!(timed_content.chars().count() <= crate::features::memory::TIMED_TEXT_MAX_CHARS);
+    assert!(
+        blocked_pattern.chars().count()
+            + work_content[..work_content.len() - blocked_pattern.len()]
+                .chars()
+                .count()
+            > PENDING_CONTENT_MAX_CHARS,
+        "the blocked pattern must sit beyond the old 120-char comparison prefix"
+    );
+
+    let review = LlmMemoryReview {
+        items: vec![
+            LlmMemoryItem {
+                action: "auto_write".to_string(),
+                kind: "work_context".to_string(),
+                topic: "role_domain".to_string(),
+                content: work_content.clone(),
+                confidence: 0.99,
+                ttl_days: None,
+            },
+            LlmMemoryItem {
+                action: "auto_write".to_string(),
+                kind: "current_focus".to_string(),
+                topic: "current_work".to_string(),
+                content: timed_content.clone(),
+                confidence: 0.99,
+                ttl_days: Some(21),
+            },
+        ],
+    };
+    let outcome = apply_llm_memory_review(review, false).unwrap();
+    assert!(
+        outcome.events.is_empty(),
+        "never patterns in the retained tail (beyond 120 chars) must still block storage"
+    );
+    assert!(load_work_context().unwrap().is_empty());
+    assert!(load_current_focus().unwrap().is_empty());
+}
+
 /// Turns the memory switch on under an isolated HOME (zh-Hans is the only
 /// locale that supports memory, see enforce_memory_locale_policy) so the
 /// memory_enabled guard at the organize entry point passes.
