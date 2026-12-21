@@ -255,7 +255,10 @@ const EXPECTED_SURFACE = {
   // `flushQueued` — both already destructured deps the consuming clusters
   // (web, tauriChat) pass for the arms' previous bare calls; no cluster
   // literal gains a dep — count only (+2 → 340 after the main rebase).
-  sharedFnCount: 344,
+  // wave3 stack (+1 vs main's 344): isImageMarkerTextBlock is the tool-result
+  // carrier projection helper — a pure block-shape predicate with no
+  // cluster-visible dependency; count only.
+  sharedFnCount: 345,
   // PR #1040 review fixes (+4): settleModeSwitchFailure, isModeSwitchAttemptStale,
   // rememberConfirmedAskOnGuardrail, lastConfirmedAskOnGuardrail are pure base-local
   // helpers over the module-scope mode fence/confirmed-ask maps — no cluster literal

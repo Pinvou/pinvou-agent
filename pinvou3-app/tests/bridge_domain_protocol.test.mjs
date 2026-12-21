@@ -305,7 +305,12 @@ const expectedProtocolHashes = {
   // checks the shared shell predicate and the shell wait observer trims item
   // names) combined with PR #1026 (the approval-resolved listener consumes the
   // shared decision allowlist/tombstone tracker; same event surface).
-  chat: '323a0d4a769f0f4aea45626a560d1ae2fe4a1d165678c5b8f505622af2a74851',
+  // Recomputed for the wave3 stack refresh: the stack's durable-reload
+  // compaction listener (35807bc2) keeps the pre-swap ownership capture inside
+  // the captured chat:compaction listen span, so the raw-source digest moves
+  // against main's short arm. The extracted invoke/listen call set is unchanged
+  // (13 + 39 + 0 entries both sides) - no command or event surface moved.
+  chat: 'aba8eb378768d8f403b09b444fe80e86b6d3ebb16e7b262af97bab2933514f3d',
 
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
@@ -521,7 +526,12 @@ const expectedProtocolHashes = {
   // the tombstone outside the session working set and clears the indexed
   // notice; chat:done sweeps waiting notices + tombstones ids; the admission
   // comment was corrected. No new command or event surface.
-  webWireSurface: '9e4525463292b9d72b2af2b81ca7f5a0983835b8fc49629af5b29fbb8f93fa0d',
+  // Recomputed for the wave3 stack refresh: the web twin of the durable-reload
+  // compaction listener (35807bc2) collapses the tauri lane's pre-capture to a
+  // no-op with its explanatory comment inside the captured span, so the
+  // whole-file digest moves against main. The extracted call set is unchanged
+  // (106 invoke/listen entries both sides) - no command or event surface moved.
+  webWireSurface: 'c3763690a3dc2b2d44144a5c582c1878399a7fd2e8208b86afa5a3144af519b7',
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {
