@@ -519,7 +519,7 @@ running -> cancelling -> ready
 
 阶段决策：
 
-- MVP 开发和内部体验阶段允许依赖机器已经安装的 Node 20+，优先完成 ACP 协议、会话和 UI。（2026-11 注：现行 Bridge 运行时自带私有 Node 24.22.1、codex-acp 适配器 2.2.2，系统 Node 依赖已移除；[姊妹篇](./Codex-ACP-运行环境与首次使用设计.md)文首注记同。）
+- MVP 开发和内部体验阶段允许依赖机器已经安装的 Node 20+，优先完成 ACP 协议、会话和 UI。（2026-11 注：现行 Bridge 运行时自带私有 Node 24.24.0、codex-acp 适配器 2.13.0（claude-agent-acp 0.116.0）——2026-12-11 依赖刷新批次前的旧值为 24.22.1/2.2.2——系统 Node 依赖已移除；[姊妹篇](./Codex-ACP-运行环境与首次使用设计.md)文首注记同。）
 - 如果 adapter/node_modules 已随包提供，运行时只需要 Node；npm 仅用于未内置或损坏后的安装回退。
 - 正式 Linux 发布按 x64 / arm64 分架构打包 Codex ACP adapter、Codex CLI、pinvou 私有 Node runtime 及所需 native dependencies。（2026-11 注：本条捆绑 Codex CLI 的打包决策未被采纳——落地为安装包只携带体积较小的 ACP Bridge Runtime（私有 Node + `codex-acp` / `claude-agent-acp` 两 ACP 适配器），不内置大体积 Codex 平台二进制，Codex 由用户自行安装/解析（现行 `install.rs`/`runtime.rs` 解析顺序），[姊妹篇](./Codex-ACP-运行环境与首次使用设计.md)§6.1 归档注及其文首 banner（含 §1 的最终态修正）记录了最终态（其 §6.4 主体为未被采纳的托管下载设计）。）
 - 正式用户不需要理解或手工安装 Node/npm。
@@ -586,7 +586,7 @@ running -> cancelling -> ready
 
 - pinvou 主页有“工作 / 代码”入口，左侧会话按时间混排，现有 DeepSeek 输入框不再承担 backend 切换。
 - 未安装、安装中、未登录、登录成功、启动失败均有明确 UI。
-- MVP 环境缺少 Node 20+ 时给出明确诊断，不进入伪启动状态。（2026-11 注：验收口径为 system-Node 时代；现行随包私有 Node 24.22.1，见 §13 注。）
+- MVP 环境缺少 Node 20+ 时给出明确诊断，不进入伪启动状态。（2026-11 注：验收口径为 system-Node 时代；现行随包私有 Node 24.24.0，见 §13 注。）
 - 新建会话、继续会话、切换会话、重启应用后恢复可用。
 - 新建会话可明确选择真实项目目录或临时目录；同项目可创建多个会话。
 - 项目会话的 adapter cwd、`session/new`、`session/load` 均为所选目录，恢复时不漂移。
@@ -643,7 +643,7 @@ running -> cancelling -> ready
 | skill 链接污染 workspace | 会话快照、白名单路径、原子替换、可回收管理 |
 | MCP 密钥泄露 | env 引用、日志脱敏、事件截断、持久化前清洗 |
 | 参考 Codex 后破坏 pinvou 视觉一致性 | 只参考内容结构和交互语义，颜色、字体、导航和整体布局服从 pinvou 设计体系 |
-| 正式包内置 Node 后体积增大 | x64/arm64 分架构打包并记录体积预算；MVP 先允许 system Node，不阻塞协议/UI 开发（⚠️ 2026-11 注：系统 Node 依赖已移除，现行随包私有 Node 24.22.1，见 §13） |
+| 正式包内置 Node 后体积增大 | x64/arm64 分架构打包并记录体积预算；MVP 先允许 system Node，不阻塞协议/UI 开发（⚠️ 2026-11 注：系统 Node 依赖已移除，现行随包私有 Node 24.24.0，见 §13） |
 
 ## 18. 已确认的设计决策
 
@@ -657,7 +657,7 @@ running -> cancelling -> ready
 6. MVP 只保留 Codex 自身 system prompt、tools、tool loop、skills、MCP 配置和 context，不接入 pinvou skill、MCP、知识库和 persona。
 7. pinvou 扩展统一后置：skill 走 Codex 原生目录，工具和知识库走 MCP，persona 只允许可见、可选的首次 prompt 扩展。
 8. collaboration mode 与 security permission 分离；Host 不再按 Plan/YOLO 自动允许或拒绝。
-9. MVP 开发/内部体验允许依赖 system Node 20+；正式 Linux x64 / arm64 包内置 pinvou 私有 Node runtime，用户无需安装 Node/npm。（2026-11 注：system Node 依赖已移除，现行自带私有 Node 24.22.1，见 §13 注。）
+9. MVP 开发/内部体验允许依赖 system Node 20+；正式 Linux x64 / arm64 包内置 pinvou 私有 Node runtime，用户无需安装 Node/npm。（2026-11 注：system Node 依赖已移除，现行自带私有 Node 24.24.0，见 §13 注。）
 10. DeepSeek 跨后端能力兼容后置，但现有 DeepSeek 功能必须零回归。
 11. 不引入 AionCore，不重构 DeepSeek-TUI 底座。
 12. Codex workspace 在创建会话时明确选择项目或临时目录，开始后不可更换；Pinvou 会话数据与项目目录分离。

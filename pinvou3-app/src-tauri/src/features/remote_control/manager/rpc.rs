@@ -16,6 +16,7 @@ use super::relay_client::RelaySender;
 use super::{
     Inner, RpcCacheEntry, RpcCompletion, RpcDispatch, RpcLedger, RpcTombstone, StreamEvent,
 };
+use crate::core::mode_state::SerializableMode;
 use crate::features::sessions::SessionStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -712,12 +713,14 @@ pub(super) fn web_session_scope(command: &str) -> Option<WebSessionScope> {
         // `web_access_cancel_codex_acp`), so the RPC admission gate rejects the
         // bare command before this scope table is consulted.
         | "cancel_shell_task"
+        | "decide_approval"
         | "discard_plan"
         | "equip_persona"
         | "exit_plan_to_yolo"
         | "get_active_persona"
         | "get_mode_state"
         | "get_or_create_aux_session"
+        | "get_pending_approvals"
         | "reset_aux_session"
         | "get_session_model_id"
         | "get_session_persona_events"
@@ -737,7 +740,9 @@ pub(super) fn web_session_scope(command: &str) -> Option<WebSessionScope> {
         | "session_remove_mounted_collection"
         | "session_set_mounted_collection_enabled"
         | "session_unmount_collection"
+        | "set_ask_on_guardrail"
         | "set_plan_mode_next"
+        | "set_session_mode"
         | "set_session_model"
         | "unequip_persona"
         | "web_access_artifact_info"
@@ -783,11 +788,58 @@ pub(super) fn web_session_scope(command: &str) -> Option<WebSessionScope> {
     Some(scope)
 }
 
+/// Web turn admission only permits executable postures. Auto raises approval
+/// cards the Web face cannot decide, and a missing/unknown posture must fail
+/// closed instead of falling through to the desktop Auto default. The check is
+/// server-side on the Web RPC path so a patched client or a race between the
+/// browser's `get_mode_state` check and the command cannot bypass it.
+fn web_posture_scope_decision(
+    command: &str,
+    mode: SerializableMode,
+    post_accept_mode: SerializableMode,
+) -> Result<(), String> {
+    let executable = |candidate: SerializableMode| {
+        matches!(candidate, SerializableMode::Plan | SerializableMode::Yolo)
+    };
+    match command {
+        "web_access_chat" | "web_access_create_session_and_chat" | "edit_last_turn" => {
+            if executable(mode) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{command} requires an executable Web posture (plan or yolo)"
+                ))
+            }
+        }
+        "accept_plan" => {
+            if executable(post_accept_mode) {
+                Ok(())
+            } else {
+                Err(
+                    "accept_plan requires an executable post-accept posture (plan or yolo)"
+                        .to_string(),
+                )
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn validate_web_rpc_scope(
     app: &AppHandle,
     command: &str,
     args: &Value,
 ) -> Result<(), WebScopeRejection> {
+    // The legacy atomic create-and-chat command is retired: it created an
+    // unbound plain Session (default Auto) and immediately chatted, bypassing
+    // posture admission. The policy no longer allows it; keep the explicit
+    // denial here as defense in depth if the policy entry ever returns.
+    if command == "web_access_create_session_and_chat" {
+        return Err(WebScopeRejection::Deterministic(
+            "web_access_create_session_and_chat is retired; use web_access_create_session then web_access_chat"
+                .to_string(),
+        ));
+    }
     // 接线点(Round-5 复审 M2,由本模块测试的源码契约钉住):KB 路径门与
     // 提示引用门必须留在 web 作用域校验内,而 web 作用域校验由
     // handle_rpc_request 的 preflight 调用(manager 侧源码钉锁定)。
@@ -846,6 +898,17 @@ pub(super) fn validate_web_rpc_scope(
         log::warn!("[remote_control] Web Session scope lookup failed: {error:#}");
         WebScopeRejection::Transient("web_session_unavailable".to_string())
     })?;
+    // Server-side executable-posture admission (review MAJOR): mode is
+    // desktop-side mutable state that can change between retries, so the
+    // refusal is transient (fresh verdict on retry, never cached as terminal).
+    if matches!(
+        command,
+        "web_access_chat" | "edit_last_turn" | "accept_plan"
+    ) {
+        let mode_state = store.mode_state(session_id);
+        web_posture_scope_decision(command, mode_state.mode, mode_state.post_accept_mode())
+            .map_err(WebScopeRejection::Transient)?;
+    }
     Ok(())
 }
 
@@ -1144,6 +1207,20 @@ mod tests {
             references < kb,
             "both gates must stay wired ahead of the session-scope work"
         );
+        let retired = body
+            .find("web_access_create_session_and_chat")
+            .expect("the retired legacy create-and-chat command must stay explicitly denied");
+        let posture = body
+            .find("web_posture_scope_decision(command, mode_state.mode, mode_state.post_accept_mode())")
+            .expect("the executable-posture gate must be wired into the web scope gate");
+        assert!(
+            retired < posture,
+            "the retired-command denial must precede posture work"
+        );
+        assert!(
+            body[posture..].contains(".map_err(WebScopeRejection::Transient)?;"),
+            "the posture refusal depends on desktop-side mutable mode state and must stay transient"
+        );
     }
 
     /// Round-8 复审:validate_web_rpc_scope 里三个姊妹瞬时分类(多 agent
@@ -1346,6 +1423,34 @@ mod tests {
             "a store-not-ready rejection must reach the browser but never the \
              idempotency cache"
         );
+    }
+
+    #[test]
+    fn web_posture_scope_requires_executable_modes() {
+        use crate::core::mode_state::SerializableMode::{Auto, Plan, Yolo};
+        for command in [
+            "web_access_chat",
+            "web_access_create_session_and_chat",
+            "edit_last_turn",
+        ] {
+            assert!(web_posture_scope_decision(command, Plan, Plan).is_ok());
+            assert!(web_posture_scope_decision(command, Yolo, Yolo).is_ok());
+            assert!(
+                web_posture_scope_decision(command, Auto, Auto).is_err(),
+                "{command} must reject Auto over Web"
+            );
+            assert!(
+                web_posture_scope_decision(command, Auto, Plan).is_err(),
+                "{command} must check the current executable posture"
+            );
+        }
+        assert!(web_posture_scope_decision("accept_plan", Plan, Plan).is_ok());
+        assert!(web_posture_scope_decision("accept_plan", Plan, Yolo).is_ok());
+        assert!(
+            web_posture_scope_decision("accept_plan", Plan, Auto).is_err(),
+            "accept_plan must reject a post-accept Auto posture over Web"
+        );
+        assert!(web_posture_scope_decision("get_mode_state", Auto, Auto).is_ok());
     }
 
     #[test]

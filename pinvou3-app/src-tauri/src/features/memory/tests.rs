@@ -28,6 +28,7 @@ use super::llm_review::{
     apply_memory_review_reasoning_controls, assistant_suggests_delivery_complete,
     has_explicit_remember_signal, has_memory_review_signal, memory_review_error_stage,
     memory_review_request_body, parse_llm_memory_review, sanitize_llm_memory_item,
+    send_memory_llm_request,
 };
 use super::render::{render_from_parts, render_memory_block};
 // Import all constants (MAX_STORED / PENDING_STATUS_* / PROFILE_VERSION / the Llm* entities).
@@ -1545,6 +1546,194 @@ fn authoritative_writes_commit_when_derived_runtime_source_is_unavailable() {
     drop(home);
 }
 
+/// L3 review (round-17 fixwave): the profile confirm arm applied the pending
+/// row's RAW content to the profile and re-normalized — the last unguarded
+/// label write path. A wipe-shaped row (hand-edited or legacy
+/// `memory_pending.jsonl`; today's shipped creators pre-clean via
+/// `clean_memory_label`) silently emptied the stored label behind a success
+/// payload. The confirm must refuse with the family's crafted
+/// `memory_profile_label_rejected` prefix, keep the candidate UNCONSUMED so
+/// the user can dismiss it instead, write nothing — and still confirm a
+/// clean candidate.
+#[test]
+fn confirm_pending_memory_refuses_wipe_shaped_profile_labels_and_keeps_them_pending() {
+    let home = IsolatedPinvouHome::new("confirm-wipe-shaped-profile-label");
+
+    // (a) 擦除形状的 call_name 候选（strip 后超长）：显式拒绝，拒绝消息带
+    // 家族前缀并点名 topic，profile 不落盘，候选保持 pending 未消费。
+    let wiped = enqueue_memory_candidate(MemorySuggestion {
+        kind: "profile".to_string(),
+        topic: "call_name".to_string(),
+        content: "Christian Wolf".to_string(),
+        source: "test".to_string(),
+    })
+    .unwrap();
+    let refused =
+        confirm_pending_memory(&wiped.id).expect_err("a wipe-shaped pending label must be refused");
+    assert!(
+        refused
+            .to_string()
+            .starts_with("memory_profile_label_rejected:candidate:"),
+        "the refusal carries the candidate sub-code: {refused}"
+    );
+    assert!(
+        refused.to_string().contains("call_name"),
+        "the refusal names the offending topic: {refused}"
+    );
+    assert!(
+        !profile_path().exists(),
+        "nothing was written: no profile file after the refusal"
+    );
+    let still_pending = load_pending_memory()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == wiped.id)
+        .expect("the refused candidate stays in the pending store");
+    assert_eq!(still_pending.status, PENDING_STATUS_PENDING);
+    assert_eq!(still_pending.content, "Christian Wolf");
+
+    // 拒绝不消费候选：用户仍可改为忽略（dismissal 分支照常工作）。
+    assert!(matches!(
+        ignore_pending_memory(&wiped.id).unwrap(),
+        PendingIgnoreOutcome::Ignored(_)
+    ));
+
+    // (b) 干净内容的候选照常确认：写库成功、行被消费为 confirmed。
+    let clean = enqueue_memory_candidate(MemorySuggestion {
+        kind: "profile".to_string(),
+        topic: "call_name".to_string(),
+        content: "Ada".to_string(),
+        source: "test".to_string(),
+    })
+    .unwrap();
+    confirm_pending_memory(&clean.id).unwrap().unwrap();
+    assert_eq!(
+        load_profile().unwrap().identity.call_name,
+        "Ada",
+        "a clean candidate still confirms"
+    );
+    let confirmed = load_pending_memory()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == clean.id)
+        .expect("the confirmed row stays in the pending store with its decision");
+    assert_eq!(confirmed.status, PENDING_STATUS_CONFIRMED);
+    drop(home);
+}
+
+/// 复审 P2：确认一个称呼会整档写回 profile——若文件里保留的另一称呼是
+/// wipe 形（手改或旧版本写入的历史形态，update_profile 的存量守卫所保护
+/// 的同一形状），确认本侧的完全合法候选仍会把它静默抹掉。确认臂在同一条
+/// 写锁内复用现成的存量字段检查（原始文件读取：load_profile 读时即归一
+/// 化，内存档案无法作证），只看保留侧；拒绝保持候选 pending。两个方向
+/// 各钉一例，同侧豁免（候选整体替换存量）与干净档案照常确认各收一例。
+#[test]
+fn confirm_refuses_when_the_retained_stored_label_is_wipe_shaped() {
+    let home = IsolatedPinvouHome::new("confirm-retained-wipe-shaped-label");
+    let path = profile_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    // (a) 确认 call_name，文件里保留的 assistant_alias 是 wipe 形：拒绝并
+    // 点名保留侧 topic，原始文件原样保留，候选保持 pending。
+    fs::write(
+        &path,
+        r#"{"version":1,"identity":{"call_name":"阿宝","assistant_alias":"Christian Wolf"}}"#,
+    )
+    .unwrap();
+    let candidate = enqueue_memory_candidate(MemorySuggestion {
+        kind: "profile".to_string(),
+        topic: "call_name".to_string(),
+        content: "阿欢".to_string(),
+        source: "test".to_string(),
+    })
+    .unwrap();
+    let refused = confirm_pending_memory(&candidate.id)
+        .expect_err("confirming over a wipe-shaped retained alias must be refused");
+    assert!(
+        refused
+            .to_string()
+            .starts_with("memory_profile_label_rejected:stored_retained:"),
+        "the refusal carries the retained-stored sub-code: {refused}"
+    );
+    assert!(
+        refused.to_string().contains("assistant_alias"),
+        "the refusal names the retained topic: {refused}"
+    );
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(
+        raw.contains("Christian Wolf"),
+        "nothing was written: the stored alias survives untouched: {raw}"
+    );
+    let still = load_pending_memory()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == candidate.id)
+        .expect("the refused candidate stays pending");
+    assert_eq!(still.status, PENDING_STATUS_PENDING);
+    drop(home);
+
+    // (b) 反向：确认 assistant_alias，保留侧 call_name 是 wipe 形——同样
+    // 拒绝并点名 call_name。
+    let home = IsolatedPinvouHome::new("confirm-retained-wipe-shaped-call-name");
+    let path = profile_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        r#"{"version":1,"identity":{"call_name":"Christian Wolf","assistant_alias":"小品"}}"#,
+    )
+    .unwrap();
+    let alias_candidate = enqueue_memory_candidate(MemorySuggestion {
+        kind: "profile".to_string(),
+        topic: "assistant_alias".to_string(),
+        content: "小宝".to_string(),
+        source: "test".to_string(),
+    })
+    .unwrap();
+    let refused_alias = confirm_pending_memory(&alias_candidate.id)
+        .expect_err("the retained call_name shape must refuse an alias confirm");
+    assert!(
+        refused_alias
+            .to_string()
+            .starts_with("memory_profile_label_rejected:stored_retained:"),
+        "the refusal carries the retained-stored sub-code: {refused_alias}"
+    );
+    assert!(
+        refused_alias.to_string().contains("call_name"),
+        "the refusal names the retained call_name: {refused_alias}"
+    );
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("Christian Wolf"), "nothing written: {raw}");
+    drop(home);
+
+    // (c) 同侧豁免：wipe 形的是候选自己的 topic——候选整体替换存量，照常
+    // 确认（对侧字段缺省不受影响）。
+    let home = IsolatedPinvouHome::new("confirm-same-topic-stored-shape-exempt");
+    let path = profile_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        r#"{"version":1,"identity":{"call_name":"Christian Wolf"}}"#,
+    )
+    .unwrap();
+    let same_topic = enqueue_memory_candidate(MemorySuggestion {
+        kind: "profile".to_string(),
+        topic: "call_name".to_string(),
+        content: "阿欢".to_string(),
+        source: "test".to_string(),
+    })
+    .unwrap();
+    confirm_pending_memory(&same_topic.id)
+        .unwrap()
+        .expect("replacing the same topic's stored shape must confirm");
+    let profile = load_profile().unwrap();
+    assert_eq!(profile.identity.call_name, "阿欢");
+    assert!(
+        profile.identity.assistant_alias.is_empty(),
+        "the absent alias stays absent"
+    );
+    drop(home);
+}
+
 #[test]
 fn render_empty_profile_is_empty() {
     let profile = MemoryProfile {
@@ -1775,6 +1964,23 @@ fn llm_review_prompt_matches_supported_actions() {
     );
     assert!(!LLM_REVIEW_PROMPT_TEMPLATE.contains("archive"));
     assert!(!LLM_REVIEW_PROMPT_TEMPLATE.contains("must_create_recent_activity"));
+    let rendered = super::llm_review::llm_review_prompt();
+    for field in [
+        "pending_memory_total",
+        "pending_memory_truncated",
+        "never_memory_total",
+        "never_memory_truncated",
+    ] {
+        assert!(
+            rendered.contains(field),
+            "review prompt must explain the {field} context metadata"
+        );
+    }
+    assert!(
+        rendered.contains(&LLM_REVIEW_CONTEXT_ITEMS_MAX.to_string()),
+        "review prompt must render its context window size from the shared constant"
+    );
+    assert!(!rendered.contains("{{") && !rendered.contains("}}"));
 }
 
 /// The memory one-shot body must mirror the engine wire (no temperature): a
@@ -2196,9 +2402,12 @@ fn memory_jsonl_writes_are_bounded() {
     );
     assert!(recent.len() <= RECENT_WORK_ACTIVE_MAX_STORED + RECENT_WORK_ARCHIVED_MAX_STORED);
 
-    let pending: Vec<PendingMemoryItem> = (0..120)
+    // Round-51 limits audit: the active (unconfirmed) bucket cap rose 20 →
+    // 200, so the fixture now feeds 260 pending + 60 resolved rows to still
+    // exercise the newest-first truncation the assertions pin.
+    let pending: Vec<PendingMemoryItem> = (0..320)
         .map(|i| {
-            let pending = i < 25;
+            let pending = i < 260;
             let ts = (now - Duration::minutes(i)).to_rfc3339();
             PendingMemoryItem {
                 id: format!("pending_{i}"),
@@ -2227,6 +2436,15 @@ fn memory_jsonl_writes_are_bounded() {
         PENDING_MEMORY_ACTIVE_MAX_STORED
     );
     assert!(pending.len() <= PENDING_MEMORY_ACTIVE_MAX_STORED + PENDING_MEMORY_RESOLVED_MAX_STORED);
+    // Newest-first retention: the most recent pending row survives, the
+    // overflow beyond the active cap is dropped oldest-first (same shape the
+    // never-store block below pins).
+    assert!(
+        pending
+            .iter()
+            .any(|item| item.id == "pending_0" && item.status == PENDING_STATUS_PENDING)
+    );
+    assert!(!pending.iter().any(|item| item.id == "pending_259"));
 
     let never: Vec<NeverMemoryItem> = (0..205)
         .map(|i| NeverMemoryItem {
@@ -2493,8 +2711,9 @@ use super::llm_review::{
     explicit_signal_prompt, llm_review_prompt,
 };
 use super::organize::{
-    LlmOrganizeAction, MEMORY_ORGANIZE_PROMPT, OrganizeSnapshot, load_organize_history,
-    organize_memory_with_llm, validate_organize_action,
+    LlmOrganizeAction, MEMORY_ORGANIZE_PROMPT, OrganizeDeleteOutcome, OrganizeSnapshot,
+    apply_organize_actions_with, load_organize_history, organize_memory_with_llm,
+    validate_organize_action,
 };
 
 #[test]
@@ -2777,6 +2996,354 @@ async fn review_explicit_remember_drives_threshold_and_prompt_wiring() {
     );
 }
 
+fn review_fixture_cjk(prefix: &str, index: usize, len: usize) -> String {
+    let mut value = format!("{prefix}{index:03}");
+    let pad = len.saturating_sub(value.chars().count());
+    value.extend(std::iter::repeat('记').take(pad));
+    assert_eq!(
+        value.chars().count(),
+        len,
+        "fixture must hit the stored field cap"
+    );
+    value
+}
+
+fn review_fixture_timestamp(instant: chrono::DateTime<Utc>, offset_seconds: i32) -> String {
+    if offset_seconds == 0 {
+        instant.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    } else {
+        let offset = chrono::FixedOffset::east_opt(offset_seconds).expect("valid offset");
+        instant
+            .with_timezone(&offset)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+    }
+}
+
+#[tokio::test]
+async fn review_context_projects_bounded_newest_rows_through_request_payload() {
+    let _home = IsolatedPinvouHome::new("review-context-payload");
+    enable_memory_for_tests();
+
+    let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let pending_rows = PENDING_MEMORY_ACTIVE_MAX_STORED;
+    let mut pending: Vec<PendingMemoryItem> = (0..pending_rows)
+        .map(|index| {
+            let created = base + Duration::seconds(index as i64);
+            // Updated order is the reverse of creation order; alternating
+            // offsets pin parsed-instant sorting instead of lexical order.
+            let updated = base + Duration::seconds((pending_rows - 1 - index) as i64);
+            PendingMemoryItem {
+                id: format!("pending-{index:03}"),
+                kind: "preference".to_string(),
+                topic: "answer_style".to_string(),
+                content: review_fixture_cjk("回答风格候选", index, PENDING_CONTENT_MAX_CHARS),
+                source: "test".to_string(),
+                status: PENDING_STATUS_PENDING.to_string(),
+                created_at: review_fixture_timestamp(
+                    created,
+                    if index % 2 == 0 { 0 } else { 28800 },
+                ),
+                updated_at: review_fixture_timestamp(
+                    updated,
+                    if index % 2 == 0 { 28800 } else { 0 },
+                ),
+            }
+        })
+        .collect();
+    let resolved: Vec<PendingMemoryItem> = (0..8)
+        .map(|index| {
+            let created = base + Duration::seconds(400 + index as i64);
+            let status = if index % 2 == 0 {
+                PENDING_STATUS_CONFIRMED
+            } else {
+                PENDING_STATUS_IGNORED
+            };
+            PendingMemoryItem {
+                id: format!("resolved-{index:02}"),
+                kind: "preference".to_string(),
+                topic: "answer_style".to_string(),
+                content: review_fixture_cjk("已处理候选", 1000 + index, PENDING_CONTENT_MAX_CHARS),
+                source: "test".to_string(),
+                status: status.to_string(),
+                created_at: review_fixture_timestamp(created, 0),
+                // Newer than every pending row: catches a missing status filter.
+                updated_at: review_fixture_timestamp(created, 0),
+            }
+        })
+        .collect();
+    pending.extend(resolved);
+    write_pending_memory_unlocked(&pending).unwrap();
+    assert_eq!(
+        load_pending_memory()
+            .unwrap()
+            .iter()
+            .filter(|item| item.status == PENDING_STATUS_PENDING)
+            .count(),
+        pending_rows
+    );
+
+    let never_rows = NEVER_MEMORY_MAX_STORED;
+    let never: Vec<NeverMemoryItem> = (0..never_rows)
+        .map(|index| {
+            let created = base + Duration::seconds(1000 + index as i64);
+            NeverMemoryItem {
+                id: format!("never-{index:03}"),
+                pattern: review_fixture_cjk("不再提示规则", index, 120),
+                reason: review_fixture_cjk("用户已拒绝", index, NEVER_REASON_MAX_CHARS),
+                created_at: review_fixture_timestamp(
+                    created,
+                    if index % 2 == 0 { 0 } else { 28800 },
+                ),
+            }
+        })
+        .collect();
+    write_never_memory_unlocked(&never).unwrap();
+    assert_eq!(load_never_memory().unwrap().len(), never_rows);
+
+    let full_store_bytes = serde_json::to_string(&load_pending_memory().unwrap())
+        .unwrap()
+        .len()
+        + serde_json::to_string(&load_never_memory().unwrap())
+            .unwrap()
+            .len();
+    assert!(
+        full_store_bytes > 160 * 1024,
+        "fixtures must fill both capped stores with max-length CJK rows, got {full_store_bytes} bytes"
+    );
+
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let capture_for_stub = captured.clone();
+    let bridge = FakeOrganizeModel {
+        base_url: spawn_chat_completions_stub_with_hook(
+            json!({ "items": [] }).to_string(),
+            Some(Box::new(move |body: &str| {
+                *capture_for_stub.lock().unwrap() = body.to_string();
+            })),
+        ),
+    };
+    let capture = TurnMemoryCapture {
+        user: "记住：继续留意这些偏好".to_string(),
+        assistant: "好的，已记住".to_string(),
+        tool_summaries: Vec::new(),
+        delivery_complete: false,
+    };
+    let outcome = review_turn_candidates_with_llm(&bridge, &capture, "sess-context-bound")
+        .await
+        .expect("review with bounded context must succeed");
+    assert!(outcome.events.is_empty() && outcome.pending.is_empty());
+
+    let request_body = captured.lock().unwrap().clone();
+    let request: serde_json::Value = serde_json::from_str(&request_body).unwrap();
+    let prompt = request["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains("pending_memory_truncated"));
+    assert!(prompt.contains("never_memory_truncated"));
+    assert!(!prompt.contains("{{"));
+    let user_content_text = request["messages"][1]["content"].as_str().unwrap();
+    let user_content: serde_json::Value = serde_json::from_str(user_content_text).unwrap();
+
+    let pending_json = user_content["pending_memory"].as_array().unwrap();
+    let never_json = user_content["never_memory"].as_array().unwrap();
+    assert_eq!(pending_json.len(), LLM_REVIEW_CONTEXT_ITEMS_MAX);
+    assert_eq!(never_json.len(), LLM_REVIEW_CONTEXT_ITEMS_MAX);
+    assert_eq!(user_content["pending_memory_total"], pending_rows);
+    assert_eq!(user_content["pending_memory_truncated"], true);
+    assert_eq!(user_content["never_memory_total"], never_rows);
+    assert_eq!(user_content["never_memory_truncated"], true);
+
+    // Pending top 64 are selected by updated_at (reverse of creation order);
+    // resolved rows are newer still and must be filtered out.
+    assert_eq!(pending_json[0]["id"], "pending-000");
+    assert_eq!(
+        pending_json.last().unwrap()["id"],
+        format!("pending-{:03}", LLM_REVIEW_CONTEXT_ITEMS_MAX - 1)
+    );
+    assert_eq!(pending_json[0]["kind"], "preference");
+    assert_eq!(pending_json[0]["topic"], "answer_style");
+    assert_eq!(
+        pending_json[0]["content"],
+        review_fixture_cjk("回答风格候选", 0, PENDING_CONTENT_MAX_CHARS)
+    );
+    for key in ["source", "status", "created_at", "updated_at"] {
+        assert!(
+            pending_json[0].get(key).is_none(),
+            "pending projection must not leak {key}"
+        );
+    }
+    assert!(!user_content_text.contains("resolved-"));
+    assert!(!user_content_text.contains("pending-199"));
+    assert!(serde_json::to_string(pending_json).unwrap().len() < 40 * 1024);
+
+    assert_eq!(never_json[0]["id"], "never-199");
+    assert_eq!(
+        never_json.last().unwrap()["id"],
+        format!("never-{:03}", never_rows - LLM_REVIEW_CONTEXT_ITEMS_MAX)
+    );
+    assert_eq!(
+        never_json[0]["pattern"],
+        review_fixture_cjk("不再提示规则", 199, 120)
+    );
+    assert_eq!(
+        never_json[0]["reason"],
+        review_fixture_cjk("用户已拒绝", 199, NEVER_REASON_MAX_CHARS)
+    );
+    assert!(never_json[0].get("created_at").is_none());
+    assert!(serde_json::to_string(never_json).unwrap().len() < 56 * 1024);
+    assert!(
+        user_content_text.len() < 128 * 1024,
+        "bounded review context must stay proportional to 2 × {} rows, got {} bytes",
+        LLM_REVIEW_CONTEXT_ITEMS_MAX,
+        user_content_text.len()
+    );
+}
+
+#[test]
+fn review_apply_blocks_never_matched_content_on_every_auto_write_path() {
+    let _home = IsolatedPinvouHome::new("review-never-guard");
+    enable_memory_for_tests();
+    let blocked_pattern = "不再提示这个主题";
+    let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    // 200 rows with the blocked pattern oldest: it sits outside the 64-row
+    // prompt window, so only the full-store apply guard can catch it.
+    let never: Vec<NeverMemoryItem> = (0..NEVER_MEMORY_MAX_STORED)
+        .map(|index| NeverMemoryItem {
+            id: format!("never-guard-{index:03}"),
+            pattern: if index == 0 {
+                blocked_pattern.to_string()
+            } else {
+                format!("屏蔽规则{index:03}")
+            },
+            reason: "test".to_string(),
+            created_at: (base + Duration::seconds(index as i64)).to_rfc3339(),
+        })
+        .collect();
+    write_never_memory_unlocked(&never).unwrap();
+    assert_eq!(load_never_memory().unwrap().len(), NEVER_MEMORY_MAX_STORED);
+
+    let review = LlmMemoryReview {
+        items: vec![
+            LlmMemoryItem {
+                action: "auto_write".to_string(),
+                kind: "profile".to_string(),
+                topic: "call_name".to_string(),
+                content: blocked_pattern.to_string(),
+                confidence: 0.99,
+                ttl_days: None,
+            },
+            LlmMemoryItem {
+                action: "auto_write".to_string(),
+                kind: "work_context".to_string(),
+                topic: "role_domain".to_string(),
+                content: format!("用户长期负责{blocked_pattern}相关项目"),
+                confidence: 0.99,
+                ttl_days: None,
+            },
+            LlmMemoryItem {
+                action: "auto_write".to_string(),
+                kind: "current_focus".to_string(),
+                topic: "current_work".to_string(),
+                content: format!("正在推进{blocked_pattern}后续计划"),
+                confidence: 0.99,
+                ttl_days: Some(21),
+            },
+            LlmMemoryItem {
+                action: "pending_confirm".to_string(),
+                kind: "preference".to_string(),
+                topic: "answer_style".to_string(),
+                content: format!("回答风格{blocked_pattern}"),
+                confidence: 0.90,
+                ttl_days: None,
+            },
+            LlmMemoryItem {
+                action: "auto_write".to_string(),
+                kind: "current_focus".to_string(),
+                topic: "current_work".to_string(),
+                content: "正在推进正常记忆项目后续计划".to_string(),
+                confidence: 0.99,
+                ttl_days: Some(21),
+            },
+        ],
+    };
+    let outcome = apply_llm_memory_review(review, false).unwrap();
+    assert_eq!(
+        outcome.pending.len(),
+        0,
+        "never-blocked candidates must not enqueue"
+    );
+    assert_eq!(
+        outcome.events.len(),
+        1,
+        "only the non-blocked item may write"
+    );
+    assert_eq!(outcome.events[0].kind, "current_focus");
+    assert!(outcome.events[0].text.contains("正常记忆项目"));
+    assert!(load_profile().unwrap().identity.call_name.is_empty());
+    assert!(load_work_context().unwrap().is_empty());
+    let focus = load_current_focus().unwrap();
+    assert_eq!(focus.len(), 1);
+    assert!(focus[0].text.contains("正常记忆项目"));
+    assert!(load_pending_memory().unwrap().is_empty());
+}
+
+#[test]
+fn review_apply_blocks_never_pattern_in_retained_tail_beyond_pending_cap() {
+    let _home = IsolatedPinvouHome::new("review-never-tail-guard");
+    enable_memory_for_tests();
+    let blocked_pattern = "不再提示这个主题";
+    write_never_memory_unlocked(&[NeverMemoryItem {
+        id: "never-tail".to_string(),
+        pattern: blocked_pattern.to_string(),
+        reason: "test".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    }])
+    .unwrap();
+    let filler = "持续维护稳定的发布流程与文档体系".repeat(8);
+    assert!(filler.chars().count() > PENDING_CONTENT_MAX_CHARS);
+    let work_content = format!("{filler}{blocked_pattern}");
+    let timed_content = format!("{filler}正在推进{blocked_pattern}后续计划");
+    assert!(work_content.chars().count() <= crate::features::memory::WORK_CONTEXT_TEXT_MAX_CHARS);
+    assert!(timed_content.chars().count() <= crate::features::memory::TIMED_TEXT_MAX_CHARS);
+    assert!(
+        blocked_pattern.chars().count()
+            + work_content[..work_content.len() - blocked_pattern.len()]
+                .chars()
+                .count()
+            > PENDING_CONTENT_MAX_CHARS,
+        "the blocked pattern must sit beyond the old 120-char comparison prefix"
+    );
+
+    let review = LlmMemoryReview {
+        items: vec![
+            LlmMemoryItem {
+                action: "auto_write".to_string(),
+                kind: "work_context".to_string(),
+                topic: "role_domain".to_string(),
+                content: work_content.clone(),
+                confidence: 0.99,
+                ttl_days: None,
+            },
+            LlmMemoryItem {
+                action: "auto_write".to_string(),
+                kind: "current_focus".to_string(),
+                topic: "current_work".to_string(),
+                content: timed_content.clone(),
+                confidence: 0.99,
+                ttl_days: Some(21),
+            },
+        ],
+    };
+    let outcome = apply_llm_memory_review(review, false).unwrap();
+    assert!(
+        outcome.events.is_empty(),
+        "never patterns in the retained tail (beyond 120 chars) must still block storage"
+    );
+    assert!(load_work_context().unwrap().is_empty());
+    assert!(load_current_focus().unwrap().is_empty());
+}
+
 /// Turns the memory switch on under an isolated HOME (zh-Hans is the only
 /// locale that supports memory, see enforce_memory_locale_policy) so the
 /// memory_enabled guard at the organize entry point passes.
@@ -2998,7 +3565,7 @@ async fn organize_caps_removals_per_run_and_reports_the_overflow() {
     // memory content is untrusted (web/conversation-derived), so this cap -
     // not the prompt wording - is what bounds an injection-driven mass delete
     // on an unattended scheduled run. Pending candidates keep distinct ids
-    // (no topic-authority collapse) and fit the 20-item active cap.
+    // (no topic-authority collapse) and fit the 200-item active cap.
     let mut ids = Vec::new();
     for index in 0..12 {
         let candidate = enqueue_memory_candidate(MemorySuggestion {
@@ -3063,6 +3630,270 @@ async fn organize_caps_removals_per_run_and_reports_the_overflow() {
         cap_warnings >= 5,
         "four per-item warnings plus the summary expected, got {:?}",
         report.warnings
+    );
+}
+
+/// Regression for the per-run removal budget: only an actual removal consumes
+/// budget. A delete or merge-cleanup attempt that fails (`Err`), misses the
+/// item (`Missing`), or hits the confirmed-candidate guard (`Protected`) must
+/// leave the budget intact so later valid deletes in the same run still fill
+/// it instead of hitting a misleading removal-cap warning.
+#[test]
+fn organize_non_removed_cleanup_does_not_consume_removal_budget() {
+    let _home = IsolatedPinvouHome::new("organize-cleanup-budget");
+    enable_memory_for_tests();
+    let context_dir = paths::user_memory_work_context_dir();
+    fs::create_dir_all(&context_dir).unwrap();
+    let now = Utc::now().to_rfc3339();
+    let ctx_keep = stable_id_with_prefix("ctx", "role_domain");
+    let ctx_err = stable_id_with_prefix("ctx", "project_context");
+    let ctx_missing = stable_id_with_prefix("ctx", "task_pattern");
+    let ctx_protected = stable_id_with_prefix("ctx", "tooling_context");
+    for (id, topic, text) in [
+        (&ctx_keep, "role_domain", "负责季度规划与跨团队协作推进"),
+        (&ctx_err, "project_context", "推进年度预算复核与资料归档"),
+        (&ctx_missing, "task_pattern", "每周整理项目进度与风险记录"),
+        (
+            &ctx_protected,
+            "tooling_context",
+            "使用设计工具维护组件库规范",
+        ),
+    ] {
+        write_json_atomic(
+            &context_dir.join(format!("{id}.json")),
+            &WorkContextFile {
+                id: id.clone(),
+                kind: "work_context".to_string(),
+                topic: topic.to_string(),
+                text: text.to_string(),
+                source: "test".to_string(),
+                confidence: 1.0,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .unwrap();
+    }
+    // Pending candidates for the delete lane: three non-removed outcomes first,
+    // then four valid targets competing for a budget of three.
+    let pending_ids: Vec<String> = (0..7)
+        .map(|index| {
+            enqueue_memory_candidate(MemorySuggestion {
+                kind: "preference".to_string(),
+                topic: "answer_style".to_string(),
+                content: format!("待确认偏好条目 {index}：回答保持简洁分点"),
+                source: "test".to_string(),
+            })
+            .unwrap()
+            .id
+        })
+        .collect();
+    let (p_err, p_missing, p_protected) = (
+        pending_ids[0].clone(),
+        pending_ids[1].clone(),
+        pending_ids[2].clone(),
+    );
+    let (p_ok1, p_ok2, p_ok3, p_ok4) = (
+        pending_ids[3].clone(),
+        pending_ids[4].clone(),
+        pending_ids[5].clone(),
+        pending_ids[6].clone(),
+    );
+
+    let snapshot = OrganizeSnapshot::load().unwrap();
+    let mut warnings = Vec::new();
+    let mut skipped_sensitive = 0u32;
+    let raw_actions = vec![
+        LlmOrganizeAction {
+            op: "delete".into(),
+            kind: "pending".into(),
+            ids: vec![p_err.clone(), p_missing.clone(), p_protected.clone()],
+            ..Default::default()
+        },
+        LlmOrganizeAction {
+            op: "merge".into(),
+            kind: "work_context".into(),
+            ids: vec![
+                ctx_keep.clone(),
+                ctx_err.clone(),
+                ctx_missing.clone(),
+                ctx_protected.clone(),
+            ],
+            content: "整理合并后的工作背景说明：负责季度规划与跨团队协作推进".into(),
+            ..Default::default()
+        },
+        LlmOrganizeAction {
+            op: "delete".into(),
+            kind: "pending".into(),
+            ids: vec![p_ok1.clone(), p_ok2.clone(), p_ok3.clone(), p_ok4.clone()],
+            ..Default::default()
+        },
+    ];
+    let actions: Vec<_> = raw_actions
+        .into_iter()
+        .filter_map(|raw| {
+            validate_organize_action(raw, &snapshot, &mut skipped_sensitive, &mut warnings)
+        })
+        .collect();
+    assert_eq!(actions.len(), 3, "test actions must validate: {warnings:?}");
+
+    let (deleted, updated, merged, apply_warnings, capped) =
+        apply_organize_actions_with(&actions, 3, |_kind, id| match id {
+            id if id == p_err.as_str() => Err(io::Error::other("simulated delete failure")),
+            id if id == p_missing.as_str() => Ok(OrganizeDeleteOutcome::Missing),
+            id if id == p_protected.as_str() => Ok(OrganizeDeleteOutcome::Protected),
+            id if id == ctx_err.as_str() => Err(io::Error::other("simulated cleanup failure")),
+            id if id == ctx_missing.as_str() => Ok(OrganizeDeleteOutcome::Missing),
+            id if id == ctx_protected.as_str() => Ok(OrganizeDeleteOutcome::Protected),
+            _ => Ok(OrganizeDeleteOutcome::Removed),
+        });
+
+    assert_eq!(
+        deleted.get("pending"),
+        Some(&3),
+        "three valid deletes must still fit the untouched budget; warnings={apply_warnings:?}"
+    );
+    assert_eq!(updated.get("work_context"), Some(&1));
+    assert!(
+        merged.is_empty(),
+        "non-removed cleanup outcomes must not be counted as merged"
+    );
+    assert!(capped, "the fourth valid delete must hit the cap");
+    let joined = apply_warnings.join("\n");
+    for needle in [
+        format!("organize: delete pending {p_err}: simulated delete failure"),
+        format!("organize: delete pending {p_missing} did not match any item"),
+        format!("organize: delete pending {p_protected}: the candidate was confirmed"),
+        format!("organize: merge work_context cleanup delete {ctx_err}: simulated cleanup failure"),
+        format!("organize: merge work_context {ctx_missing} did not match any item"),
+        format!(
+            "organize: merge work_context cleanup delete {ctx_protected}: the candidate was confirmed"
+        ),
+        format!("per-run removal cap reached; pending {p_ok4} kept this run"),
+    ] {
+        assert!(
+            joined.contains(&needle),
+            "missing warning {needle:?}; got {joined:?}"
+        );
+    }
+}
+
+/// The per-run removal ceiling must stay pinned when the pending storage cap
+/// moves. The pending bucket contributes at most
+/// `ORGANIZE_REMOVAL_BUDGET_PENDING_BASIS_MAX` (20) rows to the budget basis,
+/// so a bucket at the pre-raise cap and a bucket at `PENDING_MEMORY_ACTIVE_MAX_STORED`
+/// yield the same cap — raising the storage cap (20 → 200 in the limits audit)
+/// must not raise how much a single unattended organize pass may destroy.
+#[tokio::test]
+async fn organize_removal_budget_does_not_scale_with_the_pending_storage_cap() {
+    /// One organize pass over a store with 20 recent_activity rows plus
+    /// `pending_rows` undecided candidates; returns the removal cap the prompt
+    /// stated plus the scanned counts it was derived from.
+    async fn prompt_cap(name: &str, pending_rows: usize) -> (u32, BTreeMap<String, u32>) {
+        let _home = IsolatedPinvouHome::new(name);
+        enable_memory_for_tests();
+        let now = Utc::now();
+        // 20 recent_activity rows keep the budget above
+        // ORGANIZE_REMOVAL_BUDGET_MIN, so the basis arithmetic is observable
+        // instead of saturating at the floor. They are written as archived:
+        // the store's load-time dedupe collapses same-topic ACTIVE rows whose
+        // texts are related, while the archived bucket (cap 40) keeps every row
+        // and is still scanned and organizable.
+        let recent: Vec<TimedMemoryItem> = (0..20)
+            .map(|index| TimedMemoryItem {
+                id: format!("activity_{index}"),
+                kind: "recent_activity".to_string(),
+                topic: "completed_work".to_string(),
+                text: format!("近期动态条目 {index}：完成阶段汇报"),
+                source: "test".to_string(),
+                created_at: (now - Duration::minutes(index)).to_rfc3339(),
+                updated_at: (now - Duration::minutes(index)).to_rfc3339(),
+                last_hit: (now - Duration::minutes(index)).to_rfc3339(),
+                ttl_days: 14,
+                status: "archived".to_string(),
+            })
+            .collect();
+        write_timed_memory_file(&recent_activity_path(), &recent, "recent_activity").unwrap();
+        // Distinct contents so no dedupe collapses the bucket; newest-first
+        // timestamps so all rows survive the active capacity cap.
+        let pending: Vec<PendingMemoryItem> = (0..pending_rows)
+            .map(|index| {
+                let ts = (now - Duration::minutes(index as i64)).to_rfc3339();
+                PendingMemoryItem {
+                    id: format!("pending_budget_{index}"),
+                    kind: "preference".to_string(),
+                    topic: "answer_style".to_string(),
+                    content: format!("待确认偏好条目 {index}：回答保持简洁"),
+                    source: "test".to_string(),
+                    status: PENDING_STATUS_PENDING.to_string(),
+                    created_at: ts.clone(),
+                    updated_at: ts,
+                }
+            })
+            .collect();
+        {
+            let _guard = write_lock().lock();
+            write_pending_memory_unlocked(&pending).unwrap();
+        }
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_for_hook = captured.clone();
+        let bridge = FakeOrganizeModel {
+            base_url: spawn_chat_completions_stub_with_hook(
+                json!({ "actions": [] }).to_string(),
+                Some(Box::new(move |body| {
+                    *captured_for_hook.lock().unwrap() = body.to_string();
+                })),
+            ),
+        };
+        let report = organize_memory_with_llm(&bridge, None).await.unwrap();
+
+        let body = captured.lock().unwrap().clone();
+        let stated = body
+            .split("最多移除 ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|digits| digits.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("prompt must state the per-run removal cap, got {body}"));
+        (stated, report.scanned)
+    }
+
+    let (cap_pre_raise, scanned_pre_raise) = prompt_cap("organize-budget-pending-20", 20).await;
+    let (cap_full_bucket, scanned_full) = prompt_cap(
+        "organize-budget-pending-full",
+        PENDING_MEMORY_ACTIVE_MAX_STORED,
+    )
+    .await;
+
+    // The pinned basis: the non-pending stores plus at most 20 pending rows.
+    for (cap, scanned) in [
+        (cap_pre_raise, &scanned_pre_raise),
+        (cap_full_bucket, &scanned_full),
+    ] {
+        let basis = scanned["preference"]
+            + scanned["work_context"]
+            + scanned["current_focus"]
+            + scanned["recent_activity"]
+            + scanned["pending"].min(20);
+        assert_eq!(
+            cap,
+            8u32.max(basis.div_ceil(4)),
+            "removal cap must follow the pinned pending basis, scanned={scanned:?}"
+        );
+        // Above the floor, so the assertion pins the basis arithmetic and not
+        // just ORGANIZE_REMOVAL_BUDGET_MIN.
+        assert!(
+            cap > 8,
+            "the fixture must exercise the ratio branch, scanned={scanned:?}"
+        );
+    }
+    assert_eq!(
+        cap_pre_raise, cap_full_bucket,
+        "a full pending bucket must not raise the per-run removal ceiling"
+    );
+    assert_eq!(
+        scanned_full["pending"] as usize, PENDING_MEMORY_ACTIVE_MAX_STORED,
+        "the full-bucket fixture must actually reach the pending storage cap"
     );
 }
 
@@ -3566,16 +4397,36 @@ fn compact_timed_memory_store_dedupes_and_enforces_capacity() {
 }
 
 #[tokio::test]
-async fn organize_history_is_bounded_to_recent_twenty() {
+async fn organize_history_is_bounded_to_recent_two_hundred() {
     let _home = IsolatedPinvouHome::new("organize-history-bound");
     enable_memory_for_tests();
     let bridge = FakeOrganizeModel {
         base_url: "http://127.0.0.1:9".to_string(),
     };
-    for _ in 0..25 {
+    for _ in 0..(crate::features::memory::organize::ORGANIZE_HISTORY_MAX_REPORTS + 5) {
         organize_memory_with_llm(&bridge, None).await.unwrap();
     }
-    assert_eq!(load_organize_history().len(), 20);
+    assert_eq!(
+        load_organize_history().len(),
+        crate::features::memory::organize::ORGANIZE_HISTORY_MAX_REPORTS
+    );
+}
+
+/// The audited limits' VALUES are part of the disclosure (register row in
+/// docs/fork-modifications.md), so they are pinned literally — the mechanism
+/// tests above stay green if a constant silently reverts to its old
+/// pre-audit value (20/20/90).
+#[test]
+fn audited_memory_limit_values_match_the_register() {
+    assert_eq!(PENDING_MEMORY_ACTIVE_MAX_STORED, 200);
+    assert_eq!(
+        crate::features::memory::organize::ORGANIZE_HISTORY_MAX_REPORTS,
+        200
+    );
+    assert_eq!(
+        crate::features::memory::types::TIMED_MEMORY_MAX_TTL_DAYS,
+        3650
+    );
 }
 
 #[tokio::test]
@@ -4807,4 +5658,105 @@ fn memory_store_lanes_keep_raw_reads_routed_through_the_bounded_primitive() {
              this census"
         );
     }
+}
+
+/// Review P2 @a0c2d2ca: this helper and its response-body bounds test were
+/// originally nested inside
+/// `memory_store_lanes_keep_raw_reads_routed_through_the_bounded_primitive`,
+/// so the harness never discovered the `#[tokio::test]` (items inside a
+/// function body are not collected) and the memory-lane coverage existed only
+/// on disk. Module scope makes it a real, runnable regression pin.
+struct FakeMemoryReviewModel {
+    base_url: String,
+}
+
+impl MemoryReviewModel for FakeMemoryReviewModel {
+    fn memory_provider(&self) -> String {
+        "openai".to_string()
+    }
+
+    fn memory_model(&self) -> String {
+        "test-model".to_string()
+    }
+
+    fn memory_base_url(&self) -> String {
+        self.base_url.clone()
+    }
+
+    fn memory_api_key(&self) -> String {
+        "test-key".to_string()
+    }
+
+    fn memory_model_preset(&self) -> ModelPreset {
+        ModelPreset::OpenaiCompatible
+    }
+
+    fn memory_locale_tag(&self) -> String {
+        "en".to_string()
+    }
+}
+
+#[tokio::test]
+async fn send_memory_llm_request_bounds_response_bodies() {
+    use crate::core::model_endpoint::{BOUNDED_JSON_BODY_CAP_BYTES, models_mock};
+
+    let ok = models_mock::spawn(&[(
+        "/chat/completions",
+        200,
+        r#"{"choices":[{"message":{"content":"{}"}}]}"#.into(),
+    )]);
+    let bridge = FakeMemoryReviewModel {
+        base_url: ok.base_url,
+    };
+    let content = send_memory_llm_request(
+        &bridge,
+        "review",
+        "prompt",
+        "user",
+        100,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .expect("bounded memory response parses");
+    assert_eq!(content, "{}");
+
+    let oversized = BOUNDED_JSON_BODY_CAP_BYTES + 1;
+    let over = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
+    let bridge = FakeMemoryReviewModel {
+        base_url: over.base_url,
+    };
+    let err = send_memory_llm_request(
+        &bridge,
+        "review",
+        "prompt",
+        "user",
+        100,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .expect_err("over-cap Content-Length must be rejected");
+    assert!(
+        err.to_string()
+            .contains("response too large or invalid JSON"),
+        "unexpected error: {err:#}"
+    );
+
+    let truncated = models_mock::spawn_truncated("/chat/completions", 200, "{\"choices\":", 512);
+    let bridge = FakeMemoryReviewModel {
+        base_url: truncated.base_url,
+    };
+    let err = send_memory_llm_request(
+        &bridge,
+        "review",
+        "prompt",
+        "user",
+        100,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .expect_err("mid-stream disconnect must error");
+    assert!(
+        err.to_string().contains("response stream interrupted"),
+        "unexpected error: {err:#}"
+    );
 }

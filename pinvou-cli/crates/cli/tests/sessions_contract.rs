@@ -649,23 +649,35 @@ fn sessions_timeline_reads_timing_events_and_tolerates_missing_file() {
             "{{\"event\":\"user_start\",\"session_id\":\"{id}\",\"turn_id\":\"t2\",\"timestamp\":2000,\"ts\":\"t2-start\"}}\n\
              {{\"event\":\"assistant_done\",\"session_id\":\"{id}\",\"turn_id\":\"t2\",\"timestamp\":3000,\"ts\":\"t2-done\",\"status\":\"ok\"}}\n\
              {{\"event\":\"user_start\",\"session_id\":\"{id}\",\"turn_id\":\"t1\",\"timestamp\":1000,\"ts\":\"t1-start\"}}\n\
+             {{\"event\":\"model_recovery\",\"session_id\":\"{id}\",\"turn_id\":\"t2\",\"timestamp\":2400,\"ts\":\"1970-01-01T00:00:02.400Z\",\"model_recovery\":{{\"state\":\"waiting\",\"attempt\":2,\"max_attempts\":20,\"operation_id\":\"fixture-operation\",\"turn_id\":\"fixture-turn\",\"next_retry_at_ms\":4800}}}}\n\
+             {{\"event\":\"model_recovery_terminal\",\"session_id\":\"{id}\",\"turn_id\":\"agent:worker\",\"timestamp\":2500,\"ts\":\"1970-01-01T00:00:02.500Z\",\"agent_id\":\"worker\",\"status\":\"cancelled\"}}\n\
+             {{\"event\":\"future_event\",\"session_id\":\"{id}\",\"turn_id\":\"t2\",\"timestamp\":2700,\"ts\":\"1970-01-01T00:00:02.700Z\"}}\n\
              not-json-at-all\n"
         ),
     )
     .unwrap();
 
-    // Events come back ascending by timestamp; the corrupt line is skipped.
+    // Known events come back ascending, while malformed and unknown records are skipped.
     let value = run_json(&["pinvou", "sessions", "timeline", &id]);
     let events = value["events"].as_array().unwrap();
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 5);
     assert_eq!(events[0]["turn_id"], "t1");
-    assert_eq!(events[2]["event"], "assistant_done");
-    assert_eq!(events[2]["status"], "ok");
+    assert_eq!(events[2]["event"], "model_recovery");
+    assert_eq!(events[2]["model_recovery"]["attempt"], 2);
+    assert_eq!(
+        events[2]["model_recovery"]["operation_id"],
+        "fixture-operation"
+    );
+    assert_eq!(events[3]["event"], "model_recovery_terminal");
+    assert_eq!(events[3]["agent_id"], "worker");
+    assert_eq!(events[4]["event"], "assistant_done");
+    assert_eq!(events[4]["status"], "ok");
 
     let outcome = run(&["pinvou", "sessions", "timeline", &id]).expect("human timeline");
     let lines: Vec<&str> = outcome.stdout.lines().collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 5);
     assert!(lines[0].contains("t1-start"));
+    assert!(lines[3].contains("model_recovery_terminal"));
 }
 
 /// The sidecar layer's `set_pinned` / `set_hidden` USED to return `()`:
@@ -1258,6 +1270,15 @@ fn artifacts_read_rejects_escape_outside_the_session() {
 /// (`platform::path_policy::check_sensitive_components`) refuses exactly those
 /// names — the CLI must too, in both directions, or it becomes the way to lift
 /// a credential the other surface will not touch.
+///
+/// Round-8 review: the resolved-target lane (`resolve_session_artifact`) has
+/// component chain — exact components, `.`-component PREFIX
+/// (`.env.production`), `env`-component SUFFIX (`production.env`), and the
+/// directory-scoped TAILS (`.config/gh/hosts.yml`) — one inline gate leg each.
+/// The full-gate pins (check_sensitive_path) cannot see these: deleting any
+/// single leg of the inline chain keeps them green. Each leg here is pinned
+/// through the real parse_args+execute dispatch, with a benign sibling that
+/// must keep reading (component anchoring, not substring matching).
 #[test]
 fn artifacts_refuses_credential_components_inside_the_session_workspace() {
     let _env_guard = env_lock();
@@ -1295,12 +1316,29 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
         "TOKEN=prod\n",
     )
     .unwrap();
+    // Round-8: the prefix, suffix, and tail legs of the resolved-target gate.
+    std::fs::write(workspace_dir.join(".env.production"), "TOKEN=secret\n").unwrap();
+    std::fs::write(workspace_dir.join("production.env"), "TOKEN=secret\n").unwrap();
+    std::fs::create_dir_all(workspace_dir.join(".config").join("gh")).unwrap();
+    std::fs::write(
+        workspace_dir.join(".config").join("gh").join("hosts.yml"),
+        "github.com:\n    oauth_token: ghp_x\n",
+    )
+    .unwrap();
+    // Ordinary deliverables whose names merely contain or extend a
+    // blacklisted string must keep working: the policy is about path
+    // components, not substrings.
+    std::fs::write(workspace_dir.join("env.production"), "# notes\n").unwrap();
+    std::fs::write(workspace_dir.join("hosts.yml.bak"), "# notes\n").unwrap();
 
     for relative in [
         ".ssh/id_rsa",
         ".env",
         ".env.local",
         ".m2/settings.xml",
+        ".env.production",
+        "production.env",
+        ".config/gh/hosts.yml",
         "deploy/production.env",
     ] {
         let error = expect_failed(&["pinvou", "artifacts", "read", &id, relative]);
@@ -1327,7 +1365,20 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
     // a bare expect_failed pin stays fully green under gate deletion; once
     // the same loop asserts the refusal code, deleting the gate for any of
     // the three write directions turns red.
-    for target in [".env", ".env.local", ".m2/settings.xml"] {
+    // The write direction goes through the same prefix/suffix/tail legs of
+    // the gate, in the same loop as the round-8 legs: refusal happens on
+    // `resolve_session_artifact`, before any content write, and the
+    // assertion carries the same cleartext-logging rationale (round-32
+    // review). Round-3 review: the round-32 legs are folded into this loop
+    // instead of three hand-inlined copies of it.
+    for target in [
+        ".env",
+        ".env.local",
+        ".m2/settings.xml",
+        ".env.production",
+        "production.env",
+        ".config/gh/hosts.yml",
+    ] {
         let error = expect_failed(&["pinvou", "artifacts", "write", &id, target, "--stdin"]);
         // Round-16 review (NIT): the same starts_with prefix assertion as the
         // read-direction pin — the code is the stable prefix of the message,
@@ -1347,18 +1398,56 @@ fn artifacts_refuses_credential_components_inside_the_session_workspace() {
              cleartext-logging scanner)"
         );
     }
-    assert_eq!(
-        std::fs::read_to_string(workspace_dir.join(".env")).unwrap(),
-        "TOKEN=secret\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace_dir.join(".m2").join("settings.xml")).unwrap(),
-        "<server/>"
-    );
+    // The gate runs upstream of any content write, so every probed file is
+    // untouched (the round-8 legs above and the round-32 legs alike).
+    for (relative, expected) in [
+        (PathBuf::from(".env"), "TOKEN=secret\n"),
+        (PathBuf::from(".env.local"), "TOKEN=local\n"),
+        (PathBuf::from(".env.production"), "TOKEN=secret\n"),
+        (PathBuf::from("production.env"), "TOKEN=secret\n"),
+        (
+            PathBuf::from(".config").join("gh").join("hosts.yml"),
+            "github.com:\n    oauth_token: ghp_x\n",
+        ),
+        (PathBuf::from(".m2").join("settings.xml"), "<server/>"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(workspace_dir.join(relative)).unwrap(),
+            expected
+        );
+    }
 
     let outcome =
         run(&["pinvou", "artifacts", "read", &id, "environment.md"]).expect("benign name reads");
     assert_eq!(outcome.stdout, "# notes\n");
+    // Benign siblings for the new legs: anchored components only. If the
+    // match ever degrades from component anchoring to substring containment,
+    // these probes turn red via the prefix family (`.env.` mid-name), a
+    // doubled suffix, and the renamed-directory tail anchor respectively.
+    std::fs::write(workspace_dir.join("x.env.md"), "# notes\n").unwrap();
+    std::fs::write(workspace_dir.join("production.env.bak"), "# notes\n").unwrap();
+    std::fs::create_dir_all(workspace_dir.join("a.config").join("gh")).unwrap();
+    std::fs::write(
+        workspace_dir.join("a.config").join("gh").join("hosts.yml"),
+        "# notes\n",
+    )
+    .unwrap();
+    for benign in [
+        "env.production",
+        "hosts.yml.bak",
+        "x.env.md",
+        "production.env.bak",
+        "a.config/gh/hosts.yml",
+    ] {
+        let outcome = run(&["pinvou", "artifacts", "read", &id, benign]).unwrap_or_else(|_| {
+            panic!(
+                "{benign} must read (the full error Display is not interpolated \
+                 into the panic payload — cleartext-logging convention, as in \
+                 the write loop above)"
+            )
+        });
+        assert_eq!(outcome.stdout, "# notes\n");
+    }
 }
 
 /// Scheduled-run sessions ledger OUTSIDE `sessions_root()` — their
@@ -1536,8 +1625,8 @@ fn timeline_event_whitelist_equals_the_foundation_set() {
     const FOUNDATION_TIMING_RS: &str =
         include_str!("../../../../pinvou3-app/src-tauri/src/features/assistant/timing.rs");
 
-    let cli_list = quoted_region(CLI_SESSIONS_RS, "const EVENTS: [&str; 12] = [", "];")
-        .expect("CLI EVENTS table shape");
+    let cli_list =
+        quoted_region(CLI_SESSIONS_RS, "const EVENTS:", "];").expect("CLI EVENTS table shape");
     let cli_events: BTreeSet<&str> = string_literals(cli_list);
 
     // The foundation admits base events plus (under the CLI's enabled
@@ -1545,7 +1634,7 @@ fn timeline_event_whitelist_equals_the_foundation_set() {
     // lists are scanned and unioned.
     let mut foundation_events: BTreeSet<&str> = BTreeSet::new();
     for marker in [
-        "let is_base_event = matches!(event,",
+        "let is_base_event = matches!(",
         "let is_observation_event = matches!(",
     ] {
         let region = matches_region(FOUNDATION_TIMING_RS, marker)
@@ -1560,6 +1649,421 @@ fn timeline_event_whitelist_equals_the_foundation_set() {
     assert_eq!(
         cli_events, foundation_events,
         "the CLI timeline whitelist drifted from foundation timing::parse_timeline_line"
+    );
+}
+
+/// A CLI unpin must reconcile the shared retention budget before it returns.
+///
+/// The CLI process boots its own [`SessionStore`], so the throttle stamp its
+/// unpin clears cannot inform a concurrently running desktop store (each
+/// independently booted store keeps its own stamp). With the counted history
+/// at the cap, the unpin puts the session back into the counted population
+/// and the shared on-disk budget is over capacity the moment the pin write
+/// lands — so the only correct time to sweep is inside this command.
+///
+/// The observation is an eviction, and the sequence keeps the CLI's own boot
+/// sweep from shadowing it: filler records are created BEFORE the
+/// protagonist, so the protagonist (created last, newest `updated_at`)
+/// triggers the store's normal create-time reconcile to evict exactly one
+/// filler (over the cap by one) and is then pinned while one more filler
+/// refills the budget to exactly the cap. The unpin command's boot sweep
+/// runs at exactly the cap — nothing to do — and the reconciliation after
+/// its pin write must then evict exactly one more counted record.
+#[test]
+fn unpin_reconciles_the_shared_history_before_the_command_returns() {
+    let _env_guard = env_lock();
+    let home = HomeGuard::new("sessions", "unpin-reconcile", Isolation::ProductHome);
+
+    // Fill the chat budget to exactly its cap with unpinned filler records
+    // (MAX_SESSIONS_PER_KIND is 500 in store.rs). The 500th create lands at
+    // exactly the cap, which evicts nothing.
+    let filler = SessionStore::boot().expect("boot the filler store");
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = filler
+            .create_new("test-model".to_owned(), None, std::env::temp_dir())
+            .expect("create filler record");
+        filler_ids.push(session.metadata.id);
+    }
+    drop(filler);
+
+    // The protagonist: created last, so its `updated_at` is the newest and
+    // the create-time reconcile above this comment evicts exactly one
+    // oldest filler (the counted history is over the cap by one here).
+    let protagonist = create_session_fixture();
+    seed_transcript(&protagonist, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+
+    // A second pinned record keeps the pin registry file in place across the
+    // unpin: with the protagonist as the sole pin, the unpin deletes
+    // `_pinned_sessions.json`, changes the store's filename-set token, and
+    // the reconciliation's fresh metadata would not be isolated from that
+    // incidental cache invalidation. The extra exemption is refilled below,
+    // so the over-cap transition this test observes is unchanged.
+    let second_pin = create_session_fixture();
+    seed_transcript(&second_pin, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &second_pin]);
+    assert_eq!(value["action"], "pinned");
+
+    let alive_before = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+    assert_eq!(
+        alive_before, 499,
+        "fixture setup: 500 filler minus the create-time eviction, protagonist pinned"
+    );
+
+    // Refill the budget to exactly the cap while the protagonist stays
+    // pinned (exempt from the count).
+    let refill = SessionStore::boot().expect("boot the refill store");
+    refill
+        .create_new("test-model".to_owned(), None, std::env::temp_dir())
+        .expect("create the refill record");
+    drop(refill);
+
+    // Unpin: the counted history goes one over the cap. The command's boot
+    // sweep runs at exactly the cap (nothing to do), so the eviction below
+    // can only come from the reconciliation the unpin runs before returning.
+    // Without it, nothing would sweep here at all.
+    let value = run_json(&["pinvou", "sessions", "unpin", &protagonist]);
+    assert_eq!(value["action"], "unpinned");
+
+    assert!(
+        home.session_record(&protagonist).exists(),
+        "the freshly unpinned protagonist must survive the reconciliation"
+    );
+    let alive_after = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+    assert_eq!(
+        alive_after,
+        alive_before - 1,
+        "the unpin's reconciliation must evict exactly one counted record before returning"
+    );
+}
+
+/// Archiving a pinned session at the cap must reconcile the shared budget
+/// before returning: `sessions archive` clears the durable pin (an archived
+/// record still counts toward the cap), which is the same exemption
+/// transition an unpin is. Same eviction observation as the unpin test: the
+/// CLI's boot sweep runs at exactly the cap (nothing to do) and the archive's
+/// own reconciliation must evict exactly one counted record.
+#[test]
+fn archive_reconciles_the_shared_history_before_the_command_returns() {
+    let _env_guard = env_lock();
+    let home = HomeGuard::new("sessions", "archive-reconcile", Isolation::ProductHome);
+
+    // Fill the chat budget to exactly its cap with unpinned filler records
+    // (MAX_SESSIONS_PER_KIND is 500 in store.rs).
+    let filler = SessionStore::boot().expect("boot the filler store");
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = filler
+            .create_new("test-model".to_owned(), None, std::env::temp_dir())
+            .expect("create filler record");
+        filler_ids.push(session.metadata.id);
+    }
+    drop(filler);
+
+    // The protagonist: created last (newest `updated_at`), pinned while one
+    // filler record refills the budget to exactly the cap.
+    let protagonist = create_session_fixture();
+    seed_transcript(&protagonist, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+
+    // A second pinned record keeps the pin registry file in place across the
+    // pin clear below: with the protagonist as the sole pin, clearing it
+    // deletes `_pinned_sessions.json`, changes the store's filename-set
+    // token, and the reconciliation's fresh metadata would not be isolated
+    // from that incidental cache invalidation. The extra exemption is
+    // refilled below, so the over-cap transition is unchanged.
+    let second_pin = create_session_fixture();
+    seed_transcript(&second_pin, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &second_pin]);
+    assert_eq!(value["action"], "pinned");
+    let refill = SessionStore::boot().expect("boot the refill store");
+    refill
+        .create_new("test-model".to_owned(), None, std::env::temp_dir())
+        .expect("create the refill record");
+    drop(refill);
+
+    // Archive: the durable pin-clear lands (the half-landed guard verifies
+    // it), the protagonist re-enters the counted population, and the
+    // archive's reconciliation must evict exactly one counted record before
+    // the command returns. The archived protagonist record itself survives —
+    // archiving hides, it does not delete.
+    let value = run_json(&["pinvou", "sessions", "archive", &protagonist]);
+    assert_eq!(value["action"], "archived");
+
+    assert!(
+        home.session_record(&protagonist).exists(),
+        "archiving hides the record; it must not be deleted by the reconciliation"
+    );
+    let alive = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+    // 500 filler records were created; the protagonist's create-time
+    // reconcile (it lands over the cap by one) evicted one of them, and the
+    // refill record that refilled the budget is not among these ids — so
+    // exactly 499 of the original filler ids survive at the cap. The
+    // archive's own reconciliation must then evict exactly one more.
+    assert_eq!(
+        alive, 498,
+        "the archive's reconciliation must evict exactly one counted record before returning"
+    );
+}
+
+/// A FAILED archive must still reconcile a committed pin removal.
+///
+/// `set_hidden` clears the durable pin BEFORE the hidden persist; a failure
+/// confined to the hidden registry keeps that removal and surfaces only the
+/// hidden error, and the CLI used to return without reconciling — at the
+/// cap, the counted history would sit over capacity with only the CLI's
+/// disposable stamp cleared. The observation is the same eviction as in the
+/// successful-archive test, driven through a corrupted hidden registry that
+/// makes the hidden persist fail after the pin removal has landed. The
+/// original archive error must surface, the protagonist record must survive
+/// (a failed archive neither hides nor deletes it), and the reconciliation
+/// must evict exactly one counted record.
+#[test]
+fn a_failed_archive_still_reconciles_a_committed_pin_removal() {
+    let _env_guard = env_lock();
+    let home = HomeGuard::new(
+        "sessions",
+        "archive-failed-reconcile",
+        Isolation::ProductHome,
+    );
+
+    // Fill the chat budget to exactly its cap with unpinned filler records.
+    let filler = SessionStore::boot().expect("boot the filler store");
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = filler
+            .create_new("test-model".to_owned(), None, std::env::temp_dir())
+            .expect("create filler record");
+        filler_ids.push(session.metadata.id);
+    }
+    drop(filler);
+
+    // The protagonist: created last (newest `updated_at`), pinned while one
+    // filler record refills the budget to exactly the cap.
+    let protagonist = create_session_fixture();
+    seed_transcript(&protagonist, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+
+    // A second pinned record keeps the pin registry file in place across the
+    // pin clear below: with the protagonist as the sole pin, clearing it
+    // deletes `_pinned_sessions.json`, changes the store's filename-set
+    // token, and the reconciliation's fresh metadata would not be isolated
+    // from that incidental cache invalidation. The extra exemption is
+    // refilled below, so the over-cap transition is unchanged.
+    let second_pin = create_session_fixture();
+    seed_transcript(&second_pin, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &second_pin]);
+    assert_eq!(value["action"], "pinned");
+    let refill = SessionStore::boot().expect("boot the refill store");
+    refill
+        .create_new("test-model".to_owned(), None, std::env::temp_dir())
+        .expect("create the refill record");
+    drop(refill);
+    let alive_before = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+
+    // Corrupt the hidden registry: the archive's pin-clear half lands, then
+    // the hidden persist fails to parse and the command reports failure.
+    let hidden_registry = home.sessions_root().join("_hidden_sessions.json");
+    std::fs::write(&hidden_registry, b"{ not json").unwrap();
+
+    let error = expect_failed(&["pinvou", "sessions", "archive", &protagonist]);
+    let _ = error;
+
+    // The pin removal committed (the durable registry no longer holds the
+    // protagonist), so the error path must have reconciled before returning:
+    // exactly one more counted record is evicted than in the successful
+    // run-up.
+    let alive_after = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+    assert_eq!(
+        alive_after,
+        alive_before - 1,
+        "the error path must reconcile a committed pin removal: exactly one \
+         counted record is evicted even though the archive reports failure"
+    );
+    assert!(
+        home.session_record(&protagonist).exists(),
+        "a failed archive must not delete the protagonist record"
+    );
+    let listed = run_json(&["pinvou", "sessions", "list"]);
+    let visible: Vec<&serde_json::Value> = listed["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .filter(|row| row["id"] == serde_json::json!(protagonist))
+        .collect();
+    assert_eq!(
+        visible.len(),
+        1,
+        "the failed archive left the session visible (hidden persist failed)"
+    );
+}
+
+/// Archiving the OLDEST pinned session at the cap must report the outcome
+/// truthfully: the archive's own reconciliation sorts the counted history
+/// and can evict the just-archived session itself (it is the oldest counted
+/// record the moment its pin clears). The command used to report a bare
+/// `archived` over a record that no longer existed to list or restore; the
+/// outcome now carries `retention_evicted: true` and the record is indeed
+/// gone. The other counted records are untouched (exactly the protagonist
+/// takes the reduction).
+#[test]
+fn archiving_the_oldest_pinned_session_at_the_cap_reports_its_eviction() {
+    let _env_guard = env_lock();
+    let home = HomeGuard::new("sessions", "archive-oldest-evicted", Isolation::ProductHome);
+
+    // The protagonist: created FIRST, so it is the oldest record.
+    let protagonist = create_session_fixture();
+    seed_transcript(&protagonist, "hello", "hi there");
+    // Make the protagonist deterministically the oldest record: the fixture
+    // creations below land inside one clock tick, and without this stamp the
+    // eviction would pick its victim from that tie group at random.
+    mutate_session_record(&protagonist, |value| {
+        value["metadata"]["created_at"] = serde_json::json!("2020-01-01T00:00:00Z");
+        value["metadata"]["updated_at"] = serde_json::json!("2020-01-01T00:00:00Z");
+    });
+    let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+
+    // A second pinned record keeps the pin registry file in place across the
+    // archive's pin clear: with the protagonist as the sole pin, clearing it
+    // deletes `_pinned_sessions.json`, changes the store's filename-set
+    // token, and the sweep's fresh metadata would not be isolated from that
+    // incidental cache invalidation.
+    let second_pin = create_session_fixture();
+    seed_transcript(&second_pin, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "pin", &second_pin]);
+    assert_eq!(value["action"], "pinned");
+
+    // 500 unpinned filler records bring the counted history to exactly the
+    // cap (500); the pinned protagonist is exempt from the count.
+    let filler = SessionStore::boot().expect("boot the filler store");
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = filler
+            .create_new("test-model".to_owned(), None, std::env::temp_dir())
+            .expect("create filler record");
+        filler_ids.push(session.metadata.id);
+    }
+    drop(filler);
+
+    // Archive the oldest pinned session at the cap: its pin clears, it
+    // re-enters the counted population (501 > cap), and the archive's own
+    // fresh-metadata reconciliation evicts it as the oldest counted record.
+    let value = run_json(&["pinvou", "sessions", "archive", &protagonist]);
+    assert_eq!(value["action"], "archived");
+    assert_eq!(
+        value["retention_evicted"], true,
+        "the outcome must state that retention removed the archived session"
+    );
+    assert!(
+        !home.session_record(&protagonist).exists(),
+        "the evicted protagonist record must actually be gone"
+    );
+
+    // Exactly the protagonist took the reduction: every filler record
+    // survives, and the durable pin registry no longer holds the id.
+    let survivors = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+    assert_eq!(
+        survivors, 500,
+        "the fillers must be untouched: the protagonist itself took the eviction"
+    );
+}
+
+/// A FAILED archive of the OLDEST pinned session at the cap must report the
+/// eviction truthfully on the error path too: the pin-clear commits, the
+/// reconciliation evicts the just-archived oldest record, and the stock
+/// sidecar error would still claim the session is visible and retryable —
+/// both false once the record is gone. The original hidden-registry error
+/// must stay in the message; what must go is the visible/retry claim.
+#[test]
+fn a_failed_archive_of_the_oldest_session_reports_its_eviction() {
+    let _env_guard = env_lock();
+    let home = HomeGuard::new("sessions", "archive-failed-oldest", Isolation::ProductHome);
+
+    // The protagonist: created FIRST and stamped deterministically oldest
+    // (the fixture creations below land inside one clock tick).
+    let protagonist = create_session_fixture();
+    seed_transcript(&protagonist, "hello", "hi there");
+    mutate_session_record(&protagonist, |value| {
+        value["metadata"]["created_at"] = serde_json::json!("2020-01-01T00:00:00Z");
+        value["metadata"]["updated_at"] = serde_json::json!("2020-01-01T00:00:00Z");
+    });
+    let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
+    assert_eq!(value["action"], "pinned");
+
+    // 500 unpinned filler records bring the counted history to exactly the
+    // cap; the pinned protagonist is exempt.
+    let filler = SessionStore::boot().expect("boot the filler store");
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = filler
+            .create_new("test-model".to_owned(), None, std::env::temp_dir())
+            .expect("create filler record");
+        filler_ids.push(session.metadata.id);
+    }
+    drop(filler);
+
+    // Corrupt the hidden registry: the archive's pin-clear half lands, the
+    // hidden persist fails to parse, and the command reports failure.
+    let hidden_registry = home.sessions_root().join("_hidden_sessions.json");
+    std::fs::write(&hidden_registry, b"{ not json").unwrap();
+
+    let error = expect_failed(&["pinvou", "sessions", "archive", &protagonist]);
+
+    // The reconciliation evicted the protagonist (confirmed by the record
+    // being gone); the error must state that instead of claiming the session
+    // is still visible and retryable, while keeping the root cause visible.
+    assert!(
+        !home.session_record(&protagonist).exists(),
+        "fixture: the reconciliation must have evicted the oldest protagonist"
+    );
+    // The assertion messages stay path-free: the raw error text embeds the
+    // sandbox home location, and echoing it here would write that path into
+    // the test log (CodeQL flags exactly that). The boolean results carry the
+    // diagnosis; the four `contains` probes below identify which leg failed
+    // without ever copying the message itself.
+    let message = error.to_string();
+    let reports_eviction = message.contains("retention removed the session");
+    let drops_retry = message.contains("nothing to retry");
+    let drops_visible = !message.contains("is still visible");
+    let keeps_root_cause = message.contains("did not persist");
+    assert!(
+        reports_eviction,
+        "the error must report the committed eviction (leg: reports_eviction)"
+    );
+    assert!(
+        drops_retry,
+        "the error must not suggest retrying a record that is gone (leg: drops_retry)"
+    );
+    assert!(
+        drops_visible,
+        "the error must not claim the evicted session is still visible (leg: drops_visible)"
+    );
+    assert!(
+        keeps_root_cause,
+        "the original hidden-registry root cause must stay in the message (leg: keeps_root_cause)"
     );
 }
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
 import { createNativeToolOutputHarness } from './helpers/native-tool-output-harness.mjs';
+import { SHELL_TOOL_NAMES } from '../src/shared/shell-tools.mjs';
 
 const eventSource = fs.readFileSync(new URL('../src/platform/tauri/bridge/chat-events.js', import.meta.url), 'utf8');
 const baselineSource = eventSource.replace(/(listen\("chat:tool_delta"[\s\S]*?)}, \{ deferBackgroundNotify: true \}\); \}\);/, '$1}); });');
@@ -309,6 +310,23 @@ test('Bash live output and a backgrounded tool_end retain real shell-card semant
   assert.equal(item(host).background, true);
   assert.equal(item(host).state, 'running');
   assert.equal(item(host).output, 'live\n');
+});
+
+test('every shared shell tool name routes backgrounded tool_end through the shell fast path', async () => {
+  for (const name of SHELL_TOOL_NAMES) {
+    const host = createNativeToolOutputHarness();
+    await host.load('background');
+    start(host, 'background', 'tool', name);
+    await host.load('foreground');
+    host.advance(100);
+    host.emit('chat:tool_end', {
+      session_id: 'background', id: 'tool', success: true, output: 'detached',
+      metadata: { backgrounded: true, status: 'Running', task_id: 'job' },
+    });
+    await host.load('background');
+    assert.equal(item(host).background, true, `${name} must use the backgrounded shell path`);
+    assert.equal(item(host).state, 'running', `${name} must keep its running shell card`);
+  }
 });
 
 test('reused provider tool ID and late delta/end after Interrupted preserve baseline final state', async () => {

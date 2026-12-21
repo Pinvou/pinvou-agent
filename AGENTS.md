@@ -72,7 +72,7 @@ Pinvou Agent is organized by business capability first and platform adaptation s
 
 - `pinvou3-app/`: Tauri 2 + React/Vite desktop application and Engine wrapper.
 - `CodeWhale/`: Pinvou/CodeWhale submodule; changes follow the CodeWhale and fork boundaries above.
-- Runtime data is stored under `~/.pinvou3/` (`sessions`, `settings.json`, `bundle`, `knowledge`, and `connectors`).
+- Runtime data is stored under `~/.pinvou3/` (`sessions`, `settings.json`, `bundle`, `knowledge`, `connectors`, `cache`, and `logs`).
 - Bundle extension sources live in `pinvou3-app/src-tauri/resources/common/bundle/`; they are compiled into the application and extracted to `~/.pinvou3/bundle/`.
 - Start development with `./pinvou3-app/run-dev.sh`.
 - The root `VERSION` file is the single source of truth for the version. After changing it, run `node scripts/sync-version.mjs`; CI verifies consistency with `--check`.

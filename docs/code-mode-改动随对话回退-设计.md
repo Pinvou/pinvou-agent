@@ -23,10 +23,10 @@
 
 底座已有完整 shadow-git 快照体系（pre/post-turn + per-tool 快照、`restore` 带 pre-restore 反悔、`/undo`/`revert_turn`），但不适用于 pinvou 场景：
 
-- `mod snapshot;` 非 pub（`CodeWhale/crates/tui/src/lib.rs:134`），app 使用必须改 fork；
+- `mod snapshot;` 非 pub（`CodeWhale/crates/tui/src/lib.rs:166`），app 使用必须改 fork；
 - 标签用进程内 `turn_counter`（`engine.rs`），重启后 `pre-turn:1` 重复，多进程下锚定失效；
 - 存储按工作区哈希隔离（`~/.codewhale/snapshots/`），同工作区多会话交错，保留策略 7 天/50 个/500MB 与会话生命周期脱节；
-- pinvou 当前显式关闭：`snapshots_enabled: false`（`pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs:1500`），两套体系不并存。
+- pinvou 当前显式关闭：`snapshots_enabled: false`（`pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs:2572`），两套体系不并存。
 
 复用底座需 4 处 fork 改动（pub/facade、锚定、会话命名空间、保留策略），按项目公约应优先回馈上游，周期不可控。
 
@@ -52,12 +52,14 @@
 ```text
 <ledger>/checkpoints/
   repo/        # 影子 git-dir（--work-tree=执行根，从不触碰用户 .git）
-  index.json   # CheckpointIndex { version, entries }，上限 20 LRU
+  index.json   # CheckpointIndex { version, entries }，上限 100 LRU
 ```
 
 核心语义（移植自 feat 分支，均已有测试）：
 
 - 快照 = `add -A` + `write-tree` + orphan `commit-tree` + `refs/checkpoints/<id>` 保持可达；`autocrlf=false` 字节保真；内容与上一条相同则复用 commit（空 turn 无冗余对象）。
+  - 读取大工作区可能触及单个 Git 子命令既有的 120 秒超时；超时导致快照失败时，该轮可能没有回退点。
+  - （损坏索引账本的读取/隔离语义随对应 App 代码批次另行回流，暂不展开——开源树现行为：解析失败即就地隔离损坏账本文件，无锁。）
 - 恢复 = `read-tree` + `checkout-index -f -a` + `clean -fd`（不用 `-x`，不误删 node_modules 等 ignored 目录）；**恢复前强制打 PreRestore 快照，失败则中止回滚**。
 - 影子 exclude 列表（.git/node_modules/target/dist 等）+ checkpoint 目录自身排除（临时会话两根相同时防自递归）。
 - 安全闸：session_id validate、checkpoint_id 字符集校验、写操作 work-tree 恒为执行根。
@@ -109,7 +111,7 @@ feat 分支没有的部分，本方案新增：
 |---|---|
 | 系统无 git 二进制 | 快照失败 warn 不阻断 turn；该会话无回退入口（ADR-0006 修订后合法的降级） |
 | 工作区快照失败（磁盘满等） | 同上，该轮无入口，如实记日志 |
-| 目标 turn 的 checkpoint 已被 LRU（上限 20）淘汰 | 入口按 checkpoint 可用性渲染；老节点仅允许「仅回退对话」，文案明示文件不回退 |
+| 目标 turn 的 checkpoint 已被 LRU（上限 100）淘汰 | 入口按 checkpoint 可用性渲染；老节点仅允许「仅回退对话」，文案明示文件不回退 |
 | 会话运行中 | 忙碌门拒绝回退 |
 | 临时会话（两根相同） | exclude 自递归规则已覆盖（移植自带测试） |
 | 空目录创建 | git 只跟踪文件内容，空目录不进快照、不出现在 diff 预览（固有语义，非 bug）；目录内一旦有文件即正常覆盖，回退时 `clean -fd` 连空目录一并清除，恢复语义完整。不做占位文件 hack（污染用户项目） |
@@ -120,7 +122,7 @@ feat 分支没有的部分，本方案新增：
 | reloadFailed 弹窗的取消后果 | 重载失败的分支会失效活动会话缓存（r8 M1 语义），取消重试时没有就地恢复路径（活动会话无重载触发），画面保持空白直到下次会话切换——空白优于陈旧的取舍已披露，但「取消 = 空屏等待切换」的后果此前未言明（r42 minor 5 披露；就地恢复属 v2） |
 | 懒加载弹窗分块加载失败 | `RewindDialogs.jsx` 动态导入被拒时落在 `ViewErrorBoundary variant="panel"`，仅有「刷新页面」出口：`cancelRewind` 不可达、`rewindTarget` 复位不了、React.lazy 缓存拒绝——再点任意 chip 仍弹同一面板直到会话切换（r42 minor 6 披露；边界槽位的 cancel affordance/resetKey 属 v2） |
 | ChatView 归属检查的渲染滞后 | `ownsSession` 读取 render-lagged 的 `activeSessionIdRef`：会话切换的 await 窗口内发起的回退续写可能覆盖用户在途切换（下一次点击自愈；r39 minor 9 披露，v2 随归属检查重构收敛） |
-| LRU 预算共享 | PreRestore 条目与 Turn 快照共享 index 上限 20：频繁回退会加速淘汰可用 Turn 快照，老节点更早退化为「仅回退对话」。v1 接受，不分开计价 |
+| LRU 预算共享 | PreRestore 条目与 Turn 快照共享 index 上限 100：频繁回退会加速淘汰可用 Turn 快照，老节点更早退化为「仅回退对话」。v1 接受，不分开计价 |
 
 ## 6. 共享执行根：三道防线
 
@@ -225,7 +227,7 @@ check-then-act 窗口为「复检返回 → apply 启动」（毫秒级）；app
 - **v1→v2 索引迁移的升级窗口（r42 P2-5 披露）**：存量代码车道会话（v1 索引，旧 turn 计数口径）升级后全部 Turn 条目保守退役（r13-M1），其回退入口在下一轮发送登记新 Turn 快照前整体不可见，旧边界永久降级为「仅回退对话」——包括从未包含步数预算通知、本不受口径收窄影响的会话。迁移日志如实留痕；按新口径重算存量条目 turn 号属 v2。
 - **存量 sidecar 的 kept_turns 陈旧化（r45 minor 9 披露）**：turn 计数口径收窄后，升级前备份记录里的 `kept_turns`（旧口径数）相对新口径计数系统性偏大，undo 的条件②（当前轮数 == kept_turns）对这类记录恒不满足——旧回退的反悔入口静默不可用（不报错、不损坏状态）。索引侧有 r13-M1 迁移，sidecar 无对应迁移；按新口径换算存量记录 kept_turns 属 v2。
 - **undo 后对同一节点再回退退化为仅对话**：回退会作废 `turn > keep` 的全部 Turn 快照（含恢复目标 turn N+1），undo 只还原代码+对话、不重建 Turn 快照；此后再次回退到第 N 轮找不到目标快照，只能仅回退对话。同理会话的「任意轮回退」在 undo 后对中间轮（N+1 至回退前顶点）也降级——这些轮的 Turn 快照已被作废且 undo 不逆转，重新创作新轮次前只剩回滚点（PreRestore）可达的状态。方向保守正确（胜过锚到被遗弃分支），重新创作新轮次后快照自然重建。r42 M4 修复：undo 成功即登记「仅对话」哨兵 Turn 条目（commit 为空），账本计数立即对齐恢复后全量口径——调和门即刻恢复渲染，中间轮按本 bullet 的既定语义降级为仅对话，不再存在「全部入口暂时消失直到下一次发送」的窗口（r42 minor 8 描述的即修复前历史行为，见 §5 undo 行）。
-- **规模上限与每轮成本模型（对齐底座资源闸，2026-09-02 评审 M4 后补齐；2026-10-12 r5 评审补记实测）**：执行根体积超 2GB 跳过快照（该会话如实没有回退入口，估算跳过 exclude 目录、条目数封顶 20 万）；影子仓库存储超 500MB 时裁到一半条目并 gc 收敛（LRU 裁条目不裁字节，大文件项目单靠条目数守不住）。**实测每轮成本**（r5 评审，快硬件）：10 万文件工作区热态每条消息增加约 0.3–0.6s（全树遍历 + `add -A` + `write-tree` 等串行 git 调用，均在持有 turn 预约的发送路径内联执行），大变更后 5–6s，单次 git 调用各有 120s 硬超时（kill-tree），但整体无 deadline/取消/进度反馈，且纯文件系统 IO（预算遍历、exclude 写入、index 保存）无任何超时（已知限制，后续迭代评估大根的体积预估与进度/取消通道）。**成本口径收窄（r43 P2-9）**：上述口径限非 Windows、发送间隔 ≤ 120s（预算 TTL 命中）的短转录场景；Windows 另有一次未走 TTL 缓存的 junction 探针走查（r42 M6，每次快照全量），发送间隔 > 120s 时预算走读全量重跑（大会话单次 0.5–2s 级）；turn 计数另付一次全量转录读盘解析——索引派生计数（r19-M8 风格）列为 follow-up。**内容性超额断路（r5 评审 M5）**：打包体积（`count-objects -v` 的 `size-pack`）本身 ≥ 500MB 时，超额是工作区内容大且不可压缩所致、gc 无法收敛——此前该形状每轮触发「裁半 + 全量 gc」（591MB 实测单次 10s+）且条目数 1↔2 振荡；现跳过裁剪与 gc（条目仍受 20 上限约束；此模式下影子库体积随会话内容变化量增长、不设字节回收，如实记日志；近预算带的「总字节超而打包字节未超」形状仍走 gc 路径——残余已知）。**跨会话聚合无全局预算（r24 M6 披露）**：每个会话的影子仓库对同一项目独立建库（无跨会话内容去重），仓库随会话删除才回收，单仓库用量不在任何面板呈现——N 个长期会话绑定同一活跃 1GB 项目 ≈ N–1.5N GB 级 `~/.pinvou3` 占用（本条预算标定于仅代码会话持有仓库的年代，工作模式把持有面放大到全部原生会话，标定失效）。账本级全局预算 + 跨会话 LRU 列为 v2 议题，本期仅披露。**运行时 sidecar 的影子排除（r8 M2）**：非绑定会话（账本根=执行根）下，
+- **规模上限与每轮成本模型（对齐底座资源闸，2026-09-02 评审 M4 后补齐；2026-10-12 r5 评审补记实测）**：执行根体积超 2GB 跳过快照（该会话如实没有回退入口，估算跳过 exclude 目录、条目数封顶 20 万）；影子仓库存储超 500MB 时裁到一半条目并 gc 收敛（LRU 裁条目不裁字节，大文件项目单靠条目数守不住）。**实测每轮成本**（r5 评审，快硬件）：10 万文件工作区热态每条消息增加约 0.3–0.6s（全树遍历 + `add -A` + `write-tree` 等串行 git 调用，均在持有 turn 预约的发送路径内联执行），大变更后 5–6s，单次 git 调用各有 120s 硬超时（kill-tree），但整体无 deadline/取消/进度反馈，且纯文件系统 IO（预算遍历、exclude 写入、index 保存）无任何超时（已知限制，后续迭代评估大根的体积预估与进度/取消通道）。**成本口径收窄（r43 P2-9）**：上述口径限非 Windows、发送间隔 ≤ 120s（预算 TTL 命中）的短转录场景；Windows 另有一次未走 TTL 缓存的 junction 探针走查（r42 M6，每次快照全量），发送间隔 > 120s 时预算走读全量重跑（大会话单次 0.5–2s 级）；turn 计数另付一次全量转录读盘解析——索引派生计数（r19-M8 风格）列为 follow-up。**内容性超额断路（r5 评审 M5）**：打包体积（`count-objects -v` 的 `size-pack`）本身 ≥ 500MB 时，超额是工作区内容大且不可压缩所致、gc 无法收敛——此前该形状每轮触发「裁半 + 全量 gc」（591MB 实测单次 10s+）且条目数 1↔2 振荡；现跳过裁剪与 gc（条目仍受 100 上限约束；此模式下影子库体积随会话内容变化量增长、不设字节回收，如实记日志；近预算带的「总字节超而打包字节未超」形状仍走 gc 路径——残余已知）。**跨会话聚合无全局预算（r24 M6 披露）**：每个会话的影子仓库对同一项目独立建库（无跨会话内容去重），仓库随会话删除才回收，单仓库用量不在任何面板呈现——N 个长期会话绑定同一活跃 1GB 项目 ≈ N–1.5N GB 级 `~/.pinvou3` 占用（本条预算标定于仅代码会话持有仓库的年代，工作模式把持有面放大到全部原生会话，标定失效）。账本级全局预算 + 跨会话 LRU 列为 v2 议题，本期仅披露。**运行时 sidecar 的影子排除（r8 M2）**：非绑定会话（账本根=执行根）下，
 `pending_rewind.json` 与 `budget-disabled` 位于工作树内，被加入影子仓库的
 info/exclude——`clean -fd` 不会删除恢复中断时正在协调重试的暂记，
 `checkout-index` 也不会从旧快照复活陈旧副本（`.pinvou3/` 同款，r9 minor 7：
@@ -233,6 +235,7 @@ info/exclude——`clean -fd` 不会删除恢复中断时正在协调重试的�
 外，模式为 no-op）。
 
 **超预算/不可读根的粘性判定（r7 M4）**：首次「不在预算内」（超限/条目超上限/读取错误）即在账本根落 `budget-disabled` 标记，此后每轮短路不再重复全树遍历（此前超限形状每条消息白付一次 20 万条目级 walk + 逐目录 canonicalize，且只有 info 日志），首次升级为 warn；标记随账本根存续，删除会话即重置。**字节硬上限（r8 M3；r10 措辞修正）**：断路模式（跳过裁剪/gc）下字节回收被跳过，仓库字节量（total 与 packed 取大——断路后 gc 不再打包、增量以 loose 对象累积而 size-pack 冻结，r9 M3）达 2× 预算（1GB）即拒绝新的 Turn 快照登记（该轮入口如实降级为仅对话回退；回退路径的 PreRestore 豁免——可反悔兜底不可缺席），影子库不再只增不减。
+- **回退备份 sidecar 的字节预算（r11 评审 M5/M6 后补齐）**：条数上限（每会话 100）不约束单条大小——`removed_messages` 是被截 transcript 尾部的整体，一条巨尾就能把 sidecar 顶到数百 MiB，而 retention 清理在存量达到/超过保留上限时每次都会整文件反序列化一遍（purge 路径；未超限的保存按空删除集提前返回、不产生该成本——r12 评审将「每次普通保存」的表述收敛为真实触发条件），解析成本被乘进每条消息保存并在 `REWIND_BACKUP_LOCK`+`scheduled_mutation` 内串行。两个补齐的界限：单条记录序列化超 8 MiB 时在动任何磁盘状态之前如实拒绝回退（与「备份写失败中止截断」同一失败类，编排命令原样处理；更大的裁剪请删除/分叉会话）；sidecar 全文件超 32 MiB 时在 truncate 追加点按「最老记录先淘汰」收紧（刚写入的记录受保护——备份是被截对话唯一留存，单条上限保证它必然装得下预算）。反悔消费按复合身份（`rewound_at`+`kept_turns`+`truncated_revision`，r12 评审收紧：粗时钟/NTP 步进下 `rewound_at` 字符串可能碰撞，只比时间戳会误删跨进程写方同刻写入的另一条记录）精确匹配队列尾部，两段式持锁间隙内跨进程写方追加的记录不会被误删；restore 的消费段在 transcript 持久化成功之后运行，其任何失败（含取锁/重读）都只留孤儿记录并记日志、不改变函数的成功语义（r12 评审：此前该段 `?` 外抛会把已恢复谎报为可重试失败）；purge 对进程内锁竞争降级为跳过（孤儿记录为其文档化的最坏情形），配合 truncate/restore 把锁收窄到 map 读写自身（绝不跨 transcript 持久化持有——持久化触发的 retention 清理会重入同一把非重入锁，r11 评审在该形状下实证了进程级自死锁）。
 - **悬停入口的触屏可达性**：回退入口平时是淡色细线、hover 显形（桌面鼠标语义）；纯触屏无 hover，需首 tap 触发 `:hover` 再点按。鉴于 rewind 命令桌面专属（web 策略锚定测试锁定），v1 不为触屏加交互复杂度。
 - **Web 车道不支持**：rewind 直接改写本地文件，`rewind_to_turn`/`undo_last_rewind`/`rewind_undo_state`/`list_checkpoints`/`checkpoint_diff` 均未加入 web access-policy 的 allowed_commands，前端经 `canInvoke` 能力检查提前收口（不发必被拒的请求）。放行需单独评估（桌面执行语义），由 `codex_checkpoints_logic.test.mjs` 的策略断言锚定。
 - **秘密排除恒大小写不敏感，core.ignorecase 仅承载 git 原生语义**：为堵住大写秘密文件逃过 exclude 后被 restore 误删的链路（评审 B1），敏感模式自身写成大小写不敏感形式——info/exclude 用 `icase_gitignore_pattern` 展开的字符类（`[xX]`）、purge pathspec 恒带 `:(icase)`、预览过滤恒按 ASCII 折叠匹配——三层在任何文件系统上命中相同的大小写变体集合，不依赖影子仓库的 core.ignorecase。core.ignorecase 仍按 `fs_is_case_insensitive` 探测设置（每次 ensure 幂等校正），但只承载 git 原生大小写语义：不无条件强制 true，大小写敏感文件系统上强制不敏感会引发 git alias 冲突（`Makefile`/`makefile` 共存时 `add -A` 整体 fatal、别名新文件静默跳过、仅大小写改名记成空树，评审 M1）；探测后这些都不触发。alias 冲突发生时快照失败以 error 级日志显式上报（不再静默 warn）。残余取舍：大小写不敏感系统上仅大小写不同的改名对快照不可见、不随回退恢复。

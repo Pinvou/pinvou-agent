@@ -186,6 +186,12 @@ const desktopOnlyWebAccessCommands = [
   'web_access_bridge_ready',
   'web_access_rpc_begin',
   'web_access_rpc_respond',
+  // Retired legacy atomic create-and-chat command: it created an unbound
+  // Session (default Auto) and chatted immediately, bypassing executable
+  // posture admission. Removing it from the policy must stay anti-pinned so
+  // a future re-add does not silently reopen the bypass; the Rust command
+  // body also denies it as defense in depth.
+  'web_access_create_session_and_chat',
 ];
 
 for (const command of [
@@ -646,12 +652,11 @@ for (const command of [
   'web_access_list_sessions',
   'web_access_list_archived_sessions',
   'web_access_create_session',
-  // Round-11 review M4: create_session belongs in the same batch as
-  // create_session_and_chat — it returns session metadata carrying the
+  // Round-11 review M4: create_session returns session metadata carrying the
   // transcript revision, so silently removing it from the policy would break
   // Web session creation and the optimistic concurrency token, and no pin
-  // would have noticed.
-  'web_access_create_session_and_chat',
+  // would have noticed. (The legacy atomic create_session_and_chat is retired
+  // and anti-pinned in desktopOnlyWebAccessCommands above.)
   'web_access_ingest_file',
   'web_access_upload_attachment_chunk',
   'web_access_abort_attachment_upload',
@@ -708,7 +713,7 @@ assert.match(commands, /pub struct AuxSessionBinding \{\s*pub id: String,?\s*\}/
   'the aux session command must return an id-only projection');
 assert.match(commands, /fn get_or_create_aux_session\([\s\S]{0,300}?-> Result<AuxSessionBinding, String>/,
   'get_or_create_aux_session must not return raw SessionMetadata across the Web boundary');
-assert.match(commands, /get_or_create_aux_session\(&session_id\)[\s\S]{0,200}?AuxSessionBinding \{ id: metadata\.id \}/,
+assert.match(commands, /get_or_create_aux_session\(&sid\)[\s\S]{0,240}?AuxSessionBinding \{ id: metadata\.id \}/,
   'the aux session projection must be built from the store metadata without exposing it');
 assert.match(commands, /fn reset_aux_session\([\s\S]{0,400}?-> Result<AuxSessionBinding, String>/,
   'reset_aux_session must not return raw SessionMetadata across the Web boundary');
@@ -797,9 +802,11 @@ assert.match(chatView, /bridge\.attachments\.pickAndAttach\(\)/,
   'the desktop-instance picker entry must keep using the existing remote browser');
 assert.match(chunkedUpload, /CHUNK_BYTES = 256 \* 1024/,
   'upload chunks must stay aligned with the desktop MAX_TRANSFER_CHUNK_BYTES limit');
-assert.match(chunkedUpload, /MAX_FILE_BYTES = 50 \* 1024 \* 1024/,
+// r18 review: the unanchored form also matched `+ 1` mutations, so both
+// pins now require the statement end — a value drift reds instead of sliding.
+assert.match(chunkedUpload, /MAX_FILE_BYTES = 50 \* 1024 \* 1024;/,
   'the browser preflight must mirror file_ingest::MAX_FILE_BYTES');
-assert.match(fileIngest, /MAX_FILE_BYTES: u64 = 50 \* 1024 \* 1024/,
+assert.match(fileIngest, /MAX_FILE_BYTES: u64 = 50 \* 1024 \* 1024;/,
   'the Rust ingest cap must keep the same literal the browser preflight mirrors — without this pin a Rust-only cap change leaves every test green while the browser falsely rejects files the desktop accepts');
 assert.match(webBridge, /PinvouChunkedFileUpload/,
   'Web chat uploads must use the shared chunk uploader');
@@ -1225,8 +1232,12 @@ assert.match(remoteControlCommands,
   'failed Web ACP Session creation must restore its same-endpoint one-shot workspace reservation');
 assert.match(hostFilePicker, /initialPathPending[\s\S]*?path === initialPath[\s\S]*?load\(null\)/,
   'a stale recent workspace must fall back to the normal host-file root instead of trapping the picker');
+// r17 limits audit: the r5 truncation disclosure shipped unpinned — deleting
+// the `listing.truncated` consumer stayed green and an oversized host
+// directory again rendered as a plain, unexplained 5000-row list.
+assert.match(hostFilePicker, /if \(listing && listing\.truncated\) \{\s*body\.append\(element\("div", "pinvou-host-picker-empty", labels\.listingTruncated\)\);\s*\}/,
+  'the host picker must keep consuming the backend truncation marker and rendering its notice');
 // HTML5 drop is claimed by the currently visible composer input, which then
-// reuses the corresponding platform's upload channel.
 assert.match(chatView, /enabled=\{bridge\.available && \(!isWeb \|\| can\('deviceFileUpload'\)\)\}/,
   'browser drop must gate on the negotiated device upload capability');
 assert.match(chatView, /onFiles=\{files => bridge\.attachments\.uploadDeviceFiles\(files\)\}/,
@@ -1360,9 +1371,13 @@ const webListenerNames = literalListeners(webBridge);
 // file's round-15 M2 precedent of converging to an exact count (a floor
 // tolerates deleting most of the guards while staying green). Switched to an
 // exact census; adding/removing a listener must update this count.
-assert.equal(webListenerNames.size, 26,
+// Rebased census: main's 26 plus the tri-mode lane's three session-posture
+// listeners (chat:approval_required / chat:guardrail_denied /
+// chat:mode_changed) plus chat:approval_resolved (web tombstone/notice
+// convergence) = 30 on the merged web bridge.
+assert.equal(webListenerNames.size, 30,
   'webBridge listener extraction must resolve the full literal-listener \
-   census (26 at round-27); an empty set means the listen( wrapper \
+   census (30 after approval_resolved convergence; 29 on the tri-mode rebase; 26 at round-27); an empty set means the listen( wrapper \
    drifted off the regex and the desktop-coverage cross-check below is \
    vacuous, a smaller set means listeners were removed and the census \
    must be updated in the same commit');

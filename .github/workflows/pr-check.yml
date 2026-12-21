@@ -28,6 +28,8 @@ name: PR Check
 #   rust-lint: clippy-driver artifacts are not reusable by the test
 #   compilers). Warn-visible until the pinvou-cli [lints] table and the
 #   measured debt cleanup land; fails closed on compile errors either way.
+#   cargo-deny 仅在 cli 依赖或策略路径变化时追加（cli 图经 src-tauri path
+#   依赖是 app/knowledge 图的超集），共享 deny.toml 与 webpki 锁图守卫。
 # - rust-lint:Draft 只跑 fmt；Ready/Queue 跑 clippy；main push 无条件跑(刷新
 #   rust-lint-v2 存档)；cargo-deny 仅在依赖或策略路径变化时追加，三项均无
 #   continue-on-error。
@@ -124,7 +126,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Validate commit messages
         run: |
@@ -135,12 +137,13 @@ jobs:
             # A ref creation reports the zero SHA as `before`, and a
             # force-push reports the previous head, which a fresh checkout
             # may no longer contain. Either way there is no usable old
-            # boundary: the validator's missing-base fallback sweeps the
-            # whole lineage and false-reds on pre-convention history. Skip
-            # instead — those commits reached main through pull requests,
-            # whose base..head lane validates format, and dco.yml enforces
-            # the sign-off trailers there. Sign-offs are never this job's
-            # concern.
+            # boundary, and on this full checkout (fetch-depth: 0) the
+            # validator's missing-base fallback walks the whole reachable
+            # lineage instead of the pushed range. Those commits reached
+            # main through pull requests, whose base..head lane validates
+            # format, and dco.yml enforces the sign-off trailers there;
+            # re-validating already-gated history is not this job's
+            # concern, so skip.
             if [ "$before" = "0000000000000000000000000000000000000000" ] || \
               ! git cat-file -e "$before^{commit}" 2>/dev/null; then
               echo "No usable push boundary (ref created or history rewritten); skipping commit-message range validation."
@@ -160,12 +163,12 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: 版本与 CI 路由脚本测试
         run: >-
@@ -205,6 +208,7 @@ jobs:
       cli_rust: ${{ steps.filter.outputs.cli_rust }}
       knowledge_rust: ${{ steps.filter.outputs.knowledge_rust }}
       knowledge_dependencies: ${{ steps.filter.outputs.knowledge_dependencies }}
+      cli_dependencies: ${{ steps.filter.outputs.cli_dependencies }}
       release_contract: ${{ steps.filter.outputs.release_contract }}
       pet: ${{ steps.filter.outputs.pet }}
       frontend: ${{ steps.filter.outputs.frontend }}
@@ -219,7 +223,7 @@ jobs:
           fetch-depth: 0
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
       - uses: dorny/paths-filter@v4
         id: filter
         with:
@@ -230,6 +234,9 @@ jobs:
               - '**/Cargo.toml'
               - '**/Cargo.lock'
               - '**/build.rs'
+              # Shared Linux memory preparation must reach real dependency
+              # installation and compilation when edited on its own.
+              - 'scripts/ci-memory-setup.sh'
               - 'scripts/ci-libpipewire-build.sh'
               - 'CodeWhale'
               - '.gitmodules'
@@ -247,6 +254,7 @@ jobs:
             # isolated leaf-feature boundaries are explicitly low risk; changes
             # to their registration or app command surface still run full tests.
             rust_full:
+              - 'scripts/ci-memory-setup.sh'
               # Round-1 fix wave (PR #715 review): the loong64 cross-pipeline
               # scripts are build inputs of the rust legs — the pr-check
               # rust-loongarch64-check leg executes the toolchain/sysroot
@@ -266,11 +274,35 @@ jobs:
               - '.gitmodules'
               - 'CodeWhale'
               - 'pinvou3-app/src-tauri/rust-toolchain.toml'
+              # Round-1518 review: this guard script is executed by the
+              # rust-test leg, so a change confined to it must run that leg —
+              # without this entry the guard is never exercised on the
+              # PR/MQ paths (same class as scripts/ci-libpipewire-build.sh
+              # below; the push leg is compile-only and never runs the guard
+              # regardless of path filters).
+              - 'scripts/test-registry-guard.py'
+              # Note (round-4 review): the guard's behavior regression suite
+              # (scripts/tests/test_registry_guard) is deliberately NOT routed
+              # here — rust-test never executes that unittest module
+              # (fast-gate's unconditional `unittest discover` does), so a
+              # route would re-trigger this leg's full compile for no
+              # behavioral delta.
+              # Round-7 review M-1: the rust-test and rust-loongarch64-check
+              # legs execute this disk-precheck script, but it had no route —
+              # a script-only PR ran no leg that exercises the real
+              # sudo-env/disk-threshold wiring (the fast-gate unittest covers
+              # logic, not wiring). Same class as the guard entry above.
+              - 'scripts/ci-rust-disk.py'
               - 'pinvou3-app/src-tauri/**/*.rs'
               - '!pinvou3-app/src-tauri/src/features/feedback/**'
               - '!pinvou3-app/src-tauri/src/features/personas/**'
               - '!pinvou3-app/src-tauri/src/features/pet/**'
             cli_rust:
+              - 'scripts/ci-memory-setup.sh'
+              # Round-7 review M-1: cli-test executes this disk-precheck
+              # script; without the route a script-only PR skips the one leg
+              # that runs it (same class as the ci-memory-setup entry above).
+              - 'scripts/ci-rust-disk.py'
               - 'pinvou-cli/**/*.rs'
               - 'pinvou-cli/**/Cargo.toml'
               - 'pinvou-cli/**/Cargo.lock'
@@ -372,12 +404,29 @@ jobs:
               # PR skips the job that aligns to it.
               - 'pinvou-knowledge/rust-toolchain.toml'
               - 'pinvou-knowledge/deploy/**'
+              # knowledge-rust also executes scripts/ci-memory-setup.sh; a
+              # script-only PR must re-run the leg that runs it (same gap
+              # class the rust_code/rust_full/cli_rust entries above cover).
+              - 'scripts/ci-memory-setup.sh'
+              # Round-7 review M-1: this group gates the
+              # rust-loongarch64-check leg (condition rust_full||cli_rust||
+              # knowledge_rust), and that leg executes the disk-precheck
+              # script — a knowledge-only PR touching it must still run the
+              # leg (same gap class as the ci-memory-setup entry above).
+              - 'scripts/ci-rust-disk.py'
               - '.github/workflows/pr-check.yml'
             knowledge_dependencies:
               - 'scripts/guard-webpki-roots-exception.py'
               - 'scripts/tests/test_webpki_roots_exception.py'
               - 'pinvou-knowledge/Cargo.toml'
               - 'pinvou-knowledge/Cargo.lock'
+              - 'pinvou3-app/src-tauri/deny.toml'
+              - '.github/workflows/pr-check.yml'
+            cli_dependencies:
+              - 'scripts/guard-webpki-roots-exception.py'
+              - 'scripts/tests/test_webpki_roots_exception.py'
+              - 'pinvou-cli/Cargo.toml'
+              - 'pinvou-cli/Cargo.lock'
               - 'pinvou3-app/src-tauri/deny.toml'
               - '.github/workflows/pr-check.yml'
             release_contract:
@@ -391,6 +440,9 @@ jobs:
               - 'scripts/ci-build-linux-loongarch64.sh'
               - 'scripts/ci-loongarch64-toolchain.sh'
               - 'scripts/ci-loongarch64-sysroot.sh'
+              # release-contract-test also executes scripts/ci-memory-setup.sh;
+              # a script-only PR must re-run the leg that runs it.
+              - 'scripts/ci-memory-setup.sh'
               - 'VERSION'
               - 'scripts/sync-version.mjs'
               - 'scripts/check-linux-glibc-floor.sh'
@@ -459,6 +511,9 @@ jobs:
             frontend:
               - 'pinvou3-app/src/**'
               - 'pinvou3-app/tests/**'
+              # frontend-test 也执行 scripts/ci-memory-setup.sh；script-only
+              # PR 须重跑执行它的 leg。
+              - 'scripts/ci-memory-setup.sh'
               # readme_connector_claims.test.js 读仓库根 README*.md 做连接器
               # 宣示锚定;不列出则 README-only PR 静默跳过该 node 门禁
               # (test_ci_gate_policy 锁定此路由)。
@@ -526,6 +581,27 @@ jobs:
               - 'pinvou3-app/src-tauri/src/features/marketplace/connectors.rs'
               - 'pinvou3-app/src-tauri/src/features/runtime_bundle/platform/mod.rs'
               - 'pinvou3-app/src-tauri/src/features/runtime_bundle/platform/extraction.rs'
+              # added_time_bounds_source.test.mjs and
+              # macos_ui_tree_deadline.test.mjs pin shipped timeout literals
+              # (steer 20s, rebind drain 60s, dbus-send 5s, GTK running-ack,
+              # browser waitFor clamp, settings image-probe 60s, private-file
+              # read cap, lib.rs log rotation, ui_tree 20s) by reading the
+              # Rust sources below. For the waitFor clamp, the GTK
+              # running-ack, the settings probe, the private-file read cap,
+              # the lib.rs rotation, and ui_tree 20s those node pins are the
+              # only Linux-executed teeth; rebind drain 60s
+              # (rebind_baseline_drain_deadline_stays_at_60s) and dbus-send 5s
+              # (dbus_send_timeout_stays_at_5s) additionally carry Rust-side
+              # value pins, and steer 20s in already-routed chat.rs is
+              # likewise Rust-pinned. A Rust-only change to any of these
+              # sources must not silently skip this node gate
+              # (test_ci_gate_policy derives and locks this routing).
+              - 'pinvou3-app/src-tauri/src/app/commands/projects.rs'
+              - 'pinvou3-app/src-tauri/src/app/commands/settings.rs'
+              - 'pinvou3-app/src-tauri/src/features/browser/core.rs'
+              - 'pinvou3-app/src-tauri/src/features/browser/platform/linux_surface.rs'
+              - 'pinvou3-app/src-tauri/src/platform/os/linux/linux_system.rs'
+              - 'pinvou3-app/src-tauri/src/features/computer_use/platform/macos.rs'
               - 'pinvou3-app/src-tauri/resources/platforms/**'
               - 'pinvou3-app/scripts/tauri/**'
               - 'pinvou3-app/src-tauri/config/**'
@@ -558,6 +634,9 @@ jobs:
               - '.github/workflows/pr-check.yml'
             relay:
               - 'remote-control-relay/**'
+              # relay-test also executes scripts/ci-memory-setup.sh; a
+              # script-only PR must re-run the leg that runs it.
+              - 'scripts/ci-memory-setup.sh'
               - '.github/workflows/pr-check.yml'
             acp_runtime:
               - 'pinvou3-app/run-dev.sh'
@@ -635,7 +714,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       # The workflow's own gate: YAML structure, expression typos, matrix/
       # runner labels, and cron syntax fail here before reaching a runner,
@@ -648,7 +727,7 @@ jobs:
       # installer code and a tampered artifact fails the gate here.
       - name: workflow lint (actionlint)
         run: |
-          curl --retry 3 -fsSL -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          curl --retry 3 --connect-timeout 15 --max-time 120 -fsSL -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum --check -
           tar -xzf actionlint.tar.gz actionlint
           ./actionlint -shellcheck= .github/workflows/*.yml
@@ -658,6 +737,12 @@ jobs:
           base_ref="${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref || github.base_ref }}"
           base_ref="${base_ref#refs/heads/}"
           python3 scripts/architecture-guard.py --base-ref "origin/$base_ref"
+
+      - name: 文档锚点门禁
+        # 文档里的「某文件的某符号」引用必须指得到真东西，并且不许把行号写回去。
+        # 行号漂掉之后不会有任何东西报错——读者点过去看到一行不相干的代码，只会
+        # 以为自己读错了。这道门禁就是那个「会报错的东西」。
+        run: python3 scripts/check-doc-anchors.py
 
       - name: 公开底座 gitlink 可达性
         # Fail closed: the gitlink must equal the public maintenance head,
@@ -709,7 +794,13 @@ jobs:
           fi
 
       - name: Gate policy test suite (scripts/tests)
-        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+        run: |
+          # The DST-boundary tests in test_app_automations_server skip
+          # silently without an IANA database; assert tzdata presence so a
+          # runner image that drops it turns this gate red instead of
+          # skipping green (round-3 review minor).
+          test -r /usr/share/zoneinfo/America/New_York
+          python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 
       - name: Evaluation namespace isolation controls (no model calls)
         env:
@@ -719,7 +810,10 @@ jobs:
 
       - name: Python MCP server 测试 (mcp-servers/*/test_*.py)
         run: |
-          python3 -m pip install --quiet python-pptx python-docx
+          # Per-leg bound sized UNDER this job's 10-minute cap (1800s is the
+          # end-user installer value, which a 600s job can never honor): a
+          # wedged PyPI connection fails the leg, not the job.
+          timeout --kill-after=15 300 python3 -m pip install --quiet python-pptx python-docx
           fail=0
           for t in pinvou3-app/resources/mcp-servers/*/test_*.py; do
             [ -f "$t" ] || continue
@@ -756,24 +850,31 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: npm
           cache-dependency-path: |
             pinvou3-app/package-lock.json
             remote-control-relay/package-lock.json
 
       - name: 安装前端依赖
-        run: npm ci --prefer-offline --no-audit
+        run: |
+          # Per-leg bound sized UNDER this job's 25-minute cap so a wedged
+          # registry fails the leg, not the job window (1800s would never
+          # fire here).
+          timeout --kill-after=15 600 npm ci --prefer-offline --no-audit
 
       # test:webui smoke (本 job 末尾) 会 spawn remote-control-relay/server.js,
       # 其顶层 require('ws') 解析自 remote-control-relay/node_modules,故必须装 relay 依赖。
       - name: 安装 Remote relay 依赖 (供 test:webui smoke)
         if: ${{ github.event_name == 'merge_group' || github.event.pull_request.draft == false }}
-        run: npm --prefix ../remote-control-relay ci --prefer-offline --no-audit
+        run: |
+          # Same wedged-registry class as the lane above; the relay tree is
+          # small, so 300s stays far under the job cap.
+          timeout --kill-after=15 300 npm --prefix ../remote-control-relay ci --prefer-offline --no-audit
 
       - name: ESLint (含 pet 缺失项,现已全覆盖)
         run: npm run lint:ui
@@ -866,17 +967,22 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           # No npm cache here: the install is seconds and setup-node would
           # still write a 107MB PR-scoped cache copy per run (invisible to
           # other PRs — pure quota weight). Same policy as release-contract-test.
 
       - name: 安装 relay 依赖
-        run: npm --prefix remote-control-relay ci --prefer-offline --no-audit
+        run: |
+          # Per-leg bound sized UNDER this job's 10-minute cap so a wedged
+          # registry fails the leg, not the job window — same hang class the
+          # r4 wave bounded for the journey/frontend-test lanes, missed here
+          # (r6 review).
+          timeout --kill-after=15 300 npm --prefix remote-control-relay ci --prefer-offline --no-audit
 
       - name: Relay 回归
         run: npm --prefix remote-control-relay test
@@ -894,18 +1000,23 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           # No npm cache here: a PR-scoped copy is never shared cross-PR, so
           # it is pure quota weight. Unlike relay-test this install is the
           # full pinvou3-app tree (~1 min, not seconds) — the quota win is
           # the point, the cold install is the accepted cost.
 
       - name: 安装前端依赖
-        run: npm --prefix pinvou3-app ci --prefer-offline --no-audit
+        run: |
+          # Per-leg bound sized UNDER this job's 15-minute cap so a wedged
+          # registry fails the leg, not the job window — same hang class the
+          # r4 wave bounded for the journey/frontend-test lanes, missed here
+          # (r6 review).
+          timeout --kill-after=15 600 npm --prefix pinvou3-app ci --prefer-offline --no-audit
 
       # 版本一致性校验(--check)由 version-consistency job 无路径门全事件覆盖,
       # 此处不重复;仅跑 Tauri overlay、各平台打包与知识宿主契约。
@@ -968,7 +1079,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -1131,7 +1242,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: 初始化公共底座 submodule
         run: git submodule update --init --recursive -- CodeWhale
@@ -1171,12 +1282,15 @@ jobs:
           # Package list audited per-package on 2026-09-15: gtk/soup/x11 are installed
           # transitively via webkit-dev; librsvg2-dev is not needed for the build; libssl-dev (openssl-sys is not vendored)
           # and appindicator (tray) must be kept.
+          # libclang-dev: libspa-sys uses bindgen at build time — same
+          # rationale as the cli legs; install it explicitly rather than
+          # relying on the runner image (round-9 review).
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
             libpipewire-0.3-dev libdrm-dev libgbm-dev libegl-dev \
-            build-essential pkg-config cmake
+            build-essential pkg-config cmake libclang-dev
           # Reduce footprint at the source: orphan dependencies, apt cache packages, and index lists do not stay on the build disk.
           sudo apt-get autoremove -y --purge
           sudo apt-get clean
@@ -1199,7 +1313,7 @@ jobs:
       #    this PR such as undocumented_unsafe_blocks/expect_used/unwrap_used).
       # 2) --lib --bins --tests: test code under the deny hard gate
       #    (todo!/dbg!/get_unwrap are banned in tests too); warn-level lints
-      #    (unwrap/expect are a testing convention, ~3400 existing) are not
+      #    (unwrap/expect are a testing convention, ~13k existing) are not
       #    enforced on test targets to keep the noise floor useful.
       # --no-deps: dependencies are not linted; warnings from the CodeWhale
       # submodule (a path dependency) are outside this [lints] table —
@@ -1213,7 +1327,7 @@ jobs:
 
       # pinvou-knowledge clippy hard gate lives in the knowledge-rust job: the
       # standalone workspace is compiled and linted there in a single shared
-      # cache instead of once more here (cargo shear below still covers both
+      # cache instead of once more here (cargo shear below covers all three
       # workspaces statically).
 
       # rustdoc hard gate: the module-level documentation map once accumulated 46
@@ -1242,11 +1356,12 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-shear@1.14.0
-      - name: cargo shear (hard gate, both workspaces)
+      - name: cargo shear (hard gate, three workspaces)
         if: ${{ env.RUN_HEAVY_RUST_CHECKS == 'true' && needs.changes.outputs.rust_code == 'true' }}
         run: |
           cargo shear --deny-warnings pinvou3-app/src-tauri
           cargo shear --deny-warnings pinvou-knowledge
+          cargo shear --deny-warnings pinvou-cli
 
       # dump_system_prompt is isolated behind the dev-tools feature: the
       # default lib/clippy/test targets never compile it. Its compile contract
@@ -1333,6 +1448,12 @@ jobs:
       # rustc,codegen 仍会溢出。必须用 ${{ github.workspace }} 绝对路径(Cargo 按
       # 进程 cwd 解析 RUSTC_WRAPPER 相对路径会双拼成不存在的路径)。
       RUSTC_WRAPPER: ${{ github.workspace }}/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper
+      # RUST_MIN_STACK must stay scoped to compile-time rustc via
+      # RUSTC_WRAPPER; real-engine tests own an explicit 16 MiB harness
+      # (platform/test_support.rs run_engine_test / run_on_engine_thread,
+      # including multiagent_regression_tests.rs), so a job-wide RUST_MIN_STACK
+      # would silently widen every libtest thread and leak into runtime
+      # processes (compiler_stack_contract asserts the variable is absent).
       # codewhale-tui 恢复依赖级 O2 后,test binary 变大,link 阶段在 ubuntu 16GB
       # runner 上内存峰值越线被 SIGTERM(merge_group run 实证,exit 143)。
       # 实测(CI 对照):thin LTO + lld 能 Finished + 全量通过;
@@ -1392,7 +1513,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: 初始化公共底座 submodule
         run: git submodule update --init --recursive -- CodeWhale
@@ -1410,12 +1531,15 @@ jobs:
           # Package list audited per-package on 2026-09-15: gtk/soup/x11 are installed
           # transitively via webkit-dev; librsvg2-dev is not needed for the build; libssl-dev (openssl-sys is not vendored)
           # and appindicator (tray) must be kept.
+          # libclang-dev: libspa-sys uses bindgen at build time — same
+          # rationale as the cli legs; install it explicitly rather than
+          # relying on the runner image (round-9 review).
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
             libpipewire-0.3-dev libdrm-dev libgbm-dev libegl-dev \
-            build-essential pkg-config cmake lld \
+            build-essential pkg-config cmake lld libclang-dev \
             time
           # Reduce footprint at the source: orphan dependencies, apt cache packages, and index lists do not stay on the build disk.
           sudo apt-get autoremove -y --purge
@@ -1475,7 +1599,7 @@ jobs:
         if: ${{ github.event_name != 'push' }}
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: npm
           # Same two-lockfile key as frontend-test/windows-codex-runtime-test:
           # one shared npm cache namespace instead of per-job keys fragmenting
@@ -1486,14 +1610,16 @@ jobs:
 
       - name: relay 依赖 (真实 relay e2e)
         if: ${{ github.event_name != 'push' }}
-        run: npm --prefix remote-control-relay ci --prefer-offline --no-audit
+        # Wedged-registry bound (job cap is 120 minutes; 300s always fires first).
+        run: timeout --kill-after=15 300 npm --prefix remote-control-relay ci --prefer-offline --no-audit
 
       - name: 浏览器驱动依赖 (真实 Chrome 下载 e2e)
         if: ${{ github.event_name != 'push' }}
         # real-browser driver 从 pinvou3-app/node_modules 加载 puppeteer-core。
         # npm --prefix pinvou3-app install 即使指定单包也会解析并安装项目完整依赖树，
         # 因此直接用 package-lock 驱动的 npm ci，避免额外维护一份硬编码版本并保证可复现。
-        run: npm --prefix pinvou3-app ci --prefer-offline --no-audit
+        # Wedged-registry bound, same rationale as the relay lane above.
+        run: timeout --kill-after=15 600 npm --prefix pinvou3-app ci --prefer-offline --no-audit
 
       # Cache extraction itself can exhaust the build disk; unused SDKs must
       # go before the restore, not after it. Base tier only (this job needs
@@ -1647,7 +1773,7 @@ jobs:
       # enforced by the gate policy).
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Init CodeWhale submodule
         run: git submodule update --init --recursive -- CodeWhale
@@ -1667,12 +1793,20 @@ jobs:
           # and appindicator (tray) must be kept.
           # pipewire/drm/gbm/egl are the computer_use capture-backends headers the
           # webkit-dev chain does not pull in.
-          sudo apt-get install -y --no-install-recommends \
+          # libclang-dev: libspa-sys uses bindgen at build time — install its
+          # shared library explicitly rather than relying on the runner image.
+          # tzdata: belt-and-braces for chrono's Local resolution — the CLI
+          # suite's only named-zone-dependent contract test deliberately pins
+          # a POSIX TZ string (EST5EDT,M3.2.0/2,M11.1.0/2) and needs no host
+          # zone files; the fast-gate zonefile assert below is the mechanical
+          # guard for the DST suite (round-10 review comment accuracy).
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            build-essential pkg-config cmake \
+            build-essential pkg-config cmake libclang-dev tzdata \
             libpipewire-0.3-dev libdrm-dev libgbm-dev libegl-dev
+          test -r /usr/share/zoneinfo/America/New_York
           # Keep this package list byte-identical with the cli-lint job's
           # setup block below (round-45 review: the two blocks are copies;
           # an entry that goes stale in one hides which are load-bearing).
@@ -1771,10 +1905,11 @@ jobs:
   # to the pinvou-cli workspace. This job runs clippy on every CLI-triggering
   # PR, Merge Queue combined tree, and main push.
   # Scope decision — warn-visible only, deliberately NOT `-D warnings` yet:
-  # the workspace carries a three-digit clippy warning count on this tree
-  # (round-48 review measured 114: ~70 in crates/cli/src lib code, the rest
-  # in test targets — the count drifts as waves land; the point is the
-  # order of magnitude), so a deny gate would ship red on this very PR. The app crate went through the same sequence
+  # the workspace's clippy warning count on this tree is small and drifts
+  # as waves land (round-48 review measured 114; 2026-12-11 re-measure on
+  # the #973 tree: 1 warn-level `needless_option_as_deref`), so the debt
+  # is nearly paid and the deny flip is close. Until the flip lands, the
+  # warn-visible gate still fails closed on compile errors. The app crate went through the same sequence
   # (see its rust-lint comment): pay the debt, then flip. Lint configuration
   # belongs in pinvou-cli/Cargo.toml [lints] — a per-repository convention
   # (never CLI -W/-D, to avoid divergence from local runs) for which crates
@@ -1794,7 +1929,11 @@ jobs:
     needs: changes
     # Same trigger set as cli-test: ready cli_rust/rust_full PRs, the
     # matching Merge Queue combined tree, and main push (cumulative
-    # verification independent of a single push's paths-filter).
+    # verification independent of a single push's paths-filter), plus
+    # cli_dependencies: a dependency-policy-only PR (deny.toml / guard
+    # scripts / pr-check.yml) must reach the cargo-deny steps pre-merge,
+    # mirroring rust-lint's "deny.toml 策略改动不静默漏检" contract
+    # (2026-12-11 review: the job trigger previously lagged the step gate).
     if: >-
       ${{
         !cancelled() &&
@@ -1805,7 +1944,8 @@ jobs:
             github.event_name == 'merge_group' &&
             (
               needs.changes.outputs.cli_rust == 'true' ||
-              needs.changes.outputs.rust_full == 'true'
+              needs.changes.outputs.rust_full == 'true' ||
+              needs.changes.outputs.cli_dependencies == 'true'
             )
           ) ||
           (
@@ -1813,7 +1953,8 @@ jobs:
             github.event.pull_request.draft == false &&
             (
               needs.changes.outputs.cli_rust == 'true' ||
-              needs.changes.outputs.rust_full == 'true'
+              needs.changes.outputs.rust_full == 'true' ||
+              needs.changes.outputs.cli_dependencies == 'true'
             )
           )
         )
@@ -1828,7 +1969,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Init CodeWhale submodule
         run: git submodule update --init --recursive -- CodeWhale
@@ -1846,12 +1987,18 @@ jobs:
           # input path is pure-Rust x11rb and needs no C XTest/XInput headers); librsvg2-dev
           # is not needed for the build; libssl-dev (openssl-sys is not vendored)
           # and appindicator (tray) must be kept.
-          sudo apt-get install -y --no-install-recommends \
+          # libclang-dev: libspa-sys uses bindgen at build time — install its
+          # shared library explicitly rather than relying on the runner image.
+          # Keep this block byte-identical with cli-test's: the CLI suite's
+          # only TZ contract test pins a POSIX TZ string needing no host
+          # zone data — tzdata here is belt-and-braces (round-10 review).
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            build-essential pkg-config cmake \
+            build-essential pkg-config cmake libclang-dev tzdata \
             libpipewire-0.3-dev libdrm-dev libgbm-dev libegl-dev
+          test -r /usr/share/zoneinfo/America/New_York
           # Reduce footprint at the source: orphan dependencies, apt cache packages, and index lists do not stay on the build disk.
           sudo apt-get autoremove -y --purge
           sudo apt-get clean
@@ -1921,6 +2068,32 @@ jobs:
         run: >-
           cargo check --manifest-path pinvou-cli/Cargo.toml
           --workspace --all-targets --no-default-features --locked
+
+      # Dependency/policy gate for the CLI workspace graph (which is a superset
+      # of the app and knowledge graphs via the src-tauri path dependency).
+      # Mirrors the knowledge-rust deny pair: version-pinned install-action,
+      # the lock-graph guard before the --locked scan, and the shared deny
+      # config. Gated on cli_dependencies so only dependency/policy paths
+      # spend the resolve.
+      - name: cargo-deny
+        if: ${{ needs.changes.outputs.cli_dependencies == 'true' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Python for dependency exception guard
+        if: ${{ needs.changes.outputs.cli_dependencies == 'true' }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: cargo deny check
+        if: ${{ needs.changes.outputs.cli_dependencies == 'true' }}
+        shell: bash
+        working-directory: .
+        run: |
+          python3 scripts/guard-webpki-roots-exception.py
+          cargo deny --locked --manifest-path pinvou-cli/Cargo.toml --config pinvou3-app/src-tauri/deny.toml check advisories licenses bans sources
 
   windows-rust-test:
     name: windows-rust-test (${{ matrix.phase }})
@@ -1997,6 +2170,9 @@ jobs:
       # client、到不了 server 派生的 rustc,codegen 仍会溢出。必须用
       # ${{ github.workspace }} 绝对路径(避免按 cwd 双拼解析)。
       RUSTC_WRAPPER: ${{ github.workspace }}/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper.exe
+      # No job-wide RUST_MIN_STACK: it would leak into every libtest thread and
+      # child process; real-engine tests own a 16 MiB harness explicitly (same
+      # policy as the Linux rust-test leg).
       # 2026-10 stable 1.99: the cold `cargo test --lib --no-run` OOM'd the
       # 16 GB hosted runner in the final test-binary link (730 dep crates
       # compile in ~25 minutes, then the link pagefile-thrashes silently for
@@ -2122,7 +2298,7 @@ jobs:
 
       # This job's cargo steps do not need frontend dependencies: under the
       # debug profile tauri's generate_context! uses devUrl, dist/ is never
-      # packaged, and build.rs only depends on tauri-build/cc (verified on
+      # packaged, and build.rs only depends on tauri-build (verified on
       # macOS in 2026-08: cargo check --all-targets passes after moving
       # node_modules away). So node/npm setup is dropped, saving 3-5 minutes
       # per run.
@@ -2271,10 +2447,13 @@ jobs:
           Write-Host "Windows Rust 测试 exe: $testExe"
 
       # 0xc0000139 根因(已由诊断定位):muda 静态导入 TaskDialogIndirect,该符号仅
-      # 存在于 Common-Controls v6 side-by-side 程序集;主 exe 由 tauri-build 嵌入声明该
-      # 依赖的清单,而 cargo test 的 pinvou3_lib-*.exe 没有 v6 依赖声明。
-      # link.exe 已给测试 exe 嵌入默认清单,Windows 会优先使用内嵌资源而忽略同目录
-      # <exe>.manifest；因此必须用 runner 自带的 Windows SDK mt.exe 更新 resource #1。
+      # 存在于 Common-Controls v6 side-by-side 程序集;link.exe 会给测试 exe 嵌入
+      # 默认清单,Windows 优先使用内嵌资源而忽略同目录 <exe>.manifest。
+      # 清单来源现状(2026-12 起):tauri-build 2.8 的 compile_for_everything 已把
+      # 清单资源链接进包括测试 harness 在内的每个目标,build.rs 侧旧的测试资源
+      # 归档 workaround 因此移除(重复 resource obj 会被 lld-link 拒绝)。下面
+      # mt.exe 对 resource #1 的重嵌入属于链接后 PE 编辑,冗余但无害,保留作
+      # belt-and-braces。
       - name: Windows 测试 exe 嵌入 Common-Controls v6 清单
         if: ${{ matrix.phase == 'regression' }}
         shell: pwsh
@@ -2350,8 +2529,10 @@ jobs:
           for filter in forkguard_powershell forkguard_windows_shell_text \
             command_spec_env_overlays_preserve_existing_values \
             forkguard_windows_shell_env_overlays_keep_python_stdio_utf8 \
-            windows_shell_env_explicit_override_is_case_insensitive; do
-            log="/tmp/codewhale_windows_${filter}.log"
+            windows_shell_env_explicit_override_is_case_insensitive \
+            llm_client::rate_limit forkguard_rate_limit vision::tools::tests \
+            subagent_rate_limit_exhaustion_interrupts_with_checkpoint; do
+            log="/tmp/codewhale_windows_${filter//:/_}.log"
             cargo test -p codewhale-tui --lib --locked "$filter" -- --test-threads=1 2>&1 | tee "$log"
             grep -qE 'running [1-9][0-9]* tests?' "$log" || {
               echo "FAIL: CodeWhale filter '$filter' matched zero tests" >&2
@@ -2387,6 +2568,7 @@ jobs:
             'platform::filesystem::tests::windows_' \
             'platform::paths::tests::managed_python_' \
             'cross_process_lock' \
+            'features::assistant::engine::forwarder::native_tests::native_forwarder_persists_only_current_recovery_and_settles_terminal_once' \
             'features::assistant::engine_pool::marketplace_uninstall::tests::upload_uninstall_' \
             'features::marketplace::file_lock::tests::upload_uninstall_' \
             'app::commands::marketplace::uninstall_native_tests::upload_uninstall_native_command_uses_the_real_pool_and_preserves_retry_and_next_use' \
@@ -2466,6 +2648,7 @@ jobs:
             'features::remote_control::platform::windows::tests::' \
             'features::computer_use::platform::windows::tests::' \
             'features::computer_use::platform::virtual_display::windows_virtual::tests::' \
+            'features::computer_use::platform::uia_helper::tests::' \
             'failed_probe_never_deletes_an_existing_store_windows' \
             'features::voice_shortcut::platform::tests::' \
             'app::commands::dependencies::platform::windows::tests::' \
@@ -2646,6 +2829,9 @@ jobs:
       # Must use the ${{ github.workspace }} absolute path so Cargo does not double-join
       # the per-process cwd when resolving it.
       RUSTC_WRAPPER: ${{ github.workspace }}/pinvou3-app/src-tauri/scripts/rustc-stack-wrapper
+      # No job-wide RUST_MIN_STACK (parity with rust-test/windows-rust-test):
+      # runtime processes must keep default stack semantics; real-engine tests
+      # own a 16 MiB harness explicitly.
       # Same as mac-build / release-packages: pin the declared minimum so the
       # folded push legs compile against the same deployment target the
       # release artifacts do.
@@ -2875,6 +3061,33 @@ jobs:
             exit 1
           }
 
+      # The affected scheduled-creation regression previously ran only
+      # after merge. The exact non-UTF-8 spool-name premise is unconstructible
+      # on macOS (APFS rejects such names at the syscall layer with EILSEQ;
+      # #819), so that regression is Linux-only by construction: the Linux
+      # rust-test leg runs it on every PR and the test-registry guard pins it
+      # against renames and re-gating. This step instead exercises the
+      # closest macOS-runnable sibling of the same starvation surface — spool
+      # directory entries that cannot become records (vanished ghosts,
+      # dangling symlinks) must be answered terminally without starving
+      # tracked requests — before main can inherit a filesystem-specific
+      # failure; a zero-match filter is a hard failure.
+      - name: macOS scheduled spool entry-handling regression
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          CARGO_PROFILE_DEV_LTO: "thin"
+          RUSTFLAGS: ${{ steps.mac_lld_probe.outputs.flags }}
+        run: |
+          set -euo pipefail
+          cd pinvou3-app/src-tauri
+          cargo test --lib --features benchmark-hooks --locked \
+            features::scheduled::tasks::creation_requests::tests::vanished_ghost_skipped_and_dangling_link_answered_terminally \
+            -- --exact --test-threads=1 2>&1 | tee /tmp/macos_scheduled_spool.log
+          grep -qF 'test result: ok. 1 passed; 0 failed;' /tmp/macos_scheduled_spool.log || {
+            echo "FAIL: the scheduled spool regression did not run exactly once" >&2
+            exit 1
+          }
+
       # ── Push(main)-only folded legs below (the core coverage of the former
       # mac-build.yml) ──────
       # Full native arm64 lib regression (without --target, the host triple on
@@ -2928,14 +3141,18 @@ jobs:
         if: ${{ github.event_name == 'push' && needs.changes.outputs.bundle_chain == 'true' }}
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: "26"
           cache: 'npm'
           cache-dependency-path: pinvou3-app/package-lock.json
 
       - name: Install frontend deps (universal bundle smoke, push only)
         if: ${{ github.event_name == 'push' && needs.changes.outputs.bundle_chain == 'true' }}
         working-directory: pinvou3-app
-        run: npm ci --prefer-offline --no-audit
+        # Wedged-registry bound (job cap is 240 minutes; 600s always fires
+        # first), through the guarded helper: the macos-15 image ships no
+        # GNU timeout, so a bare `timeout` here exits 127 before npm starts.
+        # The helper path is relative to this step's working-directory.
+        run: bash ../scripts/ci/npm-ci-bounded.sh 600
 
       # The macOS 27+ strip=none workaround (folded in from mac-build.yml) is
       # removed: every stable toolchain since 1.98 (2026-09) contains the
@@ -3086,7 +3303,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: npm
           # Same two-lockfile key as frontend-test/rust-test: one shared npm
           # cache namespace instead of per-job keys.
@@ -3110,7 +3327,14 @@ jobs:
         run: node pinvou3-app/tests/browser_wrapper_lazy.test.mjs
 
       - name: 安装构建依赖
-        run: npm --prefix pinvou3-app ci --prefer-offline --no-audit
+        # Per-leg bound sized UNDER this job's 15-minute cap so a wedged
+        # registry fails the leg, not the job window — the r6 sweep's third
+        # straggler, found by the npm-ci bounds pin below. The bound goes
+        # through the guarded helper: this job's default shell is pwsh,
+        # where bare `timeout` resolves to System32's sleep utility, which
+        # rejects the GNU flags and fails the leg before npm even starts.
+        # Still one command per step, per this job's own convention above.
+        run: bash scripts/ci/npm-ci-bounded.sh 600 --prefix pinvou3-app
 
       # One npm invocation per step: a multi-command pwsh run block only
       # reports the last command's exit code, so a harness that dies before
@@ -3147,7 +3371,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: 准备 macOS universal ACP Bridge
         run: ./pinvou3-app/scripts/prepare-codex-bridge-runtime.sh
@@ -3175,7 +3399,7 @@ jobs:
       - name: Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: Install the configured Rust toolchain
         shell: pwsh
@@ -3434,7 +3658,7 @@ jobs:
       # non-fatal; only the wrapper structure is enforced by the gate policy.
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Init CodeWhale submodule
         run: git submodule update --init --recursive -- CodeWhale
@@ -3458,7 +3682,7 @@ jobs:
           set -euo pipefail
           sudo mkdir -p /etc/apt/keyrings
           curl --proto '=https' --tlsv1.2 --location --silent --show-error --fail \
-            --retry 3 --retry-delay 2 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 https://apt.llvm.org/llvm-snapshot.gpg.key \
             | sudo gpg --dearmor --yes -o /etc/apt/keyrings/pinvou-llvm.gpg
           echo "deb [signed-by=/etc/apt/keyrings/pinvou-llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" \
             | sudo tee /etc/apt/sources.list.d/pinvou-llvm-18.list > /dev/null
@@ -3618,7 +3842,7 @@ jobs:
 
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
-        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
+        run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: 汇总所有适用检查
         env:

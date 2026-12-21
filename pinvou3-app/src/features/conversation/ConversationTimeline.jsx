@@ -6,6 +6,7 @@ import { zhDict } from '../../shared/i18n.js';
 import { renderMarkdown } from '../../shared/markdown-renderer.js';
 import { getSyntaxHighlightVersion, subscribeSyntaxHighlight } from '../../shared/syntax-highlighter.js';
 import { splitAttachmentLine } from '../attachments/attachment-message.js';
+import { isShellExecutionToolCall } from '../../shared/shell-tools.mjs';
 import { useThrottledValue } from './useThrottledValue.js';
 import { useConversationSecondClock } from '../../hooks/useConversationSecondClock.js';
 import {
@@ -374,7 +375,7 @@ function CommandExecutionItem({ item, now, copy }) {
       : `${c.executionFinished}${exitHint} · ${duration}`;
   return (
     <div className={`rounded-xl border ${state === 'failed' ? 'border-red-500/20' : 'border-black/[0.05] dark:border-white/[0.07]'} bg-white/45 dark:bg-white/[0.015]`}>
-      <CompactItemRow icon={<Terminal size={13} />} title={localizedSemanticLabel(details.summary, c)}
+      <CompactItemRow icon={<Terminal size={13} />} title={details.summary ? localizedSemanticLabel(details.summary, c) : c.shellCommand}
         meta={`${outcome}${countHint}`} status={state} open={open} controlsId={detailsId}
         onToggle={() => setOpen(value => !value)} />
       {open && (
@@ -581,7 +582,8 @@ function GenericToolItem({ item, now, onOpenResource, copy }) {
 function ToolItem({ item, now, renderToolItem, onOpenExternal, onOpenResource, copy }) {
   const custom = renderToolItem && renderToolItem(item);
   if (custom !== undefined) return custom;
-  if (item.type === 'command_execution') {
+  if (item.type === 'command_execution'
+    || (item.type === 'tool' && isShellExecutionToolCall(item.tool))) {
     return <CommandExecutionItem item={item} now={now} copy={copy} />;
   }
   if (isSearchTool(item.tool)) {
@@ -595,7 +597,7 @@ function ToolItem({ item, now, renderToolItem, onOpenExternal, onOpenResource, c
 
 function runningToolLabel(item, copy) {
   if (!item) return '';
-  if (item.type === 'command_execution' || String(item.tool && item.tool.kind || '').toLowerCase() === 'execute') {
+  if (item.type === 'command_execution' || isShellExecutionToolCall(item.tool)) {
     return copy.shellCommand;
   }
   if (item.type === 'file_change') return copy.fileChange;

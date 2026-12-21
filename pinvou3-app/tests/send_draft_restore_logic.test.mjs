@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { isActiveChildRecoveryNotice } from '../src/features/conversation/model-recovery.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -38,6 +39,7 @@ function forget(promise) {
 function createTauriChat(overrides = {}) {
   const sandbox = {
     window: { __PINVOU_TAURI_BRIDGE_FEATURES__: {} },
+    PinvouModelRecovery: { isActiveChildRecoveryNotice },
     console,
     setTimeout,
     clearTimeout,
@@ -135,7 +137,16 @@ function createWebBridge() {
       canInvoke: () => canInvokeResult,
     },
     __TAURI__: {
-      core: { invoke: (...args) => invokeResponse(...args) },
+      core: { invoke: async (...args) => {
+        const result = await invokeResponse(...args);
+        // 姿态读默认值（review fail-closed 门）：未建模姿态读的场景默认给
+        // 非 Auto 可执行姿态，受理面正常过门；场景仍可通过 setInvokeResponse
+        // 显式建模未知/Auto 姿态（返回非 null 即直通）。
+        if (args[0] === 'get_mode_state' && (result === null || result === undefined)) {
+          return { mode: 'yolo', post_accept_mode: null };
+        }
+        return result;
+      } },
       event: { listen: async () => () => {} },
       dialog: { open: async () => null },
     },
@@ -307,6 +318,38 @@ const chatViewSource = read('src', 'features', 'chat', 'ChatView.jsx');
   const result = await feature.sendMessage('你好', null);
   assert.equal(result, true, 'tauri 常规派发必须返回 true');
   assert.equal(state.messages.length, 1, 'user 消息必须进入 transcript');
+}
+
+{
+  const { feature, state } = createTauriChat();
+  const liveChild = { turnErrorNotice: true, modelRecovery: { agent_id: 'child', state: 'waiting' } };
+  const settledChild = { turnErrorNotice: true, modelRecovery: { agent_id: 'settled', state: 'stopped' } };
+  const previousError = { turnErrorNotice: true };
+  const previousSync = { authoritySyncNotice: true };
+  state.chatItems.push(liveChild, settledChild, previousError, previousSync);
+
+  assert.equal(await feature.sendMessage('Start another turn', null), true);
+  assert.ok(state.chatItems.includes(liveChild));
+  assert.ok(!state.chatItems.includes(settledChild));
+  assert.ok(!state.chatItems.includes(previousError));
+  assert.ok(!state.chatItems.includes(previousSync));
+}
+
+{
+  const { feature, state } = createTauriChat();
+  const child = { turnErrorNotice: true, modelRecovery: { agent_id: 'child', state: 'waiting' } };
+  const previousError = { turnErrorNotice: true };
+  const previousSync = { authoritySyncNotice: true };
+  state.chatItems.push(child, previousError, previousSync);
+  state.queued.push({ id: 'chip', steerId: 'committed', steered: true, text: 'Follow up' });
+
+  feature.settleSteerCommitted('s1', 'committed');
+
+  assert.equal(state.queued.length, 0);
+  assert.ok(state.chatItems.some(item => item.steeredMidTurn && item.text === 'Follow up'));
+  assert.ok(state.chatItems.includes(child));
+  assert.ok(!state.chatItems.includes(previousError));
+  assert.ok(!state.chatItems.includes(previousSync));
 }
 
 {
