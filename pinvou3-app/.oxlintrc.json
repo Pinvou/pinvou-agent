@@ -64,7 +64,8 @@
     "max-lines": "off",
     "sort-vars": "off",
     "unicorn/explicit-length-check": "off",
-    "unicorn/no-array-callback-reference": "off"
+    "unicorn/no-array-callback-reference": "off",
+    "react/memo-dependencies": "warn"
   },
   "overrides": [
     {

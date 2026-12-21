@@ -432,7 +432,7 @@ async fn send_classified(request: reqwest::RequestBuilder, timeout: Duration) ->
     }
     match read_json_body_bounded(&mut resp, LISTING_BODY_CAP_BYTES).await {
         Ok(v) => ProbeOutcome::Body(v),
-        // 2xx 但非 JSON / 截断(Cloudflare HTML 盾页、超大恶意列表等):
+        // 2xx 但非 JSON / 超限(Cloudflare HTML 盾页、超大恶意列表等):
         // 端点没有可解析的列表。
         Err(BodyReadFail::Unusable) => ProbeOutcome::Unsupported(status.as_u16()),
         Err(BodyReadFail::MidStreamTimeout) => ProbeOutcome::Transport("timeout"),
@@ -444,36 +444,60 @@ async fn send_classified(request: reqwest::RequestBuilder, timeout: Duration) ->
 }
 
 /// 2xx 列表 body 的限长:2000 条量级的列表(含 OpenRouter 扩展字段)远小于
-/// 该值;恶意端点想用超大响应打爆内存会被截断,截断后的 JSON 解析失败按
-/// 「形状不认识」归类。读取与 `error_for_status_with_body` 同款限长 chunk
-/// 循环:到上限或流结束即停,响应其余部分随 drop 丢弃、绝不排干。
+/// 该值;恶意端点想用超大响应打爆内存会在读出 cap 之前被拒(复用同一限长
+/// 字节读取器,超限返回 `Unusable`),绝不静默截断后继续解析。响应其余部分
+/// 随 drop 丢弃、绝不排干。
 const LISTING_BODY_CAP_BYTES: usize = 8 * 1024 * 1024;
 
-/// 2xx body 读取失败的三种形态:不可解析(收口 Unsupported)、中途非超时
-/// 断流(收口 BrokenBody → Error/network)与中途超时(收口 Transport
-/// timeout——同样可重试,但前端按超时给提示,而不是泛化的 http_error)。
-/// 截断(到 cap 仍未读完)由「cap 处停读 → 解析失败」自然落进 `Unusable`。
+/// 限长 body 读取失败的三种形态:不可解析/超限(收口 Unsupported 或调用方
+/// 的「无事实/未命中」)、中途非超时断流(收口 BrokenBody → Error/network)
+/// 与中途超时(收口 Transport timeout——同样可重试,但前端按超时给提示,
+/// 而不是泛化的 http_error)。超限(Content-Length 声明超 cap 或流式累计
+/// 超过 cap)统一落进 `Unusable`,不再截断半截 body 去解析。
 /// `pub(crate)`:settings 的连接测试富化复用同一读取器(全部 `Err` 一律
 /// 折叠为「无事实」,探测结果不受影响)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyReadFail {
     Unusable,
     MidStream,
     MidStreamTimeout,
 }
 
-/// 2xx JSON body 的限长 chunk 读取(cap 由调用方注入:发现列表用
-/// [`LISTING_BODY_CAP_BYTES`],连接测试富化用其 4 MiB 常量——同一读法、
-/// 各自上限,不再各写一份循环)。
-pub(crate) async fn read_json_body_bounded(
+impl BodyReadFail {
+    /// Stable detail text for JSON-response parse errors at direct API call
+    /// sites (review / Anthropic Messages / memory / voice). Keeps the
+    /// timeout/mid-stream distinction visible instead of collapsing every
+    /// failure into a generic parse error.
+    pub(crate) fn json_detail(self) -> &'static str {
+        match self {
+            Self::MidStreamTimeout => "response timed out",
+            Self::MidStream => "response stream interrupted",
+            Self::Unusable => "response too large or invalid JSON",
+        }
+    }
+}
+
+/// Bounded raw-bytes read shared by [`read_json_body_bounded`] and
+/// [`read_text_body_bounded`]: a declared `Content-Length` above `cap`
+/// fails fast before any body byte is read (same precheck as the monitor
+/// probe's `read_bounded_models_body`), and a streamed body is rejected as
+/// soon as the accumulated bytes would exceed `cap`. A body of exactly `cap`
+/// bytes is accepted.
+async fn read_body_bytes_bounded(
     resp: &mut reqwest::Response,
     cap: usize,
-) -> Result<Value, BodyReadFail> {
+) -> Result<Vec<u8>, BodyReadFail> {
+    if resp.content_length().is_some_and(|len| len > cap as u64) {
+        return Err(BodyReadFail::Unusable);
+    }
     let mut buf: Vec<u8> = Vec::new();
-    while buf.len() < cap {
+    loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
-                let take = chunk.len().min(cap - buf.len());
-                buf.extend_from_slice(&chunk[..take]);
+                if chunk.len() > cap.saturating_sub(buf.len()) {
+                    return Err(BodyReadFail::Unusable);
+                }
+                buf.extend_from_slice(&chunk);
             }
             Ok(None) => break,
             // 中途断流:body 不可信,但这是传输层事实,不是「形状不认识」。
@@ -483,7 +507,34 @@ pub(crate) async fn read_json_body_bounded(
             Err(_) => return Err(BodyReadFail::MidStream),
         }
     }
+    Ok(buf)
+}
+
+/// 2xx JSON body 的限长读取(cap 由调用方注入:发现列表用
+/// [`LISTING_BODY_CAP_BYTES`],连接测试富化用其 4 MiB 常量,直连响应/探测
+/// 共用 `BOUNDED_JSON_BODY_CAP_BYTES`——同一读法、各自上限,不再各写一份
+/// 循环)。超出 cap 返回 `Unusable`,解码保持严格 UTF-8(JSON 语义)。
+pub(crate) async fn read_json_body_bounded(
+    resp: &mut reqwest::Response,
+    cap: usize,
+) -> Result<Value, BodyReadFail> {
+    let buf = read_body_bytes_bounded(resp, cap).await?;
     serde_json::from_slice(&buf).map_err(|_| BodyReadFail::Unusable)
+}
+
+/// Bounded text body read for one-shot responses (the image-capability
+/// probe's OpenAI-compatible and Anthropic arms). Accepts exactly `cap`
+/// bytes, rejects anything larger, and decodes with lossy UTF-8 — the same
+/// tolerance as the replaced `resp.text()` for off-charset error pages and
+/// the sibling text readers (`read_error_body_bounded`,
+/// `read_bounded_metrics_body`). Timeout/mid-stream classification matches
+/// [`read_json_body_bounded`].
+pub(crate) async fn read_text_body_bounded(
+    resp: &mut reqwest::Response,
+    cap: usize,
+) -> Result<String, BodyReadFail> {
+    let buf = read_body_bytes_bounded(resp, cap).await?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// 阶梯的最终形态:成功给出端点自报条目(可为空)或按分类失败。
@@ -1174,9 +1225,9 @@ mod tests {
         assert_eq!(mock.hits_for("/v1beta/models"), 3);
     }
 
-    /// 限长常量钉:8 MiB 是「截断 → 解析失败 → Unusable」分类的前提;大小
-    /// 只应显式改动(下方 oversized 用例的 fixture 在任何不小于其长度的
-    /// cap 下都不变红,常量钉守住「静默放大」)。
+    /// 限长常量钉:8 MiB 是「超限 → Unusable」分类的前提;大小只应显式
+    /// 改动(下方 oversized 用例的 fixture 在任何不小于其长度的 cap 下都
+    /// 不变红,常量钉守住「静默放大」)。
     #[test]
     fn endpoint_supplied_labels_are_length_bounded() {
         // round-5 审 minor:8 MiB body 里一条 megabyte 级 id 会被截到
@@ -1214,11 +1265,143 @@ mod tests {
         assert_eq!(LISTING_BODY_CAP_BYTES, 8 * 1024 * 1024);
     }
 
+    /// Spawn a one-shot raw HTTP responder for bounded body-reader tests
+    /// (chunked/EOF-delimited bodies, stalls, and truncated responses that
+    /// `models_mock`'s always-present `Content-Length` cannot express).
+    async fn spawn_raw_http(response: Vec<u8>, hold: Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raw test server");
+        let addr = listener.local_addr().expect("raw test server addr");
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(&response).await;
+                if !hold.is_zero() {
+                    tokio::time::sleep(hold).await;
+                }
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    fn raw_ok_body(body: &[u8]) -> Vec<u8> {
+        let mut out =
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n".to_vec();
+        out.extend_from_slice(body);
+        out
+    }
+
     #[tokio::test]
-    async fn oversized_listing_body_is_truncated_to_unsupported() {
+    async fn read_text_body_bounded_accepts_exact_cap_and_rejects_over_cap() {
+        let client = reqwest::Client::new();
+        let exact_url = spawn_raw_http(raw_ok_body(b"12345678"), Duration::ZERO).await;
+        let mut exact = client.get(exact_url).send().await.unwrap();
+        assert_eq!(
+            read_text_body_bounded(&mut exact, 8).await,
+            Ok("12345678".to_string()),
+            "a body of exactly cap bytes must be accepted"
+        );
+
+        let over_url = spawn_raw_http(raw_ok_body(b"123456789"), Duration::ZERO).await;
+        let mut over = client.get(over_url).send().await.unwrap();
+        assert_eq!(
+            read_text_body_bounded(&mut over, 8).await,
+            Err(BodyReadFail::Unusable),
+            "an over-cap streamed body must be rejected, never truncated"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_json_body_bounded_accepts_exact_cap_and_rejects_over_cap() {
+        let client = reqwest::Client::new();
+        let exact = br#"{"a":1}"#;
+        assert_eq!(exact.len(), 7);
+        let exact_url = spawn_raw_http(raw_ok_body(exact), Duration::ZERO).await;
+        let mut exact_resp = client.get(exact_url).send().await.unwrap();
+        assert_eq!(
+            read_json_body_bounded(&mut exact_resp, 7).await.unwrap(),
+            serde_json::json!({"a": 1})
+        );
+
+        let over = br#"{"a":1} "#;
+        let over_url = spawn_raw_http(raw_ok_body(over), Duration::ZERO).await;
+        let mut over_resp = client.get(over_url).send().await.unwrap();
+        assert_eq!(
+            read_json_body_bounded(&mut over_resp, 7).await,
+            Err(BodyReadFail::Unusable),
+            "an over-cap valid JSON body must be rejected, not silently accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_text_body_bounded_decodes_non_utf8_lossily() {
+        let client = reqwest::Client::new();
+        let url = spawn_raw_http(raw_ok_body(b"ok\xff\xfe"), Duration::ZERO).await;
+        let mut resp = client.get(url).send().await.unwrap();
+        assert_eq!(
+            read_text_body_bounded(&mut resp, 32).await,
+            Ok(String::from_utf8_lossy(b"ok\xff\xfe").into_owned()),
+            "non-UTF-8 error pages must degrade lossily like resp.text(), not fail the read"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_readers_reject_oversized_content_length_fail_fast() {
+        let head = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1024\r\nconnection: close\r\n\r\n".to_vec();
+        let client = reqwest::Client::new();
+        let json_url = spawn_raw_http(head.clone(), Duration::from_secs(2)).await;
+        let mut json_resp = client.get(json_url).send().await.unwrap();
+        let json_result = tokio::time::timeout(
+            Duration::from_millis(500),
+            read_json_body_bounded(&mut json_resp, 16),
+        )
+        .await
+        .expect("JSON Content-Length precheck must fail before the body stalls");
+        assert_eq!(json_result, Err(BodyReadFail::Unusable));
+
+        let text_url = spawn_raw_http(head, Duration::from_secs(2)).await;
+        let mut text_resp = client.get(text_url).send().await.unwrap();
+        let text_result = tokio::time::timeout(
+            Duration::from_millis(500),
+            read_text_body_bounded(&mut text_resp, 16),
+        )
+        .await
+        .expect("text Content-Length precheck must fail before the body stalls");
+        assert_eq!(text_result, Err(BodyReadFail::Unusable));
+    }
+
+    #[tokio::test]
+    async fn bounded_readers_classify_mid_stream_error_and_timeout() {
+        let truncated = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 512\r\nconnection: close\r\n\r\npartial".to_vec();
+        let client = reqwest::Client::new();
+        let truncated_url = spawn_raw_http(truncated, Duration::ZERO).await;
+        let mut truncated_resp = client.get(truncated_url).send().await.unwrap();
+        assert_eq!(
+            read_text_body_bounded(&mut truncated_resp, 1024).await,
+            Err(BodyReadFail::MidStream)
+        );
+
+        let stalled = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 512\r\nconnection: close\r\n\r\n{\"a\":".to_vec();
+        let stalled_url = spawn_raw_http(stalled, Duration::from_secs(2)).await;
+        let slow_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let mut stalled_resp = slow_client.get(stalled_url).send().await.unwrap();
+        assert_eq!(
+            read_json_body_bounded(&mut stalled_resp, 1024).await,
+            Err(BodyReadFail::MidStreamTimeout)
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_listing_body_is_rejected_as_unsupported() {
         // 自审补钉:2xx body 限长读取(LISTING_BODY_CAP_BYTES)——恶意超大
-        // 列表在截断处 JSON 解析失败,按「形状不认识」归 Unsupported(200),
-        // 绝不无界吃内存,也绝不把半截数据当 Listed。
+        // 列表在累计超限时即被拒(Unusable),按「形状不认识」归
+        // Unsupported(200),绝不无界吃内存,也绝不把半截数据当 Listed。
         let oversized = format!("{{\"data\":[{}", "1,".repeat(5 * 1024 * 1024));
         assert!(oversized.len() > 8 * 1024 * 1024);
         let mock = models_mock::spawn(&[("/models", 200, oversized)]);

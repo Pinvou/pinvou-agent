@@ -339,7 +339,7 @@ workflows 非空                              → Workflow
 现状（与代码一致）：统一管线由命令 `import_plugin_package_cmd` /
 `import_plugin_package_bytes_cmd`（对话框 / 拖放 base64）暴露，内部走
 `plugin_import::import_plugin_package`。更早的旧命令 `import_skill_package` /
-`import_skill_package_bytes` 已随死代码清扫（PR #539）删除——删除前前端即已全部
+`import_skill_package_bytes` 已随死代码清扫（[pinvou-agent#539](https://github.com/Pinvou/pinvou-agent/pull/539)）删除——删除前前端即已全部
 切换到新命令，旧入口零调用方。命令层返回类型：`import_plugin_package_cmd`
 返回 `Result<Option<String>, String>`（Some=新包 id，None=用户取消），
 `import_plugin_package_bytes_cmd` 返回 `Result<String, String>`（返回新包 id；
@@ -377,7 +377,8 @@ base64 通道无取消路径）。均未演进为
   影响 `BundleRecord.installed` 的写入时机与 `has_executables` 确认流。
 - **D. workflow 落盘来源**：`discover` 直读 `bundles/<id>/workflows/`（推荐，
   单一真相源）vs 导入时复制到 `bundle/workflow/`（双写，违背无投影漂移）。
-- **E. 体积上限策略**：5 MiB 是技能包的防御值；MCP/工作流包是否需要更大的
+- **E. 体积上限策略**：旧 5 MiB 技能包防御值已随限制审计删除（现导入上限
+  为插件包的 200 MiB，含 zip 炸弹防护）；MCP/工作流包是否需要更大的
   独立上限或分级上限。
 - **F. CLI 连接器如何上传**：**v1 只走「声明式」**（§14.3）——zip 内**禁止**塞
   原生二进制（等于无沙箱任意代码执行，需签名/权限/审计信任模型，留 §7 进程内

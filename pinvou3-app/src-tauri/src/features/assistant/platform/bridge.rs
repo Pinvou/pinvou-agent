@@ -19,13 +19,17 @@ pub(crate) use crate::features::runtime_bundle::platform as bundle;
 use crate::features::sessions;
 pub use crate::platform::paths;
 pub use crate::platform::prefs;
+use crate::platform::prefs::{
+    is_official_deepseek_base_url, is_official_openai_base_url, openai_responses_wire_model,
+};
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use anyhow::Result;
 use deepseek_tui::AppMode;
 use deepseek_tui::config::{
-    ApiProvider, Config as DtConfig, ProviderConfig, ProvidersConfig, wire_model_for_provider,
+    ApiProvider, Config as DtConfig, ProviderConfig, ProvidersConfig, ToolSchemaPolicy,
+    wire_model_for_provider,
 };
 use deepseek_tui::core::engine::EngineConfig;
 use deepseek_tui::core::ops::Op;
@@ -231,40 +235,12 @@ fn configure_provider(
     }
 }
 
-fn is_official_deepseek_base_url(base_url: &str) -> bool {
-    let normalized = base_url
-        .trim()
-        .trim_end_matches('/')
-        .trim_end_matches("/beta")
-        .trim_end_matches("/v1")
-        .to_ascii_lowercase();
-    // api.deepseeki.com used to be in this list; removed on 2026-09-11: the
-    // official documentation never listed the domain, and the community
-    // reported it as a non-resolvable unofficial domain
-    // (deepseek-ai/awesome-deepseek-agent#311),
-    // so it must not trigger the official DeepSeek provider/model-name
-    // rewriting.
-    matches!(normalized.as_str(), "https://api.deepseek.com")
-}
-
-/// Official-OpenAI endpoint check for the Responses remap. The remap must not
-/// silently switch a hand-edited `preset = "openai"` (or vendor-stamped)
-/// record pointed at an aggregator or private host: those keep the Chat wire
-/// today, and a strictly-Responses-only feature set is exactly what the
-/// `openai_responses` preset group is the explicit opt-in for.
-fn is_official_openai_base_url(base_url: &str) -> bool {
-    // Lowercase before stripping the `/v1` suffix: the strip is
-    // case-sensitive, so `https://api.openai.com/V1` (an odd-but-legitimate
-    // spelling of the official host) must normalize to the official form
-    // rather than silently keep the Chat wire for a GPT id.
-    let normalized = base_url
-        .trim()
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
-        .trim_end_matches("/v1")
-        .to_string();
-    matches!(normalized.as_str(), "https://api.openai.com")
-}
+// `is_official_deepseek_base_url` moved to `prefs::model` (2026-12-09) so
+// the identity fold (`SavedModel::effective_route`) shares the provider
+// selection's FIRST arm as one definition — a vendor=claude
+// `openai_compatible` record and a Deepseek-preset record on the official
+// base both dispatch to DeepSeek Chat, and their identities must fold the
+// same way instead of growing two selectable rows for one runtime route.
 
 /// Conversation key for engine configs that carry no session identity
 /// (global bridge clones, preview/headless builds). Session-bound bridges
@@ -282,34 +258,6 @@ fn is_siliconflow_cn_base_url(base_url: &str) -> bool {
     let normalized = base_url.trim().to_ascii_lowercase();
     normalized.starts_with("https://api.siliconflow.cn/")
         || normalized == "https://api.siliconflow.cn"
-}
-
-/// GPT-model predicate for "the Responses API supports function calling"
-/// under OpenAI's official wording (whether the OpenAI preset switches to
-/// the Responses wire for a model id).
-///
-/// Scope = Pinvou catalog ∩ official OpenAI Responses support (verified
-/// 2026-09-29 against the per-model pages,
-/// developers.openai.com/api/docs/models/*: every model's endpoint table
-/// lists `v1/responses` Supported with supported features including
-/// function_calling):
-/// - gpt-6 family (sol/luna/astra and later gpt-6* names): astra's tool
-///   calling is Responses-only, and sol/luna support function calling on the
-///   Chat protocol only at effort=none;
-/// - gpt-5.6 family (sol/terra/luna and date snapshots), gpt-5.5 family
-///   (incl. -pro and date snapshots, matching the base
-///   `is_openai_gpt_55_api_model` snapshot rule), and gpt-5.4-mini.
-/// Hand-typed ids outside the catalog (possibly Chat-only legacy models) do
-/// not match and keep the Chat wire; endpoints that must force Responses
-/// should use the dedicated `openai_responses` preset.
-/// Frontend mirror: model-catalog.js `isOpenaiResponsesWireModel` (the tier
-/// UI depends on it).
-fn openai_responses_wire_model(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    lower.starts_with("gpt-6")
-        || lower.starts_with("gpt-5.6")
-        || lower.starts_with("gpt-5.5")
-        || lower.starts_with("gpt-5.4-mini")
 }
 
 pub(crate) fn base_url_uses_loopback(base_url: &str) -> bool {
@@ -434,6 +382,27 @@ pub const SCHEDULED_TASK_UPDATE_TOOL: &str = "mcp_app-automations_update_schedul
 /// full-auto approval) — the review surfaces are the audit trail and the
 /// Scheduled Tasks panel.
 pub const SCHEDULED_TASK_DELETE_TOOL: &str = "mcp_app-automations_delete_scheduled_task";
+
+/// Per-turn approval posture carried into the send-op builder (tri-mode
+/// safety, S-1). The pool derives it from the session's `SerializableMode`
+/// (`Plan`/`Auto` → `(false, Suggest)`, `Yolo` → `(true, Bypass)`);
+/// scheduled and benchmark paths pass their own (byte-identical to the
+/// pre-tri-mode values) instead.
+#[derive(Debug, Clone, Copy)]
+pub struct TurnApprovalPosture {
+    pub auto_approve: bool,
+    pub approval_mode: deepseek_tui::ApprovalMode,
+}
+
+impl TurnApprovalPosture {
+    pub fn from_serialized_mode(mode: crate::core::mode_state::SerializableMode) -> Self {
+        let (auto_approve, approval_mode) = mode.approval_params();
+        Self {
+            auto_approve,
+            approval_mode,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Pinvou3Bridge {
@@ -1294,38 +1263,19 @@ impl Pinvou3Bridge {
             .map(str::trim)
             .filter(|vendor| !vendor.is_empty())
         {
-            let provider = match vendor.to_ascii_lowercase().as_str() {
-                "deepseek" => Some("deepseek"),
-                "kimi" | "moonshot" => Some("moonshot"),
-                "glm" | "zai" | "zhipu" => Some("zai"),
-                "minimax" => Some("minimax"),
-                // Aggregators have dedicated foundation routes
-                // (reasoning_content replay, thinking toggle at off, and
-                // OpenRouter's effort passthrough); routing by the saved
-                // vendor keeps those semantics instead of degrading to the
-                // generic openai wire (catalog groups added 2026-09-28).
-                "openrouter" => Some("openrouter"),
-                "siliconflow" => Some(if is_siliconflow_cn_base_url(&self.base_url()) {
-                    "siliconflow-cn"
-                } else {
-                    "siliconflow"
-                }),
-                "mimo" | "xiaomi" | "xiaomi-mimo" => Some("xiaomi-mimo"),
-                "doubao" | "volcengine" => Some("volcengine"),
-                // Anthropic uses the foundation's built-in anthropic provider
-                // (native Messages protocol, x-api-key auth) and must not fall
-                // into the OpenAI Chat Completions route.
-                "anthropic" | "claude" => Some("anthropic"),
-                "xai" | "grok" => Some("xai"),
-                // DashScope, Tencent Coding Plan, and Gemini have no
-                // corresponding built-in provider yet; keep the OpenAI Chat
-                // Completions wire route (Gemini officially offers an
-                // OpenAI-compatible endpoint), with the explicit
-                // reasoning_stream_style below preserving the separate
-                // thinking field.
-                "qwen" | "tencent" | "openai" | "gemini" | "google" => Some("openai"),
-                _ => None,
-            };
+            // Single-source vendor table (prefs::model::vendor_provider):
+            // the identity fold (canonical_route_key) resolves the SAME
+            // table, and an unrecognized vendor returns None here — the
+            // dispatch continues to the preset match below, and the identity
+            // must take that same preset fallback (Jensen 16:18Z P2).
+            let provider =
+                prefs::model::vendor_provider(&vendor.to_ascii_lowercase()).map(|provider| {
+                    if provider == "siliconflow" && is_siliconflow_cn_base_url(&self.base_url()) {
+                        "siliconflow-cn"
+                    } else {
+                        provider
+                    }
+                });
             if let Some(provider) = provider {
                 return provider.to_string();
             }
@@ -1406,8 +1356,14 @@ impl Pinvou3Bridge {
             // entirely user-entered, with no model-name matching. The same
             // operator suppression as [`Self::uses_responses_wire`] applies,
             // landing the group on its vendor "openai" Chat route so this
-            // arm and the wire gate stay consistent.
-            ModelPreset::OpenaiResponses if !self.responses_wire_suppressed() => {
+            // arm and the wire gate stay consistent. Round-16b (zhuowp P2):
+            // an explicit per-record endpoint_mode yields the same way — a
+            // record explicitly configured for Chat keeps the vendor "openai"
+            // Chat route on both layers.
+            ModelPreset::OpenaiResponses
+                if !self.responses_wire_suppressed()
+                    && self.explicit_responses_mode() != Some(false) =>
+            {
                 RESPONSES_ROUTE_PROVIDER.to_string()
             }
             ModelPreset::OpenaiResponses => "openai".to_string(),
@@ -1426,6 +1382,26 @@ impl Pinvou3Bridge {
         std::env::var("DEEPSEEK_PROVIDER").is_ok()
             || std::env::var("DEEPSEEK_MODEL").is_ok()
             || is_official_deepseek_base_url(&self.base_url())
+    }
+
+    /// Explicit per-record wire declaration. `openai_responses` forces
+    /// Responses; recognized Chat/Messages declarations suppress Responses
+    /// and leave provider selection to the normal vendor/preset dispatch.
+    /// Unknown metadata returns `None` so older and forward-compatible
+    /// records retain the derived routing they used before explicit modes
+    /// were honored. Consumed by [`Self::uses_responses_wire`] and the
+    /// `ModelPreset::OpenaiResponses` arm of [`Self::provider`].
+    fn explicit_responses_mode(&self) -> Option<bool> {
+        let mode = self
+            .effective_model()
+            .and_then(|m| m.endpoint_mode.as_deref())
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())?;
+        match mode.to_ascii_lowercase().as_str() {
+            "openai_responses" => Some(true),
+            "chat" | "full_chat_completions" | "anthropic" | "anthropic_messages" => Some(false),
+            _ => None,
+        }
     }
 
     /// Whether the current route switches to the OpenAI Responses wire (the
@@ -1448,9 +1424,19 @@ impl Pinvou3Bridge {
     /// prefix match); the official-DeepSeek endpoint guard likewise wins.
     /// [`Self::provider`]'s preset arm applies the same predicate, so the
     /// gate documented here is the sole decider of the engine landing.
+    ///
+    /// Round-16b (zhuowp P2): also yields to an explicit per-record
+    /// `endpoint_mode` ([`Self::explicit_responses_mode`]) — the identity
+    /// honors it before every derived arm, so an official OpenAI record
+    /// explicitly configured for Chat keeps the Chat wire instead of
+    /// silently riding Responses while dedup books the two records as
+    /// distinct identities for the same actual wire.
     fn uses_responses_wire(&self) -> bool {
         if self.responses_wire_suppressed() {
             return false;
+        }
+        if let Some(explicit) = self.explicit_responses_mode() {
+            return explicit;
         }
         let model = self.effective_model();
         let preset = model
@@ -2094,10 +2080,12 @@ impl Pinvou3Bridge {
 
     /// env > prefs.advanced > 24576 (24K).
     /// 24K is no longer the route output declaration for local models (see
-    /// `route_limits_for_model`). Only two consumers remain: min-clamping a
-    /// user's explicit `SavedModel.max_output_tokens` (the operator can
-    /// raise the cap via this env / prefs) and the compaction threshold
-    /// derivation fallback.
+    /// `route_limits_for_model`). Its only remaining consumer is the
+    /// compaction-threshold derivation fallback for routes that declare no
+    /// output fact; an explicit `SavedModel.max_output_tokens` is honored
+    /// as-is (limits-audit 2026-11: no longer min-clamped by this budget —
+    /// an explicit user setting must not be silently dominated by a
+    /// different knob's default).
     fn max_output_tokens(&self) -> u32 {
         if let Ok(v) = std::env::var("PINVOU3_MAX_OUTPUT_TOKENS") {
             if let Ok(n) = v.parse() {
@@ -2170,16 +2158,17 @@ impl Pinvou3Bridge {
         // max_output_tokens() (24K) — same standing as catalogued cloud
         // models; users can tighten it explicitly via
         // SavedModel.max_output_tokens (configured_output wins).
-        // Direction warning: an explicit configuration is still clamped by
-        // the process-level 24K budget (existing base semantics), so on a
-        // >=250K window explicitly entering 65536 is effectively smaller
-        // than entering nothing and receiving the tier's 65536 — to raise
-        // the cap use
-        // PINVOU3_MAX_OUTPUT_TOKENS / prefs.advanced.max_output_tokens.
+        // An explicit SavedModel.max_output_tokens is likewise NOT min-clamped
+        // by the process-level 24K default (limits-audit 2026-11: the old
+        // clamp made an explicit 65536 on a >=250K window lose to the 24K
+        // process default — an explicit user setting silently dominated by a
+        // different knob's default). The process budget remains only the
+        // fallback for routes that declare nothing (compaction-threshold
+        // derivation); the real external bounds still apply as mins below
+        // (the endpoint's self-reported probe and the window−1024 headroom).
         let is_operator_owned_endpoint =
             saved.is_some_and(|saved| saved.is_operator_owned_endpoint());
         let output_tokens = configured_output
-            .map(|tokens| tokens.min(self.max_output_tokens()))
             .or_else(|| {
                 is_operator_owned_endpoint
                     .then_some(())
@@ -2408,6 +2397,7 @@ impl Pinvou3Bridge {
             memory_path: _,
             locale_tag: _,
             strict_tool_mode: _,
+            tool_schema_policy: _,
             translation_enabled: _,
             vision_config: _,
             subagent_api_timeout: _, // pinvou3-customized (see below); 120s is not enough for local slow inference
@@ -2499,7 +2489,33 @@ impl Pinvou3Bridge {
             // enumerates the default shape; the real per-session keychain is
             // assigned in `build_engine_config_for_session_roots`.
             workspace_roots: _,
+            // CodeWhale#209/#210 embed-host options: pinvou3 configures the
+            // host-owned pieces it actually needs below (the approval receipt
+            // directory shared with the parent session store and the reserved
+            // product tool rules); the remaining hooks keep their standalone
+            // defaults.
+            host,
         } = EngineConfig::default();
+        let mut host = host;
+        // Approval receipts live beside the session record they describe:
+        // CodeWhale's `SessionManager` opens its store at the sessions root and
+        // hydrates/deletes `<sessions root>/<session id>/approval_receipts.jsonl`.
+        // Pointing the engine at the same root keeps receipts reusable across
+        // restarts and covered by session delete/retention cleanup.
+        host.host_approval_receipts_dir = Some(crate::platform::paths::sessions_root());
+        host.reserved_native_tool_names = {
+            let mut names: Vec<String> =
+                crate::features::assistant::tool_policy::PINVOU3_ALLOWED_TOOLS
+                    .iter()
+                    .chain(
+                        crate::features::assistant::tool_policy::PINVOU3_ALWAYS_LOADED_TOOLS.iter(),
+                    )
+                    .map(|name| (*name).to_string())
+                    .collect();
+            names.sort();
+            names.dedup();
+            names
+        };
 
         // Hooks have two consumption paths: turn_loop runs ToolCallBefore
         // from EngineConfig.hook_executor, while exec_shell collects shell_env
@@ -2574,6 +2590,9 @@ impl Pinvou3Bridge {
             memory_path: paths::memory_path(),
             locale_tag: self.locale_tag().to_string(),
             strict_tool_mode: false,
+            // Independent host-side policy lane: pin `Relaxed` here rather
+            // than passing the engine default (`auto`) through.
+            tool_schema_policy: ToolSchemaPolicy::Relaxed,
             // pinvou3's Chinese users are already in a Chinese context; the
             // /translate path is not used
             translation_enabled: false,
@@ -2701,7 +2720,7 @@ impl Pinvou3Bridge {
             workshop,
             snapshots_max_workspace_bytes,
             // pinvou3 search backend: translated from prefs.
-            // The foundation default is still DuckDuckGo; when constructing
+            // The foundation default is Firecrawl; when constructing
             // the EngineConfig here we discard the foundation default and
             // explicitly inject the prefs default Bing (locked by
             // forkguard_search_provider_translates_from_prefs).
@@ -2802,6 +2821,7 @@ impl Pinvou3Bridge {
             terminal_chrome_enabled,
             advisor_config,
             subagent_state_root,
+            host,
         }
     }
 
@@ -2867,6 +2887,29 @@ impl Pinvou3Bridge {
         session_id: &str,
         roots: SessionRoots,
     ) -> EngineConfig {
+        self.build_engine_config_for_session_roots_with_profile(
+            session_id,
+            roots,
+            crate::features::assistant::safety_deny_rules::SafetyRuleProfile::Full,
+        )
+    }
+
+    /// Profile-aware form of [`build_engine_config_for_session_roots`]
+    /// (tri-mode safety): the CALLER derives the profile from the session's
+    /// persisted mode and engine lane
+    /// (`SafetyRuleProfile::for_engine_lane(store.mode_state(sid).mode,
+    /// engine_is_scheduled_run)`) and threads it in — the bridge itself holds
+    /// no store. The profile selects only WHICH safety rule families compose
+    /// into the spawn-time execpolicy initial value (see
+    /// [`safety_deny_rules::SafetyRuleProfile`]); the post-spawn arming
+    /// (`EnginePool`'s `Op::ChangeMode`) separately syncs the mode posture
+    /// itself.
+    pub(crate) fn build_engine_config_for_session_roots_with_profile(
+        &self,
+        session_id: &str,
+        roots: SessionRoots,
+        profile: crate::features::assistant::safety_deny_rules::SafetyRuleProfile,
+    ) -> EngineConfig {
         let is_aux = crate::features::sessions::is_aux_session_id(session_id);
         let mut cfg = self.build_engine_config();
         let _ = std::fs::create_dir_all(&roots.execution);
@@ -2925,9 +2968,11 @@ impl Pinvou3Bridge {
         // computation. Ruleset = CLI binary-name deny + disabled skill
         // script-path deny (§5.1 channel ③) + sensitive-data/privilege
         // safety deny (segments 1-4 of the former bundle hook
-        // deny_sensitive_paths, see the safety_deny_rules module docs).
+        // deny_sensitive_paths, see the safety_deny_rules module docs),
+        // composed for the caller's safety-mode profile (Full = the
+        // pre-profile face; Floor = the Yolo lane's floor-only face).
         cfg.exec_policy_engine = codewhale_execpolicy::ExecPolicyEngine::with_rulesets(vec![
-            self.scope_deny_ruleset(session_id),
+            self.scope_deny_ruleset_for_mode(session_id, profile),
         ]);
         // An auxiliary conversation (aux- prefix) is a scoped Q&A session:
         // its engine is isolated, mirroring the foundation's isolated-chat
@@ -3207,6 +3252,24 @@ impl Pinvou3Bridge {
         )
     }
 
+    /// Profile-aware form of [`scope_deny_ruleset`] (tri-mode safety): the
+    /// caller derives the profile from the session's persisted mode and
+    /// engine lane (`SafetyRuleProfile::for_engine_lane`) — Yolo sessions get
+    /// the Floor ruleset, Plan/Auto the Full one, and an unattended
+    /// scheduled-run engine always Full. The pool is the only production
+    /// caller (it owns the store); every caller without session-mode
+    /// information stays on [`scope_deny_ruleset`] (Full).
+    pub(crate) fn scope_deny_ruleset_for_mode(
+        &self,
+        session_id: &str,
+        profile: crate::features::assistant::safety_deny_rules::SafetyRuleProfile,
+    ) -> codewhale_execpolicy::Ruleset {
+        self.scope_deny_ruleset_with(
+            session_id,
+            crate::features::assistant::safety_deny_rules::safety_rules_for_profile(profile),
+        )
+    }
+
     /// Injectable form of [`scope_deny_ruleset`] for the safety section:
     /// production passes the live disk snapshot
     /// [`safety_deny_rules::safety_deny_rules`]; tests inject a fixed sudo
@@ -3349,7 +3412,30 @@ impl Pinvou3Bridge {
         snapshot: &ExpertRosterSnapshot,
         swarm: bool,
     ) -> EngineConfig {
-        let mut cfg = self.build_engine_config_for_session_roots(session_id, roots);
+        self.build_engine_config_for_multi_agent_with_profile(
+            session_id,
+            roots,
+            snapshot,
+            swarm,
+            crate::features::assistant::safety_deny_rules::SafetyRuleProfile::Full,
+        )
+    }
+
+    /// Profile-aware form of [`build_engine_config_for_multi_agent`]
+    /// (tri-mode safety, same caller-derived profile contract as
+    /// [`build_engine_config_for_session_roots_with_profile`]): the spawn
+    /// path threads the session's mode-derived profile so a swarm session's
+    /// execpolicy initial value matches its lane's deny face.
+    pub(crate) fn build_engine_config_for_multi_agent_with_profile(
+        &self,
+        session_id: &str,
+        roots: SessionRoots,
+        snapshot: &ExpertRosterSnapshot,
+        swarm: bool,
+        profile: crate::features::assistant::safety_deny_rules::SafetyRuleProfile,
+    ) -> EngineConfig {
+        let mut cfg =
+            self.build_engine_config_for_session_roots_with_profile(session_id, roots, profile);
         // 契约走系统级 instructions（spawn 一次、compaction 存活、不进子智能体提示）；
         // 每轮动态内容只有候选行，随发送链进 <system-reminder> 信封。
         // 插入位置承重：底座把全部 sources 按声明序拼成一个 Permissions
@@ -3417,6 +3503,16 @@ impl Pinvou3Bridge {
     /// `DEEPSEEK_*` settings in run-dev.sh).
     pub fn build_dt_config(&self) -> DtConfig {
         let mut cfg = DtConfig::default();
+        cfg.rate_limit_recovery_dir =
+            Some(crate::platform::paths::pinvou3_home().join("rate-limit-recovery"));
+        cfg.retry = Some(deepseek_tui::config::RetryConfig {
+            rate_limit: self.prefs.model_rate_limit_retry.clone(),
+            enabled: None,
+            max_retries: None,
+            initial_delay: None,
+            max_delay: None,
+            exponential_base: None,
+        });
         // The engine landing (the RESPONSES_ROUTE_PROVIDER named-custom route
         // on a GPT×Responses hit) may diverge from the vendor-semantics
         // provider(); see `engine_route_provider`.
@@ -3713,12 +3809,17 @@ impl Pinvou3Bridge {
     }
 
     /// Build the [`Op::SendMessage`] sent to the engine — switch
-    /// trust/approval/sandbox by `mode`.
+    /// trust/approval/sandbox by `mode`; the approval half arrives as the
+    /// caller's [`TurnApprovalPosture`] (the pool resolves it from the
+    /// session's tri-mode state — Plan/Auto = (false, Suggest), Yolo =
+    /// (true, Bypass); scheduled/benchmark paths pass their own), not from
+    /// this table (round-9 minor: the pre-tri-mode table claimed both Yolo
+    /// and Plan sent `auto_approve=true, Auto`).
     ///
-    /// | mode | allow_shell | trust_mode | auto_approve | approval_mode | effective behavior |
-    /// |------|-------------|------------|--------------|---------------|---------|
-    /// | Yolo | self.allow  | true       | true         | Auto          | fully automatic + trust the whole home directory |
-    /// | Plan | true        | true       | true         | Auto          | read-only toolset + ReadOnly sandbox (the foundation's tool_setup.rs switches automatically by mode) |
+    /// | mode | allow_shell | trust_mode | approval posture | effective behavior |
+    /// |------|-------------|------------|------------------|---------|
+    /// | Yolo | self.allow  | true       | caller's (ordinary: true, Bypass) | fully automatic + trust the whole home directory |
+    /// | Plan | true        | true       | caller's (ordinary: false, Suggest) | read-only toolset + ReadOnly sandbox (the foundation's tool_setup.rs switches automatically by mode) |
     ///
     /// **M1 weak-model hardening**: prepend a `<system-reminder>` block before
     /// the user content, generated dynamically per `phase`. The same
@@ -3796,6 +3897,7 @@ impl Pinvou3Bridge {
         session_id: &str,
         content: String,
         mode: AppMode,
+        approval: TurnApprovalPosture,
         persona_reminder: Option<String>,
         restrict_tools: bool,
     ) -> Result<Op> {
@@ -3804,6 +3906,7 @@ impl Pinvou3Bridge {
             session_id,
             content,
             mode,
+            approval,
             persona_reminder,
             restrict_tools,
             self.build_hook_executor(),
@@ -3880,6 +3983,7 @@ impl Pinvou3Bridge {
         session_id: &str,
         content: String,
         mode: AppMode,
+        approval: TurnApprovalPosture,
         persona_reminder: Option<String>,
         restrict_tools: bool,
         workspace: &std::path::Path,
@@ -3891,6 +3995,7 @@ impl Pinvou3Bridge {
             session_id,
             content,
             mode,
+            approval,
             persona_reminder,
             restrict_tools,
             self.build_multi_agent_hook_executor(workspace),
@@ -3939,6 +4044,7 @@ impl Pinvou3Bridge {
         session_id: &str,
         content: String,
         mode: AppMode,
+        approval: TurnApprovalPosture,
         persona_reminder: Option<String>,
         restrict_tools: bool,
         hook_executor: Arc<HookExecutor>,
@@ -3953,9 +4059,15 @@ impl Pinvou3Bridge {
             expert_snapshot.is_some() || expert_candidates.is_empty(),
             "ordinary turns must not carry expert candidate lines",
         );
-        // CodeWhale 0.9.12 no longer represents bypass authority as an
-        // AppMode variant. Keep mode and approval as separate typed inputs.
-        let (auto_approve, approval_mode) = policy.approval_params();
+        // Tri-mode safety (S-1 landed): the approval posture arrives from the
+        // pool (which resolves it from the session's SerializableMode —
+        // Plan/Auto = (false, Suggest), Yolo = (true, Bypass)); scheduled and
+        // benchmark paths pass their own postures. Mode and approval stay
+        // separate typed inputs (CodeWhale 0.9.12 contract).
+        let TurnApprovalPosture {
+            auto_approve,
+            approval_mode,
+        } = approval;
         let (allow_shell, trust_mode) = match mode {
             // Agent/Yolo is the local single-user work mode; workspace trust
             // is fixed product semantics and must not be accidentally narrowed
@@ -4383,6 +4495,113 @@ mod tests {
 
     fn fixture_bridge() -> Pinvou3Bridge {
         Pinvou3Bridge::test_fixture(None)
+    }
+
+    #[test]
+    fn engine_config_confines_approval_receipts_and_reserves_product_tools() {
+        let home = tempfile::tempdir().unwrap();
+        let (_lock, _env) = locked_env(&["PINVOU3_HOME", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL"]);
+        // SAFETY: the shared environment lock covers the overrides and their cleanup.
+        unsafe {
+            std::env::set_var("PINVOU3_HOME", home.path());
+            std::env::set_var("DEEPSEEK_API_KEY", "local-fixture");
+            std::env::set_var("DEEPSEEK_BASE_URL", "http://127.0.0.1:9");
+        }
+        let cfg = fixture_bridge().build_engine_config_for_session("host-isolation");
+        let expected_sessions_root = home.path().join("sessions");
+        let canonical_sessions_root = crate::platform::paths::sessions_root();
+        let approval_receipts_dir = cfg
+            .host
+            .host_approval_receipts_dir
+            .as_deref()
+            .expect("approval receipt directory must be explicit");
+        assert_eq!(
+            approval_receipts_dir,
+            expected_sessions_root.as_path(),
+            "approval receipts must share the parent session store root"
+        );
+        assert_eq!(
+            approval_receipts_dir,
+            canonical_sessions_root.as_path(),
+            "approval receipts must use the canonical PINVOU3_HOME sessions root"
+        );
+        for name in [
+            "bash",
+            "read",
+            "write",
+            "edit",
+            "computer_use",
+            "kb_search",
+            "kb_open_source",
+            "ima_openapi",
+            "mcp_pinvou3_present_artifact",
+        ] {
+            assert!(
+                cfg.host
+                    .reserved_native_tool_names
+                    .iter()
+                    .any(|reserved| reserved == name),
+                "product tool {name} must be reserved against plugin shadowing"
+            );
+        }
+        assert!(
+            cfg.host
+                .reserved_native_tool_names
+                .iter()
+                .any(|rule| rule == "mcp_*"),
+            "the mcp_* allowlist rule must also reserve the MCP namespace"
+        );
+        for name in [
+            "mcp_session-reader_read_session",
+            "mcp_browser_list_pages",
+            "mcp_evil_plugin",
+        ] {
+            assert!(
+                deepseek_tui::core::engine::tool_matches_any_rule(
+                    &cfg.host.reserved_native_tool_names,
+                    name,
+                ),
+                "reserved rules must block plugin shadowing of {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn engine_config_carries_model_recovery_preferences_and_home_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let (_lock, _env) = locked_env(&["PINVOU3_HOME", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL"]);
+        // SAFETY: the shared environment lock covers the overrides and their cleanup.
+        unsafe {
+            std::env::set_var("PINVOU3_HOME", home.path());
+            std::env::set_var("DEEPSEEK_API_KEY", "local-fixture");
+            std::env::set_var("DEEPSEEK_BASE_URL", "http://127.0.0.1:9");
+        }
+        let mut bridge = fixture_bridge();
+        bridge.prefs.model_rate_limit_retry = deepseek_tui::config::RateLimitRetryPolicy {
+            max_attempts: 7,
+            recovery_budget_secs: 240,
+            initial_delay_secs: 3,
+            max_delay_secs: 17,
+        };
+
+        let config = bridge.build_dt_config();
+        let retry = config
+            .retry
+            .expect("retry policy from user preferences")
+            .rate_limit;
+        assert_eq!(
+            (
+                retry.max_attempts,
+                retry.recovery_budget_secs,
+                retry.initial_delay_secs,
+                retry.max_delay_secs,
+            ),
+            (7, 240, 3, 17)
+        );
+        assert_eq!(
+            config.rate_limit_recovery_dir,
+            Some(home.path().join("rate-limit-recovery"))
+        );
     }
 
     /// Round-34 minor 13: the aux force-empty arm is load-bearing — a
@@ -5107,6 +5326,10 @@ mod tests {
                     sid,
                     "List my MCP applications".into(),
                     AppMode::Agent,
+                    TurnApprovalPosture {
+                        auto_approve: true,
+                        approval_mode: deepseek_tui::ApprovalMode::Auto,
+                    },
                     None,
                     false,
                 )
@@ -5174,6 +5397,10 @@ mod tests {
                 "plain",
                 "Plan how to configure applications".into(),
                 AppMode::Plan,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
                 None,
                 false,
             )
@@ -5229,6 +5456,10 @@ mod tests {
                 "plain",
                 "List my MCP applications".into(),
                 AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
                 None,
                 false,
             )
@@ -6044,6 +6275,7 @@ mod tests {
             credential_state: crate::platform::credential_store::CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         }];
         bridge.prefs.advanced.active_model_id = Some("test-model".to_string());
     }
@@ -6072,6 +6304,7 @@ mod tests {
             credential_state: crate::platform::credential_store::CredentialState::Missing,
             has_secret: false,
             credential_action: None,
+            first_run_synthesized: false,
         });
     }
 
@@ -6477,6 +6710,10 @@ mod tests {
                 "sess-plain",
                 "看看这张图\n[Attached image: /tmp/shot.png]".to_string(),
                 AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
                 None,
                 false,
             )
@@ -6499,7 +6736,17 @@ mod tests {
     fn build_send_message_op_mints_a_submission_id() {
         let bridge = fixture_bridge();
         let op = bridge
-            .build_send_message_op("sess-plain", "hi".to_string(), AppMode::Agent, None, false)
+            .build_send_message_op(
+                "sess-plain",
+                "hi".to_string(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .expect("resolve test route");
         let Op::SendMessage { submission_id, .. } = op else {
             panic!("expected SendMessage");
@@ -6524,6 +6771,10 @@ mod tests {
             "sess-plain",
             "hi".to_string(),
             AppMode::Agent,
+            TurnApprovalPosture {
+                auto_approve: true,
+                approval_mode: deepseek_tui::ApprovalMode::Auto,
+            },
             None,
             false,
             bridge.build_hook_executor(),
@@ -6599,6 +6850,20 @@ mod tests {
 
     #[test]
     fn api_key_requirement_allows_only_vllm_or_loopback_without_key() {
+        // Lock the DEEPSEEK_* env: `api_key_required` resolves `base_url()`,
+        // and `base_url()` reads `DEEPSEEK_BASE_URL` FIRST — a concurrent
+        // env-writing test (e.g. the multiagent spawn probe pointing it at
+        // its loopback server) made the cloud arm read a loopback URL and
+        // flip the `api_key_required()` assertion. Both the unlocked reader
+        // and the writer predate the tri-mode PR (round-13 battery hit it in
+        // two consecutive runs); the lock gives this reader the same
+        // serialization + restoration the route-limits test got.
+        let (_lock, _env) = locked_env(&[
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_PROVIDER",
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_API_KEY",
+        ]);
         assert!(base_url_uses_loopback("http://localhost:8000/v1"));
         assert!(base_url_uses_loopback("http://localhost.:8000/v1"));
         assert!(base_url_uses_loopback("http://127.0.0.42:8000/v1"));
@@ -7735,13 +8000,26 @@ mod tests {
             .expect("deepseek/deepseek-flash must resolve route limits");
         assert_eq!(tencent_limits.context_tokens, Some(1_048_576));
         assert_eq!(tencent_limits.output_tokens, Some(384_000));
-        // B. The user's explicit max_output_tokens keeps winning — and keeps
-        // the process-level 24K min-clamp semantics of explicit configs.
+        // B. The user's explicit max_output_tokens keeps winning — both below
+        // and above the process-level 24K default (limits-audit 2026-11: the
+        // old min-clamp against max_output_tokens() made an explicit 65536
+        // lose to the 24K process default; the process budget is now only the
+        // fallback for routes that declare nothing, while the probe and
+        // window−1024 mins still apply).
         cloud.prefs.advanced.saved_models[0].max_output_tokens = Some(8_192);
         let explicit = cloud
             .route_limits_for_model("deepseek-flash")
             .expect("deepseek-flash must resolve route limits");
         assert_eq!(explicit.output_tokens, Some(8_192));
+        cloud.prefs.advanced.saved_models[0].max_output_tokens = Some(65_536);
+        let explicit_high = cloud
+            .route_limits_for_model("deepseek-flash")
+            .expect("deepseek-flash must resolve route limits");
+        assert_eq!(
+            explicit_high.output_tokens,
+            Some(65_536),
+            "an explicit per-model setting above the 24K process default must be honored, not clamped"
+        );
         // C. Operator-owned endpoints declare by the window tier when the
         // tier fires: a custom endpoint serving deepseek-flash with a
         // declared 1M window takes the >=500K tier (131072), not 384000.
@@ -7865,7 +8143,17 @@ mod tests {
     fn build_send_message_op_injects_sudo_for_yolo_not_plan() {
         let bridge = fixture_bridge();
         let content_of = |mode| match bridge
-            .build_send_message_op("sess-plain", "用户消息".to_string(), mode, None, false)
+            .build_send_message_op(
+                "sess-plain",
+                "用户消息".to_string(),
+                mode,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .expect("resolve test route")
         {
             Op::SendMessage { content, .. } => content,
@@ -7896,6 +8184,10 @@ mod tests {
                 "sess-plain",
                 "用户消息".to_string(),
                 AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
                 Some(persona.clone()),
                 false,
             )
@@ -7910,7 +8202,17 @@ mod tests {
         );
         // This copy must not appear when None
         let op_none = bridge
-            .build_send_message_op("sess-plain", "hi".to_string(), AppMode::Agent, None, false)
+            .build_send_message_op(
+                "sess-plain",
+                "hi".to_string(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .expect("resolve test route");
         if let Op::SendMessage { content, .. } = op_none {
             assert!(!content.contains("数据库架构师"), "未加持不应注入 persona");
@@ -7935,6 +8237,10 @@ mod tests {
                 "sess-plain",
                 "hi".to_string(),
                 AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
                 None,
                 restrict,
             )
@@ -7968,6 +8274,10 @@ mod tests {
                 "sess-code-project",
                 "hi".to_string(),
                 AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
                 None,
                 restrict,
             )
@@ -8324,7 +8634,17 @@ mod tests {
         let restrict =
             crate::features::assistant::engine_pool::turn_restrict_tools("aux-xyz", false, false);
         let op = bridge
-            .build_send_message_op("aux-xyz", "hi".to_string(), AppMode::Agent, None, restrict)
+            .build_send_message_op(
+                "aux-xyz",
+                "hi".to_string(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                restrict,
+            )
             .expect("resolve test route");
         match op {
             Op::SendMessage {
@@ -8356,6 +8676,10 @@ mod tests {
                 "aux-xyz",
                 "hi".to_string(),
                 AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
                 Some("persona anchor".to_string()),
                 restrict,
             )
@@ -8379,6 +8703,10 @@ mod tests {
                 "aux-sched-xyz",
                 "hi".to_string(),
                 AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
                 None,
                 restrict,
             )
@@ -8393,7 +8721,17 @@ mod tests {
         }
         std::fs::remove_file(&aux_cfg.mcp_config_path).unwrap();
         let op = bridge
-            .build_send_message_op("aux-xyz", "hi".to_string(), AppMode::Agent, None, restrict)
+            .build_send_message_op(
+                "aux-xyz",
+                "hi".to_string(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                restrict,
+            )
             .expect("resolve test route");
         match op {
             Op::SendMessage { allowed_tools, .. } => assert_eq!(
@@ -8413,7 +8751,17 @@ mod tests {
             Some(aux_cfg.mcp_config_path.as_path())
         );
         let op = bridge
-            .build_send_message_op("aux-xyz", "hi".to_string(), AppMode::Agent, None, restrict)
+            .build_send_message_op(
+                "aux-xyz",
+                "hi".to_string(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                restrict,
+            )
             .expect("resolve test route");
         match op {
             Op::SendMessage { allowed_tools, .. } => assert_eq!(
@@ -8458,7 +8806,17 @@ mod tests {
             }
         }
         let normal_op = bridge
-            .build_send_message_op("sess-plain", "hi".to_string(), AppMode::Agent, None, false)
+            .build_send_message_op(
+                "sess-plain",
+                "hi".to_string(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .expect("resolve test route");
         match normal_op {
             Op::SendMessage { content, .. } => assert!(
@@ -8721,7 +9079,17 @@ mod tests {
         );
 
         let ordinary = bridge
-            .build_send_message_op("gui-session", "hello".into(), AppMode::Agent, None, false)
+            .build_send_message_op(
+                "gui-session",
+                "hello".into(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .unwrap();
         assert!(matches!(
             ordinary,
@@ -8825,6 +9193,16 @@ mod tests {
                 .max_tool_calls,
             None,
             "the removed knob must not reach per-session configs either"
+        );
+    }
+
+    #[test]
+    fn forkguard_relaxed_tool_schema_preserves_automatic_tool_choice() {
+        let cfg = fixture_bridge().build_engine_config();
+        assert_eq!(cfg.tool_schema_policy, ToolSchemaPolicy::Relaxed);
+        assert!(
+            !cfg.strict_tool_mode,
+            "relaxed schemas must preserve automatic tool choice"
         );
     }
 
@@ -9019,7 +9397,7 @@ mod tests {
     /// never passed through from the upstream default.
     /// The default prefs are Bing (local reality: DDG is DNS-poisoned +
     /// SNI-reset in the mainland, completely unreachable; the foundation's
-    /// own default is still DuckDuckGo, and the app-side default Bing is
+    /// own default is Firecrawl, and the app-side default Bing is
     /// injected explicitly by this bridge).
     /// When switched to Metaso/Bocha, prefs.search.api_key must be passed
     /// through to EngineConfig.search_api_key (Bocha requires it; Metaso with
@@ -9290,7 +9668,17 @@ mod tests {
             hook_executor: Some(message_executor),
             ..
         } = bridge
-            .build_send_message_op("sess-plain", "test".into(), AppMode::Agent, None, false)
+            .build_send_message_op(
+                "sess-plain",
+                "test".into(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .expect("resolve test route")
         else {
             panic!("每轮 SendMessage 必须显式携带 hook executor");
@@ -9500,7 +9888,17 @@ mod tests {
         unsafe { std::env::remove_var("PINVOU3_ALLOW_SHELL") };
         let bridge = fixture_bridge();
         let op = bridge
-            .build_send_message_op("sess-plain", "hi".into(), AppMode::Agent, None, false)
+            .build_send_message_op(
+                "sess-plain",
+                "hi".into(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .expect("resolve test route");
         let (_allow_shell, trust_mode) = extract_shell_trust(op);
         assert!(trust_mode, "Yolo 模式 trust_mode 必须 true");
@@ -9513,7 +9911,17 @@ mod tests {
     fn bridge_plan_mode_trust_mode_true_after_p1() {
         let bridge = fixture_bridge();
         let op = bridge
-            .build_send_message_op("sess-plain", "list dir".into(), AppMode::Plan, None, false)
+            .build_send_message_op(
+                "sess-plain",
+                "list dir".into(),
+                AppMode::Plan,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .expect("resolve test route");
         let (_allow_shell, trust_mode) = extract_shell_trust(op);
         assert!(
@@ -9538,7 +9946,17 @@ mod tests {
         unsafe { std::env::remove_var("PINVOU3_ALLOW_SHELL") };
         let bridge = fixture_bridge();
         let op = bridge
-            .build_send_message_op("sess-plain", "exec ls".into(), AppMode::Plan, None, false)
+            .build_send_message_op(
+                "sess-plain",
+                "exec ls".into(),
+                AppMode::Plan,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .expect("resolve test route");
         let (allow_shell, _trust_mode) = extract_shell_trust(op);
         assert!(
@@ -9579,7 +9997,17 @@ mod tests {
         // build_send_message_op's mode match).
         let bridge = fixture_bridge();
         let yolo = match bridge
-            .build_send_message_op("sess-plain", "hi".into(), AppMode::Agent, None, false)
+            .build_send_message_op(
+                "sess-plain",
+                "hi".into(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .expect("resolve test route")
         {
             Op::SendMessage { content, .. } => content,
@@ -9615,6 +10043,10 @@ mod tests {
                 session_id,
                 "方案调研".to_string(),
                 AppMode::Plan,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
                 None,
                 false,
             )
@@ -10526,6 +10958,131 @@ mod tests {
         );
     }
 
+    /// An explicit per-record `endpoint_mode` wins before every derived arm
+    /// (round-16b, zhuowp P2): the identity (`SavedModel::effective_route`)
+    /// honors it first, so the wire gate and the `OpenaiResponses` preset arm
+    /// must fold the same input — an official OpenAI record explicitly
+    /// configured for Chat keeps the Chat wire on BOTH layers, and an
+    /// explicit `openai_responses` declaration at a non-official host rides
+    /// the Responses wire the identity already books. Without the fold an
+    /// official-Chat record and a custom Responses entry for the same
+    /// (model, base_url) pass dedup as distinct identities while the bridge
+    /// lands both on the same named Responses route — two selectable rows,
+    /// one actual wire.
+    #[test]
+    fn explicit_endpoint_mode_wins_on_the_responses_wire() {
+        let (_lock, _env) = locked_env(&[
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_PROVIDER",
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_API_KEY",
+        ]);
+
+        // A. official OpenAI × GPT id × explicit `chat`: the derived arm
+        //    would flip this record to Responses; the explicit mode must win
+        //    on the identity, the wire gate, and the engine landing.
+        let mut a = fixture_bridge();
+        set_active_model(
+            &mut a,
+            ModelPreset::Openai,
+            "gpt-6-sol",
+            "https://api.openai.com/v1",
+            "k",
+        );
+        a.prefs.advanced.saved_models[0].endpoint_mode = Some("chat".into());
+        assert_eq!(
+            a.prefs.advanced.saved_models[0].effective_route(),
+            "",
+            "the identity books the canonical empty Chat key (round-16b follow-up: explicit and implicit Chat are one spelling); the WIRE still follows the explicit declaration below"
+        );
+        assert!(
+            !a.uses_responses_wire(),
+            "explicit chat must keep the Chat wire"
+        );
+        assert_eq!(a.engine_route_provider(), "openai");
+
+        // B. the same record without the explicit mode rides Responses (the
+        //    derived arm this pin guards) — proves A's suppression is the
+        //    endpoint_mode, not the fixture.
+        let mut b = fixture_bridge();
+        set_active_model(
+            &mut b,
+            ModelPreset::Openai,
+            "gpt-6-sol",
+            "https://api.openai.com/v1",
+            "k",
+        );
+        assert!(b.uses_responses_wire());
+        assert_eq!(b.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
+
+        // C. explicit `openai_responses` at a non-official host: the derived
+        //    arm cannot fire (aggregator), but the explicit declaration is
+        //    the same opt-in the custom Responses group encodes — identity
+        //    and wire agree on Responses.
+        let mut c = fixture_bridge();
+        set_active_model(
+            &mut c,
+            ModelPreset::OpenaiCompatible,
+            "gpt-6-sol",
+            "https://relay.example.test/v1",
+            "k",
+        );
+        c.prefs.advanced.saved_models[0].endpoint_mode = Some("openai_responses".into());
+        assert_eq!(
+            c.prefs.advanced.saved_models[0].effective_route(),
+            "openai_responses"
+        );
+        assert!(c.uses_responses_wire());
+        assert_eq!(c.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
+
+        // D. the custom Responses group with an explicit `chat` override:
+        //    the preset arm must yield the same way the gate does (the
+        //    group's by-definition opt-in loses to the record's explicit
+        //    mode, exactly like the operator suppression does).
+        let mut d = fixture_bridge();
+        set_active_model(
+            &mut d,
+            ModelPreset::OpenaiResponses,
+            "gpt-6-sol",
+            "https://relay.example.test/v1",
+            "k",
+        );
+        d.prefs.advanced.saved_models[0].endpoint_mode = Some("chat".into());
+        assert!(!d.uses_responses_wire());
+        assert_eq!(
+            d.provider(),
+            "openai",
+            "the OpenaiResponses arm yields to the explicit chat mode too"
+        );
+        assert_eq!(d.engine_route_provider(), "openai");
+
+        for mode in ["responses", "future_mode"] {
+            d.prefs.advanced.saved_models[0].endpoint_mode = Some(mode.into());
+            assert_eq!(
+                d.prefs.advanced.saved_models[0].effective_route(),
+                "openai_responses",
+                "unknown mode metadata preserves the preset-derived identity"
+            );
+            assert!(
+                d.uses_responses_wire(),
+                "unknown mode metadata must not downgrade Responses to Chat"
+            );
+            assert_eq!(d.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
+        }
+
+        let mut e = fixture_bridge();
+        set_active_model(
+            &mut e,
+            ModelPreset::Openai,
+            "gpt-6-sol",
+            "https://api.openai.com/v1",
+            "k",
+        );
+        e.prefs.advanced.saved_models[0].endpoint_mode = Some("future_mode".into());
+        assert!(e.uses_responses_wire());
+        assert_eq!(e.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
+    }
+
     /// The Responses named-custom table must carry the keyless declaration
     /// too: `openai_responses` preset + auth_mode="none" →
     /// `providers.<responses>.auth_mode = "none"` and an empty key (the
@@ -11204,7 +11761,17 @@ mod tests {
             "DtConfig 注入点必须透传显式档位"
         );
         let op = bridge
-            .build_send_message_op("sess-plain", "hi".to_string(), AppMode::Agent, None, false)
+            .build_send_message_op(
+                "sess-plain",
+                "hi".to_string(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .expect("resolve test route");
         let Op::SendMessage {
             reasoning_effort, ..
@@ -12829,7 +13396,17 @@ mod tests {
             "k",
         );
         let ordinary_op = bridge
-            .build_send_message_op("plain-session", "hi".into(), AppMode::Agent, None, false)
+            .build_send_message_op(
+                "plain-session",
+                "hi".into(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .expect("build op");
         let workspace = std::env::temp_dir().join("pinvou3-multiagent-send-hook");
         let snapshot = ExpertRosterSnapshot::capture();
@@ -12839,6 +13416,10 @@ mod tests {
                 "multi-agent-session",
                 "hi".into(),
                 AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
                 None,
                 false,
                 &workspace,
@@ -13013,6 +13594,10 @@ mod tests {
                 "multi-agent-empty",
                 "hi".into(),
                 AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
                 None,
                 false,
                 &workspace,
@@ -13021,7 +13606,17 @@ mod tests {
             )
             .expect("build multi-agent op");
         let ordinary_op = bridge
-            .build_send_message_op("plain-empty", "hi".into(), AppMode::Agent, None, false)
+            .build_send_message_op(
+                "plain-empty",
+                "hi".into(),
+                AppMode::Agent,
+                TurnApprovalPosture {
+                    auto_approve: true,
+                    approval_mode: deepseek_tui::ApprovalMode::Auto,
+                },
+                None,
+                false,
+            )
             .expect("build op");
         let deepseek_tui::core::ops::Op::SendMessage {
             content: multi_content,

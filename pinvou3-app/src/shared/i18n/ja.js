@@ -7,6 +7,7 @@ import { trayLabels } from './tray/ja.js';
 /* eslint-disable sonarjs/no-nested-template-literals, sonarjs/no-unenclosed-multiline-block, sonarjs/no-hardcoded-secrets -- compact i18n dictionary: nested templates mirror the copy structure one-to-one; credential field names are false-positive secrets */
 import { dictEn } from './en.js';
 import { browserJa } from './browser.js';
+import { MEMORY_REFUSAL_COPY } from '../memory-refusal.mjs';
 
 const conversationJa = {
   completed:'完了', failed:'失敗', interrupted:'中断', cancelled:'キャンセル済み', limitReached:'上限に到達', processing:'処理中', processingActive:'処理中',
@@ -43,6 +44,9 @@ const codexJa = {
   branchSwitchCommitPlaceholder:'コミットメッセージ（必須）',
   branchSwitchCommitPrompt:(branch)=>`すべての未コミットの変更を現在のブランチにコミットしてから、「${branch}」に切り替えます：`,
   branchSwitchBusyError:'Agent が実行中です。現在のタスクが完了してからブランチを切り替えてください',
+  modePersistFailed:'モードは反映されましたが未保存です——再起動後は保存できた部分が維持されます: ',
+  modeAskPersistFailed:'モードは有効になりましたが、「ガードレール命中時に確認」の設定の保存に失敗しました: ',
+  modeSyncFailedEffective:'モードは有効になりましたが、エンジンとの即時同期に失敗しました。再度切り替えると修復できます: ',
   recreatePrefix:'元のプロジェクトディレクトリが存在しません。', recreate:'セッションを再作成',
   welcomeTitle:'コード Agent でコーディングタスクを処理',
   activeHint:'ツール呼び出し、思考、計画、権限リクエストは ACP 本来の意味で表示され、Pinvou の作業セッションメッセージとは分離されます。',
@@ -91,6 +95,13 @@ const codexJa = {
   nativePlanApproved:'✅ 承認済み', nativePlanDiscarded:'🚪 プランを破棄',
   nativePlanSuperseded:'📜 新しいプランで上書きされました', nativePlanHistorical:'📜 過去のプラン',
   nativePlanAcceptFailed:'⚠️ accept_plan に失敗: ', nativePlanDiscardFailed:'⚠️ discard_plan に失敗: ',
+  nativeApprovalDecisionFailed:'⚠️ 承認判断に失敗: ',
+  nativeModeSwitchFailed:'⚠️ モード切替に失敗: ',
+  // tri-mode 承認カードの終状態 / ガードレール拒否通知（安定 reason キーをフロント側で対応付け）。
+  nativeApprovalAllowed:'✅ 許可済み', nativeApprovalAllowedSession:'✅ このセッションでは許可済み', nativeApprovalDenied:'🚫 拒否済み', nativeApprovalCancelled:'✕ キャンセル済み', nativeApprovalShowFullInput:'入力全文を表示',
+  nativeApprovalOutcomeUnknown:'⚠️ 結果不明 - セッションでの実際の結果を確認してください',
+  nativeGuardrailDenied:'ガードレール拒否', nativeGuardrailDeniedSession:'このセッションで拒否済みの操作です（内容が変われば再度確認）',
+  nativeGuardrailDeniedPlan:'Plan モードは読み取り専用のため拒否', nativeGuardrailDeniedAskOff:'ガードレール確認がオフのため直接拒否',
   addAttachment:'添付ファイルを追加', commandsAvailable:'Agent が報告したコマンド', commandsAfterSession:'セッション作成後に Agent コマンドを同期',
   connectedSuffix:'接続済み', notReadySuffix:'は準備できていません',
   notSet:'未設定', choiceTitle:'Agent が選択を求めています', submit:'送信', cancel:'キャンセル', submitted:'送信済み', canceled:'キャンセル済み', inputExpired:'この入力リクエストは期限切れです',
@@ -196,7 +207,7 @@ const jaBase = {
         remoteKbDesc: 'この端末で作成するか、チームの共有ナレッジに参加します。', remoteKbRefresh: '更新', remoteKbConnectTitle: '共有ナレッジに参加',  remoteKbDeviceName: '名前を入力', remoteKbConnect: '接続', remoteKbConnected: '共有ナレッジに参加しました', remoteKbServers: '共有ナレッジ', remoteKbNoServers: '共有ナレッジはありません', remoteKbReady: '利用可能', remoteKbNotReady: '検索できません', remoteKbOffline: 'オフライン', remoteKbManage: '管理可能', remoteKbReadOnly: '読み取り専用',  remoteKbShowTrash: 'ゴミ箱を表示', remoteKbDisconnect: '切断', remoteKbRemoveConfirm: 'この端末の接続と、チャットにリンク中のすべてのコレクションを解除します。続行しますか？', remoteKbCollections: '共有コレクション', remoteKbCollectionName: '新しいコレクション名', remoteKbCreate: '作成', remoteKbCollectionCreated: 'コレクションを作成しました', remoteKbNoCollections: 'コレクションはありません', remoteKbDocuments: '文書', remoteKbChunks: 'チャンク', remoteKbRestore: '復元', remoteKbTrash: 'ゴミ箱へ', remoteKbTrashConfirm: 'このコレクションをゴミ箱へ移動しますか？文書は復元できます。', remoteKbFiles: '文書', remoteKbUpload: 'ファイルをアップロード',  remoteKbNoDocuments: '文書はありません', remoteKbStatusPending: '処理中', remoteKbStatusReady: '利用可能', remoteKbStatusFailed: '処理に失敗', remoteKbStatusUnknown: '状態不明', remoteKbDownload: '原本をダウンロード', remoteKbDownloaded: 'ダウンロードしました', remoteKbTestSearch: '検索テスト', remoteKbSearchPlaceholder: '質問またはキーワード', remoteKbSearch: '検索', remoteKbDesktopOnly: '共有ナレッジには PINVOU デスクトップ版が必要です。',
         remoteKbAddServer: '共有ナレッジに参加',  remoteKbNewCollection: '新規コレクション', remoteKbCancel: 'キャンセル', remoteKbClose: '閉じる', remoteKbCollapse: '閉じる', remoteKbDone: '完了', remoteKbUploading: '処理中…', remoteKbUploadTitle: '文書をアップロード', remoteKbStartUpload: 'アップロード', remoteKbRetryFailed: '失敗項目を再試行', remoteKbUploadingFile: 'アップロード中', remoteKbUploadDone: '完了', remoteKbUploadPendingIndex: '処理中', remoteKbUploadStillIndexing: '処理を継続中', remoteKbUploadIndexFailed: '処理に失敗', remoteKbUploadFailed: 'アップロード失敗', remoteKbUploadSuccess: '{count} 件の文書をアップロードしました',  remoteKbUploadRefreshFailed: '一覧を更新できませんでした：{error}', remoteKbFileName: '名前', remoteKbStatus: '状態', remoteKbSize: 'サイズ',
         remoteKbReplace: '文書を更新', remoteKbReplaced: '文書を更新しました', remoteKbLoadMoreDocuments: 'さらに読み込む', remoteKbLoadingMoreDocuments: '読み込み中…',
-        remoteKbNearby: '近くの共有ナレッジ', remoteKbDiscovering: '近くの共有ナレッジを安全に確認しています…', remoteKbNearbyEmpty: '接続可能な LAN ナレッジサーバーが見つかりません', remoteKbManualConnect: '手動接続', remoteKbVerify: 'ID を確認', remoteKbVerifyIdentityDesc: 'ホストの「サービスと保守」に表示されるコードと比較し、完全に一致する場合のみ参加を申請してください。', remoteKbIdentityCode: 'サービス ID コード', remoteKbConfirmIdentity: 'コード一致 — 参加を申請', remoteKbBack: '戻る', remoteKbLan: 'LAN', remoteKbTailnet: 'Tailscale', remoteKbHostIdentity: 'サービス ID', remoteKbHostIdentityDesc: '新しい端末が初めて接続するときは、両方の端末でこのコードを照合してください。', remoteKbPublishLocal: 'ローカルコレクションを公開', remoteKbPublishDesc: '選択したコレクションと元文書をコピーします。公開後、ローカルと共有のコピーは独立します。', remoteKbPublishChoose: 'ローカルコレクションを選択', remoteKbPublishContinue: '準備', remoteKbPublishEmpty: 'このローカルコレクションにはまだ文書がありません', remoteKbNoLocalCollections: '公開できるローカルコレクションがありません',
+        remoteKbNearby: '近くの共有ナレッジ', remoteKbDiscovering: '近くの共有ナレッジを安全に確認しています…', remoteKbNearbyEmpty: '接続可能な LAN ナレッジサーバーが見つかりません', remoteKbManualConnect: '手動接続', remoteKbVerify: 'ID を確認', remoteKbVerifyIdentityDesc: 'ホストの「サービスと保守」に表示されるコードと比較し、完全に一致する場合のみ参加を申請してください。', remoteKbIdentityCode: 'サービス ID コード', remoteKbConfirmIdentity: 'コード一致 — 参加を申請', remoteKbBack: '戻る', remoteKbLan: 'LAN', remoteKbTailnet: 'Tailscale', remoteKbHostIdentity: 'サービス ID', remoteKbHostIdentityDesc: '新しい端末が初めて接続するときは、両方の端末でこのコードを照合してください。', remoteKbPublishLocal: 'ローカルコレクションを公開', remoteKbPublishDesc: '選択したコレクションと元文書をコピーします。公開後、ローカルと共有のコピーは独立します。', remoteKbPublishChoose: 'ローカルコレクションを選択', remoteKbPublishContinue: '準備', remoteKbPublishEmpty: 'このローカルコレクションにはまだ文書がありません', remoteKbPublishEnumerationCapped: '公開準備が {count} 件の文書を読み込んだ時点で列挙セーフティキャップ（上限 {cap}）に達しました。このままではキューが不完全になるため、何も準備していません。コレクションを分割するかキャップを引き上げてから完全に公開してください', remoteKbNoLocalCollections: '公開できるローカルコレクションがありません',
         remoteKbJoinSource: '共有リンクまたはプライベートアドレス', remoteKbJoinSourcePlaceholder: '共有リンク、または 192.168.1.20:3210 を入力', remoteKbJoinHint: 'LAN、Tailscale の 100.x、*.ts.net:ポートに対応します。プライベート直結では先にサービス ID を確認します。',  remoteKbJoinRequested: '参加申請を送信しました', remoteKbPendingTitle: '承認待ち', remoteKbPendingDesc: '所有者の承認後、自動的に参加します。', remoteKbCancelRequest: '申請を取り消す', remoteKbOwner: '所有者', remoteKbGovern: '管理', remoteKbGovernTitle: '共有とメンバー', remoteKbPeopleTab: 'メンバーと招待', remoteKbServiceTab: 'サービスと保守',
         remoteKbShareTitle: 'チームを招待', remoteKbShareDesc: '共有リンクは既定で24時間有効で、複数人が申請できます。', remoteKbCreateShare: 'リンク作成', remoteKbAutoApproveRead: 'リンク有効中は読み取り専用申請を自動承認', remoteKbCopy: 'リンクをコピー', remoteKbLinkCopied: '共有リンクをコピーしました', remoteKbRecoveryCopied: '復旧コードをコピーしました', remoteKbCopyFailed: 'コピーできませんでした。テキストを選択して手動でコピーしてください。',  remoteKbRequestsTitle: '参加申請', remoteKbNoRequests: '保留中の申請はありません', remoteKbApproveRead: '読み取り', remoteKbApproveManage: '管理', remoteKbReject: '拒否', remoteKbStopShare: '停止', remoteKbAutoReadShort: '自動読取', remoteKbMembersTitle: 'メンバー', remoteKbThisDevice: 'この端末', remoteKbRevoked: '無効', remoteKbRestoreAccess: '復元', remoteKbRevokeAccess: '無効化', remoteKbMemberAccess: 'メンバー権限', remoteKbRemoveMember: 'メンバー「{name}」を削除', remoteKbRemoveMemberAction: 'メンバーを削除', remoteKbRemoveMemberConfirm: '「{name}」を完全に削除しますか？',
         remoteKbPromoteOwner: '所有者にする', remoteKbDemoteOwner: '所有者を解除', remoteKbPromoteOwnerConfirm: '「{name}」を所有者にしますか？', remoteKbDemoteOwnerConfirm: '「{name}」の所有者権限を解除しますか？', remoteKbModelTitle: 'セマンティック検索モデル', remoteKbModelReady: '利用可能', remoteKbModelMissing: '未ダウンロード', remoteKbModelDownloading: 'ダウンロード中。PINVOU 終了後も続行します', remoteKbDownloadModel: 'ダウンロード', remoteKbModelDownloadingAction: 'ダウンロード中', remoteKbPermanentDelete: '完全に削除', remoteKbPermanentDeleteConfirm: '「{name}」を完全に削除しますか？この操作は取り消せません。',
@@ -205,13 +216,16 @@ const jaBase = {
         outputs: '成果物',
         kbMount: 'ナレッジ', kbMountTitle: 'このチャットのコレクションを管理', kbMountPick: 'コレクションを選択', kbMountNone: 'コレクションがありません — 「ナレッジ」で作成または接続してください', kbMountRemove: 'すべて解除', kbMountRemoveOne: 'このコレクションを解除', kbMountEnable: '有効化', kbMountDisable: '無効化', kbMountEnabled: '有効', kbMountDisabled: '無効', kbMountCount: n => `${n} 個のナレッジ`,  kbMountNoModel: 'まず「ナレッジ → ローカル知識」で Embedding モデルをインストールするとリンクできます', kbMountNotReady: 'Embedding モデルを読み込み中、または読み込みに失敗したため、まだリンクできません',
         modeYolo: 'YOLO', modePlan: 'Plan', modeSwitchTitle: 'モード切替', modeYoloDesc: 'すぐ実行', modePlanDesc: '計画してから実行',
-        modeYoloConfirmTitle: 'YOLO モードに切り替えますか？', modeYoloConfirmBody: 'このモードでは、モデルがプロジェクトディレクトリを全自動で読み書きし、shell コマンドを実行できます。段階的な承認はありません。', modeYoloConfirmHint: '確認後はグローバルに記憶され、今後は表示されません。', modeYoloConfirmOk: '確認', modeYoloConfirmCancel: 'キャンセル',
+        modeAuto: 'Auto', modeAutoDesc: '通常操作は都度確認、ワークスペース内のファイル書き込みは確認なし',
+        modeAutoUnsupportedHint: 'Web 版には承認カードがないため、Auto は新規チャットの既定にも、作成済みチャットの切り替え先にも利用できません',
+        modeAskOnGuardrail: 'ガードレール命中時に確認', modeAskOnGuardrailDesc: 'オフにするとガードレール命中時はカードを出さず直接拒否されます',
+        modeYoloConfirmTitle: 'YOLO モードに切り替えますか？', modeYoloConfirmBody: 'このモードでは、モデルがプロジェクトディレクトリを全自動で読み書きし、shell コマンドを実行できます。段階的な承認はありません。', modeYoloConfirmHint: '確認後はグローバルに記憶され、今後は表示されません。', modeYoloConfirmHintWeb: 'Web 版ではこの確認を保存できないため、YOLO に入るたびに再度表示されます。', modeYoloConfirmOk: '確認', modeYoloConfirmCancel: 'キャンセル',
          
         kbRescan: '再スキャン', kbScanning: 'スキャン中',  kbScanNow: 'このPCをスキャン',
           
          
         kbSearchPlaceholder: '例：先週のpdf、10mb以上の動画', 
-         kbNoResults: '一致するファイルがありません', kbScanningHint: 'インデックス作成中…スキャン済み',
+         kbNoResults: '一致するファイルがありません', kbScanningHint: 'インデックス作成中…スキャン済み', kbFilesShowingFirst: n => `先頭の ${n} 件のみ表示`, kbLoadMore: 'さらに読み込む',
         kbEmptyHint: 'まだインデックスがありません。このPCをスキャンすると全ファイルを高速検索し重複を検出できます。',
          
           
@@ -253,8 +267,13 @@ const jaBase = {
         kbStReady: '準備完了', kbStIndexing: '解析中', kbStPending: '保留',
         kbImportInterrupted: '未完了のインポートがあります', kbImportInterruptedHint: '前回までの進捗は保存されています。未完了のファイルまたはブロックから再開できます。', kbResumeImport: 'インポートを再開', kbCancelImport: 'タスクをキャンセル',
         kbImportProgress: 'ファイル進捗', kbCurrentFile: '現在のファイル：', kbChunkProgress: 'ブロック進捗', kbFailedFiles: '失敗したファイル', kbRetryFile: '再試行', kbImportErrors: '失敗', kbImportDoneWithErrors: '一部のファイルでインポート失敗',
+        kbImportDoneSkipped: 'インポート完了——一部のファイルがインデックス規則で除外されました', kbSkippedByExcluder: (n) => `${n} 件のファイルがインデックス規則で除外されました（未対応の形式、除外フォルダーは探索しません）`,
         kbResumeImportFailed: 'インポートの再開に失敗しました', kbCancelImportFailed: 'インポートのキャンセルに失敗しました', kbRetryImportFailed: 'ファイルの再試行に失敗しました',
         kbLoadMoreFailedFiles: '失敗したファイルをさらに読み込む', kbLoadingFailedFiles: '読み込み中…', kbLoadFailedFilesFailed: '失敗したファイルの読み込みに失敗しました',
+        kbDocsShowingFirst: n => `先頭の ${n} 件のみ表示`,
+        kbLoadMoreDocs: '文書をさらに読み込む',
+        kbDocsRefreshFailed: '文書リストの更新に失敗しました。表示が不完全な可能性があります',
+        kbDocsRetryRefresh: '再読み込み',
         kbDeleteColl: 'コレクション削除', kbRemove: '削除', kbCollEmpty: '文書がありません。「ファイル追加」で追加。', kbNoCollFiles: 'ナレッジにファイルがありません', kbAllColls: 'すべて', kbDelCollConfirm: 'コレクション「{n}」を削除しますか？', kbDelCollWarn: 'このコレクションの索引（{c} 件の文書）のみ削除します。ディスク上の元ファイルは削除されません。', kbDelete: '削除', kbRemoveDocConfirm: 'ナレッジから「{n}」を削除しますか？', kbRemoveDocWarn: 'ナレッジ内の索引のみ削除します。ディスク上の元ファイルは影響を受けません。', kbRemoveFailed: '文書を削除できませんでした', 
                   kbCollNamePh: 'コレクション名', kbCollCatPh: 'カテゴリ（任意）', kbCancel: 'キャンセル', kbCreate: '作成',
         sysStatus: 'システム状態',  gpu: 'GPU', gpuUnavail: '状態を取得できません', 
@@ -328,7 +347,7 @@ const jaBase = {
         uiChat: { installedReady:'インストール済み · 最初の質問で有効化', welcomeOptInFailed:'ツールの有効化に失敗しました。この質問はツールなしで実行されます。入力欄のツールリストから再試行してください', sceneModes:{ personalWorkbench:'パーソナルワークベンチ', documentWriting:'公文書作成', poster:'ポスター', dataVisualization:'データ可視化', pptDesign:'PPT デザイン', clear:label=>`${label}を解除` }, askMe:'質問してみて', naturalQuestion:'自然な言葉で質問できます。', backRuns:'定期タスクの実行履歴に戻る', scheduledRun:'定期タスクの実行', runRecords:'実行履歴', asrUnavailable:'音声認識がインストールされていません。デスクトップアプリでインストールしてから再試行してください。', gotIt:'了解', asrDownloadTitle:'音声認識モデルをダウンロード', asrEnableTitle:'ローカル音声認識を有効化', asrRuntimeMissing:'ローカル音声認識ランタイムがありません。アプリを修復または再インストールしてください。モデルのみ不足している場合はここからダウンロードできます。', asrReadyNotice:'音声モデルの準備ができました。マイクをクリックして録音を開始できます。', asrFirstUse:(size,ffmpeg)=>`初回利用時に音声認識モデル（${size}${ffmpeg ? ' + ffmpeg' : ''}）をダウンロードします。モデルと音声認識は端末内で動作し、音声が外部に送信されることはありません。スマート整形を有効にすると、認識テキスト（入力欄の既存下書きも含む）が設定済みのモデルサービスへ送られ、修正・整形されます。`, sizeModelOnly:'約 254 MB', sizeFull:'約 174～254 MB', asrStages:{ ffmpeg:'ffmpeg をインストール中（システムの認証画面が表示される場合があります）…', verify:'モデルの整合性を確認中…', cancelling:'ダウンロードをキャンセル中…', done:'完了', cancelled:'キャンセル済み', failed:'ダウンロードに失敗しました。再試行してください。', preparing:'準備中…' }, downloadingModel:p=>`モデルをダウンロード中 ${p}`, cancelling:'キャンセル中…', cancelDownload:'ダウンロードをキャンセル', cancel:'キャンセル', repairInstall:'インストールを修復', downloadModel:'モデルをダウンロード', install:'インストール', recordedRecent:'最近のアクティビティを記録しました', viewMemory:'メモリセンターで確認できます', memoryUpdated:'メモリを更新しました', processed:'処理済み', candidate:'メモリ候補', remember:'記憶する', ignoreOnce:'今回は無視', neverAsk:'今後表示しない', memoryMeta:{ current_focus:{label:'現在の注目事項',prompt:'この注目事項を記憶できます',hint:'現在進めている作業の理解に利用します。',notice:'今後の会話でこの最近の事項を参照します。'}, recent_activity:{label:'最近のアクティビティ',prompt:'このアクティビティを記憶できます',hint:'直前に完了した作業の理解に利用します。',notice:'今後の会話でこの完了内容を参照します。'}, work_context:{label:'業務コンテキスト',prompt:'この業務コンテキストを記憶できます',hint:'長期的な業務コンテキストの理解に利用します。',notice:'今後の会話でこの長期コンテキストを参照します。'}, profile:{label:'呼び名',prompt:'この呼び名を記憶できます',hint:'今後この呼び名で会話します。',notice:'今後の会話でこの呼び名を使用します。'}, preference:{label:'好み',prompt:'この好みを記憶できます',hint:'今後の応答をこの好みに合わせます。',notice:'今後の会話でこの好みを参照します。'} } },
         uiChatExtra: { transferRevision:type=>`Pinvou · ${type} · 修正を引き継ぎ`, draftingScheduled:'⏰ 定期タスクの下書きを準備中…' },
         uiToolStore: { title:'プラグインセンター', search:'コネクター、スキル、プラグインを検索', installedOnly:'インストール済みのみ', results:'検索結果', back:'プラグインセンターに戻る', modePlain:'通常セッション', modeCode:'コードセッション', modeVisibilityHint:'セッションモードごとにプラグインの表示を設定', manageVisibility:'表示を管理', doneManagingVisibility:'完了', guide:{ title:'プラグインガイド', close:'閉じる', dragTitle:'ドラッグでインストール', dragDesc:'標準スキル、単一の .md、MCP サービス、または Pinvou プラグインの .zip をこのウィンドウに直接ドラッグするとインポートできます。右上の「アップロード」でファイルを選ぶこともできます。', typesTitle:'対応形式', types:['標準スキル（SKILL.md フォルダ）','単一の .md スキルファイル','MCP サービス','Pinvou プラグインパッケージ（推奨）'], formatsNote:'標準スキル、.md、MCP、Pinvou プラグインパッケージはすべてインポート可能です。Pinvou プラグインパッケージは推奨の標準形式であり、それ以外は自動で正規化されます。', dragHintShort:'パッケージをドラッグしてカスタムプラグインを追加', introTitle:'Pinvou プラグインパッケージとは', introDesc:'1 パッケージ = 1 カード = 1 スイッチ。スキル、MCP サービス（またはその組み合わせ）を zip にまとめ、インポート時に内容から型を自動判定・検証して登録し、ストアとランタイムで統一してオン/オフ・アンインストールします。', specTitle:'プラグインパッケージ仕様', specDesc:'完全な仕様は「プラグインパッケージ仕様」を参照：zip レイアウト、plugin.json（schema v1）、mcp manifest.json、SKILL.md、アイコン、命名の安全性。', downloadSpec:'仕様書をダウンロード（Markdown）', downloadHint:'ダウンロードしてサードパーティの作者に配布できます。デスクトップ版では保存ダイアログが開きます。' } },
-        artifactPreview: { download:'↓ ダウンロード', openExternal:'↗ 外部で開く', loading:'読み込み中…', fileMissing:'ファイルが存在しないか削除されました', readFailed:e=>`読み取りに失敗: ${e}`, imageReadFailed:e=>`画像の読み取りに失敗: ${e}`, previewUnsupported:'このタイプはプレビューに対応していません', visualWarningTruncatedPages:'ページ数が多いため、先頭30ページのみを描画します', visualWarningConvertFailed:'このファイルはプレビューできません（変換に失敗したか、描画コンポーネントがありません）', downloadArtifact:'↓ 成果物をダウンロード', openExternalArtifact:'↗ 外部で開く' },
+        artifactPreview: { download:'↓ ダウンロード', openExternal:'↗ 外部で開く', loading:'読み込み中…', fileMissing:'ファイルが存在しないか削除されました', readFailed:e=>`読み取りに失敗: ${e}`, imageReadFailed:e=>`画像の読み取りに失敗: ${e}`, previewUnsupported:'このタイプはプレビューに対応していません', visualWarningTruncatedPages:'ページ数が多いため、先頭30ページのみを描画します', visualWarningConvertFailed:'このファイルはプレビューできません（変換に失敗したか、描画コンポーネントがありません）', visualWarningPreviewTooLarge:'このファイルは大きすぎるためアプリ内でプレビューできません', downloadArtifact:'↓ 成果物をダウンロード', openExternalArtifact:'↗ 外部で開く' },
         uiToolDetails: { tools:{
           ima:{ title:'Tencent ima', subtitle:'OpenAPI で ima のノートとナレッジベースを操作', latency:'クラウド', desc:'Tencent ima OpenAPI Skill に接続し、ノートの検索、閲覧、作成、追記や、ナレッジベースの検索、閲覧、Web ページとコンテンツの追加ができます。認証情報はこの端末だけに保存されます。', configTitle:'Tencent ima に接続', configDescription:'認証情報はこの端末だけに保存され、IMA OpenAPI Skill の有効化にのみ使用されます。', configDocLabel:'Client ID / API Key を取得', welcomeQueries:['ima のナレッジベースを検索','ima のノート一覧を表示','この内容から ima ノートを作成','ima のナレッジベースで製品案を検索'] },
           tmeet:{ title:'Tencent Meeting', subtitle:'本人として会議、録画、議事録、参加レポートを管理', type:'CLI + 公式 Skill', latency:'クラウド', desc:'Tencent Meeting 公式 CLI と Skill に接続し、会議の作成、検索、変更、キャンセルや、参加レポート、録画、文字起こし、AI 議事録の取得ができます。接続すると認証ページが開き、QR コードでログインします。', welcomeQueries:['Tencent Meeting を作成','Tencent Meeting の録画を検索','最近の会議の AI 議事録を表示','Tencent Meeting の参加者を確認'] },
@@ -350,7 +369,7 @@ const jaBase = {
           virtualStateDisabled:'オフ——アシスタントは実際の画面を使用します。',
           virtualStatePhysicalLive:'現在、セッションがあなたの実際の画面を使用しています。',
           virtualStatePhysicalNextVirtual:'新しいセッションは隔離ディスプレイを使用します。',
-          virtualNoteWindows:'Windows の仮想ディスプレイはヘッドレスセッションです。アプリによっては描画品質（フォントやGPUエフェクト）が低下する場合があります。システム ブローカー経由で起動されたアプリが実際のウィンドウをあなたの画面に表示し、実行し続けることがあります。ヘッドレスデスクトップはあなたの本物のクリップボードを共有し、ヘッドレスデスクトップ内のアプリはセッションを完全に閉じたときにのみ終了します。キーボード入力はメッセージレベルで、シェルが管理するショートカット（Alt+Tab など）やダイアログの Enter/Tab は反映されません。',
+          virtualNoteWindows:'Windows の仮想ディスプレイはヘッドレスセッションです。アプリによっては描画品質（フォントやGPUエフェクト）が低下する場合があります。システム ブローカー経由で起動されたアプリが実際のウィンドウをあなたの画面に表示し、実行し続けることがあります。ヘッドレスデスクトップはあなたの本物のクリップボードを共有します。「停止」を押すか権限を取り消すと、アシスタントがそこで開いたアプリは直ちに終了します——保存されていない作業は失われます——ディスプレイ内の残りのプロセスはセッションを完全に閉じたときにのみ終了します。キーボード入力はメッセージレベルで、シェルが管理するショートカット（Alt+Tab など）やダイアログの Enter/Tab は反映されません。',
           virtualNoteMacos:'macOS での隔離仮想ディスプレイは実験的な機能です。アシスタントが開いたアプリはまずあなたのセッションで起動し、できる限り隔離ディスプレイ内へ移動されます（最前面のウィンドウのみ）。アクセシビリティ権限がない場合、そのウィンドウはデスクトップに表示されたままになることがあり、ウィンドウが見つからないアプリはデスクトップに取り残されて操作できなくなり、セッション終了後もアプリは動作し続けます。まれにディスプレイがミラーセットに参加した場合、キャプチャにあなたのデスクトップが映り込んだり、アシスタントの内容があなたの画面に表示されたりすることがあります（解除されるまで）。他のディスプレイの隣に配置する際、メインディスプレイが画面の左上へ移動されることがあります（ログアウトまで継続。その位置に既にディスプレイがある場合は移動されません）。配置は常に重なりがないか検証されます。このディスプレイはこのアカウントのクリップボードを実際のデスクトップと共有します（ペーストボードはディスプレイ単位ではなくログインセッション単位）：アシスタントが開いたアプリ内でコピー・カットした内容は実際のクリップボードに届き、あなたのクリップボードの内容はセッション内のアプリに届きます。ディスプレイは、アシスタントがセッション内で最初の操作を実行した時点で作成・配置されます——スクリーンショットに確認ダイアログは不要で、入力操作は同意ダイアログに答える前にディスプレイを作成します——そのため、この要求を拒否した場合でも配置が適用されていることがあり、ログアウトまで継続します。画面収録権限は通常のキャプチャと共有されます（最近の macOS では定期的に再確認を求められます）。停止を押してもディスプレイ内で開いたアプリは終了しません。また、このアプリがクリックやドラッグの途中で終了すると、その押下が対象アプリ内で押されたままになることがあります。新しいディスプレイに対して macOS が「画面をミラーリング」の確認を表示することがあります：セッションはしばらく待機するので、コントロールセンター → 画面をミラーリングでこのディスプレイに「拡張」を選択してください（選択が記憶されている場合はシステム設定 → ディスプレイから変更できます）。確認を見逃した場合は新しいセッションで再度選択できます。同時実行セッションは仮想ディスプレイ識別（最大 4 つ）のプールを共有し、使い切った場合はこのアプリを終了するとすべて解放されます。開始が拒否された場合は新しいセッションで復旧します。',
           virtualNoteLinux:'仮想ディスプレイはローカルの Xvfb サーバーで動作します。一般的なツールキットを経由せず raw Wayland を直接使うアプリは、まれにあなたの画面にウィンドウを表示する可能性があります。「停止」を押すと、開いたアプリを即座にプロセスグループごと終了させます。アプリ内の未保存の作業は失われます。',
           virtualNoteUnknownPlatform:'このプラットフォームの分離に関する制限を検証できなかったため、その仮想ディスプレイスタックの注記を表示できません。分離されたディスプレイには、ここに記載されていない制限がある可能性があります。',
@@ -369,10 +388,10 @@ const jaBase = {
           grantTitle:'アシスタントがコンピュータの操作を求めています',
           grantTitleVirtual:'アシスタントが隔離された仮想ディスプレイを求めています',
           grantDesc:'許可すると、このセッションでアシスタントが画面を確認し、マウスとキーボードを操作できます。現在のタスクを信頼できる場合のみ許可してください。重要な操作は原則として一つずつ確認を求めますが、確認はベストエフォートであり、判定できない対象の操作は確認なしで実行されます。',
-          grantDescVirtual:'許可すると、アシスタントはあなたの画面には表示されない隔離された仮想ディスプレイ内で作業し、このセッションであなた自身のデスクトップ、マウス、キーボードには影響しません。この隔離ディスプレイ内では操作ごとの確認は行われず（内部のアプリは検査できないため）、アシスタントがそこで起動するアプリはあなたのアカウントの通常のファイル・ネットワーク、およびオーディオ/カメラの権限で動作します。現在のタスクを信頼できる場合のみ許可してください。',
+          grantDescVirtual:'許可すると、アシスタントはあなたの画面には表示されない隔離された仮想ディスプレイ内で作業し、このセッションであなた自身のデスクトップ、マウス、キーボードには影響しません。Windows の隠しデスクトップ スタックでは構造クエリが実際の UI ツリーを返すため、重要な操作対象では操作ごとの確認が発生することがあります。読み取れないスタックは検査不能と正直に報告し、確認なしで実行します、アシスタントがそこで起動するアプリはあなたのアカウントの通常のファイル・ネットワーク、およびオーディオ/カメラの権限で動作します。現在のタスクを信頼できる場合のみ許可してください。',
           grantMacCaveat:'このMacでは、アシスタントが開いたアプリはまずあなたのセッションで起動し、できる限り隔離ディスプレイ内へ移動されます（最前面のウィンドウのみ）。アクセシビリティ権限がない場合、そのウィンドウはデスクトップに表示されたままになることがあり、ウィンドウが見つからないアプリはデスクトップに取り残されて操作できなくなり、セッション終了後もこれらのアプリは実行し続けます。まれにディスプレイがミラーセットに参加した場合、キャプチャにあなたのデスクトップが映り込んだり、アシスタントの内容があなたの画面に表示されたりすることがあります（解除されるまで）。他のディスプレイの隣に配置する際、メインディスプレイが画面の左上へ移動されることがあります（ログアウトまで継続。その位置に既にディスプレイがある場合は移動されません）。配置は常に重なりがないか検証されます。このディスプレイもこのアカウントのクリップボードを実際のデスクトップと共有します（ペーストボードはディスプレイ単位ではなくログインセッション単位）：アシスタントが開いたアプリ内でコピー・カットした内容は実際のクリップボードに届き、あなたのクリップボードの内容はセッション内のアプリに届きます。ディスプレイの作成と配置は、アシスタントがセッション内で最初の操作を実行した時点で行われます——スクリーンショットにダイアログは不要で、入力操作はこのダイアログに答える前にディスプレイを作成します——そのため、この要求を拒否した場合でも配置が適用されていることがあり、ログアウトまで継続します。停止を押してもディスプレイ内で開いたアプリは終了しません。また、このアプリがクリックやドラッグの途中で終了すると、その押下が対象アプリ内で押されたままになることがあります。新しいディスプレイに対して macOS が「画面をミラーリング」の確認を表示することがあります：セッションはしばらく待機するので、コントロールセンター → 画面をミラーリングでこのディスプレイに「拡張」を選択してください（選択が記憶されている場合はシステム設定 → ディスプレイから変更できます）。確認を見逃した場合は新しいセッションで再度選択できます。同時実行セッションは仮想ディスプレイ識別（最大 4 つ）のプールを共有し、使い切った場合はこのアプリを終了するとすべて解放されます。開始が拒否された場合は新しいセッションで復旧します。',
           grantLinuxCaveat:'Linux では、一般的なツールキットを経由せず raw Wayland を直接使うアプリは、まれにあなたの画面にウィンドウを表示する可能性があります。「停止」を押すと、開いたアプリを即座にプロセスグループごと終了させます（猶予はありません）。アプリ内の未保存の作業は失われます。',
-          grantWindowsCaveat:'Windows では、システム ブローカー（例：ストアアプリのスタブ）経由で起動したアプリが、実際のウィンドウをあなたの画面に表示し、セッション終了後も実行し続けることがあります。ヘッドレスデスクトップはあなたの本物のクリップボードを共有します。また「停止」を押してもヘッドレスデスクトップ内のアプリは終了せず、セッションを完全に閉じたときにのみ終了します。キーボード入力もメッセージレベルで、シェルが管理するショートカット（Alt+Tab など）やダイアログの Enter/Tab は反映されません。',
+          grantWindowsCaveat:'Windows では、システム ブローカー（例：ストアアプリのスタブ）経由で起動したアプリが、実際のウィンドウをあなたの画面に表示し、セッション終了後も実行し続けることがあります。ヘッドレスデスクトップはあなたの本物のクリップボードも共有します。「停止」を押すか権限を取り消すと、アシスタントがそこで開いたアプリは直ちに終了します（猶予期間はありません）——保存されていない作業は失われます。起動されたアプリ自体は直ちに終了し、それらのアプリが派生した子プロセスはセッションを完全に閉じたときにのみ回収されます（ディスプレイのクリーンアップジョブがその時に回収します）——システム ブローカーを経由して脱出したアプリだけが、セッション終了後も実行し続けます。キーボード入力もメッセージレベルで、シェルが管理するショートカット（Alt+Tab など）やダイアログの Enter/Tab は反映されません。',
           grantUnknownPlatformCaveat:'このプラットフォームの分離の限界を確認できませんでした——アシスタントがそこで開いたアプリが、あなたの画面に表示されることがあります。',
           grantAllow:'このセッションの操作を許可',
           grantDeny:'拒否',
@@ -453,7 +472,7 @@ const jaBase = {
           quoteDuplicate:'この内容はすでに引用リストにあります。重複して追加されません',
         },
         uiHomeMode: { work:'作業', code:'コード', providerSettings:'プロバイダー設定' },
-        uiAttachments: { parsing:'解析中', failed:'失敗', remove:name=>`添付ファイル ${name} を削除`, dropRelease:'ドロップして添付', dropWebTitle:'あらゆる内容を追加', dropWebHint:'ファイルをここにドロップして会話に追加できます', fileTooLarge:'ファイルが添付上限の 50 MB を超えているため追加できません', archiveTooManyEntries:'圧縮ファイルに 50 件を超える項目が含まれているため追加できません', archiveExpandedTooLarge:'展開後のサイズが 100 MB を超えるため追加できません', archiveUnsafeEntry:'圧縮ファイルに安全でないリンクまたはパスが含まれているため追加できません' },
+        uiAttachments: { parsing:'解析中', failed:'失敗', remove:name=>`添付ファイル ${name} を削除`, dropRelease:'ドロップして添付', dropWebTitle:'あらゆる内容を追加', dropWebHint:'ファイルをここにドロップして会話に追加できます', fileTooLarge:mb=>`ファイルが添付上限の ${mb} MB を超えているため追加できません`, archiveTooManyEntries:'圧縮ファイルに 200 件を超える項目が含まれているため追加できません', archiveExpandedTooLarge:'展開後のサイズが 100 MB を超えるため追加できません', archiveUnsafeEntry:'圧縮ファイルに安全でないリンクまたはパスが含まれているため追加できません' },
         uiCodex: codexJa,
         uiAcpProviders: acpProvidersJa,
         uiProjects: { convertToProject:'プロジェクトに変換', projectNamePlaceholder:'プロジェクト名', renameProject:'プロジェクトの名前を変更', deleteProject:'プロジェクトを削除', deleteConfirmLabel:'このプロジェクトを削除しますか？', deleteProjectHint:'会話は削除されず、未分類に戻ります', moveToProject:'プロジェクトへ移動…', moveToUngrouped:'未分類へ移動', alreadyUngrouped:'未分類です', folderUnavailable:'フォルダー利用不可', rebindFolder:'再バインド', moveConfirmTitle:'このプロジェクトへ会話を移動しますか？', moveConfirmBody:(project, folder)=>`会話は「${project}」に移動します。フォルダー ${folder} はプロジェクトに追加されず、会話のみが整理されます。`, moveConfirm:'移動', searchPlaceholder:'プロジェクトを検索', noProjects:'プロジェクトはまだありません', currentProject:'現在のプロジェクト', movedNotice:'会話を移動しました', movedNoticeWithFolder:folder=>`会話を移動し、フォルダー ${folder} をプロジェクトに追加しました（この会話のアクセス範囲は変わりません）`, noMatchProject:'一致するプロジェクトがありません', opFailed:'プロジェクト操作に失敗しました' , manageFolders:'フォルダーを管理', newSessionHere:'新しい会話', rebindTitle:'プロジェクトフォルダーを再バインド', rebindConfirm:'移動して再バインド', rebindSessionsHint:()=>'このフォルダー配下のすべての会話が新しいディレクトリに切り替わります', rebindSuccess:n=>`${n} 件の会話を再バインドしました`, rebindUpToDate:'再バインドが必要な会話はありませんでした', rebindOldExistsWarn:'元のフォルダーがまだ存在します。切り替えると 2 か所が別々のディレクトリを指します。続行しますか？', rebindPartial:(ok, failed)=>`${ok} 件を再バインドし、${failed} 件が失敗しました。残りは再試行できます`, rebindBusyAfter:n=>`${n} 件の会話が再バインド中に新しいターンを開始しました。異常があればアイドル後に再試行してください`  , rebindCarryoverPending:n=>`${n} 件の会話は移行されましたが、ランタイムをまだ切り替えられていません。アイドル後に再試行してください`, rebindRetryRemaining:'残りを再試行', rebindFailedSessions:'失敗した会話', rebindInProgress:'別のフォルダー再バインドが実行中です' , rebindBusyHint:'これらのセッションはターン実行中です。アイドルになってから再試行してください', rebindToRoot:'ファイルシステムのルートは指定できません。通常のフォルダーを選択してください', rebindToNested:'新しいフォルダーと元のフォルダーは相互に入れ子にできません', rebindToUnusable:'選択したフォルダーは使用できません。別のフォルダーを選択してください', rebindRootsConflict:'そのフォルダーはプロジェクト自身のフォルダーと入れ子になります。既存フォルダーの外側を選択してください' , rebindRootsPersist:'再バインド結果をディスクに保存できませんでした。空き容量と権限を確認して再試行してください' , rebindRuntimeStarting:'エージェントのプロセスが起動中のため、セッションの状態を確認できませんでした。しばらくしてから再試行してください' , rebindLegacyTableUnsynced:'何も移動されていません：セッション記録の同期に失敗しました。フォルダーを書き込み可能にしてから再試行してください' , rebindLegacyTableCorrupt:'何も移動されていません：従来のセッションテーブルが壊れています。修復または削除してから再試行してください', rebindRootsExpand:'すべての失効フォルダーを表示', rebindRootsCollapse:'最初の失効フォルダーのみ表示' },
@@ -555,6 +574,7 @@ const jaBase = {
         sidebarCollapse: 'サイドバーを折りたたむ', sidebarExpand: 'サイドバーを展開',
         
         queuedTag: '待機中', queuedCancel: '取り消し', queuedPrioritize: '次に送信', queuedEdit: '待機中のメッセージを編集',
+        queuedUnconfirmed: '配信未確認', queuedUnconfirmedHint: '配信を確認できませんでした。編集・次に送信・取り消しを行うか、履歴を確認してから再送してください。',
         queuedSave: '保存', queuedEditCancel: '編集をキャンセル', queuedActionFailed: '操作を完了できませんでした。待機中のメッセージは変更されていません。後でもう一度お試しください。', queuedEmpty: 'メッセージを空にはできません', queuedEditInterrupted: 'キュー内のメッセージが保存前にキューから外れたため、編集内容は反映されませんでした',
         queueMsg: '現在の会話に送信', queueMsgTip: '生成中：テキストは可能ならこのターンに注入（不可時はキュー）、添付は常にキュー',
         interruptMsg: '割り込み送信', interruptMsgTip: '現在のAIタスクを中断して即座に送信',
@@ -607,7 +627,13 @@ const jaBase = {
         
         stuckPlanPre: '⚠️ Plan モードで AI が', stuckPlanPost: 'を呼びましたがホワイトリストでブロックされました。Plan モードは議論専用です。選択肢は 2 つ:',
         handled: '処理済み',
-        stuckReplan: '📋 AI にプランを出し直させる',  stuckGo: 'そのまま実行（プランを省略）',
+        stuckReplan: '📋 AI にプランを出し直させる',
+        stuckGoAuto: '続行 (Auto)', stuckGoYolo: '続行 (YOLO)',
+        approvalTitle: '承認が必要なツール呼び出し', approvalIntent: 'モデルの意図',
+        approvalAllow: '許可', approvalAllowSession: 'このセッションでは許可', approvalDeny: '拒否',
+        approvalAllowed: '✅ 許可済み', approvalAllowedSession: '✅ このセッションでは許可済み', approvalDenied: '🚫 拒否済み', approvalSubmitting: '送信中…',
+        approvalShowFullInput: '入力全文を表示',
+        approvalOutcomeUnknown: '⚠️ 結果不明 - エンジンが後からこの決定を反映する可能性があります。セッションでの実際の結果を確認してください',
         // 品悟レビューカード。品/悟 の字はブランド表記として保持、周囲の文言は言語に追従。
         pvLoadingPin: 'Pinvou 品 · レビュー', pvLoadingWu: 'Pinvou 悟 · 発散補完',
         pvLoadingPinSub: '一つずつ照合し、問題を洗い出し中', pvLoadingWuSub: '完全性の観点を比較し、補強点を発散中',
@@ -840,6 +866,7 @@ currentFolder: path => `現在のフォルダー：${path}`, selectedCount: n =>
 thisComputer: 'この PC', home: 'ホーム', emptyFolder: 'このフォルダーに選択できる項目はありません',
 loadFailed: err => `読み込みに失敗しました：${err}`, workspaceNotAuthorized: '先にデスクトップでローカルフォルダーへの遠隔アクセスを許可してください', alreadyOpen: 'ファイル選択ダイアログはすでに開いています',
 listingFailed: 'デスクトップのファイル一覧の読み込みに失敗しました。もう一度お試しください。',
+listingTruncated: 'フォルダーが大きすぎるため、一部の項目のみ表示しています',
   },
   webClientErrors: {
 stateNotReady: '遠隔操作の状態が未準備のため、デスクトップのイベントを処理できません',
@@ -875,9 +902,11 @@ dictJa.uiSettingsView = {
   detectFailed: '検出に失敗しました',
   modelLabel: 'モデル',
   codingPlanModelIdPlaceholder: '例：glm-5',
+  searchProviderBing: 'Bing',
   searchProviderMetaso: 'Metaso',
   searchProviderBocha: 'Bocha',
   searchProviderBaidu: 'Baidu',
+  searchProviderTavily: 'Tavily',
 };
 
 dictJa.uiArtifacts = {
@@ -1063,7 +1092,8 @@ dictJa.uiChatWorkspace = {
   // 一度きりの確認カード（uiCodex の modeYoloConfirm* と同じ意味だが、
   // 「プロジェクトディレクトリ」ではなく「作業ディレクトリ」の表現のため別キー）。
   yoloConfirmTitle:'YOLO モードに切り替えますか？', yoloConfirmBody:'このモードでは、モデルが作業ディレクトリを全自動で読み書きし、shell コマンドを実行できます。段階的な承認はありません。',
-  yoloConfirmHint:'確認後はグローバルに記憶され、今後は表示されません。', yoloConfirmOk:'確認', yoloConfirmCancel:'キャンセル',
+  yoloConfirmHint:'確認後はグローバルに記憶され、今後は表示されません。',
+  yoloConfirmHintWeb:'Web 版ではこの確認を保存できないため、YOLO に入るたびに再度表示されます。', yoloConfirmOk:'確認', yoloConfirmCancel:'キャンセル',
 };
 
 // セッションの「その他」メニューにあるワークスペース表示ダイアログ
@@ -1080,9 +1110,10 @@ dictJa.uiSessionWorkspace = {
 
 dictJa.uiSettingsDetail.memoryLoadFailed = 'メモリプロフィールの読み込みに失敗しました。再試行してください。';
 
-dictJa.uiSettingsDetail.memorySaveFailed = 'メモリプロフィールの保存に失敗しました。再試行してください。';
 
 dictJa.uiSettingsDetail.memoryDeleteFailed = 'メモリの削除に失敗しました。再試行してください。';
+dictJa.uiSettingsDetail.memorySaveFailed = 'メモリプロフィールの保存に失敗しました。再試行してください。';
+Object.assign(dictJa.uiSettingsDetail, MEMORY_REFUSAL_COPY.ja);
 
 dictJa.uiSettingsDetail.memorySourceUnavailable = '一部のメモリ情報を一時的に利用できません。前回正常に読み込んだ内容を保持しています。';
 
@@ -1148,6 +1179,9 @@ Object.assign(dictJa.uiSettingsDetail, {
   imageCapabilityTestError:'テストに失敗しました。接続と API Key を先に確認してください',
   imageCapabilityTestReply:summary=>`モデルの回答：${summary}`,
   imageCapabilityTestEnableHint:'上の画像入力を「画像対応」に設定できます',
+  imageCapabilityTestResponseTimeout:'テスト応答の読み込みがタイムアウトしました。ネットワークを確認して再試行してください',
+  imageCapabilityTestResponseInterrupted:'テスト応答が途中で中断されました。ネットワークを確認して再試行してください',
+  imageCapabilityTestResponseTooLarge:'テスト応答が大きすぎるため確認できませんでした',
   imageCapabilitySaveFailed:error=>`保存に失敗しました：${error}`,
   visionModelProbing:'画像テスト中…',
   visionModelProbeError:summary=>`このモデルは画像認識テストに合格せず、ビジョンモデルとして使用できません。モデル設定を確認して再試行してください${summary ? `：${summary}` : ''}`,
@@ -1311,6 +1345,8 @@ Object.assign(dictJa.uiSettingsDetail, {
   factSourceEndpoint:'エンドポイント', factSourceCatalog:'カタログ',
   filledFromEndpoint:'エンドポイントの検出結果から入力しました',
   modelAlreadySaved:'保存済み',
+  modelDuplicateExists:'同じモデル ID とサービスアドレスのモデルが既に存在します。再度保存する必要はありません',
+  modelDuplicateExistsEdit:'同じモデル ID とサービスアドレスの別のエントリが既に存在します。重複を削除するか、このエントリを変更してから保存してください',
   fetchUnavailable:'このバージョンではまだモデル一覧を取得できません',
   modelListFilterEmpty:'フィルターに一致するモデルはありません',
   modelListTruncated:'エンドポイントの応答またはコンテキスト取得が途中で打ち切られたため、結果は不完全な場合があります',
@@ -1321,3 +1357,14 @@ Object.assign(dictJa.uiAcpProviders, {
   fetchModels:'モデル一覧を取得', fetchingModels:'モデル一覧を取得中…',
   fetchUnavailable:'このバージョンではまだモデル一覧を取得できません',
 });
+
+Object.assign(dictJa.uiChat, {
+  modelRecoveryWaiting: 'モデルサービスのレート制限です（{attempt}/{max} 回）。次の試行：{time}。「停止」で待機を取り消せます。',
+  modelRecoveryChildWaiting: 'モデルサービスのレート制限です（{attempt}/{max} 回）。次の試行：{time}。回復を待機しています。',
+  modelRecoveryInterrupted: 'レート制限からの自動復旧は終了しました（{attempt}/{max} 回試行）。通知された再試行時刻は {time} です。',
+  modelRecoveryUnknownTime: '不明',
+});
+
+Object.assign(dictJa.uiChat, { modelRecoveryAgent: 'サブタスク {agent}：' });
+
+Object.assign(dictJa.uiChat, { modelRecoveryChildStopped: 'レート制限の待機が終了しました。', modelRecoveryCancelled: 'レート制限の待機を取り消しました。', modelRecoveryStopped: 'レート制限の待機が終了しました。このターンの結果を確認してください。' });

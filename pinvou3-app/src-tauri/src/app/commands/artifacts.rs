@@ -17,6 +17,10 @@ pub(crate) struct ArtifactInfo {
     pub modified: i64,
 }
 
+// read_artifact_text 的硬上限与 review 召唤喂料共享：常量提升到
+// features::files（commands 依赖 features 合法，反向被 architecture guard 禁止）。
+use crate::features::files::MAX_ARTIFACT_TEXT_BYTES;
+
 /// 读 artifact 文件的纯文本（md/json/txt 等）。文件不存在或不是文本 → 报错。
 /// 路径须为绝对路径且不触及凭据/系统敏感黑名单（validate_user_path，防逃逸）。
 #[tauri::command]
@@ -26,10 +30,38 @@ pub async fn read_artifact_text(path: String) -> Result<String, String> {
 
 pub(crate) fn read_artifact_text_impl(path: &str) -> Result<String, String> {
     let p = validate_user_path(path)?;
+    // Metadata 预检先于整读：读一个超限文件进内存是纯浪费（镜像图片通道的
+    // 同型检查；metadata 读取失败按 0 处理，落到读路径的常规 IO 错误）。
+    if std::fs::metadata(&p).map(|meta| meta.len()).unwrap_or(0) > MAX_ARTIFACT_TEXT_BYTES {
+        return Err(format!(
+            "文本产物过大(>{} MiB)，请用外部打开: {}",
+            MAX_ARTIFACT_TEXT_BYTES / (1024 * 1024),
+            p.display()
+        ));
+    }
     let _lifecycle = artifact_lifecycle_lock().lock();
     recover_interrupted_artifact_write(&p)
         .map_err(|e| format!("recover_artifact_text({}): {e}", p.display()))?;
-    std::fs::read_to_string(&p).map_err(|e| format!("read_artifact_text({}): {e}", p.display()))
+    // 读本身也有界（Take 限长 = 上限 + 1）：metadata 预检与读取之间存在
+    // TOCTOU 窗口（生命周期锁恢复或并发写可能让文件在预检后长大），读侧
+    // 超限按同样的「过大」错误报出，绝不整读超限文件进内存。
+    let file =
+        std::fs::File::open(&p).map_err(|e| format!("read_artifact_text({}): {e}", p.display()))?;
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read;
+        file.take(MAX_ARTIFACT_TEXT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("read_artifact_text({}): {e}", p.display()))?;
+    }
+    if bytes.len() as u64 > MAX_ARTIFACT_TEXT_BYTES {
+        return Err(format!(
+            "文本产物过大(>{} MiB)，请用外部打开: {}",
+            MAX_ARTIFACT_TEXT_BYTES / (1024 * 1024),
+            p.display()
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("read_artifact_text({}): {e}", p.display()))
 }
 
 pub(super) const MAX_EDITABLE_MARKDOWN_BYTES: usize = 10 * 1024 * 1024;
@@ -366,14 +398,31 @@ pub async fn read_artifact_image_b64(path: String) -> Result<String, String> {
     }
     // Check the size before reading the whole file: reading an oversized
     // file into memory is pure waste, so reject up front with the same
-    // error shape as the post-read check below (which still guards the
-    // edge case of the file growing between the two checks).
-    if std::fs::metadata(&p).map(|meta| meta.len()).unwrap_or(0) > 25_000_000 {
-        return Err("图片过大(>25MB),请用外部打开".into());
+    // error shape as the post-read check below. The read itself is
+    // Take-bounded (cap + 1) like `read_artifact_text_impl` and the visual
+    // preview lane, so a file grown between the precheck and the read can
+    // no longer balloon memory either (r5 review).
+    // MB figure derived from the constant (same convention as the sibling
+    // >50 MiB / 2 GiB / 4 GiB lanes; r8 review): a future resize cannot
+    // leave the error string lying.
+    let oversized = format!(
+        "图片过大(>{}MB),请用外部打开",
+        MAX_ARTIFACT_IMAGE_BYTES / 1_000_000
+    );
+    if std::fs::metadata(&p).map(|meta| meta.len()).unwrap_or(0) > MAX_ARTIFACT_IMAGE_BYTES {
+        return Err(oversized);
     }
-    let bytes = std::fs::read(&p).map_err(|e| format!("读取失败: {e}"))?;
-    if bytes.len() > 25_000_000 {
-        return Err("图片过大(>25MB),请用外部打开".into());
+    let bytes = {
+        use std::io::Read;
+        let file = std::fs::File::open(&p).map_err(|e| format!("读取失败: {e}"))?;
+        let mut buf = Vec::new();
+        file.take(MAX_ARTIFACT_IMAGE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读取失败: {e}"))?;
+        buf
+    };
+    if bytes.len() as u64 > MAX_ARTIFACT_IMAGE_BYTES {
+        return Err(oversized);
     }
     let ext = p
         .extension()
@@ -401,7 +450,6 @@ pub async fn read_artifact_image_b64(path: String) -> Result<String, String> {
 /// validate_user_path 防路径穿越；跨平台（zip 纯 Rust，Windows/Linux 一致）。
 #[tauri::command]
 pub async fn read_artifact_thumbnail(path: String) -> Result<Option<String>, String> {
-    use std::io::Read;
     let p = validate_user_path(&path).map_err(|_| "路径不允许".to_string())?;
     if !p.is_file() {
         return Ok(None);
@@ -421,11 +469,15 @@ pub async fn read_artifact_thumbnail(path: String) -> Result<Option<String>, Str
             Ok(e) => e,
             Err(_) => continue,
         };
-        if entry.size() > 25_000_000 {
-            return Ok(None);
-        }
-        let mut buf = Vec::new();
-        if entry.read_to_end(&mut buf).is_err() || buf.is_empty() {
+        let declared_size = entry.size();
+        let buf = match read_thumbnail_entry_bounded(&mut entry, declared_size) {
+            Ok(Some(buf)) => buf,
+            // Over the cap (declared or actually inflated): compact card.
+            Ok(None) => return Ok(None),
+            // A read failure keeps trying the next thumbnail name.
+            Err(_) => continue,
+        };
+        if buf.is_empty() {
             continue;
         }
         let mime = if name.ends_with(".png") {
@@ -440,6 +492,43 @@ pub async fn read_artifact_thumbnail(path: String) -> Result<Option<String>, Str
         return Ok(Some(format!("data:{mime};base64,{b64}")));
     }
     Ok(None)
+}
+
+/// Bounded read of one zip thumbnail entry. `declared_size` is only the
+/// zip header's claim: a crafted archive can declare a small size and still
+/// inflate past it, so the read itself goes through `Take(cap + 1)` with a
+/// local length check — the same shape the text and image lanes in this
+/// file already use — instead of an unbounded `read_to_end` (r18 limits
+/// audit follow-up). `Ok(None)` = over cap, declared or actual → the
+/// caller falls back to the compact card, the outcome the declared-size
+/// guard already had; `Err` = a read failure, which keeps trying the next
+/// thumbnail name. Layering note: on the real `archive.by_name` path zip's
+/// own bound (it wires the declared size into its reader and errors at
+/// declared+1) fires before this app cap can — with `declared_size` already
+/// pre-checked ≤ cap, an actually-inflated entry surfaces as `Err` (zip's
+/// `InvalidData`), not as the `Ok(None)` arm; that arm is the app-level
+/// bound exercised standalone (the LyingEntry tests) and defense-in-depth
+/// for readers without zip's internal limit. The reader's own errors
+/// propagate unchanged on purpose: zip reports a corrupt entry's CRC
+/// mismatch as `InvalidData` — exactly the kind an over-cap read used to
+/// produce — so classification must stay length-based and never kind-based,
+/// or a corrupt entry would be indistinguishable from an over-cap refusal.
+fn read_thumbnail_entry_bounded<R: std::io::Read>(
+    entry: &mut R,
+    declared_size: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    if declared_size > MAX_ARTIFACT_IMAGE_BYTES {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    entry
+        .take(MAX_ARTIFACT_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ARTIFACT_IMAGE_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 pub(crate) fn artifact_info_impl(path: &str) -> Result<ArtifactInfo, String> {
@@ -517,7 +606,8 @@ pub struct VisualResult {
     /// 前端只按 `warning_code` 渲染三语文案,不得直接展示本字段。
     pub warning: Option<String>,
     /// warning 的稳定分类码,前端据此取三语文案:
-    /// "truncatedPages"(仅渲染前若干页) | "convertFailed"(缺工具/转换失败/无输出页)。
+    /// "truncatedPages"(仅渲染前若干页) | "convertFailed"(缺工具/转换失败/无输出页) |
+    /// "previewTooLarge"(预览大小超过上限)。
     pub warning_code: Option<&'static str>,
 }
 
@@ -529,6 +619,24 @@ impl VisualResult {
             images: vec![],
             warning_code: warning.as_ref().map(|_| "convertFailed"),
             warning,
+        }
+    }
+
+    fn unsupported_with_code(warning: Option<String>, code: &'static str) -> Self {
+        VisualResult {
+            mode: "unsupported".into(),
+            html: None,
+            images: vec![],
+            warning_code: Some(code),
+            warning,
+        }
+    }
+
+    fn from_preview_error(error: String) -> Self {
+        if crate::features::files::file_ingest::preview_error_is_too_large(&error) {
+            VisualResult::unsupported_with_code(Some(error), "previewTooLarge")
+        } else {
+            VisualResult::unsupported(Some(error))
         }
     }
 }
@@ -543,8 +651,14 @@ struct VisualCacheEntry {
 /// URIs / inline-image HTML), and keys embed mtime — every rewrite of the
 /// same artifact yields a new key. Without a cap, long sessions accumulate
 /// hundreds of MB.
+/// 25 MB pre-check/Take cap for the artifact image lane (r5 review; value
+/// pinned by `artifact_image_byte_cap_stays_at_25mb` — module scope so the
+/// tests module can see the constant it pins).
+const MAX_ARTIFACT_IMAGE_BYTES: u64 = 25_000_000;
 const MAX_VISUAL_CACHE_ENTRIES: usize = 16;
-const MAX_VISUAL_CACHE_BYTES: usize = 96 * 1024 * 1024;
+/// One cached result is exactly one preview payload, so the cache budget uses
+/// the preview aggregate budget constant instead of duplicating 96 MiB.
+const MAX_VISUAL_CACHE_BYTES: usize = crate::features::files::file_ingest::MAX_PREVIEW_TOTAL_BYTES;
 
 fn visual_result_bytes(result: &VisualResult) -> usize {
     result.html.as_ref().map_or(0, |s| s.len())
@@ -579,21 +693,26 @@ fn visual_cache_path(key: &str) -> &str {
 fn visual_cache_insert(
     state: &mut std::collections::HashMap<String, VisualCacheEntry>,
     key: String,
-    result: VisualResult,
+    result: &VisualResult,
 ) {
     // A result that alone exceeds the byte budget is simply not cached:
     // once inserted, the eviction loop would drain the whole table
     // (including unrelated hot entries) and finally evict the result
-    // itself — one large result wiping the entire cache. The caller's
-    // response was cloned before insert, so skipping the cache does not
-    // affect this return.
-    if visual_result_bytes(&result) > MAX_VISUAL_CACHE_BYTES {
+    // itself — one large result wiping the entire cache. Borrowing avoids
+    // cloning an over-budget result just to reject it below.
+    if visual_result_bytes(result) > MAX_VISUAL_CACHE_BYTES {
         return;
     }
     let path = visual_cache_path(&key).to_string();
     state.retain(|k, _| visual_cache_path(k) != path);
     let touched = visual_cache_next_tick();
-    state.insert(key, VisualCacheEntry { result, touched });
+    state.insert(
+        key,
+        VisualCacheEntry {
+            result: result.clone(),
+            touched,
+        },
+    );
     while state.len() > MAX_VISUAL_CACHE_ENTRIES {
         evict_oldest_visual_entry(state);
     }
@@ -660,7 +779,7 @@ pub async fn render_artifact_visual(path: String) -> Result<VisualResult, String
                         warning: None,
                         warning_code: None,
                     },
-                    Err(e) => VisualResult::unsupported(Some(e)),
+                    Err(e) => VisualResult::from_preview_error(e),
                 }
             }
             // PDF / 演示稿 → 逐页 PNG。演示稿先转 PDF 再逐页(每页=一张幻灯片)。
@@ -680,7 +799,7 @@ pub async fn render_artifact_visual(path: String) -> Result<VisualResult, String
                         // 文案里的页数上限与 VISUAL_PDF_MAX_PAGES 一致,两端同改。
                         warning_code: truncated.then_some("truncatedPages"),
                     },
-                    Err(e) => VisualResult::unsupported(Some(e)),
+                    Err(e) => VisualResult::from_preview_error(e),
                 }
             }
             // 文字文档 / 电子表格 → 自包含 HTML(版式 + 内联图片)。
@@ -693,7 +812,7 @@ pub async fn render_artifact_visual(path: String) -> Result<VisualResult, String
                         warning: None,
                         warning_code: None,
                     },
-                    Err(e) => VisualResult::unsupported(Some(e)),
+                    Err(e) => VisualResult::from_preview_error(e),
                 }
             }
             _ => VisualResult::unsupported(None),
@@ -704,7 +823,7 @@ pub async fn render_artifact_visual(path: String) -> Result<VisualResult, String
 
     // unsupported 不缓存：可能是工具暂缺，装上后下次重试。
     if result.mode != "unsupported" {
-        visual_cache_insert(&mut visual_cache().lock(), cache_key, result.clone());
+        visual_cache_insert(&mut visual_cache().lock(), cache_key, &result);
     }
     Ok(result)
 }
@@ -1118,8 +1237,8 @@ mod visual_cache_tests {
     #[test]
     fn same_path_stale_mtime_yields_on_insert() {
         let mut state = fresh_state();
-        visual_cache_insert(&mut state, "/a/doc.docx|1001".into(), result_with(8));
-        visual_cache_insert(&mut state, "/a/doc.docx|2002".into(), result_with(8));
+        visual_cache_insert(&mut state, "/a/doc.docx|1001".into(), &result_with(8));
+        visual_cache_insert(&mut state, "/a/doc.docx|2002".into(), &result_with(8));
         assert_eq!(state.len(), 1, "stale same-path mtime key must yield");
         assert!(state.contains_key("/a/doc.docx|2002"));
     }
@@ -1131,8 +1250,8 @@ mod visual_cache_tests {
         // `/tmp/a`, making unrelated files sharing the prefix
         // (`/tmp/a|c.pdf`) evict each other's entries.
         let mut state = fresh_state();
-        visual_cache_insert(&mut state, "/tmp/a|b.pdf|1".into(), result_with(8));
-        visual_cache_insert(&mut state, "/tmp/a|c.pdf|1".into(), result_with(8));
+        visual_cache_insert(&mut state, "/tmp/a|b.pdf|1".into(), &result_with(8));
+        visual_cache_insert(&mut state, "/tmp/a|c.pdf|1".into(), &result_with(8));
         assert_eq!(
             state.len(),
             2,
@@ -1141,7 +1260,7 @@ mod visual_cache_tests {
         assert!(state.contains_key("/tmp/a|b.pdf|1"));
         assert!(state.contains_key("/tmp/a|c.pdf|1"));
         // A same-name file (containing |) with a fresh mtime must still yield the old entry.
-        visual_cache_insert(&mut state, "/tmp/a|b.pdf|2".into(), result_with(8));
+        visual_cache_insert(&mut state, "/tmp/a|b.pdf|2".into(), &result_with(8));
         assert_eq!(
             state.len(),
             2,
@@ -1156,7 +1275,7 @@ mod visual_cache_tests {
     fn entry_cap_evicts_oldest_touched() {
         let mut state = fresh_state();
         for i in 0..=MAX_VISUAL_CACHE_ENTRIES as u64 {
-            visual_cache_insert(&mut state, format!("/p/{i}.pdf|1"), result_with(8));
+            visual_cache_insert(&mut state, format!("/p/{i}.pdf|1"), &result_with(8));
         }
         assert_eq!(state.len(), MAX_VISUAL_CACHE_ENTRIES);
         assert!(
@@ -1171,7 +1290,7 @@ mod visual_cache_tests {
         let mut state = fresh_state();
         let per = MAX_VISUAL_CACHE_BYTES / 4 + 1024;
         for i in 0..4 {
-            visual_cache_insert(&mut state, format!("/big/{i}.pdf|1"), result_with(per));
+            visual_cache_insert(&mut state, format!("/big/{i}.pdf|1"), &result_with(per));
         }
         assert!(
             state
@@ -1190,11 +1309,11 @@ mod visual_cache_tests {
         // let alone wipe the whole table (including unrelated hot entries)
         // in the eviction loop.
         let mut state = fresh_state();
-        visual_cache_insert(&mut state, "/a/small.pdf|1".into(), result_with(8));
+        visual_cache_insert(&mut state, "/a/small.pdf|1".into(), &result_with(8));
         visual_cache_insert(
             &mut state,
             "/a/huge.pdf|1".into(),
-            result_with(MAX_VISUAL_CACHE_BYTES + 1),
+            &result_with(MAX_VISUAL_CACHE_BYTES + 1),
         );
         assert_eq!(state.len(), 1);
         assert!(
@@ -1204,6 +1323,226 @@ mod visual_cache_tests {
         assert!(
             !state.contains_key("/a/huge.pdf|1"),
             "a single result over the byte budget is not cached"
+        );
+    }
+
+    #[test]
+    fn from_preview_error_maps_size_refusal_to_preview_too_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.png");
+        let size = 64 * 1024 * 1024 + 1;
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        let error = crate::features::files::file_ingest::image_file_to_data_uri(&path).unwrap_err();
+        let result = VisualResult::from_preview_error(error);
+        assert_eq!(result.mode, "unsupported");
+        assert_eq!(result.warning_code, Some("previewTooLarge"));
+        assert!(result.warning.is_some());
+    }
+
+    #[test]
+    fn from_preview_error_keeps_non_size_refusal_as_convert_failed() {
+        let result = VisualResult::from_preview_error("LibreOffice 转换失败".into());
+        assert_eq!(result.mode, "unsupported");
+        assert_eq!(result.warning_code, Some("convertFailed"));
+    }
+}
+
+#[cfg(test)]
+mod artifact_read_cap_pins {
+    use super::MAX_ARTIFACT_IMAGE_BYTES;
+
+    /// The command lane mirrors the review lane's Take-limited read
+    /// (metadata pre-check → `Take(cap + 1)`) to close the pre-check→read
+    /// TOCTOU; the review lane's own source pin scans only
+    /// `features/review/mod.rs`, so deleting THIS call site shipped every
+    /// suite green (r16 review m2). The >50 MiB behavioral fixture stays
+    /// waived under the r4 rationale (compile-time const vs fixture cost);
+    /// the wiring is held by a source pin, scanned over the production
+    /// region only so the needle cannot self-match.
+    #[test]
+    fn read_artifact_text_take_limited_read_stays_wired() {
+        let source = include_str!("artifacts.rs");
+        let prod_end = source
+            .find("mod visual_cache_tests {")
+            .expect("tests module present");
+        assert!(
+            source[..prod_end].contains("file.take(MAX_ARTIFACT_TEXT_BYTES + 1)"),
+            "read_artifact_text_impl must keep its Take-limited read; deleting \
+             it re-opens the pre-check→read TOCTOU the r3/r4 waves claim closed"
+        );
+    }
+
+    /// The image lane (`read_artifact_image_b64`) grew the same
+    /// Take-limited read in the r5 review, but the pin above held only the
+    /// text lane's `Take` — deleting the image lane's `Take(cap + 1)`
+    /// shipped every suite green, so a file grown between its metadata
+    /// pre-check and the read could balloon memory again (r17 limits
+    /// audit). Same production-region scan so the needle cannot self-match.
+    #[test]
+    fn read_artifact_image_take_limited_read_stays_wired() {
+        let source = include_str!("artifacts.rs");
+        let prod_end = source
+            .find("mod visual_cache_tests {")
+            .expect("tests module present");
+        assert!(
+            source[..prod_end].contains("file.take(MAX_ARTIFACT_IMAGE_BYTES + 1)"),
+            "read_artifact_image_b64 must keep its Take-limited read; deleting \
+             it re-opens the pre-check→read memory growth the r5 wave closed"
+        );
+    }
+
+    /// 值钉（r18 评审 MAJOR-3）：上面的装配扫描对任何数值都成立，行为测试
+    /// 又以常数为输入，25 MB 的审计值没有别的牙——这里钉死字面量。
+    #[test]
+    fn artifact_image_byte_cap_stays_at_25mb() {
+        assert_eq!(MAX_ARTIFACT_IMAGE_BYTES, 25_000_000);
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_read_tests {
+    use super::{MAX_ARTIFACT_IMAGE_BYTES, read_thumbnail_entry_bounded};
+
+    /// A zip entry whose header lies: the declared size is small while the
+    /// stream yields far more. Counts what was actually consumed so a test
+    /// can prove the read stopped at the cap instead of draining the entry.
+    struct LyingEntry {
+        left: u64,
+        consumed: u64,
+    }
+
+    impl std::io::Read for LyingEntry {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.left as usize);
+            buf[..n].fill(b'x');
+            self.left -= n as u64;
+            self.consumed += n as u64;
+            Ok(n)
+        }
+    }
+
+    /// r18 limits audit follow-up: the thumbnail lane guarded only the zip
+    /// header's declared size and then read the entry unbounded. A header that
+    /// under-declares must neither inflate past the cap into memory nor be
+    /// returned as a thumbnail.
+    #[test]
+    fn thumbnail_entry_read_stops_at_the_cap_when_the_header_lies() {
+        let mut entry = LyingEntry {
+            left: MAX_ARTIFACT_IMAGE_BYTES + 4096,
+            consumed: 0,
+        };
+        match read_thumbnail_entry_bounded(&mut entry, 1024) {
+            Ok(None) => {}
+            other => panic!("an entry inflating past the cap must be refused, got {other:?}"),
+        }
+        assert!(
+            entry.consumed <= MAX_ARTIFACT_IMAGE_BYTES + 1,
+            "the read must stop at cap + 1, consumed {}",
+            entry.consumed
+        );
+    }
+
+    #[test]
+    fn thumbnail_entry_over_cap_declared_size_is_refused_without_reading() {
+        let mut entry = LyingEntry {
+            left: 8,
+            consumed: 0,
+        };
+        match read_thumbnail_entry_bounded(&mut entry, MAX_ARTIFACT_IMAGE_BYTES + 1) {
+            Ok(None) => {}
+            other => panic!("a declared size over the cap must be refused, got {other:?}"),
+        }
+        assert_eq!(
+            entry.consumed, 0,
+            "the declared-size guard must not read a byte"
+        );
+    }
+
+    #[test]
+    fn thumbnail_entry_under_cap_returns_the_bytes() {
+        let mut entry = std::io::Cursor::new(b"jpeg-bytes".to_vec());
+        let buf = read_thumbnail_entry_bounded(&mut entry, 10)
+            .expect("read")
+            .expect("an under-cap entry must yield bytes");
+        assert_eq!(buf, b"jpeg-bytes");
+    }
+
+    #[test]
+    fn thumbnail_entry_read_error_stays_an_error() {
+        struct Failing;
+        impl std::io::Read for Failing {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+        }
+        let mut entry = Failing;
+        assert!(
+            read_thumbnail_entry_bounded(&mut entry, 10).is_err(),
+            "a read failure must stay an error so the caller tries the next \
+             thumbnail name instead of treating it as an over-cap entry"
+        );
+    }
+
+    /// zip reports a corrupt entry's CRC mismatch at stream end as
+    /// `InvalidData` — the same error kind an over-cap read produces. A
+    /// corrupt entry must stay an `Err` so the caller keeps trying the next
+    /// thumbnail name instead of treating it as an over-cap refusal; the
+    /// helper therefore classifies by length only, never by error kind.
+    #[test]
+    fn thumbnail_entry_corrupt_crc_keeps_the_next_name_fallthrough() {
+        struct CorruptTail {
+            yielded: bool,
+        }
+        impl std::io::Read for CorruptTail {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                // Yield a few payload bytes once, then fail with the kind
+                // zip's CRC check raises at stream end.
+                if std::mem::replace(&mut self.yielded, true) {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Invalid checksum",
+                    ))
+                } else {
+                    // read_to_end may probe with a tiny buffer first; write
+                    // whatever fits rather than assuming a minimum size.
+                    let n = buf.len().min(3);
+                    buf[..n].copy_from_slice(&b"jpe"[..n]);
+                    Ok(n)
+                }
+            }
+        }
+        let mut entry = CorruptTail { yielded: false };
+        match read_thumbnail_entry_bounded(&mut entry, 10) {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::InvalidData),
+            other => panic!("a corrupt entry must stay a read failure, got {other:?}"),
+        }
+    }
+
+    /// The command must keep routing the entry through the bounded helper and
+    /// must share the image cap instead of a second literal.
+    #[test]
+    fn thumbnail_lane_stays_on_the_bounded_entry_read() {
+        let source = include_str!("artifacts.rs");
+        let prod_end = source
+            .find("mod visual_cache_tests {")
+            .expect("tests module present");
+        let prod = &source[..prod_end];
+        assert!(
+            prod.contains("read_thumbnail_entry_bounded(&mut entry, declared_size)"),
+            "the thumbnail lane must read the zip entry through the bounded \
+             helper; an inline unbounded read re-opens the crafted-archive hole"
+        );
+        assert!(
+            !prod.contains("entry.read_to_end(&mut buf)"),
+            "the thumbnail lane must not read a zip entry unbounded"
+        );
+        assert!(
+            !prod.contains("> 25_000_000"),
+            "the thumbnail lane must share MAX_ARTIFACT_IMAGE_BYTES, not a \
+             second literal that can drift from it"
         );
     }
 }

@@ -4,6 +4,12 @@
 Added after inspecting a JSON-only copy implementation. Run uniformly on both
 versions; do not relabel this as part of the original 104-case primary oracle.
 Generated code always runs in the read-only, networkless verifier namespace.
+
+Trust level: check() accepts a child-printed completion marker plus return
+code, so a module that prints the marker and hard-exits before running the
+reference assertions can forge a pass (round-c closure deferred this to a
+standalone diagnostic line). Judgement-bearing graders must rely on the
+parent-side reconciliation in extra_api/merge_oracle instead of this tool.
 """
 
 import argparse
@@ -67,9 +73,11 @@ print('EXTRA_ORACLE_OK')
 def check(path):
     try:
         result = VerifierSubprocess.run([sys.executable, "-c", PROGRAM, str(path.resolve())],
-                                       capture_output=True, text=True, timeout=10)
+                                       capture_output=True, text=True, errors="replace", timeout=10)
         return result.returncode == 0 and "EXTRA_ORACLE_OK" in result.stdout
-    except VerifierSubprocess.TimeoutExpired:
+    except (OSError, VerifierSubprocess.TimeoutExpired):
+        # 与 prompt_eval_extra_api.check 的失败关闭口径一致：环境类 OSError
+        # 记 failed 而非 traceback 穿透。
         return False
 
 

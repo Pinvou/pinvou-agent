@@ -777,6 +777,12 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   // download's attributed session.
   assert.match(nativeHost, /pub fn note_staged_popup_download\(/);
   assert.match(nativeHost, /pub fn settle_staged_popup_download\(/);
+  const settlePopupWrapper = nativeHost.match(
+    /pub fn settle_staged_popup_download\(([\s\S]*?)\n {4}\}\n/,
+  );
+  assert.ok(settlePopupWrapper, 'popup settlement wrapper exists');
+  assert.match(settlePopupWrapper[0], /settle_staged_popup_download_with\(/);
+  assert.match(settlePopupWrapper[0], /downloads\.as_ref\(\)\.map\(\|downloads\| &\*\*downloads\)/);
   const popupKeys = nativeHost.match(
     /fn staged_popup_keys_for_download\(([\s\S]*?)\n\}\n/,
   );
@@ -836,9 +842,9 @@ test('user popups stay hidden until a page commit or a download settles', () => 
     /Ok\(true\) => \{\s*if let Some\(app\) = app \{\s*let _ = app\.emit\(\s*"browser:tabs-changed",\s*json!\(\{ "sessionId": browser_session_id, "tab": tab_token \}\),\s*\);\s*\}\s*true\s*\}/,
   );
   const settlePopup = nativeHost.match(
-    /pub fn settle_staged_popup_download\(([\s\S]*?)\n {4}\}\n/,
+    /fn settle_staged_popup_download_with\(([\s\S]*?)\n {4}\}\n/,
   );
-  assert.ok(settlePopup, 'popup settlement exists');
+  assert.ok(settlePopup, 'popup settlement seam exists');
   // A claimed popup settles before an unclaimed same-URL sibling, and the
   // settled URL releases the sibling claims — but only once none of its
   // transfers still stream: two genuine same-URL downloads on Linux are
@@ -847,12 +853,48 @@ test('user popups stay hidden until a page commit or a download settles', () => 
   // streaming transfer. The release loop stays before the surface close.
   assert.match(settlePopup[0], /claimed\(b\)\.cmp\(&claimed\(a\)\)\.then_with\(\|\| a\.cmp\(b\)\)/);
   assert.match(settlePopup[0], /if release_siblings \{\s*for sibling in matched\.iter\(\)\.skip\(1\)\s*\{\s*if let Some\(popup\) = self\.staged_popup_tabs\.get_mut\(sibling\)\s*\{\s*popup\.hosting_download = false;\s*\}\s*\}\s*\}/);
-  assert.match(settlePopup[0], /if release_siblings \{[\s\S]*?popup\.hosting_download = false;[\s\S]*?if let Some\(webview\) = app\.and_then/);
+  assert.match(settlePopup[0], /if release_siblings \{[\s\S]*?popup\.hosting_download = false;[\s\S]*?match close_entry\(&entry\.label\)/);
   // The dangling popup record of an invariant breach is dropped instead of
   // blocking the staging cap forever, and an uncloseable surface is
   // quarantined after its records are spent.
   assert.match(settlePopup[0], /staged_tabs\.get\(&key\)\.cloned\(\) else \{[\s\S]*?self\.staged_popup_tabs\.remove\(&key\);\s*return false;\s*\};/);
-  assert.match(settlePopup[0], /self\.quarantined_tabs\.insert\(key, entry\);\s*return true;\s*\}\s*\}\s*forget_tab_surface\(app, &entry\.label\);\s*true\s*\}/);
+  assert.match(settlePopup[0], /self\.quarantined_tabs\.insert\(key, entry\);\s*true\s*\}\s*\}\s*\}/);
+  // A settled popup tears down only after a confirmed close. Its own
+  // pathless vote is marked settlement-pending synchronously when Finished
+  // arrives, so the shared tab-surface teardown reports only the page's
+  // other in-flight transfers lost instead of double-releasing that seat.
+  const settleClose = settlePopup[0].indexOf('match close_entry(&entry.label)');
+  const settleForget = settlePopup[0].indexOf(
+    'forget_settled_download_popup_surface_with(app, downloads, &entry.label);',
+  );
+  assert.ok(settleClose >= 0 && settleForget > settleClose, 'teardown follows confirmed close');
+  assert.doesNotMatch(settlePopup[0], /forget_tab_surface\(|forget_settled_download_popup_surface\(|reports_lost\(|unregister_page\(/);
+  // The settled-popup and closed-tab teardowns share unregister_tab_surface
+  // and one loss-aware helper; the helper bodies are pinned too so moving
+  // reports_lost into a new wrapper cannot bypass the seam pins.
+  const settledForgetWrapper = nativeHost.match(
+    /fn forget_settled_download_popup_surface\(app: Option<&tauri::AppHandle>, label: &str\) \{([\s\S]*?)\n\}/,
+  );
+  assert.ok(settledForgetWrapper, 'settled popup teardown wrapper exists');
+  assert.match(settledForgetWrapper[0], /forget_settled_download_popup_surface_with\(/);
+  const settledForgetHelper = nativeHost.match(
+    /fn forget_settled_download_popup_surface_with\(([\s\S]*?)\n\}/,
+  );
+  assert.ok(settledForgetHelper, 'settled popup teardown seam exists');
+  assert.match(settledForgetHelper[0], /forget_tab_surface_with\(app, downloads, label\);/);
+  assert.doesNotMatch(settledForgetHelper[0], /reports_lost\(|unregister_page\(/);
+  const tabForgetHelper = nativeHost.match(
+    /fn forget_tab_surface_with\(([\s\S]*?)\n\}/,
+  );
+  assert.ok(tabForgetHelper, 'closed-tab teardown seam exists');
+  assert.match(tabForgetHelper[0], /downloads\.reports_lost\(app, &page\);/);
+  assert.match(tabForgetHelper[0], /unregister_tab_surface\(downloads, label\);/);
+  const unregisterSurface = nativeHost.match(
+    /fn unregister_tab_surface\(downloads: Option<&super::super::BrowserDownloads>, label: &str\) \{([\s\S]*?)\n\}/,
+  );
+  assert.ok(unregisterSurface, 'shared surface unregistration exists');
+  assert.match(unregisterSurface[0], /super::unregister_browser_core_webview_binding\(label\);/);
+  assert.match(unregisterSurface[0], /downloads\.unregister_page\(label\);/);
 });
 
 test('every browser/mod.rs blank-tab marker references the shared const, never a hand-typed literal', () => {
@@ -1305,7 +1347,7 @@ test('embedded downloads stage privately and ask the user through a deferred OS 
   assert.match(nativeHost, /app\.state::<super::super::BrowserDownloads>\(\)\.register_page\(\s*&label,\s*super::super::DownloadPage \{\s*session_id: session_id\.to_string\(\),\s*tab: tab_token\.to_string\(\),\s*\},\s*\);/);
   assert.match(
     nativeHost,
-    /DownloadEvent::Finished \{ url, path, success \} => \{\s*downloads\.finished\(app, &url, path\.as_deref\(\), success\);\s*\/\/ The transfer settled[\s\S]{0,1800}?let popup_session = popup_page\.as_ref\(\)\.map\(\|page\| page\.session_id\.clone\(\)\);\s*let popup_release_siblings = downloads\.in_flight_for_url\(&url\) == 0;\s*tauri::async_runtime::spawn\(async move \{\s*popup_app\s*\.state::<super::super::BrowserManager>\(\)\s*\.settle_staged_popup_download\(\s*popup_label\.as_deref\(\),\s*popup_session\.as_deref\(\),\s*&popup_url,\s*popup_release_siblings,\s*\);\s*\}\);\s*false\s*\}/,
+    /DownloadEvent::Finished \{ url, path, success \} => \{\s*let popup_page = downloads\.page_for_request\(webview\.label\(\)\);\s*\/\/[\s\S]{0,700}?downloads\.finished\(\s*app,\s*&url,\s*path\.as_deref\(\),\s*success,\s*popup_page\.as_ref\(\),?\s*\);\s*\/\/ The transfer settled[\s\S]{0,1800}?let popup_label = if downloads\.page_for_label\(webview\.label\(\)\)\.is_some\(\) \{\s*Some\(webview\.label\(\)\.to_string\(\)\)\s*\} else \{\s*None\s*\};\s*let popup_session = popup_page\.as_ref\(\)\.map\(\|page\| page\.session_id\.clone\(\)\);\s*let popup_release_siblings = downloads\.in_flight_for_url\(&url\) == 0;\s*tauri::async_runtime::spawn\(async move \{\s*popup_app\s*\.state::<super::super::BrowserManager>\(\)\s*\.settle_staged_popup_download\(\s*popup_label\.as_deref\(\),\s*popup_session\.as_deref\(\),\s*&popup_url,\s*popup_release_siblings,\s*\);\s*\}\);\s*false\s*\}/,
   );
   // Sibling claims are released only once none of the URL's transfers still
   // stream: two genuine same-URL downloads on Linux are marked wholesale,
@@ -1352,7 +1394,7 @@ test('embedded downloads stage privately and ask the user through a deferred OS 
   );
   // Closed tabs drop their attribution pages with their core binding, and a
   // closed session drops all of them at once.
-  assert.match(nativeHost, /fn forget_tab_surface\(app: Option<&tauri::AppHandle>, label: &str\) \{\s*super::unregister_browser_core_webview_binding\(label\);/);
+  assert.match(nativeHost, /fn unregister_tab_surface\(downloads: Option<&super::super::BrowserDownloads>, label: &str\) \{\s*super::unregister_browser_core_webview_binding\(label\);\s*if let Some\(downloads\) = downloads \{\s*downloads\.unregister_page\(label\);\s*\}\s*\}/);
   assert.match(nativeHost, /\.unregister_page\(label\);/);
   assert.match(nativeHost, /\.forget_all_pages\(\);/);
   assert.match(nativeHost, /\.forget_session_pages\(session_id\);/);
@@ -1362,7 +1404,7 @@ test('embedded downloads stage privately and ask the user through a deferred OS 
   // batch. Linux rides the never-closed surface and keeps reporting.
   assert.match(
     nativeHost,
-    /#\[cfg\(not\(target_os = "linux"\)\)\]\s*if let Some\(page\) = downloads\.page_for_label\(label\) \{\s*downloads\.reports_lost\(Some\(app\), &page\);\s*\}/,
+    /#\[cfg\(not\(target_os = "linux"\)\)\]\s*if let Some\(downloads\) = downloads \{\s*if let Some\(page\) = downloads\.page_for_label\(label\) \{\s*downloads\.reports_lost\(app, &page\);\s*\}\s*\}/,
   );
   // The shown workspace is mirrored into the coordinator at every visibility
   // transition — including closing the shown session while others remain and
@@ -1416,7 +1458,7 @@ test('embedded downloads stage privately and ask the user through a deferred OS 
     browserDownloads,
     /struct UrlBatch \{[\s\S]*?remaining: usize,[\s\S]*?outcomes: Vec<bool>,[\s\S]*?anonymous_votes: usize,\s*\}/,
   );
-  assert.match(browserDownloads, /fn vote_pathless_finish\(&mut self, url: &str, success: bool\) -> Vec<Effect> \{/);
+  assert.match(browserDownloads, /fn vote_pathless_finish\(\s*&mut self,\s*url: &str,\s*success: bool,\s*settled_page: Option<&DownloadPage>,\s*\) -> Vec<Effect> \{/);
   assert.match(browserDownloads, /fn resolve_finished_batch\(&mut self, url: &str\) -> Vec<Effect> \{/);
   assert.match(
     browserDownloads,
@@ -1546,6 +1588,9 @@ test('embedded downloads stage privately and ask the user through a deferred OS 
   // coordinator settles such records and releases their batch seats.
   assert.match(browserDownloads, /fn report_lost\(&mut self, id: &str, url: &str\) -> Vec<Effect> \{/);
   assert.match(browserDownloads, /pub\(crate\) fn reports_lost\(&self, app: Option<&tauri::AppHandle>, page: &DownloadPage\) \{/);
+  assert.match(browserDownloads, /let lost = registry\.loss_ids_of_page\(page\);/);
+  assert.match(browserDownloads, /settlement_pending: bool,/);
+  assert.match(browserDownloads, /fn mark_settlement_pending\(&mut self, url: &str, settled_page: Option<&DownloadPage>\)/);
 });
 
 test('download events and notices carry names and outcomes but no URL or local path', () => {
