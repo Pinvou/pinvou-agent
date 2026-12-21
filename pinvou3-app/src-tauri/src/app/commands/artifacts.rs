@@ -606,7 +606,8 @@ pub struct VisualResult {
     /// 前端只按 `warning_code` 渲染三语文案,不得直接展示本字段。
     pub warning: Option<String>,
     /// warning 的稳定分类码,前端据此取三语文案:
-    /// "truncatedPages"(仅渲染前若干页) | "convertFailed"(缺工具/转换失败/无输出页)。
+    /// "truncatedPages"(仅渲染前若干页) | "convertFailed"(缺工具/转换失败/无输出页) |
+    /// "previewTooLarge"(预览大小超过上限)。
     pub warning_code: Option<&'static str>,
 }
 
@@ -618,6 +619,24 @@ impl VisualResult {
             images: vec![],
             warning_code: warning.as_ref().map(|_| "convertFailed"),
             warning,
+        }
+    }
+
+    fn unsupported_with_code(warning: Option<String>, code: &'static str) -> Self {
+        VisualResult {
+            mode: "unsupported".into(),
+            html: None,
+            images: vec![],
+            warning_code: Some(code),
+            warning,
+        }
+    }
+
+    fn from_preview_error(error: String) -> Self {
+        if crate::features::files::file_ingest::preview_error_is_too_large(&error) {
+            VisualResult::unsupported_with_code(Some(error), "previewTooLarge")
+        } else {
+            VisualResult::unsupported(Some(error))
         }
     }
 }
@@ -637,7 +656,9 @@ struct VisualCacheEntry {
 /// tests module can see the constant it pins).
 const MAX_ARTIFACT_IMAGE_BYTES: u64 = 25_000_000;
 const MAX_VISUAL_CACHE_ENTRIES: usize = 16;
-const MAX_VISUAL_CACHE_BYTES: usize = 96 * 1024 * 1024;
+/// One cached result is exactly one preview payload, so the cache budget uses
+/// the preview aggregate budget constant instead of duplicating 96 MiB.
+const MAX_VISUAL_CACHE_BYTES: usize = crate::features::files::file_ingest::MAX_PREVIEW_TOTAL_BYTES;
 
 fn visual_result_bytes(result: &VisualResult) -> usize {
     result.html.as_ref().map_or(0, |s| s.len())
@@ -672,21 +693,26 @@ fn visual_cache_path(key: &str) -> &str {
 fn visual_cache_insert(
     state: &mut std::collections::HashMap<String, VisualCacheEntry>,
     key: String,
-    result: VisualResult,
+    result: &VisualResult,
 ) {
     // A result that alone exceeds the byte budget is simply not cached:
     // once inserted, the eviction loop would drain the whole table
     // (including unrelated hot entries) and finally evict the result
-    // itself — one large result wiping the entire cache. The caller's
-    // response was cloned before insert, so skipping the cache does not
-    // affect this return.
-    if visual_result_bytes(&result) > MAX_VISUAL_CACHE_BYTES {
+    // itself — one large result wiping the entire cache. Borrowing avoids
+    // cloning an over-budget result just to reject it below.
+    if visual_result_bytes(result) > MAX_VISUAL_CACHE_BYTES {
         return;
     }
     let path = visual_cache_path(&key).to_string();
     state.retain(|k, _| visual_cache_path(k) != path);
     let touched = visual_cache_next_tick();
-    state.insert(key, VisualCacheEntry { result, touched });
+    state.insert(
+        key,
+        VisualCacheEntry {
+            result: result.clone(),
+            touched,
+        },
+    );
     while state.len() > MAX_VISUAL_CACHE_ENTRIES {
         evict_oldest_visual_entry(state);
     }
@@ -753,7 +779,7 @@ pub async fn render_artifact_visual(path: String) -> Result<VisualResult, String
                         warning: None,
                         warning_code: None,
                     },
-                    Err(e) => VisualResult::unsupported(Some(e)),
+                    Err(e) => VisualResult::from_preview_error(e),
                 }
             }
             // PDF / 演示稿 → 逐页 PNG。演示稿先转 PDF 再逐页(每页=一张幻灯片)。
@@ -773,7 +799,7 @@ pub async fn render_artifact_visual(path: String) -> Result<VisualResult, String
                         // 文案里的页数上限与 VISUAL_PDF_MAX_PAGES 一致,两端同改。
                         warning_code: truncated.then_some("truncatedPages"),
                     },
-                    Err(e) => VisualResult::unsupported(Some(e)),
+                    Err(e) => VisualResult::from_preview_error(e),
                 }
             }
             // 文字文档 / 电子表格 → 自包含 HTML(版式 + 内联图片)。
@@ -786,7 +812,7 @@ pub async fn render_artifact_visual(path: String) -> Result<VisualResult, String
                         warning: None,
                         warning_code: None,
                     },
-                    Err(e) => VisualResult::unsupported(Some(e)),
+                    Err(e) => VisualResult::from_preview_error(e),
                 }
             }
             _ => VisualResult::unsupported(None),
@@ -797,7 +823,7 @@ pub async fn render_artifact_visual(path: String) -> Result<VisualResult, String
 
     // unsupported 不缓存：可能是工具暂缺，装上后下次重试。
     if result.mode != "unsupported" {
-        visual_cache_insert(&mut visual_cache().lock(), cache_key, result.clone());
+        visual_cache_insert(&mut visual_cache().lock(), cache_key, &result);
     }
     Ok(result)
 }
@@ -1211,8 +1237,8 @@ mod visual_cache_tests {
     #[test]
     fn same_path_stale_mtime_yields_on_insert() {
         let mut state = fresh_state();
-        visual_cache_insert(&mut state, "/a/doc.docx|1001".into(), result_with(8));
-        visual_cache_insert(&mut state, "/a/doc.docx|2002".into(), result_with(8));
+        visual_cache_insert(&mut state, "/a/doc.docx|1001".into(), &result_with(8));
+        visual_cache_insert(&mut state, "/a/doc.docx|2002".into(), &result_with(8));
         assert_eq!(state.len(), 1, "stale same-path mtime key must yield");
         assert!(state.contains_key("/a/doc.docx|2002"));
     }
@@ -1224,8 +1250,8 @@ mod visual_cache_tests {
         // `/tmp/a`, making unrelated files sharing the prefix
         // (`/tmp/a|c.pdf`) evict each other's entries.
         let mut state = fresh_state();
-        visual_cache_insert(&mut state, "/tmp/a|b.pdf|1".into(), result_with(8));
-        visual_cache_insert(&mut state, "/tmp/a|c.pdf|1".into(), result_with(8));
+        visual_cache_insert(&mut state, "/tmp/a|b.pdf|1".into(), &result_with(8));
+        visual_cache_insert(&mut state, "/tmp/a|c.pdf|1".into(), &result_with(8));
         assert_eq!(
             state.len(),
             2,
@@ -1234,7 +1260,7 @@ mod visual_cache_tests {
         assert!(state.contains_key("/tmp/a|b.pdf|1"));
         assert!(state.contains_key("/tmp/a|c.pdf|1"));
         // A same-name file (containing |) with a fresh mtime must still yield the old entry.
-        visual_cache_insert(&mut state, "/tmp/a|b.pdf|2".into(), result_with(8));
+        visual_cache_insert(&mut state, "/tmp/a|b.pdf|2".into(), &result_with(8));
         assert_eq!(
             state.len(),
             2,
@@ -1249,7 +1275,7 @@ mod visual_cache_tests {
     fn entry_cap_evicts_oldest_touched() {
         let mut state = fresh_state();
         for i in 0..=MAX_VISUAL_CACHE_ENTRIES as u64 {
-            visual_cache_insert(&mut state, format!("/p/{i}.pdf|1"), result_with(8));
+            visual_cache_insert(&mut state, format!("/p/{i}.pdf|1"), &result_with(8));
         }
         assert_eq!(state.len(), MAX_VISUAL_CACHE_ENTRIES);
         assert!(
@@ -1264,7 +1290,7 @@ mod visual_cache_tests {
         let mut state = fresh_state();
         let per = MAX_VISUAL_CACHE_BYTES / 4 + 1024;
         for i in 0..4 {
-            visual_cache_insert(&mut state, format!("/big/{i}.pdf|1"), result_with(per));
+            visual_cache_insert(&mut state, format!("/big/{i}.pdf|1"), &result_with(per));
         }
         assert!(
             state
@@ -1283,11 +1309,11 @@ mod visual_cache_tests {
         // let alone wipe the whole table (including unrelated hot entries)
         // in the eviction loop.
         let mut state = fresh_state();
-        visual_cache_insert(&mut state, "/a/small.pdf|1".into(), result_with(8));
+        visual_cache_insert(&mut state, "/a/small.pdf|1".into(), &result_with(8));
         visual_cache_insert(
             &mut state,
             "/a/huge.pdf|1".into(),
-            result_with(MAX_VISUAL_CACHE_BYTES + 1),
+            &result_with(MAX_VISUAL_CACHE_BYTES + 1),
         );
         assert_eq!(state.len(), 1);
         assert!(
@@ -1298,6 +1324,26 @@ mod visual_cache_tests {
             !state.contains_key("/a/huge.pdf|1"),
             "a single result over the byte budget is not cached"
         );
+    }
+
+    #[test]
+    fn from_preview_error_maps_size_refusal_to_preview_too_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.png");
+        let size = 64 * 1024 * 1024 + 1;
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        let error = crate::features::files::file_ingest::image_file_to_data_uri(&path).unwrap_err();
+        let result = VisualResult::from_preview_error(error);
+        assert_eq!(result.mode, "unsupported");
+        assert_eq!(result.warning_code, Some("previewTooLarge"));
+        assert!(result.warning.is_some());
+    }
+
+    #[test]
+    fn from_preview_error_keeps_non_size_refusal_as_convert_failed() {
+        let result = VisualResult::from_preview_error("LibreOffice 转换失败".into());
+        assert_eq!(result.mode, "unsupported");
+        assert_eq!(result.warning_code, Some("convertFailed"));
     }
 }
 
