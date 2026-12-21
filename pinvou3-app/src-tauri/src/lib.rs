@@ -5,16 +5,12 @@ mod core;
 pub mod features;
 pub mod platform;
 
-// The Windows unit-test harness imports TaskDialogIndirect. Link the same
-// Common Controls v6 manifest resource as the Tauri executable so the loader
-// can start the harness before any Rust test code runs.
-#[cfg(all(test, target_os = "windows", target_env = "msvc"))]
-#[link(
-    name = "pinvou3_lib_test_resource",
-    kind = "static",
-    modifiers = "+whole-archive"
-)]
-unsafe extern "C" {}
+// The Windows unit-test harness imports TaskDialogIndirect and needs the
+// Common Controls v6 manifest. tauri-build 2.8 links the resource into every
+// artifact (compile_for_everything), including this harness, so no cfg(test)
+// #[link] is needed anymore; re-archiving the resource here would duplicate
+// it on the test link line and break under lld-link (see
+// windows_rust_test_manifest_contract.test.js, which pins the absence).
 
 use std::io::Write as _;
 
@@ -902,6 +898,16 @@ pub(crate) fn remove_agents_index_entry(
 }
 
 pub fn run() {
+    // The computer-use UIA helper is THIS executable re-spawned with the
+    // helper argv on a hidden desktop; the check must run before ANY app
+    // initialization (window, tray, runtime) — the helper process is a pipe
+    // server for one session and never builds the app. Windows-only: the
+    // hidden-desktop stack (and therefore the helper) exists there alone,
+    // and the OS cfg lives inside the platform adapter (this call answers
+    // false, and the app boots, everywhere else).
+    if features::computer_use::run_as_uia_helper_if_invoked() {
+        return;
+    }
     // WebKitGTK reads its RemoteInspector endpoint while constructing the first
     // WebContext, so the browser feature must reserve it before Tauri starts.
     features::browser::prepare_process_environment();
@@ -1094,8 +1100,14 @@ pub fn run() {
             // Attach the logging backend in ALL builds, not just debug: without
             // it every log:: line — connector and updater failure causes among
             // them — is a no-op in release and the raw cause of a failure is
-            // lost. LogDir is the OS-standard per-app log directory and the
-            // plugin's default rotation keeps the file bounded (KeepOne, 40KB).
+            // lost. LogDir is the OS-standard per-app log directory. The size
+            // cap is explicit (limits-audit EA6a-6): the plugin's default is
+            // only 40KB per file (tauri-plugin-log DEFAULT_MAX_FILE_SIZE),
+            // which loses diagnostic history within minutes of an issue; 2MB
+            // keeps the disk bounded while retaining hours of history. The
+            // rotation strategy stays KeepOne (the plugin default, now pinned
+            // explicitly against default drift): one file, recreated when it
+            // exceeds the cap — no accumulation.
             // The Stdout target is debug-only: packaged Windows runs without a
             // console (`windows_subsystem = "windows"`), where stdout writes
             // fail and fern's error fallback then panics the logging thread
@@ -1115,6 +1127,8 @@ pub fn run() {
             if let Err(e) = app.handle().plugin(
                 tauri_plugin_log::Builder::default()
                     .level(log::LevelFilter::Info)
+                    .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepOne)
+                    .max_file_size(2_000_000)
                     .targets(log_targets)
                     .build(),
             ) {
@@ -1534,6 +1548,9 @@ pub fn run() {
                             crate::features::assistant::pending_user_input::clear_session(
                                 session_id,
                             );
+                            crate::features::assistant::pending_approvals::clear_session(
+                                session_id,
+                            );
                             crate::features::memory::discard_turn_capture(session_id);
                             // The computer-use audit trail is per-session
                             // metadata about what the agent did on the user's
@@ -1813,6 +1830,8 @@ pub fn run() {
             commands::connectors::ima_connect,
             commands::connectors::ima_logout,
             commands::settings::get_settings,
+            commands::settings::get_ask_on_guardrail_default,
+            commands::settings::set_ask_on_guardrail_default,
             commands::runtime::get_platform_capabilities,
             commands::settings::submit_feedback,
             commands::settings::get_effective_model_config,
@@ -2062,6 +2081,10 @@ pub fn run() {
             commands::interaction::cancel_user_input,
             commands::interaction::get_pending_user_inputs,
             commands::interaction::summon_pinvou,
+            commands::interaction::decide_approval,
+            commands::interaction::get_pending_approvals,
+            commands::interaction::set_session_mode,
+            commands::interaction::set_ask_on_guardrail,
             commands::personas::save_session_pinvou_reviews,
             commands::personas::get_session_pinvou_reviews,
             commands::interaction::get_super_permission_status,
@@ -2110,6 +2133,7 @@ pub fn run() {
             commands::knowledge::kb_index_resume,
             commands::knowledge::kb_index_retry_file,
             commands::knowledge::kb_documents,
+            commands::knowledge::kb_documents_for_publish,
             commands::knowledge::kb_remove_document,
             commands::knowledge::kb_embed_info,
             commands::knowledge::kb_model_status,

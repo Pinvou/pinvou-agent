@@ -113,6 +113,27 @@ pub fn path_component_suffix(component: &OsStr, suffix: &str) -> bool {
     component.to_string_lossy().ends_with(suffix)
 }
 
+/// Whether the host's default volume resolves basenames case-insensitively.
+/// macOS default APFS volumes fold case, so uppercase and non-ASCII aliases
+/// (`NODE_MODULES`, `id_rſa`) name the same on-disk entry as the blocklist
+/// spelling. This is a target-OS default-volume assumption rather than a
+/// per-mount probe: a case-sensitive APFS volume would over-exclude
+/// `Target`/`Build`/`.SSH` (fail-closed for privacy), while Linux remains
+/// byte-exact below.
+#[cfg(target_os = "macos")]
+pub fn host_filesystem_names_case_insensitive() -> bool {
+    true
+}
+
+/// Linux and fallback Unix filesystems are case-sensitive by default
+/// (`ext4`/`xfs`/`btrfs`), so basename blocklists compare byte-exactly.
+/// Target-OS default-volume assumption, not a per-mount probe: vfat/exFAT/
+/// casefold mounts on Linux still miss uppercase blocklist directories.
+#[cfg(not(target_os = "macos"))]
+pub fn host_filesystem_names_case_insensitive() -> bool {
+    false
+}
+
 /// Unix 文件系统路径的稳定标识 key(按原串字节)。大小写不敏感卷上同一文件
 /// 可被多种拼写引用,grant 身份匹配按「不同 key」失败闭合(宁可重新授权,
 /// 不凭拼写放宽),故刻意不折叠。
@@ -368,6 +389,14 @@ mod tests {
         assert!(
             validate_upload_location_under_home(Path::new("/tmp"), Path::new("/etc/passwd"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn host_filesystem_names_case_semantics_follow_platform() {
+        assert_eq!(
+            host_filesystem_names_case_insensitive(),
+            cfg!(target_os = "macos")
         );
     }
 

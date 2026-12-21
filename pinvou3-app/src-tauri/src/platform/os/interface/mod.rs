@@ -7,11 +7,11 @@ pub use clipboard::read_clipboard_image;
 
 pub use path::{
     apply_user_npm_prefix, configure_onnxruntime_dylib, connector_cli_command,
-    external_application_path, file_url_from_path, filesystem_path_identity_key, kill_pid_tree,
-    null_device, obsidian_config_path, path_component_eq, path_component_prefix,
-    path_component_suffix, path_identity_is_same_or_nested, path_relative_suffix_under,
-    path_starts_with_folded, platform_compat_path, python_command, user_home_dir,
-    validate_upload_location,
+    external_application_path, file_url_from_path, filesystem_path_identity_key,
+    host_filesystem_names_case_insensitive, kill_pid_tree, null_device, obsidian_config_path,
+    path_component_eq, path_component_prefix, path_component_suffix,
+    path_identity_is_same_or_nested, path_relative_suffix_under, path_starts_with_folded,
+    platform_compat_path, python_command, user_home_dir, validate_upload_location,
 };
 // The folding primitives are consumed by the os adapters through this module
 // path (`super::interface::volume_fold_*`). macOS/Windows adapters consume
@@ -40,7 +40,7 @@ pub use permission::{
 pub use system::{
     archive_dependency_packages, archive_tool_exists, archive_tool_path, bundled_node,
     command_exists, create_private_dir, current_system_locale, email_dependency_packages,
-    email_manual_hint, email_tool_exists, libreoffice_missing_message,
+    email_manual_hint, email_tool_exists, libreoffice_fontconfig_env, libreoffice_missing_message,
     libreoffice_open_fallback_needed, libreoffice_tool_path, make_private_dir,
     msg_converter_required, nvidia_smi_candidates, ocr_dependency_packages, ocr_tessdata_dir,
     ocr_tool_exists, ocr_tool_path, open_target, pandoc_dependency_packages,

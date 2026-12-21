@@ -55,7 +55,7 @@ Use:
 <type>(<scope>)!: <English description>
 ```
 
-`scope` and `!` are optional. Allowed types are `feat`, `fix`, `refactor`, `perf`, `docs`, `style`, `test`, `build`, `ci`, `chore`, and `revert`. Write concise English descriptions of at most 50 characters without ending punctuation. CI validates the format, not the language.
+`scope` and `!` are optional. Allowed types are `feat`, `fix`, `refactor`, `perf`, `docs`, `style`, `test`, `build`, `ci`, `chore`, and `revert`. Write concise English descriptions of at most 72 characters without ending punctuation. CI validates the format, not the language.
 
 Use English for branches, issues, pull requests, commits, code comments, developer documentation, and diagnostics. Existing history and localized resources are exempt; UI copy follows [AGENTS.md](AGENTS.md).
 
@@ -109,8 +109,13 @@ The Linux Rust jobs prepare disk with `scripts/ci-rust-disk.py`, which removes
 only the unused preinstalled SDK directories (Android, .NET, Haskell/ghcup,
 Julia by default; optionally the hostedtoolcache and browser bundles with
 `--aggressive`) on disposable GitHub-hosted Linux runners; it refuses
-self-hosted runners, redirected paths, and an undersized disk
-(`--min-free-gib`, default 12). The pr-check rust-test job calls it before the
+deletion on self-hosted runners (which may pass a read-only floor check with
+`--check-only`), redirected paths, and an undersized disk
+(`--min-free-gib`, default 12). Check-only mode has no workflow wiring yet — it
+is an operator affordance, invoked as `GITHUB_WORKSPACE=<repo checkout>
+RUNNER_ENVIRONMENT=self-hosted python3 scripts/ci-rust-disk.py --check-only
+[--min-free-gib N]`; `scripts/prune-rust-test-artifacts.py` is likewise not
+wired into any workflow yet. The pr-check rust-test job calls it before the
 swap file and caches land with a 24 GiB floor, again before the cache restore,
 and again after it (12 GiB floor); the release build jobs run the same
 preparation once with a 24 GiB floor. Hosted Linux

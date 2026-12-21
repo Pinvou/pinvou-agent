@@ -776,8 +776,11 @@ async function visibilityBox(page, cardText, modeLabel, click) {
     const noWrite=!window.__TOOL_STORE_TEST__.calls.some(x=>x.cmd==='set_bundle_visibility');
     return boxes.length>0&&boxes.every(b=>b.disabled)&&noWrite&&document.body.innerText.includes('读取可见性配置失败');
   }));
-  await page.click('[data-testid="tool-store-manage-visibility"]');
+  // The failure alert overlay can swallow this close click under puppeteer 26's
+  // covered-element hit-testing, so clear the alert first (the click itself
+  // stays the management-state toggle).
   await dismiss(page);
+  await page.click('[data-testid="tool-store-manage-visibility"]');
 
   // companion 卡可见性 id 往返（五轮评审）：勾选隐藏的写入须归一为所属包 id
   // （government-writing→gongwen，与安装态联动同源 skillToMcp）；mock 复刻后端归一后

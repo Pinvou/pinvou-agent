@@ -730,7 +730,7 @@ fn normalize_root(path: &std::path::Path) -> std::path::PathBuf {
 /// apply_restore 前的 ACP peer 最后一刻复检（评审 r7 M2 引入于 rewind 侧；
 /// r11 M3 提取为共用函数，undo 侧同款调用——正门只拦「检查时已在途」的 ACP
 /// 写入，预约→apply 之间放入的写入由本复检兜底，残余 check-then-act 窗口
-/// （复检返回→apply 启动）在 §12 如实披露）。
+/// （复检返回→apply 启动）在本注释如实披露；设计文档无对应条目）。
 async fn reject_if_acp_peer_busy_before_apply(
     store: &SessionStore,
     acp_pool: &AcpPool,
@@ -949,7 +949,7 @@ fn production_execution_root_resolver(
 /// 道例外（评审 r7 M2）**：ACP prompt 的 admit 不经 EnginePool、不读该 flag，
 /// 正门只能拦「检查时已在途」的 ACP 写入；预约→apply 之间放入的 ACP 写入由
 /// rewind_to_turn 的 apply 前复检兜底，残余窗口（复检返回→apply 启动）在
-/// 设计 §12 如实披露。
+/// 本注释如实披露（设计文档无对应条目）。
 ///
 /// ACP 会话：本函数的 is_busy 闭包只覆盖 EnginePool（原生车道）；ACP turn 不
 /// 经 EnginePool，其忙碌由 [`reject_if_peer_busy`] 的 ACP 腿
@@ -1199,6 +1199,38 @@ pub async fn rewind_to_turn(
     }
     let plan = resolve_rewind_plan(entries, keep_turns, conversation_only)?;
 
+    // 操作级回退准入锁（limits-audit review P2，预检-落点竞态）：在预检之前
+    // 取跨进程 rewind 备份 flock，guard 持有跨 预检→恢复→截断 全程、截断返回
+    // 后释放。预检-落点窗口由此闭合——并发第二回退在预检入口被 10s 有界等待
+    // 顶回，发生在任何不可逆变更之前，「工作区已恢复却被拒 → 无绑定 Undo →
+    // 重试绑定被恢复态污染」两个形态同时消失。持有期变长使 purge 的
+    // try_lock 更易跳过，跳过留下的孤儿条目由截断/预检增长点的孤儿回收
+    // 自愈（见 sessions::rewind 的回收路径）——同一 PR 落地。
+    let admission = tauri::async_runtime::spawn_blocking(move || {
+        crate::features::sessions::lock_rewound_turns_file()
+            .map_err(|error| format!("回退准入锁获取失败，已中止回退: {error:#}"))
+    })
+    .await
+    .map_err(|error| format!("回退准入锁任务失败: {error}"))??;
+
+    // 备份准入预检（review P2，编排次序）：恢复工作区之前按截断落点的同一
+    // 口径跑全部备份准入（单条上限 + 全局预算余量）。先前「先恢复代码、
+    // 后发现超限被拒」会留下工作区已回滚、对话未动、无 Undo 条目、且重试
+    // 必然复现同一拒绝的死锁形态——预检让拒绝发生在任何不可逆变更之前。
+    // 预检-落点窗口由上方持有的准入 flock 闭合（无写方能在此期间改写
+    // sidecar），落点处的权威检查保持为纵深防御（同口径，拒绝语义一致）。
+    {
+        let store_precheck = store.inner().clone();
+        let session_id_precheck = session_id.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            store_precheck
+                .precheck_rewind_truncate(&session_id_precheck, keep_turns)
+                .map_err(|error| format!("回退备份预检失败，已中止回退: {error:#}"))
+        })
+        .await
+        .map_err(|error| format!("回退预检任务失败: {error}"))??;
+    }
+
     // 1) 恢复代码（内部强制 PreRestore，失败则中止）；降级模式跳过本步。
     // 评审 r6 M2：恢复拆为 prepare（创建/复用 PreRestore，不动工作区）+ apply
     // （read-tree → purge → checkout-index → clean）两段，中间落 pending_rewind
@@ -1211,8 +1243,8 @@ pub async fn rewind_to_turn(
     // 预约时检查过，但 ACP prompt 的 admit 不经 EnginePool、不受执行根回退 flag
     // 拦截（围栏是单向的）——预约与 apply 之间仍可能放进同根 ACP 会话的写入。
     // 此处把窗口从「整个 apply（秒级）」压缩到「复检返回 → apply 启动」；残余
-    // check-then-act 窗口如实记录（§12 与 busy_peer_on_same_execution_root 的
-    // 注释已按实际保证范围改写）。
+    // check-then-act 窗口在此如实记录（busy_peer_on_same_execution_root 的注释
+    // 已按实际保证范围改写；设计文档无对应条目）。
     let mut restored_checkpoint = None;
     if let Some(checkpoint) = plan.checkpoint {
         // r39 M2：入口不同边界拒绝——必须先于 prepare_restore。prepare 会登记
@@ -1408,12 +1440,23 @@ pub async fn rewind_to_turn(
     // reported rewound_turns: 0 with no sidecar proof) is deleted; the
     // protocol-contradictory state is refused honestly by the write-side
     // r36-M2 guard.
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        store_truncate.truncate_to_user_turn(&session_id_truncate, keep_turns, pre_restore_id)
+    // 准入锁已持有（预检之前取得），截断走 locked 变体传入 guard——内部
+    // 不再重复取 flock（同进程第二个描述符必冲突）。guard 所有权随闭包
+    // 进出：截断返回（成功或失败）即把 guard 带回本协程释放，作废/回收
+    // 步骤不再占用跨进程写方窗口。
+    let (truncate_result, admission) = tauri::async_runtime::spawn_blocking(move || {
+        let result = store_truncate.truncate_to_user_turn_locked(
+            &session_id_truncate,
+            keep_turns,
+            pre_restore_id,
+            &admission,
+        );
+        (result, admission)
     })
     .await
-    .map_err(|error| format!("截断对话任务失败: {error}"))?
-    .map_err(|error| match &restored_checkpoint {
+    .map_err(|error| format!("截断对话任务失败: {error}"))?;
+    drop(admission);
+    let outcome = truncate_result.map_err(|error| match &restored_checkpoint {
         // 代码已回退而对话未截断：备份未写成 → undo 记录不存在，「撤销回退」
         // 不可用；独立的 restore 入口已移除。可执行的自救只有重试回退（恢复
         // 幂等，重试会重做恢复与截断）；回滚点 id 仅作排查线索如实给出。
@@ -1611,6 +1654,25 @@ pub async fn undo_last_rewind(
     )
     .await?;
 
+    // 操作级回退准入锁（limits-audit review P2，与 forward rewind 同序）：
+    // 在可反悔预检与任何工作区/对话变更**之前**取跨进程 rewind 备份 flock，
+    // guard 持有跨 预检→恢复代码→恢复对话 全程。旧序是「先恢复代码、后由
+    // restore_rewound_turns 在内部取 scheduled_mutation → 备份锁 → flock」：
+    // sidecar flock 是全局锁，不同执行根的重叠写方（CLI 回退另一会话即现实
+    // 竞争者，本命令的执行根互斥管不到它）可让对话恢复在 10s 有界等待后
+    // 失败——代码已反悔、对话未反悔，且等待期间还持有 forward rewind 需要
+    // 的 scheduled_mutation。先取准入锁后：准入失败（含超时）发生在任何
+    // 不可逆变更之前，等待期间不再持有任何进程内锁；持有期形状与 forward
+    // rewind 的「准入 → 恢复 → 截断」一致，两个方向无锁序倒置。持有期变长
+    // 使 purge 的 try_lock 更易跳过（孤儿条目，由增长点回收自愈）——与
+    // rewind_to_turn 的披露同一口径。
+    let admission = tauri::async_runtime::spawn_blocking(move || {
+        crate::features::sessions::lock_rewound_turns_file()
+            .map_err(|error| format!("回退准入锁获取失败，已中止反悔: {error:#}"))
+    })
+    .await
+    .map_err(|error| format!("反悔准入锁任务失败: {error}"))??;
+
     // r41 M1：活暂记拒绝——undo 的旧记录清理曾无条件删暂记（step 3 的
     // clear_pending_rewind），崩溃回退的 P1（真前态唯一在应用内指针）被未
     // 消费孤儿化：对话还原到 #1 前态、文件停在崩溃 #2 目标树、sidecar 记录
@@ -1630,8 +1692,9 @@ pub async fn undo_last_rewind(
     }
 
     // 预检先于 restore：可反悔条件全部满足才动代码，把「代码已反悔、对话未
-    // 反悔」的窗口压到最小（restore_rewound_turns 落盘前还会在 mutation 锁内
-    // 复核 turn 数 + revision 双条件）。
+    // 反悔」的窗口压到最小（restore_rewound_turns_locked 落盘前还会在
+    // mutation 锁内复核 turn 数 + revision 双条件）。预检在准入锁持有期内
+    // 运行：无写方能在预检与恢复之间改写 sidecar 的最新记录。
     let store_probe = store.inner().clone();
     let ledger_probe = ledger.clone();
     let session_id_probe = session_id.clone();
@@ -1705,14 +1768,20 @@ pub async fn undo_last_rewind(
     //    移出 async worker）。此步失败 = 代码已反悔而对话未反悔——如实报错
     //    并留可诊断日志（含回滚点 id 供人工对齐）；记录未消费，重试仍会恢复
     //    到同一个绑定回滚点，不会因步骤 1 新打的 PreRestore 而漂移。
+    //    准入锁已持有（预检之前取得），恢复走 locked 变体传入 guard——内部
+    //    不再重复取 flock（同进程第二个描述符必冲突）。guard 所有权随闭包
+    //    进出：恢复返回（成功或失败）即把 guard 带回本协程释放。
     let store_restore = store.inner().clone();
     let session_id_restore = session_id.clone();
-    let restored = tauri::async_runtime::spawn_blocking(move || {
-        store_restore.restore_rewound_turns_detailed(&session_id_restore)
+    let (restore_result, admission) = tauri::async_runtime::spawn_blocking(move || {
+        let result =
+            store_restore.restore_rewound_turns_detailed_locked(&session_id_restore, &admission);
+        (result, admission)
     })
     .await
-    .map_err(|error| format!("恢复对话任务失败: {error}"))?
-    .map_err(|error| {
+    .map_err(|error| format!("恢复对话任务失败: {error}"))?;
+    drop(admission);
+    let restored = restore_result.map_err(|error| {
         // 区分可重试与条件已破（评审 M7）：revision/turn 数不匹配（「不可反悔」）
         // 时重试必然再败，如实告知记录仍在、需人工处理，不把用户引向无效重试；
         // IO 类失败（记录未消费）才可安全重试。
@@ -2006,7 +2075,7 @@ mod tests {",
             .map_or(rest.len(), |offset| offset);
         let body = &rest[..body_end];
         let full_refusal_at = body
-            .find("checkpoints::peek_pending_rewind(&ledger)")
+            .find("pending.checkpoint_id != checkpoint.id")
             .expect("the full-path different-boundary refusal must exist (r39 M2)");
         let prepare_at = body
             .find("checkpoints::prepare_restore(")
@@ -2015,7 +2084,7 @@ mod tests {",
             .find("pending.transcript_revision != transcript_revision")
             .expect("the degraded-leg revision-mismatch refusal must exist (r40 M2)");
         let truncate_at = body
-            .find("truncate_to_user_turn(&session_id_truncate")
+            .find("truncate_to_user_turn_locked(")
             .expect("the truncate call must exist");
         assert!(
             full_refusal_at < prepare_at,
@@ -2106,6 +2175,24 @@ mod tests {",
                 "{signature}: the latch recheck must sit after the root-flag set                  (entry probe: {first}, flag: {flag_at}, recheck: {recheck})"
             );
         }
+        // M5 (review): the replay arm's post-flag compaction recheck was the
+        // third production site and stayed unpinned — deleting it left the
+        // whole suite green while reopening the resurrect window (compaction
+        // enqueued inside the root-flag window persists the pre-rewind
+        // transcript back after the replay's truncate).
+        let reconcile = production_body(src, "async fn reconcile_pending_rewind(");
+        let reconcile_flag = reconcile
+            .find("pool.begin_execution_root_rewind(execution)")
+            .unwrap_or_else(|| panic!("the replay arm must set the execution-root rewind flag"));
+        let reconcile_recheck = reconcile
+            .find("pool.is_compaction_in_flight(session_id)")
+            .unwrap_or_else(|| {
+                panic!("the replay arm must RECHECK the compaction latch after the root flag (M5)")
+            });
+        assert!(
+            reconcile_recheck > reconcile_flag,
+            "the replay arm's latch recheck must sit after the root-flag set (M5)"
+        );
     }
 
     /// r47 MAJOR-3 (review, mutation audit exp.4): the r28-B1 POST-truncate
@@ -4814,5 +4901,129 @@ fn ",
         );
         let state = rewind_undo_state_inner(&store, |_| false, &missing).expect("不得 panic");
         assert_eq!(state, None, "不存在的会话没有可反悔状态");
+    }
+
+    /// r17 review: the backup admission precheck had no pin on either
+    /// orchestrator — deleting the precheck block left the entire suite
+    /// green while re-arming the restored-then-refused deadlock the
+    /// precheck exists to close (the PR's own r12-M2 gap class). This pin
+    /// is scoped to the `rewind_to_turn` production region, so a call in
+    /// test code cannot satisfy it, and holds the orchestration order:
+    /// admission must run before the workspace restore.
+    #[test]
+    fn rewind_precheck_stays_wired_before_the_restore() {
+        let source = include_str!("checkpoints.rs");
+        let start = source
+            .find("pub async fn rewind_to_turn")
+            .expect("rewind_to_turn must exist");
+        let region = &source[start..];
+        let precheck = region
+            .find("precheck_rewind_truncate(&session_id_precheck, keep_turns")
+            .expect("the backup admission precheck must stay wired in rewind_to_turn");
+        let restore = region
+            .find("checkpoints::prepare_restore(")
+            .expect("the restore step must stay present");
+        assert!(
+            precheck < restore,
+            "the precheck must run before any workspace restore (orchestration order is the fix)"
+        );
+    }
+    /// limits-audit review P2: the precheck-then-refused race is closed by
+    /// holding the cross-process rewind flock as an operation-level admission
+    /// token — acquired BEFORE the precheck, passed into the locked truncate
+    /// variant, and released only after the truncate returns. Moving the
+    /// acquisition after the precheck (or dropping the guard before the
+    /// truncate) re-opens the window where a concurrent writer consumes the
+    /// budget between projection and landing, restoring the
+    /// restored-then-refused deadlock and the retry's polluted PreRestore
+    /// binding. Same source-scan shape as the precheck pin above; the region
+    /// is the `rewind_to_turn` production body, so test code cannot satisfy
+    /// it.
+    #[test]
+    fn rewind_admission_lock_spans_precheck_through_truncate() {
+        let source = include_str!("checkpoints.rs");
+        let start = source
+            .find("pub async fn rewind_to_turn")
+            .expect("rewind_to_turn must exist");
+        let end = source[start..]
+            .find("pub struct RewindUndoInfo")
+            .expect("the region end marker must exist");
+        let region = &source[start..start + end];
+        let flock = region
+            .find("crate::features::sessions::lock_rewound_turns_file()")
+            .expect("rewind_to_turn must take the operation-level admission flock itself");
+        let precheck = region
+            .find("precheck_rewind_truncate(&session_id_precheck, keep_turns")
+            .expect("the backup admission precheck must stay wired");
+        let truncate = region
+            .find("truncate_to_user_turn_locked(")
+            .expect("the truncate must go through the locked variant that receives the held guard");
+        let guard_arg = region
+            .find("&admission,")
+            .expect("the locked truncate must receive the held admission guard");
+        let drop_guard = region
+            .find("drop(admission);")
+            .expect("the admission guard must be released at a deterministic point");
+        assert!(
+            flock < precheck,
+            "the admission flock must be acquired BEFORE the precheck (the whole point: the concurrent second rewind is refused before any irreversible change)"
+        );
+        assert!(
+            guard_arg < drop_guard && truncate < drop_guard,
+            "the admission guard must be released only AFTER the truncate landing (release earlier re-opens the precheck-truncate window)"
+        );
+    }
+    /// limits-audit review P2 (undo direction): the undo orchestrator used to
+    /// restore the working tree FIRST and only then enter
+    /// `restore_rewound_turns`, which acquires scheduled_mutation → backup
+    /// mutex → cross-process flock inside. The sidecar flock is global, so a
+    /// competing rewind on a DIFFERENT execution root (beyond this command's
+    /// root guard) could park the undo for the bounded wait after the code
+    /// was already restored, then fail there — tree restored, transcript not,
+    /// while also pinning the mutation lock forward rewind needs. The pin
+    /// holds the fixed order in the `undo_last_rewind` production region:
+    /// admission flock → undoability precheck → code restore → locked
+    /// transcript restore, guard released only after that restore returns,
+    /// and the self-locking public restore variant must stay gone.
+    #[test]
+    fn undo_admission_lock_spans_the_precheck_through_both_restores() {
+        let source = include_str!("checkpoints.rs");
+        let start = source
+            .find("pub async fn undo_last_rewind")
+            .expect("undo_last_rewind must exist");
+        let end = source[start..]
+            .find("#[cfg(test)]")
+            .expect("the region end marker must exist");
+        let region = &source[start..start + end];
+        let flock = region
+            .find("crate::features::sessions::lock_rewound_turns_file()")
+            .expect("undo_last_rewind must take the operation-level admission flock itself");
+        let precheck = region
+            .find("resolve_rewind_undo_state(&store_probe")
+            .expect("the undoability precheck must stay wired");
+        let code_restore = region
+            .find("checkpoints::prepare_restore(&ledger_prepare")
+            .expect("the working-tree restore step must stay present (split prepare/apply since r12 M1)");
+        let transcript_restore = region
+            .find("restore_rewound_turns_detailed_locked(")
+            .expect("the transcript restore must go through the locked variant that receives the held guard");
+        let guard_arg = region
+            .find("&admission)")
+            .expect("the locked restore must receive the held admission guard");
+        let drop_guard = region
+            .find("drop(admission);")
+            .expect("the admission guard must be released at a deterministic point");
+        assert!(
+            flock < precheck && precheck < code_restore && code_restore < transcript_restore,
+            "admission must precede the precheck, and no workspace or transcript mutation may precede admission (fail closed with the tree untouched)"
+        );
+        assert!(
+            guard_arg < drop_guard && transcript_restore < drop_guard,
+            "the admission guard must be released only AFTER the transcript restore returns"
+        );
+        assert!(
+            !region.contains("restore_rewound_turns("),
+            "undo must not call the self-locking public restore (it would re-acquire the held flock = self-timeout)"
+        );
     }
 }

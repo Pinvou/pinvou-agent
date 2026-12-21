@@ -1745,12 +1745,12 @@ test('OpenAI Responses wire 谓词的前缀集跨语言一致（bridge.rs ↔ mo
   // them mechanically (same technique as the MODEL_PRESET_DEFS cross-language
   // guard above).
   const rustSrc = fs.readFileSync(
-    path.join(__dirname, '..', 'src-tauri', 'src', 'features', 'assistant', 'platform', 'bridge.rs'),
+    path.join(__dirname, '..', 'src-tauri', 'src', 'platform', 'prefs', 'model.rs'),
     'utf8',
   );
   const jsSrc = fs.readFileSync(srcPath, 'utf8');
   const rustStart = rustSrc.indexOf('fn openai_responses_wire_model(');
-  assert.notStrictEqual(rustStart, -1, 'bridge.rs predicate moved — update this guard');
+  assert.notStrictEqual(rustStart, -1, 'prefs/model.rs predicate moved — update this guard (moved from bridge.rs 2026-12-06 so SavedModel::effective_route shares one definition)');
   const rustBody = rustSrc.slice(rustStart, rustSrc.indexOf('\n}', rustStart));
   const rustPrefixes = [...rustBody.matchAll(/starts_with\("([^"]+)"\)/g)].map(m => m[1]).sort((a, b) => a.localeCompare(b));
 
