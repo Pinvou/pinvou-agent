@@ -29,8 +29,9 @@ use super::types::{
     RuntimeMemorySnapshot, TIMED_MEMORY_ARCHIVED_MAX_STORED, TIMED_MEMORY_MAX_TTL_DAYS,
     TimedMemoryItem, TopicMigrationJournal, TopicMutation, TopicRead, TopicReconciliation,
     TurnMemoryCapture, WorkContextFile, looks_like_profile_preference_text,
-    normalize_preference_topic, normalize_profile_label, normalize_timed_memory_kind,
-    normalize_timed_memory_topic, normalize_work_context_topic, profile_label_would_be_wiped,
+    newest_never_memory_cmp, newest_pending_memory_cmp, normalize_preference_topic,
+    normalize_profile_label, normalize_timed_memory_kind, normalize_timed_memory_topic,
+    normalize_work_context_topic, profile_label_would_be_wiped,
 };
 use super::util::{
     clean_candidate_sentence, clean_id, clean_scalar, clean_text, file_lifecycle_lock,
@@ -68,8 +69,7 @@ pub const PREFERENCE_TEXT_MAX_CHARS: usize = 120;
 pub const WORK_CONTEXT_TEXT_MAX_CHARS: usize = 160;
 pub const TIMED_TEXT_MAX_CHARS: usize = 180;
 
-/// The pending-queue content cap applied by `pending_item_from_suggestion`
-/// (and the never-pattern comparison in `blocked_by_never_memory_unlocked`).
+/// The pending-queue content cap applied by `pending_item_from_suggestion`.
 /// `pub` + re-exported from `features::memory` for the CLI's add/never
 /// lanes: they must measure the submitted text against the cap the store
 /// really applies, so a local literal would silently mis-report the
@@ -2073,7 +2073,12 @@ fn write_preference_unlocked(item: &PendingMemoryItem) -> io::Result<()> {
 }
 
 fn blocked_by_never_memory_unlocked(content: &str) -> io::Result<bool> {
-    let content = clean_text(content, PENDING_CONTENT_MAX_CHARS);
+    // Compare the full final sanitized content, never a 120-char prefix: the
+    // work_context and timed stores retain up to 160 / 180 chars, so a never
+    // rule matching only the retained tail must still block here (callers
+    // pass content already bounded by its destination store's cap). The
+    // stored patterns themselves stay bounded by `load_never_memory_unlocked`.
+    let content = clean_text(content, usize::MAX);
     if content.is_empty() {
         return Ok(false);
     }
@@ -2082,6 +2087,14 @@ fn blocked_by_never_memory_unlocked(content: &str) -> io::Result<bool> {
             || (!never.pattern.is_empty()
                 && (content.contains(&never.pattern) || never.pattern.contains(&content)))
     }))
+}
+
+/// Lock-acquiring entry for callers outside the write critical section
+/// (review apply) that still need the full-store never guard, not just the
+/// bounded prompt window.
+pub(super) fn blocked_by_never_memory(content: &str) -> io::Result<bool> {
+    let _guard = write_lock().lock();
+    blocked_by_never_memory_unlocked(content)
 }
 
 fn load_never_memory_unlocked() -> io::Result<Vec<NeverMemoryItem>> {
@@ -2112,7 +2125,7 @@ fn compact_never_memory_items(items: &[NeverMemoryItem]) -> Vec<NeverMemoryItem>
             (!item.id.is_empty() && !item.pattern.is_empty()).then_some(item)
         })
         .collect();
-    normalized.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    normalized.sort_by(newest_never_memory_cmp);
     // Single-bucket store: dedupe by first-seen pattern, then truncate to
     // the capacity cap (equivalent to the old dedupe + break single pass);
     // the active bucket stays empty when reusing the two-bucket skeleton.
@@ -2128,7 +2141,7 @@ fn compact_never_memory_items(items: &[NeverMemoryItem]) -> Vec<NeverMemoryItem>
     compact_two_buckets(
         deduped,
         |_| true,
-        |a, b| b.created_at.cmp(&a.created_at),
+        newest_never_memory_cmp,
         |_| false,
         0,
         NEVER_MEMORY_MAX_STORED,
@@ -2407,11 +2420,7 @@ fn compact_pending_memory_items(items: &[PendingMemoryItem]) -> Vec<PendingMemor
             normalize_pending_memory(item);
             !item.id.is_empty() && !item.content.is_empty()
         },
-        |a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| b.created_at.cmp(&a.created_at))
-        },
+        newest_pending_memory_cmp,
         // After normalize_pending_memory only pending/confirmed/ignored
         // remain; the observed state has no producer, and unknown values
         // land in the pending bucket as well.
