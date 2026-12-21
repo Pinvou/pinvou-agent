@@ -1257,6 +1257,10 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
   }
   function applyAuthoritativeModeState(sid, st) {
     bumpModeStateEpoch(sid);
+    // Every authoritative mode-state landing (backend receipts and
+    // chat:mode_changed broadcasts) refreshes the confirmed ask-on-guardrail
+    // baseline used by setAskOnGuardrail's failure rollback.
+    pinvouSharedtauriMain().rememberConfirmedAskOnGuardrail(sid, st.ask_on_guardrail);
     runSyncOnSession(sid || state.activeSessionId, function () {
       // tri-mode (#tri-mode safety model): the authoritative modeState shape grows to
       // { mode, multiAgent, askOnGuardrail }. A missing ask_on_guardrail defaults to on

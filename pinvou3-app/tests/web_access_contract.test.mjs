@@ -186,6 +186,12 @@ const desktopOnlyWebAccessCommands = [
   'web_access_bridge_ready',
   'web_access_rpc_begin',
   'web_access_rpc_respond',
+  // Retired legacy atomic create-and-chat command: it created an unbound
+  // Session (default Auto) and chatted immediately, bypassing executable
+  // posture admission. Removing it from the policy must stay anti-pinned so
+  // a future re-add does not silently reopen the bypass; the Rust command
+  // body also denies it as defense in depth.
+  'web_access_create_session_and_chat',
 ];
 
 for (const command of [
@@ -645,12 +651,11 @@ for (const command of [
   'web_access_list_sessions',
   'web_access_list_archived_sessions',
   'web_access_create_session',
-  // Round-11 review M4: create_session belongs in the same batch as
-  // create_session_and_chat — it returns session metadata carrying the
+  // Round-11 review M4: create_session returns session metadata carrying the
   // transcript revision, so silently removing it from the policy would break
   // Web session creation and the optimistic concurrency token, and no pin
-  // would have noticed.
-  'web_access_create_session_and_chat',
+  // would have noticed. (The legacy atomic create_session_and_chat is retired
+  // and anti-pinned in desktopOnlyWebAccessCommands above.)
   'web_access_ingest_file',
   'web_access_upload_attachment_chunk',
   'web_access_abort_attachment_upload',
@@ -1331,10 +1336,11 @@ const webListenerNames = literalListeners(webBridge);
 // exact census; adding/removing a listener must update this count.
 // Rebased census: main's 26 plus the tri-mode lane's three session-posture
 // listeners (chat:approval_required / chat:guardrail_denied /
-// chat:mode_changed) = 29 on the merged web bridge.
-assert.equal(webListenerNames.size, 29,
+// chat:mode_changed) plus chat:approval_resolved (web tombstone/notice
+// convergence) = 30 on the merged web bridge.
+assert.equal(webListenerNames.size, 30,
   'webBridge listener extraction must resolve the full literal-listener \
-   census (29 on the tri-mode rebase; 26 at round-27); an empty set means the listen( wrapper \
+   census (30 after approval_resolved convergence; 29 on the tri-mode rebase; 26 at round-27); an empty set means the listen( wrapper \
    drifted off the regex and the desktop-coverage cross-check below is \
    vacuous, a smaller set means listeners were removed and the census \
    must be updated in the same commit');
