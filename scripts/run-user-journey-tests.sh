@@ -20,15 +20,73 @@ run_required() {
 # rejects the GNU flags with "Invalid syntax", failing the lane — and, under
 # `set -euo pipefail`, aborting the whole script — before the command starts;
 # stock macOS ships no coreutils `timeout` at all, where a bare `timeout`
-# would exit 127 for the same effect. Hosts without a GNU timeout run
-# unbounded with a loud warning instead. --kill-after escalates to SIGKILL for
+# would exit 127 for the same effect. Hosts with perl keep their budget
+# through the polling-deadline branch below; only hosts missing both run
+# unbounded, with a loud warning. --kill-after escalates to SIGKILL for
 # children that ignore SIGTERM (the repo-wide timeout convention).
 run_with_timeout() {
   local secs="$1"; shift
   if timeout --version >/dev/null 2>&1; then
     timeout --kill-after=15 "$secs" "$@"
+  elif command -v perl >/dev/null 2>&1; then
+    # No GNU timeout (macOS images): keep the requested budget with a perl
+    # deadline covering the whole process lifetime including connection
+    # setup — the pinned npm's fetch-timeout is a socket-IDLE bound that the
+    # agent installs only after connect, so a registry stall during
+    # connection setup had no deadline and the package's test:user-journey
+    # entry (no outer CI job cap on local runs) burned its window (review P2
+    # @a6d2a789a). The deadline is enforced by waitpid polling + SIGKILL,
+    # NOT by alarm: perlport marks alarm across exec unreliable on native
+    # Win32 perl builds, measurable on the supported Windows Git Bash lane
+    # (review P2 @1b2e4ce53: a 1s budget returned success after ~3s under
+    # the previous alarm one-liner there). The spawn side is port-branchd
+    # ($^O): on native Win32 perl ($^O "MSWin32") fork returns a
+    # pseudo-process whose ID is NOT the real exec'd command (perlfork#exec;
+    # killing it hits the waiting pseudo-process — review P2 @28b3a416c), so
+    # that port uses the documented system(1, LIST) background-spawn
+    # contract whose returned pid IS the real process and accepts
+    # kill/waitpid; POSIX, MSYS and Cygwin perls have real fork and take the
+    # fork/exec arm. The expiry kill is TREE-wide (review P2 @61f8bdd80):
+    # a direct-child-only SIGKILL orphans npm's own install children, which
+    # would keep working after the caller already reported the deadline
+    # failure. On the fork arm the child becomes its own process-group
+    # leader (setpgrp(0,0)) and expiry kills the whole group (-pid, direct
+    # pid as the setpgrp-failure fallback); on the native arm taskkill /T
+    # /F terminates the documented process tree. Command-neutral: the pip
+    # lane gets the same protection.
+    echo "warning: GNU timeout not found; running under a perl polling deadline (${secs}s): $*" >&2
+    perl -e '
+use POSIX qw(WNOHANG);
+my $secs = shift;
+my $win = ($^O eq "MSWin32");
+my $pid;
+if ($win) {
+  $pid = system 1, @ARGV;
+  if (!$pid) { print STDERR "spawn failed: $!\n"; exit 127 }
+} else {
+  $pid = fork();
+  if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 }
+  if ($pid == 0) { setpgrp(0, 0); exec(@ARGV) or exit 127 }
+}
+my $deadline = time() + $secs;
+for (;;) {
+  my $done = waitpid($pid, WNOHANG);
+  if ($done == $pid) { my $rc = $?; exit(($rc & 127) ? 128 + ($rc & 127) : $rc >> 8) }
+  if ($done < 0) { exit 127 }
+  if (time() >= $deadline) {
+    if ($win) { system("taskkill", "/T", "/F", "/PID", $pid) } else { kill 9, -$pid }
+    kill 9, $pid;
+    waitpid($pid, 0);
+    exit 124;
+  }
+  select undef, undef, undef, 0.05;
+}
+' "$secs" "$@"
   else
-    echo "warning: GNU timeout not found; running unbounded: $*" >&2
+    # Command-neutral on purpose (review P3): this wrapper also bounds the
+    # pip lane, so the degraded warning must not promise npm-specific fetch
+    # bounds it does not apply.
+    echo "warning: GNU timeout and perl unavailable; running without a total per-leg bound: $*" >&2
     "$@"
   fi
 }
@@ -77,6 +135,30 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
   return 0
 fi
 
+# Portable fetch bound for the npm ci lanes below (the npm-ci-bounded.sh
+# rationale): on hosts without GNU timeout the perl polling-deadline branch
+# bounds the whole leg, but its SIGKILL leaves npm's own fetch bookkeeping no
+# cleaner than any kill, and on hosts missing both timeout and perl the leg
+# runs unbounded — either way npm's own --fetch-timeout/--fetch-retries must
+# ride every lane as the inner bound. A 0-valued NPM_FETCH_TIMEOUT_MS reaches npm verbatim and
+# npm-registry-fetch coerces it (`timeout: opts.timeout || 30 * 1000`) to a
+# 30s idle bound — silently replacing the intended bound with an arbitrary
+# tighter one; leading zero forms (00, 000) are numeric-cased by npm to the
+# same 0, so they are refused too (NPM_FETCH_RETRIES=0 is a legitimate "no
+# retries, one bounded attempt" and stays allowed). The block sits below the
+# source guard so sourcing this file for the helper contract neither runs it
+# nor leaks the variables into the sourcing shell.
+NPM_FETCH_TIMEOUT_MS="${NPM_FETCH_TIMEOUT_MS:-120000}"
+NPM_FETCH_RETRIES="${NPM_FETCH_RETRIES:-2}"
+case "$NPM_FETCH_TIMEOUT_MS" in *[!0-9]*|0*)
+  echo "error: NPM_FETCH_TIMEOUT_MS must be a positive integer (ms) without leading zeros; got: ${NPM_FETCH_TIMEOUT_MS%%$'\n'*}" >&2
+  exit 2 ;;
+esac
+case "$NPM_FETCH_RETRIES" in *[!0-9]*)
+  echo "error: NPM_FETCH_RETRIES must be a non-negative integer; got: ${NPM_FETCH_RETRIES%%$'\n'*}" >&2
+  exit 2 ;;
+esac
+
 run_required node pinvou3-app/tests/markdown_syntax_highlight.test.mjs
 run_required node pinvou3-app/tests/windows_runtime_packaging_contract.test.js
 run_required python3 -m unittest discover -s scripts/tests -p 'test_*.py'
@@ -87,10 +169,10 @@ run_required python3 scripts/mcp-server-contract-smoke.py
 if [ ! -x "$ROOT/pinvou3-app/node_modules/.bin/vite" ]; then
   # Bounded like the pip lane above (r4 review): a wedged npm registry must
   # fail the leg, not eat the session.
-  run_required run_with_timeout 1800 npm --prefix pinvou3-app ci --prefer-offline --no-audit
+  run_required run_with_timeout 1800 npm --prefix pinvou3-app ci --prefer-offline --no-audit --fetch-timeout="$NPM_FETCH_TIMEOUT_MS" --fetch-retries="$NPM_FETCH_RETRIES"
 fi
 if [ ! -d "$ROOT/remote-control-relay/node_modules/ws" ]; then
-  run_required run_with_timeout 1800 npm --prefix remote-control-relay ci --prefer-offline --no-audit
+  run_required run_with_timeout 1800 npm --prefix remote-control-relay ci --prefer-offline --no-audit --fetch-timeout="$NPM_FETCH_TIMEOUT_MS" --fetch-retries="$NPM_FETCH_RETRIES"
 fi
 run_required npm --prefix pinvou3-app run build:ui
 run_required npm --prefix remote-control-relay test

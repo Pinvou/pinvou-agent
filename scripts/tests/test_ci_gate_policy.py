@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -5851,15 +5852,125 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
     lane regressing to a bare `npm ci` re-opens the exact wedged-registry
     hang this policy exists for ("fails the leg, not the job window").
 
-    The r8 wave added the guarded-helper shape for the non-Linux lanes
-    (scripts/ci/npm-ci-bounded.sh): the macOS images ship no GNU timeout and
-    the Windows pwsh lanes resolve `timeout` to System32's sleep utility, so
-    a bare `timeout` prefix there failed the leg (exit 127 / "Invalid
-    syntax") before npm even started. Those lanes call the helper under
-    `bash`, so they carry no in-file `npm ci` line for the lane pin below to
-    see — test_non_linux_npm_ci_legs_use_the_guarded_helper pins them
-    explicitly instead.
+    Behavioral arm (review P2 @7eaa9415a): on hosts without a GNU timeout
+    the degrade branch must still enforce the invocation's own budget
+    through the perl polling deadline (fork on POSIX/MSYS, the documented system(1, LIST) spawn on native Win32 perl) — exercised with a fake npm child that outlives
+    the budget, via a PATH shim that fails the `timeout --version` probe so
+    the branch is reached deterministically on every host.
     """
+
+    def test_npm_ci_bounded_degrade_branch_deadlines_a_stalled_child(self):
+        if shutil.which("perl") is None:
+            self.skipTest("perl is unavailable on this host; the deadline arm cannot run")
+        tmp = tempfile.mkdtemp(prefix="npm-ci-bounded-degrade-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        shim = os.path.join(tmp, "bin")
+        os.mkdir(shim)
+        # A `timeout` shim whose --version probe fails sends the helper down
+        # the degrade branch on every host; the fake npm child sleeps well
+        # past the 1-second budget.
+        timeout_shim = os.path.join(shim, "timeout")
+        with open(timeout_shim, "w", encoding="utf-8") as handle:
+            handle.write("#!/usr/bin/env bash\nexit 1\n")
+        os.chmod(timeout_shim, 0o755)
+        npm_shim = os.path.join(shim, "npm")
+        grandchild_pid_path = os.path.join(tmp, "grandchild.pid")
+        with open(npm_shim, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/usr/bin/env bash\n"
+                "( sleep 30 ) &\n"
+                f"echo $! > '{grandchild_pid_path}'\n"
+                "sleep 5\n"
+                "exit 0\n"
+            )
+        os.chmod(npm_shim, 0o755)
+        env = dict(os.environ)
+        env["PATH"] = shim + os.pathsep + env.get("PATH", "")
+        env.pop("NPM_FETCH_TIMEOUT_MS", None)
+        env.pop("NPM_FETCH_RETRIES", None)
+        # The killed bash's orphaned `sleep` grandchild inherits any stdout/
+        # stderr pipes and would keep subprocess.run's readers blocked until
+        # IT exits — drain timing must measure the deadline, not the pipe.
+        # Redirect both streams to a file instead.
+        out_path = os.path.join(tmp, "out.log")
+        started = time.monotonic()
+        with open(out_path, "w", encoding="utf-8") as out:
+            completed = subprocess.run(
+                ["bash", str(ROOT / "scripts/ci/npm-ci-bounded.sh"), "1"],
+                stdout=out,
+                stderr=out,
+                env=env,
+                timeout=60,
+            )
+        elapsed = time.monotonic() - started
+        with open(out_path, "r", encoding="utf-8") as handle:
+            output_text = handle.read()
+        self.assertNotEqual(
+            completed.returncode,
+            0,
+            "a child outliving the budget must be killed, not returned success "
+            f"(rc={completed.returncode}, output tail={output_text[-200:]!r})",
+        )
+        self.assertLess(
+            elapsed,
+            4.0,
+            f"the polling deadline must fire at the 1s budget; the helper ran {elapsed:.2f}s",
+        )
+        self.assertIn(
+            "perl polling deadline",
+            output_text,
+            "the degrade branch must announce the deadline it actually applies",
+        )
+        # Review P2 @61f8bdd80: the deadline kill must cover the whole tree.
+        # The fake npm spawned a 30s grandchild before stalling; after the
+        # wrapper reports 124, that grandchild must be gone too — a
+        # direct-child-only kill would leave it installing for another ~29s
+        # while the caller already failed the step. Poll briefly for the
+        # SIGKILL propagation, then hard-assert.
+        grandchild_pid = int(open(grandchild_pid_path, encoding="utf-8").read().strip())
+
+        def grandchild_completed():
+            # Non-destructive completion check. Native Windows Python's
+            # os.kill(pid, 0) is not observational: any non-CTRL signal goes
+            # through TerminateProcess, so the test would supply the cleanup
+            # it is meant to verify. Probe in the pid namespace that recorded
+            # the pid (the fake npm is a bash child, so $! is an MSYS pid) via
+            # bash's signal-0 `kill`, which only tests existence and never
+            # delivers a terminating signal; POSIX hosts use os.kill(pid, 0),
+            # which is observational there.
+            if os.name == "nt":
+                probe = subprocess.run(
+                    ["bash", "-c", f"kill -0 {grandchild_pid} 2>/dev/null"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                return probe.returncode != 0
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            return False
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if grandchild_completed():
+                break
+            time.sleep(0.1)
+        self.assertTrue(
+            grandchild_completed(),
+            f"the deadline kill must terminate npm's process tree, not just the direct child "
+            f"(grandchild {grandchild_pid} outlived the deadline report)",
+        )
+
+    # The r8 wave added the guarded-helper shape for the non-Linux lanes
+    # (scripts/ci/npm-ci-bounded.sh): the macOS images ship no GNU timeout and
+    # the Windows pwsh lanes resolve `timeout` to System32's sleep utility, so
+    # a bare `timeout` prefix there failed the leg (exit 127 / "Invalid
+    # syntax") before npm even started. Those lanes call the helper under
+    # `bash`, so they carry no in-file `npm ci` line for the lane pin below to
+    # see — test_non_linux_npm_ci_legs_use_the_guarded_helper pins them
+    # explicitly instead.
 
     # Enumerated from the workflows at pin time; a NEW workflow file with an
     # npm ci lane is picked up automatically by the all-workflows pin below,
@@ -6147,6 +6258,245 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             "checkedSpawn must re-label spawn errors — a budget expiry surfaces as a bare ETIMEDOUT with a null exit code, never reaching the labeled status branch (r13 review)",
         )
 
+    def test_npm_ci_lanes_carry_a_portable_fetch_bound(self):
+        # The `timeout` prefix only exists where GNU coreutils is on PATH; on
+        # the macOS images and the Windows lanes every helper degrades to a
+        # bare `npm ci`, so the per-leg total bound silently disappears and a
+        # wedged registry burns the whole job window — the exact failure this
+        # discipline exists to prevent. npm's own --fetch-timeout /
+        # --fetch-retries bound that hang class portably, so every npm ci lane
+        # must carry them. Full-line comments are stripped first: moving a flag
+        # into a full-line comment must not keep this green with an unbounded
+        # lane. Every site is pinned per LANE, not by whole-file presence: the
+        # bridge-prep sites used to satisfy a whole-file grep from a dead
+        # function or an unused variable while the actual lane ran unflagged
+        # (round-2 review mutations), so the assertions below target the
+        # invocation lines themselves. An unused variable, a full-line
+        # comment, an inline trailing comment, or a ${VAR:+…} conditional on
+        # a pinned lane cannot satisfy the gate while the lane runs unflagged.
+        # Known textual limit (documented, accepted): a conditional that still
+        # calls npmFetchFlags() on the lane path keeps the bound and passes —
+        # these are text pins, not a shell/js interpreter. Backslash
+        # continuations are joined first (the helper's exec lanes legitimately
+        # carry the flags on a continuation line), then full-line comment
+        # logical lines are dropped.
+        def _logical_code_lines(path, marker):
+            logical = []
+            buffer = None
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if buffer is not None:
+                    line = buffer + line.lstrip()
+                    buffer = None
+                stripped = line.rstrip()
+                if stripped.endswith("\\"):
+                    buffer = stripped[:-1]
+                    continue
+                if line.lstrip().startswith(marker):
+                    continue
+                logical.append(line)
+            if buffer is not None:
+                logical.append(buffer)
+            return logical
+
+        def _shell_code_portion(line):
+            # Cut an inline trailing shell comment so flag-shaped text in it
+            # cannot satisfy the shape assertion (these lane lines carry no
+            # quoted '#', so a naive cut is exact here).
+            return line.split(" #")[0]
+
+        def _assert_unconditional(code, line):
+            # A ${VAR:+…} conditional expansion can suppress the flags at
+            # runtime while the literal flag text stays on the line, so the
+            # pinned lanes must apply the bound unconditionally.
+            self.assertNotIn(
+                ":+",
+                code,
+                "fetch-bound lanes must apply the bound unconditionally — a "
+                f"${{VAR:+…}} conditional can suppress it invisibly: {line!r}",
+            )
+
+        helper = "\n".join(
+            _logical_code_lines(ROOT / "scripts/ci/npm-ci-bounded.sh", "#")
+        )
+        # Both branches of the helper: the bounded one and the degrade one.
+        exec_lines = [
+            line for line in helper.splitlines() if line.lstrip().startswith("exec ")
+        ]
+        self.assertEqual(
+            len(exec_lines),
+            3,
+            "npm-ci-bounded.sh must keep exactly its three exec lanes (the "
+            "timeout branch, the perl polling-deadline branch, and the "
+            "perl-missing degrade branch); extend this pin when a branch is "
+            "added",
+        )
+        for line in exec_lines:
+            code = _shell_code_portion(line)
+            _assert_unconditional(code, line)
+            self.assertIn(
+                "--fetch-timeout=",
+                code,
+                "npm-ci-bounded.sh must apply --fetch-timeout on BOTH exec "
+                f"lanes (the degrade branch is the unbounded one): {line!r}",
+            )
+            self.assertIn(
+                "--fetch-retries=",
+                code,
+                f"npm-ci-bounded.sh must apply --fetch-retries on BOTH exec "
+                f"lanes: {line!r}",
+            )
+
+        prepare = "\n".join(
+            _logical_code_lines(
+                ROOT / "pinvou3-app/scripts/prepare-codex-bridge-runtime.sh", "#"
+            )
+        )
+        prepare_lines = prepare.splitlines()
+        # The flags must be standalone npm_args array elements on their own
+        # logical lines — whole-file presence let an unused variable keep a
+        # green test while npm_args ran unflagged (round-2 review mutation).
+        timeout_flag_lines = [
+            line for line in prepare_lines if '"--fetch-timeout=' in line
+        ]
+        retries_flag_lines = [
+            line for line in prepare_lines if '"--fetch-retries=' in line
+        ]
+        self.assertEqual(
+            len(timeout_flag_lines),
+            1,
+            "prepare-codex-bridge-runtime.sh must carry --fetch-timeout as a "
+            f"standalone npm_args element exactly once: {timeout_flag_lines!r}",
+        )
+        self.assertEqual(
+            len(retries_flag_lines),
+            1,
+            "prepare-codex-bridge-runtime.sh must carry --fetch-retries as a "
+            f"standalone npm_args element exactly once: {retries_flag_lines!r}",
+        )
+        # Both branches (the timeout branch and the degrade one) must consume
+        # the flagged array: exactly one array definition, exactly two npm
+        # invocations, each carrying the array — and no bare `npm ci` lane
+        # outside it (the ::warning:: echo legitimately names "npm ci").
+        self.assertEqual(
+            len([line for line in prepare_lines if "npm_args=(" in line]),
+            1,
+            "prepare-codex-bridge-runtime.sh must keep exactly one npm_args "
+            "array definition; extend this pin when a lane is added",
+        )
+        npm_invocations = [
+            line
+            for line in prepare_lines
+            if "NPM_NODE_ROOT/bin/npm" in line
+        ]
+        self.assertEqual(
+            len(npm_invocations),
+            3,
+            "prepare-codex-bridge-runtime.sh must keep exactly its three npm "
+            "invocations (timeout branch + perl polling-deadline branch + "
+            f"perl-missing degrade branch): {npm_invocations!r}",
+        )
+        for line in npm_invocations:
+            self.assertIn(
+                '"${npm_args[@]}"',
+                line,
+                "prepare-codex-bridge-runtime.sh must invoke npm through the "
+                f"flagged npm_args array on both branches: {line!r}",
+            )
+        bare_ci = [
+            line
+            for line in prepare_lines
+            if re.search(r"\bnpm\s+ci\b", line) and "::warning::" not in line
+        ]
+        self.assertFalse(
+            bare_ci,
+            "prepare-codex-bridge-runtime.sh must not add bare `npm ci` lanes "
+            f"outside the flagged npm_args array: {bare_ci!r}",
+        )
+
+        bridge_lines = _logical_code_lines(
+            ROOT / "pinvou3-app/scripts/tauri/codex-bridge.js", "//"
+        )
+
+        def _js_code_portion(line):
+            # Cut an inline trailing // comment on the asserted lines (these
+            # lines carry no `//` inside strings, so a naive cut is exact).
+            return line.split("//")[0]
+
+        # The spawn must construct its npmArgs THROUGH npmFetchFlags() — a
+        # spawn stripped of the spread while a dead function keeps the flag
+        # literals stayed green under the old whole-file grep (round-2 review
+        # mutation) — and the flag literals must exist only on
+        # npmFetchFlags()'s return line, so stashing them in an unused
+        # variable or a second definition fails instead.
+        npm_args_lines = [
+            line for line in bridge_lines if "npmArgs:" in _js_code_portion(line)
+        ]
+        self.assertEqual(
+            len(npm_args_lines),
+            1,
+            "codex-bridge.js must keep exactly one npmArgs spawn construction; "
+            "extend this pin when a lane is added",
+        )
+        self.assertIn(
+            "...npmFetchFlags()",
+            _js_code_portion(npm_args_lines[0]),
+            "the spawnSync npm ci lane must spread npmFetchFlags() into its "
+            "npmArgs — the spawn itself must be pinned, not the whole file: "
+            f"{npm_args_lines[0]!r}",
+        )
+        flag_literal_lines = [
+            line
+            for line in bridge_lines
+            if "--fetch-timeout=" in _js_code_portion(line)
+        ]
+        self.assertEqual(
+            len(flag_literal_lines),
+            1,
+            "the --fetch-timeout literal must exist only on npmFetchFlags()'s "
+            "return line (a stash in an unused variable or a second "
+            f"definition must fail here): {flag_literal_lines!r}",
+        )
+        self.assertIn(
+            "--fetch-retries=",
+            _js_code_portion(flag_literal_lines[0]),
+            "npmFetchFlags() must return both portable fetch bounds on the "
+            f"same return line: {flag_literal_lines[0]!r}",
+        )
+
+        # The journey lanes ride run_with_timeout, whose degrade branch is the
+        # same unbounded bare exec on hosts without GNU timeout — the same
+        # class this test exists to close, one helper over from
+        # npm-ci-bounded.sh.
+        journey = "\n".join(
+            _logical_code_lines(ROOT / "scripts/run-user-journey-tests.sh", "#")
+        )
+        journey_ci_lines = [
+            line for line in journey.splitlines() if re.search(r"\bci\b", line)
+        ]
+        self.assertEqual(
+            len(journey_ci_lines),
+            2,
+            "run-user-journey-tests.sh must keep exactly its two npm ci lanes "
+            "(pinvou3-app and remote-control-relay); extend this pin when a "
+            "lane is added",
+        )
+        for line in journey_ci_lines:
+            code = _shell_code_portion(line)
+            _assert_unconditional(code, line)
+            self.assertIn(
+                "--fetch-timeout=",
+                code,
+                "run-user-journey-tests.sh npm ci lanes must carry the "
+                f"portable fetch bound (run_with_timeout degrades without a "
+                f"total per-leg bound without GNU timeout): {line!r}",
+            )
+            self.assertIn(
+                "--fetch-retries=",
+                code,
+                "run-user-journey-tests.sh npm ci lanes must carry the "
+                f"portable fetch-retries bound: {line!r}",
+            )
+
     def test_journey_timeout_helper_body_is_bounded(self):
         # The lane pins above only see `run_with_timeout <secs>` at the CALL
         # sites; the bound itself lives in the helper body (r13 review). A
@@ -6171,6 +6521,44 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             helper_text,
             "run_with_timeout must probe GNU-ness with `timeout --version`, not command -v existence (System32's timeout.exe rejects the GNU flags)",
         )
+        # Review P2 @a6d2a789a: without GNU timeout the wrapper must still
+        # honor the requested budget through the perl polling deadline — the
+        # package's test:user-journey entry reaches two npm installations at
+        # 1800s with no outer CI job cap, and the pinned npm's fetch-timeout
+        # is a socket-IDLE bound installed only after connect. The fallback
+        # must apply the same deadline contract as npm-ci-bounded.sh, and a
+        # failed exec must not read as success.
+        # Review P2 @1b2e4ce53: the fallback must enforce the deadline by
+        # waitpid polling + SIGKILL, not by alarm — perlport marks alarm
+        # across exec unreliable on native Win32 perl builds, and that was
+        # measured as a real miss on the supported Windows Git Bash lane (a
+        # 1s budget returned success after ~3s under the alarm one-liner).
+        # Pin the polling markers so a regression back to alarm semantics
+        # (or a dropped kill/124) turns red.
+        for marker in (
+            "use POSIX qw(WNOHANG);",
+            "waitpid($pid, WNOHANG)",
+            "kill 9, $pid;",
+            "exit 124",
+            "exec(@ARGV) or exit 127",
+            # Review P2 @28b3a416c: native Win32 perl's fork returns a
+            # pseudo-process whose ID is not the real exec'd command
+            # (perlfork#exec), so the port branch must select the documented
+            # system(1, LIST) background-spawn contract there.
+            'my $win = ($^O eq "MSWin32");',
+            "system 1, @ARGV;",
+            # Review P2 @61f8bdd80: the deadline kill must be TREE-wide — a
+            # direct-child-only SIGKILL orphans npm's install children, which
+            # keep working after the caller reports the deadline failure.
+            "setpgrp(0, 0);",
+            "kill 9, -$pid",
+            'system("taskkill", "/T", "/F", "/PID", $pid)',
+        ):
+            self.assertIn(
+                marker,
+                helper_text,
+                f"run_with_timeout's no-GNU-timeout fallback must enforce the perl polling deadline ({marker!r} missing): fork + waitpid polling + SIGKILL at the budget, exit 124 on expiry, 127 on failed exec, and the MSWin32 system-1 spawn branch",
+            )
 
 
 class PipCiBoundsPolicyTests(unittest.TestCase):
