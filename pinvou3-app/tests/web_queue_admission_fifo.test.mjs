@@ -156,7 +156,7 @@ test('web 排队受理 FIFO：姿态门在途窗口内的重入触发不得越�
   let gateRelease = null;
   rt.setHandler('get_mode_state', () => {
     gateCalls += 1;
-    if (gateCalls === 1) return Promise.resolve({ mode: 'plan', multi_agent: false });
+    if (gateCalls === 1) return Promise.resolve({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
     return new Promise(resolve => { gateRelease = resolve; });
   });
   rt.setHandler('web_access_chat', () => Promise.resolve({}));
@@ -190,7 +190,7 @@ test('web 排队受理 FIFO：姿态门在途窗口内的重入触发不得越�
   assert.equal(rt.view().busy, false, '重入触发不得伪造 busy 面');
 
   // B's query (non-Auto) is released → B is admitted.
-  gateRelease({ mode: 'plan', multi_agent: false });
+  gateRelease({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   assert.equal(rt.view().busy, true, 'B 受理后 busy 顶上');
   const bPosition = JSON.stringify(rt.view().messages).indexOf('"B"');
@@ -201,7 +201,7 @@ test('web 排队受理 FIFO：姿态门在途窗口内的重入触发不得越�
   rt.emit('chat:done', { session_id: 'chat-a', seq: doneSeq + 1 });
   await tick(); await tick();
   assert.equal(gateCalls, 3, 'C 的姿态门查询在 B 终态后才起（受理拥有者已释放）');
-  gateRelease({ mode: 'plan', multi_agent: false });
+  gateRelease({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   assert.equal(rt.view().queued.length, 0, '队列清空');
   const orderText = JSON.stringify(rt.view().messages);
@@ -216,7 +216,7 @@ test('web 排队受理 FIFO：队首被 Auto 门拒绝回队后仍保持队首�
   // Controllable posture gate: A's direct send is released; B's flush hits
   // Auto; once out of Auto, it is released again.
   let autoNow = false;
-  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: autoNow ? 'auto' : 'plan', multi_agent: false }));
+  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: autoNow ? 'auto' : 'plan', post_accept_mode: autoNow ? 'auto' : 'plan', multi_agent: false }));
   rt.setHandler('web_access_chat', () => Promise.resolve({}));
   const sendA = rt.flat.sendMessage('A');
   await tick(); await tick();
@@ -251,7 +251,7 @@ test('web 排队受理 FIFO：受理在途窗口的新输入必须入队，不�
   let gateRelease = null;
   rt.setHandler('get_mode_state', () => {
     gateCalls += 1;
-    if (gateCalls === 1) return Promise.resolve({ mode: 'plan', multi_agent: false });
+    if (gateCalls === 1) return Promise.resolve({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
     return new Promise(resolve => { gateRelease = resolve; });
   });
   rt.setHandler('web_access_chat', () => Promise.resolve({}));
@@ -292,13 +292,13 @@ test('web 排队受理 FIFO：受理在途窗口的新输入必须入队，不�
 
   // B is released and admitted → B's turn reaches its terminal state → flush
   // D, released → D is admitted. The order must be B before D.
-  gateRelease({ mode: 'plan', multi_agent: false });
+  gateRelease({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   assert.equal(rt.view().busy, true, 'B 受理后 busy 顶上');
   rt.emit('chat:done', { session_id: 'chat-a', seq: 302 });
   await tick(); await tick();
   assert.equal(gateCalls, 3, 'D 的姿态门查询在 B 终态后才起（受理拥有者已释放）');
-  gateRelease({ mode: 'plan', multi_agent: false });
+  gateRelease({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   const orderText = JSON.stringify(rt.view().messages);
   assert.ok(orderText.includes('"B"') && orderText.indexOf('"D"') > orderText.indexOf('"B"'),
@@ -328,7 +328,7 @@ test('web 排队受理 FIFO：终态先于回执时，受理释放后必须补�
   // Round 1 (A): direct send; the query and receipt are released in order.
   const sendA = rt.flat.sendMessage('A');
   await tick(); await tick();
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   chatQueue.shift()({});
   await tick(); await tick();
@@ -342,7 +342,7 @@ test('web 排队受理 FIFO：终态先于回执时，受理释放后必须补�
   rt.emit('chat:done', { session_id: 'chat-a', seq: 401 });
   await tick(); await tick();
   assert.equal(rt.view().queued.length, 1, 'precondition: 仅队首 B 出队（C 在队）');
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   assert.equal(chatCalls, 2, 'precondition: B 的 web_access_chat 回执在途');
 
@@ -359,7 +359,7 @@ test('web 排队受理 FIFO：终态先于回执时，受理释放后必须补�
   chatQueue.shift()({});
   await tick(); await tick();
   assert.equal(gateCalls, 3, '补排空必须拉起 C 的姿态查询');
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   assert.equal(chatCalls, 3, '补排空必须发出 C');
   const orderText = JSON.stringify(rt.view().messages);
@@ -400,7 +400,7 @@ test('web 排队受理 FIFO：终态先于回执时，直发受理释放后必�
   // stays pending (the direct admission owner is held for the whole window).
   const sendA = rt.flat.sendMessage('A');
   await tick(); await tick();
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   assert.equal(chatCalls, 1, 'precondition: A 已直发，回执在途');
   assert.equal(rt.view().busy, true, 'precondition: A 已受理，busy 面');
@@ -419,7 +419,7 @@ test('web 排队受理 FIFO：终态先于回执时，直发受理释放后必�
   chatQueue.shift()({});
   await tick(); await tick();
   assert.equal(gateCalls, 2, '直发受理释放后必须补排空队首（拉起 B 的姿态查询）');
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   assert.equal(chatCalls, 2, '补排空必须发出 B');
   const orderText = JSON.stringify(rt.view().messages);
@@ -452,7 +452,7 @@ test('web 排队受理 FIFO：终态先于回执时，直发受理释放后必�
   // stays pending past its terminal state.
   const toA = rt.flat.sendMessageToSession('chat-a', 'A');
   await tick(); await tick();
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   assert.equal(chatCalls, 1, 'precondition: A 已直发，回执在途');
   assert.equal(rt.view().busy, true, 'precondition: A 已受理，busy 面');
@@ -467,7 +467,7 @@ test('web 排队受理 FIFO：终态先于回执时，直发受理释放后必�
   chatQueue.shift()({});
   await tick(); await tick();
   assert.equal(gateCalls, 2, '直发受理释放后必须补排空队首（拉起 B 的姿态查询）');
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   assert.equal(chatCalls, 2, '补排空必须发出 B');
   const orderText = JSON.stringify(rt.view().messages);
@@ -501,7 +501,7 @@ test('web 排队受理 FIFO：前驱的尾清理不得抹掉后继的受理所�
   });
   const sendA = rt.flat.sendMessage('A');
   await tick(); await tick();
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   chatQueue.shift()({});
   await tick(); await tick();
@@ -514,7 +514,7 @@ test('web 排队受理 FIFO：前驱的尾清理不得抹掉后继的受理所�
   await rt.flat.sendMessage('C');
   rt.emit('chat:done', { session_id: 'chat-a', seq: 501 });
   await tick(); await tick();
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   assert.equal(chatCalls, 2, 'precondition: B 的回执在途');
 
@@ -551,7 +551,7 @@ test('web 排队受理 FIFO：前驱的尾清理不得抹掉后继的受理所�
 
   // C is released and admitted → C reaches its terminal state → flush D → D
   // is admitted. Order B,C,D.
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   assert.equal(chatCalls, 3, 'C 受理发出');
   chatQueue.shift()({});
@@ -560,7 +560,7 @@ test('web 排队受理 FIFO：前驱的尾清理不得抹掉后继的受理所�
   rt.emit('chat:done', { session_id: 'chat-a', seq: 503 });
   await tick(); await tick();
   assert.equal(gateCalls, 4, 'D 的姿态查询在 C 终态后才起');
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   const orderText = JSON.stringify(rt.view().messages);
   const ib = orderText.indexOf('"B"');
@@ -595,7 +595,7 @@ test('web 排队受理 FIFO：acceptPlan / editLastTurn 不得越过在途受理
   rt.setHandler('edit_last_turn', () => { editCalls += 1; return Promise.resolve({ mode: 'plan' }); });
   const sendA = rt.flat.sendMessage('A');
   await tick(); await tick();
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   chatQueue.shift()({});
   await tick(); await tick();
@@ -628,7 +628,7 @@ test('web 排队受理 FIFO：acceptPlan / editLastTurn 不得越过在途受理
   // queries (edit starts its own query only after accept's hold settles,
   // closing the concurrent-query seam on the same terms as the direct-send
   // surface).
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   chatQueue.shift()({});
   await tick(); await tick(); await tick();
@@ -640,11 +640,11 @@ test('web 排队受理 FIFO：acceptPlan / editLastTurn 不得越过在途受理
   assert.equal(gateCalls, 3, 'accept 的查询先行;edit 在 accept 的持有期间不得另起查询');
   assert.equal(acceptCalls, 0, 'accept 查询在途：accept_plan 不得先受理');
   assert.equal(editCalls, 0, 'accept 持有在途：editLastTurn 等待,不起 edit_last_turn');
-  gateQueue.shift()({ mode: 'plan', multi_agent: false }); // accept's query → busy recheck yields + release
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false }); // accept's query → busy recheck yields + release
   await tick(); await tick(); await tick();
   assert.equal(gateCalls, 4, 'accept 释放后 edit 才起自己的查询（串行,不并发）');
   assert.equal(acceptCalls, 0, '队首已受理：acceptPlan 静默让位,不起 accept_plan');
-  gateQueue.shift()({ mode: 'plan', multi_agent: false }); // edit's query → busy recheck yields
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false }); // edit's query → busy recheck yields
   await tick(); await tick(); await tick();
   await accept; await edit;
   assert.equal(editCalls, 0, '队首已受理：editLastTurn 静默让位,不起 edit_last_turn');
@@ -681,7 +681,7 @@ test('web 排队受理 FIFO：并发双直发必须由直发预留串行化（�
   assert.equal(rt.view().busy, false, 'A 未受理前 busy 未顶上');
   assert.equal(rt.view().queued.length, 1, 'B 入队等待拥有者落定');
 
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick(); await tick();
   assert.equal(dispatchOrder.length, 1, 'A 先受理');
   assert.equal(rt.view().busy, true, 'A 受理后 busy 顶上');
@@ -689,7 +689,7 @@ test('web 排队受理 FIFO：并发双直发必须由直发预留串行化（�
   rt.emit('chat:done', { session_id: 'chat-a', seq: 701 });
   await tick(); await tick();
   assert.equal(gateCalls, 2, 'B 在 A 终态后才起自己的查询');
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick(); await tick();
   assert.deepEqual(dispatchOrder, ['A', 'B'], '派发顺序必须 A 先 B 后（逆序回执不改序）');
   await sendA; await sendB;
@@ -724,7 +724,7 @@ test('web 排队受理 FIFO：受理窗口内 sendMessageToSession 不得绕过�
   });
   const sendA = rt.flat.sendMessage('A');
   await tick(); await tick();
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick();
   assert.equal(dispatchOrder.length, 1, 'precondition: A 已受理');
   await rt.flat.sendMessage('B');
@@ -737,7 +737,7 @@ test('web 排队受理 FIFO：受理窗口内 sendMessageToSession 不得绕过�
   assert.equal(gateCalls, 2, '受理窗口内不得另起第二条查询（等待拥有者）');
   assert.equal(dispatchOrder.length, 1, '队首 B 未落定前不得派发 D');
 
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick(); await tick();
   assert.equal(dispatchOrder.length, 2, 'precondition: B 已受理（busy 顶上）');
   assert.equal(gateCalls, 2, '唤醒撞 busy 的 D 不得另起查询（改入队）');
@@ -749,7 +749,7 @@ test('web 排队受理 FIFO：受理窗口内 sendMessageToSession 不得绕过�
   rt.emit('chat:done', { session_id: 'chat-a', seq: 802 });
   await tick(); await tick(); await tick();
   assert.equal(gateCalls, 3, 'B 落定释放后 D 的 flush 才起自己的查询');
-  gateQueue.shift()({ mode: 'plan', multi_agent: false });
+  gateQueue.shift()({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false });
   await tick(); await tick(); await tick();
   assert.deepEqual(dispatchOrder, ['A', 'B', 'D'], '派发顺序必须 A、B、D（队首优先）');
   await sendA;
@@ -783,7 +783,7 @@ test('web 排队受理 FIFO：Auto 拒绝回队后 acceptPlan 必须让位队首
   rt.setHandler('get_mode_state', () => {
     gateCalls += 1;
     const mode = gateModes[gateCalls - 1] || 'plan';
-    return new Promise(resolve => { gateQueue.push(() => resolve({ mode, multi_agent: false })); });
+    return new Promise(resolve => { gateQueue.push(() => resolve({ mode, post_accept_mode: mode, multi_agent: false })); });
   });
   const dispatchOrder = [];
   rt.setHandler('web_access_chat', (args) => {
@@ -851,7 +851,7 @@ test('web 排队受理 FIFO：队首被拒回队后 sendMessageToSession 唤醒�
   rt.setHandler('get_mode_state', () => {
     gateCalls += 1;
     const mode = gateModes[gateCalls - 1] || 'plan';
-    return new Promise(resolve => { gateQueue.push(() => resolve({ mode, multi_agent: false })); });
+    return new Promise(resolve => { gateQueue.push(() => resolve({ mode, post_accept_mode: mode, multi_agent: false })); });
   });
   const dispatchOrder = [];
   rt.setHandler('web_access_chat', (args) => {
@@ -925,7 +925,7 @@ test('web 排队受理 FIFO：owner 释放按注册序唤醒等待者（LIFO 即
   const gateQueue = [];
   rt.setHandler('get_mode_state', () => {
     gateCalls += 1;
-    return new Promise(resolve => { gateQueue.push(() => resolve({ mode: 'plan', multi_agent: false })); });
+    return new Promise(resolve => { gateQueue.push(() => resolve({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false })); });
   });
   const dispatchOrder = [];
   rt.setHandler('web_access_chat', (args) => {
@@ -991,7 +991,7 @@ test('web 排队受理 FIFO：直发面改入队臂的 notify 抛出不得泄漏
   rt.setHandler('get_mode_state', () => {
     gateCalls += 1;
     const mode = gateModes[gateCalls - 1] || 'plan';
-    return new Promise(resolve => { gateQueue.push(() => resolve({ mode, multi_agent: false })); });
+    return new Promise(resolve => { gateQueue.push(() => resolve({ mode, post_accept_mode: mode, multi_agent: false })); });
   });
   const dispatchOrder = [];
   rt.setHandler('web_access_chat', (args) => {
@@ -1077,7 +1077,7 @@ test('web 排队受理 FIFO：flush 入队臂 notify 抛出必须把队首放回
   // 落定后 busy=false、B 在队首、无受理拥有者——mode_changed 的补排空即
   // 入队臂的确定性触发点。
   let autoNow = false;
-  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: autoNow ? 'auto' : 'plan', multi_agent: false }));
+  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: autoNow ? 'auto' : 'plan', post_accept_mode: autoNow ? 'auto' : 'plan', multi_agent: false }));
   const dispatchOrder = [];
   rt.setHandler('web_access_chat', (args) => { dispatchOrder.push(args.message); return Promise.resolve({}); });
   const sendA = rt.flat.sendMessage('A');
@@ -1148,7 +1148,7 @@ test('web 排队受理 FIFO：flush 入队臂 notify 抛出必须把队首放回
 test('web 排队受理 FIFO：队列臂在订阅者异常下必须把已入队发送按受理收尾（round-33 M1）', async () => {
   const rt = bootWebBridge();
   await primeSessionA(rt);
-  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: 'plan', multi_agent: false }));
+  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false }));
   const dispatchOrder = [];
   rt.setHandler('web_access_chat', (args) => { dispatchOrder.push(args.message); return Promise.resolve({}); });
   const sendA = rt.flat.sendMessage('A');
@@ -1205,7 +1205,7 @@ test('web 排队受理 FIFO：sendMessageToSession 入队臂与补排空的订�
   await primeSessionA(rt);
 
   let autoNow = false;
-  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: autoNow ? 'auto' : 'plan', multi_agent: false }));
+  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: autoNow ? 'auto' : 'plan', post_accept_mode: autoNow ? 'auto' : 'plan', multi_agent: false }));
   const dispatchOrder = [];
   rt.setHandler('web_access_chat', (args) => { dispatchOrder.push(args.message); return Promise.resolve({}); });
   const sendA = rt.flat.sendMessage('A');
@@ -1291,7 +1291,7 @@ test('web 排队受理 FIFO：补排空臂 notify 抛出不得回队已终态的
 
   let receiptResolve = null;
   let chatCalls = 0;
-  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: 'plan', multi_agent: false }));
+  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false }));
   const dispatchOrder = [];
   rt.setHandler('web_access_chat', () => {
     chatCalls += 1;
@@ -1357,7 +1357,7 @@ test('web 排队受理 FIFO：直发 finally 补排空 notify 抛出不得拒绝
 
   let receiptResolve = null;
   let chatCalls = 0;
-  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: 'plan', multi_agent: false }));
+  rt.setHandler('get_mode_state', () => Promise.resolve({ mode: 'plan', post_accept_mode: 'plan', multi_agent: false }));
   const dispatchOrder = [];
   rt.setHandler('web_access_chat', () => {
     chatCalls += 1;

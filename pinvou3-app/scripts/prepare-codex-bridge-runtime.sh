@@ -374,6 +374,20 @@ npm_ci_for_target() {
   local prefix="$1"
   local target_os="$2"
   local target_cpu="$3"
+  # A 0-valued NPM_FETCH_TIMEOUT_MS reaches npm verbatim, and
+  # npm-registry-fetch coerces it (`timeout: opts.timeout || 30 * 1000`) to a
+  # 30s idle bound — silently replacing the intended bound. Leading zero
+  # forms (00, 000) are numeric-cased by npm to the same 0, so they are
+  # refused too (NPM_FETCH_RETRIES=0 is a legitimate "no retries, one bounded
+  # attempt" and stays allowed).
+  case "${NPM_FETCH_TIMEOUT_MS:-120000}" in *[!0-9]*|0*)
+    echo "::error::NPM_FETCH_TIMEOUT_MS must be a positive integer (ms) without leading zeros; got: ${NPM_FETCH_TIMEOUT_MS:-120000}" >&2
+    exit 2 ;;
+  esac
+  case "${NPM_FETCH_RETRIES:-2}" in *[!0-9]*)
+    echo "::error::NPM_FETCH_RETRIES must be a non-negative integer; got: ${NPM_FETCH_RETRIES:-2}" >&2
+    exit 2 ;;
+  esac
   local npm_args=(
     ci
     --prefix "$prefix"
@@ -382,6 +396,15 @@ npm_ci_for_target() {
     --no-audit
     --no-fund
     --omit=dev
+    # Portable hang bound (same rationale as scripts/ci/npm-ci-bounded.sh):
+    # the `timeout` prefix below is absent on macOS images, and a wedged
+    # registry connection or metadata request must fail this step rather
+    # than burn the job window (fetch-timeout is an IDLE bound: it fires on
+    # a wedged connection, a stalled metadata response, or a no-data stall
+    # mid-tarball; only a slow-but-progressing transfer escapes to the job
+    # cap).
+    "--fetch-timeout=${NPM_FETCH_TIMEOUT_MS:-120000}"
+    "--fetch-retries=${NPM_FETCH_RETRIES:-2}"
   )
   if [ "$target_os" = "linux" ]; then
     npm_args+=(--libc=glibc)
@@ -403,8 +426,48 @@ npm_ci_for_target() {
     PATH="$NPM_NODE_ROOT/bin:$PATH" timeout --kill-after=15 "$NPM_CI_BUDGET_SECS" \
       "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
   else
-    echo "::warning::GNU timeout unavailable on $(uname -s); bridge-prep npm ci runs without a per-leg bound (under CI the job's timeout-minutes cap still applies)"
-    PATH="$NPM_NODE_ROOT/bin:$PATH" "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
+    # The fetch-timeout flags above are socket-IDLE bounds in the pinned
+    # Node/npm (24.24.0/11.21.3): the agent installs the timer only after
+    # the connection and TLS handshake complete, so a registry stall during
+    # connection setup has no deadline and would burn the job window
+    # (review P2). Wrap the invocation in a perl deadline that covers the
+    # whole process lifetime including connection setup. The deadline is
+    # enforced by waitpid polling + SIGKILL, NOT by alarm: perlport marks
+    # alarm across exec unreliable on native Win32 perl builds, measurable
+    # on the supported Windows Git Bash lane (review P2 @1b2e4ce53: a 1s
+    # budget returned success after ~3s under the previous alarm one-liner
+    # there). The spawn side is port-branchd ($^O): on native Win32 perl
+    # ($^O "MSWin32") fork returns a pseudo-process whose ID is NOT the real
+    # exec'd command (perlfork#exec; killing it hits the waiting
+    # pseudo-process — review P2 @28b3a416c), so that port uses the
+    # documented system(1, LIST) background-spawn contract whose returned
+    # pid IS the real process and accepts kill/waitpid; POSIX, MSYS and
+    # Cygwin perls have real fork and take the fork/exec arm; degrade
+    # The expiry kill is TREE-wide (review P2 @61f8bdd80): a
+    # direct-child-only SIGKILL orphans npm's own install children, which
+    # would keep working after the caller already reported the deadline
+    # failure. On the fork arm the child becomes its own process-group
+    # leader (setpgrp(0,0)) and expiry kills the whole group (-pid, direct
+    # pid as the setpgrp-failure fallback); on the native arm taskkill /T
+    # /F terminates the documented process tree.
+    # loudly only if perl itself is missing.
+    if command -v perl >/dev/null 2>&1; then
+      echo "::warning::GNU timeout unavailable on $(uname -s); bridge-prep npm ci runs under a perl polling deadline (${NPM_CI_BUDGET_SECS}s, covering connection setup; fetch-timeout stays an idle bound for stalls after connect)"
+      PATH="$NPM_NODE_ROOT/bin:$PATH" perl -e 'use POSIX qw(WNOHANG); my $secs = shift; my $win = ($^O eq "MSWin32"); my $pid;' \
+        -e 'if ($win) { $pid = system 1, @ARGV; if (!$pid) { print STDERR "spawn failed: $!\n"; exit 127 } }' \
+        -e 'else { $pid = fork(); if (!defined $pid) { print STDERR "fork failed: $!\n"; exit 127 } if ($pid == 0) { setpgrp(0, 0); exec(@ARGV) or exit 127 } }' \
+        -e 'my $deadline = time() + $secs;' \
+        -e 'while (1) { my $done = waitpid($pid, WNOHANG);' \
+        -e 'if ($done == $pid) { my $rc = $?; exit(($rc & 127) ? 128 + ($rc & 127) : $rc >> 8) }' \
+        -e 'if ($done < 0) { exit 127 }' \
+        -e 'if (time() >= $deadline) { if ($win) { system("taskkill", "/T", "/F", "/PID", $pid) } else { kill 9, -$pid } kill 9, $pid; waitpid($pid, 0); exit 124 }' \
+        -e 'select undef, undef, undef, 0.05 }' \
+        "$NPM_CI_BUDGET_SECS" \
+        "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
+    else
+      echo "::warning::GNU timeout and perl unavailable on $(uname -s); bridge-prep npm ci runs without a total per-leg bound and fetch-timeout only bounds stalls after connect (the job's timeout-minutes cap remains the outer bound)"
+      PATH="$NPM_NODE_ROOT/bin:$PATH" "$NPM_NODE_ROOT/bin/npm" "${npm_args[@]}"
+    fi
   fi
 }
 

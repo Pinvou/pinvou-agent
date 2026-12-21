@@ -287,9 +287,9 @@ const expectedProtocolHashes = {
   // source: recovery metadata settles at chat:done, detached child recovery
   // keeps its routing, and the chat:done drain containment remains inside
   // the captured listener span. Event names and payload shapes stay unchanged.
-  // Combined native steering generation binding with PR #1039's shared
-  // shell predicate and wait observer update; event names and shapes remain.
-  chat: 'd73429723d618bc76b6e5c0b9fe335894948739c46abbb87ed385f5e111eb006',
+  // Combined native steering generation binding with the shared shell
+  // predicate/wait observer and approval-resolution tombstone tracking.
+  chat: 'f75326327b2c9550a01e306ea5cbfafc05da8f1a9cafa50b3cd4c9bd77c298cf',
 
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
@@ -498,10 +498,14 @@ const expectedProtocolHashes = {
   // carries that reconcile, one get_mode_defaults invoke richer.)
   // Recomputed after the main rebase for the combined model-evidence and
     // r121 recompute (conscious, zhuowp 6345648133 P1 read-authority, the
-  // web twin): the web success arm no longer books the response payload —
-  // all arms route through the shared settle-retry reconcile helper
-  // (get_mode_defaults) exactly like the tauri lane.
-  webWireSurface: '8605b32773b521d741eebe92a15c0f3d01c5f70e1afc7a6a4c844f3e6b7b9ad0',
+    // web twin): the web success arm no longer books the response payload —
+    // all arms route through the shared settle-retry reconcile helper
+    // (get_mode_defaults) exactly like the tauri lane.
+  // Recomputed for PR #1026 review fixes: chat:approval_resolved now records
+  // the tombstone outside the session working set and clears the indexed
+  // notice; chat:done sweeps waiting notices + tombstones ids; the admission
+  // comment was corrected. No new command or event surface.
+  webWireSurface: '9e4525463292b9d72b2af2b81ca7f5a0983835b8fc49629af5b29fbb8f93fa0d',
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {

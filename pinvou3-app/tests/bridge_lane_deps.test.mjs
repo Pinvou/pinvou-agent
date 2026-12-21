@@ -257,7 +257,11 @@ const EXPECTED_SURFACE = {
   // literal gains a dep — count only (+2 → 340 after the main rebase).
   // Keep the mode-refusal and review-transfer helpers in the composed shared lane.
   // Two retained #969 shared helpers: isModeRejection and reviewTransferPrompt.
-  sharedFnCount: 342,
+  sharedFnCount: 346,
+  // PR #1040 review fixes (+4): settleModeSwitchFailure, isModeSwitchAttemptStale,
+  // rememberConfirmedAskOnGuardrail, lastConfirmedAskOnGuardrail are pure base-local
+  // helpers over the module-scope mode fence/confirmed-ask maps — no cluster literal
+  // gains a dep; tauriMain + tauriInteraction export the new names.
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement

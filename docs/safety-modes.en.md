@@ -233,12 +233,16 @@ session's share and does not mistakenly revoke other sessions' grants.
 ### 4.3 Registry lifecycle
 
 - Everything is memory-resident: after a process restart the engine lazy-spawns and the caches die with the
-  process; no persistence needed. The turn-terminal `clear_pending_returning_child_ids` backstop clears the
-  session's **pending cards** (on cancel/interrupt there may be no per-item decisions); grants/denials are
-  **session-level memory that survives across turns** (the semantics of "allow for this session", consistent with
-  the TUI: the TUI clears only on session/workspace change), removed via `clear_session` in the session-cleanup
-  handler when a session is deleted. At the frontend, the turn terminal state likewise settles undecided approval
-  cards in place into a terminal state (cancelled), no longer clickable.
+  process; no persistence needed. The turn-terminal `clear_pending_for_terminal` backstop clears the session's
+  **pending cards** (on cancel/interrupt there may be no per-item decisions) and broadcasts a resolved-shaped
+  `chat:approval_resolved` (decision = `unknown`) for every swept approval — desktop faces settle undecided cards
+  to unknown and the same turn-terminal sweep then marks them cancelled, while the Web face clears its waiting
+  notice and records a tombstone; detached-worker approval ids are still extracted for deterministic denial.
+  Grants/denials are **session-level memory that survives across turns** (the semantics of "allow for this
+  session", consistent with the TUI: the TUI clears only on session/workspace change), removed via
+  `clear_session` in the session-cleanup handler when a session is deleted. At the frontend, the turn terminal
+  state likewise settles undecided approval cards in place into a terminal state (cancelled), no longer
+  clickable.
 - On frontend remount / switching back to a session, approval cards replay via `get_pending_approvals` (the same
   restore idea as `get_pending_user_inputs`); the event side dedupes idempotently by `approval_id`, and the
   backend replaces in place on same-id replay without re-raising cards.
@@ -320,7 +324,17 @@ The execpolicy hard-deny ruleset is assembled per session mode (`features/assist
   before admitting accept_plan (`get_mode_state` projects `post_accept_mode`, the mirror of the claim's restored
   row): an accept that would fall back to Auto is explicitly rejected without opening a turn (review zhuowp
   5780927743, item three; a Plan card entered from Auto passed the mode === "plan" gate check yet would execute as
-  Auto, while the approval card has no decision surface on the Web side).
+  Auto, while the approval card has no decision surface on the Web side). The executable-posture gate is also
+  enforced server-side on the Rust Web RPC path (`validate_web_rpc_scope`): `web_access_chat`/`edit_last_turn`
+  require the current mode to be Plan/Yolo and `accept_plan` requires `post_accept_mode` to be Plan/Yolo
+  (missing/unknown values fail closed, classified transient because mode is desktop-side mutable state so a
+  retry gets a fresh verdict), with a matching defensive check inside the Web-only `web_access_chat` command
+  body; the Web bridge likewise fails closed for missing/unknown `mode`/`post_accept_mode` as a retryable
+  posture-unknown refusal instead of admitting first and landing in Auto. The legacy atomic
+  `web_access_create_session_and_chat` (created an unbound default-Auto Session and chatted immediately,
+  bypassing the posture gate) is retired from the Web access policy and explicitly denied in its command body;
+  a first turn must materialize through `web_access_create_session` and send through the gated
+  `web_access_chat`.
 - **`SerializableMode::Auto` backward compatibility (downgrade data preservation, review P2)**: `"plan"/"yolo"`
   in old sidecars deserialize as usual; **the shared table never writes the `"auto"` literal** — the same
   discipline as the settings.json lane's `*_auto` companion flag: an explicit Auto choice folds to `"plan"` in
@@ -499,7 +513,15 @@ the change state its own reason (`crates/tui/src/core/authority.rs`; mechanism r
   maps to trilingual copy by the stable key, and `chat:mode_changed` goes through the authoritative convergence
   point so the chip follows; a turn waiting for approval shows up on the Web side as "a wait with a visible
   reason" (a desktop decision or the Web user stopping generation), not a spinning indicator without feedback.
-  The full Web approval workflow remains follow-up work.
+  **Convergence and terminal sweep**: `chat:approval_resolved` (allow/allow_for_session/deny/unknown) clears the
+  matching waiting notice and records a per-session tombstone outside the session working set (so an LRU-pruned
+  buffer cannot lose the suppression; web and desktop consume the same bounded tracker: a hard 512 cap bounds
+  both tombstones and the in-flight pin set, tombstones created while a replay snapshot is in flight survive
+  ahead of unpinned entries, window close releases pins and trims, and session deletion sweeps by sid). Late
+  `get_pending_approvals` snapshots and live `chat:approval_required` replays filter by tombstone; both the
+  backend turn-terminal sweep and the frontend `chat:done` sweep also remove leftover waiting notices and
+  tombstone their ids so a finished turn's notice cannot linger or resurrect. The full Web approval workflow
+  remains follow-up work.
 - **The approval surface does not survive a cross-process restart**: pending cards and the grant/denial caches are
   process memory; after a restart the turn requests approval again (engine-side approval ids die with the process
   anyway). This is a deliberate trade-off, not a persistence defect.
