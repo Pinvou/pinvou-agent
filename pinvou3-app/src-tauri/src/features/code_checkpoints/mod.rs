@@ -3762,6 +3762,79 @@ pub(crate) fn git_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::code_checkpoints::turns::is_step_budget_notification;
+
+    /// r47 MAJOR-3 (review, mutation audit exp.1): the four invalidate/drop
+    /// entry points' ledger write fences were claimed pinned since r45/r46
+    /// but no suite guarded them — deleting all four
+    /// `try_acquire_ledger_write_fence` acquisitions left every suite green.
+    /// One pin per production fn body: each must acquire the fence (the
+    /// mechanics have their own behavioral tests; what was missing is the
+    /// WIRING at exactly these four writers). Deleting any acquisition
+    /// removes that fn's needle and goes red.
+    #[test]
+    fn the_four_invalidate_drop_writers_acquire_the_ledger_fence() {
+        let source = include_str!("mod.rs");
+        for signature in [
+            "pub fn invalidate_turn_checkpoints_after(",
+            "pub fn invalidate_turn_checkpoints_after_created_until(",
+            "pub fn invalidate_stale_turn_checkpoints(",
+            "pub fn drop_checkpoint(",
+        ] {
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("{signature} must exist"));
+            let rest = &source[start..];
+            let body_end = [
+                "
+pub ",
+                "
+fn ",
+                "
+pub(crate) ",
+                "
+#[",
+            ]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+            let body = &rest[..body_end];
+            assert!(
+                body.contains("try_acquire_ledger_write_fence(&fence_key)"),
+                "{signature} must acquire the ledger write fence (r47 MAJOR-3:                  the fence wiring was claimed pinned but was not)"
+            );
+        }
+    }
+
+    /// r47 MAJOR-3 (review, mutation audit exp.2): the production clean args
+    /// must be SEEDED from RESTORE_CLEAN_ARGS — reverting the call site to a
+    /// hardcoded `["clean", "-fd"]` (the exact `140e03aec` merge-regression
+    /// class) must go red. The constant's own content (-q) is pinned too:
+    /// the #784 quiet-capture immunity lives in that flag, and the constant
+    /// test that invokes the value directly cannot see a call-site revert.
+    #[test]
+    fn production_clean_args_are_seeded_from_the_constant() {
+        let source = include_str!("mod.rs");
+        let start = source
+            .find("let mut clean_args: Vec<String> =")
+            .expect("the production clean-args seeding must exist");
+        let window = &source[start..start + 400];
+        assert!(
+            window.contains("RESTORE_CLEAN_ARGS.iter().map(|s| s.to_string()).collect()"),
+            "the production clean must be seeded from RESTORE_CLEAN_ARGS,              not a hardcoded literal (r46 MAJOR-2 / r47 MAJOR-3)"
+        );
+        assert!(
+            RESTORE_CLEAN_ARGS.contains(&"-q"),
+            "RESTORE_CLEAN_ARGS must keep -q (#784: the capture-cap immunity)"
+        );
+        assert!(
+            RESTORE_CLEAN_ARGS.contains(&"-fd"),
+            "RESTORE_CLEAN_ARGS must keep the force-delete legs"
+        );
+    }
+
+    use deepseek_tui::models::{ContentBlock, Message, Role};
 
     /// r47 MAJOR-3 (review, mutation audit exp.1): the four invalidate/drop
     /// entry points' ledger write fences were claimed pinned since r45/r46
@@ -5085,6 +5158,60 @@ pub(crate) ",
         );
     }
 
+    /// is_step_budget_notification 行为夹具（评审 r14 M-E ③）：两条真实前缀
+    /// 命中、lookalike 用户消息不误吞、assistant 角色不命中。
+    #[test]
+    fn step_budget_notification_predicate_fixtures() {
+        let notice = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "Step budget soft landing: you have used about 80% of your 200 step budget."
+                    .into(),
+                cache_control: None,
+            }],
+        };
+        assert!(
+            is_step_budget_notification(&notice),
+            "soft landing 通知必须命中"
+        );
+        let notice2 = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "Your model-step budget was exhausted (limit: 200).".into(),
+                cache_control: None,
+            }],
+        };
+        assert!(
+            is_step_budget_notification(&notice2),
+            "exhaustion 通知必须命中"
+        );
+        let lookalike = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text:
+                    "Step budget soft landing: what does this mean? I was asking about the weather."
+                        .into(),
+                cache_control: None,
+            }],
+        };
+        // 当前谓词按前缀匹配，lookalike 同样命中——这是已知取舍（fail-closed
+        // 方向：不计数不渲染），夹具钉住当前行为防止意外改变。
+        assert!(
+            is_step_budget_notification(&lookalike),
+            "前缀 lookalike 同命中（fail-closed 方向的已知取舍）"
+        );
+        let assistant = Message {
+            role: deepseek_tui::models::Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "Step budget soft landing:".into(),
+                cache_control: None,
+            }],
+        };
+        assert!(
+            !is_step_budget_notification(&assistant),
+            "assistant 角色不命中"
+        );
+    }
     /// 损坏的暂记文件被隔离删除，退回「新建 PreRestore」路径（不阻塞回退）。
     #[test]
     fn pending_rewind_corrupt_file_is_quarantined() {

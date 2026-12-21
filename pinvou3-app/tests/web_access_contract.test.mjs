@@ -856,6 +856,15 @@ assert.match(rustCommandBlock(commands, 'web_access_list_archived_sessions'),
 assert.match(turnsSource,
   /fn user_turn_prompt_cut_indices[\s\S]{0,220}?!is_step_budget_notification\(&messages\[idx\]\)/,
   'user_turn_prompt_cut_indices must exclude step-budget notifications');
+assert.match(rustCommandBlock(commands, 'rewind_to_turn'),
+  /reject_if_acp_peer_busy_before_apply\(/,
+  'rewind_to_turn must recheck ACP peer busy state before apply_restore');
+assert.match(rustCommandBlock(commands, 'undo_last_rewind'),
+  /reject_if_acp_peer_busy_before_apply\(/,
+  'undo_last_rewind must recheck ACP peer busy state before restore');
+assert.match(rustCommandBlock(commands, 'compact_now'),
+  /is_execution_root_rewinding\(&roots\.execution\)/,
+  'compact_now must refuse while the execution root is being rewound');
 assert.match(remoteControlCommands,
   /struct WebSavedSession[\s\S]*?metadata: deepseek_tui::session_manager::SessionMetadata[\s\S]*?messages:[\s\S]*?artifacts:[\s\S]*?transcript_revision:/,
   'chunked Web session downloads must use an explicit browser field allowlist');
