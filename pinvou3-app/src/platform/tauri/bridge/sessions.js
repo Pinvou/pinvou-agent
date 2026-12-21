@@ -904,18 +904,21 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       return item && item.type === "approval" && item.approvalId === approvalId;
     });
   }
-  // Replay tombstones (review P2; same key and bound as chat-events.js): a
-  // get_pending_approvals snapshot may have raced a resolution from
+  // Replay tombstones (review P2; shared tracker consumed from chat-events.js):
+  // a get_pending_approvals snapshot may have raced a resolution from
   // another surface - the live chat:approval_resolved that found no card
   // left a tombstone blocking the stale snapshot from re-inserting the
-  // decided approval as an active card. Key includes the sid. Beyond-cap
-  // eviction skips entries pinned by an outstanding snapshot (see the
-  // window counter in replayPendingApprovals below; "the registry no
-  // longer re-presents the id" only holds for tombstones outside any
-  // in-flight window).
+  // decided approval as an active card. Key includes the sid. The shared
+  // tracker enforces a hard 512 cap on both tombstones and pins: eviction
+  // skips entries pinned by an outstanding snapshot while unpinned entries
+  // exist (see the window counter in replayPendingApprovals below), and a
+  // fully pinned map evicts its oldest pinned entry rather than growing
+  // without bound.
+  function approvalTombstoneTracker() {
+    return window.PinvouBridgeShared.createStateApprovalTombstoneTracker(state);
+  }
   function approvalIsTombstoned(sid, approvalId) {
-    const map = state.approvalReplayTombstones;
-    return !!approvalId && !!map && map.has(String(sid) + "\u0000" + String(approvalId));
+    return approvalTombstoneTracker().isTombstoned(sid, approvalId);
   }
   // Replay terminal-generation fence (review P3): if a turn terminal state lands between
   // snapshot issue and return (chat:done has cleared the backend registry and settled in-place
@@ -940,33 +943,22 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
   // snapshot was about to consult (reviewer P2, reviews 5749588942 /
   // 5749912714), resurrecting a decided approval as an active card.
   function releaseApprovalReplayPins(sid) {
-    const pinned = state.approvalReplayPinnedTombstones;
-    if (!pinned) return;
-    const prefix = String(sid) + "\u0000";
-    for (const key of pinned) {
-      if (key.startsWith(prefix)) pinned.delete(key);
-    }
+    approvalTombstoneTracker().releasePins(sid);
   }
-  // Window-close reclaim (reviewer P3, review 5748578652): a window that
-  // pinned more records than the 512 cap leaves the map oversized, and the
-  // single-evict insert path in chat-events.tombstoneApproval can never
-  // shrink it back. Once this window's pins are released, the formerly
-  // pinned entries are evictable again - trim the oldest unpinned entries
-  // until the map is back within the cap (pins held by other sids' live
-  // windows stay protected). Ordering invariant (reviewer P2): this only
-  // fires after the last outstanding snapshot's returned pending has been
-  // consumed or invalidated - reclaiming while the return was still
-  // outstanding let the trim delete the unpinned pre-window tombstone the
-  // pending was about to be filtered against.
+  // Window-close reclaim (reviewer P3, review 5748578652): the shared
+  // tracker's insertion path keeps the maps at the hard 512 cap, so this
+  // trim is a defense for externally oversized/legacy state. Once this
+  // window's pins are released, formerly pinned entries become evictable -
+  // trim the oldest unpinned entries until the map is back at the cap (and
+  // evict the oldest pinned entry if everything is still pinned). Pins held
+  // by other sids' live windows stay protected while any unpinned entry
+  // exists. Ordering invariant (reviewer P2): this only fires after the last
+  // outstanding snapshot's returned pending has been consumed or invalidated
+  // - reclaiming while the return was still outstanding let the trim delete
+  // the unpinned pre-window tombstone the pending was about to be filtered
+  // against.
   function reclaimApprovalReplayTombstones() {
-    const map = state.approvalReplayTombstones;
-    if (!map) return;
-    const pinned = state.approvalReplayPinnedTombstones;
-    for (const key of map.keys()) {
-      if (map.size <= 512) break;
-      if (pinned && pinned.has(key)) continue;
-      map.delete(key);
-    }
+    approvalTombstoneTracker().trim();
   }
   async function replayPendingApprovals(sid) {
     if (!sid) return;

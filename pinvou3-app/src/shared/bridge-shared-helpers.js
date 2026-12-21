@@ -44,6 +44,12 @@
   let modeSyncAttemptSeq = 0;
   const modeSyncSettled = new Map();
   const modeSyncUnresolvedArmedBy = new Map();
+  // Last confirmed authoritative ask-on-guardrail value per session. Optimistic
+  // ask toggles never update this table, so a failed toggle rolls back to the
+  // last value the backend actually acknowledged (not to a previous optimistic
+  // value captured while another same-value toggle was in flight). Swept by
+  // purgeModeSyncStateForSession on real delete/recreate.
+  const modeConfirmedAskOnGuardrail = new Map();
 
   // 12 个依赖在 web lane 以 get 单元格传入、tauri lane 以普通值传入；合并后的函数体统一按 .value 读取。
   // ensureCells 只在这 12 个名字上补齐单元格：已是单元格（对象且含 value 属性）原样透传，
@@ -4557,6 +4563,31 @@
     modeSyncUnresolvedArmedBy.delete(sid);
     return true;
   }
+  // Failure-side settlement acceptance for switch surfaces whose failure path
+  // differs from handleModeSwitchFailure (the per-session ask-on-guardrail
+  // toggle owns its rollback/reconcile/notice semantics). Records the attempt
+  // as the settled result so older successes/failures become stale, but does
+  // not arm or clear the mode-sync edit-resend guard.
+  function settleModeSwitchFailure(sid, attempt) {
+    if ((modeSyncSettled.get(sid) || 0) > attempt) return false;
+    modeSyncSettled.set(sid, attempt);
+    return true;
+  }
+  // Read-only staleness check for post-await reconciliation reads: a newer
+  // settlement landing while the read is in flight owns the session.
+  function isModeSwitchAttemptStale(sid, attempt) {
+    return (modeSyncSettled.get(sid) || 0) > attempt;
+  }
+  // Confirmed ask-on-guardrail baseline (missing field defaults on, matching
+  // applyAuthoritativeModeState). Written only by authoritative state sources
+  // (backend responses and broadcasts), never by optimistic flips.
+  function rememberConfirmedAskOnGuardrail(sid, value) {
+    if (!sid) return;
+    modeConfirmedAskOnGuardrail.set(sid, value == null ? true : !!value);
+  }
+  function lastConfirmedAskOnGuardrail(sid) {
+    return modeConfirmedAskOnGuardrail.has(sid) ? modeConfirmedAskOnGuardrail.get(sid) : null;
+  }
   async function handleModeSwitchFailure(sid, error, failCopy, attempt, preMode, requestedMode) {
     // A stale rejection (a newer-dispatched result already settled) is
     // dropped wholesale: the newer settlement's own receipt governs the
@@ -4639,7 +4670,7 @@
     }
   }
   function editResendSyncBlocked(sid) { return modeSyncUnresolvedSids.has(sid); }
-  // Deletion sweep (round-16 review): the four per-sid tables above are
+  // Deletion sweep (round-16 review): the per-sid tables above are
   // per-lane closure state the host-side purge hook cannot reach; without
   // this a deleted session leaves a permanent slot in each map for the
   // life of the tab. applyDeletedSession is the ONE path that observes
@@ -4650,6 +4681,7 @@
     modeSyncUnresolvedSids.delete(sid);
     modeSyncSettled.delete(sid);
     modeSyncUnresolvedArmedBy.delete(sid);
+    modeConfirmedAskOnGuardrail.delete(sid);
   }
 
   // web+tauriInteraction 共享
@@ -6495,7 +6527,7 @@
   }
 
     return {bt, textMatchesBtKey, isDefaultChatTitle, authoritySyncBufferSnapshot, normalizePinvouScene, pinvouSceneStorageKey, normalizePinvouSceneEvents, loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession, recordPinvouSceneForMessage, pinvouSceneForMessagePos, getBuffer, freshBuffer, stashEvictedSessionDraft, hydratedMessageKey, mergeHydratedArtifacts, isProtectedScheduledBuffer, touchSessionBuffer, registerScheduledRunOwner, scheduledRunOwnerVisibleRank, scheduledRunOwnerPriority, pruneScheduledRunSessionOwners, isScheduledRunTerminal, rememberScheduledRunOwner, scheduledRunBuffer, markScheduledInitialTurnActive, markScheduledInitialTurnTerminal, beginScheduledOpenActivation, rollbackScheduledOpenActivation, markRemoteTurn, onSessionEvent, isScheduledRunSession, defineSubscriptionStateProperty, copySubscriptionStateObject, subscriptionStateValue, loadScheduledTaskTemplateSources, rememberScheduledTaskTemplateSource, attachScheduledTaskTemplateSource, attachAndPruneScheduledTaskTemplateSources, upsertScheduledTask, applyScheduledRunViewed, invalidateScheduledTaskReads, invalidateScheduledRecentRuns, invalidateScheduledRecentRunsForSession, scheduleScheduledRunRefresh, scheduledTaskErrorText, setScheduledTaskError, dismissScheduledTaskError, clearScheduledTaskLoadError, beginScheduledTaskLoad, endScheduledTaskLoad, scheduledTaskRequestStamp, isCurrentScheduledTaskRequest, selectScheduledTask, clearScheduledTaskSelection, extractBalancedJsonObject, parseLooseJsonObject, parseScheduledTaskDraftFromText, normalizeScheduledTaskDraft, activeScheduledTaskModelConfig, lockScheduledTaskDraftModel, scheduledTaskInputFromDraft, autoCreateScheduledTaskDraft, createScheduledTask, loadScheduledTasks, readScheduledTask, mergeScheduledTaskRecentRuns, loadScheduledTaskRuns, upsertRecentRunRow, loadScheduledTaskRecentRuns, refreshScheduledTaskData, refreshScheduledRunShortcutUntilLinked, upsertScheduledTaskRun, runScheduledTaskAction, updateScheduledTask, pauseScheduledTask, resumeScheduledTask, toggleScheduledTaskPinned, deleteScheduledTask, runScheduledTaskNow, startScheduledTaskChat, messageHasToolBlock, toolCallAlreadyStarted, sendMessageToSession, toolCallAlreadyFinished, hasChatItemForTool, addSystemItem, addAuthoritySyncNotice, compactPruneRollupText, removeCompactionStartItem, addOrMergePruneCompaction, handleChatUsageEvent, handleChatCompactionEvent, handleChatPlanSnapshotEvent, handleChatPlanReadyEvent, handleChatPlanResolvedEvent, timeStr, createNewSession, reportSessionSwitchFailure, loadWorkingSetFrom, saveWorkingSetTo, loadPersonaEventsForSession, loadPinvouReviewsForSession, raisePinvouSummonHighwater, scheduleHistoryRefresh, mergeHydratedMessages, hydratedChatItemKey, switchToSession, openScheduledRunChat, exitScheduledRunChat, recentScheduledRunForSession, leaveSessionView, applyDeletedSession, onSessionDeleted, renameSession, toggleSessionPinned, archiveSession, restoreArchivedSession, toolResultText, stripInternalToolRuntimeSuffix, toolResultDisplayContent, escapeHtml, renderMarkdown, parsePlanSnapshot, parseUserAnswers, parseCarefulBlocked, userMessageInputProvenance, isInternalUserMessageProvenance, userMessageDisplayText, persistMessagesFor, isShellExecutionTool, utf8Length, formatShellSnapshot, shellCommandForItem, shellSnapshotKey, terminalShellHistoryMatch, applyShellSnapshots, scheduleShellPoll, runShellPoll, patchLastItem, hasUnresolvedItem, updateToolItem, basename, isAbsPath, normalizedPath, applyWorkspaceReboundMark, sessionRecentlyRebound, rebaseArtifactPathsForRebind, pathIsRebindStale, noteArtifactChange, isSharedMcpArtifactPath, artifactBelongsToSession, filterSessionArtifacts, isTmpPath, isDeliverable, markTurnDirtyArtifact, untrackArtifact, findPresentedArtifact, updatePresentedArtifact, pushArtifactPath, extractArtifactPath, extractArtifactPaths, reconcileArtifacts, fileMutationAction, composePlanMarkdown, isBusyFor, formatAttachmentDisplayText, queuedPayloadEnvelope, stripMentionBlockForComposerRestore, makeQueuedMessage, rebuiltQueuedPayload, rebuiltQueuedMetaPayload, getComposerDraft, setComposerDraft, prefillComposer, inspectPinvou, recordPinvouReview, dismissPinvouReview, summonPinvou, resolvePinvouReview, persistPinvouReviews, planCardHydrationKey, reasoningEventIndex, streamingReasoningItem, finalizeStreamingReasoning, visibleUserTurnIndex, latestOpenTimelineStart, recordTurnStarted, cancelPendingStreamNotify, preserveInterruptedAssistantPresentation, startReasoningBlock, appendReasoningBlock, flushAssistantMessageToHistory, isPresentArtifactTool, artifactPathFromToolOutput, shouldUseToolOutputAsArtifact, presentArtifactAbsPath, parseToolResultPayload, numOr0, adjustCounters, startMonitorPolling, stopMonitorPolling, pollMonitor, loadSettings, loadSelectedPet, setSelectedPet, enqueueSettingsWrite, submitFeedback, discoverLocalVllm, loadEffectiveModelConfig, getImageInputCapability, loadModels, readPublishedModelsEvidence,
-    readModelsReadGeneration, readLastSuccessfulModelsEvidence, revealModelApiKey, switchModel, testModelConnection, testImageInputCapability, probeEndpointModels, refreshSuperPerm, toggleSuperPerm, setModeLane, patchItemById, runOnSession, addSystemItemFor, patchItemByIdFor, candidateCardPatcher, memoryWriteLabel, memoryWriteStatusLabel, normalizeMemoryCandidateText, handleMemoryWrite, orderedMemoryWarnings, applyMemoryProfileState, applyMemoryWriteState, upsertMemoryValue, upsertPendingMemoryCandidate, rehydratePendingMemoryCandidates, discardStaleLoad, loadOrganizeHistory, applyMemoryOverview, loadMemoryOverview, updateMemoryItem, deleteMemoryItem, resolveMemoryCandidate, startThinking, thinkingTool, thinkingIdle, stopThinking, isActionablePlanCard, setPlanModeNext, discardPlan, exitPlanToYolo, planStuckReplan, submitUserInput, beginModeSwitchAttempt, settleModeSwitchSuccess, handleModeSwitchFailure, editResendSyncBlocked, purgeModeSyncStateForSession, openContainingFolder, revealSessionFolder, openScheduledTaskFolder, deliverableCategory, sessionTitleById, currentMemoryArtifacts, listDeliverableIndex, conversationAttachmentArgs, pickAndAttach, loadPersonas, refreshPersonas, createPersona, updatePersona, deletePersona, personaName, recordPersonaEvent, equipPersona, postCardCreatorIntro, normalizeMountedCollections, applyMountedCollections, mountedCollectionTargetAtEnqueue, updateMountedCollections, mountCollection, setCollectionEnabled, removeCollection, checkForUpdate, checkDependencies, setVoiceInputStatus, emitVoiceDiagnostic, voiceFlowError, normalizeVoiceError, requestVoiceMedia, mergeFloatChunks, downsamplePcm, closeVoiceAsrSetup, downloadKbModel, cancelKbModel, cancelVoiceInput, appendVoiceText, trackVoiceTerminal, rememberVoiceOperation, getVoiceOperationId, beginVoiceSubmission, voiceOperationSessionId, hasVoiceSubmissionPending, rebindVoiceOperationToDraft, completeVoiceSubmission, encodeWav, interruptedDisplayRange, emitPersonaAt, rerenderFromMessagesCore, liveChatItemKeptForHydration, commitReconciledWorkingSet, restoreUiTurnState, rememberDraftWorkspaceRecent, maybePruneFailedWorkspaceRecent, forgetDraftWorkspaceRecent, auxChatEnsure, auxChatSend, auxChatSnapshot, auxChatReset,scheduledTaskDraftCronReject };}
+    readModelsReadGeneration, readLastSuccessfulModelsEvidence, revealModelApiKey, switchModel, testModelConnection, testImageInputCapability, probeEndpointModels, refreshSuperPerm, toggleSuperPerm, setModeLane, patchItemById, runOnSession, addSystemItemFor, patchItemByIdFor, candidateCardPatcher, memoryWriteLabel, memoryWriteStatusLabel, normalizeMemoryCandidateText, handleMemoryWrite, orderedMemoryWarnings, applyMemoryProfileState, applyMemoryWriteState, upsertMemoryValue, upsertPendingMemoryCandidate, rehydratePendingMemoryCandidates, discardStaleLoad, loadOrganizeHistory, applyMemoryOverview, loadMemoryOverview, updateMemoryItem, deleteMemoryItem, resolveMemoryCandidate, startThinking, thinkingTool, thinkingIdle, stopThinking, isActionablePlanCard, setPlanModeNext, discardPlan, exitPlanToYolo, planStuckReplan, submitUserInput, beginModeSwitchAttempt, settleModeSwitchSuccess, settleModeSwitchFailure, isModeSwitchAttemptStale, rememberConfirmedAskOnGuardrail, lastConfirmedAskOnGuardrail, handleModeSwitchFailure, editResendSyncBlocked, purgeModeSyncStateForSession, openContainingFolder, revealSessionFolder, openScheduledTaskFolder, deliverableCategory, sessionTitleById, currentMemoryArtifacts, listDeliverableIndex, conversationAttachmentArgs, pickAndAttach, loadPersonas, refreshPersonas, createPersona, updatePersona, deletePersona, personaName, recordPersonaEvent, equipPersona, postCardCreatorIntro, normalizeMountedCollections, applyMountedCollections, mountedCollectionTargetAtEnqueue, updateMountedCollections, mountCollection, setCollectionEnabled, removeCollection, checkForUpdate, checkDependencies, setVoiceInputStatus, emitVoiceDiagnostic, voiceFlowError, normalizeVoiceError, requestVoiceMedia, mergeFloatChunks, downsamplePcm, closeVoiceAsrSetup, downloadKbModel, cancelKbModel, cancelVoiceInput, appendVoiceText, trackVoiceTerminal, rememberVoiceOperation, getVoiceOperationId, beginVoiceSubmission, voiceOperationSessionId, hasVoiceSubmissionPending, rebindVoiceOperationToDraft, completeVoiceSubmission, encodeWav, interruptedDisplayRange, emitPersonaAt, rerenderFromMessagesCore, liveChatItemKeptForHydration, commitReconciledWorkingSet, restoreUiTurnState, rememberDraftWorkspaceRecent, maybePruneFailedWorkspaceRecent, forgetDraftWorkspaceRecent, auxChatEnsure, auxChatSend, auxChatSnapshot, auxChatReset,scheduledTaskDraftCronReject };}
   // 嵌套 cluster（<base>:<offset>）：web/tauri 两侧正文逐字相同，每对共用一个工厂并注册在两个 key 下。
   const nestedInterruptedDisplayRange = function (deps) {
     const b = sharedBridgeBase(ensureCells(deps));
@@ -6520,7 +6552,7 @@
     readLastSuccessfulModelsEvidence: b.readLastSuccessfulModelsEvidence, readModelsReadGeneration: b.readModelsReadGeneration, revealModelApiKey: b.revealModelApiKey, switchModel: b.switchModel, testModelConnection: b.testModelConnection, testImageInputCapability: b.testImageInputCapability, probeEndpointModels: b.probeEndpointModels, refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, handleMemoryWrite: b.handleMemoryWrite, orderedMemoryWarnings: b.orderedMemoryWarnings, applyMemoryProfileState: b.applyMemoryProfileState, applyMemoryWriteState: b.applyMemoryWriteState, upsertMemoryValue: b.upsertMemoryValue, rehydratePendingMemoryCandidates: b.rehydratePendingMemoryCandidates, discardStaleLoad: b.discardStaleLoad, loadOrganizeHistory: b.loadOrganizeHistory, applyMemoryOverview: b.applyMemoryOverview, loadMemoryOverview: b.loadMemoryOverview, updateMemoryItem: b.updateMemoryItem, deleteMemoryItem: b.deleteMemoryItem, resolveMemoryCandidate: b.resolveMemoryCandidate, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, discardPlan: b.discardPlan, exitPlanToYolo: b.exitPlanToYolo, planStuckReplan: b.planStuckReplan, submitUserInput: b.submitUserInput, beginModeSwitchAttempt: b.beginModeSwitchAttempt, settleModeSwitchSuccess: b.settleModeSwitchSuccess, handleModeSwitchFailure: b.handleModeSwitchFailure, editResendSyncBlocked: b.editResendSyncBlocked, openContainingFolder: b.openContainingFolder, revealSessionFolder: b.revealSessionFolder, openScheduledTaskFolder: b.openScheduledTaskFolder, deliverableCategory: b.deliverableCategory, sessionTitleById: b.sessionTitleById, currentMemoryArtifacts: b.currentMemoryArtifacts, listDeliverableIndex: b.listDeliverableIndex, conversationAttachmentArgs: b.conversationAttachmentArgs, pickAndAttach: b.pickAndAttach, loadPersonas: b.loadPersonas, createPersona: b.createPersona, updatePersona: b.updatePersona, deletePersona: b.deletePersona, personaName: b.personaName, recordPersonaEvent: b.recordPersonaEvent, equipPersona: b.equipPersona, postCardCreatorIntro: b.postCardCreatorIntro, normalizeMountedCollections: b.normalizeMountedCollections, applyMountedCollections: b.applyMountedCollections, mountedCollectionTargetAtEnqueue: b.mountedCollectionTargetAtEnqueue, updateMountedCollections: b.updateMountedCollections, mountCollection: b.mountCollection, setCollectionEnabled: b.setCollectionEnabled, removeCollection: b.removeCollection, checkForUpdate: b.checkForUpdate, checkDependencies: b.checkDependencies, setVoiceInputStatus: b.setVoiceInputStatus, emitVoiceDiagnostic: b.emitVoiceDiagnostic, voiceFlowError: b.voiceFlowError, normalizeVoiceError: b.normalizeVoiceError, requestVoiceMedia: b.requestVoiceMedia, mergeFloatChunks: b.mergeFloatChunks, downsamplePcm: b.downsamplePcm, closeVoiceAsrSetup: b.closeVoiceAsrSetup, downloadKbModel: b.downloadKbModel, cancelVoiceInput: b.cancelVoiceInput, appendVoiceText: b.appendVoiceText, trackVoiceTerminal: b.trackVoiceTerminal, rememberVoiceOperation: b.rememberVoiceOperation, getVoiceOperationId: b.getVoiceOperationId, beginVoiceSubmission: b.beginVoiceSubmission, voiceOperationSessionId: b.voiceOperationSessionId, hasVoiceSubmissionPending: b.hasVoiceSubmissionPending, rebindVoiceOperationToDraft: b.rebindVoiceOperationToDraft, completeVoiceSubmission: b.completeVoiceSubmission, encodeWav: b.encodeWav, loadEffectiveModelConfig: b.loadEffectiveModelConfig,scheduledTaskDraftCronReject: b.scheduledTaskDraftCronReject });},
     "tauriMain": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
-      return Object.freeze({ authoritySyncBufferSnapshot: b.authoritySyncBufferSnapshot, bt: b.bt, textMatchesBtKey: b.textMatchesBtKey, isDefaultChatTitle: b.isDefaultChatTitle, normalizePinvouScene: b.normalizePinvouScene, pinvouSceneStorageKey: b.pinvouSceneStorageKey, normalizePinvouSceneEvents: b.normalizePinvouSceneEvents, loadPinvouSceneEventsForSession: b.loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession: b.savePinvouSceneEventsForSession, recordPinvouSceneForMessage: b.recordPinvouSceneForMessage, pinvouSceneForMessagePos: b.pinvouSceneForMessagePos, markRemoteTurn: b.markRemoteTurn, onSessionEvent: b.onSessionEvent, isScheduledRunSession: b.isScheduledRunSession, rerenderFromMessagesCore: b.rerenderFromMessagesCore, liveChatItemKeptForHydration: b.liveChatItemKeptForHydration, planCardHydrationKey: b.planCardHydrationKey, defineSubscriptionStateProperty: b.defineSubscriptionStateProperty, copySubscriptionStateObject: b.copySubscriptionStateObject, subscriptionStateValue: b.subscriptionStateValue, userMessageDisplayText: b.userMessageDisplayText, persistMessagesFor: b.persistMessagesFor, toolResultText: b.toolResultText, toolResultDisplayContent: b.toolResultDisplayContent, escapeHtml: b.escapeHtml, renderMarkdown: b.renderMarkdown, parsePlanSnapshot: b.parsePlanSnapshot, parseUserAnswers: b.parseUserAnswers, parseCarefulBlocked: b.parseCarefulBlocked, userMessageInputProvenance: b.userMessageInputProvenance, isInternalUserMessageProvenance: b.isInternalUserMessageProvenance, patchLastItem: b.patchLastItem, hasUnresolvedItem: b.hasUnresolvedItem, composePlanMarkdown: b.composePlanMarkdown, commitReconciledWorkingSet: b.commitReconciledWorkingSet });
+      return Object.freeze({ authoritySyncBufferSnapshot: b.authoritySyncBufferSnapshot, bt: b.bt, textMatchesBtKey: b.textMatchesBtKey, isDefaultChatTitle: b.isDefaultChatTitle, normalizePinvouScene: b.normalizePinvouScene, pinvouSceneStorageKey: b.pinvouSceneStorageKey, normalizePinvouSceneEvents: b.normalizePinvouSceneEvents, loadPinvouSceneEventsForSession: b.loadPinvouSceneEventsForSession, savePinvouSceneEventsForSession: b.savePinvouSceneEventsForSession, recordPinvouSceneForMessage: b.recordPinvouSceneForMessage, pinvouSceneForMessagePos: b.pinvouSceneForMessagePos, markRemoteTurn: b.markRemoteTurn, onSessionEvent: b.onSessionEvent, isScheduledRunSession: b.isScheduledRunSession, rerenderFromMessagesCore: b.rerenderFromMessagesCore, liveChatItemKeptForHydration: b.liveChatItemKeptForHydration, planCardHydrationKey: b.planCardHydrationKey, defineSubscriptionStateProperty: b.defineSubscriptionStateProperty, copySubscriptionStateObject: b.copySubscriptionStateObject, subscriptionStateValue: b.subscriptionStateValue, userMessageDisplayText: b.userMessageDisplayText, persistMessagesFor: b.persistMessagesFor, toolResultText: b.toolResultText, toolResultDisplayContent: b.toolResultDisplayContent, escapeHtml: b.escapeHtml, renderMarkdown: b.renderMarkdown, parsePlanSnapshot: b.parsePlanSnapshot, parseUserAnswers: b.parseUserAnswers, parseCarefulBlocked: b.parseCarefulBlocked, userMessageInputProvenance: b.userMessageInputProvenance, isInternalUserMessageProvenance: b.isInternalUserMessageProvenance, patchLastItem: b.patchLastItem, hasUnresolvedItem: b.hasUnresolvedItem, composePlanMarkdown: b.composePlanMarkdown, commitReconciledWorkingSet: b.commitReconciledWorkingSet, rememberConfirmedAskOnGuardrail: b.rememberConfirmedAskOnGuardrail });
     },
     "tauriSessions": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
@@ -6563,7 +6595,7 @@
     },
     "tauriInteraction": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
-      return Object.freeze({ refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, planStuckReplan: b.planStuckReplan, discardPlan: b.discardPlan, exitPlanToYolo: b.exitPlanToYolo, submitUserInput: b.submitUserInput, beginModeSwitchAttempt: b.beginModeSwitchAttempt, settleModeSwitchSuccess: b.settleModeSwitchSuccess, handleModeSwitchFailure: b.handleModeSwitchFailure, editResendSyncBlocked: b.editResendSyncBlocked, purgeModeSyncStateForSession: b.purgeModeSyncStateForSession });
+      return Object.freeze({ refreshSuperPerm: b.refreshSuperPerm, toggleSuperPerm: b.toggleSuperPerm, setModeLane: b.setModeLane, patchItemById: b.patchItemById, runOnSession: b.runOnSession, addSystemItemFor: b.addSystemItemFor, patchItemByIdFor: b.patchItemByIdFor, flushAssistantMessageToHistory: b.flushAssistantMessageToHistory, startThinking: b.startThinking, thinkingTool: b.thinkingTool, thinkingIdle: b.thinkingIdle, stopThinking: b.stopThinking, isActionablePlanCard: b.isActionablePlanCard, setPlanModeNext: b.setPlanModeNext, planStuckReplan: b.planStuckReplan, discardPlan: b.discardPlan, exitPlanToYolo: b.exitPlanToYolo, submitUserInput: b.submitUserInput, beginModeSwitchAttempt: b.beginModeSwitchAttempt, settleModeSwitchSuccess: b.settleModeSwitchSuccess, settleModeSwitchFailure: b.settleModeSwitchFailure, isModeSwitchAttemptStale: b.isModeSwitchAttemptStale, rememberConfirmedAskOnGuardrail: b.rememberConfirmedAskOnGuardrail, lastConfirmedAskOnGuardrail: b.lastConfirmedAskOnGuardrail, handleModeSwitchFailure: b.handleModeSwitchFailure, editResendSyncBlocked: b.editResendSyncBlocked, purgeModeSyncStateForSession: b.purgeModeSyncStateForSession });
     },
     "tauriMemory": function (deps) {
       const b = sharedBridgeBase(ensureCells(deps));
@@ -6638,6 +6670,168 @@
     return record;
   }
 
+  // Approval resolution/tombstone state machine shared by the desktop and web
+  // bridges (review MAJOR): the decision allowlist, session\0approvalId key,
+  // 512-entry hard cap, in-flight replay pinning, window-close trim, and
+  // session sweep previously existed as drifting per-lane copies. The cap is a
+  // hard bound for both the tombstone map and the pin set: when every entry is
+  // pinned, the oldest pinned tombstone is evicted rather than letting either
+  // map grow without bound during an in-flight replay window.
+  const APPROVAL_RESOLUTION_DECISIONS = ["deny", "allow", "allow_for_session", "unknown"];
+  function isApprovalResolutionDecision(decision) {
+    return APPROVAL_RESOLUTION_DECISIONS.includes(String(decision || ""));
+  }
+  function createApprovalTombstoneTracker(options) {
+    const opts = options || {};
+    const cap = Number(opts.cap) > 0 ? Number(opts.cap) : 512;
+    const getMap = typeof opts.getMap === "function"
+      ? opts.getMap
+      : function () { return opts.map; };
+    const getPinned = typeof opts.getPinned === "function"
+      ? opts.getPinned
+      : function () { return opts.pinned; };
+    const isInFlight = typeof opts.isInFlight === "function"
+      ? opts.isInFlight
+      : function () { return false; };
+    // Evicting a pinned tombstone removes the only per-id replay evidence an
+    // outstanding snapshot consumer could still consult. The lane supplies
+    // this hook to invalidate the affected replay window (bump its terminal
+    // generation) before the evidence is gone, so a stale in-flight snapshot
+    // is dropped wholesale instead of resurrecting the resolved approval.
+    const invalidateReplay = typeof opts.invalidateReplay === "function"
+      ? opts.invalidateReplay
+      : function () {};
+    function keyFor(sid, approvalId) {
+      return String(sid) + "\u0000" + String(approvalId);
+    }
+    function evictVictim(map, pinned, victim) {
+      if (victim === null || victim === undefined) return;
+      const wasPinned = !!(pinned && pinned.has(victim));
+      map.delete(victim);
+      if (pinned) pinned.delete(victim);
+      if (wasPinned) {
+        const sep = victim.indexOf("\u0000");
+        invalidateReplay(sep >= 0 ? victim.slice(0, sep) : victim);
+      }
+    }
+    function tombstone(sid, approvalId) {
+      if (!sid || !approvalId) return;
+      const map = getMap();
+      const pinned = getPinned();
+      if (!map) return;
+      const key = keyFor(sid, approvalId);
+      if (isInFlight(String(sid)) && pinned) pinned.add(key);
+      if (!map.has(key) && map.size >= cap) {
+        let victim = null;
+        if (pinned) {
+          for (const oldest of map.keys()) {
+            if (pinned.has(oldest)) continue;
+            victim = oldest;
+            break;
+          }
+        }
+        if (victim === null) {
+          const oldest = map.keys().next().value;
+          if (oldest !== undefined) victim = oldest;
+        }
+        evictVictim(map, pinned, victim);
+      }
+      map.set(key, true);
+    }
+    function isTombstoned(sid, approvalId) {
+      if (!sid || !approvalId) return false;
+      const map = getMap();
+      return !!map && map.has(keyFor(sid, approvalId));
+    }
+    function releasePins(sid) {
+      const pinned = getPinned();
+      if (!pinned) return;
+      const prefix = String(sid) + "\u0000";
+      for (const key of [...pinned]) {
+        if (key.startsWith(prefix)) pinned.delete(key);
+      }
+    }
+    function trim() {
+      const map = getMap();
+      const pinned = getPinned();
+      if (!map) return;
+      if (pinned) {
+        for (const key of [...pinned]) {
+          const sep = key.indexOf("\u0000");
+          const sid = sep >= 0 ? key.slice(0, sep) : key;
+          if (!isInFlight(sid)) pinned.delete(key);
+        }
+      }
+      while (map.size > cap) {
+        let victim = null;
+        if (pinned) {
+          for (const oldest of map.keys()) {
+            if (pinned.has(oldest)) continue;
+            victim = oldest;
+            break;
+          }
+        }
+        if (victim === null) {
+          const oldest = map.keys().next().value;
+          if (oldest !== undefined) victim = oldest;
+        }
+        if (victim === null) break;
+        evictVictim(map, pinned, victim);
+      }
+    }
+    function sweepSession(sid) {
+      const map = getMap();
+      if (!map) return;
+      const pinned = getPinned();
+      const prefix = String(sid) + "\u0000";
+      for (const key of [...map.keys()]) {
+        if (!key.startsWith(prefix)) continue;
+        map.delete(key);
+        if (pinned) pinned.delete(key);
+      }
+      if (pinned) {
+        for (const key of [...pinned]) {
+          if (!key.startsWith(prefix)) continue;
+          pinned.delete(key);
+        }
+      }
+    }
+    return Object.freeze({ keyFor, tombstone, isTombstoned, releasePins, trim, sweepSession });
+  }
+  // State-backed adapter consumed by the desktop lane (chat-events.js writes
+  // tombstones; sessions.js checks/filters/trims the same state tables).
+  function createStateApprovalTombstoneTracker(state) {
+    return createApprovalTombstoneTracker({
+      cap: 512,
+      getMap: function () {
+        if (!state.approvalReplayTombstones) state.approvalReplayTombstones = new Map();
+        return state.approvalReplayTombstones;
+      },
+      getPinned: function () {
+        if (!state.approvalReplayPinnedTombstones) state.approvalReplayPinnedTombstones = new Set();
+        return state.approvalReplayPinnedTombstones;
+      },
+      isInFlight: function (sid) {
+        return ((state.approvalReplayInFlight && state.approvalReplayInFlight.get(String(sid))) || 0) > 0;
+      },
+      invalidateReplay: function (sid) {
+        if (!sid) return;
+        if (!state.approvalReplayTerminalSeq) state.approvalReplayTerminalSeq = new Map();
+        const map = state.approvalReplayTerminalSeq;
+        const key = String(sid);
+        map.set(key, (map.get(key) || 0) + 1);
+        if (map.size > 512) {
+          for (const candidate of map.keys()) {
+            if (state.approvalReplayInFlight &&
+                (state.approvalReplayInFlight.get(candidate) || 0) > 0) continue;
+            map.delete(candidate);
+            break;
+          }
+        }
+      },
+    });
+  }
+
   root.PinvouBridgeShared = Object.freeze({
     create: function (cluster, deps) {
       const factory = CLUSTERS[cluster];
@@ -6648,6 +6842,10 @@
     STATE_SLICE_FIELDS,
     // F-FE13-2：assistant_done 时间线记录构建器（无 deps，静态共享）。
     buildAssistantDoneTimelineRecord,
+    // Shared approval-resolution/tombstone tracker (web + desktop lanes).
+    isApprovalResolutionDecision,
+    createApprovalTombstoneTracker,
+    createStateApprovalTombstoneTracker,
   });
 // eslint-disable-next-line unicorn/no-this-outside-of-class -- UMD root reference
 })(typeof window === "undefined" ? this : window);

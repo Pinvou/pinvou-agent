@@ -82,6 +82,7 @@ async function toggleSuperPerm() { return pinvouSharedtauriInteraction().toggleS
       // 两种返回顺序：改写仍在途（原 in-flight 闸场景）与改写已完成（旧读取
       // 最后返回的顺序，in-flight 集合已清空、仅靠集合识别不了）。
       if ((modeStateEpochs[sid] || 0) !== epoch) return;
+      pinvouSharedtauriInteraction().rememberConfirmedAskOnGuardrail(sid, ms.ask_on_guardrail);
       if (state.activeSessionId !== sid) {
         runSyncOnSession(sid, function () {
           state.modeState = {
@@ -536,6 +537,11 @@ async function setPlanModeNext() { return pinvouSharedtauriInteraction().setPlan
   // 着旧的 multiAgentOn 重复提交，其中一次失败的回滚还会覆盖另一次的新
   // 状态。按会话记账而非全局布尔：A 开启在途时不得殃及 B 的开关（复核 P3）。
   const multiAgentToggleInFlight = new Set();
+  // setAskOnGuardrail rides the shared process-global mode-switch attempt
+  // fence (beginModeSwitchAttempt / settleModeSwitchSuccess /
+  // settleModeSwitchFailure): it is ordered against setSessionMode and every
+  // other switch surface for the same session, uses monotonic never-reused
+  // attempt ids, and is swept together on session deletion/recreate.
   async function setMultiAgentMode(enabled) {
     const flightKey = state.activeSessionId || "__draft__";
     if (multiAgentToggleInFlight.has(flightKey)) return;
@@ -767,9 +773,15 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
       ? targetSessionId
       : state.activeSessionId;
     if (!sid) return;
+    const shared = pinvouSharedtauriInteraction();
+    const switchAttempt = shared.beginModeSwitchAttempt();
     let previousAsk = true;
     runSyncOnSession(sid, function () {
-      previousAsk = (state.modeState && state.modeState.askOnGuardrail) !== false;
+      const confirmed = shared.lastConfirmedAskOnGuardrail(sid);
+      previousAsk = typeof confirmed === "boolean"
+        ? confirmed
+        : (state.modeState && state.modeState.askOnGuardrail) !== false;
+      if (typeof confirmed !== "boolean") shared.rememberConfirmedAskOnGuardrail(sid, previousAsk);
       bumpModeStateEpoch(sid);
       state.modeState = {
         mode: (state.modeState && state.modeState.mode) || "auto",
@@ -780,13 +792,23 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
     notify();
     try {
       const st = await invoke("set_ask_on_guardrail", { sessionId: sid, enabled: !!enabled });
+      // Stale success: a newer switch/ask settlement already owns the session;
+      // drop the response and its notify.
+      if (!shared.settleModeSwitchSuccess(sid, switchAttempt)) return;
+      shared.rememberConfirmedAskOnGuardrail(sid, st && st.ask_on_guardrail);
       applyAuthoritativeModeState(sid, st);
     } catch (e) {
+      // Stale failure: no rollback, notice, reconcile read or notify.
+      if (!shared.settleModeSwitchFailure(sid, switchAttempt)) return;
       runOnSession(sid, function () {
+        // Roll back to the last CONFIRMED authoritative value, never to a
+        // value captured from another optimistic toggle still in flight.
+        const confirmed = shared.lastConfirmedAskOnGuardrail(sid);
+        bumpModeStateEpoch(sid);
         state.modeState = {
           mode: (state.modeState && state.modeState.mode) || "auto",
           multiAgent: !!(state.modeState && state.modeState.multiAgent),
-          askOnGuardrail: previousAsk,
+          askOnGuardrail: typeof confirmed === "boolean" ? confirmed : previousAsk,
         };
         addSystemItem(bt("switchModeFailed") + e);
       });
@@ -803,9 +825,18 @@ async function planStuckReplan(itemId) { return pinvouSharedtauriInteraction().p
       const epoch = modeStateEpochs[sid] || 0;
       try {
         const ms = await invoke("get_mode_state", { sessionId: sid });
-        if ((modeStateEpochs[sid] || 0) === epoch) applyAuthoritativeModeState(sid, ms);
+        if (!shared.isModeSwitchAttemptStale(sid, switchAttempt) &&
+            (modeStateEpochs[sid] || 0) === epoch) {
+          shared.rememberConfirmedAskOnGuardrail(sid, ms && ms.ask_on_guardrail);
+          applyAuthoritativeModeState(sid, ms);
+        }
       } catch { /* keep the optimistic rollback value */ }
     }
+    // Success notification sits outside the settings-write failure catch:
+    // notify() deliberately rethrows subscriber errors, and a subscriber
+    // throw after a successful backend receipt must not be misread as a
+    // failed write (which would append switchModeFailed and trigger a
+    // reconcile readback).
     notify();
   }
   // Approval-card decision round-trip (decide_approval): sid is captured at entry (the user may switch

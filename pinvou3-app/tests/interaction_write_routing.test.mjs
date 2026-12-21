@@ -46,6 +46,9 @@ function loadInteractionRuntime() {
   const calls = [];
   let itemIdSeq = 1000;
   const epochTable = {};                                    // 与 bridge.js 共享 epoch 表同构（#263）
+  // 共享栅栏/确认基线实例：与 interaction 内部 pinvouSharedtauriInteraction()
+  // 共用 bridge-shared-helpers.js 的模块级状态（attempt 序列、settled 表、确认 ask）。
+  const sharedBridge = root.PinvouBridgeShared.create('tauriInteraction', { state });
   // 简化 mock：真实 runSyncOnSession（bridge.js）会 swap 到 sid 的工作集执行
   // 并在结束后 restore 当前显示，且 sid 无 buffer 时静默丢弃；本 mock 只记录
   // 定向调用证据后直接执行 fn。因此下方对 state.modeState 的断言验证的是
@@ -56,10 +59,12 @@ function loadInteractionRuntime() {
   }
   const runtime = {
     state,
+    sharedBridge,
     calls,
     invokeCalls: [],
     errorItems: [],
     notifyCount: 0,
+    notifyThrowAt: 0,
     nextChatItemId: () => ++itemIdSeq,
     defer(name) {
       deferred[name] = deferred[name] || {};
@@ -78,6 +83,7 @@ function loadInteractionRuntime() {
   // 暴露给用例，模拟「广播在重读窗口内落地」。
   function applyAuthoritativeModeStateMock(sid, st) {
     epochTable[sid] = (epochTable[sid] || 0) + 1;
+    sharedBridge.rememberConfirmedAskOnGuardrail(sid, st.ask_on_guardrail);
     runSyncMock(sid, function () {
       state.modeState = {
         mode: st.mode || 'auto',
@@ -92,7 +98,12 @@ function loadInteractionRuntime() {
   runtime.api = factory({
     state,
     userMessageDisplayText: sharedUserMessageDisplayText,
-    notify() { runtime.notifyCount += 1; },
+    notify() {
+      runtime.notifyCount += 1;
+      if (runtime.notifyThrowAt && runtime.notifyCount === runtime.notifyThrowAt) {
+        throw new Error('subscriber boom');
+      }
+    },
     bt(key) { return key; },
     addSystemItem(text) { runtime.errorItems.push(String(text)); },
     addAuthoritySyncNotice() {},
@@ -449,6 +460,277 @@ test('setAskOnGuardrail 失败重读窗口内落地的 mode_changed 广播存活
     '广播值必须存活：陈旧重读快照被 epoch 校验丢弃（无护栏时被回写为 pre-click 值 false）');
   assert.equal(rt.state.modeState.mode, 'plan', '广播写回的 mode 同样不得被陈旧快照覆盖');
   assert.equal(rt.errorItems.length, 1, '失败提示恰好一条（重读护栏不改变失败路径的回滚与提示）');
+});
+
+test('setAskOnGuardrail 快速相反翻转：陈旧成功响应不得覆盖较新开关', async () => {
+  const rt = loadInteractionRuntime();
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  rt.invokeQueue = { set_ask_on_guardrail: [first.promise, second.promise] };
+  const p1 = rt.api.setAskOnGuardrail('chat-a', true);
+  const p2 = rt.api.setAskOnGuardrail('chat-a', false);
+  second.resolve({ mode: 'yolo', ask_on_guardrail: false });
+  await p2;
+  const notifyBeforeStale = rt.notifyCount;
+  first.resolve({ mode: 'yolo', ask_on_guardrail: true });
+  await p1;
+  assert.equal(rt.state.modeState.askOnGuardrail, false,
+    'the newer toggle response must win over a late stale success');
+  assert.equal(rt.errorItems.length, 0);
+  assert.equal(rt.notifyCount, notifyBeforeStale,
+    'a stale success must not trigger an unconditional notify');
+});
+
+test('setAskOnGuardrail 快速相反翻转：陈旧失败不得回滚或提示', async () => {
+  const rt = loadInteractionRuntime();
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  rt.invokeQueue = { set_ask_on_guardrail: [first.promise, second.promise] };
+  const p1 = rt.api.setAskOnGuardrail('chat-a', true);
+  const p2 = rt.api.setAskOnGuardrail('chat-a', false);
+  second.resolve({ mode: 'yolo', ask_on_guardrail: false });
+  await p2;
+  const notifyBeforeStale = rt.notifyCount;
+  first.reject(new Error('stale persist failure'));
+  await p1;
+  assert.equal(rt.state.modeState.askOnGuardrail, false,
+    'a stale failure must not roll the newer optimistic value back');
+  assert.equal(rt.errorItems.length, 0,
+    'a stale failure must not append a failure notice');
+  assert.ok(!rt.invokeCalls.some(call => call.name === 'get_mode_state'),
+    'a stale failure must not trigger a reconcile read');
+  assert.equal(rt.notifyCount, notifyBeforeStale,
+    'a stale failure must not trigger an unconditional notify');
+});
+
+test('setAskOnGuardrail 三连翻转 ABA：旧成功不得匹配较新尝试并吞掉最新响应', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: false };
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const third = Promise.withResolvers();
+  rt.invokeQueue = { set_ask_on_guardrail: [first.promise, second.promise, third.promise] };
+  const p1 = rt.api.setAskOnGuardrail('chat-a', true);
+  const p2 = rt.api.setAskOnGuardrail('chat-a', false);
+  second.resolve({ mode: 'yolo', ask_on_guardrail: false });
+  await p2;
+  const p3 = rt.api.setAskOnGuardrail('chat-a', true);
+  const notifyBeforeStale = rt.notifyCount;
+  first.resolve({ mode: 'plan', ask_on_guardrail: true }); // stale full-state snapshot
+  await p1;
+  assert.equal(rt.state.modeState.mode, 'yolo',
+    'stale first response must not be accepted after the second toggle settled');
+  assert.equal(rt.notifyCount, notifyBeforeStale,
+    'stale first response must not notify');
+  third.resolve({ mode: 'yolo', ask_on_guardrail: true });
+  await p3;
+  assert.equal(rt.state.modeState.mode, 'yolo',
+    'the newest response must not be dropped by an ABA id collision');
+  assert.equal(rt.state.modeState.askOnGuardrail, true);
+  assert.equal(rt.notifyCount, notifyBeforeStale + 1,
+    'only the accepted newest success publishes after the stale settle');
+});
+
+test('setAskOnGuardrail 三连翻转 ABA：陈旧失败不得回滚/提示或吞掉最新响应', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: false };
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const third = Promise.withResolvers();
+  rt.invokeQueue = { set_ask_on_guardrail: [first.promise, second.promise, third.promise] };
+  const p1 = rt.api.setAskOnGuardrail('chat-a', true);
+  const p2 = rt.api.setAskOnGuardrail('chat-a', false);
+  second.resolve({ mode: 'yolo', ask_on_guardrail: false });
+  await p2;
+  const p3 = rt.api.setAskOnGuardrail('chat-a', true);
+  const notifyBeforeStale = rt.notifyCount;
+  first.reject(new Error('stale ABA failure'));
+  await p1;
+  assert.equal(rt.state.modeState.askOnGuardrail, true,
+    'stale failure must not roll the newest optimistic value back');
+  assert.equal(rt.errorItems.length, 0,
+    'stale failure must not append a notice');
+  assert.equal(rt.notifyCount, notifyBeforeStale,
+    'stale failure must not notify');
+  assert.ok(!rt.invokeCalls.some(call => call.name === 'get_mode_state'),
+    'stale failure must not issue a reconcile read');
+  third.resolve({ mode: 'yolo', ask_on_guardrail: true });
+  await p3;
+  assert.equal(rt.state.modeState.askOnGuardrail, true);
+  assert.equal(rt.errorItems.length, 0);
+});
+
+test('setAskOnGuardrail 同值并发失败：回滚到最近确认的权威值而非乐观值', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: false };
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const readFirst = Promise.withResolvers();
+  const readSecond = Promise.withResolvers();
+  rt.invokeQueue = {
+    set_ask_on_guardrail: [first.promise, second.promise],
+    get_mode_state: [readFirst.promise, readSecond.promise],
+  };
+  const p1 = rt.api.setAskOnGuardrail('chat-a', true);
+  const p2 = rt.api.setAskOnGuardrail('chat-a', true);
+  first.reject(new Error('first fail'));
+  await new Promise(resolve => { setImmediate(resolve); });
+  assert.equal(rt.state.modeState.askOnGuardrail, false,
+    'first rollback uses the confirmed baseline');
+  readFirst.reject(new Error('first read fail'));
+  await p1;
+  second.reject(new Error('second fail'));
+  await new Promise(resolve => { setImmediate(resolve); });
+  assert.equal(rt.state.modeState.askOnGuardrail, false,
+    'second rollback must not restore the optimistic true captured at dispatch');
+  readSecond.reject(new Error('second read fail'));
+  await p2;
+  assert.equal(rt.state.modeState.askOnGuardrail, false);
+  assert.equal(rt.errorItems.length, 2, 'both fresh failures surface one notice each');
+});
+
+test('setAskOnGuardrail 失败回滚基线跟随最新权威广播值', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: false };
+  rt.broadcastModeState('chat-a', { mode: 'yolo', ask_on_guardrail: true });
+  assert.equal(rt.state.modeState.askOnGuardrail, true);
+  const setAsk = Promise.withResolvers();
+  const reRead = Promise.withResolvers();
+  rt.invokeQueue = { set_ask_on_guardrail: [setAsk.promise], get_mode_state: [reRead.promise] };
+  const p = rt.api.setAskOnGuardrail('chat-a', false);
+  setAsk.reject(new Error('persist failed'));
+  await new Promise(resolve => { setImmediate(resolve); });
+  assert.equal(rt.state.modeState.askOnGuardrail, true,
+    'rollback restores the broadcast-confirmed value, not the pre-toggle optimistic state');
+  reRead.reject(new Error('read failed'));
+  await p;
+  assert.equal(rt.state.modeState.askOnGuardrail, true);
+});
+
+test('setAskOnGuardrail 跨会话隔离：B 的结算不使 A 的尝试陈旧', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.activeSessionId = 'chat-a';
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: false };
+  const a = Promise.withResolvers();
+  const b = Promise.withResolvers();
+  rt.invokeQueue = { set_ask_on_guardrail: [a.promise, b.promise] };
+  const pa = rt.api.setAskOnGuardrail('chat-a', true);
+  const pb = rt.api.setAskOnGuardrail('chat-b', false);
+  b.resolve({ mode: 'plan', ask_on_guardrail: false });
+  await pb;
+  assert.equal(rt.state.modeState.mode, 'plan');
+  const notifyBeforeA = rt.notifyCount;
+  a.resolve({ mode: 'yolo', ask_on_guardrail: true });
+  await pa;
+  assert.equal(rt.state.modeState.mode, 'yolo',
+    "the other session's settlement must not stale chat-a's attempt");
+  assert.equal(rt.state.modeState.askOnGuardrail, true);
+  assert.equal(rt.notifyCount, notifyBeforeA + 1);
+  assert.equal(rt.errorItems.length, 0);
+});
+
+test('setAskOnGuardrail 删除/重建会话：旧纪元响应不得越过重建会话的新结算', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: true };
+  const old = Promise.withResolvers();
+  const fresh = Promise.withResolvers();
+  rt.invokeQueue = { set_ask_on_guardrail: [old.promise, fresh.promise] };
+  const pOld = rt.api.setAskOnGuardrail('chat-a', false);
+  rt.api.purgeModeSyncStateForSession('chat-a');
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: false };
+  const pFresh = rt.api.setAskOnGuardrail('chat-a', true);
+  fresh.resolve({ mode: 'yolo', ask_on_guardrail: true });
+  await pFresh;
+  const notifyBeforeOld = rt.notifyCount;
+  old.resolve({ mode: 'plan', ask_on_guardrail: false });
+  await pOld;
+  assert.equal(rt.state.modeState.mode, 'yolo',
+    'the pre-purge epoch response must be rejected after the recreated epoch settled');
+  assert.equal(rt.state.modeState.askOnGuardrail, true);
+  assert.equal(rt.notifyCount, notifyBeforeOld,
+    'the pre-purge stale response must not notify');
+});
+
+test('setAskOnGuardrail 删除/重建会话：已删会话的确认基线不泄漏', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: true };
+  rt.broadcastModeState('chat-a', { mode: 'yolo', ask_on_guardrail: true });
+  rt.api.purgeModeSyncStateForSession('chat-a');
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: false };
+  const setAsk = Promise.withResolvers();
+  const reRead = Promise.withResolvers();
+  rt.invokeQueue = { set_ask_on_guardrail: [setAsk.promise], get_mode_state: [reRead.promise] };
+  const p = rt.api.setAskOnGuardrail('chat-a', true);
+  setAsk.reject(new Error('persist failed'));
+  await new Promise(resolve => { setImmediate(resolve); });
+  assert.equal(rt.state.modeState.askOnGuardrail, false,
+    'recreated session must roll back to its own confirmed baseline');
+  reRead.reject(new Error('read failed'));
+  await p;
+  assert.equal(rt.state.modeState.askOnGuardrail, false);
+});
+
+test('setAskOnGuardrail 与 setSessionMode 共享派发序：陈旧模式响应不得覆盖较新开关', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: false };
+  const modeResponse = Promise.withResolvers();
+  const askResponse = Promise.withResolvers();
+  rt.invokeQueue = {
+    set_session_mode: [modeResponse.promise],
+    set_ask_on_guardrail: [askResponse.promise],
+  };
+  const modeP = rt.api.setSessionMode('chat-a', 'plan', false);
+  const askP = rt.api.setAskOnGuardrail('chat-a', true);
+  askResponse.resolve({ mode: 'yolo', ask_on_guardrail: true });
+  await askP;
+  modeResponse.resolve({ mode: 'plan', ask_on_guardrail: false });
+  await modeP;
+  assert.equal(rt.state.modeState.mode, 'yolo',
+    'older setSessionMode response must be dropped after a newer ask toggle settled');
+  assert.equal(rt.state.modeState.askOnGuardrail, true);
+  assert.equal(rt.errorItems.length, 0);
+});
+
+test('setAskOnGuardrail 成功回执后的 notify 订阅者异常不得被当成写失败', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: false };
+  rt.notifyThrowAt = 2; // call 1 = optimistic notify; call 2 = post-success notify
+  const setAsk = rt.defer('set_ask_on_guardrail');
+  const p = rt.api.setAskOnGuardrail('chat-a', true);
+  setAsk.resolve({ mode: 'yolo', ask_on_guardrail: true });
+  await assert.rejects(p, /subscriber boom/);
+  assert.equal(rt.state.modeState.askOnGuardrail, true,
+    'a subscriber throw after the success receipt must keep the accepted state');
+  assert.equal(rt.errorItems.length, 0,
+    'a subscriber throw must not append switchModeFailed after a successful write');
+  assert.ok(!rt.invokeCalls.some(call => call.name === 'get_mode_state'),
+    'a subscriber throw must not trigger the failure reconcile read');
+});
+
+test('setSessionMode 较新结算后，陈旧 setAskOnGuardrail 失败不得回滚、提示或 notify', async () => {
+  const rt = loadInteractionRuntime();
+  rt.state.modeState = { mode: 'yolo', multiAgent: false, askOnGuardrail: false };
+  const askResponse = Promise.withResolvers();
+  const modeResponse = Promise.withResolvers();
+  rt.invokeQueue = {
+    set_ask_on_guardrail: [askResponse.promise],
+    set_session_mode: [modeResponse.promise],
+  };
+  const askP = rt.api.setAskOnGuardrail('chat-a', true);
+  const modeP = rt.api.setSessionMode('chat-a', 'plan', true);
+  modeResponse.resolve({ mode: 'plan', ask_on_guardrail: true, multi_agent: false });
+  await modeP;
+  const notifyAfterMode = rt.notifyCount;
+  askResponse.reject(new Error('stale ask failure'));
+  await askP;
+  assert.equal(rt.state.modeState.mode, 'plan');
+  assert.equal(rt.state.modeState.askOnGuardrail, true);
+  assert.equal(rt.errorItems.length, 0,
+    'the stale ask failure must not append a failure notice after the newer mode switch');
+  assert.equal(rt.notifyCount, notifyAfterMode,
+    'the stale ask failure must not notify');
+  assert.ok(!rt.invokeCalls.some(call => call.name === 'get_mode_state'),
+    'the stale ask failure must not issue a reconcile read');
 });
 
 // ── round-10 补钉：modeDefaultsEpoch 纪律（round-8 L7-2 / round-9 写响应序）──
