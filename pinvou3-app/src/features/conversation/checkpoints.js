@@ -192,11 +192,16 @@ export function rewindUndoBodyText(copy, state) {
 }
 
 export function rewindNoticeText(copy, result, keepTurns, conversationOnlyRequested = false) {
-  const base = result?.restoredCheckpoint
-    ? copy.rewindNoticeRestored(keepTurns)
-    : result?.degraded
-      ? (conversationOnlyRequested ? copy.rewindNoticeConversationOnly : copy.rewindNoticeDegraded)
-      : copy.rewindNoticeConversationOnly;
+  // 分支保持与原嵌套三元逐字同序（restored → degraded → 仅对话），只把嵌套
+  // 展开成 if/else：unicorn/no-unnecessary-nested-ternary 在 lint:ui 里报错。
+  let base;
+  if (result?.restoredCheckpoint) {
+    base = copy.rewindNoticeRestored(keepTurns);
+  } else if (result?.degraded) {
+    base = conversationOnlyRequested ? copy.rewindNoticeConversationOnly : copy.rewindNoticeDegraded;
+  } else {
+    base = copy.rewindNoticeConversationOnly;
+  }
   return result?.hadCompaction ? `${base} ${copy.rewindNoticeCompaction}` : base;
 }
 
