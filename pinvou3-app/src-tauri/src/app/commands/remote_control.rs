@@ -966,14 +966,13 @@ pub async fn web_access_read_conversation_attachment_chunk(
     web_session_result(WebSessionOperation::ReadConversationAttachmentChunk, chunk)
 }
 
-/// Materialize a draft Web conversation and admit its first turn as one
-/// idempotent RPC. The Relay request ledger guarantees that reconnecting with
-/// the same client_request_id cannot create or submit the turn twice.
-///
-/// Every failure path folds into the stable `web_session_create_session_failed`
-/// / `web_session_chat_failed` codes: the native chains (store errors embed
-/// host paths, attachment-handle refusals are raw manager text) go to the
-/// desktop log only.
+/// Retired legacy Web command: materialize a draft Web conversation and admit
+/// its first turn atomically. It created an unbound plain Session (which
+/// resolves to Auto) and immediately chatted, bypassing executable-posture
+/// admission; the Web policy no longer allows it and the command body stays
+/// denied as defense in depth. Callers must materialize through
+/// `web_access_create_session` (which applies the lane default) and send
+/// through the gated `web_access_chat` path.
 #[tauri::command]
 pub async fn web_access_create_session_and_chat(
     message: String,
@@ -984,50 +983,19 @@ pub async fn web_access_create_session_and_chat(
     store: State<'_, SessionStore>,
     app: AppHandle,
 ) -> Result<WebSessionMetadata, String> {
-    let transcript_revision = web_session_result(
-        WebSessionOperation::CreateSession,
-        crate::features::sessions::transcript_revision(&[])
-            .map_err(|error| format!("create empty transcript revision: {error:#}")),
-    )?;
-    let metadata = web_session_result(
-        WebSessionOperation::CreateSession,
-        super::sessions::create_session_record(false, &store, &pool, None),
-    )?;
-    let session_id = metadata.id.clone();
-
-    if let Err(error) = web_access_chat_for_session(
+    let _ = (
         message,
         attachment_handles,
-        session_id.clone(),
         restrict_tools,
-        &manager,
-        &pool,
-        &store,
-        &app,
-    )
-    .await
-    {
-        // Roll back through the gated, aux-aware pool delete (the same path
-        // delete_session uses): a bare store.delete would leave an aux engine
-        // bound to this session running as a handle-less orphan, and would
-        // skip the turn gate (round-13 M-B).
-        let rollback = pool
-            .delete_chat_session(&session_id)
-            .await
-            .map_err(|rollback_error| format!("rollback Session {session_id}: {rollback_error:#}"));
-        // The chat may have already run (possibly past start_turn):
-        // process-level residual keys such as the timing queue / pending
-        // user input are cleaned uniformly by the SessionPurgedHook fired
-        // from store.delete, matching the delete_session command.
-        let chat_error = match rollback {
-            Ok(()) => error,
-            Err(rollback_error) => format!("{error}; {rollback_error}"),
-        };
-        return Err(fold_web_chat_error(chat_error));
-    }
-
-    super::sessions::emit_session_event(&app, "session:list_changed", &session_id, "created");
-    Ok(WebSessionMetadata::project(metadata, transcript_revision))
+        manager,
+        pool,
+        store,
+        app,
+    );
+    Err(fold_web_chat_error(
+        "web_access_create_session_and_chat is retired; use web_access_create_session then web_access_chat"
+            .to_string(),
+    ))
 }
 
 /// Web-safe chat entry point: Session routing is mandatory and attachment
@@ -1569,7 +1537,9 @@ async fn web_access_chat_for_session(
 ) -> Result<(), String> {
     crate::features::sessions::validate_session_id(&session_id)
         .map_err(|error| format!("invalid Session id: {error:#}"))?;
-    ensure_web_chat_session_supported(store.mode_state(&session_id).multi_agent)?;
+    let mode_state = store.mode_state(&session_id);
+    ensure_web_chat_session_supported(mode_state.multi_agent)?;
+    ensure_web_chat_posture_executable(mode_state.mode)?;
     store
         .load(&session_id)
         .map_err(|error| format!("load Session {session_id}: {error:#}"))?;
@@ -1613,6 +1583,24 @@ fn ensure_web_chat_session_supported(multi_agent: bool) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Executable-posture admission for Web chat (server-side defense in depth):
+/// Auto raises approval cards the Web face has no decision surface for, so only
+/// Plan and Yolo may open a Web turn. The manager's Web RPC scope validator
+/// enforces the same rule before dispatch; this check remains at the Web-only
+/// command boundary so a stale/racing posture cannot slip through.
+fn ensure_web_chat_posture_executable(
+    mode: crate::core::mode_state::SerializableMode,
+) -> Result<(), String> {
+    match mode {
+        crate::core::mode_state::SerializableMode::Plan
+        | crate::core::mode_state::SerializableMode::Yolo => Ok(()),
+        crate::core::mode_state::SerializableMode::Auto => Err(
+            "Auto-mode sessions cannot start turns over Web; switch to Plan or Yolo first"
+                .to_string(),
+        ),
+    }
 }
 
 /// Attachments uploaded from the browser land in a short-lived staging directory.
@@ -1902,9 +1890,10 @@ mod tests {
     use super::{
         WebAcpOperation, WebSavedSession, WebSessionMetadata, WebSessionOperation,
         WebWorkspaceOperation, ensure_owned_session_download_id, ensure_web_artifact_file_size,
-        ensure_web_artifact_response, ensure_web_chat_session_supported, fold_web_chat_error,
-        fold_web_session_error, is_main_webview_label, web_acp_agent_id, web_acp_result,
-        web_artifact_storage_path, web_session_result, web_workspace_result,
+        ensure_web_artifact_response, ensure_web_chat_posture_executable,
+        ensure_web_chat_session_supported, fold_web_chat_error, fold_web_session_error,
+        is_main_webview_label, web_acp_agent_id, web_acp_result, web_artifact_storage_path,
+        web_session_result, web_workspace_result,
     };
     use deepseek_tui::session_manager::{SavedSession, create_saved_session};
     use serde_json::{Value, json};
@@ -2375,6 +2364,17 @@ mod tests {
         assert!(ensure_web_chat_session_supported(false).is_ok());
         // Ordinary sessions with the desktop multi-agent toggle on are refused too: the web can neither see nor stop the sub-agents.
         assert!(ensure_web_chat_session_supported(true).is_err());
+    }
+
+    #[test]
+    fn web_chat_rejects_auto_posture() {
+        use crate::core::mode_state::SerializableMode;
+        assert!(ensure_web_chat_posture_executable(SerializableMode::Plan).is_ok());
+        assert!(ensure_web_chat_posture_executable(SerializableMode::Yolo).is_ok());
+        assert!(
+            ensure_web_chat_posture_executable(SerializableMode::Auto).is_err(),
+            "Auto must be refused at the Web chat command boundary"
+        );
     }
 
     /// web_access_chat_for_session's session gates (validate_session_id →

@@ -6670,6 +6670,168 @@
     return record;
   }
 
+  // Approval resolution/tombstone state machine shared by the desktop and web
+  // bridges (review MAJOR): the decision allowlist, session\0approvalId key,
+  // 512-entry hard cap, in-flight replay pinning, window-close trim, and
+  // session sweep previously existed as drifting per-lane copies. The cap is a
+  // hard bound for both the tombstone map and the pin set: when every entry is
+  // pinned, the oldest pinned tombstone is evicted rather than letting either
+  // map grow without bound during an in-flight replay window.
+  const APPROVAL_RESOLUTION_DECISIONS = ["deny", "allow", "allow_for_session", "unknown"];
+  function isApprovalResolutionDecision(decision) {
+    return APPROVAL_RESOLUTION_DECISIONS.includes(String(decision || ""));
+  }
+  function createApprovalTombstoneTracker(options) {
+    const opts = options || {};
+    const cap = Number(opts.cap) > 0 ? Number(opts.cap) : 512;
+    const getMap = typeof opts.getMap === "function"
+      ? opts.getMap
+      : function () { return opts.map; };
+    const getPinned = typeof opts.getPinned === "function"
+      ? opts.getPinned
+      : function () { return opts.pinned; };
+    const isInFlight = typeof opts.isInFlight === "function"
+      ? opts.isInFlight
+      : function () { return false; };
+    // Evicting a pinned tombstone removes the only per-id replay evidence an
+    // outstanding snapshot consumer could still consult. The lane supplies
+    // this hook to invalidate the affected replay window (bump its terminal
+    // generation) before the evidence is gone, so a stale in-flight snapshot
+    // is dropped wholesale instead of resurrecting the resolved approval.
+    const invalidateReplay = typeof opts.invalidateReplay === "function"
+      ? opts.invalidateReplay
+      : function () {};
+    function keyFor(sid, approvalId) {
+      return String(sid) + "\u0000" + String(approvalId);
+    }
+    function evictVictim(map, pinned, victim) {
+      if (victim === null || victim === undefined) return;
+      const wasPinned = !!(pinned && pinned.has(victim));
+      map.delete(victim);
+      if (pinned) pinned.delete(victim);
+      if (wasPinned) {
+        const sep = victim.indexOf("\u0000");
+        invalidateReplay(sep >= 0 ? victim.slice(0, sep) : victim);
+      }
+    }
+    function tombstone(sid, approvalId) {
+      if (!sid || !approvalId) return;
+      const map = getMap();
+      const pinned = getPinned();
+      if (!map) return;
+      const key = keyFor(sid, approvalId);
+      if (isInFlight(String(sid)) && pinned) pinned.add(key);
+      if (!map.has(key) && map.size >= cap) {
+        let victim = null;
+        if (pinned) {
+          for (const oldest of map.keys()) {
+            if (pinned.has(oldest)) continue;
+            victim = oldest;
+            break;
+          }
+        }
+        if (victim === null) {
+          const oldest = map.keys().next().value;
+          if (oldest !== undefined) victim = oldest;
+        }
+        evictVictim(map, pinned, victim);
+      }
+      map.set(key, true);
+    }
+    function isTombstoned(sid, approvalId) {
+      if (!sid || !approvalId) return false;
+      const map = getMap();
+      return !!map && map.has(keyFor(sid, approvalId));
+    }
+    function releasePins(sid) {
+      const pinned = getPinned();
+      if (!pinned) return;
+      const prefix = String(sid) + "\u0000";
+      for (const key of [...pinned]) {
+        if (key.startsWith(prefix)) pinned.delete(key);
+      }
+    }
+    function trim() {
+      const map = getMap();
+      const pinned = getPinned();
+      if (!map) return;
+      if (pinned) {
+        for (const key of [...pinned]) {
+          const sep = key.indexOf("\u0000");
+          const sid = sep >= 0 ? key.slice(0, sep) : key;
+          if (!isInFlight(sid)) pinned.delete(key);
+        }
+      }
+      while (map.size > cap) {
+        let victim = null;
+        if (pinned) {
+          for (const oldest of map.keys()) {
+            if (pinned.has(oldest)) continue;
+            victim = oldest;
+            break;
+          }
+        }
+        if (victim === null) {
+          const oldest = map.keys().next().value;
+          if (oldest !== undefined) victim = oldest;
+        }
+        if (victim === null) break;
+        evictVictim(map, pinned, victim);
+      }
+    }
+    function sweepSession(sid) {
+      const map = getMap();
+      if (!map) return;
+      const pinned = getPinned();
+      const prefix = String(sid) + "\u0000";
+      for (const key of [...map.keys()]) {
+        if (!key.startsWith(prefix)) continue;
+        map.delete(key);
+        if (pinned) pinned.delete(key);
+      }
+      if (pinned) {
+        for (const key of [...pinned]) {
+          if (!key.startsWith(prefix)) continue;
+          pinned.delete(key);
+        }
+      }
+    }
+    return Object.freeze({ keyFor, tombstone, isTombstoned, releasePins, trim, sweepSession });
+  }
+  // State-backed adapter consumed by the desktop lane (chat-events.js writes
+  // tombstones; sessions.js checks/filters/trims the same state tables).
+  function createStateApprovalTombstoneTracker(state) {
+    return createApprovalTombstoneTracker({
+      cap: 512,
+      getMap: function () {
+        if (!state.approvalReplayTombstones) state.approvalReplayTombstones = new Map();
+        return state.approvalReplayTombstones;
+      },
+      getPinned: function () {
+        if (!state.approvalReplayPinnedTombstones) state.approvalReplayPinnedTombstones = new Set();
+        return state.approvalReplayPinnedTombstones;
+      },
+      isInFlight: function (sid) {
+        return ((state.approvalReplayInFlight && state.approvalReplayInFlight.get(String(sid))) || 0) > 0;
+      },
+      invalidateReplay: function (sid) {
+        if (!sid) return;
+        if (!state.approvalReplayTerminalSeq) state.approvalReplayTerminalSeq = new Map();
+        const map = state.approvalReplayTerminalSeq;
+        const key = String(sid);
+        map.set(key, (map.get(key) || 0) + 1);
+        if (map.size > 512) {
+          for (const candidate of map.keys()) {
+            if (state.approvalReplayInFlight &&
+                (state.approvalReplayInFlight.get(candidate) || 0) > 0) continue;
+            map.delete(candidate);
+            break;
+          }
+        }
+      },
+    });
+  }
+
   root.PinvouBridgeShared = Object.freeze({
     create: function (cluster, deps) {
       const factory = CLUSTERS[cluster];
@@ -6680,6 +6842,10 @@
     STATE_SLICE_FIELDS,
     // F-FE13-2：assistant_done 时间线记录构建器（无 deps，静态共享）。
     buildAssistantDoneTimelineRecord,
+    // Shared approval-resolution/tombstone tracker (web + desktop lanes).
+    isApprovalResolutionDecision,
+    createApprovalTombstoneTracker,
+    createStateApprovalTombstoneTracker,
   });
 // eslint-disable-next-line unicorn/no-this-outside-of-class -- UMD root reference
 })(typeof window === "undefined" ? this : window);
