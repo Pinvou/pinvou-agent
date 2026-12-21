@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(
-  path.join(here, '..', 'src', 'features', 'codex', 'RewindChip.jsx'),
+  path.join(here, '..', 'src', 'features', 'conversation', 'RewindDialogs.jsx'),
   'utf8',
 );
 
@@ -14,8 +14,10 @@ const source = readFileSync(
 // the backend changes list is deliberately unbounded (one turn can scaffold
 // tens of thousands of entries), so the initial render must stay windowed
 // and the expander must grow it in batches — mounting the whole list froze
-// the webview. RewindChip has no component-test harness, so this holds the
-// shape in source.
+// the webview. The windowed list has no component-test harness, so this
+// holds the shape in source. The dialog layer (with ChangeFileList) was split
+// out of codex/RewindChip.jsx into conversation/RewindDialogs.jsx by #949,
+// so the pin reads that file.
 assert.match(
   source,
   /const REWIND_FILE_LIST_INITIAL_ROWS = 100;/,
