@@ -2374,6 +2374,91 @@ fn planted_pending_without_a_bound_record_is_refused_not_faked() {
         .expect_err("a planted pending without a bound record must not fake success");
     assert!(error.to_string().contains("cannot_rewind"), "{error}");
 }
+#[cfg(unix)]
+#[test]
+fn committed_retry_reports_a_retained_marker_when_cleanup_fails() {
+    // Review P2 (JensenChen28) regression: the committed-crash completion
+    // arm must not claim a cleared marker on a best-effort delete. A readable
+    // marker whose removal fails (an unwritable ledger here; a Windows
+    // read-only file or sharing violation in the field) must make the retry
+    // fail honestly with pending_rewind_cleanup_failed instead of returning
+    // success with `degraded: false` while the new undo guard still sees the
+    // marker - and the committed restore must never be replayed.
+    use std::os::unix::fs::PermissionsExt;
+
+    let _env_guard = common::env_lock();
+    let home = sandbox_home("checkpoints-cleanup");
+    let project = home.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let id = create_code_session_fixture(Some(&project));
+    seed_two_turn_transcript(&id);
+
+    let store = SessionStore::boot().unwrap();
+    let agents = SessionAgentStore::load_or_empty();
+    store.set_execution_root_resolver(std::sync::Arc::new(move |session_id: &str| {
+        agents.code_project_workspace(session_id)
+    }));
+    let roots = store.session_roots(&id).unwrap();
+    let turn1 = checkpoints::create_checkpoint(
+        &roots.ledger,
+        &roots.execution,
+        Some(1),
+        checkpoints::CheckpointKind::Turn,
+        "turn one",
+    )
+    .expect("create turn-1 checkpoint");
+    std::fs::write(project.join("turn-one.txt"), "first\n").unwrap();
+    let _turn2 = checkpoints::create_checkpoint(
+        &roots.ledger,
+        &roots.execution,
+        Some(2),
+        checkpoints::CheckpointKind::Turn,
+        "turn two",
+    )
+    .expect("create turn-2 checkpoint");
+    std::fs::write(project.join("turn-two.txt"), "second\n").unwrap();
+    drop(store);
+
+    // A real rewind first: transcript at the boundary, sidecar record bound
+    // to the rewind's own PreRestore id, pending cleared by the rewind itself.
+    let value = run_json(&["pinvou", "code", "checkpoints", "rewind", &id, "1", "--yes"]);
+    assert_eq!(value["rewoundTurns"], 1);
+    let pre_restore = value["restoredCheckpoint"]["id"]
+        .as_str()
+        .expect("rewind reports its PreRestore rollback point")
+        .to_owned();
+    let pending_path = roots.ledger.join("pending_rewind.json");
+
+    // Plant the same committed-crash residue the completing retry above
+    // finishes, then make the ledger unwritable: reading the marker still
+    // works, removing it does not.
+    std::fs::write(
+        &pending_path,
+        format!(
+            "{{\"checkpoint_id\":\"{}\",\"keep_turns\":1,\"pre_restore_id\":\"{}\",\"transcript_revision\":\"planted\"}}",
+            turn1.id, pre_restore
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&roots.ledger, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let error = run(&["pinvou", "code", "checkpoints", "rewind", &id, "1", "--yes"])
+        .expect_err("a retained marker must never be reported as a completed rewind");
+
+    // Restore write access before asserting so a failed assertion cannot
+    // leave the sandbox ledger undeletable for the guard's cleanup.
+    std::fs::set_permissions(&roots.ledger, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        error.to_string().contains("pending_rewind_cleanup_failed"),
+        "{error}"
+    );
+    assert_eq!(error.exit_code(), ExitCode::Failed, "{error}");
+    assert!(
+        pending_path.exists(),
+        "the retained marker must stay on disk: the retry must not fake a clear"
+    );
+}
 
 #[test]
 fn checkpoints_refuse_non_native_code_sessions() {
