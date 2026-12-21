@@ -186,6 +186,12 @@ pub fn libreoffice_tool_path() -> PathBuf {
     PathBuf::from("soffice")
 }
 
+/// Windows soffice enumerates fonts through the system (DirectWrite/GDI), so
+/// no injected fontconfig environment is needed (see the macOS adapter).
+pub fn libreoffice_fontconfig_env() -> Vec<(String, String)> {
+    Vec::new()
+}
+
 pub fn ocr_tool_path() -> PathBuf {
     windows_path::tesseract_tool_path()
 }

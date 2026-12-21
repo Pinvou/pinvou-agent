@@ -184,9 +184,16 @@ export function useSessionCheckpoints({ sessionId, enabled, refreshKey }) {
       return;
     }
     try {
-      const list = await invoke('list_checkpoints', { sessionId: id });
+      const payload = await invoke('list_checkpoints', { sessionId: id });
       if (sessionRef.current === id) {
-        setCheckpoints(Array.isArray(list) ? list : []);
+        // The command answers with a `{ checkpoints, userTurns }` envelope
+        // (r19 M8: the turn count is derived from the ledger index instead of
+        // a full transcript read). Reading the envelope as a bare array fails
+        // `Array.isArray` and silently emptied every code session's chip list —
+        // the code-lane rewind UI went dead with no error and no test.
+        const list =
+          payload && Array.isArray(payload.checkpoints) ? payload.checkpoints : [];
+        setCheckpoints(list);
       }
     } catch {
       // 列表失败（会话被删/索引损坏/非代码会话）不打扰主流程：该会话没有回退入口。

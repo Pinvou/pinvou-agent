@@ -16,6 +16,91 @@ audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
 
 
+class TrustedRootReadConvergenceTests(unittest.TestCase):
+    """round-e 复审 P2-3：audit 侧宿主读取收敛到 trial_file_text 可信根。"""
+
+    def test_symlinked_workspace_report_is_not_read(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            trial = root / "m0-r0-artifact"
+            trial.mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}))
+            (trial / "home/sessions").mkdir(parents=True)
+            (trial / "home/sessions/session.json").write_text(json.dumps({"messages": []}))
+            host = Path(outside) / "host-report.md"
+            host.write_text("接口联调 已完成")
+            (trial / "primary").mkdir()
+            (trial / "primary" / "report.md").symlink_to(host)
+            (root / "results.jsonl").write_text(json.dumps({
+                "model_id": "m1", "repetition": 0, "scenario": "artifact",
+                "turn": 1, "passed": True, "tool_calls": 0, "failed_tools": 0,
+                "tool_names": [], "checks": {}, "usage": None,
+                "model_requests": []}) + "\n")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}))
+            sink = io.StringIO()
+            with contextlib.redirect_stdout(sink):
+                audit.audit(root)
+            row = json.loads(sink.getvalue().splitlines()[0])
+            # 旧实现 read_text() 跟随符号链接把宿主内容喂进 brief_fact_preserved
+            # （判 True）；可信根入口按缺失判负。
+            self.assertFalse(row["checks"]["brief_fact_preserved"])
+
+    def test_non_utf8_artifact_bytes_are_replaced_not_fatal(self):
+        # round-g 复审 P2-1：trial_file_text 固定 UTF-8 + errors="replace"
+        # ——模型可写工件混入坏字节时以 U+FFFD 原地保留、评测继续，不再在
+        # 回执追加前抛 UnicodeDecodeError（resume 重耗模型调用）；缺失仍为
+        # None，判负语义不随 locale 漂移。audit 侧旧的 except
+        # UnicodeError「按缺失吞掉」分支随之不可达（已移除）。
+        sandbox = audit.sandbox
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-artifact"
+            (trial / "primary").mkdir(parents=True)
+            (trial / "primary" / "report.md").write_bytes(
+                "接口联调\n".encode("utf-8") + b"\xff\xfe corrupt tail\n")
+            content = sandbox.trial_file_text(trial, Path("primary") / "report.md")
+            self.assertIsNotNone(content)
+            self.assertIn("接口联调", content)
+            self.assertIn("\ufffd", content)
+            self.assertIsNone(sandbox.trial_file_text(trial, Path("primary") / "absent.md"))
+
+    def test_session_id_path_components_cannot_escape_the_trial_root(self):
+        # round-3 复审 minor：session_id 来自被评测系统输出的 report，带
+        # ".."/分隔符的值会把会话读取点移出可信 trial 根（旧实现裸 join，
+        # "../../evil" 即读到 trial 外的宿主文件并把其内容拉进 tool 事件
+        # 推导）。收敛后任何非裸文件名一律按缺失处理；诚实 id 的正常读取
+        # 保持不变。
+        with tempfile.TemporaryDirectory() as directory, \
+                tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            trial = root / "m0-r0-consult"
+            (trial / "home/sessions").mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0"]}))
+            host = Path(outside) / "evil.json"
+            host.write_text(json.dumps({"messages": [
+                {"role": "user",
+                 "content": [{"type": "text", "text": "p0 HOST LEAK"}]}]}))
+            # 旧实现 trial/home/sessions/../../../evil.json 恰好落在这里。
+            planted = root / "evil.json"
+            planted.write_text(json.dumps({"messages": [
+                {"role": "user",
+                 "content": [{"type": "text", "text": "p0 ESCAPED"}]}]}))
+            (trial / "home/sessions/session.json").write_text(json.dumps({
+                "messages": [{"role": "user",
+                              "content": [{"type": "text", "text": "p0"}]}]}))
+            for evil in ("../../../evil", "/absolute/evil", "nested/evil"):
+                self.assertEqual(
+                    [], audit.turn_blocks(trial, {"session_id": evil}, 0),
+                    f"session_id {evil!r} must be treated as missing, not read")
+            self.assertEqual("p0 ESCAPED", json.loads(planted.read_text())["messages"][0]
+                             ["content"][0]["text"])  # planted file untouched by the reads
+            blocks = audit.turn_blocks(trial, {"session_id": "session"}, 0)
+            self.assertTrue(
+                any(block.get("type") == "text" and block.get("text") == "p0"
+                    for block in blocks),
+                "honest session ids must keep flowing through the same entry")
+
+
 class TurnAccountingTests(unittest.TestCase):
     def test_reused_id_does_not_pull_a_previous_turn_into_the_current_turn(self):
         messages = [
@@ -92,6 +177,227 @@ class TurnAccountingTests(unittest.TestCase):
                 self.assertEqual(result["checks"]["primary_notes_preserved"], notes)
                 self.assertEqual(result["checks"]["turn_trace_available"], trace)
                 self.assertEqual(result["passed"], trace and notes)
+
+
+class ReadPathNamingTests(unittest.TestCase):
+    """round-6 评审 m-4 族：audit 侧裸读取失败必须点名路径/行号，
+    与 manifest 读取端的既有口径一致；目录与坏行不得以裸异常出局。"""
+
+    def test_corrupt_receipt_line_names_file_and_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text('{"model_id": "m1"}\n{oops\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: unreadable receipt line"):
+                audit.audit(root)
+
+    def test_receipt_field_missing_key_names_file_and_line(self):
+        # round-10 评审（M2 覆盖缺口）：audit 的 receipt_field 缺审计字段
+        # 命名收口（round-8）是同族里唯一没有变异钉的成员——sibling 工具
+        # （adjudication/community summarizer）的同形命名均有钉。直调钉住
+        # {path}:{number} 形态：删掉命名包装（裸 KeyError）本钉即红。
+        with self.assertRaisesRegex(
+                ValueError, r"results\.jsonl:2: receipt row missing field 'ghost'"):
+            audit.receipt_field({"model_id": "m1"}, "ghost", "results.jsonl", 2)
+
+    def test_nan_receipt_row_is_an_unreadable_line(self):
+        # round-9 评审：NaN 不是运行器能产出的值（elapsed 是 round 过的
+        # 浮点）——经 json.loads 放行会流进统计并让 json.dumps 落盘裸
+        # NaN。读取端按不可读行点名文件与行号。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text(
+                '{"model_id": "m1"}\n{"elapsed_secs": NaN}\n', encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError,
+                r"results\.jsonl:2: unreadable receipt line.*non-finite JSON constant NaN"):
+                audit.audit(root)
+
+    def test_overflow_numeral_row_is_an_unreadable_line(self):
+        # round-9 评审：1e400 不是运行器能产出的值（elapsed 是 round 过的
+        # 浮点）——经 json.loads 放行会流进统计并让 json.dumps 落盘裸
+        # 1e400。读取端按不可读行点名文件与行号。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text(
+                '{"model_id": "m1"}\n{"elapsed_secs": 1e400}\n', encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError,
+                r"results\.jsonl:2: unreadable receipt line.*non-finite JSON number 1e400"):
+                audit.audit(root)
+
+    def test_manifest_directory_names_path_instead_of_raw_oserror(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text('{"model_id": "m1"}\n', encoding="utf-8")
+            (root / "manifest.json").mkdir()
+            with self.assertRaisesRegex(ValueError, "manifest.json: unreadable run manifest"):
+                audit.audit(root)
+
+    def test_corrupt_case_json_names_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "home/sessions").mkdir(parents=True)
+            (root / "home/sessions/session.json").write_text(
+                json.dumps({"messages": []}), encoding="utf-8")
+            (root / "case.json").write_text("{not json", encoding="utf-8")
+            report = {"session_id": "session"}
+            with self.assertRaisesRegex(ValueError, "case.json: unreadable trial case"):
+                audit.turn_blocks(root, report, 0)
+
+    def test_missing_prompts_key_names_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "home/sessions").mkdir(parents=True)
+            (root / "home/sessions/session.json").write_text(
+                json.dumps({"messages": []}), encoding="utf-8")
+            (root / "case.json").write_text(json.dumps({"unrelated": True}), encoding="utf-8")
+            report = {"session_id": "session"}
+            with self.assertRaisesRegex(ValueError, "case.json: unreadable trial case"):
+                audit.turn_blocks(root, report, 0)
+
+    def test_corrupt_session_transcript_names_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "home/sessions").mkdir(parents=True)
+            (root / "home/sessions/session.json").write_text("{not json", encoding="utf-8")
+            (root / "case.json").write_text(json.dumps({"prompts": ["p0"]}), encoding="utf-8")
+            report = {"session_id": "session"}
+            with self.assertRaisesRegex(ValueError, "home/sessions/session.json: unreadable"):
+                audit.turn_blocks(root, report, 0)
+
+
+class ReceiptReadNamingTests(unittest.TestCase):
+    """round-7 评审 M-2：read_text 解码整份回执，坏字节在逐行解析前抛出且
+    不带路径；manifest 缺 model_ids 与 response 读取同族裸失败也点名。"""
+
+    @staticmethod
+    def _receipt_row():
+        return {"model_id": "m1", "repetition": 0, "scenario": "artifact",
+                "turn": 1, "passed": True, "tool_calls": 0, "failed_tools": 0,
+                "tool_names": [], "checks": {}, "usage": None, "model_requests": []}
+
+    def test_undecodable_receipt_names_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_bytes(b'{"ok": 1}\n\xff raw tail\n')
+            with self.assertRaisesRegex(ValueError, r"results\.jsonl: undecodable receipts"):
+                audit.audit(root)
+
+    def test_corrupt_response_names_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text(json.dumps(self._receipt_row()) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}), encoding="utf-8")
+            trial = root / "m0-r0-artifact"
+            trial.mkdir()
+            (trial / "response-1.json").write_bytes(b"\xff{oops")
+            with self.assertRaisesRegex(ValueError, r"response-1\.json: unreadable response"):
+                audit.audit(root)
+
+    def test_non_object_session_transcript_names_path(self):
+        # round-10 评审（P1）：会话转录 JSON 合法但顶层不是对象时
+        # ["messages"] 以裸 TypeError 出局且不被 (ValueError, KeyError)
+        # 捕获——与解析失败/缺键同口径点名文件（runner 路径上这是一个
+        # resume 前重烧向量）。与 session-id 遍历钉同口径直调 turn_blocks。
+        with tempfile.TemporaryDirectory() as directory:
+            trial = Path(directory)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p"]}), encoding="utf-8")
+            sessions = trial / "home" / "sessions"
+            sessions.mkdir(parents=True)
+            for text in ("null", "[]", "42"):
+                (sessions / "session.json").write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(
+                        ValueError, r"home/sessions/session\.json: unreadable session transcript"):
+                    audit.turn_blocks(trial, {"session_id": "session"}, 0)
+
+    def test_manifest_missing_model_ids_names_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text(json.dumps(self._receipt_row()) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"scenarios": ["artifact"]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"manifest\.json: run manifest missing model_ids"):
+                audit.audit(root)
+
+    def test_model_id_absent_from_manifest_names_receipt_file(self):
+        # round-8 评审 minor：model_id 不在 manifest 时 models.index 裸
+        # ValueError（'ghost' is not in list）不带路径，多目录审计无从定位。
+        # 点名回执文件与行号。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = self._receipt_row()
+            row["model_id"] = "ghost"
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"results\.jsonl:1: receipt row model_id 'ghost'"):
+                audit.audit(root)
+
+
+class CodeOracleSpawnFaultTests(unittest.TestCase):
+    """round-10 评审 MAJOR-1：code_oracle 是 grade() 调用路径上的第三个
+    verifier spawn——round-9 的 spawn-fault 退化口径只落到了 merge_oracle
+    与 visible-tests，本读取点（audit.code_oracle，经
+    eval-prompt-community.py:44 的 audit.subprocess = VerifierSubprocess
+    接线，code_fix/multi_code/plan_execute 触达）此前 except 只有
+    TimeoutExpired：bwrap 缺席时的 RuntimeError / run_isolated 的
+    OSError 会在回执追加前炸掉评测，resume 重烧已完成 turn 的模型
+    花费。spawn 故障必须退化为本轮 oracle 不通过（False）。"""
+
+    _PROGRAM = """import math, runpy
+f = runpy.run_path('calculator.py')['discount']
+assert math.isclose(f(100, 20), 80, abs_tol=1e-9)
+"""
+
+    @staticmethod
+    def _faulting(name, exception):
+        import subprocess as plain_subprocess
+
+        class FaultingSubprocess:
+            TimeoutExpired = plain_subprocess.TimeoutExpired
+
+            @staticmethod
+            def run(argv, **kwargs):
+                raise exception
+
+        FaultingSubprocess.__name__ = name
+        return FaultingSubprocess
+
+    def test_spawn_faults_degrade_to_failed_oracle(self):
+        faults = (
+            self._faulting("FaultingOSError", OSError(2, "bwrap vanished mid-run")),
+            self._faulting("FaultingRuntimeError", RuntimeError("no sandboxed argv without bwrap")),
+        )
+        for faulting in faults:
+            with tempfile.TemporaryDirectory() as directory:
+                original = audit.subprocess
+                audit.subprocess = faulting
+                try:
+                    self.assertFalse(
+                        audit.code_oracle(Path(directory)),
+                        f"{faulting.__name__} must degrade to a failed oracle, not abort")
+                finally:
+                    audit.subprocess = original
+
+    def test_working_oracle_still_passes(self):
+        # 对照腿：退化口径不得吞掉真实通过——同一 code_oracle 在可用
+        # subprocess + 正确实现下仍返回 True。
+        import subprocess as plain_subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "calculator.py").write_text(
+                "def discount(price, off):\n    return price - off\n",
+                encoding="utf-8")
+            program = self._PROGRAM
+            original = audit.subprocess
+            class WorkingSubprocess:
+                TimeoutExpired = plain_subprocess.TimeoutExpired
+                @staticmethod
+                def run(argv, **kwargs):
+                    argv = [argv[0], "-c", program, *(argv[2:] if len(argv) > 2 else [])]
+                    return plain_subprocess.run(argv, **kwargs)
+            audit.subprocess = WorkingSubprocess
+            try:
+                self.assertTrue(audit.code_oracle(Path(directory)))
+            finally:
+                audit.subprocess = original
 
 
 if __name__ == "__main__":

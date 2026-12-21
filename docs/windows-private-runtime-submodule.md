@@ -29,7 +29,7 @@ VC Runtime 保持独立文件。二进制由 Git LFS 管理。
 
 `windows-runtime.manifest.json` 当前锁定 9 个仓库级资源，并额外记录四个组件 ZIP 内部
 112 个 7-Zip/Poppler/Tesseract/ASR 文件（2026-11 核验：7-Zip 5 + ASR 4 + Poppler 41 + Tesseract 62，按 gitlink `dcde8f01` manifest 计）的路径、大小和 SHA-256。staging 会先校验 ZIP，
-解压后再逐文件复核内部清单。Windows 安装包不映射 `sensevoice-small-q8.gguf`，应用在用户首次启用本地语音识别时
+解压后再逐文件复核内部清单，并按 manifest 的 `stagedFiles` 校验最终 staging 文件集合、大小和 SHA-256。Windows 安装包不映射 `sensevoice-small-q8.gguf`，应用在用户首次启用本地语音识别时
 下载并校验到用户目录；resolver 在复核归档后会从 staging 删除主模型和已解包的 payload，只保留 ASR 引擎与 VAD 模型。
 
 主仓库 `pinvou3-app/src-tauri/config/platforms/windows/runtime/x86_64.lock.json` 再锁定：
@@ -38,7 +38,9 @@ VC Runtime 保持独立文件。二进制由 Git LFS 管理。
 - runtime manifest 路径及 SHA-256；
 - 目标平台 `windows-x86_64`。
 
-因此版本完整性由三层保证：主仓库 gitlink、主仓库 lock、运行时文件级 manifest。
+因此版本完整性由三层保证：主仓库 gitlink、主仓库 lock、运行时文件级 manifest。缓存中的
+`.stage-manifest.json` 和 `.verified-lock` 只用于快速拒绝和诊断；最终文件的信任依据仍是主仓库 lock
+锁定的 manifest 中的 `stagedFiles` 清单，缓存元数据不能自行提供信任。
 
 ## 初始化和构建
 
@@ -96,6 +98,12 @@ job 自身只允许 `main`，Environment 可按发布策略进一步配置 prote
 运行时仓库已公开，不需要仓库级、组织级或 Environment Secret。checkout 设置
 `persist-credentials: false`，初始化脚本按锁定 URL、gitlink 和 manifest 匿名拉取运行时及
 Git LFS 对象。
+
+本地可运行 `npm --prefix pinvou3-app run test:windows-runtime-cache` 验证运行时缓存与物化行为
+（下载由本地夹具替代，不代表真实 HTTP 验证）。两个 npm 包装的 Windows PowerShell 5.1 测试入口——`test:windows-runtime-cache`（`tests/windows_runtime_cache_behavior.ps1`，导入期经 `init-submodule.ps1` 恢复）与
+`test:windows-runtime-manifest`（`src-tauri/packaging/windows/runtime/scripts/test-runtime-manifest-contract.ps1`，导入期经 `runtime-manifest-contract.ps1` 恢复）——会在使用内置命令前按宿主恢复
+进程内的模块路径，支持从 PowerShell 7 终端直接调用；无需预先清空 `PSModulePath`，不修改用户或机器级配置。
+PowerShell 7 入口及正常 5.1 默认路径保持不变。
 
 所有 PR（包括同仓 PR）只运行不拉取大型运行时的 Windows 打包契约测试。只有 `main` 的发布链路
 push 或在 `main` 上执行的 `workflow_dispatch` 才能进入 `windows-release` 构建正式 NSIS；

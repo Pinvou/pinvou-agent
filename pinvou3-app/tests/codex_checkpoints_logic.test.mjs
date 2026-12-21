@@ -357,4 +357,22 @@ const userTurn = id => ({ id, userItem: { type: 'user', text: `第${id}轮` } })
   assert.match(checkpointsSource, /canInvoke\('checkpoint_diff'\)/, 'diff 预览必须先过 canInvoke 门');
 }
 
+// ── list_checkpoints wire 形状钉（B1）──────────────────────────────────────
+// 命令返回 { checkpoints, userTurns } 信封；消费方必须读 payload.checkpoints。
+// 按裸数组读会让 Array.isArray 恒为 false、列表静默变空、code 车道回退 UI 无声失效。
+{
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../src/features/codex/checkpoints.js', import.meta.url), 'utf8');
+  assert.match(
+    source,
+    /Array\.isArray\(payload\.checkpoints\)/,
+    'list_checkpoints 的消费方必须按 { checkpoints, userTurns } 信封读取（B1）',
+  );
+  assert.doesNotMatch(
+    source,
+    /Array\.isArray\(list\)/,
+    'list_checkpoints 不得再按裸数组读取（信封下 Array.isArray 恒为 false）',
+  );
+}
+
 console.log('codex_checkpoints_logic: all assertions passed');

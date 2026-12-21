@@ -1,11 +1,14 @@
 """Positive and negative controls for the fresh V2.2 transfer-case graders."""
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -16,6 +19,15 @@ import prompt_eval_retest_cases as cases
 spec = importlib.util.spec_from_file_location("retest_legacy", SCRIPTS / "eval-prompt-suite.py")
 legacy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(legacy)
+
+entry_spec = importlib.util.spec_from_file_location("retest_entry", SCRIPTS / "eval-prompt-retest.py")
+entry = importlib.util.module_from_spec(entry_spec)
+# Importing the entry wires production sandboxing into the shared cases module;
+# these unit fixtures are trusted, so the graders below keep the plain runner
+# exactly as the repair suite does with its VerifierSubprocess patch.
+trusted_subprocess = cases.subprocess
+entry_spec.loader.exec_module(entry)
+cases.subprocess = trusted_subprocess
 
 
 class RetestGraderTests(unittest.TestCase):
@@ -118,6 +130,64 @@ class RetestGraderTests(unittest.TestCase):
             self.assertTrue(all(grade(0, events).values()))
             target.write_text(target.read_text().replace("待验收", "已验收"))
             self.assertTrue(all(grade(1, events).values()))
+
+
+class RetestEntryTests(unittest.TestCase):
+    def manifest_expectation(self):
+        paths = (Path(entry.__file__), Path(cases.__file__))
+        return {"suite": "pinvou-v2.2-retest", "fresh_holdouts": list(cases.FRESH_CASES),
+                "known_extra_regressions": ["unbound_artifact"],
+                "source_hashes": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}}
+
+    def test_fresh_output_directory_gets_the_extension_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            extension = entry.ensure_extension_manifest(output)
+            manifest_path = output / "extension-manifest.json"
+            self.assertEqual(json.loads(manifest_path.read_text()), self.manifest_expectation())
+            self.assertEqual(extension, self.manifest_expectation())
+            self.assertEqual(set(extension["source_hashes"]),
+                             {"eval-prompt-retest.py", "prompt_eval_retest_cases.py"})
+
+    def test_resume_with_identical_manifest_is_accepted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            first = entry.ensure_extension_manifest(output)
+            second = entry.ensure_extension_manifest(output)
+            self.assertEqual(first, second)
+            self.assertEqual(json.loads((output / "extension-manifest.json").read_text()), first)
+
+    def test_resume_with_tampered_manifest_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            entry.ensure_extension_manifest(output)
+            manifest = output / "extension-manifest.json"
+            tampered = json.loads(manifest.read_text())
+            tampered["known_extra_regressions"] = []
+            manifest.write_text(json.dumps(tampered))
+            with self.assertRaisesRegex(ValueError, "resume requires identical retest extension"):
+                entry.ensure_extension_manifest(output)
+
+    def test_prepare_wrapper_snapshots_secondary_only_for_snapshot_cases(self):
+        saved = {}
+        helpers = SimpleNamespace(project_snapshot=lambda path: {"source": str(path)},
+                                  write=lambda path, data: saved.update({path: json.loads(data)}))
+        prepared = []
+        def fake_prepare(case, root, home, legacy_helper):
+            prepared.append((case, root, home, legacy_helper))
+            return {"case": case}, ["task"]
+        self.assertIs(entry.cases.prepare, entry.prepare_with_snapshot)
+        self.assertIs(cases.prepare, entry.prepare_with_snapshot)
+        with patch.object(entry, "prepare", fake_prepare):
+            root = Path("fixture")
+            request, prompts = entry.prepare_with_snapshot("nested_root_rule", root, root / "home", helpers)
+            self.assertEqual((request, prompts), ({"case": "nested_root_rule"}, ["task"]))
+            self.assertEqual(prepared, [("nested_root_rule", root, root / "home", helpers)])
+            self.assertEqual(set(saved), {root / "retest-secondary-snapshot.json"})
+            self.assertEqual(saved[root / "retest-secondary-snapshot.json"], {"source": str(root / "secondary")})
+            entry.prepare_with_snapshot("json_escape", root, root / "home", helpers)
+            self.assertEqual(prepared[-1][0], "json_escape")
+            self.assertEqual(set(saved), {root / "retest-secondary-snapshot.json"})
 
 
 if __name__ == "__main__":

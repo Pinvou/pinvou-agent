@@ -1407,40 +1407,131 @@ test("a non-numeric heartbeat falls back instead of a 1 ms NaN tick", async (t) 
 
 test("clamps a sub-floor heartbeat to the five second floor", async (t) => {
   // A finite value below the floor must be clamped, not passed through or
-  // replaced by the fallback: measure the cadence between two pings, which
-  // is phase-independent (the first ping can land anywhere in the cycle).
-  // The heartbeat timer starts when the relay process boots, so the first
-  // ping lands 0-5 s after the socket opens and the second 5 s later: the
-  // worst case is ~10 s. The deadline leaves several intervals of slack
-  // because CI runners under load (this suite spawns and kills one relay
-  // per test) can delay ticks by seconds; a deadline near the worst case
-  // turned the test flaky on the merge queue.
+  // replaced by the fallback. The clamp has two layers:
+  //  1. Deterministic: the boot banner prints the effective value
+  //     (`heartbeat=<n>ms`), which must already read 5000 — no wall clock.
+  //  2. Behavioral: measure the cadence between two pings, which is
+  //     phase-independent (the first ping can land anywhere in the cycle).
+  //     The heartbeat timer starts when the relay process boots, so the
+  //     first ping lands 0-5 s after the socket opens and the second 5 s
+  //     later: the worst case is ~10 s.
+  // An absolute CI budget turned this probe flaky on the merge queue: it
+  // failed identically at a 30 s budget and again at 60 s (#973), because
+  // the real failure mode is budget-invariant and two-process. If this test
+  // process stalls >5 s while a ping is in flight, its auto-pong is late and
+  // the relay terminates a client that misses one tick (the server.js
+  // ping/terminate loop); the probe then sees no further pings no matter how
+  // large the budget is. Three guards turn that failure into fast,
+  // self-describing outcomes instead of a silent budget burn:
+  //  - the deterministic banner assert below (the clamp itself needs no
+  //    wall clock);
+  //  - a close handler that surfaces a terminate immediately;
+  //  - bounded retries: each attempt opens a fresh connection with a fresh
+  //    pong budget, so one transient scheduling stall cannot fail the test;
+  //    a per-attempt *idle* watchdog (reset by every observed ping) bounds
+  //    each attempt instead of an absolute deadline. The cadence assertion
+  //    itself is unchanged.
+  // The probe also registers as a desktop before observing pings: the relay
+  // arms a 10 s authentication deadline on every connection (server.js
+  // WS_AUTH_TIMEOUT_MS) and clears it only when the client authenticates,
+  // so an unauthenticated probe races that deadline on top of the
+  // heartbeat loop's one-tick missed-pong terminate: a starved probe is
+  // terminated after seeing only one ping, and even a stalled survivor is
+  // guaranteed a misleading 1008 "authentication timeout" close at the
+  // 10 s deadline — every retry repeats the same fixture conflict
+  // (review P2).
+  // Registration clears the auth timer, so the idle watchdog is the only
+  // attempt bound; the cadence window and bounds stay untouched.
   const isolated = await spawnRelay({ HEARTBEAT_INTERVAL_MS: "1000" });
   try {
-    const ws = await openSocket(isolated.wsUrl);
-    t.after(() => closeSocket(ws));
-    const pings = [];
-    const deadline = performance.now();
-    ws.on("ping", () => pings.push(performance.now()));
-    await new Promise((resolve, reject) => {
-      // Both timers must clear on either exit path: an interval left running
-      // would hold the test process open after a rejection.
-      const timer = setTimeout(() => {
-        clearInterval(poll);
-        reject(new Error(
-          `expected 2 heartbeat pings within 30 s, saw ${pings.length}`
-          + ` after ${Math.round(performance.now() - deadline)} ms`,
-        ));
-      }, 30000);
-      const poll = setInterval(() => {
-        if (pings.length >= 2) {
-          clearInterval(poll);
-          clearTimeout(timer);
-          resolve();
-        }
-      }, 100);
-    });
-    const cadence = pings[1] - pings[0];
+    const bootedHeartbeat = /\bheartbeat=(\d+)ms/.exec(isolated.output());
+    assert.ok(bootedHeartbeat, "boot banner does not print the heartbeat value");
+    assert.equal(
+      Number(bootedHeartbeat[1]), 5000,
+      `relay booted with heartbeat=${bootedHeartbeat[1]}ms`
+      + ` — the 1000 ms input was not clamped to the 5 s floor`,
+    );
+    const IDLE_BUDGET_MS = 30000;
+    const MAX_PROBES = 3;
+    const attempts = [];
+    let cadence = null;
+    for (let attempt = 1; attempt <= MAX_PROBES && cadence === null; attempt++) {
+      const ws = await openSocket(isolated.wsUrl);
+      t.after(() => closeSocket(ws));
+      const pings = [];
+      try {
+        await new Promise((resolve, reject) => {
+          // Every timer and listener must clear on either exit path: a
+          // leftover timer would hold the test process open, a leftover
+          // listener could reject the already-settled probe.
+          let idleTimer;
+          const cleanup = () => {
+            clearTimeout(idleTimer);
+            ws.off("ping", onPing);
+            ws.off("close", onClose);
+          };
+          const armIdle = () => {
+            clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => {
+              cleanup();
+              reject(new Error(
+                `heartbeat pings stalled: saw ${pings.length} ping(s),`
+                + ` none for ${IDLE_BUDGET_MS} ms (idle watchdog)`,
+              ));
+            }, IDLE_BUDGET_MS);
+          };
+          const onPing = () => {
+            pings.push(performance.now());
+            if (pings.length >= 2) {
+              cleanup();
+              resolve();
+              return;
+            }
+            armIdle();
+          };
+          const onClose = (closeCode, closeReason) => {
+            cleanup();
+            // Attribute the close from its actual frame evidence (the close
+            // event carries code and reason) before blaming the missed-pong
+            // terminate: an authentication timeout would mean the probe
+            // itself failed to register, not that the server's ping/terminate
+            // loop fired (review P2).
+            const code = typeof closeCode === "number" ? closeCode : "n/a";
+            reject(new Error(
+              `relay closed the socket after ${pings.length} ping(s)`
+              + ` (close code ${code}, reason ${JSON.stringify(String(closeReason ?? ""))})`
+              + ` — on an authenticated probe this reads like the missed-pong`
+              + ` terminate (late pong under load)`,
+            ));
+          };
+          ws.on("ping", onPing);
+          ws.on("close", onClose);
+          // Register first, then arm the watchdog only once the relay has
+          // accepted the registration (its auth timer is cleared there);
+          // a rejected registration fails the attempt through the same
+          // close/error path instead of hanging on the idle budget.
+          const registered = nextMessage(ws, "desktop_endpoint_registered", 5000);
+          registered.then(armIdle, (error) => {
+            cleanup();
+            reject(error);
+          });
+          ws.send(JSON.stringify({
+            v: 2,
+            type: "desktop_endpoint_register",
+            endpoint_id: `heartbeat_probe_${attempt}`,
+            access_token: `heartbeat-probe-token-${String(attempt).padStart(22, "0")}`,
+            desktop_secret: `heartbeat-probe-secret-${String(attempt).padStart(20, "0")}`,
+          }));
+        });
+        cadence = pings[1] - pings[0];
+      } catch (error) {
+        attempts.push(`attempt ${attempt}: ${error.message}`);
+        closeSocket(ws);
+      }
+    }
+    assert.ok(cadence !== null,
+      `no stable heartbeat probe connection in ${MAX_PROBES} attempts:`
+      + ` ${attempts.join("; ")}`);
     assert.ok(cadence >= 4500 && cadence <= 9000,
       `heartbeat cadence ${Math.round(cadence)} ms — expected the 5 s floor`);
   } finally {

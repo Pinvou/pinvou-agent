@@ -375,9 +375,9 @@ const MONITOR_CLOCK_LOCALE = { zh: 'zh-CN', en: 'en-US', ja: 'ja-JP' };
       const tpsText = String(clearOverride ? clearOverride.tps : vllmTps).replace(/\s*tok\/s$/i, ''); // eslint-disable-line sonarjs/super-linear-regex -- strip the unit suffix from short line-level text
       const kvText = String(clearOverride ? clearOverride.kv : vllmKv).replace('%', '');
       const statusText = vllmOnline ? t.available
-        : (vllmHealthStatus === 'missing_api_key' ? t.uiMonitor.unverified
+        : ((vllmHealthStatus === 'missing_api_key') || (vllmHealthStatus === 'unverified') ? t.uiMonitor.unverified
           : (vllmHealthStatus === 'auth_failed' ? t.uiMonitor.authFailed
-            : (vllmHealthStatus === 'unverified' ? t.uiMonitor.unverified : t.unavailable)));
+            : t.unavailable));
       const runModeText = vllmIsRemote ? t.remoteService : t.localRunning;
       const swapUsed = fmt && fmt.swapUsed ? fmt.swapUsed : loadingValue;
 

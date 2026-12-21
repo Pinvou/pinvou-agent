@@ -93,6 +93,50 @@ pub(crate) fn locked_env(
     (lock, EnvRestore::capture(vars))
 }
 
+/// Run a synchronous test body on a dedicated 16 MiB harness thread.
+///
+/// Production hosts run the engine on 16 MiB tokio workers (`lib.rs` `run()`
+/// and `headless_bridge.rs` `claim_headless_host_runtime`), and the engine's
+/// single dispatch reaches 2.25–2.5 MiB in debug builds — past libtest's
+/// 2 MiB default thread stack and past a plain `std::thread` default. Tests
+/// that spawn a real engine own the same explicit floor instead of relying
+/// on a job-wide `RUST_MIN_STACK`, which would widen every libtest thread
+/// and leak into runtime child processes (`tests/compiler_stack_contract.rs`
+/// asserts the variable is absent at runtime).
+#[cfg(test)]
+pub(crate) fn run_on_engine_thread<F>(name: &str, body: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let handle = std::thread::Builder::new()
+        .name(name.to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(body)
+        .expect("spawn the 16 MiB engine test harness thread");
+    handle.join().expect("the engine test body must not panic");
+}
+
+/// Drive a real-engine async test body on a dedicated 16 MiB harness thread
+/// with a current-thread tokio runtime.
+///
+/// The body is created inside the spawned thread so `!Send` futures (such as
+/// bodies holding the crate-wide `ENV_LOCK` across awaits) can still be
+/// driven with `block_on`.
+#[cfg(test)]
+pub(crate) fn run_engine_test<F, Fut>(body: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    run_on_engine_thread("engine-test-harness", move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread engine test runtime");
+        runtime.block_on(body());
+    });
+}
+
 /// Test entry point for the legacy connector-layout bin dir: returns
 /// `managed_connector_bin_dir()`; if that is `None`, hard-asserts that the
 /// current target platform is genuinely not covered by the lock table.

@@ -1,8 +1,14 @@
+// architecture-guard: allow-target-cfg -- voice_postprocess_tests drives real
+// /bin/sh fixture scripts on Unix to pin the external-ASR success/timeout
+// behavior (pipe-holding descendant, grandchild tree kill); those tests are
+// Unix-only because they rely on shell scripts, exec bits, and signal liveness.
 use super::prelude::*;
 use crate::features::voice::contract::{
+    VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES, VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS,
     normalize_voice_postprocess_mode, sanitize_voice_postprocess_output,
-    truncate_voice_postprocess_input, voice_postprocess_max_tokens, voice_postprocess_prompt,
-    voice_postprocess_retry_prompt, voice_postprocess_timeout, voice_postprocess_user_content,
+    truncate_voice_postprocess_input, voice_postprocess_input_clipped,
+    voice_postprocess_max_tokens, voice_postprocess_prompt, voice_postprocess_retry_prompt,
+    voice_postprocess_timeout, voice_postprocess_user_content,
 };
 use anyhow::{Context, Result as AnyResult, anyhow};
 use base64::Engine as _;
@@ -45,8 +51,12 @@ pub struct VoicePostprocessResponse {
     pub text: String,
     pub mode: String,
     pub source: String,
-    /// The model output was truncated by max_tokens (finish_reason=length);
-    /// the frontend falls back on this and skips write-back. The serde default
+    /// The model output was truncated by max_tokens (finish_reason=length),
+    /// OR the request input exceeded VOICE_POSTPROCESS_MAX_INPUT_CHARS and was
+    /// clipped before the model saw it — in both cases the result cannot
+    /// faithfully cover the full text; the frontend falls back on this and
+    /// skips write-back (in edit mode a clipped rewrite would otherwise
+    /// destroy the draft tail beyond the cap on confirm). The serde default
     /// keeps older caller constructions compatible.
     #[serde(default)]
     pub truncated: bool,
@@ -154,12 +164,19 @@ fn local_asr_language() -> String {
 }
 
 fn local_asr_timeout() -> std::time::Duration {
+    // GUI/CLI parity: the CLI drives this exact protocol under the same env
+    // override, so both surfaces take the default from the shared contract
+    // constant instead of carrying their own literal — the previous 60 s
+    // GUI-only default cut a legitimate multi-minute transcription into a
+    // spurious `asr_timeout` while the CLI on the same machine allowed 300 s
+    // (the native lane's own budget, `features::voice::voice_asr`, is 300 s
+    // for the same reason).
     let secs = std::env::var("PINVOU3_ASR_TIMEOUT_SECS")
         .or_else(|_| std::env::var("PINVOU3_DEEPSPEECH2_TIMEOUT_SECS"))
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
         .filter(|secs| *secs > 0)
-        .unwrap_or(60);
+        .unwrap_or(VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS);
     std::time::Duration::from_secs(secs)
 }
 
@@ -192,8 +209,65 @@ pub(super) fn parse_local_asr_text(stdout: &str, stderr: &str) -> Option<String>
     crate::features::voice::parse_asr_transcript(stdout, stderr)
 }
 
+fn local_asr_start_failed(stage: &str, error: std::io::Error) -> VoiceCommandError {
+    log::warn!(
+        target: "pinvou.voice",
+        "[voice_transcribe] local ASR {stage} failed: {error}"
+    );
+    VoiceCommandError::new(
+        "asr_engine_start_failed",
+        "recognition_failed",
+        "transcribing",
+        "Local speech recognition engine failed to start; check the recognition component installation and retry",
+    )
+}
+
+fn local_asr_output_overflow(limit: u64) -> VoiceCommandError {
+    log::warn!(
+        target: "pinvou.voice",
+        "[voice_transcribe] local ASR output exceeded {limit} bytes"
+    );
+    VoiceCommandError::new(
+        "asr_runtime_error",
+        "recognition_failed",
+        "transcribing",
+        "Local speech recognition failed unexpectedly; please retry",
+    )
+}
+
+/// Terminates an unreaped external-ASR child on the timeout/wait-error/overflow
+/// branches: request the whole process-tree kill, then fall back to the direct
+/// single-PID kill (the Windows tree helper does not signal the root when
+/// `taskkill` cannot spawn, budgets out, or exits non-zero; on Unix a failed
+/// group kill must not leave the direct child alive), and reap on a bounded
+/// grace so a D-state or unkillable child cannot hang the caller past the ASR
+/// timeout budget.
+fn terminate_local_asr_child(child: &mut std::process::Child) {
+    if let Err(error) = crate::platform::process::kill_process_tree(child.id()) {
+        log::warn!(
+            target: "pinvou.voice",
+            "[voice_transcribe] local ASR process-tree kill failed: {error}"
+        );
+    }
+    let _ = child.kill();
+    match crate::platform::process::reap_killed_child(child, crate::platform::process::REAP_GRACE) {
+        crate::platform::process::Reap::Reaped => {}
+        crate::platform::process::Reap::Abandoned => {
+            log::warn!(
+                target: "pinvou.voice",
+                "[voice_transcribe] local ASR child did not exit within the reap grace"
+            );
+        }
+        crate::platform::process::Reap::Failed(error) => {
+            log::warn!(
+                target: "pinvou.voice",
+                "[voice_transcribe] local ASR child reap failed: {error}"
+            );
+        }
+    }
+}
+
 fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, VoiceCommandError> {
-    use std::io::Read;
     use std::process::Stdio;
 
     let executable = local_asr_command_name();
@@ -214,10 +288,17 @@ fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, Voice
         .arg(&language)
         .arg("--input")
         .arg(wav_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdin(Stdio::null());
     crate::platform::process::hide_std_console(&mut command);
+    // CLI parity: run the external ASR CLI in its own process group so a
+    // timeout/wait failure kills the wrapper's whole descendant tree, not just
+    // the direct child (Windows taskkill /T /F handles the tree there).
+    crate::platform::process::std_process_group_leader(&mut command);
+    let capture = crate::platform::process::TempOutputCapture::create()
+        .map_err(|error| local_asr_start_failed("capture create", error))?;
+    capture
+        .wire(&mut command)
+        .map_err(|error| local_asr_start_failed("capture wire", error))?;
 
     let mut child = command.spawn().map_err(|e| {
         let (code, message) = if e.kind() == std::io::ErrorKind::NotFound {
@@ -240,36 +321,38 @@ fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, Voice
         VoiceCommandError::new(code, "recognition_failed", "transcribing", message)
     })?;
 
-    // stdout/stderr must be drained concurrently with the wait polling: if the
-    // pipes are not read while polling, model-loading logs fill the OS pipe
-    // buffer (~64KB) and the child blocks forever on write, leaving the
-    // polling side to wait for the timeout and misreport. The two drain
-    // threads keep the child writable at all times; on the timeout path the
-    // kill closes the pipes, the threads exit right away, and join cannot
-    // hang.
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_drain = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_string(&mut buf);
-        }
-        buf
-    });
-    let stderr_drain = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_string(&mut buf);
-        }
-        buf
-    });
-
+    // Output goes to regular temp files instead of pipes: the child can
+    // neither block on a full pipe nor keep the long-lived GUI waiting for a
+    // detached descendant that inherited the handles, and no drain threads or
+    // pipe fds are left behind per call. The capture bound is enforced both
+    // while polling (a runaway writer is killed at the cap) and at readback.
+    // The temp path unlinks on drop; on Windows an escaped handle holder can
+    // delay that deletion until it exits (the same residual as
+    // `platform::process::output_with_timeout`).
+    let limit = VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES;
     let started = std::time::Instant::now();
     let wait_result = loop {
+        if capture.exceeded(limit) {
+            // A burst writer may already have exited and been reaped by this
+            // probe: return without a tree kill in that case (the pid is free
+            // for reuse), and only break into the unreaped cleanup branch when
+            // the root has not been reaped.
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return Err(local_asr_output_overflow(limit));
+            }
+            break Err(local_asr_output_overflow(limit));
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if started.elapsed() >= timeout {
+                    // One last try_wait before timing out, aligned with the
+                    // CLI's wait_bounded: a child that exited in the final
+                    // poll interval keeps its real exit status instead of a
+                    // timeout kill.
+                    if let Ok(Some(status)) = child.try_wait() {
+                        break Ok(status);
+                    }
                     break Err(VoiceCommandError::new(
                         "asr_timeout",
                         "recognition_failed",
@@ -280,7 +363,7 @@ fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, Voice
                         ),
                     ));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Err(e) => {
                 log::warn!(
@@ -296,17 +379,31 @@ fn run_local_asr_cli(wav_path: &std::path::Path) -> Result<LocalAsrOutput, Voice
             }
         }
     };
-    // All three paths wrap up the same way: on timeout/wait failure too, kill
-    // + wait before joining; calling kill/wait on an already-exited child is a
-    // harmless no-op.
-    let _ = child.kill();
-    let _ = child.wait();
-    let stdout = stdout_drain.join().unwrap_or_default();
-    let stderr = stderr_drain.join().unwrap_or_default();
     let status = match wait_result {
         Ok(status) => status,
-        Err(error) => return Err(error),
+        Err(error) => {
+            // Only the timeout/wait-error/overflow branches leave the child
+            // unreaped; the success path was already reaped by `try_wait`,
+            // where killing the tree would target a recycled pid/pgid.
+            terminate_local_asr_child(&mut child);
+            return Err(error);
+        }
     };
+    if capture.exceeded(limit) {
+        return Err(local_asr_output_overflow(limit));
+    }
+    let (stdout, stderr) = capture.read_text(limit).map_err(|error| {
+        log::warn!(
+            target: "pinvou.voice",
+            "[voice_transcribe] local ASR capture read failed: {error}"
+        );
+        VoiceCommandError::new(
+            "asr_runtime_error",
+            "recognition_failed",
+            "transcribing",
+            "Local speech recognition failed unexpectedly; please retry",
+        )
+    })?;
 
     if !status.success() {
         let exit_code = status.code();
@@ -760,15 +857,22 @@ async fn call_voice_postprocess_model(
         .send()
         .await
         .context("post voice postprocess chat/completions")?;
-    let resp = crate::core::model_endpoint::error_for_status_with_body(
+    let mut resp = crate::core::model_endpoint::error_for_status_with_body(
         resp,
         "voice postprocess chat/completions status",
     )
     .await?;
-    let value: Value = resp
-        .json()
-        .await
-        .context("parse voice postprocess response json")?;
+    let value: Value = crate::core::endpoint_discovery::read_json_body_bounded(
+        &mut resp,
+        crate::core::model_endpoint::BOUNDED_JSON_BODY_CAP_BYTES,
+    )
+    .await
+    .map_err(|fail| {
+        anyhow!(
+            "parse voice postprocess response json: {}",
+            fail.json_detail()
+        )
+    })?;
     let content = voice_chat_message_text(&value);
     let truncated = value
         .get("choices")
@@ -833,10 +937,39 @@ pub async fn postprocess_voice_text(
         return Err("voice postprocess busy".to_string());
     }
     let _slot = VoicePostprocessSlot;
-    // Truncate before the model: neither the ASR text nor the input-box draft
-    // should reach the LLM unbounded.
-    let raw_text = truncate_voice_postprocess_input(request.text.trim());
     let mode = normalize_voice_postprocess_mode(&request.mode);
+    // Truncate before the model: neither the ASR text nor the input-box draft
+    // should reach the LLM unbounded. The clip is honest (limits-audit
+    // EA6a-3): detect clipping on the UNtruncated strings first and carry it
+    // into the response's `truncated` flag, so the frontend's
+    // postprocess_truncated fallback (bridge/voice.js) refuses the write-back
+    // instead of silently rewriting from a truncated prefix. Only the edit
+    // lane writes the draft back — outside edit mode the draft is reference
+    // context, so its clipping must not veto a dictation/task result that
+    // lost nothing.
+    let input_clipped = voice_postprocess_input_clipped(request.text.trim())
+        || request
+            .raw_text
+            .as_deref()
+            .map(|text| voice_postprocess_input_clipped(text.trim()))
+            .unwrap_or(false)
+        || (mode == "edit"
+            && request
+                .draft_text
+                .as_deref()
+                .map(|text| voice_postprocess_input_clipped(text.trim()))
+                .unwrap_or(false));
+    if input_clipped {
+        log::warn!(
+            target: "pinvou.voice",
+            "[voice_postprocess] input_clipped mode={} raw_len={} draft_len={} cap={}",
+            mode,
+            request.text.trim().chars().count(),
+            request.draft_text.as_deref().map(|text| text.trim().chars().count()).unwrap_or(0),
+            crate::features::voice::contract::VOICE_POSTPROCESS_MAX_INPUT_CHARS,
+        );
+    }
+    let raw_text = truncate_voice_postprocess_input(request.text.trim());
     let asr_raw_text = request
         .raw_text
         .as_deref()
@@ -860,7 +993,7 @@ pub async fn postprocess_voice_text(
             text: String::new(),
             mode: mode.to_string(),
             source: "empty".to_string(),
-            truncated: false,
+            truncated: input_clipped,
         });
     }
     let bridge = match voice_postprocess_bridge(request.session_id.as_deref(), &pool, &store).await
@@ -1022,6 +1155,9 @@ pub async fn postprocess_voice_text(
         (text, truncated)
     };
     let changed = voice_postprocess_changed(mode, &text, draft_text.as_deref());
+    // Input clipping ORs into the response flag (see above): a rewrite
+    // computed from a clipped prefix must never pass the frontend gate.
+    let truncated = truncated || input_clipped;
     log::info!(
         target: "pinvou.voice",
         "[voice_postprocess] completed mode={} raw_len={} draft_len={} output_len={} changed={} truncated={} elapsed_ms={}",
@@ -1099,6 +1235,239 @@ mod voice_postprocess_tests {
         assert!(
             has_explicit_asr_cli_fallback(),
             "a non-empty override must open the CLI fallback gate"
+        );
+    }
+
+    /// GUI/CLI parity pin for the external-CLI ASR lane: the default wait
+    /// budget must be the shared contract constant (300 s, the value the CLI
+    /// lane and the native lane already use), and the env override must keep
+    /// winning over it on both variables — including the two-variable
+    /// precedence rows: the first variable wins when both are valid, and a
+    /// set-but-invalid first variable shadows a valid second one (the value
+    /// the operator set is the one that is judged; there is no fall-through
+    /// to the second variable). A silent revert to the previous GUI-only
+    /// 60 s default must turn this red.
+    #[test]
+    fn local_asr_timeout_defaults_to_shared_external_cli_budget() {
+        use crate::features::voice::contract::VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS;
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "PINVOU3_ASR_TIMEOUT_SECS",
+            "PINVOU3_DEEPSPEECH2_TIMEOUT_SECS",
+        ]);
+        // SAFETY: ENV_LOCK held by locked_env above; env writes are
+        // serialized against the other env-writing tests.
+        unsafe {
+            std::env::remove_var("PINVOU3_ASR_TIMEOUT_SECS");
+            std::env::remove_var("PINVOU3_DEEPSPEECH2_TIMEOUT_SECS");
+        }
+        assert_eq!(VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS, 300);
+        assert_eq!(local_asr_timeout(), Duration::from_secs(300));
+        // SAFETY: ENV_LOCK held.
+        unsafe { std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "45") };
+        assert_eq!(local_asr_timeout(), Duration::from_secs(45));
+        // A non-positive override is not a budget: it falls back to the
+        // shared default rather than disabling the wait.
+        // SAFETY: ENV_LOCK held.
+        unsafe { std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "0") };
+        assert_eq!(local_asr_timeout(), Duration::from_secs(300));
+        // SAFETY: ENV_LOCK held.
+        unsafe {
+            std::env::remove_var("PINVOU3_ASR_TIMEOUT_SECS");
+            std::env::set_var("PINVOU3_DEEPSPEECH2_TIMEOUT_SECS", "77");
+        }
+        assert_eq!(local_asr_timeout(), Duration::from_secs(77));
+        // Precedence rows, all with the second variable validly set to 77:
+        // an unparsable first variable is judged as set and lands on the
+        // shared default — it must NOT fall through to the second variable
+        // (`or_else` consults the fallback variable only when the first is
+        // unset), otherwise a refactor that re-ordered the chain would
+        // silently flip the budget from 300 to 77 with no red test.
+        // SAFETY: ENV_LOCK held.
+        unsafe { std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "abc") };
+        assert_eq!(local_asr_timeout(), Duration::from_secs(300));
+        // A non-positive first variable shadows the second the same way.
+        // SAFETY: ENV_LOCK held.
+        unsafe { std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "0") };
+        assert_eq!(local_asr_timeout(), Duration::from_secs(300));
+        // When both parse, the first variable wins.
+        // SAFETY: ENV_LOCK held.
+        unsafe { std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "45") };
+        assert_eq!(local_asr_timeout(), Duration::from_secs(45));
+        // An unparsable first variable alone is invalid, not absent: shared
+        // default rather than a disable.
+        // SAFETY: ENV_LOCK held.
+        unsafe {
+            std::env::remove_var("PINVOU3_DEEPSPEECH2_TIMEOUT_SECS");
+            std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", "abc");
+        }
+        assert_eq!(local_asr_timeout(), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn local_asr_timeout_derives_from_shared_contract_constant() {
+        let source = include_str!("voice.rs");
+        let start = source
+            .find("fn local_asr_timeout()")
+            .expect("local_asr_timeout definition present");
+        let region = &source[start
+            ..source[start..]
+                .find("fn has_explicit_asr_cli_fallback()")
+                .expect("has_explicit_asr_cli_fallback definition present")
+                + start];
+        // Strip comment-only lines so a commented-out call cannot satisfy
+        // the pin.
+        let code = region
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            code.contains(".unwrap_or(VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS)"),
+            "local_asr_timeout must derive its default from the shared contract constant"
+        );
+        assert!(
+            !code.contains(".unwrap_or(300)"),
+            "local_asr_timeout must not restate the 300 s literal"
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_fake_asr_script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = dir.join("fake-asr");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).expect("write fake ASR script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ASR script");
+        script
+    }
+
+    #[cfg(unix)]
+    fn lock_asr_env_for_fake_command(
+        script: &std::path::Path,
+        timeout_secs: Option<&str>,
+    ) -> (
+        std::sync::MutexGuard<'static, ()>,
+        crate::platform::test_support::EnvRestore,
+    ) {
+        const VARS: &[&'static str] = &[
+            "PINVOU3_ASR_CMD",
+            "PINVOU3_DEEPSPEECH2_CMD",
+            "PADDLESPEECH_BIN",
+            "PINVOU3_ASR_TIMEOUT_SECS",
+            "PINVOU3_DEEPSPEECH2_TIMEOUT_SECS",
+            "PINVOU3_ASR_MODEL",
+            "PINVOU3_DEEPSPEECH2_MODEL",
+            "PINVOU3_ASR_LANG",
+            "PINVOU3_DEEPSPEECH2_LANG",
+        ];
+        let (lock, restore) = crate::platform::test_support::locked_env(VARS);
+        // SAFETY: ENV_LOCK is held by locked_env for the guard's lifetime.
+        unsafe {
+            for &name in VARS {
+                std::env::remove_var(name);
+            }
+            std::env::set_var("PINVOU3_ASR_CMD", script);
+            if let Some(secs) = timeout_secs {
+                std::env::set_var("PINVOU3_ASR_TIMEOUT_SECS", secs);
+            }
+        }
+        (lock, restore)
+    }
+
+    #[cfg(unix)]
+    fn test_process_alive(pid: i32) -> bool {
+        // SAFETY: libc::kill with signal 0 only probes liveness.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn stop_test_process(pid: i32) {
+        // SAFETY: libc::kill sends SIGKILL to the test's own recorded child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+
+    /// Behavioral success-path test: a descendant that inherits the output
+    /// handles and outlives the direct child must not stall the caller or
+    /// discard the completed transcript (the old pipe+join lane hung on it;
+    /// the long-lived GUI leaked its drain threads/fds).
+    #[cfg(unix)]
+    #[test]
+    fn gui_external_asr_lane_returns_success_without_waiting_for_a_pipe_holding_descendant() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let script = write_fake_asr_script(
+            dir.path(),
+            "sleep 5 &\necho $! > \"$7\"\nprintf 'hello from voice\\n'\nexit 0",
+        );
+        let pid_file = dir.path().join("descendant.pid");
+        let (_lock, _restore) = lock_asr_env_for_fake_command(&script, None);
+
+        let started = Instant::now();
+        let result = run_local_asr_cli(&pid_file);
+        let elapsed = started.elapsed();
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                stop_test_process(pid);
+            }
+        }
+
+        let output = result.expect("successful child must return its transcript");
+        assert_eq!(output.text, "hello from voice");
+        assert_eq!(output.source, "local_cli");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the success path must not wait for a descendant holding the capture handles (took {elapsed:?})"
+        );
+    }
+
+    /// Behavioral timeout-path test: a hung grandchild in the external ASR
+    /// process group must be killed and the call must return within the
+    /// timeout budget plus the bounded kill/reap tail.
+    #[cfg(unix)]
+    #[test]
+    fn gui_external_asr_lane_timeout_kills_the_grandchild_and_stays_bounded() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let script = write_fake_asr_script(dir.path(), "sleep 30 &\necho $! > \"$7\"\nwait");
+        let pid_file = dir.path().join("grandchild.pid");
+        let (_lock, _restore) = lock_asr_env_for_fake_command(&script, Some("1"));
+
+        let started = Instant::now();
+        let result = run_local_asr_cli(&pid_file);
+        let elapsed = started.elapsed();
+        let pid = std::fs::read_to_string(&pid_file)
+            .expect("fake ASR script must record its grandchild pid")
+            .trim()
+            .parse::<i32>()
+            .expect("grandchild pid must parse");
+
+        let mut dead = !test_process_alive(pid);
+        for _ in 0..80 {
+            if dead {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            dead = !test_process_alive(pid);
+        }
+        if !dead {
+            stop_test_process(pid);
+        }
+
+        let error = match result {
+            Ok(output) => panic!(
+                "a hung external ASR call must time out, got {} chars",
+                output.text.chars().count()
+            ),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "asr_timeout");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout cleanup must stay bounded (took {elapsed:?})"
+        );
+        assert!(
+            dead,
+            "grandchild {pid} survived the timeout process-tree kill"
         );
     }
 
@@ -1300,6 +1669,151 @@ mod voice_postprocess_tests {
                 "qwen2.5-72b-instruct"
             ),
             crate::core::reasoning_dialect::ReasoningDialect::QwenEnableThinking
+        );
+    }
+
+    /// Reproduced data-destruction regression (limits-audit r3 review M4):
+    /// the clip boundary and the detection must share the exact same edge, or
+    /// a rewrite computed from a clipped prefix prints `truncated: false` and
+    /// the frontend lets it destroy the draft tail. 16000 chars = clean
+    /// prefix; 16001 = clipped. CJK text pins char-count (not byte) semantics.
+    #[test]
+    fn voice_postprocess_clip_boundary_is_exact() {
+        use crate::features::voice::contract::VOICE_POSTPROCESS_MAX_INPUT_CHARS;
+        let at_cap = "字".repeat(VOICE_POSTPROCESS_MAX_INPUT_CHARS);
+        let over_cap = format!("{at_cap}一");
+        assert!(
+            !voice_postprocess_input_clipped(&at_cap),
+            "exactly-at-cap input must count as clean"
+        );
+        assert!(voice_postprocess_input_clipped(&over_cap));
+        // The truncation keeps exactly the cap in chars and pairs with the
+        // detection: what survives truncation is never "clipped", what is
+        // dropped always is.
+        let truncated = truncate_voice_postprocess_input(&over_cap);
+        assert_eq!(truncated.chars().count(), VOICE_POSTPROCESS_MAX_INPUT_CHARS);
+        assert_eq!(truncated, at_cap);
+        assert!(!voice_postprocess_input_clipped(&truncated));
+        // The disclosed VALUE is pinned too (the docs and the register row say
+        // 16000): a silent revert to the pre-audit 4000 must turn this red.
+        assert_eq!(VOICE_POSTPROCESS_MAX_INPUT_CHARS, 16000);
+    }
+
+    fn voice_test_bridge(
+        base_url: &str,
+    ) -> crate::features::assistant::platform::bridge::Pinvou3Bridge {
+        use crate::features::assistant::platform::bridge::Pinvou3Bridge;
+        use crate::platform::prefs::{ImageCapabilityOverride, ModelPreset, SavedModel};
+        Pinvou3Bridge::test_fixture(Some(SavedModel {
+            id: "voice-test".to_string(),
+            name: "voice-test".to_string(),
+            alias: None,
+            preset: ModelPreset::OpenaiCompatible,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            model: "test-model".to_string(),
+            base_url: base_url.to_string(),
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            auth_mode: None,
+            image_capability_override: ImageCapabilityOverride::default(),
+            vision_model_id: None,
+            api_key: "test-key".to_string(),
+            credential_ref: None,
+            credential_state: Default::default(),
+            has_secret: false,
+            credential_action: None,
+            first_run_synthesized: false,
+        }))
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn call_voice_postprocess_model_bounds_response_bodies() {
+        use crate::core::model_endpoint::{BOUNDED_JSON_BODY_CAP_BYTES, models_mock};
+
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ]);
+        for name in [
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ] {
+            // SAFETY: ENV_LOCK held by locked_env above; env writes are
+            // serialized against the other env-writing tests.
+            unsafe { std::env::remove_var(name) };
+        }
+
+        let ok = models_mock::spawn(&[(
+            "/chat/completions",
+            200,
+            r#"{"choices":[{"message":{"content":"done"}}]}"#.into(),
+        )]);
+        let bridge = voice_test_bridge(&ok.base_url);
+        let (text, truncated) = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("bounded voice response parses");
+        assert_eq!(text, "done");
+        assert!(!truncated);
+
+        let oversized = BOUNDED_JSON_BODY_CAP_BYTES + 1;
+        let over = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
+        let bridge = voice_test_bridge(&over.base_url);
+        let err = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("over-cap Content-Length must be rejected");
+        assert!(
+            err.to_string()
+                .contains("response too large or invalid JSON"),
+            "unexpected error: {err:#}"
+        );
+
+        let truncated_resp =
+            models_mock::spawn_truncated("/chat/completions", 200, "{\"choices\":", 512);
+        let bridge = voice_test_bridge(&truncated_resp.base_url);
+        let err = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("mid-stream disconnect must error");
+        assert!(
+            err.to_string().contains("response stream interrupted"),
+            "unexpected error: {err:#}"
         );
     }
 }

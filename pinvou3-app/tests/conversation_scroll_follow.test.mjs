@@ -24,6 +24,10 @@ copyFileSync(
   path.join(sharedDir, 'path-utils.js'),
 );
 copyFileSync(
+  path.join(here, '..', 'src', 'shared', 'shell-tools.mjs'),
+  path.join(sharedDir, 'shell-tools.mjs'),
+);
+copyFileSync(
   path.join(here, '..', 'src', 'shared', 'clipboard.js'),
   path.join(sharedDir, 'clipboard.js'),
 );

@@ -30,7 +30,7 @@
 //! ```text
 //! <ledger>/checkpoints/
 //!   repo/        # 影子 git-dir（objects/refs/index/info/exclude）
-//!   index.json   # CheckpointIndex { version, entries }，按创建顺序，上限 20
+//!   index.json   # CheckpointIndex { version, entries }，按创建顺序，上限 100
 //! ```
 //!
 //! 恢复语义：`read-tree <commit>` + `checkout-index -f -a` 把快照内容写回执行根，
@@ -49,8 +49,11 @@ pub(crate) mod turns;
 pub(crate) use turns::count_user_turns;
 pub use turns::count_user_turns_in_json;
 
-/// 每会话保留的 checkpoint 上限（LRU，超出裁掉最老条目）。
-const MAX_CHECKPOINTS: usize = 20;
+/// 每会话保留的 checkpoint 上限（LRU，超出裁掉最老条目）。条目数远大于旧值
+/// （20）是安全的：影子仓库对象按内容寻址天然去重（未变更的树复用上一
+/// 提交），提升上限的边际存储成本很小；字节总量由 [`MAX_SHADOW_REPO_BYTES`]
+/// 单独把守，不会因条目上限放松而失守。
+const MAX_CHECKPOINTS: usize = 100;
 /// Cap on the diff preview's patch text (truncated beyond it; the `changes`
 /// list is unaffected).
 ///
@@ -3832,6 +3835,85 @@ pub(crate) ",
     }
 
     use deepseek_tui::models::{ContentBlock, Message, Role};
+
+    /// r47 MAJOR-3 (review, mutation audit exp.1): the four invalidate/drop
+    /// entry points' ledger write fences were claimed pinned since r45/r46
+    /// but no suite guarded them — deleting all four
+    /// `try_acquire_ledger_write_fence` acquisitions left every suite green.
+    /// One pin per production fn body: each must acquire the fence (the
+    /// mechanics have their own behavioral tests; what was missing is the
+    /// WIRING at exactly these four writers). Deleting any acquisition
+    /// removes that fn's needle and goes red.
+    #[test]
+    fn the_four_invalidate_drop_writers_acquire_the_ledger_fence() {
+        let source = include_str!("mod.rs");
+        for signature in [
+            "pub fn invalidate_turn_checkpoints_after(",
+            "pub fn invalidate_turn_checkpoints_after_created_until(",
+            "pub fn invalidate_stale_turn_checkpoints(",
+            "pub fn drop_checkpoint(",
+        ] {
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("{signature} must exist"));
+            let rest = &source[start..];
+            let body_end = [
+                "
+pub ",
+                "
+fn ",
+                "
+pub(crate) ",
+                "
+#[",
+            ]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+            let body = &rest[..body_end];
+            assert!(
+                body.contains("try_acquire_ledger_write_fence(&fence_key)"),
+                "{signature} must acquire the ledger write fence (r47 MAJOR-3:                  the fence wiring was claimed pinned but was not)"
+            );
+        }
+    }
+
+    /// r47 MAJOR-3 (review, mutation audit exp.2): the production clean args
+    /// must be SEEDED from RESTORE_CLEAN_ARGS — reverting the call site to a
+    /// hardcoded `["clean", "-fd"]` (the exact `140e03aec` merge-regression
+    /// class) must go red. The constant's own content (-q) is pinned too:
+    /// the #784 quiet-capture immunity lives in that flag, and the constant
+    /// test that invokes the value directly cannot see a call-site revert.
+    #[test]
+    fn production_clean_args_are_seeded_from_the_constant() {
+        let source = include_str!("mod.rs");
+        let start = source
+            .find("let mut clean_args: Vec<String> =")
+            .expect("the production clean-args seeding must exist");
+        let window = &source[start..start + 400];
+        assert!(
+            window.contains("RESTORE_CLEAN_ARGS.iter().map(|s| s.to_string()).collect()"),
+            "the production clean must be seeded from RESTORE_CLEAN_ARGS,              not a hardcoded literal (r46 MAJOR-2 / r47 MAJOR-3)"
+        );
+        assert!(
+            RESTORE_CLEAN_ARGS.contains(&"-q"),
+            "RESTORE_CLEAN_ARGS must keep -q (#784: the capture-cap immunity)"
+        );
+        assert!(
+            RESTORE_CLEAN_ARGS.contains(&"-fd"),
+            "RESTORE_CLEAN_ARGS must keep the force-delete legs"
+        );
+    }
+
+    /// The checkpoint trim seeds/asserts are cap-relative (they read the
+    /// constant), so the 20→100 raise shipped without anything holding the
+    /// VALUE — pin the shipped literal (r6 review, same rationale as the
+    /// rewind 100 pin).
+    #[test]
+    fn checkpoint_lru_cap_stays_at_100() {
+        assert_eq!(MAX_CHECKPOINTS, 100);
+    }
 
     /// Round-12 复审 P2:快照路径的 add -A 之后必须紧跟 purge。工作树
     /// `.gitignore` 的否定规则(`!.env`)按 gitignore(5) 优先级压过
