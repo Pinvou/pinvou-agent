@@ -79,13 +79,20 @@ impl SearchCredential {
     /// honored: a payload/web-patched/hand-edited reference aimed at
     /// another service's slot (e.g. a model or connector credential) must
     /// not redirect a search write, capture, or rollback there — those
-    /// fall back to the provider's deterministic slot. A first key
+    /// fall back to the provider's deterministic slot. Empty accounts are
+    /// rejected outright; sibling-claimed accounts are rewritten to the
+    /// provider's own canonical reference by `UserPrefs` load/transaction
+    /// normalization before callers read `stored_reference`. A first key
     /// synthesizes the provider's deterministic slot.
     pub fn stored_reference(&self, provider: SearchProvider) -> Option<CredentialReference> {
         let expected = provider.credential_reference();
         self.credential_ref
             .as_ref()
-            .filter(|reference| reference.service == expected.service)
+            .filter(|reference| {
+                reference.service == expected.service
+                    && reference.version == expected.version
+                    && !reference.account.is_empty()
+            })
             .cloned()
     }
 
@@ -291,6 +298,21 @@ mod tests {
             credential.replace_reference(provider),
             provider.credential_reference(),
             "a reference in another service namespace must not redirect a search write"
+        );
+
+        let empty_account = SearchCredential {
+            credential_ref: Some(CredentialReference {
+                service: provider.credential_reference().service,
+                account: String::new(),
+                version: 1,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(empty_account.stored_reference(provider), None);
+        assert_eq!(
+            empty_account.replace_reference(provider),
+            provider.credential_reference(),
+            "an empty stored account must fall back to the provider's canonical slot"
         );
     }
 

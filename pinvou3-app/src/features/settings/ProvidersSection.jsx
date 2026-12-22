@@ -15,6 +15,7 @@ import {
 } from '../codex/acp-draft-controls.js';
 import { ProviderFormModal } from './ProviderFormModal.jsx';
 import { StatusChip } from './StatusChip.jsx';
+import { providerNoticeDurationMs } from './provider-notice-logic.js';
 
 const AGENTS = [
   { key: 'codex' },
@@ -271,7 +272,10 @@ export function ProvidersSection({ t }) {
     setNotice(message);
     setNoticeKind(kind);
     if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
-    noticeTimer.current = window.setTimeout(() => setNotice(''), 3200);
+    noticeTimer.current = window.setTimeout(
+      () => setNotice(''),
+      providerNoticeDurationMs(kind),
+    );
   };
 
   // recheck=true 强制后端忽略探测缓存重新检测 CLI：安装/卸载/切换后的状态

@@ -75,6 +75,7 @@ fn prepare_prefs_for_save(
     store: &dyn CredentialStore,
 ) -> Result<(UserPrefs, Vec<CredentialReference>), String> {
     prefs.normalize_saved_model_metadata();
+    prefs.search.promote_legacy_top_level_api_key();
     let migration = prefs.migrate_plaintext_api_keys_with_store(store);
     if migration.has_failures() {
         return Err(CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string());
@@ -2319,6 +2320,17 @@ fn capture_search_replace_restores(
     Ok(restores)
 }
 
+fn peer_moved_our_reference(
+    store: &dyn CredentialStore,
+    reference: &CredentialReference,
+    written: &str,
+) -> Result<bool, String> {
+    let current = store
+        .get_authoritative(reference)
+        .map_err(|e| e.user_message())?;
+    Ok(current.as_deref() != Some(written))
+}
+
 pub(super) fn restore_search_credential_writes(
     store: &dyn CredentialStore,
     restores: &mut Vec<(CredentialReference, Option<String>, String)>,
@@ -2379,10 +2391,6 @@ fn run_search_restore_hooks(
     } else {
         Err(failures.join("; "))
     }
-}
-
-fn persist_search_settings(search: SearchPrefs) -> Result<UserPrefs, String> {
-    persist_search_settings_inner(search, &SystemCredentialStore::new())
 }
 
 /// Testable core of [`persist_search_settings`]: the credential store is
@@ -2529,7 +2537,7 @@ mod tests {
     use super::*;
     use crate::platform::paths::tests::ENV_LOCK;
     // SearchProvider 已从 commands prelude 收窄（lib 侧仅测试仍引用）。
-    use crate::platform::prefs::SearchProvider;
+    use crate::platform::prefs::{SearchCredential, SearchProvider};
 
     #[test]
     fn model_connection_http_result_maps_actionable_categories() {
@@ -4784,5 +4792,380 @@ mod tests {
             serde_json::from_value::<WebSettingsPatch>(serde_json::json!({"memory_enabled":false}))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn model_sibling_alias_pointer_never_reads_overwrites_or_deletes_sibling_secret() {
+        use crate::platform::credential_store::RecordingCredentialStore;
+
+        crate::platform::test_support::with_temp_home("model-cross-record-pointer", || {
+            let a_canonical = CredentialReference::for_model("m-a");
+            let b_canonical = CredentialReference::for_model("m-b");
+            let a_custom = CredentialReference {
+                service: a_canonical.service.clone(),
+                account: "legacy:model-a-custom-slot".to_string(),
+                version: 1,
+            };
+            let b_unclaimed = CredentialReference {
+                service: a_canonical.service.clone(),
+                account: "legacy:model-b-unclaimed-slot".to_string(),
+                version: 1,
+            };
+
+            UserPrefs::update_transaction(|prefs| {
+                prefs.migrate_models();
+                let base = prefs.advanced.saved_models[0].clone();
+                let row = |id: &str| {
+                    let mut row = base.clone();
+                    row.id = id.to_string();
+                    row.name = id.to_string();
+                    row.model = id.to_string();
+                    row.base_url = format!("https://{id}.example.com/v1");
+                    row.api_key = String::new();
+                    row.auth_mode = None;
+                    row.credential_ref = Some(CredentialReference::for_model(id));
+                    row
+                };
+                prefs.advanced.saved_models = vec![row("m-a"), row("m-b"), row("m-c")];
+                prefs.advanced.active_model_id = Some("m-c".to_string());
+                Ok(())
+            })
+            .expect("seed base model prefs");
+
+            let store = RecordingCredentialStore::new();
+            for (reference, value) in [
+                (&a_canonical, "sk-A-canonical"),
+                (&a_custom, "sk-A-custom"),
+                (&b_canonical, "sk-B-original"),
+            ] {
+                store.seed(
+                    &format!("{}:{}", reference.service, reference.account),
+                    value,
+                );
+            }
+
+            let settings_path = crate::platform::paths::settings_path();
+            let base_disk_text =
+                std::fs::read_to_string(&settings_path).expect("read seeded settings.json");
+
+            let b_aliased_options = [
+                Some(a_canonical.clone()),
+                Some(a_custom.clone()),
+                Some(CredentialReference {
+                    account: String::new(),
+                    ..a_canonical.clone()
+                }),
+            ];
+            for b_pointer in b_aliased_options {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&base_disk_text).expect("parse base settings JSON");
+                let models = value["advanced"]["saved_models"]
+                    .as_array_mut()
+                    .expect("saved_models array");
+                for row in models.iter_mut() {
+                    let id = row["id"].as_str().unwrap_or_default().to_string();
+                    if id == "m-a" {
+                        row["credential_ref"] = serde_json::json!(&a_custom);
+                    } else if id == "m-b" {
+                        row["credential_ref"] = serde_json::json!(&b_pointer);
+                    }
+                }
+                std::fs::write(
+                    &settings_path,
+                    serde_json::to_vec_pretty(&value).expect("encode settings JSON"),
+                )
+                .expect("write hand-edited settings.json");
+                store
+                    .set(&b_canonical, "sk-B-original")
+                    .expect("reseed B's own slot for this round");
+
+                // Load normalization (in-memory validation probe used by probes/CLI).
+                let loaded = UserPrefs::load_for_validation().expect("settings load");
+                let b_loaded = loaded.model_by_id("m-b").expect("B present");
+                assert_eq!(
+                    b_loaded.validated_credential_reference(),
+                    Some(b_canonical.clone()),
+                    "B's validated pointer must fall back to B's canonical ref"
+                );
+                // Read/probe lane must read B's secret, never A's.
+                assert_eq!(
+                    resolve_saved_model_key_with(&store, Some("m-b"))
+                        .expect("probe key resolution"),
+                    Some("sk-B-original".to_string()),
+                    "B's read must not return A's secret"
+                );
+
+                // Replace lane on B must write B's canonical slot only.
+                let mut b_edit = b_loaded.clone();
+                b_edit.api_key = "sk-B-replaced".to_string();
+                b_edit.credential_action = Some(CredentialEditAction::Replace);
+                b_edit.auth_mode = None;
+                save_model_inner(b_edit, Some(true), &store).expect("B Replace commits");
+                assert_eq!(
+                    store.get_authoritative(&b_canonical).unwrap().as_deref(),
+                    Some("sk-B-replaced")
+                );
+                assert_eq!(
+                    store.get_authoritative(&a_canonical).unwrap().as_deref(),
+                    Some("sk-A-canonical")
+                );
+                assert_eq!(
+                    store.get_authoritative(&a_custom).unwrap().as_deref(),
+                    Some("sk-A-custom")
+                );
+
+                // Delete lane on B must delete B's slot only (re-seed B first).
+                std::fs::write(
+                    &settings_path,
+                    serde_json::to_vec_pretty(&value).expect("encode settings JSON"),
+                )
+                .expect("restore B hand-edited settings");
+                delete_model_inner("m-b", &store).expect("B Delete commits");
+                assert_eq!(
+                    store.get_authoritative(&a_canonical).unwrap().as_deref(),
+                    Some("sk-A-canonical"),
+                    "deleting B must never delete A's canonical secret"
+                );
+                assert_eq!(
+                    store.get_authoritative(&a_custom).unwrap().as_deref(),
+                    Some("sk-A-custom"),
+                    "deleting B must never delete A's tracked custom secret"
+                );
+                let a_delete = format!("delete:{}:{}", a_canonical.service, a_canonical.account);
+                let a_custom_delete = format!("delete:{}:{}", a_custom.service, a_custom.account);
+                let a_custom_set = format!("set:{}:{}", a_custom.service, a_custom.account);
+                assert!(
+                    store.ops().iter().all(|op| op != &a_delete
+                        && op != &a_custom_delete
+                        && !op.starts_with(&a_custom_set)),
+                    "no Replace/Delete op may target A's slots: {:?}",
+                    store.ops()
+                );
+            }
+
+            // Positive control: unclaimed noncanonical pointer still resolves on load and read.
+            let mut unclaimed_value: serde_json::Value =
+                serde_json::from_str(&base_disk_text).expect("parse base JSON");
+            for row in unclaimed_value["advanced"]["saved_models"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+            {
+                if row["id"].as_str() == Some("m-b") {
+                    row["credential_ref"] = serde_json::json!(&b_unclaimed);
+                }
+            }
+            store.seed(
+                &format!("{}:{}", b_unclaimed.service, b_unclaimed.account),
+                "sk-B-unclaimed-custom",
+            );
+            std::fs::write(
+                &settings_path,
+                serde_json::to_vec_pretty(&unclaimed_value).unwrap(),
+            )
+            .unwrap();
+            let loaded = UserPrefs::load_for_validation().expect("settings load");
+            assert_eq!(
+                loaded
+                    .model_by_id("m-b")
+                    .and_then(|m| m.validated_credential_reference()),
+                Some(b_unclaimed.clone())
+            );
+            assert_eq!(
+                resolve_saved_model_key_with(&store, Some("m-b")).unwrap(),
+                Some("sk-B-unclaimed-custom".to_string())
+            );
+        });
+    }
+
+    #[test]
+    fn search_sibling_alias_pointer_never_overwrites_or_deletes_tavily_secret() {
+        use crate::platform::credential_store::RecordingCredentialStore;
+
+        crate::platform::test_support::with_temp_home("search-cross-record-pointer", || {
+            let tavily = SearchProvider::Tavily;
+            let bocha = SearchProvider::Bocha;
+            let tavily_canonical = tavily.credential_reference();
+            let bocha_canonical = bocha.credential_reference();
+            let tavily_custom = CredentialReference {
+                service: tavily_canonical.service.clone(),
+                account: "legacy:search-tavily-custom".to_string(),
+                version: 1,
+            };
+            let bocha_custom = CredentialReference {
+                service: tavily_canonical.service.clone(),
+                account: "legacy:search-bocha-custom".to_string(),
+                version: 1,
+            };
+
+            UserPrefs::update_transaction(|prefs| {
+                prefs.search.credentials = [
+                    (
+                        tavily,
+                        SearchCredential {
+                            credential_ref: Some(tavily_canonical.clone()),
+                            credential_state: CredentialState::Configured,
+                            has_secret: true,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        bocha,
+                        SearchCredential {
+                            credential_ref: Some(bocha_canonical.clone()),
+                            credential_state: CredentialState::Configured,
+                            has_secret: true,
+                            ..Default::default()
+                        },
+                    ),
+                ]
+                .into_iter()
+                .collect();
+                Ok(())
+            })
+            .expect("seed search prefs");
+
+            let store = RecordingCredentialStore::new();
+            for (reference, value) in [
+                (&tavily_canonical, "sk-tavily-canonical-secret"),
+                (&tavily_custom, "sk-tavily-custom-secret"),
+                (&bocha_canonical, "sk-bocha-old-secret"),
+            ] {
+                store.seed(
+                    &format!("{}:{}", reference.service, reference.account),
+                    value,
+                );
+            }
+
+            let settings_path = crate::platform::paths::settings_path();
+            let base_disk_text =
+                std::fs::read_to_string(&settings_path).expect("read seeded settings.json");
+
+            for bocha_pointer in [
+                tavily_canonical.clone(),
+                tavily_custom.clone(),
+                CredentialReference {
+                    account: String::new(),
+                    ..tavily_canonical.clone()
+                },
+            ] {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&base_disk_text).expect("parse base settings");
+                let credentials = value["search"]["credentials"]
+                    .as_object_mut()
+                    .expect("search.credentials object");
+                let mut tavily_entry = credentials
+                    .get("tavily")
+                    .expect("tavily entry seeded")
+                    .clone();
+                tavily_entry["credential_ref"] = serde_json::json!(&tavily_custom);
+                let mut bocha_entry = credentials
+                    .get("bocha")
+                    .expect("bocha entry seeded")
+                    .clone();
+                bocha_entry["credential_ref"] = serde_json::json!(&bocha_pointer);
+                credentials.insert("tavily".into(), tavily_entry);
+                credentials.insert("bocha".into(), bocha_entry);
+                std::fs::write(&settings_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+                let loaded = UserPrefs::load_for_validation().expect("settings load");
+                let bocha_loaded = loaded.search.credentials.get(&bocha).unwrap();
+                assert_eq!(
+                    bocha_loaded.stored_reference(bocha),
+                    Some(bocha_canonical.clone()),
+                    "Bocha's stored pointer must fall back to search:bocha"
+                );
+                assert_eq!(bocha_loaded.replace_reference(bocha), bocha_canonical);
+
+                // Replace Bocha via the real GUI save lane.
+                let mut incoming = loaded.search.clone();
+                if let Some(credential) = incoming.credentials.get_mut(&bocha) {
+                    credential.api_key = "sk-bocha-new-secret".to_string();
+                    credential.credential_action = Some(CredentialEditAction::Replace);
+                }
+                persist_search_settings_inner(incoming, &store)
+                    .expect("Bocha Replace save commits");
+                assert_eq!(
+                    store
+                        .get_authoritative(&bocha_canonical)
+                        .unwrap()
+                        .as_deref(),
+                    Some("sk-bocha-new-secret")
+                );
+                assert_eq!(
+                    store
+                        .get_authoritative(&tavily_canonical)
+                        .unwrap()
+                        .as_deref(),
+                    Some("sk-tavily-canonical-secret"),
+                    "Bocha Replace must not overwrite Tavily's canonical slot"
+                );
+                assert_eq!(
+                    store.get_authoritative(&tavily_custom).unwrap().as_deref(),
+                    Some("sk-tavily-custom-secret"),
+                    "Bocha Replace must not overwrite Tavily's tracked custom slot"
+                );
+
+                // Delete Bocha via the real GUI save lane (restore aliased Bocha disk first).
+                std::fs::write(&settings_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+                let mut delete_incoming = UserPrefs::load_for_validation()
+                    .expect("settings load")
+                    .search;
+                if let Some(credential) = delete_incoming.credentials.get_mut(&bocha) {
+                    credential.api_key = String::new();
+                    credential.credential_action = Some(CredentialEditAction::Delete);
+                }
+                persist_search_settings_inner(delete_incoming, &store)
+                    .expect("Bocha Delete save commits");
+                assert_eq!(
+                    store.get_authoritative(&bocha_canonical).unwrap(),
+                    None,
+                    "Bocha's own canonical slot is deleted by Bocha's Delete"
+                );
+                assert_eq!(
+                    store
+                        .get_authoritative(&tavily_canonical)
+                        .unwrap()
+                        .as_deref(),
+                    Some("sk-tavily-canonical-secret")
+                );
+                assert_eq!(
+                    store.get_authoritative(&tavily_custom).unwrap().as_deref(),
+                    Some("sk-tavily-custom-secret")
+                );
+                let tavily_delete = format!(
+                    "delete:{}:{}",
+                    tavily_canonical.service, tavily_canonical.account
+                );
+                let tavily_custom_delete =
+                    format!("delete:{}:{}", tavily_custom.service, tavily_custom.account);
+                let tavily_set_prefix = format!(
+                    "set:{}:{}",
+                    tavily_canonical.service, tavily_canonical.account
+                );
+                assert!(store.ops().iter().all(|op| {
+                    op != &tavily_delete
+                        && op != &tavily_custom_delete
+                        && !op.starts_with(&tavily_set_prefix)
+                }));
+            }
+
+            // Positive control: unclaimed Bocha legacy noncanonical slot still resolves.
+            let mut positive: serde_json::Value = serde_json::from_str(&base_disk_text).unwrap();
+            let credentials = positive["search"]["credentials"].as_object_mut().unwrap();
+            let mut bocha_entry = credentials.get("bocha").unwrap().clone();
+            bocha_entry["credential_ref"] = serde_json::json!(&bocha_custom);
+            credentials.insert("bocha".into(), bocha_entry);
+            std::fs::write(
+                &settings_path,
+                serde_json::to_vec_pretty(&positive).unwrap(),
+            )
+            .unwrap();
+            let loaded = UserPrefs::load_for_validation().expect("settings load");
+            assert_eq!(
+                loaded.search.credentials[&bocha].replace_reference(bocha),
+                bocha_custom
+            );
+        });
     }
 }

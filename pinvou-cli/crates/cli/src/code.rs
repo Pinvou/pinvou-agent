@@ -3502,7 +3502,7 @@ fn providers_switch(
     // plain `get`.
     let pointer = record.validated_credential_pointer(agent);
     let stored_key = if pointer.is_some() {
-        match manager.record_api_key(&record) {
+        match manager.record_api_key(agent, &record) {
             Ok(value) => value,
             Err(error) => {
                 return Err(CliError::failed(format!(

@@ -1062,15 +1062,21 @@ impl SavedModel {
             .unwrap_or_else(|| CredentialReference::for_model(&self.id))
     }
 
-    /// The stored pointer this model may follow: only a reference in the
-    /// model API key service namespace. A foreign-service pointer (hand-edited
-    /// settings naming a search/connector/ACP slot) is ignored for reads,
-    /// overwrites and deletes.
+    /// The stored pointer this model may follow: only a non-empty-account
+    /// reference in the model API key service namespace. A foreign-service
+    /// pointer (hand-edited settings naming a search/connector/ACP slot) is
+    /// ignored for reads, overwrites and deletes. Cross-record accounts
+    /// claimed by live sibling models are rewritten to this model's canonical
+    /// reference by `UserPrefs` load/transaction normalization.
     pub fn validated_credential_reference(&self) -> Option<CredentialReference> {
         let expected = CredentialReference::for_model(&self.id);
         self.credential_ref
             .as_ref()
-            .filter(|reference| reference.service == expected.service)
+            .filter(|reference| {
+                reference.service == expected.service
+                    && reference.version == expected.version
+                    && !reference.account.is_empty()
+            })
             .cloned()
     }
 }
@@ -1817,6 +1823,7 @@ impl UserPrefs {
         prefs.migrate_legacy_local_thinking_default();
         prefs.migrate_models();
         prefs.normalize_saved_model_metadata();
+        prefs.normalize_credential_pointers();
         prefs.enforce_memory_locale_policy();
         prefs.sanitize_plaintext_api_keys();
         Some(prefs)
@@ -2086,6 +2093,7 @@ impl UserPrefs {
         prefs.migrate_legacy_local_thinking_default();
         prefs.migrate_models();
         prefs.normalize_saved_model_metadata();
+        let credential_pointers_changed = prefs.normalize_credential_pointers();
         // deferred_search_deletes is intentionally ignored here: a Delete
         // action never reaches disk through the app's own flows
         // (mark_missing clears credential_action before anything persists),
@@ -2106,7 +2114,8 @@ impl UserPrefs {
             || local_thinking_default_migrated
             || migration.settings_sanitized
             || memory_policy_changed
-            || color_scheme_derived;
+            || color_scheme_derived
+            || credential_pointers_changed;
         if should_persist_normalization(
             allow_normalization_persist,
             persist_normalized,
@@ -2192,6 +2201,7 @@ impl UserPrefs {
         normalized.search.normalize();
         normalized.enforce_memory_locale_policy();
         normalized.normalize_saved_model_metadata();
+        normalized.normalize_credential_pointers();
         for model in &mut normalized.advanced.saved_models {
             model.normalize_route_limits();
         }
@@ -2362,6 +2372,7 @@ impl UserPrefs {
                 }
             });
         }
+        prefs.normalize_credential_pointers();
         if let Err(error) = prefs.save_unlocked() {
             // In-lock recovery (review P2): the caller's failure rollback
             // runs BEFORE either lock is released — a restore executed
@@ -2398,6 +2409,106 @@ impl UserPrefs {
         for model in &mut self.advanced.saved_models {
             model.normalize_record();
         }
+    }
+
+    /// Rewrites stored credential pointers that name an empty account, another
+    /// live sibling model's canonical slot, or another live search credential's
+    /// canonical slot / tracked `credential_ref` account back to the record's
+    /// own canonical reference. Legacy noncanonical accounts that no sibling
+    /// claims stay honored. Returns true when any pointer changed so load
+    /// normalization can persist the repair.
+    pub fn normalize_credential_pointers(&mut self) -> bool {
+        let models = &mut self.advanced.saved_models;
+        let model_service = CredentialReference::for_model("").service;
+        let canonical_accounts: Vec<String> = models
+            .iter()
+            .map(|model| CredentialReference::for_model(&model.id).account)
+            .collect();
+        let tracked_accounts: Vec<Option<String>> = models
+            .iter()
+            .map(|model| {
+                model
+                    .credential_ref
+                    .as_ref()
+                    .filter(|reference| reference.service == model_service)
+                    .map(|reference| reference.account.clone())
+            })
+            .collect();
+        let mut changed = false;
+
+        for (index, model) in models.iter_mut().enumerate() {
+            let own_canonical = CredentialReference::for_model(&model.id);
+            let replace = match model.credential_ref.as_ref() {
+                Some(reference) if reference.service == model_service => {
+                    let sibling_claims_account = canonical_accounts
+                        .iter()
+                        .enumerate()
+                        .any(|(other, account)| other != index && account == &reference.account)
+                        || tracked_accounts.iter().enumerate().any(|(other, account)| {
+                            other != index && account.as_deref() == Some(reference.account.as_str())
+                        });
+                    reference.account.is_empty()
+                        || (sibling_claims_account && reference.account != own_canonical.account)
+                }
+                _ => false,
+            };
+            if replace {
+                model.credential_ref = Some(own_canonical);
+                changed = true;
+            }
+        }
+
+        let search_service = SearchProvider::Tavily.credential_reference().service;
+        let all_search_providers = [
+            SearchProvider::Bing,
+            SearchProvider::Metaso,
+            SearchProvider::Bocha,
+            SearchProvider::Baidu,
+            SearchProvider::Tavily,
+        ];
+        let search_keys: Vec<SearchProvider> = self.search.credentials.keys().copied().collect();
+        let search_tracked: Vec<Option<String>> = search_keys
+            .iter()
+            .map(|provider| {
+                self.search
+                    .credentials
+                    .get(provider)
+                    .and_then(|credential| credential.credential_ref.as_ref())
+                    .filter(|reference| reference.service == search_service)
+                    .map(|reference| reference.account.clone())
+            })
+            .collect();
+
+        for (index, provider) in search_keys.iter().enumerate() {
+            let own_canonical = provider.credential_reference();
+            let replace = match self
+                .search
+                .credentials
+                .get(provider)
+                .and_then(|credential| credential.credential_ref.as_ref())
+            {
+                Some(reference) if reference.service == search_service => {
+                    let other_canonical_slot = all_search_providers.iter().any(|other| {
+                        other != provider
+                            && other.credential_reference().account == reference.account
+                    });
+                    let sibling_tracked_account =
+                        search_tracked.iter().enumerate().any(|(other, account)| {
+                            other != index && account.as_deref() == Some(reference.account.as_str())
+                        });
+                    reference.account.is_empty()
+                        || ((other_canonical_slot || sibling_tracked_account)
+                            && reference.account != own_canonical.account)
+                }
+                _ => false,
+            };
+            if replace && let Some(credential) = self.search.credentials.get_mut(provider) {
+                credential.credential_ref = Some(own_canonical);
+                changed = true;
+            }
+        }
+
+        changed
     }
 
     fn enforce_memory_locale_policy(&mut self) -> bool {
@@ -2497,6 +2608,7 @@ impl UserPrefs {
         &mut self,
         store: &dyn CredentialStore,
     ) -> CredentialMigrationResult {
+        self.normalize_credential_pointers();
         let mut result = CredentialMigrationResult::default();
         // The models the per-model loop already counted as skipped (round-51
         // review): the profile-level branch can target the SAME model, and
@@ -7862,6 +7974,136 @@ mod tests {
             Some(noncanonical),
             "legacy noncanonical accounts in the model service stay honored"
         );
+
+        model.credential_ref = Some(CredentialReference {
+            account: String::new(),
+            ..model.credential_reference()
+        });
+        assert_eq!(
+            model.validated_credential_reference(),
+            None,
+            "an empty account is rejected (keyring Cred::build rejects it too)"
+        );
+    }
+
+    #[test]
+    fn normalize_credential_pointers_rewrites_sibling_claims_and_keeps_unclaimed() {
+        let model_service = CredentialReference::for_model("m").service;
+        let custom_ptr = |account: &str| CredentialReference {
+            service: model_service.clone(),
+            account: account.to_string(),
+            version: 1,
+        };
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        let base = prefs.advanced.saved_models[0].clone();
+        let model_row = |id: &str, reference: Option<CredentialReference>| {
+            let mut row = base.clone();
+            row.id = id.to_string();
+            row.credential_ref = reference;
+            row
+        };
+        let a_tracked = custom_ptr("legacy:model-a-slot");
+        prefs.advanced.saved_models = vec![
+            model_row("model-a", Some(a_tracked.clone())),
+            model_row("model-b", Some(CredentialReference::for_model("model-a"))),
+            model_row("model-c", Some(a_tracked.clone())),
+            model_row("model-d", Some(custom_ptr(""))),
+            model_row("model-e", Some(custom_ptr("legacy:unclaimed-model-e"))),
+        ];
+
+        let search_custom = |account: &str| CredentialReference {
+            service: SearchProvider::Tavily.credential_reference().service,
+            account: account.to_string(),
+            version: 1,
+        };
+        let tavily_tracked = search_custom("legacy:tavily-custom-slot");
+        prefs.search.credentials = [
+            (
+                SearchProvider::Tavily,
+                SearchCredential {
+                    credential_ref: Some(tavily_tracked.clone()),
+                    has_secret: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                SearchProvider::Bocha,
+                SearchCredential {
+                    credential_ref: Some(SearchProvider::Tavily.credential_reference()),
+                    has_secret: true,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        assert!(prefs.normalize_credential_pointers());
+
+        let reference_for = |prefs: &UserPrefs, id: &str| {
+            prefs
+                .model_by_id(id)
+                .and_then(|model| model.validated_credential_reference())
+        };
+        assert_eq!(
+            reference_for(&prefs, "model-b"),
+            Some(CredentialReference::for_model("model-b"))
+        );
+        assert_eq!(
+            reference_for(&prefs, "model-c"),
+            Some(CredentialReference::for_model("model-c")),
+            "a sibling's tracked noncanonical credential_ref account is also protected"
+        );
+        assert_eq!(
+            reference_for(&prefs, "model-d"),
+            Some(CredentialReference::for_model("model-d")),
+            "an empty stored account normalizes to the model's canonical ref"
+        );
+        assert_eq!(
+            reference_for(&prefs, "model-e"),
+            Some(custom_ptr("legacy:unclaimed-model-e")),
+            "an unclaimed legacy noncanonical account stays honored"
+        );
+        assert_eq!(
+            reference_for(&prefs, "model-a"),
+            Some(CredentialReference::for_model("model-a")),
+            "a noncanonical account claimed by two live records is ambiguous and falls back for both"
+        );
+
+        let bocha = prefs
+            .search
+            .credentials
+            .get(&SearchProvider::Bocha)
+            .unwrap();
+        assert_eq!(
+            bocha.stored_reference(SearchProvider::Bocha),
+            Some(SearchProvider::Bocha.credential_reference())
+        );
+        assert_eq!(
+            prefs
+                .search
+                .credentials
+                .get(&SearchProvider::Tavily)
+                .and_then(|credential| credential.stored_reference(SearchProvider::Tavily)),
+            Some(search_custom("legacy:tavily-custom-slot"))
+        );
+
+        // Bocha pointing at Tavily's TRACKED noncanonical slot must also fall back.
+        prefs
+            .search
+            .credentials
+            .get_mut(&SearchProvider::Bocha)
+            .unwrap()
+            .credential_ref = Some(tavily_tracked);
+        assert!(prefs.normalize_credential_pointers());
+        assert_eq!(
+            prefs.search.credentials[&SearchProvider::Bocha]
+                .replace_reference(SearchProvider::Bocha),
+            SearchProvider::Bocha.credential_reference()
+        );
+        // Idempotent once clean.
+        assert!(!prefs.normalize_credential_pointers());
     }
 
     /// The migration must not PRODUCE the declared+configured dual state
