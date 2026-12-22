@@ -79,8 +79,13 @@ pub(super) fn prepare_codex_prompt(
             && embedded_tokens.saturating_add(attachment.token_estimate) <= EMBED_TOTAL_MAX_TOKENS;
         if can_embed {
             embedded_tokens = embedded_tokens.saturating_add(attachment.token_estimate);
-            let resource = TextResourceContents::new(embedded_attachment_text(attachment), uri)
-                .mime_type(text_mime_type(&path));
+            let disclosure = embedded_disclosure_text(attachment);
+            if !disclosure.is_empty() {
+                blocks.push(ContentBlock::Text(TextContent::new(disclosure)));
+            }
+            let resource =
+                TextResourceContents::new(attachment.markdown.as_deref().unwrap_or_default(), uri)
+                    .mime_type(text_mime_type(&path));
             blocks.push(ContentBlock::Resource(EmbeddedResource::new(
                 EmbeddedResourceResource::TextResourceContents(resource),
             )));
@@ -131,24 +136,22 @@ pub(super) fn prepare_codex_prompt(
     })
 }
 
-/// Codex ACP 嵌入资源正文：与桌面附件段保持一致，抽取不完整/警告必须随正文
-/// 披露，避免退化电子表格/压缩包在该路径被当成完整文件内容。
-fn embedded_attachment_text(attachment: &IngestResult) -> String {
-    let mut content = String::new();
+/// Codex ACP 嵌入资源的随附披露：作为独立 Text 块放在对应 Resource 之前，
+/// 不混入 `TextResourceContents.text`，以免污染正文及其声明的 MIME 类型
+/// （例如 `application/json`、`text/csv`），同时如实披露不完整抽取与警告。
+fn embedded_disclosure_text(attachment: &IngestResult) -> String {
+    let mut lines: Vec<String> = Vec::new();
     if attachment.extraction_incomplete {
-        content.push_str(
+        lines.push(
             "**注意:以下内容不是该文件的完整内容(抽取出现问题),仅供参考;\
-             完整内容请用原始文件读取工具重新读取。**\n",
+             完整内容请用原始文件读取工具重新读取。**"
+                .to_string(),
         );
     }
     if let Some(warning) = &attachment.warning {
-        content.push_str(&format!("⚠️ {warning}\n"));
+        lines.push(format!("⚠️ {warning}"));
     }
-    if !content.is_empty() {
-        content.push('\n');
-    }
-    content.push_str(attachment.markdown.as_deref().unwrap_or_default());
-    content
+    lines.join("\n")
 }
 
 /// Codex 图片附件仅接受栅格格式：svg/bmp 虽在共享 MIME 表内（工作区预览用），
@@ -300,6 +303,16 @@ mod tests {
         assert!(error.to_string().contains("未声明图片输入能力"));
     }
 
+    fn embedded_text_resource(block: &ContentBlock) -> &TextResourceContents {
+        match block {
+            ContentBlock::Resource(embedded) => match &embedded.resource {
+                EmbeddedResourceResource::TextResourceContents(resource) => resource,
+                other => panic!("unexpected resource: {other:?}"),
+            },
+            other => panic!("expected embedded resource, got {other:?}"),
+        }
+    }
+
     #[test]
     fn embedded_resource_discloses_warning_and_incomplete_extraction() {
         let dir = TestDir::new("degraded");
@@ -310,15 +323,84 @@ mod tests {
         attachment.extraction_incomplete = true;
         let capabilities = PromptCapabilities::new().embedded_context(true);
         let prepared = prepare_codex_prompt("", &[attachment], &[], &capabilities).unwrap();
-        let text = match &prepared.blocks[0] {
-            ContentBlock::Resource(embedded) => match &embedded.resource {
-                EmbeddedResourceResource::TextResourceContents(resource) => &resource.text,
-                other => panic!("unexpected resource: {other:?}"),
-            },
-            other => panic!("expected embedded resource, got {other:?}"),
-        };
-        assert!(text.contains("不是该文件的完整内容"), "{text}");
-        assert!(text.contains("部分工作表的值读取失败"), "{text}");
-        assert!(text.contains("partial diagnostics"), "{text}");
+
+        assert_eq!(prepared.blocks.len(), 2, "{:?}", prepared.blocks);
+        match &prepared.blocks[0] {
+            ContentBlock::Text(text) => {
+                assert!(text.text.contains("不是该文件的完整内容"), "{}", text.text);
+                assert!(
+                    text.text.contains("部分工作表的值读取失败"),
+                    "{}",
+                    text.text
+                );
+                assert!(text.text.contains("⚠️"), "{}", text.text);
+            }
+            other => panic!("expected preceding disclosure text block, got {other:?}"),
+        }
+        let resource = embedded_text_resource(&prepared.blocks[1]);
+        assert_eq!(resource.text, "partial diagnostics");
+        assert_eq!(resource.mime_type.as_deref(), Some(text_mime_type(&path)));
+    }
+
+    #[test]
+    fn benign_warning_keeps_json_resource_body_and_mime_intact() {
+        let dir = TestDir::new("benign-json");
+        let path = dir.path().join("data.json");
+        fs::write(&path, b"{}").unwrap();
+        let markdown = "{\n  \"name\": \"示例\"\n}";
+        let mut attachment = attachment(&path, "text", Some(markdown), 10);
+        attachment.warning = Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into());
+        let capabilities = PromptCapabilities::new().embedded_context(true);
+        let prepared = prepare_codex_prompt("", &[attachment], &[], &capabilities).unwrap();
+
+        assert_eq!(prepared.blocks.len(), 2, "{:?}", prepared.blocks);
+        match &prepared.blocks[0] {
+            ContentBlock::Text(text) => {
+                assert!(text.text.contains("GB18030"), "{}", text.text);
+                assert!(!text.text.contains("不是该文件的完整内容"), "{}", text.text);
+            }
+            other => panic!("expected preceding warning text block, got {other:?}"),
+        }
+        let resource = embedded_text_resource(&prepared.blocks[1]);
+        assert_eq!(resource.text, markdown);
+        assert!(!resource.text.contains('⚠'));
+        assert_eq!(resource.mime_type.as_deref(), Some("application/json"));
+    }
+
+    #[test]
+    fn benign_warning_keeps_csv_resource_body_and_mime_intact() {
+        let dir = TestDir::new("benign-csv");
+        let path = dir.path().join("data.csv");
+        fs::write(&path, b"a,b").unwrap();
+        let markdown = "a,b\n1,2\n";
+        let mut attachment = attachment(&path, "text", Some(markdown), 10);
+        attachment.warning = Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into());
+        let capabilities = PromptCapabilities::new().embedded_context(true);
+        let prepared = prepare_codex_prompt("", &[attachment], &[], &capabilities).unwrap();
+
+        assert_eq!(prepared.blocks.len(), 2, "{:?}", prepared.blocks);
+        match &prepared.blocks[0] {
+            ContentBlock::Text(text) => assert!(text.text.contains("GB18030"), "{}", text.text),
+            other => panic!("expected preceding warning text block, got {other:?}"),
+        }
+        let resource = embedded_text_resource(&prepared.blocks[1]);
+        assert_eq!(resource.text, markdown);
+        assert_eq!(resource.mime_type.as_deref(), Some("text/csv"));
+    }
+
+    #[test]
+    fn clean_attachment_embeds_only_resource_block() {
+        let dir = TestDir::new("clean-json");
+        let path = dir.path().join("clean.json");
+        fs::write(&path, b"{}").unwrap();
+        let markdown = "{\"ok\":true}";
+        let attachment = attachment(&path, "text", Some(markdown), 10);
+        let capabilities = PromptCapabilities::new().embedded_context(true);
+        let prepared = prepare_codex_prompt("", &[attachment], &[], &capabilities).unwrap();
+
+        assert_eq!(prepared.blocks.len(), 1, "{:?}", prepared.blocks);
+        let resource = embedded_text_resource(&prepared.blocks[0]);
+        assert_eq!(resource.text, markdown);
+        assert_eq!(resource.mime_type.as_deref(), Some("application/json"));
     }
 }

@@ -530,7 +530,7 @@ fn push_text_attachment_section(
                 }
             } else if read_only_tools {
                 out.push_str(
-                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**",
+                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\n",
                 );
                 out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
                 out.push('\n');
@@ -902,7 +902,129 @@ mod read_only_prompt_tests {
         assert!(read_only.contains("以下代码块是文件完整内容"));
         assert!(!read_only.contains("不是该文件的完整内容"));
         assert!(read_only.contains("当前会话只有只读工具"));
+        assert!(read_only.contains("重新读取。**\n当前会话只有只读工具"));
         assert!(read_only.contains("GB18030"));
+        let fence_end = read_only.rfind("```").expect("closing fence present");
+        let warning_pos = read_only.find("GB18030").expect("warning present");
+        assert!(
+            warning_pos > fence_end,
+            "良性警告必须在代码块闭合围栏之后:\n{read_only}"
+        );
+
+        let with_tools = build_message_with_attachments(
+            "inspect".into(),
+            vec![benign_with_warning("GB18030")],
+            workspace.path(),
+        );
+        let with_tools_fence_end = with_tools.rfind("```").expect("closing fence present");
+        let with_tools_warning_pos = with_tools.find("GB18030").expect("warning present");
+        assert!(with_tools.contains("以下代码块是文件完整内容"));
+        assert!(with_tools_warning_pos > with_tools_fence_end);
+    }
+
+    fn benign_with_warning(marker: &str) -> IngestResult {
+        let mut benign = attachment("A | B\n1 | 2".into(), 10);
+        benign.warning = Some(format!("非 UTF-8 文本，已按 {marker} 解码"));
+        benign
+    }
+
+    #[test]
+    fn large_benign_warning_uses_complete_path_guidance_in_both_tool_modes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut benign = attachment("row\n".repeat(20_000), 50_000);
+        benign.warning = Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into());
+        benign.extraction_incomplete = false;
+
+        let read_only = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![benign.clone()],
+            workspace.path(),
+            true,
+        );
+        assert!(read_only.contains("完整内容已是纯文本"), "{read_only}");
+        assert!(!read_only.contains("不是文件完整内容"), "{read_only}");
+        assert!(!read_only.contains("抽取出现问题"), "{read_only}");
+        assert!(read_only.contains("当前会话只有只读工具"), "{read_only}");
+        assert!(!read_only.contains("bash(command="), "{read_only}");
+        let read_only_staged = read_only.find("完整内容已是纯文本").unwrap();
+        let read_only_warning = read_only.rfind("GB18030").expect("warning present");
+        assert!(read_only_warning > read_only_staged);
+
+        let with_tools =
+            build_message_with_attachments("inspect".into(), vec![benign], workspace.path());
+        assert!(with_tools.contains("完整内容已是纯文本"), "{with_tools}");
+        assert!(!with_tools.contains("不是文件完整内容"), "{with_tools}");
+        assert!(!with_tools.contains("抽取出现问题"), "{with_tools}");
+        assert!(with_tools.contains("bash(command="), "{with_tools}");
+        assert!(with_tools.contains("read(path=..., offset=..., limit=...)"));
+        assert!(!with_tools.contains("当前会话只有只读工具"), "{with_tools}");
+        let with_tools_staged = with_tools.find("完整内容已是纯文本").unwrap();
+        let with_tools_warning = with_tools.rfind("GB18030").expect("warning present");
+        assert!(with_tools_warning > with_tools_staged);
+    }
+
+    #[test]
+    fn incomplete_without_warning_keeps_degraded_copy_and_read_only_rules() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut degraded = attachment("partial diagnostics".into(), 10);
+        degraded.extraction_incomplete = true;
+        degraded.warning = None;
+
+        let inline_read_only = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![degraded.clone()],
+            workspace.path(),
+            true,
+        );
+        assert!(inline_read_only.contains("不是该文件的完整内容"));
+        assert!(inline_read_only.contains("当前会话只有只读工具"));
+        assert!(!inline_read_only.contains("⚠️"), "{inline_read_only}");
+        assert!(
+            !inline_read_only.contains("不需要再调"),
+            "{inline_read_only}"
+        );
+        assert!(!inline_read_only.contains("write` 以相对路径"));
+
+        let inline_with_tools = build_message_with_attachments(
+            "inspect".into(),
+            vec![degraded.clone()],
+            workspace.path(),
+        );
+        assert!(inline_with_tools.contains("不是该文件的完整内容"));
+        assert!(!inline_with_tools.contains("⚠️"));
+        assert!(!inline_with_tools.contains("当前会话只有只读工具"));
+
+        let mut large_text = attachment("line\n".repeat(20_000), 50_000);
+        large_text.kind = "text".into();
+        large_text.basename = "big.txt".into();
+        large_text.path = workspace
+            .path()
+            .join("big.txt")
+            .to_string_lossy()
+            .into_owned();
+        large_text.extraction_incomplete = true;
+        large_text.warning = None;
+
+        let large_read_only = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![large_text.clone()],
+            workspace.path(),
+            true,
+        );
+        assert!(
+            large_read_only.contains("不是文件完整内容"),
+            "{large_read_only}"
+        );
+        assert!(!large_read_only.contains("完整内容已是纯文本"));
+        assert!(large_read_only.contains("当前会话只有只读工具"));
+        // 唯一 ⚠️ 是超限段固有的未嵌入提示，无额外抽取警告可附。
+        assert_eq!(large_read_only.matches("⚠️").count(), 1);
+
+        let large_with_tools =
+            build_message_with_attachments("inspect".into(), vec![large_text], workspace.path());
+        assert!(large_with_tools.contains("不是文件完整内容"));
+        assert!(!large_with_tools.contains("当前会话只有只读工具"));
+        assert_eq!(large_with_tools.matches("⚠️").count(), 1);
     }
 
     #[test]
