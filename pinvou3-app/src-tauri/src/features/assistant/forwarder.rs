@@ -64,10 +64,10 @@ impl InsertWaitingOutcome {
 /// concurrent operations on the same child agent never overwrite each other.
 /// Receipts without an `operation_id` (tool/provider observer sites omit it)
 /// get a best-effort per-agent synthesized identity stamped back onto the
-/// receipt when unambiguous. Bounded tombstones are written ONLY for
-/// episode-final receipt states (`recovered`/`interrupted`) and worker-terminal
-/// settlement (`settle_agent_operations`), never for `cancelled`/`stopped`
-/// receipts because CodeWhale can reopen the same `operation_id` after them.
+/// receipt. Bounded tombstones are written ONLY for `recovered` receipt
+/// terminals and worker-terminal settlement (`settle_agent_operations`),
+/// never for `interrupted`/`cancelled`/`stopped` receipts because CodeWhale
+/// can reopen the same `operation_id` after them.
 #[derive(Default)]
 struct ChildRecoveryReceipts {
     pending: BTreeMap<u64, PendingChildRecovery>,
@@ -86,12 +86,18 @@ impl ChildRecoveryReceipts {
     }
 
     fn next_anonymous_identity(&mut self, agent_key: &str) -> String {
-        let counter = self
-            .anonymous_counters
-            .entry(agent_key.to_string())
-            .or_default();
-        *counter = counter.saturating_add(1);
-        format!("pinvou-anonymous-{}", *counter)
+        loop {
+            let counter = self
+                .anonymous_counters
+                .entry(agent_key.to_string())
+                .or_default();
+            *counter = counter.saturating_add(1);
+            let candidate = format!("pinvou-anonymous-{}", *counter);
+            let key = (agent_key.to_string(), candidate.clone());
+            if !self.by_operation.contains_key(&key) && !self.tombstone_keys.contains(&key) {
+                return candidate;
+            }
+        }
     }
 
     fn mark_settled_operation(&mut self, key: ChildRecoveryKey) {
@@ -116,6 +122,7 @@ impl ChildRecoveryReceipts {
             seqs.remove(&seq);
             if seqs.is_empty() {
                 self.by_agent.remove(&entry.key.0);
+                self.anonymous_counters.remove(&entry.key.0);
             }
         }
         Some(entry)
@@ -168,14 +175,39 @@ impl ChildRecoveryReceipts {
         Some(entry.receipt.clone())
     }
 
+    /// Total deterministic choice on non-empty `candidates` shared by
+    /// anonymous continuation and settlement: unique exact attempt first,
+    /// else highest `attempt <= receipt_attempt` (lowest seq on ties), else
+    /// the lowest-seq candidate when all candidates are ahead of the receipt.
+    fn select_anonymous_candidate(candidates: &[(u64, u32)], receipt_attempt: u32) -> Option<u64> {
+        let mut exact = candidates
+            .iter()
+            .copied()
+            .filter(|(_, attempt)| *attempt == receipt_attempt);
+        let unique_exact = exact
+            .next()
+            .and_then(|first| exact.next().is_none().then_some(first));
+        if let Some((seq, _)) = unique_exact {
+            return Some(seq);
+        }
+        candidates
+            .iter()
+            .copied()
+            .filter(|(_, attempt)| *attempt <= receipt_attempt)
+            .min_by_key(|(seq, attempt)| (std::cmp::Reverse(*attempt), *seq))
+            .map(|(seq, _)| seq)
+            .or_else(|| candidates.iter().map(|(seq, _)| *seq).min())
+    }
+
     /// Track a waiting child receipt under its operation identity. Missing
-    /// `operation_id`s reuse an entry only when it is the unique anonymous
-    /// candidate for the same `turn_id` with `attempt <= receipt.attempt`
-    /// (covering same-attempt deadline extensions and unambiguous retries);
-    /// zero or multiple candidates mint a fresh synthetic identity so an
-    /// ambiguous receipt never overwrites a neighbor. Tombstoned operations
-    /// (`recovered`/`interrupted` or worker-terminal settlement) are rejected
-    /// with `receipt: None`; rejection never inserts or evicts.
+    /// `operation_id`s continue one existing same-turn anonymous candidate
+    /// with `entry.attempt <= receipt.attempt`, chosen by the shared rule
+    /// (covering same-attempt deadline extensions and unambiguous or ambiguous
+    /// retries alike) instead of minting extra slots that one terminal cannot
+    /// close. A fresh synthetic identity is minted only when no continuation
+    /// candidate exists. Tombstoned operations (`recovered` or worker-terminal
+    /// settlement) are rejected with `receipt: None`; rejection never inserts
+    /// or evicts.
     fn insert_waiting(&mut self, mut receipt: RecoveryReceipt) -> InsertWaitingOutcome {
         let Some(agent_id) = receipt.agent_id.clone() else {
             return InsertWaitingOutcome::rejected();
@@ -198,29 +230,28 @@ impl ChildRecoveryReceipts {
                 evicted_stopped,
             };
         }
-        let candidates: Vec<u64> = self
+        let candidates: Vec<(u64, u32)> = self
             .by_agent
             .get(&agent_key)
             .into_iter()
             .flatten()
-            .copied()
-            .filter(|&seq| {
-                self.pending.get(&seq).is_some_and(|entry| {
-                    entry.anonymous
-                        && entry.receipt.turn_id == receipt.turn_id
-                        && entry.receipt.attempt <= receipt.attempt
-                })
+            .filter_map(|&seq| {
+                let entry = self.pending.get(&seq)?;
+                (entry.anonymous
+                    && entry.receipt.turn_id == receipt.turn_id
+                    && entry.receipt.attempt <= receipt.attempt)
+                    .then_some((seq, entry.receipt.attempt))
             })
             .collect();
-        if let [seq] = candidates.as_slice() {
+        if let Some(seq) = Self::select_anonymous_candidate(&candidates, receipt.attempt) {
             if let Some(stamped_id) = self
                 .pending
-                .get(seq)
+                .get(&seq)
                 .and_then(|entry| entry.receipt.operation_id.clone())
             {
                 receipt.operation_id = Some(stamped_id);
                 return InsertWaitingOutcome {
-                    receipt: self.update_pending_receipt(*seq, receipt),
+                    receipt: self.update_pending_receipt(seq, receipt),
                     evicted_stopped: Vec::new(),
                 };
             }
@@ -237,19 +268,24 @@ impl ChildRecoveryReceipts {
 
     /// Settle a non-waiting child receipt by removing the matching pending
     /// entry and stamping its identity onto the returned receipt. Only
-    /// episode-final states (`recovered`/`interrupted`) write an operation
-    /// tombstone: CodeWhale can emit `cancelled`/`stopped` for an inner attempt
-    /// or dropped future and later reopen the same `operation_id`, so those
-    /// states leave the operation admissible for a subsequent `waiting`.
-    /// Anonymous terminals match only same-turn anonymous entries (no
-    /// cross-turn fallback) and never create tombstones; an unmatched
-    /// anonymous terminal is returned unchanged with `operation_id: None`,
-    /// matching pre-PR passthrough where `upsertRecoveryNotice` in
-    /// `model-recovery.js` matches `(agent_id, operation_id)` with both
-    /// `operation_id`s absent (`undefined`) on the anonymous card.
-    fn settle_operation(&mut self, mut receipt: RecoveryReceipt) -> RecoveryReceipt {
+    /// `recovered` writes an operation tombstone: `interrupted` closes the live
+    /// pending card here but must not tombstone the operation because on
+    /// non-429 budget exhaustion CodeWhale returns the inner `last_error` and
+    /// the outer subagent loop retries with the same round `operation_id`
+    /// (CodeWhale/crates/tui/src/llm_client/mod.rs:1228-1245 and
+    /// CodeWhale/crates/tui/src/tools/subagent/mod.rs:13216-13262). `cancelled`
+    /// and `stopped` likewise leave the operation admissible for reopening.
+    /// Anonymous terminals match same-turn anonymous entries (no cross-turn
+    /// fallback) by the shared deterministic rule and never create tombstones.
+    /// Unmatched anonymous terminals return `None`: `upsertRecoveryNotice` in
+    /// `model-recovery.js` matches cards strictly by `(agent_id, operation_id)`,
+    /// while every anonymous `waiting` published here carries a synthetic
+    /// `operation_id`, so an unstamped terminal would create a new orphan card
+    /// (and timeline row) instead of closing a live card. Callers must skip both
+    /// live publication and persistence when `None` is returned.
+    fn settle_operation(&mut self, mut receipt: RecoveryReceipt) -> Option<RecoveryReceipt> {
         let Some(agent_id) = receipt.agent_id.clone() else {
-            return receipt;
+            return Some(receipt);
         };
         let agent_key = bounded_identity_part(&agent_id);
         if let Some(operation_id) = receipt.operation_id.clone() {
@@ -257,10 +293,10 @@ impl ChildRecoveryReceipts {
             if let Some(&seq) = self.by_operation.get(&key) {
                 let _ = self.remove_pending_seq(seq);
             }
-            if matches!(receipt.state.as_str(), "recovered" | "interrupted") {
+            if receipt.state == "recovered" {
                 self.mark_settled_operation(key);
             }
-            return receipt;
+            return Some(receipt);
         }
         let candidates: Vec<(u64, u32)> = self
             .by_agent
@@ -273,32 +309,31 @@ impl ChildRecoveryReceipts {
                     .then_some((seq, entry.receipt.attempt))
             })
             .collect();
-        let mut exact = candidates
-            .iter()
-            .copied()
-            .filter(|(_, attempt)| *attempt == receipt.attempt);
-        let unique_exact = exact
-            .next()
-            .and_then(|first| exact.next().is_none().then_some(first));
-        let chosen = unique_exact
-            .map(|(seq, _)| seq)
-            .or_else(|| {
-                candidates
-                    .iter()
-                    .copied()
-                    .filter(|(_, attempt)| *attempt <= receipt.attempt)
-                    .min_by_key(|(seq, attempt)| (std::cmp::Reverse(*attempt), *seq))
-                    .map(|(seq, _)| seq)
-            })
-            .or_else(|| (candidates.len() == 1).then(|| candidates[0].0));
-        if let Some(seq) = chosen {
-            if let Some(entry) = self.remove_pending_seq(seq) {
-                if let Some(synthetic) = entry.receipt.operation_id {
-                    receipt.operation_id = Some(synthetic);
-                }
-            }
+        let seq = Self::select_anonymous_candidate(&candidates, receipt.attempt)?;
+        let entry = self.remove_pending_seq(seq)?;
+        if let Some(synthetic) = entry.receipt.operation_id {
+            receipt.operation_id = Some(synthetic);
         }
-        receipt
+        Some(receipt)
+    }
+
+    /// Ordered live+persist publication batch for one `ModelRecovery` event.
+    /// Evicted `stopped` receipts precede the new `waiting`; a suppressed
+    /// anonymous terminal yields an empty batch so the caller loop performs
+    /// neither `publish_recovery_receipt` (emit) nor writer `enqueue`.
+    fn model_recovery_publications(&mut self, receipt: RecoveryReceipt) -> Vec<RecoveryReceipt> {
+        if receipt.agent_id.is_none() {
+            return vec![receipt];
+        }
+        if receipt.state == "waiting" {
+            let outcome = self.insert_waiting(receipt);
+            let mut publications = outcome.evicted_stopped;
+            if let Some(receipt) = outcome.receipt {
+                publications.push(receipt);
+            }
+            return publications;
+        }
+        self.settle_operation(receipt).into_iter().collect()
     }
 
     fn settle_agent_operations(
@@ -2842,35 +2877,19 @@ pub(crate) fn spawn_event_forwarder(
                     if !model_recovery_is_for_current_turn(&receipt, current_turn_id.as_deref()) {
                         continue;
                     }
-                    let receipt = if receipt.agent_id.is_some() {
-                        if receipt.state == "waiting" {
-                            let outcome =
-                                child_recovery_observations.pending.insert_waiting(receipt);
-                            for evicted in &outcome.evicted_stopped {
-                                publish_recovery_receipt(
-                                    &app,
-                                    &recovery_persistence,
-                                    &session_id,
-                                    evicted,
-                                );
-                            }
-                            match outcome.receipt {
-                                Some(receipt) => receipt,
-                                None => {
-                                    // A settled operation's late waiting
-                                    // replay must not resurrect a bogus notice.
-                                    continue;
-                                }
-                            }
-                        } else {
-                            child_recovery_observations
-                                .pending
-                                .settle_operation(receipt)
-                        }
-                    } else {
-                        receipt
-                    };
-                    publish_recovery_receipt(&app, &recovery_persistence, &session_id, &receipt);
+                    // A suppressed unmatched anonymous terminal yields an
+                    // empty batch, skipping both live emit and writer enqueue.
+                    for receipt in child_recovery_observations
+                        .pending
+                        .model_recovery_publications(receipt)
+                    {
+                        publish_recovery_receipt(
+                            &app,
+                            &recovery_persistence,
+                            &session_id,
+                            &receipt,
+                        );
+                    }
                 }
                 Event::Status { message } => {
                     log::debug!(
@@ -3197,7 +3216,9 @@ mod tests {
         let mut terminal = recovery_receipt(Some("child-b"), None, Some("turn-2"), "recovered");
         terminal.attempt = 2;
         terminal.next_retry_at_ms = None;
-        let terminal = observations.settle_operation(terminal);
+        let terminal = observations
+            .settle_operation(terminal)
+            .expect("matched anonymous terminal is publishable");
         assert_eq!(
             terminal.operation_id.as_deref(),
             Some(synthetic_id.as_str())
@@ -3238,12 +3259,14 @@ mod tests {
     #[test]
     fn operation_scoped_tombstone_allows_new_operations_same_agent() {
         let mut observations = super::ChildRecoveryReceipts::new();
-        let settled = observations.settle_operation(recovery_receipt(
-            Some("child-a"),
-            Some("operation-1"),
-            None,
-            "recovered",
-        ));
+        let settled = observations
+            .settle_operation(recovery_receipt(
+                Some("child-a"),
+                Some("operation-1"),
+                None,
+                "recovered",
+            ))
+            .expect("named terminal is always publishable");
         assert_eq!(settled.operation_id.as_deref(), Some("operation-1"));
         assert!(observations.is_operation_settled("child-a", "operation-1"));
         assert!(
@@ -3276,12 +3299,16 @@ mod tests {
         let mut observations = super::ChildRecoveryReceipts::new();
         for index in 0..=super::MAX_SETTLED_CHILD_OPERATIONS {
             let operation = format!("operation-{index}");
-            observations.settle_operation(recovery_receipt(
-                Some("child-a"),
-                Some(&operation),
-                None,
-                "recovered",
-            ));
+            assert!(
+                observations
+                    .settle_operation(recovery_receipt(
+                        Some("child-a"),
+                        Some(&operation),
+                        None,
+                        "recovered",
+                    ))
+                    .is_some()
+            );
         }
         assert!(!observations.is_operation_settled("child-a", "operation-0"));
         assert!(observations.is_operation_settled(
@@ -3401,7 +3428,9 @@ mod tests {
                 recovery_receipt(Some("child-a"), Some(&op), Some("turn-1"), reopen_state);
             end.attempt = 2;
             end.next_retry_at_ms = None;
-            let settled = observations.settle_operation(end);
+            let settled = observations
+                .settle_operation(end)
+                .expect("named reopen terminal is publishable");
             assert_eq!(settled.operation_id.as_deref(), Some(op.as_str()));
             assert_eq!(observations.pending_len(), 0);
             assert!(
@@ -3434,10 +3463,53 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_and_recovered_still_tombstone_late_waiting_on_same_operation() {
-        for final_state in ["recovered", "interrupted"] {
+    fn recovered_tombstones_while_interrupted_allows_same_operation_reopen() {
+        use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
+
+        {
             let mut observations = super::ChildRecoveryReceipts::new();
-            let op = format!("op-final-{final_state}");
+            let op = "op-interrupted-reopen";
+            assert!(
+                observations
+                    .insert_waiting(recovery_receipt(
+                        Some("child-a"),
+                        Some(op),
+                        Some("turn-1"),
+                        "waiting",
+                    ))
+                    .receipt
+                    .is_some()
+            );
+            assert!(
+                observations
+                    .settle_operation(recovery_receipt(
+                        Some("child-a"),
+                        Some(op),
+                        Some("turn-1"),
+                        "interrupted",
+                    ))
+                    .is_some()
+            );
+            assert_eq!(observations.pending_len(), 0);
+            assert!(!observations.is_operation_settled("child-a", op));
+            assert!(
+                observations
+                    .insert_waiting(recovery_receipt(
+                        Some("child-a"),
+                        Some(op),
+                        Some("turn-1"),
+                        "waiting",
+                    ))
+                    .receipt
+                    .is_some(),
+                "interrupted closes the card but must admit a genuine same-operation reopen"
+            );
+            assert_eq!(observations.pending_len(), 1);
+        }
+
+        for tombstone_source in ["recovered", "worker-terminal"] {
+            let mut observations = super::ChildRecoveryReceipts::new();
+            let op = format!("op-final-{tombstone_source}");
             assert!(
                 observations
                     .insert_waiting(recovery_receipt(
@@ -3449,12 +3521,23 @@ mod tests {
                     .receipt
                     .is_some()
             );
-            observations.settle_operation(recovery_receipt(
-                Some("child-a"),
-                Some(&op),
-                Some("turn-1"),
-                final_state,
-            ));
+            if tombstone_source == "recovered" {
+                assert!(
+                    observations
+                        .settle_operation(recovery_receipt(
+                            Some("child-a"),
+                            Some(&op),
+                            Some("turn-1"),
+                            "recovered",
+                        ))
+                        .is_some()
+                );
+            } else {
+                let settled =
+                    super::finish_child_recovery(&mut observations, "child-a", Status::Failed);
+                assert_eq!(settled.len(), 1);
+            }
+            assert_eq!(observations.pending_len(), 0);
             assert!(observations.is_operation_settled("child-a", &op));
             assert!(
                 observations
@@ -3466,7 +3549,7 @@ mod tests {
                     ))
                     .receipt
                     .is_none(),
-                "late waiting after {final_state} must be rejected"
+                "late waiting after {tombstone_source} must be rejected"
             );
             let next_op = format!("{op}-next");
             assert!(
@@ -3486,10 +3569,10 @@ mod tests {
 
     #[test]
     fn anonymous_retry_never_overwrites_or_cross_stamps_ambiguous_neighbor() {
-        // Two concurrent anonymous operations A and B on the same agent and
-        // turn, both pending at attempt 1 with distinct synthetic ids, mirror
-        // the pre-fix loop where A's attempt-2 retry matched both (`1 < 2`)
-        // and last-seq-won overwrote B's slot and stamped B's id on A's retry.
+        // Seeded concurrent anonymous entries A (older seq) and B at attempt 1:
+        // an ambiguous continuation updates ONE chosen existing entry by the
+        // deterministic rule (never minting a new slot that a single terminal
+        // could never close) and never stamps B's id on A's chosen slot.
         let mut seeded = super::ChildRecoveryReceipts::new();
         let id_a = seeded.next_anonymous_identity("child-a");
         let id_b = seeded.next_anonymous_identity("child-a");
@@ -3509,20 +3592,20 @@ mod tests {
         retry_a.next_retry_at_ms = Some(1_900_000_000_444);
         let outcome = seeded.insert_waiting(retry_a);
         let retry_receipt = outcome.receipt.expect("retry admitted");
-        assert_ne!(
+        assert_eq!(
             retry_receipt.operation_id.as_deref(),
-            Some(id_b.as_str()),
-            "A's retry must never be cross-stamped with B's synthetic id"
+            Some(id_a.as_str()),
+            "tie on attempt 1 breaks by lowest seq (A) and stamps A's own synthetic id"
         );
+        assert_ne!(retry_receipt.operation_id.as_deref(), Some(id_b.as_str()));
         let a_entry = seeded
             .by_operation
             .get(&key_a)
             .and_then(|seq| seeded.pending.get(seq))
             .expect("A remains pending under its own key");
-        assert_eq!(a_entry.receipt.attempt, 1);
-        assert_eq!(a_entry.receipt.next_retry_at_ms, Some(1_900_000_000_111));
+        assert_eq!(a_entry.receipt.attempt, 2);
+        assert_eq!(a_entry.receipt.next_retry_at_ms, Some(1_900_000_000_444));
         assert_eq!(a_entry.receipt.operation_id.as_deref(), Some(id_a.as_str()));
-        assert_eq!(a_entry.receipt.agent_id.as_deref(), Some("child-a"));
         let b_entry = seeded
             .by_operation
             .get(&key_b)
@@ -3531,12 +3614,35 @@ mod tests {
         assert_eq!(b_entry.receipt.attempt, 1);
         assert_eq!(b_entry.receipt.next_retry_at_ms, Some(1_900_000_000_333));
         assert_eq!(b_entry.receipt.operation_id.as_deref(), Some(id_b.as_str()));
-        assert_eq!(b_entry.receipt.agent_id.as_deref(), Some("child-a"));
         assert_eq!(b_entry.key, key_b);
+        assert_eq!(
+            seeded.pending_len(),
+            2,
+            "ambiguous retry mints no extra slot"
+        );
+        assert_eq!(
+            seeded.by_operation.len(),
+            2,
+            "pending and by_operation bijection holds"
+        );
+        for state in ["interrupted", "recovered"] {
+            let settled = seeded
+                .settle_operation(recovery_receipt(
+                    Some("child-a"),
+                    None,
+                    Some("turn-1"),
+                    state,
+                ))
+                .expect("seeded candidate matches a stamped terminal");
+            assert!(settled.operation_id.is_some());
+        }
+        assert_eq!(seeded.pending_len(), 0, "both slots close without orphans");
 
         // Pure `insert_waiting` flow: A advances to attempt 2, then B at
-        // attempt 1 is unambiguously a new op and gets its own id; a further
-        // ambiguous attempt-2 waiting still touches neither original entry.
+        // attempt 1 has no `attempt <= 1` continuation candidate so it gets a
+        // distinct id; an ambiguous attempt-2 retry updates one existing slot
+        // (unique exact A) without touching or cross-stamping B, and both
+        // slots close on their terminals.
         let mut observations = super::ChildRecoveryReceipts::new();
         let mut a1 = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
         a1.next_retry_at_ms = Some(1_900_000_000_111);
@@ -3566,14 +3672,30 @@ mod tests {
         let mut a_retry2 = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
         a_retry2.attempt = 2;
         let ambiguous = observations.insert_waiting(a_retry2).receipt.unwrap();
+        assert_eq!(ambiguous.operation_id.as_deref(), Some(flow_a_id.as_str()));
         assert_ne!(ambiguous.operation_id.as_deref(), Some(flow_b_id.as_str()));
-        let ids_in_pending: Vec<_> = observations
-            .pending
-            .values()
-            .filter_map(|e| e.receipt.operation_id.as_deref())
-            .collect();
-        assert!(ids_in_pending.contains(&flow_a_id.as_str()));
-        assert!(ids_in_pending.contains(&flow_b_id.as_str()));
+        assert_eq!(observations.pending_len(), 2);
+        let b_entry = observations
+            .by_operation
+            .get(&("child-a".to_string(), flow_b_id.clone()))
+            .and_then(|seq| observations.pending.get(seq))
+            .expect("B untouched by A's retry");
+        assert_eq!(b_entry.receipt.attempt, 1);
+        assert_eq!(b_entry.receipt.next_retry_at_ms, Some(1_900_000_000_333));
+
+        for expected_remaining in [1, 0] {
+            let terminal = observations
+                .settle_operation(recovery_receipt(
+                    Some("child-a"),
+                    None,
+                    Some("turn-1"),
+                    "recovered",
+                ))
+                .expect("each terminal closes one stamped slot");
+            assert!(terminal.operation_id.is_some());
+            assert_eq!(observations.pending_len(), expected_remaining);
+        }
+        assert!(observations.tombstone_keys.is_empty());
     }
 
     #[test]
@@ -3589,18 +3711,29 @@ mod tests {
             .receipt
             .unwrap();
         let synthetic_id = first.operation_id.clone().unwrap();
-        let terminal = observations.settle_operation(recovery_receipt(
-            Some("child-a"),
-            None,
-            Some("turn-3"),
-            "recovered",
-        ));
-        assert_eq!(
-            terminal.operation_id.as_deref(),
-            None,
-            "cross-turn anonymous terminal must pass through unstamped"
-        );
-        assert_eq!(observations.pending_len(), 1);
+        for state in ["recovered", "stopped"] {
+            let terminal = observations.settle_operation(recovery_receipt(
+                Some("child-a"),
+                None,
+                Some("turn-3"),
+                state,
+            ));
+            assert!(
+                terminal.is_none(),
+                "cross-turn anonymous terminal must be suppressed, not published unstamped"
+            );
+            let publications = observations.model_recovery_publications(recovery_receipt(
+                Some("child-a"),
+                None,
+                Some("turn-3"),
+                "stopped",
+            ));
+            assert!(
+                publications.is_empty(),
+                "suppression skips both live publish and writer enqueue batch"
+            );
+            assert_eq!(observations.pending_len(), 1);
+        }
         assert!(
             observations
                 .by_operation
@@ -3612,6 +3745,7 @@ mod tests {
             "turn-1 anonymous entry must remain pending"
         );
         assert!(!observations.is_operation_settled("child-a", &synthetic_id));
+        assert!(observations.tombstone_keys.is_empty());
     }
 
     #[test]
@@ -3644,11 +3778,343 @@ mod tests {
             Some("turn-1"),
             "stopped",
         ));
-        assert_eq!(terminal.operation_id, None);
+        assert!(terminal.is_none());
+        let publications = observations.model_recovery_publications(recovery_receipt(
+            Some("child-a"),
+            None,
+            Some("turn-1"),
+            "stopped",
+        ));
+        assert!(publications.is_empty());
         assert_eq!(observations.pending_len(), 0);
         assert!(observations.anonymous_counters.is_empty());
         assert!(observations.tombstone_keys.is_empty());
         assert!(!observations.is_operation_settled("child-a", "pinvou-anonymous-1"));
+
+        // Named terminals are never suppressed, even when unmatched.
+        let named = observations
+            .settle_operation(recovery_receipt(
+                Some("child-a"),
+                Some("named-unmatched"),
+                Some("turn-1"),
+                "stopped",
+            ))
+            .expect("unmatched named stopped terminal still passes through");
+        assert_eq!(named.operation_id.as_deref(), Some("named-unmatched"));
+        assert!(!observations.is_operation_settled("child-a", "named-unmatched"));
+    }
+
+    #[test]
+    fn anonymous_2_1_2_sequence_and_212_stopped_close_stamped_cards_deterministically() {
+        use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
+
+        // Direct insert_waiting sequence A(2), B(1), C(2): B(1) mints a new
+        // entry because A(2) is ahead of attempt 1; C(2) has continuation
+        // candidates and updates the unique exact A instead of minting a third
+        // self-reinforcing slot. Terminals then close every live card.
+        let mut flow = super::ChildRecoveryReceipts::new();
+        let mut ids = Vec::new();
+        for attempt in [2, 1, 2] {
+            let mut waiting = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+            waiting.attempt = attempt;
+            let published = flow.model_recovery_publications(waiting);
+            assert_eq!(published.len(), 1);
+            ids.push(published[0].operation_id.clone().unwrap());
+        }
+        assert_eq!(flow.pending_len(), 2);
+        assert_eq!(ids[0], ids[2]);
+        assert_ne!(ids[0], ids[1]);
+        let mut seen_terminal_ids = Vec::new();
+        for _ in 0..2 {
+            let mut stopped = recovery_receipt(Some("child-a"), None, Some("turn-1"), "stopped");
+            stopped.attempt = 1;
+            stopped.next_retry_at_ms = None;
+            let published = flow.model_recovery_publications(stopped);
+            assert_eq!(published.len(), 1);
+            assert!(published[0].operation_id.is_some());
+            assert_eq!(published[0].state, "stopped");
+            seen_terminal_ids.push(published[0].operation_id.clone().unwrap());
+        }
+        seen_terminal_ids.sort();
+        let mut expected_ids = ids[..2].to_vec();
+        expected_ids.sort();
+        assert_eq!(seen_terminal_ids, expected_ids);
+        assert_eq!(flow.pending_len(), 0);
+
+        // Literal three live slots A(2), B(1), C(2) on one turn:
+        // stopped(attempt=1) closes unique exact B (-2) with a stamped id;
+        // with only A(-1, attempt 2) and C(-3, attempt 2) left, neither exact
+        // nor `<= 1` exists, so lowest-seq A(-1) is chosen deterministically;
+        // the remaining terminal closes C(-3) via sole-candidate fallback.
+        let mut seeded = super::ChildRecoveryReceipts::new();
+        for (attempt, id) in [
+            (2, "pinvou-anonymous-1"),
+            (1, "pinvou-anonymous-2"),
+            (2, "pinvou-anonymous-3"),
+        ] {
+            let mut receipt =
+                recovery_receipt(Some("child-a"), Some(id), Some("turn-1"), "waiting");
+            receipt.attempt = attempt;
+            seeded.insert_pending(
+                "child-a".into(),
+                ("child-a".into(), id.into()),
+                receipt,
+                true,
+            );
+        }
+        let expected_order = [
+            "pinvou-anonymous-2",
+            "pinvou-anonymous-1",
+            "pinvou-anonymous-3",
+        ];
+        for (index, expected_id) in expected_order.iter().enumerate() {
+            let mut stopped = recovery_receipt(Some("child-a"), None, Some("turn-1"), "stopped");
+            stopped.attempt = 1;
+            let settled = seeded
+                .settle_operation(stopped)
+                .expect("non-empty candidates always yield a stamped terminal");
+            assert_eq!(settled.operation_id.as_deref(), Some(*expected_id));
+            assert_eq!(settled.state, "stopped");
+            assert_eq!(seeded.pending_len(), 2 - index);
+        }
+        assert_eq!(seeded.pending_len(), 0);
+        assert!(
+            super::finish_child_recovery(&mut seeded, "child-a", Status::Completed).is_empty(),
+            "worker terminal has nothing left to close"
+        );
+    }
+
+    #[test]
+    fn anonymous_candidate_selection_covers_multi_non_exact_and_sole_differing_attempt() {
+        // Multi-candidate where all attempts exceed receipt.attempt: lowest seq
+        // wins regardless of attempt magnitude or insertion order.
+        for entries in [
+            [("synthetic-a", 4u32), ("synthetic-b", 3u32)],
+            [("synthetic-b", 3u32), ("synthetic-a", 4u32)],
+        ] {
+            let expected_first = entries[0].0;
+            let mut observations = super::ChildRecoveryReceipts::new();
+            for (id, attempt) in entries.iter() {
+                let mut receipt =
+                    recovery_receipt(Some("child-a"), Some(id), Some("turn-1"), "waiting");
+                receipt.attempt = *attempt;
+                observations.insert_pending(
+                    "child-a".into(),
+                    ("child-a".into(), (*id).to_string()),
+                    receipt,
+                    true,
+                );
+            }
+            let mut terminal = recovery_receipt(Some("child-a"), None, Some("turn-1"), "stopped");
+            terminal.attempt = 1;
+            let chosen = observations
+                .settle_operation(terminal)
+                .expect("multi-candidate non-exact terminal still selects one candidate");
+            assert_eq!(chosen.operation_id.as_deref(), Some(expected_first));
+            assert_eq!(observations.pending_len(), 1);
+        }
+
+        // Sole candidate with attempt > receipt.attempt closes on `<=`-miss.
+        let mut sole = super::ChildRecoveryReceipts::new();
+        let mut ahead = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+        ahead.attempt = 5;
+        let ahead_id = sole.insert_waiting(ahead).receipt.unwrap().operation_id;
+        let mut behind_terminal =
+            recovery_receipt(Some("child-a"), None, Some("turn-1"), "cancelled");
+        behind_terminal.attempt = 1;
+        let settled = sole.settle_operation(behind_terminal).unwrap();
+        assert_eq!(settled.operation_id, ahead_id);
+        assert_eq!(sole.pending_len(), 0);
+    }
+
+    #[test]
+    fn concurrent_anonymous_initial_waitings_leave_no_orphan_cards_or_pending() {
+        // Model the frontend `upsertRecoveryNotice` key contract: every card
+        // is keyed by `(agent_id, operation_id)` and a terminal must remove an
+        // already-open card rather than insert an orphan entry.
+        let mut observations = super::ChildRecoveryReceipts::new();
+        let mut cards = std::collections::HashMap::<(String, String), String>::new();
+        let apply =
+            |batch: Vec<super::RecoveryReceipt>,
+             cards: &mut std::collections::HashMap<(String, String), String>| {
+                for receipt in batch {
+                    let agent = receipt.agent_id.clone().unwrap();
+                    let operation = receipt
+                        .operation_id
+                        .clone()
+                        .expect("child publication must carry an operation_id");
+                    let key = (agent, operation);
+                    if receipt.state == "waiting" {
+                        cards.insert(key, receipt.state);
+                    } else {
+                        assert!(
+                            cards.remove(&key).is_some(),
+                            "terminal {key:?} must close an existing card, never create an orphan"
+                        );
+                    }
+                }
+            };
+
+        // Two initial anonymous attempt-1 waits on the same turn: same-attempt
+        // continuation updates in place rather than proliferating cards.
+        for _ in 0..2 {
+            let batch = observations.model_recovery_publications(recovery_receipt(
+                Some("child-a"),
+                None,
+                Some("turn-1"),
+                "waiting",
+            ));
+            apply(batch, &mut cards);
+        }
+        assert_eq!(observations.pending_len(), 1);
+        assert_eq!(cards.len(), 1);
+
+        // Ambiguous retries at attempts 2 and 3 must not grow pending slots.
+        for attempt in [2, 3, 4] {
+            let mut waiting = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+            waiting.attempt = attempt;
+            apply(
+                observations.model_recovery_publications(waiting),
+                &mut cards,
+            );
+        }
+        assert_eq!(observations.pending_len(), 1);
+
+        // Distinct turn adds a second concurrent anonymous slot; interleaved
+        // terminals each close one stamped card, extra terminal is suppressed.
+        let mut other_turn = recovery_receipt(Some("child-a"), None, Some("turn-2"), "waiting");
+        other_turn.attempt = 1;
+        apply(
+            observations.model_recovery_publications(other_turn),
+            &mut cards,
+        );
+        assert_eq!(observations.pending_len(), 2);
+        assert_eq!(cards.len(), 2);
+
+        for turn in ["turn-1", "turn-2", "turn-1"] {
+            let mut stopped = recovery_receipt(Some("child-a"), None, Some(turn), "stopped");
+            stopped.attempt = 1;
+            apply(
+                observations.model_recovery_publications(stopped),
+                &mut cards,
+            );
+        }
+        assert_eq!(observations.pending_len(), 0);
+        assert!(cards.is_empty(), "no orphaned waiting/notice card survives");
+
+        // Worker-terminal cleanup also closes any remaining slot with its
+        // already-minted synthetic id and prunes the agent's counter.
+        apply(
+            observations.model_recovery_publications(recovery_receipt(
+                Some("child-a"),
+                None,
+                Some("turn-3"),
+                "waiting",
+            )),
+            &mut cards,
+        );
+        assert_eq!(cards.len(), 1);
+        let remaining = super::finish_child_recovery(
+            &mut observations,
+            "child-a",
+            deepseek_tui::tools::subagent::AgentWorkerStatus::Cancelled,
+        );
+        apply(remaining, &mut cards);
+        assert_eq!(observations.pending_len(), 0);
+        assert!(cards.is_empty());
+        assert!(observations.anonymous_counters.is_empty());
+        assert!(observations.by_agent.is_empty());
+    }
+
+    #[test]
+    fn anonymous_identity_avoids_explicit_and_tombstone_collisions_and_prunes_counter() {
+        let mut observations = super::ChildRecoveryReceipts::new();
+        assert!(
+            observations
+                .insert_waiting(recovery_receipt(
+                    Some("child-a"),
+                    Some("pinvou-anonymous-1"),
+                    Some("turn-1"),
+                    "waiting",
+                ))
+                .receipt
+                .is_some()
+        );
+        let mut anon = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+        anon.attempt = 3;
+        // Explicit named entry is not anonymous; counter starts at 1 and skips
+        // the live explicit `pinvou-anonymous-1` to mint `-2`.
+        let first_anon = observations.insert_waiting(anon).receipt.unwrap();
+        assert_eq!(
+            first_anon.operation_id.as_deref(),
+            Some("pinvou-anonymous-2")
+        );
+        assert_eq!(observations.pending_len(), 2);
+        assert_eq!(observations.by_operation.len(), 2);
+
+        // Tombstone collision: reserve `-3` via a named `recovered` terminal
+        // without a pending entry, then force another mint on a different turn.
+        observations.settle_operation(recovery_receipt(
+            Some("child-a"),
+            Some("pinvou-anonymous-3"),
+            Some("turn-1"),
+            "recovered",
+        ));
+        let mut next_turn = recovery_receipt(Some("child-a"), None, Some("turn-2"), "waiting");
+        next_turn.attempt = 1;
+        let second_anon = observations.insert_waiting(next_turn).receipt.unwrap();
+        assert_eq!(
+            second_anon.operation_id.as_deref(),
+            Some("pinvou-anonymous-4")
+        );
+
+        // Remove child-a's pending entries one by one; counter stays while any
+        // child-a entry is pending and is pruned on removal of the last one.
+        let pending_seqs: Vec<u64> = observations.by_agent["child-a"].iter().copied().collect();
+        assert_eq!(pending_seqs.len(), 3);
+        observations.remove_pending_seq(pending_seqs[0]);
+        observations.remove_pending_seq(pending_seqs[1]);
+        assert!(observations.anonymous_counters.contains_key("child-a"));
+        assert!(observations.anonymous_counters.len() <= observations.by_agent.len());
+        observations.remove_pending_seq(pending_seqs[2]);
+        assert!(!observations.anonymous_counters.contains_key("child-a"));
+        assert!(!observations.by_agent.contains_key("child-a"));
+    }
+
+    #[test]
+    fn model_recovery_publications_preserve_cap_eviction_order() {
+        let mut observations = super::ChildRecoveryReceipts::new();
+        for index in 0..super::MAX_PENDING_CHILD_OPERATIONS {
+            let op = format!("op-{index}");
+            let batch = observations.model_recovery_publications(recovery_receipt(
+                Some("child-a"),
+                Some(&op),
+                Some("turn-1"),
+                "waiting",
+            ));
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].state, "waiting");
+        }
+        let overflow = observations.model_recovery_publications(recovery_receipt(
+            Some("child-a"),
+            Some("op-overflow"),
+            Some("turn-1"),
+            "waiting",
+        ));
+        assert_eq!(overflow.len(), 2);
+        assert_eq!(overflow[0].operation_id.as_deref(), Some("op-0"));
+        assert_eq!(overflow[0].state, "stopped");
+        assert!(overflow[0].next_retry_at_ms.is_none());
+        assert_eq!(overflow[1].operation_id.as_deref(), Some("op-overflow"));
+        assert_eq!(overflow[1].state, "waiting");
+        assert_eq!(
+            observations.pending_len(),
+            super::MAX_PENDING_CHILD_OPERATIONS
+        );
+        assert_eq!(
+            observations.by_operation.len(),
+            super::MAX_PENDING_CHILD_OPERATIONS
+        );
     }
 
     #[test]

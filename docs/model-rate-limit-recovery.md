@@ -112,26 +112,47 @@ the terminal event provides the end of cancelled or failed observations.
 A transport interruption notice only describes automatic recovery. A user
 can continue a turn from a checkpoint once the Engine has actually saved it.
 Off-turn/background child observations persist in an independent `agent:<id>`
-group with their operation identity (missing operation ids get a best-effort
-synthetic id reused only for a unique same-turn candidate, otherwise minted
-fresh per agent; unmatched anonymous terminals pass through with no
-`operation_id` and close via the normal anonymous notice match). Concurrent
-operations on one child are tracked separately. Tombstones are bounded and
-operation-scoped, and apply only to `recovered`/`interrupted` receipts and
-worker-terminal settlement — `cancelled`/`stopped` receipts remove the live
-entry without tombstoning it, so a reopened `waiting` on the same operation is
-admitted. Tombstoned operations ignore late waiting replays without blocking
-later operations on the same agent, and pending-cap overflow settles evicted
-entries to `stopped` rather than leaking live cards. Typed child terminal events
-settle live waiting notices without waiting for the parent turn to end. Live
-notices are emitted before durable timeline rows are serialized by one ordered
+group with their operation identity. Anonymous `waiting` receipts (missing
+`operation_id`) continue one existing same-turn anonymous pending candidate
+with `entry.attempt <= receipt.attempt`, picked deterministically (unique exact
+attempt, else highest qualifying attempt then lowest sequence number), and only
+mint a fresh per-agent `pinvou-anonymous-N` id when no continuation candidate
+exists; minting skips ids already present in live pending entries or tombstones.
+Anonymous terminals consider all same-turn anonymous pending entries (no
+cross-turn fallback) and use the same deterministic selector extended with a
+lowest-sequence fallback when every candidate is ahead of the terminal's
+attempt: they stamp the chosen entry's synthetic `operation_id` and remove only
+that entry. An unmatched anonymous terminal with zero same-turn candidates is
+neither published live nor written to the timeline, because
+`upsertRecoveryNotice` matches cards strictly by `(agent_id, operation_id)`
+while every forwarder anonymous card carries a synthetic `operation_id` — an
+unstamped terminal would open a new orphan card and row instead of closing a
+live card. Named terminals always pass through with their `operation_id`.
+Concurrent operations on one child are tracked separately. Tombstones are
+bounded and operation-scoped, and apply only to `recovered` receipts and
+worker-terminal settlement — `interrupted` removes the live pending entry
+immediately (closing its card) without tombstoning it, because CodeWhale's
+non-429 budget-exhaustion path can return the inner error and have the outer
+subagent loop retry `waiting` on the same round `operation_id`. `cancelled` and
+`stopped` likewise remove the live entry without tombstoning it, and anonymous
+terminals never create tombstones. Tombstoned operations ignore late waiting
+admissions without blocking later operations on the same agent, and pending-cap
+overflow settles evicted entries to `stopped` (published before the new
+`waiting`) rather than leaking live cards. Typed child terminal events settle
+live waiting notices without waiting for the parent turn to end. Live notices
+are emitted before durable timeline rows are serialized by one ordered
 background writer, which is flushed under a bounded timeout before
-`assistant_done`/`chat:done` on foreground completion, stream close, and reclaim
-(abort/Drop closes the sender inline and joins on a detached teardown thread).
-Foreground completion does not dismiss a
-still-waiting detached child. The live notice is retained
-while the client's session items stay in memory. A fresh Web connection or an
-evicted session buffer can lose the live notice while the child keeps running.
+`assistant_done`/`chat:done` on foreground completion and stream close.
+Reclaim's `flush_session_recovery_writers_bounded` awaits writer-completion
+watch signals (normally from writers already draining after abort/Drop or
+teardown closed their senders) under one shared bounded budget; it sends no
+`Flush` command to a still-open straggler writer, so a live straggler consumes
+the full budget, after which reclaim logs the timeout and proceeds best-effort
+to `finish_turn`/`assistant_done`/`chat:done`. Abort/Drop closes the sender
+inline and joins on a detached teardown thread. Foreground completion does not
+dismiss a still-waiting detached child. The live notice is retained while the
+client's session items stay in memory. A fresh Web connection or an evicted
+session buffer can lose the live notice while the child keeps running.
 The saved child groups remain in the timing log and do not create foreground
 turns or attach a child receipt to a later turn.
 Operational tuning should use recovery percentiles together with exhausted and
