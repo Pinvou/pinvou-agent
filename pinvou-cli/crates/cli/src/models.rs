@@ -7414,6 +7414,29 @@ mod tests {
     /// the value derivation is pinned app-side. Building the request never
     /// sends it.
     #[test]
+    fn connection_probe_carries_the_opencode_session_header_on_gateway_urls() {
+        let client = connection_client().expect("probe client singleton");
+        for (base_url, on_gateway) in [
+            ("https://opencode.ai/zen/go/v1", true),
+            ("https://gateway.opencode.ai/zen/v1", true),
+            ("https://api.example.com/v1", false),
+            ("https://opencode.ai/docs", false),
+        ] {
+            let parsed =
+                reqwest::Url::parse(&pinvou3_lib::model_probe::models_probe_url(base_url)).unwrap();
+            let request = connection_probe_request(client, &parsed, base_url, "sk-test")
+                .build()
+                .unwrap();
+            assert_eq!(
+                request.headers().get("x-opencode-session").is_some(),
+                on_gateway,
+                "{base_url}"
+            );
+        }
+    }
+
+    /// Bare official Moonshot authorities probe /v1/models; non-bare bases keep their base path.
+    #[test]
     fn models_probe_url_shared_helper_inserts_v1_for_bare_moonshot_only() {
         for (base, expected) in [
             (
@@ -7441,28 +7464,6 @@ mod tests {
                 pinvou3_lib::model_probe::models_probe_url(base),
                 expected,
                 "{base}"
-            );
-        }
-    }
-
-    #[test]
-    fn connection_probe_carries_the_opencode_session_header_on_gateway_urls() {
-        let client = connection_client().expect("probe client singleton");
-        for (base_url, on_gateway) in [
-            ("https://opencode.ai/zen/go/v1", true),
-            ("https://gateway.opencode.ai/zen/v1", true),
-            ("https://api.example.com/v1", false),
-            ("https://opencode.ai/docs", false),
-        ] {
-            let parsed =
-                reqwest::Url::parse(&pinvou3_lib::model_probe::models_probe_url(base_url)).unwrap();
-            let request = connection_probe_request(client, &parsed, base_url, "sk-test")
-                .build()
-                .unwrap();
-            assert_eq!(
-                request.headers().get("x-opencode-session").is_some(),
-                on_gateway,
-                "{base_url}"
             );
         }
     }

@@ -430,7 +430,6 @@ const MODEL_CATALOG = {
       endpointAliases: [
         'https://api.kimi.com/coding/v1/chat/completions',
         'https://api.kimi.ai/coding/v1',
-        'https://api.kimi.ai/coding/v1/chat/completions',
       ],
       // kimi-for-coding is a stable alias whose underlying model rolls: it
       // became K2.8 Preview on 2026-09-11 (www.kimi.com/code/docs/kimi-code/models.html),
@@ -2447,7 +2446,7 @@ function reasoningProviderForModel(model) {
   // 对齐 Rust provider() 优先级：官方 deepseek base_url 优先（即使 preset 是
   // openai_compatible 且无 vendor，只要指向官方 deepseek 端点即按 deepseek 暴露档位）。
   if (isOfficialDeepseekBaseUrl(model.base_url)) return 'deepseek';
-  const vendor = (model.vendor || '').trim().toLowerCase();
+  const vendor = foldAsciiLower(trimRustWhitespace(String(model.vendor || '')));
   const preset = model.preset || '';
   if (preset === 'local_vllm') return 'vllm';
   if (vendor) {
@@ -2578,7 +2577,10 @@ function reasoningEffortTiersForModel(model) {
     if (modelName === 'glm-5.1' || modelName === 'glm-5-turbo') return ['off', 'high'];
     return null;
   }
-  if (provider === 'moonshot') return moonshotReasoningLadder(model, modelName, tiers);
+  if (provider === 'moonshot') {
+    const moonshotModelName = foldAsciiLower(trimRustWhitespace(String((model && model.model) || '')));
+    return moonshotReasoningLadder(model, moonshotModelName, tiers);
+  }
   if (provider === 'minimax') {
     if (!isExactMinimaxChatBaseUrl(baseUrl)) return null;
     if (modelName !== 'minimax-m3') return null;
@@ -2600,8 +2602,9 @@ function reasoningEffortTiersForModel(model) {
 // low/high/max routing.
 function isExactMoonshotK3Route(model, modelName) {
   const baseUrl = (model && model.base_url) || '';
-  if (modelName === 'kimi-k3') return isExactMoonshotPlatformBaseUrl(baseUrl);
-  if (modelName === 'k3' || modelName === 'k3-256k') return isExactKimiCodeBaseUrl(baseUrl);
+  const normalizedModel = foldAsciiLower(trimRustWhitespace(String(modelName || '')));
+  if (normalizedModel === 'kimi-k3') return isExactMoonshotPlatformBaseUrl(baseUrl);
+  if (normalizedModel === 'k3' || normalizedModel === 'k3-256k') return isExactKimiCodeBaseUrl(baseUrl);
   return false;
 }
 
@@ -2617,9 +2620,10 @@ function isExactMoonshotK3Route(model, modelName) {
 // load path (2026-11-05 review parity fix).
 // Both sides now mirror the foundation's exact-route predicates (case-folded
 // scheme/host, case-sensitive path, trailing slashes insignificant, bare
-// Moonshot authorities accepted), so the attachment sets agree.
+// Moonshot authorities accepted) and fold vendor/model identifiers with Rust
+// `trim()` semantics plus ASCII-only lowercasing, so the attachment sets agree.
 function moonshotK31ContractAttaches(model) {
-  const vendor = String((model && model.vendor) || '').trim().toLowerCase();
+  const vendor = foldAsciiLower(trimRustWhitespace(String((model && model.vendor) || '')));
   if (vendor === 'kimi' || vendor === 'moonshot') return true;
   const baseUrl = (model && (model.base_url || model.baseUrl)) || '';
   return isExactMoonshotPlatformBaseUrl(baseUrl) || isExactKimiCodeBaseUrl(baseUrl);
@@ -2648,7 +2652,8 @@ function moonshotReasoningLadder(model, modelName, genericTiers) {
 }
 
 // K3.1 family spellings across the kimi groups (platform + Kimi Code).
-// Case-folded, and bracket-tolerant on the `[1m]` 1M declaration forms:
+// ASCII case-folded after Rust-whitespace trim, and bracket-tolerant on the
+// `[1m]` 1M declaration forms:
 // k3.1-pro[1m] is the documented Kimi Code Claude Code declaration (the
 // ACP Kimi Code models1m datalist entry mirrors it), while
 // kimi-k3.1-pro[1m] is its prefixed-platform composite — no platform page
@@ -2660,7 +2665,7 @@ function moonshotReasoningLadder(model, modelName, genericTiers) {
 // spellings and keep their own contracts, mirroring prefs
 // is_moonshot_k31_route.
 function isMoonshotK31ModelName(modelName) {
-  const normalized = String(modelName || '').trim().toLowerCase();
+  const normalized = foldAsciiLower(trimRustWhitespace(String(modelName || '')));
   const bare = normalized.endsWith('[1m]') ? normalized.slice(0, -4) : normalized;
   return ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'k3.1-pro', 'k3.1-pro-highspeed']
     .includes(bare);
@@ -2669,7 +2674,7 @@ function isMoonshotK31ModelName(modelName) {
 // 当前模型是否走底座 always-thinking K3 tiered 路由（档位表为 low/high/max）。
 function isAlwaysThinkingK3Route(model) {
   if (!model || reasoningProviderForModel(model) !== 'moonshot') return false;
-  const modelName = String((model && model.model) || '').trim().toLowerCase();
+  const modelName = foldAsciiLower(trimRustWhitespace(String((model && model.model) || '')));
   return isExactMoonshotK3Route(model, modelName);
 }
 

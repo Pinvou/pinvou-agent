@@ -4412,10 +4412,11 @@ mod tests {
             );
         }
         for base in [
-            // 裸 authority（无路径）对 Kimi Code 路由保持 fail-closed：底座
-            // is_exact_kimi_code_route 要求 /coding/v1 路径，不像直连平台路由
-            // 那样豁免裸 host（上方 positives 里的裸 api.moonshot.ai 是有意
-            // 放行）。与前端 isExactKimiCodeBaseUrl 的负边界 fixture 成对。
+            // Bare authorities (no path) stay fail-closed for Kimi Code routes:
+            // base is_exact_kimi_code_route requires the /coding/v1 path and
+            // grants no bare-host exemption like the direct platform route (the
+            // bare api.moonshot.ai in positives above is deliberately allowed).
+            // Paired with the frontend isExactKimiCodeBaseUrl negative fixtures.
             "https://api.kimi.com",
             "https://api.kimi.ai",
             // Path case is significant.

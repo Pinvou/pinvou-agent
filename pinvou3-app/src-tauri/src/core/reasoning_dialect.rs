@@ -7,8 +7,8 @@
 //! 此模块提供：
 //! - [`ReasoningDialect`]：统一的 dialect 枚举（含仅由 preset/provider 判定的
 //!   `VllmChatTemplate` 变体）
-//! - [`reasoning_dialect_from_base_url`]：URL host 结构化嗅探（7 厂商簇；
-//!   忽略 scheme/port/userinfo/path/query，不做子串匹配）
+//! - [`reasoning_dialect_from_base_url`]: structured URL host sniffing (7 vendor
+//!   families; ignores scheme/port/userinfo/path/query, no substring matching)
 //! - [`kimi_supports_disabled_thinking`]：Kimi 模型门控
 //! - [`apply_reasoning_dialect_controls`]：按 dialect 写入请求体的共享 match
 //!
@@ -40,11 +40,13 @@ pub enum ReasoningDialect {
 
 /// Kimi 模型是否支持 disabled thinking。
 ///
-/// Direct kimi-k2.5 / kimi-k2.6（含日期子串）与 Kimi Code 会员别名（trim 后精确
-/// 匹配 kimi-for-coding / kimi-for-coding-highspeed）支持；thinking 变体、k2.7
-/// 家族、direct kimi-k3 与 K3.1 常思考家族不支持。会员 `k3` / `k3-256k` 在精确
-/// Kimi Code 路由上的引擎 `off` 由厂商路由到非思考 K2.8 Preview，但本函数对
-/// `k3` 仍保持保守排除（不在此放宽）。
+/// Supports direct kimi-k2.5 / kimi-k2.6 (including dated substrings) and Kimi
+/// Code membership aliases (exact match after trim: kimi-for-coding /
+/// kimi-for-coding-highspeed). Excludes `thinking` variants, the k2.7 family,
+/// direct kimi-k3, and the always-thinking K3.1 family. For membership `k3` /
+/// `k3-256k` on an exact Kimi Code route the engine's `off` is routed by the
+/// vendor to non-thinking K2.8 Preview, but this function still conservatively
+/// excludes `k3` (deliberately not widened here).
 pub fn kimi_supports_disabled_thinking(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
     let is_membership_alias = model == "kimi-for-coding" || model == "kimi-for-coding-highspeed";
@@ -83,12 +85,13 @@ pub(crate) fn base_url_host_matches(base_url: &str, domains: &[&str]) -> bool {
     })
 }
 
-/// 从 base_url 嗅探 reasoning dialect（OpenAI-compatible 回退路径）。
+/// Sniffs the reasoning dialect from base_url (OpenAI-compatible fallback path).
 ///
-/// 结构化解析 URL host（大小写折叠、忽略 port/userinfo/path/query）并按
-/// 精确 host 或子域匹配；不做整串子串嗅探，lookalike 主机/路径片段不会命中。
-/// 覆盖 7 个厂商簇：deepseek、dashscope(qwen)、moonshot/kimi、volces/doubao、
-/// minimax、bigmodel/glm/z.ai、xiaomimimo(mimo)。
+/// Parses the URL host structurally (case-folded, ignoring port/userinfo/path/
+/// query) and matches an exact host or subdomain; never substring-matches the
+/// whole string, so lookalike hosts and path fragments do not match. Covers 7
+/// vendor families: deepseek, dashscope(qwen), moonshot/kimi, volces/doubao,
+/// minimax, bigmodel/glm/z.ai, xiaomimimo(mimo).
 pub fn reasoning_dialect_from_base_url(base_url: &str, model: &str) -> ReasoningDialect {
     // api.deepseeki.com used to be sniffed alongside the official domain; it
     // was removed on 2026-09-11: the official documentation never listed the
@@ -391,5 +394,161 @@ mod tests {
                 "{base} must not be sniffed as an official Kimi/Moonshot route"
             );
         }
+    }
+
+    #[test]
+    fn other_vendor_lookalike_hosts_are_not_detected() {
+        // DeepSeek
+        assert_eq!(
+            reasoning_dialect_from_base_url("https://api.deepseek.com/v1", ""),
+            ReasoningDialect::ThinkingDisabled
+        );
+        for base in [
+            "https://api.deepseek.com.evil.example/v1",
+            "https://evil.example/api.deepseek.com/v1",
+            "https://api.deepseek.com@evil.example/v1",
+        ] {
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, ""),
+                ReasoningDialect::None,
+                "DeepSeek lookalike {base} must not sniff"
+            );
+        }
+
+        // DashScope
+        assert_eq!(
+            reasoning_dialect_from_base_url(
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                ""
+            ),
+            ReasoningDialect::QwenEnableThinking
+        );
+        for base in [
+            "https://dashscope.aliyuncs.com.evil.example/compatible-mode/v1",
+            "https://evil.example/dashscope.aliyuncs.com/compatible-mode/v1",
+        ] {
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, ""),
+                ReasoningDialect::None,
+                "dashscope lookalike {base} must not sniff"
+            );
+        }
+
+        // Volcengine / Doubao: all five configured domain families match, while
+        // arbitrary substring hosts such as my-volcengine-proxy.local no longer
+        // match — that narrowing away from `contains` is intended hardening.
+        for base in [
+            "https://ark.cn-beijing.volces.com/api/v3",
+            "https://ark.cn-volces.com/api/v3",
+            "https://ark.volcengine.com/api/v3",
+            "https://ark.volcengine.cn/api/v3",
+            "https://ark.byteplus.com/api/v3",
+        ] {
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, ""),
+                ReasoningDialect::ThinkingDisabled,
+                "listed Volcengine domain {base} must match"
+            );
+        }
+        for base in [
+            "https://ark.volces.com.evil.example/api/v3",
+            "https://evil.example/volces.com/api/v3",
+            "https://my-volcengine-proxy.local/api/v3",
+        ] {
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, ""),
+                ReasoningDialect::None,
+                "Volcengine lookalike {base} must not sniff"
+            );
+        }
+
+        // z.ai / bigmodel
+        for base in [
+            "https://open.bigmodel.cn/api/paas/v4",
+            "https://api.z.ai/api/paas/v4",
+        ] {
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, ""),
+                ReasoningDialect::ThinkingDisabled,
+                "listed GLM domain {base} must match"
+            );
+        }
+        for base in [
+            "https://open.bigmodel.cn.evil.example/api/paas/v4",
+            "https://api.z.ai.evil.example/api/paas/v4",
+            "https://evil.example/api.z.ai/api/paas/v4",
+        ] {
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, ""),
+                ReasoningDialect::None,
+                "z.ai/bigmodel lookalike {base} must not sniff"
+            );
+        }
+
+        // Xiaomi Mimo
+        for base in [
+            "https://api.xiaomimimo.com.evil.example/v1",
+            "https://evil.example/xiaomimimo.com/v1",
+        ] {
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, ""),
+                ReasoningDialect::None,
+                "Mimo lookalike {base} must not sniff"
+            );
+        }
+
+        // MiniMax
+        assert_eq!(
+            reasoning_dialect_from_base_url("https://api.minimaxi.com/v1", ""),
+            ReasoningDialect::Minimax
+        );
+        for base in [
+            "https://api.minimaxi.com.evil.example/v1",
+            "https://api.minimax.chat.evil.example/v1",
+            "https://evil.example/minimaxi.com/v1",
+        ] {
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, ""),
+                ReasoningDialect::None,
+                "MiniMax lookalike {base} must not sniff"
+            );
+        }
+    }
+
+    #[test]
+    fn base_url_host_matches_port_userinfo_and_non_url_inputs() {
+        // Port and userinfo never participate in host matching (documented on
+        // base_url_host): explicit default :443 still matches the domain.
+        assert!(base_url_host_matches(
+            "https://api.moonshot.ai:443/v1",
+            &["moonshot.ai"]
+        ));
+        assert_eq!(
+            reasoning_dialect_from_base_url("https://api.moonshot.ai:443/v1", "kimi-k2.6"),
+            ReasoningDialect::ThinkingDisabled
+        );
+        assert!(base_url_host_matches(
+            "https://user:pass@api.moonshot.ai:443/v1",
+            &["moonshot.ai"]
+        ));
+        // IPv6 literal host is parsed structurally and never matches a domain.
+        assert_eq!(
+            base_url_host("https://[::1]:8080/v1").as_deref(),
+            Some("[::1]")
+        );
+        assert!(!base_url_host_matches(
+            "https://[::1]:8080/v1",
+            &["moonshot.ai"]
+        ));
+        // Query-only and fragment-only strings are not parseable base URLs with
+        // a host; query/fragment components on a valid URL are ignored.
+        assert_eq!(base_url_host("?foo=bar").as_deref(), None);
+        assert_eq!(base_url_host("#frag").as_deref(), None);
+        assert!(!base_url_host_matches("?api.moonshot.ai", &["moonshot.ai"]));
+        assert!(!base_url_host_matches("#api.moonshot.ai", &["moonshot.ai"]));
+        assert!(base_url_host_matches(
+            "https://api.moonshot.ai/v1?foo=bar#frag",
+            &["moonshot.ai"]
+        ));
     }
 }
