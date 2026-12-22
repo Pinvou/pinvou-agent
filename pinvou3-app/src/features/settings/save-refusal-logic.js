@@ -2,11 +2,12 @@
 // composer's reasoning-effort save (composer-shared.jsx; kept out of
 // SettingsView.jsx so the settings chunk stays lazy-loadable). A refused
 // model save comes back from the backend with a stable machine-readable
-// class as a `[refusal:<code>]` token prefixed to the (English, log-facing)
-// message — see src-tauri/src/app/commands/settings.rs. The tri-lingual UI
-// must not print that English sentence, so the token selects localized copy
-// and is stripped from anything still shown raw.
-const SAVE_REFUSAL_TOKEN = /\[refusal:([a-z0-9_]+)\]\s*/;
+// class as a leading `[refusal:<code>]` token prefixed to the (English,
+// log-facing) message — see src-tauri/src/app/commands/settings.rs. The
+// tri-lingual UI must not print that English sentence, so a LEADING token
+// selects localized copy and is stripped from anything still shown raw; a
+// `[refusal:...]` mention inside prose stays verbatim and unclassified.
+const SAVE_REFUSAL_TOKEN = /^\[refusal:([a-z0-9_]+)\]\s*/;
 
 // Message extraction mirrors SettingsView's normalizeSaveError (round-11):
 // a plain string or a string `.message` is taken verbatim and trimmed,
@@ -17,13 +18,24 @@ const SAVE_REFUSAL_TOKEN = /\[refusal:([a-z0-9_]+)\]\s*/;
 // The command layer additionally prefixes every save failure with the
 // internal `save_model: ` context marker (prelude.rs sanitize_command_error)
 // for CLI/log routing. That prefix is machine-facing and must not reach the
-// UI: strip every LEADING occurrence (doubled prefixes included) before the
-// token parse or any raw render (round-1014 review — the banner twins used
-// to wrap the prefixed raw English for unclassified failures). One
-// occurrence per pass in a bounded loop: each pass strictly shrinks the
-// string, and the flat regex avoids the nested-quantifier backtracking
-// shape sonarjs/slow-regex (correctly) rejects.
+// UI: strip every LEADING occurrence (doubled prefixes included) before
+// parsing and again after each leading refusal token, so prefixes between
+// or after tokens never reach the banner (round-1014 review). Only LEADING
+// refusal tokens classify — the FIRST token supplies `code` (unknown codes
+// keep their stripped raw detail) — while all consecutive leading tokens
+// and interleaved prefixes are removed from `message` so no residual
+// machine token renders. Each loop pass removes a non-empty flat anchored
+// match, strictly shrinking the string (provably terminating) without
+// nested-quantifier backtracking (sonarjs/slow-regex).
 const LEADING_SAVE_COMMAND_PREFIX = /^\s*save_model:\s*/;
+
+const stripLeadingCommandPrefixes = value => {
+  let text = value;
+  while (LEADING_SAVE_COMMAND_PREFIX.test(text)) {
+    text = text.replace(LEADING_SAVE_COMMAND_PREFIX, '');
+  }
+  return text;
+};
 
 export const parseSaveRefusal = raw => {
   // A string `.message` is taken verbatim (an Error('') therefore degrades
@@ -40,11 +52,15 @@ export const parseSaveRefusal = raw => {
   let text = (typeof raw === 'string'
     ? raw
     : (raw && typeof raw.message === 'string' ? raw.message : '')).trim();
-  while (LEADING_SAVE_COMMAND_PREFIX.test(text)) {
-    text = text.replace(LEADING_SAVE_COMMAND_PREFIX, '');
+  text = stripLeadingCommandPrefixes(text);
+  let code = null;
+  let match = text.match(SAVE_REFUSAL_TOKEN);
+  while (match) {
+    if (code === null) code = match[1];
+    text = stripLeadingCommandPrefixes(text.replace(SAVE_REFUSAL_TOKEN, ''));
+    match = text.match(SAVE_REFUSAL_TOKEN);
   }
-  const match = text.match(SAVE_REFUSAL_TOKEN);
-  return { code: match ? match[1] : null, message: text.replace(SAVE_REFUSAL_TOKEN, '') };
+  return { code, message: text };
 };
 
 export const refusalCopyFor = (copy, code) => (code && copy && copy.modelSaveRefusals

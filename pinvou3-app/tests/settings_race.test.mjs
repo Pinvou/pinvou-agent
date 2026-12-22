@@ -248,8 +248,9 @@ test('the shipped in-flight registry construction is executed, not merely re-dec
   // (committedExact/exactByKey were the live risk — markSaveCommitted
   // dereferences both on first booking) passed every suite while production
   // crashed with a TypeError. Extract the shipped construction block and
-  // EXECUTE it, then require parity with the re-declaration in both key set
-  // and per-field type.
+  // EXECUTE it, then require every initialized field and its Set/Map type
+  // at runtime — no source-substring gate, so a deleted initializer fails
+  // on the missing runtime field itself.
   const startMark = 'const inFlightModelCreates = new Set();';
   const start = settingsViewSource.indexOf(startMark);
   assert.ok(start > 0, 'the shipped registry declaration must stay extractable');
@@ -257,16 +258,13 @@ test('the shipped in-flight registry construction is executed, not merely re-dec
   const endAt = settingsViewSource.indexOf(endMark, start);
   assert.ok(endAt > start, 'the shipped registry attachments must stay extractable');
   const block = settingsViewSource.slice(start, endAt + endMark.length);
-  assert.ok(block.includes('inFlightModelCreates.committedExact = new Set();'), 'the extracted block must carry the committedExact initializer (the containment asserts localize extraction drift to this test)');
-  assert.ok(block.includes('inFlightModelCreates.exactByKey = new Map();'), 'the extracted block must carry the exactByKey initializer');
   const result = JSON.parse(JSON.stringify(runWithPickerLogic(`
 ${REGISTRY_SRC}
 ${block}
-// The bookkeeping fields the save-flow bookkeeping dereferences (booking,
-// retirement, tombstones, seq/generation fences). listedGenuine/listedPairs
-// are attached by the mirror effect at runtime, NOT by this construction —
-// the re-declared shape folds them in, so parity against makeRegistry()
-// wholesale would fail on shipped code.
+// The complete set of 8 fields the shipped construction block attaches
+// (booking, retirement, tombstones, seq/generation fences, exact companion
+// books). listedGenuine/listedPairs are attached by the mirror effect at
+// runtime, NOT by this construction, so they stay outside the parity list.
 const REQUIRED = ['committed', 'absentRetirable', 'listed', 'requestSeqByKey', 'requestGenByKey', 'committedExact', 'exactByKey', 'acceptedAbsence'];
 const MAP_KEYS = ['requestSeqByKey', 'requestGenByKey', 'exactByKey'];
 const missing = REQUIRED.filter((key) => {
@@ -279,7 +277,7 @@ this.result = { missing, isSet: inFlightModelCreates instanceof Set };
   assert.deepEqual(
     result.missing,
     [],
-    'the shipped construction must initialize every bookkeeping field the save flow dereferences — a deleted initializer (committedExact/exactByKey were the audited risk) crashes markSaveCommitted on first booking while every suite stays green (round-1014 review)',
+    'executing the shipped construction must produce every required Set/Map field — a deleted initializer (committedExact/exactByKey were the audited risk) fails this runtime parity check (round-1014 review)',
   );
 });
 
@@ -344,11 +342,14 @@ function runPass(pairedEvidence) {
 }
 this.result = {
   stalePairing: runPass({ seq: 1, models: preWriteList, failed: false }),
+  equalPairing: runPass({ seq: 2, models: [], failed: false }),
   freshPairing: runPass({ seq: 5, models: [], failed: false }),
 };
 `);
   assert.equal(result.stalePairing.survived, true, 'a pre-write list paired with post-write evidence must NOT retire the booking (the absence belongs to the older read)');
   assert.equal(result.stalePairing.retiredBumps, 0, 'the stale pairing must not even flush a retirement re-render');
+  assert.equal(result.equalPairing.survived, true, 'evidence at EXACTLY the booked seq is not newer than the booking — an off-by-one `>=` fence would retire a deferred booking here');
+  assert.equal(result.equalPairing.retiredBumps, 0, 'an equal-seq observation must not trigger a retirement re-render either');
   assert.equal(result.freshPairing.survived, false, 'positive control: a post-write paired read that lacks the identity still retires it');
   // Round-1014 review: the retirement re-render bump (SettingsView's
   // `if (retired) setJustSavedVersion(...)`) used to be observable only in
@@ -1229,6 +1230,8 @@ function runDiscarded(existing, afterSeq, ackGen, closingGenBefore, before, comp
     primary: registry.requestSeqByKey.get(primary),
     companion: registry.requestSeqByKey.get(companion),
     third: registry.requestSeqByKey.get(third),
+    committedCount: registry.committed.size,
+    floorCount: registry.absentRetirable.size,
   };
 }
 function runPresent() {
@@ -1249,6 +1252,7 @@ this.result = {
   neverBelowAckGen: runDiscarded(null, 5, 7, 10, 4, null, null, null, 11),
   allNull: runDiscarded(null, null, null, 5, 4),
   zeroSeqWithAckGen: runDiscarded(null, 0, 3, 1, 0, null, null, 4, null),
+  nonAdvancingSameSeq: runDiscarded(1, 4, 1, 3, 4),
   presentFloor: runPresent(),
   keys,
 };
@@ -1290,6 +1294,11 @@ this.result = {
   assert.equal(result.zeroSeqWithAckGen.primary, 3, 'seq 0 is a real candidate; ackGen still wins when higher');
   assert.equal(result.zeroSeqWithAckGen.companion, 0, 'a bare after.seq of 0 still fences the companion key');
   assert.equal(result.zeroSeqWithAckGen.third, 4, 'a bare after.seq of 0 still fences the third channel (its higher existing book survives the per-key max)');
+  assert.equal(result.nonAdvancingSameSeq.committedCount, 3, 'after.seq === before (non-advancing, staleStart false) must take the discarded arm — booking stays committed rather than retiring');
+  assert.equal(result.nonAdvancingSameSeq.floorCount, 0, 'a non-advancing closing read grants no absence floor');
+  assert.equal(result.nonAdvancingSameSeq.primary, 4, 'the discarded arm still fences the primary key to max(existing, after.seq, ackGen)');
+  assert.equal(result.nonAdvancingSameSeq.companion, 4, 'the discarded arm fences the companion channel from the after.seq boundary');
+  assert.equal(result.nonAdvancingSameSeq.third, 4, 'the discarded arm fences the third channel from the after.seq boundary');
   assert.deepEqual(
     [...result.presentFloor].sort((left, right) => left.localeCompare(right)),
     [...result.keys].sort((left, right) => left.localeCompare(right)),
@@ -1420,6 +1429,14 @@ this.result = {
   prefixedBody: saveFailureBody(copy, 'save_model: boom detail'),
   doubledPrefixBody: saveFailureBody(copy, 'save_model: save_model: boom detail'),
   midStringPrefixBody: saveFailureBody(copy, 'prefix save_model: kept'),
+  prefixedErrorBody: saveFailureBody(copy, new Error('save_model: boom detail')),
+  unknownCodeError: saveFailureText(copy, new Error('save_model: [refusal:future_code] raw detail')),
+  unknownThenToken: saveFailureText(copy, '[refusal:bogus] [refusal:other] detail'),
+  unknownThenPrefix: saveFailureText(copy, '[refusal:bogus] save_model: detail'),
+  mixedTokensParsed: parseSaveRefusal('[refusal:bogus] [refusal:duplicate_identity] detail'),
+  knownThenPrefixParsed: parseSaveRefusal('save_model: [refusal:duplicate_identity] model identity already exists'),
+  midStringTokenParsed: parseSaveRefusal('unrelated failure mentioning [refusal:duplicate_identity] token'),
+  midStringTokenText: saveFailureText(copy, 'unrelated failure mentioning [refusal:duplicate_identity] token'),
 };
 `);
   assert.equal(result.classified, '已存在副本', 'a classified refusal must render the localized copy verbatim');
@@ -1445,6 +1462,17 @@ this.result = {
   assert.equal(result.prefixedBody, 'boom detail', 'the leading save_model: prefix must be stripped from the renderable message');
   assert.equal(result.doubledPrefixBody, 'boom detail', 'doubled command prefixes must strip together');
   assert.equal(result.midStringPrefixBody, 'prefix save_model: kept', 'a save_model: occurrence that is NOT the leading prefix must stay — prose may legitimately mention it');
+  assert.equal(result.prefixedErrorBody, 'boom detail', 'an Error rejection carrying the leading save_model: prefix must have it stripped too (web-lane rejections are Error objects)');
+  assert.equal(result.unknownCodeError, 'wrapped:raw detail', 'an Error rejection with an unknown token strips BOTH the token and the leading command prefix — unknown codes keep their raw detail, never generic-floored');
+  assert.equal(result.unknownThenToken, 'wrapped:detail', 'consecutive leading tokens must ALL be removed from raw detail while code comes from the first token — no second [refusal:...] token may leak to the banner');
+  assert.equal(result.unknownThenPrefix, 'wrapped:detail', 'a save_model: prefix appearing AFTER a leading refusal token must also be stripped from the rendered detail');
+  assert.equal(result.mixedTokensParsed.code, 'bogus', 'when leading tokens mix an unknown and a KNOWN refusal code, the FIRST token still wins the code slot');
+  assert.equal(result.mixedTokensParsed.message, 'detail', 'mixed leading tokens leave no token residue in message');
+  assert.equal(result.knownThenPrefixParsed.code, 'duplicate_identity', 'prefix + known leading token still classifies');
+  assert.equal(result.knownThenPrefixParsed.message, 'model identity already exists', 'prefix + known leading token strips both cleanly from message');
+  assert.equal(result.midStringTokenParsed.code, null, 'a [refusal:...] token in the MIDDLE of unclassified prose must NOT be parsed as a refusal code');
+  assert.equal(result.midStringTokenParsed.message, 'unrelated failure mentioning [refusal:duplicate_identity] token', 'a mid-string token mention must stay verbatim in the message');
+  assert.equal(result.midStringTokenText, 'wrapped:unrelated failure mentioning [refusal:duplicate_identity] token', 'mid-string token prose renders as unclassified raw detail — never as localized duplicate copy and never with the token eaten out of the sentence');
 });
 
 test('composer effort-save failure: only a classified refusal drives the error line (round-39)', async () => {
@@ -1536,6 +1564,16 @@ const ENV_PROXY = '{ has: (t, k) => Object.hasOwn(t, k), get: (t, k) => t[k] }';
 /** Values built inside the vm realm must cross a JSON boundary on the HOST
  *  before deepStrictEqual (the realm has its own Array/Object prototypes). */
 const hostJson = value => JSON.parse(JSON.stringify(value));
+
+test('ENV_PROXY has trap answers own keys only so prototype names stay unbound (round-1014)', () => {
+  const target = { ownDependency: 'value' };
+  const proxy = new Function('target', `return new Proxy(target, ${ENV_PROXY});`)(target);
+  assert.equal(Reflect.has(proxy, 'ownDependency'), true, 'an own environment binding satisfies with-scope lookup');
+  for (const inherited of ['toString', 'constructor', 'hasOwnProperty']) {
+    assert.equal(Reflect.has(proxy, inherited), false, `${inherited} must NOT satisfy has via the prototype chain (\`k in t\` regression)`);
+  }
+  assert.equal(Reflect.get(proxy, 'ownDependency'), 'value', 'the get trap forwards own reads');
+});
 
 test('buildEndpointModelPayload: credential ladder, keyless declaration and the runtime-probed context gate', () => {
   const src = extractShipped('function buildEndpointModelPayload(row, overrides) {', '\n      }');
@@ -1645,6 +1683,7 @@ ${bookSrc}
   const runCase = (outcome, pre) => {
     const registry = makeRegistry();
     const booked = [];
+    envTarget.bridge = { models: { readModelsReadGeneration: () => 42 } };
     envTarget.inFlightModelCreates = registry;
     envTarget.onSaveCommitted = (key, opts) => { booked.push({ key, opts }); markSaveCommitted(key, opts); };
     // pre receives the FRESH registry so a case can seed prior state
@@ -1689,6 +1728,12 @@ ${bookSrc}
     // asserting an empty seq map on a fresh registry passes even with the
     // delete arm removed (round-39 review).
     legacy: runCase(null, (registry) => { registry.requestSeqByKey.set([...keys][0], 99); }),
+    // Pre-seed requestGenByKey AND return a null ack generation: a null-arm
+    // delete removal or a bogus write leaves the seeded 77 / wrong entry behind.
+    nullAckGen: runCase(null, (registry) => {
+      envTarget.bridge = { models: { readModelsReadGeneration: () => null } };
+      for (const key of keys) registry.requestGenByKey.set(key, 77);
+    }),
   };
   this.result = raw;
 }
@@ -1699,6 +1744,7 @@ ${bookSrc}
   assert.equal(result.absentOk.justSavedBumps, 0, 'a refused booking bumps nothing (no re-render was needed)');
   assert.deepEqual(result.failedAfterAbsent.booked, [], 'a later sibling chain must be refused while the deletion evidence stands');
   assert.deepEqual(result.failedAfterAbsent.absentRetirable, [], 'a refused booking must not grant the absence floor either');
+  assert.equal(result.failedAfterAbsent.justSavedBumps, 0, 'a booking refused by prior deletion evidence bumps nothing (no book write occurred)');
   assert.deepEqual(result.presentOk.booked, result.keys, 'an accepted list presenting the identity invalidates the evidence and books every key');
   // Non-vacuous since round-39: the registry was SEEDED with tombstones for
   // all three keys, so this assertion fails if the invalidation loop is
@@ -1710,6 +1756,9 @@ ${bookSrc}
   assert.deepEqual(result.presentOk.requestGenByKey.map(entry => entry[1]), [42, 42, 42], 'every booking records its ack-time read START boundary');
   assert.equal(result.presentOk.companions.length, 1, 'the exact companion still travels with the primary booking only');
   assert.equal(result.presentOk.justSavedBumps, 3, 'every booked key bumps the just-saved version exactly once (a deleted bump call leaves the disabled state stale)');
+  assert.equal(result.superseded.justSavedBumps, 3, 'superseded bookings still bump once per booked key — present-only bookkeeping must still flush the render');
+  assert.equal(result.deferred.justSavedBumps, 3, 'deferred (null-seq) bookings still bump once per booked key — skipping their bump strands stale button states');
+  assert.equal(result.legacy.justSavedBumps, 3, 'legacy verdict-less bookings still bump once per booked key');
   assert.deepEqual(result.presentOk.committedExact, [result.presentOk.companions[0]], 'the traveling companion joins the committed-exact book');
   assert.equal(result.presentOk.exactByKey.length, 1, 'exactByKey carries exactly the primary → companion mapping');
   assert.deepEqual(result.superseded.booked, result.keys, 'a superseded verdict still books');
@@ -1723,6 +1772,8 @@ ${bookSrc}
   // Non-vacuous since round-39: a stale seq (99) was seeded on the primary
   // key, so this fails if the no-seq delete arm is removed.
   assert.deepEqual(result.legacy.requestSeqByKey, [], 'a booking without a seq must CLEAR any previous seq for that key');
+  assert.deepEqual(result.nullAckGen.booked, result.keys, 'a null ack-generation still books every identity key (non-vacuous case setup)');
+  assert.deepEqual(result.nullAckGen.requestGenByKey, [], 'a null ack generation must DELETE pre-seeded requestGenByKey entries, never leave or overwrite them');
   // The present-only registry sets, asserted directly: the floors arrays
   // above only observe the CALLBACK opts — deleting the set write in
   // markSaveCommitted left those green while the registry itself degraded.
