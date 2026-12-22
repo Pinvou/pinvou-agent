@@ -649,7 +649,7 @@ function runBatch(mode) {
       return { refresh: 'deferred' };
     },
     buildEndpointModelPayload: (row) => ({ id: row.id, model: row.model, base_url: row.base_url, preset: row.preset }),
-    batchReloadAvailable: mode === 'reloadOnlyFailure' || mode === 'reloadOk' || mode === 'reloadDegraded' || mode === 'reloadStale' || mode === 'reloadStalePublishedFailed' || mode === 'reloadOkLiveFailed',
+    batchReloadAvailable: !['failBeta', 'failBetaAndGamma', 'failNull', 'allOk'].includes(mode),
     bridge: {
       models: {
         reloadSavedModels: async () => {
@@ -664,6 +664,9 @@ function runBatch(mode) {
           if (mode === 'reloadDegraded') return { accepted: true, failed: true, requestedSeq: 1 };
           if (mode === 'reloadStale') return { accepted: false, requestedSeq: 1, publishedSeq: 0, publishedModels: [], publishedFailed: false };
           if (mode === 'reloadStalePublishedFailed') return { accepted: false, requestedSeq: 1, publishedSeq: 0, publishedModels: [], publishedFailed: true };
+          if (mode === 'recoverAfterSupersededFailed') return { accepted: false, requestedSeq: 1, publishedSeq: 2, publishedModels: [], publishedFailed: true };
+          if (mode === 'recoverAfterOwnFailed') return { accepted: true, failed: true, requestedSeq: 2 };
+          if (mode === 'recoverAfterFailedLiveFailed') return { accepted: true, failed: true, requestedSeq: 2 };
           return { accepted: true, models: [], requestedSeq: 1 };
         },
         // 活体显示证据(review P2 跟进 @4789b5310):wrapper 回执在尾部其它
@@ -671,11 +674,13 @@ function runBatch(mode) {
         // 在此窗口失败并清掉显示列表时,回执仍是成功形状,裁定必须读共享闭
         // 包现值。reloadOkLiveFailed 钉这个时序。
         readPublishedModelsEvidence:
-          mode === 'reloadOkLiveFailed'
-            ? () => ({ seq: 2, models: [], failed: true })
+          mode === 'reloadOkLiveFailed' || mode === 'recoverAfterFailedLiveFailed'
+            ? () => ({ seq: 3, models: [], failed: true })
             : mode === 'reloadOk' || mode === 'reloadStale'
               ? () => ({ seq: 2, models: [], failed: false })
-              : undefined,
+              : mode === 'recoverAfterSupersededFailed' || mode === 'recoverAfterOwnFailed' || mode === 'healthy'
+                ? () => ({ seq: 3, models: [{ id: 'fresh-row' }], failed: false })
+                : undefined,
       },
     },
     bookSaveOutcome: () => {},
@@ -710,6 +715,10 @@ this.result = {
   reloadStale: runBatch('reloadStale'),
   reloadStalePublishedFailed: runBatch('reloadStalePublishedFailed'),
   reloadOkLiveFailed: runBatch('reloadOkLiveFailed'),
+  recoverAfterSupersededFailed: runBatch('recoverAfterSupersededFailed'),
+  recoverAfterOwnFailed: runBatch('recoverAfterOwnFailed'),
+  recoverAfterFailedLiveFailed: runBatch('recoverAfterFailedLiveFailed'),
+  healthy: runBatch('healthy'),
 };
 `);
   const partial = await result.partial;
@@ -821,6 +830,29 @@ this.result = {
   assert.equal(reloadOkLiveFailed.addResults[0].ok, false, 'the live-failure path renders red');
   assert.equal(reloadOkLiveFailed.pickerCloses, 1, 'the picker closes on the live-failure path');
   assert.equal(reloadOkLiveFailed.floors, 0, 'no absence floor is granted when the live published list failed');
+
+  // Review P3 (round-12 reviewer 206 sequences): a failed receipt (`failed:true`
+  // or superseded `publishedFailed:true`) is stale once a NEWER healthy read
+  // lands during the auxiliary awaits. When live published evidence is
+  // available and healthy (`failed:false`), base refreshFailed on the live
+  // snapshot rather than OR-ing the stale receipt: no red reload-failure
+  // notice, closing floor granted, picker closes.
+  for (const [label, promise] of [
+    ['recoverAfterSupersededFailed', result.recoverAfterSupersededFailed],
+    ['recoverAfterOwnFailed', result.recoverAfterOwnFailed],
+    ['healthy', result.healthy],
+  ]) {
+    const outcome = await promise;
+    assert.equal(outcome.addResults[0].text, 'all-3', `${label}: stale failed receipt superseded by healthy live snapshot must not show red reload notice`);
+    assert.equal(outcome.addResults[0].ok, true, `${label}: result renders as healthy success`);
+    assert.equal(outcome.floors, 1, `${label}: closing absence floor is granted when live list is healthy`);
+    assert.equal(outcome.pickerCloses, 1, `${label}: picker closes on healthy closing state`);
+  }
+  // Conversely a REAL live failure during auxiliary awaits is still caught
+  // even when the closing receipt ALSO failed (not masked, still red, no floor).
+  const recoverFailedLive = await result.recoverAfterFailedLiveFailed;
+  assert.equal(recoverFailedLive.addResults[0].text, 'reloadfailed-3:list-degraded', 'live failed evidence keeps the red reload failure notice');
+  assert.equal(recoverFailedLive.floors, 0, 'live failed evidence grants no absence floor');
 });
 
 test('add-all planner: committedExact joins the snapshot, so a committedExact-only hit is not advertised addable (round-5)', () => {
@@ -1000,4 +1032,100 @@ this.result = {
     [...result.keys].sort((left, right) => left.localeCompare(right)),
     'a present booking grants the absence floor to every identity key of the booking',
   );
+});
+
+
+test('form guard exempts stock firstRun rows only on fresh Add, never edit-mode collisions (review P3)', () => {
+  const startMarker = '\n      const formKeys = modelDuplicationKeys(';
+  const endMarker = '      const saveBlockedInFlight = inFlightHits(formKeys)';
+  const start = settingsViewSource.indexOf(startMarker);
+  const end = settingsViewSource.indexOf(endMarker, start);
+  assert.ok(start > 0 && end > start, 'form identity guard block must stay extractable');
+  const guardSlice = settingsViewSource.slice(start + 1, end);
+
+  const runGuard = (opts) => runWithPickerLogic(`
+${REGISTRY_SRC}
+const inFlightModelCreates = makeRegistry();
+inFlightModelCreates.committed = new Set();
+inFlightModelCreates.committedExact = new Set();
+inFlightModelCreates.listedPairs = ${JSON.stringify(opts.mirrorListedPairs || [])};
+const {
+  model, baseUrl, endpointMode, preset, vendor, initial, models, pendingSavedKeys,
+} = ${JSON.stringify(opts)};
+${guardSlice}
+this.result = { duplicateSaved, introducedSaved, introducedMirror };
+`);
+
+  const stockRow = {
+    id: 'default',
+    model: 'gpt-6.1-sol',
+    base_url: 'https://api.openai.com/v1',
+    preset: 'openai',
+    endpoint_mode: null,
+    vendor: 'openai',
+    first_run_synthesized: true,
+  };
+  const otherRow = {
+    id: 'row-b',
+    model: 'deepseek-flash',
+    base_url: 'https://api.deepseek.com',
+    preset: 'deepseek',
+    endpoint_mode: null,
+    vendor: 'deepseek',
+    first_run_synthesized: false,
+  };
+  const baseOpts = {
+    model: stockRow.model,
+    baseUrl: stockRow.base_url,
+    endpointMode: '',
+    preset: 'openai',
+    vendor: 'openai',
+    pendingSavedKeys: [],
+  };
+
+  // Fresh Add (initial has no persisted id -> editingPair === null): colliding
+  // with the stock firstRun row is exempt so native conversion can proceed.
+  const freshAdd = runGuard({
+    ...baseOpts,
+    initial: { model: stockRow.model, base_url: stockRow.base_url, preset: 'openai' },
+    models: [stockRow, otherRow],
+  });
+  assert.equal(freshAdd.introducedSaved, false, 'fresh Add collision with stock firstRun row stays exempt');
+  assert.equal(freshAdd.duplicateSaved, false, 'fresh Add stock conversion keeps Save enabled');
+
+  // Edit mode of ANOTHER row (initial.id = 'row-b', editingPair !== null)
+  // colliding with the stock firstRun row must NOT be exempted: native
+  // destination_conflicts refuses edit collisions with stock rows.
+  const editOther = runGuard({
+    ...baseOpts,
+    initial: otherRow,
+    models: [stockRow, otherRow],
+  });
+  assert.equal(editOther.introducedSaved, true, 'edit-mode collision with stock firstRun row is NOT exempted in saved list');
+  assert.equal(editOther.duplicateSaved, true, 'edit-mode collision with stock row disables Save');
+
+  // Edit mode's frozen mirror arm applies the identical rule.
+  const stockPair = runWithPickerLogic(`
+const row = ${JSON.stringify(stockRow)};
+const p = identityPair(row.model, row.base_url, savedModelEffectiveRoute(row), row.preset);
+p.firstRun = true;
+p.id = row.id;
+this.result = p;
+`);
+  const editMirror = runGuard({
+    ...baseOpts,
+    initial: otherRow,
+    models: [otherRow],
+    mirrorListedPairs: [stockPair],
+  });
+  assert.equal(editMirror.introducedMirror, true, 'edit-mode frozen mirror collision with stock row is NOT exempted');
+  assert.equal(editMirror.duplicateSaved, true, 'edit-mode mirror collision blocks Save too');
+  const freshMirror = runGuard({
+    ...baseOpts,
+    initial: { model: stockRow.model, base_url: stockRow.base_url, preset: 'openai' },
+    models: [],
+    mirrorListedPairs: [stockPair],
+  });
+  assert.equal(freshMirror.introducedMirror, false, 'fresh Add frozen mirror collision with stock row stays exempt');
+  assert.equal(freshMirror.duplicateSaved, false, 'fresh Add mirror-only stock collision keeps Save enabled');
 });

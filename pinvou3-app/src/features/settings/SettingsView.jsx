@@ -1460,20 +1460,23 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               // list, so the refresh warning must still fire (review P2
               // @551c017b5: the stale-return paths carry the failure in
               // publishedFailed instead of failed).
-              const refreshFailed =
+              const receiptRefreshFailed =
                 (reload && reload.failed === true) ||
                 (reload && reload.accepted === false && reload.publishedFailed === true);
-              // 最终裁定读活体显示证据（审阅 P2 跟进 @4789b5310）：wrapper
-              // 的回执在尾部其它 settings 读取的 await 窗口里会陈旧——另一
-              // 个保存的更新列表读取恰在此窗口失败并清掉显示列表时，回执仍
-              // 是成功形状。readPublishedModelsEvidence 只回读共享闭包现值
-              // （不发起读取），此处以它为准；healthy 现值不改变既有分支。
+              // 最终裁定读活体显示证据（审阅 P2 跟进 @4789b5310 / P3 陈旧失败回执）：
+              // wrapper 的回执在尾部其它 settings 读取的 await 窗口里会陈旧——
+              // 既可能是回执成功而窗口内一次更新读取失败清空了显示列表，也可能
+              // 是回执失败而后续健康读取已经恢复了显示列表。活体证据可读时以
+              // 它现值为准（两个方向都覆盖）；仅当活体证据不可用时回退回执。
+              // readPublishedModelsEvidence 只回读共享闭包现值（不发起读取）。
               const liveEvidence =
                 typeof bridge.models?.readPublishedModelsEvidence === 'function'
                   ? bridge.models.readPublishedModelsEvidence()
                   : null;
-              const liveRefreshFailed = liveEvidence && liveEvidence.failed === true;
-              if (refreshFailed || liveRefreshFailed) {
+              const refreshFailed = liveEvidence
+                ? liveEvidence.failed === true
+                : receiptRefreshFailed;
+              if (refreshFailed) {
                 reloadFailure = new Error(settingsCopy.modelsListRefreshDegraded);
               }
             } catch (reloadError) {
@@ -2369,9 +2372,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const introducedConflict = other => pairConflict(formPair, other)
         && (!editingPair || !pairConflict(editingPair, other));
       // Round-36 review (zhuowp P2-2): a conflict whose only source is the
-      // stock first-run row does not block the add — the native first-run
-      // replacement path absorbs it. firstRun rows ride the pair flag.
-      const introducedSaved = savedOthers.some(other => introducedConflict(other) && !other.firstRun);
+      // stock first-run row does not block a FRESH ADD (`editingPair === null`)
+      // — the native stock-row replacement (`remove_synthesized_default_row`)
+      // runs only on fresh Add, never edit mode, where `destination_conflicts`
+      // refuses edit collisions with the stock row. Edit mode must NOT exempt
+      // `other.firstRun` or Save enables and the backend refuses.
+      const introducedSaved = savedOthers.some(other => introducedConflict(other) && !(other.firstRun && editingPair === null));
       // Read-failure freeze (review P2): the empty list must not retract
       // confirmed identities — the effect above skips the mirror refresh,
       // and this form-level check folds the frozen mirror in (pairwise,
@@ -2384,7 +2390,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // conflict universe through its new exact key (the opening-identity
         // exact filter alone missed it).
         .filter(other => !editingPair || (other.id !== initial.id && other.exact !== editingPair.exact));
-      const introducedMirror = frozenListed.some(other => introducedConflict(other) && !other.firstRun);
+      const introducedMirror = frozenListed.some(other => introducedConflict(other) && !(other.firstRun && editingPair === null));
       const duplicateSaved = introducedSaved
         || keysHit(formKeys, pendingSavedKeys)
         // Round-36 review (zhuowp P2, round thirteen): a surviving committed

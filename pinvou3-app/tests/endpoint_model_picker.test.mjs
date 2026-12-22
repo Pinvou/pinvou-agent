@@ -1871,6 +1871,47 @@ test('CODING_PLAN_CANONICAL_URLS stays mechanically equal to the Rust identify a
   );
 });
 
+test('exposed whitespace before trailing slash folds identically to clean official/custom URLs (round-12 finding 9)', () => {
+  const wsForms = [' /', '\u00A0/', '\u0085/'];
+  for (const tail of wsForms) {
+    const openaiUrl = `https://api.openai.com${tail}`;
+    const openaiDraftRoute = draftEffectiveRoute('', 'openai', 'gpt-6.1-sol', openaiUrl, '');
+    assert.equal(isOfficialOpenaiBaseUrl(openaiUrl), true, `OpenAI official route gate must see ${JSON.stringify(openaiUrl)}`);
+    assert.equal(normalizeBaseUrlKey(openaiUrl), 'https://api.openai.com', `OpenAI canonical key for ${JSON.stringify(openaiUrl)}`);
+    assert.equal(openaiDraftRoute, 'openai_responses', `OpenAI draft route for ${JSON.stringify(openaiUrl)}`);
+
+    const savedOpenai = { model: 'gpt-6.1-sol', base_url: 'https://api.openai.com', preset: 'openai', endpoint_mode: null, vendor: 'openai' };
+    const savedRoute = savedModelEffectiveRoute(savedOpenai);
+    assert.equal(
+      pairConflict(identityPair('gpt-6.1-sol', openaiUrl, openaiDraftRoute, 'openai'), identityPair('gpt-6.1-sol', savedOpenai.base_url, savedRoute, 'openai')),
+      true,
+      `pairConflict must catch the existing OpenAI row for ${JSON.stringify(openaiUrl)}`,
+    );
+    assert.equal(
+      [...modelDuplicationKeys('gpt-6.1-sol', openaiUrl, openaiDraftRoute, 'openai')].some(key =>
+        new Set(modelDuplicationKeys('gpt-6.1-sol', savedOpenai.base_url, savedRoute, 'openai')).has(key)),
+      true,
+      `modelDuplicationKeys must hit the existing OpenAI row keys for ${JSON.stringify(openaiUrl)}`,
+    );
+
+    const dsUrl = `https://api.deepseek.com${tail}`;
+    const dsDraftRoute = draftEffectiveRoute('', 'deepseek', 'deepseek-flash', dsUrl, '');
+    assert.equal(isOfficialDeepSeekBaseUrl(dsUrl), true, `DeepSeek surface for ${JSON.stringify(dsUrl)}`);
+    assert.equal(isOfficialDeepSeekBetaBaseUrl(dsUrl), false, `non-beta DeepSeek spelling must not hit beta for ${JSON.stringify(dsUrl)}`);
+    assert.equal(normalizeBaseUrlKey(dsUrl), 'https://api.deepseek.com', `DeepSeek canonical key for ${JSON.stringify(dsUrl)}`);
+    assert.equal(dsDraftRoute, '', `DeepSeek draft route for ${JSON.stringify(dsUrl)}`);
+
+    const dsBetaUrl = `https://api.deepseek.com/beta${tail}`;
+    assert.equal(isOfficialDeepSeekBetaBaseUrl(dsBetaUrl), true, `DeepSeek beta surface for ${JSON.stringify(dsBetaUrl)}`);
+    assert.equal(normalizeBaseUrlKey(dsBetaUrl), 'https://api.deepseek.com/beta', `DeepSeek beta key stays distinct from origin for ${JSON.stringify(dsBetaUrl)}`);
+    assert.equal(draftEffectiveRoute('', 'deepseek', 'deepseek-flash', dsBetaUrl, ''), '', `DeepSeek beta chat route for ${JSON.stringify(dsBetaUrl)}`);
+
+    const customUrl = `https://gateway.example.com/custom${tail}`;
+    assert.equal(normalizeBaseUrlKey(customUrl), 'https://gateway.example.com/custom', `custom gateway key must not keep exposed tail whitespace for ${JSON.stringify(customUrl)}`);
+    assert.equal(draftEffectiveRoute('', 'openai_compatible', 'custom-model', customUrl, ''), '', `custom gateway draft route for ${JSON.stringify(customUrl)}`);
+  }
+});
+
 test('normalizeBaseUrlKey folds host case ASCII-only, like to_ascii_lowercase', () => {
   // Round-6 review: the Rust key folds scheme+host with
   // `to_ascii_lowercase`, so a non-ASCII (IDN) host keeps its case in the

@@ -107,6 +107,44 @@ const rustTrimEndText = (value) => {
   return text.slice(0, end);
 };
 
+const stripTailSlashes = (text) => {
+  let end = text.length;
+  while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
+  return text.slice(0, end);
+};
+
+// One verbatim pass of Rust `strip_chat_completions_suffix`
+// (src-tauri/src/platform/prefs/model.rs:190): entry `trim_url_tail`
+// (`str::trim` + `trim_end_matches('/')`), then a suffix fixpoint loop where
+// each `/chat/completions` strip re-trims exposed tail whitespace first
+// (`rustTrimEndText`, the tail half of `str::trim`) and exposed slashes second.
+// O(N) overall: only the 17-char tail slice is ASCII-lowercased per iteration.
+const stripChatCompletionsSuffixOnce = (value) => {
+  let text = stripTailSlashes(rustTrimText(String(value ?? '')));
+  const suffix = '/chat/completions';
+  while (asciiLowercaseText(text.slice(-suffix.length)) === suffix) {
+    text = stripTailSlashes(rustTrimEndText(text.slice(0, -suffix.length)));
+  }
+  return text;
+};
+
+// Two composed `strip_chat_completions_suffix` passes — the shape Rust's
+// `canonical_url_key` actually probes (`strip_chat_completions_suffix` over the
+// already-once-stripped `normalize_provider_metadata` base_url). The second
+// pass's entry `trim()` + slash strip re-trims whitespace EXPOSED by the first
+// pass's slash strip (`"https://api.openai.com /"` → `"https://api.openai.com "`
+// → `"https://api.openai.com"`) and strips any `/chat/completions` suffix that
+// re-trim exposes (`"…/chat/completions /"`). Raw form drafts are probed through
+// this helper so booking keys and route folds land on the same endpoint Rust
+// computes after persistence normalization. Output is slash-free and
+// suffix-free, though its tail can still end in whitespace exposed by the
+// last slash strip — callers pass raw input to each arm rather than chaining
+// probes on an already-probed intermediate.
+const stripChatCompletionsSuffixProbe = (value) => {
+  const once = stripChatCompletionsSuffixOnce(value);
+  return stripChatCompletionsSuffixOnce(once);
+};
+
 // The canonical coding-plan endpoints `identify_coding_plan_endpoint`
 // (src-tauri/src/platform/prefs/model.rs) rewrites a recognized base_url to
 // — spelled exactly as the Rust match arms (kept in sync mechanically by
@@ -142,66 +180,14 @@ const migrateMinimaxLegacyOrigin = text => {
 };
 
 const normalizeBaseUrlKeyRaw = baseUrl => {
-  // Linear index scan instead of a /\/+$/ regex: sonarjs/super-linear-regex
-  // flags the trailing-slash strip, and the index scan is just as clear
-  // while staying O(N) on adversarial all-slash input (a slice-per-slash
-  // loop re-copies the whole tail every round). '/' is one UTF-16 unit
-  // (U+002F) and never occurs inside a surrogate pair, so the unit compare
-  // is the exact Rust char compare. The
-  // scheme+authority lowercases at the end of this function (hosts are
-  // case-insensitive); the path keeps its case — see the fold at the
-  // bottom for the RFC 3986 contract.
-  let text = rustTrimText(String(baseUrl || ''));
-  let end = text.length;
-  while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
-  text = text.slice(0, end);
-  // Mirror the Rust persistence normalization (strip_chat_completions_suffix,
-  // src-tauri/src/platform/prefs/model.rs): upsert_model rewrites a
-  // /chat/completions-suffixed URL to its base before the record is ever
-  // listed, so the dedup key must fold the same suffix or a booking made from
-  // the raw form URL can never match its own canonical listed record — the
-  // false already-exists guard would then survive the record's deletion for
-  // the whole session (review P2: full-URL → canonical list → delete →
-  // re-add). The suffix matches case-insensitively on a folded copy with the
-  // prefix case preserved. IDEMPOTENT fold (review P2, the triple-suffix
-  // witness): the native pipeline strips at several stages
-  // (normalize_model_record, upsert_model's record pass, the whole-list save
-  // pass), so a single strip let a `.../chat/completions/chat/completions/
-  // chat/completions` form key judge an INTERMEDIATE url while persistence
-  // landed at the bare /v1 identity — loop to the suffix-free form, the same
-  // contract as the Rust arm.
-  // Round-38 review (finding 7): the fold used to lowercase the FULL string
-  // on every iteration — O(N²) on repeated suffixes (an 850KB URL measured
-  // seconds). Only the 17-char tail decides the match: fold that slice
-  // per iteration with the ASCII-only helper (linear overall, and the same
-  // fold set as the Rust strip's to_ascii_lowercase probe — a Unicode
-  // toLowerCase would over-fold a homoglyph tail onto the suffix where the
-  // Rust strip keeps it).
-  const COMPLETIONS_SUFFIX = '/chat/completions';
-  while (asciiLowercaseText(text.slice(-COMPLETIONS_SUFFIX.length)) === COMPLETIONS_SUFFIX) {
-    text = text.slice(0, -COMPLETIONS_SUFFIX.length);
-    // The strip exposes a fresh trailing slash (a repeated separator before
-    // the completion path, "/v1//chat/completions") and can expose trailing
-    // whitespace of the original (wrapped paste) — mirror the Rust
-    // per-iteration trim(): whitespace first, then the exposed slashes, so
-    // the key matches the canonical listed identity.
-    text = rustTrimEndText(text);
-    let tailEnd = text.length;
-    while (tailEnd > 0 && text.charAt(tailEnd - 1) === '/') tailEnd -= 1;
-    text = text.slice(0, tailEnd);
-  }
-  // Mirror the Rust persistence migration (migrated_minimax_base_url,
-  // src-tauri/src/platform/prefs/model.rs): the deprecated api.minimax.chat
-  // origin is rewritten to api.minimaxi.com at save AND load, so a
-  // legacy-origin form URL and its migrated listed record are ONE endpoint
-  // in the persisted identity space — without this fold the second
-  // legacy-form save passes the guard and lands a duplicate pair (review
-  // P2: a legacy endpoint and its replacement compare as different
-  // identities here while the native writer normalizes both to the same
-  // endpoint and inserts by record id). Byte-identical swap: exact-origin
-  // match, or legacy prefix with a following '/', remainder case preserved
-  // (the Rust comparison also ASCII-lowercases; the trailing lowercase
-  // below folds the key either way).
+  // Form-side mirror of the persisted base_url probe: two composed Rust
+  // `strip_chat_completions_suffix` passes (entry `trim_url_tail` + suffix
+  // fixpoint re-trimming exposed whitespace then slashes each round). The
+  // second pass removes whitespace exposed by the first pass's slash strip
+  // (`"https://api.openai.com /"` → `"https://api.openai.com"`) just like
+  // Rust `canonical_url_key` probing the once-normalized stored URL. Linear
+  // index scans keep all-slash inputs O(N) (no super-linear regex).
+  let text = stripChatCompletionsSuffixProbe(baseUrl);
   text = migrateMinimaxLegacyOrigin(text);
   // Mirror the Rust persistence identification (identify_coding_plan_endpoint,
   // src-tauri/src/platform/prefs/model.rs): a recognized coding-plan endpoint
@@ -292,22 +278,7 @@ const isBareHttpsAuthorityBaseUrl = (baseUrl, expectedAuthority) => {
 // bare comparison itself stays fail-closed (see the helper above): `:443`,
 // other paths and HTTP downgrades fall through to the raw key.
 const bareHostKeyFold = (baseUrl, host) => {
-  let text = rustTrimText(String(baseUrl || ''));
-  let end = text.length;
-  while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
-  text = text.slice(0, end);
-  // ASCII fold of the 17-char tail per iteration (round-38 finding 7
-  // linearization, the same shape as the raw chain above).
-  while (asciiLowercaseText(text.slice(-'/chat/completions'.length)) === '/chat/completions') {
-    text = text.slice(0, -'/chat/completions'.length);
-    // Exposed whitespace first, then the exposed slashes — the Rust
-    // per-iteration order.
-    text = rustTrimEndText(text);
-    let tailEnd = text.length;
-    while (tailEnd > 0 && text.charAt(tailEnd - 1) === '/') tailEnd -= 1;
-    text = text.slice(0, tailEnd);
-  }
-  return isBareHttpsAuthorityBaseUrl(text, host);
+  return isBareHttpsAuthorityBaseUrl(migrateMinimaxLegacyOrigin(stripChatCompletionsSuffixProbe(baseUrl)), host);
 };
 
 /**
@@ -351,18 +322,22 @@ const bareHostKeyFold = (baseUrl, host) => {
  * distinct — all in BOTH layers.
  */
 const normalizeBaseUrlKey = baseUrl => {
+  // Each arm probes the RAW input with the SAME two-pass
+  // `stripChatCompletionsSuffixProbe` internally (never an already-probed
+  // intermediate, which would run extra strip passes), mirroring Rust
+  // `canonical_url_key` running its non-suffix-stripping predicates once on
+  // `route_probe = strip_chat_completions_suffix(stored_base_url)`.
   const key = normalizeBaseUrlKeyRaw(baseUrl);
-  const routeProbe = migrateMinimaxLegacyOrigin(rustTrimText(String(baseUrl || '')));
-  if (isOfficialOpenaiBaseUrl(routeProbe)) return 'https://api.openai.com';
-  if (isOfficialDeepSeekBetaBaseUrl(routeProbe)) return 'https://api.deepseek.com/beta';
-  if (isOfficialDeepSeekBaseUrl(routeProbe)) return 'https://api.deepseek.com';
+  if (isOfficialOpenaiBaseUrl(baseUrl)) return 'https://api.openai.com';
+  if (isOfficialDeepSeekBetaBaseUrl(baseUrl)) return 'https://api.deepseek.com/beta';
+  if (isOfficialDeepSeekBaseUrl(baseUrl)) return 'https://api.deepseek.com';
   // After the deepseek non-beta arm, before the raw fallthrough — the same
   // position as the Rust canonical_url_key arms: a bare official moonshot
   // host books its `/v1` identity (bareHostKeyFold).
-  if (bareHostKeyFold(routeProbe, 'api.moonshot.ai')) return 'https://api.moonshot.ai/v1';
-  if (bareHostKeyFold(routeProbe, 'api.moonshot.cn')) return 'https://api.moonshot.cn/v1';
-  if (bareHostKeyFold(routeProbe, 'api.minimax.io')) return 'https://api.minimax.io/v1';
-  if (bareHostKeyFold(routeProbe, 'api.minimaxi.com')) return 'https://api.minimaxi.com/v1';
+  if (bareHostKeyFold(baseUrl, 'api.moonshot.ai')) return 'https://api.moonshot.ai/v1';
+  if (bareHostKeyFold(baseUrl, 'api.moonshot.cn')) return 'https://api.moonshot.cn/v1';
+  if (bareHostKeyFold(baseUrl, 'api.minimax.io')) return 'https://api.minimax.io/v1';
+  if (bareHostKeyFold(baseUrl, 'api.minimaxi.com')) return 'https://api.minimaxi.com/v1';
   return key;
 };
 
@@ -447,50 +422,17 @@ export function isOpenaiResponsesWireModelId(modelId) {
  * @returns {boolean} Whether the URL is the official OpenAI endpoint.
  */
 export function isOfficialOpenaiBaseUrl(baseUrl) {
-  // Loop form, not regex: trim_end_matches strips the suffix REPEATEDLY
-  // (Rust semantics — `…/v1/v1` folds to the official host), and the
-  // sonar super-linear guard rejects the equivalent quantified pattern.
-  let normalized = rustTrimText(String(baseUrl || ''));
-  // Same linear index-scan tail-slash strip as the key chain (O(N) on
-  // all-slash input; '/' is a single UTF-16 unit, U+002F).
-  let end = normalized.length;
-  while (end > 0 && normalized.charAt(end - 1) === '/') end -= 1;
-  normalized = normalized.slice(0, end);
-  // Round-16b (zhuowp P2): the form side feeds this predicate the RAW
-  // endpoint input, which may be the full completion URL
-  // (`…/v1/chat/completions`) — persistence rewrites that to its base
-  // (strip_chat_completions_suffix, prefs/model.rs) before the record is
-  // ever listed, and the dedup URL key already folds the same suffix
-  // (normalizeBaseUrlKey). Fold it here too (idempotent loop — the native
-  // pipeline strips at several stages, each re-trimming the slash), or an
-  // official GPT entry typed by its completion URL derives a Chat route on
-  // the form side while the saved record derives Responses, and the
-  // identity splits around the same wire. The Rust arm needs no fold: it
-  // only ever sees the persistence-normalized stored base_url. The loop
-  // mirrors the Rust fold's shape: tail slashes first, then suffix strips
-  // that re-trim the exposed separator each round. ASCII fold of the tail
-  // slice per iteration (round-38 finding 7: the full-string lowercase per
-  // pass was O(N²); the 17-char tail decides the match, ASCII-only like the
-  // Rust arm's to_ascii_lowercase).
-  while (asciiLowercaseText(normalized.slice(-'/chat/completions'.length)) === '/chat/completions') {
-    normalized = normalized.slice(0, -'/chat/completions'.length);
-    // Rust per-iteration trim(): exposed whitespace before the slash run
-    // (wrapped paste) is trimmed first, then the slashes.
-    normalized = rustTrimEndText(normalized);
-    let tailEnd = normalized.length;
-    while (tailEnd > 0 && normalized.charAt(tailEnd - 1) === '/') tailEnd -= 1;
-    normalized = normalized.slice(0, tailEnd);
-  }
-  // REVIEW round-7: ASCII-only fold, like Rust to_ascii_lowercase (Unicode
-  // toLowerCase folds the U+212A homoglyph and over-folded here).
+  // Two-pass Rust suffix-strip probe removes suffixes and whitespace exposed
+  // by slash stripping in the same order as persistence + canonical_url_key.
+  // Rust `is_official_openai_base_url(&route_probe)` applies
+  // `base_url.trim().trim_end_matches('/')` on the probed string itself.
+  let normalized = stripTailSlashes(rustTrimText(stripChatCompletionsSuffixProbe(baseUrl)));
+  // ASCII-only fold, like Rust to_ascii_lowercase (Unicode toLowerCase folds
+  // the U+212A homoglyph and over-folded here).
   normalized = asciiLowercaseText(normalized);
   while (normalized.endsWith('/v1')) normalized = normalized.slice(0, -3);
-  // REVIEW round-2 (option B): fold the explicit default port where the
-  // transport already does — `https://api.openai.com:443` IS
-  // `https://api.openai.com` on the wire, so the route must not depend on
-  // the port spelling (the identity key follows the route outcome; see the
-  // Rust arm for the near-miss guards). A non-default port (`:8443`) stays
-  // distinct.
+  // Fold the explicit default port: `https://api.openai.com:443` IS
+  // `https://api.openai.com` on the wire (non-default ports stay distinct).
   if (normalized.endsWith(':443')) normalized = normalized.slice(0, -':443'.length);
   return normalized === 'https://api.openai.com';
 }
@@ -514,9 +456,10 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
  * - beta: `https://api.deepseek.com/beta` — a DISTINCT wire surface
  *   (`beta/chat/completions`, `function.strict` kept), never folded onto
  *   the origin.
- * Everything else — `:443` spellings, `/beta/v1`, `/v1/beta`, padded URLs,
- * query/fragment tails, other paths — is outside the official family, like
- * the foundation. Residuals disclosed at the Rust gate's doc: the raw key's
+ * Everything else — `:443` spellings, `/beta/v1`, `/v1/beta`, query/fragment
+ * tails, other paths — is outside the official family after the form-probe
+ * strip, like the foundation (the form probe strips entry padding and exposed
+ * boundary whitespace before the three-spelling membership check). Residuals disclosed at the Rust gate's doc: the raw key's
  * default-port omission still folds a bare `:443` (and `:443/beta`) onto
  * the origin (beta) KEY while the predicate answers false and dispatch
  * falls to the record's preset arm; `:443/v1`, `/v1/beta`, `/beta/v1` and
@@ -540,43 +483,12 @@ export function isOfficialOpenaiBaseUrl(baseUrl) {
  * @returns {'non-beta'|'beta'|null} The official surface, or null.
  */
 function deepseekOfficialSurface(baseUrl) {
-  // JS-only extra vs the Rust predicate — see the JSDoc: a pasted
-  // `…/v1/chat/completions` must fold like its normalized form. The entry
-  // trim is the strip layer's trim_url_tail (str::trim + trailing
-  // slashes), the same first link as the Rust pipeline.
-  let routeProbe = rustTrimText(String(baseUrl || ''));
-  // Same linear index-scan tail-slash strip as the key chain (O(N) on
-  // all-slash input; '/' is a single UTF-16 unit, U+002F).
-  let end = routeProbe.length;
-  while (end > 0 && routeProbe.charAt(end - 1) === '/') end -= 1;
-  routeProbe = routeProbe.slice(0, end);
-  // Loop form, not regex: the sonar super-linear guard rejects the
-  // equivalent quantified pattern. ASCII fold of the tail slice per
-  // iteration (round-38 finding 7: the full-string lowercase per pass was
-  // O(N²); the 17-char tail decides the match, ASCII-only like the Rust
-  // arm's to_ascii_lowercase).
-  while (asciiLowercaseText(routeProbe.slice(-'/chat/completions'.length)) === '/chat/completions') {
-    routeProbe = routeProbe.slice(0, -'/chat/completions'.length);
-    // The strip exposes a fresh trailing slash (a repeated separator before
-    // the completion path, "/v1//chat/completions") and can expose trailing
-    // whitespace of the original (wrapped paste) — re-trim both before the
-    // next suffix check, like the Rust per-iteration chain (whitespace
-    // first, then the slashes).
-    routeProbe = rustTrimEndText(routeProbe);
-    let tailEnd = routeProbe.length;
-    while (tailEnd > 0 && routeProbe.charAt(tailEnd - 1) === '/') tailEnd -= 1;
-    routeProbe = routeProbe.slice(0, tailEnd);
-  }
-  // The Rust surface predicate itself (round-11 finding 5):
-  // trim_end_matches('/') + ASCII fold ONLY. No whitespace trim — the KEY
-  // chain's rustTrim is a separate concern and stays in normalizeBaseUrlKey;
-  // no `:443` strip; no `/beta`+`/v1` fixpoint (RESCINDED with the
-  // foundation alignment — see the JSDoc).
-  let slashEnd = routeProbe.length;
-  while (slashEnd > 0 && routeProbe.charAt(slashEnd - 1) === '/') slashEnd -= 1;
-  routeProbe = routeProbe.slice(0, slashEnd);
-  // ASCII-only fold, like Rust to_ascii_lowercase (Unicode toLowerCase
-  // folds the U+212A KELVIN homoglyph and over-folded — the round-7 fix).
+  // JS-only pre-strip of the `/chat/completions` suffix + entry trim (the
+  // foundation predicate itself does `trim_end_matches('/')` only): two
+  // composed Rust `strip_chat_completions_suffix` passes clean both the
+  // completion suffix AND whitespace exposed by slash strips (`" /"`,
+  // `"\u00A0/"`) before the exact three-spelling canonical check below.
+  const routeProbe = stripChatCompletionsSuffixProbe(baseUrl);
   const normalized = asciiLowercaseText(routeProbe);
   if (normalized === 'https://api.deepseek.com' || normalized === 'https://api.deepseek.com/v1') {
     return 'non-beta';

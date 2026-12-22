@@ -168,11 +168,11 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             // probing error.message saw undefined and the backend's real
             // refusal text (e.g. the occupied-identity "already exists"
             // message the edit-intent lane surfaces) could never render —
-            // only the generic floor did. A truthy non-string message is
-            // stringified instead of throwing on .trim(); object/absent
-            // rejections without a usable message keep the localized
-            // generic floor (stringifying the object would render
-            // '[object Object]'/'undefined' garbage the old floor avoided).
+            // only the generic floor did. A non-string `.message` is NOT
+            // stringified — non-string messages and object/absent rejections
+            // without a usable string message floor to the localized generic
+            // copy (stringifying them would render '[object Object]' /
+            // 'undefined' garbage).
             const message = error && typeof error === 'object' ? error.message : error;
             const raw = typeof message === 'string' ? message.trim() : '';
             setEffortSaveError(raw || t.saveModelFailed);
