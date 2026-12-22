@@ -91,8 +91,12 @@ feat 分支没有的部分，本方案新增：
    对话已截断，turn 复用冲突与是否恢复代码无关。独立的 restore_checkpoint IPC 命令
    已移除（无前端调用方，且「只恢复代码不动对话」恰是本特性要消除的分叉形态）。
    作废失败或进程在「截断落盘后、作废前」崩溃时残留的旧分支快照由**预检和解**兜底：
-   每次回退预检按 `_rewound_turns.json` 的记录（备份先于截断落盘，记录存在即截断已
-   生效）重放作废——`turn > kept_turns` 且创建于该次回退之前的 Turn 快照必属被弃分支
+   每次回退预检按 `_rewound_turns.json` 的记录重放作废，但备份先于截断落盘，记录存在
+   本身不证明截断已提交：仅当记录的 `truncated_revision` 非空且当前 transcript revision
+   （`transcript_revision` 对消息序列序列化后的 SHA-256）与之精确相等时才作废
+   （`should_reconcile_stale_turn`）——截断前失败的记录（当前仍是 `original_revision`）、
+   旧版空 `truncated_revision` 记录、回退后普通编辑或新轮导致 revision 漂移的记录一律跳过；
+   通过门控后 `turn > kept_turns` 且创建于该次回退之前的 Turn 快照必属被弃分支
    （新分支同号快照创建于回退后，不受波及；秒级时间戳下同秒条目无法区分归属，按被弃
    处理——误删只令后续回退降级，漏删会重新引入 first-wins 劫持），作废最终一致、自愈
    （2026-09-02 评审 finding 修复，`invalidate_stale_turn_checkpoints` + 回归测试锚定）
