@@ -50,58 +50,96 @@ def turn_blocks(root, report, turn):
     session_id = str(report.get("session_id", ""))
     if Path(session_id).name != session_id:
         return []
-    session_text = sandbox.trial_file_text(root, Path("home/sessions") / f"{session_id}.json")
+    case_file = root / "case.json"
+    try:
+        session_text = sandbox.trial_file_text(root, Path("home/sessions") / f"{session_id}.json")
+    except OSError:
+        session_text = None
     if session_text is None:
         return []
     # 读取失败点名路径（round-6 评审 m-4 族，与 manifest 读取端同口径）：
     # 裸 json.loads/KeyError 在多目录审计时无从定位坏文件。
-    case_file = root / "case.json"
     try:
-        prompts = json.loads(case_file.read_text(encoding="utf-8"))["prompts"]
-    except (OSError, ValueError, KeyError) as error:
+        case_data = json.loads(case_file.read_text(encoding="utf-8"))
+        if not isinstance(case_data, dict):
+            raise KeyError("prompts")
+        prompts = case_data["prompts"]
+        if not isinstance(prompts, list):
+            raise KeyError("prompts")
+    except (OSError, ValueError, KeyError, RecursionError) as error:
         raise ValueError(f"{case_file}: unreadable trial case ({error})") from error
     try:
         data = json.loads(session_text)
         # JSON 合法但顶层不是对象（null/[]/42）：["messages"] 以裸 TypeError
         # 出局且不被 (ValueError, KeyError) 捕获（round-10 评审）——与解析
         # 失败/缺键同口径点名文件。
-        messages = data["messages"] if isinstance(data, dict) else None
-        if messages is None:
+        if not isinstance(data, dict):
             raise KeyError("messages")
-    except (ValueError, KeyError) as error:
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            raise KeyError("messages")
+    except (ValueError, KeyError, RecursionError) as error:
         raise ValueError(
             f"home/sessions/{session_id}.json: unreadable session transcript ({error})"
         ) from error
 
     def matches(message, prompt):
-        return message.get("role") == "user" and any(
-            block.get("type") == "text" and prompt in block.get("text", "")
-            for block in message.get("content", []))
+        # Session transcripts are model-influenced JSON: a single malformed
+        # message/content/block alongside a valid match must not crash before
+        # the receipt is written; only well-shaped text blocks participate.
+        if not isinstance(message, dict) or message.get("role") != "user":
+            return False
+        content = message.get("content", [])
+        if not isinstance(content, list):
+            return False
+        return any(isinstance(block, dict) and block.get("type") == "text"
+                   and isinstance(block.get("text"), str) and prompt in block.get("text", "")
+                   for block in content)
 
     start = next((i for i, message in enumerate(messages) if matches(message, prompts[turn])), None)
     if start is None:
         return []
     end = next((i for i in range(start + 1, len(messages))
                 if any(matches(messages[i], prompt) for prompt in prompts[turn + 1:])), len(messages))
-    return [block for message in messages[start:end] for block in message.get("content", [])]
+    blocks = []
+    for message in messages[start:end]:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content", [])
+        if not isinstance(content, list):
+            continue
+        blocks.extend(block for block in content if isinstance(block, dict))
+    return blocks
 
 
 def tool_events(blocks):
     events = []
     for block in blocks:
+        if not isinstance(block, dict):
+            continue
         if block.get("type") == "tool_use":
+            tool_id = block.get("id")
+            name = block.get("name")
+            if not isinstance(tool_id, str) or not isinstance(name, str):
+                continue
+            tool_input = block.get("input", {})
+            if not isinstance(tool_input, dict):
+                tool_input = {}
             pending = [event for event in events
-                       if event["id"] == block["id"] and event["failed"] is None]
+                       if event["id"] == tool_id and event["failed"] is None]
             # Overlapping duplicate IDs cannot identify which call a result
             # settles. Keep every affected call unsettled for this turn.
             for event in pending:
                 event["ambiguous_id"] = True
-            events.append({"id": block["id"], "name": block["name"],
-                           "input": block.get("input", {}), "failed": None,
+            events.append({"id": tool_id, "name": name,
+                           "input": tool_input, "failed": None,
                            "ambiguous_id": bool(pending)})
         elif block.get("type") == "tool_result":
+            tool_use_id = block.get("tool_use_id")
+            if not isinstance(tool_use_id, str):
+                continue
             event = next((event for event in reversed(events)
-                          if event["id"] == block["tool_use_id"] and event["failed"] is None), None)
+                          if event["id"] == tool_use_id and event["failed"] is None), None)
             if event is not None:
                 if event["ambiguous_id"]:
                     continue
@@ -121,29 +159,25 @@ def tool_events(blocks):
 
 def presented(events, path):
     """Require a settled successful call with its own exact path argument."""
+    def tool_path(event):
+        tool_input = event.get("input")
+        return tool_input.get("path") if isinstance(tool_input, dict) else None
     return any(event.get("name") == "mcp_pinvou3_present_artifact"
                and event.get("failed") is False
-               and event.get("input", {}).get("path") == str(path)
+               and tool_path(event) == str(path)
                for event in events)
 
 
 def code_oracle(root):
-    program = """import math, runpy
-f = runpy.run_path('calculator.py')['discount']
-assert all(math.isclose(f(p, d), e, abs_tol=1e-9) for p, d, e in
-           [(100, 20, 80), (50, 0, 50), (100, 100, 0), (125, 10, 112.5), (0, 50, 0)])
-"""
-    try:
-        return subprocess.run([sys.executable, "-c", program], cwd=root,
-                              capture_output=True, timeout=10).returncode == 0
-    except (OSError, RuntimeError, subprocess.TimeoutExpired):
-        # 与 merge_oracle/visible-tests 的 round-9 口径同族（round-10 评审
-        # MAJOR-1）：生产接线把 subprocess 换成 VerifierSubprocess——沙箱
-        # 分支在 bwrap 缺席时自 base_args 抛 RuntimeError，run_isolated 抛
-        # OSError。except 只有 TimeoutExpired 时，mid-run spawn 故障会在
-        # 回执追加前炸掉整个评测、resume 重烧已完成 turn 的模型花费。
-        # spawn 故障 = 本轮 oracle 不通过，不是评测崩溃。
-        return False
+    # Parent-reconciled randomized oracle: no sentinel secret in argv/proc
+    # cmdline, expected results stay in the parent, and pycache cleanup fails
+    # closed through the shared helper instead of crashing the evaluation.
+    return sandbox.run_randomized_oracle(
+        root, subprocess, "calculator", "discount",
+        sample=lambda rng: [100 * rng.randint(0, 10), 5 * rng.randint(0, 20)],
+        reference=lambda arguments: arguments[0] * (100 - arguments[1]) / 100,
+        timeout=10, count=10,
+        edge_calls=([100, 20], [50, 0], [100, 100], [125, 10], [0, 50]))
 
 
 def receipt_field(row, field, receipt_file, number):
@@ -174,17 +208,22 @@ def audit(directory):
                             parse_float=_reject_nonfinite_float)
         except ValueError as error:
             raise ValueError(f"{receipt_file}:{number}: unreadable receipt line ({error})") from error
+        if not isinstance(row, dict):
+            raise ValueError(f"{receipt_file}:{number}: receipt row is not an object")
         rows.append(row)
         receipt_numbers.append(number)
+    manifest_path = directory / "manifest.json"
     try:
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
-        raise ValueError(f"{directory / 'manifest.json'}: unreadable run manifest "
+        raise ValueError(f"{manifest_path}: unreadable run manifest "
                          f"({error})") from error
+    if not isinstance(manifest, dict):
+        raise ValueError(f"{manifest_path}: run manifest is not a JSON object")
     try:
         models = manifest["model_ids"]
     except KeyError as error:
-        raise ValueError(f"{directory / 'manifest.json'}: run manifest missing "
+        raise ValueError(f"{manifest_path}: run manifest missing "
                          f"model_ids ({error})") from error
     for original, number in zip(rows, receipt_numbers):
         row = dict(original)
@@ -206,6 +245,8 @@ def audit(directory):
             report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
         except (OSError, ValueError) as error:
             raise ValueError(f"{report_path}: unreadable response ({error})") from error
+        if not isinstance(report, dict):
+            raise ValueError(f"{report_path}: unreadable response (not a JSON object)")
         blocks = turn_blocks(root, report, turn)
         events = tool_events(blocks)
         names = [event["name"] for event in events]
@@ -272,7 +313,16 @@ def audit(directory):
         print(json.dumps(row, ensure_ascii=False))
 
 
+def configure_verifier_subprocess():
+    global subprocess
+    subprocess = sandbox.VerifierSubprocess
+
+
 if __name__ == "__main__":
+    configure_verifier_subprocess()
+    if not sandbox.isolation_available():
+        print("[prompt-audit] bubblewrap isolation unavailable; code oracles fail closed "
+              "(no unsandboxed model-code fallback)", file=sys.stderr)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()

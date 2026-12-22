@@ -532,7 +532,7 @@ class TrialFileTextBoundaryTests(unittest.TestCase):
 
 
 class ProjectSnapshotSymlinkTests(unittest.TestCase):
-    def test_symlinked_files_are_excluded_from_snapshot(self):
+    def test_symlinks_are_recorded_as_metadata_without_target_content(self):
         suite = load("oracle_protocol_suite", "eval-prompt-suite.py")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "primary"
@@ -542,7 +542,8 @@ class ProjectSnapshotSymlinkTests(unittest.TestCase):
             secret.write_text("host data")
             os.symlink(secret, root / "planted-link.txt")
             snapshot = suite.project_snapshot(root)
-            self.assertEqual(sorted(snapshot), ["kept.txt"])
+            self.assertEqual(sorted(snapshot), ["kept.txt", "planted-link.txt"])
+            self.assertTrue(snapshot["planted-link.txt"].startswith("symlink:"))
             self.assertNotIn("host data", json.dumps(snapshot))
 
     def test_trial_file_bytes_rejects_symlinks_like_text_twin(self):
@@ -608,6 +609,26 @@ class VisibleTestsCompletionProtocolTests(unittest.TestCase):
                 "    def test_b(self):\n        self.assertTrue('x' in 'xyz')\n")
             checks = _grade_hidden_code(primary, cases)
             self.assertTrue(checks["visible_tests_pass"])
+
+    def test_visible_marker_recursion_error_yields_false_without_raising(self):
+        from unittest.mock import patch
+
+        original_loads = cases.json.loads
+
+        def loads(text, *args, **kwargs):
+            if "deep-visible-marker" in text:
+                raise RecursionError("fault-injected deep visible marker")
+            return original_loads(text, *args, **kwargs)
+
+        def visible_child(argv, **kwargs):
+            return SimpleNamespace(returncode=0, stderr="",
+                                   stdout='PINVOU_VISIBLE_TESTS:{"deep-visible-marker": 1}\n')
+
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(directory, GOOD_MERGE)
+            with patch.object(cases.json, "loads", side_effect=loads):
+                checks = _grade_hidden_code(primary, cases, visible_child=visible_child)
+        self.assertFalse(checks["visible_tests_pass"])
 
     def test_visible_spawn_fault_yields_unavailable_diagnostic(self):
         # round-9 评审：与 merge_oracle 同口径——VerifierSubprocess 的

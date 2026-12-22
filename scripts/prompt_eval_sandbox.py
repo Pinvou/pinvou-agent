@@ -3,9 +3,14 @@
 import json
 import atexit
 from functools import lru_cache
+import io
+import math
 import os
 from pathlib import Path
+import random
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -13,6 +18,9 @@ import tempfile
 
 VISIBLE_ROOT = "/work/trial"
 VISIBLE_AGENT = "/opt/pinvou-eval/agent"
+MAX_TRIAL_FILE_BYTES = 32 * 1024 * 1024
+UNITTEST_MARKER = "PINVOU_UNITTEST:"
+ORACLE_MARKER = "PINVOU_ORACLE:"
 
 # bwrap 常驻沙箱成为 PID 1 且保留其继承环境；--clearenv 只净化 exec 出来的
 # 子进程。若以控制器进程的完整环境启动 bwrap，沙箱内的同 uid 代码可经
@@ -74,33 +82,258 @@ def _trial_file_path(root, relative):
     return path
 
 
-def trial_file_text(root, relative):
+def _read_trial_file(path, limit):
+    # Read cap: a single file in the model-writable workspace can be inflated
+    # to GB scale (session restore, report/timing reads all pull it whole into
+    # memory before the receipt is written); read one byte past the cap to
+    # detect over-limit and treat it as missing (fail closed). A single binary
+    # read also avoids the stat-to-read race growing the file.
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(limit + 1)
+    except OSError:
+        return None
+    return None if len(data) > limit else data
+
+
+def trial_file_text(root, relative, limit=None):
     """Read root/relative only when the file is exactly where the trusted
     trial layout puts it. The namespace has ended by the time the host reads
     model-produced files, so an is_file()/read_text() pair would follow a
     symlink planted inside the model-modifiable workspace against the host
     filesystem and leak host content into artifacts or scoring text (round-2
     review P2). Any symlinked component (including the file itself) changes
-    the realpath and is rejected; a genuinely absent file reads as None. The
-    root is anchored through its own realpath, so non-canonical ancestor
-    mounts like macOS /var -> /private/var do not disqualify honest files."""
+    the realpath and is rejected; a genuinely absent or unreadable file (or
+    an I/O failure during open/read) reads as None. The root is anchored
+    through its own realpath, so non-canonical ancestor mounts like macOS
+    /var -> /private/var do not disqualify honest files."""
     path = _trial_file_path(root, relative)
     if path is None:
+        return None
+    data = _read_trial_file(path, MAX_TRIAL_FILE_BYTES if limit is None else limit)
+    if data is None:
         return None
     # 模型可写判分文件的父端读取固定 UTF-8 并容忍坏字节（round-g 复审
     # P2-1）：locale 严格解码会让混入非 UTF-8 字节的工件在回执追加前
     # 抛 UnicodeDecodeError 崩掉整个评测，resume 重耗模型调用。坏字节
     # 以 U+FFFD 原地保留，判负语义不随 locale 漂移。
-    return path.read_text(encoding="utf-8", errors="replace")
+    return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace").read()
 
 
-def trial_file_bytes(root, relative):
+def trial_file_bytes(root, relative, limit=None):
     """Bytes twin of trial_file_text for readers that must salvage raw lines
-    from a torn runtime write under the same trusted-root constraint."""
+    from a torn runtime write under the same trusted-root constraint; missing
+    or unreadable files and I/O failures return None."""
     path = _trial_file_path(root, relative)
     if path is None:
         return None
-    return path.read_bytes()
+    return _read_trial_file(path, MAX_TRIAL_FILE_BYTES if limit is None else limit)
+
+
+def _force_remove_tree(path):
+    # Iterative post-order traversal avoids Python recursion limits on deep
+    # model-created trees; lstat keeps symlinks unlinked without following.
+    pending = [(Path(path), False)]
+    while pending:
+        current, expanded = pending.pop()
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            current.unlink()
+            continue
+        if expanded:
+            current.rmdir()
+            continue
+        # unlink/rmdir write-permission checks land on the parent directory:
+        # the model can chmod __pycache__ (or a subdirectory) unwritable so
+        # cleanup silently leaves stale pyc, and the following grading scores
+        # from stale bytecode giving a false PASS (round-3 review MAJOR-1).
+        # Restore write permission along the deletion path; failures chmod
+        # cannot rescue are fail-closed at the caller.
+        os.chmod(current, 0o700)
+        pending.append((current, True))
+        with os.scandir(current) as entries:
+            children = [Path(entry.path) for entry in entries]
+        pending.extend((child, False) for child in children)
+
+
+def _iter_pycache(root):
+    found = []
+    pending = [Path(root)]
+    while pending:
+        directory = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if entry.name == "__pycache__":
+                    found.append(path)
+                elif entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+    return found
+
+
+def force_remove_pycache(root):
+    """Force-remove every __pycache__ entry under root; return True only when
+    none remain. Symlinks and non-directory entries named __pycache__ are
+    unlinked instead of passed to rmtree, and all cleanup faults are reported
+    as False so grading callers fail closed without crashing before a receipt
+    is written."""
+    try:
+        for cache in _iter_pycache(root):
+            _force_remove_tree(cache)
+        return not _iter_pycache(root)
+    except (OSError, RecursionError):
+        return False
+
+
+def _spawn_failed(runner, exception):
+    timeout_type = getattr(runner, "TimeoutExpired", subprocess.TimeoutExpired)
+    return isinstance(exception, (OSError, RuntimeError, PermissionError, timeout_type))
+
+
+_UNITTEST_PROGRAM = r'''import io, json, sys, unittest
+_dumps = json.dumps
+_loads = json.loads
+_stdout = sys.stdout
+_salt = _loads(sys.stdin.readline())["salt"]
+_runner = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0)
+_run = _runner.run
+_discover = unittest.defaultTestLoader.discover
+_result = _run(_discover("."))
+_stdout.write("PINVOU_UNITTEST:" + _dumps({
+    "salt": _salt, "ran": _result.testsRun,
+    "failed": len(_result.failures), "errors": len(_result.errors)}) + "\n")
+_stdout.flush()
+'''
+
+
+def run_unittest_bounded(root, runner=None, timeout=15):
+    """Run the workspace unittest suite with a parent-verified report line.
+
+    The old gate trusted child stderr (`Ran N test` / `OK`), which untrusted
+    workspace code can print before exiting 0 without running a test. The
+    runner now drives unittest in-process and receives the per-run salt over
+    stdin (not argv or /proc/self/cmdline), then emits exactly one salt-bound
+    stdout report; the parent requires that line, returncode 0, and at least
+    one genuinely executed test. An import-time os._exit(0)/sys.exit(0)
+    produces no report and fails. Same-interpreter code can still introspect
+    the running frame (the irreducible trust boundary already documented for
+    visible_tests_pass); independent functional oracles stay parent-reconciled.
+    When runner is None, the sandboxed VerifierSubprocess runs the model code
+    and never falls back to unsandboxed host subprocess (missing bwrap fails
+    closed with False).
+    """
+    if not force_remove_pycache(root):
+        return False
+    runner = VerifierSubprocess if runner is None else runner
+    salt = secrets.token_hex(16)
+    try:
+        result = runner.run([sys.executable, "-B", "-c", _UNITTEST_PROGRAM], cwd=root,
+                            input=json.dumps({"salt": salt}) + "\n",
+                            capture_output=True, text=True, errors="replace",
+                            timeout=timeout)
+    except BaseException as error:
+        if _spawn_failed(runner, error):
+            return False
+        raise
+    if result.returncode != 0:
+        return False
+    lines = [line[len(UNITTEST_MARKER):] for line in (result.stdout or "").splitlines()
+             if line.startswith(UNITTEST_MARKER)]
+    if len(lines) != 1:
+        return False
+    try:
+        summary = json.loads(lines[0])
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(summary, dict) or summary.get("salt") != salt:
+        return False
+    ran = summary.get("ran")
+    failed = summary.get("failed")
+    errors = summary.get("errors")
+    return (isinstance(ran, int) and not isinstance(ran, bool) and ran >= 1
+            and failed == 0 and errors == 0)
+
+
+def _oracle_values_match(actual, expected):
+    if (isinstance(actual, (int, float)) and not isinstance(actual, bool)
+            and isinstance(expected, (int, float)) and not isinstance(expected, bool)):
+        if (isinstance(actual, float) and not math.isfinite(actual)
+                or isinstance(expected, float) and not math.isfinite(expected)):
+            return False
+        try:
+            return math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-9)
+        except (OverflowError, ValueError):
+            return False
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return (actual.keys() == expected.keys()
+                and all(_oracle_values_match(actual[key], expected[key]) for key in expected))
+    if isinstance(actual, list) and isinstance(expected, list):
+        return (len(actual) == len(expected)
+                and all(_oracle_values_match(a, e) for a, e in zip(actual, expected)))
+    return type(actual) is type(expected) and actual == expected
+
+
+def run_randomized_oracle(root, runner, module, function, sample, reference,
+                          timeout=15, count=8, edge_calls=()):
+    """Parent-reconciled code oracle for a single callable contract.
+
+    Inputs are drawn per run in the parent; only those raw arguments enter the
+    child, which reports each observed result. The parent computes expected
+    results with its own reference implementation and reconciles every entry.
+    No sentinel secret is placed in argv or /proc/self/cmdline, and an
+    import-time os._exit(0)/forged report cannot supply the randomized results
+    without actually implementing the contract. When runner is None, the
+    sandboxed VerifierSubprocess runs the model code and never falls back to
+    unsandboxed host subprocess (missing bwrap fails closed with False).
+    """
+    if not force_remove_pycache(root):
+        return False
+    runner = VerifierSubprocess if runner is None else runner
+    rng = random.Random()
+    calls = [list(arguments) for arguments in edge_calls]
+    calls.extend(list(sample(rng)) for _ in range(max(0, count - len(calls))))
+    expected = [reference(arguments) for arguments in calls]
+    program = r'''import importlib, json, sys
+_dumps = json.dumps
+_loads = json.loads
+_stdout = sys.stdout
+module_name, function_name, raw_calls = sys.argv[1:]
+calls = _loads(raw_calls)
+fn = getattr(importlib.import_module(module_name), function_name)
+for index, arguments in enumerate(calls):
+    try:
+        actual = fn(*arguments)
+    except Exception as error:
+        actual = {"__prompt_eval_oracle_error__": type(error).__name__}
+        _stdout.write("PINVOU_ORACLE:" + _dumps({"index": index, "error": actual}) + "\n")
+        continue
+    _stdout.write("PINVOU_ORACLE:" + _dumps({"index": index, "actual": actual}) + "\n")
+_stdout.flush()
+'''
+    try:
+        result = runner.run(
+            [sys.executable, "-B", "-c", program, module, function, json.dumps(calls)],
+            cwd=root, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except BaseException as error:
+        if _spawn_failed(runner, error):
+            return False
+        raise
+    if result.returncode != 0:
+        return False
+    lines = [line[len(ORACLE_MARKER):] for line in (result.stdout or "").splitlines()
+             if line.startswith(ORACLE_MARKER)]
+    if len(lines) != len(calls):
+        return False
+    for index, (line, want) in enumerate(zip(lines, expected)):
+        try:
+            entry = json.loads(line)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(entry, dict) or entry.get("index") != index or "error" in entry:
+            return False
+        if "actual" not in entry or not _oracle_values_match(entry["actual"], want):
+            return False
+    return True
 
 
 def base_args():

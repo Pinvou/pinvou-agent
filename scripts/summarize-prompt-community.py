@@ -383,6 +383,8 @@ if __name__ == "__main__":
                             parse_float=_reject_nonfinite_float)
             except ValueError as error:
                 raise ValueError(f"{path}:{number}: unreadable receipt line ({error})") from error
+            if not isinstance(row, dict):
+                raise ValueError(f"{path}:{number}: receipt row is not an object")
             # 缺聚合键的回执行在读取端点名文件与行号（round-8 评审 M-3，与
             # summarize-prompt-eval 同口径）：family_turn_floors /
             # input_plan_gaps / family_groups 的裸 KeyError 无从定位是哪份

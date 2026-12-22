@@ -108,6 +108,37 @@ def resume_done_set(rows, receipt):
     return done
 
 
+def recover_session_id(root, home, prompt):
+    """Recover a single matching session id from model-influenced JSON files.
+
+    Each session is read through the trusted-size/trusted-root helper, and
+    malformed entries (non-object JSON, non-list messages, non-dict messages/
+    blocks, deep recursion, errors) are skipped individually so one valid
+    match can coexist with broken neighbors without aborting before receipt.
+    """
+    matching = []
+    for path in (home / "sessions").glob("*.json"):
+        try:
+            raw = sandbox.trial_file_text(root, Path("home") / "sessions" / path.name)
+            if raw is None:
+                continue
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                continue
+            messages = data.get("messages", [])
+            if not isinstance(messages, list):
+                continue
+            if any(isinstance(message, dict) and message.get("role") == "user"
+                   and isinstance(message.get("content"), list) and any(
+                    isinstance(block, dict) and block.get("type") == "text"
+                    and isinstance(block.get("text"), str) and prompt in block.get("text", "")
+                    for block in message.get("content", [])) for message in messages):
+                matching.append(path.stem)
+        except (OSError, ValueError, TypeError, RecursionError):
+            continue
+    return matching[0] if len(matching) == 1 else None
+
+
 def run(args, extension=None, extension_kind=None):
     if getattr(args, "repetitions", 1) < 1:
         # 0 或负数会空跑整轮评测并 exit 0：一个手滑的负数看起来就是一次
@@ -282,8 +313,11 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         legacy.write(root / f"stderr-{turn}.log", result.stderr)
                         try:
                             report = json.loads(result.stdout)
-                        except ValueError:
+                        except (ValueError, RecursionError):
                             report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
+                        if not isinstance(report, dict):
+                            report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
+                        report = legacy.sanitize_nonfinite(report)
                         return_code = result.returncode
                     except subprocess.TimeoutExpired as error:
                         for label, content in [("stdout", error.stdout), ("stderr", error.stderr)]:
@@ -295,18 +329,9 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     if not report.get("session_id"):
                         # Preserve observable partial work when the host guard,
                         # rather than the product deadline, stopped a turn.
-                        matching = []
-                        for path in (home / "sessions").glob("*.json"):
-                            try:
-                                messages = json.loads(path.read_text(encoding="utf-8")).get("messages", [])
-                            except (OSError, ValueError):
-                                continue
-                            if any(message.get("role") == "user" and any(
-                                block.get("type") == "text" and prompt in block.get("text", "")
-                                for block in message.get("content", [])) for message in messages):
-                                matching.append(path.stem)
-                        if len(matching) == 1:
-                            report["session_id"] = matching[0]
+                        recovered = recover_session_id(root, home, prompt)
+                        if recovered is not None:
+                            report["session_id"] = recovered
                     elapsed = time.monotonic() - started
                     legacy.write(root / f"response-{turn}.json", json.dumps(report, ensure_ascii=False))
                     artifacts = {}

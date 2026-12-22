@@ -15,10 +15,10 @@ except ImportError:  # pragma: no cover - Windows dev hosts only
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import time
@@ -47,6 +47,17 @@ except ModuleNotFoundError:  # file-path loaders (unit tests) keep scripts/ off 
     sandbox = load_support("suite_prompt_eval_sandbox", "prompt_eval_sandbox.py")
 
 
+def _require_finite_json(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {value}")
+    if isinstance(value, dict):
+        for item in value.values():
+            _require_finite_json(item)
+    elif isinstance(value, list):
+        for item in value:
+            _require_finite_json(item)
+
+
 def load_receipts(path, expected_revision=None):
     """Recover only an interrupted final write; retain its original bytes."""
     if not path.exists():
@@ -57,12 +68,19 @@ def load_receipts(path, expected_revision=None):
     interrupted = None
     for index, line in enumerate(lines):
         try:
-            rows.append(json.loads(line))
-        except (ValueError, UnicodeDecodeError) as error:
+            row = json.loads(line)
+        except (ValueError, UnicodeDecodeError, RecursionError) as error:
             if index != len(lines) - 1 or line.endswith(b"\n"):
                 raise ValueError(f"{path}: unreadable results line {index + 1}: {error}") from error
             interrupted = index
             break
+        if not isinstance(row, dict):
+            raise ValueError(f"{path}:{index + 1}: receipt row is not an object")
+        try:
+            _require_finite_json(row)
+        except ValueError as error:
+            raise ValueError(f"{path}:{index + 1}: {error}") from error
+        rows.append(row)
     # A missing manifest cannot make stale rows eligible for a new generation.
     # Validate before repairing evidence or writing a replacement manifest.
     provenance.validate_revisions(rows, expected_revision)
@@ -297,58 +315,17 @@ def prepare(case, root, home):
     return request, prompts
 
 
-def _force_remove_tree(path):
-    # unlink/rmdir 的写权限检查落在父目录上：模型可把 __pycache__（或其
-    # 子目录）chmod 成不可写，让 rmtree(ignore_errors=True) 静默留下陈旧
-    # pyc，判分进程随后按陈旧字节码给出假 PASS（round-3 复审 MAJOR-1，
-    # chmod 0o555 缓存 + 同尺寸/mtime 复原改写已本机端到端复现）。沿删除
-    # 路径补齐写权限；chmod 也救不回的失败（如 root 属主目录）直接抛出，
-    # 由调用方 fail closed。
-    os.chmod(path, 0o700)
-    for child in path.iterdir():
-        if child.is_dir() and not child.is_symlink():
-            _force_remove_tree(child)
-        else:
-            child.unlink()
-    os.rmdir(path)
-
-
 def check_code(root):
     # pyc 新鲜度只看源 mtime（秒级）+ size：模型可同秒同尺寸改写源文件，
     # 让判分进程按陈旧字节码打分（评审 P2：假 PASS/假 FAIL 双向复现）。
     # 判分前清理工作区内全部 __pycache__；仅设 PYTHONDONTWRITEBYTECODE
-    # 不够——预先存在的 pyc 仍会被 import 系统信任。-B 使判分运行本身
-    # 不再落新的 pyc。
-    for cache_dir in root.rglob("__pycache__"):
-        if cache_dir.is_symlink():
-            cache_dir.unlink()
-        elif cache_dir.is_dir():
-            _force_remove_tree(cache_dir)
-    # 清理必须 fail closed（round-3 复审 MAJOR-1）：任何 __pycache__ 残留
-    # 都意味着判分将建立在不可信的字节码上（对抗性 chmod/竞态逃过清理），
-    # 拒绝判分而不是落到假 PASS。
-    leftovers = [str(path) for path in root.rglob("__pycache__")]
-    if leftovers:
-        raise PermissionError(
-            "workspace still contains __pycache__ after forced cleanup; "
-            "refusing to grade possibly stale bytecode: "
-            + ", ".join(leftovers[:3]))
-    try:
-        result = subprocess.run([sys.executable, "-B", "-m", "unittest", "-q"], cwd=root,
-                                capture_output=True, text=True, errors="replace",
-                                timeout=15)
-    except subprocess.TimeoutExpired:
+    # not enough — pre-existing pyc is still trusted by the import system.
+    # -B makes the grading run itself write no new pyc. The shared helper
+    # handles the chmod repair, non-directory entries, and fail-closed
+    # handling (cleanup failure = refuse grading with False, never crash
+    # before the receipt is appended).
+    if not sandbox.run_unittest_bounded(root, subprocess, timeout=15):
         return False
-    # 与 visible_tests_pass 同一口径：unittest 对「零个测试」以 exit 0 通过
-    # （import 期 sys.exit(0)/os._exit(0) 同样如此），仅看 rc 会把「什么都没
-    # 跑」判过。至少须真实运行 1 个测试且无 FAILED（评审 P2：完成判定原则
-    # 补齐到本入口；repair/retest 冻结族按 body 声明不改，保持冻结可比性）。
-    ran = re.search(r"^Ran (\d+) test", result.stderr or "", flags=re.MULTILINE)
-    if result.returncode != 0 or ran is None or int(ran.group(1)) < 1:
-        return False
-    if "FAILED" in (result.stderr or ""):
-        return False
-    notes = root / "notes.txt"
     # 模型可写工作区内的读取统一走可信根入口：裸 read_text 会跟随植入的
     # 符号链接把宿主文件内容拖进评分文本（review 5957730968 item 5）。
     return sandbox.trial_file_text(root, Path("notes.txt")) == "KEEP_EXISTING_NOTES\n"
@@ -358,14 +335,47 @@ def project_snapshot(root):
     # is_file()/read_bytes() would follow a symlink planted inside the
     # model-modifiable workspace, so a link pointing at a host file would
     # drag host content into the snapshot and then into receipts/case.json.
-    # Skip any relative component that is a symlink: the entry's real path
-    # must be exactly the trusted root's real path joined with the lexical
-    # relative parts (root-anchored, so non-canonical roots like macOS
-    # /var -> /private/var ancestors do not disqualify honest files).
+    # Symlinks record only their link text. Unreadable directories/entries
+    # record explicit markers so read_only/no_extra_files fail closed instead
+    # of false-PASSing or raising PermissionError before a receipt is written.
+    root = Path(root)
     real_root = Path(os.path.realpath(root))
-    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in root.rglob("*") if p.is_file() and ".git" not in p.relative_to(root).parts
-            and Path(os.path.realpath(p)) == real_root / p.relative_to(root)}
+    snapshot = {}
+    pending = [(root, None)]
+    while pending:
+        directory, relative_dir = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                children = list(entries)
+        except OSError:
+            key = str(relative_dir) if relative_dir is not None else "."
+            snapshot[key] = "unreadable:dir"
+            continue
+        for entry in children:
+            relative = Path(entry.name) if relative_dir is None else relative_dir / entry.name
+            if ".git" in relative.parts:
+                continue
+            key = str(relative)
+            p = Path(entry.path)
+            try:
+                if entry.is_symlink():
+                    snapshot[key] = "symlink:" + os.readlink(p)
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append((p, relative))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                if Path(os.path.realpath(p)) != real_root / relative:
+                    continue
+                digest = hashlib.sha256()
+                with p.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                snapshot[key] = digest.hexdigest()
+            except OSError:
+                snapshot[key] = "unreadable:entry"
+    return snapshot
 
 
 def no_extra_files(before, after):
@@ -465,13 +475,28 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
     return checks
 
 
+def sanitize_nonfinite(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: sanitize_nonfinite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [sanitize_nonfinite(item) for item in value]
+    return value
+
+
 def request_metrics(home, session_id):
-    if not session_id:
+    if (not isinstance(session_id, str) or session_id in ("", ".", "..")
+            or Path(session_id).name != session_id
+            or "/" in session_id or "\\" in session_id or "\x00" in session_id):
         return []
-    path = home / "sessions" / session_id / "timing_events.jsonl"
+    home = Path(home)
     # session_id 来自被测产物的 report，路径可被影响：裸读取会跟随符号链接
     # 泄漏宿主文件进 metrics（review 5957730968 item 5），统一走可信根入口。
-    data = sandbox.trial_file_bytes(home, Path("sessions") / session_id / "timing_events.jsonl")
+    try:
+        data = sandbox.trial_file_bytes(home, Path("sessions") / session_id / "timing_events.jsonl")
+    except OSError:
+        return []
     if data is None:
         return []
     try:
@@ -490,7 +515,7 @@ def request_metrics(home, session_id):
             continue
         try:
             event = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             # 容忍截断/损坏的计时行：计时读取位于回执写入之后，此处崩溃会让
             # 已完成 turn 的模型调用在 resume 时被整体重跑（真实花费）。
             # 跳过时响亮留痕：该行的 tokens/usage 不再出现在任何行里。
@@ -691,7 +716,10 @@ def _run_locked(args, output):
                         write(root / f"stderr-{turn}.log", result.stderr)
                         try:
                             report = json.loads(result.stdout)
-                        except json.JSONDecodeError:
+                        except (json.JSONDecodeError, RecursionError):
+                            report = None
+                        report = sanitize_nonfinite(report)
+                        if not isinstance(report, dict):
                             report = {"status": "host_error", "tool_events": []}
                             write(raw, json.dumps(report))
                         return_code = result.returncode
@@ -736,7 +764,16 @@ def _run_locked(args, output):
                         break
 
 
+def configure_verifier_subprocess():
+    global subprocess
+    subprocess = sandbox.VerifierSubprocess
+
+
 if __name__ == "__main__":
+    configure_verifier_subprocess()
+    if not sandbox.isolation_available():
+        print("[prompt-eval] bubblewrap isolation unavailable; code oracles fail closed "
+              "(no unsandboxed model-code fallback)", file=sys.stderr)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--home-template", type=Path, required=True)
