@@ -450,6 +450,16 @@ fn parse_eml_via_python(path: &Path) -> Result<(String, Option<String>), String>
     const SCRIPT: &str = r#"
 import sys, email
 from email import policy
+from email.errors import (
+    InvalidBase64PaddingDefect,
+    InvalidBase64CharactersDefect,
+    InvalidBase64LengthDefect,
+)
+B64_DEFECTS = (
+    InvalidBase64PaddingDefect,
+    InvalidBase64CharactersDefect,
+    InvalidBase64LengthDefect,
+)
 with open(sys.argv[1], 'rb') as f:
     msg = email.message_from_binary_file(f, policy=policy.default)
 def h(k):
@@ -461,17 +471,37 @@ if msg['cc']:
     print('抄送:', h('cc'))
 print('主题:', h('subject'))
 print('日期:', h('date'))
-try:
-    body = msg.get_body(preferencelist=('plain', 'html'))
-    if body is not None:
-        content = body.get_content()
-        print('\n正文:')
-        with open(sys.argv[2], 'w', encoding='utf-8') as out:
-            out.write(content)
-except Exception as e:
-    detail = str(e).strip() or type(e).__name__
+def decode_body_part(part):
+    before = len(msg.defects)
+    raw = part.get_payload(decode=True)
+    defects = list(part.defects) + list(msg.defects[before:])
+    bad_b64 = next((d for d in defects if isinstance(d, B64_DEFECTS)), None)
+    if bad_b64 is not None:
+        raise ValueError('invalid base64 body: ' + type(bad_b64).__name__)
+    if raw is None:
+        raw = b''
+    charset = part.get_param('charset', 'ASCII')
+    return raw.decode(charset, errors='strict')
+candidates = []
+for preferred in ('plain', 'html'):
+    part = msg.get_body(preferencelist=(preferred,))
+    if part is not None and all(part is not seen for seen in candidates):
+        candidates.append(part)
+content = None
+errors = []
+for candidate in candidates:
+    try:
+        content = decode_body_part(candidate)
+        break
+    except Exception as e:
+        errors.append(str(e).strip() or type(e).__name__)
+if content is not None:
+    print('\n正文:')
+    with open(sys.argv[2], 'w', encoding='utf-8') as out:
+        out.write(content)
+elif errors:
     with open(sys.argv[4], 'w', encoding='utf-8') as err_out:
-        err_out.write(detail)
+        err_out.write('; '.join(errors))
 atts = [p.get_filename() for p in msg.iter_attachments() if p.get_filename()]
 if atts:
     with open(sys.argv[3], 'w', encoding='utf-8') as tail:
@@ -722,6 +752,68 @@ mod tests {
         assert!(markdown.contains("alice@example.com"), "{markdown}");
         assert!(markdown.contains("note.txt"), "{markdown}");
         assert!(!markdown.contains("FAILED_BODY_MARKER_987"), "{markdown}");
+    }
+
+    #[test]
+    fn eml_invalid_utf8_body_flags_incomplete_and_keeps_headers_and_attachments() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let mut raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Bad UTF8 Body\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+        raw.extend_from_slice(&[0xE4, 0xB8, 0xFF, 0xF0, 0x28]);
+        raw.extend_from_slice(b"\r\n--b\r\nContent-Type: text/plain; name=\"note.txt\"\r\nContent-Disposition: attachment; filename=\"note.txt\"\r\n\r\nattachment\r\n--b--\r\n");
+
+        let result = ingest_eml_for_test(&raw, "bad-utf8.eml");
+        assert!(result.extraction_incomplete, "{result:?}");
+        let warning = result.warning.expect("invalid UTF-8 must warn");
+        assert!(warning.contains("邮件正文解析失败"), "{warning}");
+        let markdown = result.markdown.expect("headers and attachments survive");
+        assert!(markdown.contains("Bad UTF8 Body"), "{markdown}");
+        assert!(markdown.contains("note.txt"), "{markdown}");
+    }
+
+    #[test]
+    fn eml_bad_base64_padding_flags_incomplete_and_keeps_headers() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Bad Base64 Body\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "aGVsbG8\r\n",
+        );
+
+        let result = ingest_eml_for_test(raw.as_bytes(), "bad-base64.eml");
+        assert!(result.extraction_incomplete, "{result:?}");
+        let warning = result.warning.expect("bad base64 must warn");
+        assert!(warning.contains("邮件正文解析失败"), "{warning}");
+        assert!(warning.contains("InvalidBase64"), "{warning}");
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains("Bad Base64 Body"), "{markdown}");
+        assert!(!markdown.contains("hello"), "{markdown}");
+    }
+
+    #[test]
+    fn eml_broken_plain_alternative_falls_back_to_clean_html_body() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let mut raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Multipart Alternative\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n--alt\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+        raw.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
+        raw.extend_from_slice(b"\r\n--alt\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<p>HTML_FALLBACK_BODY</p>\r\n--alt--\r\n");
+
+        let result = ingest_eml_for_test(&raw, "alt.eml");
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains("HTML_FALLBACK_BODY"), "{markdown}");
     }
 
     #[test]
