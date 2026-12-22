@@ -97,7 +97,14 @@ pub(super) fn ingest_email(
     };
 
     match parsed {
-        Ok(text) => mk(Some(text), None),
+        Ok((text, body_error)) => match body_error {
+            Some(err) => {
+                let mut result = mk(Some(text), Some(format!("邮件正文解析失败: {err}")));
+                result.extraction_incomplete = true;
+                result
+            }
+            None => mk(Some(text), None),
+        },
         Err(e) => mk(None, Some(e)),
     }
 }
@@ -427,12 +434,14 @@ fn collapse_text(value: &str) -> String {
 }
 
 /// 用 python 标准库 email 模块把 .eml 解析成可读文本（收发件人/主题/日期/正文/
-/// 附件名）。脚本走 argv[1] 取邮件路径、argv[2] 取正文落盘路径、argv[3] 取
-/// 附件段落盘路径，正文优先纯文本、回退 HTML。正文单独落盘（可能涨到
-/// 50 MiB 输入量级，超 4 MiB 捕获上限）；附件段也走文件而非 stdout，让
-/// Rust 侧能按「表头 → 正文 → 附件」的原始顺序拼装——正文若直接拼在
-/// stdout 之后，附件名单会跑到正文前面（评审 Jensen P3）。
-fn parse_eml_via_python(path: &Path) -> Result<String, String> {
+/// 附件名），返回 `(markdown, 正文解析失败详情)`。脚本走 argv[1] 取邮件路径、
+/// argv[2] 取正文落盘路径、argv[3] 取附件段落盘路径、argv[4] 取正文错误详情落盘
+/// 路径，正文优先纯文本、回退 HTML。正文单独落盘（可能涨到 50 MiB 输入量级，超
+/// 4 MiB 捕获上限）；附件段也走文件而非 stdout，让 Rust 侧能按「表头 → 正文 →
+/// 附件」的原始顺序拼装——正文若直接拼在 stdout 之后，附件名单会跑到正文前面
+/// （评审 Jensen P3）。正文解码失败不阻断表头与附件名单返回，但必须经 argv[4]
+/// 显式上抛详情，供上层标记 warning 与 extraction_incomplete。
+fn parse_eml_via_python(path: &Path) -> Result<(String, Option<String>), String> {
     const SCRIPT: &str = r#"
 import sys, email
 from email import policy
@@ -450,11 +459,14 @@ print('日期:', h('date'))
 try:
     body = msg.get_body(preferencelist=('plain', 'html'))
     if body is not None:
+        content = body.get_content()
         print('\n正文:')
         with open(sys.argv[2], 'w', encoding='utf-8') as out:
-            out.write(body.get_content())
+            out.write(content)
 except Exception as e:
-    print('\n(正文解析失败:', e, ')')
+    detail = str(e).strip() or type(e).__name__
+    with open(sys.argv[4], 'w', encoding='utf-8') as err_out:
+        err_out.write(detail)
 atts = [p.get_filename() for p in msg.iter_attachments() if p.get_filename()]
 if atts:
     with open(sys.argv[3], 'w', encoding='utf-8') as tail:
@@ -468,13 +480,15 @@ if atts:
     let body_dir = tempfile::tempdir().map_err(|e| format!("创建临时目录失败: {e}"))?;
     let body_path = body_dir.path().join("body.txt");
     let tail_path = body_dir.path().join("tail.txt");
+    let body_error_path = body_dir.path().join("body_error.txt");
     let mut command = crate::platform::process::HiddenCommand::new(&program);
     command
         .arg("-c")
         .arg(SCRIPT)
         .arg(path)
         .arg(&body_path)
-        .arg(&tail_path);
+        .arg(&tail_path)
+        .arg(&body_error_path);
     let out = crate::platform::process::output_with_timeout_and_kill_tree(
         command,
         std::time::Duration::from_secs(60),
@@ -482,8 +496,9 @@ if atts:
     .map_err(|e| format!("Python 调用失败({program}): {e}"))?;
     if out.status.success() {
         let mut markdown = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
-        // 脚本仅在成功提取正文时写 argv[2]，仅有附件时写 argv[3]；解析
-        // 失败分支只留 stdout 提示。拼装顺序 = 原始 stdout 顺序。
+        // 脚本先完成正文解码，再打印「正文:」标签并写 argv[2] 文件；正文解码
+        // 失败时 argv[2] 不存在，argv[4] 记录原因。拼装顺序 = 原始顺序
+        // （表头 → 正文 → 附件）。
         if body_path.exists() {
             markdown.push('\n');
             markdown.push_str(&read_capped_text(&body_path)?);
@@ -492,7 +507,18 @@ if atts:
             markdown.push('\n');
             markdown.push_str(&read_capped_text(&tail_path)?);
         }
-        Ok(markdown.trim_end().to_string())
+        let body_error = if body_error_path.exists() {
+            let raw = read_capped_text(&body_error_path)?;
+            let trimmed = raw.trim();
+            Some(if trimmed.is_empty() {
+                "未知解析错误".to_string()
+            } else {
+                trimmed.chars().take(500).collect()
+            })
+        } else {
+            None
+        };
+        Ok((markdown.trim_end().to_string(), body_error))
     } else {
         Err(format!(
             "邮件解析失败: {}",
@@ -580,9 +606,10 @@ mod tests {
         );
         std::fs::write(&eml, raw).unwrap();
 
-        let parsed = parse_eml_via_python(&eml).unwrap();
+        let (parsed, body_error) = parse_eml_via_python(&eml).unwrap();
 
         std::fs::remove_dir_all(&dir).ok();
+        assert!(body_error.is_none(), "{body_error:?}");
         assert!(parsed.contains("alice@example.com"));
         assert!(parsed.contains("bob@example.com"));
         assert!(parsed.contains("Project Update"));
@@ -630,12 +657,111 @@ mod tests {
         );
         std::fs::write(&eml, raw).unwrap();
 
-        let parsed = parse_eml_via_python(&eml).unwrap();
+        let (parsed, body_error) = parse_eml_via_python(&eml).unwrap();
 
         std::fs::remove_dir_all(&dir).ok();
+        assert!(body_error.is_none(), "{body_error:?}");
         assert!(parsed.contains("正文:"), "{parsed:.200}");
         assert!(!parsed.contains("output exceeded"), "{parsed:.200}");
         let marker = line.trim_end();
         assert!(parsed.contains(marker), "{parsed:.200}");
+    }
+
+    fn ingest_eml_for_test(raw: &[u8], name: &str) -> IngestResult {
+        let dir = tempfile::tempdir().unwrap();
+        let eml = dir.path().join(name);
+        std::fs::write(&eml, raw).unwrap();
+        ingest_email(
+            &eml,
+            name.into(),
+            eml.to_string_lossy().into_owned(),
+            raw.len() as u64,
+            "eml",
+        )
+    }
+
+    #[test]
+    fn eml_body_charset_decode_failure_flags_incomplete_and_keeps_headers_and_attachments() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Body Decode Failure Subject\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n",
+            "--b\r\n",
+            "Content-Type: text/plain; charset=x-nonexistent-charset-123\r\n",
+            "Content-Transfer-Encoding: 8bit\r\n\r\n",
+            "FAILED_BODY_MARKER_987\r\n",
+            "--b\r\n",
+            "Content-Type: text/plain; name=\"note.txt\"\r\n",
+            "Content-Disposition: attachment; filename=\"note.txt\"\r\n\r\n",
+            "attachment\r\n",
+            "--b--\r\n",
+        );
+
+        let result = ingest_eml_for_test(raw.as_bytes(), "bad-body.eml");
+        assert!(result.extraction_incomplete, "{result:?}");
+        let warning = result.warning.expect("正文解码失败必须产生 warning");
+        assert!(warning.contains("邮件正文解析失败"), "{warning}");
+        assert!(warning.contains("unknown encoding"), "{warning}");
+        let markdown = result.markdown.expect("表头和附件名仍应保留");
+        assert!(
+            markdown.contains("Body Decode Failure Subject"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("alice@example.com"), "{markdown}");
+        assert!(markdown.contains("note.txt"), "{markdown}");
+        assert!(!markdown.contains("FAILED_BODY_MARKER_987"), "{markdown}");
+    }
+
+    #[test]
+    fn eml_clean_utf8_body_keeps_complete_flag_and_no_warning() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Clean UTF8\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "完整正文内容\r\n",
+        );
+
+        let result = ingest_eml_for_test(raw.as_bytes(), "clean.eml");
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None);
+        assert!(result.markdown.unwrap().contains("完整正文内容"));
+    }
+
+    #[test]
+    fn eml_attachment_only_without_body_is_not_marked_failed() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Attachment only\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n",
+            "--b\r\n",
+            "Content-Type: text/plain\r\n",
+            "Content-Disposition: attachment; filename=\"note.txt\"\r\n\r\n",
+            "attachment\r\n",
+            "--b--\r\n",
+        );
+
+        let result = ingest_eml_for_test(raw.as_bytes(), "att-only.eml");
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None);
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains("note.txt"), "{markdown}");
+        assert!(!markdown.contains("正文:"), "{markdown}");
     }
 }
