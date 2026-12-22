@@ -344,10 +344,10 @@ fn resolve_saved_model_key_with(
     if codewhale_config::auth_mode_disables_api_key(model.auth_mode.as_deref()) {
         return Ok(None);
     }
-    let Some(reference) = &model.credential_ref else {
+    let Some(reference) = model.validated_credential_reference() else {
         return Ok(None);
     };
-    store.get(reference).map_err(|e| e.user_message())
+    store.get(&reference).map_err(|e| e.user_message())
 }
 
 #[tauri::command]
@@ -618,7 +618,8 @@ pub async fn probe_local_server_kind(
 /// 环境变量覆盖的凭据不回显，避免给出一个前端并不拥有、保存也不会覆盖的值。
 /// 边界（round-5 review）：这里刻意不查 keyless 声明——「显示」回答的是
 /// 「这条记录的钥匙串里存了什么」，而正常 UI 流程下声明记录的密钥行已隐藏、
-/// 按钮不可达；残留凭据（手改 settings.json 的双状态）如实回显。
+/// 按钮不可达；模型服务命名空间内的残留凭据（手改 settings.json 的双状态）如实回显。
+/// 跨服务的 `credential_ref`（指向搜索/ACP 等其他命名空间）从不跟随，返回 None。
 #[tauri::command]
 pub async fn reveal_model_api_key(id: String) -> Result<Option<String>, String> {
     // Round-51 review: the prefs load + the keyring get below are blocking
@@ -632,11 +633,11 @@ pub async fn reveal_model_api_key(id: String) -> Result<Option<String>, String> 
         if model.credential_state == CredentialState::EnvOverride {
             return Ok(None);
         }
-        let Some(reference) = &model.credential_ref else {
+        let Some(reference) = model.validated_credential_reference() else {
             return Ok(None);
         };
         SystemCredentialStore::new()
-            .get(reference)
+            .get(&reference)
             .map_err(|e| sanitize_command_error("reveal_model_api_key", e.user_message()))
     })
     .await
@@ -913,7 +914,10 @@ pub(super) fn delete_model_inner(id: &str, store: &dyn CredentialStore) -> Resul
             if prefs.advanced.saved_models.len() <= 1 {
                 return Err("至少保留一个模型".to_string());
             }
-            if let Some(reference) = prefs.model_by_id(id).and_then(|m| m.credential_ref.clone()) {
+            if let Some(reference) = prefs
+                .model_by_id(id)
+                .and_then(|m| m.validated_credential_reference())
+            {
                 *reference_to_delete.borrow_mut() = Some(reference);
             }
             prefs.remove_model(id);
@@ -3846,6 +3850,7 @@ mod tests {
         current.migrate_models();
         current.search.provider = SearchProvider::Metaso;
         current.pet.enabled = true;
+        current.advanced.custom_api_key = Some("sk-existing".into());
         let saved_models = current.advanced.saved_models.clone();
         let active_model_id = current.advanced.active_model_id.clone();
 
@@ -3853,6 +3858,10 @@ mod tests {
             &mut current,
             GeneralSettingsPatch {
                 language: Some(Language::En),
+                advanced: Some(AdvancedPrefs {
+                    custom_api_key: Some("sk-injected".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         );
@@ -3863,6 +3872,163 @@ mod tests {
         assert!(current.pet.enabled);
         assert_eq!(current.advanced.saved_models, saved_models);
         assert_eq!(current.advanced.active_model_id, active_model_id);
+        assert_eq!(
+            current.advanced.custom_api_key.as_deref(),
+            Some("sk-existing"),
+            "a patch must never inject or clear the migration-owned custom_api_key"
+        );
+    }
+
+    #[test]
+    fn delete_model_inner_ignores_foreign_pointer_and_deletes_model_service_slot() {
+        use crate::platform::credential_store::RecordingCredentialStore;
+
+        crate::platform::test_support::with_temp_home("delete-model-foreign-ref", || {
+            let foreign_ref = SearchProvider::Tavily.credential_reference();
+            let normal_ref = CredentialReference::for_model("m-normal");
+            let foreign_label = format!("{}:{}", foreign_ref.service, foreign_ref.account);
+            let normal_label = format!("{}:{}", normal_ref.service, normal_ref.account);
+
+            UserPrefs::update_transaction(|prefs| {
+                prefs.migrate_models();
+                let base = prefs.advanced.saved_models[0].clone();
+                let row = |id: &str, model: &str, reference: CredentialReference| {
+                    let mut row = base.clone();
+                    row.id = id.to_owned();
+                    row.name = id.to_owned();
+                    row.model = model.to_owned();
+                    row.base_url = format!("https://{id}.example.com/v1");
+                    row.api_key = String::new();
+                    row.auth_mode = None;
+                    row.credential_ref = Some(reference);
+                    row.credential_state = CredentialState::Configured;
+                    row.has_secret = true;
+                    row
+                };
+                prefs.advanced.saved_models = vec![
+                    row("m-foreign", "model-a", foreign_ref.clone()),
+                    row("m-normal", "model-b", normal_ref.clone()),
+                    row(
+                        "m-keep",
+                        "model-c",
+                        CredentialReference::for_model("m-keep"),
+                    ),
+                ];
+                prefs.advanced.active_model_id = Some("m-keep".to_owned());
+                Ok(())
+            })
+            .expect("seed prefs with foreign and model-service pointers");
+
+            let store = RecordingCredentialStore::new();
+            store.seed(&foreign_label, "sk-search-victim");
+            store.seed(&normal_label, "sk-model-owned");
+
+            delete_model_inner("m-foreign", &store)
+                .expect("removing the foreign-pointer model commits");
+            assert!(
+                prefs_contains_model("m-keep") && !prefs_contains_model("m-foreign"),
+                "the model row itself is removed"
+            );
+            assert_eq!(
+                store.get(&foreign_ref).unwrap().as_deref(),
+                Some("sk-search-victim"),
+                "a foreign-service secret must survive model removal"
+            );
+            assert!(
+                store
+                    .ops()
+                    .iter()
+                    .all(|op| op != &format!("delete:{foreign_label}")),
+                "no delete may target the foreign slot: {:?}",
+                store.ops()
+            );
+
+            // Positive control: a model-service pointer on a removed model
+            // still drives the post-commit keyring delete.
+            delete_model_inner("m-normal", &store).expect("removing the normal model commits");
+            assert_eq!(
+                store.get(&normal_ref).unwrap(),
+                None,
+                "the model's own keyring secret must be deleted"
+            );
+            assert!(
+                store.ops().contains(&format!("delete:{normal_label}")),
+                "positive control must record the model-slot delete: {:?}",
+                store.ops()
+            );
+        });
+    }
+
+    fn prefs_contains_model(id: &str) -> bool {
+        UserPrefs::load_for_validation()
+            .expect("seeded settings stay readable")
+            .model_by_id(id)
+            .is_some()
+    }
+
+    #[test]
+    fn resolve_saved_model_key_ignores_foreign_pointer_and_keeps_noncanonical_model_ref() {
+        use crate::platform::credential_store::RecordingCredentialStore;
+
+        crate::platform::test_support::with_temp_home("probe-model-foreign-ref", || {
+            let foreign_ref = SearchProvider::Tavily.credential_reference();
+            let legacy_ref = CredentialReference {
+                service: CredentialReference::for_model("m-legacy").service,
+                account: "legacy:slot-42".to_owned(),
+                version: 1,
+            };
+            let legacy_label = format!("{}:{}", legacy_ref.service, legacy_ref.account);
+
+            UserPrefs::update_transaction(|prefs| {
+                prefs.migrate_models();
+                let base = prefs.advanced.saved_models[0].clone();
+                let row = |id: &str, model: &str, reference: CredentialReference| {
+                    let mut row = base.clone();
+                    row.id = id.to_owned();
+                    row.name = id.to_owned();
+                    row.model = model.to_owned();
+                    row.base_url = format!("https://{id}.example.com/v1");
+                    row.api_key = String::new();
+                    row.auth_mode = None;
+                    row.credential_ref = Some(reference);
+                    row.credential_state = CredentialState::Configured;
+                    row.has_secret = true;
+                    row
+                };
+                prefs.advanced.saved_models = vec![
+                    row("m-foreign", "model-a", foreign_ref.clone()),
+                    row("m-legacy", "model-b", legacy_ref.clone()),
+                ];
+                prefs.advanced.active_model_id = Some("m-legacy".to_owned());
+                Ok(())
+            })
+            .expect("seed prefs with foreign and noncanonical model pointers");
+
+            let store = RecordingCredentialStore::new();
+            store.seed("pinvou3-search-api-key:search:tavily", "sk-search-victim");
+            store.seed(&legacy_label, "sk-legacy-model-key");
+
+            assert_eq!(
+                resolve_saved_model_key_with(&store, Some("m-foreign")).unwrap(),
+                None,
+                "a foreign-service pointer must not resolve a probe key"
+            );
+            assert!(
+                !store
+                    .ops()
+                    .iter()
+                    .any(|op| op == "get" || op == "get_authoritative"),
+                "a foreign-service pointer must not even be read on the store: {:?}",
+                store.ops()
+            );
+
+            assert_eq!(
+                resolve_saved_model_key_with(&store, Some("m-legacy")).unwrap(),
+                Some("sk-legacy-model-key".to_owned()),
+                "a legacy noncanonical account in the model service still resolves"
+            );
+            assert!(store.ops().iter().any(|op| op == "get"));
+        });
     }
 
     #[test]

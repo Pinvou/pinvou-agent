@@ -7827,6 +7827,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn validated_credential_reference_accepts_only_model_service_namespace() {
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        let mut model = prefs.advanced.saved_models[0].clone();
+        model.id = "m-ns".to_owned();
+        assert_eq!(model.validated_credential_reference(), None);
+
+        for foreign in [
+            CredentialReference::for_search_provider("tavily"),
+            CredentialReference::for_acp_provider("codex", "p1"),
+        ] {
+            model.credential_ref = Some(foreign);
+            assert_eq!(
+                model.validated_credential_reference(),
+                None,
+                "foreign-service pointers are ignored"
+            );
+        }
+
+        let canonical = CredentialReference::for_model(&model.id);
+        model.credential_ref = Some(canonical.clone());
+        assert_eq!(model.validated_credential_reference(), Some(canonical));
+
+        let noncanonical = CredentialReference {
+            service: CredentialReference::for_model(&model.id).service,
+            account: "legacy:custom-model-slot".to_owned(),
+            version: 1,
+        };
+        model.credential_ref = Some(noncanonical.clone());
+        assert_eq!(
+            model.validated_credential_reference(),
+            Some(noncanonical),
+            "legacy noncanonical accounts in the model service stay honored"
+        );
+    }
+
     /// The migration must not PRODUCE the declared+configured dual state
     /// the GUI's intercept and the CLI's keyless edit exist to dismantle
     /// (round-51 review): a record declaring `auth_mode: "none"` with a
