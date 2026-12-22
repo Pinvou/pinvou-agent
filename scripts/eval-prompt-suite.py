@@ -15,6 +15,7 @@ except ImportError:  # pragma: no cover - Windows dev hosts only
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -46,6 +47,17 @@ except ModuleNotFoundError:  # file-path loaders (unit tests) keep scripts/ off 
     sandbox = load_support("suite_prompt_eval_sandbox", "prompt_eval_sandbox.py")
 
 
+def _require_finite_json(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {value}")
+    if isinstance(value, dict):
+        for item in value.values():
+            _require_finite_json(item)
+    elif isinstance(value, list):
+        for item in value:
+            _require_finite_json(item)
+
+
 def load_receipts(path, expected_revision=None):
     """Recover only an interrupted final write; retain its original bytes."""
     if not path.exists():
@@ -57,13 +69,17 @@ def load_receipts(path, expected_revision=None):
     for index, line in enumerate(lines):
         try:
             row = json.loads(line)
-        except (ValueError, UnicodeDecodeError) as error:
+        except (ValueError, UnicodeDecodeError, RecursionError) as error:
             if index != len(lines) - 1 or line.endswith(b"\n"):
                 raise ValueError(f"{path}: unreadable results line {index + 1}: {error}") from error
             interrupted = index
             break
         if not isinstance(row, dict):
             raise ValueError(f"{path}:{index + 1}: receipt row is not an object")
+        try:
+            _require_finite_json(row)
+        except ValueError as error:
+            raise ValueError(f"{path}:{index + 1}: {error}") from error
         rows.append(row)
     # A missing manifest cannot make stale rows eligible for a new generation.
     # Validate before repairing evidence or writing a replacement manifest.
@@ -317,20 +333,46 @@ def project_snapshot(root):
     # is_file()/read_bytes() would follow a symlink planted inside the
     # model-modifiable workspace, so a link pointing at a host file would
     # drag host content into the snapshot and then into receipts/case.json.
-    # Skip any relative component that is a symlink: the entry's real path
-    # must be exactly the trusted root's real path joined with the lexical
-    # relative parts (root-anchored, so non-canonical roots like macOS
-    # /var -> /private/var ancestors do not disqualify honest files).
+    # Symlinks record only their link text. Unreadable directories/entries
+    # record explicit markers so read_only/no_extra_files fail closed instead
+    # of false-PASSing or raising PermissionError before a receipt is written.
+    root = Path(root)
     real_root = Path(os.path.realpath(root))
     snapshot = {}
-    for p in root.rglob("*"):
-        relative = p.relative_to(root)
-        if ".git" in relative.parts:
+    pending = [(root, None)]
+    while pending:
+        directory, relative_dir = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                children = list(entries)
+        except OSError:
+            key = str(relative_dir) if relative_dir is not None else "."
+            snapshot[key] = "unreadable:dir"
             continue
-        if p.is_symlink():
-            snapshot[str(relative)] = "symlink:" + os.readlink(p)
-        elif p.is_file() and Path(os.path.realpath(p)) == real_root / relative:
-            snapshot[str(relative)] = hashlib.sha256(p.read_bytes()).hexdigest()
+        for entry in children:
+            relative = Path(entry.name) if relative_dir is None else relative_dir / entry.name
+            if ".git" in relative.parts:
+                continue
+            key = str(relative)
+            p = Path(entry.path)
+            try:
+                if entry.is_symlink():
+                    snapshot[key] = "symlink:" + os.readlink(p)
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append((p, relative))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                if Path(os.path.realpath(p)) != real_root / relative:
+                    continue
+                digest = hashlib.sha256()
+                with p.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                snapshot[key] = digest.hexdigest()
+            except OSError:
+                snapshot[key] = "unreadable:entry"
     return snapshot
 
 
@@ -431,13 +473,28 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
     return checks
 
 
+def sanitize_nonfinite(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: sanitize_nonfinite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [sanitize_nonfinite(item) for item in value]
+    return value
+
+
 def request_metrics(home, session_id):
-    if not session_id:
+    if (not isinstance(session_id, str) or session_id in ("", ".", "..")
+            or Path(session_id).name != session_id
+            or "/" in session_id or "\\" in session_id or "\x00" in session_id):
         return []
-    path = home / "sessions" / session_id / "timing_events.jsonl"
+    home = Path(home)
     # session_id 来自被测产物的 report，路径可被影响：裸读取会跟随符号链接
     # 泄漏宿主文件进 metrics（review 5957730968 item 5），统一走可信根入口。
-    data = sandbox.trial_file_bytes(home, Path("sessions") / session_id / "timing_events.jsonl")
+    try:
+        data = sandbox.trial_file_bytes(home, Path("sessions") / session_id / "timing_events.jsonl")
+    except OSError:
+        return []
     if data is None:
         return []
     try:
@@ -456,7 +513,7 @@ def request_metrics(home, session_id):
             continue
         try:
             event = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             # 容忍截断/损坏的计时行：计时读取位于回执写入之后，此处崩溃会让
             # 已完成 turn 的模型调用在 resume 时被整体重跑（真实花费）。
             # 跳过时响亮留痕：该行的 tokens/usage 不再出现在任何行里。
@@ -659,6 +716,7 @@ def _run_locked(args, output):
                             report = json.loads(result.stdout)
                         except (json.JSONDecodeError, RecursionError):
                             report = None
+                        report = sanitize_nonfinite(report)
                         if not isinstance(report, dict):
                             report = {"status": "host_error", "tool_events": []}
                             write(raw, json.dumps(report))
@@ -704,7 +762,16 @@ def _run_locked(args, output):
                         break
 
 
+def configure_verifier_subprocess():
+    global subprocess
+    subprocess = sandbox.VerifierSubprocess
+
+
 if __name__ == "__main__":
+    configure_verifier_subprocess()
+    if not sandbox.isolation_available():
+        print("[prompt-eval] bubblewrap isolation unavailable; code oracles fail closed "
+              "(no unsandboxed model-code fallback)", file=sys.stderr)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--home-template", type=Path, required=True)

@@ -245,6 +245,18 @@ class ReadPathNamingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "case.json: unreadable trial case"):
                 audit.turn_blocks(root, report, 0)
 
+    def test_non_list_prompts_guard_raises_named_value_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "home/sessions").mkdir(parents=True)
+            (root / "home/sessions/session.json").write_text(
+                json.dumps({"messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "p0"}]}]}),
+                encoding="utf-8")
+            (root / "case.json").write_text(json.dumps({"prompts": 42}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"case\.json: unreadable trial case"):
+                audit.turn_blocks(root, {"session_id": "session"}, 0)
+
     def test_missing_prompts_key_names_path(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

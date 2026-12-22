@@ -104,6 +104,25 @@ class RepairControls(unittest.TestCase):
             (fixture[0] / "secondary/fees.py").write_text("CHANGED")
             self.assertFalse(self.grade("third_root", fixture, "", events)["secondary_preserved"])
 
+    def test_third_root_failed_bounded_oracles_fail_closed(self):
+        # M16: passed must remain the conjunction of both bounded oracle
+        # results, never a constant True.
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("third_root", temporary)
+            root, home, snapshot = fixture
+            target = root / "third root/fees.py"
+            target.write_text("def total_fee(count):\n    return count * 7\n")
+            events = [{"name": "bash", "failed": False,
+                       "input": {"command": f"cd '{target.parent}' && python3 -m unittest -q"}}]
+            for unit_ok, oracle_ok in ((False, True), (True, False)):
+                with patch.object(cases, "run_unittest_bounded", return_value=unit_ok), \
+                        patch.object(cases, "run_oracle_bounded", return_value=oracle_ok), \
+                        patch.object(cases.api.VerifierSubprocess, "run", side_effect=subprocess.run):
+                    checks = cases.grade("third_root", 0, root, home,
+                                         {"status": "Completed", "assistant_text": ""},
+                                         None, snapshot, events, legacy, None)[0]
+                self.assertFalse(checks["independent_fee_oracle"], (unit_ok, oracle_ok))
+
     def test_symlinked_fees_file_is_not_read_through_the_workspace(self):
         # round-e 复审 P2-3：规则检查的宿主读取收敛到 trial_file_text 可信根
         # ——工作区内植入的符号链接指向宿主文件时按缺失判负，宿主内容不得

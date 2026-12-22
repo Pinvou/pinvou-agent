@@ -87,8 +87,11 @@ def _read_trial_file(path, limit):
     # 报告/计时读取都会在回执写入前把它整份读进内存）；按上限多读 1 字节
     # 判定超限并按缺失处理（fail closed）。二进制读一次也避免 stat 与 read
     # 之间的竞态扩张。
-    with path.open("rb") as handle:
-        data = handle.read(limit + 1)
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(limit + 1)
+    except OSError:
+        return None
     return None if len(data) > limit else data
 
 
@@ -99,9 +102,10 @@ def trial_file_text(root, relative, limit=None):
     symlink planted inside the model-modifiable workspace against the host
     filesystem and leak host content into artifacts or scoring text (round-2
     review P2). Any symlinked component (including the file itself) changes
-    the realpath and is rejected; a genuinely absent file reads as None. The
-    root is anchored through its own realpath, so non-canonical ancestor
-    mounts like macOS /var -> /private/var do not disqualify honest files."""
+    the realpath and is rejected; a genuinely absent or unreadable file (or
+    an I/O failure during open/read) reads as None. The root is anchored
+    through its own realpath, so non-canonical ancestor mounts like macOS
+    /var -> /private/var do not disqualify honest files."""
     path = _trial_file_path(root, relative)
     if path is None:
         return None
@@ -117,7 +121,8 @@ def trial_file_text(root, relative, limit=None):
 
 def trial_file_bytes(root, relative, limit=None):
     """Bytes twin of trial_file_text for readers that must salvage raw lines
-    from a torn runtime write under the same trusted-root constraint."""
+    from a torn runtime write under the same trusted-root constraint; missing
+    or unreadable files and I/O failures return None."""
     path = _trial_file_path(root, relative)
     if path is None:
         return None
@@ -125,19 +130,27 @@ def trial_file_bytes(root, relative, limit=None):
 
 
 def _force_remove_tree(path):
-    path = Path(path)
-    info = path.lstat()
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        path.unlink()
-        return
-    # unlink/rmdir 的写权限检查落在父目录上：模型可把 __pycache__（或其
-    # 子目录）chmod 成不可写，让清理静默留下陈旧 pyc，随后的判分按陈旧
-    # 字节码给出假 PASS（round-3 复审 MAJOR-1）。沿删除路径补齐写权限；
-    # chmod 也救不回的失败由上层 fail closed。
-    os.chmod(path, 0o700)
-    for child in path.iterdir():
-        _force_remove_tree(child)
-    os.rmdir(path)
+    # Iterative post-order traversal avoids Python recursion limits on deep
+    # model-created trees; lstat keeps symlinks unlinked without following.
+    pending = [(Path(path), False)]
+    while pending:
+        current, expanded = pending.pop()
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            current.unlink()
+            continue
+        if expanded:
+            current.rmdir()
+            continue
+        # unlink/rmdir 的写权限检查落在父目录上：模型可把 __pycache__（或其
+        # 子目录）chmod 成不可写，让清理静默留下陈旧 pyc，随后的判分按陈旧
+        # 字节码给出假 PASS（round-3 复审 MAJOR-1）。沿删除路径补齐写权限；
+        # chmod 也救不回的失败由上层 fail closed。
+        os.chmod(current, 0o700)
+        pending.append((current, True))
+        with os.scandir(current) as entries:
+            children = [Path(entry.path) for entry in entries]
+        pending.extend((child, False) for child in children)
 
 
 def _iter_pycache(root):
@@ -165,7 +178,7 @@ def force_remove_pycache(root):
         for cache in _iter_pycache(root):
             _force_remove_tree(cache)
         return not _iter_pycache(root)
-    except OSError:
+    except (OSError, RecursionError):
         return False
 
 
@@ -202,10 +215,13 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     produces no report and fails. Same-interpreter code can still introspect
     the running frame (the irreducible trust boundary already documented for
     visible_tests_pass); independent functional oracles stay parent-reconciled.
+    When runner is None, the sandboxed VerifierSubprocess runs the model code
+    and never falls back to unsandboxed host subprocess (missing bwrap fails
+    closed with False).
     """
     if not force_remove_pycache(root):
         return False
-    runner = subprocess if runner is None else runner
+    runner = VerifierSubprocess if runner is None else runner
     salt = secrets.token_hex(16)
     try:
         result = runner.run([sys.executable, "-B", "-c", _UNITTEST_PROGRAM], cwd=root,
@@ -224,7 +240,7 @@ def run_unittest_bounded(root, runner=None, timeout=15):
         return False
     try:
         summary = json.loads(lines[0])
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     if not isinstance(summary, dict) or summary.get("salt") != salt:
         return False
@@ -238,7 +254,13 @@ def run_unittest_bounded(root, runner=None, timeout=15):
 def _oracle_values_match(actual, expected):
     if (isinstance(actual, (int, float)) and not isinstance(actual, bool)
             and isinstance(expected, (int, float)) and not isinstance(expected, bool)):
-        return math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-9)
+        if (isinstance(actual, float) and not math.isfinite(actual)
+                or isinstance(expected, float) and not math.isfinite(expected)):
+            return False
+        try:
+            return math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-9)
+        except (OverflowError, ValueError):
+            return False
     if isinstance(actual, dict) and isinstance(expected, dict):
         return (actual.keys() == expected.keys()
                 and all(_oracle_values_match(actual[key], expected[key]) for key in expected))
@@ -257,11 +279,13 @@ def run_randomized_oracle(root, runner, module, function, sample, reference,
     results with its own reference implementation and reconciles every entry.
     No sentinel secret is placed in argv or /proc/self/cmdline, and an
     import-time os._exit(0)/forged report cannot supply the randomized results
-    without actually implementing the contract.
+    without actually implementing the contract. When runner is None, the
+    sandboxed VerifierSubprocess runs the model code and never falls back to
+    unsandboxed host subprocess (missing bwrap fails closed with False).
     """
     if not force_remove_pycache(root):
         return False
-    runner = subprocess if runner is None else runner
+    runner = VerifierSubprocess if runner is None else runner
     rng = random.Random()
     calls = [list(arguments) for arguments in edge_calls]
     calls.extend(list(sample(rng)) for _ in range(max(0, count - len(calls))))
@@ -300,7 +324,7 @@ _stdout.flush()
     for index, (line, want) in enumerate(zip(lines, expected)):
         try:
             entry = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             return False
         if not isinstance(entry, dict) or entry.get("index") != index or "error" in entry:
             return False

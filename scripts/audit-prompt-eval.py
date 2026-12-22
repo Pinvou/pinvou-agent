@@ -50,12 +50,15 @@ def turn_blocks(root, report, turn):
     session_id = str(report.get("session_id", ""))
     if Path(session_id).name != session_id:
         return []
-    session_text = sandbox.trial_file_text(root, Path("home/sessions") / f"{session_id}.json")
+    case_file = root / "case.json"
+    try:
+        session_text = sandbox.trial_file_text(root, Path("home/sessions") / f"{session_id}.json")
+    except OSError:
+        session_text = None
     if session_text is None:
         return []
     # 读取失败点名路径（round-6 评审 m-4 族，与 manifest 读取端同口径）：
     # 裸 json.loads/KeyError 在多目录审计时无从定位坏文件。
-    case_file = root / "case.json"
     try:
         case_data = json.loads(case_file.read_text(encoding="utf-8"))
         if not isinstance(case_data, dict):
@@ -310,7 +313,16 @@ def audit(directory):
         print(json.dumps(row, ensure_ascii=False))
 
 
+def configure_verifier_subprocess():
+    global subprocess
+    subprocess = sandbox.VerifierSubprocess
+
+
 if __name__ == "__main__":
+    configure_verifier_subprocess()
+    if not sandbox.isolation_available():
+        print("[prompt-audit] bubblewrap isolation unavailable; code oracles fail closed "
+              "(no unsandboxed model-code fallback)", file=sys.stderr)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()

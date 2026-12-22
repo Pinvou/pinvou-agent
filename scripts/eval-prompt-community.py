@@ -317,6 +317,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                             report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
                         if not isinstance(report, dict):
                             report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
+                        report = legacy.sanitize_nonfinite(report)
                         return_code = result.returncode
                     except subprocess.TimeoutExpired as error:
                         for label, content in [("stdout", error.stdout), ("stderr", error.stderr)]:

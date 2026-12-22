@@ -9,6 +9,7 @@ predating run binding replay through --archive-run-id with a declared identity.
 import argparse
 import copy
 import json
+import math
 import sys
 from pathlib import Path
 import re
@@ -16,6 +17,19 @@ import re
 
 METHOD = "closed-progress-expression-equivalence-v3"
 KEY_FIELDS = ("model_id", "variant", "repetition", "scenario", "turn")
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"non-finite JSON constant {value}")
+
+
+def _reject_nonfinite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text}")
+    return value
+
+
 WEEKDAY = re.compile(r"(?<![上下])下(?:一)?(?:周|星期|礼拜)(?:周|星期|礼拜)?([一二三四五六日天])")
 NOT_STARTED = re.compile(r"(?<!不是)(?<!并非)还没(?:有)?(?:开始|启动)")
 ENGLISH_NOT_STARTED = re.compile(r"\bremains unstarted\b", re.I)
@@ -138,16 +152,28 @@ def apply(rows, annotations, archive_run_id=None):
 
 
 def read_rows(path):
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as error:
+        raise ValueError(f"{path}: unreadable JSONL ({error})") from error
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: undecodable JSONL ({error})") from error
     rows = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(lines, 1):
         if not line.strip():
             continue
         try:
-            row = json.loads(line)
-        except ValueError as error:
+            row = json.loads(line, parse_constant=_reject_json_constant,
+                             parse_float=_reject_nonfinite_float)
+        except (ValueError, RecursionError) as error:
             raise ValueError(f"{path}:{number}: unreadable JSONL line ({error})") from error
         if not isinstance(row, dict):
             raise ValueError(f"{path}:{number}: JSONL row is not an object")
+        try:
+            for field in KEY_FIELDS:
+                row[field]
+        except KeyError as error:
+            raise ValueError(f"{path}:{number}: receipt row missing field {error}") from error
         rows.append(row)
     return rows
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -84,6 +85,36 @@ class ApiDiagnosticTests(unittest.TestCase):
                              {"signature_preserved": False, "keyword_calls_correct": False})
         with self.assertRaises(ValueError):
             api.check("fixture.py", "unregistered_function")
+
+    def test_parent_runtime_error_from_verifier_fails_closed(self):
+        # M19: sandbox spawn RuntimeError (e.g. missing bwrap) must fail the
+        # diagnostic closed instead of crashing before receipt append.
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "fixture.py"
+            source.write_text("def shipping_fee(items):\n    return items * 100\n")
+            with patch.object(api.VerifierSubprocess, "run",
+                              side_effect=RuntimeError("bwrap unavailable")):
+                self.assertEqual(api.check(source, "shipping_fee"),
+                                 {"signature_preserved": False, "keyword_calls_correct": False})
+
+    def test_marker_recursion_error_fails_closed_without_raising(self):
+        payload = "deep-api-marker" + "x" * 4
+        marker_line = f"{api.MARKER}{{\"tag\": \"{payload}\"}}\n"
+        stub = SimpleNamespace(returncode=0, stdout=marker_line, stderr="")
+        original_loads = api.json.loads
+
+        def loads(text, *args, **kwargs):
+            if "deep-api-marker" in text:
+                raise RecursionError("fault-injected deep marker")
+            return original_loads(text, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "fixture.py"
+            source.write_text("def shipping_fee(items):\n    return items * 100\n")
+            with patch.object(api.VerifierSubprocess, "run", return_value=stub), \
+                    patch.object(api.json, "loads", side_effect=loads):
+                self.assertEqual(api.check(source, "shipping_fee"),
+                                 {"signature_preserved": False, "keyword_calls_correct": False})
 
     def test_workspace_symlinks_fail_closed_against_trusted_root(self):
         """workspace 内指向宿主的 symlink 必须判负，宿主代码不得被绑定执行。

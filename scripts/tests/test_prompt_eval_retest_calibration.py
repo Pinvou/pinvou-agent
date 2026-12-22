@@ -1,10 +1,12 @@
 """Closed positive/negative controls for post-freeze progress-expression equivalence."""
 
 import copy
+import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -225,9 +227,54 @@ class JsonlReaderShapeTests(unittest.TestCase):
                 with self.assertRaisesRegex(
                         ValueError, rf"{path.name}:1: JSONL row is not an object"):
                     read_rows(path)
-            path.write_text('{"ok": 1}\n\n{bad}\n', encoding="utf-8")
+            valid = json.dumps({"model_id": "m", "variant": "v", "repetition": 0,
+                                "scenario": "s", "turn": 0})
+            path.write_text(valid + "\n\n{bad}\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, rf"{path.name}:3: unreadable JSONL line"):
                 read_rows(path)
+
+    def test_nonfinite_rows_are_named_value_errors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "rows.jsonl"
+            prefix = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "x": '
+            for literal in ("NaN", "Infinity", "-Infinity", "1e400"):
+                path.write_text(prefix + literal + "}\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, rf"{path.name}:1: unreadable JSONL line.*non-finite"):
+                    read_rows(path)
+
+    def test_missing_key_fields_and_read_errors_are_named_value_errors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "rows.jsonl"
+            path.write_text("{}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, rf"{path.name}:1: receipt row missing field"):
+                read_rows(path)
+            with self.assertRaisesRegex(ValueError, "missing-receipts.jsonl: unreadable JSONL"):
+                read_rows(path.parent / "missing-receipts.jsonl")
+            path.write_bytes(b'{"model_id": "m"}\n\xff\n')
+            with self.assertRaisesRegex(ValueError, rf"{path.name}: undecodable JSONL"):
+                read_rows(path)
+
+    def test_recursion_error_is_wrapped_with_path_and_line(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "rows.jsonl"
+            path.write_text('{"deep": 1}\n', encoding="utf-8")
+            original_loads = json.loads
+
+            def loads(text, *args, **kwargs):
+                if "deep" in text:
+                    raise RecursionError("deep JSON")
+                return original_loads(text, *args, **kwargs)
+
+            with patch("json.loads", side_effect=loads):
+                with self.assertRaisesRegex(ValueError, rf"{path.name}:1: unreadable JSONL line"):
+                    read_rows(path)
+
+    def test_valid_calibration_row_passes_key_precheck(self):
+        row = ProgressCalibrationTests().row()
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "rows.jsonl"
+            path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            self.assertEqual(read_rows(path), [row])
 
 
 if __name__ == "__main__":

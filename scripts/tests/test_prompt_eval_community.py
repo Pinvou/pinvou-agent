@@ -1,12 +1,15 @@
 """Calibrate outcome graders against known good and deliberately bad outcomes."""
 
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -19,7 +22,6 @@ driver_spec = importlib.util.spec_from_file_location(
     "community_driver_recovery", SCRIPTS / "eval-prompt-community.py")
 driver = importlib.util.module_from_spec(driver_spec)
 driver_spec.loader.exec_module(driver)
-sys.modules["prompt_eval_community_cases"].subprocess = cases.subprocess
 
 
 class CommunityGraderTests(unittest.TestCase):
@@ -93,6 +95,67 @@ class SessionRecoveryTests(unittest.TestCase):
                 self.assertIsNone(driver.recover_session_id(root, root / "home", "prompt"))
             finally:
                 driver.sandbox.MAX_TRIAL_FILE_BYTES = original_cap
+
+
+class CommunityOracleProtocolGuardTests(unittest.TestCase):
+    def test_merge_oracle_marker_recursion_error_returns_false(self):
+        marker = 'PINVOU_MERGE_ORACLE:[{"index": 0, "deep-merge-marker": 1}]\n'
+        stub = SimpleNamespace(returncode=0, stdout=marker, stderr="")
+        original_loads = cases.json.loads
+
+        def loads(text, *args, **kwargs):
+            if "deep-merge-marker" in text:
+                raise RecursionError("fault-injected deep merge marker")
+            return original_loads(text, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config_merge.py"
+            path.write_text("def merge_config(a, b):\n    return {}\n")
+            with patch.object(cases.subprocess, "run", return_value=stub), \
+                    patch.object(cases.json, "loads", side_effect=loads):
+                self.assertFalse(cases.merge_oracle(path))
+
+
+class CommunityNonDictReportTests(unittest.TestCase):
+    def test_non_dict_host_stdout_report_fails_closed_without_crashing(self):
+        # M17: mirrors the suite's non-dict report fallback; a JSON scalar/array
+        # stdout must produce a host_error receipt row, never AttributeError.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template"
+            template.mkdir()
+            settings = {"advanced": {"saved_models": [
+                {"id": "fixture", "model": "no-provider", "base_url": "http://127.0.0.1:1"}]}}
+            (template / "settings.json").write_text(json.dumps(settings))
+            binary = root / "not-executed"
+            binary.write_text("synthetic binary; process is stubbed")
+            args = SimpleNamespace(
+                output=root / "out", home_template=template, baseline=binary, candidate=binary,
+                credential_cli=binary, xvfb=binary, model_id="fixture", model_alias="fixture",
+                repetitions=1, cases="code_consult")
+            proxy = SimpleNamespace(
+                settings=settings, wire_shapes=[], close=Mock(),
+                model_identity={"id": "fixture", "model": "no-provider", "preset": None,
+                                "base_url": "http://127.0.0.1:1", "endpoint_mode": None,
+                                "credential_ref": None})
+            process = SimpleNamespace(stdout="[1, 2]", stderr="", returncode=0)
+            with patch.object(driver.sandbox, "self_test"), \
+                    patch.object(driver.sandbox.shutil, "which", return_value=None), \
+                    patch.object(driver.sandbox, "isolation_available", return_value=True), \
+                    patch.object(driver.sandbox, "command", return_value=[str(binary)]), \
+                    patch.object(driver, "ModelProxy", return_value=proxy), \
+                    patch.object(driver.subprocess, "run", return_value=process), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                driver.run(args)
+            response_files = list((args.output / "trials").glob("*/response-0.json"))
+            self.assertEqual(len(response_files), 2)
+            for path in response_files:
+                report = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(report["status"], "host_error")
+                self.assertEqual(report["error_kind"], "invalid_report")
+            rows = [json.loads(line) for line in
+                    (args.output / "results.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([row["status"] for row in rows], ["host_error", "host_error"])
 
 
 if __name__ == "__main__":

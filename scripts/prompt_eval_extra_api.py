@@ -189,7 +189,7 @@ def check(source, function, root=None):
         if line.startswith(MARKER):
             try:
                 entry = json.loads(line[len(MARKER):])
-            except ValueError:
+            except (ValueError, RecursionError):
                 return failed
             if not isinstance(entry, dict):
                 # 敌对/损坏条目（null、数组、标量）按失败处理而非崩溃：

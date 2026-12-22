@@ -18,6 +18,7 @@ import socket
 import socketserver
 import subprocess
 import threading
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
@@ -28,6 +29,7 @@ MAX_WIRE_SHAPES = 256
 MAX_WIRE_SHAPES_BYTES = 1024 * 1024
 MAX_PROXY_CONCURRENCY = 16
 HANDLER_TIMEOUT_SECONDS = 3
+BODY_READ_DEADLINE_SECONDS = 15
 PUBLIC_PARAMETERS = frozenset({
     "model", "stream", "temperature", "top_p", "top_k", "max_tokens",
     "max_completion_tokens", "reasoning_effort", "thinking", "enable_thinking",
@@ -52,6 +54,26 @@ class BoundedThreadingMixIn:
             try:
                 request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
                                 b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            # close() with unread request bytes queued makes TCP send RST,
+            # which can discard the 503 before the client reads it. Drain
+            # already-arriving bytes non-blockingly within a short budget so
+            # shutdown_request closes with a clean FIN.
+            try:
+                request.setblocking(False)
+                deadline = time.monotonic() + 0.5
+                while True:
+                    now = time.monotonic()
+                    if now >= deadline:
+                        break
+                    ready, _, _ = select.select(
+                        [request], [], [], min(0.05, deadline - now))
+                    if not ready:
+                        break
+                    chunk = request.recv(65536)
+                    if not chunk:
+                        break
             except OSError:
                 pass
             self.shutdown_request(request)
@@ -106,9 +128,20 @@ def resolve_key(cli, home_template, model_id):
 
 def scrub(value):
     if isinstance(value, dict):
-        return {k: ("" if k in {"api_key", "password", "access_token", "refresh_token", "secret"} or k.endswith("_api_key")
-                    else scrub(v)) for k, v in value.items()
-                if k not in {"credential_ref", "credential_state", "credential_action", "has_secret"}}
+        redacted = {"api_key", "apikey", "password", "access_token", "refresh_token",
+                    "secret", "authorization", "client_secret"}
+        omitted = {"credential_ref", "credential_state", "credential_action", "has_secret"}
+        cleaned = {}
+        for key, item in value.items():
+            normalized = str(key).lower().replace("-", "_")
+            if normalized in omitted:
+                continue
+            if (normalized in redacted or normalized.endswith("_api_key")
+                    or normalized.replace("_", "") == "clientsecret"):
+                cleaned[key] = ""
+            else:
+                cleaned[key] = scrub(item)
+        return cleaned
     if isinstance(value, list):
         return [scrub(v) for v in value]
     return value
@@ -201,14 +234,35 @@ class ModelProxy:
                     if length is None:
                         self.reject(status)
                         return
+                    deadline = time.monotonic() + BODY_READ_DEADLINE_SECONDS
+                    handler_timeout = self.timeout if self.timeout is not None else HANDLER_TIMEOUT_SECONDS
+                    chunks = []
+                    remaining = length
                     try:
-                        body = self.rfile.read(length)
+                        while remaining:
+                            budget = deadline - time.monotonic()
+                            if budget <= 0:
+                                self.reject(408)
+                                return
+                            self.connection.settimeout(min(handler_timeout, budget))
+                            # read1 performs at most one underlying recv so a
+                            # slow drip cannot loop inside BufferedReader past
+                            # the wall-clock deadline.
+                            chunk = self.rfile.read1(min(65536, remaining))
+                            if not chunk:
+                                self.reject(400)
+                                return
+                            chunks.append(chunk)
+                            remaining -= len(chunk)
+                        body = b"".join(chunks)
                     except (TimeoutError, socket.timeout, OSError):
                         self.reject(408)
                         return
-                    if len(body) != length:
-                        self.reject(400)
-                        return
+                    finally:
+                        try:
+                            self.connection.settimeout(handler_timeout)
+                        except OSError:
+                            pass
                 if body:
                     try:
                         payload = json.loads(body)
@@ -218,7 +272,7 @@ class ModelProxy:
                     # 只跳过 wire shape 记录、照常转发。payload.get 在非字典
                     # 上抛 AttributeError 会裸崩处理线程——round-c 给 extra_api
                     # 加过同类非字典守卫，代理的记录点是同一类的遗漏（round-h 评审 P3）。
-                    if isinstance(payload, dict):
+                    if isinstance(payload, dict) and len(body) <= MAX_WIRE_SHAPES_BYTES:
                         owner.record_wire_shape(path, payload)
                 # Forward protocol negotiation only; arbitrary client headers
                 # must not carry cookies or alternate credentials upstream.
