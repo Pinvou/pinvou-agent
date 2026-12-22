@@ -165,7 +165,7 @@ test('modelDuplicationKey folds the MiniMax legacy origin exactly like the Rust 
     modelDuplicationKey('glm-5', 'https://api.minimax.chat'),
     modelDuplicationKey('glm-5', 'https://api.minimaxi.com'),
   );
-  // 大小写无关地命中迁移(Rust 是 ASCII 小写比较)。
+  // Migration matches case-insensitively (Rust compares in ASCII lowercase).
   assert.equal(
     modelDuplicationKey('glm-5', 'HTTPS://API.MINIMAX.CHAT/v1'),
     modelDuplicationKey('glm-5', 'https://api.minimaxi.com/v1'),
