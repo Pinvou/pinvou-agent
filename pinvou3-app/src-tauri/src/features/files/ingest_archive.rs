@@ -42,10 +42,11 @@ pub(super) fn ingest_archive(
         return Ok(mk_err(archive_tool_missing_message()));
     }
 
-    // 预检：解压前就用 7z 列表拦截压缩炸弹。
-    match archive_list_stats(path) {
-        Ok((count, total)) => {
-            check_archive_limits(byte_size, count, total)?;
+    // 预检：解压前就用 7z 列表拦截压缩炸弹，并保留非目录成员数供解压后核对。
+    let list_stats = match archive_list_stats(path) {
+        Ok(stats) => {
+            check_archive_limits(byte_size, stats.entries, stats.total_bytes)?;
+            stats
         }
         Err(e) if e == ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE => {
             return Err(AttachmentLimitViolation::ArchiveExpandedTooLarge {
@@ -55,25 +56,29 @@ pub(super) fn ingest_archive(
             });
         }
         Err(e) => return Ok(mk_err(format!("压缩包内容读取失败: {e}"))),
-    }
+    };
 
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmpdir = std::env::temp_dir().join(format!("pinvou3-archive-{ts}"));
-    if let Err(e) = std::fs::create_dir_all(&tmpdir) {
-        return Ok(mk_err(format!("创建临时目录失败: {e}")));
-    }
+    // 原子创建随机唯一临时目录并由 RAII 清理：时间戳命名在并发摄入同一时钟刻度
+    // 时会共享目录，导致成员串包、重复计数或一方提前删除另一方目录。
+    let tmpdir_dir = match tempfile::Builder::new()
+        .prefix("pinvou3-archive-")
+        .tempdir()
+    {
+        Ok(dir) => dir,
+        Err(e) => return Ok(mk_err(format!("创建临时目录失败: {e}"))),
+    };
+    let tmpdir = tmpdir_dir.path().to_path_buf();
 
     // 解压上限 100 MiB，300s 预算覆盖慢盘上的解压；卡死的 7z（畸形包、
     // 杀软占用）按超时 kill-tree，上传不再永久转圈（同 pdftotext 的兜底）。
+    // -aou 让同名/大小写或规范化冲突的成员自动改名落盘，避免 -y 静默覆盖。
     let extract = crate::platform::process::output_with_timeout_and_kill_tree(
         {
             let mut command = archive_tool_command();
             command
                 .arg("x")
                 .arg("-y")
+                .arg("-aou")
                 .arg(format!("-o{}", tmpdir.display()))
                 .arg(path);
             command
@@ -85,17 +90,13 @@ pub(super) fn ingest_archive(
             Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
             Err(e) => e,
         };
-        let _ = std::fs::remove_dir_all(&tmpdir);
         return Ok(mk_err(format!("7z 解压失败: {detail}")));
     }
 
     // 递归收集文件，对每个调主 ingest；嵌套压缩包不展开。
     let canonical_tmpdir = match std::fs::canonicalize(&tmpdir) {
         Ok(path) => path,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmpdir);
-            return Ok(mk_err(format!("解析临时目录失败: {e}")));
-        }
+        Err(e) => return Ok(mk_err(format!("解析临时目录失败: {e}"))),
     };
     let mut files = Vec::new();
     if collect_files(
@@ -106,7 +107,6 @@ pub(super) fn ingest_archive(
     )
     .is_err()
     {
-        let _ = std::fs::remove_dir_all(&tmpdir);
         return Err(AttachmentLimitViolation::ArchiveUnsafeEntry {
             archive_byte_size: byte_size,
         });
@@ -142,17 +142,26 @@ pub(super) fn ingest_archive(
         }
         sections.push(section);
     }
-    let _ = std::fs::remove_dir_all(&tmpdir);
 
     if sections.is_empty() {
         return Ok(mk_err("压缩包为空或无可识别文件".into()));
     }
-    let content = format!(
-        "压缩包 {} 含 {} 个文件：\n\n{}",
-        basename,
-        files.len(),
-        sections.join("\n")
-    );
+    if let Some(count_warning) =
+        archive_count_mismatch_warning(list_stats.file_entries, files.len())
+    {
+        extraction_incomplete = true;
+        warnings.push(count_warning);
+    }
+    let summary = if list_stats.file_entries == files.len() {
+        format!("压缩包 {basename} 含 {} 个文件：", files.len())
+    } else {
+        format!(
+            "压缩包 {basename} 预检列出 {} 个非目录成员，实际收集 {} 个文件：",
+            list_stats.file_entries,
+            files.len()
+        )
+    };
+    let content = format!("{summary}\n\n{}", sections.join("\n"));
     let token_estimate = super::estimate_tokens(&content);
     Ok(IngestResult {
         kind: "archive".into(),
@@ -174,10 +183,20 @@ fn archive_member_section(rel: &str, result: &IngestResult) -> (String, bool) {
     (
         format!("### {rel} ({})\n{body}\n", result.kind),
         // 内层失败（如缺工具/无法抽取）常是 markdown=None + warning，不能只
-        // 依赖 extraction_incomplete；无正文即视为不完整。警告统一进聚合
+        // 依赖 extraction_incomplete；除图片占位外无正文即视为不完整（图片
+        // 只登记元数据、markdown 恒为 None，不算抽取失败）。警告统一进聚合
         // warning，不在每段正文重复 ⚠️（避免双份/措辞漂移）。
-        result.extraction_incomplete || result.markdown.is_none(),
+        result.extraction_incomplete || (result.markdown.is_none() && result.kind != "image"),
     )
+}
+
+fn archive_count_mismatch_warning(listed_files: usize, extracted_files: usize) -> Option<String> {
+    (listed_files != extracted_files).then(|| {
+        format!(
+            "压缩包预检列出 {listed_files} 个非目录成员，实际收集 {extracted_files} 个文件\
+             （部分成员未落盘或被跳过，如名称冲突残留或条目数上限截断）"
+        )
+    })
 }
 
 fn check_archive_limits(
@@ -202,9 +221,18 @@ fn check_archive_limits(
     Ok(())
 }
 
-/// `7z l -slt` 列出条目，返回 (文件数, 解压后总字节)。用于解压前的炸弹预检。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArchiveListStats {
+    /// 成员条目总数（含目录项，供既有条目上限把关）。
+    entries: usize,
+    /// 非目录文件条目数（不含首个归档自身块）。
+    file_entries: usize,
+    total_bytes: u64,
+}
+
+/// `7z l -slt` 列出条目统计。用于解压前的炸弹预检及解压后文件数核对。
 /// 带 kill-tree 超时兜底：列目录是短命令，卡死即按超时失败。
-fn archive_list_stats(path: &Path) -> Result<(usize, u64), String> {
+fn archive_list_stats(path: &Path) -> Result<ArchiveListStats, String> {
     let mut command = archive_tool_command();
     command.arg("l").arg("-slt").arg(path);
     let out = crate::platform::process::output_with_timeout_and_kill_tree(
@@ -247,8 +275,8 @@ fn map_archive_list_error(error: String) -> String {
     }
 }
 
-fn parse_archive_list_stats(text: &str) -> Result<(usize, u64), String> {
-    let mut total = 0_u64;
+fn parse_archive_list_stats(text: &str) -> Result<ArchiveListStats, String> {
+    let mut total_bytes = 0_u64;
     for value in text
         .lines()
         .filter_map(|line| line.trim().strip_prefix("Size = "))
@@ -265,16 +293,48 @@ fn parse_archive_list_stats(text: &str) -> Result<(usize, u64), String> {
             }
             Err(_) => continue,
         };
-        total = total
+        total_bytes = total_bytes
             .checked_add(size)
             .ok_or_else(|| ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string())?;
     }
-    // `-slt` 的第一个 "Path =" 块是归档自身，扣掉。
-    let paths = text
-        .lines()
-        .filter(|l| l.trim_start().starts_with("Path = "))
-        .count();
-    Ok((paths.saturating_sub(1), total))
+    // `-slt` 的第一个 "Path =" 块是归档自身，跳过；其余块按 Folder / Attributes 区分目录。
+    let lines: Vec<&str> = text.lines().collect();
+    let path_starts: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.trim_start().starts_with("Path = "))
+        .map(|(index, _)| index)
+        .collect();
+    let mut entries = 0_usize;
+    let mut file_entries = 0_usize;
+    for (position, &start) in path_starts.iter().enumerate().skip(1) {
+        let end = path_starts
+            .get(position + 1)
+            .copied()
+            .unwrap_or(lines.len());
+        entries += 1;
+        if !archive_list_block_is_dir(&lines[start..end]) {
+            file_entries += 1;
+        }
+    }
+    Ok(ArchiveListStats {
+        entries,
+        file_entries,
+        total_bytes,
+    })
+}
+
+fn archive_list_block_is_dir(block: &[&str]) -> bool {
+    for line in block {
+        let trimmed = line.trim();
+        if let Some(folder) = trimmed.strip_prefix("Folder = ") {
+            return folder.trim() == "+";
+        }
+        if let Some(attributes) = trimmed.strip_prefix("Attributes = ") {
+            return attributes.trim_start().starts_with('D');
+        }
+    }
+    false
 }
 
 fn archive_tool_missing_message() -> String {
@@ -472,6 +532,32 @@ mod tests {
     }
 
     #[test]
+    fn archive_list_stats_counts_non_directory_members() {
+        let listing = concat!(
+            "Path = archive.zip\nType = zip\n\n",
+            "Path = subdir\nFolder = +\nSize = 0\nAttributes = D_ drwxr-xr-x\n\n",
+            "Path = a.txt\nFolder = -\nSize = 5\nAttributes = _ -rw-r--r--\n\n",
+            "Path = subdir/b.txt\nFolder = -\nSize = 6\n"
+        );
+        assert_eq!(
+            parse_archive_list_stats(listing).unwrap(),
+            ArchiveListStats {
+                entries: 3,
+                file_entries: 2,
+                total_bytes: 11,
+            }
+        );
+    }
+
+    #[test]
+    fn archive_count_mismatch_warning_explains_counts() {
+        assert_eq!(archive_count_mismatch_warning(2, 2), None);
+        let warning = archive_count_mismatch_warning(4, 2).expect("数量不一致必须给出警告");
+        assert!(warning.contains('4'), "{warning}");
+        assert!(warning.contains('2'), "{warning}");
+    }
+
+    #[test]
     fn collect_files_rejects_external_file_and_directory_links() {
         let sandbox = TestDirectory::create("archive-link-test");
         let root = sandbox.0.join("root");
@@ -542,6 +628,38 @@ mod tests {
         }
     }
 
+    fn create_zip_from_files(zip_path: &Path, cwd: &Path, members: &[&str]) {
+        let mut command = archive_tool_command();
+        command
+            .arg("a")
+            .arg("-tzip")
+            .arg(zip_path)
+            .args(members)
+            .current_dir(cwd);
+        let out = command.output().expect("启动 7z 创建测试压缩包失败");
+        assert!(
+            out.status.success(),
+            "7z 创建测试压缩包失败: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            zip_path.is_file(),
+            "测试压缩包未生成: {}",
+            zip_path.display()
+        );
+    }
+
+    fn ingest_test_archive(zip_path: &Path) -> IngestResult {
+        ingest_archive(
+            zip_path,
+            zip_path.file_name().unwrap().to_string_lossy().into_owned(),
+            zip_path.to_string_lossy().into_owned(),
+            std::fs::metadata(zip_path).unwrap().len(),
+        )
+        .expect("合法压缩包不应被限制拒绝")
+    }
+
     #[test]
     fn failed_inner_member_marks_archive_incomplete() {
         let failed = inner_ingest_result(None, Some("缺工具"), false);
@@ -578,49 +696,184 @@ mod tests {
     }
 
     #[test]
-    fn nested_archive_and_failed_members_are_flagged_end_to_end() {
+    fn image_placeholder_member_is_not_incomplete() {
+        let mut image = inner_ingest_result(None, None, false);
+        image.kind = "image".into();
+        let (section, incomplete) = archive_member_section("photo.png", &image);
+        assert!(!incomplete, "图片占位无正文是预期行为，不算抽取失败");
+        assert!(section.contains("(image)"), "{section}");
+        assert!(section.contains(ARCHIVE_NO_TEXT_PLACEHOLDER), "{section}");
+    }
+
+    #[test]
+    fn nested_archive_alone_is_flagged_incomplete_end_to_end() {
         if !system_tools().sevenzip {
             return;
         }
-        let sandbox = TestDirectory::create("archive-flags-test");
-        let blob = sandbox.0.join("blob.bin");
-        std::fs::write(&blob, b"\x00\x01binary").unwrap();
+        let sandbox = TestDirectory::create("archive-nested-only-test");
+        let inner_src = sandbox.0.join("inner_src");
+        let outer_src = sandbox.0.join("outer_src");
+        std::fs::create_dir_all(&inner_src).unwrap();
+        std::fs::create_dir_all(&outer_src).unwrap();
+        std::fs::write(inner_src.join("inner.txt"), "inner member text 内部文本").unwrap();
+        std::fs::write(outer_src.join("outer.txt"), "outer member text 外部文本").unwrap();
         let inner_zip = sandbox.0.join("inner.zip");
-        let _ = std::process::Command::new("7z")
-            .arg("a")
-            .arg(&inner_zip)
-            .arg(&blob)
-            .output();
-        if !inner_zip.exists() {
-            return;
-        }
+        create_zip_from_files(&inner_zip, &inner_src, &["inner.txt"]);
+        std::fs::copy(&inner_zip, outer_src.join("nested.zip")).unwrap();
         let outer_zip = sandbox.0.join("outer.zip");
-        let nested = sandbox.0.join("nested.zip");
-        std::fs::copy(&inner_zip, &nested).unwrap();
-        let _ = std::process::Command::new("7z")
-            .arg("a")
-            .arg(&outer_zip)
-            .arg(&blob)
-            .arg(&nested)
-            .output();
-        if !outer_zip.exists() {
-            return;
-        }
-        let result = ingest_archive(
-            &outer_zip,
-            "outer.zip".into(),
-            outer_zip.to_string_lossy().into_owned(),
-            std::fs::metadata(&outer_zip).unwrap().len(),
-        )
-        .expect("合法压缩包不应被限制拒绝");
+        create_zip_from_files(&outer_zip, &outer_src, &["outer.txt", "nested.zip"]);
+
+        let result = ingest_test_archive(&outer_zip);
         assert!(
             result.extraction_incomplete,
-            "内层失败/嵌套压缩包必须标记不完整"
+            "仅含健康文本成员 + 未展开嵌套压缩包也必须标记不完整"
         );
-        let warning = result.warning.expect("应聚合内层与嵌套警告");
-        assert!(warning.contains("嵌套压缩包未展开（防套娃）"), "{warning}");
-        assert!(warning.contains("blob.bin"), "{warning}");
+        let warning = result.warning.expect("嵌套压缩包应产生聚合警告");
+        assert!(warning.contains("nested.zip"), "{warning}");
+        assert!(warning.contains(NESTED_ARCHIVE_NOTE), "{warning}");
         let markdown = result.markdown.expect("压缩包应有汇总正文");
+        assert!(markdown.contains("outer member text"), "{markdown}");
+        assert!(
+            !markdown.contains("inner member text"),
+            "嵌套压缩包不应被展开: {markdown}"
+        );
         assert!(!markdown.contains("⚠️"), "正文不重复警告: {markdown}");
+    }
+
+    #[test]
+    fn image_and_clean_text_archive_is_complete_without_warning_end_to_end() {
+        if !system_tools().sevenzip {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-image-only-test");
+        let src = sandbox.0.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("photo.png"), b"\x89PNG\r\n\x1a\nplaceholder-bytes").unwrap();
+        std::fs::write(src.join("notes.txt"), "clean text body 正文").unwrap();
+        let zip = sandbox.0.join("images.zip");
+        create_zip_from_files(&zip, &src, &["photo.png", "notes.txt"]);
+
+        let result = ingest_test_archive(&zip);
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "图片占位不应产生告警");
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains(ARCHIVE_NO_TEXT_PLACEHOLDER), "{markdown}");
+        assert!(markdown.contains("clean text body"), "{markdown}");
+    }
+
+    #[test]
+    fn benign_gbk_member_warning_keeps_archive_complete_end_to_end() {
+        if !system_tools().sevenzip {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-gbk-test");
+        let src = sandbox.0.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("gbk_note.txt"),
+            [0xD6, 0xD0, 0xCE, 0xC4, 0xB1, 0xE0, 0xC2, 0xEB],
+        )
+        .unwrap();
+        let zip = sandbox.0.join("gbk.zip");
+        create_zip_from_files(&zip, &src, &["gbk_note.txt"]);
+
+        let result = ingest_test_archive(&zip);
+        assert!(!result.extraction_incomplete, "{result:?}");
+        let warning = result.warning.expect("GBK 转码应保留良性提示");
+        assert!(warning.contains("gbk_note.txt:"), "{warning}");
+        assert!(warning.contains("GB18030/GBK"), "{warning}");
+        assert!(result.markdown.unwrap().contains("中文编码"));
+    }
+
+    #[test]
+    fn multiple_inner_warnings_and_incomplete_member_all_propagate_end_to_end() {
+        if !system_tools().sevenzip {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-multi-warning-test");
+        let src = sandbox.0.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("gbk_note.txt"),
+            [0xD6, 0xD0, 0xCE, 0xC4, 0xB1, 0xE0, 0xC2, 0xEB],
+        )
+        .unwrap();
+        std::fs::write(src.join("broken.bin"), b"\x00\x01\xff\xfebinary").unwrap();
+        let zip = sandbox.0.join("mixed.zip");
+        create_zip_from_files(&zip, &src, &["gbk_note.txt", "broken.bin"]);
+
+        let result = ingest_test_archive(&zip);
+        assert!(result.extraction_incomplete, "二进制未读成员应标记不完整");
+        let warning = result.warning.expect("多个内层警告应聚合");
+        assert!(warning.contains("gbk_note.txt:"), "{warning}");
+        assert!(warning.contains("GB18030/GBK"), "{warning}");
+        assert!(warning.contains("broken.bin:"), "{warning}");
+        assert!(warning.contains("不支持的文件类型(二进制)"), "{warning}");
+        assert_eq!(warning.lines().count(), 2, "警告不应丢失或重复: {warning}");
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains("中文编码"), "{markdown}");
+        assert!(!markdown.contains("⚠️"), "{markdown}");
+    }
+
+    #[test]
+    fn duplicate_archive_member_names_preserve_both_contents_end_to_end() {
+        if !system_tools().sevenzip {
+            return;
+        }
+        let python = crate::platform::paths::python_command();
+        if !crate::platform::os::command_exists(&python) {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-duplicate-names-test");
+        let zip = sandbox.0.join("dup.zip");
+        let script = concat!(
+            "import sys, zipfile\n",
+            "with zipfile.ZipFile(sys.argv[1], 'w') as z:\n",
+            "    z.writestr('same.txt', 'first-duplicate-body-111')\n",
+            "    z.writestr('same.txt', 'second-duplicate-body-222')\n"
+        );
+        let out = std::process::Command::new(&python)
+            .arg("-c")
+            .arg(script)
+            .arg(&zip)
+            .output()
+            .expect("启动 Python 创建重复名 zip 失败");
+        assert!(
+            out.status.success(),
+            "Python 创建重复名 zip 失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(zip.is_file());
+
+        let result = ingest_test_archive(&zip);
+        let markdown = result.markdown.as_ref().unwrap();
+        assert!(markdown.contains("first-duplicate-body-111"), "{markdown}");
+        assert!(markdown.contains("second-duplicate-body-222"), "{markdown}");
+        assert!(markdown.contains("含 2 个文件"), "{markdown}");
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+    }
+
+    #[test]
+    fn explicit_directory_entries_do_not_trigger_count_mismatch_end_to_end() {
+        if !system_tools().sevenzip {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-dir-entry-test");
+        let src = sandbox.0.join("src");
+        std::fs::create_dir_all(src.join("subdir")).unwrap();
+        std::fs::write(src.join("subdir/inner.txt"), "inside subdir text").unwrap();
+        let zip = sandbox.0.join("with_dir.zip");
+        create_zip_from_files(&zip, &src, &["subdir"]);
+
+        let result = ingest_test_archive(&zip);
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(
+            result.warning, None,
+            "目录项不计入文件数，不应误报数量不一致"
+        );
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains("inside subdir text"), "{markdown}");
+        assert!(markdown.contains("含 1 个文件"), "{markdown}");
     }
 }
