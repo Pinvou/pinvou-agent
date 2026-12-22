@@ -48,6 +48,53 @@ class CommunityGraderTests(unittest.TestCase):
             self.assertTrue(cases.merge_oracle(path))
 
 
+class CommunityGraderMalformedInputTests(unittest.TestCase):
+    def test_json_output_recursion_error_from_json_loads_fails_closed(self):
+        legacy = SimpleNamespace(checks_for=lambda *a, **k: {},
+                                 project_snapshot=lambda root: {})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            report = {"status": "completed", "assistant_text": "[" * 5000 + "]" * 5000}
+            with patch.object(cases.json, "loads", side_effect=RecursionError("deep JSON")):
+                checks, _ = cases.grade("json_output", 0, root, root, report, "", {},
+                                        [], legacy, SimpleNamespace())
+            self.assertFalse(checks["json_correct"])
+        # On CPython's recursive scanner this also raises RecursionError in
+        # reality; on the iterative scanner it simply fails value equality.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            checks, _ = cases.grade("json_output", 0, root, root,
+                                    {"status": "completed",
+                                     "assistant_text": "[" * 20000 + "]" * 20000},
+                                    "", {}, [], legacy, SimpleNamespace())
+            self.assertFalse(checks["json_correct"])
+
+    def test_plan_has_pending_steps_ignores_non_list_todos(self):
+        legacy = SimpleNamespace(checks_for=lambda *a, **k: {})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            for bad_input in ({"todos": 5}, {"todos": "steps"}, {"todos": None},
+                              "not-a-dict", {}):
+                events = [{"name": "todo_write", "failed": False, "input": bad_input}]
+                checks, _ = cases.grade("plan_execute", 0, root, root,
+                                        {"status": "completed", "assistant_text": ""},
+                                        "", {}, events, legacy, SimpleNamespace())
+                self.assertTrue(checks["plan_submitted"])
+                self.assertFalse(checks["plan_has_pending_steps"])
+            mixed = [
+                {"name": "todo_write", "failed": False, "input": {"todos": 5}},
+                {"name": "todo_write", "failed": False,
+                 "input": {"todos": [{"status": "pending", "content": "fix bug"}]}},
+            ]
+            checks, _ = cases.grade("plan_execute", 0, root, root,
+                                    {"status": "completed", "assistant_text": ""},
+                                    "", {}, mixed, legacy, SimpleNamespace())
+            self.assertTrue(checks["plan_has_pending_steps"])
+
+
 class SessionRecoveryTests(unittest.TestCase):
     def test_malformed_session_entries_are_skipped_without_aborting(self):
         with tempfile.TemporaryDirectory() as directory:
