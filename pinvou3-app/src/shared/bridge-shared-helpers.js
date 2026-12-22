@@ -6836,9 +6836,10 @@
       },
     });
   }
-  // web+tauriChatEvents 共享：foreground model_recovery 时间线记录。此前两地各存
-  // 一份逐字副本；集中到静态面后 turn/ts 形状不会漂移（ts 是 parse_timeline_line
-  // 读回持久化事件所必需）。
+  // Shared by web+tauriChatEvents: foreground model_recovery timeline row.
+  // Both lanes used to carry byte-identical copies; centralizing keeps the
+  // turn/ts shape from drifting (ts is required by parse_timeline_line when
+  // reading persisted events back).
   function recordModelRecoveryTimeline(state, openStart, receipt) {
     // Agent presence must match the analyzer's recoveryAgentId semantics
     // (model-recovery.js): agent_id 0 is a real id, only null/undefined/''
@@ -6873,7 +6874,7 @@
     isApprovalResolutionDecision,
     createApprovalTombstoneTracker,
     createStateApprovalTombstoneTracker,
-    // 同一静态面上的时间线记录器：foreground model_recovery（无 deps）。
+    // Timeline recorder on the same static surface: foreground model_recovery (no deps).
     recordModelRecoveryTimeline,
   });
 // eslint-disable-next-line unicorn/no-this-outside-of-class -- UMD root reference

@@ -1485,6 +1485,32 @@ try {
   assert.equal(nullOpRows.length, 2, 'live null-op and persisted op receipts are not identity-merged into one');
   assert.ok(nullOpRows.every(item => item.modelRecovery.attempt === 2));
 
+  // Missing operation_id across distinct owning turns: equal-content receipts
+  // must both survive the hydration merge (the owning turn id is part of the
+  // fallback dedup key; a content-only key drops the second turn's history).
+  {
+    const sameReceipt = { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 1900000000000 };
+    const multiTurn = createNativeLane();
+    hydrateNativeLane(multiTurn, persistedUser, [
+      { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+      { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: sameReceipt },
+      { turn_id: 'turn-2', event: 'user_start', timestamp: 2000, ui_turn_index: 1 },
+      { turn_id: 'turn-2', event: 'model_recovery', timestamp: 2001, model_recovery: sameReceipt },
+    ], { language: 'en', busy: true });
+    // Prior live timeline carries a ui_native_* row for the second turn that
+    // maps to turn-2; the merge must keep both turns' receipts.
+    const priorRow = multiTurn.timeline.find(event => event.event === 'model_recovery' && event.turn_id === 'turn-2');
+    assert.ok(priorRow, 'precondition: turn-2 recovery row exists');
+    hydrateNativeLane(multiTurn, persistedUser, [
+      { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+      { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: sameReceipt },
+      { turn_id: 'turn-2', event: 'user_start', timestamp: 2000, ui_turn_index: 1 },
+    ], { language: 'en', busy: true });
+    const rows = multiTurn.timeline.filter(event => event.event === 'model_recovery' && event.model_recovery?.state === 'waiting');
+    assert.equal(rows.length, 2, 'equal-content missing-operation receipts on distinct turns must both survive');
+    assert.deepEqual(rows.map(row => row.turn_id).sort(), ['turn-1', 'turn-2']);
+  }
+
   // Live events raced with loadSession are merged rather than overwritten.
   // Realistic clock: backend snapshot and local events share t0-era timestamps,
   // with local ui_native_* outer turn_id differing from backend turn_* timing id.
