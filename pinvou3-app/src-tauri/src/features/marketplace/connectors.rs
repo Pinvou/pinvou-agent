@@ -75,18 +75,20 @@ fn pip_index_rounds() -> [(&'static str, &'static [&'static str]); 2] {
 /// longer multiply this budget across flag attempts and mirrors.
 const PIP_INSTALL_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
 
-/// Total wall-clock budget for the whole pip dependency lane (satisfied probe
-/// and install ladder share the same deadline). Single 1800 s value: the
-/// per-attempt cap and the whole-lane cap deliberately match, and both derive
-/// from [`PIP_INSTALL_ATTEMPT_TIMEOUT`] so the shipped 30-minute bound cannot
-/// drift between the two constants. The lane runs BEFORE `MarketplaceWriteTxn`
-/// is acquired (see `install_inner` / `repair_installed_python_tools_inner`),
-/// so even a wedged download never holds the global marketplace write lock.
+/// Total wall-clock budget for the whole pip dependency lane: the satisfied
+/// probe's elapsed time and the install ladder share the same deadline (the
+/// probe's own runner timeout is the fixed [`PIP_SATISFIED_PROBE_TIMEOUT`], not
+/// this deadline). Single 1800 s value: the per-attempt cap and the whole-lane
+/// cap deliberately match, and both derive from
+/// [`PIP_INSTALL_ATTEMPT_TIMEOUT`] so the shipped 30-minute bound cannot drift
+/// between the two constants. The lane runs BEFORE `MarketplaceWriteTxn` is
+/// acquired (see `install_inner` / `repair_installed_python_tools_inner`), so
+/// even a wedged download never holds the global marketplace write lock.
 const PIP_INSTALL_TOTAL_BUDGET: std::time::Duration = PIP_INSTALL_ATTEMPT_TIMEOUT;
 
 /// Smallest useful attempt budget: a sub-second remainder would spawn a doomed
-/// attempt that the runner immediately kills and reports as `0s`; treat it as
-/// lane-budget exhaustion instead.
+/// attempt that the runner kills on the sub-second clock while rounding the
+/// reported timeout up to `1s`; treat it as lane-budget exhaustion instead.
 const PIP_ATTEMPT_MIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Wall-clock budget for the importlib satisfied-probe that runs before the
@@ -105,13 +107,185 @@ const PIP_SATISFIED_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// to lose it entirely. Omission of earlier lines is marked, never silent.
 const PIP_FAILURE_TAIL_LINES: usize = 20;
 
-/// Redact secrets and embedded URL userinfo, then keep the last
-/// [`PIP_FAILURE_TAIL_LINES`] lines of a pip failure text, prefixing an
-/// omission marker when earlier lines were dropped.
+const PIP_REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+
+fn is_sensitive_pip_query_key(key: &str) -> bool {
+    [
+        "token",
+        "api_key",
+        "apikey",
+        "key",
+        "password",
+        "passwd",
+        "secret",
+        "auth",
+        "access_token",
+        "credential",
+        "signature",
+        "sig",
+    ]
+    .iter()
+    .any(|sensitive| key.eq_ignore_ascii_case(sensitive))
+}
+
+fn push_redacted_pair(pair: &str, out: &mut String) {
+    match pair.split_once('=') {
+        Some((key, value)) if !value.is_empty() && is_sensitive_pip_query_key(key) => {
+            out.push_str(key);
+            out.push_str("=[REDACTED]");
+        }
+        _ => out.push_str(pair),
+    }
+}
+
+fn redact_pip_query_pairs(pairs_text: &str) -> String {
+    let mut out = String::with_capacity(pairs_text.len());
+    let mut start = 0;
+    for (index, ch) in pairs_text.char_indices() {
+        if ch == '&' || ch == ';' {
+            push_redacted_pair(&pairs_text[start..index], &mut out);
+            out.push(ch);
+            start = index + ch.len_utf8();
+        }
+    }
+    push_redacted_pair(&pairs_text[start..], &mut out);
+    out
+}
+
+fn redact_pip_url_query(path_part: &str) -> String {
+    let fragment_start = path_part.find('#');
+    let before_fragment = match fragment_start {
+        Some(pos) => &path_part[..pos],
+        None => path_part,
+    };
+    let mut out = String::with_capacity(path_part.len());
+    if let Some(query_pos) = before_fragment.find('?') {
+        out.push_str(&before_fragment[..=query_pos]);
+        out.push_str(&redact_pip_query_pairs(&before_fragment[query_pos + 1..]));
+    } else {
+        out.push_str(before_fragment);
+    }
+    if let Some(pos) = fragment_start {
+        out.push('#');
+        out.push_str(&redact_pip_query_pairs(&path_part[pos + 1..]));
+    }
+    out
+}
+
+/// Scrub `http(s)://` URL userinfo and sensitive query parameter values before
+/// the generic URL/text redactors run. The generic URL scanner stops at `,`,
+/// `;`, or `)` and turns partial URLs into `<invalid URL>`, which used to leak
+/// the password suffix (e.g. `,ssword@mirror.example`), and it never touches
+/// query values (`?token=...`, `?api_key=...`). Here the authority runs to the
+/// first `/`, `?`, `#`, or whitespace/quote/angle delimiter, `@` is taken LAST
+/// inside that authority (so `,`/`;`/`)` inside a password stay inside userinfo
+/// and get replaced whole), and query pairs are split on `&` up to `#` without
+/// relying on `Url::parse` succeeding. Non-secret URLs pass through unchanged.
+fn redact_pip_url_secrets(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let next_http = lower[cursor..].find("http://").map(|pos| cursor + pos);
+        let next_https = lower[cursor..].find("https://").map(|pos| cursor + pos);
+        let start = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => break,
+        };
+        let scheme_len = if lower[start..].starts_with("https://") {
+            8
+        } else {
+            7
+        };
+        let scheme_end = start + scheme_len;
+        out.push_str(&text[cursor..scheme_end]);
+        let after_scheme = &text[scheme_end..];
+        // Inside userinfo, ',', ';', ')', and apostrophes are legal password characters,
+        // so only structural/authority delimiters end the authority segment.
+        let authority_len = after_scheme
+            .find(|ch: char| {
+                ch == '/'
+                    || ch == '?'
+                    || ch == '#'
+                    || ch.is_whitespace()
+                    || matches!(ch, '"' | '<' | '>')
+            })
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_len];
+        match authority.rfind('@') {
+            Some(at) if at > 0 => {
+                out.push_str(PIP_REDACTED_PLACEHOLDER);
+                out.push('@');
+                out.push_str(&authority[at + 1..]);
+            }
+            _ => out.push_str(authority),
+        }
+        // Stop the path/query/fragment part at separators that may join two URLs so the
+        // outer loop re-scans the next `http(s)://` occurrence.
+        let rest = &after_scheme[authority_len..];
+        let rest_len = rest
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ','))
+            .unwrap_or(rest.len());
+        out.push_str(&redact_pip_url_query(&rest[..rest_len]));
+        cursor = scheme_end + authority_len + rest_len;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Redact URL userinfo, sensitive URL query values, and secrets first, then
+/// keep the last [`PIP_FAILURE_TAIL_LINES`] lines of a pip failure text,
+/// prefixing an omission marker when earlier lines were dropped.
+fn redact_pip_failure_secrets(text: &str) -> String {
+    // Run redact_secret only on non-URL spans so its length+digit rule cannot
+    // replace ordinary wheel URLs wholesale; redact userinfo/query secrets on URL spans.
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let next_http = lower[cursor..].find("http://").map(|pos| cursor + pos);
+        let next_https = lower[cursor..].find("https://").map(|pos| cursor + pos);
+        let start = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => break,
+        };
+        out.push_str(&crate::platform::credential_store::redact_secret(
+            &text[cursor..start],
+        ));
+        let scheme_len = if lower[start..].starts_with("https://") {
+            8
+        } else {
+            7
+        };
+        let scheme_end = start + scheme_len;
+        let after_scheme = &text[scheme_end..];
+        let authority_len = after_scheme
+            .find(|ch: char| {
+                ch == '/'
+                    || ch == '?'
+                    || ch == '#'
+                    || ch.is_whitespace()
+                    || matches!(ch, '"' | '<' | '>')
+            })
+            .unwrap_or(after_scheme.len());
+        let rest = &after_scheme[authority_len..];
+        let rest_len = rest
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ','))
+            .unwrap_or(rest.len());
+        let url_end = scheme_end + authority_len + rest_len;
+        out.push_str(&redact_pip_url_secrets(&text[start..url_end]));
+        cursor = url_end;
+    }
+    out.push_str(&crate::platform::credential_store::redact_secret(
+        &text[cursor..],
+    ));
+    out
+}
+
 fn pip_failure_tail(text: &str) -> String {
-    let redacted = crate::platform::redact_url_credentials_in_text(
-        &crate::platform::credential_store::redact_secret(text),
-    );
+    let redacted = redact_pip_failure_secrets(text);
     let trimmed = redacted.trim();
     let lines: Vec<&str> = trimmed.lines().collect();
     if lines.len() <= PIP_FAILURE_TAIL_LINES {
@@ -127,23 +301,64 @@ fn pip_failure_tail(text: &str) -> String {
 /// Whether a bounded-runner error means the attempt was killed by its own
 /// wall-clock/capture bound. Timeout and overflow are terminal for the pip
 /// ladder: retrying the same command with another install flag or mirror
-/// cannot fix a wedged download and only multiplies the wait.
+/// cannot fix a wedged download and only multiplies the wait. Anchors are
+/// matched only against the head before the first `": "`, never against
+/// captured child output in the detail.
 fn pip_attempt_failure_is_terminal(error: &str) -> bool {
-    error.contains(crate::platform::process::CAPTURE_TIMEOUT_ANCHOR)
-        || error.contains(crate::platform::process::CAPTURE_OVERFLOW_ANCHOR)
+    let head = pip_terminal_error_head(error);
+    head.contains(crate::platform::process::CAPTURE_TIMEOUT_ANCHOR)
+        || head.contains(crate::platform::process::CAPTURE_OVERFLOW_ANCHOR)
 }
 
-/// 终止性错误的首行裁决事实（"python3 timed out after Ns" /
-/// "python3 output exceeded N bytes…"）：bounded runner 的错误形如
-/// `"{fact}: {captured detail}"`，本函数取第一个 `": "` 之前的头部逐字返回。
-/// 之前把整个错误交给 [`pip_failure_tail`] 时，嘈杂的 pip 输出会让首行被
-/// "…(earlier N lines omitted)" 标记顶掉，用户看到的终端错误丢掉了
-/// "timed out after Ns" 这一关键事实；现在头部提到 20 行尾部截断之外，
-/// 尾部继续承载被截断的输出明细。首段（程序名 + 锚点 + kill 注记）不含
-/// `": "`，因此首个 `": "` 恰为头部与明细的分界。
+/// The terminal decision fact at the start of a bounded-runner error
+/// (`"python3 timed out after Ns"` or `"python3 output exceeded N bytes..."`):
+/// bounded runner errors have the shape `"{fact}: {captured detail}"`, and this
+/// helper returns the slice before the first `": "` trimmed. Hoisting that head
+/// outside [`pip_failure_tail`] keeps `"timed out after Ns"` from being pushed
+/// off by the `…(earlier N lines omitted)` marker when the capture is noisy.
+/// The head (program + anchor + kill annotation) contains no `": "`, so the
+/// first `": "` is the head/detail boundary.
 fn pip_terminal_error_head(error: &str) -> String {
     let head_end = error.find(": ").unwrap_or(error.len());
     error[..head_end].trim().to_string()
+}
+
+/// Assemble the terminal-arm diagnostic with the timeout/overflow head stated
+/// once: strip the `"{head}: "` prefix from `error` before computing
+/// [`pip_failure_tail`] so a short capture does not repeat the head verbatim,
+/// while a >20-line capture still omits and marks its earlier detail lines.
+fn pip_terminal_diagnostic(
+    round_label: &str,
+    extra_flags: &[&str],
+    lane_budget: std::time::Duration,
+    context: &str,
+    error: &str,
+) -> String {
+    let head = pip_terminal_error_head(error);
+    let detail_body = error
+        .strip_prefix(&format!("{head}: "))
+        .unwrap_or("")
+        .trim();
+    let tail = if detail_body.is_empty() {
+        String::new()
+    } else {
+        pip_failure_tail(detail_body)
+    };
+    let detail_part = if tail.is_empty() {
+        String::new()
+    } else {
+        format!(": {tail}")
+    };
+    let context_part = if context.is_empty() {
+        String::new()
+    } else {
+        format!("; {context}")
+    };
+    format!(
+        "pip dependency install failed on {round_label} ({}): {head}{detail_part}; lane budget {}s{context_part}",
+        extra_flags.join(" "),
+        lane_budget.as_secs()
+    )
 }
 
 /// Remaining budget for the next pip attempt, or `None` once the whole-lane
@@ -164,6 +379,49 @@ fn pip_attempt_budget(
         .as_secs()
         .saturating_add(u64::from(remaining.subsec_nanos() > 0));
     Some(std::time::Duration::from_secs(rounded_up).min(PIP_INSTALL_ATTEMPT_TIMEOUT))
+}
+
+/// Lock file for the legacy pip lane, outside `python-envs/` and unrelated to
+/// the `mcp.json`/`bundles.json` lock domain (`file_lock`'s `with_file_lock`).
+fn pip_install_lock_path() -> PathBuf {
+    paths::pinvou3_home()
+        .join("marketplace")
+        .join("pip-install.lock")
+}
+
+/// Serialize legacy pip installs across threads of this process AND peer
+/// processes sharing `PINVOU3_HOME`, fail-closed. Inside each acquisition the
+/// order is in-process per-path mutex -> OS write lock (with the shared
+/// transient retry discipline from `file_lock`). The pip lock is a LEAF: its
+/// critical section spawns only `python3` and never acquires `MarketplaceWriteTxn`,
+/// `INSTALL_LOCK`, `PENDING_ENVIRONMENTS`, or `mcp.lock`. Do not call this
+/// helper recursively or from inside another marketplace lock's critical
+/// section.
+fn with_pip_install_lock<F, R>(f: F) -> Result<R, String>
+where
+    F: FnOnce() -> Result<R, String>,
+{
+    with_pip_install_lock_at(&pip_install_lock_path(), f)
+}
+
+fn with_pip_install_lock_at<F, R>(lock_path: &Path, f: F) -> Result<R, String>
+where
+    F: FnOnce() -> Result<R, String>,
+{
+    let process_mutex = file_lock::process_mutex_for(lock_path);
+    let _process_guard = process_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let file = file_lock::open_lock_file(lock_path)
+        .map_err(|error| format!("pip install serialization lock open failed: {error}"))?;
+    let mut lock = fd_lock::RwLock::new(file);
+    let _os_guard = file_lock::lock_write_with_transient_retry!(&mut lock).map_err(|error| {
+        format!(
+            "pip install serialization lock acquire failed on {}: {error}",
+            lock_path.display()
+        )
+    })?;
+    f()
 }
 
 /// 把 JSON 值以 pretty 形式写盘(迁移与 connector 注册共用)。
@@ -261,7 +519,33 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
     /// ① 先预检依赖是否已可用（系统已装/此前装过）→ 命中即跳过，不跑 pip；
     /// ② 否则按序兜底：`--user` → `--user --break-system-packages`（PEP 668）→ `--break-system-packages`，任一成功即 Ok。
     /// 零依赖工具（pip_dependencies 为空）直接返回 Ok，不影响 weather/obsidian 等。
+    ///
+    /// Legacy pip serialization: once past the empty/Windows pre-checks the
+    /// lane holds `pip-install.lock` (in-process mutex -> OS write lock) across
+    /// BOTH the satisfied probe and the whole install ladder, so concurrent
+    /// threads/processes cannot race `pip install --user` into shared
+    /// `site-packages` or race timeout kill-trees. Lock order: this leaf lock is
+    /// only acquired outside `MarketplaceWriteTxn`, `INSTALL_LOCK`,
+    /// `PENDING_ENVIRONMENTS`, and `mcp.lock` (all callers enter from
+    /// `install_python_deps` before `MarketplaceWriteTxn` and after
+    /// `ensure_installed` returns); inside the critical section only `python3`
+    /// and pure redaction helpers run, never another marketplace lock.
     pub(super) fn pip_install_deps(&self, manifest: &ToolManifest) -> Result<(), String> {
+        self.pip_install_deps_with_budgets(
+            manifest,
+            PIP_INSTALL_TOTAL_BUDGET,
+            PIP_INSTALL_ATTEMPT_TIMEOUT,
+            PIP_SATISFIED_PROBE_TIMEOUT,
+        )
+    }
+
+    fn pip_install_deps_with_budgets(
+        &self,
+        manifest: &ToolManifest,
+        lane_budget: std::time::Duration,
+        attempt_cap: std::time::Duration,
+        probe_timeout: std::time::Duration,
+    ) -> Result<(), String> {
         if manifest.pip_dependencies.is_empty() {
             return Ok(());
         }
@@ -280,12 +564,26 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
                 manifest.id
             ));
         }
+        with_pip_install_lock(|| {
+            self.pip_install_deps_lane(manifest, lane_budget, attempt_cap, probe_timeout)
+        })
+    }
+
+    /// Runs inside `with_pip_install_lock`. `lane_deadline` starts after lock
+    /// acquisition so time queued behind a peer's pip does not eat this lane's
+    /// budget; the probe runs under `probe_timeout` (`PIP_SATISFIED_PROBE_TIMEOUT`
+    /// in production) and its elapsed time reduces the ladder's remaining budget
+    /// through `lane_deadline`.
+    fn pip_install_deps_lane(
+        &self,
+        manifest: &ToolManifest,
+        lane_budget: std::time::Duration,
+        attempt_cap: std::time::Duration,
+        probe_timeout: std::time::Duration,
+    ) -> Result<(), String> {
         let python_cmd = "python3";
         let deps = &manifest.pip_dependencies;
-        // One deadline for the whole lane: the satisfied probe and every
-        // install attempt share it, so a wedged probe cannot add 30 s on top
-        // of a full 30-minute ladder.
-        let lane_deadline = std::time::Instant::now() + PIP_INSTALL_TOTAL_BUDGET;
+        let lane_deadline = std::time::Instant::now() + lane_budget;
 
         // ① 预检:依赖已可用就直接 Ok,不跑 pip。用 importlib.metadata 按 PyPI 包名查
         //    (python-pptx 等),全部命中即满足。修「明明已装(系统包/此前装过)却仍判失败」。
@@ -298,12 +596,10 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
             .arg("-c")
             .arg("import importlib.metadata as m, sys; [m.version(p) for p in sys.argv[1:]]")
             .args(deps);
-        let satisfied = crate::platform::process::output_with_timeout_and_kill_tree(
-            probe,
-            PIP_SATISFIED_PROBE_TIMEOUT,
-        )
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        let satisfied =
+            crate::platform::process::output_with_timeout_and_kill_tree(probe, probe_timeout)
+                .map(|o| o.status.success())
+                .unwrap_or(false);
         if satisfied {
             return Ok(());
         }
@@ -347,20 +643,20 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
         // corporate index keeps priority); only after the whole round fails do
         // we rerun once via Tsinghua TUNA (rounds defined in pip_index_rounds).
         // Each attempt is clamped to the remaining whole-lane budget
-        // (`PIP_INSTALL_TOTAL_BUDGET`), never longer than the per-attempt cap;
-        // the satisfied probe ahead of the ladder shares that deadline.
-        // Timeout/overflow kills are terminal: retrying another flag or mirror
-        // cannot fix a wedged download and would only multiply the wait. Each
-        // round's own last error goes into the final error: keeping only the
-        // last round would hide the default-index root cause that triggered
-        // the mirror retry (same convention as the first-error causal chain in
-        // tmeet/npm).
+        // (`lane_budget` deadline) and to `attempt_cap`, never longer; the
+        // satisfied probe ahead of the ladder shares that deadline via its
+        // elapsed time. Timeout/overflow kills are terminal: retrying another
+        // flag or mirror cannot fix a wedged download and would only multiply
+        // the wait. Each round's own last error goes into the final error:
+        // keeping only the last round would hide the default-index root cause
+        // that triggered the mirror retry (same convention as the
+        // first-error causal chain in tmeet/npm).
         let mut round_errors: Vec<String> = Vec::new();
         for (round_label, index_args) in pip_index_rounds() {
             let mut last_err = String::new();
             for extra in attempts {
-                let Some(attempt_timeout) =
-                    pip_attempt_budget(lane_deadline, std::time::Instant::now())
+                let remaining_budget = pip_attempt_budget(lane_deadline, std::time::Instant::now());
+                let Some(attempt_timeout) = remaining_budget.map(|budget| budget.min(attempt_cap))
                 else {
                     if !last_err.is_empty() {
                         round_errors.push(format!("{round_label}: {last_err}"));
@@ -372,7 +668,7 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
                     };
                     return Err(format!(
                         "pip dependency install failed: total install budget of {}s exhausted{detail}",
-                        PIP_INSTALL_TOTAL_BUDGET.as_secs()
+                        lane_budget.as_secs()
                     ));
                 };
                 match run(extra, index_args, attempt_timeout) {
@@ -401,17 +697,12 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
                         if !round_errors.is_empty() {
                             context.push(format!("earlier failures: {}", round_errors.join("; ")));
                         }
-                        let context = if context.is_empty() {
-                            String::new()
-                        } else {
-                            format!("; {}", context.join("; "))
-                        };
-                        return Err(format!(
-                            "pip dependency install failed on {round_label} ({}): {}: {}; lane budget {}s{context}",
-                            extra.join(" "),
-                            pip_terminal_error_head(&e),
-                            pip_failure_tail(&e),
-                            PIP_INSTALL_TOTAL_BUDGET.as_secs()
+                        return Err(pip_terminal_diagnostic(
+                            round_label,
+                            extra,
+                            lane_budget,
+                            &context.join("; "),
+                            &e,
                         ));
                     }
                     Err(e) => {
@@ -1826,7 +2117,8 @@ mod pip_rounds_tests {
     /// The probe pin above holds only the value: reverting the call site to
     /// an unbounded `output()` compiled and stayed green (r9 mutation). Pin
     /// the wiring — the construction must reach the bounded kill-tree
-    /// helper carrying the probe constant.
+    /// helper carrying the probe timeout parameter, and the production entry
+    /// must pass the shipped `PIP_SATISFIED_PROBE_TIMEOUT` constant.
     #[test]
     fn pip_satisfied_probe_wiring_is_bounded() {
         let source = include_str!("connectors.rs");
@@ -1840,8 +2132,22 @@ mod pip_rounds_tests {
             .join("\n");
         assert!(
             window.contains("output_with_timeout_and_kill_tree(")
-                && window.contains("PIP_SATISFIED_PROBE_TIMEOUT"),
+                && window.contains("probe_timeout"),
             "the satisfied probe must run under the bounded kill-tree helper"
+        );
+        let wrapper_start = source
+            .find("pub(super) fn pip_install_deps(")
+            .expect("pip_install_deps entry present");
+        let wrapper_end = source[wrapper_start..]
+            .find("fn pip_install_deps_with_budgets(")
+            .map(|offset| wrapper_start + offset)
+            .expect("budget seam follows entry");
+        let wrapper = &source[wrapper_start..wrapper_end];
+        assert!(
+            wrapper.contains("PIP_INSTALL_TOTAL_BUDGET")
+                && wrapper.contains("PIP_INSTALL_ATTEMPT_TIMEOUT")
+                && wrapper.contains("PIP_SATISFIED_PROBE_TIMEOUT"),
+            "pip_install_deps must delegate with the production budget and probe constants"
         );
     }
 
@@ -1915,15 +2221,51 @@ mod pip_rounds_tests {
             pip_attempt_budget(now, now + std::time::Duration::from_secs(1)),
             None
         );
-        assert!(pip_attempt_failure_is_terminal(&format!(
+        assert!(pip_attempt_failure_is_terminal(
             "python3 timed out after 1800s: fixture"
-        )));
-        assert!(pip_attempt_failure_is_terminal(&format!(
+        ));
+        assert!(pip_attempt_failure_is_terminal(
+            "python3 timed out after 30s: fixture"
+        ));
+        assert!(pip_attempt_failure_is_terminal(
             "python3 output exceeded 4194304 bytes: fixture"
-        )));
+        ));
+        assert!(pip_attempt_failure_is_terminal(
+            "python3 output exceeded 4194304 bytes; subprocess tree termination requested: fixture"
+        ));
         assert!(!pip_attempt_failure_is_terminal(
             "python3 wait error: fixture"
         ));
+        assert!(!pip_attempt_failure_is_terminal(
+            "spawn python3 failed: No such file or directory"
+        ));
+        assert!(
+            !pip_attempt_failure_is_terminal(
+                "python3 wait error: child stderr echoed python3 timed out after 30s and output exceeded"
+            ),
+            "timeout/overflow anchors in child detail must not spoof terminal classification"
+        );
+    }
+
+    #[test]
+    fn pip_failure_tail_redacts_apostrophe_and_fragment_or_semicolon_query_secrets() {
+        for secret in [
+            "https://user:pa'ssword@mirror.example/simple",
+            "https://host/path#token=fragsecret",
+            "https://host/path#access_token=fragsecret",
+            "https://host/?a=b;token=semisecret",
+            "https://h/a#f,https://k/b?token=secrettwo",
+        ] {
+            let tail = pip_failure_tail(&format!("pip failed fetching {secret}"));
+            for leaked in ["ssword", "fragsecret", "semisecret", "secrettwo"] {
+                assert!(
+                    !tail.contains(leaked),
+                    "leaked {leaked} in {tail} from {secret}"
+                );
+            }
+        }
+        let benign = pip_failure_tail("pip fetching https://mirror.example/simple?from=index");
+        assert!(benign.contains("mirror.example/simple"), "{benign}");
     }
 
     #[test]
@@ -1940,9 +2282,69 @@ mod pip_rounds_tests {
         assert!(tail.contains("[REDACTED]"), "{tail}");
     }
 
+    #[test]
+    fn pip_failure_tail_redacts_url_userinfo_and_query_leaks() {
+        for text in [
+            "https://user:pa,ssword@mirror.example/simple",
+            "https://user:pa;ssword@mirror.example/simple",
+            "https://user:pa)ssword@mirror.example/simple",
+        ] {
+            let redacted = redact_pip_url_secrets(text);
+            assert_eq!(
+                redacted, "https://[REDACTED]@mirror.example/simple",
+                "pure pass must strip whole userinfo: {redacted}"
+            );
+            let tail = pip_failure_tail(text);
+            assert!(!tail.contains("ssword"), "password leaked: {tail}");
+            assert!(!tail.contains("<invalid URL>"), "{tail}");
+            assert!(tail.contains("mirror.example/simple"), "{tail}");
+        }
+
+        for (url, expected_query) in [
+            (
+                "https://mirror.example/simple?token=secretvalue",
+                "token=[REDACTED]",
+            ),
+            (
+                "https://mirror.example/simple?api_key=abcdefgh",
+                "api_key=[REDACTED]",
+            ),
+        ] {
+            let pure = redact_pip_url_secrets(url);
+            assert_eq!(
+                pure,
+                format!("https://mirror.example/simple?{expected_query}")
+            );
+            let tail = pip_failure_tail(url);
+            assert!(!tail.contains("secretvalue"), "{tail}");
+            assert!(!tail.contains("abcdefgh"), "{tail}");
+            assert!(tail.contains("mirror.example/simple"), "{tail}");
+        }
+
+        let mixed =
+            "HTTPS://alice:top,secret@mirror.example/simple?Token=t1&view=1&API_KEY=k2#frag";
+        let pure = redact_pip_url_secrets(mixed);
+        assert_eq!(
+            pure,
+            "HTTPS://[REDACTED]@mirror.example/simple?Token=[REDACTED]&view=1&API_KEY=[REDACTED]#frag"
+        );
+
+        let bare_token = "pip failed for sk-abcdefghijklmnopqrstuvwxyz012345";
+        assert!(
+            !pip_failure_tail(bare_token).contains("sk-abcdef"),
+            "bare secret-like tokens must still be caught by redact_secret"
+        );
+
+        let plain_wheel = "https://files.pythonhosted.org/packages/ab/cd/demo-1.0-py3-none-any.whl";
+        assert_eq!(redact_pip_url_secrets(plain_wheel), plain_wheel);
+        assert_eq!(pip_failure_tail(plain_wheel), plain_wheel);
+    }
+
     /// Wiring pins for the ladder body: reverting any of these left the helper
     /// tests green while the shipped lane lost the guard. Keep the source shape
-    /// pinned with whitespace collapsed so rustfmt wrapping cannot mask a drop.
+    /// pinned with whitespace collapsed so rustfmt wrapping cannot mask a drop,
+    /// and slice only `pip_install_deps_lane` so a later `Err(e) =>` arm in
+    /// `add_to_mcp_json` (or elsewhere) can never be mistaken for the ladder's.
     #[test]
     fn pip_ladder_wiring_pins_budget_precheck_terminal_arm_and_attempt_timeout() {
         let source = include_str!("connectors.rs");
@@ -1952,26 +2354,30 @@ mod pip_rounds_tests {
         let compact =
             |text: &str| -> String { text.chars().filter(|ch| !ch.is_whitespace()).collect() };
 
-        let lane_deadline_at = production
-            .find("let lane_deadline = std::time::Instant::now() + PIP_INSTALL_TOTAL_BUDGET;")
+        let lane_fn_start = production
+            .find("fn pip_install_deps_lane(")
+            .expect("pip_install_deps_lane body must exist");
+        let lane_fn_end = production[lane_fn_start..]
+            .find("pub(super) fn add_to_mcp_json")
+            .map(|offset| lane_fn_start + offset)
+            .expect("lane function must precede add_to_mcp_json");
+        let lane_body = &production[lane_fn_start..lane_fn_end];
+
+        let lane_deadline_at = lane_body
+            .find("let lane_deadline = std::time::Instant::now() + lane_budget;")
             .expect("lane deadline declaration must exist");
-        let probe_at = production
+        let probe_at = lane_body
             .find("let mut probe = std::process::Command::new(python_cmd);")
             .expect("satisfied probe must exist");
-        assert!(
-            lane_deadline_at < probe_at,
-            "the satisfied probe must share the whole-lane deadline"
-        );
-
-        let ladder_start = production
+        let ladder_start = lane_body
             .find("let mut round_errors: Vec<String> = Vec::new();")
             .expect("ladder start must exist");
-        let ladder_end = production[ladder_start..]
-            .find("pub(super) fn add_to_mcp_json")
-            .map(|offset| ladder_start + offset)
-            .expect("ladder end must exist");
-        let ladder = compact(&production[ladder_start..ladder_end]);
+        assert!(
+            lane_deadline_at < probe_at && probe_at < ladder_start,
+            "the lane deadline must be set before the probe and the probe before the ladder"
+        );
 
+        let ladder = compact(&lane_body[ladder_start..]);
         let budget_at = ladder
             .find("pip_attempt_budget(lane_deadline,std::time::Instant::now())")
             .expect("budget precheck must call pip_attempt_budget with the lane deadline");
@@ -1991,14 +2397,19 @@ mod pip_rounds_tests {
             "the budget precheck branch must return the lane-budget diagnostic"
         );
         assert!(
+            ladder.contains(".min(attempt_cap)"),
+            "each attempt timeout must also be clamped to attempt_cap"
+        );
+        assert!(
             !ladder.contains("run(extra,index_args,PIP_INSTALL_ATTEMPT_TIMEOUT)"),
             "run must receive the remaining-budget attempt_timeout, never the constant"
         );
 
-        let run_start = production
+        let run_start = lane_body
             .find("let run = |extra: &[&str],")
             .expect("run closure must exist");
-        let run_window = compact(&production[run_start..ladder_start]);
+        assert!(run_start < ladder_start);
+        let run_window = compact(&lane_body[run_start..ladder_start]);
         assert!(
             run_window.contains("attempt_timeout:std::time::Duration"),
             "run must take the attempt timeout as a parameter"
@@ -2016,37 +2427,29 @@ mod pip_rounds_tests {
         let terminal_at = ladder
             .find("Err(e)ifpip_attempt_failure_is_terminal(&e)=>{")
             .expect("terminal timeout/overflow match arm must exist");
-        let generic_err_at = ladder
-            .rfind("Err(e)=>{")
-            .expect("generic failed-attempt arm must exist");
+        let generic_rel = ladder[terminal_at..]
+            .find("Err(e)=>{")
+            .expect("generic failed-attempt arm must follow the terminal arm");
+        let generic_err_at = terminal_at + generic_rel;
+        assert!(terminal_at < generic_err_at);
+        let generic_branch = &ladder[generic_err_at..];
         assert!(
-            terminal_at < generic_err_at,
-            "the terminal timeout/overflow arm must precede the generic error arm"
+            generic_branch.contains("last_err=pip_failure_tail(&e);"),
+            "the first Err(e)=>{{ arm after terminal must be the generic failed-attempt arm"
         );
         let terminal_branch = &ladder[terminal_at..generic_err_at];
         assert!(
-            terminal_branch.contains("returnErr(format!("),
-            "the terminal arm must fail fast instead of retrying flags/mirrors"
-        );
-        assert!(
-            terminal_branch.contains("pip_failure_tail(&e)"),
-            "the terminal arm must route the runner detail through pip_failure_tail"
-        );
-        assert!(
-            terminal_branch.contains("pip_terminal_error_head(&e)"),
-            "the terminal arm must hoist the timeout/overflow head fact outside the tail (a >20-line capture must not bury 'timed out after Ns' under the omission marker)"
+            terminal_branch.contains("returnErr(pip_terminal_diagnostic("),
+            "the terminal arm must fail fast via pip_terminal_diagnostic"
         );
         assert!(
             terminal_branch.contains("previousattemptin"),
             "the terminal diagnostic must retain same-round last_err context"
         );
         assert!(
-            terminal_branch.contains("PIP_INSTALL_TOTAL_BUDGET.as_secs()"),
-            "the terminal diagnostic must report the lane budget"
-        );
-        assert!(
-            terminal_branch.contains("pip_failure_tail(&e)") && !terminal_branch.contains(":{e}"),
-            "the terminal arm must not return the raw runner error"
+            !terminal_branch.contains("last_err=pip_failure_tail")
+                && !terminal_branch.contains(":{e}"),
+            "the terminal arm must return immediately and never return the raw runner error"
         );
     }
 
@@ -2068,11 +2471,12 @@ mod pip_rounds_tests {
         assert!(!tail.contains("line 5\n"), "{tail}");
     }
 
-    /// round-2 review MINOR 回归：被 kill 的 pip 若输出嘈杂（>20 行），把整个
-    /// runner 错误交给 `pip_failure_tail` 会让首行裁决事实
-    /// ("timed out after Ns") 被省略标记顶掉。终端臂现在用
-    /// `pip_terminal_error_head` 把首行事实提到尾部截断之外——组装出的
-    /// 完整诊断必须在 >20 行捕获下仍然报告超时事实。
+    /// Round-2 review regression: if the killed pip produced noisy output
+    /// (>20 lines), passing the whole runner error to `pip_failure_tail` pushes
+    /// the first-line decision fact ("timed out after Ns") out under the
+    /// omission marker. `pip_terminal_diagnostic` hoists
+    /// `pip_terminal_error_head` outside the tail and strips that head prefix
+    /// from the tail body so the fact appears exactly once.
     #[test]
     fn pip_terminal_head_keeps_timeout_fact_outside_a_truncated_tail() {
         let chatter = (1..=30)
@@ -2084,31 +2488,71 @@ mod pip_rounds_tests {
         let head = pip_terminal_error_head(&timed_out);
         assert_eq!(head, "python3 timed out after 300s", "{head}");
 
-        let diagnostic = format!(
-            "pip dependency install failed on default index (--user): {}: {}; lane budget 1800s",
-            pip_terminal_error_head(&timed_out),
-            pip_failure_tail(&timed_out)
+        let diagnostic = pip_terminal_diagnostic(
+            "default index",
+            &["--user"],
+            std::time::Duration::from_secs(1800),
+            "",
+            &timed_out,
         );
-        assert!(
-            diagnostic.contains("timed out after 300s"),
-            "the timeout fact must survive a >20-line capture: {diagnostic}"
+        assert_eq!(
+            diagnostic.matches("timed out after 300s").count(),
+            1,
+            "the timeout head must appear exactly once, never duplicated: {diagnostic}"
         );
         assert!(
             diagnostic.contains("…(earlier 10 lines omitted)"),
             "the tail must still carry its omission marker: {diagnostic}"
         );
+        assert!(diagnostic.contains("lane budget 1800s"), "{diagnostic}");
 
-        // 溢出终止臂的头部同样成立（含 kill 注记，注记内无 ": "）。
+        // Short (<=20-line) capture: head stated once and detail preserved once.
+        let short_error = "python3 timed out after 30s: short resolver detail";
+        let short_diagnostic = pip_terminal_diagnostic(
+            "default index",
+            &["--user"],
+            std::time::Duration::from_secs(1800),
+            "",
+            short_error,
+        );
+        assert_eq!(
+            short_diagnostic,
+            "pip dependency install failed on default index (--user): python3 timed out after 30s: short resolver detail; lane budget 1800s"
+        );
+        assert_eq!(
+            short_diagnostic.matches("timed out after 30s").count(),
+            1,
+            "{short_diagnostic}"
+        );
+
+        // The overflow terminal head also holds (including the kill annotation,
+        // which contains no ": ").
         let overflow =
             "python3 output exceeded 4194304 bytes; subprocess tree termination requested: detail";
         assert_eq!(
-            pip_terminal_error_head(&overflow),
+            pip_terminal_error_head(overflow),
             "python3 output exceeded 4194304 bytes; subprocess tree termination requested"
         );
-        // 无 ": " 的错误（wait error 形状）整体作为头部，不丢内容。
+        // An error containing ": " cuts the head at the first ": ".
         assert_eq!(
             pip_terminal_error_head("python3 wait error: connection died"),
             "python3 wait error"
+        );
+        // An error genuinely without ": " is returned whole, losing nothing.
+        assert_eq!(
+            pip_terminal_error_head("python3 wait failed without detail"),
+            "python3 wait failed without detail"
+        );
+        let context_diag = pip_terminal_diagnostic(
+            "Tsinghua TUNA mirror",
+            &["--user", "--break-system-packages"],
+            std::time::Duration::from_secs(1800),
+            "previous attempt in default index: earlier failure",
+            "python3 timed out after 1800s",
+        );
+        assert_eq!(
+            context_diag,
+            "pip dependency install failed on Tsinghua TUNA mirror (--user --break-system-packages): python3 timed out after 1800s; lane budget 1800s; previous attempt in default index: earlier failure"
         );
     }
 
@@ -2130,6 +2574,249 @@ mod pip_rounds_tests {
             rounds[1].1.contains(&PIP_CN_MIRROR_INDEX),
             "fallback round must carry the TUNA index: {:?}",
             rounds[1].1
+        );
+    }
+
+    #[test]
+    fn pip_install_lock_path_is_standalone_outside_python_envs() {
+        let path = pip_install_lock_path();
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("pip-install.lock")
+        );
+        assert_eq!(
+            path.parent()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str()),
+            Some("marketplace")
+        );
+    }
+
+    #[test]
+    fn pip_install_lock_serializes_threads_and_excludes_other_os_handles() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let lock_path = dir.path().join("marketplace").join("pip-install.lock");
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let lock_path = &lock_path;
+                let active = std::sync::Arc::clone(&active);
+                let completed = std::sync::Arc::clone(&completed);
+                scope.spawn(move || {
+                    for _ in 0..5 {
+                        with_pip_install_lock_at(lock_path, || {
+                            let inside = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            assert_eq!(inside, 0, "two threads entered the pip critical section");
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            Ok(())
+                        })
+                        .expect("lock helper must succeed on temp dir");
+                        completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 20);
+        assert!(lock_path.is_file(), "lock file must exist");
+
+        // While the helper holds its OS lock, a second independently opened
+        // OS handle (no shared process mutex) must not be able to write-lock
+        // the file — the cross-process exclusion primitive.
+        with_pip_install_lock_at(&lock_path, || {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let file = file_lock::open_lock_file(&lock_path)
+                        .expect("open second lock file handle");
+                    let mut other = fd_lock::RwLock::new(file);
+                    let err = other
+                        .try_write()
+                        .expect_err("peer OS write lock must be excluded");
+                    assert!(
+                        err.kind() == std::io::ErrorKind::WouldBlock
+                            || err.kind() == std::io::ErrorKind::AlreadyExists
+                            || err.raw_os_error() == Some(33),
+                        "unexpected contention error kind: {err:?}"
+                    );
+                });
+            });
+            Ok(())
+        })
+        .expect("outer lock section must succeed");
+    }
+
+    struct FakePythonLaneGuard {
+        _env_restore: crate::platform::test_support::EnvRestore,
+        _dir: tempfile::TempDir,
+        counter: PathBuf,
+        _env_lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn setup_fake_python_lane(script_template: &str) -> FakePythonLaneGuard {
+        let env_lock = crate::platform::paths::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let env_restore =
+            crate::platform::test_support::EnvRestore::capture(&["PINVOU3_HOME", "PATH"]);
+        NEXT_PIP_INSTALL_RESULT.store(0, std::sync::atomic::Ordering::SeqCst);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bin_dir = dir.path().join("bin");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+        std::fs::create_dir_all(&home_dir).expect("create fake home dir");
+        let counter = home_dir.join("pip-count");
+        let script = script_template.replace("@COUNTER@", &counter.display().to_string());
+        let python_path = bin_dir.join("python3");
+        std::fs::write(&python_path, format!("#!/bin/sh\n{script}\n"))
+            .expect("write fake python3 script");
+        let chmod_status = std::process::Command::new("chmod")
+            .arg("755")
+            .arg(&python_path)
+            .status()
+            .expect("run chmod on fake python3");
+        assert!(chmod_status.success(), "chmod fake python3 must succeed");
+
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        // SAFETY: ENV_LOCK is held for the entire guard lifetime, serializing
+        // every PATH / PINVOU3_HOME write in this process.
+        unsafe { std::env::set_var("PINVOU3_HOME", &home_dir) };
+        // SAFETY: same as above.
+        unsafe { std::env::set_var("PATH", format!("{}:{old_path}", bin_dir.display())) };
+
+        FakePythonLaneGuard {
+            _env_restore: env_restore,
+            _dir: dir,
+            counter,
+            _env_lock: env_lock,
+        }
+    }
+
+    fn run_pip_seam_with_watchdog(
+        lane_budget: std::time::Duration,
+        attempt_cap: std::time::Duration,
+        probe_timeout: std::time::Duration,
+    ) -> (Result<(), String>, std::time::Duration) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let manager = super::MarketplaceManager::with_store(
+                crate::platform::credential_store::MemoryCredentialStore::default(),
+            );
+            let manifest: ToolManifest = serde_json::from_value(serde_json::json!({
+                "id": "pip-fake-lane-test",
+                "name": "Pip Fake Lane Test",
+                "description": "test fixture",
+                "version": "1.0.0",
+                "icon": "",
+                "category": "test",
+                "mcp_tools": [],
+                "command": "python3",
+                "args": [],
+                "visibility": "public",
+                "pip_dependencies": ["pinvou-test-nonexistent-package-fixture"]
+            }))
+            .expect("valid test manifest");
+            let result = manager.pip_install_deps_with_budgets(
+                &manifest,
+                lane_budget,
+                attempt_cap,
+                probe_timeout,
+            );
+            let _ = tx.send((result, started.elapsed()));
+        });
+        let received = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("pip lane seam must finish within the 10s watchdog");
+        handle.join().expect("pip lane worker must not panic");
+        received
+    }
+
+    #[test]
+    fn pip_timeout_kills_tree_fails_fast_with_head_once_and_single_invocation() {
+        if crate::platform::capabilities::is_windows() {
+            return;
+        }
+        let script = r#"if [ "$1" = "-c" ]; then
+    exit 1
+fi
+count=0
+if [ -f '@COUNTER@' ]; then
+    read -r count < '@COUNTER@'
+fi
+echo $((count + 1)) > '@COUNTER@'
+i=1
+while [ "$i" -le 40 ]; do
+    echo "pip resolver noise line $i" >&2
+    i=$((i + 1))
+done
+/bin/sleep 5
+exit 1"#;
+        let guard = setup_fake_python_lane(script);
+        let (result, elapsed) = run_pip_seam_with_watchdog(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(2),
+        );
+        let err = result.expect_err("a pip attempt that sleeps past attempt cap must fail");
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "fail-fast timeout ladder took too long: {elapsed:?} ({err})"
+        );
+        let invocations = std::fs::read_to_string(&guard.counter)
+            .expect("fake pip must have run once")
+            .trim()
+            .to_string();
+        assert_eq!(
+            invocations, "1",
+            "terminal timeout must not retry remaining flag/mirror attempts: {err}"
+        );
+        assert!(err.contains("timed out after 1s"), "{err}");
+        assert_eq!(
+            err.matches("timed out after 1s").count(),
+            1,
+            "timeout head must appear exactly once in the diagnostic: {err}"
+        );
+        assert!(err.contains("lane budget 5s"), "{err}");
+        assert!(
+            err.contains("…(earlier") && err.contains("lines omitted)"),
+            "noisy 40-line stderr must keep a marked tail: {err}"
+        );
+        assert!(!err.contains("test-injected"), "{err}");
+    }
+
+    #[test]
+    fn pip_probe_elapsed_time_exhausting_lane_budget_skips_pip() {
+        if crate::platform::capabilities::is_windows() {
+            return;
+        }
+        let script = r#"if [ "$1" = "-c" ]; then
+    /bin/sleep 2
+    exit 1
+fi
+count=0
+if [ -f '@COUNTER@' ]; then
+    read -r count < '@COUNTER@'
+fi
+echo $((count + 1)) > '@COUNTER@'
+exit 1"#;
+        let guard = setup_fake_python_lane(script);
+        let (result, elapsed) = run_pip_seam_with_watchdog(
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
+        );
+        let err = result.expect_err("lane budget consumed by probe must exhaust budget");
+        assert!(elapsed < std::time::Duration::from_secs(8), "{elapsed:?}");
+        assert!(
+            err.contains("total install budget of 1s exhausted"),
+            "expected budget-exhaustion diagnostic, got: {err}"
+        );
+        assert!(!err.contains("timed out after"), "{err}");
+        assert!(
+            !guard.counter.exists(),
+            "exhausted lane budget must never spawn a pip install process"
         );
     }
 }
