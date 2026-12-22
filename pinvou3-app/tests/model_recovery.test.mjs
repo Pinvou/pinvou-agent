@@ -158,17 +158,18 @@ for (const lane of ['web', 'tauriMain']) {
   assert.equal(hydrationWindow.PinvouBridgeShared.recordModelRecoveryTimeline({ turnTimeline: [] }, null, base), null);
   for (const relative of ['src/platform/tauri/bridge/chat-events.js', 'src/platform/web/bridge.js']) {
     const source = fs.readFileSync(new URL(`../${relative}`, import.meta.url), 'utf8');
-    assert.ok(source.includes('recordModelRecoveryTimeline('), `${relative} must use the shared recorder`);
-    assert.ok(!source.includes('event: "model_recovery"'), `${relative} must not carry an inline recorder`);
+    assert.match(source, /recordModelRecoveryTimeline\s*\(/, `${relative} must use the shared recorder`);
+    assert.doesNotMatch(source, /event\s*:\s*["']model_recovery["']/, `${relative} must not carry an inline recorder`);
   }
   for (const relative of ['src/platform/tauri/bridge/sessions.js', 'src/platform/web/bridge.js']) {
     const source = fs.readFileSync(new URL(`../${relative}`, import.meta.url), 'utf8');
-    assert.ok(source.includes('filterUnclosedRecoveryItems'), `${relative} cached restore preserves only timeline-open foreground waits`);
+    assert.match(source, /PinvouModelRecovery\?\.filterUnclosedRecoveryItems\?\.\(/,
+      `${relative} cached restore must invoke filterUnclosedRecoveryItems (behavior covered by session_nav_race suites)`);
   }
 }
 
 // Receipt identity: operation_id never falls back to attempt when only one side
-// has it; missing operation_id falls back to attempt + optional turn_id guard.
+// has it; missing operation_id falls back to strict turn_id + agent (+ attempt for foreground).
 {
   assert.equal(sameRecoveryReceiptIdentity(base, { ...base, attempt: 9 }), true);
   assert.equal(sameRecoveryReceiptIdentity(base, { ...base, operation_id: 'operation-2' }), false);
@@ -182,8 +183,8 @@ for (const lane of ['web', 'tauriMain']) {
   assert.equal(sameRecoveryReceiptIdentity({ ...noOp, turn_id: 'turn-a' }, { ...noOp, turn_id: 'turn-b' }), false,
     'missing operation_id on different turns must not merge');
   assert.equal(sameRecoveryReceiptIdentity({ ...noOp, turn_id: 'turn-a' }, { ...noOp, turn_id: 'turn-a' }), true);
-  assert.equal(sameRecoveryReceiptIdentity(noOp, { ...noOp, turn_id: 'turn-b' }), true,
-    'turn_id guard applies when both carry non-empty turn_id');
+  assert.equal(sameRecoveryReceiptIdentity(noOp, { ...noOp, turn_id: 'turn-b' }), false,
+    'turn_id mismatch fails even when one side omits turn_id so fallback identity stays transitive');
 
   // Timeline closure: foreground assistant_done closes foreground waits only;
   // child waits close via their own non-waiting receipt or model_recovery_terminal.
