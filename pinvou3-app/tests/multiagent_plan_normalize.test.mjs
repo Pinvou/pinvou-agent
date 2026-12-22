@@ -302,8 +302,13 @@ test('forwarder 必须转发结构化 worker_status，展示层不得解析进�
   const arm = forwarderSource.slice(armStart, forwarderSource.indexOf('Event::AgentProgress { .. }', armStart));
   assert.match(
     arm,
-    /"worker_status": deepseek_tui::tools::subagent::agent_worker_status_name\(\s*activity\.worker_status,?\s*\)/,
-    'AgentProgress 臂必须把 activity.worker_status 折成 ledger 词表令牌随 payload 下发',
+    /let worker_status = deepseek_tui::tools::subagent::agent_worker_status_name\(\s*activity\.worker_status,?\s*\)/,
+    'AgentProgress 臂必须把 activity.worker_status 折成 ledger 词表令牌',
+  );
+  assert.match(
+    arm,
+    /"worker_status": worker_status\b/,
+    'AgentProgress payload 必须携带转换后的 worker_status 令牌',
   );
   // mailbox 的 ToolCallStarted 合成事件同样必须带令牌（工具执行中），且经
   // agent_worker_status_name 从枚举派生：手写 "running_tool" 字面量会在底座

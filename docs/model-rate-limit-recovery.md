@@ -112,9 +112,24 @@ the terminal event provides the end of cancelled or failed observations.
 A transport interruption notice only describes automatic recovery. A user
 can continue a turn from a checkpoint once the Engine has actually saved it.
 Off-turn/background child observations persist in an independent `agent:<id>`
-group with their operation identity; typed child terminal events settle live
-waiting notices without waiting for the parent turn to end. Foreground completion
-does not dismiss a still-waiting detached child. The live notice is retained
+group with their operation identity (missing operation ids get a best-effort
+synthetic id reused only for a unique same-turn candidate, otherwise minted
+fresh per agent; unmatched anonymous terminals pass through with no
+`operation_id` and close via the normal anonymous notice match). Concurrent
+operations on one child are tracked separately. Tombstones are bounded and
+operation-scoped, and apply only to `recovered`/`interrupted` receipts and
+worker-terminal settlement — `cancelled`/`stopped` receipts remove the live
+entry without tombstoning it, so a reopened `waiting` on the same operation is
+admitted. Tombstoned operations ignore late waiting replays without blocking
+later operations on the same agent, and pending-cap overflow settles evicted
+entries to `stopped` rather than leaking live cards. Typed child terminal events
+settle live waiting notices without waiting for the parent turn to end. Live
+notices are emitted before durable timeline rows are serialized by one ordered
+background writer, which is flushed under a bounded timeout before
+`assistant_done`/`chat:done` on foreground completion, stream close, and reclaim
+(abort/Drop closes the sender inline and joins on a detached teardown thread).
+Foreground completion does not dismiss a
+still-waiting detached child. The live notice is retained
 while the client's session items stay in memory. A fresh Web connection or an
 evicted session buffer can lose the live notice while the child keeps running.
 The saved child groups remain in the timing log and do not create foreground

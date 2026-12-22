@@ -415,7 +415,8 @@ fingerprints=(
   "T5|artifacts 包含/排除回归            |CodeWhale/crates/tui/src/session_export.rs|forkguard_session_archive_includes_artifacts_and_respects_skip"
   "T5|短读 member fail-closed 回归      |CodeWhale/crates/tui/src/session_export.rs|forkguard_session_archive_rejects_artifact_shorter_than_recorded_size"
 
-  "T6|Host forwarder settles child waiting on abort|pinvou3-app/src-tauri/src/features/assistant/forwarder.rs|fn model_recovery_forwarder_abort_settles_only_waiting_children"
+  "T6|Host forwarder tracks child operations and ordered recovery persistence|pinvou3-app/src-tauri/src/features/assistant/forwarder.rs|fn model_recovery_forwarder_abort_settles_only_waiting_children"
+  "T6|Host forwarder settles concurrent child operations by operation identity|pinvou3-app/src-tauri/src/features/assistant/forwarder.rs|fn concurrent_child_recovery_operations_same_agent_are_all_settled"
   "T6|Unknown quota classification|CodeWhale/crates/tui/src/client/rate_limit_tests.rs|fn forkguard_rate_limit_unknown_quota_sender_and_billing_boundary"
   "T6|Short-lived clients retain shared episode|CodeWhale/crates/tui/src/client/rate_limit_tests.rs|fn forkguard_rate_limit_episode_survives_last_auxiliary_client_drop"
   "T6|Cancelled receipts retain FIFO order|CodeWhale/crates/tui/src/llm_client/rate_limit/tests.rs|fn cancelled_observation_cannot_overtake_same_operation_reopen"
@@ -722,6 +723,7 @@ run_pinned_identity_and_recovery_tests() {
     platform::prefs::tests::upsert_folds_explicit_default_ports \
     platform::prefs::tests::upsert_preserves_case_sensitive_url_userinfo \
     features::assistant::engine::forwarder::tests::model_recovery_forwarder_abort_settles_only_waiting_children \
+    features::assistant::engine::forwarder::tests::concurrent_child_recovery_operations_same_agent_are_all_settled \
     features::assistant::timing::tests::model_recovery_roundtrips_on_current_timing_turn; do
     output=$( cd "$APP" && cargo test --lib --locked --features benchmark-hooks \
       "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }
