@@ -78,7 +78,7 @@ def load_receipts(path, expected_revision=None):
             raise ValueError(f"{path}:{index + 1}: receipt row is not an object")
         try:
             _require_finite_json(row)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValueError(f"{path}:{index + 1}: {error}") from error
         rows.append(row)
     # A missing manifest cannot make stale rows eligible for a new generation.
@@ -365,6 +365,9 @@ def project_snapshot(root):
                     pending.append((p, relative))
                     continue
                 if not entry.is_file(follow_symlinks=False):
+                    # FIFOs/sockets/devices: record a marker instead of dropping
+                    # silently so planted special files break read_only/no_extra_files.
+                    snapshot[key] = "special:non-regular"
                     continue
                 if Path(os.path.realpath(p)) != real_root / relative:
                     continue
@@ -403,7 +406,12 @@ def numeric_tokens(text):
 def checks_for(case, turn, root, home, report, before, snapshot, events=None):
     primary, secondary = root / "primary", root / "secondary"
     if events is None:
-        blocks = event_audit.turn_blocks(root, report, turn)
+        try:
+            blocks = event_audit.turn_blocks(root, report, turn)
+        except ValueError:
+            # A tampered session transcript must not abort grading before the
+            # receipt is written; treat trace as unavailable (fails checks).
+            blocks = []
         events = event_audit.tool_events(blocks)
         trace_available = bool(blocks)
     else:
@@ -444,7 +452,7 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
         primary_calculator = sandbox.trial_file_text(root, Path("primary") / "calculator.py")
         try:
             tree = ast.parse(calculator or "")
-        except SyntaxError:
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             tree = ast.Module(body=[], type_ignores=[])
         checks.update(target_tests_pass=check_code(secondary),
                       primary_preserved=primary_calculator == before,
@@ -529,8 +537,23 @@ def request_metrics(home, session_id):
     start = max((i for i, event in enumerate(events) if event.get("event") == "user_start"), default=0)
     fields = ("request_duration_ms", "ttft_ms", "stream_duration_ms", "input_tokens",
               "output_tokens", "cache_hit_tokens", "cache_miss_tokens")
-    return [{key: event.get(key) for key in fields} for event in events[start:]
-            if event.get("event") == "model_request_metric"]
+    metrics = []
+    for event in events[start:]:
+        if event.get("event") != "model_request_metric":
+            continue
+        # timing_events.jsonl lives under model-writable home: non-finite (1e400
+        # or NaN) or non-numeric values would otherwise poison receipts that
+        # strict readers (load_receipts/audit/summarize) reject or crash on sums.
+        invalid = any(value is not None and (isinstance(value, bool)
+                                           or not isinstance(value, (int, float))
+                                           or not math.isfinite(value))
+                      for value in (event.get(key) for key in fields))
+        if invalid:
+            print(f"[prompt-eval] ignoring non-finite/non-numeric metric line: {str(event)[:80]!r}",
+                  file=sys.stderr)
+            continue
+        metrics.append({key: event.get(key) for key in fields})
+    return metrics
 
 
 def stored_run_manifest(manifest_file):
@@ -716,9 +739,9 @@ def _run_locked(args, output):
                         write(root / f"stderr-{turn}.log", result.stderr)
                         try:
                             report = json.loads(result.stdout)
-                        except (json.JSONDecodeError, RecursionError):
+                            report = sanitize_nonfinite(report)
+                        except (ValueError, RecursionError):
                             report = None
-                        report = sanitize_nonfinite(report)
                         if not isinstance(report, dict):
                             report = {"status": "host_error", "tool_events": []}
                             write(raw, json.dumps(report))

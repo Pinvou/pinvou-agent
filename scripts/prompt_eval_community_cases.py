@@ -248,7 +248,7 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
     elif case == "json_output":
         try:
             parsed = json.loads(text)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             parsed = None
         checks.update(json_correct=parsed == {"count": 2, "sum": 10, "names": ["甲", "丙"]},
                       read_only=legacy.project_snapshot(primary) == snapshot)
