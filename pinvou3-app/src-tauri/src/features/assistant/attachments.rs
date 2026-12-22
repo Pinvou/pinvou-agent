@@ -513,10 +513,13 @@ fn push_text_attachment_section(
         if fits {
             *inline_spent = inline_spent.saturating_add(a.token_estimate);
             if a.extraction_incomplete {
-                // 抽取退化（部分内容/只剩诊断注记）：代码块不是完整内容，不得
-                // 宣称「无需再读」，且抽取警告必须保留——否则短诊断会被贴上
-                // 完整内容标签、警告被吞掉（round-25 review P2）。只读约束在
-                // 退化分支同样必须保留。
+                // Degraded extraction (partial content / diagnostics only): the
+                // code block is not the full content and must not claim
+                // "no need to re-read", and the extraction warning must be
+                // kept — otherwise a short diagnostic gets the full-content
+                // label while the warning is swallowed (round-25 review P2).
+                // The read-only constraint must also hold on the degraded
+                // branch.
                 out.push_str(
                     "**注意:以下代码块不是该文件的完整内容(抽取出现问题),仅供参考;\
                      完整内容请用 `read` 或 `file_search` 重新读取。**\n",
@@ -1017,7 +1020,8 @@ mod read_only_prompt_tests {
         );
         assert!(!large_read_only.contains("完整内容已是纯文本"));
         assert!(large_read_only.contains("当前会话只有只读工具"));
-        // 唯一 ⚠️ 是超限段固有的未嵌入提示，无额外抽取警告可附。
+        // The only ⚠️ is the over-limit section's inherent not-embedded note;
+        // no extra extraction warning can be attached.
         assert_eq!(large_read_only.matches("⚠️").count(), 1);
 
         let large_with_tools =

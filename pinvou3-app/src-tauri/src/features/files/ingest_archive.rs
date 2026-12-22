@@ -42,7 +42,8 @@ pub(super) fn ingest_archive(
         return Ok(mk_err(archive_tool_missing_message()));
     }
 
-    // 预检：解压前就用 7z 列表拦截压缩炸弹，并保留非目录成员数供解压后核对。
+    // Precheck: intercept zip bombs with a 7z listing before extracting, and
+    // keep the non-directory member count for the post-extraction cross-check.
     let list_stats = match archive_list_stats(path) {
         Ok(stats) => {
             check_archive_limits(byte_size, stats.entries, stats.total_bytes)?;
@@ -58,8 +59,10 @@ pub(super) fn ingest_archive(
         Err(e) => return Ok(mk_err(format!("压缩包内容读取失败: {e}"))),
     };
 
-    // 原子创建随机唯一临时目录并由 RAII 清理：时间戳命名在并发摄入同一时钟刻度
-    // 时会共享目录，导致成员串包、重复计数或一方提前删除另一方目录。
+    // Atomically create a random unique temp directory cleaned up by RAII: a
+    // timestamp name collides across concurrent ingests in the same clock tick,
+    // cross-contaminating members, double-counting, or letting one side delete
+    // the other's directory early.
     let tmpdir_dir = match tempfile::Builder::new()
         .prefix("pinvou3-archive-")
         .tempdir()
@@ -71,7 +74,8 @@ pub(super) fn ingest_archive(
 
     // 解压上限 100 MiB，300s 预算覆盖慢盘上的解压；卡死的 7z（畸形包、
     // 杀软占用）按超时 kill-tree，上传不再永久转圈（同 pdftotext 的兜底）。
-    // -aou 让同名/大小写或规范化冲突的成员自动改名落盘，避免 -y 静默覆盖。
+    // -aou auto-renames members whose names collide (same name, case, or
+    // normalization), avoiding silent overwrites under -y.
     let extract = crate::platform::process::output_with_timeout_and_kill_tree(
         {
             let mut command = archive_tool_command();
@@ -182,10 +186,13 @@ fn archive_member_section(rel: &str, result: &IngestResult) -> (String, bool) {
     };
     (
         format!("### {rel} ({})\n{body}\n", result.kind),
-        // 内层失败（如缺工具/无法抽取）常是 markdown=None + warning，不能只
-        // 依赖 extraction_incomplete；除图片占位外无正文即视为不完整（图片
-        // 只登记元数据、markdown 恒为 None，不算抽取失败）。警告统一进聚合
-        // warning，不在每段正文重复 ⚠️（避免双份/措辞漂移）。
+        // Inner failures (missing tool / extraction impossible) often yield
+        // markdown=None + warning, so extraction_incomplete alone is not
+        // enough; no body except for the image placeholder counts as
+        // incomplete (images only record metadata and markdown is always None,
+        // so they are not an extraction failure). Warnings go into the
+        // aggregated warning only, never repeated as ⚠️ per section (avoids
+        // duplication and wording drift).
         result.extraction_incomplete || (result.markdown.is_none() && result.kind != "image"),
     )
 }
@@ -223,14 +230,17 @@ fn check_archive_limits(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ArchiveListStats {
-    /// 成员条目总数（含目录项，供既有条目上限把关）。
+    /// Total member entries (including directory entries, for the existing
+    /// entry-cap gate).
     entries: usize,
-    /// 非目录文件条目数（不含首个归档自身块）。
+    /// Number of non-directory file entries (excluding the archive's own
+    /// leading block).
     file_entries: usize,
     total_bytes: u64,
 }
 
-/// `7z l -slt` 列出条目统计。用于解压前的炸弹预检及解压后文件数核对。
+/// Entry statistics from `7z l -slt`, used for the pre-extraction bomb
+/// precheck and the post-extraction file-count cross-check.
 /// 带 kill-tree 超时兜底：列目录是短命令，卡死即按超时失败。
 fn archive_list_stats(path: &Path) -> Result<ArchiveListStats, String> {
     let mut command = archive_tool_command();
@@ -297,7 +307,8 @@ fn parse_archive_list_stats(text: &str) -> Result<ArchiveListStats, String> {
             .checked_add(size)
             .ok_or_else(|| ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string())?;
     }
-    // `-slt` 的第一个 "Path =" 块是归档自身，跳过；其余块按 Folder / Attributes 区分目录。
+    // The first "Path =" block of `-slt` is the archive itself and is skipped;
+    // the remaining blocks distinguish directories by Folder / Attributes.
     let lines: Vec<&str> = text.lines().collect();
     let path_starts: Vec<usize> = lines
         .iter()

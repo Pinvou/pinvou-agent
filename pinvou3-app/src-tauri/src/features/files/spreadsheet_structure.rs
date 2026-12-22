@@ -14,10 +14,13 @@ use std::io::{Cursor, Read, Seek};
 const MAX_STYLE_CELLS: usize = 4_096;
 const MAX_MERGED_RANGES: usize = 1_024;
 const MAX_XML_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
-/// 公式跨度预扫会逐表解压 XML；单表受 `MAX_XML_ENTRY_BYTES` 约束，多表还需
-/// 总量上限，避免大量表各自 32 MiB 造成无界解压/扫描。超过即 fail-closed。
+/// The formula-span prescan decompresses XML per sheet; each sheet is bounded
+/// by `MAX_XML_ENTRY_BYTES` and the total is capped too, so many sheets at
+/// 32 MiB each cannot cause unbounded decompression/scanning. Exceeding it is
+/// fail-closed.
 const MAX_FORMULA_PRESCAN_BYTES: u64 = 64 * 1024 * 1024;
-/// calamine 坐标网格上限（1-based 行/列最大值），镜像其 get_row/get_row_column。
+/// calamine coordinate grid cap (1-based max row/column), mirroring its
+/// get_row/get_row_column.
 const MAX_EXCEL_ROWS: u64 = 1_048_576;
 const MAX_EXCEL_COLUMNS: u64 = 16_384;
 
@@ -120,11 +123,12 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<Option<String>,
     Ok((!rendered.is_empty()).then_some(rendered))
 }
 
-/// 单表 XML 读取/解析失败时的跨度哨兵：配合 `saturating_mul` 恒超
-/// `MAX_FORMULA_SPAN_CELLS`，只拒绝该表而不污染健康兄弟表。
+/// Span sentinel for a single sheet's XML read/parse failure: with
+/// `saturating_mul` it always exceeds `MAX_FORMULA_SPAN_CELLS`, rejecting only
+/// that sheet without polluting healthy sibling sheets.
 const OVER_CAP_FORMULA_SPAN: (u64, u64) = (u64::MAX, u64::MAX);
 
-/// 镜像 calamine `normalize_zip_path`：`\` → `/`，ASCII 小写。
+/// Mirrors calamine `normalize_zip_path`: `\` → `/`, ASCII lowercase.
 fn normalize_zip_path(path: &[u8]) -> Vec<u8> {
     path.iter()
         .map(|&byte| match byte {
@@ -134,8 +138,9 @@ fn normalize_zip_path(path: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// 规范化路径 → zip 条目下标。同一规范化键对应多个 zip 条目时值为 `None`
-/// （碰撞歧义），调用方必须 fail-closed，绝不静默挑其中一个读取。
+/// Normalized path → zip entry index. When one normalized key maps to several
+/// zip entries the value is `None` (ambiguous collision), and callers must
+/// fail closed rather than silently picking one to read.
 fn normalized_zip_indices<R: Read + Seek>(
     archive: &zip::ZipArchive<R>,
 ) -> HashMap<Vec<u8>, Option<usize>> {
@@ -156,14 +161,19 @@ fn lookup_zip_index(indices: &HashMap<Vec<u8>, Option<usize>>, path: &str) -> Op
     }
 }
 
-/// 每表公式格跨度 `(rows, cols)`（按扁平化表名索引）。`None` 仅表示全局性
-/// 预扫失败（非 zip、根 `.rels`/`workbook.xml`/workbook rels 读取或解析失败、
-/// 全局路径碰撞歧义、`workbook.xml` 未闭合或扁平表名键碰撞等）。单张工作表
-/// XML 缺失、路径碰撞、单表超限、解析失败或累计解压预算耗尽只给该表键写入
-/// `OVER_CAP_FORMULA_SPAN` 哨兵（预算耗尽后其余未读表亦不再解压、各自写哨兵），
-/// 不波及已成功扫描的健康表；非 worksheet 关系（chartsheet 等）同样写入该哨兵
-/// （其值路径通常已先失败跳过，不会请求公式）。
-/// 调用方在 `is_xlsx` 下必须将 `None` 视为整簿 fail-closed。
+/// Per-sheet formula-cell span `(rows, cols)` (indexed by flattened sheet
+/// name). `None` means only a GLOBAL prescan failure (not a zip, root
+/// `.rels`/`workbook.xml`/workbook rels read or parse failure, global path
+/// collision ambiguity, unclosed `workbook.xml`, flattened sheet-name key
+/// collision, etc.). A missing single-sheet XML, path collision, per-sheet
+/// over-limit, parse failure, or exhausted cumulative decompression budget
+/// only writes the `OVER_CAP_FORMULA_SPAN` sentinel for that sheet's key
+/// (after the budget is exhausted the remaining unread sheets are also not
+/// decompressed and each gets the sentinel), never touching healthy sheets
+/// already scanned; non-worksheet relationships (chartsheet etc.) also get
+/// the sentinel (their value path usually fails and skips first, never
+/// requesting formulas).
+/// Callers under `is_xlsx` must treat `None` as whole-workbook fail-closed.
 pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> Option<HashMap<String, (u64, u64)>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
     let indices = normalized_zip_indices(&archive);
@@ -193,8 +203,9 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> Option<HashMap<String, (
             relationship_targets.get(&relationship_id),
             &mut scanned_bytes,
         );
-        // 扁平化后的键必须唯一：`A\nB` 与 `A B` 会折叠成同一键并继承另一
-        // 张表的跨度，重复键一律 fail-closed。
+        // Flattened keys must be unique: `A\nB` and `A B` collapse to the same
+        // key and would inherit the other sheet's span, so duplicate keys
+        // always fail closed.
         if limits.insert(key, span).is_some() {
             return None;
         }
@@ -213,7 +224,8 @@ fn worksheet_span<R: Read + Seek>(
         return OVER_CAP_FORMULA_SPAN;
     };
     if !rel_type.ends_with("/worksheet") {
-        // chartsheet / 宏表等不是 worksheet 公式源，写哨兵 fail-closed。
+        // chartsheet / macro sheets are not worksheet formula sources; write
+        // the sentinel fail-closed.
         return OVER_CAP_FORMULA_SPAN;
     }
     let path = if let Some(absolute) = target.strip_prefix('/') {
@@ -240,8 +252,9 @@ fn read_global_zip_text<R: Read + Seek>(
     read_zip_entry_capped(archive, index, scanned_bytes).ok()
 }
 
-/// 按 zip 下标读取 XML 文本；单条目上限 `MAX_XML_ENTRY_BYTES`，累计读取量
-/// 计入 `scanned_bytes`（预算耗尽即失败，截断文本不会被当成完整 XML 解析）。
+/// Reads XML text by zip index; per-entry cap `MAX_XML_ENTRY_BYTES`, with the
+/// cumulative read counted in `scanned_bytes` (exhausted budget fails;
+/// truncated text is never parsed as complete XML).
 fn read_zip_entry_capped<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     index: usize,
@@ -271,8 +284,8 @@ fn read_zip_entry_capped<R: Read + Seek>(
     Ok(text)
 }
 
-/// 判断某工作表能否安全调用 `worksheet_formula`。缺失工作表键/预扫缺失/
-/// 跨度超限都返回 false（fail-closed）。
+/// Whether a sheet can safely call `worksheet_formula`. A missing sheet key,
+/// missing prescan, or over-cap span all return false (fail-closed).
 pub(super) fn formula_span_allows_extraction(
     limits: Option<&HashMap<String, (u64, u64)>>,
     sheet_name: &str,
@@ -286,9 +299,11 @@ pub(super) fn formula_span_allows_extraction(
     rows.saturating_mul(cols) <= MAX_FORMULA_SPAN_CELLS
 }
 
-/// calamine `Xlsx::read_package_relationships` 的镜像：workbook 位置取自根
-/// `_rels/.rels` 中 `</Relationships>` 之前 officeDocument 关系 Target（剥离
-/// 开头 `/`），返回 `(基目录, workbook 文件名)`；非标准 workbook 文件名同样镜像。
+/// Mirror of calamine `Xlsx::read_package_relationships`: the workbook
+/// location comes from the officeDocument relationship Target before
+/// `</Relationships>` in root `_rels/.rels` (leading `/` stripped), returning
+/// `(base directory, workbook file name)`; non-standard workbook file names
+/// are mirrored too.
 fn workbook_location<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     indices: &HashMap<Vec<u8>, Option<usize>>,
@@ -349,15 +364,19 @@ fn workbook_location<R: Read + Seek>(
     Ok((directory, workbook_name))
 }
 
-/// 工作表内公式格的跨度 `(rows, cols)`。逐层镜像 calamine `XlsxCellReader::new`
-/// 与 `next_formula` 的事件循环（同一 quick-xml config）：外层只处理 `sheetData`
-/// 直属流的 `row`/`c`，内层进入 `<c>` 后按 calamine `read_formula` 消费子节点
-/// （`<v>`/`<is>` 用 `read_to_end` 整段吞掉，`<f>` 读到完整 QName 相同的 `</f>`，
-/// 其他子标签 calamine 会直接报错故返回 `None`），因此嵌在 `<v>`/`<f>` 内的
-/// `<row>`/`<c>` 不会污染 `row_index`/`col_index`。`<c>` 关闭后 `col_index` 只
-/// 加一次。公式格位置与数组公式 `ref` 右下角都计入上界；`dimension` 只校验不
-/// 用于缩小边界（calamine 的 `worksheet_formula` 也不按它过滤公式格）。
-/// 任何解析/属性/EOF 异常都返回 `None`，绝不返回部分跨度。
+/// Formula-cell span `(rows, cols)` inside a worksheet. Mirrors calamine
+/// `XlsxCellReader::new` and `next_formula`'s event loop layer by layer (same
+/// quick-xml config): the outer loop handles only `sheetData`'s direct
+/// `row`/`c` stream; after entering `<c>`, the inner loop consumes children
+/// as calamine `read_formula` does (`<v>`/`<is>` swallowed whole with
+/// `read_to_end`, `<f>` reads to the matching QName `</f>`, other child tags
+/// make calamine error out so this returns `None`), so `<row>`/`<c>` nested
+/// inside `<v>`/`<f>` never pollute `row_index`/`col_index`. After `<c>`
+/// closes, `col_index` advances exactly once. Formula-cell positions and the
+/// bottom-right corner of an array formula `ref` both count toward the bound;
+/// `dimension` is validated but never used to shrink the bound (calamine's
+/// `worksheet_formula` does not filter formula cells by it either).
+/// Any parse/attribute/EOF anomaly returns `None`, never a partial span.
 fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
     let mut reader = Reader::from_str(xml);
     let config = reader.config_mut();
@@ -366,8 +385,8 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
     config.check_comments = false;
     config.expand_empty_elements = true;
 
-    // 镜像 XlsxCellReader::new：推进到 <sheetData>；<dimension> 必须有合法 ref，
-    // 但不信任它的范围缩小公式跨度。
+    // Mirrors XlsxCellReader::new: advance to <sheetData>; <dimension> must
+    // carry a valid ref, but its range is not trusted to shrink the span.
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) => match element.local_name().as_ref() {
@@ -411,7 +430,8 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
                     match reader.read_event() {
                         Ok(Event::Start(child)) => match child.local_name().as_ref() {
                             "is" | "v" => {
-                                // calamine read_formula 对 v/is 用 read_to_end_into 吞到同名结束标签。
+                                // calamine read_formula swallows v/is via
+                                // read_to_end_into up to the same-name end tag.
                                 reader.read_to_end(child.name()).ok()?;
                             }
                             "f" => {
@@ -437,10 +457,13 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
                                         max_col = max_col.max(end.1);
                                     }
                                 }
-                                // 空公式文本在 calamine 中可能不入 cells，保守按含公式计入上界。
+                                // Empty formula text may not enter calamine's
+                                // cells; conservatively count it as a formula
+                                // toward the bound.
                                 has_formula = true;
                             }
-                            // calamine read_formula 对其他子节点返回 UnexpectedNode，整表公式报错。
+                            // calamine read_formula returns UnexpectedNode for
+                            // other child nodes, erroring the sheet's formulas.
                             _ => return None,
                         },
                         Ok(Event::End(child)) if child.local_name().as_ref() == "c" => break,
@@ -462,8 +485,9 @@ fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
         }
     }
 }
-/// A1 风格引用（可带列或仅行，镜像 calamine `get_row_and_optional_column`）
-/// → 零基 `(row, Option<col>)`；越出 XLSX 网格或畸形输入返回 `None`。
+/// A1-style reference (optionally with column, or row-only; mirrors calamine
+/// `get_row_and_optional_column`) → zero-based `(row, Option<col>)`; out of
+/// the XLSX grid or malformed input returns `None`.
 fn parse_row_and_optional_column(reference: &str) -> Option<(u64, Option<u64>)> {
     let bytes = reference.as_bytes();
     let len = bytes.len();
@@ -519,14 +543,16 @@ fn parse_row_reference(reference: &str) -> Option<u64> {
     parse_row_and_optional_column(reference).map(|(row, _)| row)
 }
 
-/// A1 风格单元格引用 → 零基 `(row, col)`；缺列/畸形/越界返回 `None`。
+/// A1-style cell reference → zero-based `(row, col)`; missing column,
+/// malformed, or out of range returns `None`.
 fn parse_cell_reference(reference: &str) -> Option<(u64, u64)> {
     let (row, column) = parse_row_and_optional_column(reference)?;
     Some((row, column?))
 }
 
-/// calamine `get_dimension` 的镜像：`start:end`（或单个引用），反转顺序自动
-/// 归一化；任一角非法返回 `None`。
+/// Mirror of calamine `get_dimension`: `start:end` (or a single reference),
+/// reversed order is normalized automatically; any invalid corner returns
+/// `None`.
 fn parse_dimension(dimension: &str) -> Option<((u64, u64), (u64, u64))> {
     let parts: Vec<&str> = dimension.split(':').collect();
     match parts.len() {
@@ -588,8 +614,9 @@ fn attr(element: &BytesStart<'_>, key: &str) -> Option<String> {
         })
 }
 
-/// 按 calamine `raw_attr` 语义读取字面量属性名（不做命名空间本地名匹配、
-/// 不做实体解码/空白归一化），畸形属性返回错误。
+/// Reads a literal attribute name using calamine `raw_attr` semantics (no
+/// namespace local-name matching, no entity decoding/whitespace
+/// normalization); a malformed attribute returns an error.
 fn raw_attr(element: &BytesStart<'_>, key: &str) -> Result<Option<String>, String> {
     element
         .try_get_attribute(key)
@@ -597,7 +624,8 @@ fn raw_attr(element: &BytesStart<'_>, key: &str) -> Result<Option<String>, Strin
         .map_err(|error| format!("解析 XLSX 属性失败: {error}"))
 }
 
-/// calamine `decode_attr` 语义：字面量属性名 + 实体反转义。
+/// calamine `decode_attr` semantics: literal attribute name + entity
+/// unescaping.
 fn decoded_attr(element: &BytesStart<'_>, key: &str) -> Result<Option<String>, String> {
     match raw_attr(element, key)? {
         Some(raw) => unescape(&raw)
@@ -607,9 +635,10 @@ fn decoded_attr(element: &BytesStart<'_>, key: &str) -> Result<Option<String>, S
     }
 }
 
-/// 本地名属性匹配（`id` 可匹配 `r:id`），原始值。calamine `read_workbook`
-/// 的 `for attr in e.iter_raw_attrs()` 循环对每次匹配都覆盖 `rel_id`，因此
-/// 最后一个本地名匹配的属性生效，这里必须同样取最后一个而非第一个。
+/// Local-name attribute match (`id` matches `r:id`), raw value. calamine
+/// `read_workbook`'s `for attr in e.iter_raw_attrs()` loop overwrites `rel_id`
+/// on every match, so the LAST local-name match wins; this must likewise take
+/// the last one, not the first.
 fn raw_attr_local(element: &BytesStart<'_>, local_name: &str) -> Result<Option<String>, String> {
     let mut value = None;
     for attribute in element.attributes().with_checks(false) {
@@ -728,9 +757,9 @@ fn parse_style_fills(xml: &str) -> Result<Vec<Option<String>>, String> {
         .collect())
 }
 
-/// `Id -> (Target, Type)`。镜像 calamine `read_relationships`：先推进到
-/// `<Relationships>`，遇到 `</Relationships>` 即停止，EOF/解析错误视为失败
-/// （绝不读取根闭合标签之后的伪造 Relationship）。
+/// `Id -> (Target, Type)`. Mirrors calamine `read_relationships`: advance to
+/// `<Relationships>` and stop at `</Relationships>`; EOF/parse errors count as
+/// failure (never read forged Relationships after the root closing tag).
 fn parse_relationship_targets(xml: &str) -> Result<HashMap<String, (String, String)>, String> {
     let mut reader = Reader::from_str(xml);
     let config = reader.config_mut();
@@ -1073,8 +1102,9 @@ fn single_sheet_workbook_fixture(sheet_xml: &str) -> Vec<u8> {
     ])
 }
 
-/// 无 `r` 单元格按行号+顺序列递推，`<row r="1048576">` 下 5 个无 `r` 公式格
-/// 的张成为 1048576 × 5 = 5,242,880 > 4 MiB 跨度帽（calamine 会真实物化）。
+/// Cells without `r` are inferred by row number + sequential column; under
+/// `<row r="1048576">`, 5 formula cells without `r` span 1048576 × 5 =
+/// 5,242,880 > the 4 MiB span cap (calamine really materializes it).
 #[cfg(test)]
 pub(super) fn unreferenced_cells_row_span_fixture() -> Vec<u8> {
     let cells = r#"<c><f>1</f></c>"#.repeat(5);
@@ -1083,8 +1113,9 @@ pub(super) fn unreferenced_cells_row_span_fixture() -> Vec<u8> {
     )))
 }
 
-/// 数组公式 `ref` 范围把范围内单元格也赋予公式：范围右下角 E1000000 必须
-/// 计入跨度（1,000,000 × 5 > 4 MiB 跨度帽）。
+/// An array formula `ref` range also assigns formulas to cells inside it: the
+/// range's bottom-right corner E1000000 must count toward the span
+/// (1,000,000 × 5 > the 4 MiB span cap).
 #[cfg(test)]
 pub(super) fn array_formula_ref_span_fixture() -> Vec<u8> {
     single_sheet_workbook_fixture(&sheet_xml(
@@ -1092,8 +1123,9 @@ pub(super) fn array_formula_ref_span_fixture() -> Vec<u8> {
     ))
 }
 
-/// 命名空间前缀属性 `x:r` 先于字面量 `r`：calamine `raw_attr` 只认字面量
-/// `r`，守卫若按本地名匹配会选到 `x:r="A1"`，漏掉真实的远端公式格。
+/// A namespace-prefixed attribute `x:r` precedes literal `r`: calamine
+/// `raw_attr` only recognizes literal `r`, and a local-name-matching guard
+/// would pick `x:r="A1"` and miss the real distant formula cell.
 #[cfg(test)]
 pub(super) fn literal_r_attribute_span_fixture() -> Vec<u8> {
     single_sheet_workbook_fixture(&sheet_xml(
@@ -1101,8 +1133,9 @@ pub(super) fn literal_r_attribute_span_fixture() -> Vec<u8> {
     ))
 }
 
-/// 错配结束标签在远端公式格之前：calamine（`check_end_names=false`）会继续
-/// 扫到远端公式格，守卫必须同样继续而不能中途截断。
+/// A mismatched end tag before the distant formula cell: calamine
+/// (`check_end_names=false`) keeps scanning to the distant formula cell, so
+/// the guard must continue too instead of truncating midway.
 #[cfg(test)]
 pub(super) fn mismatched_end_tag_before_distant_formula_fixture() -> Vec<u8> {
     single_sheet_workbook_fixture(&sheet_xml(
@@ -1110,7 +1143,8 @@ pub(super) fn mismatched_end_tag_before_distant_formula_fixture() -> Vec<u8> {
     ))
 }
 
-/// 未闭合标签：预扫必须返回 `None`（不得返回已扫描到的部分跨度 `(1,1)`）。
+/// Unclosed tags: the prescan must return `None` (never the partially scanned
+/// span `(1,1)`).
 #[cfg(test)]
 pub(super) fn malformed_formula_xml_fixture() -> Vec<u8> {
     single_sheet_workbook_fixture(
@@ -1118,8 +1152,9 @@ pub(super) fn malformed_formula_xml_fixture() -> Vec<u8> {
     )
 }
 
-/// XML 在完整公式格之后被截断（EOF 时没有 `</sheetData>`）：calamine 的
-/// next_formula 以 XmlEof 失败，预扫同样返回 `None`，不得返回已扫描部分。
+/// XML truncated after a complete formula cell (no `</sheetData>` at EOF):
+/// calamine's next_formula fails with XmlEof, and the prescan likewise returns
+/// `None`, never the scanned part.
 #[cfg(test)]
 pub(super) fn truncated_formula_xml_fixture() -> Vec<u8> {
     single_sheet_workbook_fixture(
@@ -1127,8 +1162,9 @@ pub(super) fn truncated_formula_xml_fixture() -> Vec<u8> {
     )
 }
 
-/// 单元格引用携带控制空白字符引用（`A&#10;1`）：calamine 原始属性解析
-/// 拒绝该引用；守卫必须 fail-closed 返回 `None`，不得回退为部分跨度。
+/// A cell reference carrying a control-whitespace character reference
+/// (`A&#10;1`): calamine's raw attribute parsing rejects it; the guard must
+/// fail closed by returning `None`, never fall back to a partial span.
 #[cfg(test)]
 pub(super) fn control_whitespace_reference_fixture() -> Vec<u8> {
     single_sheet_workbook_fixture(&sheet_xml(
@@ -1136,8 +1172,9 @@ pub(super) fn control_whitespace_reference_fixture() -> Vec<u8> {
     ))
 }
 
-/// 两张表名经 `flatten_text` 折叠后碰撞（`A\nB` 与 `A B`）：扁平键重复必须
-/// fail-closed 返回 `None`，否则一张表会继承另一张表的小跨度。
+/// Two sheet names collide after `flatten_text` folding (`A\nB` and `A B`):
+/// duplicate flattened keys must fail closed by returning `None`, otherwise
+/// one sheet inherits the other's smaller span.
 #[cfg(test)]
 pub(super) fn duplicate_flattened_sheet_key_fixture() -> Vec<u8> {
     xlsx_fixture(&[
@@ -1165,8 +1202,10 @@ pub(super) fn duplicate_flattened_sheet_key_fixture() -> Vec<u8> {
     ])
 }
 
-/// 跨度略超 4 MiB 帽但低于 calamine 的 1e8 物化上限（1,000,000 × 5 =
-/// 5,000,000）：守卫必须拦截；用非 `.xlsx` 文件名验证 OOXML 判定不依赖扩展名。
+/// A span slightly over the 4 MiB cap but below calamine's 1e8
+/// materialization limit (1,000,000 × 5 = 5,000,000): the guard must block
+/// it; a non-`.xlsx` file name proves the OOXML decision does not rely on the
+/// extension.
 #[cfg(test)]
 pub(super) fn medium_formula_span_fixture() -> Vec<u8> {
     single_sheet_workbook_fixture(&sheet_xml(
@@ -1260,7 +1299,8 @@ mod tests {
 
     #[test]
     fn differential_workbook_rels_ignore_trailing_after_close() {
-        // 闭合后伪造 rId1 -> small：calamine 仍读闭合内的 big（5M 格），守卫必须拒绝。
+        // Forged rId1 -> small after the closing tag: calamine still reads the
+        // in-closure big (5M cells), and the guard must reject it.
         let inner_big = worksheet_rel("rId1", "worksheets/big.xml");
         let rels_negative = diff_rels(&inner_big) + &worksheet_rel("rId1", "worksheets/small.xml");
         let bytes = xlsx_fixture(&[
@@ -1279,7 +1319,9 @@ mod tests {
         let limits = xlsx_formula_span_limits(&bytes).expect("全局 map 完整");
         assert!(!formula_span_allows_extraction(Some(&limits), "Map"));
 
-        // 反向正对照：闭合内指向 small（小跨度），闭合后伪造指向 big；守卫与 calamine 都必须读 small 并放行。
+        // Reverse positive control: the in-closure target points to small (a
+        // small span) and a forged post-closure target points to big; both the
+        // guard and calamine must read small and pass.
         let inner_small = worksheet_rel("rId1", "worksheets/small.xml");
         let rels_positive = diff_rels(&inner_small) + &worksheet_rel("rId1", "worksheets/big.xml");
         let positive = xlsx_fixture(&[
@@ -1302,7 +1344,8 @@ mod tests {
 
     #[test]
     fn differential_root_rels_ignore_office_document_after_close() {
-        // 根 `_rels/.rels` 闭合后追加第二个 officeDocument Target：calamine 只认闭合内的 xl/workbook.xml。
+        // A second officeDocument Target appended after root `_rels/.rels`
+        // closes: calamine only recognizes the in-closure xl/workbook.xml.
         let root_negative = format!(
             r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships><Relationship Id="rAlt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="alt/workbook.xml"/>"#
         );
@@ -1328,7 +1371,8 @@ mod tests {
         assert_eq!(limits.get("Map"), Some(&(1_000_000, 5)));
         assert!(!formula_span_allows_extraction(Some(&limits), "Map"));
 
-        // 正对照：alt workbook 指向 big，主 workbook 指向 small；双方均解析主 workbook 并放行小跨度。
+        // Positive control: alt workbook points to big, main workbook to
+        // small; both parse the main workbook and pass the small span.
         let root_positive = root_negative;
         let main_small_rels = diff_rels(&worksheet_rel("rId1", "worksheets/small.xml"));
         let alt_big_rels = diff_rels(&worksheet_rel("rAlt", "worksheets/big.xml"));
@@ -1353,7 +1397,8 @@ mod tests {
 
     #[test]
     fn differential_sheet_id_attribute_last_local_match_wins() {
-        // `id` 在前、`r:id` 在后：calamine 取最后的 rBig；预扫也必须取 rBig 并拒绝 big 跨度。
+        // `id` first, `r:id` later: calamine takes the last rBig; the prescan
+        // must also take rBig and reject the big span.
         let wb_last_big = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" id="rSmall" r:id="rBig"/></sheets></workbook>"#;
         let rels = diff_rels(
             &(worksheet_rel("rSmall", "worksheets/small.xml")
@@ -1377,7 +1422,8 @@ mod tests {
             "Map"
         ));
 
-        // 正对照：`id="rBig"` 在前、`r:id="rSmall"` 在后 → 双方都应取 rSmall 并放行。
+        // Positive control: `id="rBig"` first, `r:id="rSmall"` later → both
+        // take rSmall and pass.
         let wb_last_small = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" id="rBig" r:id="rSmall"/></sheets></workbook>"#;
         let positive = xlsx_fixture(&[
             ("[Content_Types].xml", TEST_CONTENT_TYPES),
@@ -1398,7 +1444,9 @@ mod tests {
 
     #[test]
     fn differential_zip_case_collision_denies_only_collided_sheet() {
-        // 同一规范化键两个 zip 条目：calamine 取后者（big），预扫必须按碰撞 fail-closed 拒绝该表。
+        // Two zip entries with the same normalized key: calamine takes the
+        // later one (big); the prescan must reject the sheet fail-closed on
+        // the collision.
         let rels = diff_rels(&worksheet_rel("rId1", "worksheets/sheet1.xml"));
         let bytes = xlsx_fixture(&[
             ("[Content_Types].xml", TEST_CONTENT_TYPES),
@@ -1417,7 +1465,8 @@ mod tests {
         assert_eq!(limits.get("Map"), Some(&OVER_CAP_FORMULA_SPAN));
         assert!(!formula_span_allows_extraction(Some(&limits), "Map"));
 
-        // 无碰撞的大小写/反斜杠差异：规范化索引按 by_index 打开唯一条目，与 calamine 读同一 XML。
+        // Collision-free case/backslash differences: the normalized index
+        // opens the sole entry by_index, reading the same XML as calamine.
         let wb_bs = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
         let rels_bs = diff_rels(&worksheet_rel("rId1", r"worksheets\Sheet1.xml"));
         let unique_case = xlsx_fixture(&[
@@ -1455,7 +1504,8 @@ mod tests {
         let limits = xlsx_formula_span_limits(&bytes).expect("预扫 map 完整");
         assert!(!formula_span_allows_extraction(Some(&limits), "Map"));
 
-        // 正对照：普通 `<v>` 文本后的无 `r` 公式格顺序递推，位置与跨度准确放行。
+        // Positive control: a no-`r` formula cell after plain `<v>` text is
+        // inferred sequentially, with position and span accurately passed.
         let normal = single_sheet_workbook_fixture(&sheet_xml(
             r#"<row r="3"><c r="A3"><v>42</v></c><c><f>SUM(A1)</f></c></row>"#,
         ));
@@ -1495,7 +1545,7 @@ mod tests {
 
     #[test]
     fn global_relationship_and_workbook_structure_failures_return_none() {
-        // 根 rels 未闭合：全局失败返回 None。
+        // Root rels unclosed: global failure returns None.
         let bad_root = xlsx_fixture(&[
             ("[Content_Types].xml", TEST_CONTENT_TYPES),
             (
@@ -1506,7 +1556,8 @@ mod tests {
         ]);
         assert!(xlsx_formula_span_limits(&bad_root).is_none());
 
-        // workbook.xml.rels 未闭合：全局失败返回 None（不读取 EOF 截断处的伪关系）。
+        // workbook.xml.rels unclosed: global failure returns None (forged
+        // relationships at the EOF truncation are not read).
         let bad_rels = xlsx_fixture(&[
             ("[Content_Types].xml", TEST_CONTENT_TYPES),
             ("_rels/.rels", DIFF_ROOT_RELS),
@@ -1519,7 +1570,8 @@ mod tests {
         ]);
         assert!(xlsx_formula_span_limits(&bad_rels).is_none());
 
-        // 全局 workbook.xml / _rels/.rels 规范化路径碰撞（两个大小写不同条目）→ 全局 None。
+        // Global workbook.xml / _rels/.rels normalized path collision (two
+        // entries differing in case) → global None.
         let collided_root_rels = xlsx_fixture(&[
             ("[Content_Types].xml", TEST_CONTENT_TYPES),
             ("_rels/.rels", DIFF_ROOT_RELS),
@@ -1604,9 +1656,11 @@ mod tests {
 
     #[test]
     fn overspec_rows_fail_prescan_closed() {
-        // 越规行号（2^32-1）：calamine get_row/get_row_column 直接拒绝；
-        // 预扫镜像其解析语义，无法可靠定位时给该表写入超帽哨兵（fail-closed），
-        // 调用方据此跳过该表公式提取，而不拖累其他健康表。
+        // Over-spec row number (2^32-1): calamine get_row/get_row_column
+        // rejects it outright; the prescan mirrors its parsing semantics and
+        // writes the over-cap sentinel for that sheet when it cannot locate
+        // reliably (fail-closed), so callers skip that sheet's formula
+        // extraction without dragging down other healthy sheets.
         let limits = xlsx_formula_span_limits(&overspec_row_fixture()).expect("全局结构完整");
         assert_eq!(limits.get("Map"), Some(&OVER_CAP_FORMULA_SPAN));
         assert!(!formula_span_allows_extraction(Some(&limits), "Map"));

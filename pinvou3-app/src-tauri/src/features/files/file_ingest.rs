@@ -180,8 +180,9 @@ pub struct IngestResult {
 impl IngestResult {
     /// 缺工具/不支持时的占位结果（warning 文案，无 markdown）。
     ///
-    /// `markdown: None` 表示没有可用抽取正文，因此 `extraction_incomplete`
-    /// 为 true（内层失败需向上传播完整度信号）；`token_estimate: 0`，
+    /// `markdown: None` means no extracted body is available, so
+    /// `extraction_incomplete` is true (inner failures must propagate the
+    /// completeness signal upward); `token_estimate: 0`,
     /// `warning: Some(warning)`，`path` 由 `path.to_string_lossy()` 还原（与各
     /// ingest 函数顶部预计算的 `path_str` 等价）。
     pub fn warning(
@@ -855,8 +856,9 @@ mod tests {
 
     #[test]
     fn ingest_lossy_decode_fallback_is_marked_incomplete() {
-        // 0xFF 既不是合法 UTF-8 也不是合法 GB18030 序列：走 from_utf8_lossy
-        // 兜底，正文含替换符，必须标记 extraction_incomplete=true。
+        // 0xFF is neither valid UTF-8 nor a valid GB18030 sequence: the
+        // from_utf8_lossy fallback leaves replacement characters in the body
+        // and must mark extraction_incomplete=true.
         let bytes = b"lossy-\xff-body";
         for name in ["lossy_notes.txt", "lossy_notes.custom"] {
             let p = write_tmp(name, bytes);

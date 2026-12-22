@@ -239,19 +239,22 @@ fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize), St
 
     let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
         .map_err(|e| format!("calamine 解析失败: {e}"))?;
-    // OOXML 判断以实际打开的 workbook 类型为准，而不是文件名扩展名：
-    // `open_workbook_auto_from_rs` 按字节嗅探，`.xlsm`/`.ods`/`.xls` 命名的
-    // OOXML 工作簿同样会由 Xlsx reader 打开，必须受同一公式跨度守卫约束。
-    // XLSB 同为按单元格坐标稠密物化的 zip 工作簿，但无 XML 预扫镜像，直接
-    // fail-closed 跳过公式提取。
+    // OOXML detection uses the actually opened workbook type, not the file
+    // extension: `open_workbook_auto_from_rs` sniffs bytes, so an OOXML
+    // workbook named `.xlsm`/`.ods`/`.xls` is still opened by the Xlsx reader
+    // and must obey the same formula-span guard. XLSB is likewise a zip
+    // workbook densified by cell coordinates but has no XML prescan mirror, so
+    // formula extraction is skipped fail-closed.
     let is_xlsx = matches!(&wb, Sheets::Xlsx(_));
     let requires_formula_guard = is_xlsx || matches!(&wb, Sheets::Xlsb(_));
 
-    // calamine 对 XLSX 公式 Range 按公式格极值做稠密物化（见
-    // spreadsheet_structure::MAX_FORMULA_SPAN_CELLS），必须先按内容预扫跨度；
-    // XLS/ODS 是打开时预构建、网格有界，无需守卫。XLSX 全局预扫失败（None）
-    // 或单表预扫哨兵/跨度超限时 fail-closed 跳过对应公式提取，绝不在无守卫的
-    // 情况下调用 worksheet_formula。
+    // calamine densifies XLSX formula Ranges from the formula-cell extremes
+    // (see spreadsheet_structure::MAX_FORMULA_SPAN_CELLS), so the span must be
+    // prescanned from the content first; XLS/ODS are built at open time with
+    // bounded grids and need no guard. When the XLSX global prescan fails
+    // (None) or a sheet's prescan sentinel/span exceeds the cap, skip that
+    // formula extraction fail-closed and never call worksheet_formula
+    // unguarded.
     let formula_span_limits = if is_xlsx {
         super::spreadsheet_structure::xlsx_formula_span_limits(bytes)
     } else {
@@ -712,8 +715,9 @@ mod tests {
 
     #[test]
     fn ooxml_named_xls_still_gets_formula_span_guard() {
-        // open_workbook_auto_from_rs 按字节嗅探：OOXML 即使命名为 .xls 也由
-        // Xlsx reader 打开，公式跨度守卫必须同样生效（不依赖扩展名）。
+        // open_workbook_auto_from_rs sniffs bytes: OOXML named .xls is still
+        // opened by the Xlsx reader, so the formula-span guard must apply too
+        // (no reliance on the extension).
         let bytes = super::super::spreadsheet_structure::medium_formula_span_fixture();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("renamed.xls");
