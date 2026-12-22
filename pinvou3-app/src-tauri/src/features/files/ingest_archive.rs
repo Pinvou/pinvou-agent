@@ -243,7 +243,7 @@ fn is_archive_metadata_member_name(path: &str) -> bool {
         .split(['/', '\\'])
         .filter(|part| !part.is_empty())
         .collect();
-    if parts.iter().any(|part| *part == "__MACOSX") {
+    if parts.contains(&"__MACOSX") {
         return true;
     }
     let Some(name) = parts.last() else {
