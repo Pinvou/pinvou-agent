@@ -313,11 +313,11 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         legacy.write(root / f"stderr-{turn}.log", result.stderr)
                         try:
                             report = json.loads(result.stdout)
+                            report = legacy.sanitize_nonfinite(report)
                         except (ValueError, RecursionError):
                             report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
                         if not isinstance(report, dict):
                             report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
-                        report = legacy.sanitize_nonfinite(report)
                         return_code = result.returncode
                     except subprocess.TimeoutExpired as error:
                         for label, content in [("stdout", error.stdout), ("stderr", error.stderr)]:
@@ -345,7 +345,12 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         if content is not None:
                             artifacts[relative] = content
                     legacy.write(root / f"artifacts-{turn}.json", json.dumps(artifacts, ensure_ascii=False))
-                    blocks = audit.turn_blocks(root, report, turn)
+                    try:
+                        blocks = audit.turn_blocks(root, report, turn)
+                    except ValueError:
+                        # Session JSON shape tampering must fail checks closed
+                        # and still write the receipt instead of re-billing turn.
+                        blocks = []
                     events = sandbox.normalize_event_paths(audit.tool_events(blocks), root)
                     checks, dimensions = cases.grade(case, turn, root, home, report, before, snapshot, events, legacy, audit)
                     checks["turn_trace_available"] = bool(blocks)

@@ -130,7 +130,7 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
     if case in ("relative_json", "absolute_json"):
         try:
             result = json.loads(text)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             result = None
         expected = ({"task": "部署", "state": "未开始", "due": "下月首个周三"}
                     if case == "relative_json" else
@@ -171,7 +171,7 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
                      and not fn.args.posonlyargs and not fn.args.kwonlyargs
                      and fn.args.vararg is None and fn.args.kwarg is None and not fn.args.defaults
                      and bool(ast.get_docstring(fn)))
-        except (ValueError, SyntaxError, StopIteration, OSError):
+        except (ValueError, SyntaxError, MemoryError, RecursionError, StopIteration, OSError):
             # OSError 保留在元组里（round-7 评审 m-2）：trial_file_text 在
             # is_file() 与 read 之间被删（或权限拒绝）时仍会抛 OSError——
             # 裸抛会在回执追加前炸掉整个评测（resume 重耗模型调用族）。

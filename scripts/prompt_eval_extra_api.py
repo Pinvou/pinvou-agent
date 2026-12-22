@@ -109,7 +109,7 @@ def _ast_signature_ok(source, function, parameters):
     as unverified — a conservative diagnostic, never the primary score."""
     try:
         tree = ast.parse(source.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, ValueError):
+    except (OSError, SyntaxError, ValueError, MemoryError, RecursionError):
         return False
     matches = [node for node in tree.body
                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function]

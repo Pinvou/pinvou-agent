@@ -30,12 +30,42 @@ MAX_WIRE_SHAPES_BYTES = 1024 * 1024
 MAX_PROXY_CONCURRENCY = 16
 HANDLER_TIMEOUT_SECONDS = 3
 BODY_READ_DEADLINE_SECONDS = 15
+OVERLOAD_RESPONSE = (b"HTTP/1.1 503 Service Unavailable\r\n"
+                     b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+MAX_OVERLOAD_DRAIN_WORKERS = 4
 PUBLIC_PARAMETERS = frozenset({
     "model", "stream", "temperature", "top_p", "top_k", "max_tokens",
     "max_completion_tokens", "reasoning_effort", "thinking", "enable_thinking",
     "chat_template_kwargs", "presence_penalty", "frequency_penalty", "seed",
     "tool_choice", "parallel_tool_calls",
 })
+
+
+def drain_socket_bounded(sock, budget):
+    """Drain arriving bytes before close so the peer sees a clean FIN, not RST.
+
+    Closing a socket with unread bytes in the kernel receive queue emits TCP
+    RST, which can discard a queued rejection response before the peer reads it.
+    """
+    try:
+        sock.setblocking(False)
+        deadline = time.monotonic() + budget
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            ready, _, _ = select.select([sock], [], [], min(0.05, deadline - now))
+            if not ready:
+                break
+            if not sock.recv(65536):
+                break
+    except OSError:
+        pass
+    finally:
+        try:
+            sock.setblocking(True)
+        except OSError:
+            pass
 
 
 class BoundedThreadingMixIn:
@@ -47,36 +77,44 @@ class BoundedThreadingMixIn:
 
     def __init__(self, *args, **kwargs):
         self._handler_slots = threading.BoundedSemaphore(MAX_PROXY_CONCURRENCY)
+        self._overload_drainers = threading.BoundedSemaphore(MAX_OVERLOAD_DRAIN_WORKERS)
         super().__init__(*args, **kwargs)
+
+    def _close_overloaded_request(self, request):
+        try:
+            try:
+                request.sendall(OVERLOAD_RESPONSE)
+            except OSError:
+                pass
+            drain_socket_bounded(request, budget=0.5)
+        finally:
+            try:
+                self.shutdown_request(request)
+            finally:
+                self._overload_drainers.release()
 
     def process_request(self, request, client_address):
         if not self._handler_slots.acquire(blocking=False):
+            # Never run a multi-hundred-ms drain on the single accept loop:
+            # many rejected tricklers would serialize accept() for all clients.
+            # Offload drain to a small bounded set of worker threads instead.
+            if not self._overload_drainers.acquire(blocking=False):
+                try:
+                    request.sendall(OVERLOAD_RESPONSE)
+                except OSError:
+                    pass
+                self.shutdown_request(request)
+                return
             try:
-                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
-                                b"Content-Length: 0\r\nConnection: close\r\n\r\n")
-            except OSError:
-                pass
-            # close() with unread request bytes queued makes TCP send RST,
-            # which can discard the 503 before the client reads it. Drain
-            # already-arriving bytes non-blockingly within a short budget so
-            # shutdown_request closes with a clean FIN.
-            try:
-                request.setblocking(False)
-                deadline = time.monotonic() + 0.5
-                while True:
-                    now = time.monotonic()
-                    if now >= deadline:
-                        break
-                    ready, _, _ = select.select(
-                        [request], [], [], min(0.05, deadline - now))
-                    if not ready:
-                        break
-                    chunk = request.recv(65536)
-                    if not chunk:
-                        break
-            except OSError:
-                pass
-            self.shutdown_request(request)
+                threading.Thread(target=self._close_overloaded_request,
+                                 args=(request,), daemon=True).start()
+            except BaseException:
+                self._overload_drainers.release()
+                try:
+                    request.sendall(OVERLOAD_RESPONSE)
+                except OSError:
+                    pass
+                self.shutdown_request(request)
             return
         thread = threading.Thread(target=self._process_bounded_request,
                                   args=(request, client_address))
@@ -192,8 +230,12 @@ class ModelProxy:
                 self.close_connection = True
                 try:
                     self.send_error(code)
+                    self.wfile.flush()
                 except OSError:
                     pass
+                # Runs on a handler thread (never the accept loop): drain unread
+                # request bytes so clients receive the HTTP status before FIN.
+                drain_socket_bounded(self.connection, budget=0.1 if code == 408 else 0.3)
 
             def content_length(self):
                 if self.headers.get_all("Transfer-Encoding"):
@@ -219,11 +261,11 @@ class ModelProxy:
                 auth = self.headers.get("Authorization", "")
                 if not hmac.compare_digest(auth.encode("utf-8", "surrogatepass"),
                                            ("Bearer " + owner._capability).encode()):
-                    self.send_error(403)
+                    self.reject(403)
                     return
                 path = urlsplit(self.path).path
                 if path not in {"/v1/chat/completions", "/v1/models", "/v1/responses"}:
-                    self.send_error(404)
+                    self.reject(404)
                     return
                 if self.headers.get_all("Transfer-Encoding"):
                     self.reject(400)

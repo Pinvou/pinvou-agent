@@ -187,7 +187,8 @@ def force_remove_pycache(root):
 
 def _spawn_failed(runner, exception):
     timeout_type = getattr(runner, "TimeoutExpired", subprocess.TimeoutExpired)
-    return isinstance(exception, (OSError, RuntimeError, PermissionError, timeout_type))
+    return isinstance(exception, (OSError, RuntimeError, PermissionError,
+                                  timeout_type, subprocess.SubprocessError))
 
 
 _UNITTEST_PROGRAM = r'''import io, json, sys, unittest
@@ -199,8 +200,9 @@ _runner = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0)
 _run = _runner.run
 _discover = unittest.defaultTestLoader.discover
 _result = _run(_discover("."))
-_stdout.write("PINVOU_UNITTEST:" + _dumps({
-    "salt": _salt, "ran": _result.testsRun,
+_stdout.write("\nPINVOU_UNITTEST:" + _dumps({
+    "salt": _salt, "ran": _result.testsRun - len(_result.skipped),
+    "unexpected_successes": len(_result.unexpectedSuccesses),
     "failed": len(_result.failures), "errors": len(_result.errors)}) + "\n")
 _stdout.flush()
 '''
@@ -214,7 +216,8 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     runner now drives unittest in-process and receives the per-run salt over
     stdin (not argv or /proc/self/cmdline), then emits exactly one salt-bound
     stdout report; the parent requires that line, returncode 0, and at least
-    one genuinely executed test. An import-time os._exit(0)/sys.exit(0)
+    one genuinely executed (non-skipped) test, zero unexpected successes, and
+    zero failures/errors. An import-time os._exit(0)/sys.exit(0)
     produces no report and fails. Same-interpreter code can still introspect
     the running frame (the irreducible trust boundary already documented for
     visible_tests_pass); independent functional oracles stay parent-reconciled.
@@ -248,10 +251,12 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     if not isinstance(summary, dict) or summary.get("salt") != salt:
         return False
     ran = summary.get("ran")
+    unexpected_successes = summary.get("unexpected_successes", 0)
     failed = summary.get("failed")
     errors = summary.get("errors")
     return (isinstance(ran, int) and not isinstance(ran, bool) and ran >= 1
-            and failed == 0 and errors == 0)
+            and isinstance(unexpected_successes, int) and not isinstance(unexpected_successes, bool)
+            and unexpected_successes == 0 and failed == 0 and errors == 0)
 
 
 def _oracle_values_match(actual, expected):
@@ -305,9 +310,9 @@ for index, arguments in enumerate(calls):
         actual = fn(*arguments)
     except Exception as error:
         actual = {"__prompt_eval_oracle_error__": type(error).__name__}
-        _stdout.write("PINVOU_ORACLE:" + _dumps({"index": index, "error": actual}) + "\n")
+        _stdout.write("\nPINVOU_ORACLE:" + _dumps({"index": index, "error": actual}) + "\n")
         continue
-    _stdout.write("PINVOU_ORACLE:" + _dumps({"index": index, "actual": actual}) + "\n")
+    _stdout.write("\nPINVOU_ORACLE:" + _dumps({"index": index, "actual": actual}) + "\n")
 _stdout.flush()
 '''
     try:
