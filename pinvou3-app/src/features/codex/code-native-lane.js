@@ -259,9 +259,9 @@ function openTimelineStart(lane, withinMs = 0) {
 }
 
 function recordTurnStarted(lane, turnId, language) {
-  // 新一轮 user_start 会取代上一轮未收口的 foreground waiting（与
-  // analyzeRecoveryTimeline.applyUserStart 同口径）：标记非等待并收起展示，
-  // 子任务等待跨轮存活。
+  // A new user_start supersedes the previous unclosed foreground waiting
+  // notice (same rule as analyzeRecoveryTimeline.applyUserStart): mark it
+  // non-waiting and hide it from display; child waits survive across turns.
   settleRecoveryNotices(lane.items, 'Interrupted', null, language);
   for (const item of lane.items) {
     if (item?.modelRecovery?.state === 'cancelled' && !item.modelRecovery.agent_id) {
@@ -778,8 +778,10 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
     }
     case 'chat:done': {
       settleRecoveryNotices(lane.items.slice(currentTurnStart(lane)), p.status, p.error, options.language);
-      // Completed 收尾没有限流终态卡：残留的非等待 foreground 提示（如子任务
-      // interrupted 后主线继续完成）就地隐藏，避免留下孤立 system_notice 气泡。
+      // A Completed terminal carries no rate-limit error card: hide any
+      // leftover non-waiting foreground notice in place (e.g. a child was
+      // interrupted and the main turn still completed) so no orphan
+      // system_notice bubble remains.
       if (!p.error && String(p.status || '').toLowerCase() === 'completed') {
         for (const item of lane.items.slice(currentTurnStart(lane))) {
           if (item?.modelRecovery && !item.modelRecovery.agent_id && item.modelRecovery.state !== 'waiting') {
@@ -912,23 +914,43 @@ function userMessageText(blocks) {
 // and must never render as user bubbles.
 
 function isPreservableLiveRecoveryNotice(item) {
-  // 只保留仍在等待的 live 通知；interrupted 的呈现只来自合并时间线的折叠终态卡，
-  // 避免 hydrate 后再冒出独立 system_notice 气泡。
+  // Keep only live notices still waiting; interrupted presentation comes
+  // solely from the merged timeline's collapsed terminal card, so hydration
+  // never resurrects a standalone system_notice bubble.
   return Boolean(item?.modelRecovery && !item.legacyConversationOnly
     && item.modelRecovery.state === 'waiting');
 }
 
-function timelineEventKey(event) {
+function normalizedRecoveryTurnId(event, localToFetchedTurnId) {
+  const raw = event && event.turn_id != null && event.turn_id !== ''
+    ? String(event.turn_id)
+    : (event && event.model_recovery && event.model_recovery.turn_id != null
+      ? String(event.model_recovery.turn_id)
+      : '');
+  if (!raw) return '';
+  return localToFetchedTurnId && localToFetchedTurnId.has(raw)
+    ? String(localToFetchedTurnId.get(raw))
+    : raw;
+}
+
+function timelineEventKey(event, localToFetchedTurnId) {
   if (!event) return null;
   if (event.event === 'model_recovery' && event.model_recovery) {
-    // 按回执内容去重（不含外层 turn_id / timestamp）：同一次本地与落盘回执可合并，
-    // 但 waiting / interrupted、不同 attempt、不同重试截止时间的行必须全部保留。
+    // Dedupe by receipt content for operation-scoped receipts; when
+    // operation_id is absent the owning turn identity is part of the
+    // fallback key so equal-content receipts from distinct turns never
+    // suppress each other. waiting / interrupted, different attempts and
+    // different retry deadlines always stay distinct.
     const receipt = event.model_recovery;
     const agent = receipt.agent_id || '';
     const operation = receipt.operation_id ? String(receipt.operation_id) : '';
     const attempt = receipt.attempt == null ? '' : receipt.attempt;
     const nextRetry = receipt.next_retry_at_ms == null ? '' : receipt.next_retry_at_ms;
-    return `model_recovery:${operation ? 'op' : 'turn'}:${agent}\u0000${operation}\u0000${receipt.state || ''}\u0000${attempt}\u0000${nextRetry}`;
+    if (!operation) {
+      const turn = normalizedRecoveryTurnId(event, localToFetchedTurnId);
+      return `model_recovery:turn:${agent}\u0000${turn}\u0000${receipt.state || ''}\u0000${attempt}\u0000${nextRetry}`;
+    }
+    return `model_recovery:op:${agent}\u0000${operation}\u0000${receipt.state || ''}\u0000${attempt}\u0000${nextRetry}`;
   }
   if (event.event === 'user_start' || event.event === 'assistant_done') {
     return `${event.event}:${event.turn_id || ''}`;
@@ -982,9 +1004,10 @@ function mapLocalTurnIdsToFetched(fetchedUserStarts, prior) {
 }
 
 function collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replacedLocalStartIds) {
-  // 只合并去重，不按 fetched 最大 timestamp 水位丢弃本地行：快照可能截在本地
-  // 后续 model_recovery / assistant_done 之前。
-  const keys = new Set(merged.map(timelineEventKey).filter(Boolean));
+  // Merge by dedupe only; never drop local rows by a fetched max-timestamp
+  // watermark: the snapshot may be cut before later local model_recovery /
+  // assistant_done rows.
+  const keys = new Set(merged.map(event => timelineEventKey(event, localToFetchedTurnId)).filter(Boolean));
   const doneTurnIds = new Set(merged
     .filter(event => event.event === 'assistant_done' && event.turn_id)
     .map(event => String(event.turn_id)));
@@ -1000,7 +1023,7 @@ function collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replace
       extra.push({ ...event, turn_id: mappedTurnId });
       continue;
     }
-    const key = timelineEventKey(event);
+    const key = timelineEventKey(event, localToFetchedTurnId);
     if (key && keys.has(key)) continue;
     if (key) keys.add(key);
     extra.push({ ...event });
@@ -1009,9 +1032,10 @@ function collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replace
 }
 
 function rebindForegroundRecoveryTurnIds(combined, localToFetchedTurnId) {
-  // 重绑没有对应 user_start 的 foreground model_recovery 到所属 user_start 的
-  // 计时 turn_id（先按显式映射，再取时间线上最近的前置 user_start），避免
-  // ui_native_* 残留 turn_id 让 pairDeepSeekTimeline 生成孤立空 startedAt 记录。
+  // Rebind a foreground model_recovery without a matching user_start to the
+  // owning user_start's timing turn_id (explicit mapping first, then the
+  // nearest preceding user_start), so a leftover ui_native_* turn_id does
+  // not make pairDeepSeekTimeline emit an orphaned empty startedAt record.
   const startIds = new Set(combined
     .filter(event => event.event === 'user_start' && event.turn_id)
     .map(event => String(event.turn_id)));
@@ -1037,8 +1061,9 @@ function mergeRecoveryTimeline(fetched, live) {
   const fetchedUserStarts = merged.filter(event => event.event === 'user_start' && event.turn_id);
   const { localToFetchedTurnId, replacedLocalStartIds } = mapLocalTurnIdsToFetched(fetchedUserStarts, prior);
   const extra = collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replacedLocalStartIds);
-  // 同毫秒事件按 user_start → model_recovery → assistant_done 因果序排，保证
-  // analyzeRecoveryTimeline 与 pairDeepSeekTimeline（按 timestamp 排序）顺序一致。
+  // Same-millisecond events sort in the user_start → model_recovery →
+  // assistant_done causal order so analyzeRecoveryTimeline and
+  // pairDeepSeekTimeline (timestamp sort) agree.
   const combined = [...merged, ...extra].sort((left, right) => (
     (Number(left.timestamp) || 0) - (Number(right.timestamp) || 0)
       || timelineSortRank(left) - timelineSortRank(right)
@@ -1068,8 +1093,10 @@ function insertRecoveryNoticesIntoTurns(items, placements) {
     let slot = null;
     if (Number.isSafeInteger(uiTurnIndex) && uiTurnIndex < userIndices.length) slot = uiTurnIndex;
     else if (Number.isSafeInteger(ordinal) && ordinal >= 0 && ordinal < userIndices.length) slot = ordinal;
-    // 找不到所属用户气泡时追加到末尾（如脱离子任务的跨轮提示）；否则插在该轮
-    // 切片末尾（下一条 user 之前），绝不落到后续轮的消息之后。
+    // When no owning user bubble is found, append at the end (e.g. a
+    // detached child's cross-turn notice); otherwise insert at the end of
+    // that turn's slice (before the next user message), never after a later
+    // turn's messages.
     const position = slot == null ? items.length : (userIndices[slot + 1] ?? items.length);
     if (!byPosition.has(position)) byPosition.set(position, []);
     byPosition.get(position).push(item);
@@ -1167,9 +1194,11 @@ function mergeRecoveryCandidatesByTurnIdentity(candidates) {
   return [...groups.values()].flat();
 }
 
-// 合并 live 保留（仅未关闭 waiting；foreground 还需 turn 存活）与持久化未关闭
-// foreground waiting（仅 live turn 物化），按所属轮 + 回执身份去重并保留更新
-// 的 attempt / next_retry_at_ms，最后按所属 user_start 映射到重建 items 的轮切片。
+// Merge live preserved notices (unclosed waiting only; foreground requires
+// the turn to be live) with persisted unclosed foreground waiting notices
+// (materialized only on a live turn), dedupe by owning turn + receipt
+// identity, keep the newer attempt / next_retry_at_ms, and map each notice
+// to its owning user_start slice in the rebuilt items.
 function deriveHydrationRecoveryPlacements(priorItems, laneTimeline, recoveryTimeline, language, isTurnLive, nextIdFn) {
   const userStarts = laneTimeline.filter(event => event && event.event === 'user_start' && event.turn_id);
   const candidates = [
