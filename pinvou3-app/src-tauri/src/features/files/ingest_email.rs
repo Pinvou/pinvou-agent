@@ -434,13 +434,18 @@ fn collapse_text(value: &str) -> String {
 }
 
 /// 用 python 标准库 email 模块把 .eml 解析成可读文本（收发件人/主题/日期/正文/
-/// 附件名），返回 `(markdown, 正文解析失败详情)`。脚本走 argv[1] 取邮件路径、
-/// argv[2] 取正文落盘路径、argv[3] 取附件段落盘路径、argv[4] 取正文错误详情落盘
-/// 路径，正文优先纯文本、回退 HTML。正文单独落盘（可能涨到 50 MiB 输入量级，超
-/// 4 MiB 捕获上限）；附件段也走文件而非 stdout，让 Rust 侧能按「表头 → 正文 →
-/// 附件」的原始顺序拼装——正文若直接拼在 stdout 之后，附件名单会跑到正文前面
-/// （评审 Jensen P3）。正文解码失败不阻断表头与附件名单返回，但必须经 argv[4]
-/// 显式上抛详情，供上层标记 warning 与 extraction_incomplete。
+/// attachment names), returning `(markdown, body parse failure detail)`. The
+/// script takes the mail path from argv[1], the body output path from argv[2],
+/// the attachments section output path from argv[3], and the body error detail
+/// output path from argv[4]; body prefers plain text and falls back to HTML.
+/// The body is written to a separate file (it can grow to 50 MiB of input,
+/// beyond the 4 MiB capture cap); the attachments section also goes through a
+/// file rather than stdout so the Rust side can assemble in the original
+/// "headers → body → attachments" order — appending the body directly after
+/// stdout would put the attachment list before the body (Jensen P3 review).
+/// A body decode failure does not block returning headers and the attachment
+/// list, but the detail must be propagated explicitly via argv[4] so callers
+/// can mark warning and extraction_incomplete.
 fn parse_eml_via_python(path: &Path) -> Result<(String, Option<String>), String> {
     const SCRIPT: &str = r#"
 import sys, email
@@ -496,9 +501,10 @@ if atts:
     .map_err(|e| format!("Python 调用失败({program}): {e}"))?;
     if out.status.success() {
         let mut markdown = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
-        // 脚本先完成正文解码，再打印「正文:」标签并写 argv[2] 文件；正文解码
-        // 失败时 argv[2] 不存在，argv[4] 记录原因。拼装顺序 = 原始顺序
-        // （表头 → 正文 → 附件）。
+        // The script decodes the body first, then prints the "正文:" label and
+        // writes the argv[2] file; on body decode failure argv[2] does not
+        // exist and argv[4] records the reason. Assembly order = original order
+        // (headers → body → attachments).
         if body_path.exists() {
             markdown.push('\n');
             markdown.push_str(&read_capped_text(&body_path)?);

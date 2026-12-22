@@ -136,9 +136,11 @@ pub(super) fn prepare_codex_prompt(
     })
 }
 
-/// Codex ACP 嵌入资源的随附披露：作为独立 Text 块放在对应 Resource 之前，
-/// 不混入 `TextResourceContents.text`，以免污染正文及其声明的 MIME 类型
-/// （例如 `application/json`、`text/csv`），同时如实披露不完整抽取与警告。
+/// Accompanying disclosure for Codex ACP embedded resources: emitted as a
+/// separate Text block before the corresponding Resource, never mixed into
+/// `TextResourceContents.text`, so the body and its declared MIME type (e.g.
+/// `application/json`, `text/csv`) stay unpolluted while incomplete extraction
+/// and warnings are disclosed truthfully.
 fn embedded_disclosure_text(attachment: &IngestResult) -> String {
     let mut lines: Vec<String> = Vec::new();
     if attachment.extraction_incomplete {

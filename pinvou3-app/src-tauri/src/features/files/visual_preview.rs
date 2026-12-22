@@ -602,14 +602,16 @@ impl OcrPdfAssembly {
     }
 }
 
-/// 汇总逐页 OCR 结果并标注截断/失败注记（纯函数，便于单测）。
+/// Aggregates per-page OCR results and annotates truncation/failure notes
+/// (pure function, unit-testable).
 fn assemble_ocr_pdf_content(
     page_results: &[Result<String, String>],
     truncated: bool,
 ) -> OcrPdfAssembly {
     let mut parts = Vec::new();
-    // OCR 失败（含 tesseract 超时被 kill）必须与「空白页」区分：
-    // 部分页静默丢失会让用户/模型误以为内容完整。
+    // OCR failures (including tesseract killed on timeout) must be
+    // distinguished from "blank page": silently dropping pages makes users and
+    // the model believe the content is complete.
     let mut failed_pages = 0usize;
     let mut extracted_pages = 0usize;
     for (index, page) in page_results.iter().enumerate() {
@@ -628,8 +630,10 @@ fn assemble_ocr_pdf_content(
             "\n\n> ⚠️ 扫描件页数较多，OCR 仅处理前 {PDF_OCR_MAX_PAGES} 页"
         ));
     }
-    // 仅「部分成功 + 部分失败」时在正文里注记；全部失败时正文无有效页，
-    // 走下方「未识别到文字」警告，失败注记不充当正文。
+    // Annotate in the body only when "partially succeeded + partially failed";
+    // when all pages fail the body has no valid pages and falls through to the
+    // "no text recognized" warning below, so the failure note never acts as
+    // body content.
     if failed_pages > 0 && extracted_pages > 0 {
         content.push_str(&format!(
             "\n\n> ⚠️ 有 {failed_pages} 页 OCR 处理失败（可能超时），内容可能不完整"

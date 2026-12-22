@@ -219,17 +219,21 @@ fn decode_utf16(
     }
 }
 
-/// 把已读到的字节统一解码成文本内容,供 `ingest_text` 与 `sniff_text_or_binary` 复用。
-/// 返回 `(内容, 警告, 是否抽取不完整)`:
-/// - **UTF-16 LE / BE**:BOM 确定识别；无 BOM 仅按强 NUL 分布信号识别并转 UTF-8
-///   （无损转换,良性告警,不完整=false；损坏/截断则无内容且不完整=true）；
-/// - **UTF-8 BOM**(`EF BB BF` → U+FEFF):去掉开头 BOM,与 `ingest_office_text`
-///   的 `s.trim_start_matches('\u{feff}')` 处理一致,避免污染正文开头。
-/// - **严格 UTF-8**:直接用,无 warning。
-/// - **GB18030 / GBK**:严格解码成 Unicode,标 warning 说明发生了编码转换
-///   （无损转换,良性告警,不完整=false）；
-/// - **其他非 UTF-8**:最后才 `from_utf8_lossy`,并明确提示可能有替换符
-///   （字符已丢失,不完整=true）。
+/// Decodes read bytes into text content, shared by `ingest_text` and
+/// `sniff_text_or_binary`.
+/// Returns `(content, warning, extraction_incomplete)`:
+/// - **UTF-16 LE / BE**: BOM determines recognition; without a BOM only a
+///   strong NUL-distribution signal is used and converted to UTF-8 (lossless,
+///   benign warning, incomplete=false; corrupt/truncated yields no content and
+///   incomplete=true);
+/// - **UTF-8 BOM** (`EF BB BF` → U+FEFF): strips the leading BOM, matching
+///   `ingest_office_text`'s `s.trim_start_matches('\u{feff}')`, so the body
+///   start is not polluted.
+/// - **strict UTF-8**: used directly, no warning.
+/// - **GB18030 / GBK**: strictly decoded to Unicode with a warning that the
+///   encoding was converted (lossless, benign warning, incomplete=false);
+/// - **other non-UTF-8**: last resort `from_utf8_lossy`, with an explicit note
+///   that replacement characters may appear (characters lost, incomplete=true).
 pub(super) fn decode_text_bytes(bytes: &[u8]) -> (Option<String>, Option<String>, bool) {
     if let Some((endian, bom_len)) = detect_utf16(bytes) {
         return decode_utf16(bytes, endian, bom_len);
@@ -251,8 +255,9 @@ pub(super) fn decode_text_bytes(bytes: &[u8]) -> (Option<String>, Option<String>
             }
             let lossy = String::from_utf8_lossy(bytes);
             let s = lossy.strip_prefix('\u{feff}').unwrap_or(&lossy);
-            // 替换符意味着字符确实丢失：标记为不完整。GBK/UTF-16 是完整无损
-            // 转换，保持 extraction_incomplete=false（良性编码告警）。
+            // A replacement character means characters were genuinely lost:
+            // mark incomplete. GBK/UTF-16 are complete lossless conversions
+            // and keep extraction_incomplete=false (benign encoding warning).
             (
                 Some(s.to_string()),
                 Some("文件非 UTF-8 编码,已尽力还原(部分字符可能为替换符)".into()),
