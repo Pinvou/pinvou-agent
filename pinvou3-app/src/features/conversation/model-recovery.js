@@ -46,18 +46,29 @@ function recoveryReceiptKey(receipt, turnId) {
   return null;
 }
 
+function recoveryTurnId(value) {
+  if (!value) return null;
+  const raw = value.turn_id || value.turnId;
+  return raw ? String(raw) : null;
+}
+
 export function sameRecoveryReceiptIdentity(left, right) {
   if (!left || !right) return false;
   if (recoveryAgentId(left) !== recoveryAgentId(right)) return false;
   const leftOperation = recoveryOperationId(left);
   const rightOperation = recoveryOperationId(right);
-  if (leftOperation && rightOperation) return leftOperation === rightOperation;
+  if (leftOperation || rightOperation) {
+    return Boolean(leftOperation && rightOperation && leftOperation === rightOperation);
+  }
   const leftAttempt = recoveryAttempt(left);
   const rightAttempt = recoveryAttempt(right);
   if (!leftAttempt || leftAttempt !== rightAttempt) return false;
   const leftMax = recoveryMaxAttempts(left);
   const rightMax = recoveryMaxAttempts(right);
-  return !leftMax || !rightMax || leftMax === rightMax;
+  if (leftMax && rightMax && leftMax !== rightMax) return false;
+  const leftTurn = recoveryTurnId(left);
+  const rightTurn = recoveryTurnId(right);
+  return !leftTurn || !rightTurn || leftTurn === rightTurn;
 }
 
 export function analyzeRecoveryTimeline(events = []) {
@@ -165,6 +176,12 @@ export function analyzeRecoveryTimeline(events = []) {
     }
   }
 
+  function waitingForegroundEntries() {
+    return entries
+      .filter(entry => !entry.closed && entry.receipt.state === 'waiting' && !recoveryAgentId(entry.receipt))
+      .map(entry => ({ turnId: entry.turnId, receipt: entry.receipt }));
+  }
+
   for (const event of Array.isArray(events) ? events : []) applyEvent(event);
 
   function matchEntry(receipt, turnId) {
@@ -198,16 +215,34 @@ export function analyzeRecoveryTimeline(events = []) {
       const agentId = recoveryAgentId(receipt);
       return Boolean(agentId && closedAgents.has(agentId));
     },
+    waitingForegroundEntries,
     waitingForegroundReceipts() {
-      return entries
-        .filter(entry => !entry.closed && entry.receipt.state === 'waiting' && !recoveryAgentId(entry.receipt))
-        .map(entry => entry.receipt);
+      return waitingForegroundEntries().map(entry => entry.receipt);
     },
   };
 }
 
 export function waitingRecoveryReceiptsFromTimeline(events = []) {
   return analyzeRecoveryTimeline(events).waitingForegroundReceipts();
+}
+
+// isReceiptClosed handles foreground (assistant_done / next user_start / terminal
+// receipt) and child (model_recovery_terminal / non-waiting receipt, never root
+// assistant_done) closure rules, so classic bridges and hydration share one gate.
+export function isRecoveryNoticeClosedInTimeline(receipt, timelineOrAnalysis) {
+  if (!receipt) return false;
+  const analysis = Array.isArray(timelineOrAnalysis)
+    ? analyzeRecoveryTimeline(timelineOrAnalysis)
+    : timelineOrAnalysis;
+  if (!analysis || typeof analysis.isReceiptClosed !== 'function') return false;
+  return analysis.isReceiptClosed(receipt, recoveryTurnId(receipt));
+}
+
+export function filterUnclosedRecoveryItems(items, turnTimeline) {
+  const analysis = analyzeRecoveryTimeline(turnTimeline);
+  return (Array.isArray(items) ? items : []).filter(item => (
+    isActiveRecoveryNotice(item) && !isRecoveryNoticeClosedInTimeline(item.modelRecovery, analysis)
+  ));
 }
 
 export function restoreChildRecoveryNotices(previous, current) {
@@ -309,4 +344,6 @@ globalThis.PinvouModelRecovery = {
   sameRecoveryReceiptIdentity,
   analyzeRecoveryTimeline,
   waitingRecoveryReceiptsFromTimeline,
+  isRecoveryNoticeClosedInTimeline,
+  filterUnclosedRecoveryItems,
 };

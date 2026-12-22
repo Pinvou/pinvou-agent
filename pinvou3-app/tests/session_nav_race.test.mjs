@@ -16,14 +16,16 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { isActiveChildRecoveryNotice, isActiveRecoveryNotice } from '../src/features/conversation/model-recovery.js';
+import * as modelRecovery from '../src/features/conversation/model-recovery.js';
+
+const { isActiveChildRecoveryNotice } = modelRecovery;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const bridgeDir = path.join(here, '..', 'src', 'platform', 'tauri', 'bridge');
 
 /** vm 装载 sessions.js factory，注入最小依赖面。 */
 function loadSessionsFeature(overrides) {
-  const root = { PinvouModelRecovery: { isActiveChildRecoveryNotice, isActiveRecoveryNotice } };
+  const root = { PinvouModelRecovery: modelRecovery };
   const src = fs.readFileSync(path.join(bridgeDir, 'sessions.js'), 'utf8');
   vm.runInNewContext(fs.readFileSync(path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js'), 'utf8') + '\n' + src, { window: root, globalThis: root, setTimeout, clearTimeout });
   const factory = root.__PINVOU_TAURI_BRIDGE_FEATURES__.sessions;
@@ -53,6 +55,7 @@ function loadSessionsFeature(overrides) {
   };
   const sessionStates = {};
   const deferreds = {};
+  const handlers = {};
   const calls = { invoke: [] };
   const api = factory(Object.assign({
     state,
@@ -63,9 +66,9 @@ function loadSessionsFeature(overrides) {
     addSystemItem(text) { state.chatItems.push({ type: 'system', text, id: 'sys-' + (state.chatItems.length + 1) }); },
     addChatItem(item) { item.id = item.id || ('item-' + (state.chatItems.length + 1)); state.chatItems.push(item); },
     timeStr() { return ''; },
-    // eslint-disable-next-line no-unused-vars -- test stub / deferred assignment kept
     invoke(name, args) {
       calls.invoke.push(name);
+      if (handlers[name]) return Promise.resolve(handlers[name](args));
       if (deferreds[name] && deferreds[name].promise) return deferreds[name].promise;
       return Promise.resolve({});
     },
@@ -108,6 +111,7 @@ function loadSessionsFeature(overrides) {
       deferreds[name] = d;
       return d;
     },
+    setHandler(name, fn) { handlers[name] = fn; },
   };
 }
 
@@ -132,6 +136,54 @@ test('desktop recovery slow disk hydration retains a cached child notice of a te
   assert.equal(rt.calls.invoke.filter(name => name === 'load_session').length, 1);
   assert.equal(renders, 1, 'terminal reopening must really rebuild the durable presentation');
   assert.equal(rt.state.chatItems.filter(isActiveChildRecoveryNotice).length, 1);
+});
+
+test('desktop recovery slow disk hydration retains cached foreground waiting when disk timeline leaves it open', async () => {
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  const receipt = { state: 'waiting', operation_id: 'tauri-fg-open', attempt: 2, max_attempts: 20, next_retry_at_ms: t0 + 120_000 };
+  rt.state.activeSessionId = 'other';
+  rt.sessionStates['scheduled-fg-open'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{ id: 201, type: 'system', text: 'Waiting foreground', turnErrorNotice: true, modelRecovery: receipt }],
+  };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn-tauri-open', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+    { turn_id: 'turn-tauri-open', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'scheduled-fg-open' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'scheduled-fg-open', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const kept = rt.state.chatItems.filter(item => item.modelRecovery?.operation_id === 'tauri-fg-open');
+  assert.equal(kept.length, 1, 'Tauri cached restore keeps foreground waiting left open by disk timeline');
+  assert.equal(kept[0].modelRecovery.state, 'waiting');
+});
+
+test('desktop recovery slow disk hydration drops stale cached foreground waiting closed on disk', async () => {
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  const receipt = { state: 'waiting', operation_id: 'tauri-fg-closed', attempt: 2, max_attempts: 20, next_retry_at_ms: t0 + 120_000 };
+  rt.state.activeSessionId = 'other';
+  rt.sessionStates['scheduled-fg-closed'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{ id: 202, type: 'system', text: 'Waiting foreground', turnErrorNotice: true, modelRecovery: receipt }],
+  };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn-tauri-closed', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+    { turn_id: 'turn-tauri-closed', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+    { turn_id: 'turn-tauri-closed', event: 'model_recovery', timestamp: t0 + 20,
+      model_recovery: { ...receipt, state: 'recovered' } },
+    { turn_id: 'turn-tauri-closed', event: 'assistant_done', timestamp: t0 + 30, status: 'completed', error: null },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'scheduled-fg-closed' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'scheduled-fg-closed', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  assert.equal(rt.state.chatItems.filter(item => item.modelRecovery?.operation_id === 'tauri-fg-closed').length, 0,
+    'Tauri cached restore must drop stale foreground waiting already closed on disk');
 });
 
 test('ensureSession：create_session 等待期间再进草稿 → 不物化、返回 null', async () => {

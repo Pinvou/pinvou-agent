@@ -258,7 +258,16 @@ function openTimelineStart(lane, withinMs = 0) {
   return open;
 }
 
-function recordTurnStarted(lane, turnId) {
+function recordTurnStarted(lane, turnId, language) {
+  // 新一轮 user_start 会取代上一轮未收口的 foreground waiting（与
+  // analyzeRecoveryTimeline.applyUserStart 同口径）：标记非等待并收起展示，
+  // 子任务等待跨轮存活。
+  settleRecoveryNotices(lane.items, 'Interrupted', null, language);
+  for (const item of lane.items) {
+    if (item?.modelRecovery?.state === 'cancelled' && !item.modelRecovery.agent_id) {
+      item.legacyConversationOnly = true;
+    }
+  }
   // Two turns within the same millisecond (automation / rapid-fire)
   // collide on Date.now() ids: the second user_start would be mistaken by
   // openTimelineStart for an already-completed turn, breaking the terminal
@@ -368,7 +377,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
           return changed;
         }
       lane.items.push({ id: nextId(lane), type: 'user', text: content });
-      recordTurnStarted(lane);
+      recordTurnStarted(lane, undefined, options.language);
       lane.busy = true;
       lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
       return true;
@@ -379,7 +388,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
       }
       // 本地乐观插入 / chat:user_message 已记录起点时，60 秒内复用不重复记。
-      if (!openTimelineStart(lane, 60000)) recordTurnStarted(lane, p.turn_id);
+      if (!openTimelineStart(lane, 60000)) recordTurnStarted(lane, p.turn_id, options.language);
       return true;
     }
     case 'chat:reasoning_start': {
@@ -769,6 +778,15 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
     }
     case 'chat:done': {
       settleRecoveryNotices(lane.items.slice(currentTurnStart(lane)), p.status, p.error, options.language);
+      // Completed 收尾没有限流终态卡：残留的非等待 foreground 提示（如子任务
+      // interrupted 后主线继续完成）就地隐藏，避免留下孤立 system_notice 气泡。
+      if (!p.error && String(p.status || '').toLowerCase() === 'completed') {
+        for (const item of lane.items.slice(currentTurnStart(lane))) {
+          if (item?.modelRecovery && !item.modelRecovery.agent_id && item.modelRecovery.state !== 'waiting') {
+            item.legacyConversationOnly = true;
+          }
+        }
+      }
       finalizeReasoning(lane);
       finalizeStream(lane);
       // Live-path terminal ratchet: a stop or an error mid-tool never
@@ -894,19 +912,23 @@ function userMessageText(blocks) {
 // and must never render as user bubbles.
 
 function isPreservableLiveRecoveryNotice(item) {
-  if (!item?.modelRecovery || item.legacyConversationOnly) return false;
-  return item.modelRecovery.state === 'waiting' || item.modelRecovery.state === 'interrupted';
+  // 只保留仍在等待的 live 通知；interrupted 的呈现只来自合并时间线的折叠终态卡，
+  // 避免 hydrate 后再冒出独立 system_notice 气泡。
+  return Boolean(item?.modelRecovery && !item.legacyConversationOnly
+    && item.modelRecovery.state === 'waiting');
 }
 
 function timelineEventKey(event) {
   if (!event) return null;
   if (event.event === 'model_recovery' && event.model_recovery) {
+    // 按回执内容去重（不含外层 turn_id / timestamp）：同一次本地与落盘回执可合并，
+    // 但 waiting / interrupted、不同 attempt、不同重试截止时间的行必须全部保留。
     const receipt = event.model_recovery;
     const agent = receipt.agent_id || '';
-    if (receipt.operation_id != null && receipt.operation_id !== '') {
-      return `model_recovery:op:${agent}\u0000${receipt.operation_id}`;
-    }
-    return `model_recovery:turn:${agent}\u0000${event.turn_id || ''}\u0000${receipt.attempt == null ? '' : receipt.attempt}`;
+    const operation = receipt.operation_id ? String(receipt.operation_id) : '';
+    const attempt = receipt.attempt == null ? '' : receipt.attempt;
+    const nextRetry = receipt.next_retry_at_ms == null ? '' : receipt.next_retry_at_ms;
+    return `model_recovery:${operation ? 'op' : 'turn'}:${agent}\u0000${operation}\u0000${receipt.state || ''}\u0000${attempt}\u0000${nextRetry}`;
   }
   if (event.event === 'user_start' || event.event === 'assistant_done') {
     return `${event.event}:${event.turn_id || ''}`;
@@ -914,31 +936,257 @@ function timelineEventKey(event) {
   return `${event.event || ''}:${event.turn_id || ''}:${event.timestamp || ''}`;
 }
 
-function mergeRecoveryTimeline(fetched, live) {
-  const merged = Array.isArray(fetched) ? [...fetched] : [];
-  const prior = Array.isArray(live) ? live : [];
-  if (!prior.length) return merged;
-  const keys = new Set();
-  let latest = 0;
-  let hasSnapshot = false;
-  for (const event of merged) {
-    if (!event) continue;
-    const key = timelineEventKey(event);
-    if (key) keys.add(key);
-    const timestamp = Number(event.timestamp);
-    if (Number.isFinite(timestamp) && timestamp > latest) latest = timestamp;
-    hasSnapshot = true;
-  }
+function timelineSortRank(event) {
+  if (event.event === 'user_start') return 0;
+  if (event.event === 'assistant_done') return 2;
+  return 1;
+}
+
+function mapLocalTurnIdsToFetched(fetchedUserStarts, prior) {
+  const fetchedStartIds = new Set(fetchedUserStarts.map(event => String(event.turn_id)));
+  const usedFetchedStartIds = new Set();
+  const localToFetchedTurnId = new Map();
+  const replacedLocalStartIds = new Set();
+  let localStartOrdinal = -1;
   for (const event of prior) {
-    if (!event) continue;
+    if (event.event !== 'user_start' || !event.turn_id) continue;
+    localStartOrdinal += 1;
+    const localId = String(event.turn_id);
+    if (fetchedStartIds.has(localId)) {
+      usedFetchedStartIds.add(localId);
+      continue;
+    }
+    let target = null;
+    if (Number.isSafeInteger(event.ui_turn_index)) {
+      target = fetchedUserStarts.find(row => (
+        row.ui_turn_index === event.ui_turn_index && !usedFetchedStartIds.has(String(row.turn_id))
+      )) || null;
+    }
+    if (!target) {
+      const byOrdinal = fetchedUserStarts[localStartOrdinal] || null;
+      if (byOrdinal && !usedFetchedStartIds.has(String(byOrdinal.turn_id))
+          && (!Number.isSafeInteger(event.ui_turn_index) || !Number.isSafeInteger(byOrdinal.ui_turn_index))) {
+        target = byOrdinal;
+      }
+    }
+    if (!target) continue;
+    const fetchedId = String(target.turn_id);
+    localToFetchedTurnId.set(localId, fetchedId);
+    replacedLocalStartIds.add(localId);
+    usedFetchedStartIds.add(fetchedId);
+    if (!Number.isSafeInteger(target.ui_turn_index) && Number.isSafeInteger(event.ui_turn_index)) {
+      target.ui_turn_index = event.ui_turn_index;
+    }
+  }
+  return { localToFetchedTurnId, replacedLocalStartIds };
+}
+
+function collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replacedLocalStartIds) {
+  // 只合并去重，不按 fetched 最大 timestamp 水位丢弃本地行：快照可能截在本地
+  // 后续 model_recovery / assistant_done 之前。
+  const keys = new Set(merged.map(timelineEventKey).filter(Boolean));
+  const doneTurnIds = new Set(merged
+    .filter(event => event.event === 'assistant_done' && event.turn_id)
+    .map(event => String(event.turn_id)));
+  const extra = [];
+  for (const event of prior) {
+    if (event.event === 'user_start' && replacedLocalStartIds.has(String(event.turn_id))) continue;
+    if (event.event === 'assistant_done' && event.turn_id) {
+      const mappedTurnId = localToFetchedTurnId.get(String(event.turn_id)) || String(event.turn_id);
+      const key = `assistant_done:${mappedTurnId}`;
+      if (doneTurnIds.has(mappedTurnId) || keys.has(key)) continue;
+      keys.add(key);
+      doneTurnIds.add(mappedTurnId);
+      extra.push({ ...event, turn_id: mappedTurnId });
+      continue;
+    }
     const key = timelineEventKey(event);
     if (key && keys.has(key)) continue;
-    const timestamp = Number(event.timestamp);
-    if (hasSnapshot && Number.isFinite(timestamp) && timestamp < latest) continue;
-    merged.push(event);
     if (key) keys.add(key);
+    extra.push({ ...event });
   }
-  return merged;
+  return extra;
+}
+
+function rebindForegroundRecoveryTurnIds(combined, localToFetchedTurnId) {
+  // 重绑没有对应 user_start 的 foreground model_recovery 到所属 user_start 的
+  // 计时 turn_id（先按显式映射，再取时间线上最近的前置 user_start），避免
+  // ui_native_* 残留 turn_id 让 pairDeepSeekTimeline 生成孤立空 startedAt 记录。
+  const startIds = new Set(combined
+    .filter(event => event.event === 'user_start' && event.turn_id)
+    .map(event => String(event.turn_id)));
+  let lastStartId = null;
+  for (const event of combined) {
+    if (event.event === 'user_start' && event.turn_id) {
+      lastStartId = String(event.turn_id);
+      continue;
+    }
+    if (event.event !== 'model_recovery' || !event.model_recovery || event.model_recovery.agent_id) continue;
+    const turnId = event.turn_id ? String(event.turn_id) : '';
+    const mappedId = localToFetchedTurnId.get(turnId);
+    if (mappedId) event.turn_id = mappedId;
+    else if ((!turnId || !startIds.has(turnId)) && lastStartId) event.turn_id = lastStartId;
+  }
+}
+
+function mergeRecoveryTimeline(fetched, live) {
+  const merged = (Array.isArray(fetched) ? fetched : []).filter(Boolean).map(event => ({ ...event }));
+  const prior = (Array.isArray(live) ? live : []).filter(Boolean);
+  if (!prior.length) return merged;
+
+  const fetchedUserStarts = merged.filter(event => event.event === 'user_start' && event.turn_id);
+  const { localToFetchedTurnId, replacedLocalStartIds } = mapLocalTurnIdsToFetched(fetchedUserStarts, prior);
+  const extra = collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replacedLocalStartIds);
+  // 同毫秒事件按 user_start → model_recovery → assistant_done 因果序排，保证
+  // analyzeRecoveryTimeline 与 pairDeepSeekTimeline（按 timestamp 排序）顺序一致。
+  const combined = [...merged, ...extra].sort((left, right) => (
+    (Number(left.timestamp) || 0) - (Number(right.timestamp) || 0)
+      || timelineSortRank(left) - timelineSortRank(right)
+  ));
+  rebindForegroundRecoveryTurnIds(combined, localToFetchedTurnId);
+  return combined;
+}
+
+function preferNewerRecoveryReceipt(left, right) {
+  const leftAttempt = Number(left.attempt) || 0;
+  const rightAttempt = Number(right.attempt) || 0;
+  if (rightAttempt !== leftAttempt) return rightAttempt > leftAttempt ? right : left;
+  const leftRetry = Number(left.next_retry_at_ms) || 0;
+  const rightRetry = Number(right.next_retry_at_ms) || 0;
+  if (rightRetry !== leftRetry) return rightRetry > leftRetry ? right : left;
+  return right;
+}
+
+function insertRecoveryNoticesIntoTurns(items, placements) {
+  if (!placements.length) return items;
+  const userIndices = [];
+  items.forEach((item, index) => {
+    if (item && item.type === 'user') userIndices.push(index);
+  });
+  const byPosition = new Map();
+  for (const { item, uiTurnIndex, ordinal } of placements) {
+    let slot = null;
+    if (Number.isSafeInteger(uiTurnIndex) && uiTurnIndex < userIndices.length) slot = uiTurnIndex;
+    else if (Number.isSafeInteger(ordinal) && ordinal >= 0 && ordinal < userIndices.length) slot = ordinal;
+    // 找不到所属用户气泡时追加到末尾（如脱离子任务的跨轮提示）；否则插在该轮
+    // 切片末尾（下一条 user 之前），绝不落到后续轮的消息之后。
+    const position = slot == null ? items.length : (userIndices[slot + 1] ?? items.length);
+    if (!byPosition.has(position)) byPosition.set(position, []);
+    byPosition.get(position).push(item);
+  }
+  const positions = [...byPosition.keys()].sort((left, right) => left - right);
+  const result = [];
+  let cursor = 0;
+  for (const position of positions) {
+    result.push(...items.slice(cursor, position), ...byPosition.get(position));
+    cursor = position;
+  }
+  result.push(...items.slice(cursor));
+  return result;
+}
+
+function findOwningUserStart(userStarts, userOrdinal, receiptTurnId) {
+  if (receiptTurnId) {
+    const exact = userStarts.find(event => String(event.turn_id) === String(receiptTurnId));
+    if (exact) return exact;
+  }
+  if (userOrdinal >= 0) {
+    return userStarts.find(event => event.ui_turn_index === userOrdinal)
+      || userStarts[userOrdinal]
+      || null;
+  }
+  return null;
+}
+
+function recoveryCandidatePosition(start, fallbackUiIndex, fallbackOrdinal) {
+  return {
+    uiTurnIndex: start && Number.isSafeInteger(start.ui_turn_index) ? start.ui_turn_index : fallbackUiIndex,
+    ordinal: fallbackOrdinal,
+  };
+}
+
+function collectLiveRecoveryCandidates(priorItems, userStarts, recoveryTimeline, isTurnLive) {
+  const candidates = [];
+  let userCount = 0;
+  for (const item of priorItems) {
+    if (item && item.type === 'user') {
+      userCount += 1;
+      continue;
+    }
+    if (!item?.modelRecovery || !isPreservableLiveRecoveryNotice(item)) continue;
+    const receipt = item.modelRecovery;
+    if (!receipt.agent_id && !isTurnLive) continue;
+    const userOrdinal = userCount - 1;
+    const start = findOwningUserStart(userStarts, userOrdinal, receipt.turn_id);
+    const turnId = start ? String(start.turn_id) : (receipt.turn_id ? String(receipt.turn_id) : null);
+    if (recoveryTimeline.isReceiptClosed(receipt, turnId)) continue;
+    candidates.push({
+      item: { ...item },
+      receipt,
+      turnId,
+      ...recoveryCandidatePosition(start, userOrdinal, userOrdinal),
+    });
+  }
+  return candidates;
+}
+
+function collectPersistedRecoveryCandidates(userStarts, recoveryTimeline, isTurnLive) {
+  if (!isTurnLive) return [];
+  const candidates = [];
+  for (const { turnId, receipt } of recoveryTimeline.waitingForegroundEntries()) {
+    const startIndex = turnId == null
+      ? -1
+      : userStarts.findIndex(event => String(event.turn_id) === String(turnId));
+    const start = startIndex >= 0 ? userStarts[startIndex] : null;
+    candidates.push({
+      item: null,
+      receipt,
+      turnId: turnId ? String(turnId) : (start ? String(start.turn_id) : null),
+      ...recoveryCandidatePosition(start, startIndex, startIndex),
+    });
+  }
+  return candidates;
+}
+
+function mergeRecoveryCandidatesByTurnIdentity(candidates) {
+  const groups = new Map();
+  for (const candidate of candidates) {
+    const groupKey = candidate.turnId
+      ? `turn:${candidate.turnId}`
+      : `ordinal:${candidate.ordinal >= 0 ? candidate.ordinal : 'end'}`;
+    if (!groups.has(groupKey)) groups.set(groupKey, []);
+    const group = groups.get(groupKey);
+    const existing = group.find(entry => sameRecoveryReceiptIdentity(entry.receipt, candidate.receipt));
+    if (!existing) {
+      group.push(candidate);
+      continue;
+    }
+    existing.receipt = preferNewerRecoveryReceipt(existing.receipt, candidate.receipt);
+    existing.item = existing.item || candidate.item;
+  }
+  return [...groups.values()].flat();
+}
+
+// 合并 live 保留（仅未关闭 waiting；foreground 还需 turn 存活）与持久化未关闭
+// foreground waiting（仅 live turn 物化），按所属轮 + 回执身份去重并保留更新
+// 的 attempt / next_retry_at_ms，最后按所属 user_start 映射到重建 items 的轮切片。
+function deriveHydrationRecoveryPlacements(priorItems, laneTimeline, recoveryTimeline, language, isTurnLive, nextIdFn) {
+  const userStarts = laneTimeline.filter(event => event && event.event === 'user_start' && event.turn_id);
+  const candidates = [
+    ...collectLiveRecoveryCandidates(priorItems, userStarts, recoveryTimeline, isTurnLive),
+    ...collectPersistedRecoveryCandidates(userStarts, recoveryTimeline, isTurnLive),
+  ];
+  const merged = mergeRecoveryCandidatesByTurnIdentity(candidates);
+  const placements = [];
+  for (const candidate of merged) {
+    const text = recoveryNotice(candidate.receipt, language);
+    if (!text) continue;
+    const item = candidate.item
+      ? { ...candidate.item, id: nextIdFn(), modelRecovery: candidate.receipt, text, turnErrorNotice: true }
+      : { id: nextIdFn(), type: 'system', text, modelRecovery: candidate.receipt, turnErrorNotice: true };
+    placements.push({ item, uiTurnIndex: candidate.uiTurnIndex, ordinal: candidate.ordinal });
+  }
+  return placements;
 }
 
 /// SavedSession messages → lane.items（hydration 是 rerenderFromMessages 的精简版：
@@ -973,16 +1221,9 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     .filter(item => item && item.type === 'system'
       && (item.toolGateDecision || item.guardrailDenied || item.durabilityNotice))
     .map(item => ({ ...item }));
+  const priorItems = lane.items;
   const priorTimeline = Array.isArray(lane.timeline) ? [...lane.timeline] : [];
   const fetchedTimeline = Array.isArray(timelineEvents) ? timelineEvents : [];
-  const recoveryTimeline = analyzeRecoveryTimeline(fetchedTimeline);
-  const liveRecoveryItems = lane.items
-    .filter(item => item && item.modelRecovery)
-    .map(item => ({ ...item }));
-  const liveRecoveryNotices = liveRecoveryItems
-    .filter(isPreservableLiveRecoveryNotice)
-    .filter(item => item.modelRecovery.state !== 'waiting'
-      || !recoveryTimeline.isReceiptClosed(item.modelRecovery));
   const resultById = {};
   for (const message of messages) {
     const blocks = Array.isArray(message && message.content) ? message.content : [];
@@ -1147,34 +1388,23 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     });
     if (!duplicate) lane.items.push({ ...notice, id: nextId(lane) });
   }
-  for (const notice of liveRecoveryNotices) {
-    lane.items.push({ ...notice, id: nextId(lane) });
-  }
   // Merge events appended to the live lane while loadSession was awaiting the
-  // disk snapshot (notably a local model_recovery event), so the later terminal
-  // can still adopt recoveryOperationId. Then reload persisted foreground
-  // waiting rows that the fetched timeline leaves open; child agent rows stay
-  // in their independent group and never attach to a foreground turn.
+  // disk snapshot (notably local model_recovery events), so the later terminal
+  // can still adopt recoveryOperationId. Closure and persisted open foreground
+  // waiting rows are then computed once on the merged timeline. Persisted child
+  // rows stay off foreground items; live child waits follow their own closure.
   lane.timeline = mergeRecoveryTimeline(fetchedTimeline, priorTimeline);
-  const unmatchedLiveRecovery = [...liveRecoveryItems];
-  for (const receipt of recoveryTimeline.waitingForegroundReceipts()) {
-    const matchIndex = unmatchedLiveRecovery.findIndex(item => (
-      sameRecoveryReceiptIdentity(item.modelRecovery, receipt)
-    ));
-    if (matchIndex >= 0) {
-      unmatchedLiveRecovery.splice(matchIndex, 1);
-      continue;
-    }
-    const text = recoveryNotice(receipt, options && options.language);
-    if (!text) continue;
-    lane.items.push({
-      id: nextId(lane),
-      type: 'system',
-      text,
-      modelRecovery: receipt,
-      turnErrorNotice: true,
-    });
-  }
+  const recoveryTimeline = analyzeRecoveryTimeline(lane.timeline);
+  const isTurnLive = options && options.busy != null ? options.busy === true : hadLiveTurn;
+  const placements = deriveHydrationRecoveryPlacements(
+    priorItems,
+    lane.timeline,
+    recoveryTimeline,
+    options && options.language,
+    isTurnLive,
+    () => nextId(lane),
+  );
+  lane.items = insertRecoveryNoticesIntoTurns(lane.items, placements);
   // Restore the newest usage-bearing turn or compaction snapshot after the mutable lane is
   // recreated. Without this, remounting hides the chip or restores pre-compaction usage.
   const lastUsage = [...lane.timeline].reverse().find(event => (

@@ -2,7 +2,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import './helpers/i18n-all.js';
-import { isActiveRecoveryNotice, isActiveChildRecoveryNotice, recoveryNotice, restoreChildRecoveryNotices, upsertRecoveryNotice, settleRecoveryNotices } from '../src/features/conversation/model-recovery.js';
+import * as modelRecovery from '../src/features/conversation/model-recovery.js';
+import {
+  isActiveChildRecoveryNotice,
+  recoveryNotice,
+  restoreChildRecoveryNotices,
+  upsertRecoveryNotice,
+  settleRecoveryNotices,
+  sameRecoveryReceiptIdentity,
+  analyzeRecoveryTimeline,
+  filterUnclosedRecoveryItems,
+  isRecoveryNoticeClosedInTimeline,
+} from '../src/features/conversation/model-recovery.js';
 import { conversationItemsForMode } from '../src/features/conversation/deepseek-conversation.js';
 
 const now = Date.now();
@@ -96,7 +107,7 @@ assert.ok(recoveryNotice({ ...endedChild, agent_id: null }, 'en').includes('See 
 
 // Both classic hosts call the shared live-item filter during transcript hydration.
 const sharedSource = fs.readFileSync(new URL('../src/shared/bridge-shared-helpers.js', import.meta.url), 'utf8');
-const hydrationWindow = { PinvouModelRecovery: { isActiveRecoveryNotice, isActiveChildRecoveryNotice } };
+const hydrationWindow = { PinvouModelRecovery: modelRecovery };
 vm.runInNewContext(sharedSource, { window: hydrationWindow, globalThis: hydrationWindow });
 const waitingSystemNotice = { type: 'system', turnErrorNotice: true, modelRecovery: { ...base, agent_id: 'child-c' } };
 for (const lane of ['web', 'tauriMain']) {
@@ -140,6 +151,114 @@ for (const lane of ['web', 'tauriMain']) {
   }
   for (const relative of ['src/platform/tauri/bridge/sessions.js', 'src/platform/web/bridge.js']) {
     const source = fs.readFileSync(new URL(`../${relative}`, import.meta.url), 'utf8');
-    assert.ok(source.includes('isActiveRecoveryNotice'), `${relative} cached restore preserves foreground waits`);
+    assert.ok(source.includes('filterUnclosedRecoveryItems'), `${relative} cached restore preserves only timeline-open foreground waits`);
+  }
+}
+
+// Receipt identity: operation_id never falls back to attempt when only one side
+// has it; missing operation_id falls back to attempt + optional turn_id guard.
+{
+  assert.equal(sameRecoveryReceiptIdentity(base, { ...base, attempt: 9 }), true);
+  assert.equal(sameRecoveryReceiptIdentity(base, { ...base, operation_id: 'operation-2' }), false);
+  assert.equal(sameRecoveryReceiptIdentity(base, { ...base, agent_id: 'other-agent' }), false);
+  const noOp = { state: 'waiting', attempt: 2, max_attempts: 20 };
+  assert.equal(sameRecoveryReceiptIdentity(base, noOp), false, 'one-sided operation_id must not match by attempt');
+  assert.equal(sameRecoveryReceiptIdentity(noOp, base), false, 'symmetric one-sided operation_id rejection');
+  assert.equal(sameRecoveryReceiptIdentity(noOp, { ...noOp }), true);
+  assert.equal(sameRecoveryReceiptIdentity(noOp, { ...noOp, attempt: 3 }), false);
+  assert.equal(sameRecoveryReceiptIdentity(noOp, { ...noOp, max_attempts: 30 }), false);
+  assert.equal(sameRecoveryReceiptIdentity({ ...noOp, turn_id: 'turn-a' }, { ...noOp, turn_id: 'turn-b' }), false,
+    'missing operation_id on different turns must not merge');
+  assert.equal(sameRecoveryReceiptIdentity({ ...noOp, turn_id: 'turn-a' }, { ...noOp, turn_id: 'turn-a' }), true);
+  assert.equal(sameRecoveryReceiptIdentity(noOp, { ...noOp, turn_id: 'turn-b' }), true,
+    'turn_id guard applies when both carry non-empty turn_id');
+
+  // Timeline closure: foreground assistant_done closes foreground waits only;
+  // child waits close via their own non-waiting receipt or model_recovery_terminal.
+  const t0 = Date.now() - 60_000;
+  const fgOpen = { ...noOp, operation_id: 'fg-open' };
+  const fgDone = { ...noOp, operation_id: 'fg-done' };
+  const childOpen = { ...noOp, agent_id: 'child-open', operation_id: 'child-open-op' };
+  const childStop = { ...noOp, agent_id: 'child-stop', operation_id: 'child-stop-op' };
+  const timeline = [
+    { event: 'user_start', turn_id: 'turn-1', timestamp: t0 },
+    { event: 'model_recovery', turn_id: 'turn-1', timestamp: t0 + 1, model_recovery: fgOpen },
+    { event: 'model_recovery', turn_id: 'turn-1', timestamp: t0 + 2, model_recovery: fgDone },
+    { event: 'model_recovery', turn_id: 'agent:child-open', timestamp: t0 + 3, model_recovery: childOpen },
+    { event: 'model_recovery', turn_id: 'agent:child-stop', timestamp: t0 + 4, model_recovery: childStop },
+    { event: 'assistant_done', turn_id: 'turn-1', timestamp: t0 + 5, status: 'Completed' },
+    { event: 'model_recovery', turn_id: 'agent:child-stop', timestamp: t0 + 6, model_recovery: { ...childStop, state: 'stopped' } },
+  ];
+  const analysis = analyzeRecoveryTimeline(timeline);
+  assert.equal(analysis.isReceiptClosed(fgOpen), true);
+  assert.equal(analysis.isReceiptClosed(fgDone), true);
+  assert.equal(analysis.isReceiptClosed(childOpen), false, 'root assistant_done never closes child waits');
+  assert.equal(analysis.isReceiptClosed(childStop), true, 'child stopped receipt closes its own wait');
+  assert.deepEqual(analysis.waitingForegroundEntries(), [], 'foreground waits closed by assistant_done are not reloadable');
+  assert.deepEqual(analysis.waitingForegroundReceipts(), []);
+
+  const openTimeline = [
+    { event: 'user_start', turn_id: 'turn-live', timestamp: t0 },
+    { event: 'model_recovery', turn_id: 'turn-live', timestamp: t0 + 1, model_recovery: fgOpen },
+  ];
+  const openAnalysis = analyzeRecoveryTimeline(openTimeline);
+  const entries = openAnalysis.waitingForegroundEntries();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].turnId, 'turn-live', 'unclosed foreground entries expose their timing turn_id');
+  assert.equal(entries[0].receipt.operation_id, 'fg-open');
+  assert.deepEqual(openAnalysis.waitingForegroundReceipts(), [fgOpen]);
+
+  const items = [
+    { type: 'system', turnErrorNotice: true, modelRecovery: fgOpen },
+    { type: 'system', turnErrorNotice: true, modelRecovery: { ...fgDone, operation_id: 'fg-done' } },
+    { type: 'system', turnErrorNotice: true, modelRecovery: childOpen },
+    { type: 'system', turnErrorNotice: true, modelRecovery: childStop },
+    { type: 'system', turnErrorNotice: true, modelRecovery: { ...fgOpen, operation_id: 'fg-cancelled', state: 'cancelled' } },
+  ];
+  const mixedTimeline = [
+    { event: 'user_start', turn_id: 'turn-1', timestamp: t0 },
+    { event: 'model_recovery', turn_id: 'turn-1', timestamp: t0 + 1, model_recovery: items[0].modelRecovery },
+    { event: 'model_recovery', turn_id: 'turn-1', timestamp: t0 + 2, model_recovery: items[1].modelRecovery },
+    { event: 'assistant_done', turn_id: 'turn-1', timestamp: t0 + 3, status: 'Completed' },
+    { event: 'model_recovery', turn_id: 'agent:child-open', timestamp: t0 + 4, model_recovery: childOpen },
+    { event: 'model_recovery', turn_id: 'agent:child-stop', timestamp: t0 + 5, model_recovery: childStop },
+    { event: 'model_recovery_terminal', turn_id: 'agent:child-stop', timestamp: t0 + 6, agent_id: 'child-stop' },
+  ];
+  const filtered = filterUnclosedRecoveryItems(items, mixedTimeline);
+  assert.deepEqual(filtered.map(item => item.modelRecovery.operation_id), ['child-open-op'],
+    'shared filter keeps only active receipts still open in timeline (child closed by terminal dropped)');
+  assert.equal(isRecoveryNoticeClosedInTimeline(childOpen, mixedTimeline), false);
+  assert.equal(isRecoveryNoticeClosedInTimeline(childOpen, analyzeRecoveryTimeline(mixedTimeline)), false);
+  assert.equal(isRecoveryNoticeClosedInTimeline(items[1].modelRecovery, mixedTimeline), true);
+
+  // Authority reconcile commitReconciledWorkingSet uses the same closure filter.
+  for (const cluster of ['web', 'tauriMain']) {
+    const state = {
+      messages: [],
+      chatItems: [items[0], items[1], items[2], items[4]],
+      artifacts: [],
+      turnTimeline: mixedTimeline,
+    };
+    const shared = hydrationWindow.PinvouBridgeShared.create(cluster, {
+      state,
+      runSyncOnSession(_sid, fn) { fn(); },
+      resetPendingAssistant() {},
+      stopThinking() {},
+      rerenderFromMessages() {},
+      filterSessionArtifacts(list) { return list || []; },
+      mergeHydratedArtifacts(list) { return list || []; },
+      mergeHydratedChatItems(kept) { state.chatItems.push(...kept); },
+      saveWorkingSetTo() {},
+      notify() {},
+      currentStreamId: { value: 0 },
+      currentStreamText: { value: '' },
+      pendingAssistantText: { value: '' },
+      pendingAssistantBlocks: { value: [] },
+    });
+    shared.commitReconciledWorkingSet('s-reconcile', {}, { messages: [], artifacts: [] });
+    assert.equal(state.chatItems.some(item => item.modelRecovery?.operation_id === 'fg-open'), false,
+      `${cluster} reconcile drops cached foreground wait closed by assistant_done`);
+    assert.equal(state.chatItems.filter(item => item.modelRecovery?.operation_id === 'child-open-op').length, 1,
+      `${cluster} reconcile retains child wait still open in timeline`);
   }
 }

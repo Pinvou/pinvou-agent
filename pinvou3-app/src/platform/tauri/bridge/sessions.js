@@ -1109,12 +1109,13 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     state.scheduledTaskPendingGuide = null;
     state.activeSessionId = saved.metadata.id;
     const cachedBuffer = sessionStates[id];
-    // Preserve live foreground and detached-child waiting notices across the
-    // cached restore. Cold reopen reconstructs native persisted rows only;
-    // classic lanes keep saved receipts in the timing log for turn cards.
-    const childRecoveryNotices = (cachedBuffer?.chatItems || []).filter(function (item) {
-      return globalThis.PinvouModelRecovery?.isActiveRecoveryNotice?.(item);
-    });
+    // Preserve only cached waiting notices still open in the freshly loaded
+    // timing log (closed on disk stays dropped). Cold reopen never reconstructs
+    // persisted classic foreground rows from the timing log alone.
+    const cachedRecoveryNotices = globalThis.PinvouModelRecovery?.filterUnclosedRecoveryItems?.(
+      cachedBuffer?.chatItems,
+      turnTimeline,
+    ) || [];
     if (hydrateLiveSession) {
       const liveBuffer = cachedBuffer || freshBuffer();
       loadWorkingSetFrom(liveBuffer);
@@ -1143,10 +1144,15 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       // chat:tool_end.
       rerenderFromMessages({ keepLiveToolMeta: true });
       if (hasLivePresentation) {
-        context.currentStreamId = mergeHydratedChatItems(liveChatItems, liveCurrentStreamId);
+        const recoveryHelper = globalThis.PinvouModelRecovery;
+        const recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || []);
+        const unclosedLiveChatItems = liveChatItems.filter(function (item) {
+          return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline));
+        });
+        context.currentStreamId = mergeHydratedChatItems(unclosedLiveChatItems, liveCurrentStreamId);
       } else {
         resetPendingAssistant();
-        if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
+        if (cachedRecoveryNotices.length) mergeHydratedChatItems(cachedRecoveryNotices, 0);
       }
       saveWorkingSetTo(liveBuffer);
     } else {
@@ -1166,7 +1172,7 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       state.artifacts = mergeHydratedArtifacts(saved.artifacts, []);
       state.artifacts = filterSessionArtifacts(state.artifacts, state.activeSessionId);
       rerenderFromMessages();
-      if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
+      if (cachedRecoveryNotices.length) mergeHydratedChatItems(cachedRecoveryNotices, 0);
     }
     await syncModeState();
     await syncActivePersona();

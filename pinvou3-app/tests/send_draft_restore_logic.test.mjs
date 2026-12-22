@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { isActiveChildRecoveryNotice } from '../src/features/conversation/model-recovery.js';
+import { isActiveRecoveryNotice, isActiveChildRecoveryNotice } from '../src/features/conversation/model-recovery.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -39,7 +39,7 @@ function forget(promise) {
 function createTauriChat(overrides = {}) {
   const sandbox = {
     window: { __PINVOU_TAURI_BRIDGE_FEATURES__: {} },
-    PinvouModelRecovery: { isActiveChildRecoveryNotice },
+    PinvouModelRecovery: { isActiveRecoveryNotice, isActiveChildRecoveryNotice },
     console,
     setTimeout,
     clearTimeout,

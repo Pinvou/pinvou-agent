@@ -2168,21 +2168,20 @@ export function CodexAcpView({
       // 原生（品悟）会话：历史与 turn timeline 来自 SavedSession / timing_events，
       // 不走 ACP 的 timeline / pending / session_info 命令。
       if (nativeSessionIdsRef.current.has(id)) {
-        const [saved, sessionTimeline] = await Promise.all([
+        const [saved, sessionTimeline, pendingState] = await Promise.all([
           invoke('load_session', { id, setActive: false }),
           invoke('get_session_timeline', { sessionId: id }).catch(() => []),
+          invoke('get_pending_user_inputs', { sessionId: id }).catch(() => null),
         ]);
         if (sessionLoadRequestRef.current !== requestId) return null;
         const lane = getNativeLane(id);
         hydrateNativeLane(lane, saved, sessionTimeline || [], {
           language: nativeEventContextRef.current && nativeEventContextRef.current.language,
+          busy: pendingState && typeof pendingState.busy === 'boolean' ? pendingState.busy : null,
         });
         // lane 随组件卸载销毁，chat:user_input_required 不重发：经后端 pending
         // 登记还原挂起的确认卡（applyNativeChatEvent 按 toolCallId 幂等去重），
         // 并顺带恢复 turn 进行中的 busy 展示。
-        const pendingState = await invoke('get_pending_user_inputs', { sessionId: id })
-          .catch(() => null);
-        if (sessionLoadRequestRef.current !== requestId) return null;
         if (pendingState) {
           (pendingState.pending || []).forEach(request => {
             applyNativeChatEvent(lane, 'chat:user_input_required', {

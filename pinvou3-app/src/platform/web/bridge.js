@@ -2348,12 +2348,13 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     state.scheduledTaskPendingGuide = null;
     state.activeSessionId = saved.metadata.id;
     const cachedBuffer = sessionStates[id];
-    // Preserve live foreground and detached-child waiting notices across the
-    // cached restore. Cold reopen reconstructs native persisted rows only;
-    // classic lanes keep saved receipts in the timing log for turn cards.
-    const childRecoveryNotices = (cachedBuffer?.chatItems || []).filter(function (item) {
-      return globalThis.PinvouModelRecovery?.isActiveRecoveryNotice?.(item);
-    });
+    // Preserve only cached waiting notices still open in the freshly loaded
+    // timing log (closed on disk stays dropped). Cold reopen never reconstructs
+    // persisted classic foreground rows from the timing log alone.
+    const cachedRecoveryNotices = globalThis.PinvouModelRecovery?.filterUnclosedRecoveryItems?.(
+      cachedBuffer?.chatItems,
+      turnTimeline,
+    ) || [];
     if (hydrateLiveSession) {
       const liveBuffer = cachedBuffer || freshBuffer();
       loadWorkingSetFrom(liveBuffer);
@@ -2381,10 +2382,15 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       // chat:tool_end.
       rerenderFromMessages({ keepLiveToolMeta: true });
       if (hasLivePresentation) {
-        currentStreamId = mergeHydratedChatItems(liveChatItems, liveCurrentStreamId);
+        const recoveryHelper = globalThis.PinvouModelRecovery;
+        const recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || []);
+        const unclosedLiveChatItems = liveChatItems.filter(function (item) {
+          return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline));
+        });
+        currentStreamId = mergeHydratedChatItems(unclosedLiveChatItems, liveCurrentStreamId);
       } else {
         resetPendingAssistant();
-        if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
+        if (cachedRecoveryNotices.length) mergeHydratedChatItems(cachedRecoveryNotices, 0);
       }
       liveBuffer.loadedFromDisk = true;
       liveBuffer.sessionRevision = String(saved.transcript_revision || saved.transcriptRevision || "");
@@ -2406,7 +2412,7 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       state.artifacts = mergeHydratedArtifacts(saved.artifacts, []);
       state.artifacts = filterSessionArtifacts(state.artifacts, state.activeSessionId);
       rerenderFromMessages();
-      if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
+      if (cachedRecoveryNotices.length) mergeHydratedChatItems(cachedRecoveryNotices, 0);
     }
     // The full-load path rebuilds tool cards after the active workspace is
     // selected. Start Shell reconciliation only after that rebuild; polling
@@ -6422,10 +6428,10 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
     resetPendingAssistant();
     state.chatItems = [];
     rerenderFromMessages({ keepItemIdSequence: true });
-    // The optimistic edit keeps live waiting notices (foreground too) so a
-    // rejected edit rolls back with the same identity state; regular sends
-    // still clear foreground waits because a new user turn supersedes them.
-    state.chatItems.push(...previous.chatItems.filter(item => globalThis.PinvouModelRecovery?.isActiveRecoveryNotice?.(item)));
+    // Only child waits survive turn supersession; foreground waits are
+    // superseded by the new user turn like regular sends. Rollback restores
+    // the prior foreground notices via restoreChildRecoveryNotices below.
+    state.chatItems.push(...previous.chatItems.filter(item => globalThis.PinvouModelRecovery?.isActiveChildRecoveryNotice?.(item)));
     state.busy = true;
     startThinking();
     currentStreamText = "";

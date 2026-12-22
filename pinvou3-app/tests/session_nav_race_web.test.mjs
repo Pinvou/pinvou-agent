@@ -127,13 +127,15 @@ function bootWebBridge() {
   });
   vm.runInContext(readSharedHelpers(), context, { filename: 'shared/bridge-shared-helpers.js' });
   vm.runInContext(readSharedMessages(), context, { filename: 'shared/bridge-messages.js' });
-  vm.runInContext(read('bridge.js'), context, { filename: 'platform/web/bridge.js' });
+  vm.runInContext(read('bridge.js').replaceAll('window.TauriBridge = {', 'window.TauriBridge = { __testState: state,'), context, { filename: 'platform/web/bridge.js' });
   const flat = windowObject.TauriBridge;
+  const rawTestState = flat.__testState;
   assert.equal(typeof flat.getState, 'function', 'Web transport must expose its private flat state');
   vm.runInContext(read('bridge/domain-adapter.js'), context, { filename: 'platform/web/bridge/domain-adapter.js' });
   const api = windowObject.TauriBridge;
   return {
     flat,
+    testState: rawTestState,
     view() { return flat.getState(); },
     leave() { flat.createNewSession(); }, // enterDraft：activeSessionId → null，零 invoke
     defer(name) {
@@ -379,21 +381,27 @@ test('Web recovery bridge records foreground model_recovery rows with ts and ski
   rt.emit('chat:done', { session_id: 'parent', status: 'completed' });
 });
 
-test('Web recovery slow disk hydration retains the cached foreground waiting notice', async () => {
+test('Web recovery slow disk hydration retains cached foreground waiting when disk timeline leaves it open', async () => {
   const rt = bootWebBridge();
   let durableLoads = 0;
+  const t0 = Date.now() - 60_000;
+  const receipt = {
+    state: 'waiting', operation_id: 'fg-cached', attempt: 2, max_attempts: 20,
+    next_retry_at_ms: t0 + 120_000,
+  };
   rt.setHandler('web_access_load_session_chunk', ({ id }) => {
     durableLoads += 1;
     return savedWithParentTurn(id);
   });
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'turn-open-disk', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+    { turn_id: 'turn-open-disk', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+  ]);
   await rt.sessions.switchToSession('scheduled-foreground');
   rt.emit('chat:transient_error', {
     session_id: 'scheduled-foreground',
     error: 'Rate limit exceeded: fixture',
-    model_recovery: {
-      state: 'waiting', operation_id: 'fg-cached', attempt: 2, max_attempts: 20,
-      next_retry_at_ms: 1900000000000,
-    },
+    model_recovery: receipt,
   });
   await rt.sessions.switchToSession('other');
   const before = durableLoads;
@@ -402,8 +410,78 @@ test('Web recovery slow disk hydration retains the cached foreground waiting not
   }, { id: 'task' }), true);
   assert.ok(durableLoads > before, 'reopening must take the slow disk path');
   const kept = rt.view().chatItems.filter(item => item.modelRecovery?.operation_id === 'fg-cached');
-  assert.equal(kept.length, 1, 'cached restore must keep the foreground waiting notice');
+  assert.equal(kept.length, 1, 'cached restore keeps foreground waiting notice still open in disk timeline');
   assert.equal(kept[0].modelRecovery.state, 'waiting');
+});
+
+test('Web recovery slow disk hydration drops stale cached foreground waiting closed on disk', async () => {
+  const rt = bootWebBridge();
+  const t0 = Date.now() - 60_000;
+  const receipt = {
+    state: 'waiting', operation_id: 'fg-cached-closed', attempt: 2, max_attempts: 20,
+    next_retry_at_ms: t0 + 120_000,
+  };
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'turn-closed-disk', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+    { turn_id: 'turn-closed-disk', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+    { turn_id: 'turn-closed-disk', event: 'model_recovery', timestamp: t0 + 20,
+      model_recovery: { ...receipt, state: 'stopped', next_retry_at_ms: null } },
+    { turn_id: 'turn-closed-disk', event: 'assistant_done', timestamp: t0 + 30, status: 'completed', error: null },
+  ]);
+  await rt.sessions.switchToSession('scheduled-foreground-closed');
+  rt.emit('chat:transient_error', {
+    session_id: 'scheduled-foreground-closed',
+    error: 'Rate limit exceeded: fixture',
+    model_recovery: receipt,
+  });
+  await rt.sessions.switchToSession('other');
+  assert.equal(await rt.flat.openScheduledRunChat({
+    sessionId: 'scheduled-foreground-closed', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  assert.equal(rt.view().chatItems.filter(item => item.modelRecovery?.operation_id === 'fg-cached-closed').length, 0,
+    'stale cached foreground waiting must not survive when disk timeline already closed it');
+});
+
+test('Web editLastTurn accepted edit drops old foreground waiting and rejected edit restores it', async () => {
+  const fgReceipt = {
+    state: 'waiting', operation_id: 'web-fg-edit-op', attempt: 1, max_attempts: 20,
+    next_retry_at_ms: Date.now() + 60_000,
+  };
+  const fgItem = () => ({ id: 9001, type: 'system', turnErrorNotice: true, modelRecovery: { ...fgReceipt }, text: 'foreground waiting' });
+  const activeFg = items => items.filter(item => item.modelRecovery && !item.modelRecovery.agent_id
+    && item.modelRecovery.state === 'waiting' && !item.legacyConversationOnly);
+
+  // Accepted edit: superseded foreground wait is not carried into the new turn.
+  const accepted = bootWebBridge();
+  let editCalls = 0;
+  accepted.setHandler('get_mode_state', async () => ({ mode: 'plan' }));
+  accepted.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
+  accepted.setHandler('edit_last_turn', async () => { editCalls += 1; return { ok: true }; });
+  await accepted.sessions.switchToSession('parent');
+  accepted.testState.chatItems.push(fgItem());
+  assert.equal(activeFg(accepted.view().chatItems).length, 1);
+  await accepted.interaction.editLastTurn('Accepted replacement');
+  assert.equal(editCalls, 1, 'accepted edit really invokes edit_last_turn');
+  assert.equal(activeFg(accepted.view().chatItems).length, 0,
+    'accepted Web editLastTurn must not carry old foreground waiting into new turn');
+
+  // Rejected edit: optimistic filter drops it, rollback restores prior foreground wait.
+  const rejected = bootWebBridge();
+  rejected.setHandler('get_mode_state', async () => ({ mode: 'plan' }));
+  rejected.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
+  await rejected.sessions.switchToSession('parent');
+  rejected.testState.chatItems.push(fgItem());
+  const edit = rejected.defer('edit_last_turn');
+  const pending = rejected.interaction.editLastTurn('Rejected replacement');
+  await new Promise(resolve => { setImmediate(resolve); });
+  assert.equal(activeFg(rejected.view().chatItems).length, 0,
+    'optimistic Web edit drops foreground wait like regular sends');
+  edit.reject(new Error('edit rejected'));
+  await pending;
+  const restored = activeFg(rejected.view().chatItems);
+  assert.equal(restored.length, 1, 'rejected Web edit rollback restores prior foreground waiting');
+  assert.equal(restored[0].modelRecovery.operation_id, 'web-fg-edit-op');
 });
 
 test('web cold replay preserves first duplicate tool matching and cached session navigation', async () => {
