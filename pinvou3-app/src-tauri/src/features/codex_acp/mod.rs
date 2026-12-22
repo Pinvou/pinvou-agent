@@ -78,6 +78,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use wait_timeout::ChildExt;
 
 use crate::features::sessions::SessionStore;
+use crate::platform::credential_store::CredentialReference;
 // ACP 空闲回收阈值/巡检间隔（IDLE_EVICT_AFTER_SECS / REAP_INTERVAL_SECS）、
 // 回收判定本体、锁内复核 + 原子移除（take_session_if_still_idle）与巡检
 // 句柄/循环（IdleReaperGuard / start_idle_reaper）收敛到 `core::reaper`：
@@ -1182,42 +1183,152 @@ impl AgentRuntimeErrors {
     }
 }
 
-/// Aggregates the uninstall cleanup loop's per-provider outcomes into a
-/// structured warning (round-51/52 review): a keyring delete that fails must
-/// not read as a fully clean uninstall — the same doctrine the single delete
-/// command follows by returning `ProviderRemoval.keyring_warning`. Returns
-/// the count + redacted details; the frontend renders the localized sentence.
-fn aggregate_cleanup_warnings<I>(outcomes: I) -> Option<KeyringCleanupWarning>
-where
-    I: IntoIterator<Item = (String, anyhow::Result<Option<String>>)>,
-{
-    // Details carry provider ids only (localizable across zh/en/ja); the
-    // raw per-provider diagnostics/error chains go to the log instead of
-    // being embedded untranslated in the user-facing sentence.
-    let mut providers: Vec<String> = Vec::new();
-    for (provider_id, outcome) in outcomes {
-        match outcome {
-            Ok(Some(keyring_warning)) => {
-                log::warn!(
-                    "uninstall cleanup keyring warning for {provider_id}: {keyring_warning}"
-                );
-                providers.push(provider_id);
+/// Internal (never serialized) map of provider id → validated credential
+/// pointer whose keyring deletion failed during an uninstall cleanup. Retained
+/// across repeat `cleanup=true` runs so a provider already removed from the
+/// store still has its stranded keyring entry retried and its warning kept
+/// until a pass actually deletes it from a reachable OS keyring.
+type UnresolvedKeyringCleanup =
+    HashMap<String, crate::platform::credential_store::CredentialReference>;
+
+/// Formats the structured warning for the providers whose keyring residue is
+/// still unresolved. Details carry provider ids only (sorted for stability);
+/// the frontend renders the localized sentence.
+fn cleanup_warning_for_unresolved(
+    unresolved: &UnresolvedKeyringCleanup,
+) -> Option<KeyringCleanupWarning> {
+    if unresolved.is_empty() {
+        return None;
+    }
+    let mut providers: Vec<String> = unresolved.keys().cloned().collect();
+    providers.sort_unstable();
+    Some(KeyringCleanupWarning {
+        count: providers.len(),
+        details: providers.join(", "),
+    })
+}
+
+/// Runs one `cleanup=true` provider pass on a blocking worker. Store records
+/// are deleted via `ProviderManager::delete` (commit-first); a prior unresolved
+/// provider no longer in the store is retried directly at its retained pointer.
+/// A previously warned provider is dropped from `unresolved` ONLY when this
+/// pass actually retried its keyring deletion against a reachable OS keyring
+/// and succeeded. Returns the updated unresolved map and its warning.
+fn run_provider_keyring_cleanup(
+    providers: &ProviderManager,
+    agent_id: &str,
+    prior_unresolved: &UnresolvedKeyringCleanup,
+) -> (UnresolvedKeyringCleanup, Option<KeyringCleanupWarning>) {
+    let mut unresolved = prior_unresolved.clone();
+    let store_providers = providers.store().state_after_reload(agent_id).providers;
+    let mut seen_ids = HashSet::new();
+    for record in &store_providers {
+        seen_ids.insert(record.id.clone());
+        match providers.delete(agent_id, &record.id) {
+            Ok(removal) if removal.keyring_warning.is_none() => {
+                unresolved.remove(&record.id);
             }
-            Ok(None) => {}
+            Ok(removal) => {
+                if let Some(warning) = removal.keyring_warning.as_ref() {
+                    log::warn!(
+                        "uninstall cleanup keyring warning for {}: {warning}",
+                        record.id
+                    );
+                }
+                let pointer = removal
+                    .removed
+                    .as_ref()
+                    .and_then(|removed| removed.validated_credential_pointer(agent_id))
+                    .or_else(|| record.validated_credential_pointer(agent_id))
+                    .unwrap_or_else(|| CredentialReference::for_acp_provider(agent_id, &record.id));
+                unresolved.entry(record.id.clone()).or_insert(pointer);
+            }
             Err(error) => {
-                log::warn!("uninstall cleanup provider delete failed for {provider_id}: {error:#}");
-                providers.push(provider_id);
+                // `ProviderManager::delete` failed before its post-commit
+                // keyring delete ran — a prior unresolved entry must NOT be
+                // treated as retried/resolved by this pass.
+                log::warn!(
+                    "uninstall cleanup provider delete failed for {}: {error:#}",
+                    record.id
+                );
+                unresolved.entry(record.id.clone()).or_insert_with(|| {
+                    record
+                        .validated_credential_pointer(agent_id)
+                        .unwrap_or_else(|| {
+                            CredentialReference::for_acp_provider(agent_id, &record.id)
+                        })
+                });
             }
         }
     }
-    if providers.is_empty() {
-        None
-    } else {
-        Some(KeyringCleanupWarning {
-            count: providers.len(),
-            details: providers.join(", "),
-        })
+    for (provider_id, pointer) in prior_unresolved {
+        if seen_ids.contains(provider_id) {
+            continue;
+        }
+        match providers.delete_retained_keyring_pointer(pointer) {
+            Ok(()) => {
+                unresolved.remove(provider_id);
+            }
+            Err(error) => {
+                log::warn!(
+                    "uninstall cleanup keyring retry still failing for {provider_id}: {error}"
+                );
+            }
+        }
     }
+    if let Err(error) = providers.store().set_current(agent_id, None) {
+        log::warn!("uninstall cleanup could not clear current provider for {agent_id}: {error:#}");
+    }
+    let warning = cleanup_warning_for_unresolved(&unresolved);
+    (unresolved, warning)
+}
+
+fn apply_provider_keyring_cleanup_result(
+    backend: AgentBackend,
+    unresolved: UnresolvedKeyringCleanup,
+    warning: Option<KeyringCleanupWarning>,
+    keyring_cleanup_unresolved: &parking_lot::RwLock<
+        HashMap<AgentBackend, UnresolvedKeyringCleanup>,
+    >,
+    keyring_cleanup_warnings: &parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>,
+) {
+    {
+        let mut retained = keyring_cleanup_unresolved.write();
+        if unresolved.is_empty() {
+            retained.remove(&backend);
+        } else {
+            retained.insert(backend, unresolved);
+        }
+    }
+    let mut warnings = keyring_cleanup_warnings.write();
+    match warning {
+        Some(warning) => {
+            warnings.insert(backend, warning);
+        }
+        None => {
+            warnings.remove(&backend);
+        }
+    }
+}
+
+/// Checks CLI install readiness BEFORE clearing the keyring-residue warning
+/// (or its retained retry pointers). An installer exit 0 whose resulting CLI
+/// fails readiness did not touch keyring residue and must leave the warning.
+fn ensure_agent_install_ready_and_clear_keyring_warning(
+    backend: AgentBackend,
+    status: &CodexAcpStatus,
+    clear_keyring_warning: bool,
+    keyring_cleanup_warnings: &parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>,
+    keyring_cleanup_unresolved: &parking_lot::RwLock<
+        HashMap<AgentBackend, UnresolvedKeyringCleanup>,
+    >,
+) -> Result<()> {
+    latest::ensure_agent_cli_ready(backend, status)?;
+    if clear_keyring_warning {
+        keyring_cleanup_warnings.write().remove(&backend);
+        keyring_cleanup_unresolved.write().remove(&backend);
+    }
+    Ok(())
 }
 
 /// Merges new uninstall warnings with any pre-existing status error without
@@ -1235,48 +1346,41 @@ fn merge_uninstall_warning(existing: Option<String>, warning: &str) -> String {
 
 #[cfg(test)]
 mod uninstall_cleanup_aggregation_tests {
-    use super::{KeyringCleanupWarning, aggregate_cleanup_warnings, merge_uninstall_warning};
+    use super::{
+        KeyringCleanupWarning, UnresolvedKeyringCleanup, cleanup_warning_for_unresolved,
+        merge_uninstall_warning,
+    };
+    use crate::platform::credential_store::CredentialReference;
 
-    /// The aggregation must report BOTH failure shapes (an in-band keyring
-    /// warning and a full delete error) and stay None on a fully clean
-    /// cleanup — swallowing either shape would strand the residue the
-    /// doctrine promises to surface.
+    /// The warning must cover the remaining unresolved providers (sorted,
+    /// deduplicated by map key) and stay None only when nothing unresolved
+    /// remains — swallowing a still-unresolved provider would strand residue.
     #[test]
-    fn aggregates_warnings_and_errors_and_stays_none_when_clean() {
-        assert_eq!(aggregate_cleanup_warnings(Vec::new()), None);
+    fn formats_sorted_unresolved_providers_and_stays_none_when_clean() {
         assert_eq!(
-            aggregate_cleanup_warnings([("p1".to_owned(), Ok(None))]),
-            None,
-            "a clean removal must not manufacture a warning"
+            cleanup_warning_for_unresolved(&UnresolvedKeyringCleanup::new()),
+            None
         );
-        let mixed = aggregate_cleanup_warnings([
+        let unresolved: UnresolvedKeyringCleanup = [
+            (
+                "p3".to_owned(),
+                CredentialReference::for_acp_provider("codex", "p3"),
+            ),
             (
                 "p1".to_owned(),
-                Ok(Some("keyring delete failed: X".to_owned())),
+                CredentialReference::for_acp_provider("codex", "p1"),
             ),
-            ("p2".to_owned(), Ok(None)),
-            ("p3".to_owned(), Err(anyhow::anyhow!("boom"))),
-        ])
-        .expect("a warning and an error must aggregate");
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(
-            mixed,
-            KeyringCleanupWarning {
+            cleanup_warning_for_unresolved(&unresolved),
+            Some(KeyringCleanupWarning {
                 count: 2,
                 details: "p1, p3".to_owned(),
-            }
+            }),
+            "provider ids must be reported once each in stable order"
         );
-    }
-
-    /// Dropping the error arm (mapping it to `None` with the warnings)
-    /// would strand a failed provider delete silently — this mutation must
-    /// turn the pin red.
-    #[test]
-    fn a_full_delete_error_is_reported_verbatim() {
-        let warning =
-            aggregate_cleanup_warnings([("p9".to_owned(), Err(anyhow::anyhow!("persist failed")))])
-                .expect("an error must aggregate");
-        assert_eq!(warning.count, 1);
-        assert!(warning.details.contains("p9"), "{warning:?}");
     }
 
     /// A cleanup warning must survive a prior login/channel-flip error and an
@@ -1297,6 +1401,250 @@ mod uninstall_cleanup_aggregation_tests {
             "cleanup warning",
             "an already-present warning must not be duplicated"
         );
+    }
+}
+
+#[cfg(test)]
+mod keyring_cleanup_lifecycle_tests {
+    use super::*;
+    use crate::platform::credential_store::{
+        CredentialEditAction, CredentialStore, RecordingCredentialStore,
+    };
+
+    fn cleanup_test_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "acp-cleanup-lifecycle-{tag}-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create cleanup test root");
+        dir
+    }
+
+    /// Review scenario: failed cleanup #1 removes provider from store but
+    /// records a keyring-residue warning; cleanup #2 `cleanup=true` (provider
+    /// no longer in store) must retain the warning until a pass retries and
+    /// succeeds at keyring deletion; cleanup #3 with a working keyring clears it.
+    #[test]
+    fn repeat_cleanup_retains_unresolved_keyring_warning_until_delete_succeeds() {
+        let root = cleanup_test_root("repeat-cleanup");
+        let store_double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_for_test(&root, store_double.clone());
+        let created = manager
+            .save(
+                "codex",
+                None,
+                "Cleanup Target".into(),
+                "https://cleanup.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-stranded-secret".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        let pointer = CredentialReference::for_acp_provider("codex", &created.id);
+
+        let unresolved_map: parking_lot::RwLock<HashMap<AgentBackend, UnresolvedKeyringCleanup>> =
+            parking_lot::RwLock::new(HashMap::new());
+        let warnings_map: parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>> =
+            parking_lot::RwLock::new(HashMap::new());
+        let backend = AgentBackend::CodexAcp;
+
+        // Cleanup #1: keyring delete fails after provider removed from store.
+        store_double.fail_delete();
+        let (unresolved1, warning1) =
+            run_provider_keyring_cleanup(&manager, "codex", &UnresolvedKeyringCleanup::new());
+        apply_provider_keyring_cleanup_result(
+            backend,
+            unresolved1,
+            warning1,
+            &unresolved_map,
+            &warnings_map,
+        );
+        assert!(
+            manager
+                .store()
+                .record_after_reload("codex", &created.id)
+                .is_none(),
+            "provider record is removed commit-first on pass 1"
+        );
+        let warning_after_1 = warnings_map
+            .read()
+            .get(&backend)
+            .cloned()
+            .expect("pass 1 records keyring cleanup warning");
+        assert_eq!(warning_after_1.count, 1);
+        assert!(warning_after_1.details.contains(&created.id));
+        assert_eq!(
+            store_double.get_authoritative(&pointer).unwrap().as_deref(),
+            Some("sk-stranded-secret"),
+            "failed keyring delete leaves the secret stranded in the keyring"
+        );
+
+        // Cleanup #2: provider already gone from store and keyring delete still
+        // fails; warning and retained retry entry must NOT disappear.
+        let prior2 = unresolved_map
+            .read()
+            .get(&backend)
+            .cloned()
+            .unwrap_or_default();
+        assert!(prior2.contains_key(&created.id));
+        let (unresolved2, warning2) = run_provider_keyring_cleanup(&manager, "codex", &prior2);
+        apply_provider_keyring_cleanup_result(
+            backend,
+            unresolved2,
+            warning2,
+            &unresolved_map,
+            &warnings_map,
+        );
+        let warning_after_2 = warnings_map
+            .read()
+            .get(&backend)
+            .cloned()
+            .expect("warning must survive a non-covering empty-store cleanup pass");
+        assert_eq!(warning_after_2, warning_after_1);
+        assert!(
+            unresolved_map
+                .read()
+                .get(&backend)
+                .is_some_and(|map| map.contains_key(&created.id))
+        );
+        assert_eq!(
+            store_double.get_authoritative(&pointer).unwrap().as_deref(),
+            Some("sk-stranded-secret"),
+            "secret still stranded after failed cleanup #2"
+        );
+
+        // A retry pass on a non-cleanup uninstall never runs the cleanup helper,
+        // leaving the maps untouched (guarded by `if cleanup` at call site).
+
+        // Cleanup #3: keyring delete now succeeds → warning cleared AND the
+        // stranded secret is actually removed from the keyring store.
+        store_double.clear_fail_delete();
+        let prior3 = unresolved_map
+            .read()
+            .get(&backend)
+            .cloned()
+            .unwrap_or_default();
+        let (unresolved3, warning3) = run_provider_keyring_cleanup(&manager, "codex", &prior3);
+        apply_provider_keyring_cleanup_result(
+            backend,
+            unresolved3,
+            warning3,
+            &unresolved_map,
+            &warnings_map,
+        );
+        assert!(warnings_map.read().get(&backend).is_none());
+        assert!(!unresolved_map.read().contains_key(&backend));
+        assert_eq!(
+            store_double.get_authoritative(&pointer).unwrap(),
+            None,
+            "cleanup #3 must actually delete the stranded keyring secret"
+        );
+
+        // A fallback-only Ok while OS keyring is unreachable is not proof of deletion.
+        let unreachable_ref = CredentialReference::for_acp_provider("codex", "pv-unreachable");
+        store_double.set_keyring_unreachable();
+        assert!(
+            manager
+                .delete_retained_keyring_pointer(&unreachable_ref)
+                .is_err(),
+            "unreachable OS keyring must not report a confirmed keyring deletion"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `finalize_agent_install` helper must run `ensure_agent_cli_ready` before
+    /// deleting the keyring-residue warning: an exit-0 installer whose CLI is
+    /// still missing/unready returns Err and leaves both warning maps intact.
+    #[test]
+    fn finalize_readiness_failure_keeps_keyring_cleanup_warning_until_ready() {
+        let warning = KeyringCleanupWarning {
+            count: 1,
+            details: "pv-residue".to_string(),
+        };
+        let pointer = CredentialReference::for_acp_provider("codex", "pv-residue");
+        let warnings =
+            parking_lot::RwLock::new(HashMap::from([(AgentBackend::ClaudeAcp, warning.clone())]));
+        let unresolved = parking_lot::RwLock::new(HashMap::from([(
+            AgentBackend::ClaudeAcp,
+            UnresolvedKeyringCleanup::from([("pv-residue".to_string(), pointer)]),
+        )]));
+
+        let login_states = parking_lot::RwLock::new(HashMap::new());
+        let installing_agents = parking_lot::RwLock::new(HashSet::new());
+        let install_active = parking_lot::RwLock::new(HashSet::new());
+        let runtime_errors = AgentRuntimeErrors::default();
+        let runtime_probe = parking_lot::RwLock::new(RuntimeProbeCache::default());
+        let codex_upgrade_required = AtomicBool::new(false);
+        let bundled_claude_adapter = None;
+        let context = StatusContext {
+            app: StatusApp(None),
+            login_states: &login_states,
+            installing_agents: &installing_agents,
+            install_active: &install_active,
+            runtime_errors: &runtime_errors,
+            keyring_cleanup_warnings: &warnings,
+            runtime_probe: &runtime_probe,
+            codex_upgrade_required: &codex_upgrade_required,
+            bundled_adapter: None,
+            bundled_claude_adapter: &bundled_claude_adapter,
+            cli_probe_for: &|_| None,
+            cached_agent_authenticated: &|_, _| false,
+            resolve_node: &|_| None,
+        };
+        let mut status = context.status_for(AgentBackend::ClaudeAcp);
+        assert!(!status.installed, "probe-less status starts not installed");
+
+        let error = ensure_agent_install_ready_and_clear_keyring_warning(
+            AgentBackend::ClaudeAcp,
+            &status,
+            true,
+            &warnings,
+            &unresolved,
+        )
+        .expect_err("unready CLI must fail finalize readiness");
+        assert!(!format!("{error:#}").is_empty());
+        assert_eq!(
+            warnings.read().get(&AgentBackend::ClaudeAcp),
+            Some(&warning),
+            "failed readiness check must leave keyring cleanup warning intact"
+        );
+        assert!(
+            unresolved
+                .read()
+                .get(&AgentBackend::ClaudeAcp)
+                .is_some_and(|map| map.contains_key("pv-residue")),
+            "failed readiness check must retain unresolved retry pointer"
+        );
+
+        // Even a ready CLI with clear_error=false (upgrade gate not cleared) must
+        // keep the warning; only a successful pass with clear_error=true clears it.
+        status.installed = true;
+        ensure_agent_install_ready_and_clear_keyring_warning(
+            AgentBackend::ClaudeAcp,
+            &status,
+            false,
+            &warnings,
+            &unresolved,
+        )
+        .expect("ready CLI passes readiness");
+        assert!(warnings.read().get(&AgentBackend::ClaudeAcp).is_some());
+
+        ensure_agent_install_ready_and_clear_keyring_warning(
+            AgentBackend::ClaudeAcp,
+            &status,
+            true,
+            &warnings,
+            &unresolved,
+        )
+        .expect("ready CLI with clear_error=true succeeds and clears warning");
+        assert!(!warnings.read().contains_key(&AgentBackend::ClaudeAcp));
+        assert!(!unresolved.read().contains_key(&AgentBackend::ClaudeAcp));
     }
 }
 
@@ -1865,6 +2213,10 @@ pub struct AcpPool {
     runtime_errors: AgentRuntimeErrors,
     keyring_cleanup_warnings:
         Arc<parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>>,
+    /// Internal unresolved keyring-residue pointers backing
+    /// `keyring_cleanup_warnings`; never exposed through status JSON.
+    keyring_cleanup_unresolved:
+        Arc<parking_lot::RwLock<HashMap<AgentBackend, UnresolvedKeyringCleanup>>>,
     runtime_probe: Arc<parking_lot::RwLock<RuntimeProbeCache>>,
     runtime_probe_gate: Arc<Mutex<()>>,
     runtime_probe_generation: Arc<AtomicU64>,
@@ -2601,6 +2953,7 @@ impl AcpPool {
             codex_upgrade_required: Arc::new(AtomicBool::new(false)),
             runtime_errors: AgentRuntimeErrors::default(),
             keyring_cleanup_warnings: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            keyring_cleanup_unresolved: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             runtime_probe: Arc::new(parking_lot::RwLock::new(RuntimeProbeCache::default())),
             runtime_probe_gate: Arc::new(Mutex::new(())),
             runtime_probe_generation: Arc::new(AtomicU64::new(0)),
@@ -3060,17 +3413,25 @@ impl AcpPool {
         };
         if clear_error {
             self.runtime_errors.clear(backend);
-            self.keyring_cleanup_warnings.write().remove(&backend);
             if backend == AgentBackend::CodexAcp && status.update_required {
                 self.codex_upgrade_required.store(false, Ordering::Release);
+                status.update_required = false;
             }
-            // Re-fetch unconditionally after clearing so the returned status
-            // never carries the warning/error snapshot read above.
-            status = self.status_for_async(backend).await;
         }
-        if let Err(error) = latest::ensure_agent_cli_ready(backend, &status) {
+        if let Err(error) = ensure_agent_install_ready_and_clear_keyring_warning(
+            backend,
+            &status,
+            clear_error,
+            self.keyring_cleanup_warnings.as_ref(),
+            self.keyring_cleanup_unresolved.as_ref(),
+        ) {
             self.runtime_errors.set(backend, format!("{error:#}"));
             return Err(error);
+        }
+        if clear_error {
+            // Re-fetch after the keyring warning was cleared so the returned
+            // status never carries the pre-clear snapshot.
+            status = self.status_for_async(backend).await;
         }
         Ok(status)
     }
@@ -3827,6 +4188,7 @@ impl AcpPool {
                         *state = AgentLoginState::default();
                         pool.runtime_errors.clear(backend);
                         pool.keyring_cleanup_warnings.write().remove(&backend);
+                        pool.keyring_cleanup_unresolved.write().remove(&backend);
                     }
                     Err(error) => {
                         state.error = Some(format!(
@@ -3917,7 +4279,7 @@ impl AcpPool {
             // lived there. A missing record answers None: no record, no
             // key to reveal.
             match providers.store().record_after_reload(&agent, &provider_id) {
-                Some(record) => providers.record_api_key(&record),
+                Some(record) => providers.record_api_key(&agent, &record),
                 None => Ok(None),
             }
         })
@@ -4197,7 +4559,7 @@ impl AcpPool {
             else {
                 return Ok(None);
             };
-            let key = providers.record_api_key(record)?;
+            let key = providers.record_api_key(&agent, record)?;
             // A keyed record's miss on an unreachable OS keyring is an
             // AMBIGUOUS credential failure, not "no key": the file fallback
             // answered None while the real secret sits in the OS keyring.
@@ -4331,7 +4693,6 @@ impl AcpPool {
             }
         }
         self.refresh_agent_cli_probe(backend).await;
-        let mut cleanup_warning: Option<KeyringCleanupWarning> = None;
         if cleanup {
             let agent_id = backend.agent_id().context("非 ACP 后端")?;
             let config_paths = providers::lifecycle::config_paths(backend);
@@ -4340,55 +4701,30 @@ impl AcpPool {
                 .context("删除 Agent 配置任务异常退出")??;
             // 与上面同一 fresh-read 纪律：CLI 在本 GUI 启动后 add 的受管
             // Provider 也要进清理集合，否则其凭据与受管配置在卸载后残留。
-            // The fresh read (section lock + disk reload) and every delete
-            // (keychain removal + vendor config rewrite) block — run the
-            // whole cleanup on a blocking worker, matching the uninstall
-            // lanes above.
+            // Retain prior unresolved (provider id → pointer) pairs across
+            // cleanup runs so a provider already removed from the store on an
+            // earlier failed pass is retried at its retained pointer and its
+            // warning is never dropped by a non-covering pass.
             let providers = self.providers.clone();
             let cleanup_agent = agent_id.to_string();
-            let cleanup_outcomes: Vec<(String, anyhow::Result<Option<String>>)> =
-                tokio::task::spawn_blocking(move || {
-                    let mut outcomes = Vec::new();
-                    for record in providers
-                        .store()
-                        .state_after_reload(&cleanup_agent)
-                        .providers
-                    {
-                        // 与 delete_acp_provider 同一带内契约（round-51
-                        // review）：提交先行的删除里 keyring 删除失败无法让
-                        // 命令报错，只能随 ProviderRemoval.keyring_warning
-                        // 带回；卸载清理同样不得静默——残留的钥匙串条目必须
-                        // 随结构化字段返回让前端本地化提示。
-                        let outcome = providers.delete(&cleanup_agent, &record.id);
-                        outcomes.push((
-                            record.id.clone(),
-                            outcome.map(|removal| removal.keyring_warning),
-                        ));
-                    }
-                    if let Err(error) = providers.store().set_current(&cleanup_agent, None) {
-                        log::warn!(
-                            "uninstall cleanup could not clear current provider for {cleanup_agent}: {error:#}"
-                        );
-                    }
-                    outcomes
-                })
-                .await
-                .context("Provider 清理任务异常退出")?;
-            cleanup_warning = aggregate_cleanup_warnings(cleanup_outcomes);
-        }
-        if cleanup {
-            // Only a cleanup run owns the map entry: a later cleanup=false
-            // uninstall (e.g. retrying a channel-flip after the first
-            // cleanup) must not erase a still-true residue warning.
-            let mut warnings = self.keyring_cleanup_warnings.write();
-            match cleanup_warning.clone() {
-                Some(warning) => {
-                    warnings.insert(backend, warning);
-                }
-                None => {
-                    warnings.remove(&backend);
-                }
-            }
+            let prior_unresolved = self
+                .keyring_cleanup_unresolved
+                .read()
+                .get(&backend)
+                .cloned()
+                .unwrap_or_default();
+            let (unresolved, cleanup_warning) = tokio::task::spawn_blocking(move || {
+                run_provider_keyring_cleanup(&providers, &cleanup_agent, &prior_unresolved)
+            })
+            .await
+            .context("Provider 清理任务异常退出")?;
+            apply_provider_keyring_cleanup_result(
+                backend,
+                unresolved,
+                cleanup_warning,
+                self.keyring_cleanup_unresolved.as_ref(),
+                self.keyring_cleanup_warnings.as_ref(),
+            );
         }
         // 渠道翻转防护：卸载后仍探测到「已安装」说明存在另一渠道的安装（如
         // 脚本目录删除后探测回落到 npm/PATH 的另一份）。如实告知，避免
