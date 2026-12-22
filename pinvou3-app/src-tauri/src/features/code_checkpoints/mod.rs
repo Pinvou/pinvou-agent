@@ -263,6 +263,14 @@ fn index_path(ledger_root: &Path) -> PathBuf {
 /// outside this lock (see [`CheckpointRefCleanup`]).
 const CHECKPOINT_INDEX_LOCK_WAIT: Duration = Duration::from_secs(10);
 
+// Thread-local test failpoint: fires only on the test's own thread so parallel
+// checkpoint tests cannot trip over each other. Set/reset via a Drop guard.
+#[cfg(test)]
+thread_local! {
+    static FAIL_CHECKPOINT_BEFORE_INDEX_SAVE_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 fn checkpoint_index_lock_path(ledger_root: &Path) -> PathBuf {
     checkpoints_dir(ledger_root).join("index.json.lock")
 }
@@ -1191,8 +1199,10 @@ fn create_checkpoint_preserving(
     let repo_bytes = shadow_repo_bytes(&repo);
     // Per-ledger index lock serializes load→mutate→save ONLY — no git calls
     // inside. Eviction ref deletions and gc run AFTER save_index committed and
-    // after `_index_lock` dropped.
-    let (evicted_ids, run_gc_auto, run_gc_now, pressure_evicted) = {
+    // after `_index_lock` dropped. If locking or the index commit fails, the
+    // freshly minted ref is rolled back by CAS after `_index_lock` is released
+    // so a failed create never leaks a reachability root into git gc.
+    let index_commit_result = (|| -> Result<_> {
         let _index_lock = lock_checkpoint_index(ledger_root)?;
         let mut index = load_index_rmw(ledger_root)?;
         index.entries.push(meta.clone());
@@ -1243,17 +1253,38 @@ fn create_checkpoint_preserving(
             evicted_ids.extend(victims);
             run_gc_now = true;
         }
+        #[cfg(test)]
+        if FAIL_CHECKPOINT_BEFORE_INDEX_SAVE_FOR_TEST.with(|fail| fail.replace(false)) {
+            bail!("injected checkpoint index failure before save for test");
+        }
         save_index(ledger_root, &index)?;
-        (evicted_ids, run_gc_auto, run_gc_now, pressure_evicted)
+        Ok((evicted_ids, run_gc_auto, run_gc_now, pressure_evicted))
+    })();
+    let (evicted_ids, run_gc_auto, run_gc_now, pressure_evicted) = match index_commit_result {
+        Ok(committed) => committed,
+        Err(error) => {
+            if !delete_checkpoint_ref_cas(&repo, &meta.id, &meta.commit) {
+                eprintln!(
+                    "[checkpoints] failed to roll back new checkpoint ref refs/checkpoints/{} after index failure; orphan-ref sweep will retry",
+                    meta.id
+                );
+            }
+            return Err(error);
+        }
     };
-    // Index already committed: ref deletion / gc failures are best-effort
-    // (leftover ref is harmless; index never points at a pruned commit).
+    // The committed index is authoritative and never points at a pruned commit.
+    // Ref deletion / gc failures are best-effort, but leftover refs are git gc
+    // reachability roots, so sweep_orphan_checkpoint_refs reclaims missed refs
+    // (including refs from earlier failed deletions) before pressure gc runs.
     for id in &evicted_ids {
         let _ = git(
             &repo,
             &execution_root,
             &["update-ref", "-d", &format!("refs/checkpoints/{id}")],
         );
+    }
+    if !evicted_ids.is_empty() || run_gc_now {
+        sweep_orphan_checkpoint_refs(ledger_root, &repo);
     }
     if run_gc_auto {
         let _ = git(&repo, &execution_root, &["gc", "--auto", "--quiet"]);
@@ -1295,6 +1326,138 @@ fn commit_tree(repo: &Path, work_tree: &Path, tree: &str, kind: CheckpointKind) 
         &["update-ref", "refs/checkpoints/head", &commit],
     )?;
     Ok(commit)
+}
+
+/// Delete `refs/checkpoints/<id>` only while it still points at `expected_commit`
+/// (compare-and-swap via `git update-ref -d <ref> <old-value>`).
+fn delete_checkpoint_ref_cas(repo: &Path, id: &str, expected_commit: &str) -> bool {
+    git_ref(
+        repo,
+        &[
+            "update-ref",
+            "-d",
+            &format!("refs/checkpoints/{id}"),
+            expected_commit,
+        ],
+    )
+    .is_ok_and(|output| output.status.success())
+}
+
+fn delete_checkpoint_ref(repo: &Path, id: &str) -> bool {
+    git_ref(
+        repo,
+        &["update-ref", "-d", &format!("refs/checkpoints/{id}")],
+    )
+    .is_ok_and(|output| output.status.success())
+}
+
+/// Reclaim leaked `refs/checkpoints/c<seq>-<nanos>` refs that are absent from the
+/// committed index. Every ref under `refs/checkpoints/` is a git gc reachability
+/// root, so orphan refs pin full workspace trees/blobs past MAX_SHADOW_REPO_BYTES.
+///
+/// Fail-safe discipline: read the live set under `_index_lock` using pure
+/// `load_index` (never RMW/quarantine) plus a strict parse check (pure `load_index`
+/// reads corrupt/over-cap regular files as empty, which must never make every ref
+/// look orphaned). `_index_lock` is dropped before ANY git subprocess runs.
+/// `refs/checkpoints/head`, nested/non-standard ref names, and entries younger
+/// than the 60 s grace window (in-flight pre-lock ref creation) are never swept;
+/// deletions use CAS on the listed sha so concurrent updates are never clobbered.
+fn sweep_orphan_checkpoint_refs(ledger_root: &Path, repo: &Path) -> usize {
+    const ORPHAN_REF_GRACE_NANOS: u128 = 60_000_000_000;
+    if !repo.join("HEAD").is_file() {
+        return 0;
+    }
+    let live_ids: std::collections::HashSet<String> = {
+        let Ok(_index_lock) = lock_checkpoint_index(ledger_root) else {
+            return 0;
+        };
+        let path = index_path(ledger_root);
+        let loaded = (|| {
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                let bytes = fs::read(&path).ok()?;
+                let parsed: CheckpointIndex = serde_json::from_slice(&bytes).ok()?;
+                if parsed.entries.len() > MAX_CHECKPOINT_INDEX_ENTRIES {
+                    return None;
+                }
+            }
+            let index = load_index(ledger_root).ok()?;
+            Some(
+                index
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.id)
+                    .collect::<std::collections::HashSet<String>>(),
+            )
+        })();
+        match loaded {
+            Some(ids) => ids,
+            None => return 0,
+        }
+    };
+    let output = match git_ref(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/checkpoints/",
+        ],
+    ) {
+        Ok(output) if output.status.success() => output,
+        Ok(_) => return 0,
+        Err(error) => {
+            eprintln!("[checkpoints] orphan checkpoint ref listing failed: {error:#}");
+            return 0;
+        }
+    };
+    let now = now_nanos();
+    let mut deleted = 0usize;
+    let mut failed = 0usize;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some((refname, objectname)) = line.trim().split_once(' ') else {
+            continue;
+        };
+        if objectname.is_empty() || refname == "refs/checkpoints/head" {
+            continue;
+        }
+        let Some(name) = refname.strip_prefix("refs/checkpoints/") else {
+            continue;
+        };
+        if name.contains('/') || live_ids.contains(name) {
+            continue;
+        }
+        let Some(rest) = name.strip_prefix('c') else {
+            continue;
+        };
+        let Some((seq, nanos_text)) = rest.split_once('-') else {
+            continue;
+        };
+        if seq.is_empty()
+            || !seq.bytes().all(|byte| byte.is_ascii_digit())
+            || nanos_text.is_empty()
+            || !nanos_text.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            continue;
+        }
+        let Ok(minted_nanos) = nanos_text.parse::<u128>() else {
+            continue;
+        };
+        if now.saturating_sub(minted_nanos) <= ORPHAN_REF_GRACE_NANOS {
+            continue;
+        }
+        let cas_ok = git_ref(repo, &["update-ref", "-d", refname, objectname])
+            .is_ok_and(|delete_output| delete_output.status.success());
+        if cas_ok {
+            deleted += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        eprintln!(
+            "[checkpoints] {failed} orphan checkpoint ref deletion(s) failed; a later sweep will retry"
+        );
+    }
+    deleted
 }
 
 /// 列出会话的全部 checkpoint（按创建顺序升序，turn 对齐用）。
@@ -1916,29 +2079,51 @@ impl CheckpointRefCleanup {
         self.ids.is_empty()
     }
 
-    /// Run the best-effort git ref deletions + `gc --auto`. Errors match the
-    /// previous in-place invalidation semantics: they are ignored (the index
-    /// is authoritative; leftover refs only delay object reclamation).
-    pub fn finish(self) {
+    /// Run the best-effort git ref deletions + `gc --auto` outside locks and
+    /// clear `ids` so `Drop` does not repeat them. Leftover refs still pin trees
+    /// as gc reachability roots, so failures are logged for a later orphan-ref
+    /// sweep to retry (the index itself remains authoritative).
+    pub fn finish(mut self) {
         if self.is_empty() || !self.repo.join("HEAD").is_file() {
+            self.ids.clear();
             return;
         }
-        for id in &self.ids {
-            let _ = git_ref(
-                &self.repo,
-                &["update-ref", "-d", &format!("refs/checkpoints/{id}")],
+        let ids = std::mem::take(&mut self.ids);
+        let failed = ids
+            .iter()
+            .filter(|id| !delete_checkpoint_ref(&self.repo, id))
+            .count();
+        if failed > 0 {
+            eprintln!(
+                "[checkpoints] {failed} checkpoint ref deletion(s) failed in finish; orphan-ref sweep will retry"
             );
         }
         let _ = git_ref(&self.repo, &["gc", "--auto", "--quiet"]);
     }
 }
 
+impl Drop for CheckpointRefCleanup {
+    fn drop(&mut self) {
+        // Best-effort ref deletes only (no gc): covers callers dropped on early
+        // return or panic before finish() without stalling the drop path.
+        if self.ids.is_empty() || !self.repo.join("HEAD").is_file() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.ids);
+        for id in &ids {
+            let _ = delete_checkpoint_ref(&self.repo, id);
+        }
+    }
+}
+
 /// Remove matching entries from the index under the per-ledger index lock and
 /// return the slow ref cleanup for the caller to finish later. Index is the
 /// authoritative list (first-wins alignment reads it), so writing the index
-/// before deleting refs is safe: a crash in between only leaves unreachable-
-/// from-index refs to be cleaned by a later gc/cleanup. Stable partition keeps
-/// the original entry order; no matches is an idempotent no-op.
+/// before deleting refs is safe: a crash in between leaves orphan refs (which
+/// still pin trees in `git gc` as reachability roots) until reclaimed by
+/// `sweep_orphan_checkpoint_refs` or `CheckpointRefCleanup::finish`/`Drop`.
+/// Stable partition keeps the original entry order; no matches is an idempotent
+/// no-op.
 fn invalidate_entries_deferred(
     ledger_root: &Path,
     matches: impl Fn(&CheckpointMeta) -> bool,
@@ -1980,6 +2165,9 @@ fn invalidate_entries_if(
 ) -> Result<usize> {
     let (count, cleanup) = invalidate_entries_deferred(ledger_root, matches)?;
     cleanup.finish();
+    if count > 0 {
+        sweep_orphan_checkpoint_refs(ledger_root, &repo_dir(ledger_root));
+    }
     Ok(count)
 }
 
@@ -4553,6 +4741,7 @@ mod tests {
         }
 
         let source = include_str!("mod.rs");
+        let source = source.replace("\r\n", "\n");
         let start = source
             .find("fn create_checkpoint_preserving(")
             .expect("fn exists");
@@ -4708,5 +4897,236 @@ mod tests {
 
         // Rename failure (nonexistent path) must surface Err, never Ok(empty) success log.
         assert!(quarantine_index_and_rebuild_empty(&path.join("nonexistent.json")).is_err());
+    }
+
+    fn checkpoint_ref_sha(repo: &Path, name: &str) -> Option<String> {
+        let output = git_ref(
+            repo,
+            &["rev-parse", "--verify", &format!("refs/checkpoints/{name}")],
+        )
+        .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    fn set_checkpoint_ref_for_test(repo: &Path, name: &str, sha: &str) {
+        let output = git_ref(
+            repo,
+            &["update-ref", &format!("refs/checkpoints/{name}"), sha],
+        )
+        .expect("update-ref runs");
+        assert!(
+            output.status.success(),
+            "test ref update failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn create_checkpoint_rolls_back_minted_ref_when_index_commit_fails() {
+        if !git_available() {
+            return;
+        }
+        struct FailpointReset;
+        impl Drop for FailpointReset {
+            fn drop(&mut self) {
+                FAIL_CHECKPOINT_BEFORE_INDEX_SAVE_FOR_TEST.with(|fail| fail.set(false));
+            }
+        }
+
+        let ledger = TestDir::new("rollback-ref-ledger");
+        let exec = TestDir::new("rollback-ref-exec");
+        exec.write("a.txt", "one\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "first",
+        )
+        .unwrap();
+        let repo = repo_dir(ledger.path());
+        assert!(checkpoint_ref_sha(&repo, &first.id).is_some());
+        assert!(checkpoint_ref_sha(&repo, "head").is_some());
+        let index_before = fs::read(index_path(ledger.path())).unwrap();
+
+        exec.write("a.txt", "two\n");
+        FAIL_CHECKPOINT_BEFORE_INDEX_SAVE_FOR_TEST.with(|fail| fail.set(true));
+        let _reset = FailpointReset;
+        let result = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "second",
+        );
+        assert!(
+            result.is_err(),
+            "injected pre-save failure must fail create"
+        );
+
+        assert_eq!(
+            fs::read(index_path(ledger.path())).unwrap(),
+            index_before,
+            "failed index commit must leave index.json on disk unchanged"
+        );
+        assert_eq!(list_checkpoints(ledger.path()).unwrap().len(), 1);
+        assert_eq!(
+            checkpoint_ref_sha(&repo, &first.id).as_deref(),
+            Some(first.commit.as_str()),
+            "pre-existing live checkpoint ref survives rollback"
+        );
+        assert!(
+            checkpoint_ref_sha(&repo, "head").is_some(),
+            "head ref still exists after rollback"
+        );
+        let refs_output = git_ref(
+            &repo,
+            &["for-each-ref", "--format=%(refname)", "refs/checkpoints/"],
+        )
+        .unwrap();
+        let mut ref_names: Vec<String> = String::from_utf8_lossy(&refs_output.stdout)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .collect();
+        ref_names.sort();
+        let mut expected = vec![
+            "refs/checkpoints/head".to_string(),
+            format!("refs/checkpoints/{}", first.id),
+        ];
+        expected.sort();
+        assert_eq!(
+            ref_names, expected,
+            "failed create must not leave its newly minted ref behind"
+        );
+    }
+
+    #[test]
+    fn sweep_orphan_checkpoint_refs_reclaims_only_old_unindexed_refs() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("sweep-refs-ledger");
+        let exec = TestDir::new("sweep-refs-exec");
+        exec.write("a.txt", "one\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "first",
+        )
+        .unwrap();
+        let repo = repo_dir(ledger.path());
+        let head_before = checkpoint_ref_sha(&repo, "head").expect("head ref exists");
+        assert_eq!(head_before, first.commit);
+
+        let old_nanos = now_nanos() - 120_000_000_000;
+        let old_orphan = format!("c99-{old_nanos}");
+        set_checkpoint_ref_for_test(&repo, &old_orphan, &first.commit);
+        let young_orphan = format!("c98-{}", now_nanos());
+        set_checkpoint_ref_for_test(&repo, &young_orphan, &first.commit);
+        let nested_orphan = format!("nested/c97-{old_nanos}");
+        set_checkpoint_ref_for_test(&repo, &nested_orphan, &first.commit);
+        let odd_name = "not-a-checkpoint-id";
+        set_checkpoint_ref_for_test(&repo, odd_name, &first.commit);
+
+        // An old-nanos entry still listed in index must survive via live_ids.
+        let live_old_id = format!("c50-{old_nanos}");
+        set_checkpoint_ref_for_test(&repo, &live_old_id, &first.commit);
+        let mut index = load_index(ledger.path()).unwrap();
+        index.entries.push(CheckpointMeta {
+            id: live_old_id.clone(),
+            turn: Some(2),
+            kind: CheckpointKind::Turn,
+            label: "live-old".to_string(),
+            commit: first.commit.clone(),
+            created_at: now_seconds(),
+        });
+        save_index(ledger.path(), &index).unwrap();
+
+        assert_eq!(sweep_orphan_checkpoint_refs(ledger.path(), &repo), 1);
+        assert!(checkpoint_ref_sha(&repo, &old_orphan).is_none());
+        assert!(checkpoint_ref_sha(&repo, &first.id).is_some());
+        assert!(checkpoint_ref_sha(&repo, &live_old_id).is_some());
+        assert!(checkpoint_ref_sha(&repo, &young_orphan).is_some());
+        assert!(checkpoint_ref_sha(&repo, &nested_orphan).is_some());
+        assert!(checkpoint_ref_sha(&repo, odd_name).is_some());
+        assert_eq!(
+            checkpoint_ref_sha(&repo, "head").as_deref(),
+            Some(head_before.as_str())
+        );
+
+        assert_eq!(
+            sweep_orphan_checkpoint_refs(ledger.path(), &repo),
+            0,
+            "second sweep immediately after is idempotent"
+        );
+
+        // Corrupt index on disk must skip sweeping entirely (no mass ref loss).
+        let second_old_orphan = format!("c96-{}", now_nanos() - 120_000_000_000);
+        set_checkpoint_ref_for_test(&repo, &second_old_orphan, &first.commit);
+        fs::write(index_path(ledger.path()), b"{ broken json").unwrap();
+        assert_eq!(sweep_orphan_checkpoint_refs(ledger.path(), &repo), 0);
+        assert!(checkpoint_ref_sha(&repo, &second_old_orphan).is_some());
+    }
+
+    #[test]
+    fn checkpoint_ref_cleanup_drop_deletes_unfinished_refs_and_finish_runs_once() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("cleanup-drop-ledger");
+        let exec = TestDir::new("cleanup-drop-exec");
+        exec.write("a.txt", "one\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "first",
+        )
+        .unwrap();
+        exec.write("a.txt", "two\n");
+        let second = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "second",
+        )
+        .unwrap();
+        let repo = repo_dir(ledger.path());
+        assert!(checkpoint_ref_sha(&repo, &first.id).is_some());
+        assert!(checkpoint_ref_sha(&repo, &second.id).is_some());
+
+        let (count, cleanup) =
+            invalidate_entries_deferred(ledger.path(), |entry| entry.id == first.id)
+                .expect("invalidate first");
+        assert_eq!(count, 1);
+        assert!(!cleanup.is_empty());
+        drop(cleanup);
+        assert!(
+            checkpoint_ref_sha(&repo, &first.id).is_none(),
+            "Drop fallback removes refs when finish was never called"
+        );
+        assert!(
+            checkpoint_ref_sha(&repo, &second.id).is_some(),
+            "live checkpoint ref is untouched by Drop fallback"
+        );
+        assert_eq!(
+            checkpoint_ref_sha(&repo, "head"),
+            checkpoint_ref_sha(&repo, &second.id)
+        );
+
+        let (count2, cleanup2) =
+            invalidate_entries_deferred(ledger.path(), |entry| entry.id == second.id)
+                .expect("invalidate second");
+        assert_eq!(count2, 1);
+        cleanup2.finish();
+        assert!(checkpoint_ref_sha(&repo, &second.id).is_none());
+        assert!(list_checkpoints(ledger.path()).unwrap().is_empty());
     }
 }
