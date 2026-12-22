@@ -5876,7 +5876,7 @@ fn checkpoints_rewind(
     // Index RMW is per-ledger-locked; collect the slow git ref cleanups to
     // finish after the broad admission guard is released (on both success and
     // error paths).
-    let mut deferred_cleanups = checkpoints::reconcile_stale_turn_checkpoints_deferred(
+    let deferred_cleanups = checkpoints::reconcile_stale_turn_checkpoints_deferred(
         &ledger,
         &prev_records,
         current_revision.as_deref(),
@@ -5904,7 +5904,7 @@ fn checkpoints_rewind(
         // reproducing the same refusal. Under the held flock no writer can
         // change the sidecar between this precheck and the truncate landing.
         store
-            .precheck_rewind_truncate(session, keep_turns)
+            .precheck_rewind_truncate_locked(session, keep_turns, &admission)
             .map_err(|error| {
                 CliError::failed(format!("code checkpoints rewind: backup precheck failed, aborting before any change: {error:#}"))
             })?;
@@ -5922,13 +5922,24 @@ fn checkpoints_rewind(
         //    Admission is already held (acquired before the precheck), so the
         //    truncate goes through the locked variant with the guard — the
         //    public variant would re-acquire the same flock and self-timeout.
+        // Pass post-restore live entries so P1 evicted by this restore is never
+        // bound from a stale snapshot; missing P1 on an uncommitted retry aborts
+        // before truncate rather than falling back to P2 (already-restored tree).
+        let live_entries = checkpoints::list_checkpoints(&ledger).map_err(|error| {
+            crate::support::store_error("code", "checkpoints rewind", session, error)
+        })?;
         let pre_restore_id = checkpoints::resolve_retry_pre_restore_id(
             &prev_records,
             keep_turns,
             current_revision.as_deref(),
-            &entries,
+            &live_entries,
             Some(undo.id.clone()),
-        );
+        )
+        .map_err(|error| {
+            CliError::failed(format!(
+                "code checkpoints rewind: retry rollback-point binding failed, aborting before transcript truncation: {error:#}"
+            ))
+        })?;
         let outcome = store
             .truncate_to_user_turn_locked(session, keep_turns, pre_restore_id, &admission)
             .map_err(|error| {
@@ -6478,9 +6489,12 @@ max_context_size = 1000
         let start = source
             .find("fn checkpoints_rewind")
             .expect("checkpoints_rewind must exist");
-        let region = &source[start..];
+        let end = source[start..]
+            .find("struct UndoState")
+            .expect("checkpoints_rewind body end marker");
+        let region = &source[start..start + end];
         let precheck = region
-            .find("precheck_rewind_truncate(session, keep_turns")
+            .find("precheck_rewind_truncate_locked(")
             .expect("the backup admission precheck must stay wired in checkpoints_rewind");
         let restore = region
             .find("checkpoints::restore_checkpoint")
@@ -6517,7 +6531,7 @@ max_context_size = 1000
             .find("store.rewound_turns_records(session)")
             .expect("stale turn snapshot reconciliation must stay wired");
         let precheck = region
-            .find("precheck_rewind_truncate(session, keep_turns")
+            .find("precheck_rewind_truncate_locked(")
             .expect("the backup admission precheck must stay wired");
         let restore = region
             .find("checkpoints::restore_checkpoint")

@@ -882,6 +882,16 @@ impl SessionStore {
     }
 
     pub(crate) fn purge_session_side_maps(&self, ids: &[String]) {
+        self.purge_session_side_maps_inner(ids, true);
+    }
+
+    /// Side-map purge for a caller (`delete_locked`) that already runs the
+    /// caller-holds-flock rewind sidecar purge itself right afterwards.
+    pub(crate) fn purge_session_side_maps_without_rewind(&self, ids: &[String]) {
+        self.purge_session_side_maps_inner(ids, false);
+    }
+
+    fn purge_session_side_maps_inner(&self, ids: &[String], purge_rewind_sidecar: bool) {
         if ids.is_empty() {
             return;
         }
@@ -1045,7 +1055,9 @@ impl SessionStore {
         }
         // Rewind-backup sidecars are cleaned up with the session as well
         // (best-effort; see the implementation comment there).
-        Self::purge_rewound_turns_backups(ids);
+        if purge_rewind_sidecar {
+            Self::purge_rewound_turns_backups(ids);
+        }
     }
 
     pub(crate) fn purge_all_scheduled_side_maps(&self) {

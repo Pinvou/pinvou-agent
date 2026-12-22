@@ -719,7 +719,7 @@ impl SessionStore {
             // durable record removal. Purge store/process side maps now so an
             // error return cannot strand an active id, model binding or turn
             // state forever when the caller never retries.
-            self.purge_session_side_maps(&[id.to_string()]);
+            self.purge_session_side_maps_without_rewind(&[id.to_string()]);
             // The rewind-backup sidecar is likewise cleaned up with the session (best-effort).
             // Admission flock is already held by `delete_with_admission` — purge via the
             // caller-holds-flock variant rather than self-conflicting `try_lock` on a 2nd fd.

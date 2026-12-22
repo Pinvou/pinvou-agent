@@ -776,19 +776,21 @@ fn git_diff_capped(
     use std::io::Read as _;
     let spill = git_diff_spilled(repo, work_tree, arguments, "git diff 预览生成失败")?;
     let output_path = spill.path();
-    let file_len = fs::metadata(output_path)?.len();
-    let truncated = file_len > cap as u64;
+    // Open once and stat the opened fd (not path), and always bound the read to
+    // cap + 1 bytes so an inode swap or concurrent growth cannot bypass cap.
     let mut file = crate::platform::filesystem::open_private_data_file(output_path)?;
+    let file_len = file.metadata()?.len();
+    let truncated = file_len > cap as u64;
     let mut buf = Vec::new();
+    (&mut file).take(cap as u64 + 1).read_to_end(&mut buf)?;
     if truncated {
-        (&mut file).take(cap as u64 + 1).read_to_end(&mut buf)?;
         let mut end = buf.len().min(cap);
         while end > 0 && buf[end - 1] != b'\n' {
             end -= 1;
         }
         buf.truncate(end);
-    } else {
-        file.read_to_end(&mut buf)?;
+    } else if buf.len() > cap {
+        buf.truncate(cap);
     }
     Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
 }
@@ -970,23 +972,51 @@ fn empty_checkpoint_index() -> CheckpointIndex {
     }
 }
 
-fn quarantine_index_and_rebuild_empty(path: &Path) -> CheckpointIndex {
+fn quarantine_index_and_rebuild_empty(path: &Path) -> Result<CheckpointIndex> {
     // Neither the quarantine path (it lives inside the session directory)
     // nor the serde message (it can quote corrupt bytes) may reach stderr —
     // same cleartext-logging surface as the sidecar persist logs. Evidence
     // stays in the quarantined `.corrupt-*` file for manual inspection.
     match crate::platform::filesystem::quarantine_corrupt_file(path) {
-        Ok(_) => eprintln!(
-            "[checkpoints] corrupt checkpoint index quarantined; rebuilt from an empty index"
-        ),
-        Err(_) => eprintln!(
-            "[checkpoints] failed to quarantine the corrupt index (scene not preserved); rebuilt from an empty index"
-        ),
+        Ok(_) => {
+            eprintln!(
+                "[checkpoints] corrupt checkpoint index quarantined; rebuilding from an empty index"
+            );
+            Ok(empty_checkpoint_index())
+        }
+        Err(error) => {
+            // Never report a successful rebuild or let the caller save a partial
+            // replacement index when the evidence rename itself failed.
+            eprintln!(
+                "[checkpoints] failed to quarantine the corrupt index (entry left untouched); refusing to rebuild"
+            );
+            Err(anyhow::Error::new(error)).with_context(|| {
+                format!(
+                    "隔离 checkpoint 索引失败，已中止索引改写: {}",
+                    path.display()
+                )
+            })
+        }
     }
-    empty_checkpoint_index()
 }
 
+/// Pure index read: NEVER renames/quarantines `index.json` by path. Unlocked
+/// readers (`list_checkpoints`, `find_checkpoint`, pre-lock hints) must use this
+/// so a reader holding stale corrupt bytes can never rename a peer's freshly
+/// saved valid index away to `.corrupt-*`. Unusable regular files read as empty;
+/// non-regular / permission-refused entries still return a hard `Err`.
 fn load_index(ledger_root: &Path) -> Result<CheckpointIndex> {
+    load_index_impl(ledger_root, false)
+}
+
+/// RMW index read for callers holding `lock_checkpoint_index` (`index.json.lock`)
+/// across load → mutate → save: quarantine renames run only under that lock on a
+/// fresh read made inside it, serializing against locked writers.
+fn load_index_rmw(ledger_root: &Path) -> Result<CheckpointIndex> {
+    load_index_impl(ledger_root, true)
+}
+
+fn load_index_impl(ledger_root: &Path, quarantine_under_lock: bool) -> Result<CheckpointIndex> {
     let path = index_path(ledger_root);
     // Hardened private-data reader: O_NOFOLLOW, O_NONBLOCK (planted FIFO never
     // blocks an `index.json.lock` holder), Windows FILE_SHARE_READ|WRITE|DELETE
@@ -1002,12 +1032,18 @@ fn load_index(ledger_root: &Path) -> Result<CheckpointIndex> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
             // InvalidData covers BOTH an over-cap regular file and a refused
-            // non-regular file. Only a regular file is quarantined/rebuilt;
+            // non-regular file. Only a regular file is quarantine-eligible;
             // a symlink/FIFO/directory refusal stays a hard Err without
             // renaming or touching the entry.
             match fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.file_type().is_file() => {
-                    return Ok(quarantine_index_and_rebuild_empty(&path));
+                    if quarantine_under_lock {
+                        return quarantine_index_and_rebuild_empty(&path);
+                    }
+                    eprintln!(
+                        "[checkpoints] checkpoint index exceeds size cap; reading as empty without rename outside index lock"
+                    );
+                    return Ok(empty_checkpoint_index());
                 }
                 Ok(_) => {
                     return Err(anyhow::Error::new(error))
@@ -1029,7 +1065,13 @@ fn load_index(ledger_root: &Path) -> Result<CheckpointIndex> {
     };
     match serde_json::from_slice::<CheckpointIndex>(&bytes) {
         Ok(index) if index.entries.len() <= MAX_CHECKPOINT_INDEX_ENTRIES => Ok(index),
-        Ok(_) | Err(_) => Ok(quarantine_index_and_rebuild_empty(&path)),
+        Ok(_) | Err(_) if quarantine_under_lock => quarantine_index_and_rebuild_empty(&path),
+        Ok(_) | Err(_) => {
+            eprintln!(
+                "[checkpoints] checkpoint index unreadable or over row cap; reading as empty without rename outside index lock"
+            );
+            Ok(empty_checkpoint_index())
+        }
     }
 }
 
@@ -1152,7 +1194,7 @@ fn create_checkpoint_preserving(
     // after `_index_lock` dropped.
     let (evicted_ids, run_gc_auto, run_gc_now, pressure_evicted) = {
         let _index_lock = lock_checkpoint_index(ledger_root)?;
-        let mut index = load_index(ledger_root)?;
+        let mut index = load_index_rmw(ledger_root)?;
         index.entries.push(meta.clone());
         // Eviction helper: moves the oldest evictable entries (skipping
         // preserve) out of the index (in memory only, no git ref touched). The
@@ -1774,17 +1816,22 @@ pub fn reconcile_stale_turn_checkpoints_deferred(
 /// current untruncated transcript), the current attempt's fresh PreRestore
 /// snapshot `P2` was taken from the ALREADY-restored tree. Binding `P2` to the
 /// sidecar would make undo restore the post-rewind tree instead of `W0`.
-/// Prefer `P1` when it is still a live `PreRestore` entry in `entries` and a
-/// code restore actually ran (`default_id.is_some()`); otherwise `default_id`.
+/// Return `P1` only when it is still a live `PreRestore` entry in `entries`
+/// (pass post-restore live entries) and a code restore ran (`default_id`).
+/// If an uncommitted retry record has `Some(P1)` but P1 is no longer live,
+/// return `Err` rather than falling back to `default_id` (`P2` snapshots the
+/// already-restored post-rewind tree, not original `W0`). `default_id` fallback
+/// applies only to fresh rewinds, non-retry records, or prior conversation-only
+/// records (`pre_restore_checkpoint_id: None`, where `P2` really is `W0`).
 pub fn resolve_retry_pre_restore_id(
     prev_records: &[crate::features::sessions::RewoundTurnsRecord],
     keep_turns: u32,
     current_revision: Option<&str>,
     entries: &[CheckpointMeta],
     default_id: Option<String>,
-) -> Option<String> {
+) -> Result<Option<String>> {
     let (Some(current_revision), Some(_)) = (current_revision, default_id.as_ref()) else {
-        return default_id;
+        return Ok(default_id);
     };
     for prev in prev_records.iter().rev() {
         if prev.kept_turns != keep_turns
@@ -1798,11 +1845,14 @@ pub fn resolve_retry_pre_restore_id(
                 .iter()
                 .any(|entry| entry.kind == CheckpointKind::PreRestore && &entry.id == bound_id)
             {
-                return Some(bound_id.clone());
+                return Ok(Some(bound_id.clone()));
             }
+            bail!(
+                "prior uncommitted rewind's pre-restore checkpoint is no longer in the index; refusing to bind the already-restored tree as undo rollback point"
+            );
         }
     }
-    default_id
+    Ok(default_id)
 }
 
 /// Stale snapshot reconciliation (review finding: invalidation failure or
@@ -1895,7 +1945,7 @@ fn invalidate_entries_deferred(
 ) -> Result<(usize, CheckpointRefCleanup)> {
     let (count, ids) = {
         let _index_lock = lock_checkpoint_index(ledger_root)?;
-        let mut index = load_index(ledger_root)?;
+        let mut index = load_index_rmw(ledger_root)?;
         // partition is stable: kept is "the original order minus invalidated entries".
         let (kept, invalidated): (Vec<CheckpointMeta>, Vec<CheckpointMeta>) =
             index.entries.into_iter().partition(|entry| !matches(entry));
@@ -3126,7 +3176,7 @@ mod tests {
         fs::create_dir_all(checkpoints_dir(ledger.path())).unwrap();
         fs::write(index_path(ledger.path()), b"{ not valid json !!!").unwrap();
 
-        let index = load_index(ledger.path()).expect("quarantined load");
+        let index = load_index_rmw(ledger.path()).expect("quarantined load");
         assert!(index.entries.is_empty());
         // 隔离文件带时间戳后缀（二次损坏不覆盖首次取证）。
         let quarantined = fs::read_dir(checkpoints_dir(ledger.path()))
@@ -4302,7 +4352,8 @@ mod tests {
                 Some("orig-rev"),
                 &entries,
                 Some("P2".to_string()),
-            ),
+            )
+            .unwrap(),
             Some("P1".to_string()),
             "uncommitted prior rewind: retry must rebind P1 (snapshot of original W0), not fresh P2"
         );
@@ -4313,20 +4364,21 @@ mod tests {
                 Some("post-truncate"),
                 &entries,
                 Some("P2".to_string()),
-            ),
+            )
+            .unwrap(),
             Some("P2".to_string()),
             "committed previous rewind: bind the new PreRestore default"
         );
-        assert_eq!(
+        assert!(
             resolve_retry_pre_restore_id(
                 std::slice::from_ref(&prev),
                 5,
                 Some("orig-rev"),
                 &entries[1..],
                 Some("P2".to_string()),
-            ),
-            Some("P2".to_string()),
-            "P1 evicted from index: fall back to the fresh PreRestore default"
+            )
+            .is_err(),
+            "P1 missing from index on uncommitted retry must error, never fall back to P2 (post-rewind tree)"
         );
         assert_eq!(
             resolve_retry_pre_restore_id(
@@ -4335,7 +4387,8 @@ mod tests {
                 Some("orig-rev"),
                 &entries,
                 Some("P2".to_string()),
-            ),
+            )
+            .unwrap(),
             Some("P2".to_string()),
             "different keep_turns is a different rewind target, not a retry"
         );
@@ -4346,9 +4399,24 @@ mod tests {
                 Some("orig-rev"),
                 &entries,
                 None,
-            ),
+            )
+            .unwrap(),
             None,
             "conversation-only rewind (no code restore) never binds a PreRestore"
+        );
+        let mut conv_only_prev = prev.clone();
+        conv_only_prev.pre_restore_checkpoint_id = None;
+        assert_eq!(
+            resolve_retry_pre_restore_id(
+                std::slice::from_ref(&conv_only_prev),
+                5,
+                Some("orig-rev"),
+                &entries,
+                Some("P2".to_string()),
+            )
+            .unwrap(),
+            Some("P2".to_string()),
+            "prior conversation-only attempt had no P1: default P2 was minted from W0 and is safe"
         );
     }
 
@@ -4523,7 +4591,13 @@ mod tests {
         file.set_len(MAX_CHECKPOINT_INDEX_BYTES + 1).unwrap();
         drop(file);
 
-        let index = load_index(ledger.path()).expect("oversized index quarantined");
+        // Unlocked pure read must not rename the over-cap index by path.
+        assert!(list_checkpoints(ledger.path()).unwrap().is_empty());
+        assert!(
+            path.exists(),
+            "pure list read must not rename an oversized index"
+        );
+        let index = load_index_rmw(ledger.path()).expect("oversized index quarantined");
         assert!(index.entries.is_empty());
         assert!(!path.exists(), "over-cap index moved aside");
         let quarantined = fs::read_dir(checkpoints_dir(ledger.path()))
@@ -4574,7 +4648,12 @@ mod tests {
         };
         let path = index_path(ledger.path());
         fs::write(&path, serde_json::to_vec(&absurd).unwrap()).unwrap();
-        let loaded = load_index(ledger.path()).expect("absurd row count quarantined");
+        assert!(list_checkpoints(ledger.path()).unwrap().is_empty());
+        assert!(
+            path.exists(),
+            "pure list read must not rename over-row-cap index"
+        );
+        let loaded = load_index_rmw(ledger.path()).expect("absurd row count quarantined");
         assert!(loaded.entries.is_empty());
         assert!(!path.exists());
 
@@ -4586,5 +4665,48 @@ mod tests {
         let reloaded = load_index(ledger.path()).expect("normal index loads");
         assert_eq!(reloaded.entries.len(), 1);
         assert_eq!(reloaded.entries[0].id, "c1");
+    }
+    #[test]
+    fn unlocked_index_reads_never_rename_corrupt_or_valid_files() {
+        let ledger = TestDir::new("pure-read-index-ledger");
+        fs::create_dir_all(checkpoints_dir(ledger.path())).unwrap();
+        let path = index_path(ledger.path());
+        fs::write(&path, b"{ broken json").unwrap();
+
+        assert!(list_checkpoints(ledger.path()).unwrap().is_empty());
+        assert!(
+            path.exists(),
+            "corrupt index must not be renamed by pure read"
+        );
+        let quarantined_before = fs::read_dir(checkpoints_dir(ledger.path()))
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(
+            !quarantined_before,
+            "pure read must not create .corrupt-* files"
+        );
+
+        let meta = CheckpointMeta {
+            id: "c1-1".to_string(),
+            turn: Some(1),
+            kind: CheckpointKind::Turn,
+            label: "fresh".to_string(),
+            commit: "abc".to_string(),
+            created_at: 1,
+        };
+        save_index(
+            ledger.path(),
+            &CheckpointIndex {
+                version: 1,
+                entries: vec![meta],
+            },
+        )
+        .unwrap();
+        assert_eq!(list_checkpoints(ledger.path()).unwrap().len(), 1);
+        assert_eq!(list_checkpoints(ledger.path()).unwrap()[0].id, "c1-1");
+
+        // Rename failure (nonexistent path) must surface Err, never Ok(empty) success log.
+        assert!(quarantine_index_and_rebuild_empty(&path.join("nonexistent.json")).is_err());
     }
 }

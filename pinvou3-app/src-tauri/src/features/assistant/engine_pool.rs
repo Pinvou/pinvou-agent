@@ -781,7 +781,15 @@ where
         return Ok(false);
     }
     evict_locked().await;
-    store.delete(session_id)?;
+    // SessionStore::delete polls the cross-process rewind admission flock for
+    // up to 180 s (std::thread::sleep loop): never run it directly on a Tokio
+    // worker thread. _turn stays in scope until function exit, so the per-session
+    // turn gate remains held across the offloaded delete.
+    let delete_store: SessionStore = SessionStore::clone(store);
+    let delete_id = session_id.to_string();
+    tokio::task::spawn_blocking(move || delete_store.delete(&delete_id))
+        .await
+        .map_err(|error| anyhow::anyhow!("session delete task join failed: {error}"))??;
     forget();
     // timing is process-level state within the same feature, so keys can
     // be cleared directly (no dependency inversion needed). This covers
@@ -12688,5 +12696,95 @@ mod tests {
              hot refresh of a windowless stored-Yolo engine would \
              otherwise downgrade Full to the mode-derived Floor (round-9 P1)"
         );
+    }
+    #[cfg(test)]
+    #[test]
+    fn gated_store_delete_does_not_park_tokio_workers_on_admission_flock() {
+        use crate::features::assistant::engine_pool::{
+            DeleteGateRecheck, SessionTurnLocks, delete_chat_session_with_gate,
+        };
+        use crate::features::sessions::SessionStore;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (env_lock, env_restore) = crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let home = std::env::temp_dir().join(format!(
+            "pinvou3-delete-nonpark-test-{}",
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        // SAFETY: env_lock held across whole test; env_restore drops before env_lock.
+        unsafe { std::env::set_var("PINVOU3_HOME", &home) };
+        {
+            let store = SessionStore::boot_with_scheduled_root(home.join("scheduled"))
+                .expect("session store");
+            let id1 = store
+                .create_new("wire-model".to_string(), None, home.join("w1"))
+                .expect("session 1")
+                .metadata
+                .id;
+            let id2 = store
+                .create_new("wire-model".to_string(), None, home.join("w2"))
+                .expect("session 2")
+                .metadata
+                .id;
+            let held_flock =
+                crate::features::sessions::lock_rewind_admission().expect("peer admission flock");
+            let flock_holder = Arc::new(std::sync::Mutex::new(Some(held_flock)));
+            let releaser = {
+                let holder = flock_holder.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(2_000));
+                    holder.lock().unwrap().take();
+                })
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .build()
+                .expect("2-worker runtime");
+            let locks = Arc::new(SessionTurnLocks::default());
+            rt.block_on(async {
+                let mut handles = Vec::new();
+                for id in [&id1, &id2] {
+                    let task_store = SessionStore::clone(&store);
+                    let task_locks = Arc::clone(&locks);
+                    let task_id = id.clone();
+                    handles.push(tokio::spawn(async move {
+                        delete_chat_session_with_gate(
+                            &task_locks,
+                            &task_store,
+                            &task_id,
+                            None,
+                            DeleteGateRecheck::Unconditional,
+                            || async {},
+                            || {},
+                        )
+                        .await
+                    }));
+                }
+                // Let both tasks pass evict_locked and enter store.delete's flock wait.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let sentinel = tokio::spawn(async { true });
+                let polled = tokio::time::timeout(Duration::from_millis(600), sentinel).await;
+                flock_holder.lock().unwrap().take();
+                assert!(
+                    matches!(polled, Ok(Ok(true))),
+                    "async workers must stay responsive while store.delete waits on admission flock"
+                );
+                for handle in handles {
+                    let deleted = tokio::time::timeout(Duration::from_secs(10), handle)
+                        .await
+                        .expect("delete task must finish within 10s after flock release")
+                        .expect("delete task join");
+                    assert_eq!(deleted.expect("gated delete result"), true);
+                }
+            });
+            assert!(store.load(&id1).is_err() && store.load(&id2).is_err());
+            rt.shutdown_timeout(Duration::from_secs(5));
+            releaser.join().expect("releaser thread join");
+        }
+        drop(env_restore);
+        drop(env_lock);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

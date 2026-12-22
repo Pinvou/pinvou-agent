@@ -534,7 +534,13 @@ impl SessionCreator for PoolCreator<'_> {
             // Round-35 MAJOR 1: extracted so the pipeline's only recovery
             // path has a behavioral red arm against a real store (the pool
             // is not part of this work).
-            bind_workspace_with_rollback(self.store, &id, &canonical)?;
+            let rollback_store = SessionStore::clone(self.store);
+            let rollback_id = id.clone();
+            tokio::task::spawn_blocking(move || {
+                bind_workspace_with_rollback(&rollback_store, &rollback_id, &canonical)
+            })
+            .await
+            .map_err(|error| format!("bind workspace rollback task join failed: {error}"))??;
         }
         // Round-38 (behavioral coverage): the fallback chain extracted into
         // resolve_created_title and executed against a real store in tests.

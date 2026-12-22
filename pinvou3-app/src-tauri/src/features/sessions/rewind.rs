@@ -441,10 +441,12 @@ fn recheck_after_lock(
             }
         }
         Ok(RewoundSidecarRead::Oversized) => quarantine_oversized_and_continue(path),
-        Err(_reread_error) => match original_parse_error {
-            Some(parse_error) => quarantine_and_continue(path, parse_error),
-            None => quarantine_oversized_and_continue(path),
-        },
+        Err(reread_error) => {
+            // Unclassified re-read failure (permission refusal, I/O error,
+            // symlink/non-regular refusal): never rename or quarantine the
+            // current entry on an unclassified error — propagate unchanged.
+            Err(reread_error)
+        }
     }
 }
 
@@ -677,15 +679,37 @@ impl SessionStore {
     /// "over-limit refusal" happens before any irreversible change and the
     /// deadlock shape "workspace rewound, truncation refused, no Undo entry,
     /// retry necessarily reproduces the same refusal" no longer occurs.
-    /// (GUI/CLI) orchestrating commands already hold the operation-level
-    /// cross-process admission flock (`lock_rewound_turns_file`) before the
-    /// precheck and hold it to the truncation landing site, so the
-    /// precheck-to-landing window is closed by the admission lock; the same
-    /// check at the truncate landing site remains defense in depth (identical
-    /// refusal semantics). Tests/callers that invoke this precheck directly do
-    /// not hold the admission lock, and the projection is used only for
-    /// prediction, never persisted.
+    /// Unlocked precheck path (uses `TryLockAndRecheck` for sidecar reads).
+    /// Orchestrating commands that already hold the 180s operation admission
+    /// flock (`lock_rewind_admission`) must call [`Self::precheck_rewind_truncate_locked`]
+    /// instead: under the held flock a second-fd `try_lock` on the same inode
+    /// always returns `None`, which would swallow oversized/corrupt sidecars as
+    /// an empty map and skip the landing's quarantine/refusal rules.
     pub fn precheck_rewind_truncate(&self, id: &str, keep_turns: u32) -> Result<()> {
+        self.precheck_rewind_truncate_impl(id, keep_turns, false)
+    }
+
+    /// Locked precheck for orchestrators already holding the rewind admission
+    /// flock (`lock_rewind_admission`). Uses the same `CallerHoldsLock` sidecar
+    /// loader (quarantine + unquarantinable-oversize refusal) as
+    /// [`Self::truncate_to_user_turn_locked`] so precheck never passes a sidecar
+    /// state on which the landing then fails after workspace restore. Passing
+    /// `_admission` ties the call lifetime to the held guard without re-locking.
+    pub fn precheck_rewind_truncate_locked(
+        &self,
+        id: &str,
+        keep_turns: u32,
+        _admission: &std::fs::File,
+    ) -> Result<()> {
+        self.precheck_rewind_truncate_impl(id, keep_turns, true)
+    }
+
+    fn precheck_rewind_truncate_impl(
+        &self,
+        id: &str,
+        keep_turns: u32,
+        caller_holds_flock: bool,
+    ) -> Result<()> {
         validate_session_id(id)?;
         let session = self
             .manager
@@ -734,7 +758,16 @@ impl SessionStore {
         // 复活。这里直接构造投影 map（当前备份 + 新记录），在其上运行与
         // 权威落点同一的 `enforce_rewound_map_budget`：Err 即该拒绝的
         // 精确复现，预检提前如实报错。
-        let mut projected = load_rewound_turns_map_for_read()?;
+        let mut projected = if caller_holds_flock {
+            // Caller already holds the admission flock: second-fd try_lock on
+            // the same inode would always return None and silently read an
+            // oversized/corrupt sidecar as an empty map, hiding the landing's
+            // quarantine refusal. Run the exact landing loader instead.
+            let _backup_guard = REWIND_BACKUP_LOCK.lock();
+            load_rewound_turns_map()?
+        } else {
+            load_rewound_turns_map_for_read()?
+        };
         // 预检同回收（limits-audit review P2）：否则预检会比可自愈的权威
         // 落点更严——purge 被跳过的死会话条目在权威落点已被清掉，预检却
         // 仍然按超预算拒绝，回退被卡在第一步。仅投影消费，不落盘（权威
@@ -2502,6 +2535,120 @@ mod tests {
         drop(peer);
         let admission = lock_rewind_admission().expect("acquires once peer releases");
         drop(admission);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn locked_precheck_refuses_unquarantinable_oversized_sidecar_before_landing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_lock, _env, tmp) = isolated_home();
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let session = store
+            .create_new("/model".into(), None, std::env::temp_dir())
+            .expect("create");
+        let id = session.metadata.id.clone();
+        let messages = vec![
+            test_message("user", "turn one".into()),
+            test_message("assistant", "answer one".into()),
+            test_message("user", "turn two".into()),
+            test_message("assistant", "answer two".into()),
+        ];
+        store
+            .update_messages(&id, messages.clone())
+            .expect("seed messages");
+
+        let sidecar = rewound_turns_path();
+        let sessions_dir = sidecar.parent().expect("sessions dir").to_path_buf();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let mut bytes = serde_json::to_vec(&serde_json::json!({})).unwrap();
+        bytes.resize((REWIND_SIDECAR_READ_CAP + 1024) as usize, b' ');
+        std::fs::write(&sidecar, &bytes).unwrap();
+
+        let admission = lock_rewind_admission().expect("admission flock");
+        std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod 0o555 sessions dir");
+        let precheck_err = store
+            .precheck_rewind_truncate_locked(&id, 1, &admission)
+            .err()
+            .map(|error| format!("{error:#}"));
+        let landing_err = store
+            .truncate_to_user_turn_locked(&id, 1, None, &admission)
+            .err()
+            .map(|error| format!("{error:#}"));
+        // Restore permissions BEFORE asserting or dropping env/temp state.
+        std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore sessions dir permissions");
+        drop(admission);
+
+        let precheck_msg =
+            precheck_err.expect("locked precheck must refuse unquarantinable oversized sidecar");
+        let landing_msg = landing_err.expect("landing must refuse the same sidecar");
+        assert!(
+            precheck_msg.contains("读取上限") || precheck_msg.contains("隔离"),
+            "precheck error should name cap/quarantine refusal: {precheck_msg}"
+        );
+        assert!(
+            landing_msg.contains("读取上限") || landing_msg.contains("隔离"),
+            "landing error should name cap/quarantine refusal: {landing_msg}"
+        );
+        assert!(
+            sidecar.exists(),
+            "failed quarantine rename must leave sidecar in place"
+        );
+        assert_eq!(
+            store.load(&id).expect("load").messages,
+            messages,
+            "refused precheck and landing must leave transcript untouched"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recheck_after_lock_propagates_reread_errors_without_quarantine_rename() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-recheck-err-test-{}",
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("real.json");
+        std::fs::write(&target, br#"{"s":[]}"#).unwrap();
+        let link = tmp.join("sidecar.json");
+        symlink(&target, &link).unwrap();
+        let parse_err =
+            serde_json::from_str::<HashMap<String, Vec<RewoundTurnsRecord>>>("{").unwrap_err();
+
+        let link_result = recheck_after_lock(&link, Some(parse_err));
+        assert!(
+            link_result.is_err(),
+            "symlink ELOOP re-read error must propagate, not quarantine"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "symlink entry must remain untouched"
+        );
+
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let chmod_err =
+            serde_json::from_str::<HashMap<String, Vec<RewoundTurnsRecord>>>("{").unwrap_err();
+        let perm_result = recheck_after_lock(&target, Some(chmod_err));
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            perm_result.is_err(),
+            "PermissionDenied re-read error must propagate, not quarantine"
+        );
+        assert!(target.exists(), "file must remain at original path");
+
+        let corrupt_files = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"))
+            .count();
+        assert_eq!(
+            corrupt_files, 0,
+            "no .corrupt-* files may be produced on read refusal"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
