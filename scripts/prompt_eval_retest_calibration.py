@@ -170,10 +170,13 @@ def read_rows(path):
         if not isinstance(row, dict):
             raise ValueError(f"{path}:{number}: JSONL row is not an object")
         try:
-            for field in KEY_FIELDS:
-                row[field]
+            key = tuple(row[field] for field in KEY_FIELDS)
+            hash(key)
+            hash(row.get("run_id"))
         except KeyError as error:
             raise ValueError(f"{path}:{number}: receipt row missing field {error}") from error
+        except TypeError as error:
+            raise ValueError(f"{path}:{number}: receipt row has unhashable key/run_id field") from error
         rows.append(row)
     return rows
 
@@ -195,7 +198,10 @@ def verify_manifest_binding(receipts, row_runs):
             # 的历史档案仍按 docstring 语义跳过）。
             raise SystemExit(f"unreadable run manifest beside receipts: {manifest}: {error}") from error
         if declared:
-            manifest_runs.add(declared)
+            try:
+                manifest_runs.add(declared)
+            except TypeError as error:
+                raise SystemExit(f"manifest run_id is not hashable: {manifest}") from error
     bound_rows = {value for value in row_runs if value is not None}
     if manifest_runs and bound_rows and manifest_runs != bound_rows:
         raise SystemExit(f"receipts do not belong to the run manifest beside them: "

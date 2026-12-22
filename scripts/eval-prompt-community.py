@@ -11,6 +11,7 @@ from collections import Counter
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import subprocess
 import time
@@ -64,6 +65,26 @@ def trial_id(variant, repetition, case):
     # 静默漂移会把完成度归账错置到错误的 trial 上——汇总端反解必须调用本
     # 函数，而不是再抄一遍公式。
     return hashlib.sha256(f"{variant}:{repetition}:{case}".encode()).hexdigest()[:16]
+
+
+def compute_observed_usage(usage, requests):
+    """Fall back to summing model-request metrics only from finite non-bool
+    numbers so model-written timing events cannot crash or poison receipts."""
+    if usage is not None or not requests:
+        return usage
+
+    def finite_values(field):
+        for request in requests:
+            value = request.get(field) if isinstance(request, dict) else None
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            if isinstance(value, float) and not math.isfinite(value):
+                continue
+            yield value
+
+    summed = {field: sum(finite_values(field))
+              for field in ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens")}
+    return legacy.sanitize_nonfinite(summed)
 
 
 def digest(path):
@@ -357,10 +378,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     names = [e["name"] for e in events]
                     usage = report.get("usage")
                     requests = legacy.request_metrics(home, report.get("session_id"))
-                    observed_usage = usage
-                    if usage is None and requests:
-                        observed_usage = {field: sum(request.get(field) or 0 for request in requests)
-                                          for field in ["input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens"]}
+                    observed_usage = compute_observed_usage(usage, requests)
                     # model_id 是稳定聚合键（profile id）；model 字段只作展示
                     # （profile 的端点模型名），别名只在 manifest 里留档。此前
                     # 别名占用 model_id 键位，别名改写即把同一运行拆成多组/

@@ -11,6 +11,7 @@ import argparse
 from collections import Counter
 import importlib.util
 import json
+import math
 from pathlib import Path
 import subprocess
 def _reject_json_constant(value):
@@ -62,11 +63,13 @@ def turn_blocks(root, report, turn):
     try:
         case_data = json.loads(case_file.read_text(encoding="utf-8"))
         if not isinstance(case_data, dict):
-            raise KeyError("prompts")
+            raise ValueError("case.json is not a JSON object")
         prompts = case_data["prompts"]
-        if not isinstance(prompts, list):
-            raise KeyError("prompts")
-    except (OSError, ValueError, KeyError, RecursionError) as error:
+        if not isinstance(prompts, list) or not prompts or not all(isinstance(p, str) for p in prompts):
+            raise ValueError("prompts must be a non-empty list of strings")
+        if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0 or turn >= len(prompts):
+            raise ValueError(f"turn {turn!r} is not a valid index into prompts")
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         raise ValueError(f"{case_file}: unreadable trial case ({error})") from error
     try:
         data = json.loads(session_text)
@@ -180,6 +183,20 @@ def code_oracle(root):
         edge_calls=([100, 20], [50, 0], [100, 100], [125, 10], [0, 50]))
 
 
+def _sum_finite_metric(requests, field):
+    total = 0
+    for request in requests if isinstance(requests, list) else []:
+        value = request.get(field) if isinstance(request, dict) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if isinstance(value, float) and not math.isfinite(value):
+            continue
+        total += value
+    if isinstance(total, float) and not math.isfinite(total):
+        return None
+    return total
+
+
 def receipt_field(row, field, receipt_file, number):
     # round-8 评审 minor：JSON 合法但缺审计字段（model_id/turn/checks/
     # model_requests/tool 计数列）的回执行原先裸 KeyError 出局且不带路径，
@@ -225,6 +242,8 @@ def audit(directory):
     except KeyError as error:
         raise ValueError(f"{manifest_path}: run manifest missing "
                          f"model_ids ({error})") from error
+    if not isinstance(models, list) or not models or not all(isinstance(m, str) for m in models):
+        raise ValueError(f"{manifest_path}: run manifest model_ids must be a non-empty list of strings")
     for original, number in zip(rows, receipt_numbers):
         row = dict(original)
         # round-8 评审 minor：行内字段此前裸 KeyError、model_id 不在 manifest
@@ -267,8 +286,7 @@ def audit(directory):
         model_requests = receipt_field(row, "model_requests", receipt_file, number)
         if row["usage_partial"] and model_requests:
             row["observed_usage"] = {
-                field: sum(request[field] for request in model_requests
-                           if request.get(field) is not None)
+                field: _sum_finite_metric(model_requests, field)
                 for field in ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens")}
         row["tool_accounting_changed"] = row["product_reported_tools"] != {
             key: row[key] for key in ("tool_calls", "failed_tools", "tool_names")}
@@ -313,22 +331,40 @@ def audit(directory):
         print(json.dumps(row, ensure_ascii=False))
 
 
+_HOST_SUBPROCESS = subprocess
+
+
 def configure_verifier_subprocess():
     global subprocess
     subprocess = sandbox.VerifierSubprocess
 
 
-if __name__ == "__main__":
-    configure_verifier_subprocess()
-    if not sandbox.isolation_available():
-        print("[prompt-audit] bubblewrap isolation unavailable; code oracles fail closed "
-              "(no unsandboxed model-code fallback)", file=sys.stderr)
+def main(argv=None):
+    global subprocess
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    args = parser.parse_args()
+    parser.add_argument("--allow-unsandboxed-verifier", action="store_true",
+                        help="explicitly opt in to unsandboxed host oracles when bubblewrap is unavailable")
+    args = parser.parse_args(argv)
+    if sandbox.isolation_available():
+        configure_verifier_subprocess()
+    elif not args.allow_unsandboxed_verifier:
+        raise SystemExit(
+            "[prompt-audit] bubblewrap isolation unavailable; refusing to recompute receipts "
+            "without a sandboxed code oracle. Run on a Linux host with bubblewrap, or pass "
+            "--allow-unsandboxed-verifier to explicitly opt in.")
+    else:
+        subprocess = _HOST_SUBPROCESS
+        print("[prompt-audit] WARNING: --allow-unsandboxed-verifier enabled; code oracles "
+              "run unsandboxed on the host", file=sys.stderr)
     # 输出端钉 UTF-8（2026-11-27 评审 P3，与 apply-prompt-adjudication/
     # prompt_eval_retest_calibration 同一收口）：审计行含中文备注，stdout
     # 编码跟随 locale 时 C locale 下会 UnicodeEncodeError，下游固定 UTF-8
     # 读回即漂移。JSONL 交接两端同码。
-    sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     audit(args.directory.resolve())
+
+
+if __name__ == "__main__":
+    main()

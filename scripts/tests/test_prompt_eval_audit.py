@@ -375,6 +375,60 @@ class ReceiptReadNamingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"manifest\.json: run manifest missing model_ids"):
                 audit.audit(root)
 
+    def test_manifest_non_list_of_string_model_ids_names_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text(json.dumps(self._receipt_row()) + "\n", encoding="utf-8")
+            for bad in ("abc", 42, ["m1", 2], []):
+                with self.subTest(model_ids=bad):
+                    (root / "manifest.json").write_text(json.dumps({"model_ids": bad}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, r"manifest\.json: run manifest model_ids"):
+                        audit.audit(root)
+
+    def test_turn_blocks_validates_prompts_turn_and_case_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trial = Path(directory)
+            sessions = trial / "home" / "sessions"
+            sessions.mkdir(parents=True)
+            (sessions / "session.json").write_text(json.dumps({
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "p0"}]}]}),
+                encoding="utf-8")
+            case_file = trial / "case.json"
+            for bad_prompts in ([], [1, 2], "p0", 42):
+                case_file.write_text(json.dumps({"prompts": bad_prompts}), encoding="utf-8")
+                with self.subTest(prompts=bad_prompts), \
+                        self.assertRaisesRegex(ValueError, r"case\.json: unreadable trial case"):
+                    audit.turn_blocks(trial, {"session_id": "session"}, 0)
+            case_file.write_text(json.dumps({"prompts": ["p0"]}), encoding="utf-8")
+            for bad_turn in (-1, 1, "0", True, None):
+                with self.subTest(turn=bad_turn), \
+                        self.assertRaisesRegex(ValueError, r"case\.json: unreadable trial case"):
+                    audit.turn_blocks(trial, {"session_id": "session"}, bad_turn)
+            for non_object in ("null", "[]", "42"):
+                case_file.write_text(non_object, encoding="utf-8")
+                with self.subTest(case_json=non_object), \
+                        self.assertRaisesRegex(ValueError, r"case\.json: unreadable trial case"):
+                    audit.turn_blocks(trial, {"session_id": "session"}, 0)
+
+    def test_audit_observed_usage_sums_only_finite_numeric_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = dict(self._receipt_row(), scenario="consult", turn=0,
+                       model_requests=[
+                           {"input_tokens": "x", "output_tokens": True, "cache_hit_tokens": 3},
+                           {"input_tokens": 10, "output_tokens": 4},
+                           "not-a-dict",
+                       ], usage=None)
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}), encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                audit.audit(root)
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["observed_usage"],
+                             {"input_tokens": 10, "output_tokens": 4,
+                              "cache_hit_tokens": 3, "cache_miss_tokens": 0})
+
     def test_model_id_absent_from_manifest_names_receipt_file(self):
         # round-8 评审 minor：model_id 不在 manifest 时 models.index 裸
         # ValueError（'ghost' is not in list）不带路径，多目录审计无从定位。
