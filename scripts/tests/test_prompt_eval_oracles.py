@@ -928,43 +928,52 @@ class VerifierRunnerDefaultAndProtocolTests(unittest.TestCase):
         return '{"a":' * depth + '1' + '}' * depth
 
     def test_default_runner_none_never_executes_model_code_on_host(self):
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
-            root = base / "trial"
-            root.mkdir()
-            marker = base / "outside-marker.txt"
-            (root / "test_probe.py").write_text(
-                "import pathlib, unittest\n"
-                f"pathlib.Path({str(marker)!r}).write_text('unsandboxed')\n"
-                "class T(unittest.TestCase):\n"
-                "    def test_ok(self):\n"
-                "        self.assertTrue(True)\n")
-            result = self.sandbox.run_unittest_bounded(root, timeout=10)
-            self.assertFalse(marker.exists(),
-                             "runner=None must never run model code on the host")
-            if not self.sandbox.isolation_available():
-                self.assertFalse(result)
-            else:
-                self.assertTrue(result)
+        # Markers live directly in /tmp: inside bwrap, --tmpfs /tmp masks host /tmp,
+        # so a sandboxed write succeeds into ephemeral tmpfs while the host file
+        # stays absent. Writing into the host tempdir itself would raise
+        # FileNotFoundError inside the sandbox because that directory is unmounted.
+        nonce = f"{os.getpid()}-{time.time_ns()}"
+        marker = Path("/tmp") / f"pinvou-unsandboxed-marker-{nonce}.txt"
+        oracle_marker = Path("/tmp") / f"pinvou-oracle-marker-{nonce}.txt"
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                root = base / "trial"
+                root.mkdir()
+                (root / "test_probe.py").write_text(
+                    "import pathlib, unittest\n"
+                    f"pathlib.Path({str(marker)!r}).write_text('unsandboxed')\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n"
+                    "        self.assertTrue(True)\n")
+                result = self.sandbox.run_unittest_bounded(root, timeout=10)
+                self.assertFalse(marker.exists(),
+                                 "runner=None must never run model code on the host")
+                if not self.sandbox.isolation_available():
+                    self.assertFalse(result)
+                else:
+                    self.assertTrue(result)
 
-            oracle_root = base / "oracle"
-            oracle_root.mkdir()
-            oracle_marker = base / "oracle-outside-marker.txt"
-            (oracle_root / "probe_oracle.py").write_text(
-                "import pathlib\n"
-                "def discount(price, percent):\n"
-                f"    pathlib.Path({str(oracle_marker)!r}).write_text('unsandboxed')\n"
-                "    return price * (100 - percent) / 100\n")
-            oracle_result = self.sandbox.run_randomized_oracle(
-                oracle_root, None, "probe_oracle", "discount",
-                sample=lambda rng: [100, 20], reference=lambda args: 80,
-                timeout=10, count=1, edge_calls=([100, 20],))
-            self.assertFalse(oracle_marker.exists(),
-                             "oracle runner=None must never run model code on the host")
-            if not self.sandbox.isolation_available():
-                self.assertFalse(oracle_result)
-            else:
-                self.assertTrue(oracle_result)
+                oracle_root = base / "oracle"
+                oracle_root.mkdir()
+                (oracle_root / "probe_oracle.py").write_text(
+                    "import pathlib\n"
+                    "def discount(price, percent):\n"
+                    f"    pathlib.Path({str(oracle_marker)!r}).write_text('unsandboxed')\n"
+                    "    return price * (100 - percent) / 100\n")
+                oracle_result = self.sandbox.run_randomized_oracle(
+                    oracle_root, None, "probe_oracle", "discount",
+                    sample=lambda rng: [100, 20], reference=lambda args: 80,
+                    timeout=10, count=1, edge_calls=([100, 20],))
+                self.assertFalse(oracle_marker.exists(),
+                                 "oracle runner=None must never run model code on the host")
+                if not self.sandbox.isolation_available():
+                    self.assertFalse(oracle_result)
+                else:
+                    self.assertTrue(oracle_result)
+        finally:
+            marker.unlink(missing_ok=True)
+            oracle_marker.unlink(missing_ok=True)
 
     def test_unittest_marker_recursion_error_returns_false(self):
         runner = self._FakeRunner(f"{self.sandbox.UNITTEST_MARKER}{{\"deep-unittest-marker\": 1}}\n")
