@@ -554,7 +554,7 @@ pub(crate) fn open_private_lock_file(path: &Path) -> io::Result<std::fs::File> {
 /// state-file cap — bounding the disk read below what the importer accepts
 /// would make an identical re-import of a large package report conflicting
 /// content.
-fn open_private_data_file_within(path: &Path, max_bytes: u64) -> io::Result<std::fs::File> {
+pub(crate) fn open_private_data_file(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -575,8 +575,17 @@ fn open_private_data_file_within(path: &Path, max_bytes: u64) -> io::Result<std:
         options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     }
     let file = options.open(path)?;
-    let metadata = refuse_non_regular_file(&file, path)?;
-    if metadata.len() > max_bytes {
+    refuse_non_regular_file(&file, path)?;
+    Ok(file)
+}
+
+/// [`open_private_data_file`] plus a caller-chosen size bound: the open-time
+/// check is the fail-fast half (one extra `fstat` on the already-gated
+/// handle, refused before any read); [`read_capped`] closes the
+/// append-after-gate window and bounds the allocation either way.
+fn open_private_data_file_within(path: &Path, max_bytes: u64) -> io::Result<std::fs::File> {
+    let file = open_private_data_file(path)?;
+    if file.metadata()?.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
