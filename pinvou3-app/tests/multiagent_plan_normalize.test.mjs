@@ -307,7 +307,7 @@ test('forwarder 必须转发结构化 worker_status，展示层不得解析进�
   );
   assert.match(
     arm,
-    /"worker_status": worker_status/,
+    /"worker_status": worker_status\b/,
     'AgentProgress payload 必须携带转换后的 worker_status 令牌',
   );
   // mailbox 的 ToolCallStarted 合成事件同样必须带令牌（工具执行中），且经

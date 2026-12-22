@@ -2584,6 +2584,15 @@ impl AppEngine {
         session_id: &str,
         shell_cleanup_failed: bool,
     ) -> bool {
+        // The aborted forwarder's RecoveryPersistence::drop only closes its
+        // sender and joins on a detached teardown thread. Await its writer's
+        // drain signal (bounded) before finish_reclaimed_lifecycle_turn writes
+        // assistant_done and emits chat:done.
+        forwarder::flush_session_recovery_writers_bounded(
+            session_id,
+            forwarder::RECOVERY_PERSISTENCE_FLUSH_TIMEOUT,
+        )
+        .await;
         let terminal = finish_reclaimed_lifecycle_turn(
             &self.turn_lifecycle,
             app,

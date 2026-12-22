@@ -723,6 +723,7 @@ run_pinned_identity_and_recovery_tests() {
     platform::prefs::tests::upsert_folds_explicit_default_ports \
     platform::prefs::tests::upsert_preserves_case_sensitive_url_userinfo \
     features::assistant::engine::forwarder::tests::model_recovery_forwarder_abort_settles_only_waiting_children \
+    features::assistant::engine::forwarder::tests::concurrent_child_recovery_operations_same_agent_are_all_settled \
     features::assistant::timing::tests::model_recovery_roundtrips_on_current_timing_turn; do
     output=$( cd "$APP" && cargo test --lib --locked --features benchmark-hooks \
       "$test" -- --exact --test-threads=1 2>&1 ) || { printf '%s\n' "$output"; return 1; }

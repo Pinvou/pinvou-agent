@@ -17,6 +17,8 @@ type ChildRecoveryKey = (String, String);
 const MAX_SETTLED_CHILD_OPERATIONS: usize = 1024;
 const MAX_PENDING_CHILD_OPERATIONS: usize = 256;
 const MAX_CHILD_RECOVERY_KEY_CHARS: usize = 128;
+pub(super) const RECOVERY_PERSISTENCE_FLUSH_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(2);
 
 /// Bound an agent/operation identity used as an in-memory map key. Long ids
 /// keep a prefix plus a hash suffix so distinct huge keys stay distinct while
@@ -41,12 +43,28 @@ struct PendingChildRecovery {
     anonymous: bool,
 }
 
+struct InsertWaitingOutcome {
+    receipt: Option<RecoveryReceipt>,
+    evicted_stopped: Vec<RecoveryReceipt>,
+}
+
+impl InsertWaitingOutcome {
+    fn rejected() -> Self {
+        Self {
+            receipt: None,
+            evicted_stopped: Vec::new(),
+        }
+    }
+}
+
 /// Waiting child recovery receipts keyed by `(agent_id, operation_id)` so two
 /// concurrent operations on the same child agent never overwrite each other.
 /// Receipts without an `operation_id` (tool/provider observer sites omit it)
-/// get a per-agent synthesized identity stamped back onto the receipt. An
-/// operation-scoped bounded tombstone rejects late waiting replays for a
-/// settled operation without suppressing later operations on the same agent.
+/// get a best-effort per-agent synthesized identity stamped back onto the
+/// receipt when unambiguous. Bounded tombstones are written ONLY for
+/// episode-final receipt states (`recovered`/`interrupted`) and worker-terminal
+/// settlement (`settle_agent_operations`), never for `cancelled`/`stopped`
+/// receipts because CodeWhale can reopen the same `operation_id` after them.
 #[derive(Default)]
 struct ChildRecoveryReceipts {
     pending: BTreeMap<u64, PendingChildRecovery>,
@@ -100,17 +118,27 @@ impl ChildRecoveryReceipts {
         Some(entry)
     }
 
+    /// Insert a new pending entry, returning `stopped` receipts for any
+    /// oldest entries evicted by the pending cap so callers can close their
+    /// live cards and persist the settlement instead of leaking them.
     fn insert_pending(
         &mut self,
         agent_key: String,
         key: ChildRecoveryKey,
         receipt: RecoveryReceipt,
         anonymous: bool,
-    ) {
-        if self.pending.len() >= MAX_PENDING_CHILD_OPERATIONS {
-            if let Some(oldest_seq) = self.pending.keys().next().copied() {
-                let _ = self.remove_pending_seq(oldest_seq);
-            }
+    ) -> Vec<RecoveryReceipt> {
+        let mut evicted_stopped = Vec::new();
+        while self.pending.len() >= MAX_PENDING_CHILD_OPERATIONS {
+            let Some(oldest_seq) = self.pending.keys().next().copied() else {
+                break;
+            };
+            let Some(mut entry) = self.remove_pending_seq(oldest_seq) else {
+                break;
+            };
+            entry.receipt.state = "stopped".into();
+            entry.receipt.next_retry_at_ms = None;
+            evicted_stopped.push(entry.receipt);
         }
         let seq = self.next_pending_seq;
         self.next_pending_seq = self.next_pending_seq.saturating_add(1);
@@ -124,6 +152,7 @@ impl ChildRecoveryReceipts {
                 anonymous,
             },
         );
+        evicted_stopped
     }
 
     fn update_pending_receipt(
@@ -137,65 +166,84 @@ impl ChildRecoveryReceipts {
     }
 
     /// Track a waiting child receipt under its operation identity. Missing
-    /// `operation_id`s are synthesized and stamped back onto the receipt.
-    /// Returns the stamped receipt, or `None` for a receipt without a child
-    /// agent or a late waiting replay of an already-settled operation.
-    fn insert_waiting(&mut self, mut receipt: RecoveryReceipt) -> Option<RecoveryReceipt> {
-        let agent_id = receipt.agent_id.clone()?;
+    /// `operation_id`s reuse an entry only when it is the unique anonymous
+    /// candidate for the same `turn_id` with `attempt <= receipt.attempt`
+    /// (covering same-attempt deadline extensions and unambiguous retries);
+    /// zero or multiple candidates mint a fresh synthetic identity so an
+    /// ambiguous receipt never overwrites a neighbor. Tombstoned operations
+    /// (`recovered`/`interrupted` or worker-terminal settlement) are rejected
+    /// with `receipt: None`; rejection never inserts or evicts.
+    fn insert_waiting(&mut self, mut receipt: RecoveryReceipt) -> InsertWaitingOutcome {
+        let Some(agent_id) = receipt.agent_id.clone() else {
+            return InsertWaitingOutcome::rejected();
+        };
         let agent_key = bounded_identity_part(&agent_id);
         if let Some(operation_id) = receipt.operation_id.clone() {
             let key = (agent_key, bounded_identity_part(&operation_id));
             if self.tombstone_keys.contains(&key) {
-                return None;
+                return InsertWaitingOutcome::rejected();
             }
             if let Some(&seq) = self.by_operation.get(&key) {
-                return self.update_pending_receipt(seq, receipt);
-            }
-            self.insert_pending(key.0.clone(), key, receipt.clone(), false);
-            return Some(receipt);
-        }
-        let mut matched = None;
-        if let Some(seqs) = self.by_agent.get(&agent_key) {
-            for &seq in seqs {
-                let Some(entry) = self.pending.get(&seq) else {
-                    continue;
+                return InsertWaitingOutcome {
+                    receipt: self.update_pending_receipt(seq, receipt),
+                    evicted_stopped: Vec::new(),
                 };
-                if !entry.anonymous || entry.receipt.turn_id != receipt.turn_id {
-                    continue;
-                }
-                // Only an increasing attempt identifies a continuation of the
-                // same anonymous operation. Receipts at the same attempt are
-                // kept distinct because concurrent tool/provider observations
-                // omit operation_id and must not overwrite each other.
-                if entry.receipt.attempt < receipt.attempt {
-                    matched = Some(seq);
-                }
             }
-        }
-        if let Some(seq) = matched {
-            let Some(stamped_id) = self
-                .pending
-                .get(&seq)
-                .and_then(|entry| entry.receipt.operation_id.clone())
-            else {
-                return None;
+            let evicted_stopped = self.insert_pending(key.0.clone(), key, receipt.clone(), false);
+            return InsertWaitingOutcome {
+                receipt: Some(receipt),
+                evicted_stopped,
             };
-            receipt.operation_id = Some(stamped_id);
-            return self.update_pending_receipt(seq, receipt);
+        }
+        let candidates: Vec<u64> = self
+            .by_agent
+            .get(&agent_key)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&seq| {
+                self.pending.get(&seq).is_some_and(|entry| {
+                    entry.anonymous
+                        && entry.receipt.turn_id == receipt.turn_id
+                        && entry.receipt.attempt <= receipt.attempt
+                })
+            })
+            .collect();
+        if let [seq] = candidates.as_slice() {
+            if let Some(stamped_id) = self
+                .pending
+                .get(seq)
+                .and_then(|entry| entry.receipt.operation_id.clone())
+            {
+                receipt.operation_id = Some(stamped_id);
+                return InsertWaitingOutcome {
+                    receipt: self.update_pending_receipt(*seq, receipt),
+                    evicted_stopped: Vec::new(),
+                };
+            }
         }
         let synthetic = self.next_anonymous_identity(&agent_key);
         receipt.operation_id = Some(synthetic.clone());
         let key = (agent_key.clone(), bounded_identity_part(&synthetic));
-        if self.tombstone_keys.contains(&key) {
-            return None;
+        let evicted_stopped = self.insert_pending(agent_key, key, receipt.clone(), true);
+        InsertWaitingOutcome {
+            receipt: Some(receipt),
+            evicted_stopped,
         }
-        self.insert_pending(agent_key, key, receipt.clone(), true);
-        Some(receipt)
     }
 
-    /// Settle a non-waiting child receipt. The operation tombstone rejects a
-    /// late waiting replay of this exact operation while leaving future
-    /// operations on the same agent admissible. Returns the stamped receipt.
+    /// Settle a non-waiting child receipt by removing the matching pending
+    /// entry and stamping its identity onto the returned receipt. Only
+    /// episode-final states (`recovered`/`interrupted`) write an operation
+    /// tombstone: CodeWhale can emit `cancelled`/`stopped` for an inner attempt
+    /// or dropped future and later reopen the same `operation_id`, so those
+    /// states leave the operation admissible for a subsequent `waiting`.
+    /// Anonymous terminals match only same-turn anonymous entries (no
+    /// cross-turn fallback) and never create tombstones; an unmatched
+    /// anonymous terminal is returned unchanged with `operation_id: None`,
+    /// matching pre-PR passthrough where `upsertRecoveryNotice` in
+    /// `model-recovery.js` matches `(agent_id, operation_id)` with both
+    /// `operation_id`s absent (`undefined`) on the anonymous card.
     fn settle_operation(&mut self, mut receipt: RecoveryReceipt) -> RecoveryReceipt {
         let Some(agent_id) = receipt.agent_id.clone() else {
             return receipt;
@@ -206,43 +254,47 @@ impl ChildRecoveryReceipts {
             if let Some(&seq) = self.by_operation.get(&key) {
                 let _ = self.remove_pending_seq(seq);
             }
-            self.mark_settled_operation(key);
+            if matches!(receipt.state.as_str(), "recovered" | "interrupted") {
+                self.mark_settled_operation(key);
+            }
             return receipt;
         }
-        let mut matched = None;
-        let mut anonymous_count = 0usize;
-        if let Some(seqs) = self.by_agent.get(&agent_key) {
-            for &seq in seqs {
-                let Some(entry) = self.pending.get(&seq) else {
-                    continue;
-                };
-                if !entry.anonymous {
-                    continue;
-                }
-                anonymous_count += 1;
-                let same_turn = entry.receipt.turn_id == receipt.turn_id;
-                if same_turn && entry.receipt.attempt <= receipt.attempt {
-                    matched = Some(seq);
-                } else if same_turn && matched.is_none() {
-                    matched = Some(seq);
-                } else if matched.is_none() && anonymous_count == 1 {
-                    matched = Some(seq);
-                }
-            }
-        }
-        if let Some(seq) = matched {
+        let candidates: Vec<(u64, u32)> = self
+            .by_agent
+            .get(&agent_key)
+            .into_iter()
+            .flatten()
+            .filter_map(|&seq| {
+                let entry = self.pending.get(&seq)?;
+                (entry.anonymous && entry.receipt.turn_id == receipt.turn_id)
+                    .then_some((seq, entry.receipt.attempt))
+            })
+            .collect();
+        let mut exact = candidates
+            .iter()
+            .copied()
+            .filter(|(_, attempt)| *attempt == receipt.attempt);
+        let unique_exact = exact
+            .next()
+            .and_then(|first| exact.next().is_none().then_some(first));
+        let chosen = unique_exact
+            .map(|(seq, _)| seq)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|(_, attempt)| *attempt <= receipt.attempt)
+                    .min_by_key(|(seq, attempt)| (std::cmp::Reverse(*attempt), *seq))
+                    .map(|(seq, _)| seq)
+            })
+            .or_else(|| (candidates.len() == 1).then(|| candidates[0].0));
+        if let Some(seq) = chosen {
             if let Some(entry) = self.remove_pending_seq(seq) {
                 if let Some(synthetic) = entry.receipt.operation_id {
                     receipt.operation_id = Some(synthetic);
                 }
-                self.mark_settled_operation(entry.key);
-                return receipt;
             }
         }
-        let synthetic = self.next_anonymous_identity(&agent_key);
-        receipt.operation_id = Some(synthetic.clone());
-        let key = (agent_key, bounded_identity_part(&synthetic));
-        self.mark_settled_operation(key);
         receipt
     }
 
@@ -318,20 +370,79 @@ enum RecoveryWriterCommand {
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
+static SESSION_RECOVERY_WRITERS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, Vec<tokio::sync::watch::Receiver<bool>>>>,
+> = std::sync::OnceLock::new();
+
+fn session_recovery_writers()
+-> &'static std::sync::Mutex<HashMap<String, Vec<tokio::sync::watch::Receiver<bool>>>> {
+    SESSION_RECOVERY_WRITERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn recovery_writer_done(rx: &tokio::sync::watch::Receiver<bool>) -> bool {
+    *rx.borrow() || rx.has_changed().is_err()
+}
+
+/// Await writers for `session_id` that are already draining after their sender
+/// closed (abort/Drop or forwarder teardown), bounded by one shared budget.
+/// Used by reclaim before `finish_turn`/`assistant_done` because an aborted
+/// forwarder's detached `join()` does not itself make rows durable before
+/// task reap. Writer threads never touch this registry lock.
+pub(super) async fn flush_session_recovery_writers_bounded(
+    session_id: &str,
+    budget: std::time::Duration,
+) -> bool {
+    let receivers: Vec<tokio::sync::watch::Receiver<bool>> = {
+        let mut map = session_recovery_writers()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut matched = Vec::new();
+        map.retain(|key, list| {
+            list.retain(|rx| !recovery_writer_done(rx));
+            if key == session_id {
+                matched = list.clone();
+            }
+            !list.is_empty()
+        });
+        matched
+    };
+    if receivers.is_empty() {
+        return true;
+    }
+    let drain = async {
+        for mut rx in receivers {
+            let _ = rx.wait_for(|done| *done).await;
+        }
+    };
+    if tokio::time::timeout(budget, drain).await.is_err() {
+        eprintln!(
+            "[pinvou3-app] recovery writer drain timed out after {budget:?} sid={session_id}"
+        );
+        return false;
+    }
+    true
+}
+
 /// Single ordered writer for recovery timeline rows. The event loop only emits
 /// live notices and enqueues rows; this dedicated blocking thread serializes
 /// the global `scheduled_mutation` lock and file appends in FIFO order.
-/// Normal teardown awaits [`flush_async`](Self::flush_async); abort/Drop closes
-/// and joins the writer so queued rows (including stopped notices) are durable
-/// before the forwarder task is reaped.
+/// Durability before `assistant_done`/`chat:done` is provided by explicit
+/// bounded flush barriers (`TurnComplete`, stream-stop `finalize` via
+/// [`flush_async_bounded`](Self::flush_async_bounded), and reclaim's
+/// [`flush_session_recovery_writers_bounded`]). Abort/Drop closes the sender
+/// inline and hands `join()` to a detached teardown thread, which never blocks
+/// a runtime worker and by itself does not guarantee durability before task
+/// reap; the writer still signals `done` once its drain finishes so reclaim
+/// can await it within a bounded budget.
 struct RecoveryPersistence {
     sender: std::sync::Mutex<Option<Sender<RecoveryWriterCommand>>>,
     join: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    enqueue_error_logged: AtomicBool,
 }
 
 impl RecoveryPersistence {
     fn spawn(store: SessionStore, session_id: String) -> std::sync::Arc<Self> {
-        Self::spawn_with(move |job| match job {
+        Self::spawn_with(Some(session_id.clone()), move |job| match job {
             RecoveryPersistenceJob::Receipt {
                 receipt,
                 foreground_turn_id,
@@ -354,12 +465,13 @@ impl RecoveryPersistence {
         })
     }
 
-    fn spawn_with<F>(mut persist: F) -> std::sync::Arc<Self>
+    fn spawn_with<F>(session_id: Option<String>, mut persist: F) -> std::sync::Arc<Self>
     where
         F: FnMut(RecoveryPersistenceJob) + Send + 'static,
     {
         let (sender, receiver) = mpsc::channel::<RecoveryWriterCommand>();
-        let join = std::thread::Builder::new()
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        let join = match std::thread::Builder::new()
             .name("pinvou-recovery-persistence".into())
             .spawn(move || {
                 while let Ok(command) = receiver.recv() {
@@ -370,11 +482,28 @@ impl RecoveryPersistence {
                         }
                     }
                 }
-            })
-            .ok();
+                done_tx.send_replace(true);
+            }) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                eprintln!("[pinvou3-app] failed to spawn recovery persistence writer: {error}");
+                None
+            }
+        };
+        if let (Some(sid), Some(_)) = (session_id, join.as_ref()) {
+            let mut map = session_recovery_writers()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.entry(sid).or_default().push(done_rx);
+            map.retain(|_, list| {
+                list.retain(|rx| !recovery_writer_done(rx));
+                !list.is_empty()
+            });
+        }
         std::sync::Arc::new(Self {
             sender: std::sync::Mutex::new(Some(sender)),
             join: std::sync::Mutex::new(join),
+            enqueue_error_logged: AtomicBool::new(false),
         })
     }
 
@@ -383,9 +512,19 @@ impl RecoveryPersistence {
             .sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
+        let sent = guard
             .as_ref()
-            .is_some_and(|sender| sender.send(command).is_ok())
+            .is_some_and(|sender| sender.send(command).is_ok());
+        if !sent
+            && !self
+                .enqueue_error_logged
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            eprintln!(
+                "[pinvou3-app] recovery persistence writer enqueue failed; suppressing further enqueue errors for this writer"
+            );
+        }
+        sent
     }
 
     fn enqueue_receipt(&self, receipt: &RecoveryReceipt) {
@@ -411,20 +550,34 @@ impl RecoveryPersistence {
         ));
     }
 
+    /// Unbounded queue barrier; production callers must use
+    /// [`flush_async_bounded`](Self::flush_async_bounded) (or wrap this future
+    /// in `tokio::time::timeout`) so a dead/slow disk never hangs terminal UI.
     async fn flush_async(&self) {
         let (reply, done) = tokio::sync::oneshot::channel();
         if self.enqueue(RecoveryWriterCommand::Flush(reply)) {
             let _ = done.await;
         }
     }
+
+    async fn flush_async_bounded(&self, budget: std::time::Duration) {
+        if tokio::time::timeout(budget, self.flush_async())
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "[pinvou3-app] recovery persistence flush timed out after {budget:?}; continuing to terminal emission"
+            );
+        }
+    }
 }
 
 impl Drop for RecoveryPersistence {
     fn drop(&mut self) {
-        // Close the queue first: the writer drains every accepted job before
-        // `recv` returns `None`. Closing the sender is a cheap non-blocking
-        // operation, so it may run inline (even on a runtime worker), and
-        // accepted jobs remain durable in FIFO order.
+        // Close the queue first: the writer drains every accepted job in FIFO
+        // order before `recv` returns `None`. Closing the sender is a cheap
+        // non-blocking operation, so it may run inline (even on a runtime
+        // worker); drain completion is signalled on `done_tx`.
         self.sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -464,21 +617,26 @@ impl<F: FnMut(&RecoveryReceipt)> ChildRecoveryObservations<F> {
         }
     }
 
-    /// Normal teardown: emit stopped notices, enqueue their persistence, and
-    /// await the ordered writer so the forwarder resolves only after the
-    /// timeline is durable.
+    /// Normal teardown: emit and enqueue stopped notices, then await a
+    /// bounded flush of the ordered writer so remaining rows are durable
+    /// before `assistant_done`/`chat:done` without hanging on a dead disk.
     async fn finalize(&mut self, persistence: &RecoveryPersistence) {
         self.publish_drained_stopped();
-        persistence.flush_async().await;
+        persistence
+            .flush_async_bounded(RECOVERY_PERSISTENCE_FLUSH_TIMEOUT)
+            .await;
     }
 }
 
 impl<F: FnMut(&RecoveryReceipt)> Drop for ChildRecoveryObservations<F> {
     fn drop(&mut self) {
         // Reclaim can abort the forwarder without closing the event stream
-        // normally. End its waiting notices without claiming the workers exited.
-        // The writer handle closes and joins after this drop, so the enqueued
-        // stopped rows are durable before the aborted task is reaped.
+        // normally. End its waiting notices without claiming the workers exited:
+        // `publish_stopped` emits and enqueues `stopped` rows synchronously.
+        // Dropping the last `RecoveryPersistence` afterwards only closes the
+        // sender inline and hands `join()` to a detached teardown thread, so
+        // durability before task reap relies on reclaim's bounded session
+        // drain (`flush_session_recovery_writers_bounded`), not this drop.
         self.publish_drained_stopped();
     }
 }
@@ -2213,6 +2371,12 @@ pub(crate) fn spawn_event_forwarder(
                         (plan_used, plan_snapshot, todos_snapshot)
                     };
 
+                    // 先刷空恢复回执后台写队列，再完成权威时间线并发 chat:done：
+                    // 前端终态事件会重新读取整份时间线，超时仅降级记日志，
+                    // 绝不因磁盘卡死阻塞终态通知。
+                    recovery_persistence
+                        .flush_async_bounded(RECOVERY_PERSISTENCE_FLUSH_TIMEOUT)
+                        .await;
                     // 先完成权威时间线，再发 chat:done。前端终态事件会据此重新
                     // 读取整份时间线，补齐后台运行/页面恢复期间漏掉的本地事件。
                     // 收尾只走 observation 版一次:tool_calls/catalog 摘要随
@@ -2677,7 +2841,17 @@ pub(crate) fn spawn_event_forwarder(
                     }
                     let receipt = if receipt.agent_id.is_some() {
                         if receipt.state == "waiting" {
-                            match child_recovery_observations.pending.insert_waiting(receipt) {
+                            let outcome =
+                                child_recovery_observations.pending.insert_waiting(receipt);
+                            for evicted in &outcome.evicted_stopped {
+                                publish_recovery_receipt(
+                                    &app,
+                                    &recovery_persistence,
+                                    &session_id,
+                                    evicted,
+                                );
+                            }
+                            match outcome.receipt {
                                 Some(receipt) => receipt,
                                 None => {
                                     // A settled operation's late waiting
@@ -2742,6 +2916,12 @@ pub(crate) fn spawn_event_forwarder(
             m.on_turn_aborted(&session_id);
         }
         crate::features::memory::discard_turn_capture(&session_id);
+        // Settle remaining child waits to `stopped` and flush the writer
+        // BEFORE finish_reclaimed_lifecycle_turn writes assistant_done and
+        // emits chat:done (which re-reads the authoritative timeline).
+        child_recovery_observations
+            .finalize(&recovery_persistence)
+            .await;
         match finish_reclaimed_lifecycle_turn(
             &turn_lifecycle,
             &app,
@@ -2769,9 +2949,6 @@ pub(crate) fn spawn_event_forwarder(
                 });
             }
         }
-        child_recovery_observations
-            .finalize(&recovery_persistence)
-            .await;
         eprintln!(
             "[pinvou3-app] event forwarder stopped for session {session_id} (engine shut down?)"
         );
@@ -2846,10 +3023,15 @@ mod tests {
         use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
         let mut observations = super::ChildRecoveryReceipts::new();
         let receipt = recovery_receipt(Some("child-a"), Some("operation-a"), None, "waiting");
-        assert!(observations.insert_waiting(receipt.clone()).is_some());
+        assert!(
+            observations
+                .insert_waiting(receipt.clone())
+                .receipt
+                .is_some()
+        );
         let mut second = receipt;
         second.agent_id = Some("child-b".into());
-        assert!(observations.insert_waiting(second).is_some());
+        assert!(observations.insert_waiting(second).receipt.is_some());
         assert!(
             super::finish_child_recovery(&mut observations, "child-a", Status::Running).is_empty()
         );
@@ -2886,6 +3068,7 @@ mod tests {
                     None,
                     "waiting",
                 ))
+                .receipt
                 .is_none()
         );
     }
@@ -2898,8 +3081,13 @@ mod tests {
         let mut second = base.clone();
         second.operation_id = Some("operation-2".into());
         second.attempt = 2;
-        assert!(observations.insert_waiting(base.clone()).is_some());
-        assert!(observations.insert_waiting(second.clone()).is_some());
+        assert!(observations.insert_waiting(base.clone()).receipt.is_some());
+        assert!(
+            observations
+                .insert_waiting(second.clone())
+                .receipt
+                .is_some()
+        );
         assert_eq!(
             observations.pending_len(),
             2,
@@ -2919,33 +3107,49 @@ mod tests {
         );
         assert_eq!(observations.pending_len(), 0);
         // Both operations are tombstoned; a late waiting replay is rejected.
-        assert!(observations.insert_waiting(base.clone()).is_none());
-        assert!(observations.insert_waiting(second.clone()).is_none());
+        assert!(observations.insert_waiting(base.clone()).receipt.is_none());
+        assert!(
+            observations
+                .insert_waiting(second.clone())
+                .receipt
+                .is_none()
+        );
         assert_eq!(observations.pending_len(), 0);
         // Operation-scoped tombstones do not suppress a later operation on the
         // same agent.
         let next_operation =
             recovery_receipt(Some("child-a"), Some("operation-3"), None, "waiting");
-        assert!(observations.insert_waiting(next_operation).is_some());
+        assert!(
+            observations
+                .insert_waiting(next_operation)
+                .receipt
+                .is_some()
+        );
         assert_eq!(observations.pending_len(), 1);
     }
 
     #[test]
     fn anonymous_child_operations_get_distinct_identities_and_settle() {
         use deepseek_tui::tools::subagent::AgentWorkerStatus as Status;
-        // Two concurrent observations at the same attempt without
-        // operation_id must not overwrite each other.
+        // An anonymous waiting at a lower attempt than the sole in-flight
+        // candidate cannot be a continuation of that candidate, so it mints
+        // a distinct synthetic identity and both stay pending.
         let mut concurrent_agent = super::ChildRecoveryReceipts::new();
-        let base = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+        let mut base = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+        base.attempt = 2;
         let first = concurrent_agent
             .insert_waiting(base.clone())
+            .receipt
             .expect("first anonymous waiting inserts");
         let first_id = first.operation_id.clone().expect("synthetic id stamped");
         assert!(
             !first_id.is_empty() && first_id.chars().count() <= super::MAX_CHILD_RECOVERY_KEY_CHARS
         );
+        let mut concurrent = base.clone();
+        concurrent.attempt = 1;
         let concurrent = concurrent_agent
-            .insert_waiting(base.clone())
+            .insert_waiting(concurrent)
+            .receipt
             .expect("concurrent anonymous waiting inserts");
         let concurrent_id = concurrent
             .operation_id
@@ -2974,6 +3178,7 @@ mod tests {
                 Some("turn-2"),
                 "waiting",
             ))
+            .receipt
             .expect("anonymous waiting inserts");
         let synthetic_id = first.operation_id.clone().expect("synthetic id stamped");
         let mut retry = recovery_receipt(Some("child-b"), None, Some("turn-2"), "waiting");
@@ -2981,6 +3186,7 @@ mod tests {
         retry.next_retry_at_ms = Some(1_900_000_000_999);
         let retry = observations
             .insert_waiting(retry)
+            .receipt
             .expect("retry updates anonymous operation");
         assert_eq!(retry.operation_id.as_deref(), Some(synthetic_id.as_str()));
         assert_eq!(retry.attempt, 2);
@@ -2994,7 +3200,8 @@ mod tests {
             Some(synthetic_id.as_str())
         );
         assert_eq!(observations.pending_len(), 0);
-        assert!(observations.is_operation_settled("child-b", &synthetic_id));
+        // Anonymous settlements never write tombstones for synthetic ids.
+        assert!(!observations.is_operation_settled("child-b", &synthetic_id));
         assert!(
             observations
                 .insert_waiting(recovery_receipt(
@@ -3003,6 +3210,7 @@ mod tests {
                     Some("turn-2"),
                     "waiting"
                 ))
+                .receipt
                 .is_some()
         );
     }
@@ -3018,6 +3226,7 @@ mod tests {
                     Some("turn-1"),
                     "waiting",
                 ))
+                .receipt
                 .is_none()
         );
         assert_eq!(observations.pending_len(), 0);
@@ -3042,6 +3251,7 @@ mod tests {
                     None,
                     "waiting",
                 ))
+                .receipt
                 .is_none()
         );
         assert!(
@@ -3052,6 +3262,7 @@ mod tests {
                     None,
                     "waiting",
                 ))
+                .receipt
                 .is_some()
         );
         assert!(!observations.is_operation_settled("child-a", "operation-2"));
@@ -3082,6 +3293,7 @@ mod tests {
                     None,
                     "waiting",
                 ))
+                .receipt
                 .is_some()
         );
         assert!(
@@ -3095,6 +3307,7 @@ mod tests {
                     None,
                     "waiting",
                 ))
+                .receipt
                 .is_none()
         );
         assert_eq!(observations.pending_len(), 1);
@@ -3113,6 +3326,7 @@ mod tests {
                     None,
                     "waiting",
                 ))
+                .receipt
                 .is_some()
         );
         let agent_key = super::bounded_identity_part(&long_agent);
@@ -3130,18 +3344,30 @@ mod tests {
         );
 
         let mut filled = super::ChildRecoveryReceipts::new();
+        let mut evicted_total = Vec::new();
         for index in 0..super::MAX_PENDING_CHILD_OPERATIONS + 5 {
             let operation = format!("operation-{index}");
-            assert!(
-                filled
-                    .insert_waiting(recovery_receipt(
-                        Some("child-a"),
-                        Some(&operation),
-                        None,
-                        "waiting",
-                    ))
-                    .is_some()
+            let outcome = filled.insert_waiting(recovery_receipt(
+                Some("child-a"),
+                Some(&operation),
+                None,
+                "waiting",
+            ));
+            assert!(outcome.receipt.is_some());
+            evicted_total.extend(outcome.evicted_stopped);
+        }
+        assert_eq!(
+            evicted_total.len(),
+            5,
+            "overflow must emit stopped receipts for each evicted pending operation"
+        );
+        for (index, evicted) in evicted_total.iter().enumerate() {
+            assert_eq!(
+                evicted.operation_id.as_deref(),
+                Some(format!("operation-{index}").as_str())
             );
+            assert_eq!(evicted.state, "stopped");
+            assert!(evicted.next_retry_at_ms.is_none());
         }
         assert_eq!(filled.pending_len(), super::MAX_PENDING_CHILD_OPERATIONS);
         let first_key = (
@@ -3155,6 +3381,271 @@ mod tests {
         );
         assert!(!filled.by_operation.contains_key(&first_key));
         assert!(filled.by_operation.contains_key(&last_key));
+    }
+
+    #[test]
+    fn cancelled_and_stopped_receipts_allow_same_operation_reopen() {
+        for reopen_state in ["cancelled", "stopped"] {
+            let mut observations = super::ChildRecoveryReceipts::new();
+            let op = format!("op-reopen-{reopen_state}");
+            let mut first = recovery_receipt(Some("child-a"), Some(&op), Some("turn-1"), "waiting");
+            first.attempt = 1;
+            let first_out = observations.insert_waiting(first);
+            assert!(first_out.receipt.is_some());
+            assert!(first_out.evicted_stopped.is_empty());
+
+            let mut end =
+                recovery_receipt(Some("child-a"), Some(&op), Some("turn-1"), reopen_state);
+            end.attempt = 2;
+            end.next_retry_at_ms = None;
+            let settled = observations.settle_operation(end);
+            assert_eq!(settled.operation_id.as_deref(), Some(op.as_str()));
+            assert_eq!(observations.pending_len(), 0);
+            assert!(
+                !observations.is_operation_settled("child-a", &op),
+                "{reopen_state} must not tombstone an operation that can reopen"
+            );
+
+            for attempt in [3, 4] {
+                let mut waiting =
+                    recovery_receipt(Some("child-a"), Some(&op), Some("turn-1"), "waiting");
+                waiting.attempt = attempt;
+                let outcome = observations.insert_waiting(waiting);
+                let receipt = outcome.receipt.expect("reopened waiting must be admitted");
+                assert_eq!(receipt.attempt, attempt);
+                assert_eq!(receipt.state, "waiting");
+            }
+            assert_eq!(
+                observations.pending_len(),
+                1,
+                "reopened attempts must update the same operation slot"
+            );
+            let pending_entry = observations
+                .pending
+                .values()
+                .next()
+                .expect("one pending entry");
+            assert_eq!(pending_entry.receipt.attempt, 4);
+            assert_eq!(pending_entry.receipt.state, "waiting");
+        }
+    }
+
+    #[test]
+    fn interrupted_and_recovered_still_tombstone_late_waiting_on_same_operation() {
+        for final_state in ["recovered", "interrupted"] {
+            let mut observations = super::ChildRecoveryReceipts::new();
+            let op = format!("op-final-{final_state}");
+            assert!(
+                observations
+                    .insert_waiting(recovery_receipt(
+                        Some("child-a"),
+                        Some(&op),
+                        Some("turn-1"),
+                        "waiting",
+                    ))
+                    .receipt
+                    .is_some()
+            );
+            observations.settle_operation(recovery_receipt(
+                Some("child-a"),
+                Some(&op),
+                Some("turn-1"),
+                final_state,
+            ));
+            assert!(observations.is_operation_settled("child-a", &op));
+            assert!(
+                observations
+                    .insert_waiting(recovery_receipt(
+                        Some("child-a"),
+                        Some(&op),
+                        Some("turn-1"),
+                        "waiting",
+                    ))
+                    .receipt
+                    .is_none(),
+                "late waiting after {final_state} must be rejected"
+            );
+            let next_op = format!("{op}-next");
+            assert!(
+                observations
+                    .insert_waiting(recovery_receipt(
+                        Some("child-a"),
+                        Some(&next_op),
+                        Some("turn-1"),
+                        "waiting",
+                    ))
+                    .receipt
+                    .is_some(),
+                "a new operation_id on the same agent must remain admissible"
+            );
+        }
+    }
+
+    #[test]
+    fn anonymous_retry_never_overwrites_or_cross_stamps_ambiguous_neighbor() {
+        // Two concurrent anonymous operations A and B on the same agent and
+        // turn, both pending at attempt 1 with distinct synthetic ids, mirror
+        // the pre-fix loop where A's attempt-2 retry matched both (`1 < 2`)
+        // and last-seq-won overwrote B's slot and stamped B's id on A's retry.
+        let mut seeded = super::ChildRecoveryReceipts::new();
+        let id_a = seeded.next_anonymous_identity("child-a");
+        let id_b = seeded.next_anonymous_identity("child-a");
+        let key_a = ("child-a".to_string(), id_a.clone());
+        let key_b = ("child-a".to_string(), id_b.clone());
+        let mut sa = recovery_receipt(Some("child-a"), Some(&id_a), Some("turn-1"), "waiting");
+        sa.next_retry_at_ms = Some(1_900_000_000_111);
+        let mut sb = recovery_receipt(Some("child-a"), Some(&id_b), Some("turn-1"), "waiting");
+        sb.next_retry_at_ms = Some(1_900_000_000_333);
+        seeded.insert_pending("child-a".into(), key_a.clone(), sa, true);
+        seeded.insert_pending("child-a".into(), key_b.clone(), sb, true);
+        assert_eq!(seeded.pending_len(), 2);
+        assert_ne!(id_a, id_b);
+
+        let mut retry_a = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+        retry_a.attempt = 2;
+        retry_a.next_retry_at_ms = Some(1_900_000_000_444);
+        let outcome = seeded.insert_waiting(retry_a);
+        let retry_receipt = outcome.receipt.expect("retry admitted");
+        assert_ne!(
+            retry_receipt.operation_id.as_deref(),
+            Some(id_b.as_str()),
+            "A's retry must never be cross-stamped with B's synthetic id"
+        );
+        let a_entry = seeded
+            .by_operation
+            .get(&key_a)
+            .and_then(|seq| seeded.pending.get(seq))
+            .expect("A remains pending under its own key");
+        assert_eq!(a_entry.receipt.attempt, 1);
+        assert_eq!(a_entry.receipt.next_retry_at_ms, Some(1_900_000_000_111));
+        assert_eq!(a_entry.receipt.operation_id.as_deref(), Some(id_a.as_str()));
+        assert_eq!(a_entry.receipt.agent_id.as_deref(), Some("child-a"));
+        let b_entry = seeded
+            .by_operation
+            .get(&key_b)
+            .and_then(|seq| seeded.pending.get(seq))
+            .expect("B remains pending under its own key");
+        assert_eq!(b_entry.receipt.attempt, 1);
+        assert_eq!(b_entry.receipt.next_retry_at_ms, Some(1_900_000_000_333));
+        assert_eq!(b_entry.receipt.operation_id.as_deref(), Some(id_b.as_str()));
+        assert_eq!(b_entry.receipt.agent_id.as_deref(), Some("child-a"));
+        assert_eq!(b_entry.key, key_b);
+
+        // Pure `insert_waiting` flow: A advances to attempt 2, then B at
+        // attempt 1 is unambiguously a new op and gets its own id; a further
+        // ambiguous attempt-2 waiting still touches neither original entry.
+        let mut observations = super::ChildRecoveryReceipts::new();
+        let mut a1 = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+        a1.next_retry_at_ms = Some(1_900_000_000_111);
+        let flow_a_id = observations
+            .insert_waiting(a1)
+            .receipt
+            .and_then(|r| r.operation_id)
+            .expect("A gets synthetic id");
+        let mut a2 = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+        a2.attempt = 2;
+        assert_eq!(
+            observations
+                .insert_waiting(a2)
+                .receipt
+                .and_then(|r| r.operation_id)
+                .as_deref(),
+            Some(flow_a_id.as_str())
+        );
+        let mut b1 = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+        b1.next_retry_at_ms = Some(1_900_000_000_333);
+        let flow_b_id = observations
+            .insert_waiting(b1)
+            .receipt
+            .and_then(|r| r.operation_id)
+            .expect("B gets synthetic id");
+        assert_ne!(flow_a_id, flow_b_id);
+        let mut a_retry2 = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+        a_retry2.attempt = 2;
+        let ambiguous = observations.insert_waiting(a_retry2).receipt.unwrap();
+        assert_ne!(ambiguous.operation_id.as_deref(), Some(flow_b_id.as_str()));
+        let ids_in_pending: Vec<_> = observations
+            .pending
+            .values()
+            .filter_map(|e| e.receipt.operation_id.as_deref())
+            .collect();
+        assert!(ids_in_pending.contains(&flow_a_id.as_str()));
+        assert!(ids_in_pending.contains(&flow_b_id.as_str()));
+    }
+
+    #[test]
+    fn anonymous_cross_turn_terminal_does_not_settle_other_turn_entry() {
+        let mut observations = super::ChildRecoveryReceipts::new();
+        let first = observations
+            .insert_waiting(recovery_receipt(
+                Some("child-a"),
+                None,
+                Some("turn-1"),
+                "waiting",
+            ))
+            .receipt
+            .unwrap();
+        let synthetic_id = first.operation_id.clone().unwrap();
+        let terminal = observations.settle_operation(recovery_receipt(
+            Some("child-a"),
+            None,
+            Some("turn-3"),
+            "recovered",
+        ));
+        assert_eq!(
+            terminal.operation_id.as_deref(),
+            None,
+            "cross-turn anonymous terminal must pass through unstamped"
+        );
+        assert_eq!(observations.pending_len(), 1);
+        assert!(
+            observations
+                .by_operation
+                .values()
+                .any(
+                    |seq| observations.pending[seq].receipt.operation_id.as_deref()
+                        == Some(synthetic_id.as_str())
+                ),
+            "turn-1 anonymous entry must remain pending"
+        );
+        assert!(!observations.is_operation_settled("child-a", &synthetic_id));
+    }
+
+    #[test]
+    fn anonymous_same_attempt_deadline_extension_updates_in_place() {
+        let mut observations = super::ChildRecoveryReceipts::new();
+        let first = observations
+            .insert_waiting(recovery_receipt(
+                Some("child-a"),
+                None,
+                Some("turn-1"),
+                "waiting",
+            ))
+            .receipt
+            .unwrap();
+        let synthetic_id = first.operation_id.clone().unwrap();
+        let mut extension = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+        extension.next_retry_at_ms = Some(1_900_000_060_000);
+        let updated = observations.insert_waiting(extension).receipt.unwrap();
+        assert_eq!(updated.operation_id.as_deref(), Some(synthetic_id.as_str()));
+        assert_eq!(updated.next_retry_at_ms, Some(1_900_000_060_000));
+        assert_eq!(observations.pending_len(), 1);
+    }
+
+    #[test]
+    fn unmatched_anonymous_terminal_mints_no_key_and_no_tombstone() {
+        let mut observations = super::ChildRecoveryReceipts::new();
+        let terminal = observations.settle_operation(recovery_receipt(
+            Some("child-a"),
+            None,
+            Some("turn-1"),
+            "stopped",
+        ));
+        assert_eq!(terminal.operation_id, None);
+        assert_eq!(observations.pending_len(), 0);
+        assert!(observations.anonymous_counters.is_empty());
+        assert!(observations.tombstone_keys.is_empty());
+        assert!(!observations.is_operation_settled("child-a", "pinvou-anonymous-1"));
     }
 
     #[test]
@@ -3221,8 +3712,20 @@ mod tests {
             let mut completed = waiting.clone();
             completed.agent_id = Some("completed-child".into());
             completed.operation_id = Some("completed-operation".into());
-            assert!(observations.pending.insert_waiting(waiting).is_some());
-            assert!(observations.pending.insert_waiting(completed).is_some());
+            assert!(
+                observations
+                    .pending
+                    .insert_waiting(waiting)
+                    .receipt
+                    .is_some()
+            );
+            assert!(
+                observations
+                    .pending
+                    .insert_waiting(completed)
+                    .receipt
+                    .is_some()
+            );
             assert_eq!(
                 super::finish_child_recovery(
                     &mut observations.pending,
@@ -3236,6 +3739,7 @@ mod tests {
                 observations
                     .pending
                     .insert_waiting(second_waiting)
+                    .receipt
                     .is_some()
             );
             let _ = ready_tx.send(());
@@ -3314,7 +3818,7 @@ mod tests {
     async fn ordered_recovery_persistence_serializes_receipts_and_terminals() {
         let sunk = Arc::new(Mutex::new(Vec::<super::RecoveryPersistenceJob>::new()));
         let sink = sunk.clone();
-        let writer = super::RecoveryPersistence::spawn_with(move |job| {
+        let writer = super::RecoveryPersistence::spawn_with(None, move |job| {
             sink.lock().unwrap().push(job);
         });
         let waiting = recovery_receipt(Some("child-a"), Some("op-1"), None, "waiting");
@@ -3346,7 +3850,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (job_tx, job_rx) = std::sync::mpsc::channel::<super::RecoveryPersistenceJob>();
-        let writer = super::RecoveryPersistence::spawn_with(move |job| {
+        let writer = super::RecoveryPersistence::spawn_with(None, move |job| {
             let _ = started_tx.send(());
             let _ = release_rx.recv();
             let _ = job_tx.send(job);
@@ -3393,7 +3897,7 @@ mod tests {
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (drained_tx, drained_rx) = std::sync::mpsc::channel::<()>();
-        let writer = super::RecoveryPersistence::spawn_with(move |_job| {
+        let writer = super::RecoveryPersistence::spawn_with(None, move |_job| {
             let _ = started_tx.send(());
             let _ = release_rx.recv();
             let _ = drained_tx.send(());
@@ -3440,7 +3944,7 @@ mod tests {
         let sunk = Arc::new(Mutex::new(Vec::<super::RecoveryPersistenceJob>::new()));
         let notices = Arc::new(Mutex::new(Vec::<super::RecoveryReceipt>::new()));
         let sink = sunk.clone();
-        let writer = super::RecoveryPersistence::spawn_with(move |job| {
+        let writer = super::RecoveryPersistence::spawn_with(None, move |job| {
             sink.lock().unwrap().push(job);
         });
         let publish_writer = writer.clone();
@@ -3457,6 +3961,7 @@ mod tests {
             observations
                 .pending
                 .insert_waiting(waiting.clone())
+                .receipt
                 .is_some()
         );
         writer.enqueue_receipt(&waiting);
@@ -3485,7 +3990,7 @@ mod tests {
         let sunk = Arc::new(Mutex::new(Vec::<super::RecoveryPersistenceJob>::new()));
         let notices = Arc::new(Mutex::new(Vec::<super::RecoveryReceipt>::new()));
         let sink = sunk.clone();
-        let writer = super::RecoveryPersistence::spawn_with(move |job| {
+        let writer = super::RecoveryPersistence::spawn_with(None, move |job| {
             sink.lock().unwrap().push(job);
         });
         let publish_writer = writer.clone();
@@ -3503,6 +4008,7 @@ mod tests {
             observations
                 .pending
                 .insert_waiting(waiting_b.clone())
+                .receipt
                 .is_some()
         );
         writer.enqueue_receipt(&waiting_b);
@@ -3510,6 +4016,7 @@ mod tests {
             observations
                 .pending
                 .insert_waiting(waiting_a.clone())
+                .receipt
                 .is_some()
         );
         writer.enqueue_receipt(&waiting_a);
@@ -3585,6 +4092,163 @@ mod tests {
                             "model_recovery_terminal".to_string(),
                         ),
                     ]
+                );
+            });
+            crate::features::assistant::timing::clear_session(&session_id);
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_recovery_writer_bounded_drain_times_out_then_completes() {
+        static NEXT_DRAIN_TEST_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let unique = NEXT_DRAIN_TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let session_id = format!("drain-signal-{}-{unique}", std::process::id());
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (drained_tx, drained_rx) = std::sync::mpsc::channel::<()>();
+        let writer =
+            super::RecoveryPersistence::spawn_with(Some(session_id.clone()), move |_job| {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                let _ = drained_tx.send(());
+            });
+        writer.enqueue_receipt(&recovery_receipt(
+            Some("child-a"),
+            Some("op-blocked"),
+            None,
+            "waiting",
+        ));
+        tokio::task::spawn_blocking(move || started_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Drop the writer Arc so its sender closes; the writer thread is still
+        // blocked on `release_rx` and cannot signal `done` yet.
+        drop(writer);
+        let drained_while_blocked = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::flush_session_recovery_writers_bounded(
+                &session_id,
+                std::time::Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("bounded session drain must return promptly while writer is blocked");
+        assert!(
+            !drained_while_blocked,
+            "blocked writer must cause the bounded session drain to take its timeout branch"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || drained_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let drained_after_release = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::flush_session_recovery_writers_bounded(
+                &session_id,
+                std::time::Duration::from_secs(2),
+            ),
+        )
+        .await
+        .expect("released writer drain must finish within outer budget");
+        assert!(
+            drained_after_release,
+            "session drain after writer release must observe completion"
+        );
+    }
+
+    #[test]
+    fn none_admitted_group_job_persisted_after_turn_b_starts_skips_timeline() {
+        crate::platform::test_support::with_temp_home("forwarder-none-group-writer", || {
+            let home = crate::platform::paths::pinvou3_home();
+            let store =
+                super::SessionStore::boot_with_scheduled_root(home.join("scheduled")).unwrap();
+            let session = store
+                .create_new("recovery-none-group".into(), None, home)
+                .unwrap();
+            let session_id = session.metadata.id;
+            let captured_at_admission =
+                crate::features::assistant::timing::current_foreground_turn_id(&session_id);
+            assert_eq!(captured_at_admission, None);
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(16 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                // Admission captures `None` (e.g. active-turn lookup missed at
+                // admission). Simulate a queued writer job that only reaches
+                // the timeline store AFTER turn B has started.
+                let (job_tx, job_rx) = std::sync::mpsc::channel::<()>();
+                let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let store_for_writer = store.clone();
+                let sid_for_writer = session_id.clone();
+                let writer = super::RecoveryPersistence::spawn_with(
+                    Some(session_id.clone()),
+                    move |job| match job {
+                        super::RecoveryPersistenceJob::Receipt {
+                            receipt,
+                            foreground_turn_id,
+                        } => {
+                            if receipt.state == "admission-barrier" {
+                                let _ = started_tx.send(());
+                                let _ = release_rx.recv();
+                            } else {
+                                let _ = job_tx.send(());
+                            }
+                            crate::features::assistant::timing::record_model_recovery_with_group(
+                                &store_for_writer,
+                                &sid_for_writer,
+                                &receipt,
+                                foreground_turn_id.as_deref(),
+                            );
+                        }
+                        _ => {}
+                    },
+                );
+                let mut barrier =
+                    recovery_receipt(Some("child-barrier"), Some("barrier"), None, "waiting");
+                barrier.state = "admission-barrier".into();
+                writer.enqueue_receipt(&barrier);
+                tokio::task::spawn_blocking(move || started_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                // Job admitted with `None` foreground group before turn B starts.
+                let foreground = recovery_receipt(None, Some("fg-op"), None, "interrupted");
+                writer.enqueue_receipt_with_group(&foreground, captured_at_admission);
+                // Turn B starts before the writer thread is released.
+                let turn_b = crate::features::assistant::timing::start_turn(&session_id);
+                release_tx.send(()).unwrap();
+                writer
+                    .flush_async_bounded(std::time::Duration::from_secs(5))
+                    .await;
+                drop(writer);
+                assert!(
+                    job_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .is_ok()
+                );
+                let rows: Vec<_> = crate::features::assistant::timing::read_timeline(&session_id)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.event == "model_recovery")
+                    .collect();
+                assert!(
+                    rows.iter().all(|row| row.turn_id != turn_b),
+                    "None admission group must never attach to turn B: {rows:?}"
+                );
+                assert!(
+                    !rows.iter().any(|row| row
+                        .model_recovery
+                        .as_ref()
+                        .is_some_and(|r| r.operation_id.as_deref() == Some("fg-op"))),
+                    "None foreground admission group must write no foreground row"
                 );
             });
             crate::features::assistant::timing::clear_session(&session_id);
