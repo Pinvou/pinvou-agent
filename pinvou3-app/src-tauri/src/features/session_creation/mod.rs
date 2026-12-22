@@ -350,16 +350,29 @@ fn resolve_creation_model(
 ) -> std::result::Result<(String, Option<String>), String> {
     match model_id.map(str::trim) {
         Some(id) if !id.is_empty() => {
-            // A degraded read is a different fault from a missing model
-            // (round-11 finding 9): "does not match a saved model" would
-            // misdirect the caller toward fixing the id when settings.json
-            // itself is unreadable. The refusal stays fail-loud either way;
-            // only the diagnosis differs.
-            let Some(prefs) = UserPrefs::load_for_validation() else {
-                return Err(
-                    "settings read degraded: the existing settings file could not be read or parsed; model_id cannot be verified against the saved models"
-                        .to_string(),
-                );
+            // Parse/schema degradation is permanent for this payload and uses
+            // the `"settings read degraded"` marker. A non-NotFound IO error is
+            // transient and must NEVER match `is_permanent_creation_error` so
+            // the spool watcher spends its retry budget instead of poisoning
+            // the request on attempt 1. A clean Missing read keeps the prior
+            // synthesized-defaults lookup (no persisting default load).
+            let prefs = match UserPrefs::load_for_validation_detail() {
+                crate::platform::prefs::SettingsValidationLoad::Loaded(prefs) => prefs,
+                crate::platform::prefs::SettingsValidationLoad::Missing => {
+                    UserPrefs::defaults_for_validation()
+                }
+                crate::platform::prefs::SettingsValidationLoad::Degraded => {
+                    return Err(
+                        "settings read degraded: the existing settings file could not be read or parsed; model_id cannot be verified against the saved models"
+                            .to_string(),
+                    );
+                }
+                crate::platform::prefs::SettingsValidationLoad::IoError(_) => {
+                    return Err(
+                        "settings temporarily unreadable (io error); retry shortly — model_id cannot be verified against the saved models"
+                            .to_string(),
+                    );
+                }
             };
             let Some(saved) = prefs.model_by_id(id) else {
                 return Err(format!("model_id '{id}' does not match a saved model"));
@@ -5092,6 +5105,102 @@ mod tests {
             error.contains("no-such-model") && error.contains("does not match a saved model"),
             "{error}"
         );
+    }
+
+    /// Non-NotFound IO errors (here mode 0000 PermissionDenied) must classify
+    /// as retryable, never as the permanent `"settings read degraded"` marker,
+    /// and a spool record carrying the refusal must stay pending rather than
+    /// being moved to `failed/` on attempt 1.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_io_error_retries_spool_without_attempt_one_poison() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _home = TempHome::new();
+        let store = store_with_requester();
+        let settings = crate::platform::paths::settings_path();
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{}").unwrap();
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o000)).unwrap();
+        struct RestoreMode(std::path::PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+        let restore = RestoreMode(settings.clone());
+        if std::fs::read(&settings).is_ok() {
+            // Root / capability-enabled runner ignores mode 0000; restore and
+            // skip rather than assert a non-reproducible errno.
+            return;
+        }
+
+        assert!(matches!(
+            UserPrefs::load_for_validation_detail(),
+            crate::platform::prefs::SettingsValidationLoad::IoError(_)
+        ));
+        let default = ("app-default-model".to_string(), None);
+        let error = resolve_creation_model(|| default.clone(), Some("no-such-model")).unwrap_err();
+        assert!(error.contains("settings temporarily unreadable"), "{error}");
+        assert!(!error.contains("settings read degraded"), "{error}");
+        assert!(
+            !is_permanent_creation_error(&error),
+            "IO error wording must not match PERMANENT_MARKERS: {error}"
+        );
+
+        struct IoRefusalCreator;
+        impl SessionCreator for IoRefusalCreator {
+            async fn create(
+                &self,
+                input: CreateSessionInput,
+            ) -> std::result::Result<CreatedSession, String> {
+                let (model, model_id) = resolve_creation_model(
+                    || ("app-default-model".to_string(), None),
+                    input.model_id.as_deref(),
+                )?;
+                Ok(CreatedSession {
+                    id: format!("should-not-create-{model}"),
+                    title: format!("{model_id:?}"),
+                    first_message_delivered: None,
+                })
+            }
+        }
+
+        let notifier = StubNotifier::default();
+        let mut retries = RetryState::default();
+        let spool = write_spool(
+            "io99999",
+            &spool_record_json(&[("model_id", serde_json::json!("any-model"))]),
+        );
+        process_pending_spool(&IoRefusalCreator, &store, &notifier, &mut retries).await;
+        assert!(
+            spool.exists(),
+            "transient settings IO error must leave the spool file live for retry"
+        );
+        assert!(
+            !failed_dir().join("io99999.json").exists(),
+            "attempt-1 quarantine into failed/ must not happen for an IO error"
+        );
+        assert!(
+            retries.attempts.is_empty(),
+            "the outer drain's unreadable-settings feature gate pauses without spending budget"
+        );
+
+        // Drive `process_spool_file` directly to bypass the outer feature-switch
+        // drain pause and exercise the creator-error disposition itself: it
+        // must return `Processed::Retry` (never `Processed::Poison`) and leave
+        // the spool file live on disk rather than quarantining it.
+        let disposition =
+            process_spool_file(&spool, &IoRefusalCreator, &store, &notifier, &mut retries).await;
+        assert!(
+            matches!(disposition, Processed::Retry(ref error) if error.to_string().contains("settings temporarily unreadable")),
+            "settings IO error must map to Processed::Retry, got disposition without retry"
+        );
+        assert!(
+            spool.exists() && !failed_dir().join("io99999.json").exists(),
+            "Processed::Retry leaves the spool record live instead of quarantining it"
+        );
+        drop(restore);
     }
 
     /// Round-23 M2: headless `agentic_` sessions are the fourth unattended

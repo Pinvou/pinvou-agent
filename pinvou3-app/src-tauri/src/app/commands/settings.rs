@@ -167,106 +167,79 @@ pub(super) fn apply_model_credential(
         let typed_key = !model.api_key.trim().is_empty();
         model.mark_missing();
         if live_reference.is_some() || typed_key {
-            // Even with no recorded reference, the deterministic model
-            // reference is where a legacy writer's store.set would have
-            // landed — attempt the removal (a benign miss downgrades to the
-            // post-commit warning).
-            deferred_delete = Some(live_reference.unwrap_or_else(|| model.credential_reference()));
+            deferred_delete =
+                Some(live_reference.unwrap_or_else(|| CredentialReference::for_model(&model.id)));
         }
     } else {
+        let key = model.api_key.trim().to_string();
+        let server_reference = old
+            .and_then(SavedModel::validated_credential_reference)
+            .unwrap_or_else(|| CredentialReference::for_model(&model.id));
         match action {
-            CredentialEditAction::KeepExisting => {
+            CredentialEditAction::KeepExisting if old.is_some() => {
                 if let Some(old) = old {
                     model.credential_ref = old.credential_ref.clone();
                     model.credential_state = old.credential_state;
                     model.has_secret = old.has_secret;
-                } else if model.api_key.trim().is_empty() {
-                    model.mark_missing();
-                } else {
-                    let reference = model.credential_reference();
-                    store
-                        .set(&reference, model.api_key.trim())
-                        .map_err(|e| e.user_message())?;
-                    model.mark_configured(reference);
                 }
             }
-            CredentialEditAction::Replace => {
-                let key = model.api_key.trim().to_string();
-                if key.is_empty() {
-                    model.mark_missing();
-                } else {
-                    let reference = model.credential_reference();
-                    // Capture the working secret before the overwrite (review
-                    // P2): the commit may still fail after this set, and the
-                    // caller must restore the old value so the saved model's
-                    // credential keeps working. Three-way read (review P2):
-                    // a keystore READ ERROR must not collapse into "no
-                    // previous secret" — the replacement would then proceed
-                    // without a restore record and a failed commit would
-                    // leave the working credential replaced by the key the
-                    // failed save wrote. Refuse the save here, before any
-                    // keyring effect: the working configuration is left
-                    // exactly as it was. The read is AUTHORITATIVE (review
-                    // P2): the process-local VALUE_CACHE survives other
-                    // processes' committed writes for the same reference, so
-                    // a cached capture would restore a stale locally
-                    // observed value over the last committed one on
-                    // rollback.
-                    let previous = if old.is_some() {
-                        match store.get_authoritative(&reference) {
-                            Ok(value) => value,
-                            Err(e) => {
-                                return Err(format!(
-                                    "the previous credential could not be read from the keyring ({}); \
-                                     refusing to replace it — the saved configuration is left unchanged",
-                                    e.user_message()
-                                ));
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    if previous.is_none()
-                        && old.is_some()
-                        && store.os_keyring_unreachable(&reference)
-                    {
-                        return Err(
-                            "the previous credential could not be verified because the OS keyring is unreachable; \
-                             refusing to replace it — the saved configuration is left unchanged"
-                                .to_string(),
-                        );
+            CredentialEditAction::KeepExisting | CredentialEditAction::Replace
+                if key.is_empty() =>
+            {
+                model.mark_missing();
+            }
+            CredentialEditAction::KeepExisting | CredentialEditAction::Replace => {
+                // Never derive the write target from the client's
+                // `model.credential_ref` (`credential_reference()` prefers it):
+                // only the stored validated pointer or this model id's
+                // deterministic slot may receive the write.
+                let reference = server_reference;
+                // Capture unconditionally from the authoritative backend —
+                // including fresh ids and KeepExisting-with-key — so an
+                // orphaned prior value at our canonical slot is restored too.
+                // A read error refuses before any keyring effect.
+                let previous = match store.get_authoritative(&reference) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        return Err(format!(
+                            "the previous credential could not be read from the keyring ({}); \
+                             refusing to replace it — the saved configuration is left unchanged",
+                            e.user_message()
+                        ));
                     }
-                    store.set(&reference, &key).map_err(|e| e.user_message())?;
-                    // Crash window (tracked in #992): a crash between this
-                    // capture/set and the prefs commit leaves the new secret
-                    // live under the deterministic reference — the
-                    // unconfirmed-write window.
-                    // Round-36 review (zhuowp P2 / J P2): a VERIFIED prior
-                    // absence is recovery-relevant too — a failed commit
-                    // must DELETE the newly written entry, or the reported
-                    // failure still leaves the resolved credential working
-                    // (including the prior-empty-configuration case).
-                    // `written` is what THIS save stored, so the
-                    // commit-failure restore can tell its own write from a
-                    // peer process's committed secret (review follow-up).
-                    credential_restore = Some(match previous {
-                        Some(previous) => CredentialRestore::Previous {
-                            reference: reference.clone(),
-                            previous,
-                            written: key.clone(),
-                        },
-                        None => CredentialRestore::Absent {
-                            reference: reference.clone(),
-                            written: key.clone(),
-                        },
-                    });
-                    model.mark_configured(reference);
+                };
+                if previous.is_none()
+                    && old.is_some_and(|m| m.credential_ref.is_some())
+                    && store.os_keyring_unreachable(&reference)
+                {
+                    return Err(
+                        "the previous credential could not be verified because the OS keyring is unreachable; \
+                         refusing to replace it — the saved configuration is left unchanged"
+                            .to_string(),
+                    );
                 }
+                store.set(&reference, &key).map_err(|e| e.user_message())?;
+                // Crash window (tracked in #992): a crash between this set and
+                // the prefs commit can still leave the new secret live — the
+                // disclosed unconfirmed-write window. Non-crash failures roll
+                // back via `credential_restore`.
+                credential_restore = Some(match previous {
+                    Some(previous) => CredentialRestore::Previous {
+                        reference: reference.clone(),
+                        previous,
+                        written: key.clone(),
+                    },
+                    None => CredentialRestore::Absent {
+                        reference: reference.clone(),
+                        written: key.clone(),
+                    },
+                });
+                model.mark_configured(reference);
             }
             CredentialEditAction::Delete => {
                 let reference = old
                     .and_then(|m| m.credential_ref.clone())
-                    .unwrap_or_else(|| model.credential_reference());
+                    .unwrap_or_else(|| CredentialReference::for_model(&model.id));
                 model.mark_missing();
                 deferred_delete = Some(reference);
             }
@@ -289,18 +262,10 @@ pub(super) enum CredentialRestore {
         /// undoes OUR write.
         written: String,
     },
-    /// Round-36 review (zhuowp P2 / J P2): when the previous-secret read
-    /// RAN (the `old.is_some()` shapes), the reference was verified ABSENT
-    /// before the save wrote it — a failed commit must DELETE the newly
-    /// written entry, or the reported failure still leaves the resolved
-    /// credential working (the prior absence, including the
-    /// empty-prior-configuration case, is preserved by the rollback).
-    /// Scope, stated honestly (review round-5): for the `old = None` shapes
-    /// (a fresh id, a stock-row conversion) NO read ran and absence is
-    /// assumed — the peer guard below still deletes only what this save
-    /// wrote, but an orphaned pre-existing secret sitting at the reference
-    /// is overwritten without capture (the same uncaptured-orphan residual
-    /// the CLI add lane carries; tracked in #992).
+    /// An authoritative read verified the target reference ABSENT before
+    /// this save wrote it (including fresh-id Replace and KeepExisting+key):
+    /// a failed commit must DELETE the newly written entry so the reported
+    /// failure does not leave the failed save's secret working.
     Absent {
         reference: CredentialReference,
         /// The value this save wrote under `reference`; the restore only
@@ -2340,24 +2305,40 @@ fn capture_search_credential_restores(
     Ok(restores)
 }
 
-fn restore_search_credential_writes(
+pub(super) fn restore_search_credential_writes(
     store: &dyn CredentialStore,
     restores: &mut Vec<(CredentialReference, Option<String>, String)>,
 ) -> Result<(), String> {
-    for (reference, previous, written) in restores.drain(..).rev() {
-        if peer_moved_our_reference(store, &reference, &written)? {
-            continue;
-        }
-        match previous {
-            Some(value) => store
-                .set(&reference, &value)
-                .map_err(|error| error.user_message())?,
-            None => store
-                .delete(&reference)
-                .map_err(|error| error.user_message())?,
+    let mut failures = Vec::new();
+    while let Some((reference, previous, written)) = restores.pop() {
+        match peer_moved_our_reference(store, &reference, &written) {
+            Ok(true) => continue,
+            Ok(false) => {
+                let result = match previous {
+                    Some(value) => store.set(&reference, &value),
+                    None => store.delete(&reference),
+                };
+                if let Err(error) = result {
+                    failures.push(format!(
+                        "search credential {} restore failed: {}",
+                        reference.account,
+                        error.user_message()
+                    ));
+                }
+            }
+            Err(error) => {
+                failures.push(format!(
+                    "search credential {} peer check failed: {error}",
+                    reference.account
+                ));
+            }
         }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
 }
 
 fn persist_search_settings(search: SearchPrefs) -> Result<UserPrefs, String> {
@@ -2384,6 +2365,7 @@ pub(super) fn persist_search_settings_inner(
         |prefs| {
             let stored_search = prefs.search.clone();
             let mut incoming = search.clone();
+            incoming.promote_legacy_top_level_api_key();
             sanitize_client_search_credentials(&mut incoming, &stored_search);
             let restores = capture_search_credential_restores(&incoming, &stored_search, store)?;
             *credential_restores.borrow_mut() = restores;
@@ -2433,6 +2415,7 @@ pub(super) fn persist_web_settings_inner(
             }
             if let Some(mut search) = patch.search.clone() {
                 let stored_search = prefs.search.clone();
+                search.promote_legacy_top_level_api_key();
                 sanitize_client_search_credentials(&mut search, &stored_search);
                 let restores = capture_search_credential_restores(&search, &stored_search, store)?;
                 *credential_restores.borrow_mut() = restores;

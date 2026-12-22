@@ -2441,14 +2441,22 @@ impl EnginePool {
             Some(prefs) => prefs,
             None if scheduled_unattended => {
                 // Unattended scheduled fires must never quarantine a corrupt
-                // settings.json or run against silently defaulted prefs.
-                let Some(prefs) = UserPrefs::load_for_validation() else {
-                    anyhow::bail!(
-                        "settings read degraded: settings.json exists but could not be read or parsed; \
-refusing to prepare the scheduled run runtime (fix or remove settings.json, then retry)"
-                    );
-                };
-                prefs
+                // settings.json or run against silently defaulted prefs
+                // (including post-quarantine absence with corrupt evidence).
+                match crate::platform::prefs::scheduled_prefs_gate() {
+                    crate::platform::prefs::ScheduledPrefsGate::Healthy(prefs) => *prefs,
+                    ref gate => {
+                        let message = gate
+                            .refusal_message(
+                                "refusing to prepare the scheduled run runtime",
+                            )
+                            .unwrap_or_else(|| {
+                                "settings read degraded: refusing to prepare the scheduled run runtime"
+                                    .to_string()
+                            });
+                        anyhow::bail!(message);
+                    }
+                }
             }
             None => UserPrefs::load(),
         };

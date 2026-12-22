@@ -1409,8 +1409,13 @@ fn preflight_settings_before_secret_resolution(context: &str) -> Result<(), CliE
     // Trigger the existing quarantine recovery on a syntax-corrupt file; a
     // downgrade/permission error stays untouched and still returns degraded.
     let _ = UserPrefs::load_with_read_provenance();
+    let remedy = if pinvou3_lib::platform::paths::settings_path().exists() {
+        "fix or remove settings.json, then retry"
+    } else {
+        "the corrupt settings.json was already moved to a quarantine copy, so retrying now starts from fresh settings"
+    };
     Err(CliError::failed(format!(
-        "settings read degraded: the existing settings file could not be read or parsed; refusing {context} before any secret resolution (fix or remove settings.json, then retry)"
+        "settings read degraded: the existing settings file could not be read or parsed; refusing {context} before any secret resolution ({remedy})"
     )))
 }
 
@@ -1490,9 +1495,10 @@ fn add<S: CredentialStore>(
     // the recovery hook's `Some(Ok(None))` snapshot assumes absence instead
     // of verifying it. The stock-conversion branch repoints
     // `rollback_reference` and can then overwrite a PRE-EXISTING secret at
-    // the repointed reference without capturing it — the same
-    // uncaptured-orphan residual the GUI's `CredentialRestore::Absent`
-    // discloses (app/commands/settings.rs; tracked in #992). Reachable only
+    // the repointed reference without capturing it — an uncaptured-orphan
+    // residual specific to this CLI add lane (the GUI `apply_model_credential`
+    // lane now captures its canonical slot unconditionally; tracked in #992).
+    // Reachable only
     // via hand-edited settings.json carrying first_run_synthesized +
     // credential_ref on the synthesized stock row; the pre-change base was
     // strictly worse (no in-lock rollback at all). On a failed commit the
@@ -1648,9 +1654,8 @@ fn add<S: CredentialStore>(
                 let reference = rollback_reference.borrow().clone();
                 // `Some(Ok(None))` records verified absence, but no capture
                 // read ran on this lane — absence is assumed. Scope honesty:
-                // the same uncaptured-orphan residual the GUI's
-                // `CredentialRestore::Absent` carries (app/commands/
-                // settings.rs; tracked in #992) — the stock-conversion
+                // the CLI add lane's own uncaptured-orphan residual (the GUI
+                // lane now captures unconditionally; tracked in #992) — the stock-conversion
                 // branch can overwrite a pre-existing secret at the
                 // repointed reference without capture (hand-edited
                 // settings.json with first_run_synthesized + credential_ref
@@ -5517,7 +5522,7 @@ fn search_set<S: CredentialStore>(
     if clear {
         require_yes(yes)?;
     }
-    preflight_settings_before_secret_resolution("the search-set replace")?;
+    preflight_settings_before_secret_resolution("settings search set")?;
     let secret = resolve_secret(api_key_env, false)?;
     let stored = if clear { None } else { secret };
     // Gate the clear-path keyring deletion on the provider actually holding
@@ -14913,5 +14918,38 @@ mod tests {
             Some("none".to_string()),
             "clearing the key keeps the endpoint's keyless statement"
         );
+    }
+}
+
+#[cfg(test)]
+mod preflight_hint_tests {
+    use super::*;
+    use crate::support::ENV_LOCK;
+    use crate::support::test_support::TempHome;
+
+    #[test]
+    fn preflight_hint_matches_post_quarantine_absence_and_context() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("preflight-hint-quarantined");
+        let settings = pinvou3_lib::platform::paths::settings_path();
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{ bad").unwrap();
+
+        let error = preflight_settings_before_secret_resolution("settings search set")
+            .expect_err("corrupt syntax file fails preflight after self-heal quarantine");
+        let message = error.to_string();
+        assert!(
+            message.contains("refusing settings search set"),
+            "{message}"
+        );
+        assert!(
+            message.contains("already moved to a quarantine copy"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("fix or remove settings.json"),
+            "{message}"
+        );
+        assert!(!home.join("settings.json").exists());
     }
 }

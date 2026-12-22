@@ -4951,3 +4951,629 @@ fn mode_changed_payload_contract_is_pinned() {
         "the mode_changed payload key set is the contract: no extra fields"
     );
 }
+
+// ---- Review fixes: server-derived model credentials, legacy search top-level
+// key capture, and non-short-circuiting multi-provider rollback ----
+
+struct PerRefFaultStore {
+    values: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    ops: std::sync::Mutex<Vec<String>>,
+    fail_set: std::sync::Mutex<std::collections::HashSet<String>>,
+    fail_get: std::sync::Mutex<std::collections::HashSet<String>>,
+    fail_delete: std::sync::Mutex<std::collections::HashSet<String>>,
+    unreachable: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl PerRefFaultStore {
+    fn new() -> Self {
+        Self {
+            values: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ops: std::sync::Mutex::new(Vec::new()),
+            fail_set: std::sync::Mutex::new(std::collections::HashSet::new()),
+            fail_get: std::sync::Mutex::new(std::collections::HashSet::new()),
+            fail_delete: std::sync::Mutex::new(std::collections::HashSet::new()),
+            unreachable: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    fn label(reference: &CredentialReference) -> String {
+        format!("{}:{}", reference.service, reference.account)
+    }
+
+    fn seed(&self, reference: &CredentialReference, value: &str) {
+        self.values
+            .lock()
+            .expect("fault store values lock")
+            .insert(Self::label(reference), value.to_string());
+    }
+
+    fn value(&self, reference: &CredentialReference) -> Option<String> {
+        self.values
+            .lock()
+            .expect("fault store values lock")
+            .get(&Self::label(reference))
+            .cloned()
+    }
+
+    fn ops(&self) -> Vec<String> {
+        self.ops.lock().expect("fault store ops lock").clone()
+    }
+
+    fn fail_set_for(&self, reference: &CredentialReference) {
+        self.fail_set
+            .lock()
+            .expect("fault store fail_set lock")
+            .insert(Self::label(reference));
+    }
+
+    fn fail_get_for(&self, reference: &CredentialReference) {
+        self.fail_get
+            .lock()
+            .expect("fault store fail_get lock")
+            .insert(Self::label(reference));
+    }
+
+    fn fail_delete_for(&self, reference: &CredentialReference) {
+        self.fail_delete
+            .lock()
+            .expect("fault store fail_delete lock")
+            .insert(Self::label(reference));
+    }
+
+    fn unreachable_for(&self, reference: &CredentialReference) {
+        self.unreachable
+            .lock()
+            .expect("fault store unreachable lock")
+            .insert(Self::label(reference));
+    }
+}
+
+impl CredentialStore for PerRefFaultStore {
+    fn get(&self, reference: &CredentialReference) -> Result<Option<String>, CredentialError> {
+        let label = Self::label(reference);
+        self.ops
+            .lock()
+            .expect("fault store ops lock")
+            .push(format!("get:{label}"));
+        if self
+            .fail_get
+            .lock()
+            .expect("fail_get lock")
+            .contains(&label)
+        {
+            return Err(CredentialError::new("injected get failure"));
+        }
+        Ok(self.value(reference))
+    }
+
+    fn get_authoritative(
+        &self,
+        reference: &CredentialReference,
+    ) -> Result<Option<String>, CredentialError> {
+        let label = Self::label(reference);
+        self.ops
+            .lock()
+            .expect("fault store ops lock")
+            .push(format!("get_authoritative:{label}"));
+        if self
+            .fail_get
+            .lock()
+            .expect("fail_get lock")
+            .contains(&label)
+        {
+            return Err(CredentialError::new("injected authoritative get failure"));
+        }
+        Ok(self.value(reference))
+    }
+
+    fn set(&self, reference: &CredentialReference, value: &str) -> Result<(), CredentialError> {
+        let label = Self::label(reference);
+        self.ops
+            .lock()
+            .expect("fault store ops lock")
+            .push(format!("set:{label}"));
+        if self
+            .fail_set
+            .lock()
+            .expect("fail_set lock")
+            .contains(&label)
+        {
+            return Err(CredentialError::new("injected set failure"));
+        }
+        self.values
+            .lock()
+            .expect("fault store values lock")
+            .insert(label, value.to_string());
+        Ok(())
+    }
+
+    fn delete(&self, reference: &CredentialReference) -> Result<(), CredentialError> {
+        let label = Self::label(reference);
+        self.ops
+            .lock()
+            .expect("fault store ops lock")
+            .push(format!("delete:{label}"));
+        if self
+            .fail_delete
+            .lock()
+            .expect("fail_delete lock")
+            .contains(&label)
+        {
+            return Err(CredentialError::new("injected delete failure"));
+        }
+        self.values
+            .lock()
+            .expect("fault store values lock")
+            .remove(&label);
+        Ok(())
+    }
+
+    fn os_keyring_unreachable(&self, reference: &CredentialReference) -> bool {
+        self.unreachable
+            .lock()
+            .expect("unreachable lock")
+            .contains(&Self::label(reference))
+    }
+}
+
+fn unique_route_model(id: &str, slug: &str, with_credential: bool) -> SavedModel {
+    let mut model = model_deletion_test_model(id, with_credential);
+    model.model = format!("wire-{slug}");
+    model.base_url = format!("https://{slug}.example.test/v1");
+    model
+}
+
+#[cfg(unix)]
+fn with_unwritable_home_commit<T>(body: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = crate::platform::paths::pinvou3_home();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555))
+        .expect("make PINVOU3_HOME read-only");
+    let result = body();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755))
+        .expect("restore PINVOU3_HOME permissions");
+    result
+}
+
+#[cfg(unix)]
+#[test]
+fn model_replace_and_keep_existing_ignore_forged_credential_ref() {
+    crate::platform::test_support::with_temp_home("model-forged-ref-server-derived", || {
+        let victim = model_deletion_test_model("m-victim", true);
+        let victim_ref = victim.credential_ref.clone().expect("victim ref");
+        seed_model_deletion_prefs(&[victim]);
+
+        let store = PerRefFaultStore::new();
+        store.seed(&victim_ref, "sk-victim-live-secret");
+        let foreign_ref = CredentialReference {
+            service: "pinvou3-mcp-secret".to_string(),
+            account: "mcp:tool:token".to_string(),
+            version: 1,
+        };
+        store.seed(&foreign_ref, "sk-mcp-live-secret");
+
+        // 1. Fresh-id Replace with a forged ref pointing at victim's model
+        //    slot: write goes ONLY to new model's canonical slot, and failed
+        //    commit restores a pre-existing orphan at that canonical slot.
+        let canonical_a = CredentialReference::for_model("m-new-a");
+        store.seed(&canonical_a, "sk-prior-orphan-a");
+        let mut model_a = unique_route_model("m-new-a", "new-a", false);
+        model_a.api_key = "sk-new-a-key".to_string();
+        model_a.credential_action = Some(CredentialEditAction::Replace);
+        model_a.credential_ref = Some(victim_ref.clone());
+        let error = with_unwritable_home_commit(|| {
+            super::settings::save_model_inner(model_a, None, &store).map(|_| ())
+        })
+        .expect_err("read-only home must fail the prefs commit");
+        assert!(error.contains("save settings failed"), "{error}");
+        assert_eq!(
+            store.value(&victim_ref).as_deref(),
+            Some("sk-victim-live-secret")
+        );
+        assert_eq!(
+            store.value(&canonical_a).as_deref(),
+            Some("sk-prior-orphan-a")
+        );
+        let ops = store.ops();
+        let victim_label = PerRefFaultStore::label(&victim_ref);
+        assert!(
+            ops.iter()
+                .any(|op| op == &format!("set:pinvou3-model-api-key:model:m-new-a")),
+            "canonical slot was written: {ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .all(|op| !op.starts_with(&format!("set:{victim_label}"))
+                    && !op.starts_with(&format!("delete:{victim_label}"))),
+            "victim slot must never be written or deleted: {ops:?}"
+        );
+
+        // 2. Fresh-id KeepExisting+key with a forged cross-service ref: write
+        //    targets only the canonical model slot and rollback deletes only
+        //    that newly written canonical entry (credential_restore armed).
+        let canonical_b = CredentialReference::for_model("m-new-b");
+        let mut model_b = unique_route_model("m-new-b", "new-b", false);
+        model_b.api_key = "sk-keep-b-key".to_string();
+        model_b.credential_action = Some(CredentialEditAction::KeepExisting);
+        model_b.credential_ref = Some(foreign_ref.clone());
+        with_unwritable_home_commit(|| {
+            super::settings::save_model_inner(model_b, None, &store).map(|_| ())
+        })
+        .expect_err("second read-only home commit must also fail");
+        assert_eq!(
+            store.value(&foreign_ref).as_deref(),
+            Some("sk-mcp-live-secret")
+        );
+        assert_eq!(
+            store.value(&canonical_b),
+            None,
+            "KeepExisting+key rollback must delete the verified-absent canonical slot"
+        );
+        let ops = store.ops();
+        assert!(
+            ops.iter()
+                .any(|op| op == &format!("set:{}", PerRefFaultStore::label(&canonical_b)))
+                && ops
+                    .iter()
+                    .any(|op| op == &format!("delete:{}", PerRefFaultStore::label(&canonical_b)))
+                && ops.iter().all(|op| !op.contains("pinvou3-mcp-secret")),
+            "KeepExisting+key must write/roll back only canonical slot: {ops:?}"
+        );
+
+        // 3. Successful commit persists the server-derived ref on disk, not
+        //    the forged client ref, so later deletes can never reach victim.
+        let mut model_c = unique_route_model("m-new-c", "new-c", false);
+        model_c.api_key = "sk-new-c-key".to_string();
+        model_c.credential_action = Some(CredentialEditAction::Replace);
+        model_c.credential_ref = Some(victim_ref.clone());
+        super::settings::save_model_inner(model_c, None, &store)
+            .expect("healthy commit with server-derived ref succeeds");
+        let persisted = UserPrefs::load_for_validation().expect("valid persisted settings");
+        let saved_c = persisted
+            .model_by_id("m-new-c")
+            .expect("new model persisted");
+        assert_eq!(
+            saved_c.credential_ref,
+            Some(CredentialReference::for_model("m-new-c")),
+            "persisted credential_ref is server-derived canonical slot"
+        );
+        assert_eq!(
+            store.value(&victim_ref).as_deref(),
+            Some("sk-victim-live-secret")
+        );
+        assert_eq!(
+            store
+                .value(&CredentialReference::for_model("m-new-c"))
+                .as_deref(),
+            Some("sk-new-c-key")
+        );
+    });
+}
+
+#[test]
+fn model_forged_credential_ref_on_unreachable_keyring_cannot_touch_victim() {
+    crate::platform::test_support::with_temp_home("model-forged-ref-unreachable", || {
+        let victim = model_deletion_test_model("m-victim-u", true);
+        let victim_ref = victim.credential_ref.clone().expect("victim ref");
+        seed_model_deletion_prefs(&[victim]);
+        let store = PerRefFaultStore::new();
+        store.seed(&victim_ref, "sk-victim-unreachable-secret");
+        store.unreachable_for(&victim_ref);
+
+        // Fresh id whose forged ref points at an unreachable victim slot:
+        // only the model's canonical slot is consulted/written. First-time
+        // set on a canonical slot without a prior stored pointer succeeds.
+        let mut fresh = unique_route_model("m-fresh-u", "fresh-u", false);
+        fresh.api_key = "sk-fresh-key".to_string();
+        fresh.credential_action = Some(CredentialEditAction::Replace);
+        fresh.credential_ref = Some(victim_ref.clone());
+        super::settings::save_model_inner(fresh, None, &store)
+            .expect("fresh-id write to own canonical slot is allowed and safe");
+        assert_eq!(
+            store.value(&victim_ref).as_deref(),
+            Some("sk-victim-unreachable-secret")
+        );
+        assert_eq!(
+            store
+                .value(&CredentialReference::for_model("m-fresh-u"))
+                .as_deref(),
+            Some("sk-fresh-key")
+        );
+
+        // Existing model with a prior stored pointer whose own canonical
+        // slot is unreachable still refuses before any set.
+        let old = model_deletion_test_model("m-old-u", true);
+        let old_ref = old.credential_ref.clone().expect("old ref");
+        seed_model_deletion_prefs(&[old, model_deletion_test_model("m-victim-u", true)]);
+        store.unreachable_for(&old_ref);
+        let mut edit = unique_route_model("m-old-u", "fresh-u", true);
+        edit.api_key = "sk-edit-u".to_string();
+        edit.credential_action = Some(CredentialEditAction::Replace);
+        edit.credential_ref = Some(victim_ref.clone());
+        let error = super::settings::save_model_inner(edit, Some(true), &store)
+            .expect_err("prior canonical pointer + unreachable keyring refuses");
+        assert!(error.contains("OS keyring is unreachable"), "{error}");
+        assert_eq!(
+            store.value(&victim_ref).as_deref(),
+            Some("sk-victim-unreachable-secret")
+        );
+    });
+}
+
+fn legacy_top_level_search(
+    provider: SearchProvider,
+    key: &str,
+    map_entry: Option<SearchCredential>,
+) -> SearchPrefs {
+    let mut credentials = std::collections::BTreeMap::new();
+    if let Some(entry) = map_entry {
+        credentials.insert(provider, entry);
+    }
+    SearchPrefs {
+        provider,
+        enabled_providers: vec![SearchProvider::Bing, provider],
+        api_key: Some(key.to_string()),
+        credentials,
+    }
+}
+
+fn seed_stored_bocha_pointer() {
+    UserPrefs::update_transaction(|prefs| {
+        let reference = SearchProvider::Bocha.credential_reference();
+        prefs.search = SearchPrefs {
+            provider: SearchProvider::Bocha,
+            enabled_providers: vec![SearchProvider::Bing, SearchProvider::Bocha],
+            api_key: None,
+            credentials: [(
+                SearchProvider::Bocha,
+                SearchCredential {
+                    api_key: String::new(),
+                    credential_ref: Some(reference),
+                    credential_state: CredentialState::Configured,
+                    has_secret: true,
+                    credential_action: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        Ok(())
+    })
+    .expect("seed stored Bocha credential_ref");
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_top_level_search_api_key_rolls_back_on_failed_commit() {
+    for via_web in [false, true] {
+        for omitted in [true, false] {
+            let label = format!("legacy-top-rollback-{via_web}-{omitted}");
+            crate::platform::test_support::with_temp_home(&label, || {
+                seed_stored_bocha_pointer();
+                let store = PerRefFaultStore::new();
+                let bocha_ref = SearchProvider::Bocha.credential_reference();
+                store.seed(&bocha_ref, "sk-bocha-old-live");
+                let keep = SearchCredential {
+                    credential_action: Some(CredentialEditAction::KeepExisting),
+                    ..Default::default()
+                };
+                let mut incoming = legacy_top_level_search(
+                    SearchProvider::Bocha,
+                    " sk-top-new ",
+                    if omitted { None } else { Some(keep) },
+                );
+                incoming.api_key = Some(" sk-top-new ".to_string());
+                let result = with_unwritable_home_commit(|| {
+                    if via_web {
+                        super::settings::persist_web_settings_inner(web_patch(incoming), &store)
+                            .map(|_| ())
+                    } else {
+                        super::settings::persist_search_settings_inner(incoming, &store).map(|_| ())
+                    }
+                });
+                result.expect_err("read-only home commit must fail");
+                assert_eq!(
+                    store.value(&bocha_ref).as_deref(),
+                    Some("sk-bocha-old-live"),
+                    "failed commit (via_web={via_web}, omitted={omitted}) must restore old Bocha secret"
+                );
+                let bocha_set_label = format!("set:{}", PerRefFaultStore::label(&bocha_ref));
+                let sets = store
+                    .ops()
+                    .into_iter()
+                    .filter(|op| op == &bocha_set_label)
+                    .count();
+                assert_eq!(
+                    sets, 2,
+                    "one Replace write and one rollback restore: {sets}"
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn legacy_top_level_search_partial_set_failure_restores_earlier_provider() {
+    crate::platform::test_support::with_temp_home("legacy-top-partial-set", || {
+        seed_stored_bocha_pointer();
+        let store = PerRefFaultStore::new();
+        let bocha_ref = SearchProvider::Bocha.credential_reference();
+        let tavily_ref = SearchProvider::Tavily.credential_reference();
+        store.seed(&bocha_ref, "sk-bocha-old");
+        store.seed(&tavily_ref, "sk-tavily-old");
+        store.fail_set_for(&tavily_ref);
+
+        let tavily = SearchCredential {
+            api_key: "sk-tavily-new".to_string(),
+            credential_action: Some(CredentialEditAction::Replace),
+            ..Default::default()
+        };
+        let mut search = legacy_top_level_search(SearchProvider::Bocha, "sk-bocha-new", None);
+        search.credentials.insert(SearchProvider::Tavily, tavily);
+        let error = super::settings::persist_search_settings_inner(search, &store)
+            .expect_err("Tavily set failure aborts the settings transaction");
+        assert!(
+            error.contains(crate::platform::credential_store::CREDENTIAL_STORE_UNAVAILABLE_ERROR)
+                || error.contains("credential store unavailable"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            store.value(&bocha_ref).as_deref(),
+            Some("sk-bocha-old"),
+            "Bocha (sorted before Tavily) was written first and must be rolled back"
+        );
+        assert_eq!(store.value(&tavily_ref).as_deref(), Some("sk-tavily-old"));
+        assert!(UserPrefs::load().search.api_key.is_none());
+    });
+}
+
+#[test]
+fn legacy_top_level_search_unreachable_keyring_gates_replace_and_allows_first_time() {
+    // Prior stored credential_ref + unreachable OS keyring miss refuses with zero sets.
+    crate::platform::test_support::with_temp_home("legacy-top-unreachable-prior", || {
+        seed_stored_bocha_pointer();
+        let store = PerRefFaultStore::new();
+        let bocha_ref = SearchProvider::Bocha.credential_reference();
+        store.unreachable_for(&bocha_ref);
+        let search = legacy_top_level_search(SearchProvider::Bocha, "sk-top-unreachable", None);
+        let error = super::settings::persist_search_settings_inner(search, &store)
+            .expect_err("ambiguous unreachable keyring miss must refuse Replace");
+        assert!(error.contains("OS keyring is unreachable"), "{error}");
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "refusal must precede any keyring write: {:?}",
+            store.ops()
+        );
+        assert_eq!(store.value(&bocha_ref), None);
+
+        let error = super::settings::persist_web_settings_inner(
+            web_patch(legacy_top_level_search(
+                SearchProvider::Bocha,
+                "sk-top-unreachable-web",
+                None,
+            )),
+            &store,
+        )
+        .expect_err("web persist path must enforce the same unreachable gate");
+        assert!(error.contains("OS keyring is unreachable"), "{error}");
+        assert!(store.ops().iter().all(|op| !op.starts_with("set:")));
+    });
+
+    // First-time set (no prior credential_ref in stored prefs) succeeds.
+    crate::platform::test_support::with_temp_home("legacy-top-unreachable-first", || {
+        UserPrefs::update_transaction(|prefs| {
+            prefs.search = SearchPrefs {
+                provider: SearchProvider::Bocha,
+                enabled_providers: vec![SearchProvider::Bing, SearchProvider::Bocha],
+                ..Default::default()
+            };
+            Ok(())
+        })
+        .expect("seed Bocha provider with no credential_ref");
+        let store = PerRefFaultStore::new();
+        let bocha_ref = SearchProvider::Bocha.credential_reference();
+        store.unreachable_for(&bocha_ref);
+        let search = legacy_top_level_search(SearchProvider::Bocha, "  sk-first-time  ", None);
+        let saved = super::settings::persist_search_settings_inner(search, &store)
+            .expect("first-time set on unreachable OS keyring uses fallback and succeeds");
+        assert_eq!(
+            store.value(&bocha_ref).as_deref(),
+            Some("sk-first-time"),
+            "trimmed top-level key is stored via Replace"
+        );
+        assert!(saved.search.api_key.is_none());
+        assert!(UserPrefs::load().search.api_key.is_none());
+    });
+}
+
+#[test]
+fn search_restore_guard_failure_does_not_abort_other_providers() {
+    let store = PerRefFaultStore::new();
+    let bocha = SearchProvider::Bocha.credential_reference();
+    let metaso = SearchProvider::Metaso.credential_reference();
+    let tavily = SearchProvider::Tavily.credential_reference();
+
+    // Seed backend with OUR written values so non-guarded entries would restore.
+    store.seed(&bocha, "written-bocha");
+    store.seed(&metaso, "written-metaso");
+    store.seed(&tavily, "written-tavily");
+    // First popped tuple is tavily (last pushed): its guard read fails.
+    store.fail_get_for(&tavily);
+
+    let mut restores = vec![
+        (
+            bocha.clone(),
+            Some("old-bocha".to_string()),
+            "written-bocha".to_string(),
+        ),
+        (metaso.clone(), None, "written-metaso".to_string()),
+        (
+            tavily.clone(),
+            Some("old-tavily".to_string()),
+            "written-tavily".to_string(),
+        ),
+    ];
+    let error = super::settings::restore_search_credential_writes(&store, &mut restores)
+        .expect_err("one failed guard must still be reported");
+    assert!(error.contains("search:tavily"), "{error}");
+    assert!(error.contains("peer check failed"), "{error}");
+    assert!(!error.contains("search:bocha"), "{error}");
+    assert!(!error.contains("search:metaso"), "{error}");
+    assert!(
+        restores.is_empty(),
+        "all tuples visited and consumed via pop"
+    );
+    assert_eq!(store.value(&bocha).as_deref(), Some("old-bocha"));
+    assert_eq!(
+        store.value(&metaso),
+        None,
+        "Absent delete sibling still ran"
+    );
+    assert_eq!(
+        store.value(&tavily).as_deref(),
+        Some("written-tavily"),
+        "failed peer guard never overwrites an unverified reference"
+    );
+}
+
+#[test]
+fn search_restore_set_and_delete_failures_do_not_stop_siblings() {
+    let store = PerRefFaultStore::new();
+    let bocha = SearchProvider::Bocha.credential_reference();
+    let metaso = SearchProvider::Metaso.credential_reference();
+    let tavily = SearchProvider::Tavily.credential_reference();
+    let baidu = SearchProvider::Baidu.credential_reference();
+
+    store.seed(&bocha, "written-bocha");
+    store.seed(&metaso, "written-metaso");
+    store.seed(&tavily, "written-tavily");
+    store.seed(&baidu, "written-baidu");
+    store.fail_set_for(&tavily);
+    store.fail_delete_for(&metaso);
+
+    let mut restores = vec![
+        (
+            bocha.clone(),
+            Some("old-bocha".to_string()),
+            "written-bocha".to_string(),
+        ),
+        (metaso.clone(), None, "written-metaso".to_string()),
+        (baidu.clone(), None, "written-baidu".to_string()),
+        (
+            tavily.clone(),
+            Some("old-tavily".to_string()),
+            "written-tavily".to_string(),
+        ),
+    ];
+    let error = super::settings::restore_search_credential_writes(&store, &mut restores)
+        .expect_err("restore set and delete failures must be joined");
+    assert!(error.contains("search:tavily"), "{error}");
+    assert!(error.contains("search:metaso"), "{error}");
+    assert!(!error.contains("search:bocha"), "{error}");
+    assert!(!error.contains("search:baidu"), "{error}");
+    assert!(restores.is_empty());
+    assert_eq!(store.value(&bocha).as_deref(), Some("old-bocha"));
+    assert_eq!(store.value(&tavily).as_deref(), Some("written-tavily"));
+    assert_eq!(store.value(&metaso).as_deref(), Some("written-metaso"));
+    assert_eq!(store.value(&baidu), None);
+}
