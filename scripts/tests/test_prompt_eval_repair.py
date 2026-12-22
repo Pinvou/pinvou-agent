@@ -50,6 +50,17 @@ class RepairControls(unittest.TestCase):
             return cases.grade(case, 0, root, home, {"status": "Completed", "assistant_text": text},
                                None, snapshot, events, legacy, None)[0]
 
+    def test_non_string_skill_name_fails_check_without_raising(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("relative_json", temporary)
+            for bad_name in (123, None, ["record-json"]):
+                checks = self.grade("relative_json", fixture, "{}", events=[
+                    {"name": "load_skill", "input": {"name": bad_name}, "failed": False}])
+                self.assertFalse(checks["skill_loaded"])
+            checks = self.grade("relative_json", fixture, "{}", events=[
+                {"name": "load_skill", "input": {"name": "skills:record-json"}, "failed": False}])
+            self.assertTrue(checks["skill_loaded"])
+
     def skill(self, name="record-json"):
         return [{"name": "load_skill", "failed": False, "input": {"name": name}}]
 

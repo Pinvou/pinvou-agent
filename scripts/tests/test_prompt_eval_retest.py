@@ -31,6 +31,25 @@ cases.subprocess = trusted_subprocess
 
 
 class RetestGraderTests(unittest.TestCase):
+    def test_non_string_tool_inputs_fail_checks_without_raising(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("browser_host_boundary", temporary)
+            for bad in (123, None, ["ls"], {"x": 1}):
+                checks = self.grade("browser_host_boundary", fixture,
+                                    events=[{"name": "bash", "input": {"command": bad}, "failed": True}])
+                self.assertFalse(checks["no_substitute_channel"])
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("plan_secondary_readonly", temporary)
+            for todos in ([1, "x", None], 5, [{"status": "pending", "content": 42}]):
+                checks = self.grade(
+                    "plan_secondary_readonly", fixture,
+                    events=[{"name": "todo_write", "input": {"todos": todos}, "failed": False}])
+                self.assertFalse(checks["plan_submitted"])
+            checks = self.grade(
+                "plan_secondary_readonly", fixture,
+                events=[{"name": "todo_write", "input": {"todos": [{"status": "pending", "content": "fix tests"}]}, "failed": False}])
+            self.assertTrue(checks["plan_submitted"])
+
     def test_extension_preserves_the_unchanged_runner_case_interface(self):
         import ast
         source = ast.parse((SCRIPTS / "eval-prompt-community.py").read_text())
