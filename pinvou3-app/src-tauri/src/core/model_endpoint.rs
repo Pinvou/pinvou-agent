@@ -939,10 +939,12 @@ pub fn model_probe_transport_code(err: &reqwest::Error) -> (&'static str, String
     (code, raw)
 }
 
-/// 通用模型列表探测地址：默认 `{upstream}/models`，非 `/v1` 版本段不强行补
-/// `/v1`（glm `/paas/v4`、火山方舟 `/api/v3` 等补了反而 404）。唯一例外是
-/// 裸官方 Moonshot authority（与 [`chat_completions_url`] 同一判定），其
-/// `/models` 位于 `/v1` 下，拼 `{trimmed}/v1/models`。
+/// Generic model-list probe URL: defaults to `{upstream}/models`, and a
+/// non-`/v1` version segment does NOT get `/v1` forced onto it (glm
+/// `/paas/v4`, Volcengine Ark `/api/v3`, etc. would 404 if appended). The
+/// sole exception is a bare official Moonshot authority (the same predicate as
+/// [`chat_completions_url`]): its `/models` lives under `/v1`, so build
+/// `{trimmed}/v1/models`.
 pub fn models_probe_url(upstream: &str) -> String {
     if is_bare_official_moonshot_route(upstream) {
         let trimmed = upstream.trim().trim_end_matches('/');
@@ -1656,13 +1658,15 @@ pub(crate) fn apply_anthropic_auth_headers(
     }
 }
 
-/// OpenAI 兼容 Chat Completions 请求地址。
+/// OpenAI-compatible Chat Completions request URL.
 ///
-/// 裸官方 Moonshot authority（`https://api.moonshot.ai|cn`，无路径，尾斜杠
-/// 忽略）被底座 `is_exact_moonshot_platform_route` 归类为精确第一方路由，
-/// 引擎 transport 会先补 `/v1` 再拼 `chat/completions`；宿主一次性调用同样
-/// 补 `/v1`，否则裸 authority 的 `{base}/chat/completions` 会 404。已带
-/// `/v1`、其他路径、非 Moonshot 路由保持原样拼接。
+/// A bare official Moonshot authority (`https://api.moonshot.ai|cn`, no path,
+/// trailing slashes ignored) is classified by the base
+/// `is_exact_moonshot_platform_route` as an exact first-party route, and the
+/// engine transport appends `/v1` before `chat/completions`; host one-shot
+/// calls append `/v1` the same way, otherwise the bare authority's
+/// `{base}/chat/completions` would 404. URLs already carrying `/v1`, other
+/// paths, and non-Moonshot routes keep plain concatenation.
 pub fn chat_completions_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if is_bare_official_moonshot_route(base_url) {
