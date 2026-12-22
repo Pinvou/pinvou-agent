@@ -96,6 +96,14 @@ pub(super) fn emit_session_event(app: &AppHandle, event: &str, id: &str, action:
     emit_session_visibility_event(app, event, id, action, false);
 }
 
+/// Emit `session:deleted` with the exact payload shape `delete_session` uses
+/// (`{ "id": ... }`) to both desktop listeners and remote-control forwarders.
+fn emit_session_deleted_event(app: &AppHandle, id: &str) {
+    let payload = serde_json::json!({ "id": id });
+    let _ = app.emit("session:deleted", payload.clone());
+    crate::features::remote_control::forward_app_event(app, "session:deleted", payload);
+}
+
 fn emit_session_visibility_event(
     app: &AppHandle,
     event: &str,
@@ -1685,6 +1693,10 @@ pub async fn set_session_archived(
         if archived
             && reconcile_half_landed_archive_removal(store.inner().clone(), id.clone()).await
         {
+            // Retention evicted the record: emit `session:deleted` with the exact
+            // `delete_session` payload so the frontend removes it instead of
+            // rolling the archived entry back into `state.sessions`.
+            emit_session_deleted_event(&app, &id);
             return Err(format!(
                 "set_session_archived({id}): hidden-sessions sidecar did not persist the change \
                  and retention removed the session (root cause: {error}); the record no longer \
@@ -1695,6 +1707,24 @@ pub async fn set_session_archived(
     }
     let mut retention_evicted = false;
     if archived {
+        // Mirror CLI durable pin verification after `Ok` from `set_hidden`:
+        // `set_hidden` is two durable writes (pin clear then hidden flag); a
+        // silently failed pin clear leaves the session hidden yet pinned on
+        // disk. Never claim archive success over an unverified/surviving pin.
+        // Fixed strings carry no storage paths (fold count pin stays at 2).
+        match store.durable_pinned_sessions() {
+            Some(pins) if !pins.contains(&id) => {}
+            Some(_) => {
+                return Err(format!(
+                    "set_session_archived({id}): pinned-sessions sidecar did not persist the pin removal; archive is half-landed (hidden on disk, still pinned on disk)"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "set_session_archived({id}): the pinned-sessions registry could not be read, so the pin removal of archive cannot be verified"
+                ));
+            }
+        }
         retention_evicted =
             reconcile_session_visibility_retention(store.inner().clone(), id.clone(), "archive")
                 .await?;
@@ -2012,6 +2042,21 @@ fn visibility_commands_reconcile_report_eviction_and_archive_fallback() {
             && archived.contains("retention removed the session")
             && archived.contains("retention_evicted"),
         "archive must report the eviction outcome and failed-archive eviction truthfully"
+    );
+    let deleted_emit = archived
+        .find("emit_session_deleted_event(&app, &id)")
+        .expect("confirmed half-landed eviction must emit session:deleted before returning Err");
+    assert!(
+        fallback < deleted_emit,
+        "session:deleted must fire after fallback confirms eviction and before the Err return"
+    );
+    assert!(
+        archived.contains("store.durable_pinned_sessions()")
+            && archived
+                .find("store.durable_pinned_sessions()")
+                .expect("present")
+                < reconcile_archive,
+        "post-Ok archive must verify durable pin removal before reconciling/claiming success"
     );
 
     let retention = include_str!("../../features/sessions/retention.rs");

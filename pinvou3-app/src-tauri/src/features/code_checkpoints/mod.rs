@@ -53,6 +53,16 @@ pub use turns::count_user_turns_in_json;
 /// 提交），提升上限的边际存储成本很小；字节总量由 [`MAX_SHADOW_REPO_BYTES`]
 /// 单独把守，不会因条目上限放松而失守。
 const MAX_CHECKPOINTS: usize = 100;
+/// Bounded `load_index` read cap: a normal index holds ~`MAX_CHECKPOINTS`
+/// small entries (~100 B each without file lists). 32 MiB matches the rewind
+/// sidecar scale and leaves headroom for oversized hand-grown indexes to be
+/// quarantined as corrupt rather than OOMing or wedging `index.json.lock`,
+/// without ever rejecting a legitimate index.
+const MAX_CHECKPOINT_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+/// Hard row-count ceiling for a deserialized index before treating it as
+/// corrupt (far above `MAX_CHECKPOINTS` and any `preserve` slack; quarantine
+/// rebuilds empty instead of silently truncating entries).
+const MAX_CHECKPOINT_INDEX_ENTRIES: usize = 10_000;
 /// Cap on the diff preview's patch text (truncated beyond it; the `changes`
 /// list is unaffected).
 ///
@@ -242,10 +252,11 @@ fn index_path(ledger_root: &Path) -> PathBuf {
 
 /// Cross-process per-ledger lock serializing checkpoint-index RMW. It replaces
 /// the broad sidecar rewind admission lock as the checkpoint-index serializer:
-/// the admission flock is global across sessions and its waiters time out at
-/// 10 s, while a slow git ref/gc subprocess (120 s budget) must not park
-/// unrelated sessions. This lock is per ledger root (one session's private
-/// workspace), so only users of the same ledger contend.
+/// the admission flock is global across sessions (and its sidecar-RMW twin's
+/// waiters time out at 10 s), while slow git ref/gc cleanup must not park
+/// unrelated sessions or be held under the index lock. This lock is per ledger
+/// root (one session's private workspace), so only users of the same ledger
+/// contend.
 ///
 /// Hold discipline: index mutations hold it across load→mutate→save ONLY; the
 /// slow external `git update-ref`/`gc` cleanup runs after the index write and
@@ -951,50 +962,73 @@ fn ensure_repo(ledger_root: &Path, execution_root: &Path) -> Result<PathBuf> {
     Ok(repo)
 }
 
+fn empty_checkpoint_index() -> CheckpointIndex {
+    CheckpointIndex {
+        version: 1,
+        entries: Vec::new(),
+    }
+}
+
+fn quarantine_index_and_rebuild_empty(path: &Path) -> CheckpointIndex {
+    // Neither the quarantine path (it lives inside the session directory)
+    // nor the serde message (it can quote corrupt bytes) may reach stderr —
+    // same cleartext-logging surface as the sidecar persist logs. Evidence
+    // stays in the quarantined `.corrupt-*` file for manual inspection.
+    match crate::platform::filesystem::quarantine_corrupt_file(path) {
+        Ok(_) => eprintln!(
+            "[checkpoints] corrupt checkpoint index quarantined; rebuilt from an empty index"
+        ),
+        Err(_) => eprintln!(
+            "[checkpoints] failed to quarantine the corrupt index (scene not preserved); rebuilt from an empty index"
+        ),
+    }
+    empty_checkpoint_index()
+}
+
 fn load_index(ledger_root: &Path) -> Result<CheckpointIndex> {
     let path = index_path(ledger_root);
-    let bytes = match fs::read(&path) {
+    // Hardened private-data reader: O_NOFOLLOW, O_NONBLOCK (planted FIFO never
+    // blocks an `index.json.lock` holder), Windows FILE_SHARE_READ|WRITE|DELETE
+    // (no sharing violation against a concurrent atomic `ReplaceFileW`), and a
+    // bounded read before serde ever parses.
+    let bytes = match crate::platform::filesystem::read_private_data_file_bytes_within(
+        &path,
+        MAX_CHECKPOINT_INDEX_BYTES,
+    ) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(CheckpointIndex {
-                version: 1,
-                entries: Vec::new(),
-            });
+            return Ok(empty_checkpoint_index());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            // InvalidData covers BOTH an over-cap regular file and a refused
+            // non-regular file. Only a regular file is quarantined/rebuilt;
+            // a symlink/FIFO/directory refusal stays a hard Err without
+            // renaming or touching the entry.
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_file() => {
+                    return Ok(quarantine_index_and_rebuild_empty(&path));
+                }
+                Ok(_) => {
+                    return Err(anyhow::Error::new(error))
+                        .with_context(|| format!("读取 checkpoint 索引失败: {}", path.display()));
+                }
+                Err(stat_error) if stat_error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(empty_checkpoint_index());
+                }
+                Err(_) => {
+                    return Err(anyhow::Error::new(error))
+                        .with_context(|| format!("读取 checkpoint 索引失败: {}", path.display()));
+                }
+            }
         }
         Err(error) => {
             return Err(error)
                 .with_context(|| format!("读取 checkpoint 索引失败: {}", path.display()));
         }
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(index) => Ok(index),
-        Err(_parse_error) => {
-            // 损坏的 index 不得让该会话的 checkpoint 功能永久失效（临时会话的
-            // 账本就在 agent 可见的工作目录内，agent 的工具可能写坏它）：隔离
-            // 保留现场后从空索引重建——与 sidecar 的损坏处理同款，共用
-            // platform 的纳秒唯一名原语（秒级后缀在同一秒内的二次损坏会覆盖
-            // 首次取证）。代价：影子仓库里的历史快照失去索引（不可列不可用；
-            // 注意其 refs/checkpoints/* 引用并不被本路径清扫，对象因仍可达
-            // 不会被 gc 回收，属已披露的预存在限制），此后快照能力恢复。
-            // Neither the quarantine path (it lives inside the session
-            // directory) nor the serde message (it can quote the corrupt
-            // bytes) may reach stderr — same cleartext-logging surface as the
-            // sidecar persist logs. The ledger root in context already
-            // identifies the write, and the evidence stays in the quarantined
-            // file for inspection.
-            match crate::platform::filesystem::quarantine_corrupt_file(&path) {
-                Ok(_) => eprintln!(
-                    "[checkpoints] corrupt checkpoint index quarantined; rebuilt from an empty index"
-                ),
-                Err(_) => eprintln!(
-                    "[checkpoints] failed to quarantine the corrupt index (scene not preserved); rebuilt from an empty index"
-                ),
-            }
-            Ok(CheckpointIndex {
-                version: 1,
-                entries: Vec::new(),
-            })
-        }
+    match serde_json::from_slice::<CheckpointIndex>(&bytes) {
+        Ok(index) if index.entries.len() <= MAX_CHECKPOINT_INDEX_ENTRIES => Ok(index),
+        Ok(_) | Err(_) => Ok(quarantine_index_and_rebuild_empty(&path)),
     }
 }
 
@@ -1068,13 +1102,13 @@ fn create_checkpoint_preserving(
     let tree = git_ok(&repo, &execution_root, &["write-tree"])?
         .trim()
         .to_string();
-    // Serialize the index RMW with every other ledger mutator (invalidate /
-    // drop / concurrent snapshot): the per-ledger lock is held only for this
-    // index critical section, not by the broad cross-session admission flock.
-    let _index_lock = lock_checkpoint_index(ledger_root)?;
-    let mut index = load_index(ledger_root)?;
-    let previous = index.entries.last().cloned();
-    let commit = match previous {
+    // Pre-lock read of the previous tip is ONLY a tree-dedup hint: if a peer
+    // commits between this read and our lock acquisition we at worst mint a
+    // redundant commit object for the same tree, never a corrupt index. All
+    // git subprocesses (commit-tree / update-ref / rev-parse) run BEFORE the
+    // index lock so the lock's critical section is load→mutate→save ONLY.
+    let index_hint = load_index(ledger_root)?;
+    let commit = match index_hint.entries.last() {
         Some(previous) => {
             let previous_tree = git_ok(
                 &repo,
@@ -1082,7 +1116,7 @@ fn create_checkpoint_preserving(
                 &["rev-parse", &format!("{}^{{tree}}", previous.commit)],
             )?;
             if previous_tree.trim() == tree {
-                previous.commit
+                previous.commit.clone()
             } else {
                 commit_tree(&repo, &execution_root, &tree, kind)?
             }
@@ -1090,7 +1124,7 @@ fn create_checkpoint_preserving(
         None => commit_tree(&repo, &execution_root, &tree, kind)?,
     };
     let meta = CheckpointMeta {
-        id: format!("c{}-{}", index.entries.len() + 1, now_nanos()),
+        id: format!("c{}-{}", index_hint.entries.len() + 1, now_nanos()),
         turn,
         kind,
         label: normalize_checkpoint_label(label),
@@ -1098,7 +1132,9 @@ fn create_checkpoint_preserving(
         created_at: now_seconds(),
     };
     // 每条 checkpoint 一个 ref：orphan commit 只有被 ref 指着才可达，否则
-    // git gc（含下面的 --auto）会把未淘汰的历史快照对象当垃圾清掉。
+    // git gc 会把未淘汰的历史快照对象当垃圾清掉。新 id 的 ref 先于索引写
+    // 落盘（索引优先：宁可多一个无人引用的孤儿 ref，不留指向已 prune
+    // commit 的幽灵索引项）。
     git_ok(
         &repo,
         &execution_root,
@@ -1108,57 +1144,78 @@ fn create_checkpoint_preserving(
             &meta.commit,
         ],
     )?;
-    index.entries.push(meta.clone());
-    // 淘汰辅助：把最老的可淘汰条目（跳过 preserve）移出 index 并删其 ref。
-    // 返回实际淘汰条数。最新一条（刚登记的 meta）恒保留：压力分支名额滚存时
-    // 会把 preserve 挡下的名额落到它头上——刚创建的 PreRestore 被裁掉再被
-    // gc --prune=now 物理删除，undo 绑定静默断裂（评审 M3）。
-    let mut preserve_with_newest: Vec<&str> = preserve.to_vec();
-    preserve_with_newest.push(meta.id.as_str());
-    let preserve_set = &preserve_with_newest;
-    let evict_oldest = |index: &mut CheckpointIndex, count: usize| -> usize {
-        let mut evicted_ids = Vec::new();
-        let mut kept = Vec::with_capacity(index.entries.len());
-        let mut evictable_left = count;
-        for entry in index.entries.drain(..) {
-            if evictable_left > 0 && !preserve_set.contains(&entry.id.as_str()) {
-                evicted_ids.push(entry.id);
-                evictable_left -= 1;
-            } else {
-                kept.push(entry);
+    let repo_bytes = shadow_repo_bytes(&repo);
+    // Per-ledger index lock serializes load→mutate→save ONLY — no git calls
+    // inside. Eviction ref deletions and gc run AFTER save_index committed and
+    // after `_index_lock` dropped.
+    let (evicted_ids, run_gc_auto, run_gc_now, pressure_evicted) = {
+        let _index_lock = lock_checkpoint_index(ledger_root)?;
+        let mut index = load_index(ledger_root)?;
+        index.entries.push(meta.clone());
+        // 淘汰辅助：把最老的可淘汰条目（跳过 preserve）移出 index（纯内存，
+        // 不碰 git ref）。最新一条（刚登记的 meta）恒保留：压力分支名额滚存
+        // 时会把 preserve 挡下的名额落到它头上——刚创建的 PreRestore 被裁掉
+        // 再被 gc --prune=now 物理删除，undo 绑定静默断裂（评审 M3）。
+        let mut preserve_with_newest: Vec<&str> = preserve.to_vec();
+        preserve_with_newest.push(meta.id.as_str());
+        let preserve_set = &preserve_with_newest;
+        let evict_oldest = |index: &mut CheckpointIndex, count: usize| -> Vec<String> {
+            let mut victims = Vec::new();
+            let mut kept = Vec::with_capacity(index.entries.len());
+            let mut evictable_left = count;
+            for entry in index.entries.drain(..) {
+                if evictable_left > 0 && !preserve_set.contains(&entry.id.as_str()) {
+                    victims.push(entry.id);
+                    evictable_left -= 1;
+                } else {
+                    kept.push(entry);
+                }
             }
+            index.entries = kept;
+            victims
+        };
+        let mut evicted_ids = Vec::new();
+        let mut run_gc_auto = false;
+        if index.entries.len() > MAX_CHECKPOINTS {
+            let overflow = index.entries.len() - MAX_CHECKPOINTS;
+            evicted_ids.extend(evict_oldest(&mut index, overflow));
+            run_gc_auto = true;
         }
-        index.entries = kept;
-        for id in &evicted_ids {
-            let _ = git(
-                &repo,
-                &execution_root,
-                &["update-ref", "-d", &format!("refs/checkpoints/{id}")],
-            );
+        // 存储压力闸（对齐底座 MAX_SHADOW_REPO_BYTES）：超预算时裁到一半条目 +
+        // 事后 gc 收敛（至少保留最新一条——刚登记的本条；被裁的 undo 绑定由
+        // 可反悔判定如实收敛）。
+        let mut run_gc_now = false;
+        let mut pressure_evicted = 0usize;
+        if repo_bytes > MAX_SHADOW_REPO_BYTES && index.entries.len() > 1 {
+            let target = (index.entries.len() / 2).max(1);
+            let drain_count = index.entries.len() - target;
+            let victims = evict_oldest(&mut index, drain_count);
+            pressure_evicted = victims.len();
+            evicted_ids.extend(victims);
+            run_gc_now = true;
         }
-        evicted_ids.len()
+        save_index(ledger_root, &index)?;
+        (evicted_ids, run_gc_auto, run_gc_now, pressure_evicted)
     };
-    if index.entries.len() > MAX_CHECKPOINTS {
-        let overflow = index.entries.len() - MAX_CHECKPOINTS;
-        // 被裁掉的条目删 ref，commit 变为不可达，交给 git 后台回收；
-        // 回收失败不影响裁剪语义（索引已裁，对象留到下次 gc）。
-        evict_oldest(&mut index, overflow);
+    // Index already committed: ref deletion / gc failures are best-effort
+    // (leftover ref is harmless; index never points at a pruned commit).
+    for id in &evicted_ids {
+        let _ = git(
+            &repo,
+            &execution_root,
+            &["update-ref", "-d", &format!("refs/checkpoints/{id}")],
+        );
+    }
+    if run_gc_auto {
         let _ = git(&repo, &execution_root, &["gc", "--auto", "--quiet"]);
     }
-    // 存储压力闸（对齐底座 MAX_SNAPSHOT_SIZE_MB）：LRU 裁条目不裁字节，大文件
-    // 项目单靠条目数守不住体积。超预算时裁到一半条目 + 主动 gc 收敛（至少保留
-    // 最新一条——刚登记的本条；被裁的 undo 绑定由可反悔判定如实收敛）。
-    if shadow_repo_bytes(&repo) > MAX_SHADOW_REPO_BYTES && index.entries.len() > 1 {
-        let target = (index.entries.len() / 2).max(1);
-        let drain_count = index.entries.len() - target;
-        let evicted = evict_oldest(&mut index, drain_count);
+    if run_gc_now {
         let _ = git(&repo, &execution_root, &["gc", "--prune=now", "--quiet"]);
         eprintln!(
-            "[checkpoints] shadow repo over {}MB budget, pruned {evicted} oldest entries",
+            "[checkpoints] shadow repo over {}MB budget, pruned {pressure_evicted} oldest entries",
             MAX_SHADOW_REPO_BYTES / 1024 / 1024,
         );
     }
-    save_index(ledger_root, &index)?;
     Ok(meta)
 }
 
@@ -1638,14 +1695,120 @@ pub fn invalidate_turn_checkpoints_after_deferred(
     })
 }
 
+/// Whether stale Turn checkpoint invalidation for `record` is safe to replay
+/// against the session's CURRENT transcript state.
+///
+/// Sidecar records are persisted BEFORE the transcript truncation commit, so a
+/// record's existence alone does not prove truncation landed (S5→S6 crash or
+/// persist failure window). When `record.original_revision` is non-empty, only
+/// invalidate if the current transcript revision no longer equals that original
+/// revision — if it still matches bit-for-bit, truncation did NOT commit after
+/// this record was written and `turn > kept_turns` snapshots belong to the LIVE
+/// untruncated transcript. When `original_revision` is empty (legacy record),
+/// conservatively invalidate only when the current turn count still matches
+/// `kept_turns`. After a committed rewind (or later new-branch turns), current
+/// revision differs from `original_revision` and stale cleanup proceeds.
+pub fn should_reconcile_stale_turn(
+    record: &crate::features::sessions::RewoundTurnsRecord,
+    current_revision: &str,
+    current_turns: u32,
+) -> bool {
+    if !record.original_revision.is_empty() {
+        current_revision != record.original_revision
+    } else {
+        current_turns == record.kept_turns
+    }
+}
+
+/// Shared stale Turn reconciliation pass for BOTH GUI and CLI rewind
+/// orchestrators (prevents logic drift). Returns deferred ref cleanups for the
+/// caller to `finish()` after dropping the rewind admission guard; each cleanup
+/// is produced and collected before any later fallible step can fail.
+/// `current_revision: None` (revision computation failed) skips all stale
+/// invalidation conservatively.
+pub fn reconcile_stale_turn_checkpoints_deferred(
+    ledger_root: &Path,
+    records: &[crate::features::sessions::RewoundTurnsRecord],
+    current_revision: Option<&str>,
+    current_turns: u32,
+) -> Vec<CheckpointRefCleanup> {
+    let mut cleanups = Vec::new();
+    let Some(current_revision) = current_revision else {
+        eprintln!("[checkpoints] transcript revision unavailable; stale reconciliation skipped");
+        return cleanups;
+    };
+    for record in records {
+        if !should_reconcile_stale_turn(record, current_revision, current_turns) {
+            continue;
+        }
+        let Ok(moment) = chrono::DateTime::parse_from_rfc3339(&record.rewound_at) else {
+            eprintln!(
+                "[checkpoints] rewind record timestamp unparseable; skipping that stale record"
+            );
+            continue;
+        };
+        match invalidate_stale_turn_checkpoints_deferred(
+            ledger_root,
+            record.kept_turns,
+            moment.timestamp(),
+        ) {
+            Ok((_, cleanup)) => cleanups.push(cleanup),
+            Err(error) => {
+                eprintln!("[checkpoints] stale checkpoint reconciliation failed: {error:#}");
+            }
+        }
+    }
+    cleanups
+}
+
+/// Retry PreRestore binding for forward rewind.
+///
+/// If a previous rewind attempt for the same `keep_turns` restored code to
+/// `P1` (bound in `prev.pre_restore_checkpoint_id`) and crashed before its
+/// transcript truncate committed (`prev.original_revision` still matches the
+/// current untruncated transcript), the current attempt's fresh PreRestore
+/// snapshot `P2` was taken from the ALREADY-restored tree. Binding `P2` to the
+/// sidecar would make undo restore the post-rewind tree instead of `W0`.
+/// Prefer `P1` when it is still a live `PreRestore` entry in `entries` and a
+/// code restore actually ran (`default_id.is_some()`); otherwise `default_id`.
+pub fn resolve_retry_pre_restore_id(
+    prev_records: &[crate::features::sessions::RewoundTurnsRecord],
+    keep_turns: u32,
+    current_revision: Option<&str>,
+    entries: &[CheckpointMeta],
+    default_id: Option<String>,
+) -> Option<String> {
+    let (Some(current_revision), Some(_)) = (current_revision, default_id.as_ref()) else {
+        return default_id;
+    };
+    for prev in prev_records.iter().rev() {
+        if prev.kept_turns != keep_turns
+            || prev.original_revision.is_empty()
+            || prev.original_revision != current_revision
+        {
+            continue;
+        }
+        if let Some(bound_id) = prev.pre_restore_checkpoint_id.as_ref() {
+            if entries
+                .iter()
+                .any(|entry| entry.kind == CheckpointKind::PreRestore && &entry.id == bound_id)
+            {
+                return Some(bound_id.clone());
+            }
+        }
+    }
+    default_id
+}
+
 /// 陈旧快照和解（评审 finding：作废失败/崩溃残留）。`invalidate_turn_checkpoints_after`
 /// 是清理性质，失败只记日志；残留的旧分支快照随后会在 first-wins 下抢占同号
-/// turn 的对齐锚。sidecar 回退备份先于截断落盘，是可靠的和解凭据：对某次回退
-/// （keep_turns，截断时刻），`turn > keep_turns` 且**创建于截断时刻之前**的
-/// Turn 快照必属被截分支——回退后新分支的同号快照创建于截断之后，不受波及。
+/// turn 的对齐锚。sidecar 回退备份先于截断落盘，其记录本身不证明截断已提交——
+/// 只有经 [`should_reconcile_stale_turn`] 判定截断已生效后，对某次回退
+/// （keep_turns，截断时刻）`turn > keep_turns` 且创建于截断时刻之前的 Turn
+/// 快照才必属被截分支（回退后新分支同号快照创建于截断之后）。
 /// created_at 与截断时刻同为秒级：同秒创建的条目无法区分归属，按被截分支
-/// 处理（安全方向，见谓词处注释）。rewind 预检按备份记录逐条调用本函数，
-/// 让作废最终一致、自愈。
+/// 处理（安全方向，见谓词处注释）。rewind 预检经
+/// [`reconcile_stale_turn_checkpoints_deferred`] 按记录调用，最终一致、自愈。
 ///
 /// `created_before` 为秒级时间戳（备份记录 `rewound_at` 的解析结果）。
 pub fn invalidate_stale_turn_checkpoints(
@@ -4045,5 +4208,362 @@ mod tests {
         );
         let tracked = String::from_utf8_lossy(&output.stdout);
         assert!(tracked.lines().any(|line| line == "a.txt"));
+    }
+    fn stale_record(
+        original_revision: &str,
+        kept_turns: u32,
+        pre_restore: Option<&str>,
+    ) -> crate::features::sessions::RewoundTurnsRecord {
+        crate::features::sessions::RewoundTurnsRecord {
+            rewound_at: chrono::DateTime::from_timestamp(now_seconds() + 60, 0)
+                .expect("valid timestamp")
+                .to_rfc3339(),
+            original_revision: original_revision.to_string(),
+            kept_turns,
+            pre_restore_checkpoint_id: pre_restore.map(str::to_string),
+            truncated_revision: String::new(),
+            removed_messages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn should_reconcile_stale_turn_respects_uncommitted_original_revision() {
+        let committed_shape = stale_record("orig-rev", 5, Some("P1"));
+        assert!(
+            !should_reconcile_stale_turn(&committed_shape, "orig-rev", 10),
+            "original transcript revision still present: truncation never committed — live turn N+1 snapshots must NOT be invalidated"
+        );
+        assert!(
+            should_reconcile_stale_turn(&committed_shape, "truncated-rev", 5),
+            "post-truncate revision differs from original: stale cleanup proceeds"
+        );
+        assert!(
+            should_reconcile_stale_turn(&committed_shape, "new-branch-rev", 7),
+            "turns added after a committed rewind still differ from original: historical cleanup proceeds"
+        );
+
+        let legacy = stale_record("", 5, None);
+        assert!(
+            should_reconcile_stale_turn(&legacy, "any-rev", 5),
+            "legacy record without original_revision falls back to kept_turns match"
+        );
+        assert!(
+            !should_reconcile_stale_turn(&legacy, "any-rev", 10),
+            "legacy record with mismatched turn count conservatively skips invalidation"
+        );
+    }
+
+    #[test]
+    fn resolve_retry_pre_restore_id_binds_p1_only_on_uncommitted_retry() {
+        let p1_meta = CheckpointMeta {
+            id: "P1".to_string(),
+            turn: None,
+            kind: CheckpointKind::PreRestore,
+            label: String::new(),
+            commit: "c1".to_string(),
+            created_at: 1,
+        };
+        let p2_meta = CheckpointMeta {
+            id: "P2".to_string(),
+            turn: None,
+            kind: CheckpointKind::PreRestore,
+            label: String::new(),
+            commit: "c2".to_string(),
+            created_at: 2,
+        };
+        let entries = vec![p1_meta, p2_meta];
+        let prev = stale_record("orig-rev", 5, Some("P1"));
+
+        assert_eq!(
+            resolve_retry_pre_restore_id(
+                std::slice::from_ref(&prev),
+                5,
+                Some("orig-rev"),
+                &entries,
+                Some("P2".to_string()),
+            ),
+            Some("P1".to_string()),
+            "uncommitted prior rewind: retry must rebind P1 (snapshot of original W0), not fresh P2"
+        );
+        assert_eq!(
+            resolve_retry_pre_restore_id(
+                std::slice::from_ref(&prev),
+                5,
+                Some("post-truncate"),
+                &entries,
+                Some("P2".to_string()),
+            ),
+            Some("P2".to_string()),
+            "committed previous rewind: bind the new PreRestore default"
+        );
+        assert_eq!(
+            resolve_retry_pre_restore_id(
+                std::slice::from_ref(&prev),
+                5,
+                Some("orig-rev"),
+                &entries[1..],
+                Some("P2".to_string()),
+            ),
+            Some("P2".to_string()),
+            "P1 evicted from index: fall back to the fresh PreRestore default"
+        );
+        assert_eq!(
+            resolve_retry_pre_restore_id(
+                std::slice::from_ref(&prev),
+                4,
+                Some("orig-rev"),
+                &entries,
+                Some("P2".to_string()),
+            ),
+            Some("P2".to_string()),
+            "different keep_turns is a different rewind target, not a retry"
+        );
+        assert_eq!(
+            resolve_retry_pre_restore_id(
+                std::slice::from_ref(&prev),
+                5,
+                Some("orig-rev"),
+                &entries,
+                None,
+            ),
+            None,
+            "conversation-only rewind (no code restore) never binds a PreRestore"
+        );
+    }
+
+    #[test]
+    fn stale_turn_reconcile_preserves_live_turns_then_cleans_after_commit() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("stale-gate-ledger");
+        let exec = TestDir::new("stale-gate-exec");
+        let mut turn_six_id = String::new();
+        for turn in 1..=10u32 {
+            exec.write("a.txt", &format!("{turn}\n"));
+            let meta = create_checkpoint(
+                ledger.path(),
+                exec.path(),
+                Some(turn),
+                CheckpointKind::Turn,
+                "t",
+            )
+            .unwrap();
+            if turn == 6 {
+                turn_six_id = meta.id;
+            }
+        }
+        let rec = stale_record("orig-rev", 5, Some("P1"));
+
+        let cleanups = reconcile_stale_turn_checkpoints_deferred(
+            ledger.path(),
+            std::slice::from_ref(&rec),
+            Some("orig-rev"),
+            10,
+        );
+        for cleanup in cleanups {
+            cleanup.finish();
+        }
+        assert!(
+            find_checkpoint(ledger.path(), &turn_six_id).is_ok(),
+            "crash window before transcript persist: turn 6 checkpoint belongs to live transcript and must survive"
+        );
+        assert_eq!(list_checkpoints(ledger.path()).unwrap().len(), 10);
+
+        let cleanups = reconcile_stale_turn_checkpoints_deferred(
+            ledger.path(),
+            &[rec],
+            Some("truncated-rev"),
+            5,
+        );
+        assert!(
+            !cleanups.is_empty(),
+            "committed truncation pass produces ref cleanup batches"
+        );
+        for cleanup in cleanups {
+            cleanup.finish();
+        }
+        assert!(
+            find_checkpoint(ledger.path(), &turn_six_id).is_err(),
+            "after commit evidence, turn 6 checkpoint is invalidated"
+        );
+        let survivors = list_checkpoints(ledger.path()).unwrap();
+        assert_eq!(survivors.len(), 5);
+        assert!(survivors.iter().all(|entry| entry.turn.unwrap() <= 5));
+        let repo = repo_dir(ledger.path());
+        let ref_check = git_ref(
+            &repo,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/checkpoints/{turn_six_id}"),
+            ],
+        )
+        .expect("git rev-parse runs");
+        assert!(
+            !ref_check.status.success(),
+            "evicted/invalidated checkpoint ref is removed after finish()"
+        );
+    }
+
+    #[test]
+    fn create_preserving_evicts_index_before_deleting_refs_outside_lock() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("evict-order-ledger");
+        let exec = TestDir::new("evict-order-exec");
+        exec.write("a.txt", "0\n");
+        let mut evicted_ids = Vec::new();
+        for turn in 1..=(MAX_CHECKPOINTS + 2) {
+            exec.write("a.txt", &format!("{turn}\n"));
+            let meta = create_checkpoint(
+                ledger.path(),
+                exec.path(),
+                Some(turn as u32),
+                CheckpointKind::Turn,
+                "t",
+            )
+            .unwrap();
+            if turn <= 2 {
+                evicted_ids.push(meta.id.clone());
+            }
+        }
+        let listed = list_checkpoints(ledger.path()).unwrap();
+        assert_eq!(listed.len(), MAX_CHECKPOINTS);
+        for survivor in &listed {
+            assert!(listed.iter().any(|entry| entry.id == survivor.id));
+            let repo = repo_dir(ledger.path());
+            let verify = git_ref(
+                &repo,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/checkpoints/{}", survivor.id),
+                ],
+            )
+            .unwrap();
+            assert!(verify.status.success(), "survivor ref must remain");
+        }
+        let repo = repo_dir(ledger.path());
+        for old_id in &evicted_ids {
+            assert!(!listed.iter().any(|entry| entry.id == *old_id));
+            let verify = git_ref(
+                &repo,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/checkpoints/{old_id}"),
+                ],
+            )
+            .unwrap();
+            assert!(
+                !verify.status.success(),
+                "evicted ref must be deleted by end of create_checkpoint call"
+            );
+        }
+
+        let source = include_str!("mod.rs");
+        let start = source
+            .find("fn create_checkpoint_preserving(")
+            .expect("fn exists");
+        let end = source[start..]
+            .find("\nfn commit_tree(")
+            .expect("fn boundary");
+        let body = &source[start..start + end];
+        let lock_at = body
+            .find("let _index_lock = lock_checkpoint_index(ledger_root)?;")
+            .expect("index lock acquired");
+        let save_at = body
+            .find("save_index(ledger_root, &index)?;")
+            .expect("index saved");
+        let del_ref_at = body
+            .find("&[\"update-ref\", \"-d\"")
+            .expect("evicted refs deleted after index commit");
+        assert!(
+            lock_at < save_at && save_at < del_ref_at,
+            "index lock → save_index → (outside lock) ref deletion order"
+        );
+        let critical = &body[lock_at..save_at];
+        assert!(
+            !critical.contains("git_ok(")
+                && !critical.contains("commit_tree(")
+                && !critical.contains("update-ref"),
+            "no git subprocess calls inside the _index_lock critical section"
+        );
+    }
+
+    #[test]
+    fn load_index_quarantines_sparse_over_cap_file() {
+        let ledger = TestDir::new("oversize-index-ledger");
+        fs::create_dir_all(checkpoints_dir(ledger.path())).unwrap();
+        let path = index_path(ledger.path());
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_CHECKPOINT_INDEX_BYTES + 1).unwrap();
+        drop(file);
+
+        let index = load_index(ledger.path()).expect("oversized index quarantined");
+        assert!(index.entries.is_empty());
+        assert!(!path.exists(), "over-cap index moved aside");
+        let quarantined = fs::read_dir(checkpoints_dir(ledger.path()))
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("index.json.corrupt-")
+            });
+        assert!(quarantined, "quarantined evidence file must be preserved");
+    }
+
+    #[test]
+    fn load_index_refuses_non_regular_directory_without_quarantine() {
+        let ledger = TestDir::new("dir-index-ledger");
+        let path = index_path(ledger.path());
+        fs::create_dir_all(&path).unwrap();
+
+        assert!(
+            load_index(ledger.path()).is_err(),
+            "non-regular index path must return Err rather than quarantine"
+        );
+        assert!(path.is_dir(), "refused directory is left untouched");
+        let quarantined = fs::read_dir(checkpoints_dir(ledger.path()))
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(!quarantined, "no quarantine rename for non-regular path");
+    }
+
+    #[test]
+    fn load_index_quarantines_absurd_entry_count_but_keeps_normal_roundtrip() {
+        let ledger = TestDir::new("rowcap-index-ledger");
+        fs::create_dir_all(checkpoints_dir(ledger.path())).unwrap();
+        let meta = CheckpointMeta {
+            id: "c1".to_string(),
+            turn: Some(1),
+            kind: CheckpointKind::Turn,
+            label: "label".to_string(),
+            commit: "abc".to_string(),
+            created_at: 1,
+        };
+        let absurd = CheckpointIndex {
+            version: 1,
+            entries: vec![meta.clone(); MAX_CHECKPOINT_INDEX_ENTRIES + 1],
+        };
+        let path = index_path(ledger.path());
+        fs::write(&path, serde_json::to_vec(&absurd).unwrap()).unwrap();
+        let loaded = load_index(ledger.path()).expect("absurd row count quarantined");
+        assert!(loaded.entries.is_empty());
+        assert!(!path.exists());
+
+        let normal = CheckpointIndex {
+            version: 1,
+            entries: vec![meta],
+        };
+        save_index(ledger.path(), &normal).unwrap();
+        let reloaded = load_index(ledger.path()).expect("normal index loads");
+        assert_eq!(reloaded.entries.len(), 1);
+        assert_eq!(reloaded.entries[0].id, "c1");
     }
 }

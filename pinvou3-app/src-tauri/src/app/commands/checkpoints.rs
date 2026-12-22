@@ -398,10 +398,11 @@ pub async fn rewind_to_turn(
     )
     .await?;
 
-    // 操作级回退准入锁（limits-audit review P2）：在陈旧快照和解与预检之前取得，
-    // 并持有到截断 + 被弃分支作废全部完成，闭合预检-落点与 checkpoint-index RMW 窗口。
+    // 操作级回退准入锁：在陈旧快照和解与预检之前取得，并持有到截断 +
+    // 被弃分支索引 RMW 完成（工作区 restore 也在准入内，配对 180s 准入等待预算；
+    // 慢速 ref/gc 清理推迟到准入 flock 释放后）。
     let admission = tauri::async_runtime::spawn_blocking(move || {
-        crate::features::sessions::lock_rewound_turns_file()
+        crate::features::sessions::lock_rewind_admission()
             .map_err(|error| format!("回退准入锁获取失败，已中止回退: {error:#}"))
     })
     .await
@@ -409,62 +410,51 @@ pub async fn rewind_to_turn(
 
     // 定位 checkpoint + 截断可行性预检。必须在 restore 之前：先恢复代码才发现
     // 对话无可截内容，会留下「代码已回退、对话未动」的不一致状态。
+    // 闭包无论预检成败都带回 `cleanups`：sidecar 记录先于截断落盘，只有当前
+    // transcript revision 已不再等于记录 `original_revision` 时才允许重放
+    // 作废（否则 S5→S6 崩溃窗口里截断未生效，turn N+1 快照仍属存活对话）。
     let store_snapshot = store.inner().clone();
     let ledger_snapshot = ledger.clone();
     let session_id_snapshot = session_id.clone();
-    let (entries, total_turns, stale_cleanups) = tauri::async_runtime::spawn_blocking(move || {
-        // 陈旧 Turn 快照和解（评审 finding）：历史回退的作废步骤失败或进程在
-        // 截断落盘后、作废前崩溃时，被截分支的 Turn 快照会残留，并在 first-wins
-        // 下抢占新分支同号 turn 的对齐锚（再次回退静默恢复出被弃分支的代码）。
-        // sidecar 备份先于截断落盘，其记录是可靠凭据：`turn > kept_turns` 且
-        // 创建于该次回退之前的快照必属被弃分支（新分支同号快照创建于回退后）。
-        // best-effort：和解失败不阻塞回退，如实记日志（与即时作废同级语义）。
-        // 索引 RMW 在 per-ledger 锁内完成；慢速 git 清理推迟到准入 flock 释放后。
+    let pre_join = tauri::async_runtime::spawn_blocking(move || {
         let mut cleanups = Vec::new();
-        match store_snapshot.rewound_turns_records(&session_id_snapshot) {
-            Ok(records) => {
-                for record in records {
-                    let cutoff = match chrono::DateTime::parse_from_rfc3339(&record.rewound_at) {
-                        Ok(moment) => moment.timestamp(),
-                        Err(error) => {
-                            eprintln!(
-                                "[checkpoints] 回退备份时间戳无法解析，跳过该条和解（{}）: {error:#}",
-                                record.rewound_at
-                            );
-                            continue;
-                        }
-                    };
-                    match checkpoints::invalidate_stale_turn_checkpoints_deferred(
-                        &ledger_snapshot,
-                        record.kept_turns,
-                        cutoff,
-                    ) {
-                        Ok((_, cleanup)) => cleanups.push(cleanup),
-                        Err(error) => {
-                            eprintln!(
-                                "[checkpoints] 陈旧 checkpoint 和解失败（仅清理未做）: {error:#}"
-                            );
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                eprintln!("[checkpoints] 读取回退备份记录失败（仅和解未做）: {error:#}");
-            }
-        }
-        let entries = checkpoints::list_checkpoints(&ledger_snapshot)
-            .map_err(|error| format!("读取检查点列表失败: {error:#}"))?;
-        let session = store_snapshot
-            .load(&session_id_snapshot)
-            .map_err(|error| format!("读取会话失败: {error:#}"))?;
-        Ok::<_, String>((
-            entries,
-            checkpoints::count_user_turns(&session.messages),
-            cleanups,
-        ))
+        let pre_result: Result<_, String> = (|| {
+            let session = store_snapshot
+                .load(&session_id_snapshot)
+                .map_err(|error| format!("读取会话失败: {error:#}"))?;
+            let total_turns = checkpoints::count_user_turns(&session.messages);
+            let current_revision =
+                crate::features::sessions::transcript_revision(&session.messages)
+                    .map_err(|error| {
+                        eprintln!(
+                            "[checkpoints] 计算对话 revision 失败，跳过陈旧快照和解: {error:#}"
+                        );
+                        error
+                    })
+                    .ok();
+            let prev_records = store_snapshot
+                .rewound_turns_records(&session_id_snapshot)
+                .unwrap_or_else(|error| {
+                    eprintln!("[checkpoints] 读取回退备份记录失败（仅和解未做）: {error:#}");
+                    Vec::new()
+                });
+            cleanups = checkpoints::reconcile_stale_turn_checkpoints_deferred(
+                &ledger_snapshot,
+                &prev_records,
+                current_revision.as_deref(),
+                total_turns,
+            );
+            let entries = checkpoints::list_checkpoints(&ledger_snapshot)
+                .map_err(|error| format!("读取检查点列表失败: {error:#}"))?;
+            Ok((entries, total_turns, current_revision, prev_records))
+        })();
+        (pre_result, cleanups)
     })
-    .await
-    .map_err(|error| format!("回退预检任务失败: {error}"))??;
+    .await;
+    let (pre_result, stale_cleanups) = match pre_join {
+        Ok(pair) => pair,
+        Err(error) => (Err(format!("回退预检任务失败: {error}")), Vec::new()),
+    };
     let mut deferred_cleanups = stale_cleanups;
     let store_work = store.inner().clone();
     let session_id_work = session_id.clone();
@@ -478,12 +468,13 @@ pub async fn rewind_to_turn(
         ),
         String,
     > = async move {
+        let (entries, total_turns, current_revision, prev_records) = pre_result?;
         if keep_turns >= total_turns {
             return Err(format!(
                 "会话当前只有 {total_turns} 轮，无法回退到第 {keep_turns} 轮末尾"
             ));
         }
-        let plan = resolve_rewind_plan(entries, keep_turns, conversation_only)?;
+        let plan = resolve_rewind_plan(entries.clone(), keep_turns, conversation_only)?;
 
         // 备份准入预检（review P2，编排次序）：恢复工作区之前按截断落点的同一
         // 口径跑全部备份准入（单条上限 + 全局预算余量）。先前「先恢复代码、
@@ -519,14 +510,21 @@ pub async fn rewind_to_turn(
         // 2) 截断对话（被截段落先备份进 `_rewound_turns.json`，备份失败则中止；
         //    记录绑定步骤 1 的 PreRestore id，供 undo 精确配对）。阻塞 IO 移出
         //    async worker（会话 JSON 读 + sidecar 写 + 持久化）。
-        //    注：pre_restore_id 的真实接线（restored_checkpoint.id → 记录）无单元
-        //    测试锚定（State/EnginePool 无法单测构造，测试均为手工镜像编排），
-        //    改动此处时需人工核对 undo 绑定链路。
+        // 重试绑定：若上一次同 keep_turns 回退已恢复代码到 P1 却在 transcript
+        // 截断前失败（当前 revision 仍等于其 original_revision），本次 restore
+        // 新打的 PreRestore 已是恢复后树，必须回绑 P1 才能让 undo 回到原代码 W0。
         let store_truncate = store_work.clone();
         let session_id_truncate = session_id_work.clone();
-        let pre_restore_id = restored_checkpoint
+        let default_pre_restore_id = restored_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.id.clone());
+        let pre_restore_id = checkpoints::resolve_retry_pre_restore_id(
+            &prev_records,
+            keep_turns,
+            current_revision.as_deref(),
+            &entries,
+            default_pre_restore_id,
+        );
         // 准入锁已持有（陈旧和解与预检之前取得），截断走 locked 变体传入 guard——
         // 内部不再重复取 flock（同进程第二个描述符必冲突）。guard 带回协程后继续
         // 持有到被弃分支索引作废完成（per-ledger 锁内的快速 RMW）；慢速 git 清理
@@ -585,7 +583,7 @@ pub async fn rewind_to_turn(
     if let Some(admission) = admission {
         // 宽准入 flock 在慢速 git update-ref/gc 之前释放：索引 RMW 已由
         // per-ledger 锁串行化，参与者在释放后执行不再把无关回退/反悔拖过
-        // 10s 准入等待。
+        // 180s 准入等待（Err 分支的 admission 已随 async 块结束释放）。
         drop(admission);
     }
     if !deferred_cleanups.is_empty() {
@@ -742,12 +740,12 @@ pub async fn undo_last_rewind(
     )
     .await?;
 
-    // 操作级回退准入锁（limits-audit review P2，与 forward rewind 同序）：
+    // 操作级回退准入锁（与 forward rewind 同序，180s 准入等待预算）：
     // 在可反悔预检与任何工作区/对话变更**之前**取跨进程 rewind 备份 flock，
     // guard 持有跨 预检→恢复代码→恢复对话 全程。旧序是「先恢复代码、后由
     // restore_rewound_turns 在内部取 scheduled_mutation → 备份锁 → flock」：
     // sidecar flock 是全局锁，不同执行根的重叠写方（CLI 回退另一会话即现实
-    // 竞争者，本命令的执行根互斥管不到它）可让对话恢复在 10s 有界等待后
+    // 竞争者，本命令的执行根互斥管不到它）可让对话恢复在短有界等待后
     // 失败——代码已反悔、对话未反悔，且等待期间还持有 forward rewind 需要
     // 的 scheduled_mutation。先取准入锁后：准入失败（含超时）发生在任何
     // 不可逆变更之前，等待期间不再持有任何进程内锁；持有期形状与 forward
@@ -755,7 +753,7 @@ pub async fn undo_last_rewind(
     // 使 purge 的 try_lock 更易跳过（孤儿条目，由增长点回收自愈）——与
     // rewind_to_turn 的披露同一口径。
     let admission = tauri::async_runtime::spawn_blocking(move || {
-        crate::features::sessions::lock_rewound_turns_file()
+        crate::features::sessions::lock_rewind_admission()
             .map_err(|error| format!("回退准入锁获取失败，已中止反悔: {error:#}"))
     })
     .await
@@ -1644,7 +1642,7 @@ mod tests {
             .expect("the region end marker must exist");
         let region = &source[start..start + end];
         let flock = region
-            .find("crate::features::sessions::lock_rewound_turns_file()")
+            .find("crate::features::sessions::lock_rewind_admission(")
             .expect("rewind_to_turn must take the operation-level admission flock itself");
         let reconcile = region
             .find("rewound_turns_records(&session_id_snapshot)")
@@ -1680,7 +1678,16 @@ mod tests {
         );
         assert!(
             drop_guard < finish,
-            "slow git ref/gc cleanup must run AFTER the broad admission guard is released (holding it across 120s git subprocesses times out unrelated 10s waiters)"
+            "slow git ref/gc cleanup must run AFTER the broad admission guard is released (holding it across 120s git subprocesses parks admission waiters)"
+        );
+        assert_eq!(
+            region.matches("lock_rewind_admission(").count(),
+            1,
+            "rewind_to_turn must acquire the admission flock exactly once"
+        );
+        assert!(
+            !region.contains("lock_rewound_turns_file("),
+            "rewind_to_turn must use the 180s operation admission lock, not the 10s sidecar RMW lock"
         );
     }
     /// limits-audit review P2 (undo direction): the undo orchestrator used to
@@ -1706,7 +1713,7 @@ mod tests {
             .expect("the region end marker must exist");
         let region = &source[start..start + end];
         let flock = region
-            .find("crate::features::sessions::lock_rewound_turns_file()")
+            .find("crate::features::sessions::lock_rewind_admission(")
             .expect("undo_last_rewind must take the operation-level admission flock itself");
         let precheck = region
             .find("resolve_rewind_undo_state(&store_probe")
@@ -1734,6 +1741,15 @@ mod tests {
         assert!(
             !region.contains("restore_rewound_turns("),
             "undo must not call the self-locking public restore (it would re-acquire the held flock = self-timeout)"
+        );
+        assert_eq!(
+            region.matches("lock_rewind_admission(").count(),
+            1,
+            "undo_last_rewind must acquire the admission flock exactly once"
+        );
+        assert!(
+            !region.contains("lock_rewound_turns_file("),
+            "undo_last_rewind must use the 180s operation admission lock, not the 10s sidecar RMW lock"
         );
     }
 }

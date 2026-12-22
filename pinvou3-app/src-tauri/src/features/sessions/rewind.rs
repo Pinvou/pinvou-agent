@@ -75,55 +75,95 @@ static REWIND_BACKUP_LOCK: Mutex<()> = Mutex::new(());
 /// checkpoint-index RMW under the per-ledger index lock while the admission
 /// guard is held, but defer their slow external git `update-ref`/`gc`
 /// cleanup until after the admission guard drops, so a 120 s git subprocess
-/// cannot park unrelated rewinds/undos past the 10 s admission wait. The two
-/// orders cannot cycle into an unbounded deadlock: the admission holder's
-/// later in-process acquisitions only meet peers whose own flock wait is
-/// bounded ([`REWIND_BACKUP_LOCK_WAIT`]) or who degrade on `try_lock`
-/// (purge). `pub` (re-exported from `features::sessions`) so the desktop
+/// cannot park unrelated rewinds/undos past the admission wait. Only
+/// `restore_checkpoint`'s workspace-restore git commands (precheck → landing
+/// exclusion) intentionally run under admission, bounded by
+/// [`REWIND_ADMISSION_LOCK_WAIT`]. The two orders cannot cycle into an
+/// unbounded deadlock: the admission holder's later in-process acquisitions
+/// only meet peers whose own flock wait is bounded
+/// ([`REWIND_BACKUP_LOCK_WAIT`]) or who degrade on `try_lock` (purge and
+/// retention). `pub` (re-exported from `features::sessions`) so the desktop
 /// orchestration command and the product CLI — a separate crate, whose
 /// rewind/undo entries take the same admission before their first
 /// irreversible change — can both acquire the same lock. The RMW cost is pinned by the
 /// byte budgets below: at a full 32 MiB map one round trip is a ~32 MiB
 /// parse plus a serialize and an atomic write — tens-to-hundreds of
 /// milliseconds under both locks, not the millisecond scale of the
-/// pre-budget sidecar — so waiters queue under the bounded
+/// pre-budget sidecar — so sidecar RMW waiters queue under the bounded
 /// [`REWIND_BACKUP_LOCK_WAIT`] rather than sampling a negligible hold.
 ///
-/// The wait is BOUNDED ([`REWIND_BACKUP_LOCK_WAIT`], the same wedged-peer
-/// hazard the purge path already degrades around with
-/// [`try_lock_rewound_turns_file`]): truncate/restore cannot take that
-/// skip twin — their sidecar write is mandatory (a truncate without its
-/// backup must not run; a restore must re-read under the lock it commits
-/// against) — so instead of the old indefinite block, a peer wedged while
-/// holding the flock (e.g. a SIGSTOP'd CLI writer) now surfaces an
-/// explicit timeout error after the bound, and the caller's transcript
-/// stays untouched.
+/// The sidecar RMW wait is BOUNDED ([`REWIND_BACKUP_LOCK_WAIT`], the same
+/// wedged-peer hazard the purge path already degrades around with
+/// [`try_lock_rewound_turns_file`]): sidecar RMW critical sections are short
+/// (load → mutate → atomic write), whereas orchestrator admission holders also
+/// run workspace restore under admission and therefore use
+/// [`lock_rewind_admission`] with [`REWIND_ADMISSION_LOCK_WAIT`].
 const REWIND_BACKUP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Operation-level admission wait budget for full rewind/undo orchestration:
+/// workspace restore (git subprocesses) runs under admission by design to keep
+/// precheck → landing atomic and exclude concurrent writers on the worktree, so
+/// peer waiters must tolerate a slow restore rather than time out at the 10 s
+/// sidecar-RMW bound. Deferred `update-ref`/`gc` ref cleanup stays OUTSIDE
+/// admission so its 120 s git subprocess budget never inflates this hold.
+pub const REWIND_ADMISSION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Sidecar RMW flock (10 s bound): short load → mutate → atomic write sections
+/// and the self-locking public truncate/restore variants.
 pub fn lock_rewound_turns_file() -> Result<std::fs::File> {
+    lock_rewound_turns_file_with_wait(REWIND_BACKUP_LOCK_WAIT, false)
+}
+
+/// Operation-level rewind admission flock (180 s bound, same `.json.lock`
+/// inode): orchestrator `rewind`/`undo` and destructive session deletion take
+/// this before any irreversible change and hold it across workspace restore and
+/// transcript truncate/restore.
+pub fn lock_rewind_admission() -> Result<std::fs::File> {
+    lock_rewound_turns_file_with_wait(REWIND_ADMISSION_LOCK_WAIT, true)
+}
+
+pub(super) fn lock_rewound_turns_file_with_wait(
+    wait: std::time::Duration,
+    admission: bool,
+) -> Result<std::fs::File> {
     let path = rewound_turns_path().with_extension("json.lock");
-    let file =
-        open_lock_file().with_context(|| format!("打开回退备份锁失败: {}", path.display()))?;
+    let open_context = if admission {
+        "打开回退准入锁失败"
+    } else {
+        "打开回退备份锁失败"
+    };
+    let file = open_lock_file().with_context(|| format!("{open_context}: {}", path.display()))?;
     // Bounded acquire (same shape as prefs::try_lock_settings_file_bounded):
     // normal contention resolves within the 25 ms poll cadence; the deadline
-    // only fires for a wedged peer, where an explicit error beats hanging
-    // every rewind/undo caller forever.
-    let deadline = std::time::Instant::now() + REWIND_BACKUP_LOCK_WAIT;
+    // surfaces an explicit timeout error instead of hanging callers forever.
+    let deadline = std::time::Instant::now() + wait;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
+                    if admission {
+                        bail!(
+                            "等待回退准入锁超时（{} 秒）：另一回退/反悔写方可能正在执行工作区恢复或截断，已中止本次操作（请稍后重试）: {}",
+                            wait.as_secs(),
+                            path.display()
+                        );
+                    }
                     bail!(
                         "等待回退备份锁超时（{} 秒）：另一写方长期持有（可能已挂起），已中止本次操作: {}",
-                        REWIND_BACKUP_LOCK_WAIT.as_secs(),
+                        wait.as_secs(),
                         path.display()
                     );
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             Err(std::fs::TryLockError::Error(error)) => {
-                return Err(error).with_context(|| format!("锁定回退备份失败: {}", path.display()));
+                let lock_context = if admission {
+                    "锁定回退准入锁失败"
+                } else {
+                    "锁定回退备份失败"
+                };
+                return Err(error).with_context(|| format!("{lock_context}: {}", path.display()));
             }
         }
     }
@@ -147,7 +187,7 @@ fn open_lock_file() -> std::io::Result<std::fs::File> {
 /// the purge path promised exactly this best-effort semantics but used the
 /// blocking acquire — a peer wedged while holding the flock would hang the
 /// delete/retention caller forever instead of skipping.
-fn try_lock_rewound_turns_file() -> Option<std::fs::File> {
+pub(super) fn try_lock_rewound_turns_file() -> Option<std::fs::File> {
     let file = open_lock_file().ok()?;
     match file.try_lock() {
         Ok(()) => Some(file),
@@ -706,10 +746,11 @@ impl SessionStore {
     /// 公开路径自取跨进程 flock 作为操作级准入令牌（limits-audit review P2）
     /// 后委托 [`Self::truncate_to_user_turn_locked`]；编排命令已持同一把
     /// 准入锁（预检之前取得），直接调 locked 变体传入 guard，两处共享同一
-    /// 实现。锁序：flock → `scheduled_mutation` → `REWIND_BACKUP_LOCK`；
-    /// 与反悔路径（mutation → REWIND → flock，10s 有界等待）不会构成无界
-    /// 死锁（见 `lock_rewound_turns_file` 文档；crate 内符号，不入公开文档
-    /// 链接——rustdoc::private_intra_doc_links 在 -D warnings 下是硬门）。
+    /// 实现。锁序：flock → `scheduled_mutation` → `REWIND_BACKUP_LOCK`，
+    /// 与反悔路径及公开 delete 完全同向；purge/retention 用非阻塞 `try_lock`
+    /// 降级，不会持内层锁反向等待 flock（见 `lock_rewound_turns_file` 文档；
+    /// crate 内符号，不入公开文档链接——rustdoc::private_intra_doc_links 在
+    /// -D warnings 下是硬门）。
     pub fn truncate_to_user_turn(
         &self,
         id: &str,
@@ -833,9 +874,10 @@ impl SessionStore {
             .and_then(|records| records.last().cloned()))
     }
 
-    /// 该会话的全部回退备份记录（陈旧 Turn 快照和解的数据源：作废步骤失败/
-    /// 崩溃时，按各记录的 kept_turns + rewound_at 重放作废——备份先于截断
-    /// 落盘，记录存在即截断已生效）。
+    /// 该会话的全部回退备份记录（陈旧 Turn 快照和解的数据源之一：sidecar
+    /// 记录先于 transcript 截断落盘，因此「记录存在」只证明截断尝试开始过，
+    /// 不证明截断已提交——和解必须核对记录 `original_revision` 已不在当前
+    /// transcript 上，见 `code_checkpoints::should_reconcile_stale_turn`）。
     pub fn rewound_turns_records(&self, id: &str) -> Result<Vec<RewoundTurnsRecord>> {
         validate_session_id(id)?;
         Ok(load_rewound_turns_map_for_read()?
@@ -865,7 +907,7 @@ impl SessionStore {
     /// **之前**自取同一把准入锁（与 forward rewind 同序），再直调 locked
     /// 变体传入 guard——「先改文件、后在 restore_rewound_turns 里排队等锁」
     /// 的旧序会让不同执行根的重叠写方在代码已反悔之后才把对话恢复顶回
-    /// （10s 有界等待超时），留下树已反悔、对话未反悔的部分状态。锁序：
+    /// （等待超时的旧锁预算下尤为明显），留下树已反悔、对话未反悔的部分状态。锁序：
     /// flock → `scheduled_mutation` → `REWIND_BACKUP_LOCK`，与
     /// [`Self::truncate_to_user_turn`] 的准入→RMW 完全一致，两方向无倒置。
     pub fn restore_rewound_turns(&self, id: &str) -> Result<usize> {
@@ -992,9 +1034,22 @@ impl SessionStore {
     /// deadlock the retention sweeper against a same-thread holder
     /// (non-reentrant mutex) while pinning `scheduled_mutation`. Skipping
     /// leaves orphaned records, which is this path's documented worst case
-    /// (they are inert: restore re-validates the session and re-consumes them
-    /// on the session's next delete).
+    /// (reclaimed later by the growth-point orphan sweep).
     pub(crate) fn purge_rewound_turns_backups(ids: &[String]) {
+        Self::purge_rewound_turns_backups_impl(ids, false);
+    }
+
+    /// Purge for a caller that ALREADY holds the rewind admission flock
+    /// (`SessionStore::delete` → `delete_locked`): cross-process exclusion is
+    /// provided by that held flock, so re-attempting `try_lock` on a second
+    /// file description here would always fail with `WouldBlock` in-process
+    /// and wrongly skip the purge. Only the in-process `REWIND_BACKUP_LOCK`
+    /// mutex still uses non-blocking `try_lock`.
+    pub(crate) fn purge_rewound_turns_backups_under_admission(ids: &[String]) {
+        Self::purge_rewound_turns_backups_impl(ids, true);
+    }
+
+    fn purge_rewound_turns_backups_impl(ids: &[String], caller_holds_flock: bool) {
         if ids.is_empty() || !rewound_turns_path().exists() {
             return;
         }
@@ -1009,17 +1064,20 @@ impl SessionStore {
         };
         // The purge only rewrites when something changes, but the map load
         // itself must not race a concurrent whole-map persist, so the file
-        // lock spans the read here too. Purge stays best-effort: with the
-        // lock unavailable it skips with a note instead of failing the
-        // delete/retention caller (a skipped purge only leaves orphaned
-        // records, its documented worst case).
-        let _cross_process = match try_lock_rewound_turns_file() {
-            Some(guard) => guard,
-            None => {
-                eprintln!(
-                    "[sessions] rewind backup lock held by another writer, purge skipped (orphaned records are the documented worst case)"
-                );
-                return;
+        // lock spans the read here (or is already held by the admission caller).
+        // Purge stays best-effort: with the lock unavailable it skips with a
+        // note instead of failing the caller.
+        let _cross_process = if caller_holds_flock {
+            None
+        } else {
+            match try_lock_rewound_turns_file() {
+                Some(guard) => Some(guard),
+                None => {
+                    eprintln!(
+                        "[sessions] rewind backup lock held by another writer, purge skipped (orphaned records are the documented worst case)"
+                    );
+                    return;
+                }
             }
         };
         // Best-effort cleanup contract: a failed load or rewrite leaves the
@@ -2378,5 +2436,48 @@ mod tests {
             reclaim < enforce,
             "the precheck projection must reclaim confirmed orphans BEFORE its budget runs (otherwise the precheck is stricter than the self-healing authoritative landing)"
         );
+    }
+    #[test]
+    fn admission_lock_timeout_message_reports_busy_peer_and_retry() {
+        assert_eq!(
+            REWIND_ADMISSION_LOCK_WAIT,
+            std::time::Duration::from_secs(180),
+            "orchestrator admission budget must cover workspace restore holds"
+        );
+        let (_lock, _env, tmp) = isolated_home();
+        let peer = lock_rewound_turns_file().expect("first lock holder");
+
+        let started = std::time::Instant::now();
+        let admission_err =
+            lock_rewound_turns_file_with_wait(std::time::Duration::from_millis(50), true)
+                .expect_err("admission wait must time out while peer holds flock");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "short injected wait budget must return promptly"
+        );
+        let detail = format!("{admission_err:#}");
+        assert!(
+            detail.contains("回退准入锁超时")
+                && detail.contains("工作区恢复或截断")
+                && detail.contains("请稍后重试"),
+            "admission timeout must explain peer restore/truncate work and retry guidance: {detail}"
+        );
+        assert!(
+            !detail.contains("可能已挂起"),
+            "admission timeout must not assert the peer is hung without basis: {detail}"
+        );
+
+        let sidecar_err =
+            lock_rewound_turns_file_with_wait(std::time::Duration::from_millis(50), false)
+                .expect_err("sidecar RMW wait must also time out");
+        assert!(
+            format!("{sidecar_err:#}").contains("等待回退备份锁超时"),
+            "10s sidecar RMW lock text stays distinct"
+        );
+
+        drop(peer);
+        let admission = lock_rewind_admission().expect("acquires once peer releases");
+        drop(admission);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

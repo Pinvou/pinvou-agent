@@ -357,6 +357,22 @@ impl SessionStore {
             );
             return Ok(());
         };
+        // Rewind admission exclusion for destructive deletions: deleting a
+        // session removes its checkpoint shadow repo and unlinks the held
+        // per-ledger `index.json.lock`. Never BLOCK on this flock here — this
+        // sweep also runs inside `persist_then_reconcile` while rewind itself
+        // holds admission (a blocking acquire would self-timeout). On `None`
+        // (a peer holds admission, or this process already holds it under an
+        // in-flight rewind) skip deletions for this pass; a later sweep
+        // retries. Guard stays alive across every `delete_session_record`
+        // below; purge hooks inside deletion only `try_lock`, never block on
+        // the flock or `REWIND_BACKUP_LOCK`.
+        let Some(rewind_admission_guard) = super::rewind::try_lock_rewound_turns_file() else {
+            eprintln!(
+                "[sessions] retention deletions skipped: rewind admission lock is unavailable or already held"
+            );
+            return Ok(());
+        };
         // Aux records ride the same snapshot for the pair-liveness ordering
         // below — the one derived-id (round-30 B8) consumer that needs
         // `updated_at`; the orphan reclaim reads the raw directory instead
@@ -632,6 +648,11 @@ impl SessionStore {
                 }
             }
         }
+        // All `delete_session_record` calls above are done under the admission
+        // guard. Drop the guard BEFORE side-map purges (and hooks) so their own
+        // non-blocking `try_lock` on the sidecar flock is not self-contended by
+        // this held guard on a second file description.
+        drop(rewind_admission_guard);
         if !deleted_ids.is_empty() {
             // Sessions deleted by the retention policy stale the list snapshot;
             // partial failures (JSON already removed, Err bubbling early)
