@@ -410,8 +410,23 @@
       payload = payload || {};
       state = state || {};
       if (payload.model_recovery && globalThis.PinvouModelRecovery) {
+        var recoveryAgent = payload.model_recovery.agent_id;
+        var owningTurnId = null;
+        if (recoveryAgent != null && recoveryAgent !== "") {
+          owningTurnId = "agent:" + recoveryAgent;
+        } else if (state.activeTurnTimelineId) {
+          owningTurnId = String(state.activeTurnTimelineId);
+        } else if (Array.isArray(state.turnTimeline)) {
+          for (var ti = state.turnTimeline.length - 1; ti >= 0; ti--) {
+            var timelineEvent = state.turnTimeline[ti];
+            if (timelineEvent && timelineEvent.event === "user_start" && timelineEvent.turn_id) {
+              owningTurnId = String(timelineEvent.turn_id);
+              break;
+            }
+          }
+        }
         return globalThis.PinvouModelRecovery.upsertRecoveryNotice(payload.model_recovery,
-          state.chatItems || [], addSystemItem, state.settings && state.settings.language);
+          state.chatItems || [], addSystemItem, state.settings && state.settings.language, owningTurnId);
       }
       const helper = window.PinvouModelServiceErrors;
       payload.terminal = !!legacyConversationOnly;

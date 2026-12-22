@@ -186,6 +186,61 @@ test('desktop recovery slow disk hydration drops stale cached foreground waiting
     'Tauri cached restore must drop stale foreground waiting already closed on disk');
 });
 
+for (const bufferBusy of [false, true]) {
+  test(`desktop hydrateLiveSession=true cached restore (busy=${bufferBusy}) drops closed foreground waits and keeps open waits`, async () => {
+    const t0 = Date.now() - 60_000;
+    const openNoOp = { state: 'waiting', attempt: 2, max_attempts: 5, turn_id: 'inner-open-eng', next_retry_at_ms: t0 + 120_000 };
+    const closedNoOp = { state: 'waiting', attempt: 1, max_attempts: 5, turn_id: 'inner-closed-eng', next_retry_at_ms: t0 + 120_000 };
+    const closedOp = { state: 'waiting', attempt: 1, max_attempts: 5, operation_id: 'tauri-live-closed-op', next_retry_at_ms: t0 + 120_000 };
+    const rt = loadSessionsFeature({
+      rerenderFromMessages() {
+        rt.state.chatItems = rt.state.messages
+          .filter(message => message.role === 'user')
+          .map((message, index) => ({ id: index + 1, type: 'user', text: message.content[0].text }));
+      },
+    });
+    rt.state.activeSessionId = 'other';
+    rt.sessionStates['sched-live-open'] = {
+      loadedFromDisk: true,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'live run prompt' }] }],
+      artifacts: [],
+      queued: [],
+      busy: bufferBusy,
+      thinking: { active: bufferBusy },
+      turnTimeline: [],
+      activeTurnTimelineId: null,
+      chatItems: [
+        { id: 1, type: 'user', text: 'live run prompt' },
+        { id: 2, type: 'system', text: 'open no-op wait', turnErrorNotice: true, modelRecovery: openNoOp },
+        { id: 3, type: 'system', text: 'closed no-op wait', turnErrorNotice: true, modelRecovery: closedNoOp },
+        { id: 4, type: 'system', text: 'closed op wait', turnErrorNotice: true, modelRecovery: closedOp },
+      ],
+    };
+    rt.setHandler('get_session_timeline', () => [
+      { turn_id: 'turn-live-old', event: 'user_start', timestamp: t0 - 1000, ui_turn_index: 0 },
+      { turn_id: 'turn-live-old', event: 'model_recovery', timestamp: t0 + 11, model_recovery: closedNoOp },
+      { turn_id: 'turn-live-old', event: 'model_recovery', timestamp: t0 + 13, model_recovery: { ...closedNoOp, state: 'interrupted', next_retry_at_ms: null } },
+      { turn_id: 'turn-live-outer', event: 'user_start', timestamp: t0, ui_turn_index: 1 },
+      { turn_id: 'turn-live-outer', event: 'model_recovery', timestamp: t0 + 10, model_recovery: openNoOp },
+      { turn_id: 'turn-live-outer', event: 'model_recovery', timestamp: t0 + 12, model_recovery: closedOp },
+      { turn_id: 'turn-live-outer', event: 'model_recovery', timestamp: t0 + 14, model_recovery: { ...closedOp, state: 'recovered' } },
+    ]);
+    rt.setHandler('load_session', () => ({
+      metadata: { id: 'sched-live-open' },
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'live run prompt' }] }],
+      artifacts: [],
+    }));
+    assert.equal(await rt.api.openScheduledRunChat({
+      sessionId: 'sched-live-open', status: 'running', automationId: 'task', runId: 'run',
+    }, { id: 'task' }), true);
+    const waits = rt.state.chatItems.filter(item => item.modelRecovery);
+    assert.equal(waits.length, 1,
+      `hydrateLiveSession (bufferBusy=${bufferBusy}) keeps only timeline-open foreground waiting notice`);
+    assert.equal(waits[0].modelRecovery.next_retry_at_ms, openNoOp.next_retry_at_ms);
+    assert.equal(waits[0].modelRecovery.state, 'waiting');
+  });
+}
+
 test('ensureSession：create_session 等待期间再进草稿 → 不物化、返回 null', async () => {
   const rt = loadSessionsFeature();
   const create = rt.defer('create_session');

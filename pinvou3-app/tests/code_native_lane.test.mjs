@@ -1454,9 +1454,12 @@ try {
   assert.equal(staleLive.items.some(item => item.modelRecovery?.operation_id === 'review-fg-1'), false,
     'authoritatively closed live notice must be reconciled away');
 
-  // Missing operation_id: distinct attempts are distinct waits, repeated
-  // hydration does not duplicate, and a live null-op receipt matches a
-  // persisted waiting receipt carrying the operation identity.
+  // Missing operation_id on one retry lineage: sequential attempts on the same
+  // owning turn are retry heartbeats of ONE lineage, so attempt 2 supersedes
+  // attempt 1 in a single waiting card instead of stranding attempt 1. Repeated
+  // hydration stays idempotent; equal-content receipts on different turns still
+  // stay separate (covered below). A live null-op receipt and a persisted op
+  // receipt still are not identity-merged into one.
   const missingOp = createNativeLane();
   const noOpAttempt1 = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000 };
   const noOpAttempt2 = { ...noOpAttempt1, attempt: 2 };
@@ -1468,10 +1471,10 @@ try {
   hydrateNativeLane(missingOp, persistedUser, missingTimeline, { language: 'en', busy: true });
   assert.deepEqual(missingOp.items
     .filter(item => item.modelRecovery)
-    .map(item => item.modelRecovery.attempt)
-    .sort((left, right) => left - right), [1, 2], 'distinct missing-op waits must not collapse');
+    .map(item => item.modelRecovery.attempt), [2], 'one no-op lineage restores one latest-attempt card');
   hydrateNativeLane(missingOp, persistedUser, missingTimeline, { language: 'en', busy: true });
-  assert.equal(missingOp.items.filter(item => item.modelRecovery).length, 2);
+  assert.equal(missingOp.items.filter(item => item.modelRecovery).length, 1);
+  assert.equal(missingOp.items.find(item => item.modelRecovery).modelRecovery.attempt, 2);
 
   const liveNullOp = createNativeLane();
   appendLocalUserMessage(liveNullOp, 'null op turn');
