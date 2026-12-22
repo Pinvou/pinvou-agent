@@ -3384,11 +3384,13 @@ const App = () => {
         if (saved === false) {
           setSettingsToast(t.uiMainApp.searchSaveFailed);
         } else if (saved && saved.ok === false) {
-          setSettingsToast(
-            saved.error
+          setSettingsToast({
+            text: saved.error
               ? `${t.uiMainApp.searchSaveFailed}: ${saved.error}`
               : t.uiMainApp.searchSaveFailed,
-          );
+            duration: 8000,
+            multiline: true,
+          });
         }
       }
 
@@ -3397,11 +3399,13 @@ const App = () => {
         const search = buildSearchSettingsPayload();
         const saved = await bridge.settings.saveSearchSettings(search);
         if (saved === false || (saved && saved.ok === false)) {
-          setSettingsToast(
-            saved && saved.error
+          setSettingsToast({
+            text: saved && saved.error
               ? `${t.uiMainApp.searchSaveFailed}: ${saved.error}`
               : t.uiMainApp.searchSaveFailed,
-          );
+            duration: 8000,
+            multiline: true,
+          });
           return false;
         }
         return true;

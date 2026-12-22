@@ -965,10 +965,20 @@ assert.match(
   /inFlightModelCreates\.acceptedAbsence\.delete\(k\);\s*\}\s*\};/,
   'registration of a NEW deliberate write invalidates recorded absence tombstones (round-36 review J+zhuowp P2-3 write-generation scoping: a fresh re-add books normally even with a failed tail; a late OLD completion stays tombstone-blocked)',
 );
+const saveModelInnerStart = tauriSaveCommandSource.search(/\bfn\s+save_model_inner\s*\(/);
+assert.ok(saveModelInnerStart >= 0, 'settings.rs must define save_model_inner');
+const saveModelInnerTail = tauriSaveCommandSource.slice(saveModelInnerStart + 1);
+const nextSiblingFn = saveModelInnerTail.match(
+  /\n(?:#\[tauri::command\][ \t]*\n)?(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?fn[ \t]+\w/,
+);
+const saveModelInnerBody = saveModelInnerTail.slice(
+  0,
+  nextSiblingFn ? nextSiblingFn.index : undefined,
+);
 assert.match(
-  tauriSaveCommandSource,
-  /restore_credential_after_failed_commit\(store, &restore\)/,
-  'save_model must actually invoke the shared commit-failure restore on a failed commit',
+  saveModelInnerBody,
+  /^[ \t]*restore_credential_after_failed_commit\(store, &restore\)/m,
+  'save_model_inner must actually invoke the shared commit-failure restore on a failed commit',
 );
 assert.match(
   sharedCredentialSource,
