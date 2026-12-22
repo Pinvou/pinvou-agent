@@ -1064,6 +1064,10 @@ mod tests {
             "the OCR loop must window pages to visible_count so the extra rendered page detects truncation"
         );
         assert!(
+            production.contains("assemble_ocr_pdf_content(&page_results, truncated)"),
+            "OCR assembly must receive the detected truncation flag"
+        );
+        assert!(
             production.contains("render_pdf_pages(&pdf, tmpdir, 110, max_pages.saturating_add(1))")
         );
         assert!(
