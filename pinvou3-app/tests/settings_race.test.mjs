@@ -1980,7 +1980,7 @@ const envTarget = {
   imageCapabilityForCatalogModel: () => 'auto',
   reasoningEffortForModelSwitch: () => 'low',
   imageCapabilityTouched: true, nameTouched: true,
-  preset: 'openai_compatible', model: 'demo', vendor: '', baseUrl: 'https://old/v1',
+  preset: 'openai_compatible', model: 'demo', vendor: '', baseUrl: 'https://old/v1', endpointMode: '',
   initial: { __new: true },
   settingsCopy: { localModelName: () => 'local' },
   t: {}, localVllmSupported: true,
