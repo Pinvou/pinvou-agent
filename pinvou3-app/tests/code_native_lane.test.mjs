@@ -1508,7 +1508,7 @@ try {
     ], { language: 'en', busy: true });
     const rows = multiTurn.timeline.filter(event => event.event === 'model_recovery' && event.model_recovery?.state === 'waiting');
     assert.equal(rows.length, 2, 'equal-content missing-operation receipts on distinct turns must both survive');
-    assert.deepEqual(rows.map(row => row.turn_id).sort(), ['turn-1', 'turn-2']);
+    assert.deepEqual(rows.map(row => row.turn_id).sort((left, right) => left.localeCompare(right)), ['turn-1', 'turn-2']);
   }
 
   // Live events raced with loadSession are merged rather than overwritten.
