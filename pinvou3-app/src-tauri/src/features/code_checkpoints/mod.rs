@@ -714,7 +714,8 @@ fn git_raw_status_changes(
     arguments: &[&str],
 ) -> Result<Vec<CheckpointChange>> {
     let spill = git_diff_spilled(repo, work_tree, arguments, "git diff --raw 清单生成失败")?;
-    let file = fs::File::open(spill.path()).context("open checkpoint raw-status spill")?;
+    let file = crate::platform::filesystem::open_private_data_file(spill.path())
+        .context("open checkpoint raw-status spill")?;
     read_raw_status_changes(std::io::BufReader::new(file))
 }
 
@@ -777,7 +778,7 @@ fn git_diff_capped(
     let output_path = spill.path();
     let file_len = fs::metadata(output_path)?.len();
     let truncated = file_len > cap as u64;
-    let mut file = fs::File::open(output_path)?;
+    let mut file = crate::platform::filesystem::open_private_data_file(output_path)?;
     let mut buf = Vec::new();
     if truncated {
         (&mut file).take(cap as u64 + 1).read_to_end(&mut buf)?;
