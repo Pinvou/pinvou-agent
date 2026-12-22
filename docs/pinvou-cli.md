@@ -506,7 +506,7 @@ super-permission pkexec toggle.
   is REFUSED (exit 1, no new settings document written) — and the load that
   observes the corruption QUARANTINES the file to a timestamped
   `settings.json.corrupt-<timestamp>` (original bytes preserved verbatim),
-  for lanes that use the persisting transaction load — see the `models edit` read-only pre-check split below for the non-quarantining lanes whose immediate retry keeps refusing until `settings.json` is repaired or removed (#982). The `scheduled create`/`scheduled update --model-id` model-resolution lanes
+  for lanes that use the persisting transaction load, which quarantine it so a new-model or general settings write recovers on rebuilt defaults (an edit-intent save of a record still absent from rebuilt defaults is refused with `record_removed_during_edit` — add it as a new model via `pinvou models add` or the Settings model list instead; `models edit`'s read-only pre-check never quarantines and its immediate retry keeps refusing until `settings.json` is repaired or removed, see the split below) (#982). The `scheduled create`/`scheduled update --model-id` model-resolution lanes
   and the CLI `scheduled run` memory-organize lane apply the same read-only
   degraded-refusal contract (no quarantine on those gates), and the GUI
   scheduled create/fire gates refuse a degraded store similarly. Those

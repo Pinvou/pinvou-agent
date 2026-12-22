@@ -51,9 +51,12 @@ pub const MODEL_API_KEY_ENV_OVERRIDE: &str = "DEEPSEEK_API_KEY";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsRefusal {
     /// The existing settings file could not be read or parsed and the
-    /// load's quarantine did NOT displace it (the settings lock was
-    /// unavailable, the lock file could not be created, the on-disk bytes
-    /// diverged from the parsed snapshot, or the copy failed), so the
+    /// load's quarantine did NOT displace it (the file is valid JSON that
+    /// this build cannot decode — a schema downgrade or unknown variant,
+    /// `syntax_corrupt == false` — so quarantine is deliberately not
+    /// attempted, or the settings lock was unavailable, the lock file could
+    /// not be created, the on-disk bytes diverged from the parsed snapshot,
+    /// or the copy failed), so the
     /// whole-document overwrite was refused. No permission change and no
     /// other write happens on this arm: the file is left byte-for-byte in
     /// place. When the quarantine DOES succeed, the file is moved aside by
@@ -75,16 +78,19 @@ pub enum SettingsRefusal {
     SettingsReadQuarantined,
     /// A record with the same canonical identity already exists.
     DuplicateModelIdentity,
-    /// The previous credential could not be read from the keyring, so the
-    /// save was refused before any keyring effect. Both credential actions
-    /// classify their capture identically (round-1014 review): keep-existing
-    /// and replace fail closed on the same unreadable capture, so the
-    /// localized copy must not depend on which action the caller chose.
+    /// The previous credential could not be read from the keyring during a
+    /// `Replace` capture (`old` is `Some`), so the save was refused before
+    /// any keyring write effect. Only `Replace` calls
+    /// `capture_previous_credential`: `KeepExisting` never captures (it
+    /// copies the stored credential state or writes a fresh typed key), so
+    /// this capture refusal never comes from a `KeepExisting` save.
     CredentialReadFailed,
     /// The OS keyring is unreachable, so the previous credential could not
     /// be verified, or the new secret could not be written, and the save
-    /// was refused. Covers both credential actions' capture and write
-    /// failures (round-1014 review).
+    /// was refused. The capture leg applies only to `Replace` (`old` is
+    /// `Some`); the write leg covers `store.set` failures on both
+    /// `Replace` and `KeepExisting` (including a fresh-id `KeepExisting`
+    /// with a typed key).
     KeyringUnreachable,
     /// The record the editor had selected no longer exists.
     RecordRemovedDuringEdit,
@@ -5186,7 +5192,7 @@ mod tests {
             assert_eq!(
                 error.refusal,
                 Some(SettingsRefusal::SettingsReadQuarantined),
-                "the quarantined arm must carry its own code so the localized copy can say the retry applies: {:?}",
+                "the quarantined arm must carry its own code so the localized copy can state per-intent retry behavior: {:?}",
                 error.refusal
             );
             assert!(
