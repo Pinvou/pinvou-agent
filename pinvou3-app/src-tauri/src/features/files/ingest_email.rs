@@ -531,7 +531,7 @@ if atts:
     .map_err(|e| format!("Python 调用失败({program}): {e}"))?;
     if out.status.success() {
         let mut markdown = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
-        // The script decodes the body first, then prints the "正文:" label and
+        // The script decodes the body first, then prints the body label and
         // writes the argv[2] file; on body decode failure argv[2] does not
         // exist and argv[4] records the reason. Assembly order = original order
         // (headers → body → attachments).
