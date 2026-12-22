@@ -1,9 +1,12 @@
-//! 引擎事件转发器:消费 ACP 事件流并转为前端 chat 事件。
+//! Engine event forwarder: consumes the ACP event stream and converts it into
+//! frontend chat events.
 //!
-//! 从 engine.rs 抽离的 `spawn_event_forwarder` 事件循环负责把引擎
-//! AgentEvent 逐条翻译为 Tauri emit + 会话状态更新。子任务模型恢复回执按
-//! 操作身份跟踪，并由本转发器独占的有序后台写线程串行落盘，避免事件循环阻塞在
-//! 时间线写锁/同步文件 IO 上。通过 `use super::*` 复用 engine.rs 的导入与类型。
+//! The `spawn_event_forwarder` event loop extracted from engine.rs translates
+//! engine AgentEvents one by one into Tauri emits + session state updates.
+//! Child-task model recovery receipts are tracked by operation identity and
+//! serialized to disk by an ordered background writer thread owned by this
+//! forwarder, keeping the event loop off timeline write locks and synchronous
+//! file IO. Imports and types from engine.rs are reused via `use super::*`.
 
 use super::*;
 
@@ -415,9 +418,7 @@ pub(super) async fn flush_session_recovery_writers_bounded(
         }
     };
     if tokio::time::timeout(budget, drain).await.is_err() {
-        eprintln!(
-            "[pinvou3-app] recovery writer drain timed out after {budget:?} sid={session_id}"
-        );
+        eprintln!("[pinvou3-app] recovery writer drain timed out after {budget:?}");
         return false;
     }
     true
@@ -2371,9 +2372,11 @@ pub(crate) fn spawn_event_forwarder(
                         (plan_used, plan_snapshot, todos_snapshot)
                     };
 
-                    // 先刷空恢复回执后台写队列，再完成权威时间线并发 chat:done：
-                    // 前端终态事件会重新读取整份时间线，超时仅降级记日志，
-                    // 绝不因磁盘卡死阻塞终态通知。
+                    // Drain the background recovery-receipt write queue before
+                    // finalizing the authoritative timeline and emitting
+                    // chat:done: the frontend terminal event re-reads the whole
+                    // timeline; a timeout only degrades to a log and must never
+                    // block the terminal notification on a wedged disk.
                     recovery_persistence
                         .flush_async_bounded(RECOVERY_PERSISTENCE_FLUSH_TIMEOUT)
                         .await;
@@ -4188,13 +4191,13 @@ mod tests {
                 let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
                 let store_for_writer = store.clone();
                 let sid_for_writer = session_id.clone();
-                let writer = super::RecoveryPersistence::spawn_with(
-                    Some(session_id.clone()),
-                    move |job| match job {
-                        super::RecoveryPersistenceJob::Receipt {
+                let writer =
+                    super::RecoveryPersistence::spawn_with(Some(session_id.clone()), move |job| {
+                        if let super::RecoveryPersistenceJob::Receipt {
                             receipt,
                             foreground_turn_id,
-                        } => {
+                        } = job
+                        {
                             if receipt.state == "admission-barrier" {
                                 let _ = started_tx.send(());
                                 let _ = release_rx.recv();
@@ -4208,9 +4211,7 @@ mod tests {
                                 foreground_turn_id.as_deref(),
                             );
                         }
-                        _ => {}
-                    },
-                );
+                    });
                 let mut barrier =
                     recovery_receipt(Some("child-barrier"), Some("barrier"), None, "waiting");
                 barrier.state = "admission-barrier".into();
