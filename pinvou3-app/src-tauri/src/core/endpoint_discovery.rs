@@ -653,9 +653,9 @@ fn discovery_client() -> Option<reqwest::Client> {
         .clone()
 }
 
-/// OpenAI 兼容阶梯:GET [`models_probe_url(base_url)`](不强行补 /v1——glm
-/// `/paas/v4`、火山 `/api/v3`、gemini 兼容端点的 `/models` 都存在,补了
-/// 反而 404)。本地与远端共用同一函数,错误分类口径一致。
+/// OpenAI 兼容阶梯:GET [`models_probe_url(base_url)`](除裸官方 Moonshot 补
+/// `/v1/models` 外不强行补 /v1——glm `/paas/v4`、火山 `/api/v3`、gemini 兼容
+/// 端点的 `/models` 都存在,补了反而 404)。本地与远端共用同一函数,错误分类口径一致。
 async fn ladder_openai(base_url: &str, api_key: Option<&str>, timeout: Duration) -> Terminal {
     ladder_openai_url(&models_probe_url(base_url), base_url, api_key, timeout).await
 }

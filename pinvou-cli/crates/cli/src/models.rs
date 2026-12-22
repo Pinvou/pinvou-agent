@@ -447,7 +447,7 @@ pub enum DiscoveryProtocol {
 /// native-protocol presets divert; every OpenAI-family preset — including
 /// `local_vllm` and the vendor endpoints (`glm` `/paas/v4`, Ark `/api/v3`,
 /// gemini's OpenAI-compatible surface) — walks the OpenAI-compatible ladder
-/// through `models_probe_url`, which never invents a `/v1` segment.
+/// through `models_probe_url`, which only inserts `/v1` for bare official Moonshot hosts.
 fn protocol_for_preset(preset: ModelPreset) -> DiscoveryProtocol {
     match preset {
         ModelPreset::Anthropic => DiscoveryProtocol::Anthropic,
@@ -3973,7 +3973,8 @@ fn with_discovery_affinity(
 }
 
 /// The OpenAI-compatible ladder: a single `GET {base}/models`
-/// (`models_probe_url` — no `/v1` is invented; glm `/paas/v4`, Ark `/api/v3`
+/// (`models_probe_url` — `/v1` is only inserted for bare official Moonshot
+/// hosts; glm `/paas/v4`, Ark `/api/v3`
 /// and gemini's OpenAI-compatible surface keep working because their real
 /// version segment is preserved), `{data}` or bare array accepted, entry cap
 /// 2000.
@@ -7412,6 +7413,38 @@ mod tests {
     /// over the same `connection-test` key), so this pin is shape + presence;
     /// the value derivation is pinned app-side. Building the request never
     /// sends it.
+    #[test]
+    fn models_probe_url_shared_helper_inserts_v1_for_bare_moonshot_only() {
+        for (base, expected) in [
+            (
+                "https://api.moonshot.ai",
+                "https://api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.moonshot.cn/",
+                "https://api.moonshot.cn/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai/custom",
+                "https://api.moonshot.ai/custom/models",
+            ),
+            (
+                "https://gateway.example/custom",
+                "https://gateway.example/custom/models",
+            ),
+        ] {
+            assert_eq!(
+                pinvou3_lib::model_probe::models_probe_url(base),
+                expected,
+                "{base}"
+            );
+        }
+    }
+
     #[test]
     fn connection_probe_carries_the_opencode_session_header_on_gateway_urls() {
         let client = connection_client().expect("probe client singleton");

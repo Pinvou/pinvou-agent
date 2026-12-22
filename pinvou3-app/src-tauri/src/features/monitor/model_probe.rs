@@ -2754,8 +2754,8 @@ mod tests {
     #[tokio::test]
     async fn snapshot_wiring_drives_native_display_window() {
         use crate::core::model_endpoint::models_mock;
-        // The snapshot's listing leg requests `{base}/models`
-        // (`models_probe_url` deliberately never appends `/v1`).
+        // The snapshot's listing leg requests `{base}/models` for local bases
+        // (`models_probe_url` only inserts `/v1` for bare official Moonshot).
         let mock = models_mock::spawn(&[
             (
                 "/models",
