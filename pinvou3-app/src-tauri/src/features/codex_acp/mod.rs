@@ -167,10 +167,10 @@ pub(crate) const SECTION_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Round-46 review: the known hold-length aggravator is keychain I/O
 /// inside a section — a parked keychain prompt extends the hold past the
 /// timeout by minutes, and only the WAITING side sees the warning.
-/// `ProviderManager::switch` therefore fetches its key before the section
-/// (providers/mod.rs); `save`'s active-provider re-apply and `delete`'s
-/// best-effort keychain delete keep their short reads/writes inside, with
-/// the residual named at those sites.
+/// `ProviderManager::switch` and `save`'s active-provider arm read the key
+/// authoritatively inside the section for value freshness, and `delete`
+/// rechecks/deletes inside to avoid orphaning peer writes; the residual is
+/// named at those sites.
 pub(crate) fn cross_process_section_lock(lock_path: &Path, label: &str) -> Option<std::fs::File> {
     // The lock file is a sibling of the store file, so on a first-ever
     // mutation in a fresh home its parent does not exist yet — the open
@@ -1302,9 +1302,9 @@ mod uninstall_cleanup_aggregation_tests {
 
 /// Structured in-band warning from `uninstall_acp_agent(cleanup=true)`:
 /// `count` is the number of provider cleanup outcomes that failed or left
-/// a keyring residue; `details` carries the already-redacted per-provider
-/// diagnostics. Kept structured so the frontend can render the zh/en/ja
-/// copy without guessing at backend wording.
+/// a keyring residue; `details` carries provider ids only (comma-separated),
+/// so the frontend can render the localized zh/en/ja sentence without
+/// embedding untranslated per-provider backend diagnostics.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct KeyringCleanupWarning {
     pub count: usize,
@@ -2161,6 +2161,309 @@ fn npm_move_aside_needed(resolved: Option<&Path>, script_paths: &[PathBuf]) -> b
     }
 }
 
+/// Borrowed `AppHandle` holder for [`StatusContext`]: derefs to the inner
+/// handle when present (production), while unit tests pass `None` and skip
+/// the install progress/outcome fills via `is_some()`.
+struct StatusApp<'a>(Option<&'a AppHandle>);
+
+impl StatusApp<'_> {
+    fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl std::ops::Deref for StatusApp<'_> {
+    type Target = AppHandle;
+
+    fn deref(&self) -> &AppHandle {
+        self.0.expect("status app handle is present")
+    }
+}
+
+/// Borrowed fields and probe callbacks for [`AcpPool::status_for`], so both
+/// production status branches can run hermetically in unit tests without an
+/// `AppHandle` (Tauri's `mock_app` uses `MockRuntime`, and macOS forbids
+/// building a `Wry` event loop off the main test thread). `app` is present in
+/// production and `None` in unit tests, skipping only install progress/outcome
+/// store lookup.
+struct StatusContext<'a> {
+    app: StatusApp<'a>,
+    login_states: &'a parking_lot::RwLock<HashMap<AgentBackend, AgentLoginState>>,
+    installing_agents: &'a parking_lot::RwLock<HashSet<AgentBackend>>,
+    install_active: &'a parking_lot::RwLock<HashSet<AgentBackend>>,
+    runtime_errors: &'a AgentRuntimeErrors,
+    keyring_cleanup_warnings: &'a parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>,
+    runtime_probe: &'a parking_lot::RwLock<RuntimeProbeCache>,
+    codex_upgrade_required: &'a AtomicBool,
+    bundled_adapter: Option<&'a Path>,
+    bundled_claude_adapter: &'a Option<PathBuf>,
+    cli_probe_for: &'a dyn Fn(AgentBackend) -> Option<ResolvedCli>,
+    cached_agent_authenticated: &'a dyn Fn(AgentBackend, &Path) -> bool,
+    resolve_node: &'a dyn Fn(&Path) -> Option<PathBuf>,
+}
+
+impl StatusContext<'_> {
+    fn status_for(&self, backend: AgentBackend) -> CodexAcpStatus {
+        let login = self
+            .login_states
+            .read()
+            .get(&backend)
+            .cloned()
+            .unwrap_or_default();
+        if backend == AgentBackend::KimiAcp {
+            let kimi = (self.cli_probe_for)(backend);
+            // status.installing covers the whole install_agent lifecycle
+            // (preflight and the post-command probe/finalize window alike);
+            // the authenticated gate keeps looking at the install lock only —
+            // probes keep running inside the active window and an installed,
+            // authenticated agent must not flash as unauthenticated.
+            let guard_installing = self.installing_agents.read().contains(&backend);
+            let installing = guard_installing || self.install_active.read().contains(&backend);
+            let kimi_version = kimi.as_ref().and_then(|cli| cli.version.clone());
+            let install_source = kimi
+                .as_ref()
+                .and_then(|cli| cli.install_source)
+                .map(str::to_string);
+            let version_supported = kimi_version.as_deref().is_some_and(kimi_version_supported);
+            // Kimi 直接 spawn 原生 CLI（kimi acp）：先表达最低版本门禁；官方
+            // latest 门禁由异步 status_for_async 在联网查询完成后统一叠加。
+            let cli_ready = kimi.is_some() && version_supported;
+            let installed = cli_ready;
+            let authenticated = !login.in_progress
+                && !guard_installing
+                && kimi
+                    .as_ref()
+                    .is_some_and(|cli| (self.cached_agent_authenticated)(backend, &cli.path));
+            let mut status = CodexAcpStatus {
+                agent_id: "kimi",
+                agent_name: "Kimi",
+                version: kimi_version,
+                latest_version: None,
+                installed,
+                update_available: false,
+                update_required: false,
+                // Kimi 直接运行原生 CLI，不依赖独立 Bridge。CLI 是否可用由
+                // installed 单独表达，避免未安装时被前端 Bridge 错误分支截断。
+                bridge_ready: true,
+                // Kimi 不经 Node bridge，Node 字段不适用；node_supported 视为无门槛满足。
+                node_supported: true,
+                codex_available: cli_ready,
+                runtime_source: kimi.as_ref().map(|_| "system"),
+                min_version: MIN_KIMI_VERSION,
+                install_action: if installed {
+                    "none"
+                } else {
+                    install_action_for(
+                        kimi.as_ref().and_then(|cli| cli.install_source),
+                        npm_executable().is_some(),
+                        official_script_supported(backend),
+                    )
+                },
+                install_source,
+                authenticated,
+                login_in_progress: login.in_progress,
+                login_url: login.url,
+                login_code: login.code,
+                login_input_required: false,
+                installing,
+                error: login.error.or_else(|| self.runtime_errors.get(backend)),
+                keyring_cleanup_warning: self
+                    .keyring_cleanup_warnings
+                    .read()
+                    .get(&backend)
+                    .cloned(),
+                install_command: None,
+                install_latest_line: None,
+                install_finished: None,
+                setup_hint: if !cli_ready {
+                    Some("kimi_cli_missing")
+                } else if !authenticated {
+                    Some("kimi_auth_required")
+                } else {
+                    None
+                },
+            };
+            if self.app.is_some() {
+                fill_install_progress(&self.app, backend, &mut status);
+                fill_install_outcome(&self.app, backend, &mut status);
+            }
+            return status;
+        }
+
+        let (agent_id, agent_name, adapter) = match backend {
+            AgentBackend::CodexAcp => {
+                ("codex", "Codex", resolve_adapter_from(self.bundled_adapter))
+            }
+            AgentBackend::ClaudeAcp => (
+                "claude",
+                "Claude Code",
+                resolve_claude_adapter_from(self.bundled_claude_adapter.as_deref()),
+            ),
+            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+        };
+        let probe = (backend == AgentBackend::CodexAcp).then(|| self.runtime_probe.read().clone());
+        let node_version = if let Some(probe) = probe.as_ref() {
+            probe.node_version.clone()
+        } else {
+            adapter
+                .as_deref()
+                .and_then(|adapter| (self.resolve_node)(adapter))
+                .as_deref()
+                .and_then(installed_node_version)
+        };
+        let node_supported = node_version
+            .as_deref()
+            .and_then(node_major_version)
+            .is_some_and(|major| major >= 20);
+        let codex = probe.as_ref().and_then(|probe| probe.codex.clone());
+        let claude = (backend == AgentBackend::ClaudeAcp)
+            .then(|| (self.cli_probe_for)(backend))
+            .flatten();
+        let claude_supported = claude
+            .as_ref()
+            .and_then(|cli| cli.version.as_deref())
+            .is_some_and(claude_version_supported);
+        // 「可用」要求 CLI 存在且版本满足最低门禁；版本过旧与未安装一样进入安装流程。
+        let provider_available = match backend {
+            AgentBackend::CodexAcp => codex.is_some(),
+            AgentBackend::ClaudeAcp => claude.is_some() && claude_supported,
+            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+        };
+        let provider_version = match backend {
+            AgentBackend::CodexAcp => codex.as_ref().map(|resolved| resolved.version.clone()),
+            AgentBackend::ClaudeAcp => claude.as_ref().and_then(|cli| cli.version.clone()),
+            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+        };
+        let bridge_ready = adapter.is_some() && node_supported;
+        let codex_available = provider_available;
+        let dynamic_codex_upgrade_required = backend == AgentBackend::CodexAcp
+            && self.codex_upgrade_required.load(Ordering::Acquire);
+        let installed = match backend {
+            AgentBackend::CodexAcp => {
+                bridge_ready && codex_available && !dynamic_codex_upgrade_required
+            }
+            AgentBackend::ClaudeAcp => provider_available,
+            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+        };
+        let install_action = match backend {
+            AgentBackend::CodexAcp => {
+                if codex.is_some() && !dynamic_codex_upgrade_required {
+                    "none"
+                } else {
+                    // 过旧 CLI 按安装来源分派 brew/npm 升级；无 CLI、脚本来源或
+                    // 来源未知时统一运行官方安装脚本。
+                    install_action_for(
+                        probe.as_ref().and_then(|probe| probe.codex_install_source),
+                        npm_executable().is_some(),
+                        official_script_supported(backend),
+                    )
+                }
+            }
+            AgentBackend::ClaudeAcp => {
+                if installed {
+                    "none"
+                } else {
+                    install_action_for(
+                        claude.as_ref().and_then(|cli| cli.install_source),
+                        npm_executable().is_some(),
+                        official_script_supported(backend),
+                    )
+                }
+            }
+            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+        };
+        // 登录命令运行期间不要再启动同一 CLI 的 auth status。部分 CLI 会让两条
+        // 命令争用凭证锁，原来的 750ms 状态轮询因此可能拖住 Tauri 的 IPC/UI。
+        // status.installing covers the whole install_agent lifecycle (preflight
+        // and the post-command probe/finalize window alike) so that
+        // `installing=false` implies `install_finished` is already in place;
+        // the authenticated gate keeps looking at the install lock only —
+        // probes keep running inside the active window and an authenticated
+        // agent must not flash as unauthenticated.
+        let guard_installing = self.installing_agents.read().contains(&backend);
+        let installing = guard_installing || self.install_active.read().contains(&backend);
+        let authenticated = !login.in_progress
+            && !guard_installing
+            && match backend {
+                AgentBackend::CodexAcp => codex.as_ref().is_some_and(|resolved| {
+                    (self.cached_agent_authenticated)(backend, &resolved.probe_path)
+                }),
+                AgentBackend::ClaudeAcp => claude
+                    .as_ref()
+                    .is_some_and(|cli| (self.cached_agent_authenticated)(backend, &cli.path)),
+                AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+            };
+        let mut status = CodexAcpStatus {
+            agent_id,
+            agent_name,
+            version: provider_version,
+            latest_version: None,
+            installed,
+            update_available: false,
+            update_required: dynamic_codex_upgrade_required,
+            bridge_ready,
+            node_supported,
+            codex_available,
+            runtime_source: if backend == AgentBackend::CodexAcp {
+                codex.as_ref().map(|resolved| resolved.source.as_str())
+            } else {
+                // Claude adapter 可能来自内置资源或 PATH，按实际来源上报。
+                adapter.as_deref().map(|path| {
+                    if self.bundled_claude_adapter.as_deref() == Some(path) {
+                        "bundled"
+                    } else {
+                        "system"
+                    }
+                })
+            },
+            min_version: match backend {
+                AgentBackend::CodexAcp => MIN_CODEX_VERSION,
+                AgentBackend::ClaudeAcp => MIN_CLAUDE_VERSION,
+                AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+            },
+            install_action,
+            install_source: match backend {
+                AgentBackend::CodexAcp => probe
+                    .as_ref()
+                    .and_then(|probe| probe.codex_install_source)
+                    .map(str::to_string),
+                AgentBackend::ClaudeAcp => claude
+                    .as_ref()
+                    .and_then(|cli| cli.install_source)
+                    .map(str::to_string),
+                AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+            },
+            authenticated,
+            login_in_progress: login.in_progress,
+            login_url: login.url,
+            login_code: login.code,
+            login_input_required: login.input_required,
+            // 安装状态按 Agent 隔离；Claude/Kimi 的任务不会污染 Codex 状态，反之亦然。
+            installing,
+            error: login.error.or_else(|| self.runtime_errors.get(backend)),
+            keyring_cleanup_warning: self.keyring_cleanup_warnings.read().get(&backend).cloned(),
+            // installed=false 多为桥或 Node 缺失，不属于认证问题，不给认证类提示；
+            // Claude Code 不再随包内置；仅在 CLI 缺失或低于最低版本时给 missing
+            // 提示，低于 latest 的升级提示由 update_available 单独表达。
+            setup_hint: if backend == AgentBackend::ClaudeAcp && !provider_available {
+                Some("claude_cli_missing")
+            } else if backend == AgentBackend::ClaudeAcp && provider_available && !authenticated {
+                Some("claude_auth_required")
+            } else {
+                None
+            },
+            install_command: None,
+            install_latest_line: None,
+            install_finished: None,
+        };
+        if self.app.is_some() {
+            fill_install_progress(&self.app, backend, &mut status);
+            fill_install_outcome(&self.app, backend, &mut status);
+        }
+        status
+    }
+}
+
 impl AcpPool {
     pub fn new(app: AppHandle, session_store: SessionStore) -> Result<Self> {
         let resource_root = app.path().resource_dir().ok();
@@ -2565,253 +2868,26 @@ impl AcpPool {
     }
 
     fn status_for(&self, backend: AgentBackend) -> CodexAcpStatus {
-        let login = self
-            .login_states
-            .read()
-            .get(&backend)
-            .cloned()
-            .unwrap_or_default();
-        if backend == AgentBackend::KimiAcp {
-            let kimi = self.cli_probe_for(backend);
-            // status.installing covers the whole install_agent lifecycle
-            // (preflight and the post-command probe/finalize window alike);
-            // the authenticated gate keeps looking at the install lock only —
-            // probes keep running inside the active window and an installed,
-            // authenticated agent must not flash as unauthenticated.
-            let guard_installing = self.installing_agents.read().contains(&backend);
-            let installing = guard_installing || self.install_active.read().contains(&backend);
-            let kimi_version = kimi.as_ref().and_then(|cli| cli.version.clone());
-            let install_source = kimi
-                .as_ref()
-                .and_then(|cli| cli.install_source)
-                .map(str::to_string);
-            let version_supported = kimi_version.as_deref().is_some_and(kimi_version_supported);
-            // Kimi 直接 spawn 原生 CLI（kimi acp）：先表达最低版本门禁；官方
-            // latest 门禁由异步 status_for_async 在联网查询完成后统一叠加。
-            let cli_ready = kimi.is_some() && version_supported;
-            let installed = cli_ready;
-            let authenticated = !login.in_progress
-                && !guard_installing
-                && kimi
-                    .as_ref()
-                    .is_some_and(|cli| self.cached_agent_authenticated(backend, &cli.path));
-            let mut status = CodexAcpStatus {
-                agent_id: "kimi",
-                agent_name: "Kimi",
-                version: kimi_version,
-                latest_version: None,
-                installed,
-                update_available: false,
-                update_required: false,
-                // Kimi 直接运行原生 CLI，不依赖独立 Bridge。CLI 是否可用由
-                // installed 单独表达，避免未安装时被前端 Bridge 错误分支截断。
-                bridge_ready: true,
-                // Kimi 不经 Node bridge，Node 字段不适用；node_supported 视为无门槛满足。
-                node_supported: true,
-                codex_available: cli_ready,
-                runtime_source: kimi.as_ref().map(|_| "system"),
-                min_version: MIN_KIMI_VERSION,
-                install_action: if installed {
-                    "none"
-                } else {
-                    install_action_for(
-                        kimi.as_ref().and_then(|cli| cli.install_source),
-                        npm_executable().is_some(),
-                        official_script_supported(backend),
-                    )
-                },
-                install_source,
-                authenticated,
-                login_in_progress: login.in_progress,
-                login_url: login.url,
-                login_code: login.code,
-                login_input_required: false,
-                installing,
-                error: login.error.or_else(|| self.runtime_errors.get(backend)),
-                keyring_cleanup_warning: self
-                    .keyring_cleanup_warnings
-                    .read()
-                    .get(&backend)
-                    .cloned(),
-                install_command: None,
-                install_latest_line: None,
-                install_finished: None,
-                setup_hint: if !cli_ready {
-                    Some("kimi_cli_missing")
-                } else if !authenticated {
-                    Some("kimi_auth_required")
-                } else {
-                    None
-                },
-            };
-            fill_install_progress(&self.app, backend, &mut status);
-            fill_install_outcome(&self.app, backend, &mut status);
-            return status;
+        let cli_probe_for = |backend| self.cli_probe_for(backend);
+        let cached_agent_authenticated =
+            |backend, path: &Path| self.cached_agent_authenticated(backend, path);
+        let resolve_node = |adapter: &Path| self.resolve_node(adapter);
+        StatusContext {
+            app: StatusApp(Some(&self.app)),
+            login_states: self.login_states.as_ref(),
+            installing_agents: self.installing_agents.as_ref(),
+            install_active: self.install_active.as_ref(),
+            runtime_errors: &self.runtime_errors,
+            keyring_cleanup_warnings: self.keyring_cleanup_warnings.as_ref(),
+            runtime_probe: self.runtime_probe.as_ref(),
+            codex_upgrade_required: self.codex_upgrade_required.as_ref(),
+            bundled_adapter: self.bundled_adapter.as_deref(),
+            bundled_claude_adapter: &self.bundled_claude_adapter,
+            cli_probe_for: &cli_probe_for,
+            cached_agent_authenticated: &cached_agent_authenticated,
+            resolve_node: &resolve_node,
         }
-
-        let (agent_id, agent_name, adapter) = match backend {
-            AgentBackend::CodexAcp => ("codex", "Codex", self.resolve_adapter()),
-            AgentBackend::ClaudeAcp => ("claude", "Claude Code", self.resolve_claude_adapter()),
-            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-        };
-        let probe = (backend == AgentBackend::CodexAcp).then(|| self.runtime_probe.read().clone());
-        let node_version = if let Some(probe) = probe.as_ref() {
-            probe.node_version.clone()
-        } else {
-            adapter
-                .as_deref()
-                .and_then(|adapter| self.resolve_node(adapter))
-                .as_deref()
-                .and_then(installed_node_version)
-        };
-        let node_supported = node_version
-            .as_deref()
-            .and_then(node_major_version)
-            .is_some_and(|major| major >= 20);
-        let codex = probe.as_ref().and_then(|probe| probe.codex.clone());
-        let claude = (backend == AgentBackend::ClaudeAcp)
-            .then(|| self.cli_probe_for(backend))
-            .flatten();
-        let claude_supported = claude
-            .as_ref()
-            .and_then(|cli| cli.version.as_deref())
-            .is_some_and(claude_version_supported);
-        // 「可用」要求 CLI 存在且版本满足最低门禁；版本过旧与未安装一样进入安装流程。
-        let provider_available = match backend {
-            AgentBackend::CodexAcp => codex.is_some(),
-            AgentBackend::ClaudeAcp => claude.is_some() && claude_supported,
-            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-        };
-        let provider_version = match backend {
-            AgentBackend::CodexAcp => codex.as_ref().map(|resolved| resolved.version.clone()),
-            AgentBackend::ClaudeAcp => claude.as_ref().and_then(|cli| cli.version.clone()),
-            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-        };
-        let bridge_ready = adapter.is_some() && node_supported;
-        let codex_available = provider_available;
-        let dynamic_codex_upgrade_required = backend == AgentBackend::CodexAcp
-            && self.codex_upgrade_required.load(Ordering::Acquire);
-        let installed = match backend {
-            AgentBackend::CodexAcp => {
-                bridge_ready && codex_available && !dynamic_codex_upgrade_required
-            }
-            AgentBackend::ClaudeAcp => provider_available,
-            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-        };
-        let install_action = match backend {
-            AgentBackend::CodexAcp => {
-                if codex.is_some() && !dynamic_codex_upgrade_required {
-                    "none"
-                } else {
-                    // 过旧 CLI 按安装来源分派 brew/npm 升级；无 CLI、脚本来源或
-                    // 来源未知时统一运行官方安装脚本。
-                    install_action_for(
-                        probe.as_ref().and_then(|probe| probe.codex_install_source),
-                        npm_executable().is_some(),
-                        official_script_supported(backend),
-                    )
-                }
-            }
-            AgentBackend::ClaudeAcp => {
-                if installed {
-                    "none"
-                } else {
-                    install_action_for(
-                        claude.as_ref().and_then(|cli| cli.install_source),
-                        npm_executable().is_some(),
-                        official_script_supported(backend),
-                    )
-                }
-            }
-            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-        };
-        // 登录命令运行期间不要再启动同一 CLI 的 auth status。部分 CLI 会让两条
-        // 命令争用凭证锁，原来的 750ms 状态轮询因此可能拖住 Tauri 的 IPC/UI。
-        // status.installing covers the whole install_agent lifecycle (preflight
-        // and the post-command probe/finalize window alike) so that
-        // `installing=false` implies `install_finished` is already in place;
-        // the authenticated gate keeps looking at the install lock only —
-        // probes keep running inside the active window and an authenticated
-        // agent must not flash as unauthenticated.
-        let guard_installing = self.installing_agents.read().contains(&backend);
-        let installing = guard_installing || self.install_active.read().contains(&backend);
-        let authenticated = !login.in_progress
-            && !guard_installing
-            && match backend {
-                AgentBackend::CodexAcp => codex.as_ref().is_some_and(|resolved| {
-                    self.cached_agent_authenticated(backend, &resolved.probe_path)
-                }),
-                AgentBackend::ClaudeAcp => claude
-                    .as_ref()
-                    .is_some_and(|cli| self.cached_agent_authenticated(backend, &cli.path)),
-                AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-            };
-        let mut status = CodexAcpStatus {
-            agent_id,
-            agent_name,
-            version: provider_version,
-            latest_version: None,
-            installed,
-            update_available: false,
-            update_required: dynamic_codex_upgrade_required,
-            bridge_ready,
-            node_supported,
-            codex_available,
-            runtime_source: if backend == AgentBackend::CodexAcp {
-                codex.as_ref().map(|resolved| resolved.source.as_str())
-            } else {
-                // Claude adapter 可能来自内置资源或 PATH，按实际来源上报。
-                adapter.as_deref().map(|path| {
-                    if self.bundled_claude_adapter.as_deref() == Some(path) {
-                        "bundled"
-                    } else {
-                        "system"
-                    }
-                })
-            },
-            min_version: match backend {
-                AgentBackend::CodexAcp => MIN_CODEX_VERSION,
-                AgentBackend::ClaudeAcp => MIN_CLAUDE_VERSION,
-                AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-            },
-            install_action,
-            install_source: match backend {
-                AgentBackend::CodexAcp => probe
-                    .as_ref()
-                    .and_then(|probe| probe.codex_install_source)
-                    .map(str::to_string),
-                AgentBackend::ClaudeAcp => claude
-                    .as_ref()
-                    .and_then(|cli| cli.install_source)
-                    .map(str::to_string),
-                AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-            },
-            authenticated,
-            login_in_progress: login.in_progress,
-            login_url: login.url,
-            login_code: login.code,
-            login_input_required: login.input_required,
-            // 安装状态按 Agent 隔离；Claude/Kimi 的任务不会污染 Codex 状态，反之亦然。
-            installing,
-            error: login.error.or_else(|| self.runtime_errors.get(backend)),
-            keyring_cleanup_warning: self.keyring_cleanup_warnings.read().get(&backend).cloned(),
-            // installed=false 多为桥或 Node 缺失，不属于认证问题，不给认证类提示；
-            // Claude Code 不再随包内置；仅在 CLI 缺失或低于最低版本时给 missing
-            // 提示，低于 latest 的升级提示由 update_available 单独表达。
-            setup_hint: if backend == AgentBackend::ClaudeAcp && !provider_available {
-                Some("claude_cli_missing")
-            } else if backend == AgentBackend::ClaudeAcp && provider_available && !authenticated {
-                Some("claude_auth_required")
-            } else {
-                None
-            },
-            install_command: None,
-            install_latest_line: None,
-            install_finished: None,
-        };
-        fill_install_progress(&self.app, backend, &mut status);
-        fill_install_outcome(&self.app, backend, &mut status);
-        status
+        .status_for(backend)
     }
 
     async fn refresh_runtime_probe(&self, force: bool) {
@@ -6884,6 +6960,70 @@ fn codex_client_capabilities() -> ClientCapabilities {
 mod tests {
     use super::*;
 
+    /// Both production `status_for` branches (Kimi early-return arm and the
+    /// Codex/Claude tail) populate `keyring_cleanup_warning` from the pool's
+    /// `keyring_cleanup_warnings` map, with `count` and provider-id `details`
+    /// preserved. Runs the real branch code on a `StatusContext` with `app:
+    /// None` (no `AppHandle` needed, no keychain or CLI probe runs because the
+    /// probe closures return None).
+    #[test]
+    fn status_for_both_branches_populate_keyring_cleanup_warning() {
+        crate::platform::test_support::with_temp_home("acp-status-cleanup-warning", || {
+            let kimi_warning = KeyringCleanupWarning {
+                count: 2,
+                details: "pv-k1, pv-k2".to_string(),
+            };
+            let codex_warning = KeyringCleanupWarning {
+                count: 1,
+                details: "pv-c1".to_string(),
+            };
+            let warnings = parking_lot::RwLock::new(HashMap::from([
+                (AgentBackend::KimiAcp, kimi_warning.clone()),
+                (AgentBackend::CodexAcp, codex_warning.clone()),
+            ]));
+            let login_states = parking_lot::RwLock::new(HashMap::new());
+            let installing_agents = parking_lot::RwLock::new(HashSet::new());
+            let install_active = parking_lot::RwLock::new(HashSet::new());
+            let runtime_errors = AgentRuntimeErrors::default();
+            let runtime_probe = parking_lot::RwLock::new(RuntimeProbeCache::default());
+            let codex_upgrade_required = AtomicBool::new(false);
+            let bundled_claude_adapter = None;
+            let context = StatusContext {
+                app: StatusApp(None),
+                login_states: &login_states,
+                installing_agents: &installing_agents,
+                install_active: &install_active,
+                runtime_errors: &runtime_errors,
+                keyring_cleanup_warnings: &warnings,
+                runtime_probe: &runtime_probe,
+                codex_upgrade_required: &codex_upgrade_required,
+                bundled_adapter: None,
+                bundled_claude_adapter: &bundled_claude_adapter,
+                cli_probe_for: &|_| None,
+                cached_agent_authenticated: &|_, _| false,
+                resolve_node: &|_| None,
+            };
+
+            let kimi_status = context.status_for(AgentBackend::KimiAcp);
+            assert_eq!(
+                kimi_status.keyring_cleanup_warning,
+                Some(kimi_warning),
+                "Kimi branch must carry the seeded cleanup warning"
+            );
+            let codex_status = context.status_for(AgentBackend::CodexAcp);
+            assert_eq!(
+                codex_status.keyring_cleanup_warning,
+                Some(codex_warning),
+                "non-Kimi branch must carry the seeded cleanup warning"
+            );
+            let claude_status = context.status_for(AgentBackend::ClaudeAcp);
+            assert_eq!(
+                claude_status.keyring_cleanup_warning, None,
+                "an unseeded backend must serialize without a cleanup warning"
+            );
+        });
+    }
+
     #[test]
     fn official_script_degrade_covers_reachable_unreachable_and_no_npm() {
         // Script source reachable: run as-is, regardless of npm availability.
@@ -7033,12 +7173,26 @@ mod tests {
         let spawn_marker_at = missing
             .find("session:spawn_start")
             .expect("get_or_spawn records the spawn start stage");
-        let crash_budget_at = spawn_marker_at
-            + missing[spawn_marker_at..]
+        let match_spawned_at = missing
+            .find("match spawned {")
+            .expect("get_or_spawn matches on the spawned result");
+        let spawn_err_arm_at = match_spawned_at
+            + missing[match_spawned_at..]
+                .find("Err(error) => {")
+                .expect("the spawn match has an Err(error) arm");
+        let spawn_err_arm_end = spawn_err_arm_at
+            + missing[spawn_err_arm_at..]
+                .find("return Err(error);")
+                .expect("the spawn Err arm returns its error");
+        let crash_budget_at = spawn_err_arm_at
+            + missing[spawn_err_arm_at..spawn_err_arm_end]
                 .find("record_crash_at(Instant::now())")
-                .expect("the spawn error arm records a crash-budget slot");
+                .expect("the spawn error arm records a crash-budget slot inside its Err arm");
         assert!(
-            key_read_at < spawn_marker_at && key_read_at < crash_budget_at,
+            key_read_at < spawn_marker_at
+                && spawn_marker_at < spawn_err_arm_at
+                && spawn_marker_at < crash_budget_at
+                && crash_budget_at < spawn_err_arm_end,
             "a credential-read error must return before the spawn-error crash-budget arm \
              (a keychain failure must not consume a crash-budget slot)"
         );

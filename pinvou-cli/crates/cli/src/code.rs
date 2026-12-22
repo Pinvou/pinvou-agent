@@ -3381,6 +3381,21 @@ fn providers_save(input: ProviderSaveInput, output: OutputMode) -> Result<CliOut
     Ok(success(render(output, human, &value)))
 }
 
+fn provider_remove_value(
+    agent: &str,
+    provider_id: &str,
+    removed: bool,
+    keyring_warning: Option<String>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "agent": agent,
+        "action": "removed",
+        "provider_id": provider_id,
+        "removed": removed,
+        "keyring_warning": keyring_warning,
+    })
+}
+
 fn providers_remove(
     agent: &str,
     provider_id: &str,
@@ -3425,13 +3440,12 @@ fn providers_remove(
     } else {
         format!("{provider_id} was already absent from {agent}")
     };
-    let value = serde_json::json!({
-        "agent": agent,
-        "action": "removed",
-        "provider_id": provider_id,
-        "removed": removed.is_some(),
-        "keyring_warning": removal.keyring_warning,
-    });
+    let value = provider_remove_value(
+        agent,
+        provider_id,
+        removed.is_some(),
+        removal.keyring_warning,
+    );
     Ok(success(render(output, human, &value)))
 }
 
@@ -3461,9 +3475,10 @@ fn providers_switch(
     // switch` is a normal flow, and without this gate the store's
     // untranslated "Provider 未配置 API key，无法切换" reached the terminal
     // verbatim (the sibling save rules are mirrored in English and pinned
-    // `is_ascii` by tests). The read is the manager's AUTHORITATIVE read
-    // (round-51 review: the backend read propagates the error), so the two
-    // cannot disagree; the store re-checks under its lock.
+    // `is_ascii` by tests). This pre-check exists to classify refusals into
+    // English error codes before manager `switch` runs; the manager `switch`
+    // itself performs its own authoritative key read under its section lock
+    // for value freshness.
     //
     // The read follows the pointer the record NAMES (round-51 review
     // follow-up): a legacy/hand-migrated provider keeps its real secret at
@@ -3500,7 +3515,7 @@ fn providers_switch(
     } else {
         None
     };
-    let Some(stored_key) = stored_key else {
+    if stored_key.is_none() {
         // Round-51 follow-up: the classification must come from the store
         // INSTANCE that answered the read above — `SystemCredentialStore`
         // records a failed OS-keyring probe per instance, so a freshly
@@ -3523,15 +3538,14 @@ fn providers_switch(
              --agent {agent} --api-key-env/--api-key-stdin` (round-47 review: the hint used \
              to name `providers add --id`, a flag `add` does not take)"
         )));
-    };
-    // Reuse the pre-check's authoritative read/classification: the manager
-    // still revalidates the pointer against the fresh record under its lock
-    // and falls back to a fresh read only if the pointer moved.
-    manager
-        .switch_with_prefetched_key(agent, provider_id, pointer, Some(stored_key))
-        .map_err(|error| {
-            crate::support::store_error("code", "providers switch", provider_id, error)
-        })?;
+    }
+    // Pre-check passed: the manager re-reads the record and its validated
+    // pointer's key AUTHORITATIVELY under its section lock, so a same-pointer
+    // value rotation between this pre-check and the switch is what gets
+    // applied (the pre-check value is deliberately not carried over).
+    manager.switch(agent, provider_id).map_err(|error| {
+        crate::support::store_error("code", "providers switch", provider_id, error)
+    })?;
     let value = serde_json::json!({
         "agent": agent,
         "action": "switched",
@@ -6227,9 +6241,11 @@ mod tests {
     /// Save-and-restore guard for one environment variable, mirroring the
     /// models.rs fixture: the credential-lane tests steer the product
     /// through the process-wide environment and must not leak values into
-    /// sibling tests. The caller holds `ENV_LOCK` itself and declares this
-    /// guard BEFORE its `TempHome`, so the environment is restored while
-    /// the lock is still held.
+    /// sibling tests. The caller holds `ENV_LOCK` itself in a guard declared
+    /// BEFORE this one (and declares `TempHome` before this guard too): locals
+    /// drop in reverse declaration order, so `TempEnv` restores the environment
+    /// before `TempHome` removes the temp dir and while the `ENV_LOCK` guard is
+    /// still held.
     struct TempEnv(&'static str, Option<std::ffi::OsString>);
 
     impl TempEnv {
@@ -6247,6 +6263,26 @@ mod tests {
                 None => unsafe { std::env::remove_var(self.0) },
             }
         }
+    }
+
+    #[test]
+    fn providers_remove_json_carries_nullable_keyring_warning() {
+        let clean = provider_remove_value("codex", "pv-clean", true, None);
+        assert_eq!(clean["removed"], serde_json::json!(true));
+        assert!(clean.get("keyring_warning").is_some());
+        assert!(clean["keyring_warning"].is_null());
+
+        let warned = provider_remove_value(
+            "codex",
+            "pv-warned",
+            true,
+            Some("credential cleanup incomplete".to_string()),
+        );
+        assert_eq!(
+            warned["keyring_warning"],
+            serde_json::json!("credential cleanup incomplete")
+        );
+        assert_eq!(warned["action"], serde_json::json!("removed"));
     }
 
     /// Round-51 review regression: the `providers switch` credential
@@ -6335,8 +6371,12 @@ mod tests {
     /// answered None there and the pre-check refused a provider whose key
     /// works with the lying `provider_api_key_missing`. With the pointer
     /// read the same shape passes the pre-check and switches. Reverting the
-    /// pre-check to `api_key(agent, id)` turns this pin red (the refusal
-    /// returns before the switch can run).
+    /// pre-check to a synthesized `for_acp_provider(agent, provider_id)` slot
+    /// read turns this pin red (it misses the legacy slot and refuses with
+    /// `provider_api_key_missing` before the switch can run). The pre-check's
+    /// role is early English `credential_unavailable` vs
+    /// `provider_api_key_missing` classification; manager `switch` performs
+    /// the fresh under-lock authoritative value read for config application.
     #[test]
     fn providers_switch_precheck_follows_the_stored_pointer() {
         use pinvou3_lib::platform::credential_store::CredentialStore as _;
