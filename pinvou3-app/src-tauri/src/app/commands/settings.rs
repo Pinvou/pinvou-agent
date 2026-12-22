@@ -614,12 +614,17 @@ pub async fn probe_local_server_kind(
     })
 }
 
-/// 用户在编辑模型弹窗里主动点击“显示”时，读取该模型已保存的 API Key。
-/// 环境变量覆盖的凭据不回显，避免给出一个前端并不拥有、保存也不会覆盖的值。
-/// 边界（round-5 review）：这里刻意不查 keyless 声明——「显示」回答的是
-/// 「这条记录的钥匙串里存了什么」，而正常 UI 流程下声明记录的密钥行已隐藏、
-/// 按钮不可达；模型服务命名空间内的残留凭据（手改 settings.json 的双状态）如实回显。
-/// 跨服务的 `credential_ref`（指向搜索/ACP 等其他命名空间）从不跟随，返回 None。
+/// Reads the saved API Key of a model when the user explicitly clicks "Show" in
+/// the model editor. Credentials overridden by environment variables are not
+/// echoed back, so the UI is never handed a value it does not own and a save
+/// would not overwrite.
+/// Boundary (round-5 review): the keyless declaration is deliberately NOT
+/// consulted here — "Show" answers "what is stored in the keychain for this
+/// record", and normal UI flow hides the key row for a keyless declaration so
+/// the button is unreachable; residual credentials inside the model-service
+/// namespace (a hand-edited double state in settings.json) are echoed truthfully.
+/// Cross-service `credential_ref` values (pointing at search/ACP or other
+/// namespaces) are never followed and return None.
 #[tauri::command]
 pub async fn reveal_model_api_key(id: String) -> Result<Option<String>, String> {
     // Round-51 review: the prefs load + the keyring get below are blocking
