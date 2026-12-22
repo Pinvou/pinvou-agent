@@ -313,3 +313,109 @@ test('archiveSession：半落盘淘汰 Err → catch 回滚后按磁盘真值刷
   assert.ok(listCalls > 0, 'archive Err 后必须刷新历史列表以对齐磁盘真值');
   assert.equal(rt.state.sessions.length, 0, '磁盘已删除的记录不得因本地回滚复活');
 });
+
+
+test('archiveSession：session:deleted 先于 Err 到达 → 不回滚复活已删会话 activeSessionId/缓冲', async () => {
+  let rejectArchive;
+  const listeners = {};
+  const box = { rt: null };
+  const rt = loadSessionsFeature({
+    listen(name, cb) {
+      listeners[name] = cb;
+      return Promise.resolve(() => {});
+    },
+    purgeSessionBuffer(id) {
+      delete box.rt.sessionStates[id];
+      if (box.rt.state.activeSessionId === id) box.rt.state.activeSessionId = null;
+    },
+    invoke(name) {
+      if (name === 'set_session_archived') {
+        return new Promise((_resolve, reject) => { rejectArchive = reject; });
+      }
+      if (name === 'list_sessions') return Promise.resolve([]);
+      if (name === 'list_archived_sessions') return Promise.resolve([]);
+      return Promise.resolve({});
+    },
+  });
+  box.rt = rt;
+  rt.state.sessions = [{ id: 'chat-a', title: 'A' }];
+  rt.state.activeSessionId = 'chat-a';
+  const pending = rt.api.archiveSession('chat-a');
+  assert.ok(rejectArchive, 'set_session_archived invoke must be in flight');
+  listeners['session:deleted']({ payload: { id: 'chat-a' } });
+  assert.equal(rt.state.activeSessionId, null);
+  rejectArchive(new Error('hidden persist failed; retention evicted'));
+  assert.equal(await pending, true, 'evicted session archive outcome is already landed on disk');
+  assert.equal(rt.state.activeSessionId, null, 'activeSessionId 不得被 Err 回滚拽回已删除会话');
+  assert.equal(rt.state.sessions.length, 0);
+  assert.equal(rt.state.archivedSessions.length, 0);
+  assert.equal(rt.sessionStates['chat-a'], undefined, '已删除会话不得重建空缓冲');
+});
+
+test('archiveSession（scheduled run）：session:deleted 先于 Err → 不复活 active/context/recentRuns', async () => {
+  let rejectArchive;
+  const listeners = {};
+  const box = { rt: null };
+  const rt = loadSessionsFeature({
+    listen(name, cb) {
+      listeners[name] = cb;
+      return Promise.resolve(() => {});
+    },
+    purgeSessionBuffer(id) {
+      delete box.rt.sessionStates[id];
+      if (box.rt.state.activeSessionId === id) box.rt.state.activeSessionId = null;
+    },
+    invoke(name) {
+      if (name === 'set_session_archived') {
+        return new Promise((_resolve, reject) => { rejectArchive = reject; });
+      }
+      if (name === 'list_sessions') return Promise.resolve([]);
+      if (name === 'list_archived_sessions') return Promise.resolve([]);
+      return Promise.resolve({});
+    },
+  });
+  box.rt = rt;
+  rt.state.scheduledTaskRecentRuns = [{ sessionId: 'sched-run-1', title: 'run' }];
+  rt.state.activeSessionId = 'sched-run-1';
+  rt.state.scheduledRunContext = { sessionId: 'sched-run-1' };
+  const pending = rt.api.archiveSession('sched-run-1');
+  assert.ok(rejectArchive);
+  listeners['session:deleted']({ payload: { id: 'sched-run-1' } });
+  rejectArchive(new Error('hidden persist failed; retention evicted'));
+  assert.equal(await pending, true);
+  assert.equal(rt.state.activeSessionId, null);
+  assert.equal(rt.state.scheduledRunContext, null);
+  assert.deepEqual(rt.state.scheduledTaskRecentRuns, []);
+  assert.equal(rt.sessionStates['sched-run-1'], undefined);
+});
+
+test('session:list_changed retention_evicted → 非发起客户端清理已淘汰 active 会话缓冲', async () => {
+  const listeners = {};
+  const box = { rt: null };
+  const rt = loadSessionsFeature({
+    listen(name, cb) {
+      listeners[name] = cb;
+      return Promise.resolve(() => {});
+    },
+    purgeSessionBuffer(id) {
+      delete box.rt.sessionStates[id];
+      if (box.rt.state.activeSessionId === id) box.rt.state.activeSessionId = null;
+    },
+  });
+  box.rt = rt;
+  rt.state.sessions = [{ id: 'chat-a', title: 'A' }];
+  rt.state.activeSessionId = 'chat-a';
+  rt.sessionStates['chat-a'] = { messages: [{ role: 'user', text: 'old' }] };
+  assert.ok(listeners['session:list_changed'], 'session:list_changed listener registered');
+  await listeners['session:list_changed']({ payload: { id: 'chat-a', action: 'archived', retention_evicted: true } });
+  assert.equal(rt.state.activeSessionId, null);
+  assert.equal(rt.state.sessions.length, 0);
+  assert.equal(rt.sessionStates['chat-a'], undefined);
+  // Non-eviction list_changed events must not delete buffers.
+  rt.state.sessions = [{ id: 'chat-b' }];
+  rt.state.activeSessionId = 'chat-b';
+  rt.sessionStates['chat-b'] = { messages: [] };
+  await listeners['session:list_changed']({ payload: { id: 'chat-b', action: 'renamed' } });
+  assert.equal(rt.state.activeSessionId, 'chat-b');
+  assert.ok(rt.sessionStates['chat-b']);
+});

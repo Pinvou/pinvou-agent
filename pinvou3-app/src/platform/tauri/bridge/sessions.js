@@ -1293,6 +1293,9 @@ function onSessionDeleted(listener) { return pinvouSharedtauriSessions().onSessi
       // the shared applyWorkspaceReboundMark (round-13 — previously
       // byte-duplicated with the web lane).
       applyWorkspaceReboundMark(payload);
+      if (payload.retention_evicted === true && payload.id) {
+        applyDeletedSession(payload.id);
+      }
       scheduleHistoryRefresh();
     }).catch(function (error) {
       console.error("[sessions] session:list_changed listener failed", error);
