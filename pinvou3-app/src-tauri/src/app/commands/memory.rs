@@ -578,9 +578,7 @@ pub async fn organize_memory(
     pool: State<'_, EnginePool>,
     store: State<'_, SessionStore>,
 ) -> Result<MemoryOrganizeState, String> {
-    if !crate::features::memory::memory_enabled() {
-        return Err("memory disabled".to_string());
-    }
+    let prefs = crate::features::memory::memory_organize_preflight()?;
     // Resolved like chat's image routing: a fresh bridge bound to the session's
     // model (including local vLLM served-name probing and runtime credential
     // preparation). Without an active session yet (e.g. a brand-new draft),
@@ -604,7 +602,7 @@ pub async fn organize_memory(
         })?,
         None => {
             let mut bridge = pool.bridge.clone();
-            bridge.prefs = UserPrefs::load();
+            bridge.prefs = prefs;
             bridge.session_model = None;
             bridge
         }

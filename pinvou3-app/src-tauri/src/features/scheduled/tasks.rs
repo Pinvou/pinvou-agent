@@ -474,11 +474,15 @@ impl ScheduledTaskState {
         // no persistence, quarantine, or defaulted preference can happen;
         // every later read on this path sees a healthy store. A missing
         // settings file is a legitimate first-run and proceeds on defaults.
-        let ScheduledPrefsGate::Healthy(prefs) = scheduled_prefs_gate() else {
-            return Err(
-                "settings read degraded: the existing settings file could not be read or parsed; refusing the create so the task cannot run against silently defaulted preferences (fix or remove settings.json, then retry)"
-                    .to_string(),
-            );
+        let prefs = match scheduled_prefs_gate() {
+            ScheduledPrefsGate::Healthy(prefs) => prefs,
+            ref gate => {
+                return Err(gate
+                    .refusal_message(
+                        "refusing the create so the task cannot run against silently defaulted preferences",
+                    )
+                    .unwrap_or_else(|| "settings read degraded".to_string()));
+            }
         };
         let manager = self.automations.lock().await;
         let requested_paused = input.paused.unwrap_or(false);

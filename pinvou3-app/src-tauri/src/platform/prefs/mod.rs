@@ -1036,6 +1036,14 @@ impl SavedModel {
             .clone()
             .unwrap_or_else(|| CredentialReference::for_model(&self.id))
     }
+
+    /// Server-validated stored credential pointer: only the canonical model
+    /// keyring service/account for this model id is accepted. Client-supplied
+    /// cross-service or cross-model pointers never survive this filter.
+    pub fn validated_credential_reference(&self) -> Option<CredentialReference> {
+        let reference = self.credential_ref.clone()?;
+        (reference == CredentialReference::for_model(&self.id)).then_some(reference)
+    }
 }
 
 impl sealed::Sealed for SavedModel {}
@@ -1432,6 +1440,98 @@ fn should_persist_normalization(allow_persist: bool, requested: bool, changed: b
     requested && changed && allow_persist
 }
 
+/// Structured outcome of the non-persisting validation read.
+#[derive(Debug)]
+pub enum SettingsValidationLoad {
+    /// `settings.json` returned `ErrorKind::NotFound` on open/read.
+    Missing,
+    /// `settings.json` was read and decoded cleanly (normalized in memory).
+    Loaded(UserPrefs),
+    /// `std::fs::read` failed with a non-`NotFound` IO error (transient or
+    /// permission/sharing failure); callers may retry rather than quarantine.
+    IoError(std::io::Error),
+    /// Bytes were read but are non-UTF-8, syntactically invalid JSON, or a
+    /// schema/variant decode failure.
+    Degraded,
+}
+
+/// Shared read-only scheduled/settings gate verdict, public so both the GUI
+/// (`features::scheduled`) and external `pinvou-cli` binaries consume the
+/// identical decision and refusal copy.
+#[derive(Debug)]
+pub enum ScheduledPrefsGate {
+    /// settings.json parsed cleanly or is absent with no quarantine evidence;
+    /// carries the in-memory snapshot (synthesized defaults on clean Missing).
+    Healthy(Box<UserPrefs>),
+    /// settings.json is present but unreadable/undecodable (or had an IO error).
+    Degraded,
+    /// settings.json is absent AND regular `settings.json.corrupt-*` evidence
+    /// files exist beside it: a prior quarantine has not been recreated yet.
+    QuarantinedAbsent,
+}
+
+impl ScheduledPrefsGate {
+    /// Cause-specific refusal text for a rejected operation. `action` is the
+    /// clause naming what was refused and its consequence (no trailing
+    /// punctuation). Both branches keep the `"settings read degraded"` marker
+    /// used by error-classification pins, but only the present-unreadable
+    /// branch suggests fixing/removing `settings.json`.
+    pub fn refusal_message(&self, action: &str) -> Option<String> {
+        match self {
+            Self::Healthy(_) => None,
+            Self::Degraded => Some(format!(
+                "settings read degraded: the existing settings file could not be read or parsed; \
+                 {action} (fix or remove settings.json, then retry)"
+            )),
+            Self::QuarantinedAbsent => Some(format!(
+                "settings read degraded: settings.json was quarantined to a backup copy and has not \
+                 been recreated; {action} (save settings or restart the app to write a fresh \
+                 settings.json, then retry)"
+            )),
+        }
+    }
+}
+
+/// Evidence-aware, read-only scheduled prefs gate shared by GUI and CLI.
+/// Checks quarantine evidence ONLY when the validation read saw `NotFound`,
+/// and counts only regular files named `<settings-name>.corrupt-*` (a
+/// directory with that name never latches the refusal).
+pub fn scheduled_prefs_gate() -> ScheduledPrefsGate {
+    match UserPrefs::load_for_validation_detail() {
+        SettingsValidationLoad::Loaded(prefs) => ScheduledPrefsGate::Healthy(Box::new(prefs)),
+        SettingsValidationLoad::Missing => {
+            if scheduled_quarantine_evidence_present() {
+                ScheduledPrefsGate::QuarantinedAbsent
+            } else {
+                ScheduledPrefsGate::Healthy(Box::new(UserPrefs::defaults_for_validation()))
+            }
+        }
+        SettingsValidationLoad::IoError(_) | SettingsValidationLoad::Degraded => {
+            ScheduledPrefsGate::Degraded
+        }
+    }
+}
+
+fn scheduled_quarantine_evidence_present() -> bool {
+    let settings = super::paths::settings_path();
+    let prefix = format!(
+        "{}.corrupt-",
+        settings
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default()
+    );
+    let Some(parent) = settings.parent() else {
+        return false;
+    };
+    std::fs::read_dir(parent).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_string_lossy().starts_with(&prefix)
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+    })
+}
+
 impl UserPrefs {
     /// One-time migration for #622 ("local models default to the lowest
     /// thinking tier"): pre-#622 settings pages prefilled the local default
@@ -1551,20 +1651,18 @@ impl UserPrefs {
             );
             return None;
         }
-        // Shared primitive: it creates the quarantine copy owner-only at
-        // creation time (0600 on Unix; the Windows copy carries the source
-        // ACL) and then unlinks the source — only after re-verifying the
-        // source still holds exactly the copied bytes (round-11 finding 3;
-        // on divergence the fresh file stays live, the copied bytes stay at
-        // the quarantine name, and the divergence is logged). Unlike
-        // `set_permissions(path)` + rename, this never follows a symlink's
-        // target for chmod and never moves the link itself only; a
-        // symlinked settings.json's target bytes are copied and the link is
-        // removed (the target is left untouched). It also handles
-        // foreign-owned loose-mode sources: the app owns the copy and can
-        // tighten it even when it cannot chmod the source (the rename
-        // fallback tightens best-effort — a foreign-owned source keeps its
-        // mode, logged).
+        // Shared primitive: on Unix it creates the quarantine copy at mode
+        // 0600 (on Windows the create_new copy inherits the quarantine
+        // directory's default ACL, not the source's explicit DACL), syncs
+        // the copy, and moves the source aside only after byte verification.
+        // On divergence the fresh file stays live (or differing displaced
+        // bytes stay at a preserved staging sibling if a second writer raced
+        // the restore), never deleted. Unlike `set_permissions(path)` +
+        // rename, it never chmods through a symlink and never unlinks the
+        // symlink target: a symlinked settings.json's target bytes are
+        // copied and only the link entry is removed. Foreign-owned
+        // loose-mode sources are handled by the copy leg (rename fallback
+        // tightens best-effort; a foreign-owned source keeps its mode).
         match crate::platform::filesystem::quarantine_secret_file(path) {
             Ok(target) => {
                 // Wording (round-10 982 P3): the quarantine copies the bytes
@@ -1613,26 +1711,58 @@ impl UserPrefs {
     /// quarantine and let the following transaction see a clean first-run
     /// state instead of the documented degraded refusal.
     ///
-    /// Returns `None` when the file exists but is unreadable/degraded, so the
-    /// caller defers to its transaction (which owns the quarantine and the
-    /// refused-write error). A missing file returns the synthesized defaults
-    /// (same in-memory shape as `load`), matching fresh-install behavior.
+    /// Returns `None` when the file exists but is unreadable/degraded (IO
+    /// error or decode/parse/schema failure), so the caller defers to its
+    /// transaction (which owns the quarantine and the refused-write error).
+    /// A missing file returns synthesized defaults (same in-memory shape as
+    /// `load`), matching fresh-install behavior. Callers that must tell a
+    /// transient IO error apart from parse corruption or post-quarantine
+    /// absence use [`Self::load_for_validation_detail`].
     pub fn load_for_validation() -> Option<Self> {
         let _guard = lock_user_prefs();
+        match Self::load_for_validation_detail_unlocked() {
+            SettingsValidationLoad::Loaded(prefs) => Some(prefs),
+            SettingsValidationLoad::Missing => Self::validation_prefs_from_text(None),
+            SettingsValidationLoad::IoError(_) | SettingsValidationLoad::Degraded => None,
+        }
+    }
+
+    /// Structured read-only validation probe distinguishing a missing file,
+    /// a clean snapshot, a retryable IO error (`std::fs::read` non-NotFound
+    /// failure), and degraded content (non-UTF-8 or parse/schema failure).
+    /// Never persists, quarantines, scans for evidence, or touches keyrings.
+    pub fn load_for_validation_detail() -> SettingsValidationLoad {
+        let _guard = lock_user_prefs();
+        Self::load_for_validation_detail_unlocked()
+    }
+
+    fn load_for_validation_detail_unlocked() -> SettingsValidationLoad {
         let path = super::paths::settings_path();
-        let read_result = std::fs::read(&path);
-        let raw_bytes = match read_result {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return None,
+        let raw_bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return SettingsValidationLoad::Missing;
+            }
+            Err(error) => return SettingsValidationLoad::IoError(error),
         };
-        let raw_text = match raw_bytes.as_deref() {
-            Some(bytes) => match std::str::from_utf8(bytes) {
-                Ok(text) => Some(text),
-                Err(_) => return None,
-            },
-            None => None,
+        let Ok(raw_text) = std::str::from_utf8(&raw_bytes) else {
+            return SettingsValidationLoad::Degraded;
         };
+        match Self::validation_prefs_from_text(Some(raw_text)) {
+            Some(prefs) => SettingsValidationLoad::Loaded(prefs),
+            None => SettingsValidationLoad::Degraded,
+        }
+    }
+
+    /// Synthesized in-memory defaults used when validation finds no file.
+    pub fn defaults_for_validation() -> Self {
+        Self::validation_prefs_from_text(None).unwrap_or_else(|| {
+            let locale = crate::platform::os::current_system_locale();
+            Self::defaults_for_system_locale(locale.as_deref())
+        })
+    }
+
+    fn validation_prefs_from_text(raw_text: Option<&str>) -> Option<Self> {
         let system_locale = crate::platform::os::current_system_locale();
         let parsed = Self::parse_settings_with_state(raw_text, system_locale.as_deref());
         if parsed.degraded {
@@ -1644,14 +1774,8 @@ impl UserPrefs {
         // provider normalization) without persisting or touching keyrings.
         prefs.migrate_models();
         prefs.normalize_saved_model_metadata();
-        // Mirror load's memory-locale policy too (982 round-6 P2): the
-        // ordinary load folds `memory_enabled` off for locales outside the
-        // memory-supported set, but a legacy/hand-edited file keeps the
-        // stale flag on disk. A snapshot that skipped the fold would let
-        // the CLI's scheduled-task create gate accept a memory-organize
-        // task from a settings state the app itself treats as
-        // memory-disabled. In-memory only, like every mirror above: the
-        // stored flags stay untouched for the transaction to own.
+        // Mirror load's memory-locale policy in memory only, without
+        // persisting the folded flag back to settings.json.
         prefs.enforce_memory_locale_policy();
         Some(prefs)
     }
@@ -2406,18 +2530,11 @@ impl UserPrefs {
             self.advanced.custom_api_key = None;
         }
 
-        if let Some(key) = self.search.normalized_api_key() {
-            if self.search.provider.supports_api_key() {
-                let credential = self
-                    .search
-                    .credentials
-                    .entry(self.search.provider)
-                    .or_default();
-                credential.api_key = key;
-                credential.credential_action = Some(CredentialEditAction::Replace);
-            }
-            self.search.api_key = None;
+        if self.search.normalized_api_key().is_some() {
+            self.search.promote_legacy_top_level_api_key();
             result.settings_sanitized = true;
+        } else if self.search.api_key.is_some() {
+            self.search.api_key = None;
         }
 
         for (provider, credential) in &mut self.search.credentials {
@@ -8788,6 +8905,119 @@ mod tests {
                 "migration gate must refuse before mutation"
             );
             assert_eq!(std::fs::read(&path).unwrap(), before);
+        });
+    }
+}
+
+#[cfg(test)]
+mod validation_detail_tests {
+    use super::*;
+
+    #[test]
+    fn validation_load_detail_separates_missing_loaded_io_and_degraded() {
+        crate::platform::test_support::with_temp_home("prefs-validation-detail", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+            assert!(matches!(
+                UserPrefs::load_for_validation_detail(),
+                SettingsValidationLoad::Missing
+            ));
+            assert!(UserPrefs::load_for_validation().is_some());
+            assert!(matches!(
+                scheduled_prefs_gate(),
+                ScheduledPrefsGate::Healthy(_)
+            ));
+
+            std::fs::write(&path, r#"{"language":"zh-Hans","memory_enabled":true}"#).unwrap();
+            match UserPrefs::load_for_validation_detail() {
+                SettingsValidationLoad::Loaded(prefs) => {
+                    assert_eq!(prefs.language, Language::ZhHans);
+                }
+                other => panic!("expected Loaded, got {other:?}"),
+            }
+
+            std::fs::write(&path, b"\xff\xfe\xfd").unwrap();
+            assert!(matches!(
+                UserPrefs::load_for_validation_detail(),
+                SettingsValidationLoad::Degraded
+            ));
+            assert!(UserPrefs::load_for_validation().is_none());
+
+            std::fs::write(&path, "{ bad").unwrap();
+            assert!(matches!(
+                UserPrefs::load_for_validation_detail(),
+                SettingsValidationLoad::Degraded
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), b"{ bad");
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::write(&path, "{}").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+                struct RestoreMode(std::path::PathBuf);
+                impl Drop for RestoreMode {
+                    fn drop(&mut self) {
+                        let _ = std::fs::set_permissions(
+                            &self.0,
+                            std::fs::Permissions::from_mode(0o644),
+                        );
+                    }
+                }
+                let restore = RestoreMode(path.clone());
+                if std::fs::read(&path).is_err() {
+                    match UserPrefs::load_for_validation_detail() {
+                        SettingsValidationLoad::IoError(error) => {
+                            assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+                        }
+                        other => panic!("expected IoError for mode 000, got {other:?}"),
+                    }
+                    assert!(UserPrefs::load_for_validation().is_none());
+                }
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                drop(restore);
+            }
+        });
+    }
+
+    #[test]
+    fn scheduled_prefs_gate_evidence_requires_regular_file_and_source_absence() {
+        crate::platform::test_support::with_temp_home("scheduled-gate-evidence", || {
+            let path = crate::platform::paths::settings_path();
+            let parent = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&parent).unwrap();
+
+            let fake_dir = parent.join("settings.json.corrupt-directory");
+            std::fs::create_dir_all(&fake_dir).unwrap();
+            assert!(
+                matches!(scheduled_prefs_gate(), ScheduledPrefsGate::Healthy(_)),
+                "a directory named settings.json.corrupt-* must not latch evidence"
+            );
+            std::fs::remove_dir(&fake_dir).unwrap();
+
+            let evidence = parent.join("settings.json.corrupt-20261222T000000");
+            std::fs::write(&evidence, b"old corrupt bytes").unwrap();
+            let gate = scheduled_prefs_gate();
+            assert!(matches!(gate, ScheduledPrefsGate::QuarantinedAbsent));
+            let message = gate.refusal_message("refusing the create").unwrap();
+            assert!(message.contains("settings read degraded"), "{message}");
+            assert!(message.contains("quarantined"), "{message}");
+            assert!(message.contains("save settings or restart"), "{message}");
+            assert!(!message.contains("remove settings.json"), "{message}");
+
+            // Writing a fresh valid settings.json heals the gate even while
+            // the historical evidence copy is retained.
+            std::fs::write(&path, "{}").unwrap();
+            assert!(matches!(
+                scheduled_prefs_gate(),
+                ScheduledPrefsGate::Healthy(_)
+            ));
+            std::fs::remove_file(&path).unwrap();
+            assert!(matches!(
+                scheduled_prefs_gate(),
+                ScheduledPrefsGate::QuarantinedAbsent
+            ));
         });
     }
 }

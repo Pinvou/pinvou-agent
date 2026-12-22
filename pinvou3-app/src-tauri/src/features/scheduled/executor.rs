@@ -21,63 +21,14 @@ use crate::features::scheduled::tasks::{
     SCHEDULED_MESSAGE_MAX_CHARS, ScheduledTaskKindLookup, ScheduledTaskKindStore,
 };
 use crate::features::sessions::{ScheduledRunMode, ScheduledRunProfile, SessionStore};
-use crate::platform::prefs::{SavedModel, UserPrefs};
+use crate::platform::prefs::SavedModel;
+pub(crate) use crate::platform::prefs::{ScheduledPrefsGate, scheduled_prefs_gate};
 
 type StartedCallback =
     Box<dyn FnMut(String) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send>;
 type ModelIdResolver = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 /// automation_id → task kind (None = ordinary chat task).
 type KindResolver = Arc<dyn Fn(&str) -> ScheduledTaskKindLookup + Send + Sync>;
-
-/// The prefs-health decision every scheduled fire's preference reads share
-/// (round-10): `UserPrefs::load()` — the persisting variant the fire path used
-/// to call — quarantines a corrupt settings.json with NO user action and then
-/// runs the unattended task against silently defaulted preferences
-/// (`allow_shell` defaults TRUE, the unsafe direction). A fire must do
-/// neither: it is refused instead.
-pub(crate) enum ScheduledPrefsGate {
-    /// settings.json is absent (a legitimate first-run: defaults are the
-    /// honest state) or parses cleanly. Proceed with this snapshot; fire-path
-    /// consumers must derive their values from it rather than re-loading.
-    Healthy(Box<UserPrefs>),
-    /// settings.json exists but could not be read / decoded / parsed. The
-    /// caller refuses the fire (or the mutating command) and leaves the file
-    /// untouched — quarantine stays owned by the interactive settings lanes.
-    Degraded,
-}
-
-/// The single read point behind [`ScheduledPrefsGate`]: the read-only
-/// validation probe (`UserPrefs::load_for_validation`) never quarantines,
-/// never persists normalization, and never touches keyrings. A missing file
-/// yields synthesized defaults (`Healthy`), matching fresh-install behavior.
-pub(crate) fn scheduled_prefs_gate() -> ScheduledPrefsGate {
-    // Post-quarantine absence is NOT a fresh install: an interactive load
-    // quarantines a corrupt settings.json by moving it aside, so the next
-    // fire would see NotFound -> synthesized defaults (allow_shell = true).
-    // While the quarantined source is absent and a `settings.json.corrupt-*`
-    // evidence sibling remains, keep refusing until a real settings file is
-    // written again.
-    let settings = crate::platform::paths::settings_path();
-    if !settings.exists()
-        && settings
-            .parent()
-            .and_then(|dir| std::fs::read_dir(dir).ok())
-            .is_some_and(|entries| {
-                entries.flatten().any(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("settings.json.corrupt-")
-                })
-            })
-    {
-        return ScheduledPrefsGate::Degraded;
-    }
-    match UserPrefs::load_for_validation() {
-        Some(prefs) => ScheduledPrefsGate::Healthy(Box::new(prefs)),
-        None => ScheduledPrefsGate::Degraded,
-    }
-}
 
 /// The narrow boundary between base-owned task execution and Pinvou's scheduled
 /// conversation storage/engine runtime. Keeping this injectable lets executor
@@ -165,11 +116,14 @@ impl ScheduledConversationRuntime for EngineScheduledRuntime {
         // in depth (and the only gate when the store degrades mid-flight),
         // surfacing as the run's failed verdict. A missing file is a
         // legitimate first-run and proceeds on synthesized defaults.
-        let Some(prefs) = UserPrefs::load_for_validation() else {
-            anyhow::bail!(
-                "settings read degraded: settings.json exists but could not be read or parsed; \
-refusing to create the scheduled run session (fix or remove settings.json, then retry)"
-            );
+        let prefs = match scheduled_prefs_gate() {
+            ScheduledPrefsGate::Healthy(prefs) => *prefs,
+            ref gate => {
+                anyhow::bail!(
+                    gate.refusal_message("refusing to create the scheduled run session",)
+                        .unwrap_or_else(|| "settings read degraded".to_string())
+                );
+            }
         };
         if profile.model_id.is_none() {
             bind_profile_model_id(&mut profile, &prefs.advanced.saved_models)?;
@@ -195,11 +149,14 @@ refusing to create the scheduled run session (fix or remove settings.json, then 
         // Read-only gate FIRST (before even the memory toggle): the persisting
         // `load()` would quarantine a corrupt settings.json behind an
         // unattended fire and organize against defaulted prefs.
-        let Some(prefs) = UserPrefs::load_for_validation() else {
-            anyhow::bail!(
-                "settings read degraded: settings.json exists but could not be read or parsed; \
-refusing the scheduled memory organize fire (fix or remove settings.json, then retry)"
-            );
+        let prefs = match scheduled_prefs_gate() {
+            ScheduledPrefsGate::Healthy(prefs) => *prefs,
+            ref gate => {
+                anyhow::bail!(
+                    gate.refusal_message("refusing the scheduled memory organize fire",)
+                        .unwrap_or_else(|| "settings read degraded".to_string())
+                );
+            }
         };
         // Same policy as the chat command layer's organize_memory: refuse up front when
         // memory is disabled (from the gated snapshot, not a second persisting read).
@@ -263,6 +220,18 @@ refusing the scheduled memory organize fire (fix or remove settings.json, then r
                     // itself (send_reserved_user_message loads the store under
                     // the turn lock); a genuinely gone session fails the run
                     // loudly instead of being retried forever.
+                    // Cold-delivery re-probe (between fire admission and spawn):
+                    // `deliver_messaging_turn` calls `get_or_spawn` with
+                    // `scheduled_unattended = false`, whose runtime prep would
+                    // otherwise fall back to persisting `UserPrefs::load()`.
+                    // Refuse read-only if settings degraded (including
+                    // post-quarantine absence evidence) without changing the
+                    // permission/shield flags on this dispatch path.
+                    if let Some(message) = scheduled_prefs_gate()
+                        .refusal_message("refusing scheduled session_message cold delivery")
+                    {
+                        anyhow::bail!(message);
+                    }
                     self.pool
                         .deliver_messaging_turn(target_session, message, false)
                         .await
@@ -556,6 +525,14 @@ impl TaskExecutor for ScheduledChatExecutor {
                     "scheduled fire skipped: settings read degraded (the settings file exists but could not be read or parsed; fix or remove settings.json, then rerun the task)",
                 );
             }
+            ScheduledPrefsGate::QuarantinedAbsent => {
+                log::error!(
+                    "[scheduled] scheduled fire for automation {automation_id} skipped (settings read degraded): settings.json was quarantined to a backup copy and has not been recreated; the fire was refused so it cannot run against silently defaulted preferences — save settings or restart the app to write a fresh settings.json, then rerun the task"
+                );
+                return failed(
+                    "scheduled fire skipped: settings read degraded (settings.json was quarantined to a backup copy and has not been recreated; save settings or restart the app to write a fresh settings.json, then rerun the task)",
+                );
+            }
         };
         // Same Shell switch as an ordinary Yolo conversation, resolved from
         // the gate's snapshot (one read per fire; no second, persisting load
@@ -766,6 +743,7 @@ fn canceled() -> TaskExecutionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::prefs::UserPrefs;
     use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1502,6 +1480,22 @@ mod tests {
             .find("SCHEDULED_MESSAGE_DELIVERY_TIMEOUT, async")
             .expect("the delivery bound wraps the whole body");
         assert!(gate < steer, "gate precedes the steer");
+        // Compact coordinate system so rustfmt line wraps on the method chain
+        // never break the textual ordering pin.
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        let steer_c = compact
+            .find("self.pool.steer(target_session,message.clone())")
+            .expect("compact steer call");
+        let cold_reprobe_c = compact
+            .find("scheduled_prefs_gate().refusal_message(")
+            .expect("cold dispatch fallback must re-probe the shared scheduled settings gate");
+        let dispatch_c = compact
+            .find("deliver_messaging_turn(target_session,message,false)")
+            .expect("compact dispatch fallback call");
+        assert!(
+            steer_c < cold_reprobe_c && cold_reprobe_c < dispatch_c,
+            "the cold settings re-probe must run between steer failure and cold dispatch"
+        );
         assert!(steer < dispatch, "steer precedes the dispatch fallback");
         assert!(
             gate < timeout && timeout < steer,
@@ -1880,7 +1874,10 @@ mod tests {
                 "the interactive load quarantines the corrupt source"
             );
             assert!(
-                matches!(scheduled_prefs_gate(), ScheduledPrefsGate::Degraded),
+                matches!(
+                    scheduled_prefs_gate(),
+                    ScheduledPrefsGate::QuarantinedAbsent
+                ),
                 "post-quarantine absence with evidence present must stay degraded"
             );
             // A real settings file (even empty defaults) restores health.

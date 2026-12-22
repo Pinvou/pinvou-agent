@@ -82,7 +82,18 @@ use pinvou3_lib::automation_foundation::{
 };
 use pinvou3_lib::features::memory as memory_feature;
 use pinvou3_lib::features::sessions::SessionStore;
-use pinvou3_lib::platform::prefs::UserPrefs;
+use pinvou3_lib::platform::prefs::{ScheduledPrefsGate, UserPrefs};
+
+fn scheduled_gate_prefs(action: &str) -> Result<UserPrefs, CliError> {
+    match pinvou3_lib::platform::prefs::scheduled_prefs_gate() {
+        ScheduledPrefsGate::Healthy(prefs) => Ok(*prefs),
+        ref gate => Err(CliError::failed(
+            gate.refusal_message(action).unwrap_or_else(|| {
+                "settings read degraded: refusing scheduled operation".to_string()
+            }),
+        )),
+    }
+}
 
 use crate::support::{
     collapse_control_characters, expect_no_arguments, family_lock, family_option,
@@ -2083,12 +2094,8 @@ fn resolve_model_pair(
             // before any task write. A missing file returns synthesized
             // defaults, so the unknown-id refusal below behaves exactly as
             // before on a fresh install.
-            let prefs = UserPrefs::load_for_validation().ok_or_else(|| {
-                CliError::failed(
-                    "settings read degraded: the existing settings file could not be read or parsed; refusing the --model-id resolution before any task write (fix or remove settings.json, then retry)"
-                        .to_string(),
-                )
-            })?;
+            let prefs =
+                scheduled_gate_prefs("refusing the --model-id resolution before any task write")?;
             resolve_model_pair_from_prefs(&prefs, subcommand, Some(raw))
         }
         None => Ok(None),
@@ -2179,12 +2186,9 @@ fn create(
     // the refusal carries the family's documented message before any task
     // write. A missing file is a legitimate first-run: synthesized
     // defaults, byte-for-byte the in-memory shape `load()` would build.
-    let prefs = UserPrefs::load_for_validation().ok_or_else(|| {
-        CliError::failed(
-            "settings read degraded: the existing settings file could not be read or parsed; refusing the create so the task cannot run against silently defaulted preferences (fix or remove settings.json, then retry)"
-                .to_string(),
-        )
-    })?;
+    let prefs = scheduled_gate_prefs(
+        "refusing the create so the task cannot run against silently defaulted preferences",
+    )?;
     // Same pair-resolution rule as `resolve_model_pair` (see there), against
     // the gate snapshot above so the command reads settings once; create adds
     // the active-model fallback for a missing --model-id.
@@ -3102,16 +3106,14 @@ task; {RUN_HELP_HOST_REQUIREMENT} (run it from the Pinvou app)"
         }));
     }
     // Degraded-settings gate before the memory-enabled decision and before
-    // any run bookkeeping: `memory_enabled()` is read-only now, but this lane
-    // also feeds `organize_headless`, which must run against the same healthy
-    // snapshot rather than a second persisting load (or silently defaulted
-    // prefs) after a quarantine. A missing file is a legitimate first-run.
-    let prefs = UserPrefs::load_for_validation().ok_or_else(|| {
-        CliError::failed(
-            "settings read degraded: the existing settings file could not be read or parsed; refusing the scheduled memory organize run so it cannot run against silently defaulted preferences (fix or remove settings.json, then retry)"
-                .to_string(),
-        )
-    })?;
+    // any NEW run record is written (the stale queued-run reconcile above may
+    // already have closed orphaned records from earlier killed CLI runs):
+    // `organize_headless` must run against the same healthy snapshot rather
+    // than a second persisting load (or silently defaulted prefs) after a
+    // quarantine. A missing file with no `corrupt-*` evidence is first-run.
+    let prefs = scheduled_gate_prefs(
+        "refusing the scheduled memory organize run so it cannot run against silently defaulted preferences",
+    )?;
     if !prefs.memory_enabled {
         return Err(CliError::failed(
             "scheduled_memory_organize_disabled: memory organize tasks require memory to be \
@@ -4546,6 +4548,135 @@ mod tests {
         assert!(
             TaskStore::new().unwrap().list_defs().unwrap().is_empty(),
             "a refused create must not persist a task definition"
+        );
+    }
+}
+
+#[cfg(test)]
+mod post_quarantine_gate_tests {
+    use super::*;
+    use crate::support::ENV_LOCK;
+    use crate::support::test_support::TempHome;
+
+    #[test]
+    fn post_quarantine_absence_refuses_cli_create_and_model_pair_without_persisting() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("scheduled-post-quarantine-create");
+        let settings = home.join("settings.json");
+        let prompt = home.join("prompt.txt");
+        std::fs::write(&prompt, "summarize the feed").unwrap();
+
+        // Missing with no evidence is clean first-run defaults; a directory
+        // named settings.json.corrupt-* does NOT count as evidence.
+        let dir_evidence = home.join("settings.json.corrupt-directory");
+        std::fs::create_dir_all(&dir_evidence).unwrap();
+        assert!(matches!(
+            pinvou3_lib::platform::prefs::scheduled_prefs_gate(),
+            pinvou3_lib::platform::prefs::ScheduledPrefsGate::Healthy(_)
+        ));
+        std::fs::remove_dir(&dir_evidence).unwrap();
+
+        // Real interactive quarantine moves corrupt source aside to evidence.
+        std::fs::write(&settings, "{ bad").unwrap();
+        let _ = UserPrefs::load();
+        assert!(!settings.exists(), "interactive load quarantines source");
+        assert!(
+            std::fs::read_dir(&*home)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt-")
+                    && entry.path().is_file()),
+            "quarantine evidence file exists"
+        );
+
+        let error = create(
+            "morning brief",
+            &prompt,
+            "FREQ=HOURLY;INTERVAL=1",
+            TaskKind::Chat,
+            None,
+            true,
+            OutputMode::Human,
+        )
+        .expect_err(
+            "CLI create must refuse post-quarantine absence, not persist allow_shell defaults",
+        );
+        let message = error.to_string();
+        assert!(message.contains("settings read degraded"), "{message}");
+        assert!(message.contains("quarantined"), "{message}");
+        assert!(message.contains("save settings or restart"), "{message}");
+        assert!(!message.contains("remove settings.json"), "{message}");
+        assert!(
+            !settings.exists(),
+            "refusal must not write fresh settings.json"
+        );
+        assert!(
+            !home.join("automations").exists(),
+            "refusal precedes task persistence"
+        );
+
+        let pair_error = resolve_model_pair("update", Some("default"))
+            .expect_err("model-id resolution also refuses post-quarantine absence");
+        assert!(
+            pair_error.to_string().contains("quarantined"),
+            "{pair_error}"
+        );
+
+        // Saving a real settings.json heals the absence branch.
+        std::fs::write(&settings, "{}").unwrap();
+        assert!(matches!(
+            pinvou3_lib::platform::prefs::scheduled_prefs_gate(),
+            pinvou3_lib::platform::prefs::ScheduledPrefsGate::Healthy(_)
+        ));
+    }
+
+    #[test]
+    fn post_quarantine_absence_refuses_cli_run_with_settings_diagnosis() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("scheduled-post-quarantine-run");
+        let settings = home.join("settings.json");
+        let prompt = home.join("prompt.txt");
+        std::fs::write(&prompt, "organize memory").unwrap();
+        std::fs::write(&settings, r#"{"language":"zh-Hans","memory_enabled":true}"#).unwrap();
+        create(
+            "organize",
+            &prompt,
+            "FREQ=HOURLY;INTERVAL=1",
+            TaskKind::MemoryOrganize,
+            None,
+            true,
+            OutputMode::Human,
+        )
+        .expect("healthy memory-enabled settings create task");
+        let store = TaskStore::new().unwrap();
+        let defs = store.list_defs().unwrap();
+        let id = defs[0]
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .expect("task id")
+            .to_string();
+
+        std::fs::write(&settings, "{ bad").unwrap();
+        let _ = UserPrefs::load();
+        assert!(!settings.exists(), "interactive load quarantined settings");
+
+        let error = run(&id, OutputMode::Human)
+            .expect_err("CLI run must refuse post-quarantine absence before memory toggle");
+        let message = error.to_string();
+        assert!(message.contains("settings read degraded"), "{message}");
+        assert!(message.contains("quarantined"), "{message}");
+        assert!(message.contains("save settings or restart"), "{message}");
+        assert!(
+            !message.contains("scheduled_memory_organize_disabled"),
+            "{message}"
+        );
+        assert!(!message.contains("remove settings.json"), "{message}");
+        assert!(
+            !settings.exists(),
+            "CLI run refusal must not write settings.json"
         );
     }
 }

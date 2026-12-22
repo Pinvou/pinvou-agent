@@ -2568,19 +2568,38 @@ pub(crate) fn reserved_target_is_unchanged(file: &File, path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn reserved_target_is_unchanged(_file: &File, path: &Path) -> bool {
+pub(crate) fn reserved_target_is_unchanged(file: &File, path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt as _;
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     let Ok(named) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    named.file_type().is_file() && named.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    if !named.file_type().is_file() || named.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return false;
+    }
+    let Ok(named_file) = File::open(path) else {
+        return false;
+    };
+    match (
+        windows_file_identity(file),
+        windows_file_identity(&named_file),
+    ) {
+        (Ok((opened_volume, opened_index)), Ok((named_volume, named_index))) => {
+            opened_volume == named_volume && opened_index == named_index
+        }
+        _ => false,
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn reserved_target_is_unchanged(_file: &File, path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+pub(crate) fn reserved_target_is_unchanged(file: &File, path: &Path) -> bool {
+    let (Ok(opened), Ok(named)) = (file.metadata(), std::fs::symlink_metadata(path)) else {
+        return false;
+    };
+    named.file_type().is_file()
+        && opened.len() == named.len()
+        && opened.modified().ok() == named.modified().ok()
 }
 
 /// Move a corrupt file aside, preserving its bytes for inspection, under a
@@ -2627,52 +2646,46 @@ pub(crate) fn quarantine_corrupt_file_copy(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Quarantine a secret-bearing file whose 0600 permission repair itself
-/// failed (a backup restore can leave a foreign-owned world-readable
-/// secret at the well-known path). A plain `rename` preserves the loose
-/// mode bits, so the evidence copy would stay world-readable at its new
-/// name. Here the app owns the copy it creates: create the copy 0600 at
-/// creation time (no copy-then-chmod exposure window), stream-copy the
-/// content (no unbounded in-memory read) and make the evidence durable
-/// before any destructive step (the copy is synced before success, and on
-/// unix the quarantine directory is fsynced too, so a power loss after the
-/// source unlink cannot leave neither the source nor a recoverable
-/// evidence entry), then unlink the loose original — but ONLY after
-/// re-verifying that the source still holds exactly the bytes the copy
-/// captured (round-11 finding 3: an external writer replacing the file
-/// between the copy and the unlink would otherwise have its fresh bytes
-/// destroyed by name; round-10 closes the shrink direction — a source
-/// truncated between the length gate and the comparison no longer
-/// verifies a prefix). On divergence the fresh source is
-/// left live and the copied bytes stay at the quarantine name as evidence;
-/// the divergence is logged loudly and the caller's Ok still names the
-/// quarantine copy ("the original content is preserved there" stays true).
+/// failed. The regular-file copy leg creates the destination with
+/// `create_new` (mode 0600 at creation on Unix, so there is no copy-then-chmod
+/// exposure window), stream-copies the content with `io::copy` (no unbounded
+/// in-memory read), and syncs the copy before success. Before removing any
+/// source bytes, a best-effort directory fsync runs on Unix (APFS and some
+/// network filesystems reject directory fsync; that failure is logged and
+/// does not fail the quarantine).
 ///
-/// Fallbacks keep [`quarantine_corrupt_file`]'s rename semantics with a
-/// best-effort 0600 tightening: non-regular targets (the EISDIR fixture
-/// plants a directory at the path), unreadable sources, copy failures, a
-/// `create_new` collision (unix), and an occupied destination (Windows:
-/// `fs::copy` overwrites, so a name this call did not create must be
-/// refused) all route there. The tightening is best-effort
-/// by necessity — a foreign-owned source cannot be chmod'd by this process
-/// before or after the rename, so such evidence keeps its source mode under
-/// the quarantine name (never a widened exposure; the failure is logged).
-/// On Windows no mode tightening exists to apply, and the ACL behavior is
-/// leg-shaped: the copy leg (`fs::copy`, CopyFileExW) creates a fresh
-/// descriptor that inherits the quarantine directory's default ACL
-/// (same-directory quarantine makes the inherited ACEs equal in the common
-/// inherited-DACL case, but an explicit restrictive DACL on the source is
-/// NOT carried), while the rename leg (MoveFile) keeps the source's
-/// descriptor (same exposure as the source file, no widening).
+/// Source removal is a move-aside protocol rather than a path-based unlink:
+/// the source name is atomically renamed to a fresh staging name in the same
+/// directory, and the moved entry is verified through open file handles
+/// against the evidence copy. Staged bytes are unlinked only when they still
+/// match the copy and the staging name still names that same regular inode.
+/// On mismatch (or unverifiable identity), the staged bytes are restored to
+/// the source path with a no-replace rename; if another writer already placed
+/// a newer file at the source path, the staged bytes stay preserved at the
+/// staging name. A fresh file renamed onto the source path after our
+/// move-aside therefore never gets unlinked or overwritten by this call.
+///
+/// Non-regular targets (the EISDIR fixture plants a directory at the path),
+/// unreadable sources, copy failures, and `create_new` destination
+/// collisions fall back to [`quarantine_corrupt_file`]'s rename semantics
+/// with best-effort 0600 tightening on regular files. A foreign-owned source
+/// cannot be chmod'd by this process, so rename-fallback evidence keeps its
+/// source mode (never a widened exposure; the failure is logged). On Windows
+/// the `create_new` copy inherits the quarantine directory's default ACL
+/// (it does not carry an explicit source DACL), while the rename fallback
+/// keeps the source's security descriptor.
 ///
 /// A symlink pointing at a regular file follows the target for the copy and
 /// removes the symlink itself: the target's bytes are preserved in the
 /// owner-only quarantine copy and the target is left untouched (no chmod of
 /// the link target).
 ///
-/// If the copy lands, verification passes, but the removal is refused (the
-/// unlink fails, or on unix the pre-unlink directory fsync fails), the
-/// returned error makes the caller log that the loose file stays in place
-/// (the 0600 copy still exists as evidence).
+/// If verification or the final staging cleanup fails, the error is
+/// returned so the caller logs that unquarantined bytes remain on disk (the
+/// synced copy still exists as evidence). If a crash lands between the
+/// move-aside and cleanup/restore, the bytes remain at the staging
+/// `.corrupt-*` sibling rather than being lost, and post-quarantine absence
+/// gates stay latched until settings are recreated.
 pub(crate) fn quarantine_secret_file(path: &Path) -> io::Result<PathBuf> {
     quarantine_secret_file_at(path, &quarantine_destination(path))
 }
@@ -2685,18 +2698,11 @@ fn quarantine_secret_file_at(path: &Path, quarantine: &Path) -> io::Result<PathB
     let is_regular = std::fs::metadata(path)
         .map(|meta| meta.is_file())
         .unwrap_or(false);
-    // Round-11 复审 minor:unix 腿改用 0600 create_new 直接创建副本再流
-    // 式拷贝——`fs::copy` 先按默认模式(通常 0644)落盘再收紧,证据副本
-    // 在 copy+chmod 窗口内全局可读;且收紧失败被静默吞掉,恰在本 helper
-    // 存在的修复失败路径上自相矛盾(文档声称该 chmod 必然成功)。副本
-    // 创建即 0600,后续 chmod 只是显式兜底,失败时大声记录。Windows 腿
-    // 保留 `fs::copy`,但 round-10 起补齐两条不变量:目的地已被占用时直接
-    // 拒绝拷贝(`fs::copy` 无 FAIL_IF_EXISTS 会覆盖,绝不能毁掉本调用未
-    // 创建的证据)并落到 rename 兜底的新名字;拷贝落盘后 sync_all 再报成
-    // 功,源 unlink 永不跑在证据持久化之前。ACL 语义更正:`fs::copy`
-    // (CopyFileExW)不携带源安全描述符,副本继承隔离目录的默认 ACL——
-    // 同目录隔离下常见继承 DACL 等价;源显式 DACL 不随拷贝(rename 腿
-    // MoveFile 则保留源描述符)。
+    // Both regular-file legs create the destination with create_new and
+    // stream-copy so a pre-existing evidence name is never overwritten.
+    // Unix creates the copy at mode 0600 (later chmod is belt-and-braces);
+    // Windows inherits the quarantine directory's default ACL, not an
+    // explicit source DACL. The copy is synced before the move-aside step.
     let copy_landed = if !is_regular {
         false
     } else {
@@ -2782,29 +2788,16 @@ fn quarantine_secret_file_at(path: &Path, quarantine: &Path) -> io::Result<PathB
                 );
                 Ok(quarantine.to_path_buf())
             }
-            // Verification passed but the unlink itself failed: the loose
-            // (corrupt) file stays in place and the 0600 evidence copy
-            // exists — the caller's error surfaces both facts, unchanged
-            // from the pre-verify contract.
+            // Move-aside or final cleanup failed after the copy landed; any
+            // bytes not removed stay on disk and the evidence copy remains.
             Err(remove_error) => Err(remove_error),
         };
     }
     quarantine_secret_file_by_rename(path)
 }
 
-/// Byte-for-byte re-verification before the destructive unlink (mirrors the
-/// `disk_still_holds_the_loaded_bytes` pattern in platform/prefs): true only
-/// when `copy` currently holds exactly the bytes `source` holds. ANY
-/// uncertainty — vanished file, read error, length mismatch, differing
-/// chunk — returns false, because the caller treats false as "do not
-/// delete" (the safe direction costs a duplicate copy, the unsafe direction
-/// destroys someone's fresh bytes). Both drift directions are covered at
-/// the EOF check: the chunk loop judges a source EOF against the length
-/// captured before the reads began, so a source truncated between the
-/// equal-length gate and the loop no longer verifies a prefix against the
-/// full-length copy (round-10 finding — the early-EOF return used to
-/// ignore how much had been read), while a copy shorter than the compared
-/// bytes fails `read_exact`.
+/// Byte-for-byte comparison helper retained for the path-based unit test.
+#[cfg(test)]
 fn copy_still_matches_source(source: &Path, copy: &Path) -> bool {
     let (Ok(source_meta), Ok(copy_meta)) = (std::fs::metadata(source), std::fs::metadata(copy))
     else {
@@ -2859,45 +2852,232 @@ fn chunk_streams_match(
     }
 }
 
-/// The verify-then-unlink step of the regular-file quarantine: unlinks
-/// `path` ONLY when it still holds exactly the bytes that were copied to
-/// `quarantine` (round-11 finding 3). `Ok(false)` leaves the source
-/// untouched in place (fresh external bytes or an unverifiable state stay
-/// live) while the quarantine copy keeps the captured evidence;
-/// `Err(_)` means verification PASSED but the removal was refused (the
-/// unlink itself failed, or on unix the pre-unlink directory fsync
-/// failed) — the pre-existing shape the caller already logs as "the loose
-/// file stays in place, saving stays blocked".
+/// Move-aside quarantine cleanup for the regular-file copy leg. `path` is
+/// atomically renamed to a fresh staging sibling; staged bytes are unlinked
+/// only after matching `quarantine` byte-for-byte AND the staging name still
+/// names that same regular file. On mismatch the staged bytes are restored
+/// to `path` via no-replace rename (or left at the staging name if a newer
+/// writer already occupies `path`), so a fresh file renamed into `path`
+/// after the move-aside is never unlinked or overwritten. `Ok(false)` means
+/// diverged/unverifiable bytes were left live (or preserved on disk under
+/// the staging name if restore lost a no-replace race); `Err(_)` reports a
+/// rename/cleanup failure after which remaining bytes are still on disk.
 fn unlink_source_when_the_copy_still_matches(path: &Path, quarantine: &Path) -> io::Result<bool> {
-    if !copy_still_matches_source(path, quarantine) {
-        return Ok(false);
-    }
     #[cfg(unix)]
     {
-        // Evidence durability: the copy's bytes are synced, but its
-        // directory entry is not durable until the quarantine directory
-        // itself is fsynced — and that must happen BEFORE the source
-        // unlink, or a power loss after the unlink can leave neither the
-        // source nor a recoverable evidence entry (the same fsync-before-
-        // destructive-step staging `atomic_write` applies to its parent
-        // dir). Directory fsync is best-effort like `atomic_write`: macOS
-        // APFS and some network/FUSE/overlay filesystems reject it
-        // (EINVAL/ENOTSUP), and propagating that would leave corrupt
-        // settings permanently un-recoverable after the copy already landed.
+        // Best-effort directory durability for the evidence entry, run BEFORE
+        // any move-aside step. Directory fsync rejection on APFS/network or
+        // FUSE filesystems must not block quarantine recovery.
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
             eprintln!(
-                "quarantine: could not fsync directory {} before unlinking {} (continuing): {error}",
+                "quarantine: could not fsync directory {} before moving source {} aside (continuing): {error}",
                 parent.display(),
                 path.display()
             );
         }
     }
-    std::fs::remove_file(path)?;
+
+    let mut staged = None;
+    for _ in 0..16 {
+        let candidate = quarantine_staging_destination(path);
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            staged = Some(candidate);
+            break;
+        }
+    }
+    let staged = staged.unwrap_or_else(|| quarantine_staging_destination(path));
+    match rename_noreplace(path, &staged) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(error),
+    }
+
+    let diverged_result = || -> io::Result<bool> {
+        match rename_noreplace(&staged, path) {
+            Ok(()) => Ok(false),
+            Err(error) => {
+                // Never delete diverged bytes and never overwrite `path`.
+                // The staged `.corrupt-*` sibling keeps those bytes on disk.
+                eprintln!(
+                    "quarantine: could not restore diverged staged file {} back to {} ({error}); \
+                     diverged bytes are retained at {}",
+                    staged.display(),
+                    path.display(),
+                    staged.display()
+                );
+                Ok(false)
+            }
+        }
+    };
+
+    let Ok(named_staged) = std::fs::symlink_metadata(&staged) else {
+        return diverged_result();
+    };
+    if named_staged.file_type().is_symlink() {
+        // The link entry itself was moved aside (never its target). Remove
+        // only that staging link; a concurrent fresh file at `path` is live
+        // and untouched, and the link target is never chmod'd or unlinked.
+        std::fs::remove_file(&staged)?;
+        return Ok(true);
+    }
+    if !named_staged.file_type().is_file() {
+        return diverged_result();
+    }
+    let Ok(moved_anchor) = std::fs::File::open(&staged) else {
+        return diverged_result();
+    };
+    let (Ok(moved_meta), Ok(copy_meta)) = (moved_anchor.metadata(), std::fs::metadata(quarantine))
+    else {
+        return diverged_result();
+    };
+    if !moved_meta.is_file() || !copy_meta.is_file() || moved_meta.len() != copy_meta.len() {
+        drop(moved_anchor);
+        return diverged_result();
+    }
+    let matched = match std::fs::File::open(quarantine) {
+        Ok(mut copy_reader) => {
+            let mut moved_reader = &moved_anchor;
+            chunk_streams_match(&mut moved_reader, &mut copy_reader, copy_meta.len())
+        }
+        Err(_) => false,
+    };
+    if !matched || !reserved_target_is_unchanged(&moved_anchor, &staged) {
+        drop(moved_anchor);
+        return diverged_result();
+    }
+    drop(moved_anchor);
+    std::fs::remove_file(&staged)?;
     Ok(true)
+}
+
+fn quarantine_staging_destination(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now = chrono::Utc::now();
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    path.with_file_name(format!(
+        "{stem}.corrupt-quarantine-{}-{:09}-{counter}",
+        now.format("%Y%m%dT%H%M%S"),
+        now.timestamp_subsec_nanos(),
+    ))
+}
+
+/// Rename `from` to `to` without replacing an existing `to` entry.
+#[cfg(target_os = "macos")]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    let from_dir_path = from
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let to_dir_path = to
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let from_dir = File::open(from_dir_path)?;
+    let to_dir = File::open(to_dir_path)?;
+    let from_name = CString::new(from.file_name().unwrap_or_default().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in file name"))?;
+    let to_name = CString::new(to.file_name().unwrap_or_default().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in file name"))?;
+    // SAFETY: from_dir and to_dir are open directory fds alive for the call;
+    // both CStrings are NUL-terminated and alive for the call.
+    let result = unsafe {
+        libc::renameatx_np(
+            from_dir.as_raw_fd(),
+            from_name.as_ptr(),
+            to_dir.as_raw_fd(),
+            to_name.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Rename `from` to `to` without replacing an existing `to` entry.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    let from_dir_path = from
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let to_dir_path = to
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let from_dir = File::open(from_dir_path)?;
+    let to_dir = File::open(to_dir_path)?;
+    let from_name = CString::new(from.file_name().unwrap_or_default().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in file name"))?;
+    let to_name = CString::new(to.file_name().unwrap_or_default().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in file name"))?;
+    // SAFETY: from_dir and to_dir are open directory fds alive for the call;
+    // both CStrings are NUL-terminated and alive for the call.
+    let result = unsafe {
+        libc::renameat2(
+            from_dir.as_raw_fd(),
+            from_name.as_ptr(),
+            to_dir.as_raw_fd(),
+            to_name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    let from_wide: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_wide: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both wide buffers are NUL-terminated and alive for the call.
+    // Flags omit MOVEFILE_REPLACE_EXISTING so an occupied `to` fails instead
+    // of being overwritten.
+    let result =
+        unsafe { MoveFileExW(from_wide.as_ptr(), to_wide.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if result != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", target_pointer_width = "64"),
+    windows
+)))]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no-replace rename is unsupported on this target",
+    ))
 }
 
 /// Best-effort owner-only tightening of a quarantine copy this process
@@ -4074,6 +4254,89 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Concurrent atomic-rename stress: for each iteration a writer renames
+    /// one fresh inode onto `settings.json` while this thread runs the full
+    /// regular-file quarantine copy leg. Once both finish (and before the
+    /// writer may start the next iteration), the fresh bytes must be live at
+    /// `settings.json` or preserved in a quarantine/staging sibling — never
+    /// unlinked into oblivion. Also every byte string that ever left
+    /// `settings.json` via quarantine must remain somewhere on disk.
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_secret_file_concurrent_rename_never_loses_fresh_bytes() {
+        use std::sync::{Arc, Barrier};
+
+        let root = std::env::temp_dir().join(format!(
+            "pinvou3-quarantine-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = root.join("settings.json");
+        let start_barrier = Arc::new(Barrier::new(2));
+        let done_barrier = Arc::new(Barrier::new(2));
+
+        let writer_barrier = Arc::clone(&start_barrier);
+        let writer_done = Arc::clone(&done_barrier);
+        let writer_root = root.clone();
+        let writer_target = settings.clone();
+        let writer = std::thread::spawn(move || {
+            for iteration in 0..500usize {
+                writer_barrier.wait();
+                let payload = format!("fresh-concurrent-payload-{iteration}-0123456789abcdef");
+                let tmp = writer_root.join(format!("writer-next-{iteration}.json"));
+                std::fs::write(&tmp, payload.as_bytes()).unwrap();
+                std::fs::rename(&tmp, &writer_target).unwrap();
+                writer_done.wait();
+            }
+        });
+
+        // Pre-synced evidence copy with fixed corrupt bytes keeps 500 copy
+        // file fsyncs out of the loop while every iteration still runs the
+        // real directory fsync + move-aside + byte verify + no-replace restore
+        // (or identity-checked staging removal) protocol.
+        let corrupt = b"old-corrupt-payload-fixed-evidence-bytes";
+        let evidence = root.join("evidence.corrupt-copy");
+        std::fs::write(&evidence, corrupt).unwrap();
+        for iteration in 0..500usize {
+            std::fs::write(&settings, corrupt).unwrap();
+            let fresh = format!("fresh-concurrent-payload-{iteration}-0123456789abcdef");
+            start_barrier.wait();
+            let result = super::unlink_source_when_the_copy_still_matches(&settings, &evidence);
+            done_barrier.wait();
+
+            let mut surviving_files = Vec::new();
+            for entry in std::fs::read_dir(&root).unwrap() {
+                let path = entry.unwrap().path();
+                if path != evidence {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        surviving_files.push(bytes);
+                    }
+                }
+            }
+            let fresh_live_or_preserved = surviving_files
+                .iter()
+                .any(|bytes| bytes == fresh.as_bytes());
+            assert!(
+                result.is_ok() && fresh_live_or_preserved,
+                "fresh bytes from iteration {iteration} must remain live at settings.json or preserved in quarantine/staging; result={result:?}, survivors={:?}",
+                surviving_files.len()
+            );
+            for entry in std::fs::read_dir(&root).unwrap() {
+                let path = entry.unwrap().path();
+                if path != evidence {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        writer.join().unwrap();
+        let _ = std::fs::remove_file(&evidence);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Round-10 finding: the verify loop used to return true on source EOF
     /// regardless of how many bytes had been compared (its comment only
     /// covered the copy-longer direction, which `read_exact` catches), so a
@@ -4168,14 +4431,11 @@ pub(crate) mod tests {
     /// them turns the needle red.
     #[test]
     fn quarantine_durability_syncs_stay_wired() {
-        // 只扫生产区(tests module 之前)——include_str 全文含本测试自身的
-        // needle 字面量,删生产调用点也恒绿(prefs 同型钉抓出的自反引坑)。
+        // Scan production code only so include_str literals in this test
+        // cannot make a deleted production call pass.
         let source = include_str!("filesystem.rs");
         let prod_end = source.find("mod tests {").expect("tests module present");
         let region = &source[..prod_end];
-        // 隔离功能区:quarantine_secret_file 到下一个 pub(crate) fn,覆盖
-        // copy 腿、verify、unlink 与 rename 兜底;atomic_write 的目录
-        // fsync 在区外,不会误配。
         let start = region
             .find("pub(crate) fn quarantine_secret_file(")
             .expect("quarantine_secret_file must exist");
@@ -4184,33 +4444,46 @@ pub(crate) mod tests {
             .find("\npub(crate) fn ")
             .expect("quarantine region must be terminated by the next pub(crate) fn")];
         let normalized = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        // (a) unix copy 腿:副本必须在报成功前 sync_all——删掉这一行,源
-        // unlink 后掉电会在隔离名下留下短/空证据文件。
+        // (a) Anchor each cfg leg separately: deleting only Unix
+        // `destination.sync_all()?` must fail, never be masked by Windows.
+        let windows_at = normalized
+            .find("#[cfg(not(unix))]")
+            .expect("the Windows copy leg must stay in the quarantine region");
+        let unix_leg = &normalized[..windows_at];
         assert!(
-            normalized.contains("destination.sync_all()"),
-            "the unix evidence copy must sync_all before the caller's \
-             source unlink: {normalized}"
+            unix_leg.contains("destination.sync_all()?"),
+            "the Unix evidence copy must sync_all()? before returning: {unix_leg}"
         );
-        // (b) verify 与 unlink 之间必须夹一次目录 fsync,且先于 unlink:
-        // 只有「源已删、目录项未持久」的顺序会在掉电时两头皆失。
+        // (b) Directory fsync must precede move-aside, and move-aside plus
+        // no-replace restore plus staging identity check must stay wired.
         let unlink_at = normalized
             .find("fn unlink_source_when_the_copy_still_matches(path")
             .expect("the guarded unlink helper must stay in the quarantine region");
         let helper = &normalized[unlink_at..];
-        let fsync_at = helper.find("sync_all").expect(
-            "the quarantine directory must be fsynced before the source \
-             unlink: a power loss after the unlink would otherwise leave \
-             neither the source nor a recoverable evidence entry",
+        let fsync_at = helper.find("dir.sync_all()").expect(
+            "the quarantine directory fsync must run before move-aside: a power loss \
+             after the move could otherwise lose the evidence directory entry",
         );
-        let unlink_call_at = helper
-            .find("remove_file(path)")
-            .expect("the guarded unlink must still remove the verified source");
+        let move_aside_at = helper
+            .find("rename_noreplace(path, &staged)")
+            .expect("the helper must move the source aside atomically");
+        let restore_at = helper
+            .find("rename_noreplace(&staged, path)")
+            .expect("diverged moved bytes must be restored via no-replace rename");
+        let identity_at = helper
+            .find("reserved_target_is_unchanged(&moved_anchor, &staged)")
+            .expect("staging unlink must re-check inode identity on the open handle");
+        let remove_at = helper
+            .rfind("remove_file(&staged)")
+            .expect("only the verified staging file may be removed");
         assert!(
-            fsync_at < unlink_call_at,
-            "the directory fsync must run BEFORE the source unlink"
+            fsync_at < move_aside_at
+                && move_aside_at < restore_at
+                && identity_at < remove_at
+                && !helper.contains("remove_file(path)"),
+            "durability, move-aside, restore, identity, then staging-only removal order is required"
         );
-        // (c) Windows 腿:fs::copy 不 flush,副本落盘后必须 sync;且已有
-        // 目的地必须先拒绝(fs::copy 会覆盖,毁掉本调用未创建的证据)。
+        // (c) Windows leg: create_new, stream copy, then sync_all.
         let windows_at = normalized
             .find("#[cfg(not(unix))]")
             .expect("the Windows copy leg must stay in the quarantine region");
@@ -4234,6 +4507,11 @@ pub(crate) mod tests {
         assert!(
             create_new_at < windows_copy_at && windows_copy_at < windows_sync_at,
             "the Windows leg order must be: create_new, copy, sync"
+        );
+        assert!(
+            unix_leg.matches("destination.sync_all()?").count() >= 1
+                && windows.matches("destination.sync_all()?").count() == 1,
+            "each cfg copy leg owns exactly its own sync_all()? call"
         );
         assert!(
             windows.contains("remove_file(quarantine)"),
