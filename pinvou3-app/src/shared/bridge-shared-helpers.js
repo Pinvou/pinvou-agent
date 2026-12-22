@@ -6409,10 +6409,21 @@
         resolvedPlanTickets[key].push(String(item.planId));
       });
       const recoveryHelper = globalThis.PinvouModelRecovery;
-      const recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || buf?.turnTimeline || []);
+      // Reconcile commits an authoritative idle transcript (busy=false below).
+      // Local turnTimeline can lag the terminal write, so a foreground waiting
+      // bubble must never be retained on local timeline openness alone. Child
+      // waits survive root turn terminals and drop on timeline closure evidence.
+      const reconcileTimeline = (state.turnTimeline && state.turnTimeline.length
+        ? state.turnTimeline
+        : buf?.turnTimeline) || [];
+      const recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(reconcileTimeline);
       const liveChatItems = rawLiveChatItems.filter(function (item) {
         if (!liveChatItemKeptForHydration(item)) return false;
-        return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline));
+        if (!item?.modelRecovery) return true;
+        const receipt = item.modelRecovery;
+        const isChildReceipt = receipt.agent_id != null && receipt.agent_id !== '';
+        if (!isChildReceipt) return false;
+        return !(recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(receipt, recoveryTimeline));
       });
       state.messages = saved.messages;
       state.artifacts = filterSessionArtifacts(
@@ -6837,9 +6848,8 @@
     });
   }
   // Shared by web+tauriChatEvents: foreground model_recovery timeline row.
-  // Both lanes used to carry byte-identical copies; centralizing keeps the
-  // turn/ts shape from drifting (ts is required by parse_timeline_line when
-  // reading persisted events back).
+  // Both lanes now call this shared recorder so the turn/ts shape cannot drift
+  // (ts is required by parse_timeline_line when reading persisted events back).
   function recordModelRecoveryTimeline(state, openStart, receipt) {
     // Agent presence must match the analyzer's recoveryAgentId semantics
     // (model-recovery.js): agent_id 0 is a real id, only null/undefined/''

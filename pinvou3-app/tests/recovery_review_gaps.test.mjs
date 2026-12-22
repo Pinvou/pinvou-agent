@@ -525,7 +525,7 @@ test('Finding 6: chat:done during final pending fetch fences stale busy and pend
     return Promise.resolve([]);
   };
   const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 's1', language: 'en', invoke });
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await new Promise(resolve => { setTimeout(resolve, 10); });
   applyNativeChatEvent(lane, 'chat:done', { session_id: 's1', status: 'Completed' }, { language: 'en' });
   assert.equal(lane.busy, false);
   pendD.resolve({ busy: true, pending: [{ id: 'req-stale', questions: [{ question: 'Late?' }] }] });

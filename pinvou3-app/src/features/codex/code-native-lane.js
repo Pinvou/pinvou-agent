@@ -968,56 +968,184 @@ function timelineSortRank(event) {
   return 1;
 }
 
-function mapLocalTurnIdsToFetched(fetchedUserStarts, prior) {
-  const fetchedStartIds = new Set(fetchedUserStarts.map(event => String(event.turn_id)));
-  const usedFetchedStartIds = new Set();
-  const localToFetchedTurnId = new Map();
-  const replacedLocalStartIds = new Set();
-  let localStartOrdinal = -1;
+const MAX_LOCAL_START_PAIR_DELTA_MS = 10_000;
+const LOCAL_START_DONE_GRACE_MS = 2_000;
+
+function sendErrorTurnIds(events) {
+  return new Set((Array.isArray(events) ? events : [])
+    .filter(event => event && event.event === 'assistant_done'
+      && String(event.status || '').toLowerCase() === 'send_error' && event.turn_id)
+    .map(event => String(event.turn_id)));
+}
+
+function fetchedTurnIdsByForegroundOperation(merged, fetchedStartIds, ghostTurnIds) {
+  const byOperation = new Map();
+  for (const row of merged) {
+    const receipt = row && row.model_recovery;
+    if (!row || row.event !== 'model_recovery' || !receipt || receipt.agent_id || !receipt.operation_id || !row.turn_id) continue;
+    const turnId = String(row.turn_id);
+    if (!fetchedStartIds.has(turnId) || ghostTurnIds.has(turnId)) continue;
+    const operationId = String(receipt.operation_id);
+    if (!byOperation.has(operationId)) byOperation.set(operationId, new Set());
+    byOperation.get(operationId).add(turnId);
+  }
+  return byOperation;
+}
+
+function earliestDoneTimestampsByTurn(merged) {
+  const doneTimesByTurn = new Map();
+  for (const event of merged) {
+    if (!event || event.event !== 'assistant_done' || !event.turn_id) continue;
+    const id = String(event.turn_id);
+    const timestamp = Number(event.timestamp) || 0;
+    doneTimesByTurn.set(id, doneTimesByTurn.has(id) ? Math.min(doneTimesByTurn.get(id), timestamp) : timestamp);
+  }
+  return doneTimesByTurn;
+}
+
+function mapExactAndOperationLocalStarts(merged, prior, fetchedStartIds, ghostTurnIds, context) {
+  const { usedFetchedIds, localToFetchedTurnId, replacedLocalStartIds } = context;
   for (const event of prior) {
-    if (event.event !== 'user_start' || !event.turn_id) continue;
-    localStartOrdinal += 1;
+    if (!event || event.event !== 'user_start' || !event.turn_id) continue;
     const localId = String(event.turn_id);
-    if (fetchedStartIds.has(localId)) {
-      usedFetchedStartIds.add(localId);
-      continue;
-    }
-    let target = null;
-    if (Number.isSafeInteger(event.ui_turn_index)) {
-      target = fetchedUserStarts.find(row => (
-        row.ui_turn_index === event.ui_turn_index && !usedFetchedStartIds.has(String(row.turn_id))
-      )) || null;
-    }
-    if (!target) {
-      const byOrdinal = fetchedUserStarts[localStartOrdinal] || null;
-      if (byOrdinal && !usedFetchedStartIds.has(String(byOrdinal.turn_id))
-          && (!Number.isSafeInteger(event.ui_turn_index) || !Number.isSafeInteger(byOrdinal.ui_turn_index))) {
-        target = byOrdinal;
-      }
-    }
-    if (!target) continue;
-    const fetchedId = String(target.turn_id);
+    if (!fetchedStartIds.has(localId) || usedFetchedIds.has(localId)) continue;
+    usedFetchedIds.add(localId);
+    replacedLocalStartIds.add(localId);
+  }
+
+  const fetchedByOp = fetchedTurnIdsByForegroundOperation(merged, fetchedStartIds, ghostTurnIds);
+  const candidateFetchedByLocal = new Map();
+  for (const row of prior) {
+    const receipt = row && row.model_recovery;
+    if (!row || row.event !== 'model_recovery' || !receipt || receipt.agent_id || !receipt.operation_id || !row.turn_id) continue;
+    const localId = String(row.turn_id);
+    if (replacedLocalStartIds.has(localId)) continue;
+    const matched = fetchedByOp.get(String(receipt.operation_id));
+    if (!matched || !matched.size) continue;
+    if (!candidateFetchedByLocal.has(localId)) candidateFetchedByLocal.set(localId, new Set());
+    for (const fetchedId of matched) candidateFetchedByLocal.get(localId).add(fetchedId);
+  }
+  for (const [localId, candidateIds] of candidateFetchedByLocal) {
+    const available = [...candidateIds].filter(fetchedId => !usedFetchedIds.has(fetchedId));
+    if (available.length !== 1) continue;
+    localToFetchedTurnId.set(localId, available[0]);
+    replacedLocalStartIds.add(localId);
+    usedFetchedIds.add(available[0]);
+  }
+}
+
+function mapIndexedLocalStarts(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context) {
+  const { usedFetchedIds, localToFetchedTurnId, replacedLocalStartIds } = context;
+  for (const event of prior) {
+    if (!event || event.event !== 'user_start' || !event.turn_id || !Number.isSafeInteger(event.ui_turn_index)) continue;
+    const localId = String(event.turn_id);
+    if (replacedLocalStartIds.has(localId)) continue;
+    const localTs = Number(event.timestamp) || 0;
+    const candidates = fetchedUserStarts.filter(row => {
+      const fetchedId = String(row.turn_id);
+      if (row.ui_turn_index !== event.ui_turn_index || usedFetchedIds.has(fetchedId) || ghostTurnIds.has(fetchedId)) return false;
+      const doneTs = doneTimesByTurn.get(fetchedId);
+      return doneTs === undefined || doneTs >= localTs - LOCAL_START_DONE_GRACE_MS;
+    });
+    if (candidates.length !== 1) continue;
+    const fetchedId = String(candidates[0].turn_id);
     localToFetchedTurnId.set(localId, fetchedId);
     replacedLocalStartIds.add(localId);
-    usedFetchedStartIds.add(fetchedId);
-    if (!Number.isSafeInteger(target.ui_turn_index) && Number.isSafeInteger(event.ui_turn_index)) {
-      target.ui_turn_index = event.ui_turn_index;
+    usedFetchedIds.add(fetchedId);
+  }
+}
+
+function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context) {
+  const { usedFetchedIds, localToFetchedTurnId, replacedLocalStartIds } = context;
+  const localStarts = [];
+  const seenLocalIds = new Set();
+  for (const event of prior) {
+    if (!event || event.event !== 'user_start' || !event.turn_id) continue;
+    const localId = String(event.turn_id);
+    if (replacedLocalStartIds.has(localId) || seenLocalIds.has(localId)) continue;
+    seenLocalIds.add(localId);
+    localStarts.push({ localId, timestamp: Number(event.timestamp) || 0 });
+  }
+  const orderedFetchedStarts = [...fetchedUserStarts]
+    .filter(row => !ghostTurnIds.has(String(row.turn_id)))
+    .sort((left, right) => (Number(left.timestamp) || 0) - (Number(right.timestamp) || 0));
+  const pairs = [];
+  for (const local of localStarts) {
+    for (const row of orderedFetchedStarts) {
+      const fetchedId = String(row.turn_id);
+      if (usedFetchedIds.has(fetchedId)) continue;
+      const fetchedTs = Number(row.timestamp) || 0;
+      const delta = Math.abs(fetchedTs - local.timestamp);
+      if (delta > MAX_LOCAL_START_PAIR_DELTA_MS) continue;
+      const doneTs = doneTimesByTurn.get(fetchedId);
+      if (doneTs != null && doneTs < local.timestamp - LOCAL_START_DONE_GRACE_MS) continue;
+      pairs.push({ localId: local.localId, fetchedId, delta, localTs: local.timestamp, fetchedTs });
     }
   }
-  return { localToFetchedTurnId, replacedLocalStartIds };
+  pairs.sort((left, right) => (
+    left.delta - right.delta || left.localTs - right.localTs || left.fetchedTs - right.fetchedTs
+  ));
+  for (const pair of pairs) {
+    if (replacedLocalStartIds.has(pair.localId) || usedFetchedIds.has(pair.fetchedId)) continue;
+    localToFetchedTurnId.set(pair.localId, pair.fetchedId);
+    replacedLocalStartIds.add(pair.localId);
+    usedFetchedIds.add(pair.fetchedId);
+  }
+}
+
+function mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior) {
+  // Never pair local and fetched starts by raw array ordinal: a partial local
+  // lane (only turn 3 observed) or a rolled-back send_error ghost turn shifts
+  // local ordinals relative to timing turns. Pair only via (1) exact turn_id,
+  // (2) a unique shared foreground recovery operation_id on a fetched turn,
+  // or (3) explicit ui_turn_index match or (4) bounded timestamp proximity with
+  // 1:1 min-cost greedy assignment that excludes send_error turns and turns
+  // completed before the local start. Never fall back to raw array ordinal.
+  const fetchedStartIds = new Set(fetchedUserStarts.map(event => String(event.turn_id)));
+  const ghostTurnIds = sendErrorTurnIds(merged);
+  const doneTimesByTurn = earliestDoneTimestampsByTurn(merged);
+  const context = {
+    usedFetchedIds: new Set(),
+    localToFetchedTurnId: new Map(),
+    replacedLocalStartIds: new Set(),
+  };
+  mapExactAndOperationLocalStarts(merged, prior, fetchedStartIds, ghostTurnIds, context);
+  mapIndexedLocalStarts(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context);
+  mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context);
+  return {
+    localToFetchedTurnId: context.localToFetchedTurnId,
+    replacedLocalStartIds: context.replacedLocalStartIds,
+  };
 }
 
 function collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replacedLocalStartIds) {
   // Merge by dedupe only; never drop local rows by a fetched max-timestamp
   // watermark: the snapshot may be cut before later local model_recovery /
-  // assistant_done rows.
+  // assistant_done rows. Unpaired ui_native_* user_starts older than the fetched
+  // tail (without a raced local assistant_done) are dropped as duplicate turn
+  // records rather than left behind with a misleading local ui_turn_index.
   const keys = new Set(merged.map(event => timelineEventKey(event, localToFetchedTurnId)).filter(Boolean));
   const doneTurnIds = new Set(merged
     .filter(event => event.event === 'assistant_done' && event.turn_id)
     .map(event => String(event.turn_id)));
+  const fetchedUserStarts = merged.filter(event => event.event === 'user_start' && event.turn_id);
+  const lastFetchedStartTs = fetchedUserStarts.length
+    ? Math.max(...fetchedUserStarts.map(event => Number(event.timestamp) || 0))
+    : 0;
+  const localDoneTurnIds = new Set(prior
+    .filter(event => event && event.event === 'assistant_done' && event.turn_id)
+    .map(event => String(event.turn_id)));
   const extra = [];
   for (const event of prior) {
-    if (event.event === 'user_start' && replacedLocalStartIds.has(String(event.turn_id))) continue;
+    if (event.event === 'user_start') {
+      const localId = event.turn_id ? String(event.turn_id) : '';
+      if (localId && replacedLocalStartIds.has(localId)) continue;
+      if (fetchedUserStarts.length > 0 && localId.startsWith('ui_native_')
+          && !localDoneTurnIds.has(localId)
+          && (Number(event.timestamp) || 0) <= lastFetchedStartTs + MAX_LOCAL_START_PAIR_DELTA_MS) {
+        continue;
+      }
+    }
     if (event.event === 'assistant_done' && event.turn_id) {
       const mappedTurnId = localToFetchedTurnId.get(String(event.turn_id)) || String(event.turn_id);
       const key = `assistant_done:${mappedTurnId}`;
@@ -1036,9 +1164,9 @@ function collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replace
 }
 
 function rebindForegroundRecoveryTurnIds(combined, localToFetchedTurnId) {
-  // Rebind a foreground model_recovery without a matching user_start to the
-  // owning user_start's timing turn_id (explicit mapping first, then the
-  // nearest preceding user_start), so a leftover ui_native_* turn_id does
+  // Rebind a foreground model_recovery without a matching user_start in
+  // combined to the nearest preceding user_start (explicit confident mapping
+  // first, then timestamp-nearest start), so a leftover local turn_id does
   // not make pairDeepSeekTimeline emit an orphaned empty startedAt record.
   const startIds = new Set(combined
     .filter(event => event.event === 'user_start' && event.turn_id)
@@ -1063,7 +1191,7 @@ function mergeRecoveryTimeline(fetched, live) {
   if (!prior.length) return merged;
 
   const fetchedUserStarts = merged.filter(event => event.event === 'user_start' && event.turn_id);
-  const { localToFetchedTurnId, replacedLocalStartIds } = mapLocalTurnIdsToFetched(fetchedUserStarts, prior);
+  const { localToFetchedTurnId, replacedLocalStartIds } = mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior);
   const extra = collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replacedLocalStartIds);
   // Same-millisecond events sort in the user_start → model_recovery →
   // assistant_done causal order so analyzeRecoveryTimeline and
@@ -1073,7 +1201,16 @@ function mergeRecoveryTimeline(fetched, live) {
       || timelineSortRank(left) - timelineSortRank(right)
   ));
   rebindForegroundRecoveryTurnIds(combined, localToFetchedTurnId);
-  return combined;
+  // Dedupe AFTER rebinding turn_id: rebinding can make a local row collide with
+  // an existing fetched row on the same owning turn.
+  const seen = new Set();
+  return combined.filter(event => {
+    const key = timelineEventKey(event, null);
+    if (!key) return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 function preferNewerRecoveryReceipt(left, right) {
@@ -1158,11 +1295,13 @@ function collectLiveRecoveryCandidates(priorItems, userStarts, recoveryTimeline,
     // Child entries live under outer timing turn agent:<id>, never the root
     // user turn id, so child closure matching passes no root turn filter.
     if (recoveryTimeline.isReceiptClosed(receipt, receipt.agent_id ? null : turnId)) continue;
+    const exactTurnMatch = Boolean(start && receipt.turn_id && String(receipt.turn_id) === String(start.turn_id));
     candidates.push({
       item: { ...item },
       receipt,
       turnId,
       ...recoveryCandidatePosition(start, userOrdinal, userOrdinal),
+      slotPriority: exactTurnMatch ? 2 : (start ? 1 : 0),
     });
   }
   return candidates;
@@ -1213,6 +1352,7 @@ function collectPersistedRecoveryCandidates(userStarts, recoveryTimeline, isTurn
       receipt,
       turnId: turnId ? String(turnId) : (start ? String(start.turn_id) : null),
       ...recoveryCandidatePosition(start, startIndex, startIndex),
+      slotPriority: start ? 2 : 1,
     });
   }
   return candidates;
@@ -1237,10 +1377,16 @@ function mergeRecoveryCandidatesByTurnIdentity(candidates) {
     existing.receipt = preferNewerRecoveryReceipt(existing.receipt, candidate.receipt);
     existing.item = existing.item || candidate.item;
     if (!existing.turnId && candidate.turnId) existing.turnId = candidate.turnId;
-    if (!(existing.ordinal >= 0) && candidate.ordinal >= 0) {
-      existing.ordinal = candidate.ordinal;
-      existing.uiTurnIndex = candidate.uiTurnIndex;
-    }
+    // Prefer placement backed by an exact owning-turn match (slotPriority 2)
+    // over a positional fallback inferred from partial prior user bubbles.
+    const candidatePriority = candidate.slotPriority || 0;
+    const existingPriority = existing.slotPriority || 0;
+    const preferCandidateSlot = candidatePriority > existingPriority
+      || (candidatePriority === existingPriority && existing.ordinal < 0 && candidate.ordinal >= 0);
+    if (!preferCandidateSlot) continue;
+    existing.ordinal = candidate.ordinal;
+    existing.uiTurnIndex = candidate.uiTurnIndex;
+    existing.slotPriority = candidatePriority;
   }
   return [...groups.values()].flat();
 }
