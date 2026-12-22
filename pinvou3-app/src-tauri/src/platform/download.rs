@@ -14,7 +14,7 @@
 //! 复用 [`crate::platform::hashing::sha256_file`] 做校验,不重复实现 sha256。
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 /// 单次下载请求(下载到 `part` → 校验 → rename 到 `dest`)。
@@ -303,10 +303,16 @@ pub(crate) struct BlockingArtifactDownload<'a> {
 /// Exhausted`]。候选逐个失败时的 `log::warn!` 在本函数内发出,与原两实现的
 /// 「失败即记日志再试下一候选」时序一致;失败汇集原文同时返回给调用方组装
 /// 汇总错误(release 构建无 logger,汇总错误是用户能看到失败原因的唯一渠道)。
-/// `total_timeout` 是下载客户端的总时长上限,由调用方传入:connectors 归档
-/// 通道传 [`ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT`] 本身;marketplace 的 wheel 通道
-/// 钳到整条通道预算的剩余时长(`python_dependencies::wheel_download_budget`,
-/// `WHEEL_PREP_TOTAL_BUDGET`),使整条 wheel 通道有界。
+/// `total_timeout` bounds the whole call as one absolute deadline across all
+/// candidate URLs and body copies: reqwest's blocking client `.timeout(...)`
+/// bounds header waits and each individual body `read()` rather than total
+/// transfer duration, so each candidate client is clamped to the remaining
+/// budget and the body copy checks the same deadline before every chunk (a single
+/// already-started blocking `read` remains bounded by that candidate's per-read
+/// client timeout `remaining`). Once budget is exhausted (including a zero
+/// `total_timeout`) the loop stops trying further candidates and reports a timeout
+/// failure without inventing extra candidate-failure entries. Callers pass
+/// [`ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT`] or a tighter lane-remaining budget.
 pub(crate) fn download_verified_blocking(
     spec: &BlockingArtifactDownload<'_>,
     candidates: &[String],
@@ -314,24 +320,56 @@ pub(crate) fn download_verified_blocking(
     localize: &dyn Fn(&BlockingDownloadFailure) -> String,
     total_timeout: std::time::Duration,
 ) -> Result<String, BlockingDownloadError> {
+    let deadline = std::time::Instant::now().checked_add(total_timeout);
     // reqwest 的 Policy 闭包要求 'static:先把 fn 指针拷出(副本无借用),
     // 闭包内只触这个指针,不借 `spec`。
     let redirect_guard = spec.redirect_guard;
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(total_timeout)
-        .redirect(reqwest::redirect::Policy::custom(
-            move |attempt| match redirect_guard(attempt.previous().len(), attempt.url()) {
-                Some(reason) => attempt.error(reason),
-                None => attempt.follow(),
-            },
-        ))
-        .user_agent(spec.user_agent)
-        .build()
-        .map_err(|e| BlockingDownloadError::ClientBuild(e.to_string()))?;
 
     let mut failures: Vec<String> = Vec::new();
     for url_text in candidates {
+        let remaining = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    let failure = BlockingDownloadFailure::Request(
+                        "download timed out: total timeout budget exhausted".to_string(),
+                    );
+                    let reason = localize(&failure);
+                    log::warn!(
+                        "[{}] {} download budget exhausted: {reason}",
+                        spec.log_tag,
+                        spec.subject
+                    );
+                    // Synthesize an entry only if no candidate failed yet, so the
+                    // Exhausted count matches the number of candidates dialed.
+                    if failures.is_empty() {
+                        failures.push(reason);
+                    }
+                    break;
+                }
+                remaining
+            }
+            None => total_timeout,
+        };
+        // Build the client per candidate so its reqwest timeout reflects this
+        // candidate's remaining share of the budget rather than candidate #1's.
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(
+                remaining
+                    .min(std::time::Duration::from_secs(15))
+                    .max(std::time::Duration::from_millis(1)),
+            )
+            .timeout(remaining.max(std::time::Duration::from_millis(1)))
+            .redirect(reqwest::redirect::Policy::custom(
+                move |attempt| match redirect_guard(attempt.previous().len(), attempt.url()) {
+                    Some(reason) => attempt.error(reason),
+                    None => attempt.follow(),
+                },
+            ))
+            .user_agent(spec.user_agent)
+            .build()
+            .map_err(|e| BlockingDownloadError::ClientBuild(e.to_string()))?;
+
         // 无效候选(mistyped 环境变量前缀、非 HTTPS 等)只跳过并记录,不整次
         // 失败:镜像/官方源 fallback 不被单条坏候选拖垮。
         let url = match reqwest::Url::parse(url_text) {
@@ -349,7 +387,7 @@ pub(crate) fn download_verified_blocking(
                 continue;
             }
         };
-        match download_one_verified(&client, &url, spec, destination) {
+        match download_one_verified(&client, &url, spec, destination, deadline) {
             Ok(()) => return Ok(url_text.clone()),
             Err(failure) => {
                 // 非默认端口写进前缀,同主机多候选在错误里可区分。
@@ -378,6 +416,7 @@ fn download_one_verified(
     url: &reqwest::Url,
     spec: &BlockingArtifactDownload<'_>,
     destination: &Path,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(), BlockingDownloadFailure> {
     let response = client
         .get(url.clone())
@@ -400,7 +439,55 @@ fn download_one_verified(
         spec.max_bytes,
         spec.part_extension,
         File::sync_all,
+        deadline,
     )
+}
+
+/// Copies `reader` into `writer` in 64 KiB chunks, checking `deadline` before
+/// each read (retrying `Interrupted` reads) and stopping once `max_bytes` is
+/// exceeded. Unlike `io::copy` alone (where a trickling
+/// peer satisfies per-read timeouts indefinitely), exceeding the deadline
+/// aborts with `io::ErrorKind::TimedOut`.
+fn copy_with_deadline<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    deadline: Option<std::time::Instant>,
+    max_bytes: u64,
+) -> io::Result<u64>
+where
+    R: Read,
+    W: Write,
+{
+    const CHUNK_BYTES: usize = 64 * 1024;
+    fn check_deadline(deadline: Option<std::time::Instant>) -> io::Result<()> {
+        if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "download timed out: total timeout budget exceeded",
+            ));
+        }
+        Ok(())
+    }
+
+    let mut buffer = [0u8; CHUNK_BYTES];
+    let mut copied = 0_u64;
+    loop {
+        // Stop once past the size cap so oversize payloads still classify as TooLarge.
+        if copied > max_bytes {
+            return Ok(copied);
+        }
+        check_deadline(deadline)?;
+        let count = match reader.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if count == 0 {
+            return Ok(copied);
+        }
+        writer.write_all(&buffer[..count])?;
+        copied = copied.saturating_add(count as u64);
+    }
 }
 
 /// 「已持有完整字节流 → 暂存 → 校验 → 提升」的可复用核心:`read` 与 `sync`
@@ -408,6 +495,9 @@ fn download_one_verified(
 /// 响应流调用。机制与原两实现逐条对应:`.part` 先删残留;Drop 守卫兜底删除
 /// (声明在 `File` 之前,Windows 上句柄未关闭时 remove 会失败);成功 rename
 /// 后 `disarm`。
+///
+/// `deadline` is the absolute cutoff for the whole body copy (`None` leaves
+/// callers' existing per-operation bounds unchanged).
 pub(crate) fn persist_verified_download_with_sync<R, S>(
     reader: &mut R,
     destination: &Path,
@@ -415,6 +505,7 @@ pub(crate) fn persist_verified_download_with_sync<R, S>(
     max_bytes: u64,
     part_extension: &str,
     sync: S,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(), BlockingDownloadFailure>
 where
     R: Read,
@@ -426,7 +517,7 @@ where
     let copied = (|| -> Result<u64, BlockingDownloadFailure> {
         let mut file = File::create(&partial)
             .map_err(|e| BlockingDownloadFailure::CreatePart(e.to_string()))?;
-        let copied = io::copy(reader, &mut file)
+        let copied = copy_with_deadline(reader, &mut file, deadline, max_bytes)
             .map_err(|e| BlockingDownloadFailure::WritePart(e.to_string()))?;
         sync(&file).map_err(|e| BlockingDownloadFailure::SyncPart(e.to_string()))?;
         Ok(copied)
@@ -1279,6 +1370,7 @@ mod tests {
             1024 * 1024,
             "part-blocktest",
             File::sync_all,
+            None,
         );
         assert!(result.is_ok(), "err = {:?}", result.err());
         assert_eq!(std::fs::read(&destination).unwrap(), body);
@@ -1303,6 +1395,7 @@ mod tests {
             1024 * 1024,
             "part-blocktest",
             File::sync_all,
+            None,
         )
         .unwrap_err();
         let BlockingDownloadFailure::ShaMismatch { expected, actual } = error else {
@@ -1335,6 +1428,7 @@ mod tests {
             1024 * 1024,
             "part-blocktest",
             |_| std::io::Result::Err(io::Error::other("injected sync failure")),
+            None,
         );
         let BlockingDownloadFailure::SyncPart(_) = result.unwrap_err() else {
             panic!("expected SyncPart");
@@ -1354,6 +1448,7 @@ mod tests {
             1024 * 1024,
             "part-blocktest",
             File::sync_all,
+            None,
         );
         let BlockingDownloadFailure::WritePart(_) = result.unwrap_err() else {
             panic!("expected WritePart");
@@ -1379,6 +1474,7 @@ mod tests {
             1024,
             "part-blocktest",
             File::sync_all,
+            None,
         );
         let BlockingDownloadFailure::TooLarge = result.unwrap_err() else {
             panic!("expected TooLarge");
@@ -1464,7 +1560,7 @@ mod tests {
         let dir = scratch_dir("request_redact");
         let destination = dir.join("payload.bin");
         let spec = blocking_spec(HELLO_SHA, 1024 * 1024);
-        let result = download_one_verified(&client, &url, &spec, &destination);
+        let result = download_one_verified(&client, &url, &spec, &destination, None);
         server.join().unwrap();
         match result {
             Err(BlockingDownloadFailure::Request(text)) => {
@@ -1540,6 +1636,164 @@ mod tests {
             panic!("expected Exhausted, got {result:?}");
         };
         assert!(failures.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Body-copy deadline: a trickling server sends a small chunk every 50 ms
+    /// (far inside reqwest's per-read client timeout), so only an explicit
+    /// total-deadline check in the copy loop can stop it before the full body
+    /// arrives. Drives `download_one_verified` directly over plain HTTP (the
+    /// same seam as `request_failure_text_is_redacted_end_to_end`) so the
+    /// HTTPS gate in `download_verified_blocking` does not mask the transfer.
+    #[test]
+    fn copy_with_deadline_retries_interrupted_and_stops_past_max_bytes() {
+        struct InterruptedOnceReader {
+            calls: usize,
+        }
+        impl Read for InterruptedOnceReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "signal"));
+                }
+                let data = b"0123456789abcdef";
+                buf[..data.len()].copy_from_slice(data);
+                Ok(data.len())
+            }
+        }
+        let mut reader = InterruptedOnceReader { calls: 0 };
+        let mut out = Vec::new();
+        let copied = copy_with_deadline(
+            &mut reader,
+            &mut out,
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+            8,
+        )
+        .expect("interrupted read must be retried");
+        assert_eq!(copied, 16);
+        assert_eq!(
+            reader.calls, 2,
+            "loop must stop once past max_bytes without extra reads"
+        );
+    }
+
+    #[test]
+    fn body_copy_deadline_aborts_trickling_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind trickle server");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+            let mut request = [0u8; 4096];
+            let mut seen = 0usize;
+            while seen < request.len() {
+                match stream.read(&mut request[seen..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        seen += n;
+                        if request[..seen].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            // 16 MiB declared body, far below the 64 MiB test cap: size limits
+            // never fire, so a non-timeout failure cannot masquerade as one.
+            if stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 16777216\r\nConnection: close\r\n\r\n",
+                )
+                .is_err()
+            {
+                return;
+            }
+            let chunk = [b'x'; 1024];
+            for _ in 0..200 {
+                if server_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let url = reqwest::Url::parse(&format!("http://{addr}/payload")).unwrap();
+        let dir = scratch_dir("body_deadline_trickle");
+        let destination = dir.join("payload.bin");
+        let spec = blocking_spec(HELLO_SHA, 64 * 1024 * 1024);
+
+        let started = std::time::Instant::now();
+        let result = download_one_verified(
+            &client,
+            &url,
+            &spec,
+            &destination,
+            Some(started + std::time::Duration::from_millis(300)),
+        );
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "body copy must abort at the 300 ms total deadline, took {elapsed:?}"
+        );
+        match result {
+            Err(BlockingDownloadFailure::WritePart(text)) => {
+                assert!(
+                    text.contains("timed out"),
+                    "expected timeout diagnostic, got: {text}"
+                );
+            }
+            other => panic!("expected WritePart timeout failure, got {other:?}"),
+        }
+        assert!(!destination.with_extension("part-blocktest").exists());
+        assert!(!destination.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Candidate-loop deadline: once the absolute deadline has passed, the
+    /// loop stops before dialing candidates and reports timeout through
+    /// `Exhausted` instead of consuming a full per-candidate timeout.
+    #[test]
+    fn blocking_loop_zero_total_timeout_stops_before_candidates() {
+        let dir = scratch_dir("blocking_zero_budget");
+        let destination = dir.join("payload.bin");
+        let candidates = vec![
+            "https://127.0.0.1:9/one".to_string(),
+            "https://127.0.0.1:9/two".to_string(),
+        ];
+        let started = std::time::Instant::now();
+        let result = download_verified_blocking(
+            &blocking_spec(HELLO_SHA, 1024 * 1024),
+            &candidates,
+            &destination,
+            &test_localize,
+            std::time::Duration::ZERO,
+        );
+        let Err(BlockingDownloadError::Exhausted(failures)) = result else {
+            panic!("expected Exhausted, got {result:?}");
+        };
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(failures.len(), 1, "loop must stop at budget exhaustion");
+        assert!(
+            failures[0].contains("timed out"),
+            "budget exhaustion must be reported as a timeout: {}",
+            failures[0]
+        );
+        assert!(!destination.with_extension("part-blocktest").exists());
+        assert!(!destination.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

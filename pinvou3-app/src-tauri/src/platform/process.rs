@@ -784,8 +784,14 @@ fn deliver_captures(
 
 /// Condenses a captured stdout/stderr pair into an error-message excerpt:
 /// whichever stream has content, both when both do, capped at 4000 chars so
-/// a flooding child cannot turn the error itself into a memory hog.
+/// a flooding child cannot turn the error itself into a memory hog. Oversized
+/// details keep both the head (early failure context) and the tail (the final
+/// error lines pip's failure-tail extractor reads) with a middle omission marker.
 fn subprocess_output_detail(stdout: &[u8], stderr: &[u8]) -> String {
+    const MAX_DETAIL_CHARS: usize = 4000;
+    const HEAD_DETAIL_CHARS: usize = 1500;
+    const TAIL_DETAIL_CHARS: usize = 2400;
+
     let stdout = String::from_utf8_lossy(stdout);
     let stderr = String::from_utf8_lossy(stderr);
     let stdout = stdout.trim();
@@ -796,7 +802,17 @@ fn subprocess_output_detail(stdout: &[u8], stderr: &[u8]) -> String {
         (false, true) => stdout.to_string(),
         (false, false) => format!("stderr:\n{stderr}\nstdout:\n{stdout}"),
     };
-    detail.chars().take(4000).collect()
+    let total_chars = detail.chars().count();
+    if total_chars <= MAX_DETAIL_CHARS {
+        return detail;
+    }
+    // HEAD + TAIL leave 100 chars for the marker (at most 47 chars for any usize).
+    let omitted = total_chars - HEAD_DETAIL_CHARS - TAIL_DETAIL_CHARS;
+    let marker = format!("\n…(middle {omitted} chars omitted)…\n");
+    let mut excerpt: String = detail.chars().take(HEAD_DETAIL_CHARS).collect();
+    excerpt.push_str(&marker);
+    excerpt.extend(detail.chars().skip(total_chars - TAIL_DETAIL_CHARS));
+    excerpt
 }
 
 /// 构造执行远程安装脚本的异步子进程命令：Windows 用 PowerShell
@@ -1489,6 +1505,63 @@ mod tests {
             1800
         );
         assert_eq!(timeout_display_secs(Duration::from_secs(1800)), 1800);
+    }
+
+    #[test]
+    fn subprocess_output_detail_preserves_head_and_tail_within_cap() {
+        assert_eq!(subprocess_output_detail(b"", b"  boom  "), "boom");
+        assert_eq!(subprocess_output_detail(b"", b""), "no subprocess output");
+
+        let exact = "a".repeat(4000);
+        assert_eq!(subprocess_output_detail(b"", exact.as_bytes()), exact);
+
+        let final_line = "ERROR: No matching distribution found for pinvou3-test-only";
+        let noisy = format!(
+            "early-resolver-context:{}mid\n{}\n{final_line}",
+            "é".repeat(10),
+            "x".repeat(9000)
+        );
+        let detail = subprocess_output_detail(b"", noisy.as_bytes());
+        assert!(
+            detail.chars().count() <= 4000,
+            "detail must stay within 4000 chars, got {}",
+            detail.chars().count()
+        );
+        assert!(detail.starts_with("early-resolver-context:éé"), "{detail}");
+        assert!(
+            detail.contains("…(middle ") && detail.contains(" chars omitted)…"),
+            "omission marker missing: {detail}"
+        );
+        assert!(detail.ends_with(final_line), "{detail}");
+        assert_eq!(detail.lines().last(), Some(final_line));
+
+        let both = subprocess_output_detail(&vec![b's'; 6000], &vec![b'e'; 6000]);
+        assert!(both.chars().count() <= 4000);
+        assert!(both.starts_with("stderr:\neee"), "{both}");
+        assert!(both.ends_with(&"s".repeat(100)), "{both}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_detail_keeps_final_error_line_after_noisy_output() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "i=0; while [ $i -lt 300 ]; do echo 'collecting noisy dependency candidate metadata line filler filler filler' >&2; i=$((i + 1)); done; echo 'FINAL_RESOLVER_ERROR_LINE: no matching distribution' >&2; sleep 30",
+        ]);
+        let error =
+            output_with_timeout_and_kill_tree(command, Duration::from_millis(400)).unwrap_err();
+
+        assert!(error.contains(CAPTURE_TIMEOUT_ANCHOR), "{error}");
+        let (_, detail) = error.split_once(": ").expect("timeout detail separator");
+        assert!(detail.contains("chars omitted)"), "{detail}");
+        assert!(
+            detail
+                .lines()
+                .last()
+                .is_some_and(|line| line.contains("FINAL_RESOLVER_ERROR_LINE")),
+            "final stderr line must survive detail truncation: {detail}"
+        );
     }
 
     /// The plain variant (no tree kill) leaves the `sleep` grandchild alive

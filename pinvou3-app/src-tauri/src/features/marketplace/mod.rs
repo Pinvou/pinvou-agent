@@ -274,8 +274,36 @@ static TEST_TRUSTED_DEPENDENCY_MANIFESTS: std::sync::LazyLock<
 #[cfg(test)]
 #[derive(Clone)]
 struct InstallPause {
-    entered: std::sync::Arc<std::sync::Barrier>,
-    release: std::sync::Arc<std::sync::Barrier>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(test)]
+impl InstallPause {
+    fn new() -> (Self, std::sync::mpsc::Receiver<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        (
+            Self {
+                entered: entered_tx,
+                release: std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            },
+            entered_rx,
+        )
+    }
+
+    fn arm(&self) {
+        *INSTALL_PAUSE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.clone());
+    }
+
+    fn release(&self) {
+        let (lock, cvar) = &*self.release;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
 }
 
 #[cfg(test)]
@@ -288,8 +316,22 @@ fn pause_install_after_environment_for_test() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     if let Some(pause) = pause {
-        pause.entered.wait();
-        pause.release.wait();
+        let _ = pause.entered.send(());
+        let (lock, cvar) = &*pause.release;
+        let mut released = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !*released {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = cvar
+                .wait_timeout(released, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            released = guard;
+        }
     }
 }
 
@@ -1508,10 +1550,13 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         let dependency_manifest = self
             .trusted_dependency_manifest(tool_id, Some(&source))
             .map_err(|error| error.message().to_string())?;
-        let python_environment = if let Some(dependency_manifest) = dependency_manifest {
+        let python_environment = if let Some(dependency_manifest) = dependency_manifest.as_ref() {
+            // Refuse a corrupt mcp.json before pip side effects touch user
+            // site-packages; the authoritative re-check stays in the commit txn.
+            connectors::load_mcp_json_for_reconcile()?;
             // UI installs are explicit user actions and bypass the startup repair retry cooldown.
             let environment = self
-                .install_python_deps(&dependency_manifest, python_override, false)
+                .install_python_deps(dependency_manifest, python_override, false)
                 .map_err(|error| error.message().to_string())?;
             #[cfg(test)]
             pause_install_after_environment_for_test();
@@ -1531,11 +1576,29 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         };
 
         let _write_txn = MarketplaceWriteTxn::begin()?;
-        // A corrupt mcp.json must fail the install with the actionable refusal
-        // (backup + fix-or-remove guidance, the same message every writer
-        // refuses with) instead of the plaintext migration's bare parse error.
-        // A healthy or absent file passes through untouched.
+        // Re-validate mcp.json under the commit write txn (TOCTOU recheck of the
+        // pre-pip preflight); the mutating plaintext migration stays in-txn.
+        // A corrupt mcp.json fails with the actionable refusal (backup +
+        // fix-or-remove guidance) instead of the migration's bare parse error.
         connectors::load_mcp_json_for_reconcile()?;
+        if let Some(environment) = python_environment.as_ref() {
+            if !environment.site_packages.exists() {
+                return Err(format!(
+                    "prepared Python environment for '{tool_id}' is missing ({} no longer exists); retry install",
+                    environment.site_packages.display()
+                ));
+            }
+        }
+        if dependency_manifest.is_some() {
+            let current_manifest = self
+                .trusted_dependency_manifest(tool_id, Some(&source))
+                .map_err(|error| error.message().to_string())?;
+            if current_manifest.is_none() {
+                return Err(format!(
+                    "dependency provenance for '{tool_id}' is no longer trusted after dependency preparation; retry install"
+                ));
+            }
+        }
         self.migrate_mcp_plaintext_secrets()?;
 
         // 按需释放包资源到 bundles/<id>/mcp/（§4：安装时释放，非启动全量）。
@@ -7036,35 +7099,41 @@ pub(crate) mod tests {
                 PathBuf::from(old_mcp["servers"]["old-doc"]["args"][4].as_str().unwrap());
             assert!(old_environment.is_dir());
 
-            let entered = Arc::new(std::sync::Barrier::new(2));
-            let release = Arc::new(std::sync::Barrier::new(2));
-            *INSTALL_PAUSE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InstallPause {
-                entered: Arc::clone(&entered),
-                release: Arc::clone(&release),
-            });
+            let (pause, entered_rx) = InstallPause::new();
+            pause.arm();
+            let _clear_pause = ClearInstallPause;
 
             let install_python = python.clone();
+            let (install_tx, install_rx) = std::sync::mpsc::channel();
             let install = std::thread::spawn(move || {
-                MarketplaceManager::with_store(MemoryCredentialStore::default())
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
                     .install_with_python(
                         "new-doc",
                         &std::collections::HashMap::new(),
                         &install_python,
-                    )
+                    );
+                let _ = install_tx.send(result);
             });
-            entered.wait();
-            let uninstall = std::thread::spawn(|| {
-                MarketplaceManager::with_store(MemoryCredentialStore::default())
-                    .uninstall("old-doc")
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("install must reach the post-preparation pause");
+            let (uninstall_tx, uninstall_rx) = std::sync::mpsc::channel();
+            let uninstall = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .uninstall("old-doc");
+                let _ = uninstall_tx.send(result);
             });
-            release.wait();
-            install.join().unwrap().unwrap();
-            uninstall.join().unwrap().unwrap();
-            *INSTALL_PAUSE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            pause.release();
+            install_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("install must finish after the pause is released")
+                .unwrap();
+            uninstall_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("uninstall must finish after the pause is released")
+                .unwrap();
+            install.join().unwrap();
+            uninstall.join().unwrap();
 
             let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
             assert_eq!(manager.installed_ids(), vec!["new-doc".to_string()]);
@@ -7092,9 +7161,13 @@ pub(crate) mod tests {
     struct ClearInstallPause;
     impl Drop for ClearInstallPause {
         fn drop(&mut self) {
-            *INSTALL_PAUSE
+            let pause = INSTALL_PAUSE
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(pause) = pause {
+                pause.release();
+            }
         }
     }
 
@@ -7113,26 +7186,24 @@ pub(crate) mod tests {
                 "Peer",
                 r#""mcp_tools":[],"command":"node","args":["server.js"]"#,
             );
-            let entered = Arc::new(std::sync::Barrier::new(2));
-            let release = Arc::new(std::sync::Barrier::new(2));
-            *INSTALL_PAUSE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InstallPause {
-                entered: Arc::clone(&entered),
-                release: Arc::clone(&release),
-            });
+            let (pause, entered_rx) = InstallPause::new();
+            pause.arm();
             let _clear_pause = ClearInstallPause;
 
             let install_python = python.clone();
+            let (install_tx, install_rx) = std::sync::mpsc::channel();
             let install = std::thread::spawn(move || {
-                MarketplaceManager::with_store(MemoryCredentialStore::default())
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
                     .install_with_python(
                         "lock-free-install",
                         &std::collections::HashMap::new(),
                         &install_python,
-                    )
+                    );
+                let _ = install_tx.send(result);
             });
-            entered.wait();
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("install must reach the dependency-preparation pause");
 
             let (tx, rx) = std::sync::mpsc::channel();
             let peer = std::thread::spawn(move || {
@@ -7142,8 +7213,11 @@ pub(crate) mod tests {
             });
             let peer_before_release = rx.recv_timeout(std::time::Duration::from_secs(5));
             let peer_completed_before_release = peer_before_release.is_ok();
-            release.wait();
-            let install_result = install.join().unwrap();
+            pause.release();
+            let install_result = install_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("install must finish after the pause is released");
+            install.join().unwrap();
             let peer_result = match peer_before_release {
                 Ok(result) => result,
                 Err(_) => rx
@@ -7264,6 +7338,9 @@ pub(crate) mod tests {
             2,
             "repair must take a short snapshot lock, prepare dependencies outside it, then re-acquire for commit"
         );
+        let repair_first_lock = repair_window
+            .find("MarketplaceWriteTxn::begin()?")
+            .expect("repair must take the Phase 0 snapshot write transaction");
         let repair_deps = repair_window
             .find("self.install_python_deps(&manifest,python_override,true)")
             .expect("repair must resolve dependencies");
@@ -7271,9 +7348,87 @@ pub(crate) mod tests {
             .rfind("MarketplaceWriteTxn::begin()?")
             .expect("repair must re-acquire the write transaction for commit");
         assert!(
-            repair_deps < repair_commit_lock,
-            "repair must run install_python_deps outside the commit write transaction"
+            repair_first_lock < repair_deps
+                && repair_deps < repair_commit_lock
+                && repair_first_lock < repair_commit_lock,
+            "repair must snapshot under the first write lock, run install_python_deps between the two locks, and commit under the second"
         );
+        assert!(
+            repair_window.contains("if!current_installed.contains(&tool_id)"),
+            "repair Phase 2 must skip tools uninstalled during dependency preparation"
+        );
+    }
+
+    /// Anti-resurrection regression: if a peer uninstalls a Python tool while
+    /// repair Phase 1 is preparing its environment outside `MarketplaceWriteTxn`,
+    /// Phase 2 must skip it (`!current_installed.contains(&tool_id)`), never
+    /// re-adding its registration to `installed.json` or `mcp.json`.
+    #[test]
+    fn repair_does_not_resurrect_tool_uninstalled_during_preparation() {
+        with_temp_home(|| {
+            let (python, version) = test_python();
+            let tool_id = "repair-uninstall-race";
+            write_locked_python_tool(tool_id, "repair_race_fixture", &version);
+            write_legacy_python_state(tool_id);
+
+            let (pause, entered_rx) = InstallPause::new();
+            pause.arm();
+            let _clear_pause = ClearInstallPause;
+
+            let repair_python = python.clone();
+            let (repair_tx, repair_rx) = std::sync::mpsc::channel();
+            let repair_worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .repair_installed_python_tools_with_python(&repair_python);
+                let _ = repair_tx.send(result);
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("repair phase 1 must pause after preparing the target tool");
+
+            // Phase 1 holds no write txn: a real uninstall on a peer thread
+            // must commit while the worker is still paused.
+            let (uninstall_tx, uninstall_rx) = std::sync::mpsc::channel();
+            let uninstall_worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .uninstall(tool_id);
+                let _ = uninstall_tx.send(result);
+            });
+            let removed = uninstall_rx
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("peer uninstall must complete while repair phase 1 is paused")
+                .expect("peer uninstall must succeed");
+            assert!(removed, "uninstall must remove the live install record");
+            uninstall_worker.join().unwrap();
+            assert!(read_mcp_json()["servers"].get(tool_id).is_none());
+
+            // Disarm before releasing so no later preparation can pause.
+            *INSTALL_PAUSE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            pause.release();
+
+            let repair_errors = repair_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("repair must finish after the pause is released")
+                .expect("repair must skip the uninstalled tool cleanly");
+            repair_worker.join().unwrap();
+            assert!(
+                repair_errors.is_empty(),
+                "skipping an uninstalled tool must not record a repair error: {repair_errors:?}"
+            );
+
+            let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            assert!(
+                !manager.installed_ids().contains(&tool_id.to_string()),
+                "repair must not resurrect the uninstalled tool in installed.json"
+            );
+            let mcp = read_mcp_json();
+            assert!(
+                mcp["servers"].get(tool_id).is_none(),
+                "repair must not restore the uninstalled tool's runtime entry in mcp.json: {mcp}"
+            );
+        });
     }
 
     fn read_mcp_json() -> serde_json::Value {
