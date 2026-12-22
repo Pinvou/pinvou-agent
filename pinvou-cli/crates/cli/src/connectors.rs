@@ -78,6 +78,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use wait_timeout::ChildExt;
 
+use crate::models::shared_restore_failure_message;
 use crate::support::{file_is_sha256, render, require_yes, resolve_secret, sandbox_home, success};
 use crate::{CliError, CliOutcome, OutputMode};
 use pinvou3_lib::features::marketplace::bundle::CLI_DISCONNECTED_DEGRADED_REASON;
@@ -99,9 +100,7 @@ use pinvou3_lib::platform::credential_store::{
 use pinvou3_lib::platform::paths::{
     assets_cli_dir, assets_staging_dir, bundles_root, pinvou3_home,
 };
-use pinvou3_lib::platform::prefs::{
-    CredentialRestore, CredentialRestoreFailure, restore_credential_after_failed_commit,
-};
+use pinvou3_lib::platform::prefs::{CredentialRestore, restore_credential_after_failed_commit};
 
 const USAGE: &str =
     "usage: pinvou connectors <status|ensure-cli|enable|disable|logout|apply-skills|connect|ima>";
@@ -4488,17 +4487,7 @@ fn rollback_ima_secret<S: CredentialStore>(
         return Ok(());
     }
     let restore = CredentialRestore::for_write(reference.clone(), previous, written.to_string());
-    restore_credential_after_failed_commit(store, &restore).map_err(|failure| match failure {
-        CredentialRestoreFailure::PeerCheck(message) => format!(
-            "verifying the failed save's credential also failed ({message}); the rollback was skipped and the keyring may still hold the failed save's secret"
-        ),
-        CredentialRestoreFailure::Restore(message) => {
-            format!("restoring the previous credential failed: {message}")
-        }
-        CredentialRestoreFailure::Delete(message) => {
-            format!("removing the failed save's credential failed: {message}")
-        }
-    })
+    restore_credential_after_failed_commit(store, &restore).map_err(shared_restore_failure_message)
 }
 
 /// Mirror of `ima.rs::validate_credentials` + `request_ima`: one POST to the
@@ -4708,6 +4697,8 @@ mod tests {
         backend: std::sync::Mutex<Vec<(String, String)>>,
         cache: std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
         fail_authoritative: std::sync::Mutex<bool>,
+        fail_set: bool,
+        fail_delete: bool,
     }
 
     impl CacheSplitStore {
@@ -4784,6 +4775,13 @@ mod tests {
             reference: &CredentialReference,
             value: &str,
         ) -> Result<(), pinvou3_lib::platform::credential_store::CredentialError> {
+            if self.fail_set {
+                return Err(
+                    pinvou3_lib::platform::credential_store::CredentialError::new(
+                        "backend set failed",
+                    ),
+                );
+            }
             self.backend_set(reference, value);
             self.cache
                 .lock()
@@ -4795,6 +4793,13 @@ mod tests {
             &self,
             reference: &CredentialReference,
         ) -> Result<(), pinvou3_lib::platform::credential_store::CredentialError> {
+            if self.fail_delete {
+                return Err(
+                    pinvou3_lib::platform::credential_store::CredentialError::new(
+                        "backend delete failed",
+                    ),
+                );
+            }
             self.backend_delete(reference);
             self.cache.lock().unwrap().remove(&Self::label(reference));
             Ok(())
@@ -4902,8 +4907,65 @@ mod tests {
             "client-v2",
         )
         .unwrap_err();
-        assert!(!error.is_empty(), "the read failure must be reported");
+        assert!(
+            error.contains("verifying the failed save's credential also failed")
+                && error.contains("the rollback was skipped"),
+            "the peer-check clause must name the skipped verification: {error}"
+        );
         assert_eq!(store.backend_get(&reference).as_deref(), Some("client-v2"));
+    }
+
+    /// The Previous arm's restore failure and the Absent arm's delete failure
+    /// must each surface their OWN clause (never swap or blur the two) and
+    /// leave the reference un-restored/un-deleted rather than blind-writing.
+    #[test]
+    fn rollback_ima_secret_restore_and_delete_failures_report_distinct_clauses() {
+        let restore_store = CacheSplitStore {
+            fail_set: true,
+            ..CacheSplitStore::default()
+        };
+        let reference = CredentialReference::for_ima_secret("client_id");
+        restore_store.seed_backend_only(&reference, "client-v2");
+
+        let restore_error = rollback_ima_secret(
+            &restore_store,
+            &reference,
+            Some("client-v1".into()),
+            true,
+            "client-v2",
+        )
+        .unwrap_err();
+        assert!(
+            restore_error.contains("restoring the previous credential failed")
+                && restore_error.contains("backend set failed")
+                && !restore_error.contains("removing the failed save's credential failed"),
+            "the Previous arm must report the restore clause: {restore_error}"
+        );
+        assert_eq!(
+            restore_store.backend_get(&reference).as_deref(),
+            Some("client-v2"),
+            "a failed restore must not have replaced the slot with a partial write"
+        );
+
+        let delete_store = CacheSplitStore {
+            fail_delete: true,
+            ..CacheSplitStore::default()
+        };
+        delete_store.set(&reference, "key-v2").unwrap();
+
+        let delete_error =
+            rollback_ima_secret(&delete_store, &reference, None, true, "key-v2").unwrap_err();
+        assert!(
+            delete_error.contains("removing the failed save's credential failed")
+                && delete_error.contains("backend delete failed")
+                && !delete_error.contains("restoring the previous credential failed"),
+            "the Absent arm must report the delete clause: {delete_error}"
+        );
+        assert_eq!(
+            delete_store.backend_get(&reference).as_deref(),
+            Some("key-v2"),
+            "a failed delete must leave the un-restored slot visible rather than silently dropping it"
+        );
     }
 
     /// Unique temp root for this process: `<label>-<pid>-<nanos>` under the
