@@ -521,8 +521,8 @@ assert.match(
 );
 assert.match(
   refusalLogicSource,
-  /typeof raw === 'string'[\s\S]*?raw\.message : ''\)\)\.trim\(\)/,
-  'the shared parser the composer feeds its rejections to must degrade non-string payloads to the empty string (floored to localized copy by the twins) instead of rendering [object Object]',
+  /typeof raw === 'string'\s*\?\s*raw\s*:\s*\(raw && typeof raw\.message === 'string' \? raw\.message : ''\)\)\.trim\(\)/,
+  'the shared parser the composer feeds its rejections to must require a string .message (never truthiness alone, which lets {message: 42} reach .trim and throw) and degrade non-string payloads to the empty string',
 );
 assert.match(
   composerSharedSource,
@@ -1916,12 +1916,14 @@ function injectSource() {
           return Promise.resolve({ models: models.slice(), active_model_id: activeModelId });
         case 'reveal_model_api_key': return Promise.resolve(args.id === 'cloud-deepseek' ? 'sk-saved-deepseek' : null);
         case 'save_model':
-          // 裸 null / 空 Error 的拒绝形状(round-6 review R1):横幅兜底必须
-          // 经过真实 setter 渲染成 unknown 文案,不能被空串 state 的假值门吞掉。
+          // Raw null / empty-Error rejection shapes (round-6 review R1): the
+          // banner fallback must render through the real setter rather than
+          // being swallowed by an empty-string state gate.
           if (saveModelRejectRaw === 'empty-error') return Promise.reject(new Error(''));
           if (saveModelRejectRaw === 'null') return Promise.reject(null);
-          // 分类拒绝形状(round-1014 review):内部命令前缀 + [refusal:] 令牌
-          // 的真实后端形状——横幅必须剥掉两者并渲染本地化文案。
+          // Classified refusal shape (round-1014 review): real backend shape
+          // with the internal command prefix + [refusal:] token — the banner
+          // must strip both and render the localized copy.
           if (saveModelRejectRaw === 'refusal-token') {
             return Promise.reject(new Error('save_model: [refusal:duplicate_identity] model identity already exists'));
           }
@@ -6763,9 +6765,8 @@ async function modalWidth(page, headingText) {
     saveFailed.dialogOpen && saveFailed.errorShown,
     JSON.stringify(saveFailed));
   // Round-6 review R1: an Error('') / bare null rejection must render the
-  // floored generic copy through the real setter (normalizeSaveError with
-  // the saveModelUnknownError fallback), not the literal "Error"/"null" and
-  // not a vanished banner.
+  // floored generic copy ONCE (never a doubled generic-save-failed wrapper
+  // and never the literal "Error"/"null" or a vanished banner).
   await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelRejectRaw('empty-error'));
   await page.click('[data-testid="model-form-save"]');
   await sleep(400);
@@ -6776,8 +6777,7 @@ async function modalWidth(page, headingText) {
   });
   rec('⑦.img.13a 空 Error 拒绝:弹窗保持并渲染 unknown 兜底而非静默消失',
     emptyErrorRejection.dialogOpen
-      && !!emptyErrorRejection.errorText
-      && emptyErrorRejection.errorText.includes('保存模型失败，请重试'),
+      && emptyErrorRejection.errorText === '保存模型失败，请重试',
     JSON.stringify(emptyErrorRejection));
   await page.evaluate(() => window.__SETTINGS_TEST__.setSaveModelRejectRaw('null'));
   await page.click('[data-testid="model-form-save"]');
@@ -6789,8 +6789,7 @@ async function modalWidth(page, headingText) {
   });
   rec('⑦.img.13a2 裸 null 拒绝:弹窗保持并渲染 unknown 兜底而非静默消失',
     nullErrorRejection.dialogOpen
-      && !!nullErrorRejection.errorText
-      && nullErrorRejection.errorText.includes('保存模型失败，请重试'),
+      && nullErrorRejection.errorText === '保存模型失败，请重试',
     JSON.stringify(nullErrorRejection));
   // Round-1014 review: the REAL backend rejection shape — internal
   // `save_model: ` command prefix + [refusal:] token + English body — must

@@ -9,6 +9,8 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { dict } from './helpers/i18n-all.js';
+import { saveFailureBody, saveFailureText } from '../src/features/settings/save-refusal-logic.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const readUtf8Lf = (file, encoding) => fs.readFileSync(file, encoding).replace(/\r\n/g, '\n');
@@ -144,6 +146,7 @@ test('loadModels retains lastConfirmedModels across a failed read and replaces i
   assert.equal(rt.state.modelsListLoadFailed, true, '失败置失败标记');
   assert.equal(rt.state.lastConfirmedModels.length, 1, '失败保留末次确认快照(pre-mount 首挂载播种源)');
   assert.equal(rt.state.lastConfirmedModels[0].id, 'a', '快照元素在失败后不变');
+  assert.equal(rt.state.activeModelId, null, 'a failed read must clear the previously seeded activeModelId');
   const d3 = rt.defer('list_models');
   const p3 = rt.api.loadModels();
   d3.resolve({ models: [{ id: 'b' }], active_model_id: 'b' });
@@ -151,6 +154,33 @@ test('loadModels retains lastConfirmedModels across a failed read and replaces i
   assert.equal(rt.state.lastConfirmedModels.length, 1, '成功读取(含真实删除后的刷新)替换快照');
   assert.equal(rt.state.lastConfirmedModels[0].id, 'b', '快照元素替换为新读取');
   assert.equal(rt.state.modelsListLoadFailed, false, '成功读取清零失败标记');
+});
+
+test('loadModels clears a seeded activeModelId on both failed and degraded fallback reads', async () => {
+  const rt = loadSettingsFeature();
+  const seedActive = async (id) => {
+    const d = rt.defer('list_models');
+    const p = rt.api.loadModels();
+    d.resolve({ models: [{ id }], active_model_id: id });
+    await p;
+    assert.equal(rt.state.activeModelId, id, 'preceding successful load seeds a non-null activeModelId');
+  };
+  await seedActive('seeded-before-catch');
+  const dCatch = rt.defer('list_models');
+  const pCatch = rt.api.loadModels();
+  dCatch.reject(new Error('current read failure'));
+  await pCatch.catch(() => {});
+  assert.equal(rt.state.activeModelId, null, 'catch arm must clear a previously non-null activeModelId');
+  assert.equal(rt.state.modelsListLoadFailed, true, 'catch arm marks the read failed');
+
+  await seedActive('seeded-before-fallback');
+  const dFallback = rt.defer('list_models');
+  const pFallback = rt.api.loadModels();
+  dFallback.resolve({ models: [{ id: 'degraded-default' }], active_model_id: 'degraded-default', fallback: true });
+  await pFallback;
+  assert.equal(rt.state.activeModelId, null, 'fallback:true degraded arm must clear activeModelId too');
+  assert.equal(rt.state.savedModels.length, 0, 'fallback arm clears the displayed list');
+  assert.equal(rt.state.modelsListLoadFailed, true, 'fallback arm marks the read failed');
 });
 
 test('stale loadModels failure keeps both the newer list and the newer snapshot', async () => {
@@ -324,6 +354,7 @@ function runPass(pairedEvidence) {
   registry.requestSeqByKey.set(primary, 2);
   registry.requestGenByKey.set(primary, 2);
   let retiredBumps = 0;
+  let lastBumpUpdater = null;
   effect(
     { modelsListLoadFailed: false },
     preWriteList,
@@ -335,10 +366,14 @@ function runPass(pairedEvidence) {
     { models: { readPublishedModelsEvidence: () => ({ seq: 5, models: [], failed: false }) } },
     () => false,
     () => {},
-    () => { retiredBumps += 1; },
+    (updater) => { retiredBumps += 1; lastBumpUpdater = updater; },
     pairedEvidence,
   );
-  return { survived: registry.committed.has(primary), retiredBumps };
+  return {
+    survived: registry.committed.has(primary),
+    retiredBumps,
+    updaterFromOne: lastBumpUpdater ? lastBumpUpdater(1) : null,
+  };
 }
 this.result = {
   stalePairing: runPass({ seq: 1, models: preWriteList, failed: false }),
@@ -356,6 +391,8 @@ this.result = {
   // the negative — a revert that deleted the bump passed every suite and the
   // booking row stayed Save-disabled until an unrelated refresh.
   assert.equal(result.freshPairing.retiredBumps, 1, 'a confirmed-deletion retirement must flush exactly one re-render bump — deleting the retirement bump leaves the stale row pinned in the UI');
+  assert.equal(result.freshPairing.updaterFromOne, 2, 'the retirement bump updater must increment its previous state (1 -> 2); a no-op version => version mutant fails here');
+  assert.equal(result.stalePairing.updaterFromOne, null, 'no updater is handed to setJustSavedVersion when nothing retired');
 });
 
 test('mirror effect: the walk reads the paired evidence list, not the lagging props (round-8)', () => {
@@ -973,7 +1010,7 @@ this.result = {
     ['healthy', result.healthy],
   ]) {
     const outcome = await promise;
-    assert.equal(outcome.addResults[0].text, 'all-3', `${label}: stale failed receipt superseded by healthy live snapshot must not show red reload notice`);
+    assert.equal(outcome.addResults[0].text, 'all-4', `${label}: stale failed receipt superseded by healthy live snapshot must not show red reload notice`);
     assert.equal(outcome.addResults[0].ok, true, `${label}: result renders as healthy success`);
     assert.equal(outcome.floors, 1, `${label}: closing absence floor is granted when live list is healthy`);
     assert.equal(outcome.pickerCloses, 1, `${label}: picker closes on healthy closing state`);
@@ -981,7 +1018,7 @@ this.result = {
   // Conversely a REAL live failure during auxiliary awaits is still caught
   // even when the closing receipt ALSO failed (not masked, still red, no floor).
   const recoverFailedLive = await result.recoverAfterFailedLiveFailed;
-  assert.equal(recoverFailedLive.addResults[0].text, 'reloadfailed-3:list-degraded', 'live failed evidence keeps the red reload failure notice');
+  assert.equal(recoverFailedLive.addResults[0].text, 'reloadfailed-4:list-degraded', 'live failed evidence keeps the red reload failure notice');
   assert.equal(recoverFailedLive.floors, 0, 'live failed evidence grants no absence floor');
 });
 
@@ -1415,6 +1452,17 @@ this.result = {
   plainError: saveFailureText(copy, new Error('boom')),
   emptyError: saveFailureText(copy, new Error('')),
   whitespaceText: saveFailureText(copy, '   '),
+  numberMessageText: saveFailureText(copy, { message: 42 }),
+  objectMessageText: saveFailureText(copy, { message: {} }),
+  arrayMessageText: saveFailureText(copy, { message: ['x'] }),
+  nullMessageText: saveFailureText(copy, { message: null }),
+  plainObjectText: saveFailureText(copy, {}),
+  nullText: saveFailureText(copy, null),
+  numberMessageBody: saveFailureBody(copy, { message: 42 }),
+  objectMessageBody: saveFailureBody(copy, { message: {} }),
+  arrayMessageBody: saveFailureBody(copy, { message: ['x'] }),
+  nullMessageBody: saveFailureBody(copy, { message: null }),
+  plainObjectBody: saveFailureBody(copy, {}),
   nonError: saveFailureText(copy, 'plain string failure'),
   bodyTwin: saveFailureBody(copy, 'save_model: [refusal:duplicate_identity] body text'),
   prototypeCode: refusalCopyFor(copy, 'constructor'),
@@ -1433,6 +1481,8 @@ this.result = {
   unknownCodeError: saveFailureText(copy, new Error('save_model: [refusal:future_code] raw detail')),
   unknownThenToken: saveFailureText(copy, '[refusal:bogus] [refusal:other] detail'),
   unknownThenPrefix: saveFailureText(copy, '[refusal:bogus] save_model: detail'),
+  foreignHyphenToken: saveFailureText(copy, '[refusal:dup-2] body after hyphen code'),
+  foreignUpperTokenBody: saveFailureBody(copy, '[refusal:Foo] body after mixed-case code'),
   mixedTokensParsed: parseSaveRefusal('[refusal:bogus] [refusal:duplicate_identity] detail'),
   knownThenPrefixParsed: parseSaveRefusal('save_model: [refusal:duplicate_identity] model identity already exists'),
   midStringTokenParsed: parseSaveRefusal('unrelated failure mentioning [refusal:duplicate_identity] token'),
@@ -1442,8 +1492,14 @@ this.result = {
   assert.equal(result.classified, '已存在副本', 'a classified refusal must render the localized copy verbatim');
   assert.equal(result.unknownCode, 'wrapped:raw detail', 'an unknown code must strip BOTH the token and the internal save_model: command prefix — neither may reach the banner (round-1014 review: the prefix used to ride the wrapped raw detail)');
   assert.equal(result.plainError, 'wrapped:boom', 'a plain Error must keep the generic renderer with its message');
-  assert.equal(result.emptyError, 'wrapped:floored', 'an Error with an empty message must FLOOR to the generic unknown-failure copy under the banner wrapper too — the pre-stringifying setters turn an Error(\'\') into the empty string, and rendering "Save failed: " with a dangling colon or the literal "Error" is the exact degradation the floor exists to prevent (round-5 review)');
-  assert.equal(result.whitespaceText, 'wrapped:floored', 'a whitespace-only detail must floor the same way under the banner wrapper (a blank suffix is not a readable fallback)');
+  assert.equal(result.emptyError, 'floored', 'an Error with an empty message must FLOOR to the generic unknown-failure copy once, never wrapped a second time under the generic Save-failed template');
+  assert.equal(result.whitespaceText, 'floored', 'a whitespace-only detail must floor to the single generic copy under the banner renderer too (a blank suffix is not a readable fallback)');
+  for (const key of ['numberMessageText', 'objectMessageText', 'arrayMessageText', 'nullMessageText', 'plainObjectText', 'nullText']) {
+    assert.equal(result[key], 'floored', `${key} must never throw on non-string .message and must floor to the single generic copy without [object Object]`);
+  }
+  for (const key of ['numberMessageBody', 'objectMessageBody', 'arrayMessageBody', 'nullMessageBody', 'plainObjectBody']) {
+    assert.equal(result[key], 'floored', `${key} must never throw on non-string .message in the body twin and must floor cleanly`);
+  }
   assert.equal(result.nonError, 'wrapped:plain string failure', 'a thrown string must render through the generic renderer');
   assert.equal(result.bodyTwin, '已存在副本', 'the body-only twin must localize a classified refusal');
   assert.equal(result.unknownCodeBody, 'raw detail', 'the body-only twin must strip an unknown token and the command prefix');
@@ -1466,6 +1522,8 @@ this.result = {
   assert.equal(result.unknownCodeError, 'wrapped:raw detail', 'an Error rejection with an unknown token strips BOTH the token and the leading command prefix — unknown codes keep their raw detail, never generic-floored');
   assert.equal(result.unknownThenToken, 'wrapped:detail', 'consecutive leading tokens must ALL be removed from raw detail while code comes from the first token — no second [refusal:...] token may leak to the banner');
   assert.equal(result.unknownThenPrefix, 'wrapped:detail', 'a save_model: prefix appearing AFTER a leading refusal token must also be stripped from the rendered detail');
+  assert.equal(result.foreignHyphenToken, 'wrapped:body after hyphen code', 'a leading token with hyphens must still be stripped before the generic fallback (never leak [refusal:...] to the banner)');
+  assert.equal(result.foreignUpperTokenBody, 'body after mixed-case code', 'the body twin strips a mixed-case leading token before returning raw detail');
   assert.equal(result.mixedTokensParsed.code, 'bogus', 'when leading tokens mix an unknown and a KNOWN refusal code, the FIRST token still wins the code slot');
   assert.equal(result.mixedTokensParsed.message, 'detail', 'mixed leading tokens leave no token residue in message');
   assert.equal(result.knownThenPrefixParsed.code, 'duplicate_identity', 'prefix + known leading token still classifies');
@@ -1473,6 +1531,40 @@ this.result = {
   assert.equal(result.midStringTokenParsed.code, null, 'a [refusal:...] token in the MIDDLE of unclassified prose must NOT be parsed as a refusal code');
   assert.equal(result.midStringTokenParsed.message, 'unrelated failure mentioning [refusal:duplicate_identity] token', 'a mid-string token mention must stay verbatim in the message');
   assert.equal(result.midStringTokenText, 'wrapped:unrelated failure mentioning [refusal:duplicate_identity] token', 'mid-string token prose renders as unclassified raw detail — never as localized duplicate copy and never with the token eaten out of the sentence');
+});
+
+test('empty/null rejections render one clean localized floor through the shipped setter normalization and banner renderer', () => {
+  const nStart = settingsViewSource.indexOf('const normalizeSaveError =');
+  const nEnd = settingsViewSource.indexOf('\n};', nStart) + '\n};'.length;
+  assert.ok(nStart > 0 && nEnd > nStart, 'SettingsView normalizeSaveError must stay extractable');
+  const normalizeSaveError = new Function(`${settingsViewSource.slice(nStart, nEnd)}\nreturn normalizeSaveError;`)();
+  const rejections = [
+    null, undefined, '', '   ', new Error(''), { message: 42 }, { message: {} },
+    { message: ['x'] }, { message: null }, {}, 'plain unclassified failure',
+  ];
+  for (const lang of ['en', 'zh', 'ja']) {
+    const ui = dict[lang].uiSettingsDetail;
+    for (const rejection of rejections) {
+      const stored = normalizeSaveError(rejection, ui.saveModelUnknownError);
+      assert.ok(stored, `${lang}: setter normalization must keep banner state non-empty for the render gate`);
+      const rendered = saveFailureText(ui, stored);
+      assert.ok(!rendered.includes('[object Object]'), `${lang}: banner must never render [object Object]`);
+      assert.ok(!rendered.includes('[refusal:'), `${lang}: banner must never leak a raw refusal token`);
+      if (rejection === 'plain unclassified failure') {
+        assert.equal(rendered, ui.imageCapabilitySaveFailed('plain unclassified failure'));
+      } else {
+        assert.equal(rendered, ui.saveModelUnknownError, `${lang}: empty/non-string rejection must produce the single generic copy, not a double wrap`);
+      }
+    }
+    assert.equal(saveFailureText(ui, null), ui.saveModelUnknownError, `${lang}: raw null straight into saveFailureText floors once`);
+    assert.equal(saveFailureBody(ui, { message: 42 }), ui.saveModelUnknownError, `${lang}: body twin floors {message: 42} without throwing`);
+  }
+  assert.equal(saveFailureText(dict.zh.uiSettingsDetail, null), '保存模型失败，请重试');
+  assert.equal(saveFailureText(dict.zh.uiSettingsDetail, normalizeSaveError(null, dict.zh.uiSettingsDetail.saveModelUnknownError)), '保存模型失败，请重试');
+  assert.notEqual(saveFailureText(dict.zh.uiSettingsDetail, null), '保存失败：保存模型失败，请重试');
+  assert.equal(saveFailureText(dict.en.uiSettingsDetail, new Error('')), 'Failed to save the model; please try again');
+  assert.equal(saveFailureBody(dict.en.uiSettingsDetail, 'save_model: [refusal:unknown_code_xyz] body'), 'body');
+  assert.equal(saveFailureText(dict.en.uiSettingsDetail, 'save_model: [refusal:unknown_code_xyz] body'), 'Save failed: body');
 });
 
 test('composer effort-save failure: only a classified refusal drives the error line (round-39)', async () => {
@@ -1663,15 +1755,18 @@ test('bookSaveOutcome + markSaveCommitted: the verdict gate, the absence tombsto
   const markSrc = extractShipped('const markSaveCommitted = (key, opts) => {', '\n      };');
   const result = hostJson(runWithPickerLogic(`
 ${REGISTRY_SRC}
+let justSavedVersion = 0;
 const envTarget = {
   savedModelKeys, keysHit,
   inFlightModelCreates: makeRegistry(),
   bridge: { models: { readModelsReadGeneration: () => 42 } },
-  // Observed, not stubbed: markSaveCommitted bumps the just-saved version
-  // once per booked key so the disabled state re-renders — recording the
-  // calls keeps a deleted bump red (the removed smoke pin used to cover it).
+  // Apply each received updater to a running numeric version (React setState
+  // semantics): a version => version no-op bumps nothing and stays observable.
   justSavedBumps: [],
-  setJustSavedVersion: updater => { envTarget.justSavedBumps.push(updater); },
+  setJustSavedVersion: updater => {
+    justSavedVersion = updater(justSavedVersion);
+    envTarget.justSavedBumps.push(updater);
+  },
   onSaveCommitted: null,
 };
 const __env = new Proxy(envTarget, ${ENV_PROXY});
@@ -1692,6 +1787,7 @@ ${bookSrc}
     if (pre) pre(registry);
     envTarget.justSavedBumps.length = 0;
     booked.length = 0;
+    const versionBefore = justSavedVersion;
     bookSaveOutcome(keys, outcome);
     return {
       booked: booked.map(entry => entry.key).sort(),
@@ -1699,6 +1795,7 @@ ${bookSrc}
       seqs: booked.map(entry => entry.opts.requestSeq),
       companions: booked.filter(entry => entry.opts.exactKey != null).map(entry => entry.opts.exactKey),
       justSavedBumps: envTarget.justSavedBumps.length,
+      justSavedVersionDelta: justSavedVersion - versionBefore,
       committed: [...registry.committed].sort(),
       committedExact: [...registry.committedExact].sort(),
       exactByKey: [...registry.exactByKey.entries()].sort(),
@@ -1759,6 +1856,12 @@ ${bookSrc}
   assert.equal(result.superseded.justSavedBumps, 3, 'superseded bookings still bump once per booked key — present-only bookkeeping must still flush the render');
   assert.equal(result.deferred.justSavedBumps, 3, 'deferred (null-seq) bookings still bump once per booked key — skipping their bump strands stale button states');
   assert.equal(result.legacy.justSavedBumps, 3, 'legacy verdict-less bookings still bump once per booked key');
+  assert.equal(result.presentOk.justSavedVersionDelta, 3, 'applying all received updaters must advance justSavedVersion by exactly 3 (a version => version no-op leaves it unchanged)');
+  assert.equal(result.superseded.justSavedVersionDelta, 3, 'superseded bookings must advance the applied justSavedVersion by exactly 3');
+  assert.equal(result.deferred.justSavedVersionDelta, 3, 'deferred bookings must advance the applied justSavedVersion by exactly 3');
+  assert.equal(result.legacy.justSavedVersionDelta, 3, 'legacy bookings must advance the applied justSavedVersion by exactly 3');
+  assert.equal(result.absentOk.justSavedVersionDelta, 0, 'refused bookings must leave the applied justSavedVersion unchanged');
+  assert.equal(result.failedAfterAbsent.justSavedVersionDelta, 0, 'bookings refused by prior deletion evidence must leave justSavedVersion unchanged');
   assert.deepEqual(result.presentOk.committedExact, [result.presentOk.companions[0]], 'the traveling companion joins the committed-exact book');
   assert.equal(result.presentOk.exactByKey.length, 1, 'exactByKey carries exactly the primary → companion mapping');
   assert.deepEqual(result.superseded.booked, result.keys, 'a superseded verdict still books');
@@ -2117,4 +2220,3 @@ this.result = {
   assert.equal(result.vendorStampedOpenai, 'openai_responses', 'the record fold carries the vendor-first openai leg');
   assert.equal(result.draftMatchesRecord, true, 'the draft fold and the record fold must agree for the same configuration');
 });
-

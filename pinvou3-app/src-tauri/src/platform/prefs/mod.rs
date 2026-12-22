@@ -88,10 +88,22 @@ pub enum SettingsRefusal {
     /// The OS keyring is unreachable, so the previous credential could not
     /// be verified, or the new secret could not be written, and the save
     /// was refused. The capture leg applies only to `Replace` (`old` is
-    /// `Some`); the write leg covers `store.set` failures on both
-    /// `Replace` and `KeepExisting` (including a fresh-id `KeepExisting`
-    /// with a typed key).
+    /// `Some`); the write leg covers only `CredentialErrorKind::KeyringUnreachable`
+    /// failures from `store.set` — file I/O, permission, format, or size
+    /// failures classify as [`SettingsRefusal::CredentialWriteFailed`] instead.
     KeyringUnreachable,
+    /// The credential store is unavailable (e.g. plaintext-key migration
+    /// failed because the store cannot be reached, or no store backend is
+    /// available), so the save was refused rather than sanitizing the only
+    /// durable copy of a secret.
+    CredentialStoreUnavailable,
+    /// Writing the credential to the store failed for a non-keyring-outage
+    /// reason (file I/O such as ENOSPC/EACCES, insecure permissions, read-only
+    /// store, oversized/corrupt store file, or keyring size/format rejection).
+    CredentialWriteFailed,
+    /// Persisting `settings.json` failed (settings lock acquisition failure
+    /// or `save_unlocked` disk write failure such as ENOSPC/EACCES).
+    SettingsWriteFailed,
     /// The record the editor had selected no longer exists.
     RecordRemovedDuringEdit,
     /// The converted stock record's normalized identity is already taken.
@@ -110,6 +122,9 @@ impl SettingsRefusal {
             Self::DuplicateModelIdentity => "duplicate_identity",
             Self::CredentialReadFailed => "credential_read_failed",
             Self::KeyringUnreachable => "keyring_unreachable",
+            Self::CredentialStoreUnavailable => "credential_store_unavailable",
+            Self::CredentialWriteFailed => "credential_write_failed",
+            Self::SettingsWriteFailed => "settings_write_failed",
             Self::RecordRemovedDuringEdit => "record_removed_during_edit",
             Self::ConvertedStockIdentityOccupied => "converted_stock_identity_occupied",
             Self::DestinationIdentityOccupied => "destination_identity_occupied",
@@ -119,14 +134,11 @@ impl SettingsRefusal {
 
 /// A failed settings transaction: `message` is byte-identical to the string
 /// the unclassified entry points return (CLI and logs keep printing it),
-/// `refusal` names the classification when the write was refused instead of
-/// merely failing. Scope note (round-5 review): this field carries only the
-/// wrapper's own read-gate codes (`SettingsReadDegraded` /
-/// `SettingsReadQuarantined`) — in production no wrapper arm can refuse
-/// after the mutate closure has run, so closure-level classifications never
-/// appear here; the GUI command layer classifies its closure arms through
-/// its own side-channel instead, and a ninth closure-classified refusal
-/// will ride that side-channel, not this field.
+/// `refusal` names the wrapper's own classification: the read-gate codes
+/// (`SettingsReadDegraded` / `SettingsReadQuarantined`), credential migration
+/// store-unavailable, settings lock acquisition, and `save_unlocked` commit
+/// failures. Closure-level classifications never appear here; the GUI
+/// command layer classifies its closure arms through its own side-channel.
 #[derive(Debug, Clone)]
 pub struct TransactionError {
     pub message: String,
@@ -2481,7 +2493,7 @@ impl UserPrefs {
         let _guard = lock_user_prefs();
         let _file_lock = lock_settings_file().map_err(|error| TransactionError {
             message: format!("acquire settings lock failed: {error}"),
-            refusal: None,
+            refusal: Some(SettingsRefusal::SettingsWriteFailed),
         })?;
         let (mut prefs, migration, read_degraded, quarantined) =
             Self::load_unlocked_with_migration(false, true);
@@ -2492,7 +2504,7 @@ impl UserPrefs {
         if migration.has_failures() {
             return Err(TransactionError {
                 message: CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string(),
-                refusal: None,
+                refusal: Some(SettingsRefusal::CredentialStoreUnavailable),
             });
         }
         // 读取降级闸门（review P2）：文件存在但读不出/不可解析 ≠ 首次运行的
@@ -2562,7 +2574,7 @@ impl UserPrefs {
                         "save settings failed: {error:#}; credential recovery failed: {recovery_error}"
                     ),
                 },
-                refusal: None,
+                refusal: Some(SettingsRefusal::SettingsWriteFailed),
             });
         }
         post_commit();
@@ -5132,6 +5144,26 @@ mod tests {
                 quarantined.is_empty(),
                 "a downgrade must not be quarantined: {quarantined:?}"
             );
+        });
+    }
+
+    #[test]
+    fn classified_transaction_attaches_settings_write_failed_on_lock_failure() {
+        with_temp_home("prefs-classified-lock-failure", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(&path.with_file_name("settings.json.lock")).unwrap();
+            let error = UserPrefs::update_transaction_with_recovery_classified(
+                |_prefs| Ok(()),
+                || {},
+                || Ok(()),
+            )
+            .expect_err("a directory at the lock path must fail lock acquisition");
+            assert!(
+                error.message.contains("acquire settings lock failed:"),
+                "{}",
+                error.message
+            );
+            assert_eq!(error.refusal, Some(SettingsRefusal::SettingsWriteFailed));
         });
     }
 

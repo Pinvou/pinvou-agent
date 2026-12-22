@@ -7,7 +7,7 @@
 // tri-lingual UI must not print that English sentence, so a LEADING token
 // selects localized copy and is stripped from anything still shown raw; a
 // `[refusal:...]` mention inside prose stays verbatim and unclassified.
-const SAVE_REFUSAL_TOKEN = /^\[refusal:([a-z0-9_]+)\]\s*/;
+const SAVE_REFUSAL_TOKEN = /^\[refusal:([^\]\s]+)\]\s*/;
 
 // Message extraction mirrors SettingsView's normalizeSaveError (round-11):
 // a plain string or a string `.message` is taken verbatim and trimmed,
@@ -82,14 +82,21 @@ const failureDetail = (copy, message) => (message && message.trim() ? message
 
 // Full localized text for a save failure banner: a classified refusal renders
 // its localized copy, anything else keeps the generic renderer with the
-// floored detail.
+// floored detail. An already-floored detail (empty message, or a setter that
+// stored `saveModelUnknownError` to keep its non-empty render gate satisfied)
+// returns `saveModelUnknownError` once — never wrapped a second time under
+// the generic "Save failed:" / localized wrapper template.
 export const saveFailureText = (copy, raw) => {
   const { code, message } = parseSaveRefusal(raw);
+  const localized = refusalCopyFor(copy, code);
+  if (localized) return localized;
   const detail = failureDetail(copy, message);
-  return refusalCopyFor(copy, code)
-    || (typeof copy?.imageCapabilitySaveFailed === 'function'
-      ? copy.imageCapabilitySaveFailed(detail)
-      : detail);
+  if (!message || !message.trim() || detail === copy?.saveModelUnknownError) {
+    return (copy && copy.saveModelUnknownError) || detail;
+  }
+  return typeof copy?.imageCapabilitySaveFailed === 'function'
+    ? copy.imageCapabilitySaveFailed(detail)
+    : detail;
 };
 
 // Body-only twin for the endpoint-add notices, whose renderer is pinned to

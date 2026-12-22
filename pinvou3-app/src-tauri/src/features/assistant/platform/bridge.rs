@@ -1391,18 +1391,6 @@ impl Pinvou3Bridge {
     /// records retain the derived routing they used before explicit modes
     /// were honored. Consumed by [`Self::uses_responses_wire`] and the
     /// `ModelPreset::OpenaiResponses` arm of [`Self::provider`].
-    ///
-    /// Scope disclosure (review of #909): honoring this per record is a
-    /// RUNTIME behavior change for records that already exist, not only a
-    /// save-time guard — `endpoint_mode` is user-settable from the GUI and
-    /// from the CLI, and it now decides the wire an existing record rides.
-    /// The duplicate-save identity stays consistent with it because
-    /// `SavedModel::effective_route` folds the same recognized spellings
-    /// through `canonical_route_key`: a mode that changes the wire also
-    /// changes the identity, and a mode that does not change the wire does
-    /// not split the identity. The residual is deliberate and shared by both
-    /// layers — an unrecognized `endpoint_mode` value silently keeps the
-    /// derived wire, so setting one has no effect on either side.
     fn explicit_responses_mode(&self) -> Option<bool> {
         let mode = self
             .effective_model()

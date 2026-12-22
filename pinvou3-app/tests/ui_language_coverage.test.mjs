@@ -998,7 +998,7 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   const asStrBody = prefsSource.slice(asStrAt, prefsSource.indexOf('\n    }\n', asStrAt));
   const wireCodes = [...asStrBody.matchAll(/=> "([a-z0-9_]+)"/g)].map(m => m[1]);
   assert.ok(
-    wireCodes.length >= 8,
+    wireCodes.length >= 11,
     `the wire-code census must find every SettingsRefusal variant (found ${wireCodes.length})`,
   );
   // The census regex only sees standard `=> "snake_case"` arms. A variant
@@ -1020,7 +1020,7 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   const enumBody = prefsSource.slice(enumAt, prefsSource.indexOf('\n}', enumAt));
   const variants = [...enumBody.matchAll(/^ {4}([A-Z][A-Za-z0-9]+),\s*$/gm)].map(m => m[1]);
   assert.ok(
-    variants.length >= 8,
+    variants.length >= 11,
     `the variant census must find every declared variant (found ${variants.length})`,
   );
   assert.equal(
@@ -1041,7 +1041,7 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   // code too: redact_secret blank-caps long tokens containing a digit, so a
   // digit-bearing wire code would render as [refusal:[REDACTED]] and the
   // frontend parser would never match it. Enforced here (not only in the
-  // Rust pin, which enumerates the current eight by hand) so a ninth
+  // Rust pin, which enumerates the current eleven by hand) so a further
   // variant cannot reintroduce the failure silently. Scope note (round-4-4
   // mutation-verified; honestly scoped at the round-5 review): the digit-free
   // check only sees CENSUS-VISIBLE spellings — a block-brace or otherwise
@@ -1152,10 +1152,12 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   );
   // Round-6 review R1 (composed on the round-11 base): an Error('')/null
   // rejection must never render as the literal "Error"/"null" or vanish —
-  // on this base the FLOOR lives in the setters (normalizeSaveError with the
-  // saveModelUnknownError fallback), so the state a banner gates on is
-  // always the floored, non-empty copy. Pin the setter floors: storing a raw
-  // rejection would re-open the dangling-colon/literal-"Error" degradation
+  // on this base the setters store a non-empty value (normalizeSaveError with
+  // the saveModelUnknownError fallback) so the banner's `saveError &&` /
+  // `localAddError &&` render gate holds; saveFailureText returns that already
+  // floored saveModelUnknownError once without wrapping it a second time.
+  // Pin the setter floors: storing a raw rejection would re-open the
+  // dangling-colon/literal-"Error" degradation
   // (round-1014 review: reverting the setters to the raw `String(e.message)`
   // idiom left every node suite green while the banners degraded — these
   // source pins are the census that catches it).

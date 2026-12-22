@@ -3009,6 +3009,22 @@ fn assert_single_refusal_wrap(error: &str) {
         1,
         "exactly one refusal token may ride a command error: {error}"
     );
+    let after_command = error
+        .trim_start()
+        .strip_prefix("save_model:")
+        .map(str::trim_start)
+        .unwrap_or_else(|| error.trim_start());
+    let mut body = after_command;
+    while let Some(tail) = body.strip_prefix("[refusal:") {
+        let close = tail
+            .find(']')
+            .expect("a leading refusal token must close its bracket");
+        body = tail[close + 1..].trim_start();
+    }
+    assert!(
+        !body.starts_with("save_model:"),
+        "the body after one command prefix and the refusal tokens must not start with a save_model: prefix: {error}"
+    );
 }
 
 #[test]
@@ -3584,9 +3600,8 @@ fn keep_existing_fresh_key_ignores_failed_capture() {
 #[test]
 fn keyring_write_failure_refuses_the_save_with_the_unreachable_code() {
     crate::platform::test_support::with_temp_home("save-keyring-write-refusal", || {
-        // The keyring WRITE failing is the same fault family as an
-        // unreachable read: the save must carry the localized keyring copy
-        // instead of the generic fallback (round-1014 review).
+        // `fail_set` injects an unreachable-keyring CredentialError: only that
+        // genuine outage family maps to `keyring_unreachable`.
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
         store.fail_set();
         let mut model = model_deletion_test_model("m-write", false);
@@ -3606,6 +3621,142 @@ fn keyring_write_failure_refuses_the_save_with_the_unreachable_code() {
             "the refused add must not persist the record"
         );
     });
+}
+
+#[test]
+fn non_outage_credential_write_failure_uses_credential_write_failed_code() {
+    use crate::platform::credential_store::{CredentialError, CredentialErrorKind};
+    crate::platform::test_support::with_temp_home("save-file-write-refusal", || {
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.fail_set_with(CredentialError::with_kind(
+            "file-backed secret store I/O error: No space left on device (os error 28)",
+            CredentialErrorKind::Other,
+        ));
+        let mut model = model_deletion_test_model("m-file-write", false);
+        model.api_key = "sk-new".to_string();
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a failing credential write must refuse the save");
+
+        assert!(
+            error.starts_with("save_model: [refusal:credential_write_failed] "),
+            "a file I/O write failure must carry credential_write_failed: {error}"
+        );
+        assert!(
+            !error.contains("keyring_unreachable"),
+            "a file I/O failure must never be labeled keyring_unreachable: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(UserPrefs::load().model_by_id("m-file-write").is_none());
+    });
+}
+
+#[test]
+fn keep_existing_explicit_store_set_failure_emits_the_write_refusal() {
+    crate::platform::test_support::with_temp_home("save-keep-existing-set-refusal", || {
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        let reference =
+            crate::platform::credential_store::CredentialReference::for_model("m-keep-set");
+        store.seed(
+            &format!("{}:{}", reference.service, reference.account),
+            "sk-stored-before",
+        );
+        store.fail_set();
+
+        let mut model = model_deletion_test_model("m-keep-set", false);
+        model.api_key = "sk-typed-key".to_string();
+        model.credential_action = Some(CredentialEditAction::KeepExisting);
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a failing KeepExisting store.set must refuse the save");
+
+        assert!(
+            error.starts_with("save_model: [refusal:keyring_unreachable] "),
+            "the explicit KeepExisting store.set refusal must emit its code: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
+            store
+                .ops()
+                .iter()
+                .any(|op| op.starts_with("set:pinvou3-model-api-key:model:m-keep-set=")),
+            "the explicit KeepExisting fresh-id arm must reach store.set: {:?}",
+            store.ops()
+        );
+        let stored = crate::platform::credential_store::CredentialStore::get_authoritative(
+            &store, &reference,
+        )
+        .expect("the failed set leaves prior stored secret readable");
+        assert_eq!(stored.as_deref(), Some("sk-stored-before"));
+        assert!(UserPrefs::load().model_by_id("m-keep-set").is_none());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_file_write_failure_carries_settings_write_failed_token() {
+    use std::os::unix::fs::PermissionsExt as _;
+    crate::platform::test_support::with_temp_home("save-settings-write-refusal", || {
+        let path = crate::platform::paths::settings_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::File::create(path.with_file_name("settings.json.lock"))
+            .expect("pre-create the settings lock file");
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        let model = model_deletion_test_model("m-disk-full", false);
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("a failed settings.json commit must refuse the save");
+
+        std::fs::set_permissions(
+            crate::platform::paths::pinvou3_home(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        assert!(
+            error.starts_with("save_model: [refusal:settings_write_failed] "),
+            "save_unlocked failure must carry settings_write_failed: {error}"
+        );
+        assert!(error.contains("save settings failed:"), "{error}");
+        assert_single_refusal_wrap(&error);
+    });
+}
+
+#[tokio::test]
+async fn join_blocking_panic_returns_secret_redacted_error_without_panicking() {
+    let secret_err = super::settings::join_blocking("join_panic_str", || -> Result<(), String> {
+        panic!("worker boom with sk-test-secret-1234567890");
+    })
+    .await
+    .expect_err("a panicking worker must surface Err");
+    assert!(
+        secret_err.starts_with("join_panic_str: "),
+        "the sanitized label prefix must lead the join error: {secret_err}"
+    );
+    assert!(
+        !secret_err.contains("sk-test-secret-1234567890") && secret_err.contains("[REDACTED]"),
+        "the secret-bearing panic prose must be redacted: {secret_err}"
+    );
+    assert!(
+        !secret_err.contains("任务失败"),
+        "the hardcoded Chinese panic fragment must not return: {secret_err}"
+    );
+
+    let payload_err = super::settings::join_blocking("join_panic_any", || -> Result<(), String> {
+        std::panic::panic_any(42usize);
+    })
+    .await
+    .expect_err("a non-string panic payload must surface Err without double-panicking");
+    assert!(
+        payload_err.starts_with("join_panic_any: ") && !payload_err.contains("任务失败"),
+        "non-string panic payload must be sanitized through the same wrapper: {payload_err}"
+    );
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use super::prelude::*;
 use crate::platform::credential_store::{
-    CREDENTIAL_STORE_UNAVAILABLE_ERROR, CredentialReference, CredentialStore,
+    CREDENTIAL_STORE_UNAVAILABLE_ERROR, CredentialError, CredentialErrorKind, CredentialReference,
+    CredentialStore,
 };
 use crate::platform::prefs::{
     CredentialRestore, CredentialRestoreFailure, MODEL_API_KEY_ENV_OVERRIDE,
@@ -18,10 +19,9 @@ use crate::platform::prefs::{
 /// rationale as round-50's codex.rs conversion). One helper for the join
 /// scaffolding shared by every converted command: run `body` on a blocking
 /// worker and map a failed join through the command-layer sanitizer
-/// (`<label>: <redacted panic>`) and the shared failure log — a panicked
-/// body's Display can embed secret-bearing state, so this exit gets the
-/// same redaction and `log::warn!` pass as every classified arm
-/// (round-1014 review: it was the one save failure surfaced raw).
+/// (`<label>: <secret-redacted panic message>`) and the shared failure log —
+/// a panicked body's Display can embed secret-bearing state, so this exit
+/// gets the same redaction and `log::warn!` pass as every classified arm.
 pub(super) async fn join_blocking<T, F>(label: &str, body: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String> + Send + 'static,
@@ -154,6 +154,14 @@ pub(super) fn apply_model_credential(
     apply_model_credential_with_refusal(model, old, store, &mut refusal)
 }
 
+fn credential_write_refusal(error: &CredentialError) -> SettingsRefusal {
+    match error.kind() {
+        CredentialErrorKind::KeyringUnreachable => SettingsRefusal::KeyringUnreachable,
+        CredentialErrorKind::StoreUnavailable => SettingsRefusal::CredentialStoreUnavailable,
+        CredentialErrorKind::Other => SettingsRefusal::CredentialWriteFailed,
+    }
+}
+
 /// The credential lanes, additionally reporting WHICH refusal stopped them.
 ///
 /// The message stays the same English sentence (the CLI mirrors this lane
@@ -231,21 +239,40 @@ pub(super) fn apply_model_credential_with_refusal(
                         .is_some_and(|_| old.has_secret);
                 }
             }
-            CredentialEditAction::KeepExisting | CredentialEditAction::Replace
-                if key.is_empty() =>
-            {
+            CredentialEditAction::KeepExisting if key.is_empty() => {
                 model.mark_missing();
             }
-            CredentialEditAction::KeepExisting | CredentialEditAction::Replace => {
+            CredentialEditAction::KeepExisting => {
+                // Fresh-id KeepExisting+key has no stored record to verify:
+                // skip the capture read so an unreachable keyring does not
+                // block a first key, write to the server-derived canonical
+                // slot, and arm the Absent restore so a failed prefs commit
+                // deletes this save's own write.
+                let reference = server_reference;
+                store.set(&reference, &key).map_err(|error| {
+                    *refusal = Some(credential_write_refusal(&error));
+                    error.user_message()
+                })?;
+                credential_restore = Some(CredentialRestore::for_write(
+                    reference.clone(),
+                    None,
+                    key.clone(),
+                ));
+                model.mark_configured(reference);
+            }
+            CredentialEditAction::Replace if key.is_empty() => {
+                model.mark_missing();
+            }
+            CredentialEditAction::Replace => {
                 // Never derive the write target from the client's
                 // `model.credential_ref` (`credential_reference()` prefers it):
                 // only the stored validated pointer or this model id's
                 // deterministic slot may receive the write.
                 let reference = server_reference;
                 // Capture unconditionally from the authoritative backend —
-                // including fresh ids and KeepExisting-with-key — so an
-                // orphaned prior value at our canonical slot is restored too.
-                // A read error refuses before any keyring effect.
+                // including fresh ids — so an orphaned prior value at our
+                // canonical slot is restored too. A read error refuses
+                // before any keyring effect.
                 let previous = match store.get_authoritative(&reference) {
                     Ok(value) => value,
                     Err(e) => {
@@ -267,22 +294,19 @@ pub(super) fn apply_model_credential_with_refusal(
                     *refusal = Some(SettingsRefusal::KeyringUnreachable);
                     return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
                 }
-                store.set(&reference, &key).map_err(|e| e.user_message())?;
+                store.set(&reference, &key).map_err(|error| {
+                    *refusal = Some(credential_write_refusal(&error));
+                    error.user_message()
+                })?;
                 // Crash window (tracked in #992): a crash between this set and
                 // the prefs commit can still leave the new secret live — the
                 // disclosed unconfirmed-write window. Non-crash failures roll
                 // back via `credential_restore`.
-                credential_restore = Some(match previous {
-                    Some(previous) => CredentialRestore::Previous {
-                        reference: reference.clone(),
-                        previous,
-                        written: key.clone(),
-                    },
-                    None => CredentialRestore::Absent {
-                        reference: reference.clone(),
-                        written: key.clone(),
-                    },
-                });
+                credential_restore = Some(CredentialRestore::for_write(
+                    reference.clone(),
+                    previous,
+                    key.clone(),
+                ));
                 model.mark_configured(reference);
             }
             CredentialEditAction::Delete => {
@@ -2637,6 +2661,18 @@ mod tests {
                 "credential_read_failed",
             ),
             (SettingsRefusal::KeyringUnreachable, "keyring_unreachable"),
+            (
+                SettingsRefusal::CredentialStoreUnavailable,
+                "credential_store_unavailable",
+            ),
+            (
+                SettingsRefusal::CredentialWriteFailed,
+                "credential_write_failed",
+            ),
+            (
+                SettingsRefusal::SettingsWriteFailed,
+                "settings_write_failed",
+            ),
             (
                 SettingsRefusal::RecordRemovedDuringEdit,
                 "record_removed_during_edit",
