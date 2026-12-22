@@ -30,7 +30,7 @@
 //! <ledger>/checkpoints/
 //!   repo/        # 影子 git-dir（objects/refs/index/info/exclude）
 //!   index.json   # CheckpointIndex { version, entries }，按创建顺序，上限 100
-//!   index.json.lock  # per-ledger 跨进程索引 RMW 锁（慢 git 清理不持有）
+//!   index.json.lock  # per-ledger cross-process index RMW lock (slow git cleanup is not held under it)
 //! ```
 //!
 //! 恢复语义：`read-tree <commit>` + `checkout-index -f -a` 把快照内容写回执行根，
@@ -1131,10 +1131,11 @@ fn create_checkpoint_preserving(
         commit,
         created_at: now_seconds(),
     };
-    // 每条 checkpoint 一个 ref：orphan commit 只有被 ref 指着才可达，否则
-    // git gc 会把未淘汰的历史快照对象当垃圾清掉。新 id 的 ref 先于索引写
-    // 落盘（索引优先：宁可多一个无人引用的孤儿 ref，不留指向已 prune
-    // commit 的幽灵索引项）。
+    // One ref per checkpoint: an orphan commit is reachable only while a ref
+    // points at it, otherwise git gc reclaims un-evicted history snapshot
+    // objects as garbage. The new id's ref is written before the index is
+    // saved (index-first: prefer an unreferenced orphan ref over a ghost index
+    // entry pointing at a pruned commit).
     git_ok(
         &repo,
         &execution_root,
@@ -1152,10 +1153,13 @@ fn create_checkpoint_preserving(
         let _index_lock = lock_checkpoint_index(ledger_root)?;
         let mut index = load_index(ledger_root)?;
         index.entries.push(meta.clone());
-        // 淘汰辅助：把最老的可淘汰条目（跳过 preserve）移出 index（纯内存，
-        // 不碰 git ref）。最新一条（刚登记的 meta）恒保留：压力分支名额滚存
-        // 时会把 preserve 挡下的名额落到它头上——刚创建的 PreRestore 被裁掉
-        // 再被 gc --prune=now 物理删除，undo 绑定静默断裂（评审 M3）。
+        // Eviction helper: moves the oldest evictable entries (skipping
+        // preserve) out of the index (in memory only, no git ref touched). The
+        // newest entry (the just-registered meta) is always kept: when the
+        // pressure branch rolls over quota it lands on the entry preserve
+        // shielded — the freshly created PreRestore would be trimmed and then
+        // physically deleted by gc --prune=now, silently breaking the undo
+        // binding (review M3).
         let mut preserve_with_newest: Vec<&str> = preserve.to_vec();
         preserve_with_newest.push(meta.id.as_str());
         let preserve_set = &preserve_with_newest;
@@ -1181,9 +1185,11 @@ fn create_checkpoint_preserving(
             evicted_ids.extend(evict_oldest(&mut index, overflow));
             run_gc_auto = true;
         }
-        // 存储压力闸（对齐底座 MAX_SHADOW_REPO_BYTES）：超预算时裁到一半条目 +
-        // 事后 gc 收敛（至少保留最新一条——刚登记的本条；被裁的 undo 绑定由
-        // 可反悔判定如实收敛）。
+        // Storage pressure gate (aligned with base MAX_SHADOW_REPO_BYTES):
+        // when over budget, trim half the entries and let a follow-up gc
+        // converge (keep at least the newest entry — the just-registered one;
+        // evicted undo bindings converge truthfully through the undoability
+        // check).
         let mut run_gc_now = false;
         let mut pressure_evicted = 0usize;
         if repo_bytes > MAX_SHADOW_REPO_BYTES && index.entries.len() > 1 {
@@ -1675,7 +1681,8 @@ fn git_ref(repo: &Path, arguments: &[&str]) -> Result<std::process::Output> {
 /// `refs/checkpoints/<id>` ref（照抄 LRU 淘汰段的 `update-ref -d` + 末尾
 /// `gc --auto` 模式），保留原有条目顺序；PreRestore 条目（turn=None）不动——
 /// 被截分支的代码状态已由本次 rewind 强制的 PreRestore 快照兜底，不丢反悔能力。
-/// 返回作废条数；无符合条件条目时幂等返回 0（索引不变）。
+/// Returns the number of invalidated entries; idempotently returns 0 (index
+/// unchanged) when no entry matches.
 pub fn invalidate_turn_checkpoints_after(ledger_root: &Path, keep_turns: u32) -> Result<usize> {
     let (count, cleanup) = invalidate_turn_checkpoints_after_deferred(ledger_root, keep_turns)?;
     cleanup.finish();
@@ -1699,25 +1706,22 @@ pub fn invalidate_turn_checkpoints_after_deferred(
 /// against the session's CURRENT transcript state.
 ///
 /// Sidecar records are persisted BEFORE the transcript truncation commit, so a
-/// record's existence alone does not prove truncation landed (S5→S6 crash or
-/// persist failure window). When `record.original_revision` is non-empty, only
-/// invalidate if the current transcript revision no longer equals that original
-/// revision — if it still matches bit-for-bit, truncation did NOT commit after
-/// this record was written and `turn > kept_turns` snapshots belong to the LIVE
-/// untruncated transcript. When `original_revision` is empty (legacy record),
-/// conservatively invalidate only when the current turn count still matches
-/// `kept_turns`. After a committed rewind (or later new-branch turns), current
-/// revision differs from `original_revision` and stale cleanup proceeds.
+/// record's existence alone does not prove truncation landed (S5→S6 crash,
+/// persist failure, or an orphan record). Moreover, an ordinary transcript
+/// write also changes the revision, so "current revision differs from
+/// original_revision" is NOT committed-truncation evidence. The committed
+/// truncation is positively identified only by the record's own post-truncate
+/// `truncated_revision`: invalidate only when that field is non-empty and the
+/// current transcript revision matches it exactly. Any other state (legacy
+/// record without `truncated_revision`, still-untruncated `original_revision`,
+/// later edits/new turns) is skipped conservatively so live or re-created Turn
+/// snapshots are never removed without that proof.
 pub fn should_reconcile_stale_turn(
     record: &crate::features::sessions::RewoundTurnsRecord,
     current_revision: &str,
-    current_turns: u32,
+    _current_turns: u32,
 ) -> bool {
-    if !record.original_revision.is_empty() {
-        current_revision != record.original_revision
-    } else {
-        current_turns == record.kept_turns
-    }
+    !record.truncated_revision.is_empty() && current_revision == record.truncated_revision
 }
 
 /// Shared stale Turn reconciliation pass for BOTH GUI and CLI rewind
@@ -1800,17 +1804,24 @@ pub fn resolve_retry_pre_restore_id(
     default_id
 }
 
-/// 陈旧快照和解（评审 finding：作废失败/崩溃残留）。`invalidate_turn_checkpoints_after`
-/// 是清理性质，失败只记日志；残留的旧分支快照随后会在 first-wins 下抢占同号
-/// turn 的对齐锚。sidecar 回退备份先于截断落盘，其记录本身不证明截断已提交——
-/// 只有经 [`should_reconcile_stale_turn`] 判定截断已生效后，对某次回退
-/// （keep_turns，截断时刻）`turn > keep_turns` 且创建于截断时刻之前的 Turn
-/// 快照才必属被截分支（回退后新分支同号快照创建于截断之后）。
-/// created_at 与截断时刻同为秒级：同秒创建的条目无法区分归属，按被截分支
-/// 处理（安全方向，见谓词处注释）。rewind 预检经
-/// [`reconcile_stale_turn_checkpoints_deferred`] 按记录调用，最终一致、自愈。
+/// Stale snapshot reconciliation (review finding: invalidation failure or
+/// crash residue). `invalidate_turn_checkpoints_after` is cleanup-only and
+/// logs failures; a leftover branch snapshot would then preempt the same turn
+/// number's alignment anchor under first-wins. The sidecar rewind backup is
+/// persisted before the truncation, so the record's existence alone does not
+/// prove the truncation committed — only after [`should_reconcile_stale_turn`]
+/// rules the truncation effective are, for a rewind (keep_turns, truncation
+/// instant), `turn > keep_turns` Turn snapshots created before the truncation
+/// instant necessarily from the truncated branch (new-branch same-number
+/// snapshots are created after the truncation).
+/// `created_at` and the truncation instant are both second-granular: entries
+/// created in the same second cannot be attributed, and are treated as
+/// truncated-branch entries (the safe direction; see the predicate comment).
+/// The rewind precheck calls [`reconcile_stale_turn_checkpoints_deferred`] per
+/// record, eventually consistent and self-healing.
 ///
-/// `created_before` 为秒级时间戳（备份记录 `rewound_at` 的解析结果）。
+/// `created_before` is a second-granular timestamp (the parsed
+/// `rewound_at` of the backup record).
 pub fn invalidate_stale_turn_checkpoints(
     ledger_root: &Path,
     keep_turns: u32,
@@ -1884,7 +1895,7 @@ fn invalidate_entries_deferred(
     let (count, ids) = {
         let _index_lock = lock_checkpoint_index(ledger_root)?;
         let mut index = load_index(ledger_root)?;
-        // partition 稳定保序：kept 即「原顺序去掉被作废条目」。
+        // partition is stable: kept is "the original order minus invalidated entries".
         let (kept, invalidated): (Vec<CheckpointMeta>, Vec<CheckpointMeta>) =
             index.entries.into_iter().partition(|entry| !matches(entry));
         if invalidated.is_empty() {
@@ -4214,6 +4225,15 @@ mod tests {
         kept_turns: u32,
         pre_restore: Option<&str>,
     ) -> crate::features::sessions::RewoundTurnsRecord {
+        stale_record_with_truncated(original_revision, kept_turns, pre_restore, "truncated-rev")
+    }
+
+    fn stale_record_with_truncated(
+        original_revision: &str,
+        kept_turns: u32,
+        pre_restore: Option<&str>,
+        truncated_revision: &str,
+    ) -> crate::features::sessions::RewoundTurnsRecord {
         crate::features::sessions::RewoundTurnsRecord {
             rewound_at: chrono::DateTime::from_timestamp(now_seconds() + 60, 0)
                 .expect("valid timestamp")
@@ -4221,13 +4241,13 @@ mod tests {
             original_revision: original_revision.to_string(),
             kept_turns,
             pre_restore_checkpoint_id: pre_restore.map(str::to_string),
-            truncated_revision: String::new(),
+            truncated_revision: truncated_revision.to_string(),
             removed_messages: Vec::new(),
         }
     }
 
     #[test]
-    fn should_reconcile_stale_turn_respects_uncommitted_original_revision() {
+    fn should_reconcile_stale_turn_requires_committed_truncation_evidence() {
         let committed_shape = stale_record("orig-rev", 5, Some("P1"));
         assert!(
             !should_reconcile_stale_turn(&committed_shape, "orig-rev", 10),
@@ -4235,21 +4255,21 @@ mod tests {
         );
         assert!(
             should_reconcile_stale_turn(&committed_shape, "truncated-rev", 5),
-            "post-truncate revision differs from original: stale cleanup proceeds"
+            "positive evidence (current revision equals the record's truncated_revision): stale cleanup proceeds"
         );
         assert!(
-            should_reconcile_stale_turn(&committed_shape, "new-branch-rev", 7),
-            "turns added after a committed rewind still differ from original: historical cleanup proceeds"
+            !should_reconcile_stale_turn(&committed_shape, "new-branch-rev", 7),
+            "a later revision (ordinary write or new turns) is not committed-truncation evidence: skip conservatively"
         );
-
-        let legacy = stale_record("", 5, None);
+        let untruncated_orphan = stale_record_with_truncated("orig-rev", 5, Some("P1"), "");
         assert!(
-            should_reconcile_stale_turn(&legacy, "any-rev", 5),
-            "legacy record without original_revision falls back to kept_turns match"
+            !should_reconcile_stale_turn(&untruncated_orphan, "edited-rev", 10),
+            "an orphan record without truncated_revision must never authorize invalidation on a generic revision mismatch"
         );
+        let legacy = stale_record_with_truncated("", 5, None, "");
         assert!(
-            !should_reconcile_stale_turn(&legacy, "any-rev", 10),
-            "legacy record with mismatched turn count conservatively skips invalidation"
+            !should_reconcile_stale_turn(&legacy, "any-rev", 5),
+            "legacy record without truncated_revision conservatively skips invalidation"
         );
     }
 

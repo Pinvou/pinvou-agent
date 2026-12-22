@@ -69,8 +69,8 @@ function loadSessionsFeature(overrides) {
     invoke(name, args) {
       calls.invoke.push(name);
       if (deferreds[name] && deferreds[name].promise) return deferreds[name].promise;
-      if (name === 'list_sessions') return Promise.resolve(state.sessions.slice());
-      if (name === 'list_archived_sessions') return Promise.resolve(state.archivedSessions.slice());
+      if (name === 'list_sessions') return Promise.resolve([...state.sessions]);
+      if (name === 'list_archived_sessions') return Promise.resolve([...state.archivedSessions]);
       return Promise.resolve({});
     },
     purgeSessionBuffer(id) { delete sessionStates[id]; },
@@ -245,7 +245,7 @@ test('archiveSession（scheduled run）：归档失败且无导航 → active/co
   assert.deepEqual(rt.state.scheduledRunContext, { sessionId: 'sched-run-1' });
 });
 
-// ── retention_evicted 消费与半落盘 Err 磁盘真值刷新（PR #1025 review） ──────────
+// ── retention_evicted consumption and half-committed Err disk-truth refresh (PR #1025 review) ──
 
 test('toggleSessionPinned：unpin 返回 retention_evicted → 调用删除清理（列表/缓冲/监听器）', async () => {
   const deleted = [];

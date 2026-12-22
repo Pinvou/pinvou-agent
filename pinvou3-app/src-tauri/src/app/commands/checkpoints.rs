@@ -340,14 +340,20 @@ fn busy_peer_on_same_execution_root(
     Ok(None)
 }
 
-/// 回退成功后作废被截对话分支的 Turn checkpoint（设计审阅 P0 修复，机制见
-/// [`checkpoints::invalidate_turn_checkpoints_after_deferred`]）。
+/// Invalidates the truncated conversation branch's Turn checkpoints after a
+/// successful rewind (design-review P0 fix; mechanism in
+/// [`checkpoints::invalidate_turn_checkpoints_after_deferred`]).
 ///
-/// 时机：restore + 对话截断都成功之后。索引 RMW 在本函数内同步完成（per-ledger
-/// 锁内、快）；慢速的 git ref 删除 + gc 返回为 [`checkpoints::CheckpointRefCleanup`]，
-/// 由编排命令在释放宽准入 flock 之后再执行。清理性质——失败只如实记日志，不让
-/// 整个回退失败（恢复与截断已生效，作废只是防止旧分支快照遮蔽新分支）。
-/// （独立的 restore_checkpoint IPC 命令已移除，此处仅 rewind/undo 编排调用。）
+/// Timing: after both restore and transcript truncation succeed. The index RMW
+/// completes synchronously in this function (fast, under the per-ledger lock);
+/// the slow git ref deletion + gc is returned as
+/// [`checkpoints::CheckpointRefCleanup`] and executed by the orchestrating
+/// command after the broad admission flock is released. Cleanup-only: failures
+/// are logged truthfully and never fail the whole rewind (restore and
+/// truncation already took effect; invalidation only prevents old-branch
+/// snapshots from shadowing the new branch).
+/// (The standalone restore_checkpoint IPC command was removed; only rewind/undo
+/// orchestration calls this.)
 fn invalidate_abandoned_turn_checkpoints(
     ledger: &std::path::Path,
     keep_turns: u32,
@@ -398,9 +404,11 @@ pub async fn rewind_to_turn(
     )
     .await?;
 
-    // 操作级回退准入锁：在陈旧快照和解与预检之前取得，并持有到截断 +
-    // 被弃分支索引 RMW 完成（工作区 restore 也在准入内，配对 180s 准入等待预算；
-    // 慢速 ref/gc 清理推迟到准入 flock 释放后）。
+    // Operation-level rewind admission lock: acquired before stale-snapshot
+    // reconciliation and precheck, and held until truncation + abandoned-branch
+    // index RMW complete (workspace restore is also under admission, paired
+    // with the 180 s admission wait budget; slow ref/gc cleanup is deferred
+    // until after the admission flock is released).
     let admission = tauri::async_runtime::spawn_blocking(move || {
         crate::features::sessions::lock_rewind_admission()
             .map_err(|error| format!("回退准入锁获取失败，已中止回退: {error:#}"))
@@ -408,11 +416,16 @@ pub async fn rewind_to_turn(
     .await
     .map_err(|error| format!("回退准入锁任务失败: {error}"))??;
 
-    // 定位 checkpoint + 截断可行性预检。必须在 restore 之前：先恢复代码才发现
-    // 对话无可截内容，会留下「代码已回退、对话未动」的不一致状态。
-    // 闭包无论预检成败都带回 `cleanups`：sidecar 记录先于截断落盘，只有当前
-    // transcript revision 已不再等于记录 `original_revision` 时才允许重放
-    // 作废（否则 S5→S6 崩溃窗口里截断未生效，turn N+1 快照仍属存活对话）。
+    // Locate the checkpoint + precheck truncation feasibility. Must run before
+    // restore: restoring code first and only then finding the transcript has
+    // nothing to truncate leaves the inconsistent "code rewound, chat
+    // untouched" state.
+    // The closure returns `cleanups` on both precheck success and failure: the
+    // sidecar record is persisted before truncation, so invalidation may only
+    // be replayed when the current transcript revision no longer equals the
+    // record's `original_revision` (otherwise, in the S5→S6 crash window,
+    // truncation never took effect and the turn N+1 snapshot still belongs to
+    // the live conversation).
     let store_snapshot = store.inner().clone();
     let ledger_snapshot = ledger.clone();
     let session_id_snapshot = session_id.clone();
@@ -476,12 +489,18 @@ pub async fn rewind_to_turn(
         }
         let plan = resolve_rewind_plan(entries.clone(), keep_turns, conversation_only)?;
 
-        // 备份准入预检（review P2，编排次序）：恢复工作区之前按截断落点的同一
-        // 口径跑全部备份准入（单条上限 + 全局预算余量）。先前「先恢复代码、
-        // 后发现超限被拒」会留下工作区已回滚、对话未动、无 Undo 条目、且重试
-        // 必然复现同一拒绝的死锁形态——预检让拒绝发生在任何不可逆变更之前。
-        // 预检-落点窗口由上方持有的准入 flock 闭合（无写方能在此期间改写
-        // sidecar），落点处的权威检查保持为纵深防御（同口径，拒绝语义一致）。
+        // Backup admission precheck (review P2, orchestration order): before
+        // restoring the workspace, run the full backup admission under the same
+        // rules as the truncation landing site (per-record cap + global budget
+        // headroom). Previously "restore code first, then discover the
+        // over-limit refusal" left the workspace rewound, chat untouched, no
+        // Undo entry, and a retry that necessarily reproduced the same refusal
+        // — a deadlock shape. The precheck makes the refusal happen before any
+        // irreversible change.
+        // The precheck-to-landing window is closed by the admission flock held
+        // above (no writer can rewrite the sidecar in between), and the
+        // authoritative check at the landing site remains defense in depth
+        // (same rules, same refusal semantics).
         {
             let store_precheck = store_work.clone();
             let session_id_precheck = session_id_work.clone();
@@ -494,7 +513,8 @@ pub async fn rewind_to_turn(
             .map_err(|error| format!("回退预检任务失败: {error}"))??;
         }
 
-        // 1) 恢复代码（内部强制 PreRestore，失败则中止）；降级模式跳过本步。
+        // 1) Restore code (forces a PreRestore internally, aborts on failure);
+        //    degraded mode skips this step.
         let mut restored_checkpoint = None;
         if let Some(checkpoint) = plan.checkpoint {
             let ledger_restore = ledger_work.clone();
@@ -507,12 +527,16 @@ pub async fn rewind_to_turn(
             .map_err(|error| format!("回滚检查点任务失败: {error}"))??;
             restored_checkpoint = Some(undo);
         }
-        // 2) 截断对话（被截段落先备份进 `_rewound_turns.json`，备份失败则中止；
-        //    记录绑定步骤 1 的 PreRestore id，供 undo 精确配对）。阻塞 IO 移出
-        //    async worker（会话 JSON 读 + sidecar 写 + 持久化）。
-        // 重试绑定：若上一次同 keep_turns 回退已恢复代码到 P1 却在 transcript
-        // 截断前失败（当前 revision 仍等于其 original_revision），本次 restore
-        // 新打的 PreRestore 已是恢复后树，必须回绑 P1 才能让 undo 回到原代码 W0。
+        // 2) Truncate the conversation (backing up the truncated span into
+        //    `_rewound_turns.json` first, aborting if the backup fails; the
+        //    record binds the step 1 PreRestore id for exact undo pairing).
+        //    Blocking IO is moved off the async worker (session JSON read +
+        //    sidecar write + persist).
+        // Retry binding: if a previous rewind with the same keep_turns already
+        // restored code to P1 but failed before the transcript truncation (the
+        // current revision still equals its original_revision), this restore's
+        // new PreRestore is the post-restore tree, so it must rebind P1 for
+        // undo to return to the original code W0.
         let store_truncate = store_work.clone();
         let session_id_truncate = session_id_work.clone();
         let default_pre_restore_id = restored_checkpoint
@@ -525,10 +549,13 @@ pub async fn rewind_to_turn(
             &entries,
             default_pre_restore_id,
         );
-        // 准入锁已持有（陈旧和解与预检之前取得），截断走 locked 变体传入 guard——
-        // 内部不再重复取 flock（同进程第二个描述符必冲突）。guard 带回协程后继续
-        // 持有到被弃分支索引作废完成（per-ledger 锁内的快速 RMW）；慢速 git 清理
-        // 在 guard 释放后执行。
+        // The admission lock is already held (acquired before stale
+        // reconciliation and precheck), so truncation uses the locked variant
+        // with the guard passed in — no duplicate flock inside (a second
+        // descriptor in the same process would always conflict). The guard
+        // returns to this coroutine and is held until abandoned-branch index
+        // invalidation completes (fast RMW under the per-ledger lock); slow
+        // git cleanup runs after the guard is released.
         let (truncate_result, admission) = tauri::async_runtime::spawn_blocking(move || {
             let result = store_truncate.truncate_to_user_turn_locked(
                 &session_id_truncate,
@@ -541,20 +568,26 @@ pub async fn rewind_to_turn(
         .await
         .map_err(|error| format!("截断对话任务失败: {error}"))?;
         let outcome = truncate_result.map_err(|error| match &restored_checkpoint {
-            // 代码已回退而对话未截断：备份未写成 → undo 记录不存在，「撤销回退」
-            // 不可用；独立的 restore 入口已移除。可执行的自救只有重试回退（恢复
-            // 幂等，重试会重做恢复与截断）；回滚点 id 仅作排查线索如实给出。
+            // Code was rewound but the conversation was not truncated: the
+            // backup was not written → no undo record exists, so "undo rewind"
+            // is unavailable; the standalone restore entry was removed. The
+            // only available self-recovery is retrying the rewind (restore is
+            // idempotent; the retry redoes restore and truncation); the
+            // rollback-point id is reported truthfully only as a lead.
             Some(checkpoint) => format!(
                 "代码已回退（原代码保存在回滚点 {}），但截断对话失败: {error:#}。请直接重试回退以完成截断；应用内没有单独恢复代码的入口",
                 checkpoint.id
             ),
             None => format!("截断对话失败: {error:#}"),
         })?;
-        // 2.5) 作废被截对话分支的 Turn checkpoint（P0 修复：turn 序号会被重新创作
-        //    复用，留着旧分支快照会让 first-wins 对齐锚到被遗弃分支）。降级模式同样
-        //    要作废——对话已截断，turn 复用问题与是否恢复代码无关。索引 RMW 在
-        //    per-ledger 锁内同步完成，慢速 git 子进程 + gc 结果留给外层在释放宽
-        //    准入 flock 之后执行。
+        // 2.5) Invalidate the truncated conversation branch's Turn checkpoints
+        //    (P0 fix: turn numbers are reused by newly created turns; keeping an
+        //    old-branch snapshot would anchor first-wins alignment to the
+        //    abandoned branch). Degraded mode also invalidates — the
+        //    conversation is already truncated, so turn reuse is independent of
+        //    whether code was restored. The index RMW completes synchronously
+        //    under the per-ledger lock; slow git subprocesses + gc are left to
+        //    the outer scope after the broad admission flock is released.
         let ledger_invalidate = ledger_work.clone();
         let invalidate_cleanup = tauri::async_runtime::spawn_blocking(move || {
             invalidate_abandoned_turn_checkpoints(&ledger_invalidate, keep_turns)
@@ -581,9 +614,11 @@ pub async fn rewind_to_turn(
         Err(error) => (Err(error), None),
     };
     if let Some(admission) = admission {
-        // 宽准入 flock 在慢速 git update-ref/gc 之前释放：索引 RMW 已由
-        // per-ledger 锁串行化，参与者在释放后执行不再把无关回退/反悔拖过
-        // 180s 准入等待（Err 分支的 admission 已随 async 块结束释放）。
+        // The broad admission flock is released before the slow git
+        // update-ref/gc: index RMW is already serialized by the per-ledger
+        // lock, so running cleanups after release no longer drags unrelated
+        // rewinds/undos past the 180 s admission wait (on the Err branch the
+        // admission already dropped when the async block ended).
         drop(admission);
     }
     if !deferred_cleanups.is_empty() {
@@ -740,18 +775,24 @@ pub async fn undo_last_rewind(
     )
     .await?;
 
-    // 操作级回退准入锁（与 forward rewind 同序，180s 准入等待预算）：
-    // 在可反悔预检与任何工作区/对话变更**之前**取跨进程 rewind 备份 flock，
-    // guard 持有跨 预检→恢复代码→恢复对话 全程。旧序是「先恢复代码、后由
-    // restore_rewound_turns 在内部取 scheduled_mutation → 备份锁 → flock」：
-    // sidecar flock 是全局锁，不同执行根的重叠写方（CLI 回退另一会话即现实
-    // 竞争者，本命令的执行根互斥管不到它）可让对话恢复在短有界等待后
-    // 失败——代码已反悔、对话未反悔，且等待期间还持有 forward rewind 需要
-    // 的 scheduled_mutation。先取准入锁后：准入失败（含超时）发生在任何
-    // 不可逆变更之前，等待期间不再持有任何进程内锁；持有期形状与 forward
-    // rewind 的「准入 → 恢复 → 截断」一致，两个方向无锁序倒置。持有期变长
-    // 使 purge 的 try_lock 更易跳过（孤儿条目，由增长点回收自愈）——与
-    // rewind_to_turn 的披露同一口径。
+    // Operation-level rewind admission lock (same order as forward rewind,
+    // 180 s admission wait budget): acquire the cross-process rewind backup
+    // flock BEFORE the undoability precheck and any workspace/conversation
+    // change; the guard is held across precheck → restore code → restore
+    // conversation. The old order was "restore code first, then let
+    // restore_rewound_turns internally take scheduled_mutation → backup lock →
+    // flock": the sidecar flock is global, so an overlapping writer from a
+    // different execution root (a CLI rewinding another session is a real
+    // contender the command's execution-root mutex cannot see) could make the
+    // conversation restore fail after the short bounded wait — code undone,
+    // conversation not undone, while the wait also held the scheduled_mutation
+    // that forward rewind needs. With the admission lock first: admission
+    // failure (including timeout) happens before any irreversible change and
+    // no in-process lock is held during the wait; the hold shape matches
+    // forward rewind's "admission → restore → truncate", with no lock-order
+    // inversion in either direction. The longer hold makes purge's try_lock
+    // skip more often (orphan entries self-heal through growth-point
+    // collection) — the same disclosure as rewind_to_turn.
     let admission = tauri::async_runtime::spawn_blocking(move || {
         crate::features::sessions::lock_rewind_admission()
             .map_err(|error| format!("回退准入锁获取失败，已中止反悔: {error:#}"))
