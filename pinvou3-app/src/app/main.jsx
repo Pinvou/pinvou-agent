@@ -3523,11 +3523,13 @@ const App = () => {
             return;
           }
           if (saved && saved.ok === false) {
-            setSettingsToast(
-              saved.error
+            setSettingsToast({
+              text: saved.error
                 ? `${t.uiMainApp.searchSaveFailed}: ${saved.error}`
                 : t.uiMainApp.searchSaveFailed,
-            );
+              duration: 8000,
+              multiline: true,
+            });
             return;
           }
           // The commit landed: consume exactly the edits this payload
@@ -3546,12 +3548,18 @@ const App = () => {
         return runSerializedSearchSave(async () => {
           const search = buildSearchSettingsPayload();
           const saved = await bridge.settings.saveSearchSettings(search);
-          if (saved === false || (saved && saved.ok === false)) {
-            setSettingsToast(
-              saved && saved.error
+          if (saved === false) {
+            setSettingsToast(t.uiMainApp.searchSaveFailed);
+            return false;
+          }
+          if (saved && saved.ok === false) {
+            setSettingsToast({
+              text: saved.error
                 ? `${t.uiMainApp.searchSaveFailed}: ${saved.error}`
                 : t.uiMainApp.searchSaveFailed,
-            );
+              duration: 8000,
+              multiline: true,
+            });
             return false;
           }
           // The commit landed: consume exactly the edits this payload
