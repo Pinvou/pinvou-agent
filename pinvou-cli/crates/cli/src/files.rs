@@ -246,6 +246,7 @@ fn ingest_json(result: &IngestResult) -> serde_json::Value {
         "token_estimate": result.token_estimate,
         "byte_size": result.byte_size,
         "warning": result.warning.as_deref().map(translate_ingest_warning),
+        "extraction_incomplete": result.extraction_incomplete,
     })
 }
 
@@ -331,12 +332,40 @@ fn translate_ingest_error(message: &str) -> String {
 /// side, so they never reach this field — only `ingest()`, which the CLI does
 /// not call, renders them as warnings.
 fn translate_ingest_warning(warning: &str) -> String {
+    warning
+        .lines()
+        .map(translate_ingest_warning_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn translate_ingest_warning_line(line: &str) -> String {
+    if let Some((member, inner)) = line.split_once(": ") {
+        let translated_inner = translate_ingest_warning_single(inner);
+        if translated_inner != inner {
+            return format!("{member}: {translated_inner}");
+        }
+    }
+    translate_ingest_warning_single(line)
+}
+
+fn translate_ingest_warning_single(warning: &str) -> String {
+    if let Some(rest) = warning.strip_prefix("压缩包预检列出 ")
+        && let Some((listed, tail)) = rest.split_once(" 个非目录成员，实际收集 ")
+        && let Some((collected, _)) = tail.split_once(" 个文件")
+    {
+        return format!(
+            "archive precheck listed {listed} non-directory members, but {collected} files were \
+             collected; some members may not have been extracted"
+        );
+    }
     // Prefixed diagnostics run FIRST. Their tail is the underlying OS/tool
     // error (already English, or a path) and is kept verbatim; matching them
     // before the tool-name table below also stops `pdftotext 失败: …` from
     // being mistaken for the "pdftotext is not installed" copy.
     for (prefix, english) in [
         ("文件不存在: ", "file does not exist: "),
+        ("邮件正文解析失败: ", "email body parsing failed: "),
         (
             "读取失败(可能不是文本): ",
             "read failed (may not be text): ",
@@ -432,6 +461,10 @@ fn translate_ingest_warning(warning: &str) -> String {
         (
             "压缩包为空或无可识别文件",
             "the archive is empty or holds no readable file",
+        ),
+        (
+            "嵌套压缩包未展开（防套娃）",
+            "nested archives are not expanded (recursion limit)",
         ),
         (
             "内置压缩包解析组件",
@@ -578,5 +611,62 @@ mod tests {
             !translated.starts_with("path /home/u/.m2/settings.xml crosses"),
             "the raw message must not pass through verbatim: {translated}"
         );
+    }
+
+    #[test]
+    fn ingest_warning_translates_multiline_archive_members_individually() {
+        let warning = "gbk note.txt: 文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8\n\
+                       broken.bin: 不支持的文件类型(二进制)";
+        let translated = translate_ingest_warning(warning);
+        let lines: Vec<&str> = translated.lines().collect();
+        assert_eq!(lines.len(), 2, "{translated}");
+        assert!(lines[0].starts_with("gbk note.txt: "), "{translated}");
+        assert!(lines[0].contains("decoded as GB18030/GBK"), "{translated}");
+        assert_eq!(
+            lines[1], "broken.bin: unsupported file type (binary)",
+            "{translated}"
+        );
+    }
+
+    #[test]
+    fn ingest_warning_translates_nested_email_failure_and_count_mismatch() {
+        assert_eq!(
+            translate_ingest_warning("inner.zip: 嵌套压缩包未展开（防套娃）"),
+            "inner.zip: nested archives are not expanded (recursion limit)"
+        );
+        assert_eq!(
+            translate_ingest_warning("mail.eml: 邮件正文解析失败: invalid base64 body"),
+            "mail.eml: email body parsing failed: invalid base64 body"
+        );
+        let count = translate_ingest_warning(
+            "压缩包预检列出 4 个非目录成员，实际收集 2 个文件（部分成员未落盘）",
+        );
+        assert!(count.contains("4 non-directory members"), "{count}");
+        assert!(count.contains("2 files"), "{count}");
+    }
+
+    #[test]
+    fn ingest_json_includes_extraction_incomplete_flag() {
+        let mut result = IngestResult {
+            kind: "archive".into(),
+            basename: "sample.zip".into(),
+            path: "/home/u/sample.zip".into(),
+            markdown: Some("partial".into()),
+            token_estimate: 1,
+            byte_size: 10,
+            warning: Some("member.txt: 嵌套压缩包未展开（防套娃）".into()),
+            extraction_incomplete: true,
+        };
+        let value = ingest_json(&result);
+        assert_eq!(value["extraction_incomplete"], serde_json::json!(true));
+        assert_eq!(
+            value["warning"],
+            serde_json::json!("member.txt: nested archives are not expanded (recursion limit)")
+        );
+
+        result.extraction_incomplete = false;
+        result.warning = None;
+        let complete = ingest_json(&result);
+        assert_eq!(complete["extraction_incomplete"], serde_json::json!(false));
     }
 }

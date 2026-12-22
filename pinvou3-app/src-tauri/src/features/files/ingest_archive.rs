@@ -116,6 +116,18 @@ pub(super) fn ingest_archive(
         });
     }
 
+    // Well-known desktop metadata never carries user documents; skipping it
+    // before `ingest` avoids spawning pandoc/LibreOffice on AppleDouble stubs.
+    // Other unsupported binary members still go through `ingest` and remain
+    // incomplete when their content cannot be represented.
+    let files: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|file| {
+            let rel = file.strip_prefix(&canonical_tmpdir).unwrap_or(file);
+            !is_archive_metadata_path(rel)
+        })
+        .collect();
+
     let mut sections = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut extraction_incomplete = false;
@@ -150,18 +162,21 @@ pub(super) fn ingest_archive(
     if sections.is_empty() {
         return Ok(mk_err("压缩包为空或无可识别文件".into()));
     }
-    if let Some(count_warning) =
-        archive_count_mismatch_warning(list_stats.file_entries, files.len())
-    {
-        extraction_incomplete = true;
-        warnings.push(count_warning);
-    }
-    let summary = if list_stats.file_entries == files.len() {
+    let expected_files = list_stats
+        .file_entries
+        .saturating_sub(list_stats.metadata_file_entries);
+    apply_archive_count_cross_check(
+        expected_files,
+        files.len(),
+        &mut extraction_incomplete,
+        &mut warnings,
+    );
+    let summary = if expected_files == files.len() {
         format!("压缩包 {basename} 含 {} 个文件：", files.len())
     } else {
         format!(
-            "压缩包 {basename} 预检列出 {} 个非目录成员，实际收集 {} 个文件：",
-            list_stats.file_entries,
+            "压缩包 {basename} 预检列出 {} 个非元数据成员，实际收集 {} 个文件：",
+            expected_files,
             files.len()
         )
     };
@@ -201,9 +216,43 @@ fn archive_count_mismatch_warning(listed_files: usize, extracted_files: usize) -
     (listed_files != extracted_files).then(|| {
         format!(
             "压缩包预检列出 {listed_files} 个非目录成员，实际收集 {extracted_files} 个文件\
-             （部分成员未落盘或被跳过，如名称冲突残留或条目数上限截断）"
+             （部分成员未落盘、名称冲突或预检统计不一致）"
         )
     })
+}
+
+fn apply_archive_count_cross_check(
+    listed_files: usize,
+    extracted_files: usize,
+    extraction_incomplete: &mut bool,
+    warnings: &mut Vec<String>,
+) {
+    if let Some(warning) = archive_count_mismatch_warning(listed_files, extracted_files) {
+        *extraction_incomplete = true;
+        warnings.push(warning);
+    }
+}
+
+fn is_archive_metadata_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    is_archive_metadata_member_name(&text)
+}
+
+fn is_archive_metadata_member_name(path: &str) -> bool {
+    let parts: Vec<&str> = path
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.iter().any(|part| *part == "__MACOSX") {
+        return true;
+    }
+    let Some(name) = parts.last() else {
+        return false;
+    };
+    name.starts_with("._")
+        || [".ds_store", "thumbs.db", "desktop.ini"]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
 }
 
 fn check_archive_limits(
@@ -233,9 +282,11 @@ struct ArchiveListStats {
     /// Total member entries (including directory entries, for the existing
     /// entry-cap gate).
     entries: usize,
-    /// Number of non-directory file entries (excluding the archive's own
-    /// leading block).
+    /// Number of non-directory file entries (including desktop metadata).
     file_entries: usize,
+    /// Non-directory file entries recognized as desktop metadata and skipped
+    /// after extraction, excluded from the post-extraction count check.
+    metadata_file_entries: usize,
     total_bytes: u64,
 }
 
@@ -286,66 +337,90 @@ fn map_archive_list_error(error: String) -> String {
 }
 
 fn parse_archive_list_stats(text: &str) -> Result<ArchiveListStats, String> {
-    let mut total_bytes = 0_u64;
-    for value in text
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("Size = "))
-    {
-        let size = match value.trim().parse::<u64>() {
-            Ok(size) => size,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
-                ) =>
-            {
-                return Err(ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string());
-            }
-            Err(_) => continue,
-        };
-        total_bytes = total_bytes
-            .checked_add(size)
-            .ok_or_else(|| ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string())?;
-    }
-    // The first "Path =" block of `-slt` is the archive itself and is skipped;
-    // the remaining blocks distinguish directories by Folder / Attributes.
     let lines: Vec<&str> = text.lines().collect();
-    let path_starts: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.trim_start().starts_with("Path = "))
-        .map(|(index, _)| index)
-        .collect();
+    let Some(separator) = lines.iter().position(|line| line.trim() == "----------") else {
+        return Ok(ArchiveListStats {
+            entries: 0,
+            file_entries: 0,
+            metadata_file_entries: 0,
+            total_bytes: 0,
+        });
+    };
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current = Vec::new();
+    for line in &lines[separator + 1..] {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(*line);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
     let mut entries = 0_usize;
     let mut file_entries = 0_usize;
-    for (position, &start) in path_starts.iter().enumerate().skip(1) {
-        let end = path_starts
-            .get(position + 1)
-            .copied()
-            .unwrap_or(lines.len());
+    let mut metadata_file_entries = 0_usize;
+    let mut total_bytes = 0_u64;
+    for block in blocks {
+        let Some(member_path) = block.first().and_then(|line| line.strip_prefix("Path = ")) else {
+            continue;
+        };
         entries += 1;
-        if !archive_list_block_is_dir(&lines[start..end]) {
-            file_entries += 1;
+        if archive_list_block_is_dir(&block) {
+            continue;
+        }
+        file_entries += 1;
+        if is_archive_metadata_member_name(member_path) {
+            metadata_file_entries += 1;
+        }
+        // A multiline member name can inject fake `Size = ` lines before the
+        // real fields; 7z emits the member's real `Size = ` last in its block.
+        if let Some(value) = block
+            .iter()
+            .rev()
+            .find_map(|line| line.trim().strip_prefix("Size = "))
+        {
+            let size = match value.trim().parse::<u64>() {
+                Ok(size) => size,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+                    ) =>
+                {
+                    return Err(ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string());
+                }
+                Err(_) => continue,
+            };
+            total_bytes = total_bytes
+                .checked_add(size)
+                .ok_or_else(|| ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string())?;
         }
     }
     Ok(ArchiveListStats {
         entries,
         file_entries,
+        metadata_file_entries,
         total_bytes,
     })
 }
 
 fn archive_list_block_is_dir(block: &[&str]) -> bool {
-    for line in block {
+    let mut folder = None;
+    let mut attributes_dir = None;
+    for line in block.iter().skip(1) {
         let trimmed = line.trim();
-        if let Some(folder) = trimmed.strip_prefix("Folder = ") {
-            return folder.trim() == "+";
-        }
-        if let Some(attributes) = trimmed.strip_prefix("Attributes = ") {
-            return attributes.trim_start().starts_with('D');
+        if let Some(value) = trimmed.strip_prefix("Folder = ") {
+            folder = Some(value.trim() == "+");
+        } else if let Some(value) = trimmed.strip_prefix("Attributes = ") {
+            attributes_dir = Some(value.trim_start().starts_with('D'));
         }
     }
-    false
+    folder.or(attributes_dir).unwrap_or(false)
 }
 
 fn archive_tool_missing_message() -> String {
@@ -525,7 +600,7 @@ mod tests {
     #[test]
     fn archive_list_stats_rejects_expanded_size_overflow() {
         let listing = format!(
-            "Path = archive.zip\nSize = 0\n\nPath = first.bin\nSize = {}\n\nPath = second.bin\nSize = 1\n",
+            "Path = archive.zip\nSize = 0\n\n----------\nPath = first.bin\nSize = {}\n\nPath = second.bin\nSize = 1\n",
             u64::MAX
         );
 
@@ -534,8 +609,7 @@ mod tests {
             Err(ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string())
         );
 
-        let unrepresentable_size =
-            "Path = archive.zip\nSize = 0\n\nPath = huge.bin\nSize = 18446744073709551616\n";
+        let unrepresentable_size = "Path = archive.zip\nSize = 0\n\n----------\nPath = huge.bin\nSize = 18446744073709551616\n";
         assert_eq!(
             parse_archive_list_stats(unrepresentable_size),
             Err(ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string())
@@ -545,27 +619,82 @@ mod tests {
     #[test]
     fn archive_list_stats_counts_non_directory_members() {
         let listing = concat!(
-            "Path = archive.zip\nType = zip\n\n",
+            "Path = archive.zip\nType = zip\nSize = 99999999999\nComment = Path = fake\n\n",
+            "----------\n",
             "Path = subdir\nFolder = +\nSize = 0\nAttributes = D_ drwxr-xr-x\n\n",
             "Path = a.txt\nFolder = -\nSize = 5\nAttributes = _ -rw-r--r--\n\n",
+            "Path = .DS_Store\nFolder = -\nSize = 99\n\n",
             "Path = subdir/b.txt\nFolder = -\nSize = 6\n"
         );
         assert_eq!(
             parse_archive_list_stats(listing).unwrap(),
             ArchiveListStats {
-                entries: 3,
-                file_entries: 2,
-                total_bytes: 11,
+                entries: 4,
+                file_entries: 3,
+                metadata_file_entries: 1,
+                total_bytes: 110,
             }
         );
     }
 
     #[test]
+    fn archive_list_stats_ignores_comment_and_multiline_name_spoofing() {
+        let listing = concat!(
+            "Path = archive.zip\nType = zip\nComment = note\nPath = fake_member.txt\nSize = 99999999999\n\n",
+            "----------\n",
+            "Path = dir\nPath = fake_dir\nFolder = +\nFolder = -\nSize = 1\nAttributes = _ -rw-r--r--\n\n",
+            "Path = __MACOSX/._report.txt\nFolder = -\nSize = 2\n"
+        );
+        let stats = parse_archive_list_stats(listing).unwrap();
+        assert_eq!(stats.entries, 2, "{stats:?}");
+        assert_eq!(stats.file_entries, 2, "{stats:?}");
+        assert_eq!(stats.metadata_file_entries, 1, "{stats:?}");
+        assert_eq!(stats.total_bytes, 3, "{stats:?}");
+    }
+
+    #[test]
+    fn archive_metadata_member_names_are_recognized() {
+        for path in [
+            ".DS_Store",
+            "sub/.DS_Store",
+            "__MACOSX/._doc.docx",
+            "sub/._notes.txt",
+            "Thumbs.db",
+            "sub/DESKTOP.INI",
+            "__MACOSX",
+        ] {
+            assert!(is_archive_metadata_member_name(path), "{path}");
+        }
+        for path in [
+            "report.txt",
+            "sub/.._notes.txt",
+            "sub/doc.docx",
+            ".DS_Store.txt",
+        ] {
+            assert!(!is_archive_metadata_member_name(path), "{path}");
+        }
+    }
+
+    #[test]
     fn archive_count_mismatch_warning_explains_counts() {
         assert_eq!(archive_count_mismatch_warning(2, 2), None);
-        let warning = archive_count_mismatch_warning(4, 2).expect("数量不一致必须给出警告");
+        let warning = archive_count_mismatch_warning(4, 2).expect("count mismatch warning");
         assert!(warning.contains('4'), "{warning}");
         assert!(warning.contains('2'), "{warning}");
+        assert!(!warning.contains("上限截断"), "{warning}");
+    }
+
+    #[test]
+    fn archive_count_mismatch_cross_check_sets_incomplete_and_warning() {
+        let mut incomplete = false;
+        let mut warnings = Vec::new();
+        apply_archive_count_cross_check(3, 2, &mut incomplete, &mut warnings);
+        assert!(incomplete, "mismatch branch must set extraction_incomplete");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains('3') && warnings[0].contains('2'));
+
+        apply_archive_count_cross_check(2, 2, &mut incomplete, &mut warnings);
+        assert_eq!(warnings.len(), 1, "matching counts must not add warnings");
     }
 
     #[test]
@@ -886,5 +1015,81 @@ mod tests {
         let markdown = result.markdown.unwrap();
         assert!(markdown.contains("inside subdir text"), "{markdown}");
         assert!(markdown.contains("含 1 个文件"), "{markdown}");
+    }
+    #[test]
+    fn finder_metadata_members_are_skipped_without_false_incomplete_end_to_end() {
+        if !system_tools().sevenzip {
+            return;
+        }
+        let python = crate::platform::paths::python_command();
+        if !crate::platform::os::command_exists(&python) {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-finder-metadata-test");
+        let zip = sandbox.0.join("finder.zip");
+        let script = concat!(
+            "import sys, zipfile\n",
+            "with zipfile.ZipFile(sys.argv[1], 'w') as z:\n",
+            "    z.writestr('report.txt', 'clean report body')\n",
+            "    z.writestr('sub/info.txt', 'subdirectory info body')\n",
+            "    z.writestr('.DS_Store', '\\x00\\x01desktop')\n",
+            "    z.writestr('__MACOSX/._report.txt', 'appledouble junk')\n",
+            "    z.writestr('__MACOSX/._fake.docx', 'not a real docx')\n",
+            "    z.writestr('Thumbs.db', '\\x00thumb')\n",
+            "    z.writestr('desktop.ini', 'junk ini')\n"
+        );
+        let out = std::process::Command::new(&python)
+            .arg("-c")
+            .arg(script)
+            .arg(&zip)
+            .output()
+            .expect("start Python to create Finder-style zip");
+        assert!(
+            out.status.success(),
+            "Python zip creation failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let result = ingest_test_archive(&zip);
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains("clean report body"), "{markdown}");
+        assert!(markdown.contains("subdirectory info body"), "{markdown}");
+        assert!(markdown.contains("含 2 个文件"), "{markdown}");
+        assert!(!markdown.contains("__MACOSX"), "{markdown}");
+        assert!(!markdown.contains(".DS_Store"), "{markdown}");
+    }
+
+    #[test]
+    fn archive_list_stats_handles_real_7z_comment_and_newline_member() {
+        if !system_tools().sevenzip {
+            return;
+        }
+        let python = crate::platform::paths::python_command();
+        if !crate::platform::os::command_exists(&python) {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-7z-slt-real-test");
+        let zip = sandbox.0.join("spoof.zip");
+        let script = concat!(
+            "import sys, zipfile\n",
+            "with zipfile.ZipFile(sys.argv[1], 'w') as z:\n",
+            "    z.comment = b'note\\nPath = fake_member.txt\\nSize = 99999999999\\n'\n",
+            "    z.writestr('a.txt', 'hello')\n",
+            "    z.writestr('dir\\nPath = fake_dir\\nFolder = +/b.txt', 'world')\n"
+        );
+        let out = std::process::Command::new(&python)
+            .arg("-c")
+            .arg(script)
+            .arg(&zip)
+            .output()
+            .expect("start Python for spoof zip");
+        assert!(out.status.success());
+
+        let stats = archive_list_stats(&zip).unwrap();
+        assert_eq!(stats.entries, 2, "{stats:?}");
+        assert_eq!(stats.file_entries, 2, "{stats:?}");
+        assert_eq!(stats.total_bytes, 10, "{stats:?}");
     }
 }

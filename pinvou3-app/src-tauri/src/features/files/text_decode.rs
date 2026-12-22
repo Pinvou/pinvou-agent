@@ -290,6 +290,19 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_utf16_odd_byte_and_unpaired_surrogate_are_incomplete_without_text() {
+        for bytes in [
+            [0xFF, 0xFE, 0x68].as_slice(),
+            [0xFF, 0xFE, 0x00, 0xD8].as_slice(),
+        ] {
+            let (markdown, warning, extraction_incomplete) = decode_text_bytes(bytes);
+            assert!(markdown.is_none(), "{markdown:?}");
+            assert!(warning.is_some(), "corrupt UTF-16 should explain failure");
+            assert!(extraction_incomplete, "corrupt UTF-16 must be incomplete");
+        }
+    }
+
+    #[test]
     fn looks_like_binary_30_percent_boundary() {
         // 控制字符占比阈值:严格 > 30% 才判二进制(ctrl*10 > len*3)。
         // 30/100 = 30% → 非二进制(边界外);31/100 > 30% → 二进制。
