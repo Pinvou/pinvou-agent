@@ -730,7 +730,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const introducedConflict = other => pairConflict\(formPair, other\)\s*\n\s*&& \(!editingPair \|\| !pairConflict\(editingPair, other\)\);[\s\S]{0,1800}const introducedMirror = frozenListed\.some\(other => introducedConflict\(other\) && !other\.firstRun\);/,
+  /const introducedConflict = other => pairConflict\(formPair, other\)\s*\n\s*&& \(!editingPair \|\| !pairConflict\(editingPair, other\)\);[\s\S]{0,1800}const introducedMirror = frozenListed\.some\(other => introducedConflict\(other\) && !\(other\.firstRun && editingPair === null\)\);/,
   'the frozen mirror arm must use the same pairwise INTRODUCED rule over pairs minus the edited record exact key (round-36 J+zhuowp P2: per-record pairs make the legacy allowance erasure bug structurally impossible)',
 );
 assert.match(
@@ -1102,8 +1102,8 @@ assert.equal(
 // fold must loop to the suffix-free form, same as the Rust arm.
 assert.match(
   readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
-  /const COMPLETIONS_SUFFIX = '\/chat\/completions';[\s\S]{0,120}while \(asciiLowercaseText\(text\.slice\(-COMPLETIONS_SUFFIX\.length\)\) === COMPLETIONS_SUFFIX\) \{\s*text = text\.slice\(0, -COMPLETIONS_SUFFIX\.length\);[\s\S]{0,520}?while \(tailEnd > 0 && text\.charAt\(tailEnd - 1\) === '\/'\) tailEnd -= 1;\s*text = text\.slice\(0, tailEnd\);\s*\}/,
-  'normalizeBaseUrlKey must fold the /chat/completions suffix IDEMPOTENTLY like the Rust persistence arm (strip_chat_completions_suffix loops to the suffix-free form — a single strip judged an intermediate url on a triple-suffix edit, r9 review P2), ASCII-only like the Rust probe and with a linear tail-slash scan',
+  /const stripChatCompletionsSuffixOnce = \(value\) => \{\s*let text = stripTailSlashes\(rustTrimText\(String\(value \?\? ''\)\)\);\s*const suffix = '\/chat\/completions';\s*while \(asciiLowercaseText\(text\.slice\(-suffix\.length\)\) === suffix\) \{\s*text = stripTailSlashes\(rustTrimEndText\(text\.slice\(0, -suffix\.length\)\)\);\s*\}\s*return text;[\s\S]{0,2000}?const stripChatCompletionsSuffixProbe = \(value\) => \{\s*const once = stripChatCompletionsSuffixOnce\(value\);\s*return stripChatCompletionsSuffixOnce\(once\);/,
+  'normalizeBaseUrlKey must fold the /chat/completions suffix IDEMPOTENTLY like the Rust persistence arm via stripChatCompletionsSuffixOnce (trim_url_tail entry + loop re-trimming exposed whitespace then slashes, linear index scans) composed twice in stripChatCompletionsSuffixProbe to re-trim slash-exposed tail whitespace',
 );
 // The minimax-origin swap must sit AFTER the suffix arm and BEFORE the
 // return: the swap lives in its named helper (migrateMinimaxLegacyOrigin —
@@ -1126,12 +1126,16 @@ assert.match(
 // swap reads through its named-helper call site.
 {
   const pickerSource = readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
-  const suffixArm = pickerSource.indexOf("while (asciiLowercaseText(text.slice(-COMPLETIONS_SUFFIX.length)) === COMPLETIONS_SUFFIX) {");
-  const reStrip = pickerSource.indexOf("while (tailEnd > 0 && text.charAt(tailEnd - 1) === '/') tailEnd -= 1;", suffixArm);
-  const minimax = pickerSource.indexOf('text = migrateMinimaxLegacyOrigin(text);');
-  const ret = pickerSource.indexOf('return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;');
+  const onceFn = pickerSource.indexOf('const stripChatCompletionsSuffixOnce = (value) => {');
+  const suffixArm = pickerSource.indexOf("while (asciiLowercaseText(text.slice(-suffix.length)) === suffix) {", onceFn);
+  const reStrip = pickerSource.indexOf("text = stripTailSlashes(rustTrimEndText(text.slice(0, -suffix.length)));", suffixArm);
+  const probeFn = pickerSource.indexOf('const stripChatCompletionsSuffixProbe = (value) => {', reStrip);
+  const keyRawFn = pickerSource.indexOf('const normalizeBaseUrlKeyRaw = baseUrl => {', probeFn);
+  const keyRawProbe = pickerSource.indexOf('let text = stripChatCompletionsSuffixProbe(baseUrl);', keyRawFn);
+  const minimax = pickerSource.indexOf('text = migrateMinimaxLegacyOrigin(text);', keyRawProbe);
+  const ret = pickerSource.indexOf('return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;', minimax);
   assert.ok(
-    suffixArm >= 0 && reStrip > suffixArm && minimax > reStrip && ret > minimax,
+    onceFn >= 0 && suffixArm > onceFn && reStrip > suffixArm && probeFn > reStrip && keyRawFn > probeFn && keyRawProbe > keyRawFn && minimax > keyRawProbe && ret > minimax,
     'normalizeBaseUrlKey must keep the order idempotent suffix fold → exposed-slash re-trim → minimax swap → scheme/host fold with userinfo preservation and default-port removal',
   );
 }

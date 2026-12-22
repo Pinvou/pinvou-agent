@@ -1160,58 +1160,42 @@ fn base_url_authority_matches_host(base_url: &str, expected_host: &str) -> bool 
     scheme.eq_ignore_ascii_case("https") && authority.eq_ignore_ascii_case(expected_host)
 }
 
-/// Mirror of the foundation chat-completions URL resolution
-/// (`CodeWhale/crates/tui/src/client.rs` `api_url_with_suffix` for
-/// `chat/completions`): append `/v1` to a version-less base, leave a versioned
-/// base alone, and route a `/beta` base's ordinary chat request to the
-/// standard `/v1` surface (the `/beta` path is only for strict tools). The
-/// one-shot review lane must dial the same URL as the engine main line for
-/// bare official hosts and DeepSeek `/beta` records.
+/// Mirror of the foundation main-line chat-completions URL builder
+/// (`CodeWhale/crates/tui/src/client.rs:1690` `chat_completions_url` →
+/// `:1657` `api_url_with_suffix` for `"chat/completions"` with `path_suffix`
+/// `None`, built on `:1608` `versioned_base_url` and `:1617`
+/// `unversioned_base_url`). The one-shot review lane must dial the exact same
+/// URL as the engine main line for the same `base_url`:
+/// - `versioned_base_url` trims trailing `/` and appends `/v1` unless the
+///   last segment is a version segment (`is_version_segment`: `beta` ASCII
+///   case-insensitively, or `v<digits>`/`V<digits>`);
+/// - `api_url_with_suffix` then rewrites ONLY a case-sensitive trailing
+///   `"beta"` (`versioned.ends_with("beta")`) to `{unversioned_base_url}/v1`
+///   before appending `chat/completions`. So `/beta` → `/v1`, whereas `/BETA`
+///   passes `is_version_segment` but fails `.ends_with("beta")` and stays
+///   `/BETA/chat/completions` — matching main line byte-for-byte.
+///
+/// The foundation functions are `pub(super)` inside `codewhale-tui` and not
+/// callable from this crate, so their exact logic is mirrored locally below.
+/// Review's chat body carries no `tools` and Pinvou never configures
+/// `path_suffix`, so `chat_completions_url`'s strict-tools `/beta` branch is
+/// never selected. Foundation `api_url_with_suffix` quirks are preserved
+/// deliberately for main-line parity (upstream foundation owns that builder):
+/// non-version path bases like Gemini `…/v1beta/openai` or DeepInfra
+/// `…/v1/openai` get `/v1` appended (`…/v1beta/openai/v1/chat/completions`),
+/// and `/v1/beta` becomes `/v1/v1/chat/completions`. Version-less local bases
+/// (`http://127.0.0.1:<port>`) likewise dial `/v1/chat/completions`.
 fn review_chat_completions_url(base_url: &str) -> String {
+    let path = "chat/completions";
+    let mut versioned = versioned_base_url(base_url);
+    if versioned.ends_with("beta") {
+        versioned = format!("{}/v1", unversioned_base_url(base_url));
+    }
+    format!("{}/{}", versioned.trim_end_matches('/'), path)
+}
+
+fn versioned_base_url(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
-    // The DeepSeek special surface keys on the bare version-like `beta`
-    // segment (review P2 @47eb2e46d): an authored compatibility path whose
-    // terminal component merely ENDS in "beta" (e.g. `…/web-search-beta`)
-    // must keep its own path — the old `ends_with("beta")` probe ran before
-    // the path-preservation arm and bolted `/v1` onto such bases even though
-    // `unversioned_base_url` never stripped that component.
-    if trimmed.rsplit('/').next().is_some_and(is_beta_segment) {
-        return format!(
-            "{}/v1/chat/completions",
-            unversioned_base_url(trimmed).trim_end_matches('/')
-        );
-    }
-    // Path-bearing compatibility bases keep their own path: the shipped
-    // Gemini base ends in `/v1beta/openai` and DeepInfra's in `/v1/openai` —
-    // the version-suffix check only recognizes bare version segments, so
-    // appending `/v1` there built `/v1beta/openai/v1/chat/completions` on a
-    // lane that never served that surface (review P2 @a087b1fe2). The prior
-    // lane behavior appended `/chat/completions` to whatever path the base
-    // carried; `/v1` stays a bare-host-only surface. Version-suffix bases
-    // (`/v1`, `/v2`) yield the same URL through either arm.
-    if base_url_has_path(trimmed) {
-        return format!("{trimmed}/chat/completions");
-    }
-    format!("{}/chat/completions", versioned_base_url(trimmed))
-}
-
-/// The version-like beta path component (`/beta`, the DeepSeek strict-tools
-/// surface). Case-insensitive like `is_version_segment`; a component that
-/// merely ends in "beta" (`/web-search-beta`, `/v1beta`) is an authored path
-/// and does not match.
-fn is_beta_segment(segment: &str) -> bool {
-    segment.eq_ignore_ascii_case("beta")
-}
-
-/// True when the URL carries a path beyond the authority (`scheme://host/…`).
-fn base_url_has_path(trimmed: &str) -> bool {
-    match trimmed.find("://") {
-        Some(at) => trimmed[at + 3..].contains('/'),
-        None => trimmed.contains('/'),
-    }
-}
-
-fn versioned_base_url(trimmed: &str) -> String {
     if base_url_has_version_suffix(trimmed) {
         trimmed.to_string()
     } else {
@@ -1219,7 +1203,8 @@ fn versioned_base_url(trimmed: &str) -> String {
     }
 }
 
-fn unversioned_base_url(trimmed: &str) -> String {
+fn unversioned_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
     trimmed
         .rsplit_once('/')
         .filter(|(_, segment)| is_version_segment(segment))
@@ -1251,31 +1236,25 @@ fn is_exact_kimi_code_route(base_url: &str) -> bool {
         || is_exact_https_host_path(base_url, "api.kimi.ai", "coding/v1")
 }
 
-/// 底座 `is_exact_moonshot_platform_route`（config/provider.rs）四臂逐字镜像：
-/// 精确 `api.moonshot.ai|cn /v1` **加裸 authority 臂** `https://api.moonshot.ai`
-/// /`https://api.moonshot.cn`（无 path）。客户端对无版本号的 base URL 追加
-/// `/v1`，裸 host 与其 `/v1` 拼写拨同一文档端点，按量平台不再判成网关
-/// （round-10 review 补齐漏掉的裸臂——此前裸 host 的 kimi-k3 记录审查线发
-/// `max_tokens` 而引擎主对话发 `max_completion_tokens`，劈开逐字节同线契约）。
-/// 端口、其他 path、http 降级仍 fail-closed。
+/// 底座 `is_exact_moonshot_platform_route`（config/provider.rs，`pub`）直接委托：
+/// 精确 `api.moonshot.ai|cn /v1` 加裸 authority 臂；端口、其他 path、http 降级由
+/// 底座谓词统一 fail-closed（裸 host 的 kimi-k3 记录审查线随引擎主对话发
+/// `max_completion_tokens`）。
 fn is_exact_moonshot_platform_route(base_url: &str) -> bool {
-    is_exact_https_host_path(base_url, "api.moonshot.ai", "v1")
-        || is_exact_https_host_path(base_url, "api.moonshot.cn", "v1")
-        || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.moonshot.ai")
-        || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.moonshot.cn")
+    codewhale_config::provider::is_exact_moonshot_platform_route(
+        codewhale_config::ProviderKind::Moonshot,
+        base_url,
+    )
 }
 
-/// 底座 `is_exact_minimax_chat_route`（config/provider.rs）URL 侧四臂镜像
-/// （kind 由 `ApiProvider::Minimax` 承担）：精确 `api.minimax.io|minimaxi.com
-/// /v1` **加裸 authority 臂** `https://api.minimax.io`/`https://api.minimaxi.com`
-/// ——客户端对无版本号 base 追加 `/v1`，裸 host 拨同一端点（round-10 review
-/// 补齐；此前裸 host 的 M3 记录 token 字段/adaptive thinking 在审查线双双
-/// 缺席）。端口、其他 path、http 降级仍 fail-closed。
+/// 底座 `is_exact_minimax_chat_route`（config/provider.rs，`pub`）URL 侧直接委托
+/// （kind 传 `ProviderKind::Minimax`）：精确 `api.minimax.io|minimaxi.com /v1` 加
+/// 裸 authority 臂；端口、其他 path、http 降级由底座谓词统一 fail-closed。
 fn is_exact_minimax_chat_route_base_url(base_url: &str) -> bool {
-    is_exact_https_host_path(base_url, "api.minimax.io", "v1")
-        || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1")
-        || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.minimax.io")
-        || crate::platform::prefs::is_bare_https_authority_base_url(base_url, "api.minimaxi.com")
+    codewhale_config::provider::is_exact_minimax_chat_route(
+        codewhale_config::ProviderKind::Minimax,
+        base_url,
+    )
 }
 
 /// 底座 `modelstudio_model_is_thinking_only`（client/chat.rs）名单逐字镜像：
@@ -1957,9 +1936,9 @@ fn review_chat_wire_api(wire_api: ApiProvider, route_provider: &str, model: &str
 ///   Telecomjs/Edenai/Concentrate、Antigravity 墓碑等）：底座 low 档零字段 →
 ///   审查零字段。（旧注把 DeepseekAnthropic 列在零字段臂——不准：Deepseek 臂
 ///   的 base 含 api.deepseek.com 判定会先吃掉官方 /anthropic 基址，审查发
-///   effort+enabled；但该路由审查本就拼 {base}/chat/completions 会 404、字段
-///   无从生效，且仅 `DEEPSEEK_PROVIDER` env pin 可达——非可观测线材分歧，
-///   r9 审 NIT 订正。）
+///   effort+enabled；审查 chat URL 与主对话 `api_url_with_suffix` 同源（该
+///   base 为 path-bearing 非版本尾段，底座会追加 `/v1`），且此拼写仅
+///   `DEEPSEEK_PROVIDER` env pin 可达（r9 审 NIT 订正，URL 段 round-12 对齐）。）
 /// - **Anthropic preset 例外**：preset Anthropic 在 `model_review` 里走 Messages
 ///   直连，不经本函数、当前不发思考字段——主对话 Messages adapter 会在 low 档写
 ///   `thinking:{enabled,budget_tokens}`/`{adaptive}`（client/anthropic.rs），省略
@@ -3367,57 +3346,120 @@ mod tests {
 
     #[test]
     fn review_chat_completions_url_mirrors_foundation_versioned_base() {
-        // Bare official/version-less bases append /v1 like the engine.
-        assert_eq!(
-            review_chat_completions_url("https://api.moonshot.ai"),
-            "https://api.moonshot.ai/v1/chat/completions"
-        );
-        assert_eq!(
-            review_chat_completions_url("https://api.minimax.io/"),
-            "https://api.minimax.io/v1/chat/completions"
-        );
-        assert_eq!(
-            review_chat_completions_url("http://127.0.0.1:8000"),
-            "http://127.0.0.1:8000/v1/chat/completions"
-        );
-        // Versioned bases are kept (trailing slashes trimmed).
-        assert_eq!(
-            review_chat_completions_url("https://api.moonshot.ai/v1/"),
-            "https://api.moonshot.ai/v1/chat/completions"
-        );
-        assert_eq!(
-            review_chat_completions_url("https://relay.example/v2"),
-            "https://relay.example/v2/chat/completions"
-        );
-        // DeepSeek /beta uses the standard /v1 chat surface for ordinary chat.
-        assert_eq!(
-            review_chat_completions_url("https://api.deepseek.com/beta"),
-            "https://api.deepseek.com/v1/chat/completions"
-        );
-        // Path-bearing compatibility bases keep their own path (review P2
-        // @a087b1fe2): the shipped Gemini and DeepInfra shapes never served
-        // an appended /v1 segment.
-        assert_eq!(
-            review_chat_completions_url("https://generativelanguage.googleapis.com/v1beta/openai"),
-            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-        );
-        assert_eq!(
-            review_chat_completions_url("https://api.deepinfra.com/v1/openai"),
-            "https://api.deepinfra.com/v1/openai/chat/completions"
-        );
-        // The beta special-case keys on the bare version-like segment only
-        // (review P2 @47eb2e46d): an authored path whose terminal component
-        // merely ends in "beta" keeps its path — no /v1 bolted on.
-        assert_eq!(
-            review_chat_completions_url("https://relay.example/web-search-beta"),
-            "https://relay.example/web-search-beta/chat/completions"
-        );
-        // `/v1beta` is likewise an authored path component, not the bare
-        // beta surface.
-        assert_eq!(
-            review_chat_completions_url("https://relay.example/v1beta"),
-            "https://relay.example/v1beta/chat/completions"
-        );
+        // Expected strings below are ground-truth outputs of foundation
+        // `api_url_with_suffix(base_url, "chat/completions", None)` compiled
+        // verbatim from CodeWhale client.rs — including its path-base and
+        // case-sensitive `.ends_with("beta")` quirks, so review dials the
+        // exact URL the engine main line dials.
+        let cases = [
+            (
+                "https://api.moonshot.ai",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.minimax.io/",
+                "https://api.minimax.io/v1/chat/completions",
+            ),
+            (
+                "http://127.0.0.1:8000",
+                "http://127.0.0.1:8000/v1/chat/completions",
+            ),
+            (
+                "http://localhost:11434",
+                "http://localhost:11434/v1/chat/completions",
+            ),
+            (
+                "http://localhost:11434/v1",
+                "http://localhost:11434/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/v1/",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/v1///",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://relay.example/v2",
+                "https://relay.example/v2/chat/completions",
+            ),
+            (
+                "https://relay.example/V2",
+                "https://relay.example/V2/chat/completions",
+            ),
+            (
+                "https://api.deepseek.com/beta",
+                "https://api.deepseek.com/v1/chat/completions",
+            ),
+            (
+                "https://api.deepseek.com/beta/",
+                "https://api.deepseek.com/v1/chat/completions",
+            ),
+            (
+                "https://api.deepseek.com/BETA",
+                "https://api.deepseek.com/BETA/chat/completions",
+            ),
+            (
+                "https://api.deepseek.com/v1/beta",
+                "https://api.deepseek.com/v1/v1/chat/completions",
+            ),
+            (
+                "https://api.deepseek.com/beta/v1",
+                "https://api.deepseek.com/beta/v1/chat/completions",
+            ),
+            (
+                "https://proxy.example.com/openai",
+                "https://proxy.example.com/openai/v1/chat/completions",
+            ),
+            (
+                "https://proxy.example.com/openai/v1",
+                "https://proxy.example.com/openai/v1/chat/completions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "https://generativelanguage.googleapis.com/v1beta/openai/v1/chat/completions",
+            ),
+            (
+                "https://api.deepinfra.com/v1/openai",
+                "https://api.deepinfra.com/v1/openai/v1/chat/completions",
+            ),
+            (
+                "https://api.z.ai/api/paas/v4",
+                "https://api.z.ai/api/paas/v4/chat/completions",
+            ),
+            (
+                "https://open.bigmodel.cn/api/paas/v4",
+                "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+            ),
+            (
+                "https://relay.example/web-search-beta",
+                "https://relay.example/web-search-beta/v1/chat/completions",
+            ),
+            (
+                "https://relay.example/v1beta",
+                "https://relay.example/v1beta/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai:443",
+                "https://api.moonshot.ai:443/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai:443/v1",
+                "https://api.moonshot.ai:443/v1/chat/completions",
+            ),
+        ];
+        for (base, expected) in cases {
+            assert_eq!(
+                review_chat_completions_url(base),
+                expected,
+                "review chat URL must match foundation api_url_with_suffix for {base}"
+            );
+        }
     }
 
     #[test]
@@ -6266,7 +6308,7 @@ mod tests {
             "choices": [{"message": {"content": content}}]
         })
         .to_string();
-        let mock = models_mock::spawn(&[("/chat/completions", 200, response)]);
+        let mock = models_mock::spawn(&[("/v1/chat/completions", 200, response)]);
         let bridge = review_test_bridge(&mock.base_url);
         let review = model_review(&bridge, "prompt", "user")
             .await
@@ -6299,7 +6341,7 @@ mod tests {
             " ".repeat(BOUNDED_JSON_BODY_CAP_BYTES - response.len())
         );
         assert_eq!(response.len(), BOUNDED_JSON_BODY_CAP_BYTES);
-        let mock = models_mock::spawn(&[("/chat/completions", 200, response)]);
+        let mock = models_mock::spawn(&[("/v1/chat/completions", 200, response)]);
         let bridge = review_test_bridge(&mock.base_url);
         let review = model_review(&bridge, "prompt", "user")
             .await
@@ -6324,7 +6366,7 @@ mod tests {
         clear_review_env();
 
         let oversized = BOUNDED_JSON_BODY_CAP_BYTES + 1;
-        let mock = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
+        let mock = models_mock::spawn_truncated("/v1/chat/completions", 200, "", oversized);
         let bridge = review_test_bridge(&mock.base_url);
         let err = model_review(&bridge, "prompt", "user")
             .await
@@ -6334,7 +6376,7 @@ mod tests {
             "parse chat/completions json: response too large or invalid JSON"
         );
 
-        let mock = models_mock::spawn_truncated("/chat/completions", 200, "{\"choices\":", 512);
+        let mock = models_mock::spawn_truncated("/v1/chat/completions", 200, "{\"choices\":", 512);
         let bridge = review_test_bridge(&mock.base_url);
         let err = model_review(&bridge, "prompt", "user")
             .await

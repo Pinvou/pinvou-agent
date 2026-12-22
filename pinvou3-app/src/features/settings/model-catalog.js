@@ -53,6 +53,33 @@ const rustTrimEnd = (value) => {
   while (end > 0 && RUST_TRIM_EDGE.includes(text.charAt(end - 1))) end -= 1;
   return text.slice(0, end);
 };
+
+const stripTailSlashes = (text) => {
+  let end = text.length;
+  while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
+  return text.slice(0, end);
+};
+
+// Local twin of endpoint-model-picker-logic.js stripChatCompletionsSuffixOnce
+// (verbatim one pass of Rust prefs/model.rs strip_chat_completions_suffix:
+// trim_url_tail entry, then per suffix strip `rustTrimEnd` then slash strip;
+// this file must stay import-free for the vm harness).
+const stripChatCompletionsSuffixOnce = (value) => {
+  let text = stripTailSlashes(rustTrim(value ?? ''));
+  const suffix = '/chat/completions';
+  while (asciiLowercase(text.slice(-suffix.length)) === suffix) {
+    text = stripTailSlashes(rustTrimEnd(text.slice(0, -suffix.length)));
+  }
+  return text;
+};
+
+// Two composed Rust passes, mirroring `canonical_url_key`'s probe over the
+// once-normalized persisted base_url: the second pass's entry `trim()` re-trims
+// trailing whitespace exposed by the first pass's slash strip (`" /"`).
+const stripChatCompletionsSuffixProbe = (value) => {
+  const once = stripChatCompletionsSuffixOnce(value);
+  return stripChatCompletionsSuffixOnce(once);
+};
 // The foundation `is_bare_https_authority` comparison (prefs/mod.rs
 // `is_bare_https_authority_base_url`), hand-parser style like the
 // isExactHttpsRoute twin below: leading/trailing whitespace trimmed (the
@@ -1864,20 +1891,13 @@ const CLOUD_MODEL_PROVIDERS = MODEL_CATALOG.cloud;
 function normalizeEndpointUrl(value) {
   const raw = rustTrim(value || '');
   if (!raw) return '';
-  let end = raw.length;
-  while (end > 0 && raw.charAt(end - 1) === '/') end -= 1;
-  return raw.slice(0, end);
+  // trim_url_tail + a second exposed-tail re-trim: a trailing slash strip can
+  // expose trailing whitespace (`"https://host/path /"`), which Rust re-trims
+  // on the next normalization/key pass.
+  return stripTailSlashes(rustTrimEnd(stripTailSlashes(raw)));
 }
 function normalizeOpenAiBaseUrl(value) {
-  let trimmed = normalizeEndpointUrl(value);
-  const suffix = '/chat/completions';
-  while (asciiLowercase(trimmed.slice(-suffix.length)) === suffix) {
-    trimmed = rustTrimEnd(trimmed.slice(0, -suffix.length));
-    let end = trimmed.length;
-    while (end > 0 && trimmed.charAt(end - 1) === '/') end -= 1;
-    trimmed = trimmed.slice(0, end);
-  }
-  return trimmed;
+  return stripChatCompletionsSuffixProbe(value);
 }
 function providerBaseUrl(provider) {
   if (!provider) return '';
@@ -2289,35 +2309,10 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 // deepseek-ai/awesome-deepseek-agent#311, checked 2026-09-11) and has been
 // removed.
 function deepseekOfficialSurface(baseUrl) {
-  // 预剥离入口 trim 是 strip 层的 trim_url_tail（str::trim + 尾斜杠），
-  // 与 Rust 管线第一环一致；KEY 链的 rustTrim 是另一件事，留在键层。
-  let routeProbe = rustTrim(String(baseUrl || ''));
-  let routeProbeEnd = routeProbe.length;
-  while (routeProbeEnd > 0 && routeProbe.charAt(routeProbeEnd - 1) === '/') routeProbeEnd -= 1;
-  routeProbe = routeProbe.slice(0, routeProbeEnd);
-  // ASCII fold of the 17-char tail slice per iteration (round-38 finding 7
-  // linearization; a Unicode toLowerCase would over-fold a U+212A homoglyph
-  // tail onto the suffix where the Rust strip keeps it).
-  while (asciiLowercase(routeProbe.slice(-'/chat/completions'.length)) === '/chat/completions') {
-    routeProbe = routeProbe.slice(0, -'/chat/completions'.length);
-    // The strip exposes a fresh trailing slash (a repeated separator before
-    // the completion path, "/v1//chat/completions") and can expose trailing
-    // whitespace of the original (wrapped paste) — re-trim both before the
-    // next suffix check, in the Rust per-iteration order (whitespace first,
-    // then the slashes; round-10 982 P2-6: the loop used to re-trim only
-    // the slashes, so `/v1\n/chat/completions` kept the NEL in the probe
-    // and answered null — the tier surface fell to the preset arm while
-    // dispatch still rode the official deepseek wire).
-    routeProbe = rustTrimEnd(routeProbe);
-    let strippedEnd = routeProbe.length;
-    while (strippedEnd > 0 && routeProbe.charAt(strippedEnd - 1) === '/') strippedEnd -= 1;
-    routeProbe = routeProbe.slice(0, strippedEnd);
-  }
-  // surface 谓词本身（round-11 finding 5）：只有裁尾斜杠 + ASCII 小写。
-  // REVIEW round-7: ASCII-only fold, like the Rust arm's to_ascii_lowercase
-  // (Unicode toLowerCase folds the U+212A KELVIN homoglyph and over-folded
-  // here — api.deepsee<K-212A>.com/v1 answered deepseek while the backend
-  // kept the host distinct).
+  // JS-only `/chat/completions` 预剥离（Rust 面谓词本身只 trim_end_matches('/')）：
+  // 两轮 Rust strip_chat_completions_suffix 组合探针，第二轮入口 trim 清掉第一轮
+  // 剥斜杠暴露的尾空白（`" /"`、`"\u00A0/"`），再跑底座三拼写精确成员判定。
+  const routeProbe = stripChatCompletionsSuffixProbe(baseUrl);
   const normalized = routeProbe.replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
   if (normalized === 'https://api.deepseek.com' || normalized === 'https://api.deepseek.com/v1') {
     return 'non-beta';

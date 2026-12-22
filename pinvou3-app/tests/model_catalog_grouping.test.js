@@ -40,7 +40,12 @@ vm.runInContext(
   `this.localReasoningTiers = localReasoningTiers;\n` +
   `this.reasoningEffortDisplayForTiers = reasoningEffortDisplayForTiers;\n` +
   `this.reasoningProviderForModel = reasoningProviderForModel;\n` +
-  `this.catalogImageCapableForModel = catalogImageCapableForModel;\n`,
+  `this.catalogImageCapableForModel = catalogImageCapableForModel;\n` +
+  `this.deepseekOfficialSurface = deepseekOfficialSurface;\n` +
+  `this.isOfficialDeepseekBaseUrl = isOfficialDeepseekBaseUrl;\n` +
+  `this.normalizeEndpointUrl = normalizeEndpointUrl;\n` +
+  `this.normalizeOpenAiBaseUrl = normalizeOpenAiBaseUrl;\n` +
+  `this.isOfficialKimiRouteBaseUrl = isOfficialKimiRouteBaseUrl;\n`,
   ctx,
   { filename: srcPath },
 );
@@ -2048,47 +2053,99 @@ test('the bare moonshot hosts attach the K3.1 contract like the Rust bare arms (
   );
 });
 
-test('isOfficialKimiRouteBaseUrl stays mechanically equal to the Rust gate arms (round-11 finding 10)', () => {
-  const rustSrc = fs.readFileSync(
-    path.join(__dirname, '..', 'src-tauri', 'src', 'platform', 'prefs', 'mod.rs'),
-    'utf8',
+test('isOfficialKimiRouteBaseUrl matches the 6-arm official gate and fail-closed neighbors (behavioral pin)', () => {
+  // Pure behavioral parity fixture — deliberately NO prefs/mod.rs source-text
+  // scraping, so delegating the Rust predicate to `codewhale_config` (#1031 or
+  // #982/#1031 conflict resolution) cannot break this test.
+  const officialSixArms = [
+    'https://api.moonshot.ai/v1',
+    'https://api.moonshot.cn/v1',
+    'https://api.moonshot.ai',
+    'https://api.moonshot.cn',
+    'https://api.kimi.com/coding/v1',
+    'https://api.kimi.ai/coding/v1',
+  ];
+  assert.strictEqual(new Set(officialSixArms).size, 6);
+  for (const url of officialSixArms) {
+    assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl(url), true, `${url} is an official Kimi/Moonshot route`);
+    assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl(`${url}/`), true, `trailing slash stays insignificant: ${url}/`);
+  }
+  // Scheme+authority ASCII case-insensitive, path case-sensitive.
+  assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl('HTTPS://API.MOONSHOT.AI/V1'), false, 'path V1 stays fail-closed');
+  assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl('HTTPS://API.MOONSHOT.AI/v1'), true, 'host/scheme case folds');
+
+  const failClosedNeighbors = [
+    // Explicit :443 ports (authority includes port, bare helper never strips it)
+    'https://api.moonshot.ai:443', 'https://api.moonshot.ai:443/v1',
+    'https://api.moonshot.cn:443', 'https://api.moonshot.cn:443/v1',
+    'https://api.kimi.com:443/coding/v1', 'https://api.kimi.ai:443/coding/v1',
+    // HTTP downgrades
+    'http://api.moonshot.ai/v1', 'http://api.moonshot.ai',
+    'http://api.moonshot.cn/v1', 'http://api.moonshot.cn',
+    'http://api.kimi.com/coding/v1', 'http://api.kimi.ai/coding/v1',
+    // Path case / wrong version paths
+    'https://api.moonshot.ai/V1', 'https://api.moonshot.cn/V1',
+    'https://api.moonshot.ai/v2', 'https://api.moonshot.cn/v2',
+    'https://api.kimi.com/coding/V1', 'https://api.kimi.ai/coding/V1',
+    'https://api.kimi.com/CODING/v1', 'https://api.kimi.ai/CODING/v1',
+    'https://api.kimi.com/v1', 'https://api.kimi.ai/v1',
+    // Bare Kimi Code hosts have NO bare arm in the gate
+    'https://api.kimi.com', 'https://api.kimi.ai',
+    // Lookalike subdomains / suffix hosts / relay paths
+    'https://sub.api.moonshot.ai/v1', 'https://api.moonshot.ai.evil.com/v1',
+    'https://api.moonshot.ai.proxy.example/v1', 'https://sub.api.kimi.ai/coding/v1',
+    'https://api.kimi.ai.evil.com/coding/v1', 'https://evil.com/api.kimi.ai/coding/v1',
+    'https://relay.example/api.kimi.ai/coding/v1',
+    // Query / fragment tails
+    'https://api.moonshot.ai/v1?x=1', 'https://api.moonshot.ai?x=1',
+    'https://api.moonshot.cn/v1#frag', 'https://api.moonshot.ai#frag',
+    'https://api.kimi.com/coding/v1?x=1', 'https://api.kimi.ai/coding/v1#frag',
+  ];
+  for (const url of failClosedNeighbors) {
+    assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl(url), false, `${url} must stay outside the official Kimi gate`);
+  }
+});
+
+test('exposed whitespace before trailing slash folds identically across catalog and picker folds (round-12 finding 9)', () => {
+  // Load the picker logic twin in its own bare vm context (both files keep
+  // their import-free vm contract) to assert catalog + picker agreement on
+  // exact canonical key and draftEffectiveRoute.
+  const pickerPath = path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js');
+  let pickerCode = fs.readFileSync(pickerPath, 'utf8')
+    .replace(/\bexport\s+\{[^}]+\};?/g, '').replace(/\bexport\s+/g, '');
+  const pickerCtx = {};
+  vm.createContext(pickerCtx);
+  vm.runInContext(
+    `${pickerCode}\nthis.normalizeBaseUrlKey = normalizeBaseUrlKey; this.draftEffectiveRoute = draftEffectiveRoute; this.isOfficialOpenaiBaseUrl = isOfficialOpenaiBaseUrl;\n`,
+    pickerCtx,
   );
-  const fnStart = rustSrc.indexOf('fn is_official_kimi_route_base_url(');
-  assert.notStrictEqual(fnStart, -1, 'prefs/mod.rs is_official_kimi_route_base_url moved — update this guard');
-  const fnBody = rustSrc.slice(fnStart, rustSrc.indexOf('\n}', fnStart));
-  // The gate's arm spellings, in EITHER shape: whole quoted URLs (the
-  // pre-alignment form), (authority, path) pairs handed to the foundation
-  // comparison is_exact_https_route_base_url, or bare authorities handed to
-  // is_bare_https_authority_base_url (round-10 982 P2-5, rebuilt as the
-  // pathless https://authority spelling) — all rebuild to the same
-  // canonical URL set, so this guard stays green and meaningful across the
-  // alignment while still catching a host added on one side only.
-  const rustUrls = [];
-  for (const match of fnBody.matchAll(/"(https:\/\/[^"]+)"/g)) rustUrls.push(match[1]);
-  for (const match of fnBody.matchAll(/is_exact_https_route_base_url\([^,]+,\s*"([^"]+)",\s*"([^"]+)"\)/g)) {
-    rustUrls.push(`https://${match[1]}/${match[2]}`);
+
+  const tails = [' /', '\u00A0/', '\u0085/'];
+  for (const tail of tails) {
+    const openaiUrl = `https://api.openai.com${tail}`;
+    assert.strictEqual(pickerCtx.isOfficialOpenaiBaseUrl(openaiUrl), true);
+    assert.strictEqual(pickerCtx.normalizeBaseUrlKey(openaiUrl), 'https://api.openai.com');
+    assert.strictEqual(pickerCtx.draftEffectiveRoute('', 'openai', 'gpt-6.1-sol', openaiUrl, ''), 'openai_responses');
+    assert.strictEqual(ctx.normalizeOpenAiBaseUrl(openaiUrl), 'https://api.openai.com');
+    assert.strictEqual(ctx.normalizeEndpointUrl(openaiUrl), 'https://api.openai.com');
+
+    const dsUrl = `https://api.deepseek.com${tail}`;
+    assert.strictEqual(ctx.deepseekOfficialSurface(dsUrl), 'non-beta');
+    assert.strictEqual(ctx.isOfficialDeepseekBaseUrl(dsUrl), true);
+    assert.strictEqual(pickerCtx.normalizeBaseUrlKey(dsUrl), 'https://api.deepseek.com');
+    assert.strictEqual(pickerCtx.draftEffectiveRoute('', 'deepseek', 'deepseek-flash', dsUrl, ''), '');
+
+    const dsBetaUrl = `https://api.deepseek.com/beta${tail}`;
+    assert.strictEqual(ctx.deepseekOfficialSurface(dsBetaUrl), 'beta');
+    assert.strictEqual(pickerCtx.normalizeBaseUrlKey(dsBetaUrl), 'https://api.deepseek.com/beta');
+    assert.strictEqual(pickerCtx.draftEffectiveRoute('', 'deepseek', 'deepseek-flash', dsBetaUrl, ''), '');
+
+    const customUrl = `https://gateway.example.com/custom${tail}`;
+    assert.strictEqual(ctx.normalizeEndpointUrl(customUrl), 'https://gateway.example.com/custom');
+    assert.strictEqual(ctx.normalizeOpenAiBaseUrl(customUrl), 'https://gateway.example.com/custom');
+    assert.strictEqual(pickerCtx.normalizeBaseUrlKey(customUrl), 'https://gateway.example.com/custom');
+    assert.strictEqual(pickerCtx.draftEffectiveRoute('', 'openai_compatible', 'custom-model', customUrl, ''), '');
   }
-  for (const match of fnBody.matchAll(/is_bare_https_authority_base_url\([^,]+,\s*"([^"]+)"\)/g)) {
-    rustUrls.push(`https://${match[1]}`);
-  }
-  const jsSource = fs.readFileSync(srcPath, 'utf8');
-  const fnJsStart = jsSource.indexOf('function isOfficialKimiRouteBaseUrl(');
-  assert.notStrictEqual(fnJsStart, -1, 'isOfficialKimiRouteBaseUrl moved — update this guard');
-  const fnJsBody = jsSource.slice(fnJsStart, jsSource.indexOf('\n}', fnJsStart));
-  const jsUrls = [];
-  for (const match of fnJsBody.matchAll(/'(https:[^']+)'/g)) jsUrls.push(match[1]);
-  for (const match of fnJsBody.matchAll(/isExactHttpsRoute\([^,]+,\s*'([^']+)',\s*'([^']+)'\)/g)) {
-    jsUrls.push(`https://${match[1]}/${match[2]}`);
-  }
-  for (const match of fnJsBody.matchAll(/isBareHttpsAuthorityBaseUrl\([^,]+,\s*'([^']+)'\)/g)) {
-    jsUrls.push(`https://${match[1]}`);
-  }
-  assert.ok(rustUrls.length >= 6, `rust gate arms parsed: ${rustUrls.join(', ')}`);
-  assert.deepStrictEqual(
-    [...jsUrls].sort((a, b) => a.localeCompare(b)),
-    [...new Set(rustUrls)].sort((a, b) => a.localeCompare(b)),
-    'the K3-family official URL set (bare arms included) must match the Rust gate arms',
-  );
 });
 
 // Round-11 review: MiniMax bare official hosts ride the same first-party M3
