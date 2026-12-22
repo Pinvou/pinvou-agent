@@ -427,7 +427,7 @@ fn ima_connect_sync_with_store<S: CredentialStore>(
         if !rollback_failures.is_empty() {
             return Err(format!(
                 "{err}；凭据回滚也失败：{}",
-                rollback_failures.join("; ")
+                rollback_failures.join("；")
             ));
         }
         return Err(err);
@@ -466,15 +466,16 @@ fn rollback_secret<S: CredentialStore>(
         return Ok(());
     }
     let restore = CredentialRestore::for_write(reference.clone(), previous, written.to_string());
-    restore_credential_after_failed_commit(store, &restore).map_err(|failure| match failure {
+    let result = restore_credential_after_failed_commit(store, &restore);
+    result.map_err(|failure| match failure {
         CredentialRestoreFailure::PeerCheck(message) => format!(
-            "verifying the failed save's credential also failed ({message}); the rollback was skipped and the keyring may still hold the failed save's secret"
+            "校验失败写入的凭据也失败（{message}）；已跳过凭据回滚，钥匙串中可能仍保留本次写入的凭据"
         ),
         CredentialRestoreFailure::Restore(message) => {
-            format!("restoring the previous credential failed: {message}")
+            format!("恢复原有凭据失败：{message}")
         }
         CredentialRestoreFailure::Delete(message) => {
-            format!("removing the failed save's credential failed: {message}")
+            format!("删除本次新写入的凭据失败：{message}")
         }
     })
 }
@@ -790,7 +791,12 @@ mod tests {
             "client-v2",
         )
         .unwrap_err();
-        assert!(!error.is_empty(), "the read failure must be reported");
+        assert!(
+            error.contains("校验失败写入的凭据也失败")
+                && error.contains("已跳过凭据回滚")
+                && !error.contains("verifying the failed save"),
+            "peer check failure must use the localized clause: {error}"
+        );
         assert!(
             !store
                 .ops()
@@ -798,6 +804,54 @@ mod tests {
                 .any(|op| op.starts_with("set:") || op.starts_with("delete:")),
             "an unverifiable reference must not be written: {:?}",
             store.ops()
+        );
+    }
+
+    /// Restore and delete failures on the rollback arms use the Chinese
+    /// clauses matching the surrounding `凭据回滚也失败` prefix, and a failed
+    /// restore/delete never overwrites or removes the slot.
+    #[test]
+    fn rollback_failure_clauses_are_localized_for_restore_and_delete() {
+        let restore_store = RecordingCredentialStore::new();
+        let reference = client_id_ref();
+        let label = format!("{}:{}", reference.service, reference.account);
+        restore_store.seed(&label, "client-v2");
+        restore_store.fail_set();
+
+        let restore_error = rollback_secret(
+            &restore_store,
+            &reference,
+            Some("client-v1".into()),
+            true,
+            "client-v2",
+        )
+        .unwrap_err();
+        assert!(
+            restore_error.contains("恢复原有凭据失败：injected set failure")
+                && !restore_error.contains("删除本次新写入的凭据失败"),
+            "Previous arm must use the Chinese restore clause: {restore_error}"
+        );
+        assert_eq!(
+            restore_store.get(&reference).unwrap().as_deref(),
+            Some("client-v2"),
+            "the failed restore must leave the slot's secret unchanged"
+        );
+
+        let delete_store = RecordingCredentialStore::new();
+        delete_store.seed(&label, "client-v3");
+        delete_store.fail_delete();
+
+        let delete_error =
+            rollback_secret(&delete_store, &reference, None, true, "client-v3").unwrap_err();
+        assert!(
+            delete_error.contains("删除本次新写入的凭据失败：injected delete failure")
+                && !delete_error.contains("恢复原有凭据失败"),
+            "Absent arm must use the Chinese delete clause: {delete_error}"
+        );
+        assert_eq!(
+            delete_store.get(&reference).unwrap().as_deref(),
+            Some("client-v3"),
+            "the failed delete must leave the slot's secret in place"
         );
     }
 
