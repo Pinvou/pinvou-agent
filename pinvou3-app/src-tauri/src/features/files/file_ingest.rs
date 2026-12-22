@@ -1057,7 +1057,8 @@ mod tests {
         // 全 NUL 稀疏 .txt:set_len 直接补出 20 MiB + 1 的稀疏体量;.txt 走
         // classify 直进文本摄入(不经过嗅探),NUL 内容不影响判定——本钉只证明
         // 尺寸门放行 + 全管线完成。
-        let tmp = std::env::temp_dir().join("pinvou3-ingest-legacy-cap-test.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("pinvou3-ingest-legacy-cap-test.txt");
         std::fs::File::create(&tmp)
             .unwrap()
             .set_len(20 * 1024 * 1024 + 1)
@@ -1068,7 +1069,6 @@ mod tests {
         );
         let r = ingest(&tmp);
         assert_eq!(r.kind, "text", "该体积必须走完文本摄入管线");
-        std::fs::remove_file(&tmp).ok();
     }
 
     #[test]
