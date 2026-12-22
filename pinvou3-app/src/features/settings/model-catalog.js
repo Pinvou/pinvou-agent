@@ -2270,8 +2270,9 @@ function isExactHttpsRoute(baseUrl, expectedAuthority, expectedPath) {
     && foldAsciiLower(authority) === foldAsciiLower(expectedAuthority)
     && path === expectedPath;
 }
-// 底座 is_bare_https_authority：无路径的官方裸 authority，尾斜杠全部忽略
-// （客户端会补 /v1）；带端口/其他路径/HTTP 不算。
+// Base is_bare_https_authority: a bare official authority with no path, all
+// trailing slashes ignored (the client appends /v1); ports, other paths, or
+// HTTP do not count.
 function isBareHttpsAuthority(baseUrl, expectedAuthority) {
   const normalized = stripTrailingSlashes(trimRustWhitespace(baseUrl));
   const schemeSep = normalized.indexOf('://');

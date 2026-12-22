@@ -1891,8 +1891,10 @@ pub async fn run_image_capability_probe(
         .await
 }
 
-/// 识图探测请求 URL:Anthropic 走 `anthropic_messages_url`,OpenAI 兼容走
-/// `chat_completions_url`(裸官方 Moonshot 自动补 `/v1`,与实际发送地址同源)。
+/// Image-capability probe request URL: Anthropic goes through
+/// `anthropic_messages_url`, OpenAI-compatible through `chat_completions_url`
+/// (bare official Moonshot gets `/v1` appended, same source as the actual send
+/// address).
 fn image_probe_request_url(base_url_stripped: &str, is_anthropic: bool) -> String {
     if is_anthropic {
         crate::core::model_endpoint::anthropic_messages_url(base_url_stripped)
