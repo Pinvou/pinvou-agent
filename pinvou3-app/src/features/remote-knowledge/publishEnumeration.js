@@ -14,10 +14,17 @@
 // reports `capped` when its bound is exceeded and the consumer refuses
 // instead of preparing an incomplete publish.
 
+// Publish enumeration runaway guard, shared with the Rust command's
+// `KB_PUBLISH_SNAPSHOT_MAX_CAP` (pinned equal by
+// tests/kb_switch_publish_contracts.test.mjs). The remote knowledge publish
+// lane is desktop-only (the Web access policy has no publish entries), so the
+// bound is the audited desktop total-row maximum of 20,000 (the old
+// 100 pages × 200 rows product folded into a one-shot snapshot).
+export const KB_PUBLISH_SNAPSHOT_CAP = 20000;
+
 /**
  * Consume ONE backend snapshot as the publish upload queue's source list,
  * refusing empty and truncated results.
- *
  * @param {(command: string, args: object) => Promise<{documents: Array, capped: boolean} | undefined>} invoke
  *   The Tauri transport; the production caller passes `invokeTauri`. A
  *   falsy/undefined response counts as an empty snapshot — it refuses
@@ -27,9 +34,10 @@
  *   guard). The messages are the already-translated i18n copies;
  *   `{count}` / `{cap}` in `cappedMessage` are substituted here.
  * @returns {Promise<Array>} The snapshot's documents, publish-ready.
- * @throws {Error} `emptyMessage` when the snapshot has no documents;
- *   `cappedMessage` (with `{count}` = truncated row count, `{cap}` = the
- *   bound) when the backend reports the bound was exceeded.
+ * @throws {Error} `cappedMessage` (with `{count}` = truncated row count,
+ *   `{cap}` = the bound) when the backend reports the bound was exceeded
+ *   (including a zero-row capped snapshot from a `cap: 0` request);
+ *   `emptyMessage` only for a complete, genuinely empty snapshot.
  */
 export async function preparePublishQueue(invoke, {
   collectionId,
@@ -37,15 +45,17 @@ export async function preparePublishQueue(invoke, {
   emptyMessage,
   cappedMessage,
 }) {
-  const { documents = [], capped = false } = (await invoke('kb_documents_for_publish', {
+  const snapshot = (await invoke('kb_documents_for_publish', {
     collectionId,
     cap,
   })) || {};
-  if (!documents.length) throw new Error(emptyMessage);
+  const capped = snapshot.capped || false;
+  const documents = Array.isArray(snapshot.documents) ? snapshot.documents : [];
   if (capped) {
     throw new Error(cappedMessage
       .split('{count}').join(String(documents.length))
       .split('{cap}').join(String(cap)));
   }
+  if (!documents.length) throw new Error(emptyMessage);
   return documents;
 }
