@@ -2028,6 +2028,55 @@ fn send_memory_llm_request_call_site_builds_body_through_builder() {
         !region.contains("\"temperature\""),
         "the memory request region must not re-inline a temperature field"
     );
+    assert!(
+        region.contains("chat_completions_url(&base_url)"),
+        "send_memory_llm_request must build its POST URL via \
+         chat_completions_url(&base_url) so bare official Moonshot authorities \
+         dial /v1/chat/completions instead of 404ing"
+    );
+}
+
+#[tokio::test]
+async fn send_memory_llm_request_posts_to_expected_chat_completions_paths() {
+    use crate::core::model_endpoint::models_mock;
+
+    let body = r#"{"choices":[{"message":{"content":"{}"}}]}"#.to_string();
+    let mock = models_mock::spawn(&[
+        ("/chat/completions", 200, body.clone()),
+        ("/v1/chat/completions", 200, body.clone()),
+        ("/custom/v1/chat/completions", 200, body),
+    ]);
+
+    for (suffix, expected_path) in [
+        ("", "/chat/completions"),
+        ("/v1", "/v1/chat/completions"),
+        ("/custom/v1/", "/custom/v1/chat/completions"),
+    ] {
+        let bridge = FakeMemoryReviewModel {
+            base_url: format!("{}{}", mock.base_url, suffix),
+        };
+        let content = send_memory_llm_request(
+            &bridge,
+            "review",
+            "prompt",
+            "user",
+            100,
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .expect("memory review request succeeds");
+        assert_eq!(content, "{}");
+        assert_eq!(
+            mock.hits_for(expected_path),
+            1,
+            "expected one POST to {expected_path}"
+        );
+    }
+    assert_eq!(
+        mock.hits_for("/v1/chat/completions"),
+        1,
+        "bare non-Moonshot loopback base must not insert /v1"
+    );
 }
 
 /// The memory review prompt body carries no language constraint of its own; the
@@ -2698,7 +2747,7 @@ fn memory_review_reasoning_controls_keep_kimi_gate_on_url_path() {
         assert_eq!(
             body["thinking"],
             json!({ "type": "disabled" }),
-            "{model} @ {base_url} 必须注入 thinking disable"
+            "{model} @ {base_url} must inject thinking disable"
         );
     }
 
@@ -2735,7 +2784,7 @@ fn memory_review_reasoning_controls_keep_kimi_gate_on_url_path() {
         );
         assert!(
             body.get("thinking").is_none(),
-            "{model} @ {base_url} 不应注入 thinking disable"
+            "{model} @ {base_url} must not inject thinking disable"
         );
     }
 

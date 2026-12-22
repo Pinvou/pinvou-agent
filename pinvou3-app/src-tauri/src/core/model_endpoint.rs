@@ -118,12 +118,14 @@ pub(crate) fn parse_entry_output_limit(item: &serde_json::Value) -> Option<u32> 
 /// 直接由该预算派生，两处 JSON 读取帽不会各自漂移。
 pub(crate) const BOUNDED_JSON_BODY_CAP_BYTES: usize = 8 * 1024 * 1024;
 
-/// 通用 OpenAI 兼容 `/models` 探测。探测地址与云端 probe / 连接测试同一口径
-/// （`models_probe_url`）：除裸官方 Moonshot 补 `/v1` 外，upstream 不带 `/v1`
-/// 也不补——glm `/paas/v4`、火山方舟
-/// `/api/v3`、gemini `/v1beta/openai` 的 `/models` 端点均存在，补 `/v1` 会拼成
-/// 不存在的地址永远 404。本地候选（vLLM/Ollama/LM Studio）由 discover 统一
-/// 归一成 `/v1` 结尾后传入，行为不变。
+/// Generic OpenAI-compatible `/models` probe. Uses the same URL convention as
+/// cloud probes and connection tests (`models_probe_url`): only bare official
+/// Moonshot gains `/v1`; non-bare upstreams without `/v1` do not gain it either —
+/// glm `/paas/v4`, Volcengine Ark `/api/v3`, and gemini `/v1beta/openai` all have
+/// a `/models` endpoint at their base path, and inserting `/v1` builds a
+/// nonexistent URL that always 404s. Local candidates (vLLM/Ollama/LM Studio)
+/// are normalized to end with `/v1` by discover before being passed in, so their
+/// behavior is unchanged.
 pub async fn probe_openai_models(base_url: &str) -> Option<OpenAiModelsProbe> {
     let client = shared_probe_client()?;
     let url = models_probe_url(base_url);
@@ -1666,7 +1668,11 @@ pub(crate) fn apply_anthropic_auth_headers(
 /// engine transport appends `/v1` before `chat/completions`; host one-shot
 /// calls append `/v1` the same way, otherwise the bare authority's
 /// `{base}/chat/completions` would 404. URLs already carrying `/v1`, other
-/// paths, and non-Moonshot routes keep plain concatenation.
+/// paths, and non-Moonshot routes keep plain concatenation. Explicit default
+/// port `:443` is non-bare by design (same exact-route authority rule as the
+/// foundation gates), so `https://api.moonshot.ai:443` keeps plain concatenation
+/// to `https://api.moonshot.ai:443/chat/completions`, as do query, fragment,
+/// userinfo, and `http://` variants.
 pub fn chat_completions_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if is_bare_official_moonshot_route(base_url) {
@@ -1676,8 +1682,9 @@ pub fn chat_completions_url(base_url: &str) -> String {
     }
 }
 
-/// 裸官方 Moonshot authority 判定：`is_exact_moonshot_platform_route` 精确路由
-/// 集合中去掉已带 `/v1` 的两条官方路由后的差集。
+/// Bare official Moonshot authority predicate: the difference between the
+/// `is_exact_moonshot_platform_route` exact-route set and its two official
+/// routes that already carry `/v1`.
 fn is_bare_official_moonshot_route(base_url: &str) -> bool {
     codewhale_config::provider::is_exact_moonshot_platform_route(
         codewhale_config::ProviderKind::Moonshot,
@@ -1686,10 +1693,12 @@ fn is_bare_official_moonshot_route(base_url: &str) -> bool {
         && !codewhale_config::provider::is_exact_https_route(base_url, "api.moonshot.cn", "v1")
 }
 
-/// Messages 协议请求地址：upstream 带 `/v1` 后缀直接拼 `/messages`，否则补
-/// `/v1/messages`（官方 preset 上游为 `https://api.anthropic.com`，Messages
-/// 端点在 `/v1/messages`；模型列表探测的 `models_probe_url` 对非裸 Moonshot
-/// 路由不补 `/v1`，二者口径不同，不要混用）。
+/// Messages protocol request URL: appends `/messages` directly when upstream
+/// ends in `/v1`, otherwise inserts `/v1/messages` (the official preset upstream
+/// is `https://api.anthropic.com` whose Messages endpoint lives at
+/// `/v1/messages`; model-list probing via `models_probe_url` does not insert
+/// `/v1` for non-bare Moonshot routes — the two conventions differ and must not
+/// be mixed).
 pub fn anthropic_messages_url(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
     if trimmed.ends_with("/v1") {
@@ -3003,9 +3012,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// 模型探测地址：带 `/v1` 结尾保持既有行为；非裸 Moonshot 不带 `/v1` 时不补
-    /// `/v1`，直接拼 `/models`（glm `/paas/v4`、火山方舟 `/api/v3`、gemini
-    /// `/v1beta/openai` 的 `/models` 均存在）。
+    /// Model probe URL: a trailing `/v1` keeps its existing shape; non-bare
+    /// Moonshot URLs without `/v1` do not gain `/v1` and append `/models`
+    /// directly (glm `/paas/v4`, Volcengine Ark `/api/v3`, and gemini
+    /// `/v1beta/openai` all expose `/models`).
     #[test]
     fn models_probe_url_appends_models_without_extra_v1() {
         assert_eq!(
@@ -3098,8 +3108,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Chat Completions 地址：裸官方 Moonshot authority 按底座精确路由语义
-    /// 补 `/v1`（引擎 transport 同款），其余 base URL 原样拼接。
+    /// Chat Completions URL: a bare official Moonshot authority gains `/v1`
+    /// per foundation exact-route semantics (matching the engine transport);
+    /// other base URLs are concatenated as-is.
     #[test]
     fn chat_completions_url_normalizes_bare_moonshot_authority() {
         for bare in [
@@ -3140,6 +3151,30 @@ pub(crate) mod tests {
             (
                 "https://gateway.example/custom",
                 "https://gateway.example/custom/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai:443",
+                "https://api.moonshot.ai:443/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai:443/v1",
+                "https://api.moonshot.ai:443/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai?foo=bar",
+                "https://api.moonshot.ai?foo=bar/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai#frag",
+                "https://api.moonshot.ai#frag/chat/completions",
+            ),
+            (
+                "https://u@api.moonshot.ai",
+                "https://u@api.moonshot.ai/chat/completions",
+            ),
+            (
+                "http://api.moonshot.ai",
+                "http://api.moonshot.ai/chat/completions",
             ),
         ] {
             assert_eq!(chat_completions_url(base), expected, "{base}");

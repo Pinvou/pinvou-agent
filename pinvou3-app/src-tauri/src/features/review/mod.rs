@@ -1138,9 +1138,10 @@ fn is_exact_https_host_path(base_url: &str, host: &str, path: &str) -> bool {
     codewhale_config::provider::is_exact_https_route(base_url, host, path)
 }
 
-/// Moonshot 的两个 K3 路由，直接复用底座公开守卫（不重抄解析器）：
-/// Kimi Code 会员端点是精确 `api.kimi.com|ai/coding/v1`；直连按量平台是精确
-/// `api.moonshot.ai|cn /v1` 或裸官方 authority（客户端会补 `/v1`）。
+/// The two Moonshot K3 routes, reusing the foundation's public guards (no URL
+/// parser re-implementation): Kimi Code membership is exact
+/// `api.kimi.com|ai/coding/v1`; the direct pay-as-you-go platform is exact
+/// `api.moonshot.ai|cn /v1` or a bare official authority (the client adds `/v1`).
 fn is_exact_kimi_code_route(base_url: &str) -> bool {
     codewhale_config::provider::is_exact_kimi_code_route(
         codewhale_config::ProviderKind::Moonshot,
@@ -1290,10 +1291,11 @@ fn is_exact_google_chat_route(base_url: &str) -> bool {
     host == "generativelanguage.googleapis.com" && path == "v1beta/openai"
 }
 
-/// 底座 `canonical_minimax_model_id`（tui config.rs:1316-1347）的 M3 收敛分支
-/// 镜像：`minimax`/`minimax-m3`/`minimax-m-3`/`minimax-m-3-thinking` 都收敛到
-/// 规范 id `MiniMax-M3`。引擎的换名/路由判定吃规范化后的线材型号，审查同形
-/// （2026-11-07 r3 审 M8：原文比较让手写别名拼写劈开字段决策）。
+/// Mirrors the M3 convergence branch of foundation `canonical_minimax_model_id`
+/// (tui config.rs:1316-1347): `minimax` / `minimax-m3` / `minimax-m-3` /
+/// `minimax-m-3-thinking` converge to `MiniMax-M3`. Used by the MiniMax thinking
+/// adaptive arm on the already-canonicalized wire model; token-limit field
+/// selection compares the wire model without re-folding custom-namespace aliases.
 fn canonical_minimax_model_is_m3(model: &str) -> bool {
     let normalized = model.trim().to_ascii_lowercase();
     let normalized = normalized.replace(['_', ' '], "-");
@@ -1652,19 +1654,19 @@ fn openai_reasoning_family_model(model_lower: &str) -> bool {
         )
 }
 
-/// 引擎 Chat Completions 线的 token 上限字段换名（`apply_provider_token_limit`，
-/// CodeWhale client/chat.rs）逐字镜像：四类路由发 `max_completion_tokens` 而非
-/// `max_tokens`——XiaomiMimo、OpenAI 推理家族、精确 MiniMax-M3 第一方路由、
-/// 直连 Moonshot 受支持型号名单（`is_exact_direct_moonshot_supported_route`：
-/// kimi-k3 / kimi-k2.6 / kimi-k2.7-code / kimi-k2.7-code-highspeed /
-/// kimi-k3.1-pro / kimi-k3.1-pro-highspeed）。Kimi Code 会员端点
-/// （api.kimi.com|ai/coding/v1）**不在**换名集合：2026-09-30 实测线材就是
-/// `max_tokens`。审查镜像同一换名，一次性请求才与主对话逐字节同线（旧线在所有
-/// 路由都发 `max_tokens`，对这些路由是静默错配）。
-/// 身份按引擎同源 ApiProvider 分类（见 model_review 注）：`kimi`/`moonshotai`/
-/// `MoonShot` 等拼写都归一 Moonshot kind，不再有原文比较劈开字段决策的洞
-/// （2026-11-07 r3 审 M7）；MiniMax 类先做底座同款型号规范化
-/// （`canonical_minimax_model_id` M3 收敛分支，M8）。
+/// Mirrors the engine's Chat Completions token-limit field swap
+/// (`apply_provider_token_limit`, CodeWhale client/chat.rs): four route classes
+/// send `max_completion_tokens` instead of `max_tokens` — XiaomiMimo, the OpenAI
+/// reasoning family, exact first-party MiniMax-M3, and the direct Moonshot
+/// supported roster (`is_exact_direct_moonshot_supported_route`: kimi-k3,
+/// kimi-k2.6, kimi-k2.7-code, kimi-k2.7-code-highspeed, kimi-k3.1-pro,
+/// kimi-k3.1-pro-highspeed). Kimi Code membership (`api.kimi.com|ai/coding/v1`)
+/// is **not** in the swap set: live wire checks on 2026-09-30 confirmed it uses
+/// `max_tokens`. `model` must already be the caller's canonical wire model
+/// (`canonical_wire_model_for_review`), matching engine
+/// `wire_model_for_provider_route`: custom namespaces such as
+/// `https://api.minimaxi.com/v1` keep raw model ids like `minimax-m-3`, which
+/// foundation `is_exact_minimax_m3_route` (config.rs:10818-10829) does not swap.
 fn review_max_tokens_field(api: ApiProvider, base_url: &str, model: &str) -> &'static str {
     const DIRECT_MOONSHOT_SUPPORTED_MODELS: [&str; 6] = [
         "kimi-k3",
@@ -1678,10 +1680,16 @@ fn review_max_tokens_field(api: ApiProvider, base_url: &str, model: &str) -> &'s
     let direct_moonshot_supported = api == ApiProvider::Moonshot
         && is_exact_moonshot_platform_route(base_url)
         && DIRECT_MOONSHOT_SUPPORTED_MODELS.contains(&model_lower.as_str());
+    // Foundation `is_exact_minimax_m3_route` (tui config.rs:10818-10829) on the
+    // already-canonicalized `model`. DEFAULT_MINIMAX_MODEL is pub(crate) in
+    // foundation provider_defaults.rs:156, so use its literal "MiniMax-M3".
+    // Never re-fold aliases here: custom model namespaces keep raw aliases.
     let exact_minimax_m3 = api == ApiProvider::Minimax
-        && (is_exact_https_host_path(base_url, "api.minimax.io", "v1")
-            || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1"))
-        && canonical_minimax_model_is_m3(model);
+        && codewhale_config::provider::is_exact_minimax_chat_route(
+            codewhale_config::ProviderKind::Minimax,
+            base_url,
+        )
+        && model.trim().eq_ignore_ascii_case("MiniMax-M3");
     if api == ApiProvider::XiaomiMimo
         || (api == ApiProvider::Openai && openai_reasoning_family_model(&model_lower))
         || direct_moonshot_supported
@@ -1740,23 +1748,29 @@ fn review_chat_wire_api(wire_api: ApiProvider, route_provider: &str, model: &str
 ///   （deepseek_effort 表 Low 档，shared DeepSeek table 同臂）。注意
 ///   `response_format=json_object` × thinking 常开这一组合未实测（旧线是
 ///   thinking 关 + json_object；k3 的组合不迁移）；若网关拒绝，以 HTTP 错误浮出。
-/// - K3 双路由特例（先于通用 Kimi 臂；底座用路由层在通用臂之后改写同一线材，
-///   这里直接归类、字段只写一次，线材等价）：
-///   Kimi Code 会员端点（精确 api.kimi.com|ai/coding/v1 × k3|k3-256k）发嵌套
-///   `thinking:{enabled,effort:low}`（`apply_kimi_code_k3_reasoning_effort`）；
-///   直连按量平台（精确 api.moonshot.ai|cn /v1 或裸 authority × kimi-k3）always-thinking、只接受
-///   顶层 `reasoning_effort`，发 `reasoning_effort=low` 且不发 `thinking`
-///   （`apply_direct_moonshot_k3_reasoning_effort`："a generic Moonshot `thinking`
-///   payload is not truthful for this route"；服务端缺省档是 max，漏发档位 = 档位
-///   漂移到 max）。K3.1 家族（kimi-k3.1-pro[-highspeed]/k3.1-pro[-highspeed]，含
-///   `[1m]` 声明后缀）在通用臂**前**发零字段：引擎 send-path 刻意把 K3.1 effort
-///   解析为 None，omission 即文档有效形态（prefs/mod.rs K3.1 契约；
-///   `review_model_is_moonshot_k31` 镜像同一附加条件与型号名单）。
-/// - Kimi 全家族（Moonshot kind / Kimi preset / moonshot.cn|.ai、api.kimi.com|ai
-///   host 嗅探——路由方言跟端点走，身份无关的已记载拓宽）：`thinking.enabled`——
-///   官方接入要求思考常开（底座 #3024、image_capability 名单同口径）。底座通用
-///   Moonshot 臂对 dashscope URL 照发 enabled（thinking-only 名单抑制按身份门控
-///   在 Modelstudio 臂），审查同形，不再自行按 URL 抑制。
+/// - K3 dual-route special case (before the generic Kimi arm; the base rewrites
+///   the same wire body in its route layer after the generic layer, whereas review
+///   classifies directly and writes each field once, yielding an equivalent body):
+///   Kimi Code membership (exact api.kimi.com|ai/coding/v1 x k3|k3-256k) sends
+///   nested `thinking:{enabled,effort:low}` (`apply_kimi_code_k3_reasoning_effort`);
+///   the direct pay-as-you-go platform (exact api.moonshot.ai|cn /v1 or bare
+///   authority x kimi-k3) is always-thinking and only accepts top-level
+///   `reasoning_effort`, so it sends `reasoning_effort=low` and no `thinking`
+///   (`apply_direct_moonshot_k3_reasoning_effort`: "a generic Moonshot `thinking`
+///   payload is not truthful for this route"; the server default tier is max, so
+///   omitting effort drifts the tier to max). The K3.1 family
+///   (kimi-k3.1-pro[-highspeed] / k3.1-pro[-highspeed], including `[1m]` suffixes)
+///   sends zero fields before the generic arm: the engine send path deliberately
+///   resolves K3.1 effort to None, so omission is the documented valid shape
+///   (prefs/mod.rs K3.1 contract; `review_model_is_moonshot_k31` mirrors the same
+///   attachment conditions and model roster).
+/// - Kimi family (Moonshot kind / Kimi preset / moonshot.cn|.ai, api.kimi.com|ai
+///   host sniffing — route dialect follows the endpoint, a documented
+///   identity-independent widening): `thinking.enabled` — official access requires
+///   thinking to stay on (foundation #3024, same roster as image_capability). The
+///   base's generic Moonshot arm also sends enabled on dashscope URLs (suppression
+///   for the thinking-only roster is identity-gated in the Model Studio arm), and
+///   review matches without extra URL-based suppression.
 /// - Model Studio（Modelstudio* 四 kind，底座 `apply_modelstudio_route_reasoning_controls`
 ///   镜像）：非精确 Alibaba Chat 端点 fail-close 零字段；精确端点上 thinking-only
 ///   名单（qwen3.8-max[+preview]、kimi-k2.7-code 系）无开关不发字段，hybrid 名单
@@ -1821,14 +1835,16 @@ fn review_chat_wire_api(wire_api: ApiProvider, route_provider: &str, model: &str
 /// - xAI：grok-4.5|4.6 在精确 api.x.ai/v1 端点收顶层档位 → `reasoning_effort=low`
 ///   （底座 `apply_xai_grok_4_6_reasoning_effort`；grok-4.7——Xai preset 默认——
 ///   不收档位，两端都不发；非第一方网关两端也都不发）。
-/// - 其余 kind（Anthropic/MinimaxAnthropic/Openmodel、Custom、
-///   Stepfun/Sakana/LongCat/OpencodeGo/Zen、Mistral（low 档底座实发为空）、
-///   Telecomjs/Edenai/Concentrate、Antigravity 墓碑等）：底座 low 档零字段 →
-///   审查零字段。（旧注把 DeepseekAnthropic 列在零字段臂——不准：Deepseek 臂
-///   的 host 含 api.deepseek.com 判定会先吃掉官方 /anthropic 基址，审查发
-///   effort+enabled；但该路由审查本就拼 {base}/chat/completions 会 404、字段
-///   无从生效，且仅 `DEEPSEEK_PROVIDER` env pin 可达——非可观测线材分歧，
-///   r9 审 NIT 订正。）
+/// - Other kinds (Anthropic/MinimaxAnthropic/Openmodel, Custom,
+///   Stepfun/Sakana/LongCat/OpencodeGo/Zen, Mistral (base low tier sends no field),
+///   Telecomjs/Edenai/Concentrate, Antigravity tombstones, etc.): base low tier
+///   writes zero fields -> review writes zero fields. (An older note listed
+///   DeepseekAnthropic in the zero-field arm — inaccurate: the Deepseek arm's
+///   host check for api.deepseek.com matches the official /anthropic base URL
+///   first, so review sends effort+enabled; however, review dials
+///   {base}/chat/completions on that route, which 404s before fields matter, and
+///   it is reachable only via the `DEEPSEEK_PROVIDER` env pin, so there is no
+///   observable wire divergence — corrected in r9 review NIT.)
 /// - **Anthropic preset 例外**：preset Anthropic 在 `model_review` 里走 Messages
 ///   直连，不经本函数、当前不发思考字段——主对话 Messages adapter 会在 low 档写
 ///   `thinking:{enabled,budget_tokens}`/`{adaptive}`（client/anthropic.rs），省略
@@ -1947,14 +1963,17 @@ fn apply_review_thinking_controls(
         }
         return;
     }
-    // 以下 Doubao/z.ai/Mimo/Minimax（及上方 Deepseek 臂）的 URL 嗅探是**已记载
-    // 拓宽**，与 Kimi 家族同性质：路由方言跟端点走，与身份/preset 无关——
-    // OpenaiCompatible preset 直指官方端点（无 vendor 戳）时身份落 Openai，
-    // 底座零字段，但官方端点真实方言就是思考字段（底座注释"URL 嗅探变体"测试
-    // 同口径钉住，2026-11-09 审 m3 补记载）。嗅探与 `core::reasoning_dialect`
-    // 共用结构化 host 解析（按 host 精确/子域匹配，忽略 port/userinfo/path/query，
-    // 不做子串匹配，lookalike 主机/路径片段不会命中；r5 审 NIT 澄清出处非底座
-    // heritage）。
+    // URL sniffing for Doubao/z.ai/Mimo/Minimax below (and the Deepseek arm
+    // above) is a documented widening, same as the Kimi family: the route dialect
+    // follows the endpoint rather than identity/preset. When an OpenaiCompatible
+    // preset points directly at an official endpoint (no vendor stamp), identity
+    // resolves to Openai and the base writes zero fields, while the official
+    // endpoint's real dialect is its thinking fields (pinned by the base's "URL
+    // sniff variant" tests; documented 2026-11-09 review m3). Sniffing shares
+    // `core::reasoning_dialect`'s structured host parsing (exact host or subdomain
+    // match, ignoring port/userinfo/path/query, never substring matching, so
+    // lookalike hosts and path fragments do not match; r5 review NIT clarified
+    // this is review heritage, not a base rule).
     if preset == ModelPreset::Doubao
         || api == ApiProvider::Volcengine
         || crate::core::reasoning_dialect::base_url_host_matches(
@@ -2461,9 +2480,9 @@ mod tests {
     /// 引擎本地处理（always_thinking 归一）一致。
     #[test]
     fn review_thinking_controls_pick_lowest_tier_never_off() {
-        // Kimi Code 会员 K3（精确 api.kimi.com|ai/coding/v1 × k3|k3-256k）：嵌套
-        // effort 线（底座 apply_kimi_code_k3_reasoning_effort），无顶层档位；
-        // 尾斜杠按底座语义忽略。
+        // Kimi Code membership K3 (exact api.kimi.com|ai/coding/v1 x k3|k3-256k):
+        // nested effort wire (base apply_kimi_code_k3_reasoning_effort) with no
+        // top-level tier; trailing slashes are ignored per base semantics.
         // r5 审 NIT：两个拼写全钉（k3-256k 未钉时，删掉臂成员的突变全绿，
         // 256k 拼写静默落通用臂——嵌套 effort 没了，档位漂到服务器默认）。
         for k3_model in ["k3", "k3-256k"] {
@@ -2486,9 +2505,10 @@ mod tests {
             );
         }
 
-        // 直连按量平台 K3（精确 api.moonshot.cn|ai /v1 或裸 authority × kimi-k3）：always-thinking
-        // 路由只收顶层 reasoning_effort → low，且**不发 thinking**（底座
-        // apply_direct_moonshot_k3_reasoning_effort；Kimi preset 默认路由走这里）。
+        // Direct pay-as-you-go platform K3 (exact api.moonshot.cn|ai /v1 or bare
+        // authority x kimi-k3): the always-thinking route only accepts top-level
+        // reasoning_effort=low and sends **no thinking** field (base
+        // apply_direct_moonshot_k3_reasoning_effort; Kimi preset default route).
         let mut k3direct = json!({});
         apply_review_thinking_controls(
             &mut k3direct,
@@ -2578,8 +2598,9 @@ mod tests {
             json!({ "type": "enabled", "effort": "low" }),
             "{k3_url_only}"
         );
-        // api.kimi.ai 海外会员端点 URL-only：与 api.kimi.com 同嵌套 effort 线；
-        // 非 vacuous（base 无此 host 嗅探/路由时落零字段，删 predicate 即红）。
+        // URL-only api.kimi.ai overseas membership endpoint: same nested effort
+        // wire as api.kimi.com; non-vacuous (without host sniffing/routing on base
+        // it falls through to zero fields, so deleting the predicate turns red).
         let mut k3_url_only_kimi_ai = json!({});
         apply_review_thinking_controls(
             &mut k3_url_only_kimi_ai,
@@ -2593,8 +2614,8 @@ mod tests {
             json!({ "type": "enabled", "effort": "low" }),
             "{k3_url_only_kimi_ai}"
         );
-        // 裸 Moonshot authority URL-only：直连 K3 的顶层 effort 线（不是通用
-        // enabled），钉住裸路由连接判定与 /v1 等价。
+        // Bare Moonshot authority URL-only: direct K3's top-level effort wire
+        // (not generic enabled), pinning bare-route matching as equivalent to /v1.
         let mut k3_direct_bare_url_only = json!({});
         apply_review_thinking_controls(
             &mut k3_direct_bare_url_only,
@@ -3330,9 +3351,12 @@ mod tests {
                 "K3.1 ({model}) 必须零字段: {k31}"
             );
         }
-        // api.kimi.ai 海外会员路由的 K3.1 附加必须可观测：openai 身份下空 body
-        // 无法区分「附件成功零字段」与「未识别路由落零字段」（旧两行是 vacuous
-        // 用例，删掉路由仍绿）；直接钉 helper 的附加结果与 lookalike 否例。
+        // K3.1 attachment on the overseas api.kimi.ai membership route must be
+        // observable: under Openai identity an empty body cannot distinguish
+        // "attached and intentionally wrote zero fields" from "unrecognized route
+        // fell through to zero fields" (the old two rows were vacuous and stayed
+        // green when the route was deleted); pin the helper's attachment result
+        // and lookalike negatives directly.
         assert!(
             review_model_is_moonshot_k31(
                 review_api("openai"),
@@ -4009,13 +4033,14 @@ mod tests {
         );
     }
 
-    /// 引擎 token 上限字段换名判定逐字钉（`apply_provider_token_limit` 四类：
-    /// XiaomiMimo / OpenAI 推理家族 / 精确 MiniMax-M3 路由 / 直连 Moonshot 受支持
-    /// 型号名单 `is_exact_direct_moonshot_supported_route`——kimi-k3、kimi-k2.6、
-    /// kimi-k2.7-code、kimi-k2.7-code-highspeed、kimi-k3.1-pro、
-    /// kimi-k3.1-pro-highspeed）；Kimi Code 会员端点
-    /// （api.kimi.com|ai/coding/v1）明确**不**换——那是 2026-09-30 实测过的
-    /// `max_tokens` 线。
+    /// Pins the engine's token-limit field swap (`apply_provider_token_limit`
+    /// four classes: XiaomiMimo / OpenAI reasoning family / exact MiniMax-M3
+    /// route / direct Moonshot supported roster
+    /// `is_exact_direct_moonshot_supported_route` — kimi-k3, kimi-k2.6,
+    /// kimi-k2.7-code, kimi-k2.7-code-highspeed, kimi-k3.1-pro,
+    /// kimi-k3.1-pro-highspeed). Kimi Code membership
+    /// (`api.kimi.com|ai/coding/v1`) explicitly does **not** swap — live wire on
+    /// 2026-09-30 uses `max_tokens`.
     #[test]
     fn review_max_tokens_field_mirrors_engine_swap() {
         assert_eq!(
@@ -4098,7 +4123,7 @@ mod tests {
                 "k3"
             ),
             "max_tokens",
-            "Kimi Code 会员端点不换字段名(实测线材钉)"
+            "Kimi Code membership keeps max_tokens (live-probed wire)"
         );
         assert_eq!(
             review_max_tokens_field(
@@ -4135,14 +4160,14 @@ mod tests {
                 "MiniMax-M3"
             ),
             "max_tokens",
-            "MiniMax 换名只在精确第一方路由"
+            "MiniMax swap only applies on exact first-party routes"
         );
-        // r3 审 M7：引擎按 ApiProvider::parse（大小写不敏感 + 别名表）归一身份，
-        // `kimi`/`MOONSHOT` 拼写在引擎侧换名 → 审查必须同换。
+        // r3 review M7: the engine classifies identity via ApiProvider::parse
+        // (case-insensitive plus alias table), so `kimi`/`MOONSHOT` spellings swap.
         assert_eq!(
             review_max_tokens_field(review_api("kimi"), "https://api.moonshot.ai/v1", "kimi-k3"),
             "max_completion_tokens",
-            "`kimi` 是 Moonshot kind 的注册别名——换名判定按 kind 命中"
+            "`kimi` is a registered alias of Moonshot kind, so swap keys off kind"
         );
         assert_eq!(
             review_max_tokens_field(
@@ -4151,7 +4176,7 @@ mod tests {
                 "kimi-k3"
             ),
             "max_completion_tokens",
-            "大小写归一后换名"
+            "case-normalized Moonshot identity swaps"
         );
         assert_eq!(
             review_max_tokens_field(
@@ -4160,59 +4185,284 @@ mod tests {
                 "kimi-k3"
             ),
             "max_completion_tokens",
-            "别名归一后换名"
+            "alias-normalized Moonshot identity swaps"
         );
-        // r3 审 M8：引擎换名判定吃规范化后的线材型号
-        // （canonical_minimax_model_id 把 minimax-m-3 收敛到 MiniMax-M3），
-        // 审查同形——手写别名拼写不再劈开字段决策。
-        assert_eq!(
-            review_max_tokens_field(
-                review_api("minimax"),
+        // Direct review_max_tokens_field input is the already-canonicalized wire
+        // model: canonical MiniMax-M3 matches case-insensitively, raw aliases and
+        // non-M3 ids do not (alias convergence is canonical_wire_model_for_review's
+        // job and is pinned through the full pipeline below).
+        for model in ["MiniMax-M3", "minimax-m3", "MINIMAX-M3"] {
+            assert_eq!(
+                review_max_tokens_field(review_api("minimax"), "https://api.minimax.io/v1", model),
+                "max_completion_tokens",
+                "canonical MiniMax-M3 spelling swaps case-insensitively: {model}"
+            );
+        }
+        for model in ["minimax-m-3", "MINIMAX_M_3", "minimax", "MiniMax-M2.7"] {
+            assert_eq!(
+                review_max_tokens_field(review_api("minimax"), "https://api.minimax.io/v1", model),
+                "max_tokens",
+                "uncanonicalized alias or non-M3 id does not swap here: {model}"
+            );
+        }
+        // Route boundary negatives for Moonshot swap: http downgrade, explicit
+        // ports (including default :443), query, fragment, uppercase /V1 path, and
+        // lookalike hosts are not exact Moonshot platform routes.
+        for base in [
+            "http://api.moonshot.cn/v1",
+            "http://api.moonshot.ai/v1",
+            "https://api.moonshot.cn:8443/v1",
+            "https://api.moonshot.ai:443/v1",
+            "https://api.moonshot.ai:443",
+            "https://api.moonshot.ai/v1?foo=1",
+            "https://api.moonshot.ai?foo=1",
+            "https://api.moonshot.ai/v1#frag",
+            "https://api.moonshot.ai/V1",
+            "https://api.moonshot.ai/V1/",
+            "https://api.moonshot.ai.evil.example/v1",
+            "https://api.moonshot.cn.evil.example/v1",
+            "https://api.moonshot.ai@evil.example/v1",
+            "https://user@api.moonshot.ai/v1",
+            "https://evil.example/api.moonshot.ai/v1",
+        ] {
+            assert_eq!(
+                review_max_tokens_field(review_api("moonshot"), base, "kimi-k3"),
+                "max_tokens",
+                "{base} is not an exact Moonshot platform route, must keep max_tokens"
+            );
+        }
+    }
+
+    #[test]
+    fn review_max_tokens_field_minimax_matches_canonical_wire_pipeline() {
+        let api = review_api("minimax");
+        for (base, raw_model, expected_wire, expected_field) in [
+            // api.minimaxi.com/v1 is a custom model namespace in the foundation
+            // (`provider_base_url_is_official` only lists default
+            // https://api.minimax.io/v1), so aliases stay raw on the wire and raw
+            // "minimax-m-3" does NOT swap to max_completion_tokens — matching
+            // engine apply_provider_token_limit on the identical URL and body model.
+            (
+                "https://api.minimaxi.com/v1",
+                "minimax-m-3",
+                "minimax-m-3",
+                "max_tokens",
+            ),
+            (
+                "https://api.minimaxi.com/v1",
+                "MiniMax-M3",
+                "MiniMax-M3",
+                "max_completion_tokens",
+            ),
+            (
+                "https://api.minimaxi.com/v1",
+                "minimax",
+                "minimax",
+                "max_tokens",
+            ),
+            // Default official namespace canonicalizes known aliases first.
+            (
                 "https://api.minimax.io/v1",
-                "minimax-m-3"
+                "minimax-m-3",
+                "MiniMax-M3",
+                "max_completion_tokens",
             ),
-            "max_completion_tokens",
-            "minimax-m-3 规范收敛到 MiniMax-M3 → 换名"
-        );
-        assert_eq!(
-            review_max_tokens_field(
-                review_api("minimax"),
+            (
                 "https://api.minimax.io/v1",
-                "MINIMAX_M_3"
+                "MINIMAX_M_3",
+                "MiniMax-M3",
+                "max_completion_tokens",
             ),
-            "max_completion_tokens",
-            "下划线/大小写别名同样收敛换名"
-        );
-        assert_eq!(
-            review_max_tokens_field(
-                review_api("minimax"),
-                "https://api.minimax.io/v1",
-                "MiniMax-M2.7"
+            // Bare official MiniMax authorities are in is_exact_minimax_chat_route
+            // (route gate true), but are a custom model namespace compared with
+            // default /v1, so raw aliases stay raw; exact MiniMax-M3 still swaps.
+            (
+                "https://api.minimax.io",
+                "minimax-m-3",
+                "minimax-m-3",
+                "max_tokens",
             ),
-            "max_tokens",
-            "非 M3 规范型号不换"
-        );
-        // r6 审 NIT：直连 K3 路由门的 scheme/authority 严格轴（is_exact_https_route
-        // 镜像语义）此前无负钉——http 降级与端口变体都不是直连平台，不得换字段名
-        // （否则思考臂/字段名同时劈线）。
-        assert_eq!(
-            review_max_tokens_field(
-                review_api("moonshot"),
-                "http://api.moonshot.cn/v1",
-                "kimi-k3"
+            (
+                "https://api.minimax.io",
+                "MiniMax-M3",
+                "MiniMax-M3",
+                "max_completion_tokens",
             ),
-            "max_tokens",
-            "http 降级不算直连 K3 路由——换名要求 https 官方 authority"
-        );
-        assert_eq!(
-            review_max_tokens_field(
-                review_api("moonshot"),
-                "https://api.moonshot.cn:8443/v1",
-                "kimi-k3"
+            (
+                "https://api.minimaxi.com",
+                "minimax-m-3",
+                "minimax-m-3",
+                "max_tokens",
             ),
-            "max_tokens",
-            "端口变体是另一 authority，不算直连 K3 路由"
-        );
+            (
+                "https://api.minimaxi.com",
+                "MiniMax-M3",
+                "MiniMax-M3",
+                "max_completion_tokens",
+            ),
+        ] {
+            let wire_model = canonical_wire_model_for_review(api, base, raw_model);
+            assert_eq!(
+                wire_model, expected_wire,
+                "canonical wire model mismatch for {raw_model} @ {base}"
+            );
+            assert_eq!(
+                review_max_tokens_field(api, base, &wire_model),
+                expected_field,
+                "token field mismatch for wire {wire_model} @ {base}"
+            );
+        }
+
+        for bare in ["https://api.minimax.io", "https://api.minimaxi.com"] {
+            assert!(
+                codewhale_config::provider::is_exact_minimax_chat_route(
+                    codewhale_config::ProviderKind::Minimax,
+                    bare,
+                ),
+                "foundation chat route gate includes bare MiniMax authorities: {bare}"
+            );
+            assert!(
+                codewhale_config::provider_preserves_custom_base_url_model(
+                    codewhale_config::ProviderKind::Minimax,
+                    bare,
+                ),
+                "foundation custom-model gate preserves bare-authority model namespace: {bare}"
+            );
+        }
+
+        // Differential cross-check against foundation route gate + exact M3 gate
+        // over host x path-shape x spelling combinations.
+        for base in [
+            "https://api.minimax.io/v1",
+            "https://api.minimaxi.com/v1",
+            "https://api.minimax.io",
+            "https://api.minimaxi.com",
+        ] {
+            for raw_model in [
+                "MiniMax-M3",
+                "minimax-m3",
+                "MINIMAX-M3",
+                "minimax-m-3",
+                "minimax",
+                "MiniMax-M2.7",
+            ] {
+                let wire_model = canonical_wire_model_for_review(api, base, raw_model);
+                let expected = if codewhale_config::provider::is_exact_minimax_chat_route(
+                    codewhale_config::ProviderKind::Minimax,
+                    base,
+                ) && wire_model.trim().eq_ignore_ascii_case("MiniMax-M3")
+                {
+                    "max_completion_tokens"
+                } else {
+                    "max_tokens"
+                };
+                assert_eq!(
+                    review_max_tokens_field(api, base, &wire_model),
+                    expected,
+                    "pipeline mismatch for {raw_model} -> {wire_model} @ {base}"
+                );
+            }
+        }
+
+        // Exact MiniMax route gate negatives even with canonical MiniMax-M3.
+        for base in [
+            "https://api.minimax.io:443/v1",
+            "https://api.minimax.io:443",
+            "http://api.minimax.io/v1",
+            "http://api.minimaxi.com/v1",
+            "https://api.minimax.io/v1?foo=1",
+            "https://api.minimax.io/v1#frag",
+            "https://api.minimax.io/V1",
+            "https://api.minimax.io.evil.example/v1",
+            "https://evil.example/api.minimax.io/v1",
+        ] {
+            let wire_model = canonical_wire_model_for_review(api, base, "MiniMax-M3");
+            assert_eq!(
+                review_max_tokens_field(api, base, &wire_model),
+                "max_tokens",
+                "{base} is outside is_exact_minimax_chat_route"
+            );
+        }
+    }
+
+    #[test]
+    fn review_thinking_controls_reject_non_kimi_vendor_host_lookalikes() {
+        for (lookalikes, positives) in [
+            (
+                vec![
+                    "https://api.deepseek.com.evil.example/v1",
+                    "https://evil.example/api.deepseek.com/v1",
+                    "https://api.deepseek.com@evil.example/v1",
+                ],
+                vec!["https://api.deepseek.com/v1"],
+            ),
+            (
+                vec![
+                    "https://ark.volces.com.evil.example/api/v3",
+                    "https://evil.example/volces.com/api/v3",
+                    "https://my-volcengine-proxy.local/api/v3",
+                    "https://my-volcengine-proxy.local/volcengine.com",
+                ],
+                vec![
+                    "https://ark.volces.com/api/v3",
+                    "https://ark.cn-volces.com/api/v3",
+                    "https://ark.volcengine.com/api/v3",
+                    "https://ark.volcengine.cn/api/v3",
+                ],
+            ),
+            (
+                vec![
+                    "https://open.bigmodel.cn.evil.example/api/paas/v4",
+                    "https://api.z.ai.evil.example/api/paas/v4",
+                    "https://evil.example/bigmodel.cn/api/paas/v4",
+                ],
+                vec![],
+            ),
+            (
+                vec![
+                    "https://api.xiaomimimo.com.evil.example/v1",
+                    "https://evil.example/xiaomimimo.com/v1",
+                ],
+                vec!["https://api.xiaomimimo.com/v1"],
+            ),
+            (
+                vec![
+                    "https://api.minimaxi.com.evil.example/v1",
+                    "https://api.minimax.chat.evil.example/v1",
+                    "https://evil.example/minimaxi.com/v1",
+                ],
+                vec!["https://api.minimaxi.com/v1"],
+            ),
+        ] {
+            for base in positives {
+                let mut body = json!({});
+                apply_review_thinking_controls(
+                    &mut body,
+                    review_api("openai"),
+                    ModelPreset::OpenaiCompatible,
+                    base,
+                    "test-model",
+                );
+                assert!(
+                    !body.as_object().expect("body object").is_empty(),
+                    "positive vendor route {base} must write thinking controls"
+                );
+            }
+            for base in lookalikes {
+                let mut body = json!({});
+                apply_review_thinking_controls(
+                    &mut body,
+                    review_api("openai"),
+                    ModelPreset::OpenaiCompatible,
+                    base,
+                    "test-model",
+                );
+                assert!(
+                    body.as_object().expect("body object").is_empty(),
+                    "lookalike URL {base} must not inherit vendor URL sniff controls: {body}"
+                );
+            }
+        }
     }
 
     /// Pin the call site, not just the builder: the builder pin above goes

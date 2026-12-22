@@ -1824,10 +1824,12 @@ fn image_capability_transport_error(err: &reqwest::Error) -> ImageCapabilityTest
     image_capability_result("error", false, summary, None)
 }
 
-/// 识图探测核心(设计 §7.3):向 image_probe_request_url 拼出的地址 POST 内置纯色 PNG,
-/// 返回 `ImageCapabilityTestResult`(不发 Result 错误——连接失败等也收敛为结果)。
-/// 入参与凭据解析和 test_model_connection 一致:表单新填 key 优先,否则读已保存凭据。
-/// 复用方:设置页「测试图片能力」按钮。
+/// Image-capability probe core (design section 7.3): POSTs the built-in solid-color
+/// PNG to the URL assembled by image_probe_request_url, returning
+/// `ImageCapabilityTestResult` (never a Result error — connection failures also
+/// fold into a result). Input and credential resolution match
+/// test_model_connection: a newly entered form key wins, otherwise the saved
+/// credential is read. Used by the Settings page "Test image capability" button.
 pub async fn run_image_capability_probe(
     model: &str,
     base_url: &str,
