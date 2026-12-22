@@ -127,7 +127,10 @@ function bootWebBridge() {
   });
   vm.runInContext(readSharedHelpers(), context, { filename: 'shared/bridge-shared-helpers.js' });
   vm.runInContext(readSharedMessages(), context, { filename: 'shared/bridge-messages.js' });
-  vm.runInContext(read('bridge.js').replaceAll('window.TauriBridge = {', 'window.TauriBridge = { __testState: state,'), context, { filename: 'platform/web/bridge.js' });
+  const bridgeSource = read('bridge.js')
+    .replaceAll('window.TauriBridge = {', 'window.TauriBridge = { __testState: state,')
+    .replace('\n  window.TauriBridge = { __testState: state,', '\n  window.TauriBridge = { __testState: state, __testSessionStates: sessionStates, __testReconcileRemoteTurn: reconcileRemoteTurn,');
+  vm.runInContext(bridgeSource, context, { filename: 'platform/web/bridge.js' });
   const flat = windowObject.TauriBridge;
   const rawTestState = flat.__testState;
   assert.equal(typeof flat.getState, 'function', 'Web transport must expose its private flat state');
@@ -136,6 +139,8 @@ function bootWebBridge() {
   return {
     flat,
     testState: rawTestState,
+    sessionStates: flat.__testSessionStates,
+    reconcileRemoteTurn: flat.__testReconcileRemoteTurn,
     view() { return flat.getState(); },
     leave() { flat.createNewSession(); }, // enterDraft：activeSessionId → null，零 invoke
     defer(name) {
@@ -347,6 +352,11 @@ test('Web recovery slow disk hydration retains the cached child notice of a term
     durableLoads += 1;
     return savedWithParentTurn(id);
   });
+  const childReceipt = childRecoveryPayload('scheduled-child').model_recovery;
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'agent:child', event: 'model_recovery', timestamp: Date.now() - 1000,
+      ts: new Date(Date.now() - 1000).toISOString(), model_recovery: childReceipt },
+  ]);
   await rt.sessions.switchToSession('scheduled-child');
   rt.emit('chat:transient_error', childRecoveryPayload('scheduled-child'));
   await rt.sessions.switchToSession('other');
@@ -776,6 +786,62 @@ test('web 权威对账：运行中的后台 shell 卡必须在 reconcile 后保�
     item.background === true && item.state === 'running' && item.toolId === 't-1');
   assert.ok(survivor,
     '权威重载不得丢弃仍在运行的后台 shell 卡（transcript 无 taskId/background，无法重建）');
+});
+
+test('Web reconcileRemoteTurn idle commit drops stale foreground waiting even with open local turnTimeline', async () => {
+  for (const runInBackground of [false, true]) {
+    const rt = bootWebBridge();
+    const sid = runInBackground ? 'chat-fg-bg-reconcile' : 'chat-fg-fg-reconcile';
+    const t0 = Date.now() - 60_000;
+    const receipt = {
+      state: 'waiting', operation_id: `fg-reconcile-${runInBackground ? 'bg' : 'fg'}`,
+      attempt: 2, max_attempts: 20, next_retry_at_ms: t0 + 120_000,
+    };
+    rt.setHandler('web_access_load_session_chunk', () => chunkResponse({
+      metadata: { id: sid, title: sid },
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'Durable prompt' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'Durable answer' }] },
+      ],
+      artifacts: [],
+      transcript_revision: 'rev-closed',
+    }));
+    rt.setHandler('get_session_timeline', async () => []);
+    assert.equal(await rt.sessions.switchToSession(sid), true);
+    rt.emit('chat:turn_started', { session_id: sid });
+    rt.emit('chat:transient_error', {
+      session_id: sid, error: 'Rate limit exceeded: fixture', model_recovery: receipt,
+    });
+    assert.ok(rt.view().chatItems.some(item => item.modelRecovery?.operation_id === receipt.operation_id
+      && item.modelRecovery.state === 'waiting'), 'precondition: active foreground waiting bubble');
+    assert.ok(rt.view().turnTimeline.some(event => event.event === 'model_recovery'
+      && event.model_recovery?.operation_id === receipt.operation_id), 'precondition: local turnTimeline holds open wait row');
+    if (runInBackground) {
+      assert.equal(await rt.sessions.switchToSession('chat-other'), true);
+    }
+
+    const buf = rt.sessionStates[sid];
+    assert.ok(buf, 'session buffer tracked');
+    // Simulate a remote-turn authority reconcile armed on a buffer whose local
+    // turnTimeline still lacks the closing assistant_done row.
+    buf.localTurnOwned = false;
+    buf.busy = false;
+    buf.remoteTurnActive = true;
+    buf.remoteTerminalSeen = true;
+    buf.remoteExpectedAssistantKey = '';
+    buf.remoteCommittedRevision = '';
+
+    assert.equal(await rt.reconcileRemoteTurn(sid), true, 'authoritative reconcile succeeded');
+    assert.equal(buf.busy, false, 'buffer committed idle busy=false');
+    assert.equal(buf.chatItems.some(item => item.modelRecovery?.operation_id === receipt.operation_id), false,
+      `stale foreground waiting must not survive idle reconcile (background=${runInBackground})`);
+    if (!runInBackground) {
+      assert.equal(rt.view().busy, false);
+      assert.equal(rt.view().chatItems.some(item => item.modelRecovery?.operation_id === receipt.operation_id), false,
+        'visible active working set has no stale foreground waiting bubble');
+      assert.equal(rt.view().messages.length, 2, 'durable closed transcript installed in active view');
+    }
+  }
 });
 
 test('web discardPlan：成功路径必须回写 planResolutionConfirmed（tauri 对齐）', async () => {

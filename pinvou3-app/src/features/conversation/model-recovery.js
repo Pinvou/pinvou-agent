@@ -79,19 +79,63 @@ export function sameRecoveryReceiptIdentity(left, right) {
   return Boolean(leftAttempt && leftAttempt === recoveryAttempt(right));
 }
 
+function nonEmptyStringOrNull(value) {
+  if (value == null || value === '') return null;
+  return String(value);
+}
+
 export function analyzeRecoveryTimeline(events = []) {
   const entries = [];
   const byKey = new Map();
   const terminalTurnIds = new Set();
   const supersededStartTurnIds = new Set();
-  const seenStartTurnIds = new Set();
+  let lastSeenStartTurnId = null;
   const closedAgents = new Set();
+  // Open waiting entries only, indexed so turn/agent/adoption lookups never scan
+  // the whole history on every event (keeps long-session analysis near-linear).
+  const openForegroundByTurn = new Map();
+  const foregroundByTurn = new Map();
+  const openChildByAgent = new Map();
+  const openNoOpAdoptBySignature = new Map();
+  const openOpAdoptBySignature = new Map();
 
-  function updateEntryTurn(entry, turnId) {
-    if (turnId) entry.turnId = String(turnId);
+  function addToBucket(map, key, entry) {
+    let bucket = map.get(key);
+    if (!bucket) {
+      bucket = new Set();
+      map.set(key, bucket);
+    }
+    bucket.add(entry);
   }
 
-  function closeEntry(entry, closedState, turnClosed = false) {
+  function removeFromBucket(map, key, entry) {
+    const bucket = map.get(key);
+    if (!bucket || !bucket.delete(entry)) return;
+    if (bucket.size === 0) map.delete(key);
+  }
+
+
+  function indexEntry(entry) {
+    const agentId = recoveryAgentId(entry.receipt);
+    if (agentId) addToBucket(openChildByAgent, agentId, entry);
+    else addToBucket(openForegroundByTurn, String(entry.turnId || ''), entry);
+    const signature = recoveryAttemptSignature(entry.receipt);
+    if (!signature) return;
+    const targetMap = recoveryOperationId(entry.receipt) ? openOpAdoptBySignature : openNoOpAdoptBySignature;
+    addToBucket(targetMap, signature, entry);
+  }
+
+  function unindexEntry(entry) {
+    const agentId = recoveryAgentId(entry.receipt);
+    if (agentId) removeFromBucket(openChildByAgent, agentId, entry);
+    else removeFromBucket(openForegroundByTurn, String(entry.turnId || ''), entry);
+    const signature = recoveryAttemptSignature(entry.receipt);
+    if (!signature) return;
+    const targetMap = recoveryOperationId(entry.receipt) ? openOpAdoptBySignature : openNoOpAdoptBySignature;
+    removeFromBucket(targetMap, signature, entry);
+  }
+
+  function closeEntryState(entry, closedState, turnClosed = false) {
     entry.closed = true;
     entry.closedState = closedState;
     if (turnClosed) entry.turnClosed = true;
@@ -101,47 +145,58 @@ export function analyzeRecoveryTimeline(events = []) {
     }
   }
 
+  function closeEntry(entry, closedState, turnClosed = false) {
+    unindexEntry(entry);
+    closeEntryState(entry, closedState, turnClosed);
+  }
+
   function applyUserStart(turnId) {
-    for (const seenId of seenStartTurnIds) {
-      if (seenId !== turnId) supersededStartTurnIds.add(seenId);
+    if (lastSeenStartTurnId !== null && lastSeenStartTurnId !== turnId) {
+      supersededStartTurnIds.add(lastSeenStartTurnId);
     }
-    seenStartTurnIds.add(turnId);
-    for (const entry of entries) {
-      if (entry.closed || recoveryAgentId(entry.receipt)) continue;
-      if (String(entry.turnId || '') === turnId) continue;
-      closeEntry(entry, 'turn_closed', true);
-      if (entry.turnId) terminalTurnIds.add(String(entry.turnId));
+    lastSeenStartTurnId = turnId;
+    for (const [openTurnId, bucket] of [...openForegroundByTurn.entries()]) {
+      if (openTurnId === turnId) continue;
+      for (const entry of [...bucket]) {
+        closeEntry(entry, 'turn_closed', true);
+        if (entry.turnId) terminalTurnIds.add(String(entry.turnId));
+      }
     }
   }
 
   function applyAssistantDone(turnId) {
     terminalTurnIds.add(turnId);
-    for (const entry of entries) {
-      if (recoveryAgentId(entry.receipt)) continue;
-      if (String(entry.turnId || '') !== turnId) continue;
-      closeEntry(entry, 'turn_closed', true);
-    }
+    const bucket = foregroundByTurn.get(turnId);
+    if (!bucket) return;
+    for (const entry of [...bucket]) closeEntry(entry, 'turn_closed', true);
   }
 
   function applyRecoveryTerminal(agentId) {
     closedAgents.add(agentId);
-    for (const entry of entries) {
-      if (recoveryAgentId(entry.receipt) === agentId && !entry.closed) {
-        closeEntry(entry, 'agent_terminal');
-      }
+    const bucket = openChildByAgent.get(agentId);
+    if (!bucket) return;
+    for (const entry of [...bucket]) closeEntry(entry, 'agent_terminal');
+  }
+
+  function updateEntryTurn(entry, turnId) {
+    if (!turnId) return;
+    const nextTurn = String(turnId);
+    if (entry.turnId === nextTurn) return;
+    if (!recoveryAgentId(entry.receipt)) {
+      removeFromBucket(foregroundByTurn, String(entry.turnId || ''), entry);
+    }
+    entry.turnId = nextTurn;
+    if (!recoveryAgentId(entry.receipt)) {
+      addToBucket(foregroundByTurn, nextTurn, entry);
     }
   }
 
-  function applyReceiptToEntry(entry, receipt, turnId) {
+  function applyReceiptState(entry, receipt, turnId) {
     const isWaiting = receipt.state === 'waiting';
     const nextAttempt = numericAttempt(receipt);
     if (!isWaiting) {
       entry.receipt = receipt;
-      entry.closed = true;
-      entry.closedState = receipt.state;
-      if (nextAttempt != null && (entry.closedAttempt == null || nextAttempt > entry.closedAttempt)) {
-        entry.closedAttempt = nextAttempt;
-      }
+      closeEntryState(entry, receipt.state, false);
       updateEntryTurn(entry, turnId);
       return;
     }
@@ -159,7 +214,7 @@ export function analyzeRecoveryTimeline(events = []) {
           && nextAttempt != null && entry.closedAttempt != null && nextAttempt > entry.closedAttempt);
       if (turnBlocked || !reopenable) return;
     } else if (turnBlocked) {
-      closeEntry(entry, 'turn_closed', true);
+      closeEntryState(entry, 'turn_closed', true);
       return;
     } else {
       const currentAttempt = numericAttempt(entry.receipt);
@@ -170,6 +225,12 @@ export function analyzeRecoveryTimeline(events = []) {
     entry.closedState = null;
     entry.turnClosed = false;
     updateEntryTurn(entry, turnId);
+  }
+
+  function applyReceiptToEntry(entry, receipt, turnId) {
+    unindexEntry(entry);
+    applyReceiptState(entry, receipt, turnId);
+    if (!entry.closed && entry.receipt && entry.receipt.state === 'waiting') indexEntry(entry);
   }
 
   // Identity transitions between op-less and op-bearing wire forms of ONE
@@ -183,23 +244,22 @@ export function analyzeRecoveryTimeline(events = []) {
   // waiting starts its own open lineage instead of hijacking an existing one.
   function adoptReceiptEntry(receipt, turnId, key) {
     if (!key) return false;
+    const operationId = recoveryOperationId(receipt);
+    if (operationId && receipt.state === 'waiting') return false;
     const existingForKey = byKey.get(key);
     if (existingForKey && existingForKey.receipt !== receipt) return false;
     const signature = recoveryAttemptSignature(receipt);
     if (!signature) return false;
-    const agentId = recoveryAgentId(receipt);
-    const operationId = recoveryOperationId(receipt);
-    const candidates = entries.filter(entryCandidate => (
-      !entryCandidate.closed
-      && entryCandidate.receipt.state === 'waiting'
-      && recoveryAttemptSignature(entryCandidate.receipt) === signature
-      && recoveryAgentId(entryCandidate.receipt) === agentId
-      && Boolean(recoveryOperationId(entryCandidate.receipt)) !== Boolean(operationId)
-      && (!turnId || !entryCandidate.turnId || String(entryCandidate.turnId) === String(turnId))
-    ));
+    const pool = (operationId ? openNoOpAdoptBySignature : openOpAdoptBySignature).get(signature);
+    if (!pool || pool.size === 0) return false;
+    const candidates = [];
+    for (const candidateEntry of pool) {
+      if (!turnId || !candidateEntry.turnId || String(candidateEntry.turnId) === String(turnId)) {
+        candidates.push(candidateEntry);
+      }
+    }
     if (candidates.length !== 1) return false;
     const candidate = candidates[0];
-    if (operationId && receipt.state === 'waiting') return false;
     if (!operationId && receipt.state === 'waiting') {
       const leftRetry = Number(receipt.next_retry_at_ms);
       const rightRetry = Number(candidate.receipt.next_retry_at_ms);
@@ -237,6 +297,7 @@ export function analyzeRecoveryTimeline(events = []) {
       turnClosed: false,
     };
     entries.push(created);
+    if (!agentId) addToBucket(foregroundByTurn, String(created.turnId || ''), created);
     if (key) byKey.set(key, created);
     applyReceiptToEntry(created, receipt, turnId);
   }
@@ -271,14 +332,14 @@ export function analyzeRecoveryTimeline(events = []) {
 
   function matchEntry(receipt, turnId = null) {
     if (!receipt) return null;
-    const turnFilter = turnId != null && turnId !== '' ? String(turnId) : null;
+    const turnFilter = nonEmptyStringOrNull(turnId);
     const agentId = recoveryAgentId(receipt);
     const operationId = recoveryOperationId(receipt);
     const matchesOuterTurn = entry => (
       !turnFilter || Boolean(agentId) || !entry.turnId || String(entry.turnId) === turnFilter
     );
-    for (const key of [recoveryReceiptKey(receipt, turnFilter)]) {
-      if (!key) continue;
+    const key = recoveryReceiptKey(receipt, turnFilter);
+    if (key) {
       const direct = byKey.get(key);
       if (direct && matchesOuterTurn(direct)) return direct;
     }
@@ -298,10 +359,9 @@ export function analyzeRecoveryTimeline(events = []) {
     let bestScore = scoreOf(best);
     for (let index = 1; index < candidates.length; index += 1) {
       const score = scoreOf(candidates[index]);
-      if (score >= bestScore) {
-        best = candidates[index];
-        bestScore = score;
-      }
+      if (score < bestScore) continue;
+      best = candidates[index];
+      bestScore = score;
     }
     return best;
   }
@@ -409,47 +469,67 @@ export function recoveryNotice(receipt, language) {
     .replace('{time}', () => time || copy.modelRecoveryUnknownTime);
 }
 
+function lastUserItemIndex(list) {
+  let lastUserIndex = -1;
+  for (let index = 0; index < list.length; index += 1) {
+    if (list[index]?.type === 'user') lastUserIndex = index;
+  }
+  return lastUserIndex;
+}
+
+function isUpsertTargetMatch(item, index, context) {
+  const { receipt, agentId, operationId, scopeTurn, segmentStart } = context;
+  if (recoveryAgentId(item.modelRecovery) !== agentId) return false;
+  const itemOp = recoveryOperationId(item.modelRecovery);
+  if ((operationId || itemOp) && operationId !== itemOp) return false;
+  const itemScope = nonEmptyStringOrNull(item.recoveryTurnId);
+  if (itemScope && scopeTurn && itemScope !== scopeTurn) return false;
+  // Untagged foreground item above the current turn's user bubble belongs
+  // to an older turn and must not be overwritten by the current turn.
+  if (scopeTurn && !itemScope && !agentId && index < segmentStart) return false;
+  if (!operationId && !scopeTurn && !itemScope) {
+    if (agentId) return recoveryTurnId(item.modelRecovery) === recoveryTurnId(receipt);
+    return sameRecoveryReceiptIdentity(item.modelRecovery, receipt);
+  }
+  return true;
+}
+
+function findUpsertExistingIndex(list, context) {
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const item = list[index];
+    if (!item?.modelRecovery) continue;
+    if (isUpsertTargetMatch(item, index, context)) return index;
+  }
+  return -1;
+}
+
+function shouldSkipExistingUpsert(existing, receipt) {
+  if (receipt.state !== 'waiting') return false;
+  const lastReceipt = existing.modelRecovery || {};
+  const lastAttempt = numericAttempt(lastReceipt);
+  const incomingAttempt = numericAttempt(receipt);
+  if (lastReceipt.state !== 'waiting') {
+    // Closed/settled notices never reopen on stale or same-attempt waits and
+    // recovered episodes stay closed; cancelled/stopped reopen on a newer attempt.
+    const reopenableState = lastReceipt.state === 'cancelled' || lastReceipt.state === 'stopped';
+    const strictlyNewer = incomingAttempt != null && lastAttempt != null && incomingAttempt > lastAttempt;
+    return !reopenableState || !strictlyNewer;
+  }
+  if (existing.legacyConversationOnly) return true;
+  return lastAttempt != null && incomingAttempt != null && incomingAttempt < lastAttempt;
+}
+
 export function upsertRecoveryNotice(receipt, items, addItem, language, owningTurnId = null) {
   const text = recoveryNotice(receipt, language);
   if (text === null) return false;
   const list = Array.isArray(items) ? items : [];
-  const scopeTurn = owningTurnId != null && owningTurnId !== '' ? String(owningTurnId) : null;
+  const scopeTurn = nonEmptyStringOrNull(owningTurnId);
   const agentId = recoveryAgentId(receipt);
   const operationId = recoveryOperationId(receipt);
-  let lastUserIndex = -1;
-  for (let index = 0; index < list.length; index += 1) {
-    if (list[index] && list[index].type === 'user') lastUserIndex = index;
-  }
-  const inCurrentSegment = index => index >= lastUserIndex + 1;
-  let existingIndex = -1;
-  for (let index = list.length - 1; index >= 0; index -= 1) {
-    const item = list[index];
-    if (!item?.modelRecovery) continue;
-    const itemAgent = recoveryAgentId(item.modelRecovery);
-    if (itemAgent !== agentId) continue;
-    const itemOp = recoveryOperationId(item.modelRecovery);
-    if (operationId || itemOp) {
-      if (!(operationId && itemOp && operationId === itemOp)) continue;
-    }
-    const itemScope = item.recoveryTurnId != null && item.recoveryTurnId !== ''
-      ? String(item.recoveryTurnId)
-      : null;
-    if (itemScope && scopeTurn && itemScope !== scopeTurn) continue;
-    if (scopeTurn && !itemScope && !agentId && !inCurrentSegment(index)) {
-      // Untagged foreground item above the current turn's user bubble belongs
-      // to an older turn and must not be overwritten by the current turn.
-      continue;
-    }
-    if (!operationId && !scopeTurn && !itemScope) {
-      if (agentId) {
-        if (recoveryTurnId(item.modelRecovery) !== recoveryTurnId(receipt)) continue;
-      } else if (!sameRecoveryReceiptIdentity(item.modelRecovery, receipt)) {
-        continue;
-      }
-    }
-    existingIndex = index;
-    break;
-  }
+  const lastUserIndex = lastUserItemIndex(list);
+  const existingIndex = findUpsertExistingIndex(list, {
+    receipt, agentId, operationId, scopeTurn, segmentStart: lastUserIndex + 1,
+  });
   const existing = existingIndex >= 0 ? list[existingIndex] : null;
   if (!text) {
     if (existing) {
@@ -457,20 +537,7 @@ export function upsertRecoveryNotice(receipt, items, addItem, language, owningTu
       existing.legacyConversationOnly = true;
     }
   } else if (existing) {
-    const lastReceipt = existing.modelRecovery || {};
-    const lastAttempt = numericAttempt(lastReceipt);
-    const incomingAttempt = numericAttempt(receipt);
-    if (receipt.state === 'waiting' && lastReceipt.state !== 'waiting') {
-      // Closed/settled notices never reopen on stale or same-attempt waits and
-      // recovered episodes stay closed; cancelled/stopped reopen on a newer attempt.
-      const reopenableState = lastReceipt.state === 'cancelled' || lastReceipt.state === 'stopped';
-      const strictlyNewer = incomingAttempt != null && lastAttempt != null && incomingAttempt > lastAttempt;
-      if (!reopenableState || !strictlyNewer) return true;
-    } else if (receipt.state === 'waiting' && existing.legacyConversationOnly) {
-      return true;
-    } else if (receipt.state === 'waiting' && lastAttempt != null && incomingAttempt != null && incomingAttempt < lastAttempt) {
-      return true;
-    }
+    if (shouldSkipExistingUpsert(existing, receipt)) return true;
     existing.text = text;
     existing.modelRecovery = receipt;
     existing.legacyConversationOnly = false;

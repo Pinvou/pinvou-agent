@@ -121,12 +121,17 @@ test('desktop recovery slow disk hydration retains a cached child notice of a te
   let renders = 0;
   const rt = loadSessionsFeature({ rerenderFromMessages() { renders += 1; } });
   rt.state.activeSessionId = 'other';
+  const childReceipt = { agent_id: 'child', operation_id: 'recovery-1', state: 'waiting', attempt: 1, max_attempts: 3 };
   rt.sessionStates['scheduled-child'] = {
     loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
     thinking: { active: false },
     chatItems: [{ id: 101, type: 'system', text: 'Waiting child', turnErrorNotice: true,
-      modelRecovery: { agent_id: 'child', operation_id: 'recovery-1', state: 'waiting' } }],
+      modelRecovery: childReceipt }],
   };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'agent:child', event: 'model_recovery', timestamp: Date.now() - 1000,
+      ts: new Date(Date.now() - 1000).toISOString(), model_recovery: childReceipt },
+  ]);
   const load = rt.defer('load_session');
   const result = rt.api.openScheduledRunChat({
     sessionId: 'scheduled-child', status: 'completed', automationId: 'task', runId: 'run',
@@ -344,3 +349,98 @@ test('archiveSession（scheduled run）：归档失败且无导航 → active/co
   assert.equal(rt.state.activeSessionId, 'sched-run-1', '无新导航时成对回滚');
   assert.deepEqual(rt.state.scheduledRunContext, { sessionId: 'sched-run-1' });
 });
+
+function createSharedCommit(cluster, state) {
+  const sharedWindow = { PinvouModelRecovery: modelRecovery };
+  const helpersPath = path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js');
+  vm.runInNewContext(fs.readFileSync(helpersPath, 'utf8'), {
+    window: sharedWindow, globalThis: sharedWindow, setTimeout, clearTimeout,
+  });
+  return sharedWindow.PinvouBridgeShared.create(cluster, {
+    state,
+    runSyncOnSession(_sid, fn) { fn(); },
+    resetPendingAssistant() {},
+    stopThinking() {},
+    rerenderFromMessages() {},
+    filterSessionArtifacts(list) { return list || []; },
+    mergeHydratedArtifacts(list) { return list || []; },
+    mergeHydratedChatItems(kept) { state.chatItems.push(...kept); },
+    saveWorkingSetTo() {},
+    notify() {},
+    currentStreamId: { value: 0 },
+    currentStreamText: { value: '' },
+    pendingAssistantText: { value: '' },
+    pendingAssistantBlocks: { value: [] },
+    itemIdSeq: { value: 0 },
+    toolMeta: { value: {} },
+  });
+}
+
+for (const cluster of ['tauriMain', 'web']) {
+  test(`reconcile commit (${cluster}) drops foreground waiting on idle commit despite open local turnTimeline`, () => {
+    const t0 = Date.now() - 60_000;
+    const fgReceipt = { operation_id: 'fg-stale-open', state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: t0 + 120_000 };
+    const childReceipt = { agent_id: 'child-open', operation_id: 'child-still-open', state: 'waiting', attempt: 1, max_attempts: 3 };
+    const openLocalTimeline = [
+      { turn_id: 'turn-local-open', event: 'user_start', timestamp: t0, ts: new Date(t0).toISOString(), ui_turn_index: 0 },
+      { turn_id: 'turn-local-open', event: 'model_recovery', timestamp: t0 + 10, ts: new Date(t0 + 10).toISOString(), model_recovery: fgReceipt },
+      { turn_id: 'agent:child-open', event: 'model_recovery', timestamp: t0 + 20, ts: new Date(t0 + 20).toISOString(), model_recovery: childReceipt },
+    ];
+    const state = {
+      activeSessionId: 's-reconcile-fg',
+      messages: [],
+      busy: true,
+      chatItems: [
+        { id: 1, type: 'system', text: 'Stale foreground wait', turnErrorNotice: true, modelRecovery: fgReceipt },
+        { id: 2, type: 'system', text: 'Open child wait', turnErrorNotice: true, modelRecovery: childReceipt },
+      ],
+      artifacts: [],
+      turnTimeline: openLocalTimeline,
+    };
+    const buf = { turnTimeline: openLocalTimeline, busy: true };
+    const saved = {
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'prompt' }] }],
+      artifacts: [],
+      transcript_revision: 'rev-idle',
+    };
+    const shared = createSharedCommit(cluster, state);
+    shared.commitReconciledWorkingSet('s-reconcile-fg', buf, saved);
+    assert.equal(state.busy, false, 'idle reconcile commits busy=false');
+    assert.equal(buf.busy, false, 'buffer busy flag released');
+    assert.equal(state.chatItems.some(item => item.modelRecovery?.operation_id === 'fg-stale-open'), false,
+      'stale local turnTimeline openness alone must not retain foreground waiting after idle reconcile');
+    assert.equal(state.chatItems.filter(item => item.modelRecovery?.operation_id === 'child-still-open').length, 1,
+      'child wait still open in timeline is preserved');
+    assert.equal(state.messages.length, saved.messages.length, 'authoritative transcript installed');
+  });
+
+  test(`reconcile commit (${cluster}) falls back to buf.turnTimeline when local turnTimeline is empty`, () => {
+    const t0 = Date.now() - 60_000;
+    const closedChild = { agent_id: 'child-closed', operation_id: 'child-closed-op', state: 'waiting', attempt: 1, max_attempts: 3 };
+    const openChild = { agent_id: 'child-live', operation_id: 'child-live-op', state: 'waiting', attempt: 1, max_attempts: 3 };
+    const bufTimeline = [
+      { turn_id: 'agent:child-closed', event: 'model_recovery', timestamp: t0 + 10, model_recovery: closedChild },
+      { turn_id: 'agent:child-closed', event: 'model_recovery', timestamp: t0 + 20,
+        model_recovery: { ...closedChild, state: 'stopped' } },
+      { turn_id: 'agent:child-live', event: 'model_recovery', timestamp: t0 + 15, model_recovery: openChild },
+    ];
+    const state = {
+      activeSessionId: 's-reconcile-buf',
+      messages: [],
+      busy: false,
+      chatItems: [
+        { id: 1, type: 'system', text: 'Closed child', turnErrorNotice: true, modelRecovery: closedChild },
+        { id: 2, type: 'system', text: 'Open child', turnErrorNotice: true, modelRecovery: openChild },
+      ],
+      artifacts: [],
+      turnTimeline: [],
+    };
+    const buf = { turnTimeline: bufTimeline, busy: false };
+    const shared = createSharedCommit(cluster, state);
+    shared.commitReconciledWorkingSet('s-reconcile-buf', buf, { messages: [], artifacts: [] });
+    assert.equal(state.busy, false);
+    assert.equal(state.chatItems.some(item => item.modelRecovery?.operation_id === 'child-closed-op'), false,
+      'buf.turnTimeline closure evidence must be consulted when state.turnTimeline is empty');
+    assert.equal(state.chatItems.filter(item => item.modelRecovery?.operation_id === 'child-live-op').length, 1);
+  });
+}
