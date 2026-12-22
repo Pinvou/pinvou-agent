@@ -1824,7 +1824,7 @@ fn image_capability_transport_error(err: &reqwest::Error) -> ImageCapabilityTest
     image_capability_result("error", false, summary, None)
 }
 
-/// 识图探测核心(设计 §7.3):POST {base_url}/chat/completions 携带内置纯色 PNG,
+/// 识图探测核心(设计 §7.3):向 image_probe_request_url 拼出的地址 POST 内置纯色 PNG,
 /// 返回 `ImageCapabilityTestResult`(不发 Result 错误——连接失败等也收敛为结果)。
 /// 入参与凭据解析和 test_model_connection 一致:表单新填 key 优先,否则读已保存凭据。
 /// 复用方:设置页「测试图片能力」按钮。
@@ -1849,8 +1849,7 @@ pub async fn run_image_capability_probe(
     // 协议判定与 Anthropic Messages URL 拼接(原始 base_url 若保留
     // /chat/completions 后缀,anthropic_messages_url 会拼出 404 路径)。
     let base_url_stripped = crate::platform::prefs::model::strip_chat_completions_suffix(base_url);
-    let url = crate::core::model_endpoint::chat_completions_url(&base_url_stripped);
-    let parsed_url = match reqwest::Url::parse(&url) {
+    let parsed_url = match reqwest::Url::parse(base_url_stripped.trim()) {
         Ok(url) => url,
         Err(e) => {
             return image_capability_result(
@@ -1892,6 +1891,16 @@ pub async fn run_image_capability_probe(
         .await
 }
 
+/// 识图探测请求 URL:Anthropic 走 `anthropic_messages_url`,OpenAI 兼容走
+/// `chat_completions_url`(裸官方 Moonshot 自动补 `/v1`,与实际发送地址同源)。
+fn image_probe_request_url(base_url_stripped: &str, is_anthropic: bool) -> String {
+    if is_anthropic {
+        crate::core::model_endpoint::anthropic_messages_url(base_url_stripped)
+    } else {
+        crate::core::model_endpoint::chat_completions_url(base_url_stripped)
+    }
+}
+
 /// Response half of the image-capability probe, split out with an injected
 /// client and protocol flag so tests can drive both the OpenAI-compatible
 /// and Anthropic arms against a local mock with a short timeout.
@@ -1902,12 +1911,11 @@ async fn run_image_capability_probe_with_client(
     key: &str,
     is_anthropic: bool,
 ) -> ImageCapabilityTestResult {
-    let url = format!("{base_url_stripped}/chat/completions");
+    let url = image_probe_request_url(base_url_stripped, is_anthropic);
     if is_anthropic {
-        let messages_url = crate::core::model_endpoint::anthropic_messages_url(base_url_stripped);
         let req = crate::core::model_endpoint::apply_anthropic_auth_headers(
             client
-                .post(messages_url)
+                .post(&url)
                 .json(&image_capability_test_payload_anthropic(model)),
             key,
         );
@@ -2340,6 +2348,54 @@ mod tests {
         );
         assert_eq!(
             crate::core::model_endpoint::anthropic_messages_url(&plain),
+            "https://api.anthropic.com/v1/messages"
+        );
+    }
+
+    #[test]
+    fn image_probe_request_url_selects_protocol_and_moonshot_v1() {
+        for base in [
+            "https://api.moonshot.ai",
+            "https://api.moonshot.ai/",
+            "https://api.moonshot.cn",
+            "https://api.moonshot.cn//",
+        ] {
+            let trimmed = base.trim_end_matches('/');
+            assert_eq!(
+                image_probe_request_url(base, false),
+                format!("{trimmed}/v1/chat/completions"),
+                "{base} must probe the /v1 chat endpoint"
+            );
+        }
+        for (base, expected) in [
+            (
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://gateway.example/v1",
+                "https://gateway.example/v1/chat/completions",
+            ),
+            (
+                "https://gateway.example/custom",
+                "https://gateway.example/custom/chat/completions",
+            ),
+        ] {
+            assert_eq!(image_probe_request_url(base, false), expected, "{base}");
+        }
+        for base in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/v1",
+            "https://gateway.example/custom",
+        ] {
+            assert_eq!(
+                image_probe_request_url(base, true),
+                crate::core::model_endpoint::anthropic_messages_url(base),
+                "{base} must use anthropic_messages_url"
+            );
+        }
+        assert_eq!(
+            image_probe_request_url("https://api.anthropic.com", true),
             "https://api.anthropic.com/v1/messages"
         );
     }

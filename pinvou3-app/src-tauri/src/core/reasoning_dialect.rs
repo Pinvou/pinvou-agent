@@ -40,18 +40,19 @@ pub enum ReasoningDialect {
 
 /// Kimi 模型是否支持 disabled thinking。
 ///
-/// Direct kimi-k2.5 / kimi-k2.6 与 Kimi Code 会员别名（kimi-for-coding /
-/// kimi-for-coding-highspeed）支持；thinking 变体、k2.7 家族与 always-thinking
-/// 的 K3/K3.1 不支持。
+/// Direct kimi-k2.5 / kimi-k2.6（含日期子串）与 Kimi Code 会员别名（trim 后精确
+/// 匹配 kimi-for-coding / kimi-for-coding-highspeed）支持；thinking 变体、k2.7
+/// 家族、direct kimi-k3 与 K3.1 常思考家族不支持。会员 `k3` / `k3-256k` 在精确
+/// Kimi Code 路由上的引擎 `off` 由厂商路由到非思考 K2.8 Preview，但本函数对
+/// `k3` 仍保持保守排除（不在此放宽）。
 pub fn kimi_supports_disabled_thinking(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    // Direct kimi-k2.5/k2.6 and the Kimi Code membership aliases
+    let model = model.trim().to_ascii_lowercase();
+    let is_membership_alias = model == "kimi-for-coding" || model == "kimi-for-coding-highspeed";
+    // Direct kimi-k2.5/k2.6 and the exact Kimi Code membership aliases
     // (kimi-for-coding / kimi-for-coding-highspeed, which the Kimi Code
     // model table routes to K2.8 Preview without thinking when disabled).
     // `thinking` variants and the fixed-thinking k2.7 family stay excluded.
-    (model.contains("kimi-k2.5")
-        || model.contains("kimi-k2.6")
-        || model.contains("kimi-for-coding"))
+    (model.contains("kimi-k2.5") || model.contains("kimi-k2.6") || is_membership_alias)
         && !model.contains("thinking")
         && !model.contains("k2.7")
 }
@@ -61,10 +62,12 @@ pub fn kimi_supports_disabled_thinking(model: &str) -> bool {
 /// Path, query, fragment, userinfo, and port never participate in the match:
 /// `https://api.kimi.ai.evil.com/...`, `https://api.kimi.ai@evil.example/...`,
 /// and `https://evil.example/api.kimi.ai/...` all resolve to non-official hosts.
+/// A single trailing root dot (FQDN root label) is stripped from the host.
 fn base_url_host(base_url: &str) -> Option<String> {
     reqwest::Url::parse(base_url.trim())
         .ok()
         .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
+        .map(|host| host.strip_suffix('.').unwrap_or(&host).to_string())
 }
 
 /// Whether the URL host is one of `domains` or a subdomain of one.
@@ -302,9 +305,67 @@ mod tests {
             assert_eq!(
                 reasoning_dialect_from_base_url(base, "k3"),
                 ReasoningDialect::None,
-                "{base}: k3 is always-thinking and must not receive thinking:disabled"
+                "{base}: direct kimi-k3 and K3.1 are always-thinking; membership k3/k3-256k route engine off to non-thinking K2.8 Preview, conservatively excluded here"
             );
         }
+    }
+
+    #[test]
+    fn kimi_membership_alias_matching_is_exact_and_trimmed() {
+        for model in [
+            "kimi-for-coding",
+            " kimi-for-coding ",
+            "KIMI-FOR-CODING-HIGHSPEED",
+            "kimi-for-coding-highspeed",
+        ] {
+            assert!(
+                kimi_supports_disabled_thinking(model),
+                "{model:?} must support disabled thinking"
+            );
+        }
+        for model in [
+            "kimi-for-coding-foo",
+            "foo-kimi-for-coding",
+            "kimi-for-coding-highspeed-2",
+            "foo-kimi-for-coding-highspeed",
+        ] {
+            assert!(
+                !kimi_supports_disabled_thinking(model),
+                "{model:?} must not match membership aliases by substring"
+            );
+        }
+    }
+
+    #[test]
+    fn base_url_host_strips_single_root_dot_only() {
+        assert_eq!(
+            base_url_host("https://api.moonshot.cn./v1").as_deref(),
+            Some("api.moonshot.cn")
+        );
+        assert!(base_url_host_matches(
+            "https://api.moonshot.cn./v1",
+            &["moonshot.cn"]
+        ));
+        assert_eq!(
+            reasoning_dialect_from_base_url("https://api.moonshot.cn./v1", "kimi-for-coding"),
+            ReasoningDialect::ThinkingDisabled
+        );
+        assert_eq!(
+            reasoning_dialect_from_base_url("https://api.kimi.ai./coding/v1", "kimi-for-coding"),
+            ReasoningDialect::ThinkingDisabled
+        );
+        assert_eq!(
+            base_url_host("https://api.moonshot.cn../v1").as_deref(),
+            Some("api.moonshot.cn.")
+        );
+        assert!(!base_url_host_matches(
+            "https://api.moonshot.cn../v1",
+            &["moonshot.cn"]
+        ));
+        assert_eq!(
+            reasoning_dialect_from_base_url("https://api.moonshot.cn../v1", "kimi-for-coding"),
+            ReasoningDialect::None
+        );
     }
 
     #[test]

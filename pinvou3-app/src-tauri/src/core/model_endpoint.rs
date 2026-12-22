@@ -119,7 +119,8 @@ pub(crate) fn parse_entry_output_limit(item: &serde_json::Value) -> Option<u32> 
 pub(crate) const BOUNDED_JSON_BODY_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 /// 通用 OpenAI 兼容 `/models` 探测。探测地址与云端 probe / 连接测试同一口径
-/// （`models_probe_url`）：upstream 不带 `/v1` 也不补——glm `/paas/v4`、火山方舟
+/// （`models_probe_url`）：除裸官方 Moonshot 补 `/v1` 外，upstream 不带 `/v1`
+/// 也不补——glm `/paas/v4`、火山方舟
 /// `/api/v3`、gemini `/v1beta/openai` 的 `/models` 端点均存在，补 `/v1` 会拼成
 /// 不存在的地址永远 404。本地候选（vLLM/Ollama/LM Studio）由 discover 统一
 /// 归一成 `/v1` 结尾后传入，行为不变。
@@ -938,8 +939,17 @@ pub fn model_probe_transport_code(err: &reqwest::Error) -> (&'static str, String
     (code, raw)
 }
 
+/// 通用模型列表探测地址：默认 `{upstream}/models`，非 `/v1` 版本段不强行补
+/// `/v1`（glm `/paas/v4`、火山方舟 `/api/v3` 等补了反而 404）。唯一例外是
+/// 裸官方 Moonshot authority（与 [`chat_completions_url`] 同一判定），其
+/// `/models` 位于 `/v1` 下，拼 `{trimmed}/v1/models`。
 pub fn models_probe_url(upstream: &str) -> String {
-    format!("{}/models", upstream.trim_end_matches('/'))
+    if is_bare_official_moonshot_route(upstream) {
+        let trimmed = upstream.trim().trim_end_matches('/');
+        format!("{trimmed}/v1/models")
+    } else {
+        format!("{}/models", upstream.trim_end_matches('/'))
+    }
 }
 
 /// 去掉 upstream 末尾的 `/v1`，取 API 根（Prometheus `/metrics`、Ollama `/api/tags`、
@@ -1655,23 +1665,27 @@ pub(crate) fn apply_anthropic_auth_headers(
 /// `/v1`、其他路径、非 Moonshot 路由保持原样拼接。
 pub fn chat_completions_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
-    let bare_moonshot =
-        codewhale_config::provider::is_exact_moonshot_platform_route(
-            codewhale_config::ProviderKind::Moonshot,
-            base_url,
-        ) && !codewhale_config::provider::is_exact_https_route(base_url, "api.moonshot.ai", "v1")
-            && !codewhale_config::provider::is_exact_https_route(base_url, "api.moonshot.cn", "v1");
-    if bare_moonshot {
+    if is_bare_official_moonshot_route(base_url) {
         format!("{trimmed}/v1/chat/completions")
     } else {
         format!("{trimmed}/chat/completions")
     }
 }
 
+/// 裸官方 Moonshot authority 判定：`is_exact_moonshot_platform_route` 精确路由
+/// 集合中去掉已带 `/v1` 的两条官方路由后的差集。
+fn is_bare_official_moonshot_route(base_url: &str) -> bool {
+    codewhale_config::provider::is_exact_moonshot_platform_route(
+        codewhale_config::ProviderKind::Moonshot,
+        base_url,
+    ) && !codewhale_config::provider::is_exact_https_route(base_url, "api.moonshot.ai", "v1")
+        && !codewhale_config::provider::is_exact_https_route(base_url, "api.moonshot.cn", "v1")
+}
+
 /// Messages 协议请求地址：upstream 带 `/v1` 后缀直接拼 `/messages`，否则补
 /// `/v1/messages`（官方 preset 上游为 `https://api.anthropic.com`，Messages
-/// 端点在 `/v1/messages`；模型列表探测的 `models_probe_url` 不补 `/v1`，
-/// 二者口径不同，不要混用）。
+/// 端点在 `/v1/messages`；模型列表探测的 `models_probe_url` 对非裸 Moonshot
+/// 路由不补 `/v1`，二者口径不同，不要混用）。
 pub fn anthropic_messages_url(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
     if trimmed.ends_with("/v1") {
@@ -2985,8 +2999,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// 模型探测地址：带 `/v1` 结尾保持既有行为；不带时不补 `/v1`，直接拼 `/models`
-    /// （glm `/paas/v4`、火山方舟 `/api/v3`、gemini `/v1beta/openai` 的 `/models` 均存在）。
+    /// 模型探测地址：带 `/v1` 结尾保持既有行为；非裸 Moonshot 不带 `/v1` 时不补
+    /// `/v1`，直接拼 `/models`（glm `/paas/v4`、火山方舟 `/api/v3`、gemini
+    /// `/v1beta/openai` 的 `/models` 均存在）。
     #[test]
     fn models_probe_url_appends_models_without_extra_v1() {
         assert_eq!(
@@ -3013,6 +3028,70 @@ pub(crate) mod tests {
             models_probe_url("https://api.anthropic.com"),
             "https://api.anthropic.com/models"
         );
+    }
+
+    #[test]
+    fn models_probe_url_inserts_v1_for_bare_official_moonshot_only() {
+        for bare in [
+            "https://api.moonshot.ai",
+            "https://api.moonshot.ai/",
+            "https://api.moonshot.ai//",
+            "https://api.moonshot.cn",
+            "https://api.moonshot.cn/",
+            "HTTPS://API.MOONSHOT.AI/",
+            "  https://api.moonshot.cn//  ",
+        ] {
+            let trimmed = bare.trim().trim_end_matches('/');
+            assert_eq!(
+                models_probe_url(bare),
+                format!("{trimmed}/v1/models"),
+                "{bare:?} must probe the /v1 models endpoint"
+            );
+        }
+        for (base, expected) in [
+            (
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.moonshot.cn/v1/",
+                "https://api.moonshot.cn/v1/models",
+            ),
+            (
+                "https://open.bigmodel.cn/api/paas/v4",
+                "https://open.bigmodel.cn/api/paas/v4/models",
+            ),
+            (
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "https://ark.cn-beijing.volces.com/api/v3/models",
+            ),
+            ("http://127.0.0.1:8000", "http://127.0.0.1:8000/models"),
+            ("http://127.0.0.1:8000/", "http://127.0.0.1:8000/models"),
+            (
+                "https://gateway.example/custom",
+                "https://gateway.example/custom/models",
+            ),
+            (
+                "https://api.moonshot.ai:443",
+                "https://api.moonshot.ai:443/models",
+            ),
+            (
+                "https://api.moonshot.ai?foo=bar",
+                "https://api.moonshot.ai?foo=bar/models",
+            ),
+            (
+                "https://user:pass@api.moonshot.ai",
+                "https://user:pass@api.moonshot.ai/models",
+            ),
+            ("http://api.moonshot.ai", "http://api.moonshot.ai/models"),
+        ] {
+            assert_eq!(models_probe_url(base), expected, "{base}");
+            assert_eq!(
+                models_probe_url(base),
+                format!("{}/models", base.trim_end_matches('/')),
+                "{base} non-bare path must keep legacy models_probe_url shape"
+            );
+        }
     }
 
     /// Chat Completions 地址：裸官方 Moonshot authority 按底座精确路由语义
