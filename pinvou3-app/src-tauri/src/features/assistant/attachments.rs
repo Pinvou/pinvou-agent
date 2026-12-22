@@ -405,7 +405,11 @@ fn push_large_attachment_section(
     reference_absolute: bool,
     read_only_tools: bool,
 ) {
-    let read_path = if a.kind == "text" && !stage_original_text {
+    // Only reuse the original on-disk text path when it is already UTF-8 plain
+    // text (no conversion warning). Converted GBK/UTF-16 content is staged as
+    // UTF-8 markdown so complete-content labels and bash/awk guidance point at
+    // bytes that actually match.
+    let read_path = if a.kind == "text" && !stage_original_text && a.warning.is_none() {
         a.path.clone()
     } else {
         match stage_text_in_workspace(
@@ -453,16 +457,15 @@ fn push_large_attachment_section(
         a.token_estimate, staged_note, preview
     ));
     if extraction_degraded {
-        // 退化附件不提供「把落盘产物当数据集分析」的引导；只保留工具形态约束。
+        // Degraded attachments get paged read syntax for the staged fragment
+        // plus the tool constraints, never dataset-aggregation guidance.
+        out.push_str("- 通读/定位已落盘片段:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n");
         if read_only_tools {
             out.push_str("- ");
             out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
             out.push('\n');
         } else {
-            out.push_str(
-                "- 如需保存修改版本,用 `write` 以相对路径写到当前工作区(即每轮元信息的 \
-                 `Current workspace` 目录);不要把上述落盘诊断当作数据集统计或聚合\n",
-            );
+            out.push_str("- 不要把上述落盘诊断当作数据集统计或聚合\n");
         }
     } else if read_only_tools {
         out.push_str("- 通读/定位:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n- ");
@@ -879,6 +882,8 @@ mod read_only_prompt_tests {
         assert!(with_tools.contains("不是文件完整内容"));
         assert!(with_tools.contains("不得当作数据集使用"));
         assert!(!with_tools.contains("bash(command="));
+        assert!(read_only.contains("read(path=..., offset=..., limit=...)"));
+        assert!(with_tools.contains("read(path=..., offset=..., limit=...)"));
 
         // 健康超限附件不受影响：落盘路径仍是完整内容标签 + 数据集分析引导。
         let healthy = build_read_only_message_with_attachments(
@@ -952,6 +957,47 @@ mod read_only_prompt_tests {
         let read_only_staged = read_only.find("完整内容已是纯文本").unwrap();
         let read_only_warning = read_only.rfind("GB18030").expect("warning present");
         assert!(read_only_warning > read_only_staged);
+
+        let mut benign_text = benign.clone();
+        benign_text.kind = "text".into();
+        benign_text.basename = "big_gbk.txt".into();
+        benign_text.path = "/original/big_gbk.txt".into();
+        let read_only_text = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![benign_text.clone()],
+            workspace.path(),
+            true,
+        );
+        let check_staged_utf8 = |note_line: &str| {
+            let rel = note_line
+                .split('`')
+                .nth(1)
+                .expect("staged note carries backticked path");
+            assert!(
+                rel.starts_with("attachments/big_gbk") && rel.ends_with(".txt"),
+                "{rel}"
+            );
+            assert!(!rel.contains("original"), "{rel}");
+            let bytes =
+                std::fs::read(workspace.path().join(rel)).expect("staged UTF-8 file exists");
+            assert_eq!(std::str::from_utf8(&bytes).unwrap(), "row\n".repeat(20_000));
+        };
+        let note_line = read_only_text
+            .lines()
+            .find(|line| line.contains("完整内容已是纯文本"))
+            .expect("benign text keeps clean large-path note");
+        check_staged_utf8(note_line);
+        let with_tools_text =
+            build_message_with_attachments("inspect".into(), vec![benign_text], workspace.path());
+        let note_line_tools = with_tools_text
+            .lines()
+            .find(|line| line.contains("完整内容已是纯文本"))
+            .expect("tools mode keeps clean large-path note");
+        check_staged_utf8(note_line_tools);
+        assert!(
+            with_tools_text.contains("awk 或 python"),
+            "{with_tools_text}"
+        );
 
         let with_tools =
             build_message_with_attachments("inspect".into(), vec![benign], workspace.path());
@@ -1046,6 +1092,8 @@ mod read_only_prompt_tests {
         assert!(prompt.contains("不是该文件的完整内容"));
         assert!(prompt.contains("当前会话只有只读工具"));
         assert!(!prompt.contains("write` 以相对路径"));
+        assert!(prompt.contains("部分工作表的值读取失败"), "{prompt}");
+        assert_eq!(prompt.matches("⚠️").count(), 1, "{prompt}");
     }
 
     #[test]

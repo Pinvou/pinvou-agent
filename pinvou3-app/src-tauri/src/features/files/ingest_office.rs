@@ -184,17 +184,28 @@ pub(super) fn ingest_spreadsheet(
 ///   完整），同样携带 warning；回退也失败 → 诊断注记照留并带原始
 ///   warning（工作表级原因是用户的证据，markdown 是诊断不是完整值）。
 fn spreadsheet_ingest_result(
-    calamine: Result<(String, bool, usize), String>,
+    calamine: Result<(String, bool, usize, usize), String>,
     csv_fallback: impl FnOnce() -> Result<String, String>,
 ) -> (Option<String>, Option<String>) {
     match calamine {
-        Ok((body, true, 0)) if !body.trim().is_empty() => (Some(body), None),
-        Ok((body, true, unavailable)) if !body.trim().is_empty() => (
-            Some(body),
-            Some(format!(
-                "部分工作表的值读取失败，{unavailable} 个工作表仅余注记；正文不是文件完整内容"
-            )),
-        ),
+        Ok((body, true, 0, 0)) if !body.trim().is_empty() => (Some(body), None),
+        // Values succeeded: omit CSV fallback, but never certify omitted
+        // formulas/structure annotations or partial value sheets as complete.
+        Ok((body, true, unavailable, gaps)) if !body.trim().is_empty() => {
+            let mut reasons = Vec::new();
+            if unavailable > 0 {
+                reasons.push(format!(
+                    "部分工作表的值读取失败，{unavailable} 个工作表仅余注记"
+                ));
+            }
+            if gaps > 0 {
+                reasons.push(format!("部分公式或结构注记未提取（{gaps} 处）"));
+            }
+            (
+                Some(body),
+                Some(format!("{}；正文不是文件完整内容", reasons.join("；"))),
+            )
+        }
         other => {
             // Clone the original error instead of consuming `other` — the
             // diagnostics arm below still needs the extraction body.
@@ -209,7 +220,7 @@ fn spreadsheet_ingest_result(
                     Some("表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into()),
                 ),
                 Err(e) => match other {
-                    Ok((diagnostics, _, _)) if !diagnostics.trim().is_empty() => {
+                    Ok((diagnostics, _, _, _)) if !diagnostics.trim().is_empty() => {
                         (Some(diagnostics), Some(fb_err.unwrap_or(e)))
                     }
                     _ => (None, Some(fb_err.unwrap_or(e))),
@@ -222,7 +233,7 @@ fn spreadsheet_ingest_result(
 /// calamine 读电子表格全部工作表 → 逐行文本。每个工作表加 `## 工作表：名` 小标题，
 /// 每行用 ` | ` 连接非空尾部单元格（去掉行尾连续空单元格），整行空则跳过。
 /// 单元格内换行折成空格，避免破坏「一行 = 一条记录」的语义（利于切块/检索）。
-fn spreadsheet_all_sheets_text(path: &Path) -> Result<(String, bool, usize), String> {
+fn spreadsheet_all_sheets_text(path: &Path) -> Result<(String, bool, usize, usize), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
     let preserve_xlsx_structure = path
         .extension()
@@ -232,15 +243,15 @@ fn spreadsheet_all_sheets_text(path: &Path) -> Result<(String, bool, usize), Str
 }
 
 /// 抽取核心（接收字节，便于单测喂 fixture）。见 [`spreadsheet_all_sheets_text`]。
-/// 返回 `(正文, 是否至少一个工作表读出值, 值不可用注记的工作表数)`：
-/// bool = 回退资格（诊断注记不算「值」——它让抽取非空却不含任何值，
-/// round-20 review P2 要求回退资格据此判定）；usize = 混合工作簿的
-/// 「有值但不完整」信号（复审 workbook-completeness P2 要求与「有值」
-/// 分开携带，附件消费者据此不得把部分证据当完整内容）。
+/// Returns `(body, has_values, unavailable_value_sheets, annotation_gaps)`:
+/// `has_values` gates CSV fallback eligibility (diagnostic notes alone do not
+/// count as values); `annotation_gaps` counts sheets whose formulas were
+/// skipped/failed/truncated plus structure-annotation failures so value-complete
+/// results can still be flagged incomplete without triggering CSV fallback.
 fn spreadsheet_text_from_bytes(
     bytes: &[u8],
     preserve_xlsx_structure: bool,
-) -> Result<(String, bool, usize), String> {
+) -> Result<(String, bool, usize, usize), String> {
     // DataType trait 提供 Data::is_empty()（calamine 0.26 是 trait 方法，非固有）。
     use calamine::{Data, DataType, Reader, open_workbook_auto_from_rs};
 
@@ -266,6 +277,7 @@ fn spreadsheet_text_from_bytes(
     let mut out = String::new();
     let mut values_sheets = 0usize;
     let mut unavailable_sheets = 0usize;
+    let mut annotation_gaps = 0usize;
     let names: Vec<String> = wb.sheet_names().clone();
     for name in names {
         let range = match wb.worksheet_range(&name) {
@@ -313,32 +325,44 @@ fn spreadsheet_text_from_bytes(
             rows.saturating_mul(cols) <= super::spreadsheet_structure::MAX_FORMULA_SPAN_CELLS
         }) {
             match wb.worksheet_formula(&name) {
-                Ok(formulas) => append_formula_annotations(&mut out, &name, &formulas),
-                Err(error) => log::warn!("spreadsheet formula extraction failed: {error}"),
+                Ok(formulas) => {
+                    if append_formula_annotations(&mut out, &name, &formulas) {
+                        annotation_gaps += 1;
+                    }
+                }
+                Err(error) => {
+                    log::warn!("spreadsheet formula extraction failed: {error}");
+                    annotation_gaps += 1;
+                }
             }
         } else {
             log::warn!(
                 "spreadsheet formula extraction skipped for sheet {name}: formula cell span exceeds limit"
             );
+            annotation_gaps += 1;
         }
     }
     if preserve_xlsx_structure {
         match super::spreadsheet_structure::xlsx_structure_annotations(bytes) {
             Ok(Some(structure)) => out.push_str(&structure),
             Ok(None) => {}
-            Err(error) => log::warn!("XLSX structure extraction failed: {error}"),
+            Err(error) => {
+                log::warn!("XLSX structure extraction failed: {error}");
+                annotation_gaps += 1;
+            }
         }
     }
-    Ok((out, values_sheets > 0, unavailable_sheets))
+    Ok((out, values_sheets > 0, unavailable_sheets, annotation_gaps))
 }
 
+/// Returns true when the per-sheet formula list was truncated at the cap.
 fn append_formula_annotations(
     out: &mut String,
     sheet_name: &str,
     formulas: &calamine::Range<String>,
-) {
+) -> bool {
     let Some((start_row, start_column)) = formulas.start() else {
-        return;
+        return false;
     };
     let mut written = 0usize;
     let mut truncated = false;
@@ -373,6 +397,7 @@ fn append_formula_annotations(
     if written > 0 {
         out.push('\n');
     }
+    truncated
 }
 
 fn a1_cell(row: u32, column: u32) -> String {
@@ -445,7 +470,7 @@ mod tests {
         // （实测 4-sheet 散热报告只抽到首页、CPU/温升数据全失）。calamine 必须把
         // 全部工作表逐行抽出。fixture 是 3-sheet 合成表（Cover/配置表/温升表）。
         let bytes = include_bytes!("../../../test-fixtures/multi_sheet.xlsx");
-        let (txt, _values, _unavailable) =
+        let (txt, _values, _unavailable, _gaps) =
             spreadsheet_text_from_bytes(bytes, true).expect("calamine 应能解析 fixture");
         // 三个工作表标题都要在
         assert!(txt.contains("## 工作表：Cover"), "缺 Cover sheet");
@@ -470,7 +495,7 @@ mod tests {
     #[test]
     fn spreadsheet_appends_structure_and_expanded_shared_formulas() {
         let bytes = super::super::spreadsheet_structure::synthetic_xlsx_fixture();
-        let (txt, _values, _unavailable) =
+        let (txt, _values, _unavailable, _gaps) =
             spreadsheet_text_from_bytes(&bytes, true).expect("应能解析合成 XLSX");
 
         assert!(txt.contains("### 工作表公式：Map"));
@@ -497,7 +522,7 @@ mod tests {
         // 守卫是不依赖上游限额的先行防线；守卫本身的探测算术由
         // spreadsheet_structure 的 xlsx_formula_span_limits 钉测试守护。
         let bytes = super::super::spreadsheet_structure::distant_formula_fixture();
-        let (txt, values_sheets, _unavailable) =
+        let (txt, values_sheets, _unavailable, gaps) =
             spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
         assert!(values_sheets, "规范内极限表格应保留值路径: {txt}");
         assert!(txt.contains("## 工作表：Map"), "值路径不受守卫影响");
@@ -505,6 +530,21 @@ mod tests {
             !txt.contains("### 工作表公式"),
             "超限公式的注记应整段跳过: {txt}"
         );
+        assert_eq!(gaps, 1, "skipped formula annotations must be counted");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("distant.xlsx");
+        std::fs::write(&path, &bytes).unwrap();
+        let result = super::ingest_spreadsheet(
+            &path,
+            "distant.xlsx".into(),
+            path.display().to_string(),
+            bytes.len() as u64,
+            "xlsx",
+        );
+        assert!(result.extraction_incomplete, "{result:?}");
+        let warning = result.warning.expect("omitted formulas must warn");
+        assert!(warning.contains("不是文件完整内容"), "{warning}");
     }
 
     #[test]
@@ -518,7 +558,7 @@ mod tests {
         // 本分支的抽取器返回 (正文, 有值表存在, 不可用表数)：越规行号让
         // calamine 0.39 整表拒读——标题与「值不可用」注记保留（never drop
         // one silently），计数进 unavailable，但整表的真实值不得出现。
-        let (txt, values_sheets, unavailable) =
+        let (txt, values_sheets, unavailable, _gaps) =
             spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
         assert_eq!(unavailable, 1, "越规行表的值读取必须计数: {txt}");
         assert!(!values_sheets, "整表值读取溢出，不得标记有值: {txt}");
@@ -539,7 +579,7 @@ mod tests {
         // 值不可用注记——「有值」成功路径必须与「完整」分开携带，否则附件
         // 消费者会把部分证据当完整内容（另一 sheet 的注记可能落在预览窗口外）。
         let bytes = super::super::spreadsheet_structure::mixed_values_and_overflow_fixture();
-        let (txt, values_sheets, unavailable) =
+        let (txt, values_sheets, unavailable, _gaps) =
             spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
         assert!(values_sheets, "Data 表有值，不得触发回退: {txt}");
         assert_eq!(unavailable, 1, "Map 表的值读取溢出必须计数: {txt}");
@@ -552,7 +592,7 @@ mod tests {
         // 裁决层：混合工作簿按成功返回（保留值内容），但 warning 必须声明
         // 正文不是完整内容，且计数进入文案。
         let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok((txt.clone(), true, unavailable)), || {
+            super::spreadsheet_ingest_result(Ok((txt.clone(), true, unavailable, 0)), || {
                 panic!("值路径成功时绝不允许发起 CSV 回退")
             });
         assert_eq!(markdown.as_deref(), Some(txt.as_str()));
@@ -585,16 +625,25 @@ mod tests {
     fn spreadsheet_ingest_result_verdicts() {
         // 全部工作表都有值：正文即完整内容，warning=None（原契约不变）。
         let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok(("body".into(), true, 0)), || {
+            super::spreadsheet_ingest_result(Ok(("body".into(), true, 0, 0)), || {
                 panic!("完整成功路径不允许触发回退")
             });
         assert_eq!(markdown.as_deref(), Some("body"));
         assert!(warning.is_none(), "完整内容不得误报 warning: {warning:?}");
 
+        let (markdown, warning) =
+            super::spreadsheet_ingest_result(Ok(("partial body".into(), true, 0, 2)), || {
+                panic!("value-complete workbook with annotation gaps must not fall back to CSV")
+            });
+        assert_eq!(markdown.as_deref(), Some("partial body"));
+        let gap_warning = warning.expect("formula/structure gaps must warn");
+        assert!(gap_warning.contains("2 处"), "{gap_warning}");
+        assert!(gap_warning.contains("不是文件完整内容"), "{gap_warning}");
+
         // calamine 无值路径 → CSV 回退成功：注记照留，warning 必须声明
         // 产物仅含首个工作表（复审 P2 的第二条路径）。
         let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok((String::new(), false, 2)), || {
+            super::spreadsheet_ingest_result(Ok((String::new(), false, 2, 0)), || {
                 Ok("host,temp\ncpu-a,83.6".into())
             });
         let markdown = markdown.expect("回退成功必须有产物");
@@ -605,7 +654,7 @@ mod tests {
 
         // 回退也失败：诊断注记照留并带原始错误（工作表级原因是用户的证据）。
         let (markdown, warning) = super::spreadsheet_ingest_result(
-            Ok(("(values unavailable: boom)".into(), false, 1)),
+            Ok(("(values unavailable: boom)".into(), false, 1, 0)),
             || Err("soffice 不可用".into()),
         );
         assert_eq!(markdown.as_deref(), Some("(values unavailable: boom)"));
@@ -647,7 +696,7 @@ mod tests {
     #[test]
     fn formula_annotations_fold_control_whitespace() {
         let bytes = super::super::spreadsheet_structure::folded_formula_fixture();
-        let (txt, _values, _unavailable) =
+        let (txt, _values, _unavailable, _gaps) =
             spreadsheet_text_from_bytes(&bytes, true).expect("应能解析 fixture");
         assert!(txt.contains("### 工作表公式：Fold X"), "{txt}");
         assert!(txt.contains("A1: =SUM(1) + 2"), "{txt}");
