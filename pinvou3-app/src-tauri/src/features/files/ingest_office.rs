@@ -249,9 +249,9 @@ fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize), St
 
     // calamine 对 XLSX 公式 Range 按公式格极值做稠密物化（见
     // spreadsheet_structure::MAX_FORMULA_SPAN_CELLS），必须先按内容预扫跨度；
-    // XLS/ODS 是打开时预构建、网格有界，返回 None 即无需守卫。XLSX 的预扫
-    // 失败时 fail-closed：跳过公式提取，绝不在无守卫的情况下调用
-    // worksheet_formula。
+    // XLS/ODS 是打开时预构建、网格有界，无需守卫。XLSX 全局预扫失败（None）
+    // 或单表预扫哨兵/跨度超限时 fail-closed 跳过对应公式提取，绝不在无守卫的
+    // 情况下调用 worksheet_formula。
     let formula_span_limits = if is_xlsx {
         super::spreadsheet_structure::xlsx_formula_span_limits(bytes)
     } else {
@@ -650,6 +650,32 @@ mod tests {
         assert!(result.markdown.is_some());
         assert!(result.warning.is_none(), "{:?}", result.warning);
         assert!(!result.extraction_incomplete);
+    }
+
+    #[test]
+    fn chartsheet_preserves_healthy_data_sheet_formula_annotations() {
+        let bytes = super::super::spreadsheet_structure::chartsheet_with_data_formula_fixture();
+        let (txt, values_sheets, _unavailable) =
+            spreadsheet_text_from_bytes(&bytes).expect("含 chartsheet 的工作簿应能抽取值");
+        assert!(values_sheets, "{txt}");
+        assert!(
+            txt.contains("### 工作表公式：Data") && txt.contains("A2: =SUM(1)"),
+            "chartsheet 不得导致 Data 表公式注记被跳过: {txt}"
+        );
+    }
+
+    #[test]
+    fn broken_sibling_xml_does_not_drop_healthy_sheet_formulas() {
+        let bytes = super::super::spreadsheet_structure::healthy_and_broken_sheet_formula_fixture();
+        let (txt, values_sheets, _unavailable) =
+            spreadsheet_text_from_bytes(&bytes).expect("单表 XML 失败不应使整簿报错");
+        assert!(values_sheets, "{txt}");
+        assert!(
+            txt.contains("### 工作表公式：Good") && txt.contains("B2: =SUM(1)"),
+            "健康兄弟表公式必须保留: {txt}"
+        );
+        assert!(!txt.contains("### 工作表公式：Missing"), "{txt}");
+        assert!(!txt.contains("### 工作表公式：Broken"), "{txt}");
     }
 
     #[test]
