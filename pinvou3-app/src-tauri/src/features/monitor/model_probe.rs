@@ -219,9 +219,12 @@ fn model_api_key(model: &SavedModel) -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    if let Some(reference) = &model.credential_ref {
-        let store = SystemCredentialStore::new();
-        match store.get(reference) {
+    model_api_key_with_store(model, &SystemCredentialStore::new())
+}
+
+fn model_api_key_with_store(model: &SavedModel, store: &dyn CredentialStore) -> Option<String> {
+    if let Some(reference) = model.validated_credential_reference() {
+        match store.get(&reference) {
             Ok(Some(key)) if !key.trim().is_empty() => return Some(key),
             Ok(_) => {}
             Err(err) => eprintln!(
@@ -3667,6 +3670,61 @@ vllm:time_to_first_token_seconds_sum{engine=\"0\",model_name=\"qwen36_35b_256k\"
             Some("residual-plaintext"),
             "无声明条目的凭据解析必须保持原行为"
         );
+    }
+
+    #[test]
+    fn monitor_probe_key_ignores_foreign_pointer_and_reads_model_service_ref() {
+        use crate::platform::credential_store::{CredentialReference, RecordingCredentialStore};
+
+        let mut model = SavedModel {
+            auth_mode: None,
+            id: "monitor-ref-model".into(),
+            name: "monitor ref model".into(),
+            alias: None,
+            preset: ModelPreset::OpenaiCompatible,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            model: "gateway-model".into(),
+            base_url: "https://gateway.example.com:8443/v1".into(),
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            image_capability_override: crate::platform::prefs::ImageCapabilityOverride::default(),
+            vision_model_id: None,
+            api_key: String::new(),
+            credential_ref: None,
+            credential_state: crate::platform::credential_store::CredentialState::Configured,
+            has_secret: true,
+            credential_action: None,
+            first_run_synthesized: false,
+        };
+        let store = RecordingCredentialStore::new();
+
+        let foreign = CredentialReference::for_search_provider("tavily");
+        store.seed("pinvou3-search-api-key:search:tavily", "sk-search-victim");
+        model.credential_ref = Some(foreign);
+        assert_eq!(model_api_key_with_store(&model, &store), None);
+        assert!(
+            store.ops().is_empty(),
+            "a foreign-service ref must never touch the store: {:?}",
+            store.ops()
+        );
+
+        let legacy = CredentialReference {
+            service: CredentialReference::for_model(&model.id).service,
+            account: "legacy:monitor-slot".to_owned(),
+            version: 1,
+        };
+        let legacy_label = format!("{}:{}", legacy.service, legacy.account);
+        store.seed(&legacy_label, "sk-monitor-model-key");
+        model.credential_ref = Some(legacy);
+        assert_eq!(
+            model_api_key_with_store(&model, &store).as_deref(),
+            Some("sk-monitor-model-key"),
+            "a model-service ref (including a noncanonical account) still resolves"
+        );
+        assert!(store.ops().iter().any(|op| op == "get"));
     }
 
     /// 远程端点"缺 key"判定必须尊重免鉴权声明:声明生效时端点"缺 key"是

@@ -3,11 +3,16 @@
 //! Both entry points write a secret BEFORE the preferences commit and must
 //! undo that write when the commit fails — without touching a secret a
 //! concurrent writer committed for the same reference in the meantime. This
-//! module consolidates the GUI/CLI COMMIT-FAILURE restore (the capture, the
-//! restore record, and the peer-guarded undo); it does not single-home every
-//! rollback pattern — the CLI's best-effort mutate-error rollback
-//! (`rollback_keyring_write`, now used only by `models edit`'s mutate-error
-//! path) and the IMA/provider peer guards keep their own shapes on purpose.
+//! module consolidates the COMMIT-FAILURE restore shared by the GUI model and
+//! search saves, the CLI model add/edit/search-set lanes, remote knowledge,
+//! and IMA (the capture, the restore record, and the peer-guarded undo). The
+//! CLI `models edit` mutate-error rollback also routes through
+//! `restore_credential_after_failed_commit` here; only the provider lanes
+//! (`providers/mod.rs`) keep their own peer-guard shapes on purpose. All
+//! callers of this helper share the non-CAS peer-guard residuals stated on
+//! `restore_credential_after_failed_commit` (guard read and restoring
+//! set/delete are separate per-key acquisitions, and the comparison is
+//! value-blind to an identical-value peer write).
 //! One in-transaction writer is still OUTSIDE the contract: the
 //! plaintext-migration arms inside `prepare_prefs_for_save` write the
 //! keyring with a bare `store.set`. The GUI persist lanes (general/web/
@@ -49,11 +54,11 @@ pub enum CredentialRestore {
     /// Scope, stated honestly (review round-5, reconciled round-52): Absent
     /// covers BOTH a verified absence (the capture gate ran the read and
     /// answered None on a reachable keyring — the GUI Replace arm over an
-    /// existing record and the CLI add lane) and a shape whose capture gate
-    /// SKIPS the read (the GUI Replace/KeepExisting arms on a fresh id, the
-    /// GUI/CLI search first key on an unreachable miss where the upsert
-    /// carve-out proceeds, and the CLI add lane) — a skipped read assumes
-    /// absence, so the peer guard still deletes only what this save wrote,
+    /// existing record) and a shape whose capture gate either SKIPS the read
+    /// (the GUI Replace/KeepExisting arms on a fresh id) or ASSUMES absence on
+    /// an unreachable miss (the GUI/CLI search first key and the CLI add
+    /// lane, where the fresh-key carve-out proceeds) — a skipped or unverified read
+    /// assumes absence, so the peer guard still deletes only what this save wrote,
     /// but an orphaned pre-existing secret sitting at the reference is
     /// overwritten without capture (tracked in #992).
     Absent {
