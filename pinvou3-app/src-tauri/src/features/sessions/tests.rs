@@ -12968,3 +12968,99 @@ fn retention_sweep_min_interval_stays_at_60s() {
         "an update persist 61s past the last sweep must sweep while the interval is 60s"
     );
 }
+
+/// Rewind admission exclusion for `SessionStore::delete` (cross-platform flock):
+/// while a peer holds the rewind admission flock, delete must neither remove the
+/// record nor unlink `index.json.lock` mid-rewind. A short injected wait budget
+/// fails fast with Err and record intact; the real public `delete` parks on the
+/// flock and completes once the peer releases it. Invalid ids are refused before
+/// ever acquiring the admission lock.
+#[test]
+fn store_delete_respects_rewind_admission_and_fails_cleanly_on_timeout() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create session");
+    let id = session.metadata.id.clone();
+
+    let peer = super::rewind::lock_rewound_turns_file().expect("peer admission flock");
+    let timeout_err = store
+        .delete_with_admission(&id, || {
+            super::rewind::lock_rewound_turns_file_with_wait(
+                std::time::Duration::from_millis(80),
+                true,
+            )
+        })
+        .expect_err("delete under held admission must time out instead of deleting");
+    assert!(
+        format!("{timeout_err:#}").contains("回退准入"),
+        "timeout error should name the admission lock: {timeout_err:#}"
+    );
+    assert!(
+        !store.durable_session_record_is_absent(&id),
+        "refused delete must leave the session record intact"
+    );
+
+    let invalid = store.delete_with_admission("bad/id", || {
+        panic!("invalid session id must be refused before acquiring admission")
+    });
+    assert!(invalid.is_err());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = {
+        let store = store.clone();
+        let id = id.clone();
+        std::thread::spawn(move || {
+            let result = store.delete(&id);
+            let _ = tx.send(());
+            result
+        })
+    };
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "public delete must park on the peer's admission flock, not delete concurrently"
+    );
+    assert!(!store.durable_session_record_is_absent(&id));
+    drop(peer);
+
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("delete must complete promptly after admission release");
+    worker
+        .join()
+        .expect("worker thread did not panic")
+        .expect("delete succeeds once admission is free");
+    assert!(store.durable_session_record_is_absent(&id));
+}
+
+/// Retention deletions are best-effort gated by `try_lock` on rewind admission:
+/// with admission held (by a peer, or self under rewind) the destructive pass
+/// skips immediately and deletes nothing; after release the same sweep evicts.
+#[test]
+fn retention_deletions_skip_while_rewind_admission_is_held() {
+    let (store, _g) = isolated_store();
+    let aux_id = "aux-rewind-gate-probe";
+    seed_orphan_aux_record(&store, aux_id);
+    store.invalidate_list_cache();
+
+    let peer = super::rewind::lock_rewound_turns_file().expect("peer admission flock");
+    store.reconcile_retention_with_fresh_metadata("test admission held");
+    assert!(
+        !store.durable_session_record_is_absent(aux_id),
+        "sweep must skip deletions while rewind admission is held"
+    );
+    store
+        .enforce_session_retention_locked()
+        .expect("non-blocking skip still returns Ok");
+    assert!(
+        !store.durable_session_record_is_absent(aux_id),
+        "direct enforce_session_retention_locked must also skip without deleting"
+    );
+    drop(peer);
+
+    store.reconcile_retention_with_fresh_metadata("test admission released");
+    assert!(
+        store.durable_session_record_is_absent(aux_id),
+        "once admission is released the next sweep reclaims the orphan aux"
+    );
+}

@@ -516,7 +516,7 @@ test('web archiveSession（普通会话）：归档失败但等待期间再进�
   assert.equal(rt.view().activeSessionId, null);
   rt.leave(); // 归档等待期间用户再进草稿：token 前移、active 仍为 null
   set.reject(new Error('backend down'));
-  list2.resolve([]);
+  list2.resolve([{ id: 'chat-a', title: 'A', updated_at: 1 }]);
   assert.equal(await p, false);
   assert.equal(rt.view().activeSessionId, null, '失败回滚不得把用户拽回归档会话（劫持新草稿）');
   assert.equal(rt.view().sessions.length, 1, '会话列表仍按失败语义回滚恢复');
@@ -541,7 +541,7 @@ test('web archiveSession（普通会话）：归档失败且无导航 → 回滚
   const p = rt.sessions.archiveSession('chat-a');
   await new Promise(r => { setTimeout(r, 0); });
   set.reject(new Error('backend down'));
-  list2.resolve([]);
+  list2.resolve([{ id: 'chat-a', title: 'A', updated_at: 1 }]);
   assert.equal(await p, false);
   assert.equal(rt.view().activeSessionId, 'chat-a', '无新导航时仍应回滚恢复 active');
 });

@@ -2293,8 +2293,11 @@
     }
     notify();
     try {
-      await invoke("set_session_pinned", { id, pinned: !!pinned });
+      const outcome = await invoke("set_session_pinned", { id, pinned: !!pinned });
       await refreshHistoryList();
+      if (outcome && outcome.retention_evicted === true) {
+        applyDeletedSession(id);
+      }
     } catch (e) {
       if (s) {
         s.pinned = prev;
@@ -2319,11 +2322,15 @@
       // Codex 等独立会话也不在 state.sessions；交给后端判定并刷新统一历史列表。
       if (!scheduledRun) {
         try {
-          await invoke("set_session_archived", { id, archived: true });
+          const outcome = await invoke("set_session_archived", { id, archived: true });
           await refreshHistoryList();
+          if (outcome && outcome.retention_evicted === true) {
+            applyDeletedSession(id);
+          }
           return true;
         } catch (e) {
           console.warn("set_session_archived failed", e);
+          await refreshHistoryList().catch(function () {});
           return false;
         }
       }
@@ -2342,8 +2349,11 @@
       leaveSessionView(id);
       notify();
       try {
-        await invoke("set_session_archived", { id, archived: true });
+        const outcome = await invoke("set_session_archived", { id, archived: true });
         await refreshHistoryList();
+        if (outcome && outcome.retention_evicted === true) {
+          applyDeletedSession(id);
+        }
         return true;
       } catch (e) {
         state.scheduledTaskRecentRuns = previousRuns;
@@ -2358,6 +2368,8 @@
           loadWorkingSetFrom(getBuffer(id));
         }
         console.warn("set_session_archived failed", e);
+        // 后端确认淘汰后返回 Err 时记录已不在磁盘：以磁盘真值刷新列表，避免幽灵行复活。
+        await refreshHistoryList().catch(function () {});
         notify();
         return false;
       }
@@ -2374,8 +2386,11 @@
     leaveSessionView(id);
     notify();
     try {
-      await invoke("set_session_archived", { id, archived: true });
+      const outcome = await invoke("set_session_archived", { id, archived: true });
       await refreshHistoryList();
+      if (outcome && outcome.retention_evicted === true) {
+        applyDeletedSession(id);
+      }
       return true;
     } catch (e) {
       state.sessions.splice(idx, 0, s);
@@ -2388,6 +2403,7 @@
         loadWorkingSetFrom(getBuffer(id));
       }
       console.warn("set_session_archived failed", e);
+      await refreshHistoryList().catch(function () {});
       notify();
       return false;
     }
