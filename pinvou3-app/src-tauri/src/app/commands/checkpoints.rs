@@ -422,8 +422,8 @@ pub async fn rewind_to_turn(
     // untouched" state.
     // The closure returns `cleanups` on both precheck success and failure: the
     // sidecar record is persisted before truncation, so invalidation may only
-    // be replayed when the current transcript revision no longer equals the
-    // record's `original_revision` (otherwise, in the S5→S6 crash window,
+    // be replayed only when the current transcript revision equals the record's
+    // `truncated_revision` (positive committed-truncation evidence; otherwise, in the S5→S6 crash window,
     // truncation never took effect and the turn N+1 snapshot still belongs to
     // the live conversation).
     let store_snapshot = store.inner().clone();
@@ -501,17 +501,19 @@ pub async fn rewind_to_turn(
         // above (no writer can rewrite the sidecar in between), and the
         // authoritative check at the landing site remains defense in depth
         // (same rules, same refusal semantics).
-        {
-            let store_precheck = store_work.clone();
-            let session_id_precheck = session_id_work.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                store_precheck
-                    .precheck_rewind_truncate(&session_id_precheck, keep_turns)
-                    .map_err(|error| format!("回退备份预检失败，已中止回退: {error:#}"))
-            })
-            .await
-            .map_err(|error| format!("回退预检任务失败: {error}"))??;
-        }
+        let store_precheck = store_work.clone();
+        let session_id_precheck = session_id_work.clone();
+        let (precheck_result, admission) = tauri::async_runtime::spawn_blocking(move || {
+            let result = store_precheck.precheck_rewind_truncate_locked(
+                &session_id_precheck,
+                keep_turns,
+                &admission,
+            );
+            (result, admission)
+        })
+        .await
+        .map_err(|error| format!("回退预检任务失败: {error}"))?;
+        precheck_result.map_err(|error| format!("回退备份预检失败，已中止回退: {error:#}"))?;
 
         // 1) Restore code (forces a PreRestore internally, aborts on failure);
         //    degraded mode skips this step.
@@ -536,7 +538,16 @@ pub async fn rewind_to_turn(
         // restored code to P1 but failed before the transcript truncation (the
         // current revision still equals its original_revision), this restore's
         // new PreRestore is the post-restore tree, so it must rebind P1 for
-        // undo to return to the original code W0.
+        // undo to return to the original code W0. Check against post-restore
+        // live entries and abort before truncate if P1 is gone (never fall
+        // back to P2 taken from the already-restored tree).
+        let ledger_retry_entries = ledger_work.clone();
+        let live_entries = tauri::async_runtime::spawn_blocking(move || {
+            checkpoints::list_checkpoints(&ledger_retry_entries)
+                .map_err(|error| format!("读取回滚检查点列表失败: {error:#}"))
+        })
+        .await
+        .map_err(|error| format!("读取回滚检查点列表任务失败: {error}"))??;
         let store_truncate = store_work.clone();
         let session_id_truncate = session_id_work.clone();
         let default_pre_restore_id = restored_checkpoint
@@ -546,9 +557,10 @@ pub async fn rewind_to_turn(
             &prev_records,
             keep_turns,
             current_revision.as_deref(),
-            &entries,
+            &live_entries,
             default_pre_restore_id,
-        );
+        )
+        .map_err(|error| format!("重试回退回滚点绑定失败，已中止截断: {error:#}"))?;
         // The admission lock is already held (acquired before stale
         // reconciliation and precheck), so truncation uses the locked variant
         // with the guard passed in — no duplicate flock inside (a second
@@ -1649,9 +1661,12 @@ mod tests {
         let start = source
             .find("pub async fn rewind_to_turn")
             .expect("rewind_to_turn must exist");
-        let region = &source[start..];
+        let end = source[start..]
+            .find("pub struct RewindUndoInfo")
+            .expect("rewind_to_turn body end marker");
+        let region = &source[start..start + end];
         let precheck = region
-            .find("precheck_rewind_truncate(&session_id_precheck, keep_turns")
+            .find("precheck_rewind_truncate_locked(")
             .expect("the backup admission precheck must stay wired in rewind_to_turn");
         let restore = region
             .find("checkpoints::restore_checkpoint")
@@ -1689,7 +1704,7 @@ mod tests {
             .find("rewound_turns_records(&session_id_snapshot)")
             .expect("stale turn snapshot reconciliation must stay wired");
         let precheck = region
-            .find("precheck_rewind_truncate(&session_id_precheck, keep_turns")
+            .find("precheck_rewind_truncate_locked(")
             .expect("the backup admission precheck must stay wired");
         let restore = region
             .find("checkpoints::restore_checkpoint")
