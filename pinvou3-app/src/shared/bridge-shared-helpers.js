@@ -2368,7 +2368,7 @@
           loadWorkingSetFrom(getBuffer(id));
         }
         console.warn("set_session_archived failed", e);
-        // 后端确认淘汰后返回 Err 时记录已不在磁盘：以磁盘真值刷新列表，避免幽灵行复活。
+        // When the backend returns Err after confirming eviction, the record is no longer on disk: refresh the list from disk facts so a ghost row cannot reappear.
         await refreshHistoryList().catch(function () {});
         notify();
         return false;

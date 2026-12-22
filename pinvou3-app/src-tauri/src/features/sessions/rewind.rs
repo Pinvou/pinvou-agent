@@ -372,9 +372,12 @@ fn load_rewound_turns_map_with(
         RewoundSidecarRead::Bytes(bytes) => match serde_json::from_slice(&bytes) {
             Ok(map) => Ok(map),
             Err(parse_error) => {
-                // 损坏的 sidecar 不得全局锁死 rewind/undo：改名隔离（保留现场供人工
-                // 恢复）后按空 map 继续——代价是存量备份记录对该会话不再可见（undo
-                // 入口消失），胜过整个功能报错卡死。
+                // A corrupt sidecar must not globally lock out rewind/undo:
+                // quarantine it by rename (preserving the scene for manual
+                // recovery) and continue with an empty map — the cost is that
+                // existing backup records for that session are no longer
+                // visible (the undo entry disappears), which is preferable to
+                // failing the whole feature.
                 match mode {
                     RewindLoadMode::CallerHoldsLock => quarantine_and_continue(&path, parse_error),
                     RewindLoadMode::TryLockAndRecheck => match try_lock_rewound_turns_file() {
@@ -670,13 +673,18 @@ impl SessionStore {
     /// 备份准入预检（review P2，编排次序）：在不动任何内存/磁盘状态的前提下，
     /// 按 truncate_to_user_turn 的同一构造口径构建临时记录，跑同一组准入检查
     /// （单条上限 + 全局预算余量，含「各会话最后一条保留」后的可淘汰量）。
-    /// 编排命令在恢复工作区之前调用它——「超限拒绝」因此发生在任何不可逆
-    /// 变更之前，不再出现「工作区已回滚、对话截断被拒、无 Undo 条目、重试
-    /// 必然复现」的死锁形态。编排命令（GUI/CLI）在预检之前已持有操作级
-    /// 跨进程准入 flock（`lock_rewound_turns_file`），并持有到截断落点，
-    /// 预检-落点窗口因此被准入锁闭合；truncate 落点处的同口径检查保持为
-    /// 纵深防御（拒绝语义一致）。直接调用本预检的测试/调用方不持有准入锁，
-    /// 投影只用于预判、不落盘。
+    /// Orchestrating commands call it before restoring the workspace, so the
+    /// "over-limit refusal" happens before any irreversible change and the
+    /// deadlock shape "workspace rewound, truncation refused, no Undo entry,
+    /// retry necessarily reproduces the same refusal" no longer occurs.
+    /// (GUI/CLI) orchestrating commands already hold the operation-level
+    /// cross-process admission flock (`lock_rewound_turns_file`) before the
+    /// precheck and hold it to the truncation landing site, so the
+    /// precheck-to-landing window is closed by the admission lock; the same
+    /// check at the truncate landing site remains defense in depth (identical
+    /// refusal semantics). Tests/callers that invoke this precheck directly do
+    /// not hold the admission lock, and the projection is used only for
+    /// prediction, never persisted.
     pub fn precheck_rewind_truncate(&self, id: &str, keep_turns: u32) -> Result<()> {
         validate_session_id(id)?;
         let session = self
@@ -743,14 +751,17 @@ impl SessionStore {
 
     /// 回滚点（降级回退传 None），随记录落盘，供 undo 精确配对。
     ///
-    /// 公开路径自取跨进程 flock 作为操作级准入令牌（limits-audit review P2）
-    /// 后委托 [`Self::truncate_to_user_turn_locked`]；编排命令已持同一把
-    /// 准入锁（预检之前取得），直接调 locked 变体传入 guard，两处共享同一
-    /// 实现。锁序：flock → `scheduled_mutation` → `REWIND_BACKUP_LOCK`，
-    /// 与反悔路径及公开 delete 完全同向；purge/retention 用非阻塞 `try_lock`
-    /// 降级，不会持内层锁反向等待 flock（见 `lock_rewound_turns_file` 文档；
-    /// crate 内符号，不入公开文档链接——rustdoc::private_intra_doc_links 在
-    /// -D warnings 下是硬门）。
+    /// The public path takes the cross-process flock itself as the
+    /// operation-level admission token (limits-audit review P2) and delegates to
+    /// [`Self::truncate_to_user_turn_locked`]; orchestrating commands already
+    /// hold that admission lock (acquired before precheck) and call the locked
+    /// variant with the guard directly, so both share one implementation. Lock
+    /// order: flock → `scheduled_mutation` → `REWIND_BACKUP_LOCK`, identical to
+    /// the undo path and public delete; purge/retention degrade with a
+    /// non-blocking `try_lock` and never hold an inner lock waiting back on the
+    /// flock (see the `lock_rewound_turns_file` docs; crate-internal symbol, not
+    /// linked in public docs — rustdoc::private_intra_doc_links is a hard gate
+    /// under -D warnings).
     pub fn truncate_to_user_turn(
         &self,
         id: &str,
@@ -874,10 +885,12 @@ impl SessionStore {
             .and_then(|records| records.last().cloned()))
     }
 
-    /// 该会话的全部回退备份记录（陈旧 Turn 快照和解的数据源之一：sidecar
-    /// 记录先于 transcript 截断落盘，因此「记录存在」只证明截断尝试开始过，
-    /// 不证明截断已提交——和解必须核对记录 `original_revision` 已不在当前
-    /// transcript 上，见 `code_checkpoints::should_reconcile_stale_turn`）。
+    /// All rewind backup records of the session (one data source for stale Turn
+    /// snapshot reconciliation: the sidecar record is persisted before the
+    /// transcript truncation, so "the record exists" only proves a truncation
+    /// attempt started, not that it committed — reconciliation proceeds only
+    /// when the current transcript revision matches the record's
+    /// `truncated_revision`, see `code_checkpoints::should_reconcile_stale_turn`).
     pub fn rewound_turns_records(&self, id: &str) -> Result<Vec<RewoundTurnsRecord>> {
         validate_session_id(id)?;
         Ok(load_rewound_turns_map_for_read()?
@@ -895,21 +908,30 @@ impl SessionStore {
     /// `transcript_revision` 自然变化，任何凭旧 revision 的通用写入都无法覆盖
     /// 反悔结果（期望行为，远程控制编辑不得覆盖反悔结果），无需额外处理。
     ///
-    /// 可反悔条件（当前 turn 数 == 记录的 kept_turns，且记录带 truncated_revision 时
-    /// 当前 revision 精确匹配，即回退后未发过新轮次、尾部未被编辑）在 mutation 锁
-    /// 内重新校验；不满足则如实报错、不动磁盘。调用方（编排命令）应在动代码
-    /// （restore checkpoint）之前先用 `resolve_rewind_undo_state` 完成同样的预检
-    /// （含 revision 与绑定快照核实），把「代码已反悔、对话未反悔」的窗口压到最小。
+    /// Undoability conditions (current turn count == the record's kept_turns,
+    /// and when the record carries truncated_revision the current revision
+    /// matches exactly, i.e. no new turn was sent after the rewind and the tail
+    /// was not edited) are re-verified under the mutation lock; if unmet, the
+    /// call fails truthfully without touching disk. Callers (orchestrating
+    /// commands) should run the same precheck via `resolve_rewind_undo_state`
+    /// before touching code (restore checkpoint), including revision and bound
+    /// snapshot verification, to shrink the "code undone, conversation not
+    /// undone" window to the minimum.
     ///
-    /// 公开路径自取跨进程 flock 作为操作级准入令牌（limits-audit review P2）
-    /// 后委托 [`Self::restore_rewound_turns_locked`]；编排命令（桌面
-    /// `undo_last_rewind` / CLI `code checkpoints undo`）必须在恢复工作区
-    /// **之前**自取同一把准入锁（与 forward rewind 同序），再直调 locked
-    /// 变体传入 guard——「先改文件、后在 restore_rewound_turns 里排队等锁」
-    /// 的旧序会让不同执行根的重叠写方在代码已反悔之后才把对话恢复顶回
-    /// （等待超时的旧锁预算下尤为明显），留下树已反悔、对话未反悔的部分状态。锁序：
-    /// flock → `scheduled_mutation` → `REWIND_BACKUP_LOCK`，与
-    /// [`Self::truncate_to_user_turn`] 的准入→RMW 完全一致，两方向无倒置。
+    /// The public path takes the cross-process flock itself as the
+    /// operation-level admission token (limits-audit review P2) and delegates to
+    /// [`Self::restore_rewound_turns_locked`]; orchestrating commands (desktop
+    /// `undo_last_rewind` / CLI `code checkpoints undo`) must take that same
+    /// admission lock **before** restoring the workspace (same order as forward
+    /// rewind) and call the locked variant with the guard directly — the old
+    /// order "change files first, then queue on the lock inside
+    /// restore_rewound_turns" let an overlapping writer from a different
+    /// execution root push the conversation restore back after the code was
+    /// already undone (especially visible under the old lock wait budget),
+    /// leaving the partial state of tree undone, conversation not undone. Lock
+    /// order: flock → `scheduled_mutation` → `REWIND_BACKUP_LOCK`, identical to
+    /// [`Self::truncate_to_user_turn`]'s admission→RMW, with no inversion in
+    /// either direction.
     pub fn restore_rewound_turns(&self, id: &str) -> Result<usize> {
         let admission = lock_rewound_turns_file()?;
         self.restore_rewound_turns_locked(id, &admission)
@@ -1854,11 +1876,13 @@ mod tests {
     fn precheck_refuses_when_the_projected_map_exceeds_the_budget() {
         let (_lock, _env, tmp) = isolated_home();
         let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
-        // 四条单记录填充会话：每条 ~7.9 MB 序列化 ×4 ≈ 31.6 MB，低于侧车
-        // 读取上限（32 MiB + 4 KiB 余量），但加上本次 ~2.5 MB 的新记录后
-        // 投影入簿超过 32 MiB 预算（33_554_432）；每条自身均低于 8 MiB
-        // 单条上限。侧车本身必须可被有界读取成功，才能让拒绝确实发生在
-        // 投影预算检查而不是读取上限处。
+        // Four single-record sessions fill the map: ~7.9 MB serialized each ×4
+        // ≈ 31.6 MB, below the sidecar read cap (32 MiB + 4 KiB headroom), but
+        // adding this ~2.5 MB new record pushes the projected map past the
+        // 32 MiB budget (33_554_432); each record is itself under the 8 MiB
+        // per-record cap. The sidecar must be readable within bounds so the
+        // refusal genuinely happens at the projection-budget check rather than
+        // at the read cap.
         let path = rewound_turns_path();
         std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
             .expect("create sessions root");

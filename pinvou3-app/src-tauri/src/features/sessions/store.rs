@@ -645,7 +645,7 @@ impl SessionStore {
     /// without it would destroy the PreRestore repo and unlink the held
     /// `index.json.lock` mid-rewind. Admission acquisition failure aborts the
     /// delete before any file is removed. Internal cascade legs run through
-    /// lock-free [`Self::delete_locked`] under the already-held guards.
+    /// lock-free `delete_locked` under the already-held guards.
     pub fn delete(&self, id: &str) -> Result<()> {
         self.delete_with_admission(id, super::rewind::lock_rewind_admission)
     }
