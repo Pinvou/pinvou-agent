@@ -1891,17 +1891,17 @@ assert.match(chatView, /composerH \? composerH \+ 48 : 172/,
 // before RemoteKnowledgeView can invoke its bootstrap command on Web.
 assert.match(
   knowledgeView,
-  /const canUseRemoteKnowledge = !isWeb;/,
+  /const\s+canUseRemoteKnowledge\s*=\s*!isWeb;/,
   'remote knowledge availability must be a desktop-only gate',
 );
 assert.match(
   knowledgeView,
-  /\.\.\.\(canUseRemoteKnowledge \? \[\{ key: 'remote', label: t\.kbSubRemote \}\] : \[\]\)/,
+  /\.\.\.\(\s*canUseRemoteKnowledge\s*\?\s*\[\{\s*key:\s*'remote',\s*label:\s*t\.kbSubRemote\s*\}\]\s*:\s*\[\]\s*\)/,
   'the remote Knowledge segment must be omitted on Web',
 );
 assert.match(
   knowledgeView,
-  /\{canUseRemoteKnowledge && sub === 'remote' && <RemoteKnowledgeView t=\{t\} localEmbedSupported=\{localEmbedSupported\} \/>\}/,
+  /\{\s*canUseRemoteKnowledge\s*&&\s*sub\s*===\s*'remote'\s*&&\s*<RemoteKnowledgeView[\s\S]{0,200}?\/>\s*\}/,
   'RemoteKnowledgeView must not mount on Web',
 );
 

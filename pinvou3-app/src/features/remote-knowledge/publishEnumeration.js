@@ -25,7 +25,6 @@ export const KB_PUBLISH_SNAPSHOT_CAP = 20000;
 /**
  * Consume ONE backend snapshot as the publish upload queue's source list,
  * refusing empty and truncated results.
- *
  * @param {(command: string, args: object) => Promise<{documents: Array, capped: boolean} | undefined>} invoke
  *   The Tauri transport; the production caller passes `invokeTauri`. A
  *   falsy/undefined response counts as an empty snapshot — it refuses
@@ -46,10 +45,12 @@ export async function preparePublishQueue(invoke, {
   emptyMessage,
   cappedMessage,
 }) {
-  const { documents = [], capped = false } = (await invoke('kb_documents_for_publish', {
+  const snapshot = (await invoke('kb_documents_for_publish', {
     collectionId,
     cap,
   })) || {};
+  const capped = snapshot.capped || false;
+  const documents = Array.isArray(snapshot.documents) ? snapshot.documents : [];
   if (capped) {
     throw new Error(cappedMessage
       .split('{count}').join(String(documents.length))

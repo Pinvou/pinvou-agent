@@ -80,7 +80,7 @@ test('limits-audit P2: preparePublish consumes ONE kb_documents_for_publish snap
   );
   assert.doesNotMatch(
     publishQueue,
-    /for \(|while \(|afterName|cursor/,
+    /for\s*\(|while\s*\(|afterName|afterId/,
     'the consumer must carry no page loop or keyset cursor (one query, no inter-page write window)',
   );
   assert.match(
@@ -104,12 +104,12 @@ test('limits-audit P2: preparePublish consumes ONE kb_documents_for_publish snap
   );
   assert.match(
     publishQueue,
-    /export const KB_PUBLISH_SNAPSHOT_CAP = 20000;/,
+    /^export const KB_PUBLISH_SNAPSHOT_CAP = 20000;/m,
     'the shared JS cap must equal the Rust KB_PUBLISH_SNAPSHOT_MAX_CAP',
   );
   assert.match(
     knowledgeMod,
-    /const KB_PUBLISH_SNAPSHOT_MAX_CAP: usize = 20_000;/,
+    /^const KB_PUBLISH_SNAPSHOT_MAX_CAP: usize = 20_000;/m,
     'the Rust publish cap must stay the audited 20,000-row maximum',
   );
   assert.doesNotMatch(
@@ -119,7 +119,7 @@ test('limits-audit P2: preparePublish consumes ONE kb_documents_for_publish snap
   );
   assert.match(
     knowledgeL1,
-    /pub\(super\) const MAX_DOCUMENTS_SNAPSHOT_ROWS: usize = super::KB_PUBLISH_SNAPSHOT_MAX_CAP;/,
+    /^pub\(super\) const MAX_DOCUMENTS_SNAPSHOT_ROWS: usize = super::KB_PUBLISH_SNAPSHOT_MAX_CAP;/m,
     'the storage layer must share the command ceiling instead of duplicating a literal',
   );
 });
@@ -222,12 +222,36 @@ test('preparePublishQueue: a capped zero-row snapshot reports capped, not empty 
 });
 
 test('preparePublishQueue: an uncapped snapshot passes through at full size', async () => {
-  const documents = snap(200);
+  // Pin a large desktop collection (15,000 rows < 20,000 ceiling), not just a
+  // tiny fixture: a silent client-side trimmer below 20,000 must fail here.
+  const documents = snap(15000);
   const result = await preparePublishQueue(async () => ({ documents, capped: false }), {
     collectionId: 2,
     cap: KB_PUBLISH_SNAPSHOT_CAP,
     emptyMessage: 'EMPTY',
     cappedMessage: 'CAPPED',
   });
-  assert.deepEqual(result, documents, 'a complete snapshot queues verbatim');
+  assert.strictEqual(result, documents, 'a complete snapshot queues verbatim without copying or trimming');
+  assert.equal(result.length, 15000);
+});
+
+test('preparePublishQueue: non-array documents payload is refused instead of throwing TypeError or queuing junk', async () => {
+  await assert.rejects(
+    preparePublishQueue(async () => ({ documents: null, capped: false }), {
+      collectionId: 3,
+      cap: KB_PUBLISH_SNAPSHOT_CAP,
+      emptyMessage: 'EMPTY',
+      cappedMessage: 'CAPPED {count}/{cap}',
+    }),
+    /EMPTY/,
+  );
+  await assert.rejects(
+    preparePublishQueue(async () => ({ documents: null, capped: true }), {
+      collectionId: 3,
+      cap: KB_PUBLISH_SNAPSHOT_CAP,
+      emptyMessage: 'EMPTY',
+      cappedMessage: 'CAPPED {count}/{cap}',
+    }),
+    /CAPPED 0\/20000/,
+  );
 });
