@@ -136,7 +136,7 @@ pub(super) fn ingest_archive(
             .strip_prefix(&canonical_tmpdir)
             .unwrap_or(f)
             .to_string_lossy()
-            .to_string();
+            .replace(['\n', '\r'], " ");
         let ext = f
             .extension()
             .and_then(|e| e.to_str())
@@ -150,7 +150,14 @@ pub(super) fn ingest_archive(
         }
         let r = ingest(f);
         if let Some(w) = &r.warning {
-            warnings.push(format!("{rel}: {w}"));
+            let compact: String = w
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(MAX_ARCHIVE_MEMBER_WARNING_CHARS)
+                .collect();
+            warnings.push(format!("{rel}: {compact}"));
         }
         let (section, member_incomplete) = archive_member_section(&rel, &r);
         if member_incomplete {
@@ -189,9 +196,42 @@ pub(super) fn ingest_archive(
         markdown: Some(content),
         token_estimate,
         byte_size,
-        warning: (!warnings.is_empty()).then(|| warnings.join("\n")),
+        warning: format_archive_warnings(&warnings),
         extraction_incomplete,
     })
+}
+
+const MAX_ARCHIVE_WARNING_CHARS: usize = 8_192;
+const MAX_ARCHIVE_MEMBER_WARNING_CHARS: usize = 1_000;
+
+/// Join member warnings one per line with a total character budget so the
+/// prompt's post-fence warning block cannot grow without bound. None is
+/// returned only when there are no warnings at all.
+fn format_archive_warnings(warnings: &[String]) -> Option<String> {
+    if warnings.is_empty() {
+        return None;
+    }
+    let mut joined = String::new();
+    let mut total_chars = 0usize;
+    let mut omitted = 0usize;
+    for (index, warning) in warnings.iter().enumerate() {
+        let len = warning.chars().count();
+        let separator = usize::from(index > 0);
+        if total_chars + separator + len > MAX_ARCHIVE_WARNING_CHARS {
+            omitted = warnings.len() - index;
+            break;
+        }
+        if index > 0 {
+            joined.push('\n');
+            total_chars += 1;
+        }
+        joined.push_str(warning);
+        total_chars += len;
+    }
+    if omitted > 0 {
+        joined.push_str(&format!("\n…（其余 {omitted} 条警告已省略）"));
+    }
+    Some(joined)
 }
 
 fn archive_member_section(rel: &str, result: &IngestResult) -> (String, bool) {
@@ -673,6 +713,34 @@ mod tests {
         ] {
             assert!(!is_archive_metadata_member_name(path), "{path}");
         }
+    }
+
+    #[test]
+    fn archive_list_dir_detection_falls_back_to_attributes_without_folder() {
+        let dir_7z = ["Path = subdir", "Size = 0", "Attributes = D_ drwxr-xr-x"];
+        let dir_attr_only = ["Path = dir2", "Attributes = D"];
+        let file_7z = ["Path = a.txt", "Size = 5", "Attributes = A_ -rw-r--r--"];
+        assert!(archive_list_block_is_dir(&dir_7z));
+        assert!(archive_list_block_is_dir(&dir_attr_only));
+        assert!(!archive_list_block_is_dir(&file_7z));
+    }
+
+    #[test]
+    fn format_archive_warnings_bounds_total_length_and_handles_empty() {
+        assert_eq!(format_archive_warnings(&[]), None);
+        let warnings = vec!["a: one".to_string(), "b: two".to_string()];
+        assert_eq!(
+            format_archive_warnings(&warnings).as_deref(),
+            Some("a: one\nb: two")
+        );
+        let big = vec![
+            format!("a: {}", "x".repeat(MAX_ARCHIVE_WARNING_CHARS - 5)),
+            "b: overflow".to_string(),
+            "c: more".to_string(),
+        ];
+        let formatted = format_archive_warnings(&big).unwrap();
+        assert!(formatted.contains("2 条警告已省略"), "{formatted}");
+        assert!(formatted.chars().count() < MAX_ARCHIVE_WARNING_CHARS + 40);
     }
 
     #[test]

@@ -153,7 +153,12 @@ fn embedded_disclosure_text(attachment: &IngestResult) -> String {
     if let Some(warning) = &attachment.warning {
         lines.push(format!("⚠️ {warning}"));
     }
-    lines.join("\n")
+    if lines.is_empty() {
+        return String::new();
+    }
+    // Keep the attachment identity in the standalone text block even if an ACP
+    // adapter regroups text blocks away from embedded resource bodies.
+    format!("附件 {}：\n{}", attachment.basename, lines.join("\n"))
 }
 
 /// Codex 图片附件仅接受栅格格式：svg/bmp 虽在共享 MIME 表内（工作区预览用），

@@ -168,11 +168,12 @@ pub struct IngestResult {
     pub token_estimate: u32,
     /// 原始字节数
     pub byte_size: u64,
-    /// 警告或错误消息：超大、缺工具、不支持视觉等。前端 chip 上 ⚠️ 显示。
+    /// Warning or error detail for degraded extraction (surfaced to model
+    /// prompts and ACP disclosure blocks; serialized to web summaries).
     pub warning: Option<String>,
-    /// Whether `markdown` is incomplete/degraded extraction rather than the
-    /// file's full text. Benign warnings (encoding conversion, OCR tolerance)
-    /// leave this false so consumers do not mislabel complete content.
+    /// Whether extraction was incomplete/degraded or failed (`markdown` partial
+    /// or `None` with a warning). Benign warnings (lossless encoding conversion,
+    /// OCR tolerance) leave this false so consumers do not mislabel complete text.
     #[serde(default)]
     pub extraction_incomplete: bool,
 }

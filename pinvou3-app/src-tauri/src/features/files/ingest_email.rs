@@ -62,36 +62,30 @@ pub(super) fn ingest_email(
             );
         }
         // msgconvert 把 .msg 转成 .eml（输出到 cwd），用临时目录承接再解析。
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmpdir = std::env::temp_dir().join(format!("pinvou3-msg-{ts}"));
-        if let Err(e) = std::fs::create_dir_all(&tmpdir) {
-            return mk(None, Some(format!("创建临时目录失败: {e}")));
-        }
+        let tmpdir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(e) => return mk(None, Some(format!("创建临时目录失败: {e}"))),
+        };
         // msgconvert 是 perl 脚本，网络/编码异常下会挂死，按超时 kill-tree。
         let conv = crate::platform::process::output_with_timeout_and_kill_tree(
             {
                 let mut command = crate::platform::process::HiddenCommand::new("msgconvert");
-                command.current_dir(&tmpdir).arg(path);
+                command.current_dir(tmpdir.path()).arg(path);
                 command
             },
             std::time::Duration::from_secs(60),
         );
-        let result = if matches!(&conv, Ok(o) if o.status.success()) {
+        if matches!(&conv, Ok(o) if o.status.success()) {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mail");
-            let eml = tmpdir.join(format!("{stem}.eml"));
+            let eml = tmpdir.path().join(format!("{stem}.eml"));
             parse_eml_via_python(&eml)
         } else {
             let detail = match conv {
-                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                Ok(o) => summarize_stderr_detail(&String::from_utf8_lossy(&o.stderr)),
                 Err(e) => e,
             };
             Err(format!("msgconvert 转换失败: {detail}"))
-        };
-        let _ = std::fs::remove_dir_all(&tmpdir);
-        result
+        }
     } else {
         parse_eml_via_python(path)
     };
@@ -465,12 +459,21 @@ with open(sys.argv[1], 'rb') as f:
 def h(k):
     v = msg[k]
     return str(v) if v else ''
-print('发件人:', h('from'))
-print('收件人:', h('to'))
-if msg['cc']:
-    print('抄送:', h('cc'))
-print('主题:', h('subject'))
-print('日期:', h('date'))
+def safe_h(k):
+    try:
+        return h(k)
+    except Exception:
+        for hk, hv in msg.raw_items():
+            if hk.lower() == k:
+                return hv
+        return ''
+print('发件人:', safe_h('from'))
+print('收件人:', safe_h('to'))
+cc = safe_h('cc')
+if cc:
+    print('抄送:', cc)
+print('主题:', safe_h('subject'))
+print('日期:', safe_h('date'))
 def decode_body_part(part):
     before = len(msg.defects)
     raw = part.get_payload(decode=True)
@@ -558,14 +561,55 @@ if atts:
     } else {
         Err(format!(
             "邮件解析失败: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            summarize_stderr_detail(&String::from_utf8_lossy(&out.stderr))
         ))
     }
+}
+
+/// Keep stderr diagnostics short and avoid leaking raw Python tracebacks with
+/// local framework paths into model-facing warnings.
+fn summarize_stderr_detail(stderr: &str) -> String {
+    let summary = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .next_back()
+        .unwrap_or("未知错误");
+    summary.chars().take(500).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stderr_summary_keeps_last_line_and_caps_length() {
+        let traceback = "Traceback (most recent call last):\n  File \"/usr/lib/python3/email.py\", line 1\nValueError: bad header value";
+        assert_eq!(
+            summarize_stderr_detail(traceback),
+            "ValueError: bad header value"
+        );
+        let long = "e".repeat(800);
+        assert_eq!(summarize_stderr_detail(&long).chars().count(), 500);
+        assert_eq!(summarize_stderr_detail("   \n"), "未知错误");
+    }
+
+    #[test]
+    fn eml_malformed_date_header_does_not_drop_body_or_leak_traceback() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Bad Date\r\nDate: (\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBODY_SURVIVES_BAD_DATE\r\n";
+        let result = ingest_eml_for_test(raw, "bad-date.eml");
+        let warning = result.warning.unwrap_or_default();
+        assert!(!warning.contains("Traceback"), "{warning}");
+        if let Some(markdown) = &result.markdown {
+            assert!(markdown.contains("BODY_SURVIVES_BAD_DATE"), "{markdown}");
+        } else {
+            panic!("malformed Date header should not discard body; warning={warning}");
+        }
+    }
 
     #[test]
     fn msg_markdown_format_includes_headers_body_and_attachments() {

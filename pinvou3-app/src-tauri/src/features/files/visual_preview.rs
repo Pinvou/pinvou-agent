@@ -647,6 +647,40 @@ fn assemble_ocr_pdf_content(
     }
 }
 
+/// Builds the `IngestResult` for already-windowed OCR page results (pure
+/// mapper, unit-testable without external tools or source-text pins).
+fn build_ocr_ingest_result(
+    basename: &str,
+    result_path: &Path,
+    path_str: &str,
+    byte_size: u64,
+    page_results: &[Result<String, String>],
+    truncated: bool,
+) -> IngestResult {
+    let assembly = assemble_ocr_pdf_content(page_results, truncated);
+    if assembly.extracted_pages == 0 {
+        return IngestResult::warning(
+            "pdf",
+            basename,
+            result_path,
+            byte_size,
+            "扫描件 OCR 未识别到文字",
+        );
+    }
+    let extraction_incomplete = assembly.extraction_incomplete();
+    let tokens = super::estimate_tokens(&assembly.content);
+    IngestResult {
+        kind: "pdf".into(),
+        basename: basename.to_string(),
+        path: path_str.to_string(),
+        markdown: Some(assembly.content),
+        token_estimate: tokens,
+        byte_size,
+        warning: Some("扫描件 PDF，内容由 OCR 提取，可能有识别误差".into()),
+        extraction_incomplete,
+    }
+}
+
 /// 扫描件 PDF OCR 兜底（被 [`super::ingest_pdf`] 在 pdftotext 空白时调用）。
 /// pdftoppm 逐页转 PNG（150 dpi），每页跑 tesseract，拼接。
 pub(super) fn ocr_pdf(
@@ -669,24 +703,26 @@ pub(super) fn ocr_pdf(
         );
     }
 
-    // 临时目录：每次唯一，避免并发冲突。
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmpdir = std::env::temp_dir().join(format!("pinvou3-pdfocr-{ts}"));
-    if let Err(e) = std::fs::create_dir_all(&tmpdir) {
-        return IngestResult::warning(
-            "pdf",
-            &basename,
-            result_path,
-            byte_size,
-            format!("创建临时目录失败: {e}"),
-        );
-    }
+    let tmpdir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            return IngestResult::warning(
+                "pdf",
+                &basename,
+                result_path,
+                byte_size,
+                format!("创建临时目录失败: {e}"),
+            );
+        }
+    };
 
-    let rendered = render_pdf_pages(path, &tmpdir, 150, PDF_OCR_MAX_PAGES.saturating_add(1));
-    let result = match rendered {
+    let rendered = render_pdf_pages(
+        path,
+        tmpdir.path(),
+        150,
+        PDF_OCR_MAX_PAGES.saturating_add(1),
+    );
+    match rendered {
         Ok(pages) => {
             if pages.is_empty() {
                 IngestResult::warning(
@@ -703,38 +739,18 @@ pub(super) fn ocr_pdf(
                     .take(visible_count)
                     .map(|page| ocr_image(page))
                     .collect();
-                let assembly = assemble_ocr_pdf_content(&page_results, truncated);
-                if assembly.extracted_pages == 0 {
-                    let mut result = IngestResult::warning(
-                        "pdf",
-                        &basename,
-                        result_path,
-                        byte_size,
-                        "扫描件 OCR 未识别到文字",
-                    );
-                    result.extraction_incomplete = true;
-                    result
-                } else {
-                    let extraction_incomplete = assembly.extraction_incomplete();
-                    let tokens = super::estimate_tokens(&assembly.content);
-                    IngestResult {
-                        kind: "pdf".into(),
-                        basename,
-                        path: path_str.clone(),
-                        markdown: Some(assembly.content),
-                        token_estimate: tokens,
-                        byte_size,
-                        warning: Some("扫描件 PDF，内容由 OCR 提取，可能有识别误差".into()),
-                        extraction_incomplete,
-                    }
-                }
+                build_ocr_ingest_result(
+                    &basename,
+                    result_path,
+                    &path_str,
+                    byte_size,
+                    &page_results,
+                    truncated,
+                )
             }
         }
         Err(message) => IngestResult::warning("pdf", &basename, result_path, byte_size, message),
-    };
-
-    let _ = std::fs::remove_dir_all(&tmpdir);
-    result
+    }
 }
 
 #[cfg(test)]
@@ -1058,9 +1074,9 @@ mod tests {
         let prod_end = source.find("#[cfg(test)]").expect("tests module present");
         let production = &source[..prod_end];
         assert!(
-            production.contains(
-                "render_pdf_pages(path, &tmpdir, 150, PDF_OCR_MAX_PAGES.saturating_add(1))"
-            )
+            production.contains("PDF_OCR_MAX_PAGES.saturating_add(1)")
+                && production.contains("150"),
+            "OCR render must render one extra page beyond PDF_OCR_MAX_PAGES"
         );
         assert!(
             production.contains("page_cap_window(pages.len(), PDF_OCR_MAX_PAGES)")
@@ -1068,8 +1084,9 @@ mod tests {
             "the OCR loop must window pages to visible_count so the extra rendered page detects truncation"
         );
         assert!(
-            production.contains("assemble_ocr_pdf_content(&page_results, truncated)"),
-            "OCR assembly must receive the detected truncation flag"
+            production.contains("assemble_ocr_pdf_content(page_results, truncated)")
+                && production.contains("build_ocr_ingest_result("),
+            "OCR result mapping must receive and propagate the detected truncation flag"
         );
         assert!(
             production.contains("render_pdf_pages(&pdf, tmpdir, 110, max_pages.saturating_add(1))")
@@ -1078,6 +1095,68 @@ mod tests {
             production
                 .contains("render_pdf_pages(path, &tmpdir, 110, max_pages.saturating_add(1))")
         );
+    }
+
+    #[test]
+    fn build_ocr_ingest_result_flags_incomplete_states_behaviorally() {
+        let result_path = Path::new("/tmp/scan.pdf");
+        let clean = build_ocr_ingest_result(
+            "scan.pdf",
+            result_path,
+            "/tmp/scan.pdf",
+            100,
+            &[Ok("page one".into()), Ok("page two".into())],
+            false,
+        );
+        assert!(clean.markdown.is_some());
+        assert!(!clean.extraction_incomplete, "{clean:?}");
+        assert!(clean.warning.is_some(), "benign OCR tolerance warning kept");
+
+        let truncated = build_ocr_ingest_result(
+            "scan.pdf",
+            result_path,
+            "/tmp/scan.pdf",
+            100,
+            &[Ok("page one".into())],
+            true,
+        );
+        assert!(truncated.extraction_incomplete, "{truncated:?}");
+        assert!(
+            truncated
+                .markdown
+                .as_deref()
+                .unwrap_or_default()
+                .contains("仅处理前 30 页")
+        );
+
+        let partial_failed = build_ocr_ingest_result(
+            "scan.pdf",
+            result_path,
+            "/tmp/scan.pdf",
+            100,
+            &[Ok("page one".into()), Err("tesseract timeout".into())],
+            false,
+        );
+        assert!(partial_failed.extraction_incomplete, "{partial_failed:?}");
+        assert!(
+            partial_failed
+                .markdown
+                .as_deref()
+                .unwrap_or_default()
+                .contains("1 页 OCR 处理失败")
+        );
+
+        let all_failed = build_ocr_ingest_result(
+            "scan.pdf",
+            result_path,
+            "/tmp/scan.pdf",
+            100,
+            &[Err("boom".into()), Ok(String::new())],
+            false,
+        );
+        assert!(all_failed.extraction_incomplete);
+        assert!(all_failed.markdown.is_none());
+        assert!(all_failed.warning.is_some());
     }
 
     #[test]
