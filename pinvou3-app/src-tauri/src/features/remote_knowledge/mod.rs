@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures_util::future::join_all;
 use parking_lot::RwLock;
@@ -131,7 +132,7 @@ pub struct RemoteKnowledgeService {
     pending_path: PathBuf,
     connections: RwLock<Vec<RemoteConnection>>,
     pending_joins: RwLock<Vec<PendingJoin>>,
-    credentials: SystemCredentialStore,
+    credentials: Arc<dyn CredentialStore + Send + Sync>,
     pairing: tokio::sync::Mutex<()>,
     persistence: parking_lot::Mutex<()>,
 }
@@ -233,6 +234,13 @@ fn hidden_name(entry: &DirEntry) -> bool {
 
 impl RemoteKnowledgeService {
     pub fn load(path: PathBuf) -> Result<Self, String> {
+        Self::load_with_credentials(path, Arc::new(SystemCredentialStore::new()))
+    }
+
+    fn load_with_credentials(
+        path: PathBuf,
+        credentials: Arc<dyn CredentialStore + Send + Sync>,
+    ) -> Result<Self, String> {
         let connections = load_connections(&path)?;
         let pending_path = path.with_file_name("pending-shared-knowledge-joins.json");
         let pending_joins = load_pending_joins(&pending_path)?;
@@ -241,7 +249,7 @@ impl RemoteKnowledgeService {
             pending_path,
             connections: RwLock::new(connections),
             pending_joins: RwLock::new(pending_joins),
-            credentials: SystemCredentialStore::new(),
+            credentials,
             pairing: tokio::sync::Mutex::new(()),
             persistence: parking_lot::Mutex::new(()),
         })
@@ -467,7 +475,7 @@ impl RemoteKnowledgeService {
         // verify, so an unreachable OS keyring (auto file fallback active)
         // must not refuse its first write. Only a REPLACEMENT over an
         // existing connection fails closed on an ambiguous miss.
-        let previous = match capture_previous_credential(&self.credentials, reference) {
+        let previous = match capture_previous_credential(self.credentials.as_ref(), reference) {
             PreviousCredential::Present(value) => Some(value),
             PreviousCredential::Absent => None,
             PreviousCredential::Unreachable if fresh_slot => None,
@@ -487,12 +495,13 @@ impl RemoteKnowledgeService {
         let restore = CredentialRestore::for_write(reference.clone(), previous, token.to_string());
         let result = persist();
         if let Err(error) = &result {
-            let rollback = restore_credential_after_failed_commit(&self.credentials, &restore)
-                .err()
-                .map(credential_restore_failure_message);
+            let rollback =
+                restore_credential_after_failed_commit(self.credentials.as_ref(), &restore)
+                    .err()
+                    .map(credential_restore_failure_message);
             return Err(match rollback {
                 None => error.clone(),
-                Some(rollback) => format!("{error_prefix}，且凭据回滚失败：{error}；{rollback}"),
+                Some(rollback) => format!("{error_prefix}（{error}）；{rollback}"),
             });
         }
         result
@@ -846,12 +855,13 @@ impl RemoteKnowledgeService {
             .set(&reference, &secret)
             .map_err(|error| error.user_message())?;
         if let Err(error) = self.save_pending_join(pending.clone()) {
-            let rollback = restore_credential_after_failed_commit(&self.credentials, &restore)
-                .err()
-                .map(credential_restore_failure_message);
+            let rollback =
+                restore_credential_after_failed_commit(self.credentials.as_ref(), &restore)
+                    .err()
+                    .map(credential_restore_failure_message);
             return Err(match rollback {
                 None => error,
-                Some(rollback) => format!("{error}；且清理待确认加入凭据失败：{rollback}"),
+                Some(rollback) => format!("{error}；{rollback}"),
             });
         }
         Ok(JoinOutcome {
@@ -1405,9 +1415,15 @@ fn credential_reference(server_id: &str) -> CredentialReference {
 
 fn credential_restore_failure_message(failure: CredentialRestoreFailure) -> String {
     match failure {
-        CredentialRestoreFailure::PeerCheck(message)
-        | CredentialRestoreFailure::Restore(message)
-        | CredentialRestoreFailure::Delete(message) => message,
+        CredentialRestoreFailure::PeerCheck(message) => {
+            format!("校验当前凭据失败，已跳过回滚（新写入凭据可能仍在生效）：{message}")
+        }
+        CredentialRestoreFailure::Restore(message) => {
+            format!("恢复原有凭据失败：{message}")
+        }
+        CredentialRestoreFailure::Delete(message) => {
+            format!("删除本次新写入凭据失败：{message}")
+        }
     }
 }
 
@@ -1865,5 +1881,416 @@ mod tests {
         assert_eq!(names, vec!["notes.md", "report.pdf"]);
         assert_eq!(discovery.skipped, 3);
         assert!(!discovery.limit_exceeded);
+    }
+
+    mod credential_contract {
+        use super::*;
+        use crate::platform::credential_store::RecordingCredentialStore;
+        use pinvou_knowledge::model::{JoinRequestReceipt, ServerInfo};
+
+        fn reference_label(reference: &CredentialReference) -> String {
+            format!("{}:{}", reference.service, reference.account)
+        }
+
+        fn test_connection(server_id: &str, endpoint: &str) -> RemoteConnection {
+            RemoteConnection {
+                server_id: server_id.to_string(),
+                name: "Cube".to_string(),
+                endpoint: endpoint.to_string(),
+                scope: AccessScope::Owner,
+                device_id: "dev-1".to_string(),
+                tls_ca: "test-ca".to_string(),
+                legacy_insecure_http: false,
+            }
+        }
+
+        fn test_server_info(server_id: &str) -> ServerInfo {
+            ServerInfo {
+                server_id: server_id.to_string(),
+                identity: "identity-1".to_string(),
+                name: "Cube".to_string(),
+                version: "1.0.0".to_string(),
+                protocol_version: 2,
+                tls_ca: "test-ca".to_string(),
+                initialized: true,
+                ready: true,
+                model_present: false,
+                model: String::new(),
+            }
+        }
+
+        fn test_owner_grant() -> DeviceGrant {
+            DeviceGrant {
+                id: "dev-1".to_string(),
+                name: "owner".to_string(),
+                scope: AccessScope::Owner,
+                created_at: 0,
+                last_seen_at: None,
+                revoked: false,
+            }
+        }
+
+        fn service_with_store(
+            dir: &Path,
+            store: &Arc<RecordingCredentialStore>,
+        ) -> RemoteKnowledgeService {
+            RemoteKnowledgeService::load_with_credentials(
+                dir.join("remote-connections.json"),
+                store.clone(),
+            )
+            .unwrap()
+        }
+
+        fn block_connection_save(dir: &Path) {
+            fs::create_dir(dir.join("remote-connections.json.tmp")).unwrap();
+        }
+
+        fn block_pending_join_save(service: &RemoteKnowledgeService) {
+            fs::create_dir(service.pending_path.with_extension("json.tmp")).unwrap();
+        }
+
+        fn pending_receipt(request_id: &str) -> JoinRequestReceipt {
+            JoinRequestReceipt {
+                request: JoinRequestRecord {
+                    id: request_id.to_string(),
+                    device_name: "device".to_string(),
+                    status: JoinRequestStatus::Pending,
+                    scope: None,
+                    share_id: None,
+                    device_id: None,
+                    created_at: 1,
+                    expires_at: 2,
+                    resolved_at: None,
+                },
+                server: test_server_info("srv-join"),
+            }
+        }
+
+        fn new_join_credentials() -> pinvou_knowledge::client::NewJoinCredentials {
+            pinvou_knowledge::client::NewJoinCredentials {
+                device_token: "device-token".to_string(),
+                device_token_hash: "token-hash".to_string(),
+                claim_secret: "claim-secret".to_string(),
+            }
+        }
+
+        #[test]
+        fn fresh_slot_with_unreachable_keyring_writes_new_token() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(RecordingCredentialStore::new());
+            store.set_keyring_unreachable();
+            let service = service_with_store(dir.path(), &store);
+            let reference = credential_reference("srv-fresh");
+
+            service
+                .persist_local_owner_connection(
+                    "https://127.0.0.1:3210".to_string(),
+                    test_server_info("srv-fresh"),
+                    test_owner_grant(),
+                    "tok-fresh",
+                )
+                .expect("fresh slot must carve out the unreachable-keyring refusal");
+
+            let ops = store.ops();
+            assert!(
+                ops.contains(&format!("set:{}=tok-fresh", reference_label(&reference))),
+                "the fresh-slot write must reach store.set: {ops:?}"
+            );
+            assert_eq!(
+                store.get_authoritative(&reference).unwrap().as_deref(),
+                Some("tok-fresh"),
+                "the token lands in the fallback/double backend"
+            );
+            assert_eq!(service.configured_connections().len(), 1);
+            let raw = fs::read_to_string(dir.path().join("remote-connections.json")).unwrap();
+            assert!(raw.contains("srv-fresh"));
+            assert!(!raw.contains("tok-fresh"));
+        }
+
+        #[test]
+        fn existing_connection_with_unreachable_keyring_refuses_before_set() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("remote-connections.json");
+            let original = test_connection("srv-existing", "https://127.0.0.1:3210");
+            save_connections(&path, std::slice::from_ref(&original)).unwrap();
+            let store = Arc::new(RecordingCredentialStore::new());
+            store.set_keyring_unreachable();
+            let service = service_with_store(dir.path(), &store);
+            let reference = credential_reference("srv-existing");
+
+            let error = service
+                .persist_local_owner_connection(
+                    "https://127.0.0.1:3210".to_string(),
+                    test_server_info("srv-existing"),
+                    test_owner_grant(),
+                    "tok-new",
+                )
+                .expect_err(
+                    "replacement over an existing connection must fail closed on an ambiguous miss",
+                );
+
+            assert!(error.contains("系统凭据库不可达"), "{error}");
+            assert!(error.contains("无法确认现有远程知识库凭据"), "{error}");
+            assert!(error.contains("拒绝覆盖"), "{error}");
+            let ops = store.ops();
+            assert!(
+                ops.iter().any(|op| op == "get_authoritative"),
+                "the refusal must follow the authoritative capture: {ops:?}"
+            );
+            assert!(
+                !ops.iter()
+                    .any(|op| op.starts_with("set:") || op.starts_with("delete:")),
+                "refusal must happen before any keyring write: {ops:?}"
+            );
+            assert_eq!(store.get(&reference).unwrap(), None);
+            assert_eq!(load_connections(&path).unwrap(), vec![original]);
+        }
+
+        #[test]
+        fn paired_connection_carves_out_fresh_slot_and_blocks_existing_server() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(RecordingCredentialStore::new());
+            store.set_keyring_unreachable();
+            let service = service_with_store(dir.path(), &store);
+            let paired = PairResponse {
+                server: test_server_info("srv-pair"),
+                token: "tok-pair".to_string(),
+                scope: AccessScope::Owner,
+                device_id: "dev-pair".to_string(),
+            };
+
+            service
+                .persist_paired_connection("https://127.0.0.1:3210".to_string(), paired.clone())
+                .expect("paired fresh slot must carve out unreachable keyring");
+            let reference = credential_reference("srv-pair");
+            assert_eq!(
+                store.get_authoritative(&reference).unwrap().as_deref(),
+                Some("tok-pair")
+            );
+
+            let error = service
+                .persist_paired_connection("https://127.0.0.2:3210".to_string(), paired)
+                .expect_err("persist_paired_connection must refuse an already-connected server_id");
+            assert!(error.contains("另一个地址"), "{error}");
+            assert_eq!(
+                store
+                    .ops()
+                    .iter()
+                    .filter(|op| op.starts_with("set:"))
+                    .count(),
+                1,
+                "the refused duplicate pair must not write a second credential"
+            );
+        }
+
+        #[test]
+        fn failed_persist_restores_previous_secret_at_same_reference() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("remote-connections.json");
+            let original = test_connection("srv-1", "https://127.0.0.1:3210");
+            save_connections(&path, std::slice::from_ref(&original)).unwrap();
+            block_connection_save(dir.path());
+            let store = Arc::new(RecordingCredentialStore::new());
+            let reference = credential_reference("srv-1");
+            store.seed(&reference_label(&reference), "tok-old");
+            let service = service_with_store(dir.path(), &store);
+
+            let error = service
+                .persist_local_owner_connection(
+                    "https://127.0.0.1:3210".to_string(),
+                    test_server_info("srv-1"),
+                    test_owner_grant(),
+                    "tok-new",
+                )
+                .expect_err("persist must fail against a directory-occupied temp file");
+
+            assert!(!error.contains("恢复原有凭据失败"), "{error}");
+            assert_eq!(
+                store.get_authoritative(&reference).unwrap().as_deref(),
+                Some("tok-old"),
+                "a failed commit must restore the captured previous secret"
+            );
+            let label = reference_label(&reference);
+            let ops = store.ops();
+            let wrote_new = ops
+                .iter()
+                .position(|op| op == &format!("set:{label}=tok-new"));
+            let restored_old = ops
+                .iter()
+                .position(|op| op == &format!("set:{label}=tok-old"));
+            assert!(
+                wrote_new.is_some() && restored_old.is_some() && wrote_new < restored_old,
+                "expected set(new) followed by restore(old): {ops:?}"
+            );
+            assert_eq!(load_connections(&path).unwrap(), vec![original.clone()]);
+            assert_eq!(service.connection("srv-1").unwrap(), original);
+        }
+
+        #[test]
+        fn failed_persist_leaves_a_peer_rotation_in_place() {
+            let dir = tempfile::tempdir().unwrap();
+            block_connection_save(dir.path());
+            let store = Arc::new(RecordingCredentialStore::new());
+            let reference = credential_reference("srv-peer");
+            let label = reference_label(&reference);
+            store.seed(&label, "tok-old");
+            store.arm_peer_commit_after_set(&label, "tok-peer");
+            let service = service_with_store(dir.path(), &store);
+
+            let error = service
+                .persist_local_owner_connection(
+                    "https://127.0.0.1:3210".to_string(),
+                    test_server_info("srv-peer"),
+                    test_owner_grant(),
+                    "tok-new",
+                )
+                .expect_err("persist must fail");
+
+            assert!(!error.contains("恢复原有凭据失败"), "{error}");
+            assert_eq!(
+                store.get_authoritative(&reference).unwrap().as_deref(),
+                Some("tok-peer"),
+                "a peer's committed rotation must survive the failed commit's rollback"
+            );
+            let ops = store.ops();
+            let wrote_new = ops
+                .iter()
+                .position(|op| op == &format!("set:{label}=tok-new"));
+            let guard_read = ops.iter().rposition(|op| op == "get_authoritative");
+            assert!(
+                wrote_new.is_some() && guard_read.is_some() && wrote_new < guard_read,
+                "the guard must re-read the backend after our write: {ops:?}"
+            );
+            assert!(
+                !ops.iter()
+                    .any(|op| op == &format!("set:{label}=tok-old") || op.starts_with("delete:")),
+                "the stale previous secret must not overwrite the peer: {ops:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn failed_pending_join_save_cleans_up_only_our_own_write() {
+            // Clean rollback: nothing occupied the slot before us, so the
+            // failed pending-join save deletes exactly our written secret.
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(RecordingCredentialStore::new());
+            let service = service_with_store(dir.path(), &store);
+            block_pending_join_save(&service);
+            let reference = pending_join_credential_reference("req-clean");
+
+            let error = service
+                .persist_join_outcome(
+                    "https://127.0.0.1:3210".to_string(),
+                    "test-ca".to_string(),
+                    "device",
+                    new_join_credentials(),
+                    pending_receipt("req-clean"),
+                )
+                .await
+                .expect_err("pending join metadata save must fail");
+
+            assert!(!error.contains("删除本次新写入凭据失败"), "{error}");
+            assert_eq!(store.get_authoritative(&reference).unwrap(), None);
+            assert!(service.pending_joins().is_empty());
+
+            // Peer moved the slot after our write: the Absent arm's delete must
+            // not remove the peer's value.
+            let dir_peer = tempfile::tempdir().unwrap();
+            let peer_store = Arc::new(RecordingCredentialStore::new());
+            let peer_service = service_with_store(dir_peer.path(), &peer_store);
+            block_pending_join_save(&peer_service);
+            let peer_label = reference_label(&reference);
+            peer_store.arm_peer_commit_after_set(&peer_label, "{\"peer\":true}");
+
+            let error = peer_service
+                .persist_join_outcome(
+                    "https://127.0.0.1:3210".to_string(),
+                    "test-ca".to_string(),
+                    "device",
+                    new_join_credentials(),
+                    pending_receipt("req-clean"),
+                )
+                .await
+                .expect_err("pending join metadata save must fail");
+
+            assert!(!error.contains("删除本次新写入凭据失败"), "{error}");
+            assert_eq!(
+                peer_store.get_authoritative(&reference).unwrap().as_deref(),
+                Some("{\"peer\":true}"),
+                "a peer's pending-join secret must survive our failed cleanup"
+            );
+            assert!(
+                !peer_store.ops().iter().any(|op| op.starts_with("delete:")),
+                "peer guard must skip the delete: {:?}",
+                peer_store.ops()
+            );
+        }
+
+        #[test]
+        fn pending_join_secrets_distinguishes_unreachable_miss_from_absent() {
+            let dir = tempfile::tempdir().unwrap();
+            let present_store = Arc::new(RecordingCredentialStore::new());
+            let present_service = service_with_store(dir.path(), &present_store);
+            present_service
+                .credentials
+                .set(
+                    &pending_join_credential_reference("req-present"),
+                    "{\"device_token\":\"d\",\"claim_secret\":\"c\"}",
+                )
+                .unwrap();
+
+            let missing_err = present_service
+                .pending_join_secrets("req-missing")
+                .unwrap_err();
+            assert!(missing_err.contains("取消后重新申请"), "{missing_err}");
+
+            let unreachable_store = Arc::new(RecordingCredentialStore::new());
+            unreachable_store.set_keyring_unreachable();
+            let unreachable_service = service_with_store(dir.path(), &unreachable_store);
+            let unreachable_err = unreachable_service
+                .pending_join_secrets("req-unreachable")
+                .unwrap_err();
+
+            assert!(
+                unreachable_err.contains("系统凭据库不可达，无法读取加入申请的本机凭据"),
+                "{unreachable_err}"
+            );
+            assert!(
+                !unreachable_err.contains("取消后重新申请"),
+                "an unreachable miss must not advise cancelling a join whose credential may exist: {unreachable_err}"
+            );
+            let ops = unreachable_store.ops();
+            assert!(ops.iter().any(|op| op == "get"), "{ops:?}");
+            assert!(
+                !ops.iter().any(|op| op == "get_authoritative"),
+                "the 2s-poll read path must stay on the cached lane: {ops:?}"
+            );
+        }
+
+        #[test]
+        fn credential_restore_failure_message_names_each_failure_kind() {
+            let peer_check = credential_restore_failure_message(
+                CredentialRestoreFailure::PeerCheck("read-detail".to_string()),
+            );
+            let restore = credential_restore_failure_message(CredentialRestoreFailure::Restore(
+                "set-detail".to_string(),
+            ));
+            let delete = credential_restore_failure_message(CredentialRestoreFailure::Delete(
+                "del-detail".to_string(),
+            ));
+
+            assert_ne!(peer_check, restore);
+            assert_ne!(restore, delete);
+            assert_ne!(peer_check, delete);
+            assert!(peer_check.contains("校验当前凭据失败"), "{peer_check}");
+            assert!(peer_check.contains("已跳过回滚"), "{peer_check}");
+            assert!(peer_check.contains("read-detail"), "{peer_check}");
+            assert!(restore.contains("恢复原有凭据失败"), "{restore}");
+            assert!(restore.contains("set-detail"), "{restore}");
+            assert!(!restore.contains("已跳过回滚"), "{restore}");
+            assert!(delete.contains("删除本次新写入凭据失败"), "{delete}");
+            assert!(delete.contains("del-detail"), "{delete}");
+            assert!(!delete.contains("恢复原有凭据"), "{delete}");
+        }
     }
 }
