@@ -83,10 +83,11 @@ def _trial_file_path(root, relative):
 
 
 def _read_trial_file(path, limit):
-    # 读取上限：模型可写工作区里的单个文件可被膨胀到 GB 级（会话恢复、
-    # 报告/计时读取都会在回执写入前把它整份读进内存）；按上限多读 1 字节
-    # 判定超限并按缺失处理（fail closed）。二进制读一次也避免 stat 与 read
-    # 之间的竞态扩张。
+    # Read cap: a single file in the model-writable workspace can be inflated
+    # to GB scale (session restore, report/timing reads all pull it whole into
+    # memory before the receipt is written); read one byte past the cap to
+    # detect over-limit and treat it as missing (fail closed). A single binary
+    # read also avoids the stat-to-read race growing the file.
     try:
         with path.open("rb") as handle:
             data = handle.read(limit + 1)
@@ -142,10 +143,12 @@ def _force_remove_tree(path):
         if expanded:
             current.rmdir()
             continue
-        # unlink/rmdir 的写权限检查落在父目录上：模型可把 __pycache__（或其
-        # 子目录）chmod 成不可写，让清理静默留下陈旧 pyc，随后的判分按陈旧
-        # 字节码给出假 PASS（round-3 复审 MAJOR-1）。沿删除路径补齐写权限；
-        # chmod 也救不回的失败由上层 fail closed。
+        # unlink/rmdir write-permission checks land on the parent directory:
+        # the model can chmod __pycache__ (or a subdirectory) unwritable so
+        # cleanup silently leaves stale pyc, and the following grading scores
+        # from stale bytecode giving a false PASS (round-3 review MAJOR-1).
+        # Restore write permission along the deletion path; failures chmod
+        # cannot rescue are fail-closed at the caller.
         os.chmod(current, 0o700)
         pending.append((current, True))
         with os.scandir(current) as entries:

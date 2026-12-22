@@ -319,9 +319,11 @@ def check_code(root):
     # pyc 新鲜度只看源 mtime（秒级）+ size：模型可同秒同尺寸改写源文件，
     # 让判分进程按陈旧字节码打分（评审 P2：假 PASS/假 FAIL 双向复现）。
     # 判分前清理工作区内全部 __pycache__；仅设 PYTHONDONTWRITEBYTECODE
-    # 不够——预先存在的 pyc 仍会被 import 系统信任。-B 使判分运行本身
-    # 不再落新的 pyc。共享 helper 统一负责 chmod 修复、非目录条目与失败
-    # 关闭（清理失败 = 拒绝判分 False，不在回执追加前崩溃）。
+    # not enough — pre-existing pyc is still trusted by the import system.
+    # -B makes the grading run itself write no new pyc. The shared helper
+    # handles the chmod repair, non-directory entries, and fail-closed
+    # handling (cleanup failure = refuse grading with False, never crash
+    # before the receipt is appended).
     if not sandbox.run_unittest_bounded(root, subprocess, timeout=15):
         return False
     # 模型可写工作区内的读取统一走可信根入口：裸 read_text 会跟随植入的
