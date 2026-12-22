@@ -255,7 +255,9 @@ const EXPECTED_SURFACE = {
   // `flushQueued` — both already destructured deps the consuming clusters
   // (web, tauriChat) pass for the arms' previous bare calls; no cluster
   // literal gains a dep — count only (+2 → 340 after the main rebase).
-  sharedFnCount: 344,
+  // finishDeletedArchive + archiveNonListSession (+2): archiveSession error/eviction helpers
+  // reuse existing refreshHistoryList/applyDeletedSession/invoke deps — count only, no literal change.
+  sharedFnCount: 346,
   // PR #1040 review fixes (+4): settleModeSwitchFailure, isModeSwitchAttemptStale,
   // rememberConfirmedAskOnGuardrail, lastConfirmedAskOnGuardrail are pure base-local
   // helpers over the module-scope mode fence/confirmed-ask maps — no cluster literal
