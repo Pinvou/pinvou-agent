@@ -485,6 +485,14 @@ def sanitize_nonfinite(value):
     return value
 
 
+def _finite_metric_value(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def request_metrics(home, session_id):
     if (not isinstance(session_id, str) or session_id in ("", ".", "..")
             or Path(session_id).name != session_id
@@ -529,7 +537,8 @@ def request_metrics(home, session_id):
     start = max((i for i, event in enumerate(events) if event.get("event") == "user_start"), default=0)
     fields = ("request_duration_ms", "ttft_ms", "stream_duration_ms", "input_tokens",
               "output_tokens", "cache_hit_tokens", "cache_miss_tokens")
-    return [{key: event.get(key) for key in fields} for event in events[start:]
+    return [sanitize_nonfinite({key: _finite_metric_value(event.get(key)) for key in fields})
+            for event in events[start:]
             if event.get("event") == "model_request_metric"]
 
 
@@ -597,7 +606,8 @@ def _run_locked(args, output):
                        or old.get("suite_sha256") != suite_hash
                        or old.get("grader_revision") != grader_revision
                        or old.get("model_ids") != args.model_id
-                       or old.get("repetitions") != args.repetitions)
+                       or old.get("repetitions") != args.repetitions
+                       or bool(old.get("unsandboxed_verifier", False)) != bool(getattr(args, "unsandboxed_verifier", False)))
         except KeyError as error:
             # 结构损坏的 manifest（合法 JSON 缺键）此前以裸 KeyError 出局，
             # 多目录续跑时无从定位坏文件（round-6 评审 nit）。
@@ -616,6 +626,7 @@ def _run_locked(args, output):
                 # scenarios 并集是基线既有行为，manifest 如实反映已覆盖场景。
                 "scenarios": [case for case in CASES if case in selected_cases or case in previous_cases],
                 "repetitions": args.repetitions,
+                "unsandboxed_verifier": bool(getattr(args, "unsandboxed_verifier", False)),
                 "settings_policy": "configured models, isolated home, memory off, max_steps=40",
                 "host": "Pinvou windowless product runtime; GUI bridge mode/root inputs; no browser windows"}
     # 运行身份与协议指纹分离（round-14 评审 P2-2）：内容哈希只是指纹——同配
@@ -742,6 +753,7 @@ def _run_locked(args, output):
                            "elapsed_secs": round(elapsed, 3), "return_code": return_code,
                            "tool_calls": len(tools), "failed_tools": sum(bool(t.get("failed")) for t in tools),
                            "tool_names": [t.get("name") for t in tools], "usage": report.get("usage"),
+                           "unsandboxed_verifier": bool(getattr(args, "unsandboxed_verifier", False)),
                            "model_requests": request_metrics(home, report.get("session_id"))}
                     with receipt.open("a", encoding="utf-8") as sink:
                         sink.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -764,16 +776,16 @@ def _run_locked(args, output):
                         break
 
 
+_HOST_SUBPROCESS = subprocess
+
+
 def configure_verifier_subprocess():
     global subprocess
     subprocess = sandbox.VerifierSubprocess
 
 
-if __name__ == "__main__":
-    configure_verifier_subprocess()
-    if not sandbox.isolation_available():
-        print("[prompt-eval] bubblewrap isolation unavailable; code oracles fail closed "
-              "(no unsandboxed model-code fallback)", file=sys.stderr)
+def main(argv=None):
+    global subprocess
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--home-template", type=Path, required=True)
@@ -782,4 +794,24 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repetitions", type=int, default=2)
     parser.add_argument("--cases", help="comma-separated subset for development runs")
-    run(parser.parse_args())
+    parser.add_argument("--allow-unsandboxed-verifier", action="store_true",
+                        help="explicitly opt in to unsandboxed host verification when bubblewrap is unavailable")
+    args = parser.parse_args(argv)
+    available = sandbox.isolation_available()
+    if available:
+        configure_verifier_subprocess()
+    elif not args.allow_unsandboxed_verifier:
+        raise SystemExit(
+            "[prompt-eval] bubblewrap isolation unavailable; refusing to run model turns "
+            "that would produce unsandboxed model-failure receipts. Run on a Linux host "
+            "with bubblewrap, or pass --allow-unsandboxed-verifier to explicitly opt in.")
+    else:
+        subprocess = _HOST_SUBPROCESS
+        print("[prompt-eval] WARNING: --allow-unsandboxed-verifier enabled; model-generated "
+              "code runs unsandboxed on the host", file=sys.stderr)
+    args.unsandboxed_verifier = not available
+    run(args)
+
+
+if __name__ == "__main__":
+    main()

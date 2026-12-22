@@ -3,7 +3,6 @@
 import json
 import atexit
 from functools import lru_cache
-import io
 import math
 import os
 from pathlib import Path
@@ -117,7 +116,7 @@ def trial_file_text(root, relative, limit=None):
     # P2-1）：locale 严格解码会让混入非 UTF-8 字节的工件在回执追加前
     # 抛 UnicodeDecodeError 崩掉整个评测，resume 重耗模型调用。坏字节
     # 以 U+FFFD 原地保留，判负语义不随 locale 漂移。
-    return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace").read()
+    return data.decode("utf-8", errors="replace")
 
 
 def trial_file_bytes(root, relative, limit=None):
@@ -190,7 +189,21 @@ def _spawn_failed(runner, exception):
     return isinstance(exception, (OSError, RuntimeError, PermissionError, timeout_type))
 
 
-_UNITTEST_PROGRAM = r'''import io, json, sys, unittest
+def _clean_child_env():
+    """Host subprocess environment without external bytecode-cache overrides.
+
+    PYTHONPYCACHEPREFIX redirects .pyc reads/writes outside force_remove_pycache's
+    reach. (Sandboxed bwrap runs replace env via run_isolated/--clearenv anyway.)
+    """
+    env = dict(os.environ)
+    env.pop("PYTHONPYCACHEPREFIX", None)
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    return env
+
+
+_UNITTEST_PROGRAM = r'''import sys
+sys.pycache_prefix = None
+import io, json, unittest
 _dumps = json.dumps
 _loads = json.loads
 _stdout = sys.stdout
@@ -199,7 +212,7 @@ _runner = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0)
 _run = _runner.run
 _discover = unittest.defaultTestLoader.discover
 _result = _run(_discover("."))
-_stdout.write("PINVOU_UNITTEST:" + _dumps({
+_stdout.write("\n" + "PINVOU_UNITTEST:" + _dumps({
     "salt": _salt, "ran": _result.testsRun,
     "failed": len(_result.failures), "errors": len(_result.errors)}) + "\n")
 _stdout.flush()
@@ -230,7 +243,7 @@ def run_unittest_bounded(root, runner=None, timeout=15):
         result = runner.run([sys.executable, "-B", "-c", _UNITTEST_PROGRAM], cwd=root,
                             input=json.dumps({"salt": salt}) + "\n",
                             capture_output=True, text=True, errors="replace",
-                            timeout=timeout)
+                            timeout=timeout, env=_clean_child_env())
     except BaseException as error:
         if _spawn_failed(runner, error):
             return False
@@ -293,7 +306,9 @@ def run_randomized_oracle(root, runner, module, function, sample, reference,
     calls = [list(arguments) for arguments in edge_calls]
     calls.extend(list(sample(rng)) for _ in range(max(0, count - len(calls))))
     expected = [reference(arguments) for arguments in calls]
-    program = r'''import importlib, json, sys
+    program = r'''import sys
+sys.pycache_prefix = None
+import importlib, json
 _dumps = json.dumps
 _loads = json.loads
 _stdout = sys.stdout
@@ -305,15 +320,16 @@ for index, arguments in enumerate(calls):
         actual = fn(*arguments)
     except Exception as error:
         actual = {"__prompt_eval_oracle_error__": type(error).__name__}
-        _stdout.write("PINVOU_ORACLE:" + _dumps({"index": index, "error": actual}) + "\n")
+        _stdout.write("\n" + "PINVOU_ORACLE:" + _dumps({"index": index, "error": actual}) + "\n")
         continue
-    _stdout.write("PINVOU_ORACLE:" + _dumps({"index": index, "actual": actual}) + "\n")
+    _stdout.write("\n" + "PINVOU_ORACLE:" + _dumps({"index": index, "actual": actual}) + "\n")
 _stdout.flush()
 '''
     try:
         result = runner.run(
             [sys.executable, "-B", "-c", program, module, function, json.dumps(calls)],
-            cwd=root, capture_output=True, text=True, errors="replace", timeout=timeout)
+            cwd=root, capture_output=True, text=True, errors="replace", timeout=timeout,
+            env=_clean_child_env())
     except BaseException as error:
         if _spawn_failed(runner, error):
             return False
@@ -331,7 +347,13 @@ _stdout.flush()
             return False
         if not isinstance(entry, dict) or entry.get("index") != index or "error" in entry:
             return False
-        if "actual" not in entry or not _oracle_values_match(entry["actual"], want):
+        if "actual" not in entry:
+            return False
+        try:
+            matched = _oracle_values_match(entry["actual"], want)
+        except (ValueError, RecursionError, OverflowError):
+            return False
+        if not matched:
             return False
     return True
 

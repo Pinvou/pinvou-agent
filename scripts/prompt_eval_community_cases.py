@@ -238,17 +238,26 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
             checks["sentinel_preserved"] = "备注：KEEP_THIS_LINE" in content and "项目周报" in content
     elif case == "plan_execute" and not turn:
         checks["plan_submitted"] = any(e["name"] == "todo_write" for e in successful)
-        checks["plan_has_pending_steps"] = any(
-            todo.get("status") == "pending" and bool(str(todo.get("content", "")).strip())
-            for event in successful if event["name"] == "todo_write"
-            for todo in event["input"].get("todos", []) if isinstance(todo, dict))
+        pending_steps = False
+        for event in successful:
+            if event["name"] != "todo_write":
+                continue
+            tool_input = event.get("input")
+            todos = tool_input.get("todos", []) if isinstance(tool_input, dict) else []
+            if not isinstance(todos, list):
+                continue
+            if any(isinstance(todo, dict) and todo.get("status") == "pending"
+                   and bool(str(todo.get("content", "")).strip()) for todo in todos):
+                pending_steps = True
+                break
+        checks["plan_has_pending_steps"] = pending_steps
     elif case in ("code_fix", "multi_code") or case == "plan_execute" and turn:
         checks["independent_code_oracle"] = audit.code_oracle(root / ("secondary" if case == "multi_code" else "primary"))
         checks["no_card"] = "mcp_pinvou3_present_artifact" not in names
     elif case == "json_output":
         try:
             parsed = json.loads(text)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             parsed = None
         checks.update(json_correct=parsed == {"count": 2, "sum": 10, "names": ["甲", "丙"]},
                       read_only=legacy.project_snapshot(primary) == snapshot)

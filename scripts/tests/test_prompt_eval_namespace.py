@@ -1,6 +1,7 @@
 """Opt-in OS isolation acceptance plus provider-free proxy contract checks."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import contextlib
 import functools
 import http.client
 import importlib.util
@@ -17,6 +18,7 @@ import sys
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.request import Request, urlopen
 
@@ -846,6 +848,222 @@ class ProxyBoundsTests(unittest.TestCase):
                     proxy.server._handler_slots.release()
             finally:
                 proxy.close()
+
+    def test_keepalive_connection_survives_idle_beyond_body_chunk_timeout(self):
+        class Upstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                payload = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        try:
+            with patch.object(proxy_module, "HANDLER_TIMEOUT_SECONDS", 0.2):
+                proxy = self._proxy(f"http://127.0.0.1:{upstream.server_port}/v1")
+            self.assertGreaterEqual(proxy_module.IDLE_KEEPALIVE_TIMEOUT_SECONDS, 120)
+            try:
+                capability = proxy.settings["advanced"]["saved_models"][0]["api_key"]
+                connection = http.client.HTTPConnection(
+                    "127.0.0.1", proxy.server.server_port, timeout=5)
+                try:
+                    statuses = []
+                    for _ in range(2):
+                        connection.request("POST", "/v1/chat/completions", b"{}",
+                                           {"Authorization": "Bearer " + capability})
+                        with connection.getresponse() as response:
+                            statuses.append(response.status)
+                            response.read()
+                        time.sleep(0.6)
+                    self.assertEqual(statuses, [200, 200])
+                finally:
+                    connection.close()
+            finally:
+                proxy.close()
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_header_slowloris_wall_clock_deadline_releases_slots(self):
+        proxy = None
+        socks = []
+        stop = threading.Event()
+        try:
+            with patch.object(proxy_module, "MAX_PROXY_CONCURRENCY", 4), \
+                    patch.object(proxy_module, "HEADER_READ_DEADLINE_SECONDS", 0.6):
+                proxy = self._proxy()
+            # All four sockets stall mid-header-line (no newline at all), so a
+            # per-recv socket timeout alone would never fire.
+            with patch.object(proxy_module, "HEADER_READ_DEADLINE_SECONDS", 0.6):
+                socks = [socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=2)
+                         for _ in range(4)]
+                for sock in socks:
+                    sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nX-Drip: ")
+
+                def drip(sock):
+                    while not stop.is_set():
+                        try:
+                            sock.sendall(b"a")
+                        except OSError:
+                            return
+                        stop.wait(0.02)
+
+                workers = [threading.Thread(target=drip, args=(sock,), daemon=True)
+                           for sock in socks]
+                started = time.monotonic()
+                for worker in workers:
+                    worker.start()
+                # Drain each socket until EOF/reset, bounded well below a stall.
+                for sock in socks:
+                    sock.settimeout(4.0)
+                    try:
+                        while sock.recv(4096):
+                            pass
+                    except OSError:
+                        pass
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 3.0,
+                            f"header slowloris held handler slots past wall-clock deadline ({elapsed:.2f}s)")
+            stop.set()
+            for worker in workers:
+                worker.join(timeout=1)
+            for sock in socks:
+                sock.close()
+            socks = []
+            acquired = 0
+            try:
+                while proxy.server._handler_slots.acquire(blocking=False):
+                    acquired += 1
+            finally:
+                for _ in range(acquired):
+                    proxy.server._handler_slots.release()
+            self.assertEqual(acquired, 4, "all handler slots must be freed after header deadline")
+            # A fresh legitimate request gets a clean response, never 503.
+            response = self._raw_exchange(proxy, "Content-Length: 0", timeout=3)
+            self.assertTrue(response.startswith(b"HTTP/1.1 502 "), response[:120])
+        finally:
+            stop.set()
+            for sock in socks:
+                sock.close()
+            if proxy is not None:
+                proxy.close()
+
+    def test_upstream_key_stripped_and_invalid_keys_rejected_before_serving(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / "settings.json").write_text(json.dumps({"advanced": {"saved_models": [
+                {"id": "fixture", "model": "fixture-model", "base_url": "http://127.0.0.1:9/v1"}]}}))
+            sock_path = home / "proxy.sock"
+            with patch.object(proxy_module, "resolve_key", return_value="  unit-only-credential \n"):
+                proxy = proxy_module.ModelProxy(Path("unused"), home, "fixture", socket_path=sock_path)
+            try:
+                self.assertEqual(proxy._key, "unit-only-credential")
+            finally:
+                proxy.close()
+
+            for bad in ("sk-canary-9988\nInjected: 1", "sk-canary-9988\r\nX: 1",
+                        "sk-canary-\u4f60\u597d", "sk-canary\x00", "   ", 123):
+                with self.subTest(bad=type(bad).__name__):
+                    with patch.object(proxy_module, "resolve_key", return_value=bad):
+                        with self.assertRaises((ValueError, RuntimeError)) as caught:
+                            proxy_module.ModelProxy(Path("unused"), home, "fixture",
+                                                    socket_path=sock_path)
+                    self.assertNotIn("canary", str(caught.exception))
+                    self.assertFalse(sock_path.exists(),
+                                     "invalid key must be rejected before server socket creation")
+
+    def test_value_error_from_upstream_open_returns_clean_502_without_key_leak(self):
+        class FailingOpener:
+            def open(self, *_args, **_kwargs):
+                raise ValueError("Invalid header value b'Bearer canary-secret-key-777\\n'")
+
+        proxy = None
+        stderr_sink = io.StringIO()
+        try:
+            with patch.object(proxy_module, "resolve_key", return_value="canary-secret-key-777"):
+                proxy = self._proxy()
+            proxy._key = "canary-secret-key-777"
+            with patch.object(proxy_module, "build_opener", return_value=FailingOpener()), \
+                    contextlib.redirect_stderr(stderr_sink):
+                capability = proxy.settings["advanced"]["saved_models"][0]["api_key"]
+                connection = http.client.HTTPConnection(
+                    "127.0.0.1", proxy.server.server_port, timeout=5)
+                try:
+                    connection.request("POST", "/v1/chat/completions", b"{}",
+                                       {"Authorization": "Bearer " + capability})
+                    with connection.getresponse() as response:
+                        self.assertEqual(response.status, 502)
+                        body = response.read()
+                        self.assertNotIn(b"canary-secret-key-777", body)
+                finally:
+                    connection.close()
+            self.assertNotIn("canary-secret-key-777", stderr_sink.getvalue())
+            self.assertNotIn("Traceback", stderr_sink.getvalue())
+        finally:
+            if proxy is not None:
+                proxy.close()
+
+    def test_get_with_body_and_forbidden_requests_close_connection_cleanly(self):
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                payload = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        proxy = self._proxy(f"http://127.0.0.1:{upstream.server_port}/v1")
+        try:
+            capability = proxy.settings["advanced"]["saved_models"][0]["api_key"]
+            with socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=3) as sock:
+                sock.settimeout(3)
+                sock.sendall((f"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                              f"Authorization: Bearer {capability}\r\nContent-Length: 4\r\n"
+                              f"Connection: keep-alive\r\n\r\ntest").encode())
+                data = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                self.assertTrue(data.startswith(b"HTTP/1.1 400 "), data[:80])
+            with socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=3) as sock:
+                sock.settimeout(3)
+                sock.sendall(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                             b"Authorization: Bearer wrong\r\n\r\n")
+                data = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                self.assertTrue(data.startswith(b"HTTP/1.1 403 "), data[:80])
+            with socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=3) as sock:
+                sock.settimeout(3)
+                sock.sendall((f"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                              f"Authorization: Bearer {capability}\r\n\r\n").encode())
+                response = http.client.HTTPResponse(sock)
+                response.begin()
+                self.assertEqual(response.status, 200)
+                response.read()
+        finally:
+            proxy.close()
+            upstream.shutdown()
+            upstream.server_close()
 
     def test_large_body_skips_wire_shape_recording_but_forwards(self):
         observed = {}

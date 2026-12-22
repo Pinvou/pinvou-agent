@@ -269,6 +269,19 @@ class JsonlReaderShapeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, rf"{path.name}:1: unreadable JSONL line"):
                     read_rows(path)
 
+    def test_unhashable_key_or_run_id_names_path_and_line(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "rows.jsonl"
+            base = {"model_id": "m", "variant": "v", "repetition": 0,
+                    "scenario": "s", "turn": 0, "run_id": "r1"}
+            for field, value in (("model_id", ["m"]), ("turn", [0]), ("run_id", {"id": 1})):
+                with self.subTest(field=field):
+                    bad = dict(base, **{field: value})
+                    path.write_text(json.dumps(base) + "\n" + json.dumps(bad) + "\n",
+                                    encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, rf"{path.name}:2: .*unhashable"):
+                        read_rows(path)
+
     def test_valid_calibration_row_passes_key_precheck(self):
         row = ProgressCalibrationTests().row()
         with tempfile.TemporaryDirectory() as temporary:

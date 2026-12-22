@@ -1,6 +1,7 @@
 """Transcript review may correct content grading, never operational failures."""
 
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -255,6 +256,20 @@ class ReceiptReadNamingTests(unittest.TestCase):
             path.write_text(good + "\n" + bad + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: receipt row missing field 'repetition'"):
                 adjudication.read_jsonl_named(path)
+
+    def test_unhashable_key_or_run_id_names_file_and_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            base = {"model_id": "m", "variant": "v", "repetition": 0,
+                    "scenario": "s", "turn": 0, "run_id": "r1"}
+            for field, value in (("model_id", ["m"]), ("repetition", [0]),
+                                 ("run_id", ["r1"])):
+                with self.subTest(field=field):
+                    bad = dict(base, **{field: value})
+                    path.write_text(json.dumps(base) + "\n" + json.dumps(bad) + "\n",
+                                    encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: .*unhashable"):
+                        adjudication.read_jsonl_named(path)
 
 
 if __name__ == "__main__":
