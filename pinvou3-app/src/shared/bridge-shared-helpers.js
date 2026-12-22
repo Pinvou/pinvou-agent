@@ -6408,7 +6408,12 @@
         if (!resolvedPlanTickets[key]) resolvedPlanTickets[key] = [];
         resolvedPlanTickets[key].push(String(item.planId));
       });
-      const liveChatItems = rawLiveChatItems.filter(function (item) { return liveChatItemKeptForHydration(item); });
+      const recoveryHelper = globalThis.PinvouModelRecovery;
+      const recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || buf?.turnTimeline || []);
+      const liveChatItems = rawLiveChatItems.filter(function (item) {
+        if (!liveChatItemKeptForHydration(item)) return false;
+        return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline));
+      });
       state.messages = saved.messages;
       state.artifacts = filterSessionArtifacts(
         mergeHydratedArtifacts(saved.artifacts, state.artifacts),
@@ -6848,7 +6853,6 @@
     };
     state.turnTimeline = [...(state.turnTimeline || []), record];
     return record;
-
   }
 
   root.PinvouBridgeShared = Object.freeze({
@@ -6867,7 +6871,6 @@
     createStateApprovalTombstoneTracker,
     // 同一静态面上的时间线记录器：foreground model_recovery（无 deps）。
     recordModelRecoveryTimeline,
-
   });
 // eslint-disable-next-line unicorn/no-this-outside-of-class -- UMD root reference
 })(typeof window === "undefined" ? this : window);

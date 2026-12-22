@@ -105,13 +105,13 @@ The desktop/web bridges and native code conversations show localized waiting
 and interrupted notices with the attempt count. When a notice is created or
 derived from stored history, it shows the attempt/reset time if it is in the
 future. Missing, invalid, or elapsed timestamps use the localized unknown time.
-Native code conversations reload saved foreground recovery rows when reopened;
-saved child groups stay out of foreground turns. Before a reopen, the live
-view can show a recovery notice alongside its generic error card. Classic
-desktop/web lanes preserve live waiting notices across cached session restore
-and edit rollback, but their cold reopen does not reconstruct persisted
-foreground waiting rows from the timing log (turn error cards still come from
-timeline terminals).
+Native code conversations preserve open foreground `waiting` notices on reload
+and reload unclosed saved foreground `waiting` rows only for live turns (idle
+or closed turns never resurrect them; saved child groups stay out of foreground
+turns). Classic desktop/web lanes preserve cached live waiting notices across
+cached restore only when the authoritative timeline leaves them open (and via
+edit rollback), but their cold reopen does not reconstruct persisted foreground
+waiting rows from the timing log (turn error cards come from timeline terminals).
 Content-free recovery receipts are retained with the local timing timeline;
 the terminal event provides the end of cancelled or failed observations.
 A transport interruption notice only describes automatic recovery. A user

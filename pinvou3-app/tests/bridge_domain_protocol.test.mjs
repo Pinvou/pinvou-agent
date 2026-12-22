@@ -288,8 +288,9 @@ const expectedProtocolHashes = {
   // keeps its routing, and the chat:done drain containment remains inside
   // the captured listener span. Event names and payload shapes stay unchanged.
   // Recomputed for main's merged #1026/#1036/#1040 surface combined with PR
-  // #1037 (recovery hydration notice replay text and the shared
-  // recordModelRecoveryTimeline call inside the chat-events listeners).
+  // #1037: the chat hash changes ONLY from adding recordModelRecoveryTimeline(...)
+  // inside the chat:transient_error listen(...) callback. Hydration/merge and
+  // cached-restore/edit predicates sit outside the hashed invoke/listen spans.
   chat: '52d37d294e9347de0ff424ee46d25f4792088efd1c5d479e7307a8823fa007da',
 
   // Recomputed for the shared-helper dedup (see batch note above).
@@ -506,9 +507,10 @@ const expectedProtocolHashes = {
   // the tombstone outside the session working set and clears the indexed
   // notice; chat:done sweeps waiting notices + tombstones ids; the admission
   // comment was corrected. No new command or event surface.
-  // Recomputed for PR #1037: the web bridge now records the shared
-  // foreground model_recovery timeline row on chat:transient_error and keeps
-  // foreground waiting notices across cached restore / optimistic edit.
+  // Recomputed for PR #1037: the webWireSurface hash changes ONLY from adding
+  // recordModelRecoveryTimeline(...) inside the chat:transient_error listen(...)
+  // callback. Cached restore, authority reconcile, and editLastTurn predicate
+  // changes sit outside the hashed invoke/listen call spans.
   webWireSurface: '53857118d4b56fdf1001c63365152a121bcb94624bb774e1c95bd10be69b0872',
 };
 
