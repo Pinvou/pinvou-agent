@@ -549,10 +549,12 @@ export function ProvidersSection({ t }) {
         markAcpModelsProbePending(activeAgent);
       }
       notify(copy.deleted);
-      // 删除是提交先行的：keyring 删除失败无法让命令报错，只能随返回值在带
-      // 带回（keyringWarning）。必须如实提示——否则 UI 报告删除成功而系统
-      // 钥匙串里仍残留一条无人认领的密钥（CLI 侧渲染同一条警告）。前端用
-      // 三语 i18n 模板渲染，不直接把后端单语文案塞进 toast。
+      // Deletion commits first: a keyring delete failure cannot fail the
+      // command, so it comes back through the return value (keyringWarning).
+      // It must be surfaced truthfully — otherwise the UI reports a successful
+      // delete while an unclaimed secret is still left in the system keychain
+      // (the CLI renders the same warning). The frontend renders it through the
+      // three-locale i18n template instead of pasting backend copy into a toast.
       if (result?.keyringWarning) {
         const warning = String(copy.providerKeyringWarning || '').replace(
           '{provider}',
@@ -638,11 +640,14 @@ export function ProvidersSection({ t }) {
         agent: activeAgent,
         cleanup: uninstallConfirm?.cleanup,
       });
-      // 另一渠道仍有安装时后端通过 status.error 告知（「已卸载但仍有另一份」）；
-      // 凭据清理残留走结构化的 keyring_cleanup_warning（三语 i18n 模板），
-      // 两者可同时存在，都不能被静默吞掉。两者都由 status 派生渲染：不把
-      // 本地化警告复制进持久 error 状态（否则重装后/切换语言后残留旧文案，
-      // Retry 也清不掉）。
+      // When another channel still has an install, the backend reports it
+      // through status.error ("uninstalled but another copy remains");
+      // credential-cleanup residue travels through the structured
+      // keyring_cleanup_warning (three-locale i18n template). Both can occur
+      // together and neither may be swallowed. Both are derived from `status`
+      // at render time: a localized warning is never copied into the persisted
+      // error state (otherwise stale copy lingers after a reinstall or a
+      // language switch, and Retry cannot clear it).
       if (next) setStatus(next);
       setError('');
       const cleanupWarning = keyringCleanupWarningText(next?.keyring_cleanup_warning, copy);

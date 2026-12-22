@@ -2175,6 +2175,10 @@ impl StatusApp<'_> {
 impl std::ops::Deref for StatusApp<'_> {
     type Target = AppHandle;
 
+    // Every deref site is guarded by `is_some()`: production always holds
+    // `Some(&AppHandle)`, while unit tests hold `None` and skip the install
+    // progress/outcome fills entirely. The expect documents that invariant.
+    #[allow(clippy::expect_used)]
     fn deref(&self) -> &AppHandle {
         self.0.expect("status app handle is present")
     }
