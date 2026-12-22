@@ -2312,6 +2312,30 @@
     }
   }
 
+  async function finishDeletedArchive(id) {
+    // Session was evicted and session:deleted already purged it: refresh from
+    // disk truth and run idempotent deletion cleanup, never roll back active.
+    await refreshHistoryList().catch(function () {});
+    applyDeletedSession(id);
+    notify();
+    return true;
+  }
+
+  async function archiveNonListSession(id) {
+    try {
+      const outcome = await invoke("set_session_archived", { id, archived: true });
+      await refreshHistoryList();
+      if (outcome && outcome.retention_evicted === true) {
+        applyDeletedSession(id);
+      }
+      return true;
+    } catch (e) {
+      console.warn("set_session_archived failed", e);
+      await refreshHistoryList().catch(function () {});
+      return false;
+    }
+  }
+
   // web+tauriSessions 共享
   async function archiveSession(id) {
     invalidateScheduledRecentRunsForSession(id);
@@ -2320,23 +2344,14 @@
       // 定时运行会话不在 state.sessions;收起 = 从侧边栏记录移除,进设置页归档列表。
       const scheduledRun = recentScheduledRunForSession(id);
       // Codex 等独立会话也不在 state.sessions；交给后端判定并刷新统一历史列表。
-      if (!scheduledRun) {
-        try {
-          const outcome = await invoke("set_session_archived", { id, archived: true });
-          await refreshHistoryList();
-          if (outcome && outcome.retention_evicted === true) {
-            applyDeletedSession(id);
-          }
-          return true;
-        } catch (e) {
-          console.warn("set_session_archived failed", e);
-          await refreshHistoryList().catch(function () {});
-          return false;
-        }
-      }
+      if (!scheduledRun) return archiveNonListSession(id);
       const previousRuns = state.scheduledTaskRecentRuns || [];
       const wasViewingRun = state.activeSessionId === id;
       const previousContext = state.scheduledRunContext;
+      let deletedDuringArchive = false;
+      const offSessionDeleted = onSessionDeleted(function (deletedId) {
+        deletedDuringArchive = deletedDuringArchive || deletedId === id;
+      });
       // 归档等待期间的导航 token：失败回滚时「activeSessionId === null」不足以
       // 证明无新导航——用户再进草稿也保持 null（enterDraft 只推进 token），
       // 仅 token 未前移才允许把 active 拽回归档会话（三审 P1）。
@@ -2356,6 +2371,7 @@
         }
         return true;
       } catch (e) {
+        if (deletedDuringArchive) return await finishDeletedArchive(id);
         state.scheduledTaskRecentRuns = previousRuns;
         // 回滚 active 仅当用户没有新导航（leaveSessionView 已置 null）：
         // await 期间切到别的会话/再进草稿都不得劫持 active（审计、三审 P1）。
@@ -2372,6 +2388,8 @@
         await refreshHistoryList().catch(function () {});
         notify();
         return false;
+      } finally {
+        offSessionDeleted();
       }
     }
     const s = state.sessions[idx];
@@ -2380,6 +2398,10 @@
     // 与 scheduled 分支同源：失败回滚须以导航 token 证明「无新导航」——
     // 归档等待期间再进草稿 activeSessionId 仍为 null（三审 P1）。
     const navToken = sessionSwitchRequestToken.value;
+    let deletedDuringArchive = false;
+    const offSessionDeleted = onSessionDeleted(function (deletedId) {
+      deletedDuringArchive = deletedDuringArchive || deletedId === id;
+    });
     if (wasActive) saveWorkingSetTo(getBuffer(id));
     state.sessions.splice(idx, 1);
     state.archivedSessions = [archived, ...(state.archivedSessions || []).filter(function (x) { return x.id !== id; })];
@@ -2393,6 +2415,7 @@
       }
       return true;
     } catch (e) {
+      if (deletedDuringArchive) return await finishDeletedArchive(id);
       state.sessions.splice(idx, 0, s);
       state.archivedSessions = (state.archivedSessions || []).filter(function (x) { return x.id !== id; });
       // 回滚 active 仅当用户没有新导航（leaveSessionView 已置 null）：
@@ -2406,6 +2429,8 @@
       await refreshHistoryList().catch(function () {});
       notify();
       return false;
+    } finally {
+      offSessionDeleted();
     }
   }
 

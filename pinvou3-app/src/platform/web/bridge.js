@@ -1043,6 +1043,7 @@ function touchSessionBuffer(id, buf, scheduled) { return pinvouSharedweb().touch
   function purgeSessionBuffer(id) {
     if (typeof id !== "string" || !id) return;
     cancelStreamTimers(id);
+    sweepWebSessionScopedMaps(id);
     delete sessionStates[id];
     // Real session deletion: any stashed draft is invalidated too and must not flow back into a rebuilt buffer with the same id.
     delete evictedSessionDrafts[id];
@@ -4168,6 +4169,7 @@ function applyWorkspaceReboundMark(payload) { return pinvouSharedweb().applyWork
     // owns the stamp (round-13 — previously byte-duplicated with the tauri
     // listener).
     applyWorkspaceReboundMark(payload);
+    if (payload.retention_evicted === true && payload.id) applyDeletedSession(payload.id);
     scheduleHistoryRefresh();
   });
   listen("session:model_changed", function (e) {
