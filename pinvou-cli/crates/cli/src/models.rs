@@ -7435,6 +7435,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn run_connection_probe_uses_shared_models_probe_url_helper() {
+        let source = include_str!("models.rs");
+        let start = source
+            .find("fn run_connection_probe(base_url: &str")
+            .expect("run_connection_probe present");
+        let tail = &source[start..];
+        let next_fn = tail
+            .find("\n/// The `models test` request")
+            .map(|i| i + 1)
+            .expect("connection_probe_request doc after run_connection_probe");
+        assert!(
+            tail[..next_fn].contains("models_probe_url(base_url)"),
+            "run_connection_probe must derive its GET URL via models_probe_url"
+        );
+    }
+
     /// Bare official Moonshot authorities probe /v1/models; non-bare bases keep their base path.
     #[test]
     fn models_probe_url_shared_helper_inserts_v1_for_bare_moonshot_only() {

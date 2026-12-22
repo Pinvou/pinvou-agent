@@ -948,11 +948,11 @@ pub fn model_probe_transport_code(err: &reqwest::Error) -> (&'static str, String
 /// [`chat_completions_url`]): its `/models` lives under `/v1`, so build
 /// `{trimmed}/v1/models`.
 pub fn models_probe_url(upstream: &str) -> String {
+    let trimmed = upstream.trim().trim_end_matches('/');
     if is_bare_official_moonshot_route(upstream) {
-        let trimmed = upstream.trim().trim_end_matches('/');
         format!("{trimmed}/v1/models")
     } else {
-        format!("{}/models", upstream.trim_end_matches('/'))
+        format!("{trimmed}/models")
     }
 }
 
@@ -3102,10 +3102,14 @@ pub(crate) mod tests {
             assert_eq!(models_probe_url(base), expected, "{base}");
             assert_eq!(
                 models_probe_url(base),
-                format!("{}/models", base.trim_end_matches('/')),
+                format!("{}/models", base.trim().trim_end_matches('/')),
                 "{base} non-bare path must keep legacy models_probe_url shape"
             );
         }
+        assert_eq!(
+            models_probe_url("  https://gateway.example/v1/  "),
+            "https://gateway.example/v1/models"
+        );
     }
 
     /// Chat Completions URL: a bare official Moonshot authority gains `/v1`

@@ -35,8 +35,9 @@ pub mod automation_foundation {
     };
 }
 
-/// Facade for the OpenCode gateway session-affinity helpers, consumed by the
-/// `models` family of pinvou-cli: `models test` mirrors the GUI's
+/// Facade for shared model-endpoint probe/URL helpers consumed by pinvou-cli's
+/// `models` and `voice` families (including OpenCode session-affinity helpers:
+/// `models test` mirrors the GUI's
 /// `probe_model_connection`, which must attach `x-opencode-session` itself
 /// when the base URL is an OpenCode gateway endpoint (the Go gateway
 /// rejects hand-rolled auxiliary clients without it since 2026-09; see

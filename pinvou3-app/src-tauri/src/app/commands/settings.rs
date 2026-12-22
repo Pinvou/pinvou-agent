@@ -1905,6 +1905,32 @@ fn image_probe_request_url(base_url_stripped: &str, is_anthropic: bool) -> Strin
     }
 }
 
+/// Builds the exact HTTP request sent by the image-capability probe so unit
+/// tests can assert the wire URL for bare official Moonshot and Anthropic
+/// without needing DNS control over an external host.
+fn image_probe_request_builder(
+    client: &reqwest::Client,
+    model: &str,
+    base_url_stripped: &str,
+    key: &str,
+    is_anthropic: bool,
+) -> reqwest::RequestBuilder {
+    let url = image_probe_request_url(base_url_stripped, is_anthropic);
+    if is_anthropic {
+        return crate::core::model_endpoint::apply_anthropic_auth_headers(
+            client
+                .post(&url)
+                .json(&image_capability_test_payload_anthropic(model)),
+            key,
+        );
+    }
+    let mut req = client.post(url).json(&image_capability_test_payload(model));
+    if !key.trim().is_empty() {
+        req = req.bearer_auth(key.trim());
+    }
+    crate::core::model_endpoint::with_opencode_session_header(req, base_url_stripped, "image-probe")
+}
+
 /// Response half of the image-capability probe, split out with an injected
 /// client and protocol flag so tests can drive both the OpenAI-compatible
 /// and Anthropic arms against a local mock with a short timeout.
@@ -1915,14 +1941,8 @@ async fn run_image_capability_probe_with_client(
     key: &str,
     is_anthropic: bool,
 ) -> ImageCapabilityTestResult {
-    let url = image_probe_request_url(base_url_stripped, is_anthropic);
+    let req = image_probe_request_builder(client, model, base_url_stripped, key, is_anthropic);
     if is_anthropic {
-        let req = crate::core::model_endpoint::apply_anthropic_auth_headers(
-            client
-                .post(&url)
-                .json(&image_capability_test_payload_anthropic(model)),
-            key,
-        );
         return match req.send().await {
             Ok(mut resp) => {
                 let status = resp.status();
@@ -1960,15 +1980,6 @@ async fn run_image_capability_probe_with_client(
             Err(e) => image_capability_transport_error(&e),
         };
     }
-    let mut req = client.post(url).json(&image_capability_test_payload(model));
-    if !key.trim().is_empty() {
-        req = req.bearer_auth(key.trim());
-    }
-    let req = crate::core::model_endpoint::with_opencode_session_header(
-        req,
-        base_url_stripped,
-        "image-probe",
-    );
     match req.send().await {
         Ok(mut resp) => {
             let status = resp.status();
@@ -2387,21 +2398,60 @@ mod tests {
         ] {
             assert_eq!(image_probe_request_url(base, false), expected, "{base}");
         }
-        for base in [
-            "https://api.anthropic.com",
-            "https://api.anthropic.com/v1",
-            "https://gateway.example/custom",
+        for (base, expected) in [
+            (
+                "https://api.anthropic.com",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "https://gateway.example/custom",
+                "https://gateway.example/custom/v1/messages",
+            ),
         ] {
-            assert_eq!(
-                image_probe_request_url(base, true),
-                crate::core::model_endpoint::anthropic_messages_url(base),
-                "{base} must use anthropic_messages_url"
-            );
+            assert_eq!(image_probe_request_url(base, true), expected, "{base}");
         }
-        assert_eq!(
-            image_probe_request_url("https://api.anthropic.com", true),
-            "https://api.anthropic.com/v1/messages"
-        );
+    }
+
+    #[test]
+    fn image_probe_request_builder_uses_expected_wire_urls() {
+        let client = reqwest::Client::new();
+        for (base, is_anthropic, expected) in [
+            (
+                "https://api.moonshot.ai",
+                false,
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn/",
+                false,
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/v1",
+                false,
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.anthropic.com",
+                true,
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "https://api.anthropic.com/v1/",
+                true,
+                "https://api.anthropic.com/v1/messages",
+            ),
+        ] {
+            let request =
+                image_probe_request_builder(&client, "test-model", base, "key", is_anthropic)
+                    .build()
+                    .expect("probe request builds");
+            assert_eq!(request.url().as_str(), expected, "{base}");
+        }
     }
 
     #[test]
