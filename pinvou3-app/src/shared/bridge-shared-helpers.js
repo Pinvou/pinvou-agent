@@ -6370,7 +6370,7 @@
   function liveChatItemKeptForHydration(item) {
     if (!item || item.type === "user") return false;
     if (item.type === "assistant") return item.interruptedDisplayOnly === true;
-    if (globalThis.PinvouModelRecovery?.isActiveRecoveryNotice?.(item)) return true;
+    if (globalThis.PinvouModelRecovery?.isActiveChildRecoveryNotice?.(item)) return true;
     if (item.turnErrorNotice && !item.legacyConversationOnly) return false;
     // 后台 Shell 在 chat:done 后仍继续运行；持久化 transcript 只有工具结果文本，
     // 没有 taskId/background/liveOutput，权威重载时必须保留实时卡片并按 toolId 合并。
@@ -6416,14 +6416,15 @@
       const reconcileTimeline = (state.turnTimeline && state.turnTimeline.length
         ? state.turnTimeline
         : buf?.turnTimeline) || [];
-      const recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(reconcileTimeline);
+      let recoveryTimeline = null;
       const liveChatItems = rawLiveChatItems.filter(function (item) {
         if (!liveChatItemKeptForHydration(item)) return false;
         if (!item?.modelRecovery) return true;
         const receipt = item.modelRecovery;
         const isChildReceipt = receipt.agent_id != null && receipt.agent_id !== '';
         if (!isChildReceipt) return false;
-        return !(recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(receipt, recoveryTimeline));
+        if (!recoveryTimeline) recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(reconcileTimeline);
+        return !(recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(receipt, recoveryTimeline, item.recoveryTurnId || null));
       });
       state.messages = saved.messages;
       state.artifacts = filterSessionArtifacts(
@@ -6850,13 +6851,34 @@
   // Shared by web+tauriChatEvents: foreground model_recovery timeline row.
   // Both lanes now call this shared recorder so the turn/ts shape cannot drift
   // (ts is required by parse_timeline_line when reading persisted events back).
+  function foregroundRecoveryTurnId(state, openStart) {
+    if (!state) return null;
+    let start = openStart || null;
+    if (!start) {
+      const events = Array.isArray(state.turnTimeline) ? state.turnTimeline : [];
+      const completed = Object.create(null);
+      events.forEach(function (event) {
+        if (event && event.event === "assistant_done") completed[event.turn_id] = true;
+      });
+      for (let index = events.length - 1; index >= 0; index--) {
+        const event = events[index];
+        if (event && event.event === "user_start" && !completed[event.turn_id]) {
+          start = event;
+          break;
+        }
+      }
+    }
+    const turnId = state.activeTurnTimelineId || (start && start.turn_id);
+    return turnId ? String(turnId) : null;
+  }
+
   function recordModelRecoveryTimeline(state, openStart, receipt) {
     // Agent presence must match the analyzer's recoveryAgentId semantics
     // (model-recovery.js): agent_id 0 is a real id, only null/undefined/''
     // mean a foreground receipt. A truthy check would route an agent_id 0
     // child receipt onto the foreground turn timeline.
     if (!receipt || (receipt.agent_id != null && receipt.agent_id !== '')) return null;
-    const turnId = state.activeTurnTimelineId || (openStart && openStart.turn_id);
+    const turnId = foregroundRecoveryTurnId(state, openStart);
     if (!turnId) return null;
     const timestamp = Date.now();
     const record = {
@@ -6886,6 +6908,7 @@
     createStateApprovalTombstoneTracker,
     // Timeline recorder on the same static surface: foreground model_recovery (no deps).
     recordModelRecoveryTimeline,
+    foregroundRecoveryTurnId,
   });
 // eslint-disable-next-line unicorn/no-this-outside-of-class -- UMD root reference
 })(typeof window === "undefined" ? this : window);

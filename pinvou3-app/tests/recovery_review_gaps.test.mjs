@@ -112,10 +112,7 @@ function bootWebBridge() {
   });
   vm.runInContext(readSrc('src/shared/bridge-shared-helpers.js'), context);
   vm.runInContext(readSrc('src/shared/bridge-messages.js'), context);
-  vm.runInContext(
-    readSrc('src/platform/web/bridge.js').replaceAll('window.TauriBridge = {', 'window.TauriBridge = { __testState: state,'),
-    context,
-  );
+  vm.runInContext(readSrc('src/platform/web/bridge.js'), context);
   vm.runInContext(readSrc('src/platform/web/bridge/turn-terminal.js'), context);
   const flat = windowObject.TauriBridge;
   vm.runInContext(readSrc('src/platform/web/bridge/domain-adapter.js'), context);
@@ -327,7 +324,10 @@ test('Finding 3: restoreChildRecoveryNotices keys no-op items by turn and never 
   const noTurnCurr = [{ text: 'updated', modelRecovery: { agent_id: 'c', state: 'stopped', attempt: 1, max_attempts: 5 } }];
   const out = restoreChildRecoveryNotices(noTurnPrev, noTurnCurr);
   assert.equal(out.length, 2);
+  assert.equal(out[0].text, 'updated');
+  assert.equal(out[0].modelRecovery.state, 'stopped');
   assert.equal(out[1].text, 'second', 'consumed current item cannot be assigned twice');
+  assert.equal(out[1].modelRecovery.state, 'waiting');
 });
 
 // ── Finding 4: closure monotonicity and assistant_done turn-terminal memory ──
@@ -518,14 +518,20 @@ test('Finding 6: get_pending_user_inputs is fetched after load and survives live
 test('Finding 6: chat:done during final pending fetch fences stale busy and pending replay', async () => {
   const lane = createNativeLane();
   const pendD = deferred();
+  const pendingCalled = deferred();
   const invoke = cmd => {
     if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('hi')] });
     if (cmd === 'get_session_timeline') return Promise.resolve([]);
-    if (cmd === 'get_pending_user_inputs') return pendD.promise;
+    if (cmd === 'get_pending_user_inputs') {
+      pendingCalled.resolve();
+      return pendD.promise;
+    }
     return Promise.resolve([]);
   };
   const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 's1', language: 'en', invoke });
-  await new Promise(resolve => { setTimeout(resolve, 10); });
+  // get_pending_user_inputs is invoked after terminalFence capture, so resolving
+  // here deterministically guarantees the fence was captured (no timer needed).
+  await pendingCalled.promise;
   applyNativeChatEvent(lane, 'chat:done', { session_id: 's1', status: 'Completed' }, { language: 'en' });
   assert.equal(lane.busy, false);
   pendD.resolve({ busy: true, pending: [{ id: 'req-stale', questions: [{ question: 'Late?' }] }] });
@@ -547,7 +553,7 @@ test('Finding 6: answered question card is never reset to unresolved; busy null 
   const invoke = cmd => {
     if (cmd === 'load_session') return Promise.resolve(saved);
     if (cmd === 'get_session_timeline') return Promise.resolve([]);
-    if (cmd === 'get_pending_user_inputs') return Promise.resolve({ busy: undefined, pending: [{ id: 'req-done', questions: [{ question: 'Done?' }] }] });
+    if (cmd === 'get_pending_user_inputs') return Promise.resolve({ busy: null, pending: [{ id: 'req-done', questions: [{ question: 'Done?' }] }] });
     return Promise.resolve([]);
   };
   const result = await loadNativeSessionLaneSnapshot({ lane, sessionId: 's1', language: 'en', invoke });
@@ -573,8 +579,18 @@ test('Finding 6: answered question card is never reset to unresolved; busy null 
 
 test('Finding 6: CodexAcpView native branch delegates to loadNativeSessionLaneSnapshot', () => {
   const source = readSrc('src/features/codex/CodexAcpView.jsx');
-  assert.match(source, /loadNativeSessionLaneSnapshot\s*\(\s*\{[\s\S]*?isStale:\s*\(\)\s*=>\s*sessionLoadRequestRef\.current\s*!==\s*requestId/);
-  assert.doesNotMatch(source, /invoke\('get_pending_user_inputs'/, 'raw pending fetch no longer races in CodexAcpView');
+  const callStart = source.indexOf('loadNativeSessionLaneSnapshot({');
+  assert.ok(callStart >= 0, 'native branch calls loadNativeSessionLaneSnapshot');
+  const callEnd = source.indexOf('});', callStart);
+  assert.ok(callEnd > callStart, 'native loadNativeSessionLaneSnapshot call closes cleanly');
+  const nativeCallBlock = source.slice(callStart, callEnd + 3);
+  assert.match(nativeCallBlock, /isStale:\s*\(\)\s*=>\s*sessionLoadRequestRef\.current\s*!==\s*requestId/,
+    'native loadNativeSessionLaneSnapshot call must pass the sessionLoadRequestRef guard');
+  const nativeBranchStart = source.lastIndexOf('if (nativeSessionIdsRef.current.has(id))', callStart);
+  assert.ok(nativeBranchStart >= 0 && nativeBranchStart < callStart, 'native branch guard located before call');
+  const nativeBranchBlock = source.slice(nativeBranchStart, callEnd + 3);
+  assert.doesNotMatch(nativeBranchBlock, /invoke\('get_pending_user_inputs'/,
+    'native branch must not race a raw get_pending_user_inputs fetch outside the snapshot loader');
 });
 
 // ── Finding 7: closedAgents cleared on new child waiting ─────────────────────
@@ -588,12 +604,45 @@ test('Finding 7: old model_recovery_terminal never suppresses a later new child 
     { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 3, model_recovery: newWait },
   ];
   const analysis = analyzeRecoveryTimeline(timeline);
+  assert.equal(isRecoveryNoticeClosedInTimeline(oldWait, analysis), true, 'oldWait is closed by model_recovery_terminal');
+  assert.equal(analysis.isReceiptClosed(oldWait, null), true, 'analyzer marks oldWait closed');
   assert.equal(isRecoveryNoticeClosedInTimeline(newWait, analysis), false);
   assert.equal(isRecoveryNoticeClosedInTimeline(newWait, timeline), false);
-  assert.equal(filterUnclosedRecoveryItems([
-    { type: 'system', turnErrorNotice: true, modelRecovery: newWait },
-    { type: 'system', turnErrorNotice: true, modelRecovery: { ...newWait, operation_id: undefined } },
-  ], timeline).length >= 1, true);
+  const openItem = { type: 'system', turnErrorNotice: true, modelRecovery: newWait };
+  const closedItem = { type: 'system', turnErrorNotice: true, modelRecovery: oldWait };
+  const filtered = filterUnclosedRecoveryItems([openItem, closedItem], timeline);
+  assert.equal(filtered.length, 1, 'filter keeps exactly the open item out of two distinct candidates');
+  assert.equal(filtered[0], openItem, 'surviving filter item is the new open wait, not oldWait');
+
+  // Distinct-operation new child waiting whose row is still queued in the async
+  // writer (omitted from disk): closedAgents from the older terminal must fail open.
+  const unpersistedOpWait = { agent_id: 'child-1', operation_id: 'op-c-brand-new', turn_id: 'origin-eng-3', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const diskWithoutNewRow = timeline.slice(0, 2);
+  const unpersistedAnalysis = analyzeRecoveryTimeline(diskWithoutNewRow);
+  assert.equal(isRecoveryNoticeClosedInTimeline(unpersistedOpWait, unpersistedAnalysis), false,
+    'op-bearing unpersisted child wait is not closed by stale closedAgents');
+  const unpersistedItem = { type: 'system', turnErrorNotice: true, modelRecovery: unpersistedOpWait };
+  assert.deepEqual(filterUnclosedRecoveryItems([unpersistedItem], diskWithoutNewRow), [unpersistedItem],
+    'filter keeps unpersisted op-bearing wait when disk lags behind model_recovery_terminal');
+
+  // Op-less child terminal fallback uses closedAgents when no entry matches:
+  // pins closedAgents.add and its clearing on a subsequent child waiting row.
+  const terminalOnlyDisk = [
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 1, model_recovery: { ...oldWait, operation_id: undefined } },
+    { turn_id: 'agent:child-1', event: 'model_recovery_terminal', timestamp: 2, agent_id: 'child-1' },
+  ];
+  const lateOpLessReceipt = { agent_id: 'child-1', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  // Outer filter matches no entry so matchEntry returns null and only the
+  // closedAgents fallback can decide (isolates closedAgents.add for mutation).
+  assert.equal(analyzeRecoveryTimeline(terminalOnlyDisk).isReceiptClosed(lateOpLessReceipt, 'agent:other-outer'), true,
+    'closedAgents closes an unmatched op-less child receipt after model_recovery_terminal');
+
+  const reopenedDisk = [
+    ...terminalOnlyDisk,
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 3, model_recovery: { ...lateOpLessReceipt, turn_id: 'origin-after-terminal' } },
+  ];
+  assert.equal(analyzeRecoveryTimeline(reopenedDisk).isReceiptClosed(lateOpLessReceipt, 'agent:unrelated-group'), false,
+    'later child waiting clears closedAgents so unmatched queries on other groups do not report closed');
 
   const lane = createNativeLane();
   applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: newWait }, { language: 'en' });
@@ -658,13 +707,14 @@ test('Finding 8: live candidate with inner turn_id and persisted candidate with 
 
 // ── Classic hydrateLiveSession: true branch on Web bridge ────────────────────
 
+let revisionSeq = 0;
 for (const bufferBusy of [false, true]) {
   test(`Web hydrateLiveSession=true (buffer busy=${bufferBusy}) keeps open fg waits and drops closed`, async () => {
     const rt = bootWebBridge();
     const t0 = Date.now() - 60_000;
     const openNoOp = { state: 'waiting', attempt: 2, max_attempts: 5, turn_id: 'inner-open', next_retry_at_ms: t0 + 120_000 };
     const closedOp = { state: 'waiting', attempt: 1, max_attempts: 5, operation_id: 'web-live-closed-op', next_retry_at_ms: t0 + 120_000 };
-    rt.setHandler('web_access_load_session_chunk', ({ id }) => savedChunk(id, `rev-${Math.random()}`));
+    rt.setHandler('web_access_load_session_chunk', ({ id }) => savedChunk(id, `rev-${++revisionSeq}`));
     assert.equal(await rt.sessions.switchToSession('sched-live-web'), true);
     rt.emit('chat:turn_started', { session_id: 'sched-live-web' });
     if (!bufferBusy) rt.emit('chat:done', { session_id: 'sched-live-web', status: 'running' });
@@ -694,9 +744,11 @@ function closedOpItems(items) {
 // ── Tauri chat-events.js chat:transient_error recorder behavioral coverage ────
 
 test('Tauri chat-events recorder writes model_recovery row with ts for foreground and skips child receipts', () => {
-  const root = {};
+  const root = { PinvouModelRecovery: modelRecovery };
   const listeners = {};
-  const sandbox = { window: root, globalThis: root, setTimeout, clearTimeout, console };
+  const sandbox = {
+    window: root, globalThis: root, PinvouModelRecovery: modelRecovery, setTimeout, clearTimeout, console,
+  };
   vm.runInNewContext([
     readSrc('src/shared/bridge-shared-helpers.js'),
     readSrc('src/shared/bridge-messages.js'),
@@ -763,6 +815,11 @@ test('Tauri chat-events recorder writes model_recovery row with ts for foregroun
   }
   assert.equal(state.turnTimeline.filter(event => event.event === 'model_recovery').length, 1,
     'child receipts (including agent_id 0) skipped on foreground timeline');
+  const recoveryItems = state.chatItems.filter(item => item?.modelRecovery);
+  assert.equal(recoveryItems.length, 3,
+    'real upsertRecoveryNotice added one foreground and two child notices (agent_id 0 included)');
+  assert.ok(recoveryItems.some(item => item.modelRecovery.agent_id === 0 && item.modelRecovery.state === 'waiting'),
+    'agent_id 0 child notice upserted by the real shared helper');
 });
 
 

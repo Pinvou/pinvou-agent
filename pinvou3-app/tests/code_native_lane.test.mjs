@@ -1458,8 +1458,8 @@ try {
   // owning turn are retry heartbeats of ONE lineage, so attempt 2 supersedes
   // attempt 1 in a single waiting card instead of stranding attempt 1. Repeated
   // hydration stays idempotent; equal-content receipts on different turns still
-  // stay separate (covered below). A live null-op receipt and a persisted op
-  // receipt still are not identity-merged into one.
+  // stay separate (covered below). On one foreground owning turn a single
+  // retry loop materializes one bubble even across mixed op/no-op forms.
   const missingOp = createNativeLane();
   const noOpAttempt1 = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000 };
   const noOpAttempt2 = { ...noOpAttempt1, attempt: 2 };
@@ -1485,7 +1485,7 @@ try {
       model_recovery: { ...noOpAttempt2, operation_id: 'persisted-op-2' } },
   ], { language: 'en' });
   const nullOpRows = liveNullOp.items.filter(item => item.modelRecovery);
-  assert.equal(nullOpRows.length, 2, 'live null-op and persisted op receipts are not identity-merged into one');
+  assert.equal(nullOpRows.length, 1, 'one foreground retry loop merges mixed null-op and op receipts into one bubble');
   assert.ok(nullOpRows.every(item => item.modelRecovery.attempt === 2));
 
   // Missing operation_id across distinct owning turns: equal-content receipts
