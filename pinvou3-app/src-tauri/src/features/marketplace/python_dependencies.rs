@@ -64,7 +64,8 @@ static PENDING_ENVIRONMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PENDING_MARKER_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Shared non-fatal error text when prune defers because another install or
 /// prune currently holds a serialization lock. Callers log and continue.
-const PRUNE_BUSY_ERROR: &str = "INSTALL_LOCK busy; prune deferred to the next uninstall/repair";
+const PRUNE_BUSY_ERROR: &str =
+    "Python environment lane lock busy; prune deferred to the next uninstall/repair";
 
 /// Guards one prepared-but-not-yet-registered environment against prune. Two
 /// layers protect it:
@@ -103,6 +104,7 @@ impl PendingEnvironmentReservation {
                 file.write_all(environment_key.as_bytes())
             })
             .map_err(|error| {
+                let _ = fs::remove_file(&marker_path);
                 let message = format!(
                     "failed to write pending Python environment marker {}: {error}",
                     marker_path.display()
@@ -415,11 +417,7 @@ fn ensure_installed_with_env_lane(
         verify_environment(python_command, target, &staging.join("site-packages"))?;
         write_marker(&staging, &environment_key, target)?;
 
-        if destination.exists() {
-            safe_remove_dir(&destination, &environment_root)?;
-        }
-        fs::rename(&staging, &destination)
-            .map_err(|e| format!("failed to finalize the MCP Python dependency install: {e}"))?;
+        replace_environment_directory(&staging, &destination, &environment_root)?;
         Ok(())
     })();
 
@@ -451,8 +449,9 @@ fn ensure_installed_with_env_lane(
 /// env-lane try-lock (in-process mutex → OS flock) → non-blocking `INSTALL_LOCK`
 /// `try_lock` → `PENDING_ENVIRONMENTS` (leaf mutex only, never held across lock
 /// acquisitions or file I/O). Because prune NEVER blocks on either env-lane or
-/// `INSTALL_LOCK` — returning `"INSTALL_LOCK busy; prune deferred to the next
-/// uninstall/repair"` on contention before deleting anything — holding
+/// `INSTALL_LOCK` — returning `"Python environment lane lock busy; prune
+/// deferred to the next uninstall/repair"` on contention before deleting
+/// anything — holding
 /// `MarketplaceWriteTxn` cannot form an ABBA cycle with `ensure_installed`,
 /// which never takes `MarketplaceWriteTxn` under env-lane/`INSTALL_LOCK`.
 /// Both call sites (`uninstall` tail and startup repair tail) log and continue
@@ -937,10 +936,12 @@ fn write_marker(
 /// [`WHEEL_DOWNLOAD_MIN_BUDGET`] (1 s) remains (avoiding doomed sub-second
 /// candidate requests that blame healthy sources). Pure helper mirroring the
 /// pip lane's `pip_attempt_budget`; `download_verified_blocking` enforces the
-/// returned duration as an absolute total deadline across all candidates and
-/// body chunks of that call, so one wheel's download never overshoots its
-/// remaining lane budget. Local extract/verify after the download is bounded
-/// separately by size caps and `PYTHON_PROBE_TIMEOUT`.
+/// returned duration as an absolute deadline checked before every body chunk
+/// and candidate step. Each reqwest blocking header/read window is additionally
+/// capped by the shared 60 s idle ceiling, so after the cutoff at most one bounded
+/// idle window (<= 60 s) plus local write/sync tail can still run rather than a
+/// fresh full remaining budget per read. Local extract/verify after the download
+/// is bounded separately by size caps and `PYTHON_PROBE_TIMEOUT`.
 fn wheel_download_budget(
     lane_deadline: std::time::Instant,
     now: std::time::Instant,
@@ -994,22 +995,40 @@ fn ensure_cached(
         Err(crate::platform::download::BlockingDownloadError::ClientBuild(e)) => Err(format!(
             "failed to build the Python dependency download client: {e}"
         )),
-        Err(crate::platform::download::BlockingDownloadError::Exhausted(failures)) => {
-            // When every candidate fails, carry "how many sources were tried
-            // and each source's own failure reason" into the error (release
-            // builds have no logger, so the per-candidate log::warn! is
-            // invisible; the error itself must show that the mirror was tried
-            // and at which layer it failed). Every tried candidate pushes
-            // exactly one entry, so failures.len() equals the candidate count.
-            Err(match failures.as_slice() {
-                [] => format!("Python dependency {} has no download URL", wheel.name),
-                list => format!(
-                    "Python dependency {} download failed ({} candidate source(s) exhausted): {}",
-                    wheel.name,
-                    list.len(),
-                    list.join("; ")
-                ),
-            })
+        Err(crate::platform::download::BlockingDownloadError::Exhausted {
+            failures,
+            budget_reason,
+        }) => Err(wheel_download_exhausted_summary(
+            &wheel.name,
+            &failures,
+            budget_reason.as_deref(),
+        )),
+    }
+}
+
+fn wheel_download_exhausted_summary(
+    wheel_name: &str,
+    failures: &[String],
+    budget_reason: Option<&str>,
+) -> String {
+    match (failures, budget_reason) {
+        ([], None) => format!("Python dependency {wheel_name} has no download URL"),
+        ([], Some(reason)) => format!(
+            "Python dependency {wheel_name} download failed (0 candidate sources attempted; stopped on total budget timeout): {reason}"
+        ),
+        (list, None) => format!(
+            "Python dependency {wheel_name} download failed ({} candidate source(s) exhausted): {}",
+            list.len(),
+            list.join("; ")
+        ),
+        (list, Some(reason)) => {
+            let mut reasons = list.to_vec();
+            reasons.push(reason.to_string());
+            format!(
+                "Python dependency {wheel_name} download failed ({} candidate source(s) attempted before total budget timeout; remaining candidates not tried): {}",
+                list.len(),
+                reasons.join("; ")
+            )
         }
     }
 }
@@ -1052,6 +1071,10 @@ fn localize_wheel_download_failure(
         ),
         F::CreatePart(e) => format!("failed to create the wheel staging file: {e}"),
         F::WritePart(e) => format!("failed to save the wheel: {e}"),
+        F::ReadBody(text) => format!(
+            "failed to download Python dependency {}: {text}",
+            wheel.name
+        ),
         F::SyncPart(e) => format!("failed to sync the wheel staging file: {e}"),
         F::HashRead(e) => format!("failed to read the wheel: {e}"),
         F::ShaMismatch { expected, actual } => format!(
@@ -1238,6 +1261,50 @@ fn utf8_tail(value: &str, max_bytes: usize) -> &str {
     &value[start..]
 }
 
+fn replace_environment_directory(
+    staging: &Path,
+    destination: &Path,
+    root: &Path,
+) -> Result<(), String> {
+    let mut backup = root.join(format!(
+        ".installing-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    while backup == staging || backup.exists() {
+        backup = root.join(format!(
+            ".installing-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+    }
+
+    let backed_up = destination.exists();
+    if backed_up {
+        fs::rename(destination, &backup)
+            .map_err(|e| format!("failed to back up existing MCP Python environment: {e}"))?;
+    }
+
+    if let Err(rename_error) = fs::rename(staging, destination) {
+        if backed_up {
+            if let Err(restore_error) = fs::rename(&backup, destination) {
+                return Err(format!(
+                    "failed to finalize the MCP Python dependency install: {rename_error}; restoring previous environment also failed: {restore_error} (backup kept at {})",
+                    backup.display()
+                ));
+            }
+        }
+        return Err(format!(
+            "failed to finalize the MCP Python dependency install: {rename_error}"
+        ));
+    }
+
+    if backed_up {
+        let _ = safe_remove_dir(&backup, root);
+    }
+    Ok(())
+}
+
 fn safe_remove_dir(path: &Path, root: &Path) -> Result<(), String> {
     if !path.starts_with(root) || path == root {
         return Err(format!(
@@ -1390,6 +1457,7 @@ mod tests {
     /// by its pending reservation without holding INSTALL_LOCK across the
     /// marketplace lock acquisition; dropping the reservation re-enables prune.
     #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
     fn pending_environment_reservation_protects_from_prune_until_drop() {
         crate::platform::test_support::with_temp_home("pinvou-python-cleanup-test", || {
             let environment_key = "c".repeat(64);
@@ -1428,6 +1496,7 @@ mod tests {
     /// Distinct reservations for the same key get distinct marker files, so
     /// dropping one never deletes the other's protection.
     #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
     fn duplicate_key_reservations_have_independent_markers() {
         crate::platform::test_support::with_temp_home("pinvou-python-marker-uniqueness", || {
             let environment_key = "a".repeat(64);
@@ -1572,6 +1641,80 @@ mod tests {
             assert!(live_staging.is_dir());
             assert!(live_part.is_file());
         });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn replace_environment_directory_swaps_and_restores_on_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "pinvou-env-swap-test-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("target");
+        let staging = root.join("staging-new");
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join("version.txt"), b"old").unwrap();
+
+        // Missing staging fails the second rename and must roll back the backup.
+        let missing_staging = root.join("staging-missing");
+        let error = replace_environment_directory(&missing_staging, &destination, &root)
+            .expect_err("missing staging must fail promotion");
+        assert!(
+            error.contains("failed to finalize"),
+            "promotion error expected"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("version.txt")).unwrap(),
+            "old",
+            "failed promotion must restore previous destination"
+        );
+        assert!(is_staging_environment_name(".installing-12345-67890"));
+        let leftover_backups = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".installing-"))
+            .count();
+        assert_eq!(leftover_backups, 0, "rollback must not leave backup dirs");
+
+        // Success path and fresh-destination path.
+        fs::create_dir_all(staging.join("site-packages")).unwrap();
+        fs::write(staging.join("site-packages/new.txt"), b"new").unwrap();
+        replace_environment_directory(&staging, &destination, &root).unwrap();
+        assert!(!staging.exists());
+        assert!(destination.join("site-packages/new.txt").is_file());
+        assert!(!destination.join("version.txt").exists());
+
+        let fresh_staging = root.join("staging-fresh");
+        let fresh_destination = root.join("fresh-target");
+        fs::create_dir_all(&fresh_staging).unwrap();
+        fs::write(fresh_staging.join("ok.txt"), b"ok").unwrap();
+        replace_environment_directory(&fresh_staging, &fresh_destination, &root).unwrap();
+        assert!(fresh_destination.join("ok.txt").is_file());
+
+        let final_leftovers = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".installing-"))
+            .count();
+        assert_eq!(final_leftovers, 0, "successful swaps must clean backups");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wheel_budget_break_summary_reports_attempted_count_and_budget() {
+        let summary = wheel_download_exhausted_summary(
+            "pyfoo",
+            &["invalid or non-HTTPS Python wheel URL: http://bad".to_string()],
+            Some(
+                "failed to download Python dependency pyfoo: download timed out: total timeout budget exhausted",
+            ),
+        );
+        assert!(summary.contains("1 candidate source(s) attempted"));
+        assert!(summary.contains("budget timeout"));
+        assert!(summary.contains("timed out"));
+        assert!(!summary.contains("(1 candidate source(s) exhausted)"));
     }
 
     /// Cross-process env-lane contention: when a foreign OS write lock is held
@@ -1772,6 +1915,10 @@ mod tests {
         assert_eq!(
             text(&F::WritePart("denied".into())),
             "failed to save the wheel: denied"
+        );
+        assert_eq!(
+            text(&F::ReadBody("download body read timed out: boom".into())),
+            "failed to download Python dependency pyfoo: download body read timed out: boom"
         );
         assert_eq!(
             text(&F::SyncPart("denied".into())),
@@ -2068,7 +2215,7 @@ mod tests {
                 .expect("prune must return within 5s while INSTALL_LOCK is held, not block")
                 .unwrap_err();
             assert!(
-                busy.contains("INSTALL_LOCK busy"),
+                busy.contains("Python environment lane lock busy"),
                 "the deferred outcome must be the distinct non-fatal busy error: {busy}"
             );
             assert!(
@@ -2211,10 +2358,11 @@ mod tests {
             "download_verified_blocking must derive one absolute deadline from total_timeout"
         );
         assert!(
-            dl_fn_compact.contains(".timeout(remaining.max(")
+            dl_fn_compact.contains(".timeout(window_timeout)")
+                && dl_fn_compact.contains("blocking_window_timeout_with_cap(remaining,idle_cap)")
                 && dl_fn_compact
                     .contains("download_one_verified(&client,&url,spec,destination,deadline)"),
-            "per-candidate client timeout must use remaining budget and pass deadline to body copy"
+            "per-candidate client timeout must use the capped window timeout and pass deadline to body copy"
         );
         assert!(
             !dl_fn_compact.contains(".timeout(ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT)")

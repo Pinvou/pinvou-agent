@@ -249,7 +249,7 @@ pub(crate) fn output_with_timeout(
     timeout: Duration,
 ) -> Result<Output, String> {
     std_process_group_leader(&mut command);
-    output_with_timeout_inner(command, timeout, false)
+    output_with_timeout_inner(command, timeout, false, None)
 }
 
 /// Capture a subprocess with a wall-clock timeout and terminate its process tree
@@ -263,7 +263,20 @@ pub(crate) fn output_with_timeout_and_kill_tree(
     timeout: Duration,
 ) -> Result<Output, String> {
     std_process_group_leader(&mut command);
-    output_with_timeout_inner(command, timeout, true)
+    output_with_timeout_inner(command, timeout, true, None)
+}
+
+/// Same kill-tree capture contract as [`output_with_timeout_and_kill_tree`], but
+/// applies `sanitize` to the full combined output detail before head/tail
+/// slicing so a truncation boundary can never cut a secret in half and expose
+/// the remainder. Other callers keep the unsanitized wrapper above.
+pub(crate) fn output_with_timeout_and_kill_tree_sanitized(
+    mut command: Command,
+    timeout: Duration,
+    sanitize: &dyn Fn(&str) -> String,
+) -> Result<Output, String> {
+    std_process_group_leader(&mut command);
+    output_with_timeout_inner(command, timeout, true, Some(sanitize))
 }
 
 /// Whole-second timeout reported in the fixed error prefix. Round any
@@ -282,6 +295,7 @@ fn output_with_timeout_inner(
     mut command: Command,
     timeout: Duration,
     kill_tree_on_timeout: bool,
+    sanitize: Option<&dyn Fn(&str) -> String>,
 ) -> Result<Output, String> {
     let program = command.get_program().to_string_lossy().into_owned();
     let limit = MAX_CAPTURE_BYTES;
@@ -339,7 +353,7 @@ fn output_with_timeout_inner(
             let reap_note = reap_note_suffix(reap_killed_child(&mut child, REAP_GRACE));
             let stdout = marked_capture_bytes(read_capture(&stdout_file, limit));
             let stderr = marked_capture_bytes(read_capture(&stderr_file, limit));
-            let detail = subprocess_output_detail(&stdout, &stderr);
+            let detail = subprocess_output_detail_with(&stdout, &stderr, sanitize);
             return Err(format!(
                 "{program} {CAPTURE_OVERFLOW_ANCHOR} {limit} bytes{tree_claim}: {detail}{reap_note}{kill_note}"
             ));
@@ -359,7 +373,7 @@ fn output_with_timeout_inner(
                 let reap_note = reap_note_suffix(reap_killed_child(&mut child, REAP_GRACE));
                 let stdout = marked_capture_bytes(read_capture(&stdout_file, limit));
                 let stderr = marked_capture_bytes(read_capture(&stderr_file, limit));
-                let detail = subprocess_output_detail(&stdout, &stderr);
+                let detail = subprocess_output_detail_with(&stdout, &stderr, sanitize);
                 return Err(format!(
                     "{program}{CAPTURE_TIMEOUT_ANCHOR}{}s: {detail}{reap_note}{kill_note}",
                     timeout_display_secs(timeout)
@@ -395,7 +409,7 @@ fn output_with_timeout_inner(
         let (tree_claim, kill_note) = overflow_kill_notes(true, child.id());
         let stdout = marked_capture_bytes(read_capture(&stdout_file, limit));
         let stderr = marked_capture_bytes(read_capture(&stderr_file, limit));
-        let detail = subprocess_output_detail(&stdout, &stderr);
+        let detail = subprocess_output_detail_with(&stdout, &stderr, sanitize);
         return Err(format!(
             "{program} {CAPTURE_OVERFLOW_ANCHOR} {limit} bytes{tree_claim}: {detail}{kill_note}"
         ));
@@ -787,7 +801,16 @@ fn deliver_captures(
 /// a flooding child cannot turn the error itself into a memory hog. Oversized
 /// details keep both the head (early failure context) and the tail (the final
 /// error lines pip's failure-tail extractor reads) with a middle omission marker.
+#[cfg(test)]
 fn subprocess_output_detail(stdout: &[u8], stderr: &[u8]) -> String {
+    subprocess_output_detail_with(stdout, stderr, None)
+}
+
+fn subprocess_output_detail_with(
+    stdout: &[u8],
+    stderr: &[u8],
+    sanitize: Option<&dyn Fn(&str) -> String>,
+) -> String {
     const MAX_DETAIL_CHARS: usize = 4000;
     const HEAD_DETAIL_CHARS: usize = 1500;
     const TAIL_DETAIL_CHARS: usize = 2400;
@@ -796,11 +819,16 @@ fn subprocess_output_detail(stdout: &[u8], stderr: &[u8]) -> String {
     let stderr = String::from_utf8_lossy(stderr);
     let stdout = stdout.trim();
     let stderr = stderr.trim();
+    // stderr comes last so its final error lines occupy the retained tail window.
     let detail = match (stdout.is_empty(), stderr.is_empty()) {
         (true, true) => "no subprocess output".to_string(),
         (true, false) => stderr.to_string(),
         (false, true) => stdout.to_string(),
-        (false, false) => format!("stderr:\n{stderr}\nstdout:\n{stdout}"),
+        (false, false) => format!("stdout:\n{stdout}\nstderr:\n{stderr}"),
+    };
+    let detail = match sanitize {
+        Some(sanitize) => sanitize(&detail),
+        None => detail,
     };
     let total_chars = detail.chars().count();
     if total_chars <= MAX_DETAIL_CHARS {
@@ -1185,7 +1213,7 @@ mod tests {
 
     /// Serializes the tests that re-exec this test binary as a fixture so
     /// their marker files and CPU-heavy copies never interleave. This lock
-    /// deliberately does NOT compose with the kill-tree test's `PATH_LOCK`:
+    /// deliberately does NOT compose with the kill-tree test's `ENV_LOCK`:
     /// the fixture copies resolve only `current_exe()` (an absolute path)
     /// and touch only marker files, so a concurrently mutated `PATH` cannot
     /// affect them and no shared lock is needed.
@@ -1537,8 +1565,60 @@ mod tests {
 
         let both = subprocess_output_detail(&vec![b's'; 6000], &vec![b'e'; 6000]);
         assert!(both.chars().count() <= 4000);
-        assert!(both.starts_with("stderr:\neee"), "{both}");
-        assert!(both.ends_with(&"s".repeat(100)), "{both}");
+        assert!(
+            both.starts_with("stdout:\nsss"),
+            "detail must start with the stdout label"
+        );
+        assert!(
+            both.ends_with(&"e".repeat(100)),
+            "detail must end with the stderr tail"
+        );
+    }
+
+    #[test]
+    fn subprocess_output_detail_sanitizes_before_slicing() {
+        let token_text = "TOPSECRETTOKEN";
+        let tail_fragment = &token_text[token_text.len() - 8..];
+        let sanitizer = |text: &str| text.replace(token_text, "[REDACTED]");
+        let cut_at = 3000usize;
+        let prefix_len = cut_at - 2;
+        let total_len = cut_at + 2400;
+        let suffix_len = total_len - prefix_len - token_text.len();
+        let stderr = format!(
+            "{}{token_text}{}",
+            "a".repeat(prefix_len),
+            "b".repeat(suffix_len)
+        );
+        let raw = subprocess_output_detail(b"", stderr.as_bytes());
+        assert!(
+            raw.contains(tail_fragment),
+            "control fixture must leave a fragment in raw tail"
+        );
+        let sanitized = subprocess_output_detail_with(b"", stderr.as_bytes(), Some(&sanitizer));
+        assert!(
+            !sanitized.contains("TOPSECRETTOKEN"),
+            "sanitizer must run before slicing"
+        );
+        assert!(
+            !sanitized.contains("CRETTOKEN"),
+            "sanitizer must remove tail fragment"
+        );
+        assert!(
+            sanitized.contains("[REDACTED]"),
+            "redaction marker must survive slicing"
+        );
+    }
+
+    #[test]
+    fn subprocess_output_detail_keeps_stderr_error_line_after_large_stdout() {
+        let stdout = "collecting candidate metadata line filler filler\n".repeat(300);
+        let stderr = "ERROR: No matching distribution found for pinvou3-test-only";
+        let detail = subprocess_output_detail(stdout.as_bytes(), stderr.as_bytes());
+        assert_eq!(
+            detail.lines().last(),
+            Some(stderr),
+            "stderr final line must be the retained detail tail"
+        );
     }
 
     #[cfg(unix)]
@@ -1692,11 +1772,25 @@ mod tests {
     /// what that binary would do to the machine.
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
     fn kill_process_tree_terminates_group_without_spawning_external_kill() {
-        use std::sync::Mutex;
+        struct PathGuard(Option<std::ffi::OsString>);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                // SAFETY: ENV_LOCK is still held while this guard restores PATH.
+                unsafe {
+                    match self.0.take() {
+                        Some(value) => std::env::set_var("PATH", value),
+                        None => std::env::remove_var("PATH"),
+                    }
+                }
+            }
+        }
 
-        static PATH_LOCK: Mutex<()> = Mutex::new(());
-        let _path_lock = PATH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env_lock = crate::platform::paths::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _path_guard = PathGuard(std::env::var_os("PATH"));
 
         let work = std::env::temp_dir().join(format!(
             "pinvou3-kill-process-tree-{}-{}",
@@ -1716,14 +1810,13 @@ mod tests {
         std::fs::set_permissions(&fake_kill_bin, std::fs::Permissions::from_mode(0o755))
             .expect("chmod fake kill");
 
-        let previous_path = std::env::var_os("PATH");
-        let mut split_path = previous_path
+        let mut split_path = std::env::var_os("PATH")
             .as_ref()
             .map(|value| std::env::split_paths(value).collect::<Vec<_>>())
             .unwrap_or_default();
         split_path.insert(0, work.clone());
-        // SAFETY: this test serializes on PATH_LOCK; a prepended dir cannot
-        // break other tests that merely resolve commands through PATH.
+        // SAFETY: this test serializes on the crate-wide ENV_LOCK; _path_guard
+        // restores the prior PATH before ENV_LOCK is released on any exit path.
         unsafe { std::env::set_var("PATH", std::env::join_paths(&split_path).unwrap()) };
 
         let mut command = Command::new("sh");
@@ -1765,13 +1858,6 @@ mod tests {
         // SAFETY: libc::kill is a direct kill(2) wrapper; no memory is touched.
         let _ = unsafe { libc::kill(sleep_pid as i32, libc::SIGKILL) };
 
-        // SAFETY: holding PATH_LOCK; restoring the saved value.
-        unsafe {
-            match previous_path {
-                Some(value) => std::env::set_var("PATH", value),
-                None => std::env::remove_var("PATH"),
-            }
-        }
         // Read before cleanup: removing the work dir deletes the marker with
         // it, which would make the assertion below vacuously pass.
         let marker_content = std::fs::read_to_string(&marker).ok();
