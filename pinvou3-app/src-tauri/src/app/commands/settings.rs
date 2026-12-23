@@ -5069,7 +5069,7 @@ mod tests {
                 std::fs::write(&settings_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
 
                 let loaded = UserPrefs::load_for_validation().expect("settings load");
-                let bocha_loaded = loaded.search.credentials.get(&bocha).unwrap();
+                let bocha_loaded = &loaded.search.credentials[&bocha];
                 assert_eq!(
                     bocha_loaded.stored_reference(bocha),
                     Some(bocha_canonical.clone()),

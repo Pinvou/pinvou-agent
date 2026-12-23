@@ -8071,11 +8071,7 @@ mod tests {
             "a noncanonical account claimed by two live records is ambiguous and falls back for both"
         );
 
-        let bocha = prefs
-            .search
-            .credentials
-            .get(&SearchProvider::Bocha)
-            .unwrap();
+        let bocha = &prefs.search.credentials[&SearchProvider::Bocha];
         assert_eq!(
             bocha.stored_reference(SearchProvider::Bocha),
             Some(SearchProvider::Bocha.credential_reference())
