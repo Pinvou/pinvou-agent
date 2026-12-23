@@ -357,7 +357,7 @@ fn resolve_creation_model(
             // the request on attempt 1. A clean Missing read keeps the prior
             // synthesized-defaults lookup (no persisting default load).
             let prefs = match UserPrefs::load_for_validation_detail() {
-                crate::platform::prefs::SettingsValidationLoad::Loaded(prefs) => prefs,
+                crate::platform::prefs::SettingsValidationLoad::Loaded(prefs) => *prefs,
                 crate::platform::prefs::SettingsValidationLoad::Missing => {
                     UserPrefs::defaults_for_validation()
                 }
