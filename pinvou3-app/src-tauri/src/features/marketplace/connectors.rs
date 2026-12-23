@@ -181,38 +181,65 @@ fn redact_pip_url_query(path_part: &str) -> String {
 /// inside that authority (so `,`/`;`/`)` inside a password stay inside userinfo
 /// and get replaced whole), and query pairs are split on `&` up to `#` without
 /// relying on `Url::parse` succeeding. Non-secret URLs pass through unchanged.
+struct PipUrlSpan {
+    start: usize,
+    scheme_end: usize,
+    authority_len: usize,
+    rest_len: usize,
+}
+
+/// Finds the next `http(s)://` span in `text` at or after `cursor`, using
+/// `lower` (text.to_ascii_lowercase()) for the case-insensitive scheme search.
+/// Shared by both pip redactors as the single owner of the scheme-length,
+/// authority-delimiter and rest-delimiter walk.
+fn next_pip_url_span(lower: &str, text: &str, cursor: usize) -> Option<PipUrlSpan> {
+    let next_http = lower[cursor..].find("http://").map(|pos| cursor + pos);
+    let next_https = lower[cursor..].find("https://").map(|pos| cursor + pos);
+    let start = match (next_http, next_https) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    let scheme_len = if lower[start..].starts_with("https://") {
+        8
+    } else {
+        7
+    };
+    let scheme_end = start + scheme_len;
+    let after_scheme = &text[scheme_end..];
+    // Inside userinfo, ',', ';', ')', and apostrophes are legal password characters,
+    // so only structural/authority delimiters end the authority segment.
+    let authority_len = after_scheme
+        .find(|ch: char| {
+            ch == '/'
+                || ch == '?'
+                || ch == '#'
+                || ch.is_whitespace()
+                || matches!(ch, '"' | '<' | '>')
+        })
+        .unwrap_or(after_scheme.len());
+    // Stop the path/query/fragment part at separators that may join two URLs so the
+    // outer loop re-scans the next `http(s)://` occurrence.
+    let rest = &after_scheme[authority_len..];
+    let rest_len = rest
+        .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ','))
+        .unwrap_or(rest.len());
+    Some(PipUrlSpan {
+        start,
+        scheme_end,
+        authority_len,
+        rest_len,
+    })
+}
+
 fn redact_pip_url_secrets(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    while cursor < text.len() {
-        let next_http = lower[cursor..].find("http://").map(|pos| cursor + pos);
-        let next_https = lower[cursor..].find("https://").map(|pos| cursor + pos);
-        let start = match (next_http, next_https) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => break,
-        };
-        let scheme_len = if lower[start..].starts_with("https://") {
-            8
-        } else {
-            7
-        };
-        let scheme_end = start + scheme_len;
-        out.push_str(&text[cursor..scheme_end]);
-        let after_scheme = &text[scheme_end..];
-        // Inside userinfo, ',', ';', ')', and apostrophes are legal password characters,
-        // so only structural/authority delimiters end the authority segment.
-        let authority_len = after_scheme
-            .find(|ch: char| {
-                ch == '/'
-                    || ch == '?'
-                    || ch == '#'
-                    || ch.is_whitespace()
-                    || matches!(ch, '"' | '<' | '>')
-            })
-            .unwrap_or(after_scheme.len());
-        let authority = &after_scheme[..authority_len];
+    while let Some(span) = next_pip_url_span(&lower, text, cursor) {
+        out.push_str(&text[cursor..span.scheme_end]);
+        let after_scheme = &text[span.scheme_end..];
+        let authority = &after_scheme[..span.authority_len];
         match authority.rfind('@') {
             Some(at) if at > 0 => {
                 out.push_str(PIP_REDACTED_PLACEHOLDER);
@@ -221,14 +248,9 @@ fn redact_pip_url_secrets(text: &str) -> String {
             }
             _ => out.push_str(authority),
         }
-        // Stop the path/query/fragment part at separators that may join two URLs so the
-        // outer loop re-scans the next `http(s)://` occurrence.
-        let rest = &after_scheme[authority_len..];
-        let rest_len = rest
-            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ','))
-            .unwrap_or(rest.len());
-        out.push_str(&redact_pip_url_query(&rest[..rest_len]));
-        cursor = scheme_end + authority_len + rest_len;
+        let rest = &after_scheme[span.authority_len..];
+        out.push_str(&redact_pip_url_query(&rest[..span.rest_len]));
+        cursor = span.scheme_end + span.authority_len + span.rest_len;
     }
     out.push_str(&text[cursor..]);
     out
@@ -243,39 +265,12 @@ fn redact_pip_failure_secrets(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    while cursor < text.len() {
-        let next_http = lower[cursor..].find("http://").map(|pos| cursor + pos);
-        let next_https = lower[cursor..].find("https://").map(|pos| cursor + pos);
-        let start = match (next_http, next_https) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => break,
-        };
+    while let Some(span) = next_pip_url_span(&lower, text, cursor) {
         out.push_str(&crate::platform::credential_store::redact_secret(
-            &text[cursor..start],
+            &text[cursor..span.start],
         ));
-        let scheme_len = if lower[start..].starts_with("https://") {
-            8
-        } else {
-            7
-        };
-        let scheme_end = start + scheme_len;
-        let after_scheme = &text[scheme_end..];
-        let authority_len = after_scheme
-            .find(|ch: char| {
-                ch == '/'
-                    || ch == '?'
-                    || ch == '#'
-                    || ch.is_whitespace()
-                    || matches!(ch, '"' | '<' | '>')
-            })
-            .unwrap_or(after_scheme.len());
-        let rest = &after_scheme[authority_len..];
-        let rest_len = rest
-            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ','))
-            .unwrap_or(rest.len());
-        let url_end = scheme_end + authority_len + rest_len;
-        out.push_str(&redact_pip_url_secrets(&text[start..url_end]));
+        let url_end = span.scheme_end + span.authority_len + span.rest_len;
+        out.push_str(&redact_pip_url_secrets(&text[span.start..url_end]));
         cursor = url_end;
     }
     out.push_str(&crate::platform::credential_store::redact_secret(

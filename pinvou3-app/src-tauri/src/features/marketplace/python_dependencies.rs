@@ -85,31 +85,39 @@ struct PendingEnvironmentReservation {
 }
 
 impl PendingEnvironmentReservation {
-    fn new(environment_key: &str) -> Self {
+    /// Creates the process-local entry and the on-disk marker. Marker creation
+    /// failure is returned to the caller: without the cross-process marker a
+    /// peer process's `prune_unused` could reclaim the prepared environment
+    /// before registration, so preparation must refuse instead of releasing
+    /// the env-lane lock with only process-local protection.
+    fn new(environment_key: &str) -> Result<Self, String> {
         let process_id = std::process::id();
         let nanos = unique_suffix();
         let sequence = PENDING_MARKER_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let marker_name =
             format!(".pending-{environment_key}-{process_id}-{nanos:016x}{sequence:016x}");
         let marker_path = environments_root().join(marker_name);
-        let write_result = fs::create_dir_all(environments_root()).and_then(|()| {
-            let mut file = File::create(&marker_path)?;
-            file.write_all(environment_key.as_bytes())
-        });
-        if let Err(error) = write_result {
-            log::warn!(
-                "[marketplace] failed to write pending Python environment marker {}: {error}",
-                marker_path.display()
-            );
-        }
+        fs::create_dir_all(environments_root())
+            .and_then(|()| {
+                let mut file = File::create(&marker_path)?;
+                file.write_all(environment_key.as_bytes())
+            })
+            .map_err(|error| {
+                let message = format!(
+                    "failed to write pending Python environment marker {}: {error}",
+                    marker_path.display()
+                );
+                log::warn!("[marketplace] {message}");
+                message
+            })?;
         PENDING_ENVIRONMENTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(environment_key.to_string());
-        Self {
+        Ok(Self {
             environment_key: environment_key.to_string(),
             marker_path,
-        }
+        })
     }
 }
 
@@ -346,7 +354,7 @@ fn ensure_installed_with_env_lane(
         return Ok(Some(InstalledPythonEnvironment {
             site_packages,
             python_command: python_command.to_string(),
-            _reservation: PendingEnvironmentReservation::new(&environment_key),
+            _reservation: PendingEnvironmentReservation::new(&environment_key)?,
         }));
     }
 
@@ -424,7 +432,7 @@ fn ensure_installed_with_env_lane(
     Ok(Some(InstalledPythonEnvironment {
         site_packages: destination.join("site-packages"),
         python_command: python_command.to_string(),
-        _reservation: PendingEnvironmentReservation::new(&environment_key),
+        _reservation: PendingEnvironmentReservation::new(&environment_key)?,
     }))
 }
 
@@ -1387,7 +1395,8 @@ mod tests {
             let environment_key = "c".repeat(64);
             let environment = environments_root().join(&environment_key);
             fs::create_dir_all(&environment).unwrap();
-            let reservation = PendingEnvironmentReservation::new(&environment_key);
+            let reservation =
+                PendingEnvironmentReservation::new(&environment_key).expect("reservation");
             assert!(reservation.marker_path.is_file());
             prune_unused(&[]).unwrap();
             assert!(
@@ -1424,8 +1433,10 @@ mod tests {
             let environment_key = "a".repeat(64);
             let environment = environments_root().join(&environment_key);
             fs::create_dir_all(&environment).unwrap();
-            let first = PendingEnvironmentReservation::new(&environment_key);
-            let second = PendingEnvironmentReservation::new(&environment_key);
+            let first =
+                PendingEnvironmentReservation::new(&environment_key).expect("first reservation");
+            let second =
+                PendingEnvironmentReservation::new(&environment_key).expect("second reservation");
             assert_ne!(first.marker_path, second.marker_path);
             drop(first);
             prune_unused(&[]).unwrap();
@@ -1437,6 +1448,30 @@ mod tests {
             drop(second);
             prune_unused(&[]).unwrap();
             assert!(!environment.exists());
+        });
+    }
+
+    /// Marker creation failure must refuse the reservation instead of
+    /// silently falling back to process-local protection only.
+    #[test]
+    fn pending_environment_reservation_refuses_when_marker_cannot_be_written() {
+        crate::platform::test_support::with_temp_home("pinvou-python-marker-fail", || {
+            let environment_key = "e".repeat(64);
+            let root = environments_root();
+            fs::create_dir_all(root.parent().unwrap()).unwrap();
+            // A regular file where the environments directory must be makes
+            // create_dir_all/create fail deterministically.
+            fs::write(&root, b"not a directory").unwrap();
+            let result = PendingEnvironmentReservation::new(&environment_key);
+            assert!(
+                result.is_err(),
+                "marker failure must refuse the reservation"
+            );
+            assert!(
+                PENDING_ENVIRONMENTS.lock().unwrap().is_empty(),
+                "a refused reservation must not leave a process-local pending entry"
+            );
+            fs::remove_file(&root).unwrap();
         });
     }
 
