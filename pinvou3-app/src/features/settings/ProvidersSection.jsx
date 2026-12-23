@@ -100,7 +100,6 @@ function TransferModalShell({ onClose, children }) {
     </ModalShell>
   );
 }
-
 // 模块级缓存：设置页关闭导致组件卸载后仍存活，重开时同步水合（无加载闪烁），
 // 随后后台静默刷新。键 = agent id；仅在本次 app 运行期内有效。
 const PROVIDER_SECTION_CACHE = new Map();
@@ -111,7 +110,7 @@ const PROVIDER_SECTION_CACHE = new Map();
 // 缓存（结束态保留供重开查看，安装结束不再自动收起）。
 const INSTALL_LOG_CACHE = { log: null, phase: null };
 
-/* eslint-disable sonarjs/cognitive-complexity -- composite view of three Agent tabs plus the install/import-export/delete flows;legacy view; tracked separately */
+// eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
 export function ProvidersSection({ t }) {
   const copy = t.uiAcpProviders;
   const [activeAgent, setActiveAgent] = useState('codex');
@@ -263,7 +262,8 @@ export function ProvidersSection({ t }) {
   // loadAgent 按 agent 加载并写缓存，仅当该 agent 仍是当前标签页时更新展示；
   // 进入页面即三路并行加载（见下方 effect），切标签页全部读缓存秒开。
   const activeAgentRef = useRef(activeAgent);
-  activeAgentRef.current = activeAgent; // eslint-disable-line react-hooks/refs -- synchronously mirror the latest activeAgent during render so async callbacks can tell "still the current tab"
+  // eslint-disable-next-line react-hooks/refs -- latest-ref sync: read only in loadAgent/refresh callbacks to compare against the live tab; render output does not depend on it
+  activeAgentRef.current = activeAgent;
   const loadAgent = useCallback(async (agent, recheck = false, quiet = false) => {
     if (!quiet && agent === activeAgentRef.current) setLoading(true);
     // Capture the install-run sequence at dispatch: a response for a fetch
@@ -308,7 +308,7 @@ export function ProvidersSection({ t }) {
   };
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronously hydrate from cache/clear on tab switch; instant open without flashing a loading state
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- one-shot error reset on page/tab entry; the async loads below own the rest
     setError('');
     // 进入页面/切换标签页：三个 Agent 并行加载。当前标签页有缓存先展示，
     // 其余后台静默刷新；无缓存的标签页照常显示加载态。
@@ -356,6 +356,19 @@ export function ProvidersSection({ t }) {
     refresh(false, true);
   }, 2000, installInFlight);
 
+  // 安装日志更新/清空同步模块级缓存：设置面板关闭重开后「执行命令」行不丢
+  //（command 事件只在安装开始时发一次，重挂载后收不到）。
+  const applyInstallLog = patch => {
+    setInstallLog(prev => {
+      const next = { ...prev, ...patch };
+      INSTALL_LOG_CACHE.log = next;
+      return next;
+    });
+  };
+  const resetInstallLog = () => {
+    INSTALL_LOG_CACHE.log = null;
+    setInstallLog(null);
+  };
   // 安装进度事件：后端逐行推送（kind=command 为实际执行的命令行，stdout/stderr
   // 为输出最新一行，80ms 限流）。只消费当前标签页 Agent 的事件，避免切页串扰。
   useEffect(() => {
@@ -375,7 +388,7 @@ export function ProvidersSection({ t }) {
           // re-arms freshness for the new run.
           installRunSeqRef.current += 1;
           setInstallPhase('installing');
-          applyInstallLog({ agent: payload.agent, command: payload.value }); // eslint-disable-line react-hooks/immutability -- applyInstallLog is declared below; the closure is ready by the time event callbacks run
+          applyInstallLog({ agent: payload.agent, command: payload.value });
         } else if (payload.value) {
           applyInstallLog({ agent: payload.agent, line: payload.value });
         }
@@ -399,7 +412,8 @@ export function ProvidersSection({ t }) {
   useEffect(() => {
     const cachedLog = INSTALL_LOG_CACHE.log;
     if (cachedLog && cachedLog.agent === activeAgent && INSTALL_LOG_CACHE.phase) {
-      setInstallPhase(INSTALL_LOG_CACHE.phase); // eslint-disable-line react-hooks/set-state-in-effect -- synchronously restore the cached install phase when the panel reopens
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- restore cached install phase on remount; mirror of the module cache, no cascading render
+      setInstallPhase(INSTALL_LOG_CACHE.phase);
       return;
     }
     if (status && status.installing && status.install_command) {
@@ -537,19 +551,6 @@ export function ProvidersSection({ t }) {
     }
   };
 
-  // 安装日志更新/清空同步模块级缓存：设置面板关闭重开后「执行命令」行不丢
-  //（command 事件只在安装开始时发一次，重挂载后收不到）。
-  const applyInstallLog = patch => {
-    setInstallLog(prev => {
-      const next = { ...prev, ...patch };
-      INSTALL_LOG_CACHE.log = next;
-      return next;
-    });
-  };
-  const resetInstallLog = () => {
-    INSTALL_LOG_CACHE.log = null;
-    setInstallLog(null);
-  };
 
   const installOrUpdate = async action => {
     runBusy('install:' + activeAgent);
@@ -1121,14 +1122,14 @@ export function ProvidersSection({ t }) {
       {/* 导出（含明文 key 警告） */}
       {exportOpen && (
         <TransferModalShell onClose={() => setExportOpen(false)}>
-          <div className="flex items-start gap-2">
-            <AlertTriangle size={17} className="mt-0.5 shrink-0 text-amber-500" />
-            <div className="min-w-0 flex-1">
-              <h3 className="text-[15px] font-semibold">{copy.exportWarningTitle}</h3>
-              <p className="mt-1 text-[12px] leading-relaxed opacity-75">{copy.exportWarningDesc}</p>
+            <div className="flex items-start gap-2">
+              <AlertTriangle size={17} className="mt-0.5 shrink-0 text-amber-500" />
+              <div className="min-w-0 flex-1">
+                <h3 className="text-[15px] font-semibold">{copy.exportWarningTitle}</h3>
+                <p className="mt-1 text-[12px] leading-relaxed opacity-75">{copy.exportWarningDesc}</p>
+              </div>
+              <button type="button" onClick={() => setExportOpen(false)} className="h-8 w-8 rounded-full flex items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"><X size={15} /></button>
             </div>
-            <button type="button" onClick={() => setExportOpen(false)} className="h-8 w-8 rounded-full flex items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"><X size={15} /></button>
-          </div>
           <textarea
             data-testid="acp-provider-export-json"
             readOnly
@@ -1154,33 +1155,32 @@ export function ProvidersSection({ t }) {
       {/* 导入 */}
       {importOpen && (
         <TransferModalShell onClose={() => setImportOpen(false)}>
-          <h3 className="text-[15px] font-semibold">{copy.import}</h3>
-          {/* 导入同样可能含明文 key：来源信任警示（复审低危 6） */}
-          <div className="mt-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] leading-relaxed">
-            <span className="font-semibold">{copy.importWarningTitle}</span>
-            <span className="opacity-70"> — {copy.importWarningDesc}</span>
-          </div>
-          <textarea
-            data-testid="acp-provider-import-json"
-            value={importJson}
-            onChange={event => setImportJson(event.target.value)}
-            placeholder='[{ "name": "...", "baseUrl": "...", "apiKey": "..." }]'
-            className="mt-3 h-52 w-full rounded-xl p-3 font-mono text-[11px] outline-none bg-black/[0.05] dark:bg-white/[0.06] resize-none custom-scrollbar"
-          />
-          <div className="mt-4 flex justify-end gap-2">
-            <button type="button" onClick={() => setImportOpen(false)} className="h-9 px-4 rounded-full text-[13px] font-semibold border border-black/[0.08] dark:border-white/[0.12]">{copy.cancel}</button>
-            <button type="button"
-              data-testid="acp-provider-import-confirm"
-              onClick={doImport}
-              disabled={busyOnAgent || !String(importJson || '').trim()}
-              className="h-9 px-4 rounded-full bg-[#007AFF] text-white text-[13px] font-semibold disabled:opacity-50"
-            >
-              {busy === 'import' ? copy.saving : copy.import}
-            </button>
-          </div>
+            <h3 className="text-[15px] font-semibold">{copy.import}</h3>
+            {/* 导入同样可能含明文 key：来源信任警示（复审低危 6） */}
+            <div className="mt-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] leading-relaxed">
+              <span className="font-semibold">{copy.importWarningTitle}</span>
+              <span className="opacity-70"> — {copy.importWarningDesc}</span>
+            </div>
+            <textarea
+              data-testid="acp-provider-import-json"
+              value={importJson}
+              onChange={event => setImportJson(event.target.value)}
+              placeholder='[{ "name": "...", "baseUrl": "...", "apiKey": "..." }]'
+              className="mt-3 h-52 w-full rounded-xl p-3 font-mono text-[11px] outline-none bg-black/[0.05] dark:bg-white/[0.06] resize-none custom-scrollbar"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button type="button" onClick={() => setImportOpen(false)} className="h-9 px-4 rounded-full text-[13px] font-semibold border border-black/[0.08] dark:border-white/[0.12]">{copy.cancel}</button>
+              <button type="button"
+                data-testid="acp-provider-import-confirm"
+                onClick={doImport}
+                disabled={busyOnAgent || !String(importJson || '').trim()}
+                className="h-9 px-4 rounded-full bg-[#007AFF] text-white text-[13px] font-semibold disabled:opacity-50"
+              >
+                {busy === 'import' ? copy.saving : copy.import}
+              </button>
+            </div>
         </TransferModalShell>
       )}
     </div>
   );
 }
-/* eslint-enable sonarjs/cognitive-complexity -- legacy view; tracked separately */

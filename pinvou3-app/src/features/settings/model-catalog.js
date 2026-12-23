@@ -14,12 +14,17 @@ import openaiIcon from '../../brand-icons/openai.svg';
 import qwenIcon from '../../brand-icons/qwen.svg';
 import tencentCloudIcon from '../../brand-icons/tencentcloud.svg';
 import xaiIcon from '../../brand-icons/xai.svg';
+import { dict } from '../../shared/i18n.js';
 
 // ── 「添加模型」方案:模型快切 chip + 添加/编辑弹窗 ─────────────────
 // 各预设默认 baseUrl/model 模板(与 bridge/prefs.rs 对齐),添加模型时自动填充。
 // openai_compatible 为纯自定义模板,前端刻意不留默认地址/模型;Rust 侧的 OpenAI
 // 默认值仅作旧配置迁移兜底——自定义端点身份未知,保留旧旗舰 gpt-5.6-terra
-// 而不追随官方推荐位,避免暗示官方背书。
+// 而不追随官方推荐位,避免暗示官方背书。openai_responses
+// (Custom OpenAI Responses endpoints) instead prefills the official endpoint:
+// protocol is /v1/responses (the bridge lands on the foundation's named-custom
+// route with wire="responses"); the default URL/model work out of the box, and
+// users aiming at an aggregator change the model along with the URL.
 // Default models (checked against each vendor's official docs on 2026-11-03;
 // previous full re-check 2026-10-13):
 // - deepseek: V4.1-Flash (deepseek-flash) is still the mainline and
@@ -2009,6 +2014,41 @@ function localUserNamed(m, localModelNameFn) {
   return !defaults.has(m.name);
 }
 
+/**
+ * 自定义行的名字是不是被改成过「真显示名」：存在、不是通用兜底（供应商
+ * 标签，如「OpenAI 兼容」）、且不是预设命中行（预设行命名另有规则）。
+ * 为真时选择器主标签用 name 而不是 wire id——wire id 可能是引擎自报的
+ * 容器内路径（/models/target），不是人看的名字。
+ * local_vllm 行不适用：本地行的默认名是各语言「本地 <model>」系列，
+ * 跨语言判重由 localUserNamed 分支专门处理，这里不能误判成真显示名。
+ * @param {object} m 模型行。
+ * @param {object} t i18n 词典。
+ * @returns {boolean} 该行显示名是否为用户手输（非预设派生）的名字。
+ */
+function customUserNamed(m, t) {
+  if (!m || !m.name || m.preset === 'local_vllm' || isPresetModel(m)) return false;
+  const defaults = new Set();
+  const provider = findCloudProviderForModel(m);
+  for (const localeDict of [dict.zh, dict.en, dict.ja, t]) {
+    if (!localeDict) continue;
+    defaults.add(providerLabelForModel(m, localeDict));
+    defaults.add(presetProviderLabel(m.preset, localeDict));
+    if (!provider) continue;
+    const override = localeDict.uiSettingsDetail
+      && localeDict.uiSettingsDetail.providerCatalog
+      && localeDict.uiSettingsDetail.providerCatalog[provider.key];
+    if (!override) continue;
+    defaults.add(override.title);
+    defaults.add(override.configTitle);
+  }
+  // 目录自身的 title/configTitle 即中文默认标题(zh 覆盖表为空),不依赖 zh chunk 是否已装载。
+  if (provider) {
+    defaults.add(provider.title);
+    defaults.add(provider.configTitle);
+  }
+  return !defaults.has(m.name);
+}
+
 function selectorMainLabel(m, t) {
   if (!m) return '';
   const alias = m.preset === 'local_vllm' ? '' : String(m.alias || '').trim();
@@ -2018,6 +2058,7 @@ function selectorMainLabel(m, t) {
   if (m.preset === 'local_vllm' && isPresetModel(m) && typeof localModelNameFn === 'function') {
     return localModelNameFn(m.model);
   }
+  if (customUserNamed(m, t)) return m.name;
   return isPresetModel(m) ? (m.name || m.model) : (m.model || m.name);
 }
 
@@ -2026,6 +2067,10 @@ function selectorSubLabel(m, t) {
   if (m.preset !== 'local_vllm' && String(m.alias || '').trim()) return m.model || m.name || '';
   const localModelNameFn = t && t.uiSettingsDetail && t.uiSettingsDetail.localModelName;
   if (localUserNamed(m, localModelNameFn)) return m.model;   // 主=name -> 副=model
+  // round-11 审：手输名默认取 wire id 的表单行（doSave 的 saveName 缺省
+  // = model.trim()）主label已是该 id，副label再回 m.model 会渲染两次
+  // 同一个 id——此时保持 base 口径，回落 provider 归属。
+  if (customUserNamed(m, t) && m.name !== m.model) return m.model; // 主=name -> 副=model
   if (isPresetModel(m)) return providerLabelForModel(m, t);  // 主=name/title -> 副=provider 归属
   // 自定义:主=model -> 副=provider 归属
   if (m.preset === 'local_vllm') return localModelNameFn ? localModelNameFn(m.model) : m.model;

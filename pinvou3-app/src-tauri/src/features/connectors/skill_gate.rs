@@ -18,6 +18,8 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
+use crate::features::marketplace;
+
 /// 单个 CLI 连接器的门控配置(表项,注册表见 [`GATES`])。
 pub(crate) struct ConnectorGate {
     /// 连接器 id(事件前缀 / scope 同步键,如 `"tmeet"`)。
@@ -69,7 +71,7 @@ impl ConnectorGate {
             // refused write (lock unavailable) fails the call so the safety
             // default is never silently skipped.
             let grant =
-                crate::features::marketplace::deny_first_register_connector(self.id, show)?;
+                marketplace::deny_first_register_connector(self.id, show)?;
             // The card renders a localized category message only; the raw
             // cause is logged here (stdout in dev runs, the app log in
             // packaged builds — the backend attaches in all builds now).
@@ -90,7 +92,7 @@ impl ConnectorGate {
                     // error stays the surfaced one.
                     if grant.granted {
                         if let Err(revoke_err) =
-                            crate::features::marketplace::revoke_connect_enable(&grant)
+                            marketplace::revoke_connect_enable(&grant)
                         {
                             log::warn!(
                                 "[{}] revoking the connect grant after the apply failure failed: {revoke_err}",
@@ -119,7 +121,7 @@ impl ConnectorGate {
                 // completion validates. Collapsing it to the `granted` bool
                 // discarded exactly the captures whose completion check the
                 // round-11 replacement decline needed.
-                let tail = crate::features::marketplace::grant_connect_enable(self.id)
+                let tail = marketplace::grant_connect_enable(self.id)
                     .inspect_err(|_| {
                         // Round-2 review m2: if this leg fails after the
                         // deny-first grant landed, grant + lifted rows would
@@ -132,7 +134,7 @@ impl ConnectorGate {
                         // not be stripped.
                         if grant.granted {
                             if let Err(revoke_err) =
-                                crate::features::marketplace::revoke_connect_enable(&grant)
+                                marketplace::revoke_connect_enable(&grant)
                             {
                                 log::warn!(
                                     "[{}] revoking the connect grant after the belt persist failure failed: {revoke_err}",
@@ -146,7 +148,7 @@ impl ConnectorGate {
                             "[{}] persisting the connect-enabled consent state failed: {e}",
                             self.id
                         );
-                        crate::features::marketplace::scope::connect_consent_sync_failure_message(
+                        marketplace::scope::connect_consent_sync_failure_message(
                             &format!("{} connected", self.id),
                             &e,
                         )
@@ -224,21 +226,21 @@ impl ConnectorGate {
     /// reconnects over long-standing committed consent.
     fn complete_grant_for_completion(
         &self,
-        gate: &crate::features::marketplace::ConnectGrantOutcome,
-        tail: &crate::features::marketplace::ConnectGrantOutcome,
+        gate: &marketplace::ConnectGrantOutcome,
+        tail: &marketplace::ConnectGrantOutcome,
     ) -> Result<(), String> {
         let lost = |cause: String| {
-            crate::features::marketplace::scope::connect_consent_sync_failure_message(
+            marketplace::scope::connect_consent_sync_failure_message(
                 &format!("{} connected", self.id),
                 &cause,
             )
         };
-        match crate::features::marketplace::complete_connect_grant(self.id, gate, Some(tail)) {
+        match marketplace::complete_connect_grant(self.id, gate, Some(tail)) {
             Ok(
-                crate::features::marketplace::ReliedGrantCommit::NotRelied
-                | crate::features::marketplace::ReliedGrantCommit::Committed,
+                marketplace::ReliedGrantCommit::NotRelied
+                | marketplace::ReliedGrantCommit::Committed,
             ) => Ok(()),
-            Ok(crate::features::marketplace::ReliedGrantCommit::Superseded) => {
+            Ok(marketplace::ReliedGrantCommit::Superseded) => {
                 log::info!(
                     "[{}] the relied-upon connect grant was replaced by a newer owner's committed consent; leaving it untouched",
                     self.id
@@ -251,26 +253,24 @@ impl ConnectorGate {
             // consent keeps the connector enabled, and the frontend's
             // commit-incomplete copy says exactly that without latching the
             // disabled banner (round-11 review P2).
-            Ok(crate::features::marketplace::ReliedGrantCommit::ReplacementPending) => Err(
-                crate::features::marketplace::scope::connect_grant_commit_failure_message(
+            Ok(marketplace::ReliedGrantCommit::ReplacementPending) => {
+                Err(marketplace::scope::connect_grant_commit_failure_message(
                     &format!("{} connected", self.id),
-                    crate::features::marketplace::RELIED_GRANT_REPLACEMENT_PENDING_CAUSE,
-                ),
-            ),
-            Ok(crate::features::marketplace::ReliedGrantCommit::GrantLost) => Err(lost(
-                crate::features::marketplace::RELIED_GRANT_LOST_CAUSE.to_string(),
-            )),
+                    marketplace::RELIED_GRANT_REPLACEMENT_PENDING_CAUSE,
+                ))
+            }
+            Ok(marketplace::ReliedGrantCommit::GrantLost) => {
+                Err(lost(marketplace::RELIED_GRANT_LOST_CAUSE.to_string()))
+            }
             // A persist failure is the OPPOSITE state to GrantLost: the
             // standing grant + ledger stay effective, so the connector
             // REMAINS enabled — the disabled/nothing-exposed copy of `lost`
             // would be false (round-9 review P2). The commit-stage copy says
             // so and does not drive the frontend's consent-failure latch.
-            Err(commit_err) => Err(
-                crate::features::marketplace::scope::connect_grant_commit_failure_message(
-                    &format!("{} connected", self.id),
-                    &commit_err,
-                ),
-            ),
+            Err(commit_err) => Err(marketplace::scope::connect_grant_commit_failure_message(
+                &format!("{} connected", self.id),
+                &commit_err,
+            )),
         }
     }
 
@@ -288,8 +288,7 @@ impl ConnectorGate {
         // never lifts a stored verdict row (routing this through the gesture
         // gate silently flipped the legacy-migrated and post-failed-persist
         // cohorts ON — the review BLOCKER).
-        let grant =
-            crate::features::marketplace::deny_first_register_connector_refresh(self.id, show)?;
+        let grant = marketplace::deny_first_register_connector_refresh(self.id, show)?;
         (self.apply_bundle_skills)(show)
             .map_err(|e| format!("刷新{}技能门控失败: {e}", self.display_name))
             .inspect_err(|_| {
@@ -300,7 +299,7 @@ impl ConnectorGate {
                 // retries from "never consented".
                 if grant.granted {
                     if let Err(revoke_err) =
-                        crate::features::marketplace::revoke_connect_enable(&grant)
+                        marketplace::revoke_connect_enable(&grant)
                     {
                         log::warn!(
                             "[{}] revoking the connect grant after the refresh materialization failure failed: {revoke_err}",
@@ -337,7 +336,7 @@ impl ConnectorGate {
             // completion validates. A declined refresh tail (verdict guard /
             // recovery hold) carries no identity and the completion falls
             // back to the gate's — nothing stood on, nothing validated.
-            let tail = crate::features::marketplace::grant_connect_enable_refresh(self.id)
+            let tail = marketplace::grant_connect_enable_refresh(self.id)
                 .inspect_err(|_| {
                     // Same round-2 m2 compensation as the connect body: a
                     // tail-leg failure must not leave the backfill grant (or
@@ -345,7 +344,7 @@ impl ConnectorGate {
                     // granted) standing behind a failed refresh.
                     if grant.granted {
                         if let Err(revoke_err) =
-                            crate::features::marketplace::revoke_connect_enable(&grant)
+                            marketplace::revoke_connect_enable(&grant)
                         {
                             log::warn!(
                                 "[{}] revoking the connect grant after the refresh tail persist failure failed: {revoke_err}",
@@ -497,10 +496,8 @@ mod tests {
     /// refuse; nothing may materialize and the refusal must surface.
     #[test]
     fn command_bodies_register_deny_first_and_refusal_lands_nothing() {
-        use crate::features::marketplace::ConnectorScope;
-        use crate::features::marketplace::scope::{
-            load_disabled_bundles_for, save_disabled_bundles_for,
-        };
+        use super::marketplace::ConnectorScope;
+        use super::marketplace::scope::{load_disabled_bundles_for, save_disabled_bundles_for};
 
         // Uses the shared RAII helper (see its doc for the unwind-restore
         // rationale).
@@ -511,7 +508,7 @@ mod tests {
             let home = crate::platform::paths::pinvou3_home();
             // The save above created the lock FILE; replace it with a
             // directory so every lock open fails.
-            crate::features::marketplace::scope::break_scope_lock_for_test();
+            marketplace::scope::break_scope_lock_for_test();
             let marker = home.join("gatetest-skills");
             // apply_skills_command takes &'static self (production gates are
             // process-static table entries); leak the harness gate to match.
@@ -541,9 +538,7 @@ mod tests {
                 "refusal must name the lock: {err}"
             );
             assert!(
-                err.contains(
-                    crate::features::marketplace::scope::CONNECT_CONSENT_SYNC_FAILURE_MARKER
-                ),
+                err.contains(marketplace::scope::CONNECT_CONSENT_SYNC_FAILURE_MARKER),
                 "the connect path's persist refusal must carry the frontend marker: {err}"
             );
             assert!(!marker.exists(), "a refused gate must materialize nothing");
@@ -627,8 +622,8 @@ mod tests {
     /// ledger entry AND the grant, so a fresh install / reconnect re-grants.
     #[test]
     fn refresh_step_does_not_revert_user_off_but_reconnect_regrants() {
-        use crate::features::marketplace::scope::remove_bundle_from_disabled_scopes_exact;
-        use crate::features::marketplace::{
+        use super::marketplace::scope::remove_bundle_from_disabled_scopes_exact;
+        use super::marketplace::{
             ConnectorScope, load_disabled_bundles_for, save_disabled_bundles_for,
         };
         use crate::platform::test_support::with_temp_home;
@@ -640,7 +635,7 @@ mod tests {
 
             // First connect: the grant lands — the connector is ENABLED (no
             // stored row) and the pair is ledgered.
-            crate::features::marketplace::scope::grant_connect_enable("connector-x").unwrap();
+            marketplace::scope::grant_connect_enable("connector-x").unwrap();
             assert!(
                 !load_disabled_bundles_for(ConnectorScope::Plain)
                     .contains(&"connector-x".to_string()),
@@ -682,7 +677,7 @@ mod tests {
                     .contains(&"connector-x".to_string()),
                 "fixture: the teardown cleared the stored row"
             );
-            crate::features::marketplace::scope::grant_connect_enable("connector-x").unwrap();
+            marketplace::scope::grant_connect_enable("connector-x").unwrap();
             assert!(
                 !load_disabled_bundles_for(ConnectorScope::Plain)
                     .contains(&"connector-x".to_string()),
@@ -701,27 +696,23 @@ mod tests {
     /// the row, the empty grant set, and the empty ledger all survive.
     #[test]
     fn boot_refresh_never_reverts_a_verdict_after_a_failed_connect() {
-        use crate::features::marketplace::{ConnectorScope, load_disabled_bundles_for};
+        use super::marketplace::{ConnectorScope, load_disabled_bundles_for};
 
         crate::platform::test_support::with_temp_home("pinvou3-skillgate-bootverdict", || {
             seed_initialized_plain_scope();
             // Warm the freeze verdict so the failpoint below hits the GRANT's
             // save (same pre-warm as the explicit-enable pin).
             let _ = load_disabled_bundles_for(ConnectorScope::Plain);
-            let _failpoint =
-                crate::features::marketplace::scope::fail_next_disabled_bundles_write_for_test();
+            let _failpoint = marketplace::scope::fail_next_disabled_bundles_write_for_test();
             assert!(
-                crate::features::marketplace::scope::grant_connect_enable("feishu").is_err(),
+                marketplace::scope::grant_connect_enable("feishu").is_err(),
                 "fixture: the connect grant must fail on the injected persist error"
             );
 
             // The user turns the connector off: the row lands, nothing is
             // ledgered, nothing is granted.
-            crate::features::marketplace::save_disabled_bundles_for(
-                ConnectorScope::Plain,
-                &["feishu".to_string()],
-            )
-            .unwrap();
+            marketplace::save_disabled_bundles_for(ConnectorScope::Plain, &["feishu".to_string()])
+                .unwrap();
             let raw: serde_json::Value = serde_json::from_str(
                 &std::fs::read_to_string(
                     crate::platform::paths::pinvou3_home().join("disabled_bundles.json"),
@@ -786,13 +777,13 @@ mod tests {
     /// hide.
     #[test]
     fn failed_materialization_leaves_a_standing_consent_alone() {
-        use crate::features::marketplace::{ConnectorScope, load_disabled_bundles_for};
+        use super::marketplace::{ConnectorScope, load_disabled_bundles_for};
 
         crate::platform::test_support::with_temp_home("pinvou3-skillgate-revoke-negative", || {
             seed_initialized_plain_scope();
             // Standing consent: the grant + both ledger pairs are recorded,
             // no stored rows (enabled-by-absence).
-            crate::features::marketplace::scope::grant_connect_enable("feishu").unwrap();
+            marketplace::scope::grant_connect_enable("feishu").unwrap();
             let path = crate::platform::paths::pinvou3_home().join("disabled_bundles.json");
             let gate = Box::leak(Box::new(ConnectorGate {
                 id: "feishu",
@@ -847,7 +838,7 @@ mod tests {
     /// and the apply command.
     #[test]
     fn failed_materialization_revokes_a_fresh_connect_grant() {
-        use crate::features::marketplace::{ConnectorScope, load_disabled_bundles_for};
+        use super::marketplace::{ConnectorScope, load_disabled_bundles_for};
 
         crate::platform::test_support::with_temp_home("pinvou3-skillgate-revoke", || {
             // Fresh home on purpose: with plain UNINITIALIZED, the revoked
@@ -944,7 +935,7 @@ mod tests {
     /// would downgrade the explicit verdict to a liftable install default.
     #[test]
     fn revoke_restores_exactly_the_scopes_the_grant_lifted() {
-        use crate::features::marketplace::{ConnectorScope, load_disabled_bundles_for};
+        use super::marketplace::{ConnectorScope, load_disabled_bundles_for};
 
         crate::platform::test_support::with_temp_home("pinvou3-skillgate-revoke-footprint", || {
             let store = crate::platform::paths::pinvou3_home().join("disabled_bundles.json");
@@ -1055,7 +1046,7 @@ mod tests {
     /// silencing this pin; the test-registry guard caught the pair.)
     #[test]
     fn revoke_restores_the_lifted_rows_in_initialized_scopes() {
-        use crate::features::marketplace::{ConnectorScope, load_disabled_bundles_for};
+        use super::marketplace::{ConnectorScope, load_disabled_bundles_for};
 
         crate::platform::test_support::with_temp_home("pinvou3-skillgate-revoke-restore", || {
             // Initialized plain scope holding an off-row, no ledger, no
@@ -1153,7 +1144,7 @@ mod tests {
     /// covered-uninitialized restore fails the computed-OFF legs.)
     #[test]
     fn revoke_restores_a_scope_that_materializes_mid_connect() {
-        use crate::features::marketplace::{
+        use super::marketplace::{
             ConnectorScope, deny_first_register_connector, load_disabled_bundles_for,
             save_disabled_bundles_for,
         };
@@ -1186,7 +1177,7 @@ mod tests {
                 "fixture: plain computes feishu ON by row absence behind the grant"
             );
 
-            crate::features::marketplace::revoke_connect_enable(&grant).unwrap();
+            marketplace::revoke_connect_enable(&grant).unwrap();
             let raw: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
             assert!(
@@ -1227,9 +1218,7 @@ mod tests {
 
             // The restored plain row re-arms the verdict guard: a boot
             // refresh must not complete the enable over it.
-            let regrant =
-                crate::features::marketplace::scope::grant_connect_enable_refresh("feishu")
-                    .unwrap();
+            let regrant = marketplace::scope::grant_connect_enable_refresh("feishu").unwrap();
             assert!(
                 !regrant.granted && !regrant.relied_standing_consent,
                 "the boot refresh must not grant over the restored verdict"
@@ -1248,7 +1237,7 @@ mod tests {
     /// lifted row over B's successful connection.)
     #[test]
     fn stale_revoke_leaves_a_replacement_grant_alone() {
-        use crate::features::marketplace::{
+        use super::marketplace::{
             ConnectorScope, deny_first_register_connector, load_disabled_bundles_for,
             save_disabled_bundles_for,
         };
@@ -1264,8 +1253,7 @@ mod tests {
 
             // The pack is uninstalled mid-connect: the exact teardown sweeps
             // A's grant, ledger pair, rows, and ownership token.
-            crate::features::marketplace::scope::remove_bundle_from_disabled_scopes_exact("feishu")
-                .unwrap();
+            marketplace::scope::remove_bundle_from_disabled_scopes_exact("feishu").unwrap();
             // B reconnects: the re-registered deny-first row (plain is
             // initialized by now, so the save writes it UNMARKED) is lifted
             // by a fresh grant under the same package id.
@@ -1279,7 +1267,7 @@ mod tests {
 
             // A's materialization failure arrives late. The stale revoke
             // must keep its hands off B's state entirely.
-            crate::features::marketplace::revoke_connect_enable(&grant_a).unwrap();
+            marketplace::revoke_connect_enable(&grant_a).unwrap();
             let raw: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
             assert!(
@@ -1311,7 +1299,7 @@ mod tests {
 
             // B's own compensating revoke still strips and restores in full:
             // the ownership proof is per operation, not a blanket disarm.
-            crate::features::marketplace::revoke_connect_enable(&grant_b).unwrap();
+            marketplace::revoke_connect_enable(&grant_b).unwrap();
             let raw: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
             assert!(
@@ -1354,7 +1342,7 @@ mod tests {
     /// OFF again behind B's successful `visible:true`.)
     #[test]
     fn committed_relied_grant_survives_the_in_flight_revoke() {
-        use crate::features::marketplace::{
+        use super::marketplace::{
             ConnectorScope, deny_first_register_connector, deny_first_register_connector_refresh,
             load_disabled_bundles_for,
         };
@@ -1378,7 +1366,7 @@ mod tests {
             );
             // B's tail grant is skipped the same way (the ledger stands), so
             // nothing of B's own lands — B succeeds on A's standing state.
-            let tail_b = crate::features::marketplace::grant_connect_enable("feishu").unwrap();
+            let tail_b = marketplace::grant_connect_enable("feishu").unwrap();
             assert!(
                 !tail_b.granted && tail_b.relied_standing_consent,
                 "fixture: B's tail grant skips over the standing consent"
@@ -1389,20 +1377,18 @@ mod tests {
             );
             // B completes successfully: the relied-upon grant is committed,
             // ending A's pending ownership claim.
-            let committed = crate::features::marketplace::commit_relied_connect_grant(
-                "feishu",
-                &gate_b.relied_grant_token,
-            )
-            .unwrap();
+            let committed =
+                marketplace::commit_relied_connect_grant("feishu", &gate_b.relied_grant_token)
+                    .unwrap();
             assert_eq!(
                 committed,
-                crate::features::marketplace::ReliedGrantCommit::Committed,
+                marketplace::ReliedGrantCommit::Committed,
                 "the relied-upon grant must commit"
             );
 
             // A's materialization failure arrives late: its revoke must no
             // longer match and must leave B's consent state alone.
-            crate::features::marketplace::revoke_connect_enable(&grant_a).unwrap();
+            marketplace::revoke_connect_enable(&grant_a).unwrap();
             let raw: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
             assert!(
@@ -1434,17 +1420,14 @@ mod tests {
             // still stands, its token is gone), and an empty relied token
             // reports the no-reliance no-op.
             assert_eq!(
-                crate::features::marketplace::commit_relied_connect_grant(
-                    "feishu",
-                    &gate_b.relied_grant_token
-                )
-                .unwrap(),
-                crate::features::marketplace::ReliedGrantCommit::Superseded,
+                marketplace::commit_relied_connect_grant("feishu", &gate_b.relied_grant_token)
+                    .unwrap(),
+                marketplace::ReliedGrantCommit::Superseded,
                 "the commit is once-only: the retry finds no relied token"
             );
             assert_eq!(
-                crate::features::marketplace::commit_relied_connect_grant("feishu", "").unwrap(),
-                crate::features::marketplace::ReliedGrantCommit::NotRelied,
+                marketplace::commit_relied_connect_grant("feishu", "").unwrap(),
+                marketplace::ReliedGrantCommit::NotRelied,
                 "an empty relied token declines without touching the store"
             );
         });
@@ -1462,7 +1445,7 @@ mod tests {
     /// standing and turns the preservation legs red.)
     #[test]
     fn connect_body_commits_the_relied_standing_grant() {
-        use crate::features::marketplace::{
+        use super::marketplace::{
             ConnectorScope, deny_first_register_connector_refresh, load_disabled_bundles_for,
         };
 
@@ -1499,7 +1482,7 @@ mod tests {
 
             // The body's commit cleared the pending ownership token; A's late
             // materialization failure must keep its hands off B's state.
-            crate::features::marketplace::revoke_connect_enable(&grant_a).unwrap();
+            marketplace::revoke_connect_enable(&grant_a).unwrap();
             let raw: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
             assert!(
@@ -1537,7 +1520,7 @@ mod tests {
     /// C's token there turns C's compensation leg red.)
     #[test]
     fn connect_body_declines_a_rollback_capable_replacement() {
-        use crate::features::marketplace::{
+        use super::marketplace::{
             ConnectGrantOutcome, ConnectorScope, deny_first_register_connector,
             deny_first_register_connector_refresh, load_disabled_bundles_for,
         };
@@ -1551,7 +1534,7 @@ mod tests {
         static CAUGHT_C: Mutex<Option<ConnectGrantOutcome>> = Mutex::new(None);
         fn a_fails_c_regrants_mid_materialization(_visible: bool) -> std::io::Result<()> {
             let grant_a = REVOKE_A.lock().unwrap().take().expect("fixture: A's grant");
-            crate::features::marketplace::revoke_connect_enable(&grant_a).unwrap();
+            marketplace::revoke_connect_enable(&grant_a).unwrap();
             let grant_c = deny_first_register_connector("feishu", true).unwrap();
             assert!(
                 grant_c.granted && grant_c.grant_token != grant_a.grant_token,
@@ -1587,7 +1570,7 @@ mod tests {
                 .block_on(gate.apply_skills_command())
                 .expect_err("the completion must decline a rollback-capable replacement");
             assert!(
-                err.contains(crate::features::marketplace::RELIED_GRANT_REPLACEMENT_PENDING_CAUSE),
+                err.contains(marketplace::RELIED_GRANT_REPLACEMENT_PENDING_CAUSE),
                 "the decline must carry the replacement-pending cause: {err}"
             );
 
@@ -1618,7 +1601,7 @@ mod tests {
             // C's own materialization then fails: its compensation strips the
             // grant, ledger, and token in full — the OFF B's declined success
             // honestly anticipated.
-            crate::features::marketplace::revoke_connect_enable(&grant_c).unwrap();
+            marketplace::revoke_connect_enable(&grant_c).unwrap();
             let raw: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
             assert!(
@@ -1652,7 +1635,7 @@ mod tests {
     /// the state C's revoke turns OFF — the round-11 direction.)
     #[test]
     fn stale_commit_leaves_a_replacement_owner_alone() {
-        use crate::features::marketplace::{
+        use super::marketplace::{
             ConnectorScope, deny_first_register_connector, deny_first_register_connector_refresh,
             load_disabled_bundles_for,
         };
@@ -1668,8 +1651,7 @@ mod tests {
             );
             // Mid-flight: the teardown sweeps A's consent entirely, then C
             // reconnects and grants afresh under the same package id.
-            crate::features::marketplace::scope::remove_bundle_from_disabled_scopes_exact("feishu")
-                .unwrap();
+            marketplace::scope::remove_bundle_from_disabled_scopes_exact("feishu").unwrap();
             let grant_c = deny_first_register_connector("feishu", true).unwrap();
             assert!(grant_c.granted, "fixture: C's reconnect grants afresh");
             assert_ne!(
@@ -1680,14 +1662,12 @@ mod tests {
             // on. The standing entry is C's now, so the commit must report
             // the pending replacement (the caller declines the success) and
             // write nothing.
-            let committed = crate::features::marketplace::commit_relied_connect_grant(
-                "feishu",
-                &gate_b.relied_grant_token,
-            )
-            .unwrap();
+            let committed =
+                marketplace::commit_relied_connect_grant("feishu", &gate_b.relied_grant_token)
+                    .unwrap();
             assert_eq!(
                 committed,
-                crate::features::marketplace::ReliedGrantCommit::ReplacementPending,
+                marketplace::ReliedGrantCommit::ReplacementPending,
                 "the commit must report the rollback-capable replacement, not a secured consent"
             );
             let raw_mid: serde_json::Value =
@@ -1699,7 +1679,7 @@ mod tests {
             );
 
             // C's own failure compensation still works in full.
-            crate::features::marketplace::revoke_connect_enable(&grant_c).unwrap();
+            marketplace::revoke_connect_enable(&grant_c).unwrap();
             let raw: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
             assert!(
@@ -1733,7 +1713,7 @@ mod tests {
     /// over an empty grant/ledger state.)
     #[test]
     fn revoked_relied_grant_reports_lost_and_commits_nothing() {
-        use crate::features::marketplace::{
+        use super::marketplace::{
             ConnectorScope, commit_relied_connect_grant, deny_first_register_connector,
             deny_first_register_connector_refresh, load_disabled_bundles_for,
             revoke_connect_enable,
@@ -1758,7 +1738,7 @@ mod tests {
                 commit_relied_connect_grant("feishu", &gate_b.relied_grant_token).unwrap();
             assert_eq!(
                 committed,
-                crate::features::marketplace::ReliedGrantCommit::GrantLost,
+                marketplace::ReliedGrantCommit::GrantLost,
                 "the commit must report the vanished reliance, not a standing grant"
             );
             // The lost report must not write: the post-revoke fail-closed
@@ -1799,8 +1779,8 @@ mod tests {
     /// that computes OFF. (Ignoring the loss turns the marker legs red.)
     #[test]
     fn connect_body_fails_when_the_relied_grant_vanishes_before_its_commit() {
-        use crate::features::marketplace::scope::hold_disabled_bundles_lock_for_test;
-        use crate::features::marketplace::{
+        use super::marketplace::scope::hold_disabled_bundles_lock_for_test;
+        use super::marketplace::{
             ConnectorScope, deny_first_register_connector_refresh, load_disabled_bundles_for,
         };
 
@@ -1867,9 +1847,7 @@ mod tests {
             let result = handle.join().unwrap();
             let err = result.expect_err("the connect must fail once its relied-upon grant is gone");
             assert!(
-                err.contains(
-                    crate::features::marketplace::scope::CONNECT_CONSENT_SYNC_FAILURE_MARKER
-                ),
+                err.contains(marketplace::scope::CONNECT_CONSENT_SYNC_FAILURE_MARKER),
                 "the failure must carry the consent-sync marker: {err}"
             );
             assert!(
@@ -1914,8 +1892,8 @@ mod tests {
     /// completion whose relied-upon consent vanished mid-flight.
     #[test]
     fn refresh_body_fails_when_the_relied_grant_vanishes_before_its_commit() {
-        use crate::features::marketplace::deny_first_register_connector_refresh;
-        use crate::features::marketplace::scope::hold_disabled_bundles_lock_for_test;
+        use super::marketplace::deny_first_register_connector_refresh;
+        use super::marketplace::scope::hold_disabled_bundles_lock_for_test;
 
         crate::platform::test_support::with_temp_home(
             "pinvou3-skillgate-refresh-body-lost",
@@ -1969,9 +1947,7 @@ mod tests {
                 let err =
                     result.expect_err("the refresh must fail once its relied-upon grant is gone");
                 assert!(
-                    err.contains(
-                        crate::features::marketplace::scope::CONNECT_CONSENT_SYNC_FAILURE_MARKER
-                    ),
+                    err.contains(marketplace::scope::CONNECT_CONSENT_SYNC_FAILURE_MARKER),
                     "the failure must carry the consent-sync marker: {err}"
                 );
                 assert!(
@@ -1990,7 +1966,7 @@ mod tests {
     /// token on disk, so the failure is honest end to end.
     #[test]
     fn connect_body_fails_when_the_relied_grant_commit_cannot_persist() {
-        use crate::features::marketplace::deny_first_register_connector_refresh;
+        use super::marketplace::deny_first_register_connector_refresh;
 
         crate::platform::test_support::with_temp_home(
             "pinvou3-skillgate-commit-save-fault",
@@ -2006,9 +1982,7 @@ mod tests {
                     ready_probe: || true,
                     apply_bundle_skills: |_| Ok(()),
                 }));
-                let _fault =
-                    crate::features::marketplace::scope::fail_next_disabled_bundles_write_for_test(
-                    );
+                let _fault = marketplace::scope::fail_next_disabled_bundles_write_for_test();
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -2022,15 +1996,11 @@ mod tests {
                 // one — the standing grant keeps the connector enabled, so
                 // the disabled/nothing-exposed copy would be false.
                 assert!(
-                    err.contains(
-                        crate::features::marketplace::scope::CONNECT_GRANT_COMMIT_FAILURE_MARKER
-                    ),
+                    err.contains(marketplace::scope::CONNECT_GRANT_COMMIT_FAILURE_MARKER),
                     "the failure must carry the commit-stage marker: {err}"
                 );
                 assert!(
-                    !err.contains(
-                        crate::features::marketplace::scope::CONNECT_CONSENT_SYNC_FAILURE_MARKER
-                    ),
+                    !err.contains(marketplace::scope::CONNECT_CONSENT_SYNC_FAILURE_MARKER),
                     "the commit-stage failure must not reuse the fail-closed consent-sync copy: {err}"
                 );
                 let raw: serde_json::Value =
@@ -2053,10 +2023,8 @@ mod tests {
     /// marker re-add (which would downgrade the explicit verdict).
     #[test]
     fn revoke_leaves_a_consumed_grant_alone() {
-        use crate::features::marketplace::scope::{
-            load_disabled_bundles_file, save_disabled_bundles_for,
-        };
-        use crate::features::marketplace::{ConnectorScope, deny_first_register_connector};
+        use super::marketplace::scope::{load_disabled_bundles_file, save_disabled_bundles_for};
+        use super::marketplace::{ConnectorScope, deny_first_register_connector};
 
         crate::platform::test_support::with_temp_home("pinvou3-skillgate-revoke-consumed", || {
             // plain initialized holding a MARKED feishu row (the deny-first
@@ -2093,7 +2061,7 @@ mod tests {
                 );
             }
 
-            crate::features::marketplace::revoke_connect_enable(&grant).unwrap();
+            marketplace::revoke_connect_enable(&grant).unwrap();
             let file = load_disabled_bundles_file();
             assert!(
                 file.scopes
@@ -2128,10 +2096,8 @@ mod tests {
     /// marker.
     #[test]
     fn revoke_restores_markers_only_where_the_lift_found_one() {
-        use crate::features::marketplace::scope::{
-            load_disabled_bundles_file, save_disabled_bundles_for,
-        };
-        use crate::features::marketplace::{ConnectorScope, deny_first_register_connector};
+        use super::marketplace::scope::{load_disabled_bundles_file, save_disabled_bundles_for};
+        use super::marketplace::{ConnectorScope, deny_first_register_connector};
 
         // (a) The unmarked verdict cohort.
         crate::platform::test_support::with_temp_home(
@@ -2153,7 +2119,7 @@ mod tests {
                     "fixture: the lift found no marker: {grant:?}"
                 );
 
-                crate::features::marketplace::revoke_connect_enable(&grant).unwrap();
+                marketplace::revoke_connect_enable(&grant).unwrap();
                 let file = load_disabled_bundles_file();
                 assert!(
                     file.scopes
@@ -2185,7 +2151,7 @@ mod tests {
                 let grant = deny_first_register_connector("feishu", true).unwrap();
                 assert_eq!(grant.lifted_markers, vec!["plain".to_string()]);
 
-                crate::features::marketplace::revoke_connect_enable(&grant).unwrap();
+                marketplace::revoke_connect_enable(&grant).unwrap();
                 let file = load_disabled_bundles_file();
                 assert!(
                     file.default_off_scopes
@@ -2210,17 +2176,17 @@ mod tests {
     #[test]
     fn skill_gate_consent_failure_message_keeps_the_frontend_marker() {
         assert_eq!(
-            crate::features::marketplace::scope::CONNECT_CONSENT_SYNC_FAILURE_MARKER,
+            marketplace::scope::CONNECT_CONSENT_SYNC_FAILURE_MARKER,
             "persisting the connector's connect-enabled consent failed",
             "the shipped connect marker is the string the frontend consentFailure matcher keys on"
         );
         assert_eq!(
-            crate::features::marketplace::scope::CONSENT_SYNC_FAILURE_MARKER,
+            marketplace::scope::CONSENT_SYNC_FAILURE_MARKER,
             "persisting their default-off consent state failed",
             "the install channels keep the original marker"
         );
         assert_eq!(
-            crate::features::marketplace::scope::CONNECT_GRANT_COMMIT_FAILURE_MARKER,
+            marketplace::scope::CONNECT_GRANT_COMMIT_FAILURE_MARKER,
             "finalizing the connector's connect-enabled consent failed",
             "the commit-stage marker is the string the frontend matcher keys on (round-9 review P2: the commit-persist failure leaves the connector enabled, so it must not reuse the fail-closed copy)"
         );
@@ -2235,21 +2201,18 @@ mod tests {
     /// user's enable succeeds → refresh must not re-grant over it.
     #[test]
     fn explicit_enable_records_the_ledger_over_a_failed_connect_sync() {
-        use crate::features::marketplace::scope::{enable_packages_in_scope, grant_connect_enable};
-        use crate::features::marketplace::{ConnectorScope, load_disabled_bundles_for};
+        use super::marketplace::scope::{enable_packages_in_scope, grant_connect_enable};
+        use super::marketplace::{ConnectorScope, load_disabled_bundles_for};
         use crate::platform::test_support::with_temp_home;
 
         with_temp_home("pinvou3-skillgate-ledger-failedconnect", || {
             // Pre-warm: the first read persists the freeze verdict, settling
             // that write so the failpoint below hits the GRANT's save.
-            let _ = crate::features::marketplace::scope::load_disabled_bundles_for(
-                ConnectorScope::Plain,
-            );
+            let _ = marketplace::scope::load_disabled_bundles_for(ConnectorScope::Plain);
             // The connect-path grant's persist FAILS: neither the grant nor
             // the ledger entry reaches disk (and the deny-first caller
             // materializes nothing — fail-closed).
-            let _failpoint =
-                crate::features::marketplace::scope::fail_next_disabled_bundles_write_for_test();
+            let _failpoint = marketplace::scope::fail_next_disabled_bundles_write_for_test();
             assert!(
                 grant_connect_enable("feishu").is_err(),
                 "fixture: the connect grant must fail on the injected persist error"
@@ -2311,8 +2274,8 @@ mod tests {
     /// post-materialization refresh from re-denying.
     #[test]
     fn enable_after_uninitialized_connect_survives_startup_refresh() {
-        use crate::features::marketplace::scope::{enable_packages_in_scope, grant_connect_enable};
-        use crate::features::marketplace::{ConnectorScope, load_disabled_bundles_for};
+        use super::marketplace::scope::{enable_packages_in_scope, grant_connect_enable};
+        use super::marketplace::{ConnectorScope, load_disabled_bundles_for};
         use crate::platform::test_support::with_temp_home;
 
         with_temp_home("pinvou3-skillgate-ledger-uninit", || {
@@ -2387,7 +2350,7 @@ mod tests {
     /// what a ledger-write deletion cannot survive.)
     #[test]
     fn refresh_backfills_never_synced_row_and_records_the_ledger() {
-        use crate::features::marketplace::{
+        use super::marketplace::{
             ConnectorScope, load_disabled_bundles_for, save_disabled_bundles_for,
         };
         use crate::platform::test_support::with_temp_home;
@@ -2446,10 +2409,10 @@ mod tests {
     /// and `connect_grant_enables_uninitialized_scope_and_user_off_stays_off`.
     #[test]
     fn teardown_ledger_clear_re_arms_the_gated_startup_refresh() {
-        use crate::features::marketplace::scope::{
+        use super::marketplace::scope::{
             grant_connect_enable, remove_bundle_from_disabled_scopes_exact,
         };
-        use crate::features::marketplace::{ConnectorScope, load_disabled_bundles_for};
+        use super::marketplace::{ConnectorScope, load_disabled_bundles_for};
         use crate::platform::test_support::with_temp_home;
 
         with_temp_home("pinvou3-skillgate-ledger-teardown", || {

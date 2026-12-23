@@ -468,6 +468,11 @@ fn import_one_session_inner(
     // 活动」身份参与排序（与 fork 落盘时重盖双时间戳同口径）；`created_at`
     // 保留源值作血缘/展示。
     session.metadata.updated_at = Utc::now();
+    // round-7 审 P-1:导入的记录来自外部文件，metadata.message_count 可能
+    // 与 messages 漂移。全仓写入路径的口径都是 count == messages.len()
+    // （update_messages/引擎持久化/admitted display/fork），在此补齐让
+    // `durable_message_count` 的元数据投影对导入记录同样可信。
+    session.metadata.message_count = session.messages.len();
 
     // 探测窗（窗 1）：三态存在性探测持有 scheduled_mutation，与删除/驱逐
     // （它们持同一把锁）互斥。（r9 重构：字节落盘移出锁窗——见

@@ -23,12 +23,6 @@
     return error;
   }
 
-  // The duck-typed argument may not be a real File (test stub/host-injected); guard against negative
-  // or invalid size so a negative size cannot skip the chunk loop straight into the success path.
-  function isValidUploadSize(size) {
-    return typeof size === "number" && Number.isSafeInteger(size) && size >= 0;
-  }
-
   function toHex(bytes) {
     let hex = "";
     for (let i = 0; i < bytes.length; i += 1) {
@@ -78,7 +72,10 @@
 
   async function uploadFile(options) {
     const file = options && options.file;
-    if (!file || !isValidUploadSize(file.size)) {
+    // file is duck-typed (test stubs / host-injected); the negative check guards a
+    // fake object whose .size the type system cannot vouch for.
+    // eslint-disable-next-line unicorn/no-impossible-length-comparison, sonarjs/no-collection-size-mischeck
+    if (!file || !Number.isSafeInteger(file.size) || file.size < 0) {
       const invalid = new Error("invalid device attachment");
       invalid.code = "device_upload_invalid";
       throw invalid;
@@ -152,7 +149,7 @@
             result,
             commitAcknowledged,
           });
-        } catch { /* cleanup failure must not mask the original upload error */ }
+        } catch { /* 清理失败不得吞掉原始上传错误（不变量，round-12 L21-5 恢复） */ }
       }
       throw error;
     }

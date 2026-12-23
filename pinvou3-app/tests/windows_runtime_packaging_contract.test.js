@@ -281,6 +281,10 @@ runAddedPins("release manifest schema gates", () => {
 });
 assert.match(runtimeManifestContract, /Manifest\.stagedFiles/u);
 assert.match(runtimeScript, /runtime-manifest-contract\.ps1/u);
+assert.match(
+  runtimeScript,
+  /\[int\]\$lock\.schemaVersion -ne 2 -or \[string\]\$lock\.source\.type -ne "git-submodule"/u,
+);
 assert.match(runtimeManifestContract, /Get-CanonicalWindowsRuntimeManifestPath/u);
 assert.match(runtimeManifestContract, /\$null -eq \$Manifest\.stagedFiles/u);
 assert.match(runtimeManifestContract, /Dictionary\[string, object\]/u);

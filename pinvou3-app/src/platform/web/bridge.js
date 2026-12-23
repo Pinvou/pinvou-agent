@@ -438,12 +438,13 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       deviceUploadIntegrityMismatch: "the attachment content was corrupted in transit. Upload it again.",
       turnAlreadyInProgress: "⚠️ This chat is already processing a turn. The duplicate send was not executed.",
       webSessionUnavailable: "This session is no longer available on the desktop. Reopen it from the session list.",
-      compactStart: "⏳ Compacting context", compactDone: "✓ Context compacted", compactFail: "⚠️ Compaction failed", compactCancel: "Context compaction canceled", compactAuto: " (auto)",
+      compactStart: "⏳ Compacting context", compactDone: "✓ Context compacted", compactFail: "⚠️ Compaction failed", compactInactive: "session engine is not running", compactCancel: "Context compaction canceled", compactAuto: " (auto)",
       toolGuardrailDenied: "Guardrail denied", toolGuardrailDeniedSessionDenied: "this exact operation was denied in this session (a changed request asks again)", toolGuardrailDeniedPlan: "Plan mode is read-only; denied", toolGuardrailDeniedAskOff: "ask-on-guardrail is off; denied outright",
       webApprovalUnsupported: "⚠️ Approval needed — the web UI cannot decide it; the turn waits for a decision in the desktop app",
       webAutoSendBlocked: "⚠️ Send blocked: this session is in Auto mode, which can raise approval cards the web UI cannot decide. Switch the session to Plan with the mode chip, or continue in the desktop app — Yolo can also raise guardrail cards the web UI cannot decide.",
       compactPruneMerged: "Auto-compaction: tool-result cleanup, messages unchanged",
       gpuUnavailable: "GPU info unavailable",
+      betaVersionSuffix: "",
       superOn: "⚠️ Super permission enabled", superOff: "Super permission disabled",
       approved: "✅ Approved", echoGo: "✅ Do it",
       acceptPlanFailed: "⚠️ accept_plan failed: ",
@@ -575,12 +576,13 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       deviceUploadIntegrityMismatch: "添付ファイルの内容が転送中に破損しました。再度アップロードしてください。",
       turnAlreadyInProgress: "⚠️ このチャットでは別のターンを処理中です。重複した送信は実行されませんでした。",
       webSessionUnavailable: "このセッションはデスクトップ側で利用できなくなりました。セッション一覧から開き直してください。",
-      compactStart: "⏳ コンテキストを圧縮中", compactDone: "✓ コンテキスト圧縮完了", compactFail: "⚠️ 圧縮に失敗", compactCancel: "コンテキストの圧縮をキャンセルしました", compactAuto: "（自動）",
+      compactStart: "⏳ コンテキストを圧縮中", compactDone: "✓ コンテキスト圧縮完了", compactFail: "⚠️ 圧縮に失敗", compactInactive: "セッションエンジンが起動していません", compactCancel: "コンテキストの圧縮をキャンセルしました", compactAuto: "（自動）",
       toolGuardrailDenied: "ガードレール拒否", toolGuardrailDeniedSessionDenied: "このセッションで拒否済みの操作です（内容が変われば再度確認）", toolGuardrailDeniedPlan: "Plan モードは読み取り専用のため拒否", toolGuardrailDeniedAskOff: "ガードレール確認がオフのため直接拒否",
       webApprovalUnsupported: "⚠️ 承認が必要です — Web UI では決定できず、ターンはデスクトップアプリでの決定を待ちます",
       webAutoSendBlocked: "⚠️ 送信をブロックしました: このセッションは Auto モードのため、Web UI では決定できない承認カードが出る可能性があります。モードチップで Plan に切り替えるか、デスクトップアプリで続行してください——Yolo でも Web UI では決定できないガードレールカードが出ることがあります。",
       compactPruneMerged: "自動圧縮: ツール結果を整理、メッセージ数は不変",
       gpuUnavailable: "GPU 情報を取得できません",
+      betaVersionSuffix: "",
       superOn: "⚠️ スーパー権限が有効になりました", superOff: "スーパー権限が無効になりました",
       approved: "✅ 承認済み", echoGo: "✅ これでいく",
       acceptPlanFailed: "⚠️ accept_plan に失敗: ",
@@ -712,12 +714,13 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       deviceUploadIntegrityMismatch: "附件内容在传输中损坏，请重新上传",
       turnAlreadyInProgress: "⚠️ 当前会话已有一轮正在处理，本次重复发送未执行。",
       webSessionUnavailable: "该会话在桌面端已不可用，请从会话列表重新打开。",
-      compactStart: "⏳ 正在压缩上下文", compactDone: "✓ 上下文压缩完成", compactFail: "⚠️ 压缩失败", compactCancel: "已取消上下文压缩", compactAuto: "（自动）",
+      compactStart: "⏳ 正在压缩上下文", compactDone: "✓ 上下文压缩完成", compactFail: "⚠️ 压缩失败", compactInactive: "会话引擎未在运行", compactCancel: "已取消上下文压缩", compactAuto: "（自动）",
       toolGuardrailDenied: "守卫拦截", toolGuardrailDeniedSessionDenied: "该会话已拒绝此操作（换参数需重新请批）", toolGuardrailDeniedPlan: "Plan 模式为只读，已拒绝", toolGuardrailDeniedAskOff: "守卫询问已关闭，已直接拒绝",
       webApprovalUnsupported: "⚠️ 需要审批——Web 端无法决策，turn 将在桌面端等待处理",
       webAutoSendBlocked: "⚠️ 已拦截发送：该会话处于 Auto 档，可能弹出 Web 端无法决策的审批卡。请用模式芯片切换到 Plan，或在桌面端继续——Yolo 也可能弹出 Web 端无法决策的守卫卡。",
       compactPruneMerged: "自动压缩：已整理工具结果，消息数不变",
       gpuUnavailable: "GPU 信息不可用",
+      betaVersionSuffix: "",
       superOn: "⚠️ 超级权限已开启", superOff: "超级权限已关闭",
       approved: "✅ 已批准", echoGo: "✅ 就这么干",
       acceptPlanFailed: "⚠️ accept_plan 失败: ",
@@ -1235,7 +1238,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
     return "download_web_" + token;
   }
   // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy bridge; refactor tracked separately
-  async function loadSessionForClient(sid, setActive, diagnostics) {
+  async function loadSessionForClient(sid, _setActive, diagnostics) {
     diagnostics = diagnostics || {};
     diagnostics.transport_kind = "web_chunked_rpc";
     diagnostics.started_at_ms = Date.now();
@@ -1361,26 +1364,59 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
     if (buf.busy) return;
     if (buf.loadedFromDisk && (!knownCount || buf.messages.length >= knownCount)) return;
     if (!buf.loadedFromDisk && (buf.messages.length || buf.chatItems.length) && (!knownCount || buf.messages.length >= knownCount)) return;
+    // 批次序写入资格(与桌面 lane bridge/sessions.js 同构)：同一空闲会话可能
+    // 并发两次后台读取(会话事件与辅助链路各自触发)。两次读取各自的验收都能
+    // 通过版本核对,但先发起的快照更旧;旧结果在新结果之后返回并提交,缓存正文
+    // 和时间线整体回退。读取发起即取批次序,提交前确认仍是最新一次发起的读取,
+    // 否则放弃——写入资格归最新读取;读取在途期间会话转入前台(active)的,提交
+    // 资格归前台路径。
+    buf.backgroundLoadSeq = (buf.backgroundLoadSeq || 0) + 1;
+    const loadSeq = buf.backgroundLoadSeq;
     const saved = await loadSessionForClient(sid, false);
     const savedCount = saved && saved.metadata ? Number(saved.metadata.message_count || 0) : 0;
     if ((buf.messages.length || buf.chatItems.length) && savedCount <= buf.messages.length) {
-      buf.loadedFromDisk = true;
+      if (loadSeq === buf.backgroundLoadSeq) buf.loadedFromDisk = true;
       return;
     }
     // 下载挂起期间后台回合可能已开始（busy 置位、直播流写入中）：此时用磁盘
     // 快照 hydrate 会截断正在流式生成的内容，必须复检后放弃（审计）。
     if (buf.busy || buf.remoteTurnActive) return;
+    // 写入资格验收:辅助读取之前先确认本次读取仍是最新、且会话仍在后台。
+    if (loadSeq !== buf.backgroundLoadSeq || sid === state.activeSessionId) return;
+    // round-4 M-A(web twin)：与桌面 lane 同构——辅助读取先取齐进局部变量，
+    // 最后一次 await 之后正式验收写入资格，hydrate 与提交收进无 await 的同步
+    // 段。此前 hydrate 先行，辅助窗口内开轮/转前台的会话留下半 hydrated 缓冲
+    // (chatItems 空、messages 已换、loadedFromDisk=false)，被 switch 快路径
+    // 收进工作集后历史不再重建，且计数早退会永久跳过慢路径自愈。
+    const auxPersonaEvents = await loadPersonaEventsForSession(sid);
+    const auxPinvouReviews = await loadPinvouReviewsForSession(sid);
+    const auxPinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
+    // round-7 审 B-14:时间线读取沿用 sidecar 读取的「降级但不出声禁止」
+    // 口径——损坏的时间线不能伪装成「无历史」。降级仍返回 []。
+    const auxTurnTimeline = await invoke("get_session_timeline", { sessionId: sid })
+      .catch(function (error) { reportSidecarReadFailure("turn timeline", sid, error); return []; })
+      .then(function (timeline) { return timeline || []; });
+    // 最后一次 await 之后的正式验收：辅助窗口内开轮/已收尾/转前台的，超窗口
+    // 旧结果不得落盘或置 loadedFromDisk；已收尾(正文计数不落后磁盘快照)的按
+    // 首读早退同一口径跳过 hydration。
+    if (buf.busy || buf.remoteTurnActive) return;
+    if ((buf.messages.length || buf.chatItems.length) && savedCount <= buf.messages.length) {
+      if (loadSeq === buf.backgroundLoadSeq) buf.loadedFromDisk = true;
+      return;
+    }
+    if (loadSeq !== buf.backgroundLoadSeq || sid === state.activeSessionId) return;
+    // 同步提交段：以下到 loadedFromDisk 之间不得插入任何 await。
     hydrateWorkingSetFromSaved(buf, saved);
-    buf.personaEvents = await loadPersonaEventsForSession(sid);
-    buf.pinvouReviews = await loadPinvouReviewsForSession(sid);
+    buf.personaEvents = auxPersonaEvents;
+    buf.pinvouReviews = auxPinvouReviews;
     raisePinvouSummonHighwater(buf.pinvouReviews); // 后台缓冲提交即验收抬底(r5 审 M1)
-    buf.pinvouSceneEvents = await syncPinvouSceneEventsForSession(sid);
-    try { buf.turnTimeline = await invoke("get_session_timeline", { sessionId: sid }) || []; } catch { buf.turnTimeline = []; }
+    buf.pinvouSceneEvents = auxPinvouSceneEvents;
+    buf.turnTimeline = auxTurnTimeline;
     // 手机可能在桌面仍停留草稿页/其他 session 时先唤醒这个后台 session。
     // 仅 hydrate messages 而把 chatItems 留空，会让后续 switchToSession 命中缓存快路径，
     // 不再 rerenderFromMessages，桌面便只看得到手机唤醒后的新内容，历史像是“丢了”。
     // 在首次磁盘 hydration 后先完整重建展示层，流式增量随后照常追加；
-    // buf.busy 时上方已提前返回，不会覆盖正在流式生成的实时 chatItems。
+    // buf.busy 时验收窗口已提前返回，不会覆盖正在流式生成的实时 chatItems。
     runSyncOnSession(sid, function () {
       resetPendingAssistant();
       rerenderFromMessages();
@@ -1451,7 +1487,122 @@ function isScheduledRunSession(sid) { return pinvouSharedweb().isScheduledRunSes
 
   // Transcript persistence is authoritative in Rust. The UI only persists the
   // presentation-side artifact index and derives the optional auto-title.
-  async function persistMessagesFor(sid) { return pinvouSharedweb().persistMessagesFor(sid); }
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
+  async function persistMessagesFor(sid) {
+    if (!sid) return;
+    if (isScheduledRunSession(sid)) return;
+    // 代码会话（品悟原生/ACP）不在 list_sessions 里：它不是桥接聊天会话——
+    // 消息由后端 persist_chat_engine_state 持久化、标题由后端自动命名管理。
+    // 跳过产物索引与自动重命名：meta 缺失时 msgs 会错读 active 聊天 state 的
+    // 首条用户消息，把别的会话文本命名到代码会话上。正常聊天会话经
+    // ensureSession 创建后即 refreshHistoryList 入列，!meta 只会命中非桥接会话。
+    const meta = state.sessions.find(function (s) { return s.id === sid; });
+    if (!meta) return;
+    const buf = sid === state.activeSessionId ? null : sessionStates[sid];
+    const msgs = buf ? buf.messages : state.messages;
+    const arts = filterSessionArtifacts(buf ? buf.artifacts : state.artifacts, sid);
+    if (buf) buf.artifacts = arts;
+    else state.artifacts = arts;
+    try {
+      try { await invoke("save_session_artifacts", { id: sid, paths: rebaseArtifactPathsForRebind(sid, arts.map(function (a) { return a.path; })) }); } catch { /* no-op by design; see surrounding context */ }
+      if (isDefaultChatTitle(meta.title) || personaPlaceholderTitles[sid] === meta.title) {
+        // 自动命名以持久状态为准（round-14 评审 P2）：缓存 meta 可能落后——
+        // 另一端已保存 composer 题名（或用户手工改名）而本端列表未刷新时，
+        // 按缓存默认名推导的标题会把已保存的正确题名覆盖回去（rename_session
+        // 会真正写回）。落笔前重读持久标题：权威非默认即同步缓存并跳过。
+        //
+        // 资格通过即固定比较基线（2026-11-28 评审 P2）：meta 与列表缓存是同一
+        // 对象——refreshHistoryList 失败时 catch 分支保留原数组（同一批对象），
+        // 等待窗口内落下的手工改名会把它原地更新（renameSession 直接写
+        // s.title）。收养判定与 CAS 期望值若继续读 meta.title，读到的是改名后
+        // 的新值：两边相等让自动命名继续，且新手工标题恰好成为条件写的期望
+        // 值，写入成功即覆盖用户刚保存的标题。改为快照资格检查时的标题，刷新
+        // 后按快照复核：快照≠刷新值即收养跳过；刷新失败退回快照做期望值，后
+        // 端已落下的改名必然让 CAS 失配，自动命名放弃并收养持久真值。
+        const cachedTitle = meta.title;
+        let persistedTitle = null;
+        try {
+          await refreshHistoryList();
+          const freshMeta = (state.sessions || []).find(function (s) { return s.id === sid; });
+          if (freshMeta) persistedTitle = freshMeta.title;
+        } catch { /* no-op by design; see surrounding context */ }
+        // 占位名（卡牌/人格占位）本身要被首发正文替换（2026-11-27 评审 P2）：
+        // 持久标题若仍是本端占位名（无他端落笔），继续走占位转换；仅当持久
+        // 标题是另一端已保存的非占位题名（≠资格检查时的本地缓存）时才收养并
+        // 跳过。
+        if (persistedTitle != null && !isDefaultChatTitle(persistedTitle) && persistedTitle !== cachedTitle) {
+          meta.title = persistedTitle;
+          delete personaPlaceholderTitles[sid];
+          return;
+        }
+        // 自动标题复用展示层过滤：内部信封/子智能体交接不参与命名，避免 XML 痕迹进
+        // sidebar。hideInternalEnvelope=true 剥离 turn_meta/system-reminder 元数据块，
+        // 否则普通消息的标题会拼入尾随 turn_meta（引擎持久化为独立 text block）。
+        let titleText = "";
+        msgs.some(function (message) {
+          if (!message || message.role !== "user") return false;
+          // The session-mention injection block (the ## Referenced chats contract
+          // at the head of a message) is not user body text and never feeds
+          // auto-titling; the single source of the contract parsing is
+          // features/chat/session-mention.js (published via the window global —
+          // classic-script bridges do not import features back).
+          // The received cross-session message block (features/messaging
+          // delivery of send_message_to_session) is stripped OUTERMOST first —
+          // the sender block wraps the body and the body may itself start with
+          // a mention block; the order matches chat.rs's
+          // first_send_title_source and UserBubble's parse order.
+          titleText = userMessageDisplayText(message.content || [], true);
+          // 场景路由载荷是最外层包装（场景生产者包裹 composer 原文）：跨端占位
+          // 转换消费的持久消息是包装后的路由载荷，先解包取回 composer 原文，
+          // 否则提示词片段会进侧栏标题（2026-11-27 评审 P2，与 chat.rs
+          // auto_title_source 消费 title_text 同语义）。题名源解析同时剥掉
+          // 权威转写末尾的附件 JSON 行（载荷以其结尾会让逐字节互逆失败），
+          // 并带回首附件名：正文为空（纯附件/仅引用+附件）时标题取首附件名，
+          // 与 chat.rs 的 fallback 同语义（2026-11-27 评审 P2）。识别为场景
+          // 包装但解不开（旧版本文案、无场景提示）时本条不参与命名并停止
+          // 搜索——保留原标题，分隔线与指引残段不得存成标题。
+          let titleAttachmentName = "";
+          const sceneTitleParser = window.__PINVOU_SCENE_PAYLOAD__ && window.__PINVOU_SCENE_PAYLOAD__.sceneTitleSource;
+          if (sceneTitleParser) {
+            const sceneTitle = sceneTitleParser(titleText);
+            if (!sceneTitle) { titleText = ""; return true; }
+            titleAttachmentName = sceneTitle.attachmentNames[0] || "";
+            titleText = sceneTitle.text;
+          }
+          const splitMessage = window.__PINVOU_SESSION_MESSAGE__ && window.__PINVOU_SESSION_MESSAGE__.splitSessionMessageBlock;
+          if (splitMessage) titleText = splitMessage(titleText).text.trim();
+          const splitMention = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock;
+          if (splitMention) titleText = splitMention(titleText).text.trim();
+          if (!titleText && titleAttachmentName) titleText = titleAttachmentName;
+          return !!titleText;
+        });
+        if (titleText) {
+          const newTitle = titleText.slice(0, 20);
+          // 自动落笔走条件写（2026-11-27 评审 P2）：以最近读到的持久标题为期望值
+          // 做 CAS——列表刷新失败时退回资格检查时的快照名（2026-11-28 评审 P2：
+          // meta.title 可能已被等待窗口内的手工改名原地更新，不得作为期望值），
+          // 读取与落笔之间落下的手工改名/另一端题名不会被无条件覆盖；CAS 失败
+          // 即放弃本次写入并收养持久真值。
+          const landed = await invoke("rename_session", {
+            id: sid,
+            title: newTitle,
+            expectedTitle: persistedTitle == null ? cachedTitle : persistedTitle,
+          });
+          if (landed === false) {
+            delete personaPlaceholderTitles[sid];
+            try {
+              await refreshHistoryList();
+              const fresh = (state.sessions || []).find(function (s) { return s.id === sid; });
+              if (fresh) meta.title = fresh.title;
+            } catch { /* no-op by design; see surrounding context */ }
+          } else {
+            meta.title = newTitle;
+            delete personaPlaceholderTitles[sid]; // 已被对话内容命名,卸下占位标记
+          }
+        }
+      }
+    } catch (e) { console.warn("persist failed", e); }
+  }
 
   async function reconcileRemoteTurn(sid) {
     if (!sid) return true;
@@ -1857,6 +2008,10 @@ function timeStr() { return pinvouSharedweb().timeStr(); }
   // session 在首次有实质内容(发消息 / 加卡牌,见 ensureSession)时才物化——这样会话列表里
   // 永远不会堆积没用过的空「新对话」(ChatGPT/Claude 式 lazy session)。
   function enterDraft() {
+    // 新草稿从关闭状态开始:模型 chip 同步复位(与 tauri sessions.js
+    // enterDraft 的同步清空对齐;此前 web 只靠 ChatView 异步
+    // loadSessionModel(null) 往返复位,期间 chip 短暂显示上一会话绑定)。
+    state.currentSessionModelId = null;
     state.chatItems.forEach(function (item) {
       if (item && item.clientMessageId) {
         const submission = firstTurnSubmissions[item.clientMessageId];
@@ -2200,6 +2355,13 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     (liveChatItems || []).forEach(function (item) {
       const key = hydratedChatItemKey(item);
       const range = interruptedDisplayRange(item);
+      // start=-1 哨兵（interruptedDisplayRange 的轮次身份核验失败）：该保留
+      // 条目的归属轮确已不在权威重放中（典型：中断时锚在排队未准入的乐观
+      // 气泡上，其 messageIndex 永不落盘）。数字锚失配但身份核验通过的位置
+      // 变化（引擎前插运行时记录导致的下标漂移）已在 helper 内按新位置放行。
+      // 落盘 transcript 是权威，直接丢弃——绝不追加到会话末尾，否则旧轮文本
+      // 会出现在后续轮最终答复之后。与桌面 lane（bridge/sessions.js）同口径。
+      if (range && range.start < 0) return;
       let existingIndex = -1;
       if (range) {
         for (let rangeIndex = range.start; rangeIndex < range.end; rangeIndex++) {
@@ -2290,7 +2452,7 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
         loadSessionForClient(id, false),
         loadPersonaEventsForSession(id),
         loadPinvouReviewsForSession(id),
-        invoke("get_session_timeline", { sessionId: id }).catch(function () { return []; }),
+        invoke("get_session_timeline", { sessionId: id }).catch(function (error) { reportSidecarReadFailure("turn timeline", id, error); return []; }),
       ]);
       saved = primary[0];
       personaEvents = primary[1] || [];
@@ -2353,6 +2515,10 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     });
     if (hydrateLiveSession) {
       const liveBuffer = cachedBuffer || freshBuffer();
+      // 确认位必须先落缓冲、再经 loadWorkingSetFrom 镜像到 workingSetFromDisk：
+      // preserveInterruptedAssistantPresentation 按该镜像决定中断序号是否落账，
+      // 先镜像后确认会让活动工作集一直持有未确认标记，中断尾部无法按可信序号保留。
+      liveBuffer.loadedFromDisk = true;
       loadWorkingSetFrom(liveBuffer);
       const liveMessages = Array.isArray(state.messages) ? [...state.messages] : [];
       const liveChatItems = Array.isArray(state.chatItems) ? [...state.chatItems] : [];
@@ -2383,16 +2549,19 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
         resetPendingAssistant();
         if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
       }
-      liveBuffer.loadedFromDisk = true;
       liveBuffer.sessionRevision = String(saved.transcript_revision || saved.transcriptRevision || "");
       saveWorkingSetTo(liveBuffer);
     } else {
       sessionStates[id] = freshBuffer();
       // The slow-path disk rehydration bypasses getBuffer; the draft stashed at eviction time must be restored here.
       restoreEvictedSessionDraft(id, sessionStates[id]);
+      // 确认位必须先落缓冲、再经 loadWorkingSetFrom 镜像到 workingSetFromDisk：
+      // preserveInterruptedAssistantPresentation 按该镜像决定中断序号是否落账，
+      // 先镜像后确认会让活动工作集一直持有未确认标记——首载历史后立即中断，
+      // 已确认的序号永远记录不上（与桌面 lane sessions.js 同序）。
+      sessionStates[id].loadedFromDisk = true;
       loadWorkingSetFrom(sessionStates[id]);
       state.messages = Array.isArray(saved.messages) ? saved.messages : [];
-      sessionStates[id].loadedFromDisk = true;
       sessionStates[id].sessionRevision = String(saved.transcript_revision || saved.transcriptRevision || "");
       state.personaEvents = personaEvents;
       state.pinvouReviews = pinvouReviews;
@@ -2592,6 +2761,9 @@ function toolResultDisplayContent(content) { return pinvouSharedweb().toolResult
   // 原始 blocks 必须保留给模型续聊；展示层只隐藏该内部消息，避免伪装成用户气泡/新 Turn。
   // 定时会话还会过滤送模 envelope，只投影真实任务正文。
   function userMessageDisplayText(blocks, hideInternalEnvelope) { return pinvouSharedweb().userMessageDisplayText(blocks, hideInternalEnvelope); }
+  // T4a lane 本体的自动命名资格判定依赖本委托（A web/bridge.js:922 同形）；
+  // sync 合并取 A 形 persist 本体时须随行，缺它则 persist 自动命名静默跳过。
+  function isDefaultChatTitle(title) { return pinvouSharedweb().isDefaultChatTitle(title); }
 
   // ── Rerender from messages (session restore) ─────────────────────
   // opts.keepLiveToolMeta: passed when hydrating a live session
@@ -2850,6 +3022,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
         text.slice("session_model_binding_stale:".length).trim(),
       );
     }
+    // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
     if (Object.prototype.hasOwnProperty.call(WEB_TURN_ERROR_KEYS, text)) {
       return bt(WEB_TURN_ERROR_KEYS[text]);
     }
@@ -2871,6 +3044,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
   // 渲染出 "undefined" 并吞掉真实错误(Round-11 复审 minor)。
   function wireLaneError(err, prefixKey) {
     const text = String(err && err.message ? err.message : err || "");
+    // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
     if (Object.prototype.hasOwnProperty.call(WEB_TURN_ERROR_KEYS, text)) {
       return bt(WEB_TURN_ERROR_KEYS[text]);
     }
@@ -3847,6 +4021,23 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     }
 
     const preparation = consumeUiTurnState();
+    // round-7 审 B-6（tauri 镜像）:采纳后的附件 chip 在发送失败/准入拒绝
+    // 后留在全局草稿条上会跨会话渲染并携带离场会话的记录；恢复采纳前的
+    // 草稿记录（后端 adopt_upload 幂等）。
+    const preSendAttachmentResults = readyAttachments.map(function (a) { return a.result; });
+    const restoreDraftAttachmentResults = function () {
+      let restored = false;
+      readyAttachments.forEach(function (chip, index) {
+        const pre = preSendAttachmentResults[index];
+        if (pre && chip.result && chip.result !== pre
+          && Object.prototype.hasOwnProperty.call(chip.result, "__pinvouManagedAttachmentSessionId")) {
+          chip.result = pre;
+          restored = true;
+        }
+      });
+      if (restored) notify();
+      return restored;
+    };
     let accepted;
     try {
       accepted = await doSendFor(
@@ -3868,6 +4059,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
       // into a resolved false), so restoring is safe; the desktop lane has
       // always restored in its catch. Rethrow keeps the caller's failure
       // surface (the gate's per-session deduped notice already landed).
+      restoreDraftAttachmentResults();
       restoreUiTurnState(preparation.snapshot);
       notify();
       throw error;
@@ -3888,6 +4080,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     // doSendFor; other admission failures keep doSendForAdmitted's existing
     // turn-error notice handling — no duplicate notice is added here.
     restoreUiTurnState(preparation.snapshot);
+    restoreDraftAttachmentResults();
     notify();
     return false;
   }
@@ -4112,6 +4305,9 @@ async function resolvePinvouReview(resolutions, actions) { return pinvouSharedwe
   // 整卡跳过:Boss 看了不处理这次检阅 → 直接关窗(sidecar entry 留着、无 resolution,无害)。
 function dismissPinvouReview() { return pinvouSharedweb().dismissPinvouReview(); }
 function applyWorkspaceReboundMark(payload) { return pinvouSharedweb().applyWorkspaceReboundMark(payload); }
+// 官方 persistMessagesFor(T4a lane 本体)落盘产物索引前经 rebase 重定向;
+// sync 合并取 A 形 persist 本体时须随行本委托（A web/bridge.js 同形）。
+function rebaseArtifactPathsForRebind(sid, paths) { return pinvouSharedweb().rebaseArtifactPathsForRebind(sid, paths); }
   // 把当前 session 的审查时间线(含勾选写回的 resolution)重新落盘。返回 promise 供 await。
 
   // Same transport timeout as the Tauri bridge's stop/interrupt cancels
@@ -4201,6 +4397,27 @@ function applyWorkspaceReboundMark(payload) { return pinvouSharedweb().applyWork
     return window.PinvouBridgeMessages.isInternalRuntimeUserMessage(value);
   }
 
+  // 远端准入的场景气泡文本：剥掉 scheduled-task 内部引导前缀与正文来源标记
+  // （markSceneComposerBody 写入的机器契约，与历史重放同一发布器/同一顺序——提及块
+  // 拼在场景包装之外、引导文案外拼在提及块之外，引导先剥、标记剥在块之后）。
+  // 未剥则气泡渲染出内部引导或机器标记，用户编辑该气泡会逐字重发进引擎。
+  // features 未装载发布器时按未剥处理（与重放一致）。
+  function remoteSceneBubbleText(sceneText) {
+    const scenePayload = window.__PINVOU_SCENE_PAYLOAD__;
+    const stripGuide = scenePayload && scenePayload.stripScheduledTaskGuidePrefix;
+    const unguided = stripGuide ? stripGuide(String(sceneText || "")) : String(sceneText || "");
+    const trimmed = unguided.trim();
+    if (!trimmed) return trimmed;
+    const stripMark = scenePayload && scenePayload.stripSceneProvenanceMark;
+    const stripMentionBlock = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock || null;
+    const mentionSplit = stripMentionBlock ? stripMentionBlock(trimmed) : null;
+    if (mentionSplit && mentionSplit.matched) {
+      const rest = mentionSplit.text.trim();
+      const strippedRest = stripMark ? stripMark(rest) : rest;
+      return trimmed.slice(0, trimmed.length - mentionSplit.text.length) + strippedRest;
+    }
+    return stripMark ? stripMark(trimmed) : trimmed;
+  }
   function applyRemoteUserMessageEvent(e, force) {
     const payload = e && e.payload || {};
     const sid = payload.session_id || state.activeSessionId;
@@ -4221,6 +4438,7 @@ function applyWorkspaceReboundMark(payload) { return pinvouSharedweb().applyWork
     // 发来的场景消息在这里带着整段路由提示词。事件没有场景 sidecar 记录，只走
     // 逐字节精确那一级。content 本身仍用于快照比对，不受影响。
     const scenePayload = window.__PINVOU_SCENE_PAYLOAD__;
+    const stripGuidePrefix = scenePayload && scenePayload.stripScheduledTaskGuidePrefix;
     const splitScenePayload = scenePayload && scenePayload.splitScenePayload;
     const sceneSplit = !hideInternalRuntimeMessage && splitScenePayload
       ? splitScenePayload(content, "") : null;
@@ -4283,7 +4501,7 @@ function applyWorkspaceReboundMark(payload) { return pinvouSharedweb().applyWork
           flushPendingStreamRender();
           resetPendingAssistant();
         }
-        const userItem = { type: "user", text: sceneSplit ? sceneSplit.text : content, time: timeStr() };
+        const userItem = { type: "user", text: sceneSplit ? remoteSceneBubbleText(sceneSplit.text) : (stripGuidePrefix ? stripGuidePrefix(content) : content), time: timeStr() };
         // 仅展示层，不进 messages/LLM（与本地发送的 uitem.pinvouScene 同一约定）。
         if (sceneSplit) userItem.pinvouScene = sceneSplit.scene;
         addChatItem(userItem);
@@ -4357,6 +4575,14 @@ function finalizeStreamingReasoning(index) { return pinvouSharedweb().finalizeSt
   // and throttled WebViews bounded. State is isolated per session so remote
   // background streams cannot overwrite the visible working set.
   function cancelPendingStreamNotify(sid) { return pinvouSharedweb().cancelPendingStreamNotify(sid); }
+  // Live suppression probe for scheduleStreamNotify: inside a background
+  // working set the immediate first-delta notify is suppressed, so the stream
+  // scheduler must fall through to its bounded frame instead. 谓词必须与
+  // immediateNotify() 的真实短路条件一致（suppressNotify ||
+  // startupNotificationBatching）——启动批处理窗内 notify 不发布，被吞的首
+  // delta 必须落到下面的合并帧，而不是既不发布也不排帧（与桌面 lane
+  // bridge.js 的 isNotifySuppressed 同口径）。
+  function isNotifySuppressed() { return suppressNotify || startupNotificationBatching; }
   function scheduleStreamNotify(sid, firstDelta) {
     // A first delta publishes immediately so the visible bubble paints
     // without waiting for a frame. Inside a background working set the
@@ -4364,7 +4590,7 @@ function finalizeStreamingReasoning(index) { return pinvouSharedweb().finalizeSt
     // session's first delta would never publish — a suppressed first delta
     // must fall through to the coalesced frame below, whose publish() runs
     // after the working set is restored and carries the accumulated text.
-    if (!sid || (firstDelta && !suppressNotify) || typeof setTimeout !== "function") {
+    if (!sid || (firstDelta && !isNotifySuppressed()) || typeof setTimeout !== "function") {
       notify();
       return;
     }
@@ -5484,7 +5710,11 @@ function enqueueSettingsWrite(write) { return pinvouSharedweb().enqueueSettingsW
   async function saveSettings(patch) {
     return enqueueSettingsWrite(async function () {
       try {
-        state.settings = await invoke("web_access_update_settings", { patch });
+        const settings = await invoke("web_access_update_settings", { patch });
+        // 写侧必须走 publishSettings：它作废在途 get_settings 的读序令牌，
+        // 否则在途 loadSettings 返回时会用旧快照覆盖刚保存的设置
+        // （可达路径 setActiveModel → await loadSettings()）。
+        window.PinvouBridgeShared.publishSettings(state, settings);
         await loadEffectiveModelConfig();
         notify();
         return true;
@@ -5497,11 +5727,11 @@ function enqueueSettingsWrite(write) { return pinvouSharedweb().enqueueSettingsW
   async function saveSearchSettings(search) {
     return enqueueSettingsWrite(async function () {
       try {
-        if (IS_WEB) {
-          state.settings = await invoke("web_access_update_settings", { patch: { search } });
-        } else {
-          state.settings = await invoke("update_search_settings", { search });
-        }
+        const settings = IS_WEB
+          ? await invoke("web_access_update_settings", { patch: { search } })
+          : await invoke("update_search_settings", { search });
+        // 同 saveSettings：写侧统一走 publishSettings 作废在途读序令牌。
+        window.PinvouBridgeShared.publishSettings(state, settings);
         await loadEffectiveModelConfig();
         notify();
         return true;
@@ -6475,6 +6705,8 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
   }
 
   // ── 产物面板 ─────────────────────────────────────────────────────
+  async function compactNow() { return pinvouSharedweb().compactNow(); }
+
   function invokeArtifact(nativeCommand, webCommand, path, sessionId, extra) {
     const args = Object.assign({ path }, extra || {});
     if (IS_WEB) {
@@ -6807,7 +7039,6 @@ async function pickAndAttach() { return pinvouSharedweb().pickAndAttach(); }
     const id = ++attachIdSeq;
     const uploadId = uploader && typeof uploader.uploadId === "function"
       ? uploader.uploadId("webatt")
-      // not security-sensitive: temporary attachment upload ID; the sequence prefix already guarantees uniqueness
       : "webatt_" + id + "_" + Math.random().toString(36).slice(2, 12);
     const att = {
       id, uploadId, basename: file.name,
@@ -7338,6 +7569,7 @@ function closeVoiceAsrSetup() { return pinvouSharedweb().closeVoiceAsrSetup(); }
     // Opening a new recording abandons the previous unsent operation and the
     // completed-but-dismissed result still owned by the composer.
     const previousOperationId = getVoiceOperationId(
+      // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
       options && Object.prototype.hasOwnProperty.call(options, "sessionId") ? options.sessionId : state.activeSessionId,
       (options && options.ownerKind) || "chat"
     );
@@ -7349,6 +7581,7 @@ function closeVoiceAsrSetup() { return pinvouSharedweb().closeVoiceAsrSetup(); }
       // Same as the desktop lane: the caller's lane identity wins, so a
       // non-chat composer is not booked under the chat lane's active session
       // (adoption keys and the chat context guard depend on it).
+      // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
       sessionId: options && Object.prototype.hasOwnProperty.call(options, "sessionId")
         ? options.sessionId
         : state.activeSessionId || null,
@@ -7728,6 +7961,7 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
     // tri-mode M1: draft-state three-mode switches uniformly go through the lane global default (called directly by ChatView's draft branch)
     setDraftMode,
     setModeLane,
+    refreshModeDefaults,
     // Web stubs for desktop-only capabilities (bound-workspace sessions / YOLO
     // confirmation gate; API symmetric on both sides)
     getSessionWorkspaceBinding,
@@ -7744,6 +7978,7 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
     dismissPinvouReview,
     // 编辑/压缩
     editLastTurn,
+    compactNow,
     // 产物
     artifactInfo,
     readArtifactText,

@@ -196,20 +196,11 @@ pub(crate) fn disabled_skill_names_for(scope: ConnectorScope) -> HashSet<String>
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            let owner =
-                crate::features::marketplace::bundle::skill_gating_owner_with(&tools, &name);
-            // Preset id alias: a standalone preset directory
-            // carries the frontmatter skill_name, but its deny entry is stored
-            // under the marketplace id (tencent-docs <-> tencent-docs-skill).
-            // The id and the directory name can even collide with the owning
-            // MCP package's id, so the alias is consulted here — where the
-            // owner claim already had its chance and missed — never inside
-            // skill_owner_package (see the helper's doc).
-            // `||` short-circuits: the alias walk only runs when the owner
-            // claim missed, exactly the old `continue` boundary.
-            let excluded = disabled_packages.contains(&owner)
-                || crate::features::marketplace::skill_marketplace::preset_id_for_skill_name(&name)
-                    .is_some_and(|id| disabled_packages.contains(id));
+            let excluded = crate::features::marketplace::bundle::skill_gating_is_disabled_with(
+                &tools,
+                &name,
+                &disabled_packages,
+            );
             if excluded {
                 names.insert(name);
             }
@@ -591,7 +582,7 @@ mod tests {
     /// 统一包模型下，同名 connector 与用户上传 skill 共享同一包 id（`skill:` 前缀
     /// 借道已清除，id 命名空间统一）：「一个包 = 一个开关」，禁用该包（无论从连接器
     /// 开关还是技能开关进入）都会一并排除同名技能目录——与旧双文件「同名不误伤」
-    /// 语义相反，是 scope 收敛的既定行为变更。
+    /// 语义相反，是 scope 收敛（todo A 节）的既定行为变更。
     #[test]
     fn disabling_package_hides_same_named_skill_unified() {
         with_temp_home("pinvou3-skillscope", || {

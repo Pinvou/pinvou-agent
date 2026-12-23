@@ -22,9 +22,14 @@ async_command_passthrough!(
     pet_domain,
     set_pet_scale(
         scale: f64,
+        anchor: Option<String>,
+        alignment: Option<String>,
         vertical_alignment: Option<String>,
+        anchor_x: Option<f64>,
+        anchor_y: Option<f64>,
         activity_visible: Option<bool>,
         activity_height: Option<f64>,
+        persist: Option<bool>,
         app: AppHandle,
     ) -> Result<f64, String>
 );

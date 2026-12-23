@@ -37,19 +37,14 @@ function pinvouSharedtauriUpdater() {
 
   /** @param {{ total?: unknown, downloaded?: unknown } | null | undefined} payload - Raw update progress event payload. */
   function publishUpdateProgress(payload) {
-    const total = Number(payload && payload.total) || 0;
-    const downloaded = Number(payload && payload.downloaded) || 0;
-    const nextProgress = total > 0
-      ? Math.max(0, Math.min(100, Math.round((downloaded / total) * 100)))
-      : 0;
-    if (nextProgress === state.updateProgress) return;
-
+    const total = Number(payload && payload.total);
+    const downloaded = Number(payload && payload.downloaded);
+    if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(downloaded) || downloaded < 0) return;
+    // Keep the progress feature on all emitters. Only a successful download
+    // receipt may publish 100%, and late/backwards events cannot regress it.
+    const nextProgress = Math.min(99, Math.floor((downloaded / total) * 100));
+    if (nextProgress <= state.updateProgress) return;
     state.updateProgress = nextProgress;
-    if (nextProgress >= 100) {
-      cancelScheduledUpdateProgressNotification();
-      notify();
-      return;
-    }
     if (updateProgressNotifyTimer !== null) return;
     updateProgressNotifyTimer = root.setTimeout(function () {
       updateProgressNotifyTimer = null;

@@ -21,7 +21,12 @@ const MAX_BATCH_ENTRIES: usize = 64;
 const MAX_ENTRY_BYTES: usize = 24 * 1024;
 const FRONTEND_EVENTS: &[&str] = &[
     "authority_sync_notice_shown",
+    "browser_network_offline",
+    "browser_network_online",
     "chat_done_classified",
+    "connection_state_changed",
+    "diagnostics_initialized",
+    "document_visibility_changed",
     "local_send_blocked_by_remote_sync",
     "local_turn_admission_failed",
     "local_turn_admitted",
@@ -35,6 +40,7 @@ const FRONTEND_EVENTS: &[&str] = &[
     "reconcile_succeeded",
     "remote_sync_blocked_action",
     "remote_turn_marked",
+    "render_stage_stall",
     "session_download_capability_wait_failed",
     "session_download_cleanup",
     "transcript_committed_event_received",
@@ -217,7 +223,11 @@ fn normalize_frontend_details(value: Option<&Value>) -> Value {
             | "declared_total_bytes"
             | "cleanup_requested_count"
             | "cleanup_failed_count"
-            | "cleanup_succeeded_count" => normalize_nonnegative_number(value),
+            | "cleanup_succeeded_count"
+            | "restored_queue_count"
+            | "stage_seq"
+            | "recv_to_dispatch_ms"
+            | "dispatch_to_frame_ms" => normalize_nonnegative_number(value),
             "buffer_present"
             | "local_turn_owned"
             | "remote_turn_active"
@@ -236,7 +246,8 @@ fn normalize_frontend_details(value: Option<&Value>) -> Value {
             | "error_present"
             | "cancellable_lease"
             | "cancel_requested"
-            | "cancel_succeeded" => value.as_bool().map(Value::Bool),
+            | "cancel_succeeded"
+            | "desktop_online" => value.as_bool().map(Value::Bool),
             "saved_roles" => normalize_saved_roles(value),
             "cause" => value
                 .as_str()
@@ -294,6 +305,32 @@ fn normalize_frontend_details(value: Option<&Value>) -> Value {
             .map(Value::String),
             "transport_kind" => {
                 allowed_enum(Some(value), &["desktop_invoke", "web_chunked_rpc"]).map(Value::String)
+            }
+            "status" => allowed_enum(
+                Some(value),
+                &[
+                    // round-12 L21-2：与 JS 侧 ENUM_FIELDS.status /
+                    // connection_status 白名单同批对齐到 12 值——终态
+                    // （revoked/replaced/denied/incompatible_desktop/
+                    // credentials_missing）此前会在桌面侧被拒。
+                    "connected",
+                    "connecting",
+                    "credentials_missing",
+                    "denied",
+                    "desktop_offline",
+                    "error",
+                    "idle",
+                    "incompatible_desktop",
+                    "local",
+                    "replaced",
+                    "revoked",
+                    "unknown",
+                ],
+            )
+            .map(Value::String),
+            "visibility" => {
+                allowed_enum(Some(value), &["hidden", "prerender", "unknown", "visible"])
+                    .map(Value::String)
             }
             _ => None,
         };

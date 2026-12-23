@@ -11,11 +11,13 @@ code = code.replace(/\bexport\s+\{[^}]+\};?/g, '').replace(/\bexport\s+/g, '');
 // 剥离 asset 导入(SVG/PNG)与副作用导入(Node 无法解析,函数体不依赖它们)
 code = code.replace(/import\s+[^;]*from\s+['"][^'"]*\/brand-icons\/[^'"]+['"];?/g, '');
 code = code.replace(/import\s+['"]\.\/settings-i18n\.js['"];?/g, '');
+code = code.replace(/import\s*\{\s*dict\s*\}\s*from\s*['"][^'"]*shared\/i18n\.js['"];?/g, '');
+const { dict } = require('./helpers/i18n-all.js');
 // 剥离模块级图标映射(BRAND_ICON_BY_PRESET/VENDOR):其 import 已剥离,但对象字面量仍在模块顶层
 // 引用这些标识符,会在 vm 求值时抛 "deepseekIcon is not defined"。被测函数不依赖图标映射。
 code = code.replace(/const\s+BRAND_ICON_BY_(?:PRESET|VENDOR)\s*=\s*\{[\s\S]*?\};?/g, '');
 
-const ctx = { console, URL };
+const ctx = { console, URL, dict };
 vm.createContext(ctx);
 vm.runInContext(
   `${code}\n` +
@@ -23,6 +25,8 @@ vm.runInContext(
   `this.catalogItemMatchesModel = catalogItemMatchesModel;\n` +
   `this.groupModelsForSelector = groupModelsForSelector;\n` +
   `this.localUserNamed = localUserNamed;\n` +
+  `this.customUserNamed = customUserNamed;\n` +
+  `this.CLOUD_MODEL_PROVIDERS = CLOUD_MODEL_PROVIDERS;\n` +
   `this.selectorMainLabel = selectorMainLabel;\n` +
   `this.selectorSubLabel = selectorSubLabel;\n` +
   `this.MODEL_CATALOG = MODEL_CATALOG;\n` +
@@ -44,7 +48,7 @@ vm.runInContext(
   { filename: srcPath },
 );
 
-const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers } = ctx;
+const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, CLOUD_MODEL_PROVIDERS, groupModelsForSelector, localUserNamed, customUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers } = ctx;
 
 // i18n 测试替身:复刻实际字典里会用到的字段
 const t = {
@@ -1761,6 +1765,61 @@ test('OpenAI Responses wire 谓词的前缀集跨语言一致（bridge.rs ↔ mo
 
   assert.ok(rustPrefixes.length >= 4, `rust prefixes parsed: ${rustPrefixes.join(', ')}`);
   assert.deepStrictEqual(jsPrefixes, rustPrefixes);
+});
+
+// --- customUserNamed multi-locale default labels ---
+test('customUserNamed rejects default configTitle/title across locales and keeps model id main label', () => {
+  for (const key of ['glm_coding_plan', 'kimi', 'glm', 'minimax', 'tencent_coding_plan']) {
+    const provider = CLOUD_MODEL_PROVIDERS.find(p => p.key === key);
+    assert.ok(provider, `provider ${key} exists`);
+    const baseUrl = provider.baseUrl || (MODEL_PRESET_DEFS[provider.preset] && MODEL_PRESET_DEFS[provider.preset].baseUrl) || '';
+    const row = {
+      id: `m-${key}`,
+      name: '',
+      preset: provider.preset || key,
+      model: `non-catalog-${key}-wire-id`,
+      base_url: baseUrl,
+      provider_kind: provider.providerKind,
+      vendor: provider.vendor,
+    };
+    assert.strictEqual(findCloudProviderForModel(row)?.key, key, `${key} resolves its provider`);
+    for (const locale of ['zh', 'en', 'ja']) {
+      const dictForLocale = dict[locale];
+      const override = dictForLocale.uiSettingsDetail.providerCatalog[key] || {};
+      const defaults = [
+        provider.title,
+        provider.configTitle,
+        override.title,
+        override.configTitle,
+        providerLabelForModel(row, dictForLocale),
+      ].filter(Boolean);
+      for (const label of defaults) {
+        const candidate = Object.assign({}, row, { name: label });
+        assert.strictEqual(customUserNamed(candidate, dictForLocale), false,
+          `${key} default "${label}" (${locale}) must not be user-named`);
+        assert.strictEqual(selectorMainLabel(candidate, dictForLocale), row.model,
+          `${key} default "${label}" viewed in ${locale} falls back to model id`);
+      }
+    }
+  }
+});
+
+test('customUserNamed still surfaces genuine user names over the model id', () => {
+  const provider = CLOUD_MODEL_PROVIDERS.find(p => p.key === 'glm_coding_plan');
+  const row = {
+    id: 'm-custom',
+    name: '团队代码评审专线',
+    preset: provider.preset || 'glm_coding_plan',
+    model: 'glm-5-custom-wire',
+    base_url: provider.baseUrl,
+    provider_kind: provider.providerKind,
+    vendor: provider.vendor,
+  };
+  for (const locale of ['zh', 'en', 'ja']) {
+    assert.strictEqual(customUserNamed(row, dict[locale]), true);
+    assert.strictEqual(selectorMainLabel(row, dict[locale]), row.name);
+    assert.strictEqual(selectorSubLabel(row, dict[locale]), row.model);
+  }
 });
 
 console.log(`\nmodel_catalog_grouping: ${pass} passed, ${fail} failed`);

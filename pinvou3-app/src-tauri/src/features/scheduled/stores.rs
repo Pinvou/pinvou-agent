@@ -1107,6 +1107,38 @@ where
     }
 }
 
+impl ScheduledTasksMapRegistry for ScheduledTaskUiMetadataRegistry {
+    type Entry = ScheduledTaskUiMetadata;
+
+    fn tasks_map(&mut self) -> &mut HashMap<String, Self::Entry> {
+        &mut self.tasks
+    }
+}
+
+impl ScheduledTasksMapRegistry for ScheduledTaskKindRegistry {
+    type Entry = ScheduledTaskKindEntry;
+
+    fn tasks_map(&mut self) -> &mut HashMap<String, Self::Entry> {
+        &mut self.tasks
+    }
+}
+
+impl ScheduledTasksMapRegistry for ScheduledTaskModelBindingRegistry {
+    type Entry = ScheduledTaskModelBinding;
+
+    fn tasks_map(&mut self) -> &mut HashMap<String, Self::Entry> {
+        &mut self.tasks
+    }
+}
+
+impl ScheduledTasksMapRegistry for ScheduledHistoryArchiveRegistry {
+    type Entry = ArchivedScheduledTask;
+
+    fn tasks_map(&mut self) -> &mut HashMap<String, Self::Entry> {
+        &mut self.tasks
+    }
+}
+
 impl VersionedRegistry for ScheduledTaskUiMetadataRegistry {
     const SUPPORTED_VERSION: u32 = SCHEDULED_TASK_UI_METADATA_SCHEMA_VERSION;
     const QUARANTINE: QuarantineStrategy = QuarantineStrategy::LogInPlace;
@@ -1122,14 +1154,6 @@ impl VersionedRegistry for ScheduledTaskUiMetadataRegistry {
             schema_version: SCHEDULED_TASK_UI_METADATA_SCHEMA_VERSION,
             tasks: self.tasks,
         }
-    }
-}
-
-impl ScheduledTasksMapRegistry for ScheduledTaskUiMetadataRegistry {
-    type Entry = ScheduledTaskUiMetadata;
-
-    fn tasks_map(&mut self) -> &mut HashMap<String, Self::Entry> {
-        &mut self.tasks
     }
 }
 
@@ -1169,14 +1193,6 @@ impl VersionedRegistry for ScheduledTaskKindRegistry {
     }
 }
 
-impl ScheduledTasksMapRegistry for ScheduledTaskKindRegistry {
-    type Entry = ScheduledTaskKindEntry;
-
-    fn tasks_map(&mut self) -> &mut HashMap<String, Self::Entry> {
-        &mut self.tasks
-    }
-}
-
 impl VersionedRegistry for ScheduledTaskModelBindingRegistry {
     const SUPPORTED_VERSION: u32 = SCHEDULED_MODEL_BINDING_SCHEMA_VERSION;
     const QUARANTINE: QuarantineStrategy = QuarantineStrategy::Rename;
@@ -1209,22 +1225,6 @@ impl VersionedRegistry for ScheduledRunReadRegistry {
     /// upgrade, matching the legacy hand-rolled store.
     fn migrate(self) -> Self {
         Self::default()
-    }
-}
-
-impl ScheduledTasksMapRegistry for ScheduledTaskModelBindingRegistry {
-    type Entry = ScheduledTaskModelBinding;
-
-    fn tasks_map(&mut self) -> &mut HashMap<String, Self::Entry> {
-        &mut self.tasks
-    }
-}
-
-impl ScheduledTasksMapRegistry for ScheduledHistoryArchiveRegistry {
-    type Entry = ArchivedScheduledTask;
-
-    fn tasks_map(&mut self) -> &mut HashMap<String, Self::Entry> {
-        &mut self.tasks
     }
 }
 
@@ -1362,6 +1362,10 @@ impl VersionedJsonStore<ScheduledHistoryArchiveRegistry> {
             return Err(error);
         }
         Ok(())
+    }
+
+    pub(crate) fn remove_task(&self, automation_id: &str) -> Result<()> {
+        self.remove(automation_id)
     }
 }
 
