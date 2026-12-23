@@ -215,10 +215,17 @@ namespace Pinvou.RuntimeRelease
 
         private int ParseResponseHead(string head)
         {
+            // Parse status before applying body-framing restrictions: 3xx
+            // redirects and 4xx/5xx error pages commonly arrive chunked and
+            // their bodies are never copied, so status dispatch must surface
+            // their real status/Location instead of a chunked-body exception.
+            int statusCode = ParseStatusCode(head);
             string[] lines = head.Split('\n');
-            Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            ContentLength = null;
+            Dictionary<string, string> parsedHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string lastHeaderKey = null;
             long? parsedLength = null;
+            bool hasTransferEncoding = false;
+            int transferEncodingHeaders = 0;
             for (int index = 1; index < lines.Length; index++)
             {
                 string line = lines[index].TrimEnd('\r');
@@ -227,11 +234,8 @@ namespace Pinvou.RuntimeRelease
                 if (line[0] == ' ' || line[0] == '\t')
                 {
                     // Obs-fold continuation: append to the header above.
-                    if (Headers.Count > 0)
-                    {
-                        string lastKey = LastHeaderKey;
-                        Headers[lastKey] = (Headers[lastKey] + " " + line.Trim());
-                    }
+                    if (lastHeaderKey != null)
+                        parsedHeaders[lastHeaderKey] = (parsedHeaders[lastHeaderKey] + " " + line.Trim());
                     continue;
                 }
                 int separator = line.IndexOf(':');
@@ -239,31 +243,59 @@ namespace Pinvou.RuntimeRelease
                     continue;
                 string name = line.Substring(0, separator).Trim();
                 string value = line.Substring(separator + 1).Trim();
-                Headers[name] = value;
-                LastHeaderKey = name;
+                if (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Never overwrite a previous Transfer-Encoding line:
+                    // chunked followed by identity must not collapse to
+                    // identity. Combine values and count header lines so
+                    // duplicates are rejected for body-carrying responses.
+                    if (hasTransferEncoding)
+                        parsedHeaders["Transfer-Encoding"] = parsedHeaders["Transfer-Encoding"] + ", " + value;
+                    else
+                        parsedHeaders["Transfer-Encoding"] = value;
+                    hasTransferEncoding = true;
+                    transferEncodingHeaders++;
+                    lastHeaderKey = "Transfer-Encoding";
+                    continue;
+                }
+                parsedHeaders[name] = value;
+                lastHeaderKey = name;
                 if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
                 {
+                    // RFC 7230 Content-Length is 1*DIGIT. Malformed values
+                    // (including signs/overflow) must fail closed, never
+                    // silently become an unchecked null length.
                     long parsed;
-                    if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
-                    {
-                        if (parsedLength.HasValue && parsedLength.Value != parsed)
-                            throw new IOException("The Release response carries conflicting Content-Length headers.");
-                        parsedLength = parsed;
-                    }
+                    if (!long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out parsed) || parsed < 0)
+                        throw new IOException("The Release response carries a malformed Content-Length header.");
+                    if (parsedLength.HasValue && parsedLength.Value != parsed)
+                        throw new IOException("The Release response carries conflicting Content-Length headers.");
+                    parsedLength = parsed;
                 }
             }
-            // The tunnel reads the body raw after the head: it cannot dechunk.
-            // A chunked response would otherwise be copied verbatim (chunk
-            // size lines corrupting the locked bytes) or, when the lock
-            // happens to be satisfied, mis-framed; fail closed instead of
-            // silently corrupting the transfer. Only the identity encoding
-            // (no framing change) is decodable by this transport.
-            string transferEncoding;
-            if (Headers.TryGetValue("Transfer-Encoding", out transferEncoding) &&
-                !transferEncoding.Equals("identity", StringComparison.OrdinalIgnoreCase))
-                throw new IOException("The Release response uses Transfer-Encoding (" + transferEncoding + "), which the manual tunnel cannot decode; the endpoint must return a plain Content-Length response.");
+            if (statusCode == 200)
+            {
+                // The tunnel reads a 200 body raw after the head: it cannot
+                // dechunk. A chunked (or multiply encoded) 200 body would be
+                // copied verbatim (chunk size lines corrupting the locked
+                // bytes) or mis-framed; fail closed instead of silently
+                // corrupting the transfer. Only a single identity encoding
+                // (no framing change) is decodable by this transport, and
+                // multiple TE headers/values or TE+CL ambiguity are refused.
+                if (hasTransferEncoding)
+                {
+                    string transferEncoding = parsedHeaders["Transfer-Encoding"];
+                    if (transferEncodingHeaders > 1 ||
+                        transferEncoding.IndexOf(',') >= 0 ||
+                        !transferEncoding.Equals("identity", StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("The Release response uses Transfer-Encoding (" + transferEncoding + "), which the manual tunnel cannot decode; the endpoint must return a single identity Transfer-Encoding and plain Content-Length response.");
+                    if (parsedLength.HasValue)
+                        throw new IOException("The Release response combines Transfer-Encoding with Content-Length, which the manual tunnel refuses as ambiguous framing.");
+                }
+            }
+            Headers = parsedHeaders;
             ContentLength = parsedLength;
-            return ParseStatusCode(head);
+            return statusCode;
         }
 
         public IDictionary<string, string> Headers { get; private set; }
@@ -274,8 +306,6 @@ namespace Pinvou.RuntimeRelease
         {
             get { return targetStream; }
         }
-
-        private string LastHeaderKey { get; set; }
 
         public void Dispose()
         {

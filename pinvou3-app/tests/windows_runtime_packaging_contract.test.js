@@ -223,6 +223,26 @@ runAddedPins("stage reuse gates", () => {
   );
   assert.ok(reuseTreeCheck >= 0 && reuseManifestCheck > reuseTreeCheck);
 });
+runAddedPins("stage manifest reuse has no 2 MB size refusal", () => {
+  const testStageManifestStart = runtimeScript.indexOf("function Test-StageManifest");
+  const testStageManifestEnd = runtimeScript.indexOf("function Find-ComponentArchive", testStageManifestStart);
+  assert.ok(testStageManifestStart >= 0 && testStageManifestEnd > testStageManifestStart);
+  const testStageManifestBody = runtimeScript.slice(testStageManifestStart, testStageManifestEnd);
+  assert.doesNotMatch(
+    testStageManifestBody,
+    /2\s*MB/iu,
+    "Test-StageManifest must not refuse reuse by a 2 MB manifest size cap: PS 5.1 ConvertFrom-Json allows Int32.MaxValue and reuse already compares identity + per-entry sha256",
+  );
+  assert.match(testStageManifestBody, /ConvertFrom-Json/u);
+  const contentFnStart = runtimeScript.indexOf("function Get-StageManifestContent");
+  const contentFnEnd = runtimeScript.indexOf("function Write-StageManifest", contentFnStart);
+  assert.ok(contentFnStart >= 0 && contentFnEnd > contentFnStart);
+  assert.doesNotMatch(
+    runtimeScript.slice(contentFnStart, contentFnEnd),
+    /2\s*MB/iu,
+    "Get-StageManifestContent must not claim a false ~2 MB Windows PowerShell 5.1 serializer cap",
+  );
+});
 assert.match(
   runtimeScript.slice(freshStageStart, onnxDescriptorStart),
   /Assert-FreshStagePythonDependencies/,
