@@ -39,7 +39,7 @@ $resolverCacheRoot = Join-Path $repoRoot "pinvou3-app\src-tauri\target\windows-r
 $resolverLockPath = Join-Path $resolverCacheRoot ".resolver.lock"
 $releaseCacheRoot = Join-Path $resolverCacheRoot "release-assets"
 $cacheSchema = "v6"
-. (Join-Path $PSScriptRoot "release-assets.ps1")
+. (Join-Path $PSScriptRoot "release-assets.ps1") -ImportFunctionsOnly
 
 function Invoke-Git {
   param(
