@@ -1291,18 +1291,18 @@ fn is_exact_google_chat_route(base_url: &str) -> bool {
     host == "generativelanguage.googleapis.com" && path == "v1beta/openai"
 }
 
-/// Mirrors the M3 convergence branch of foundation `canonical_minimax_model_id`
-/// (tui config.rs:1316-1347): `minimax` / `minimax-m3` / `minimax-m-3` /
-/// `minimax-m-3-thinking` converge to `MiniMax-M3`. Used by the MiniMax thinking
-/// adaptive arm on the already-canonicalized wire model; token-limit field
-/// selection compares the wire model without re-folding custom-namespace aliases.
-fn canonical_minimax_model_is_m3(model: &str) -> bool {
-    let normalized = model.trim().to_ascii_lowercase();
-    let normalized = normalized.replace(['_', ' '], "-");
-    matches!(
-        normalized.as_str(),
-        "minimax" | "minimax-m3" | "minimax-m-3" | "minimax-m-3-thinking"
-    )
+/// Exact first-party MiniMax-M3 route on the already-canonicalized wire model.
+/// Never re-fold aliases here: custom model namespaces (including
+/// `api.minimaxi.com/v1` and bare authorities) keep raw aliases on the wire,
+/// and foundation `is_exact_minimax_m3_route` compares the wire model verbatim.
+/// Shared by both the token-field swap and adaptive thinking gate.
+fn review_is_exact_minimax_m3(api: ApiProvider, base_url: &str, model: &str) -> bool {
+    api == ApiProvider::Minimax
+        && codewhale_config::provider::is_exact_minimax_chat_route(
+            codewhale_config::ProviderKind::Minimax,
+            base_url,
+        )
+        && model.trim().eq_ignore_ascii_case("MiniMax-M3")
 }
 
 /// 线材型号按引擎同款表规范化（`wire_model_for_provider_route` 的
@@ -1584,17 +1584,14 @@ fn review_official_deepseek_canonical_id(lowered: &str) -> Option<&'static str> 
     }
 }
 
-/// K3.1 附加条件与型号名单：Moonshot 身份（vendor kimi|moonshot、Kimi preset、
-/// env `kimi` 经别名归一）或官方 Kimi 路由 URL × K3.1 拼写（仅容忍 `[1m]` 声明
-/// 后缀）。型号名单与 `prefs::is_moonshot_k31_route` 逐字相同；附加条件是**刻意
-/// 的拓宽**，不是逐字镜像——prefs 按 vendor 戳（kimi|moonshot）或官方 URL 附加，
-/// 这里按 Moonshot 身份或官方 URL 附加（2026-11-09 审 m2 澄清，旧注释的"镜像"
-/// 说法不实）。分歧面：无 kimi|moonshot 戳的中转记录若经 Kimi preset 解析出
-/// Moonshot 身份，引擎走通用 Moonshot 臂发 `thinking:{enabled}`（bridge 注已标记
-/// 该形在 K3.1 契约之外），审查发零字段。零字段是 K3.1 always-reasoning 契约的
-/// 文档有效形态（深度走顶层 `reasoning_effort`，`thinking:{disabled}` 被拒，
-/// 引擎 send-path 刻意把 K3.1 effort 解析为 None，omission 即文档有效形态）——
-/// 审查取契约形态而非复刻越界线材（2026-11-07 r3 审 M2）。
+/// K3.1 review attachment: Moonshot identity (`api == Moonshot`) or an official
+/// Kimi route URL, paired with the four K3.1 spellings (with `[1m]` declaration
+/// tolerance). Attachment is deliberately wider than exact routes: on exact
+/// routes with the matching bare API model id, review emits the foundation
+/// shaper's lowest tier `low`; on non-exact relays or bracket declaration
+/// spellings (where the K3.1 shapers do not run), review falls back to the
+/// engine's generic Moonshot `low` wire `thinking:{type:"enabled"}` — never
+/// `disabled` and never omission (which defaults to `max` on direct K3.1).
 fn review_model_is_moonshot_k31(api: ApiProvider, base_url: &str, model: &str) -> bool {
     let attached = api == ApiProvider::Moonshot
         || is_exact_kimi_code_route(base_url)
@@ -1684,12 +1681,7 @@ fn review_max_tokens_field(api: ApiProvider, base_url: &str, model: &str) -> &'s
     // already-canonicalized `model`. DEFAULT_MINIMAX_MODEL is pub(crate) in
     // foundation provider_defaults.rs:156, so use its literal "MiniMax-M3".
     // Never re-fold aliases here: custom model namespaces keep raw aliases.
-    let exact_minimax_m3 = api == ApiProvider::Minimax
-        && codewhale_config::provider::is_exact_minimax_chat_route(
-            codewhale_config::ProviderKind::Minimax,
-            base_url,
-        )
-        && model.trim().eq_ignore_ascii_case("MiniMax-M3");
+    let exact_minimax_m3 = review_is_exact_minimax_m3(api, base_url, model);
     if api == ApiProvider::XiaomiMimo
         || (api == ApiProvider::Openai && openai_reasoning_family_model(&model_lower))
         || direct_moonshot_supported
@@ -1758,12 +1750,12 @@ fn review_chat_wire_api(wire_api: ApiProvider, route_provider: &str, model: &str
 ///   `reasoning_effort`, so it sends `reasoning_effort=low` and no `thinking`
 ///   (`apply_direct_moonshot_k3_reasoning_effort`: "a generic Moonshot `thinking`
 ///   payload is not truthful for this route"; the server default tier is max, so
-///   omitting effort drifts the tier to max). The K3.1 family
-///   (kimi-k3.1-pro[-highspeed] / k3.1-pro[-highspeed], including `[1m]` suffixes)
-///   sends zero fields before the generic arm: the engine send path deliberately
-///   resolves K3.1 effort to None, so omission is the documented valid shape
-///   (prefs/mod.rs K3.1 contract; `review_model_is_moonshot_k31` mirrors the same
-///   attachment conditions and model roster).
+///   omitting effort drifts the tier to max). The K3.1 family on exact routes
+///   sends the same low shape via the foundation's K3.1 shapers: direct
+///   `kimi-k3.1-pro[-highspeed]` sends `reasoning_effort=low` (no `thinking`),
+///   and membership `k3.1-pro[-highspeed]` sends `thinking:{enabled,effort:low}`
+///   (no `reasoning_effort`). Non-exact relays and `[1m]` declaration spellings
+///   send generic Moonshot `thinking:{type:"enabled"}` (engine low tier).
 /// - Kimi family (Moonshot kind / Kimi preset / moonshot.cn|.ai, api.kimi.com|ai
 ///   host sniffing — route dialect follows the endpoint, a documented
 ///   identity-independent widening): `thinking.enabled` — official access requires
@@ -1799,11 +1791,11 @@ fn review_chat_wire_api(wire_api: ApiProvider, route_provider: &str, model: &str
 ///   generic toggle；未知型号与非第一方网关零字段（"A compatible gateway owns its
 ///   own request dialect... fail closed"，r3 审 m1 同步闭合）。
 /// - Mimo（XiaomiMimo kind）：`thinking.enabled`。
-/// - Minimax（Minimax kind）：`reasoning_split=true`；精确第一方 M3 路由
-///   （规范型号 `MiniMax-M3`，`canonical_minimax_model_id` 收敛镜像）另发
-///   `thinking:{type:"adaptive"}`（底座 low 档同款）。split 全线保留是
-///   **审查线特例**，不是底座主对话线材的逐字翻译：审查是非流式 + json 解析，
-///   不 split 时 M2 的 reasoning 会混进 content 破坏解析。
+/// - Minimax (Minimax kind): `reasoning_split=true` always (review-only choice
+///   so non-streaming JSON parsing is not polluted by reasoning text). Exact
+///   first-party MiniMax routes with canonical wire model `MiniMax-M3` also
+///   send `thinking:{type:"adaptive"}` (foundation low tier). Raw aliases on
+///   custom model namespaces stay raw and do NOT get adaptive.
 /// - OpenRouter 系（Openrouter/Orcarouter/Novita/Together kind）：
 ///   `reasoning_effort=low` + `thinking.enabled`（底座 low 档同款）。**例外**
 ///   `thinkingmachines/inkling` 仅在 Together kind 上：底座
@@ -1913,9 +1905,27 @@ fn apply_review_thinking_controls(
             &["moonshot.cn", "moonshot.ai", "api.kimi.com", "api.kimi.ai"],
         );
     if kimi_family {
-        // K3.1 家族：引擎刻意零字段（omission=文档有效形态，见 helper 注），
-        // 先于一切 thinking 写入。
+        // K3.1 lowest tier matching foundation's route shapers on exact routes;
+        // non-exact relays and [1m] declaration spellings take the engine's
+        // generic Moonshot low wire (thinking enabled), never omission/disabled.
         if review_model_is_moonshot_k31(api, base_url, model) {
+            let normalized = model.trim().to_ascii_lowercase();
+            if is_exact_kimi_code_route(base_url)
+                && matches!(normalized.as_str(), "k3.1-pro" | "k3.1-pro-highspeed")
+            {
+                body["thinking"] = json!({ "type": "enabled", "effort": "low" });
+                return;
+            }
+            if is_exact_moonshot_platform_route(base_url)
+                && matches!(
+                    normalized.as_str(),
+                    "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed"
+                )
+            {
+                body["reasoning_effort"] = json!("low");
+                return;
+            }
+            body["thinking"] = json!({ "type": "enabled" });
             return;
         }
         if is_exact_kimi_code_route(base_url)
@@ -2021,14 +2031,11 @@ fn apply_review_thinking_controls(
             &["minimax.chat", "minimaxi.com"],
         )
     {
-        // split 全线保留 = 审查线特例（非流式 + json 解析，见块注）；精确第一方
-        // M3 路由另发底座 low 档的 adaptive（规范化型号判定，M8）。
+        // Keep reasoning_split unconditionally as a review-only choice. Add
+        // low-tier adaptive only when the canonical wire model is MiniMax-M3
+        // on an exact first-party MiniMax Chat route (shared token-field gate).
         body["reasoning_split"] = json!(true);
-        if api == ApiProvider::Minimax
-            && (is_exact_https_host_path(base_url, "api.minimax.io", "v1")
-                || is_exact_https_host_path(base_url, "api.minimaxi.com", "v1"))
-            && canonical_minimax_model_is_m3(model)
-        {
+        if review_is_exact_minimax_m3(api, base_url, model) {
             body["thinking"] = json!({ "type": "adaptive" });
         }
         return;
@@ -3309,33 +3316,18 @@ mod tests {
         );
     }
 
-    /// r3 审修复波新增的身份/路由钉：引擎同源 ApiProvider 归一（别名/大小写/
-    /// 规范 slug）、K3.1 零字段、GLM forced-thinking 档位、Modelstudio shaper
-    /// 镜像、聚合商四 slug、Inkling 例外、canonical env-pin 家族、Meta/Google、
-    /// Minimax 精确路由 adaptive。
+    /// Identity and route pins: K3/K3.1 exact low-tier shapes, GLM forced
+    /// thinking, Model Studio shapers, aggregators, and MiniMax adaptive.
     #[test]
     fn review_thinking_controls_identity_and_route_pins() {
-        // K3.1 家族（Moonshot 身份或官方路由附加）：引擎刻意零字段（omission=
-        // 文档有效形态；thinking:{disabled} 被 400），审查镜像 omission。
         for (provider, url, model) in [
             ("moonshot", "https://api.moonshot.cn/v1", "kimi-k3.1-pro"),
             (
                 "moonshot",
-                "https://api.kimi.com/coding/v1",
-                "k3.1-pro-highspeed",
-            ),
-            (
-                "moonshot",
                 "https://api.moonshot.ai/v1",
-                "kimi-k3.1-pro[1m]",
-            ),
-            // r4 审突变实证：四个拼写只钉两个，删掉未钉拼写全测试保持绿。
-            (
-                "moonshot",
-                "https://api.moonshot.cn/v1",
                 "kimi-k3.1-pro-highspeed",
             ),
-            ("moonshot", "https://api.kimi.com/coding/v1", "k3.1-pro"),
+            ("moonshot", "https://api.moonshot.ai", "kimi-k3.1-pro"),
             ("openai", "https://api.moonshot.ai", "kimi-k3.1-pro"),
         ] {
             let mut k31 = json!({});
@@ -3346,24 +3338,73 @@ mod tests {
                 url,
                 model,
             );
-            assert!(
-                k31.as_object().expect("body object").is_empty(),
-                "K3.1 ({model}) 必须零字段: {k31}"
+            assert_eq!(
+                k31,
+                json!({ "reasoning_effort": "low" }),
+                "direct K3.1 low tier must be top-level reasoning_effort without thinking ({model} @ {url})"
             );
         }
-        // K3.1 attachment on the overseas api.kimi.ai membership route must be
-        // observable: under Openai identity an empty body cannot distinguish
-        // "attached and intentionally wrote zero fields" from "unrecognized route
-        // fell through to zero fields" (the old two rows were vacuous and stayed
-        // green when the route was deleted); pin the helper's attachment result
-        // and lookalike negatives directly.
+        for (provider, url, model) in [
+            ("moonshot", "https://api.kimi.com/coding/v1", "k3.1-pro"),
+            (
+                "moonshot",
+                "https://api.kimi.com/coding/v1",
+                "k3.1-pro-highspeed",
+            ),
+            ("openai", "https://api.kimi.ai/coding/v1", "k3.1-pro"),
+            (
+                "moonshot",
+                "https://api.kimi.ai/coding/v1",
+                "k3.1-pro-highspeed",
+            ),
+        ] {
+            let mut k31 = json!({});
+            apply_review_thinking_controls(
+                &mut k31,
+                review_api(provider),
+                ModelPreset::OpenaiCompatible,
+                url,
+                model,
+            );
+            assert_eq!(
+                k31,
+                json!({ "thinking": { "type": "enabled", "effort": "low" } }),
+                "membership K3.1 low tier must be nested thinking.effort without reasoning_effort ({model} @ {url})"
+            );
+        }
+        // Non-exact relays and bracket/cross spellings where foundation's K3.1
+        // shapers do not run fall back to generic Moonshot low (thinking
+        // enabled), matching engine low and never omitting to vendor max.
+        for (provider, url, model) in [
+            ("moonshot", "https://gateway.example/v1", "kimi-k3.1-pro"),
+            (
+                "moonshot",
+                "https://api.moonshot.ai/v1",
+                "kimi-k3.1-pro[1m]",
+            ),
+            ("moonshot", "https://api.kimi.com/coding/v1", "k3.1-pro[1m]"),
+        ] {
+            let mut k31 = json!({});
+            apply_review_thinking_controls(
+                &mut k31,
+                review_api(provider),
+                ModelPreset::OpenaiCompatible,
+                url,
+                model,
+            );
+            assert_eq!(
+                k31,
+                json!({ "thinking": { "type": "enabled" } }),
+                "non-exact/bracket K3.1 fallback must match generic Moonshot low ({model} @ {url})"
+            );
+        }
         assert!(
             review_model_is_moonshot_k31(
                 review_api("openai"),
                 "https://api.kimi.ai/coding/v1",
                 "k3.1-pro"
             ),
-            "overseas Kimi Code alias must attach the K3.1 no-control contract"
+            "overseas Kimi Code alias must attach the K3.1 review contract"
         );
         assert!(
             review_model_is_moonshot_k31(
@@ -3371,7 +3412,7 @@ mod tests {
                 "https://api.moonshot.ai",
                 "kimi-k3.1-pro"
             ),
-            "bare Moonshot authority must attach the K3.1 no-control contract"
+            "bare Moonshot authority must attach the K3.1 review contract"
         );
         for lookalike in [
             "https://api.kimi.ai.evil.example/coding/v1",
@@ -3384,7 +3425,6 @@ mod tests {
                 "{lookalike} must not attach the K3.1 contract"
             );
         }
-        // 非附加组合（Openai 身份 + 非官方 URL）：同样不进 K3.1/kimi 臂，零字段。
         let mut k31_unattached = json!({});
         apply_review_thinking_controls(
             &mut k31_unattached,
@@ -3395,7 +3435,7 @@ mod tests {
         );
         assert!(
             k31_unattached.as_object().expect("body object").is_empty(),
-            "非附加 K3.1 组合零字段: {k31_unattached}"
+            "unattached Openai K3.1 on a non-official URL stays zero-field: {k31_unattached}"
         );
 
         // GLM forced-thinking（r3 审 M1 头条钉）：GLM preset 默认路由
@@ -3786,21 +3826,31 @@ mod tests {
             "Google 非精确端点 fail-close: {google_gateway}"
         );
 
-        // Minimax 精确路由 adaptive（规范型号收敛，r3 审 M8：minimax-m-3 手写
-        // 别名此前不命中）；网关仅 split（审查线特例，见块注）。
-        let mut m3_alias = json!({});
+        // Direct control helper receives the canonical wire model: a raw
+        // uncanonicalized alias must NOT be re-folded into adaptive.
+        let mut m3_raw_alias = json!({});
         apply_review_thinking_controls(
-            &mut m3_alias,
+            &mut m3_raw_alias,
             review_api("minimax"),
             ModelPreset::OpenaiCompatible,
             "https://api.minimax.io/v1",
             "minimax-m-3",
         );
-        assert_eq!(m3_alias["reasoning_split"], json!(true), "{m3_alias}");
+        assert_eq!(m3_raw_alias["reasoning_split"], json!(true));
+        assert!(m3_raw_alias.get("thinking").is_none(), "{m3_raw_alias}");
+        let mut m3_canonical = json!({});
+        apply_review_thinking_controls(
+            &mut m3_canonical,
+            review_api("minimax"),
+            ModelPreset::OpenaiCompatible,
+            "https://api.minimax.io/v1",
+            "MiniMax-M3",
+        );
+        assert_eq!(m3_canonical["reasoning_split"], json!(true));
         assert_eq!(
-            m3_alias["thinking"],
+            m3_canonical["thinking"],
             json!({ "type": "adaptive" }),
-            "规范收敛 M3 精确路由 adaptive: {m3_alias}"
+            "canonical MiniMax-M3 on exact route gets adaptive: {m3_canonical}"
         );
 
         // r6 审 m5：底座 google 路由门整 URL 小写（含 path）——大写 path 变体
@@ -4383,6 +4433,97 @@ mod tests {
                 "{base} is outside is_exact_minimax_chat_route"
             );
         }
+    }
+
+    #[test]
+    fn review_minimax_bare_and_alias_wire_and_url_parity() {
+        let api = review_api("minimax");
+        let preset = ModelPreset::Minimax;
+        let build = |base: &str, raw_model: &str| {
+            let wire_model = canonical_wire_model_for_review(api, base, raw_model);
+            let field = review_max_tokens_field(api, base, &wire_model);
+            let mut body = review_request_body(&wire_model, "sys", "user", 1024, field);
+            apply_review_thinking_controls(&mut body, api, preset, base, &wire_model);
+            (
+                crate::core::model_endpoint::chat_completions_url(base),
+                body,
+            )
+        };
+
+        for (base, expected_url) in [
+            (
+                "https://api.minimax.io",
+                "https://api.minimax.io/v1/chat/completions",
+            ),
+            (
+                "https://api.minimax.io/",
+                "https://api.minimax.io/v1/chat/completions",
+            ),
+            (
+                "https://api.minimaxi.com",
+                "https://api.minimaxi.com/v1/chat/completions",
+            ),
+        ] {
+            let (url, body) = build(base, "MiniMax-M3");
+            assert_eq!(url, expected_url, "{base} review chat URL");
+            assert!(body.get("max_tokens").is_none(), "{base}: {body}");
+            assert_eq!(body["max_completion_tokens"], json!(1024), "{base}: {body}");
+            assert_eq!(
+                body["thinking"],
+                json!({ "type": "adaptive" }),
+                "{base}: {body}"
+            );
+            assert_eq!(body["reasoning_split"], json!(true));
+        }
+
+        for raw_alias in ["minimax-m-3", "minimax", "MINIMAX_M_3"] {
+            let (url, body) = build("https://api.minimaxi.com/v1", raw_alias);
+            assert_eq!(url, "https://api.minimaxi.com/v1/chat/completions");
+            assert_eq!(
+                body["model"],
+                json!(raw_alias),
+                "{raw_alias} stays raw on custom model namespace"
+            );
+            assert_eq!(body["max_tokens"], json!(1024), "{raw_alias}: {body}");
+            assert!(
+                body.get("max_completion_tokens").is_none(),
+                "{raw_alias}: {body}"
+            );
+            assert!(
+                body.get("thinking").is_none(),
+                "raw alias must not get adaptive thinking: {body}"
+            );
+            assert_eq!(body["reasoning_split"], json!(true));
+        }
+
+        let (_, body) = build("https://api.minimaxi.com/v1", "MiniMax-M3");
+        assert_eq!(body["max_completion_tokens"], json!(1024), "{body}");
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["thinking"], json!({ "type": "adaptive" }));
+
+        let (_, body) = build("https://api.minimax.io/v1", "minimax-m-3");
+        assert_eq!(body["model"], json!("MiniMax-M3"));
+        assert_eq!(body["max_completion_tokens"], json!(1024));
+        assert_eq!(body["thinking"], json!({ "type": "adaptive" }));
+
+        for base in [
+            "https://api.minimax.io:443",
+            "http://api.minimax.io",
+            "https://api.minimax.io?foo=1",
+            "https://user@api.minimax.io",
+        ] {
+            let (url, body) = build(base, "MiniMax-M3");
+            assert_eq!(url, crate::core::model_endpoint::chat_completions_url(base));
+            assert!(
+                body.get("max_completion_tokens").is_none(),
+                "{base}: {body}"
+            );
+            assert_eq!(body["max_tokens"], json!(1024), "{base}: {body}");
+            assert!(body.get("thinking").is_none(), "{base}: {body}");
+            assert_eq!(body["reasoning_split"], json!(true));
+        }
+        let (url, _) = build("https://api.minimax.io:443", "MiniMax-M3");
+        assert_eq!(url, "https://api.minimax.io:443/chat/completions");
     }
 
     #[test]
@@ -5100,8 +5241,7 @@ mod tests {
                 "minimax-m3.5",
                 "minimax-m3.5",
             ),
-            // r6 审 NIT：裸成员 `minimax`/`minimax-m3`（与
-            // canonical_minimax_model_is_m3 同名单）此前无行钉。
+            // Bare alias members converge through canonical_wire_model_for_review.
             (
                 "minimax",
                 "https://api.minimax.io/v1",

@@ -447,7 +447,8 @@ pub enum DiscoveryProtocol {
 /// native-protocol presets divert; every OpenAI-family preset — including
 /// `local_vllm` and the vendor endpoints (`glm` `/paas/v4`, Ark `/api/v3`,
 /// gemini's OpenAI-compatible surface) — walks the OpenAI-compatible ladder
-/// through `models_probe_url`, which only inserts `/v1` for bare official Moonshot hosts.
+/// through `models_probe_url`, which only inserts `/v1` for bare official
+/// Moonshot or MiniMax hosts.
 fn protocol_for_preset(preset: ModelPreset) -> DiscoveryProtocol {
     match preset {
         ModelPreset::Anthropic => DiscoveryProtocol::Anthropic,
@@ -3973,8 +3974,8 @@ fn with_discovery_affinity(
 }
 
 /// The OpenAI-compatible ladder: a single `GET {base}/models`
-/// (`models_probe_url` — `/v1` is only inserted for bare official Moonshot
-/// hosts; glm `/paas/v4`, Ark `/api/v3`
+/// (`models_probe_url` — `/v1` is only inserted for bare official Moonshot or
+/// MiniMax hosts; glm `/paas/v4`, Ark `/api/v3`
 /// and gemini's OpenAI-compatible surface keep working because their real
 /// version segment is preserved), `{data}` or bare array accepted, entry cap
 /// 2000.

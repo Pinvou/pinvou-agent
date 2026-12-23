@@ -50,9 +50,9 @@ pub enum ReasoningDialect {
 pub fn kimi_supports_disabled_thinking(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
     let is_membership_alias = model == "kimi-for-coding" || model == "kimi-for-coding-highspeed";
-    // Direct kimi-k2.5/k2.6 and the exact Kimi Code membership aliases
-    // (kimi-for-coding / kimi-for-coding-highspeed, which the Kimi Code
-    // model table routes to K2.8 Preview without thinking when disabled).
+    // Direct kimi-k2.5/k2.6 and the exact Kimi Code membership aliases:
+    // kimi-for-coding (K2.8 Preview) and kimi-for-coding-highspeed (K2.7 Code
+    // Highspeed, foundation chat.rs:661); both serve disabled requests.
     // `thinking` variants and the fixed-thinking k2.7 family stay excluded.
     (model.contains("kimi-k2.5") || model.contains("kimi-k2.6") || is_membership_alias)
         && !model.contains("thinking")
