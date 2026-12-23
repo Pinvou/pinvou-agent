@@ -21,14 +21,20 @@ const path = require("node:path");
 const test = require("node:test");
 
 const {
+  bundlesNonePlan,
+  configSpecs,
   extractBundlesNone,
   prepareTauriArgs,
+  usesValidatedNsisStaging,
 } = require("../scripts/tauri/build.js");
 
-const BUILD_SCRIPT_SOURCE = fs.readFileSync(
-  path.join(__dirname, "..", "scripts", "tauri", "build.js"),
-  "utf8",
-);
+// Read-time CRLF normalization (same pitfall and rationale as
+// tauri_cross_build_gate.test.js: every anchor here is newline-structured,
+// and a Windows core.autocrlf=true checkout produced CR+LF that matched
+// nothing while CI stayed green on Linux).
+const BUILD_SCRIPT_SOURCE = fs
+  .readFileSync(path.join(__dirname, "..", "scripts", "tauri", "build.js"), "utf8")
+  .replace(/\r\n/gu, "\n");
 
 const LINUX_X64 = { platform: "linux", architecture: "x64", stageRuntime: () => null };
 
@@ -307,6 +313,40 @@ test("a bundle type following the equals-form absorbed none fails loudly", () =>
   assert.ok(prepared.includes("--no-bundle"), `missing --no-bundle: ${prepared}`);
 });
 
+test("comma-joined and repeated continuations of the absorbed none fail loudly", () => {
+  // Round 9: the continuation checks compared the raw next token against the
+  // bundle-type set, so `deb,rpm` (ONE comma-joined multi-value upstream —
+  // windowsBundleTargets already comma-splits its values) and a repeated
+  // `none` slipped through: the wrapper absorbed only `none` and let the
+  // token ride as a bare positional, losing the upstream arg-parse error
+  // that names --bundles for an error that never mentions it.
+  assert.throws(
+    () => prepareTauriArgs(["build", "--bundles", "none", "deb,rpm"], LINUX_X64),
+    /conflicting --bundles requests/u,
+    "a comma-joined continuation must fail loudly",
+  );
+  assert.throws(
+    () => prepareTauriArgs(["build", "--bundles", "none", "none"], LINUX_X64),
+    /conflicting --bundles requests/u,
+    "a repeated none continuation must fail loudly",
+  );
+  assert.throws(
+    () => prepareTauriArgs(["build", "-bnone", "deb,rpm"], LINUX_X64),
+    /conflicting --bundles requests/u,
+    "the attached spelling with a comma-joined continuation must fail loudly",
+  );
+  assert.throws(
+    () => prepareTauriArgs(["build", "-db", "none", "deb,rpm"], LINUX_X64),
+    /conflicting --bundles requests/u,
+    "the group-space spelling with a comma-joined continuation must fail loudly",
+  );
+  // Control: a comma-joined non-bundle, non-none token after the absorbed
+  // none is a runner passthrough, not a conflict.
+  const control = prepareTauriArgs(["build", "--bundles", "none", "--", "a,b"], LINUX_X64);
+  assert.ok(control.includes("--no-bundle"), `missing --no-bundle: ${control}`);
+  assert.deepEqual(control.slice(-2), ["--", "a,b"]);
+});
+
 test("a non-bundle token after the absorbed none is not a conflict", () => {
   // The follower check must fire only on the CLI's bundle-type words: the
   // `--` runner-argument passthrough and flag values keep working.
@@ -355,7 +395,7 @@ test("main() validates the request before any preparation work runs", () => {
   // The never-succeedable shapes are knowable from argv alone, while the
   // sidecar preparation takes minutes: pin the fail-fast call ordering so a
   // refactor cannot silently move the validation back behind the prep steps.
-  const mainBody = BUILD_SCRIPT_SOURCE.match(/\nasync function main\(\) \{\n([\s\S]*?)\n\}\n/u);
+  const mainBody = BUILD_SCRIPT_SOURCE.match(/\nasync function main(?:\([^)]*\))? \{\n([\s\S]*?)\n\}\n/u);
   assert.ok(mainBody, "build.js must keep its main() entry point");
   const planAt = mainBody[1].indexOf("bundlesNonePlan(args)");
   assert.ok(planAt >= 0, "main() must run bundlesNonePlan(args) for fail-fast validation");
@@ -366,4 +406,147 @@ test("main() validates the request before any preparation work runs", () => {
       `bundlesNonePlan must run before ${step} so an impossible request fails fast`,
     );
   }
+});
+
+// Combined-short absorption must re-emit the boolean shorts ahead of `b`
+// (review P2 @727d93b41): `-d` is a real debug request and the translated
+// invocation lost it, silently building the default profile — whose cargo
+// target directory differs from the one the caller asked for. The separated
+// spelling is pinned as the surviving baseline.
+for (const spelling of [["-db", "none"], ["-dbnone"], ["-db=none"]]) {
+  test(`combined bundles-none spelling ${spelling.join(" ")} keeps the preceding debug short`, () => {
+    const prepared = prepareTauriArgs(["build", ...spelling], LINUX_X64);
+    assert.ok(prepared.includes("-d"), `the -d debug short was dropped: ${prepared}`);
+    assert.ok(prepared.includes("--no-bundle"), `missing --no-bundle: ${prepared}`);
+    assert.ok(!prepared.includes("--bundles"), `--bundles leaked: ${prepared}`);
+    assert.ok(!prepared.includes("none"), `the "none" value leaked: ${prepared}`);
+    assert.ok(!prepared.includes("-db"), `the absorbed group leaked: ${prepared}`);
+  });
+}
+
+test("the separated spelling keeps passing the debug short through", () => {
+  const prepared = prepareTauriArgs(["build", "-d", "-b", "none"], LINUX_X64);
+  assert.ok(prepared.includes("-d"), `the -d debug short was dropped: ${prepared}`);
+  assert.ok(prepared.includes("--no-bundle"), `missing --no-bundle: ${prepared}`);
+  assert.ok(!prepared.includes("-b"), `the absorbed -b leaked: ${prepared}`);
+  assert.ok(!prepared.includes("none"), `the "none" value leaked: ${prepared}`);
+});
+
+test("a group value that is not the wrapper request keeps its boolean shorts in place", () => {
+  // `-db deb` is a real bundle request; the token must reach the CLI intact
+  // (upstream validates the value and reads the boolean members itself).
+  const prepared = prepareTauriArgs(["build", "-db", "deb"], LINUX_X64);
+  assert.ok(prepared.includes("-db"), `a non-request group must pass through: ${prepared}`);
+  assert.ok(prepared.includes("deb"), `the bundle value must pass through: ${prepared}`);
+  assert.ok(!prepared.includes("--no-bundle"), `--no-bundle leaked into a real request: ${prepared}`);
+});
+
+test("an unknown word in the absorbed space-run value run fails fast instead of spilling", () => {
+  // `-b` is num_args(0..) upstream: every non-dash token after `none` before the
+  // next dash flag belongs to that one option's value run. Absorbing only `none`
+  // used to spill `bogus` and `nsis` into positionals, dropping `nsis` silently.
+  for (const argv of [
+    ["build", "-b", "none", "bogus", "nsis"],
+    ["build", "--bundles", "none", "bogus", "nsis"],
+    ["build", "-b", "none", "bogus"],
+    ["build", "-b", "none", "bogus,foo"],
+    ["build", "-db", "none", "bogus", "nsis"],
+  ]) {
+    assert.throws(
+      () => bundlesNonePlan(argv),
+      /invalid value 'bogus' for '--bundles/u,
+      `bundlesNonePlan must reject the invalid word in ${JSON.stringify(argv)}`,
+    );
+    assert.throws(
+      () => prepareTauriArgs(argv, LINUX_X64),
+      /invalid value 'bogus' for '--bundles/u,
+      `prepareTauriArgs must reject the invalid word in ${JSON.stringify(argv)}`,
+    );
+  }
+});
+
+test("multi-word bundle runs after absorbed none follow whole-run conflict semantics", () => {
+  // When `none` is followed by real bundle words, the whole run belongs to the
+  // one `--bundles` option: reject the conflicting combination before any
+  // trailing word (`deb` after `nsis`) can be left behind as a positional.
+  for (const argv of [
+    ["build", "-b", "none", "nsis", "deb"],
+    ["build", "--bundles", "none", "deb", "nsis"],
+    ["build", "-b", "none", "nsis", "bogus"],
+  ]) {
+    assert.throws(
+      () => bundlesNonePlan(argv),
+      /conflicting --bundles requests/u,
+      `bundle type next to none must conflict for ${JSON.stringify(argv)}`,
+    );
+  }
+  // Control: a dash-leading flag terminates the value run upstream, so tokens
+  // after it are ordinary dev/build flags and positionals and stay in place.
+  assert.deepEqual(
+    bundlesNonePlan(["build", "-b", "none", "--", "bogus"]),
+    { args: ["build", "--", "bogus"], noBundle: true },
+  );
+  assert.deepEqual(
+    bundlesNonePlan(["build", "-b", "none", "--no-binary-patching", "runnerword"]),
+    { args: ["build", "--no-binary-patching", "runnerword"], noBundle: true },
+  );
+  // Control: a non-`none` space run is never partially rewritten by the
+  // wrapper — it reaches the CLI verbatim and upstream validates `none`/`bogus`
+  // (probed on the pinned CLI: `build -b nsis none` fails `invalid value 'none'`,
+  // and flag-first `build` in the wrapper's flag-first form stays a subcommand).
+  assert.deepEqual(
+    bundlesNonePlan(["build", "-b", "nsis", "none"]),
+    { args: ["build", "-b", "nsis", "none"], noBundle: false },
+  );
+  assert.deepEqual(
+    bundlesNonePlan(["--bundles", "none", "build", "--target", "x86_64-unknown-linux-gnu"]),
+    { args: ["build", "--target", "x86_64-unknown-linux-gnu"], noBundle: true },
+  );
+});
+
+test("combined dev groups like -ef do not scan past dev's runner positional boundary", () => {
+  // On tauri dev, `-e` is `--exit-on-panic` (boolean) and `-f` is `--features`
+  // (optional-multi space run). In `-ef a`, `-ef` is a combined group whose
+  // value short sits last and takes `a` (plus any further non-dash words)
+  // from the space run. Probed on pinned Tauri CLI 2.13.0:
+  // `dev -ef a -v runnerpos --config S` passes `--config S` to the runner and
+  // never loads S. The scanner's old cursor (`index + spelling` with
+  // `args[cursor + 1]` lookahead) stepped over `runnerpos` and read S anyway.
+  const stagingSpec =
+    "/tmp/pinvou-dev-boundary/src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json";
+  for (const argv of [
+    ["dev", "-ef", "a", "-v", "runnerpos", "--config", stagingSpec],
+    ["dev", "-vf", "a", "-v", "runnerpos", "--config", stagingSpec],
+    ["dev", "--features", "a", "-v", "runnerpos", "--config", stagingSpec],
+    ["dev", "--features=feat", "runnerpos", "--config", stagingSpec],
+    ["dev", "-efeat", "runnerpos", "--config", stagingSpec],
+    ["dev", "-efoo", "runnerpos", "--config", stagingSpec],
+  ]) {
+    assert.deepEqual(configSpecs(argv), [], `must not read runner --config in ${JSON.stringify(argv)}`);
+    assert.equal(
+      usesValidatedNsisStaging(argv, { verify: () => {} }),
+      false,
+      `usesValidatedNsisStaging must not engage on runner --config in ${JSON.stringify(argv)}`,
+    );
+  }
+  // Contrast cases where --config genuinely IS a dev flag and must be read:
+  // an explicit `-c` before the first bare token, `--config` right after the
+  // feature run before any bare positional, or a greedy `-f` run that swallows
+  // the bare word so `--config` stays in dev's own option region.
+  assert.deepEqual(
+    configSpecs(["dev", "-ef", "-c", "dev.json", "runnerpos"]),
+    ["dev.json"],
+  );
+  assert.deepEqual(
+    configSpecs(["dev", "-f", "a", "-c", "dev.json", "runnerpos"]),
+    ["dev.json"],
+  );
+  assert.deepEqual(
+    configSpecs(["dev", "-c", "first.json", "runnerpos", "--config", "runner.json"]),
+    ["first.json"],
+  );
+  assert.deepEqual(
+    configSpecs(["dev", "-ef", "a", "runnerpos", "--config", "swallowed.json"]),
+    ["swallowed.json"],
+  );
 });
