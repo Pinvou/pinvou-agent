@@ -479,6 +479,12 @@ jobs:
               - 'pinvou3-app/src-tauri/packaging/**'
               - 'pinvou3-app/src-tauri/resources/**'
               - 'pinvou3-app/tests/knowledge_host_packaging.test.mjs'
+              # knowledge_host_packaging.test.mjs also reads these asserted
+              # sources; they do not all match resources/** or scripts/tauri/**.
+              - 'pinvou3-app/run-dev.sh'
+              - 'pinvou3-app/src-tauri/src/app/commands/shared_knowledge_host.rs'
+              - 'pinvou3-app/src-tauri/src/features/shared_knowledge_host/**'
+              - 'pinvou3-app/src/features/remote-knowledge/RemoteKnowledgeView.jsx'
               - 'pinvou3-app/tests/linux_asr_runtime_packaging.test.js'
               - 'pinvou3-app/tests/macos_phase2_contract.test.js'
               - 'pinvou3-app/tests/tauri_effective_config.test.js'
@@ -626,6 +632,9 @@ jobs:
               - 'pinvou3-app/knip.json'
               - 'pinvou3-app/jsconfig.json'
               - 'pinvou3-app/scripts/audit-compat.mjs'
+              # engine_startup_report.test.mjs runs inside frontend-test's
+              # `npm test` auto-discovery; route the script itself here too.
+              - 'pinvou3-app/scripts/engine-startup-report.mjs'
               # test:webui 的包装脚本只被 frontend-test 的 diff-selection 消费;
               # 不列入则 wrapper-only PR 静默跳过该门禁(test_ci_gate_policy 锁定)。
               - 'pinvou3-app/scripts/run-webui-smoke.mjs'
@@ -660,6 +669,13 @@ jobs:
               - 'pinvou3-app/scripts/tauri/codex-bridge.js'
               - 'pinvou3-app/scripts/tauri/effective-config.js'
               - 'pinvou3-app/scripts/tauri/windows-runtime.js'
+              # The pet-asset gate suite runs on this Windows leg: the legs
+              # it cannot observe on the Linux frontend-test lane are the
+              # `\\`→`/` message normalization (Linux never emits backslashes)
+              # and the unprivileged-symlink skip path — the symlink and
+              # case-insensitivity fixtures themselves run and pass on Linux.
+              - 'pinvou3-app/scripts/validate-pet-assets.mjs'
+              - 'pinvou3-app/tests/pet_asset_validation_gate.test.mjs'
               - 'pinvou3-app/src-tauri/config/platforms/windows/runtime/**'
               # The windows platform conf is a direct assertion target of the
               # NSIS staging contract test (installer languages, nsis wiring).
@@ -669,6 +685,14 @@ jobs:
               - 'pinvou3-app/src-tauri/packaging/windows/wix/**'
               - 'pinvou3-app/src-tauri/src/features/codex_acp/**'
               - 'pinvou3-app/src-tauri/src/platform/capabilities.rs'
+              # codex_acp_windows_contract.test.js asserts both files and runs
+              # in windows-codex-runtime-test (added to that job's steps below).
+              - 'pinvou3-app/src-tauri/src/platform/os/windows/windows_path.rs'
+              - 'pinvou3-app/src-tauri/src/platform/process.rs'
+              # windows-codex-runtime-test runs tauri_effective_config.test.js
+              # for the win32-only realpath identity probe (8.3/trailing-dot/::$DATA).
+              - 'pinvou3-app/tests/tauri_effective_config.test.js'
+              - 'pinvou3-app/scripts/tauri/**'
               - 'pinvou3-app/src-tauri/resources/common/bundle/mcp-servers/browser-*'
               - 'pinvou3-app/tests/codex_acp_*'
               - 'pinvou3-app/tests/browser_wrapper_windows_lifecycle.test.mjs'
@@ -695,6 +719,10 @@ jobs:
               - 'pinvou3-app/tests/windows_rust_toolchain_contract.test.js'
               - 'pinvou3-app/src-tauri/rust-toolchain.toml'
               - 'pinvou3-app/package.json'
+              # Asserted directly by windows_rust_toolchain_contract.test.js,
+              # which runs in windows-rustup-repair-test.
+              - 'pinvou3-app/src-tauri/scripts/rustc-stack-wrapper-select.sh'
+              - '.gitignore'
             bundle_chain:
               - 'pinvou3-app/scripts/tauri/**'
               - 'pinvou3-app/src-tauri/tauri.conf.json'
@@ -3342,6 +3370,16 @@ jobs:
         # Still one command per step, per this job's own convention above.
         run: bash scripts/ci/npm-ci-bounded.sh 600 --prefix pinvou3-app
 
+      # The pet gate is hermetic (Node built-ins only, staged temp roots).
+      # Its `\\`→`/` message-normalization legs are only observable under
+      # Windows filesystem semantics (Linux never emits backslashes in the
+      # raw Node error paths); its symlink fixtures skip themselves on a
+      # runner without symlink privilege instead of failing, and the FIFO
+      # fixture probes mkfifo EFFECTIVITY (Git-for-Windows ships an mkfifo
+      # whose FIFO is not Node-visible) instead of mere availability.
+      - name: Pet asset validation gate suite
+        run: npm --prefix pinvou3-app run test:pet-asset-gate
+
       # One npm invocation per step: a multi-command pwsh run block only
       # reports the last command's exit code, so a harness that dies before
       # its assertions would be masked by the next command's success.
@@ -3360,6 +3398,12 @@ jobs:
       # smoke block that the Linux frontend-test lane cannot run.
       - name: NSIS resource staging contract
         run: npm --prefix pinvou3-app run test:nsis-resource-staging
+
+      - name: Codex ACP Windows source contract
+        run: node --test pinvou3-app/tests/codex_acp_windows_contract.test.js
+
+      - name: Tauri effective config contract on Windows
+        run: npm --prefix pinvou3-app run test:tauri-effective-config
 
       - name: Windows ACP bridge runtime smoke
         run: npm --prefix pinvou3-app run test:codex-acp-windows-runtime

@@ -800,6 +800,10 @@ jobs:
         working-directory: pinvou3-app
         run: npm run test:windows-runtime-installer
 
+      - name: 已 staging Windows 运行时有效配置契约
+        working-directory: pinvou3-app
+        run: node tests/tauri_effective_config.test.js --require-staged-runtime
+
       - name: 验证 Windows ONNX Runtime 可加载
         working-directory: pinvou3-app
         run: npm run runtime:windows:onnx-smoke
