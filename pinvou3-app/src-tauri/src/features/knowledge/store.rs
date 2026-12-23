@@ -33,7 +33,9 @@ use serde::{Deserialize, Serialize};
 /// 在事务内读到的必然是已补列的 schema，走跳过 ALTER 的收敛臂——跨进程并发
 /// 迁移不产生「duplicate column name」响亮失败；剩余的响亮失败只有
 /// BEGIN IMMEDIATE 的 busy 超时（另一位写者持锁超 5s），下一次打开重试即收敛。
-const SCHEMA_VERSION: i64 = 5;
+/// v6: `documents.parse_warnings` 记录当前文档的部分解析告警 JSON 数组
+/// （`[]` = 完整索引），随文档行存在，删文档或完整重导即清除。
+const SCHEMA_VERSION: i64 = 6;
 
 /// Whether a store at `version` may be deleted and rebuilt on open.
 ///
@@ -181,6 +183,7 @@ CREATE TABLE IF NOT EXISTS documents (
     parse_status  TEXT NOT NULL DEFAULT 'pending', -- pending/parsed/skipped/failed
     n_chunks      INTEGER NOT NULL DEFAULT 0,
     parsed_at     INTEGER NOT NULL DEFAULT 0,
+    parse_warnings TEXT NOT NULL DEFAULT '[]',
     UNIQUE(collection_id, path)
 );
 CREATE INDEX IF NOT EXISTS idx_docs_coll ON documents(collection_id);
@@ -578,7 +581,7 @@ impl Store {
             // them wait out the other process's short transaction instead of
             // failing immediately.
             w.execute_batch(&schema_sql())?;
-            // v4 → v5 column migration. The idempotent DDL batch above cannot
+            // v4/v5 → v6 column migrations. The idempotent DDL batch above cannot
             // add a column to an existing table (`CREATE TABLE IF NOT EXISTS`
             // skips), so pre-v5 stores get the disclosure column through this
             // ALTER. Column presence is checked structurally (PRAGMA
@@ -619,6 +622,25 @@ impl Store {
                     w.execute_batch(
                         "ALTER TABLE knowledge_import_jobs \
                          ADD COLUMN skipped_by_excluder INTEGER NOT NULL DEFAULT 0;",
+                    )?;
+                }
+                let warnings_column_present = {
+                    let mut stmt = w.prepare("PRAGMA table_info(documents)")?;
+                    let mut rows = stmt.query([])?;
+                    let mut found = false;
+                    while let Some(row) = rows.next()? {
+                        let name: String = row.get(1)?;
+                        if name.eq_ignore_ascii_case("parse_warnings") {
+                            found = true;
+                            break;
+                        }
+                    }
+                    found
+                };
+                if !warnings_column_present {
+                    w.execute_batch(
+                        "ALTER TABLE documents \
+                         ADD COLUMN parse_warnings TEXT NOT NULL DEFAULT '[]';",
                     )?;
                 }
                 w.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
@@ -2836,5 +2858,85 @@ mod tests {
             "the deleted name must leave FTS even when its rowid is reused"
         );
         assert_eq!(hits("annual"), 1, "the recreated name must be searchable");
+    }
+
+    #[test]
+    fn v5_database_gains_parse_warnings_column_without_losing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("knowledge-v5.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE documents (
+                    id INTEGER PRIMARY KEY,
+                    collection_id INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    ext TEXT,
+                    mtime INTEGER NOT NULL DEFAULT 0,
+                    size INTEGER NOT NULL DEFAULT 0,
+                    parse_status TEXT NOT NULL DEFAULT 'pending',
+                    n_chunks INTEGER NOT NULL DEFAULT 0,
+                    parsed_at INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(collection_id, path)
+                 );
+                 INSERT INTO documents(id,collection_id,path,name,ext,parse_status,n_chunks,parsed_at)
+                 VALUES(11,7,'/tmp/kept.md','kept.md','md','parsed',3,123);
+                 PRAGMA user_version=5;",
+            )
+            .unwrap();
+        }
+        {
+            let store = Store::open(&path).expect("v5 store must migrate in place to v6");
+            assert_eq!(
+                store
+                    .conn
+                    .lock()
+                    .query_row("SELECT name FROM documents WHERE id=11", [], |r| r
+                        .get::<_, String>(0),)
+                    .unwrap(),
+                "kept.md"
+            );
+            let version: i64 = store
+                .conn
+                .lock()
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+            assert_eq!(SCHEMA_VERSION, 6);
+            let default_json: String = store
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT parse_warnings FROM documents WHERE id=11",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(default_json, "[]");
+            store
+                .conn
+                .lock()
+                .execute(
+                    "UPDATE documents SET parse_warnings='[\"skipped sheet\"]' WHERE id=11",
+                    [],
+                )
+                .unwrap();
+        }
+        // Reopen idempotently: steady-state open preserves values and version.
+        let reopened = Store::open(&path).unwrap();
+        let conn = reopened.conn.lock();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        let kept: String = conn
+            .query_row(
+                "SELECT parse_warnings FROM documents WHERE id=11",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 6);
+        assert_eq!(kept, "[\"skipped sheet\"]");
     }
 }
