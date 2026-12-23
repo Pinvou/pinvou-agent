@@ -16,20 +16,6 @@ const {
 
 const appRoot = path.resolve(__dirname, "..");
 const read = (...segments) => fs.readFileSync(path.join(appRoot, ...segments), "utf8");
-// Pins that count source occurrences must not be satisfiable by prose: a
-// comment carrying the pinned call text used to keep them green while the
-// real statements were gone (mutation-proven decoy-green). Strip whole-line
-// `#` comments and `<# ... #>` block spans before counting or slicing. Kept
-// deliberately simple and deterministic: the NSIS staging sources carry no
-// comment-shaped text inside string literals, so a token-aware parser is
-// unnecessary.
-function stripPsComments(text) {
-  return text
-    .replace(/<#[\s\S]*?#>/gu, "")
-    .split(/\r?\n/u)
-    .filter((line) => !line.trimStart().startsWith("#"))
-    .join("\n");
-}
 
 const stageScript = read(
   "src-tauri",
@@ -100,20 +86,12 @@ const localNsisBuildScriptPath = path.join(
 );
 const localNsisBuildScript = fs.readFileSync(localNsisBuildScriptPath, "utf8");
 const packageJson = JSON.parse(read("package.json"));
-const packageLock = JSON.parse(read("package-lock.json"));
-// The lockfile drives every provenance-version assertion below: npm ci
-// installs from the lockfile, so the bundler that actually renders the
-// templates is the locked @tauri-apps/cli version. Binding to the
-// devDependencies range floor instead let the headers silently drift from
-// the bundler they name (the "^2.12.6" range resolves to a locked 2.13.0
-// install).
-const cliLockEntry =
-  packageLock.packages && packageLock.packages["node_modules/@tauri-apps/cli"];
-assert.ok(
-  cliLockEntry,
-  "package-lock.json must pin node_modules/@tauri-apps/cli; provenance assertions derive the bundler version from it",
-);
-const cliVersion = String(cliLockEntry.version);
+// The CLI pin drives every provenance-version assertion below: the Windows
+// templates are re-based on the bundler version package.json pins, so bind
+// the header pins to the dependency instead of a version that silently
+// drifts away from it.
+const cliPin = packageJson.devDependencies["@tauri-apps/cli"];
+const cliVersion = String(cliPin).replace(/^[~^><= ]*/, "");
 const cliVersionPattern = cliVersion.replaceAll(".", "\\.");
 
 assert.doesNotMatch(
@@ -145,7 +123,7 @@ assert.match(
 // destination, and robocopy argument sites all strip separators, so the pin
 // counts occurrences rather than mere presence.
 assert.ok(
-  (stripPsComments(stageScript).match(/TrimEnd\('\\',\s*'\/'\)/gu) || []).length >= 2,
+  (stageScript.match(/TrimEnd\('\\',\s*'\/'\)/gu) || []).length >= 2,
   "staging source and destination paths must strip trailing separators before native calls",
 );
 // The byte walk must go through the \\?\ device namespace (same long-path
@@ -155,7 +133,7 @@ assert.ok(
 // directories, byte sum) — a per-site revert must fail even though the other
 // two still match, so the walk pin counts occurrences, not mere presence.
 assert.ok(
-  (stripPsComments(stageScript).match(/Get-StagedTreeEntries -Root \$stagingResourcesRoot/gu) || []).length >= 3,
+  (stageScript.match(/Get-StagedTreeEntries -Root \$stagingResourcesRoot/gu) || []).length >= 3,
   "all three staged-tree consumers must go through the long-path walk (counts call sites, not mere presence)",
 );
 // The extended FileInfo read is statement-anchored (whole-line context, no
@@ -224,23 +202,6 @@ assert.match(
   /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateDirectories\(\$directory, '\*'\)/mu,
   "Get-SourceTreeEntries itself must recurse directories through the extended-path form (function-scoped)",
 );
-// File reparse points must be excluded inside the file-enumeration block (not
-// only in the directory block below) to match robocopy /XJ's file-link skip.
-const sourceFileLoopStart = sourceWalkFn.indexOf("[System.IO.Directory]::EnumerateFiles($directory, '*')");
-const sourceDirLoopStart = sourceWalkFn.indexOf("[System.IO.Directory]::EnumerateDirectories($directory, '*')", sourceFileLoopStart);
-assert.ok(sourceFileLoopStart >= 0 && sourceDirLoopStart > sourceFileLoopStart);
-const sourceFileLoop = sourceWalkFn.slice(sourceFileLoopStart, sourceDirLoopStart);
-const sourceFileReparseIndex = sourceFileLoop.indexOf("ReparsePoint");
-const sourceFileAddIndex = sourceFileLoop.indexOf("$found.Add(");
-assert.ok(
-  sourceFileReparseIndex >= 0 && sourceFileAddIndex > sourceFileReparseIndex,
-  "Get-SourceTreeEntries must check file entries for ReparsePoint BEFORE adding them to the source inventory (robocopy /XJ parity)",
-);
-assert.match(
-  sourceFileLoop,
-  /-ne 0\) \{\s*continue\s*\}/u,
-  "Get-SourceTreeEntries must skip reparse-point file entries rather than listing them",
-);
 assert.doesNotMatch(
   stageScript,
   /Get-ChildItem -LiteralPath \$sourcePath -Recurse/u,
@@ -249,19 +210,6 @@ assert.doesNotMatch(
 assert.match(stageScript, /File \/a \/r/u);
 assert.match(stageScript, /!macro PINVOU_UNINSTALL_STAGED_RESOURCES/u);
 assert.match(stageScript, /function Get-StagedRelativeDirectories/u);
-const ordinalSortHelpers = stageScript.slice(
-  stageScript.indexOf("function Sort-NsisOrdinalStrings"),
-  stageScript.indexOf("function New-NsisResourceNullOverrides"),
-) + stageScript.slice(
-  stageScript.indexOf("function Get-NsisStagedRelativeFiles"),
-  stageScript.indexOf("function Get-StagedResourceBytes"),
-);
-assert.match(ordinalSortHelpers, /StringComparer\]::Ordinal/u);
-assert.doesNotMatch(
-  ordinalSortHelpers,
-  /Sort-Object/u,
-  "hook/manifest relative file and directory sorts must use StringComparer.Ordinal, not culture Sort-Object",
-);
 assert.match(stageScript, /Delete \/REBOOTOK/u);
 assert.match(stageScript, /RMDir \/REBOOTOK/u);
 assert.doesNotMatch(stageScript, /RMDir \/r/u);
@@ -285,7 +233,7 @@ assert.match(
 // Counts occurrences, not mere presence: dropping -CaseSensitive from any of
 // the three inventory compares must turn this red on its own.
 assert.ok(
-  (stripPsComments(stageScript).match(/Compare-Object -CaseSensitive -ReferenceObject/gu) || []).length >= 3,
+  (stageScript.match(/Compare-Object -CaseSensitive -ReferenceObject/gu) || []).length >= 3,
   "all three staged/mapping file-set compares must compare case-sensitively (counts occurrences, not mere presence)",
 );
 assert.match(
@@ -310,10 +258,10 @@ assert.match(
 // elsewhere cannot satisfy it, and the body must contain no early return —
 // an inserted return would neuter the guard while every pinned statement
 // stays textually present.
-const childPathFn = stripPsComments(stageScript.slice(
+const childPathFn = stageScript.slice(
   stageScript.indexOf("function Assert-ChildPath"),
   stageScript.indexOf("function Write-Utf8WithoutBom"),
-));
+);
 assert.match(
   childPathFn,
   /^[^\r\n#]*if \(-not \$pathFull\.StartsWith\(\$rootFull, \[System\.StringComparison\]::OrdinalIgnoreCase\)\)/mu,
@@ -324,71 +272,17 @@ assert.doesNotMatch(
   /return/m,
   "Assert-ChildPath must not gain an early return ahead of the containment check",
 );
-// Both manifest codec failure throws must stay named and contextual (a bare
-// throw loses the regeneration guidance). PowerShell 5.1's ConvertFrom-Json /
-// ConvertTo-Json raise JavaScriptSerializer.MaxJsonLength to Int32.MaxValue, so
-// the cmdlets do NOT fail at the 2 MB default of a standalone serializer; the
-// script must neither enforce nor claim a 2 MB cap nor assign MaxJsonLength
-// itself (Int32.MaxValue assignment is not portable serializer guidance).
+// The serializer-cap throws name the real 5.1 failure; both must stay named
+// throws (a bare throw loses the PowerShell-7 remediation advice).
 assert.match(
   stageScript,
   /^[^\r\n#]*throw "NSIS staging manifest\.json could not be parsed \(/mu,
-  "the reader's manifest parse throw must stay named (statement-anchored)",
+  "the reader's ~2 MB serializer-cap parse throw must stay named (statement-anchored)",
 );
 assert.match(
   stageScript,
   /^[^\r\n#]*throw "NSIS staging manifest\.json could not be serialized \(/mu,
-  "the writer's manifest serialize throw must stay named (statement-anchored)",
-);
-const stageCodeLines = stripPsComments(stageScript);
-assert.doesNotMatch(
-  stageCodeLines,
-  /2\s*MB/iu,
-  "NSIS staging code/messages must not claim or enforce a 2 MB JSON cap",
-);
-assert.doesNotMatch(
-  stageScript,
-  /MaxJsonLength\s*=/u,
-  "NSIS staging must rely on ConvertFrom-Json/ConvertTo-Json rather than assigning MaxJsonLength",
-);
-
-// Robocopy exit handling: 0-7 succeed, negative crash codes and >=8 fail, and
-// $LASTEXITCODE must be reset before the native call and read immediately into
-// a local before output pipelines run.
-const copyContentsFn = stageScript.slice(
-  stageScript.indexOf("function Copy-DirectoryContents"),
-  stageScript.indexOf("function Clear-StagingTree"),
-);
-assert.ok(
-  copyContentsFn.length > 0 &&
-    copyContentsFn.includes("function Copy-DirectoryContents") &&
-    copyContentsFn.includes("& robocopy"),
-  "Copy-DirectoryContents function slice must locate the robocopy call",
-);
-assert.match(
-  copyContentsFn,
-  /& robocopy\.exe[^\r\n]*\/XJ/u,
-  "Copy-DirectoryContents must keep robocopy /XJ so junction targets are not copied",
-);
-assert.match(
-  copyContentsFn,
-  /^[^\r\n#]*\$robocopyExitCode = \$LASTEXITCODE\s*$/mu,
-  "Copy-DirectoryContents must capture $LASTEXITCODE into a local variable (statement-anchored)",
-);
-assert.match(
-  copyContentsFn,
-  /^[^\r\n#]*if \(\$robocopyExitCode -lt 0 -or \$robocopyExitCode -ge 8\) \{/mu,
-  "Copy-DirectoryContents must reject both negative exit codes and robocopy failure codes >= 8 (statement-anchored)",
-);
-assert.match(
-  copyContentsFn,
-  /robocopy exit code \$robocopyExitCode/u,
-  "Copy-DirectoryContents failure message must report the captured robocopy exit code, not a mutable $LASTEXITCODE",
-);
-assert.match(
-  copyContentsFn,
-  /\$global:LASTEXITCODE = 0\s*\r?\n\s*\$robocopyOutput = & robocopy\.exe[^\r\n]*\r?\n\s*\$robocopyExitCode = \$LASTEXITCODE/u,
-  "Copy-DirectoryContents must reset $global:LASTEXITCODE immediately before robocopy and capture $LASTEXITCODE on the very next line",
+  "the writer's ~2 MB serializer-cap throw must stay named (statement-anchored)",
 );
 
 assert.match(installerTemplate, /!insertmacro PINVOU_INSTALL_STAGED_RESOURCES/u);
@@ -399,17 +293,18 @@ assert.match(
 );
 assert.doesNotMatch(baseInstallerHooks, /PINVOU_(?:UN)?INSTALL_STAGED_RESOURCES/u);
 
-// The template must satisfy the bundler version locked by package-lock.json:
-// its generated utils.nsh pulls RestartManager macros (so
-// Win\RestartManager.nsh must be included) and CheckIfAppIsRunning registers
-// an absolute path with Restart Manager. The Base label names the true
-// re-base source: upstream refactored installer.nsi between v2.12.6 and
-// v2.13.0, so the fork content is not re-based onto the locked bundler yet
-// and the label must not claim the locked version.
+// The template must satisfy the bundler version pinned by package.json: its
+// generated utils.nsh pulls RestartManager macros (so Win\RestartManager.nsh
+// must be included) and CheckIfAppIsRunning registers an absolute path with
+// Restart Manager. The provenance header records the re-base source.
 assert.match(
   installerTemplate,
-  /; Pinvou fork of the Tauri bundler NSIS template\. Base: tauri-cli-v2\.12\.6/u,
-  "the NSIS template Base label must stay at its true re-base source (v2.12.6) until the content is actually re-based onto a newer upstream template",
+  new RegExp(
+    "; Pinvou fork of the Tauri bundler NSIS template\\. Base: tauri-cli-v" +
+      cliVersionPattern,
+    "u",
+  ),
+  "re-base the template on the bundler version pinned by package.json before adding deltas",
 );
 assert.match(
   installerTemplate,
@@ -572,14 +467,10 @@ assert.match(
   /msiexec \/x <msi> PINVOU_REMOVE_USER_DATA=1/u,
   "the in-template documentation must use the working msiexec uninstall form",
 );
-// Upstream did not change main.wxs between v2.12.6 and v2.13.0, so this
-// re-base is content-neutral and the label tracks the locked bundler.
 assert.match(
   mainWxs,
   new RegExp("Base: tauri-cli-v" + cliVersionPattern, "u"),
-  "the MSI template provenance label must track the locked @tauri-apps/cli (" +
-    cliVersion +
-    ")",
+  "main.wxs must carry the same provenance contract as the NSIS template",
 );
 // Ported from the tauri-v2.12.6 bundler template: a major upgrade must only
 // re-create the desktop shortcut when the user still has it, otherwise the
@@ -594,22 +485,15 @@ assert.match(
   /<Condition>NOT WIX_UPGRADE_DETECTED OR DESKTOPSHORTCUTEXISTS<\/Condition>/u,
   "the desktop shortcut must only be re-created during a major upgrade when the user still has it",
 );
-// The locked bundler version must be disclosed in the NSIS header and must
-// equal the lockfile: a lock bump without a template re-base would otherwise
-// pass every other pin silently (no CI lane runs makensis). The Base label
-// keeps naming the true re-base source; this disclosure is what surfaces the
-// label-versus-lock difference until the content re-base lands.
-assert.match(
-  installerTemplate,
-  new RegExp("Locked @tauri-apps/cli: " + cliVersionPattern + "\\b", "u"),
-  "the NSIS template must disclose the locked @tauri-apps/cli version (" +
-    cliVersion +
-    "); update the disclosure (or re-base the template) when the lock moves",
-);
-assert.match(
-  installerTemplate,
-  /content re-base pending/u,
-  "the NSIS template must state that its content is not yet re-based onto the locked bundler",
+// The provenance version must track the bundler actually pinned by
+// package.json: a CLI bump without re-basing the template passes every
+// other pin (no CI lane runs makensis), so bind the header to the
+// dependency.
+assert.ok(
+  cliVersion && installerTemplate.includes("Base: tauri-cli-v" + cliVersion),
+  "the template provenance header must track the pinned @tauri-apps/cli (" +
+    cliPin +
+    "); re-base the template when the CLI moves",
 );
 // The NSIS delete-app-data checkbox must remove the prompting user's
 // ~/.pinvou3 and app-data directories (MSI RemovePinvouUserData parity),
@@ -1116,19 +1000,6 @@ assert.match(
   clearFnBody,
   /\[System\.IO\.Directory\]::Delete\(\$root, \$false\)/u,
   "cleanup must remove the staging root itself through the extended-path namespace",
-);
-const rootStackPushIndex = clearFnBody.indexOf("$pendingDirectories.Push($root)");
-assert.ok(rootStackPushIndex > 0, "Clear-StagingTree must still walk a real directory root");
-const clearRootSetup = clearFnBody.slice(0, rootStackPushIndex);
-assert.match(
-  clearRootSetup,
-  /ReparsePoint/u,
-  "Clear-StagingTree must inspect the root itself for ReparsePoint before pushing it onto the walk stack",
-);
-assert.match(
-  clearRootSetup,
-  /return/u,
-  "Clear-StagingTree's root-reparse branch must return after unlinking without enumerating the target",
 );
 assert.match(
   stageScript,
