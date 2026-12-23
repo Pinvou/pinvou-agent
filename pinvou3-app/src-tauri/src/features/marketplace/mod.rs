@@ -1093,6 +1093,25 @@ pub(crate) fn unknown_tool_error(tool_id: &str) -> String {
     format!("工具 '{tool_id}' 不存在")
 }
 
+/// Shared lease id derivation for install and uninstall: the landing lease
+/// file name must be identical for both sides so they contend on one flock.
+fn landing_lease_key(tool_id: &str) -> Result<String, String> {
+    let lease_id = tool_id.strip_prefix("skill:").unwrap_or(tool_id);
+    // Windows keeps `:` in the hostile set (drive-relative paths / ADS).
+    // Unix filenames allow it, and legacy custom-MCP pack ids derived
+    // verbatim from such directory names must stay removable. `/` and
+    // NUL escape the journal path on every platform; `\` rides along as
+    // path-separator paranoia.
+    #[cfg(windows)]
+    let hostile = lease_id.is_empty() || lease_id.contains(&['/', '\\', ':', '\0'][..]);
+    #[cfg(not(windows))]
+    let hostile = lease_id.is_empty() || lease_id.contains(&['/', '\\', '\0'][..]);
+    if hostile {
+        return Err(format!("invalid tool id '{tool_id}'"));
+    }
+    Ok(lease_id.to_string())
+}
+
 impl MarketplaceManager<SystemCredentialStore> {
     pub fn new() -> Self {
         Self::with_store(SystemCredentialStore::new())
@@ -1485,7 +1504,13 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         tool_id: &str,
         user_config: &std::collections::HashMap<String, String>,
     ) -> Result<(), String> {
-        self.install_inner(tool_id, user_config, store::BundleSource::Preset, None)
+        self.install_inner(
+            tool_id,
+            user_config,
+            store::BundleSource::Preset,
+            None,
+            false,
+        )
     }
 
     /// 上传/导入包的 MCP 供给（plugin_import 统一上传路径）：与 `install` 同一管线，
@@ -1494,12 +1519,20 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// `source` 即上传来源（`Upload(zip 展示名)`）：镜像写必须直接带正确来源，
     /// 不能依赖调用方事后补写（补写仅 log::warn，失败会让 source 停在 Preset，
     /// 下次卸载误删用户唯一副本 —— 四轮评审 BLOCKER 1）。
+    /// Every production caller (`plugin_import` landing and `recycle_bin`
+    /// restore) already holds this tool's landing lease before calling here.
     pub(crate) fn install_upload(
         &self,
         tool_id: &str,
         source: store::BundleSource,
     ) -> Result<(), String> {
-        self.install_inner(tool_id, &std::collections::HashMap::new(), source, None)
+        self.install_inner(
+            tool_id,
+            &std::collections::HashMap::new(),
+            source,
+            None,
+            true,
+        )
     }
 
     fn install_inner(
@@ -1509,6 +1542,7 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         source: store::BundleSource,
         // test seam: only install_with_python (cfg(test)) passes Some
         python_override: Option<&str>,
+        landing_lease_held: bool,
     ) -> Result<(), String> {
         // Dependency resolution/install runs BEFORE MarketplaceWriteTxn: pip and
         // wheel downloads may do network I/O for up to PIP_INSTALL_TOTAL_BUDGET,
@@ -1541,6 +1575,28 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         let manifest = mcp_catalog::embedded_manifest(tool_id)?
             .or_else(|| self.load_manifest(tool_id))
             .ok_or_else(|| unknown_tool_error(tool_id))?;
+        // Hold the per-tool cross-process landing lease from before dependency
+        // preparation until after the registration commit: an uninstall that
+        // started after this install must serialize behind the lease instead
+        // of completing mid-prep and being undone by this install's commit.
+        // Lock order is landing lease → pip lane / MarketplaceWriteTxn, matching
+        // uninstall (`landing lease → MarketplaceWriteTxn`); neither the pip
+        // lane nor the write txn ever acquires a landing lease. `install_upload`
+        // callers already hold the lease, and the lease is an flock on a fresh
+        // fd so re-locking it here would self-block the calling process. The
+        // manifest lookup runs first so an unknown id still fails with
+        // `unknown_tool_error` without planting a lease file.
+        let lease_id = landing_lease_key(tool_id)?;
+        let mut install_landing_lease = plugin_import::open_landing_lease(&lease_id)
+            .map_err(|error| format!("open the landing lease for {lease_id}: {error}"))?;
+        let _install_landing_guard = if landing_lease_held {
+            None
+        } else {
+            Some(
+                file_lock::lock_write_with_transient_retry!(&mut install_landing_lease)
+                    .map_err(|error| format!("lock the landing lease for {lease_id}: {error}"))?,
+            )
+        };
 
         // Only the embedded catalog may authorize automatic dependency execution. For
         // embedded-catalog tools the compile-time manifest above is likewise the source of
@@ -1726,21 +1782,10 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         // Windows drive colon, NUL) so legit legacy ids pass, and the lease
         // keys on the same stripped id the import pipeline uses, so the
         // exclusion still pairs with the import it serializes against.
-        let lease_id = tool_id.strip_prefix("skill:").unwrap_or(tool_id);
-        // Windows keeps `:` in the hostile set (drive-relative paths / ADS).
-        // Unix filenames allow it, and legacy custom-MCP pack ids derived
-        // verbatim from such directory names must
-        // stay removable. `/` and
-        // NUL escape the journal path on every platform; `\` rides along as
-        // path-separator paranoia.
-        #[cfg(windows)]
-        let hostile = lease_id.is_empty() || lease_id.contains(&['/', '\\', ':', '\0'][..]);
-        #[cfg(not(windows))]
-        let hostile = lease_id.is_empty() || lease_id.contains(&['/', '\\', '\0'][..]);
-        if hostile {
-            return Err(format!("invalid tool id '{tool_id}'"));
-        }
-        let mut landing_lease = plugin_import::open_landing_lease(lease_id)
+        // Derived by `landing_lease_key` (validated before opening any path)
+        // so install and uninstall share one lease id derivation.
+        let lease_id = landing_lease_key(tool_id)?;
+        let mut landing_lease = plugin_import::open_landing_lease(&lease_id)
             .map_err(|error| format!("open the landing lease for {lease_id}: {error}"))?;
         let _landing_lease_guard = file_lock::lock_write_with_transient_retry!(&mut landing_lease)
             .map_err(|error| format!("lock the landing lease for {lease_id}: {error}"))?;
@@ -2965,6 +3010,7 @@ impl<S: CredentialStore> MarketplaceManager<S> {
             user_config,
             store::BundleSource::Preset,
             Some(python_command),
+            false,
         )
     }
 
@@ -3328,7 +3374,7 @@ pub(crate) mod tests {
     /// this pin guards the Drop half of that contract.)
     #[test]
     fn write_transaction_drops_the_market_lock_last() {
-        let source = include_str!("mod.rs");
+        let source = include_str!("mod.rs").replace("\r\n", "\n");
         let struct_start = source
             .find("struct MarketplaceWriteTxn {")
             .expect("MarketplaceWriteTxn struct must exist");
@@ -7240,6 +7286,107 @@ pub(crate) mod tests {
         });
     }
 
+    /// An install paused after Python dependency preparation must still hold
+    /// the per-tool cross-process landing lease, so a concurrent uninstall of
+    /// the same id blocks on the lease until the install commits, then removes
+    /// the committed install and wins the final state.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn install_holds_landing_lease_across_prep_and_orders_uninstall() {
+        with_temp_home(|| {
+            let (python, version) = test_python();
+            let tool_id = "install-lease-order";
+            write_locked_python_tool(tool_id, "install_lease_fixture", &version);
+            let lease_key =
+                landing_lease_key(tool_id).expect("fixture tool id must have a valid lease key");
+
+            let (pause, entered_rx) = InstallPause::new();
+            pause.arm();
+            let _clear_pause = ClearInstallPause;
+
+            let install_python = python.clone();
+            let (install_tx, install_rx) = std::sync::mpsc::channel();
+            let install = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .install_with_python(
+                        tool_id,
+                        &std::collections::HashMap::new(),
+                        &install_python,
+                    );
+                let _ = install_tx.send(result);
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("install must reach the dependency-preparation pause");
+
+            // The lease is an flock on a fresh open description (fd-lock), so a
+            // second open in this process contends the same way another process
+            // would. try_write is non-blocking and the probe fd drops at once.
+            let lease_held_during_prep = {
+                let mut probe = plugin_import::open_landing_lease(&lease_key)
+                    .expect("fixture: probe landing lease must open");
+                matches!(
+                    probe.try_write(),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                )
+            };
+
+            let (uninstall_tx, uninstall_rx) = std::sync::mpsc::channel();
+            let uninstall_tool = tool_id;
+            let uninstall = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .uninstall(uninstall_tool);
+                let _ = uninstall_tx.send(result);
+            });
+            let uninstall_before_release =
+                uninstall_rx.recv_timeout(std::time::Duration::from_millis(300));
+            let uninstall_completed_before_release = uninstall_before_release.is_ok();
+
+            // Disarm before releasing so no later preparation can pause, then
+            // collect and join both workers before asserting so a regressed
+            // ordering fails cleanly without leaving blocked worker threads.
+            *INSTALL_PAUSE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            pause.release();
+
+            let install_result = install_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("install must finish after the pause is released");
+            install.join().expect("install thread must join");
+            let uninstall_result = match uninstall_before_release {
+                Ok(result) => result,
+                Err(_) => uninstall_rx
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .expect("uninstall must finish after the lease is released"),
+            };
+            uninstall.join().expect("uninstall thread must join");
+
+            assert!(
+                lease_held_during_prep,
+                "install must hold the landing lease while dependency preparation is paused"
+            );
+            assert!(
+                !uninstall_completed_before_release,
+                "uninstall must wait on the landing lease held by the paused install"
+            );
+            install_result.expect("install must succeed");
+            assert!(
+                uninstall_result.expect("uninstall must succeed"),
+                "uninstall after the install commit must remove the install record"
+            );
+            let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            assert!(
+                !manager.installed_ids().contains(&tool_id.to_string()),
+                "the uninstall serialized after install must win the final installed state"
+            );
+            assert!(
+                read_mcp_json()["servers"].get(tool_id).is_none(),
+                "the uninstall serialized after install must remove the mcp.json entry"
+            );
+        });
+    }
+
     /// A failed install must release both the marketplace write transaction and
     /// the pending environment reservation, so a peer writer is not blocked and
     /// the next prune can reclaim the never-registered environment.
@@ -7301,7 +7448,7 @@ pub(crate) mod tests {
 
     #[test]
     fn dependency_install_lanes_sit_before_marketplace_write_lock() {
-        let source = include_str!("mod.rs");
+        let source = include_str!("mod.rs").replace("\r\n", "\n");
         let production = &source[..source
             .find("#[cfg(test)]\n// Tests borrow platform::paths::tests::ENV_LOCK")
             .expect("production/test split marker must exist")];

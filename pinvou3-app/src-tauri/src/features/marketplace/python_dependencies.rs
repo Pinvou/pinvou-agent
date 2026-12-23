@@ -2107,7 +2107,7 @@ mod tests {
     /// mutations here; only this pin catches them offline.
     #[test]
     fn wheel_lane_wiring_pins_deadline_precheck_and_clamped_download_budget() {
-        let source = include_str!("python_dependencies.rs");
+        let source = include_str!("python_dependencies.rs").replace("\r\n", "\n");
         let production = &source[..source
             .find("#[cfg(test)]\nmod tests {")
             .expect("test module boundary must exist")];
@@ -2157,7 +2157,7 @@ mod tests {
 
         // Pin only the `download_verified_blocking` function body, not the
         // whole file (which also holds async downloaders and constants).
-        let dl_source = include_str!("../../platform/download.rs");
+        let dl_source = include_str!("../../platform/download.rs").replace("\r\n", "\n");
         let dl_start = dl_source
             .find("pub(crate) fn download_verified_blocking(")
             .expect("download_verified_blocking must exist");
