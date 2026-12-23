@@ -25,9 +25,9 @@ FORK_GUARD = ROOT / "scripts" / "fork-guard.sh"
 # 当前登记下限(main @ c08c8c022 起 docs/fork-modifications.md 登记为 64)。
 REGISTERED_FLOOR = 64
 
-# 指纹层总数下限:#963 评审修复波次从 364 提升到当前精确登记数 459
+# 指纹层总数下限:#963 修复波次提升到 459,#977 叠加自身 2 条后为精确登记数 461
 # (fork-guard.sh 字面量、本常量、docs/fork-modifications.md 三处同步)。
-REGISTERED_FINGERPRINT_FLOOR = 459
+REGISTERED_FINGERPRINT_FLOOR = 461
 
 
 def _extract_array_block(text):
