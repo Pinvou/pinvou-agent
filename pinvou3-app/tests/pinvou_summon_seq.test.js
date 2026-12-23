@@ -297,11 +297,23 @@ test('background hydrate raising the ledger seq cannot strand an in-flight summo
     metadata: { id: 's2', message_count: 4 },
   });
   await drain();
-  pending.find((p) => p.call.command === 'get_session_pinvou_reviews').resolve([
-    { pos: 1, seq: 99, review: {} },
-  ]);
+  // 合并后 ensureSessionBufferLoaded 对 reviews 只读一次：hydrate 后、时间线
+  // 读取前的单次 loadPinvouReviewsForSession。这里只 resolve **一条**并断言
+  // 之后再无第二条 reviews 读取——旧实现 resolve 全部挂起项，会把「读了两次」
+  // 的回归静默吞掉（base 在第二次读取时即失败）。
+  const reviewsReads = pending.filter((p) => p.call.command === 'get_session_pinvou_reviews');
+  assert.strictEqual(reviewsReads.length, 1,
+    'the merged ensure must issue exactly one reviews read before the timeline read');
+  reviewsReads[0].resolve([{ pos: 1, seq: 99, review: {} }]);
   await drain();
-  pending.find((p) => p.call.command === 'get_session_timeline').resolve([]);
+  assert.strictEqual(
+    pending.filter((p) => p.call.command === 'get_session_pinvou_reviews').length,
+    1,
+    'no second reviews read may be issued after the first one resolves',
+  );
+  const timelinePending = pending.find((p) => p.call.command === 'get_session_timeline');
+  assert.ok(timelinePending, 'background hydrate must reach the timeline read');
+  timelinePending.resolve([]);
   await ensureDone;
   // 缺陷前提成立：后台抬底确实把全局账目序抬过了在途召唤的 seq——旧实现此处
   // 之后 A 永远结算不了。ticket 必须纹丝不动。
@@ -435,11 +447,11 @@ test('persistPinvouReviews rides the same chain behind a pending settle save', a
   await persisted; // returns the chain tail — must resolve, not hang
 });
 
-test('chained saves keep the sid captured at record time', async () => {
+test('chained saves keep the sid captured at record time and survive a rejected write', async () => {
   const log = [];
   const { invoke, pending } = makeDeferredInvoke(log);
   const state = { activeSessionId: 's1', messages: [{}], pinvouReviews: [] };
-  const sandbox = { invoke, state, notify: () => {}, console };
+  const sandbox = { invoke, state, notify: () => {}, console: { warn: () => {} } };
   vm.runInNewContext(
     `${extractSaveChainBlock(sharedBaseSource)}\nthis.__record = recordPinvouReview;`,
     sandbox,
@@ -449,16 +461,54 @@ test('chained saves keep the sid captured at record time', async () => {
   sandbox.__record({ verdict: 'fail', issues: [] }, 1);
   await drain();
   assert.strictEqual(log.length, 1, 'settle save started');
-  // Session switches while save #1 is pending: the queued write must still
-  // target the session the entry belongs to.
+  // Queue save #2 BEFORE switching sessions and before save #1 settles:
+  // both writes must carry s1 even when their .then callback runs after the
+  // active session changed (catches lazy state.activeSessionId reads).
+  sandbox.__record({ verdict: 'pass', issues: [] }, 2);
   state.activeSessionId = 's2';
-  pending[0].resolve(null);
+  // Reject save #1: without the chain's .catch recovery, save #2 would never run.
+  pending[0].reject(new Error('injected first write failure'));
   await drain();
+  assert.strictEqual(log.length, 2, 'a rejected save must not break the chain for the queued save');
   assert.strictEqual(
     log[0].payload.sessionId,
     's1',
     'sid is captured synchronously at record time — no cross-session snapshot contamination',
   );
+  assert.strictEqual(
+    log[1].payload.sessionId,
+    's1',
+    'queued second write also keeps the session captured at enqueue time',
+  );
+  assert.strictEqual(log[1].payload.reviews.length, 2, 'second snapshot carries both entries');
+  pending[1].resolve(null);
+  await drain();
+});
+
+test('persistPinvouReviews queued before a session switch survives a rejected write ahead of it', async () => {
+  const log = [];
+  const { invoke, pending } = makeDeferredInvoke(log);
+  const state = { activeSessionId: 's1', messages: [{}], pinvouReviews: [] };
+  const sandbox = { invoke, state, notify: () => {}, console: { warn: () => {} } };
+  vm.runInNewContext(
+    `${extractSaveChainBlock(sharedBaseSource)}\n` +
+      'this.__record = recordPinvouReview;\nthis.__persist = persistPinvouReviews;',
+    sandbox,
+    { filename: 'pinvou-persist-chain-sid.js' },
+  );
+
+  sandbox.__record({ verdict: 'fail', issues: [{ text: 'A' }] }, 1);
+  await drain();
+  assert.strictEqual(log.length, 1, 'settle save started');
+  const persisted = sandbox.__persist();
+  state.activeSessionId = 's2';
+  pending[0].reject(new Error('injected settle write failure'));
+  await drain();
+  assert.strictEqual(log.length, 2, 'persistPinvouReviews still runs after the preceding save rejects');
+  assert.strictEqual(log[1].payload.sessionId, 's1', 'persistPinvouReviews captured sid at enqueue time');
+  assert.strictEqual(log[1].payload.reviews.length, 1);
+  pending[1].resolve(null);
+  await persisted;
 });
 
 // r7 审 m3：settle 门本身此前零自动化覆盖（JS-only 行为，仅注释守护）——重构

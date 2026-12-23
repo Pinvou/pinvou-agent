@@ -329,7 +329,7 @@ try {
   assert.match(yoloCard, /data-testid="native-yolo-confirm"/, 'yolo 确认卡渲染');
   assert.match(view, /needsYoloConfirmation\(prefs\)/, '切 yolo 前过确认门');
   assert.doesNotMatch(view, /mountedId: null, mode: 'yolo'/, '不再写死 yolo 初始 mode');
-  assert.doesNotMatch(view, /\|\| 'yolo'/, '不再有 || yolo 兜底');
+  assert.doesNotMatch(view, /\|\| 'yolo'/, '不再有 || \'yolo\' 兜底');
 
   // ── tri-mode：auto 目标永不弹一次性确认门（门只对 yolo）─────────────
   // switchNativeMode 的确认门钉在 yolo 分支上（v3.5：不再绑定 isPlan——

@@ -14,9 +14,10 @@ const updaterSource = fs.readFileSync(
 
 // Sibling of updater_progress_state.test.mjs: that file re-pins the 200 ms
 // progress-coalescing machinery (reintroduced as the frontend contract for
-// the backend resuming `update:progress`), while this file keeps a direct
-// unit pin for the download/install state machine's failure, cancel, and
-// completion transitions.
+// the backend resuming `update:progress`); the backend event wiring itself is
+// pinned separately by updater_progress_events.test.mjs. This file keeps a
+// direct unit pin for the download/install state machine's failure, cancel,
+// and completion transitions.
 function loadUpdaterFeature(options = {}) {
   const root = { __PINVOU_TAURI_BRIDGE_FEATURES__: {} };
   vm.runInNewContext(updaterSource, { window: root });
