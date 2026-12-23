@@ -2878,6 +2878,7 @@ dependencies = [
  "tower-http 0.7.1",
  "url",
  "wait-timeout",
+ "zip",
 ]
 
 [[package]]

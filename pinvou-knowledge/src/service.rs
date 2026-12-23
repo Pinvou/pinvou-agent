@@ -950,10 +950,40 @@ impl KnowledgeService {
         let relative = PathBuf::from(random_secret(18)).join(&filename);
         let absolute = self.documents_dir.join(&relative);
         write_atomic(&absolute, &bytes)?;
-        let prepared = match self.prepare_index(&absolute) {
+        let (chunks, warnings) = match prepare_chunks_from_file(&absolute) {
             Ok(value) => value,
             Err(error) => {
                 let _ = std::fs::remove_file(&absolute);
+                // 与下方其余失败分支一致：随机命名的暂存目录也必须清掉，
+                // 否则每次解析失败的替换都会在 documents_dir 里留一个空壳。
+                let _ = std::fs::remove_dir(absolute.parent().unwrap_or(&self.documents_dir));
+                return Err(error);
+            }
+        };
+        // 替换完整性闸(fail closed):新文件只能部分解析、而旧文档携带的
+        // 是完整索引时,拒绝用部分索引覆盖完整索引——那会让搜索可见范围
+        // 静默退化。旧文档本就不存在索引(failed/pending)或同样是部分索引
+        // 时,部分新索引仍是改进,放行(告警随落库上浮)。拒绝文案带上
+        // 解析告警本身(创建时已截断,规模有界)：它是用户修复文件的直接
+        // 证据，且该错误会原样透传到客户端 UI。
+        if !warnings.is_empty()
+            && current.document.status == "ready"
+            && current.document.parse_warnings.is_empty()
+        {
+            let _ = std::fs::remove_file(&absolute);
+            let _ = std::fs::remove_dir(absolute.parent().unwrap_or(&self.documents_dir));
+            return Err(format!(
+                "the replacement file only partially parsed ({}) and would downgrade the \
+                 complete index to a partial one; the existing index was kept — fix the \
+                 file and retry",
+                warnings.join("; ")
+            ));
+        }
+        let vectors = match self.embed_chunks(&chunks) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = std::fs::remove_file(&absolute);
+                let _ = std::fs::remove_dir(absolute.parent().unwrap_or(&self.documents_dir));
                 return Err(error);
             }
         };
@@ -969,8 +999,9 @@ impl KnowledgeService {
                 storage_path: &relative.to_string_lossy(),
                 size: bytes.len() as i64,
                 sha256: &sha256_hex(&bytes),
-                chunks: &prepared.0,
-                vectors: &prepared.1,
+                chunks: &chunks,
+                vectors: &vectors,
+                warnings: &warnings,
             },
         ) {
             let _ = std::fs::remove_file(&absolute);
@@ -1033,7 +1064,16 @@ impl KnowledgeService {
             return Ok(());
         }
         let absolute = self.documents_dir.join(&stored.storage_path);
-        let prepared = match self.prepare_index(&absolute) {
+        let (chunks, warnings) = match prepare_chunks_from_file(&absolute) {
+            Ok(value) => value,
+            Err(error) => {
+                self.store
+                    .mark_document_failed(document_id, &error)
+                    .map_err(|db_error| db_error.to_string())?;
+                return Err(error);
+            }
+        };
+        let vectors = match self.embed_chunks(&chunks) {
             Ok(value) => value,
             Err(error) => {
                 self.store
@@ -1050,8 +1090,9 @@ impl KnowledgeService {
                 storage_path: &stored.storage_path,
                 size: stored.document.size,
                 sha256: &stored.document.sha256,
-                chunks: &prepared.0,
-                vectors: &prepared.1,
+                chunks: &chunks,
+                vectors: &vectors,
+                warnings: &warnings,
             },
         ) {
             let message = format!("索引落库失败：{error}");
@@ -1061,12 +1102,9 @@ impl KnowledgeService {
         Ok(())
     }
 
-    fn prepare_index(&self, path: &Path) -> Result<(Vec<String>, Vec<Vec<f32>>), String> {
-        let text = parse_document(path)?;
-        let chunks = prepare_chunks(&text)?;
-        if chunks.is_empty() {
-            return Err("文档没有可索引文本".to_string());
-        }
+    /// 解析并分块(不含嵌入)。告警(如被跳过的工作表)随分块一起返回,
+    /// 供 ready-with-warning 落库与替换完整性闸使用。
+    fn embed_chunks(&self, chunks: &[String]) -> Result<Vec<Vec<f32>>, String> {
         let embedder = self
             .embedder
             .read()
@@ -1090,7 +1128,7 @@ impl KnowledgeService {
         if vectors.len() != chunks.len() {
             return Err("embedding 返回的向量数量不完整".to_string());
         }
-        Ok((chunks, vectors))
+        Ok(vectors)
     }
 
     pub fn trash_document(&self, id: i64) -> Result<(), String> {
@@ -1532,6 +1570,26 @@ fn prepare_chunks(text: &str) -> Result<Vec<String>, String> {
         ));
     }
     Ok(chunks)
+}
+
+/// 解析并分块(不含嵌入)。部分索引告警(如被跳过的工作表)随分块一起
+/// 返回,供 ready-with-warning 落库与替换完整性闸使用。
+fn prepare_chunks_from_file(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+    let parsed = parse_document(path)?;
+    let chunks = prepare_chunks(&parsed.text)?;
+    if chunks.is_empty() {
+        // 正文为空 ≠ 原因也空:工作簿里每张表都被跳过时,告警正是用户
+        // 唯一能看到的证据,必须并入错误继续上浮,不能在空分块分支丢弃
+        // (否则"全部工作表被跳过"伪装成普通的不可解析失败)。
+        if parsed.warnings.is_empty() {
+            return Err("the document has no indexable text".to_string());
+        }
+        return Err(format!(
+            "the document has no indexable text ({})",
+            parsed.warnings.join("; ")
+        ));
+    }
+    Ok((chunks, parsed.warnings))
 }
 
 fn validate_vectors(vectors: &[Vec<f32>]) -> Result<(), String> {
@@ -2527,5 +2585,306 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(&format!(".{MODEL_NAME}.candidate-"))
         }));
+    }
+
+    // —— 替换完整性闸:部分文件不得静默覆盖完整索引 ——
+    // 旧索引用 store 直接纳库构造(无模型环境无法经全流程产生完整索引);
+    // 完整性闸的判定只依赖解析告警,嵌入发生在闸之后,不影响这里的语义。
+    fn seed_ready_document(
+        service: &KnowledgeService,
+        collection_id: i64,
+        name: &str,
+        ext: Option<&str>,
+        sha: &str,
+        warnings: &[&str],
+    ) -> i64 {
+        let document = service
+            .store
+            .insert_document(collection_id, name, ext, "managed-seed", 8, sha)
+            .unwrap();
+        let chunks = vec!["seeded chunk".to_string()];
+        let vectors = vec![vec![1.0_f32, 0.0]];
+        let warnings = warnings
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>();
+        service
+            .store
+            .replace_document_index(
+                document.id,
+                DocumentIndexUpdate {
+                    name,
+                    ext,
+                    storage_path: "managed-seed",
+                    size: 8,
+                    sha256: sha,
+                    chunks: &chunks,
+                    vectors: &vectors,
+                    warnings: &warnings,
+                },
+            )
+            .unwrap();
+        document.id
+    }
+
+    // broken(溢出行号,触发跳过告警)+ good 两张表的部分工作簿。
+    fn partial_xlsx_bytes() -> Vec<u8> {
+        use crate::parser::test_fixtures::{
+            GOOD_SHEET_XML, OVERFLOW_SHEET_XML, ROOT_RELS, XLSX_CONTENT_TYPES, workbook_rels_xml,
+            workbook_xml, xlsx_bytes,
+        };
+        xlsx_bytes(&[
+            ("[Content_Types].xml", XLSX_CONTENT_TYPES),
+            ("_rels/.rels", ROOT_RELS),
+            (
+                "xl/workbook.xml",
+                workbook_xml(&[("broken", "rId1"), ("good", "rId2")]).as_str(),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                workbook_rels_xml(&[
+                    ("rId1", "worksheets/sheet1.xml"),
+                    ("rId2", "worksheets/sheet2.xml"),
+                ])
+                .as_str(),
+            ),
+            ("xl/worksheets/sheet1.xml", OVERFLOW_SHEET_XML),
+            ("xl/worksheets/sheet2.xml", GOOD_SHEET_XML),
+        ])
+    }
+
+    // 每张表都被跳过的工作簿:正文为空,告警是用户唯一能看到的原因。
+    fn all_skipped_xlsx_bytes() -> Vec<u8> {
+        use crate::parser::test_fixtures::{
+            OVERFLOW_SHEET_XML, ROOT_RELS, XLSX_CONTENT_TYPES, workbook_rels_xml, workbook_xml,
+            xlsx_bytes,
+        };
+        xlsx_bytes(&[
+            ("[Content_Types].xml", XLSX_CONTENT_TYPES),
+            ("_rels/.rels", ROOT_RELS),
+            (
+                "xl/workbook.xml",
+                workbook_xml(&[("broken", "rId1")]).as_str(),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                workbook_rels_xml(&[("rId1", "worksheets/sheet1.xml")]).as_str(),
+            ),
+            ("xl/worksheets/sheet1.xml", OVERFLOW_SHEET_XML),
+        ])
+    }
+
+    // 全部工作表被跳过:空分块分支必须把解析告警并入错误继续上浮,不得
+    // 伪装成普通的不可解析失败(告警是唯一的原因信号);解析失败的替换
+    // 分支与其它失败分支一致,必须连随机命名的暂存目录一起清掉。
+    #[test]
+    fn a_fully_skipped_workbook_reports_its_warnings_and_cleans_the_staging_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let service = KnowledgeService::boot(root.path().to_path_buf(), None)
+            .unwrap()
+            .service;
+        let collection = service
+            .create_collection(CreateCollectionRequest {
+                name: "tables".to_string(),
+                description: None,
+            })
+            .unwrap();
+        let document_id = seed_ready_document(
+            &service,
+            collection.id,
+            "full.xlsx",
+            Some("xlsx"),
+            "old-sha",
+            &[],
+        );
+
+        let error = service
+            .replace_document_blocking(document_id, "skipped.xlsx", all_skipped_xlsx_bytes())
+            .unwrap_err();
+        assert!(
+            error.contains("no indexable text"),
+            "the empty-body failure must still be named: {error}"
+        );
+        assert!(
+            error.contains("was skipped"),
+            "the skipped-sheet warnings must keep flowing on the empty-chunk path: {error}"
+        );
+        // 旧索引原封不动;暂存文件与目录都不残留。
+        let stored = service.store.document(document_id, false).unwrap().unwrap();
+        assert_eq!(stored.document.sha256, "old-sha");
+        assert_eq!(stored.document.status, "ready");
+        assert_eq!(
+            std::fs::read_dir(&service.documents_dir).unwrap().count(),
+            0,
+            "the parse-error branch must not leak the staging directory"
+        );
+    }
+
+    #[test]
+    fn replace_refuses_a_partial_file_over_a_complete_prior_index() {
+        let root = tempfile::tempdir().unwrap();
+        let service = KnowledgeService::boot(root.path().to_path_buf(), None)
+            .unwrap()
+            .service;
+        let collection = service
+            .create_collection(CreateCollectionRequest {
+                name: "tables".to_string(),
+                description: None,
+            })
+            .unwrap();
+        let document_id = seed_ready_document(
+            &service,
+            collection.id,
+            "full.xlsx",
+            Some("xlsx"),
+            "old-sha",
+            &[],
+        );
+
+        let error = service
+            .replace_document_blocking(document_id, "partial.xlsx", partial_xlsx_bytes())
+            .unwrap_err();
+        assert!(
+            error.contains("partially parsed") && error.contains("the existing index was kept"),
+            "refusal must name the partial-over-complete regression: {error}"
+        );
+        // 拒绝文案必须带上解析告警本身——它们是用户修复文件的直接证据。
+        assert!(
+            error.contains("Worksheet broken was skipped"),
+            "the refusal must carry the parse warnings: {error}"
+        );
+
+        // 旧索引原封不动:记录、内容块与告警状态都没有被部分索引覆盖。
+        let stored = service.store.document(document_id, false).unwrap().unwrap();
+        assert_eq!(stored.document.name, "full.xlsx");
+        assert_eq!(stored.document.sha256, "old-sha");
+        assert_eq!(stored.document.status, "ready");
+        assert!(stored.document.parse_warnings.is_empty());
+        assert_eq!(stored.document.n_chunks, 1);
+        // 暂存的新文件必须清掉,documents_dir 不留残余。
+        assert_eq!(
+            std::fs::read_dir(&service.documents_dir).unwrap().count(),
+            0,
+            "the staged partial replacement must not leave files behind"
+        );
+    }
+
+    #[test]
+    fn replace_allows_a_partial_file_when_the_prior_index_is_not_complete() {
+        let root = tempfile::tempdir().unwrap();
+        let service = KnowledgeService::boot(root.path().to_path_buf(), None)
+            .unwrap()
+            .service;
+        let collection = service
+            .create_collection(CreateCollectionRequest {
+                name: "tables".to_string(),
+                description: None,
+            })
+            .unwrap();
+        // 旧文档同样是部分索引:部分新索引不是退化,闸必须放行。
+        let document_id = seed_ready_document(
+            &service,
+            collection.id,
+            "partial-old.xlsx",
+            Some("xlsx"),
+            "old-sha",
+            &["Worksheet broken was skipped: overflow"],
+        );
+
+        let error = service
+            .replace_document_blocking(document_id, "partial.xlsx", partial_xlsx_bytes())
+            .unwrap_err();
+        // 放行后的下一站是嵌入;无模型环境在此失败,证明拒绝没有提前触发。
+        assert!(error.contains("embedding"), "{error}");
+        assert!(!error.contains("the existing index was kept"), "{error}");
+        assert_eq!(
+            std::fs::read_dir(&service.documents_dir).unwrap().count(),
+            0,
+            "the failed embed path must not leave the staged file behind"
+        );
+    }
+
+    #[test]
+    fn replace_allows_partial_over_failed_or_pending_prior_status() {
+        let root = tempfile::tempdir().unwrap();
+        let service = KnowledgeService::boot(root.path().to_path_buf(), None)
+            .unwrap()
+            .service;
+        let collection = service
+            .create_collection(CreateCollectionRequest {
+                name: "tables".to_string(),
+                description: None,
+            })
+            .unwrap();
+
+        let failed_id = seed_ready_document(
+            &service,
+            collection.id,
+            "failed.xlsx",
+            Some("xlsx"),
+            "failed-sha",
+            &[],
+        );
+        service
+            .store
+            .mark_document_failed(failed_id, "previous failure")
+            .unwrap();
+        let error = service
+            .replace_document_blocking(failed_id, "partial.xlsx", partial_xlsx_bytes())
+            .unwrap_err();
+        assert!(error.contains("embedding"), "{error}");
+        assert!(!error.contains("the existing index was kept"), "{error}");
+
+        let pending = service
+            .store
+            .insert_document(
+                collection.id,
+                "pending.xlsx",
+                Some("xlsx"),
+                "managed-pending",
+                8,
+                "pending-sha",
+            )
+            .unwrap();
+        assert_eq!(pending.status, "pending");
+        let error = service
+            .replace_document_blocking(pending.id, "partial.xlsx", partial_xlsx_bytes())
+            .unwrap_err();
+        assert!(error.contains("embedding"), "{error}");
+        assert!(!error.contains("the existing index was kept"), "{error}");
+    }
+
+    #[test]
+    fn replace_allows_a_complete_file_over_a_complete_index() {
+        let root = tempfile::tempdir().unwrap();
+        let service = KnowledgeService::boot(root.path().to_path_buf(), None)
+            .unwrap()
+            .service;
+        let collection = service
+            .create_collection(CreateCollectionRequest {
+                name: "tables".to_string(),
+                description: None,
+            })
+            .unwrap();
+        let document_id = seed_ready_document(
+            &service,
+            collection.id,
+            "full.xlsx",
+            Some("xlsx"),
+            "old-sha",
+            &[],
+        );
+
+        // 完整 → 完整是既有良性路径,闸不得拦截。
+        let error = service
+            .replace_document_blocking(document_id, "fresh.md", b"# complete text".to_vec())
+            .unwrap_err();
+        assert!(error.contains("embedding"), "{error}");
+        assert!(!error.contains("the existing index was kept"), "{error}");
+        assert_eq!(
+            std::fs::read_dir(&service.documents_dir).unwrap().count(),
+            0,
+            "the failed embed path must not leave the staged file behind"
+        );
     }
 }
