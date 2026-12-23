@@ -334,6 +334,12 @@ try {
         $bytes = [System.Text.Encoding]::ASCII.GetBytes($resp)
         $stream.Write($bytes, 0, $bytes.Length)
         $stream.Flush()
+      } elseif ($mode -eq 'sasredirect' -and $path -eq '/sas-start') {
+        $loc = '/sas-hop2?sig=abc%2Bdef%3D%3D&rscd=attachment%3B+filename%3Dx.zip'
+        $resp = "HTTP/1.1 302 Found`r`nLocation: $loc`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($resp)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
       } elseif ($mode -eq 'truncated') {
         # Valid chunked framing carrying only 3 bytes when caller expects 16:
         # Content-Length is absent so the failure comes from exact-byte copy.
@@ -378,6 +384,27 @@ try {
   [void]$ps.AddScript($serverScript).AddArgument($loopbackState).AddArgument($loopListener)
   $handle = $ps.BeginInvoke()
   $loopbackServer = @{ Runspace = $rs; PowerShell = $ps; Handle = $handle }
+
+  Invoke-Case 'ImportFunctionsOnly dot-sourcing never clobbers switch or runs main body' {
+    $childScript = Join-Path $fixtureRoot ('import-only-' + [Guid]::NewGuid().ToString('N') + '.ps1')
+    $rPath = $runtimeScripts.Replace("'", "''")
+    $nPath = $nsisScripts.Replace("'", "''")
+    $childBody = @"
+`$ErrorActionPreference = 'Stop'
+. '$rPath\init-submodule.ps1' -ImportFunctionsOnly
+if (`$ImportFunctionsOnly -ne `$true) { throw 'init-submodule clobbered ImportFunctionsOnly' }
+. '$rPath\resolve-runtime.ps1' -ImportFunctionsOnly
+if (`$ImportFunctionsOnly -ne `$true) { throw 'resolve-runtime clobbered ImportFunctionsOnly' }
+. '$nPath\stage-resources.ps1' -ImportFunctionsOnly
+if (`$ImportFunctionsOnly -ne `$true) { throw 'stage-resources clobbered ImportFunctionsOnly' }
+Write-Output 'ALL_IMPORT_ONLY_OK'
+"@
+    [System.IO.File]::WriteAllText($childScript, $childBody, [System.Text.Encoding]::UTF8)
+    $hostExe = (Get-Process -Id $PID).Path
+    $out = @(& $hostExe -NoProfile -ExecutionPolicy Bypass -File $childScript)
+    Assert-True ($LASTEXITCODE -eq 0) "import-only child exited ${LASTEXITCODE}: $($out -join ' | ')"
+    Assert-True (($out -join "`n") -ceq 'ALL_IMPORT_ONLY_OK') "import-only child must print only ALL_IMPORT_ONLY_OK, got: $($out -join ' | ')"
+  }
 
   try {
     foreach ($key in @('HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy')) {
@@ -433,6 +460,20 @@ try {
       Assert-True ($loopMsg -match 'Too many redirects') ">5 redirects must fail with redirect budget error (got: $loopMsg)"
       Assert-True (($loopbackState.Paths.Count - $beforeLoop) -eq 6) 'more than 5 redirects must stop after 6 requests'
       Assert-True (-not [System.IO.File]::Exists((Get-ReleaseExtendedPath $destLoop))) 'redirect loop failure must leave no destination file'
+    }
+
+    Invoke-Case 'HttpClient redirect preserves percent-encoded SAS query bytes on the wire' {
+      $loopbackState.Mode = 'sasredirect'
+      $before = $loopbackState.Paths.Count
+      $destSas = Join-Path $fixtureRoot ('sas-' + [Guid]::NewGuid().ToString('N') + '.bin')
+      Write-RuntimeReleaseDownload -Uri ([Uri]"http://127.0.0.1:$loopPort/sas-start") -Destination $destSas -ExpectedBytes $bodyLen
+      Assert-True (($loopbackState.Paths.Count - $before) -eq 2) 'SAS redirect must make exactly 2 requests'
+      $lastIdx = $loopbackState.Paths.Count - 1
+      $hop2Target = [string]$loopbackState.Paths[$lastIdx]
+      $expectedTarget = '/sas-hop2?sig=abc%2Bdef%3D%3D&rscd=attachment%3B+filename%3Dx.zip'
+      Assert-True ($hop2Target -ceq $expectedTarget) "redirect wire target must preserve SAS percent-encoding, got: $hop2Target"
+      $gotSas = Get-IndependentSha256 ([System.IO.File]::ReadAllBytes($destSas))
+      Assert-True ($gotSas -ceq (Get-IndependentSha256 ([byte[]]$loopbackState.Body))) 'SAS hop 2 body must match served bytes'
     }
 
     Invoke-Case 'Write-RuntimeReleaseDownload deletes partial destination on body failure' {

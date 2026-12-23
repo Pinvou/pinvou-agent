@@ -231,12 +231,15 @@ function Write-RuntimeReleaseDownload {
           $status = [int]$response.StatusCode
         }
         if ($status -in @(301, 302, 303, 307, 308)) {
-          $location = if ($null -ne $tunnel) { [string]$tunnel.Headers['Location'] } else { [string]$response.Headers.Location }
+          # On .NET Framework Uri.ToString() uses V1ToStringUnescape and turns
+          # percent-encoded SAS bytes (%2B, %3D, %3B) into literal +, =, ; which
+          # Azure SAS decodes differently (HTTP 403). Keep OriginalString escapes.
+          $location = if ($null -ne $tunnel) { [string]$tunnel.Headers['Location'] } else { $response.Headers.Location.OriginalString }
           if (-not $location) { throw 'Runtime asset redirect has no location.' }
           $Uri = [Uri]::new($Uri, $location)
           continue
         }
-        if ($status -ne 200) { throw "Runtime Release download failed with HTTP $status for $Uri." }
+        if ($status -ne 200) { throw "Runtime Release download failed with HTTP $status for $($Uri.GetLeftPart([UriPartial]::Path))." }
         $length = if ($null -ne $tunnel) { $tunnel.ContentLength } else { $response.Content.Headers.ContentLength }
         if ($null -ne $length -and $length -ne $ExpectedBytes) { throw 'Runtime Release Content-Length differs from the locked size.' }
         $body = $null

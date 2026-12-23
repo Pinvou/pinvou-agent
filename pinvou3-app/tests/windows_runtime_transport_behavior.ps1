@@ -11,7 +11,7 @@ $ErrorActionPreference = "Stop"
 
 $appRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $transportPath = Join-Path $appRoot "src-tauri\packaging\windows\runtime\scripts\release-assets.ps1"
-. $transportPath
+. $transportPath -ImportFunctionsOnly
 # Load Body explicitly: release-assets.ps1 defines functions only and loads
 # RuntimeReleaseBody.cs lazily inside Write-RuntimeReleaseDownload.
 if (-not ('Pinvou.RuntimeRelease.Body' -as [type])) {
