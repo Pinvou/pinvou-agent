@@ -13,6 +13,7 @@
 //!
 //! 复用 [`crate::platform::hashing::sha256_file`] 做校验,不重复实现 sha256。
 
+use std::error::Error as _;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -249,6 +250,8 @@ pub(crate) enum BlockingDownloadFailure {
     CreatePart(String),
     /// 下载写入失败。
     WritePart(String),
+    /// Response body network read failure or timeout (not a local write failure).
+    ReadBody(String),
     /// 刷盘失败。
     SyncPart(String),
     /// 读取落盘文件计算 sha256 失败。
@@ -267,10 +270,14 @@ pub(crate) enum BlockingDownloadFailure {
 pub(crate) enum BlockingDownloadError {
     /// 下载客户端构建失败(未进入候选循环);载荷为底层 reqwest 错误文本。
     ClientBuild(String),
-    /// 所有候选均失败。逐候选文本已本地化;请求级失败带 `[host]` 前缀
-    /// (非默认端口写成 `host:port`,同主机多候选可区分),无效 URL 不带
-    /// 前缀——与两调用方原有聚合格式逐条一致。空 Vec 等价于「没有候选」。
-    Exhausted(Vec<String>),
+    /// All attempted candidates failed. `failures` holds one localized entry per
+    /// candidate actually attempted (before any budget-break stop), and
+    /// `budget_reason` is `Some` only when the loop broke early on total budget
+    /// exhaustion (carrying that reason even when `failures` is non-empty).
+    Exhausted {
+        failures: Vec<String>,
+        budget_reason: Option<String>,
+    },
 }
 
 /// 同步下载骨架的调用方差异。机制见 [`download_verified_blocking`]。
@@ -303,16 +310,39 @@ pub(crate) struct BlockingArtifactDownload<'a> {
 /// Exhausted`]。候选逐个失败时的 `log::warn!` 在本函数内发出,与原两实现的
 /// 「失败即记日志再试下一候选」时序一致;失败汇集原文同时返回给调用方组装
 /// 汇总错误(release 构建无 logger,汇总错误是用户能看到失败原因的唯一渠道)。
-/// `total_timeout` bounds the whole call as one absolute deadline across all
-/// candidate URLs and body copies: reqwest's blocking client `.timeout(...)`
-/// bounds header waits and each individual body `read()` rather than total
-/// transfer duration, so each candidate client is clamped to the remaining
-/// budget and the body copy checks the same deadline before every chunk (a single
-/// already-started blocking `read` remains bounded by that candidate's per-read
-/// client timeout `remaining`). Once budget is exhausted (including a zero
-/// `total_timeout`) the loop stops trying further candidates and reports a timeout
-/// failure without inventing extra candidate-failure entries. Callers pass
-/// [`ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT`] or a tighter lane-remaining budget.
+/// Production per-read/header idle ceiling for the blocking candidate loop:
+/// reqwest 0.13 blocking applies client `.timeout` independently to header waits
+/// and to each body `read()` with a fresh relative clock, so clamping to this
+/// window prevents a late-header stall from inheriting a second full budget.
+const BLOCKING_DOWNLOAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn blocking_window_timeout_with_cap(
+    remaining: std::time::Duration,
+    idle_cap: std::time::Duration,
+) -> std::time::Duration {
+    remaining
+        .min(idle_cap)
+        .max(std::time::Duration::from_millis(1))
+}
+
+#[cfg(test)]
+fn blocking_window_timeout(remaining: std::time::Duration) -> std::time::Duration {
+    blocking_window_timeout_with_cap(remaining, BLOCKING_DOWNLOAD_IDLE_TIMEOUT)
+}
+
+/// `total_timeout` bounds the candidate loop's cumulative work against one
+/// absolute deadline: `copy_with_deadline` checks the shared deadline before
+/// every chunk, and each candidate client's reqwest `.timeout(...)` window is
+/// `min(remaining_budget, idle_cap)` (production idle cap
+/// [`BLOCKING_DOWNLOAD_IDLE_TIMEOUT`], 60 s) rather than the full remaining
+/// budget. Because reqwest's blocking `.timeout` applies separately to header
+/// waits and every body `read()`, once the absolute deadline passes at most one
+/// already-started bounded idle window (<= 60 s in production) plus local
+/// write/sync tail can overrun, instead of another full-budget window. Once
+/// budget is exhausted the loop stops before dialing further candidates and
+/// records the timeout reason in `Exhausted::budget_reason` (also when earlier
+/// candidates already failed). Callers pass [`ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT`]
+/// or a tighter lane-remaining budget.
 pub(crate) fn download_verified_blocking(
     spec: &BlockingArtifactDownload<'_>,
     candidates: &[String],
@@ -320,12 +350,54 @@ pub(crate) fn download_verified_blocking(
     localize: &dyn Fn(&BlockingDownloadFailure) -> String,
     total_timeout: std::time::Duration,
 ) -> Result<String, BlockingDownloadError> {
+    download_verified_blocking_inner(
+        spec,
+        candidates,
+        destination,
+        localize,
+        total_timeout,
+        BLOCKING_DOWNLOAD_IDLE_TIMEOUT,
+        false,
+    )
+}
+
+#[cfg(test)]
+fn download_verified_blocking_with_options(
+    spec: &BlockingArtifactDownload<'_>,
+    candidates: &[String],
+    destination: &Path,
+    localize: &dyn Fn(&BlockingDownloadFailure) -> String,
+    total_timeout: std::time::Duration,
+    idle_cap: std::time::Duration,
+    allow_plain_http: bool,
+) -> Result<String, BlockingDownloadError> {
+    download_verified_blocking_inner(
+        spec,
+        candidates,
+        destination,
+        localize,
+        total_timeout,
+        idle_cap,
+        allow_plain_http,
+    )
+}
+
+fn download_verified_blocking_inner(
+    spec: &BlockingArtifactDownload<'_>,
+    candidates: &[String],
+    destination: &Path,
+    localize: &dyn Fn(&BlockingDownloadFailure) -> String,
+    total_timeout: std::time::Duration,
+    idle_cap: std::time::Duration,
+    allow_plain_http: bool,
+) -> Result<String, BlockingDownloadError> {
     let deadline = std::time::Instant::now().checked_add(total_timeout);
     // reqwest 的 Policy 闭包要求 'static:先把 fn 指针拷出(副本无借用),
     // 闭包内只触这个指针,不借 `spec`。
     let redirect_guard = spec.redirect_guard;
 
     let mut failures: Vec<String> = Vec::new();
+    let mut budget_reason: Option<String> = None;
     for url_text in candidates {
         let remaining = match deadline {
             Some(deadline) => {
@@ -340,26 +412,23 @@ pub(crate) fn download_verified_blocking(
                         spec.log_tag,
                         spec.subject
                     );
-                    // Synthesize an entry only if no candidate failed yet, so the
-                    // Exhausted count matches the number of candidates dialed.
-                    if failures.is_empty() {
-                        failures.push(reason);
-                    }
+                    budget_reason = Some(reason);
                     break;
                 }
                 remaining
             }
             None => total_timeout,
         };
-        // Build the client per candidate so its reqwest timeout reflects this
-        // candidate's remaining share of the budget rather than candidate #1's.
+        let window_timeout = blocking_window_timeout_with_cap(remaining, idle_cap);
+        // Build the client per candidate so its reqwest window timeout reflects
+        // this candidate's remaining budget and the idle ceiling.
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(
                 remaining
                     .min(std::time::Duration::from_secs(15))
                     .max(std::time::Duration::from_millis(1)),
             )
-            .timeout(remaining.max(std::time::Duration::from_millis(1)))
+            .timeout(window_timeout)
             .redirect(reqwest::redirect::Policy::custom(
                 move |attempt| match redirect_guard(attempt.previous().len(), attempt.url()) {
                     Some(reason) => attempt.error(reason),
@@ -373,7 +442,7 @@ pub(crate) fn download_verified_blocking(
         // 无效候选(mistyped 环境变量前缀、非 HTTPS 等)只跳过并记录,不整次
         // 失败:镜像/官方源 fallback 不被单条坏候选拖垮。
         let url = match reqwest::Url::parse(url_text) {
-            Ok(url) if url.scheme() == "https" => url,
+            Ok(url) if url.scheme() == "https" || allow_plain_http => url,
             _ => {
                 // 候选 URL 原文进日志与错误,先脱敏 userinfo。
                 let failure = BlockingDownloadFailure::InvalidUrl(redact_url_credentials(url_text));
@@ -407,7 +476,10 @@ pub(crate) fn download_verified_blocking(
             }
         }
     }
-    Err(BlockingDownloadError::Exhausted(failures))
+    Err(BlockingDownloadError::Exhausted {
+        failures,
+        budget_reason,
+    })
 }
 
 /// 单候选:GET + 状态检查 → 声明超限早拒 → 流式落盘校验提升。
@@ -443,17 +515,59 @@ fn download_one_verified(
     )
 }
 
+fn io_error_is_timeout(error: &io::Error) -> bool {
+    fn chain_is_timeout(mut current: Option<&(dyn std::error::Error + 'static)>) -> bool {
+        while let Some(err) = current {
+            if let Some(io_error) = err.downcast_ref::<io::Error>()
+                && io_error.kind() == io::ErrorKind::TimedOut
+            {
+                return true;
+            }
+            if let Some(reqwest_error) = err.downcast_ref::<reqwest::Error>()
+                && reqwest_error.is_timeout()
+            {
+                return true;
+            }
+            current = err.source();
+        }
+        false
+    }
+
+    error.kind() == io::ErrorKind::TimedOut
+        || chain_is_timeout(
+            error
+                .get_ref()
+                .map(|err| err as &(dyn std::error::Error + 'static)),
+        )
+        || chain_is_timeout(
+            error
+                .source()
+                .map(|err| err as &(dyn std::error::Error + 'static)),
+        )
+}
+
+fn body_read_failure_message(error: &io::Error) -> String {
+    let detail = redact_url_credentials_in_text(&error.to_string());
+    if io_error_is_timeout(error) {
+        format!("download body read timed out: {detail}")
+    } else {
+        format!("download body read failed: {detail}")
+    }
+}
+
 /// Copies `reader` into `writer` in 64 KiB chunks, checking `deadline` before
 /// each read (retrying `Interrupted` reads) and stopping once `max_bytes` is
-/// exceeded. Unlike `io::copy` alone (where a trickling
-/// peer satisfies per-read timeouts indefinitely), exceeding the deadline
-/// aborts with `io::ErrorKind::TimedOut`.
+/// exceeded. Reader errors and deadline cutoffs map to
+/// [`BlockingDownloadFailure::ReadBody`], while local writer failures map to
+/// [`BlockingDownloadFailure::WritePart`]. Unlike `io::copy` alone (where a
+/// trickling peer satisfies per-read timeouts indefinitely), exceeding the
+/// deadline aborts with a timeout diagnostic.
 fn copy_with_deadline<R, W>(
     reader: &mut R,
     writer: &mut W,
     deadline: Option<std::time::Instant>,
     max_bytes: u64,
-) -> io::Result<u64>
+) -> Result<u64, BlockingDownloadFailure>
 where
     R: Read,
     W: Write,
@@ -476,16 +590,23 @@ where
         if copied > max_bytes {
             return Ok(copied);
         }
-        check_deadline(deadline)?;
+        check_deadline(deadline)
+            .map_err(|e| BlockingDownloadFailure::ReadBody(body_read_failure_message(&e)))?;
         let count = match reader.read(&mut buffer) {
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(BlockingDownloadFailure::ReadBody(
+                    body_read_failure_message(&error),
+                ));
+            }
         };
         if count == 0 {
             return Ok(copied);
         }
-        writer.write_all(&buffer[..count])?;
+        writer
+            .write_all(&buffer[..count])
+            .map_err(|e| BlockingDownloadFailure::WritePart(e.to_string()))?;
         copied = copied.saturating_add(count as u64);
     }
 }
@@ -517,8 +638,7 @@ where
     let copied = (|| -> Result<u64, BlockingDownloadFailure> {
         let mut file = File::create(&partial)
             .map_err(|e| BlockingDownloadFailure::CreatePart(e.to_string()))?;
-        let copied = copy_with_deadline(reader, &mut file, deadline, max_bytes)
-            .map_err(|e| BlockingDownloadFailure::WritePart(e.to_string()))?;
+        let copied = copy_with_deadline(reader, &mut file, deadline, max_bytes)?;
         sync(&file).map_err(|e| BlockingDownloadFailure::SyncPart(e.to_string()))?;
         Ok(copied)
     })()?;
@@ -1342,6 +1462,7 @@ mod tests {
             BlockingDownloadFailure::TooLarge => "too large".to_string(),
             BlockingDownloadFailure::CreatePart(e) => format!("create failed: {e}"),
             BlockingDownloadFailure::WritePart(e) => format!("write failed: {e}"),
+            BlockingDownloadFailure::ReadBody(e) => format!("body read failed: {e}"),
             BlockingDownloadFailure::SyncPart(e) => format!("sync failed: {e}"),
             BlockingDownloadFailure::HashRead(e) => format!("hash read failed: {e}"),
             BlockingDownloadFailure::ShaMismatch { expected, actual } => {
@@ -1415,6 +1536,7 @@ mod tests {
     /// persist 层注入 sync 失败与写失败:`.part` 由 Drop 守卫清理(与 wheel
     /// 侧 partial_file_guard 测试同构的 seam 覆盖)。
     #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
     fn persist_sync_or_write_failure_cleans_part() {
         let dir = scratch_dir("persist_iofail");
         let body = b"hello world".to_vec();
@@ -1450,9 +1572,29 @@ mod tests {
             File::sync_all,
             None,
         );
-        let BlockingDownloadFailure::WritePart(_) = result.unwrap_err() else {
-            panic!("expected WritePart");
+        let BlockingDownloadFailure::ReadBody(text) = result.unwrap_err() else {
+            panic!("expected ReadBody for reader failure");
         };
+        assert!(
+            text.contains("download body read failed"),
+            "read diagnostic must name body read"
+        );
+
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("injected local write failure"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = FailingWriter;
+        let write_result = copy_with_deadline(&mut Cursor::new(&body), &mut sink, None, 1024);
+        assert!(
+            matches!(write_result, Err(BlockingDownloadFailure::WritePart(_))),
+            "local writer failures must stay WritePart"
+        );
         assert!(!part.exists());
         assert!(!destination.exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1504,9 +1646,14 @@ mod tests {
             &test_localize,
             ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT,
         );
-        let Err(BlockingDownloadError::Exhausted(failures)) = result else {
+        let Err(BlockingDownloadError::Exhausted {
+            failures,
+            budget_reason,
+        }) = result
+        else {
             panic!("expected Exhausted, got {result:?}");
         };
+        assert!(budget_reason.is_none());
         assert_eq!(failures.len(), candidates.len(), "one entry per candidate");
         assert!(
             failures[0].starts_with("invalid: http://"),
@@ -1600,9 +1747,14 @@ mod tests {
             &test_localize,
             ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT,
         );
-        let Err(BlockingDownloadError::Exhausted(failures)) = result else {
+        let Err(BlockingDownloadError::Exhausted {
+            failures,
+            budget_reason,
+        }) = result
+        else {
             panic!("expected Exhausted, got {result:?}");
         };
+        assert!(budget_reason.is_none());
         assert_eq!(failures.len(), 2);
         assert!(
             failures[0].starts_with("[127.0.0.1:9] request failed: "),
@@ -1632,10 +1784,15 @@ mod tests {
             &test_localize,
             ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT,
         );
-        let Err(BlockingDownloadError::Exhausted(failures)) = result else {
+        let Err(BlockingDownloadError::Exhausted {
+            failures,
+            budget_reason,
+        }) = result
+        else {
             panic!("expected Exhausted, got {result:?}");
         };
         assert!(failures.is_empty());
+        assert!(budget_reason.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1750,13 +1907,13 @@ mod tests {
             "body copy must abort at the 300 ms total deadline, took {elapsed:?}"
         );
         match result {
-            Err(BlockingDownloadFailure::WritePart(text)) => {
+            Err(BlockingDownloadFailure::ReadBody(text)) => {
                 assert!(
                     text.contains("timed out"),
-                    "expected timeout diagnostic, got: {text}"
+                    "expected timeout diagnostic in ReadBody"
                 );
             }
-            other => panic!("expected WritePart timeout failure, got {other:?}"),
+            other => panic!("expected ReadBody timeout failure, got {other:?}"),
         }
         assert!(!destination.with_extension("part-blocktest").exists());
         assert!(!destination.exists());
@@ -1767,6 +1924,7 @@ mod tests {
     /// loop stops before dialing candidates and reports timeout through
     /// `Exhausted` instead of consuming a full per-candidate timeout.
     #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
     fn blocking_loop_zero_total_timeout_stops_before_candidates() {
         let dir = scratch_dir("blocking_zero_budget");
         let destination = dir.join("payload.bin");
@@ -1782,18 +1940,126 @@ mod tests {
             &test_localize,
             std::time::Duration::ZERO,
         );
-        let Err(BlockingDownloadError::Exhausted(failures)) = result else {
+        let Err(BlockingDownloadError::Exhausted {
+            failures,
+            budget_reason,
+        }) = result
+        else {
             panic!("expected Exhausted, got {result:?}");
         };
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        assert_eq!(failures.len(), 1, "loop must stop at budget exhaustion");
+        assert!(failures.is_empty(), "no candidate was attempted");
+        let budget = budget_reason.expect("budget reason must be reported");
         assert!(
-            failures[0].contains("timed out"),
-            "budget exhaustion must be reported as a timeout: {}",
-            failures[0]
+            budget.contains("timed out"),
+            "budget reason must mention timeout"
         );
         assert!(!destination.with_extension("part-blocktest").exists());
         assert!(!destination.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocking_window_timeout_caps_idle_window_and_preserves_small_remaining() {
+        assert_eq!(
+            blocking_window_timeout(std::time::Duration::from_secs(900)),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            blocking_window_timeout(std::time::Duration::from_secs(10)),
+            std::time::Duration::from_secs(10)
+        );
+        assert_eq!(
+            blocking_window_timeout(std::time::Duration::ZERO),
+            std::time::Duration::from_millis(1)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn blocking_loop_idle_window_bounds_read_overrun_after_delayed_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled body server");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut request = [0u8; 4096];
+            let mut seen = 0usize;
+            while seen < request.len() {
+                match stream.read(&mut request[seen..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        seen += n;
+                        if request[..seen].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n")
+                .is_err()
+            {
+                return;
+            }
+            for _ in 0..30 {
+                if server_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+
+        let dir = scratch_dir("body_idle_window_overrun");
+        let destination = dir.join("payload.bin");
+        let candidates = vec![format!("http://{addr}/payload")];
+        let started = std::time::Instant::now();
+        let result = download_verified_blocking_with_options(
+            &blocking_spec(HELLO_SHA, 1024 * 1024),
+            &candidates,
+            &destination,
+            &test_localize,
+            std::time::Duration::from_millis(1000),
+            std::time::Duration::from_millis(350),
+            true,
+        );
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(900),
+            "body read must time out on the capped idle window rather than a fresh full budget window (took {elapsed:?})"
+        );
+        let Err(BlockingDownloadError::Exhausted { failures, .. }) = result else {
+            panic!("expected Exhausted, got {result:?}");
+        };
+        assert_eq!(failures.len(), 1, "one candidate must have been attempted");
+        assert!(
+            failures[0].contains("download body read timed out"),
+            "stalled body read must report a read timeout, not a local save error"
+        );
+        assert!(!destination.with_extension("part-blocktest").exists());
+        assert!(!destination.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn io_timeout_detection_covers_error_kind_and_source_chain() {
+        let direct = io::Error::new(io::ErrorKind::TimedOut, "timed out");
+        assert!(io_error_is_timeout(&direct));
+        let wrapped = io::Error::new(io::ErrorKind::Other, direct);
+        assert!(
+            io_error_is_timeout(&wrapped),
+            "inner TimedOut in source chain detected"
+        );
+        let other = io::Error::other("plain failure");
+        assert!(!io_error_is_timeout(&other));
     }
 }

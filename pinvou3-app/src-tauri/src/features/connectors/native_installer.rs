@@ -405,24 +405,40 @@ fn download_verified(artifact: &Artifact, destination: &Path) -> Result<String, 
         Err(crate::platform::download::BlockingDownloadError::ClientBuild(e)) => {
             Err(format!("创建下载客户端失败: {e}"))
         }
-        Err(crate::platform::download::BlockingDownloadError::Exhausted(failures)) => {
-            // When all candidates fail, carry "how many sources were tried and
-            // each source's own failure reason" into the error (release builds
-            // have no logger, so the per-candidate log::warn! is invisible;
-            // the error itself must show that the mirror was tried and at
-            // which layer the failure happened; keeping only the last error
-            // would hide the first root cause that triggered the mirror
-            // retry). Every tried candidate pushes exactly one entry, so
-            // failures.len() equals the candidate count.
-            Err(match failures.as_slice() {
-                [] => "no download URLs available".to_string(),
-                list => format!(
-                    "{} archive download failed (all {} candidate download sources exhausted): {}",
-                    artifact.name,
-                    list.len(),
-                    list.join("; ")
-                ),
-            })
+        Err(crate::platform::download::BlockingDownloadError::Exhausted {
+            failures,
+            budget_reason,
+        }) => Err(connector_download_exhausted_summary(
+            &artifact.name,
+            &failures,
+            budget_reason.as_deref(),
+        )),
+    }
+}
+
+fn connector_download_exhausted_summary(
+    artifact_name: &str,
+    failures: &[String],
+    budget_reason: Option<&str>,
+) -> String {
+    match (failures, budget_reason) {
+        ([], None) => "no download URLs available".to_string(),
+        ([], Some(reason)) => format!(
+            "{artifact_name} archive download failed (0 candidate sources attempted; stopped on total budget timeout): {reason}"
+        ),
+        (list, None) => format!(
+            "{artifact_name} archive download failed (all {} candidate download sources exhausted): {}",
+            list.len(),
+            list.join("; ")
+        ),
+        (list, Some(reason)) => {
+            let mut reasons = list.to_vec();
+            reasons.push(reason.to_string());
+            format!(
+                "{artifact_name} archive download failed ({} candidate source(s) attempted before budget timeout; remaining candidates not tried): {}",
+                list.len(),
+                reasons.join("; ")
+            )
         }
     }
 }
@@ -458,6 +474,7 @@ fn localize_connector_download_failure(
         F::TooLarge => "连接器归档超过 128 MiB 安全上限".to_string(),
         F::CreatePart(e) => format!("failed to create partial download file: {e}"),
         F::WritePart(e) => format!("failed to save download: {e}"),
+        F::ReadBody(text) => format!("network download failed for {}: {text}", artifact.name),
         F::SyncPart(e) => format!("failed to flush downloaded file: {e}"),
         F::HashRead(e) => format!("读取下载文件失败: {e}"),
         F::ShaMismatch { expected, actual } => {
@@ -801,6 +818,10 @@ mod tests {
             "failed to save download: denied"
         );
         assert_eq!(
+            text(&F::ReadBody("download body read timed out: boom".into())),
+            "network download failed for wecom-cli: download body read timed out: boom"
+        );
+        assert_eq!(
             text(&F::SyncPart("denied".into())),
             "failed to flush downloaded file: denied"
         );
@@ -841,6 +862,31 @@ mod tests {
         );
         assert!(!destination.exists(), "no staging may materialize");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn connector_budget_break_summary_keeps_budget_and_attempted_count() {
+        let summary = connector_download_exhausted_summary(
+            "wecom-cli",
+            &["download URL is invalid or not HTTPS: http://bad".to_string()],
+            Some("download timed out: total timeout budget exhausted"),
+        );
+        assert!(
+            summary.contains("1 candidate source(s) attempted"),
+            "summary must state attempted count"
+        );
+        assert!(
+            summary.contains("budget timeout"),
+            "summary must name budget exhaustion"
+        );
+        assert!(
+            summary.contains("timed out"),
+            "summary must carry timeout reason"
+        );
+        assert!(
+            !summary.contains("all 1"),
+            "summary must not claim all sources were tried"
+        );
     }
 
     #[test]
