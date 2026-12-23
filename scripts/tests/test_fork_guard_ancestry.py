@@ -59,7 +59,7 @@ class ForkGuardAncestryTests(unittest.TestCase):
             '\nbold "── 第 1 层：登记主题与父仓适配指纹 ──"\n'
         )
         self.assertTrue(boundary, "missing topology/fingerprint boundary")
-        self.assertRegex(remainder, r"\A# 格式：[^\n]*\nfingerprints=\(")
+        self.assertRegex(remainder, r"\A# 格式：[^\n]*\n(?:#[^\n]*\n)*fingerprints=\(")
         for name, value in {
             "EXPECTED_UPSTREAM": self.upstream,
             "R1_CLOSURE": self.r1,

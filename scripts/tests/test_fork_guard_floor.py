@@ -1,88 +1,226 @@
-"""fork-guard.sh 行为名下限的一致性守卫。
+"""fork-guard.sh 下限与登记数组的一致性守卫。
 
-钉死:条件里的下限、成功消息、失败消息三处必须是同一个数字
-(评审 #484 round-3 B2 的教训——只改消息字符串不改 `-ge` 条件的回归
-让删行为名仍然绿灯)。历史备注:该测试曾随 96 下限的废弃谱系撰写;
-rebase 到 #721 后的 main 起,登记下限按 main 的 64 执行(round-47 B1:
-钉值未随"随 main 骑行"同步,是当时唯一让 CI 常红的自红测试)。
+钉死:
+1. 每层下限的条件、成功消息、失败消息使用同一个数字,且指纹层条件行精确
+   等于 `if [[ "$fingerprint_total" -ge N ]]; then`(禁止 `|| 1 -eq 1` 旁路)。
+2. 指纹数组通过干净的 bash 子进程实际解析(与 fork-guard.sh 同一个 bash
+   数组语法/求值器),不靠 Python 正则逐行猜测引号形状:取消引号、漏收尾引号
+   等写法会让 bash 解析失败或产生非 4 字段条目,直接转红。
+3. 登记数组长度 == REGISTERED_FINGERPRINT_FLOOR;`line:` 前缀的整行锚点
+   在目标文件中恰好命中 1 个完整行(与守卫的 `grep -Fxc` 判定一致)。
+
+历史:round-3 B2(#484)只改消息不改条件的回归;#963 round-9/10 双下限;
+#963 Blocker 3 修复原先绕过 bash 的逐行 regex 抓取和未比较的数组长度。
 """
 
+import os
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 FORK_GUARD = ROOT / "scripts" / "fork-guard.sh"
 
-# 当前登记下限(main @ c08c8c022 起 docs/fork-modifications.md 登记为 64;
-# 随 fork 登记同步推进)。
+# 当前登记下限(main @ c08c8c022 起 docs/fork-modifications.md 登记为 64)。
 REGISTERED_FLOOR = 64
+
+# 指纹层总数下限:#963 评审修复波次从 364 提升到当前精确登记数 459
+# (fork-guard.sh 字面量、本常量、docs/fork-modifications.md 三处同步)。
+REGISTERED_FINGERPRINT_FLOOR = 459
+
+
+def _extract_array_block(text):
+    matches = list(re.finditer(r"^fingerprints=\(\n.*?^\)$", text, re.S | re.M))
+    if len(matches) != 1:
+        raise AssertionError(
+            f"expected exactly one top-level fingerprints=( ...) block, got {len(matches)}"
+        )
+    return matches[0].group(0)
+
+
+def _parse_register_rows(text):
+    """用 bash 自身解析 fingerprints 数组,返回 (bash_count, rows)。"""
+    block = _extract_array_block(text)
+    script = (
+        "set -euo pipefail\n"
+        + block
+        + '\nprintf "%s\\0" "${#fingerprints[@]}"\n'
+        + 'printf "%s\\0" "${fingerprints[@]}"\n'
+    )
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", script],
+        capture_output=True,
+        env=env,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            "bash could not parse fingerprints array: " + proc.stderr.decode("utf-8", "replace")
+        )
+    tokens = proc.stdout.split(b"\0")
+    if not tokens or tokens[-1] != b"":
+        raise AssertionError("bash array output missing trailing NUL")
+    values = [tok.decode("utf-8") for tok in tokens[:-1]]
+    if not values:
+        raise AssertionError("bash array output missing count token")
+    bash_count = int(values[0])
+    rows_raw = values[1:]
+    if bash_count != len(rows_raw):
+        raise AssertionError(f"bash array count {bash_count} != parsed {len(rows_raw)}")
+    rows = [entry.split("|") for entry in rows_raw]
+    return bash_count, rows
+
+
+def _validate_register_rows(rows, floor=REGISTERED_FINGERPRINT_FLOOR):
+    if len(rows) != floor:
+        raise AssertionError(f"len(rows)={len(rows)} must equal floor {floor}")
+    if not rows:
+        raise AssertionError("fingerprints array is empty")
+    seen = set()
+    for fields in rows:
+        if len(fields) != 4:
+            raise AssertionError(f"row must be 4 pipe-free fields: {fields!r}")
+        theme, desc, rel_file, pat = fields
+        if not theme or not desc.strip():
+            raise AssertionError(f"missing theme/description: {fields!r}")
+        target = ROOT / rel_file
+        if not target.is_file():
+            raise AssertionError(f"fingerprint target missing: {rel_file}")
+        content = target.read_text(encoding="utf-8")
+        if pat.startswith("line:"):
+            needle = pat[len("line:"):]
+            if not needle.strip():
+                raise AssertionError(f"blank line: needle in {desc}")
+            exact_count = sum(1 for line in content.splitlines() if line == needle)
+            if exact_count != 1:
+                raise AssertionError(
+                    f"line: needle must match exactly one full line ({exact_count}x): {needle!r}"
+                )
+        else:
+            if not pat or not pat.strip():
+                raise AssertionError(f"blank pattern in {desc}")
+            hits = content.count(pat)
+            if hits < 1:
+                raise AssertionError(f"needle missing in {rel_file}: {pat!r}")
+            if theme == "APP" and rel_file.startswith("pinvou3-app/scripts/") and hits != 1:
+                raise AssertionError(
+                    f"script APP needle must be content-unique ({hits}x): {pat!r}"
+                )
+        key = (rel_file, pat)
+        if key in seen:
+            raise AssertionError(f"duplicate fingerprint needle: {key}")
+        seen.add(key)
+
+
+def _assert_fingerprint_floor_condition(text, registered_floor):
+    lines = [
+        line for line in text.splitlines()
+        if 'fingerprint_total" -ge' in line and not line.lstrip().startswith("#")
+    ]
+    expected = f'if [[ "$fingerprint_total" -ge {registered_floor} ]]; then'
+    if lines != [expected]:
+        raise AssertionError(f"fingerprint floor condition must be exactly {expected!r}, got {lines}")
 
 
 class ForkGuardFloorTest(unittest.TestCase):
+    def _assert_floor_triplet(
+        self,
+        text,
+        condition_pattern,
+        success_pattern,
+        failure_pattern,
+        registered_floor,
+        label,
+    ):
+        condition = re.search(condition_pattern, text)
+        self.assertIsNotNone(condition, f"fork-guard.sh 缺少{label}下限条件")
+        floor = int(condition.group(1))
+        self.assertEqual(floor, registered_floor)
+        messages = re.findall(success_pattern, text)
+        self.assertTrue(messages, f"缺少{label}下限成功消息")
+        for number in messages:
+            self.assertEqual(int(number), floor)
+        failure = re.search(failure_pattern, text)
+        self.assertIsNotNone(failure, f"缺少{label}下限失败消息")
+        self.assertEqual(int(failure.group(1)), floor)
+
     def test_floor_is_enforced_and_consistent(self):
         text = FORK_GUARD.read_text(encoding="utf-8")
-        condition = re.search(r'forkguard_count" -ge (\d+)', text)
-        self.assertIsNotNone(condition, "fork-guard.sh 缺少 forkguard 行为名下限条件")
-        floor = int(condition.group(1))
-        self.assertEqual(
-            floor,
+        self._assert_floor_triplet(
+            text,
+            r'forkguard_count" -ge (\d+)',
+            r"至少保留 (\d+) 条独立 forkguard",
+            r"登记下限为 (\d+)",
             REGISTERED_FLOOR,
-            f"-ge 条件的下限({floor})必须等于登记下限({REGISTERED_FLOOR});"
-            "只改消息不改条件的回归曾让删除行为名仍然绿灯",
+            "forkguard 行为名",
         )
-        messages = re.findall(r"至少保留 (\d+) 条独立 forkguard", text)
-        self.assertTrue(messages, "缺少下限成功消息")
-        for number in messages:
-            self.assertEqual(
-                int(number),
-                floor,
-                f"消息中的下限({number})与 -ge 条件({floor})不一致",
+
+    def test_fingerprint_floor_is_enforced_and_consistent(self):
+        text = FORK_GUARD.read_text(encoding="utf-8")
+        self._assert_floor_triplet(
+            text,
+            r'fingerprint_total" -ge (\d+)',
+            r"至少保留 (\d+) 条登记锚点",
+            r"低于登记下限 (\d+)",
+            REGISTERED_FINGERPRINT_FLOOR,
+            "指纹层",
+        )
+        _assert_fingerprint_floor_condition(text, REGISTERED_FINGERPRINT_FLOOR)
+
+    def test_fingerprint_floor_block_behavior_rejects_below_floor(self):
+        text = FORK_GUARD.read_text(encoding="utf-8")
+        start = text.index('fingerprint_total="${#fingerprints[@]}"')
+        end = text.index("\nfi\n", start) + len("\nfi\n")
+        block = text[start:end]
+        for count, expected_fail in (
+            (REGISTERED_FINGERPRINT_FLOOR - 1, 1),
+            (REGISTERED_FINGERPRINT_FLOOR, 0),
+            (REGISTERED_FINGERPRINT_FLOOR + 1, 0),
+        ):
+            script = (
+                "set -uo pipefail\nfail=0\ngreen(){ :; }\nred(){ :; }\n"
+                + "fingerprints=(" + " ".join(["x"] * count) + ")\n"
+                + block
+                + '\nprintf "FAIL=%s\\n" "$fail"\n'
             )
-        failure = re.search(r"登记下限为 (\d+)", text)
-        self.assertIsNotNone(failure, "缺少下限失败消息")
-        self.assertEqual(int(failure.group(1)), floor, "失败消息的下限与条件不一致")
+            proc = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(f"FAIL={expected_fail}", proc.stdout)
+
+    def test_floor_guard_rejects_parser_and_condition_mutants(self):
+        text = FORK_GUARD.read_text(encoding="utf-8")
+        with self.assertRaises(AssertionError):
+            _parse_register_rows(text.replace('  "APP|', "  APP|", 1))
+        bash_count, rows = _parse_register_rows(text)
+        self.assertEqual(bash_count, len(rows))
+        _validate_register_rows(rows)
+        with self.assertRaises(AssertionError):
+            _validate_register_rows(rows[:-1])
+        with self.assertRaises(AssertionError):
+            _validate_register_rows(rows + [rows[0]])
+        mutant = text.replace(
+            f'if [[ "$fingerprint_total" -ge {REGISTERED_FINGERPRINT_FLOOR} ]]; then',
+            f'if [[ "$fingerprint_total" -ge {REGISTERED_FINGERPRINT_FLOOR} || 1 -eq 1 ]]; then',
+            1,
+        )
+        self.assertNotEqual(mutant, text)
+        with self.assertRaises(AssertionError):
+            _assert_fingerprint_floor_condition(mutant, REGISTERED_FINGERPRINT_FLOOR)
 
 
 class ForkGuardRegisterRowsTest(unittest.TestCase):
-    @staticmethod
-    def _register_rows(text):
-        """fingerprints=( … ) 数组内的登记行（theme|desc|file|pat）。"""
-        match = re.search(r"^fingerprints=\(\n(.*?)^\)$", text, re.S | re.M)
-        if match is None:
-            return None
-        rows = []
-        for line in match.group(1).splitlines():
-            stripped = line.strip()
-            if not stripped or not stripped.endswith('"') or not stripped.startswith('"'):
-                continue
-            fields = stripped.strip('"').split("|")
-            rows.append(fields)
-        return rows
-
     def test_register_rows_are_well_formed_and_unique(self):
-        # round-9 评审（突变幸存者 m-A）：fbfbf90029 的去重——每个针
-        # （file|pat）恰好登记一次——没有钉。指纹层只对「针消失」红，对
-        # 重复登记永远绿：合并/冲突解决悄悄重新引入字节等值重复行（或
-        # 上轮删除的 () 孪生行）时，全绿照旧。本钉把「每行 3 个 | 的
-        # 良构形状」与「file+pat 唯一」一起钉死。
         text = FORK_GUARD.read_text(encoding="utf-8")
-        rows = self._register_rows(text)
-        self.assertIsNotNone(rows, "fork-guard.sh 缺少 fingerprints=( 数组")
-        self.assertTrue(rows, "fingerprints=( 数组为空")
-        seen = {}
-        for fields in rows:
-            self.assertEqual(
-                len(fields), 4,
-                f"登记行必须是 theme|desc|file|pat（3 个 |），得到 {len(fields)} 个字段: {fields}",
-            )
-            key = (fields[2], fields[3])
-            self.assertNotIn(
-                key, seen,
-                f"登记针重复: {key}（重复登记会让指纹层对同一行为红两次、"
-                "并对删除行的去重回归全绿）",
-            )
-            seen[key] = True
+        bash_count, rows = _parse_register_rows(text)
+        self.assertEqual(bash_count, len(rows))
+        _validate_register_rows(rows, REGISTERED_FINGERPRINT_FLOOR)
 
 
 if __name__ == "__main__":

@@ -341,6 +341,153 @@ assert.match(
   /\$global:LASTEXITCODE = 0\s*\r?\n\s*\$robocopyOutput = & robocopy\.exe[^\r\n]*\r?\n\s*\$robocopyExitCode = \$LASTEXITCODE/u,
   "Copy-DirectoryContents must reset $global:LASTEXITCODE immediately before robocopy and capture $LASTEXITCODE on the very next line",
 );
+// Defense-in-depth behind the exact-coverage layer: the release root and
+// every per-file destination must pass the containment guard before any
+// write. Extracted as a pure helper over source text so mutant strings below
+// exercise the EXACT production pins without modifying stage-resources.ps1.
+// Every call pin is a whole-line statement (`^[ \t]*Assert-ChildPath ...$`,
+// never bare substring and never `\s*` across lines), so a `$decoy = '...'`
+// string literal, comment, or bare string token cannot satisfy it.
+function assertStagingContainmentPins(sourceText) {
+  const text = sourceText.replace(/\r\n/gu, "\n");
+  const fnStart = text.indexOf("function Assert-ChildPath");
+  const fnEnd = text.indexOf("function Write-Utf8WithoutBom");
+  assert.ok(fnStart >= 0 && fnEnd > fnStart, "Assert-ChildPath body slice must exist");
+
+  // Scope the containment if+throw block to Assert-ChildPath's own body slice,
+  // with explicit single-newline spacing (no cross-line `\s*`).
+  const guardBody = text.slice(fnStart, fnEnd);
+  assert.match(
+    guardBody,
+    /^[ \t]*if \(-not \$pathFull\.StartsWith\(\$rootFull, \[System\.StringComparison\]::OrdinalIgnoreCase\)\) \{[ \t]*\n[ \t]*throw "Refusing to use a path outside the staging root: \$Path"[ \t]*\n[ \t]*\}[ \t]*$/mu,
+    "Assert-ChildPath itself must throw the staging-root refusal right inside its containment check",
+  );
+
+  const releaseGuardLine = /^[ \t]*Assert-ChildPath[ \t]+-Root[ \t]+\$releaseRoot[ \t]+-Path[ \t]+\$stagingRoot[ \t]*$/mu;
+  const perFileGuardLine = /^[ \t]*Assert-ChildPath[ \t]+-Root[ \t]+\$stagingResourcesRoot[ \t]+-Path[ \t]+\$destinationPath[ \t]*$/mu;
+  assert.match(
+    text,
+    releaseGuardLine,
+    "the release root itself must stay wired through the containment guard with $releaseRoot as the root (whole-line statement pin)",
+  );
+  assert.match(
+    text,
+    perFileGuardLine,
+    "every staged destination must stay wired through the containment guard with the staging resources root as the root (whole-line statement pin)",
+  );
+  const statementCalls = text.match(/^[ \t]*Assert-ChildPath[ \t]+-Root[ \t]+/gmu) || [];
+  assert.ok(
+    statementCalls.length >= 2,
+    "both staging roots must stay wired as command statements, not string literals",
+  );
+
+  // Staging execution body (after function definitions / the
+  // ImportFunctionsOnly early-return gate): both guards must precede the
+  // destructive cleanup and copy/mkdir/write calls they protect.
+  const bodyStart = text.indexOf("if ($ImportFunctionsOnly)");
+  assert.ok(bodyStart >= 0, "staging entry-point body slice must exist");
+  const stagingBody = text.slice(bodyStart);
+  const firstIndexOfAny = (haystack, patterns) => {
+    const hits = patterns.map((pattern) => haystack.search(pattern)).filter((at) => at >= 0);
+    return hits.length > 0 ? Math.min(...hits) : -1;
+  };
+
+  const releaseGuardAt = stagingBody.search(releaseGuardLine);
+  const clearAt = stagingBody.search(/^[ \t]*Clear-StagingTree\b/mu);
+  const writePatterns = [
+    /^[ \t]*Clear-StagingTree\b/mu,
+    /^[ \t]*New-Item\b/mu,
+    /^[ \t]*Copy-Item\b/mu,
+    /^[ \t]*Copy-DirectoryContents\b/mu,
+    /^[ \t]*Write-Utf8WithoutBom\b/mu,
+  ];
+  const firstWriteAt = firstIndexOfAny(stagingBody, writePatterns);
+  assert.ok(
+    releaseGuardAt >= 0 && clearAt > releaseGuardAt,
+    "release-root Assert-ChildPath must run BEFORE Clear-StagingTree destructive cleanup (comment contract: before any write)",
+  );
+  assert.ok(
+    firstWriteAt > releaseGuardAt,
+    "release-root Assert-ChildPath must precede every destructive/copy/write statement",
+  );
+
+  const loopStart = stagingBody.indexOf("foreach ($property in $resourceProperties)");
+  assert.ok(loopStart >= 0, "resource mapping loop slice must exist");
+  const loopBody = stagingBody.slice(loopStart);
+  const perFileGuardAt = loopBody.search(perFileGuardLine);
+  const loopWriteAt = firstIndexOfAny(loopBody, [
+    /^[ \t]*New-Item\b/mu,
+    /^[ \t]*Copy-Item\b/mu,
+    /^[ \t]*Copy-DirectoryContents\b/mu,
+  ]);
+  assert.ok(
+    perFileGuardAt >= 0 && loopWriteAt > perFileGuardAt,
+    "per-file destination Assert-ChildPath must run before Copy-DirectoryContents/New-Item/Copy-Item writes in its loop",
+  );
+}
+
+assertStagingContainmentPins(stageScript);
+
+// Prove the tightened pins above reject the exact review mutants (in memory,
+// never touching stage-resources.ps1 on disk).
+{
+  const { test: containmentTest } = require("node:test");
+  const releaseCall = "Assert-ChildPath -Root $releaseRoot -Path $stagingRoot";
+  const perFileCall = "Assert-ChildPath -Root $stagingResourcesRoot -Path $destinationPath";
+  const clearCall = "Clear-StagingTree -Path $stagingRoot";
+  const throwBlock = [
+    "  if (-not $pathFull.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {",
+    '    throw "Refusing to use a path outside the staging root: $Path"',
+    "  }",
+  ].join("\n");
+  const assertMutationCaught = (label, mutate) => {
+    containmentTest(`NSIS containment pin rejects mutant: ${label}`, () => {
+      const mutant = mutate(stageScript);
+      assert.notEqual(mutant, stageScript, `mutant setup must change source text (${label})`);
+      assert.throws(
+        () => assertStagingContainmentPins(mutant),
+        `mutant must fail the containment pins (${label})`,
+      );
+    });
+  };
+
+  assertMutationCaught("release-root call replaced by string-literal decoy", (src) => src.replace(
+    releaseCall,
+    () => `$decoy = '${releaseCall}'`,
+  ));
+  assertMutationCaught("per-file call replaced by string-literal decoy", (src) => src.replace(
+    perFileCall,
+    () => `$decoy = '${perFileCall}'`,
+  ));
+  assertMutationCaught("release-root guard moved below Clear-StagingTree cleanup", (src) => src.replace(
+    `${releaseCall}\n`,
+    "",
+  ).replace(
+    `${clearCall}\n`,
+    () => `${clearCall}\n${releaseCall}\n`,
+  ));
+  assertMutationCaught("per-file guard moved below loop copy writes", (src) => {
+    const loopStart = src.indexOf("foreach ($property in $resourceProperties)");
+    return `${src.slice(0, loopStart)}${src.slice(loopStart).replace(
+      `  ${perFileCall}\n`,
+      "",
+    ).replace(
+      "    Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -Force\n",
+      () => `    Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -Force\n  ${perFileCall}\n`,
+    )}`;
+  });
+  assertMutationCaught("containment throw block moved out of Assert-ChildPath body", (src) => {
+    const relocated = src.replace(throwBlock, "").replace(
+      "function Write-Utf8WithoutBom {",
+      () => `function Write-Utf8WithoutBom {\n${throwBlock}`,
+    );
+    return relocated;
+  });
+  assertMutationCaught("containment throw block deleted (decoy string keeps raw text)", (src) => src.replace(
+    throwBlock,
+    () => `  $decoy = 'if (-not $pathFull.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) { throw "Refusing to use a path outside the staging root: $Path" }'`,
+  ));
+}
 
 assert.match(installerTemplate, /!insertmacro PINVOU_INSTALL_STAGED_RESOURCES/u);
 assert.match(installerTemplate, /!insertmacro PINVOU_UNINSTALL_STAGED_RESOURCES/u);
@@ -864,6 +1011,9 @@ const localBundleArgs = prepareTauriArgs(
     platform: "win32",
     stageRuntime: () => null,
     additionalConfigs: [WINDOWS_BRIDGE_CONFIG_PATH],
+    // This case composes the argv only; the real gate verifies the staging on
+    // disk, which does not exist in a clean checkout.
+    verifyValidatedNsisStaging: () => {},
   },
 );
 for (const [phase, args] of [["compile", localStageArgs], ["bundle", localBundleArgs]]) {

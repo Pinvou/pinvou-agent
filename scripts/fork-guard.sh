@@ -77,7 +77,23 @@ red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
 bold()  { printf '\033[1m%s\033[0m\n' "$*"; }
 
+# 自检：指纹登记数组的引号一旦写坏（截断的 pattern、漏掉的收尾引号），bash
+# 会在读入时中止——中止发生在哪一行取决于坏点位置，直接运行时最坏以 0 退出
+# （复现于 bash 5.2），CI 拿到的是零检查的全绿。先做一次纯语法解析，解析
+# 不过就大声失败，保证「守卫自身损坏」不可能再静默。
+if ! bash -n "$BASH_SOURCE" 2>/dev/null; then
+  red "  ✗ fork-guard.sh 自身语法解析失败——登记数组可能损坏，本次守卫未运行"
+  exit 1
+fi
+
 fail=0
+
+# 自检块必须保持顶层连续原样（防止用 `if false; then … fi` 包住 bash -n 自检仍留锚点行）。
+self_check_file="$(cat "$BASH_SOURCE")"
+if [[ "$self_check_file" != *$'if ! bash -n "$BASH_SOURCE" 2>/dev/null; then\n  red "  ✗ fork-guard.sh 自身语法解析失败——登记数组可能损坏，本次守卫未运行"\n  exit 1\nfi\n\nfail=0'* ]]; then
+  red "  ✗ fork-guard.sh 自检块被改写、移动或嵌套包裹，本次守卫未运行"
+  exit 1
+fi
 
 bold "── Layer 0: v0.9.12 registered maintenance topology ──"
 actual_head="$(git -C "$CODEWHALE" rev-parse HEAD 2>/dev/null || true)"
@@ -119,6 +135,7 @@ fi
 
 bold "── 第 1 层：登记主题与父仓适配指纹 ──"
 # 格式：主题|说明|文件（相对父仓根）|grep -F 固定串
+# 固定串以 `line:` 开头时按整行精确匹配（grep -Fxc），要求恰好命中 1 行且全文件唯一。
 fingerprints=(
   "T2|宽松 schema 投影独立工具选择       |CodeWhale/crates/tui/src/core/engine/tool_catalog.rs|ToolSchemaPolicy::Relaxed =>"
   "T2|宽松 schema 不改工具选择回归       |CodeWhale/crates/tui/src/core/engine/tests.rs|tool_schema_policy_controls_strict_projection_without_changing_tool_choice"
@@ -155,11 +172,11 @@ fingerprints=(
   "T1|同模型重绑定保留宿主冻结限制回归   |CodeWhale/crates/tui/src/client.rs|fn rebinding_the_same_model_keeps_host_declared_route_limits()"
   "T1|同模型真实生产请求使用冻结路由限制 |CodeWhale/crates/tui/src/client.rs|if request.model.trim() == self.default_model {"
   "T2|历史 r6 容器修复现行生产实现       |CodeWhale/crates/tui/src/core/engine/dispatch.rs|pub(super) fn normalize_schema_json_containers("
-  "T2|历史 r6 容器修复现行工具执行接线   |CodeWhale/crates/tui/src/core/engine/turn_loop.rs|normalize_schema_json_containers("
+  "T2|历史 r6 容器修复现行工具执行接线   |CodeWhale/crates/tui/src/core/engine/turn_loop.rs|line:        normalize_schema_json_containers(&mut tool.input, schema);"
   "T2|现行嵌套容器真实工具校验回归       |CodeWhale/crates/tui/src/core/engine/dispatch.rs|fn decodes_nested_containers_and_passes_tool_validation()"
   "T2|现行原语错误类型及超限保护回归     |CodeWhale/crates/tui/src/core/engine/dispatch.rs|fn leaves_primitives_wrong_types_and_unbounded_strings_unchanged()"
   "T1|宿主模型调用幂等仅显式路由启用    |CodeWhale/crates/tui/src/config.rs|pub request_idempotency_header: Option<String>"
-  "T1|模型调用身份跨传输重试边界         |CodeWhale/crates/tui/src/core/runtime_contract/model.rs|async fn create_message_stream_for_operation("
+  "T1|模型调用身份跨传输重试边界         |CodeWhale/crates/tui/src/core/runtime_contract/model.rs|line:        LlmClient::create_message_stream_for_operation(self, request, operation_id).await"
   "T1|模型调用身份按实际 wire 事实区分   |CodeWhale/crates/tui/src/client.rs|fn stream_operation_identity("
   "T1|HTTP 重试与独立相同调用结果回归    |CodeWhale/crates/tui/src/client/operation_tests.rs|fn forkguard_model_operation_http_retry_and_new_calls"
   "T1|普通路由及 header 安全边界回归     |CodeWhale/crates/tui/src/client/operation_tests.rs|fn forkguard_model_operation_opt_in_and_wire_identity"
@@ -412,7 +429,7 @@ fingerprints=(
   "T3|web.run 溢出证据可取回标记          |CodeWhale/crates/tui/src/tools/web_run.rs|\"evidence_available\": true,"
   "T3|/agent 派发简报补激活回归           |CodeWhale/crates/tui/src/commands/groups/core/agent.rs|fn forkguard_slash_agent_dispatch_teaches_handle_read_activation"
   "T3|/goal 简报补 create_goal 激活        |CodeWhale/crates/tui/src/commands/groups/project/goal.rs|if \`create_goal\` is not in your tool list"
-  "T3|/goal 简报补直呼兜底                 |CodeWhale/crates/tui/src/commands/groups/project/goal.rs|call \`create_goal\` directly anyway"
+  "T3|/goal 简报补直呼兜底                 |CodeWhale/crates/tui/src/commands/groups/project/goal.rs|line:            message.contains(\"call \`create_goal\` directly anyway\"),"
   "T3|/agent 简报补直呼兜底                |CodeWhale/crates/tui/src/commands/groups/core/agent.rs|Use \`handle_read\` on a sub-agent transcript handle if you need more detail"
   "T3|幻影清单锚定 canonical 退役名        |CodeWhale/crates/tui/src/skills/system/tests.rs|fn forkguard_phantom_denylist_covers_canonical_lists"
 
@@ -424,7 +441,7 @@ fingerprints=(
   "T4|终态任务可显式清理                  |CodeWhale/crates/tui/src/task_manager.rs|pub async fn delete_terminal_task("
   "T4|Task 删除拒绝 active 且幂等        |CodeWhale/crates/tui/src/task_manager.rs|forkguard_terminal_task_delete_refuses_active_and_is_idempotent"
   "T4|Automation run 删除拒绝 active 且幂等|CodeWhale/crates/tui/src/automation_manager.rs|forkguard_terminal_automation_run_delete_refuses_active_and_is_idempotent"
-  "T4|worker 建线程边界事件              |CodeWhale/crates/tui/src/task_manager.rs|ThreadCreated {"
+  "T4|worker 建线程边界事件              |CodeWhale/crates/tui/src/task_manager.rs|line:            TaskExecutionEvent::ThreadCreated {"
 
   "T5|全保真归档导出入口                |CodeWhale/crates/tui/src/session_export.rs|pub fn write_session_archive("
   "T5|liblzma 静态压缩依赖              |CodeWhale/crates/tui/Cargo.toml|liblzma = { version = \"0.4\", features = [\"static\"] }"
@@ -446,7 +463,7 @@ fingerprints=(
   "T6|Stream recovery budget and receipts|CodeWhale/crates/tui/src/core/engine/operation_tests.rs|fn forkguard_rate_limit_stream_reopen_keeps_budget_identity_and_receipts"
   "T6|Provider pause preserves owned children|CodeWhale/crates/tui/src/core/engine/operation_tests.rs|fn forkguard_rate_limit_terminal_barrier_parks_children_and_honors_cancel"
   "APP|Recovery receipt timeline roundtrip|pinvou3-app/src-tauri/src/features/assistant/timing.rs|fn model_recovery_roundtrips_on_current_timing_turn"
-  "T6|可缩容 launch gate 模块            |CodeWhale/crates/tui/src/core/capacity.rs|pub(crate) struct DynamicGate"
+  "T6|可缩容 launch gate 模块            |CodeWhale/crates/tui/src/core/capacity.rs|line:pub(crate) struct DynamicGate {"
   "T6|限流 AIMD 治理器                   |CodeWhale/crates/tui/src/tools/subagent/governor.rs|pub(crate) struct RateLimitGovernor"
   "T6|fleet 治理器接线全部 spawn 路径    |CodeWhale/crates/tui/src/tools/subagent/mod.rs|runtime.governor = Some(Arc::clone(&self.governor));"
   "T6|限流时间自愈行为回归               |CodeWhale/crates/tui/src/tools/subagent/governor.rs|fn forkguard_rate_limit_governor_pauses_and_time_recovers_after_window_drains"
@@ -474,7 +491,7 @@ fingerprints=(
   "APP|产品白名单复用原生 allowed_tools |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|allowed_tools: Some(crate::features::assistant::tool_policy::allowed_tool_names())"
   "APP|宽松 schema 独立于自动工具选择   |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|tool_schema_policy: ToolSchemaPolicy::Relaxed,"
   "APP|宽松 schema 保留自动工具选择回归 |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|fn forkguard_relaxed_tool_schema_preserves_automatic_tool_choice()"
-  "APP|宿主申报输出事实抵达钢丝回归        |pinvou3-app/src-tauri/src/features/assistant/route_wire_cap_tests.rs|fn host_declared_output_fact_reaches_the_wire_for_both_wire_policies"
+  "APP|宿主申报输出事实抵达钢丝回归        |pinvou3-app/src-tauri/src/features/assistant/route_wire_cap_tests.rs|line:fn host_declared_output_fact_reaches_the_wire_for_both_wire_policies() {"
   "APP|审查线材预算与主对话同链钉        |pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|fn main_wire_max_output_tokens_matches_engine_budget_for_k3"
   "APP|审查思考永不关闭档位表钉        |pinvou3-app/src-tauri/src/features/review/mod.rs|fn review_thinking_controls_pick_lowest_tier_never_off"
   "APP|审查线材型号规范化引擎同表钉    |pinvou3-app/src-tauri/src/features/review/mod.rs|fn canonical_wire_model_mirrors_engine_family_maps"
@@ -528,11 +545,11 @@ fingerprints=(
   "APP|Selected-root rule discovery contract|pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|fn project_rules_keep_additional_roots_for_on_demand_discovery"
   "APP|Empty primary chain keeps discovery caveat|pinvou3-app/src-tauri/src/features/assistant/platform/bridge.rs|content.contains(\"even when no rules were found\")"
   "APP|Canonical Plan submission contract|pinvou3-app/src-tauri/src/features/assistant/session_policy.rs|assert!(reminder.contains(\"用 \`todo_write\` 提交方案步骤\"));"
-  "APP|静态 prompt composer 由应用安装   |pinvou3-app/src-tauri/src/features/runtime_bundle/platform/mod.rs|set_static_prompt_composer_override"
+  "APP|静态 prompt composer 由应用安装   |pinvou3-app/src-tauri/src/features/runtime_bundle/platform/mod.rs|set_static_prompt_composer_override(Box::new("
   "APP|locale bookend slim wiring, reply-language only |pinvou3-app/src-tauri/src/features/runtime_bundle/platform/mod.rs|fn forkguard_locale_bookends_never_mandate_thinking_language"
   "APP|运行时读取不修复在途工具调用       |pinvou3-app/src-tauri/src/features/sessions/tests.rs|fn forkguard_runtime_snapshot_load_does_not_repair_in_flight_tool_call"
   "APP|进程启动恢复中断调用且幂等         |pinvou3-app/src-tauri/src/features/sessions/tests.rs|fn forkguard_boot_repairs_interrupted_tool_call_once"
-  "APP|仅进程启动入口触发历史恢复         |pinvou3-app/src-tauri/src/lib.rs|SessionStore::boot_for_process_startup()"
+  "APP|仅进程启动入口触发历史恢复         |pinvou3-app/src-tauri/src/lib.rs|line:            let session_store = match SessionStore::boot_for_process_startup() {"
   "APP|MCP secret 经 resolver 钩子下发  |pinvou3-app/src-tauri/src/features/marketplace/mod.rs|pub fn install_mcp_secret_resolver()"
   "APP|进程 env 写收口到启动窗口         |pinvou3-app/src-tauri/src/lib.rs|pub(crate) fn startup_process_env()"
   "APP|工具卡隐藏内部 runtime suffix    |pinvou3-app/src/shared/bridge-shared-helpers.js|function stripInternalToolRuntimeSuffix("
@@ -592,17 +609,145 @@ fingerprints=(
   "APP|scheduled EngineCumulative accounting variant         |pinvou3-app/src-tauri/src/features/sessions/scheduled.rs|EngineCumulative {"
   "APP|shared scheduled lifetime-total encoding              |pinvou3-app/src-tauri/src/features/sessions/retention.rs|fn scheduled_lifetime_total(base_total_tokens: u64, engine_total_tokens: u64) -> u64"
   "APP|scheduled token-accounting contract regression       |pinvou3-app/src-tauri/src/features/sessions/tests.rs|fn scheduled_engine_token_accounting_preserves_persisted_totals_across_restarts"
+  # 2026-12-09 批次：#963 把 fork 登记过的打包/脚本行为搬进指纹层。此前登记
+  # （docs/fork-modifications.md）与行为测试都在，但 scripts/ 侧零指纹——
+  # 守卫对这批行为完全失明。以下每条钉一个行为簇的行为承载源行。
+  "APP|NSIS staging suffix is the detector contract        |pinvou3-app/scripts/tauri/build.js|line:  \"/src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json\";"
+  "APP|NSIS staging config match resolves the spec first   |pinvou3-app/scripts/tauri/build.js|line:  const resolvedSpecs = configSpecs(args).map((spec) => ["
+  "APP|NSIS staging gate refuses foreign doors             |pinvou3-app/scripts/tauri/build.js|line:  if (subcommand !== \"bundle\") {"
+  "APP|NSIS staging on-disk verify fails closed            |pinvou3-app/scripts/tauri/build.js|line:  if (expectedFiles.length === 0) {"
+  "APP|NSIS staging config key set is closed               |pinvou3-app/scripts/tauri/build.js|!sameStringList(Object.keys(node).sort(byByteOrder), expectedKeys)"
+  "APP|Tauri value flags cannot shadow the subcommand      |pinvou3-app/scripts/tauri/build.js|line:const TAURI_VALUE_FLAGS = new Set(["
+  "APP|Bundles empty value run refuses                     |pinvou3-app/scripts/tauri/build.js|line:  if (parsed.length === 0) {"
+  "APP|Attached-short real bundle conflicts with none      |pinvou3-app/scripts/tauri/build.js|line:          .some((value) => CLI_BUNDLE_TYPES.has(value))"
+  "APP|Startup report clamps inverted turn pairs           |pinvou3-app/scripts/engine-startup-report.mjs|line:          ? Math.max(0, turn.engineTurnStarted - turn.engineReady)"
+  "APP|Compat audit walk tracks declaration position       |pinvou3-app/scripts/audit-compat.mjs|line:        top.decl = identLen === 0 ? '' : identCustom ? 'custom' : 'plain';"
+  "APP|Pet gate refuses a symlinked asset root            |pinvou3-app/scripts/validate-pet-assets.mjs|line:    if (rootChain.symlinkPath) {"
+  "APP|Pet gate refuses symlinked registered slots        |pinvou3-app/scripts/validate-pet-assets.mjs|line:        const fileStat = await lstat(filePath);"
+  "APP|Pet slot symlink predicate calls reportSymlink|pinvou3-app/scripts/validate-pet-assets.mjs|line:          reportSymlink(filePath);"
+  "APP|Pet slot symlink branch tests lstat result   |pinvou3-app/scripts/validate-pet-assets.mjs|line:        if (fileStat.isSymbolicLink()) {"
+  "APP|Codex bridge patch replaces through a function      |pinvou3-app/scripts/tauri/codex-bridge.js|line:    source = source.replace(visibleSpawn, () => hiddenSpawn);"
+  "APP|Knowledge host marker replaces through a function  |pinvou3-app/scripts/tauri/knowledge-host.js|line:  return source.replace(DEVELOPMENT_MARKER, () => 'DEVELOPMENT_RESOURCE=1');"
+  # 2026-12-09 round-5 批次：别名拼写 realpath 匹配、combined-short 组展开、
+  # pet 门载荷/常规文件/分隔符腿、严格时间戳读取、stripped 副本 inset 扫描。
+  "APP|Staging alias spellings match by realpath          |pinvou3-app/scripts/tauri/build.js|line:  const canonicalRealPath = realpathOf(canonical);"
+  "APP|Combined-short groups feed the argv scanners       |pinvou3-app/scripts/tauri/build.js|line:function shortGroupValue(args, index, flagChar) {"
+  "APP|Space-form group bundles conflict with none        |pinvou3-app/scripts/tauri/build.js|isSpaceFormGroupBundles(argument));"
+  "APP|Pet gate refuses non-regular registered slots      |pinvou3-app/scripts/validate-pet-assets.mjs|line:        if (!fileStat.isFile()) {"
+  "APP|Pet gate requires a WebP image payload chunk       |pinvou3-app/scripts/validate-pet-assets.mjs|line:    throw new Error('WebP declares extended dimensions but carries no VP8/VP8L image payload');"
+  "APP|Pet gate normalizes cover/atlas catch-leg paths|pinvou3-app/scripts/validate-pet-assets.mjs|line:        errors.push(\`\${id} \${kind} is invalid or missing: \${error.message.replaceAll('\\\\', '/')}\`);"
+  "APP|Report reads stamps as strict finite numbers       |pinvou3-app/scripts/engine-startup-report.mjs|line:      turn.engineReady = optionalNumber(event.engine_startup.engine_ready_timestamp);"
+  "APP|Inset scan runs on the stripped copy               |pinvou3-app/scripts/audit-compat.mjs|line:    while ((match = pattern.exec(scan)) !== null) {"
+  # Round-6 (2026-12-10): 3 anchors pin the new behavior lines.
+  "APP|Target short spellings feed the architecture gate |pinvou3-app/scripts/tauri/build.js|line:    } else if (argument.startsWith(\"-t\") && argument.length > 2) {"
+  "APP|Attached-empty group values refuse without next    |pinvou3-app/scripts/tauri/build.js|line:    return { value: rest.slice(1), consumesNext: false, prefix };"
+  "APP|Pet symlink refusals share one normalized message   |pinvou3-app/scripts/validate-pet-assets.mjs|line:function reportSymlink(symlinkPath) {"
+  # Round-7 (2026-12-11): fresh review wave on the parent round-10 tip. The
+  # argv scanners gained the bare `--` stop, the target group arm, the
+  # zero-value `-b` verdict, and a value-aware dev scan; the pet gate gained
+  # the declared-container clamp, the non-regular scan leg, the manifest/
+  # registry lstat legs and the loader-map guard; the audit walk reports the
+  # anonymous `@layer;` statement; the report prints the inverted cell.
+  "APP|Config scanner stops at the end-of-options mark     |pinvou3-app/scripts/tauri/build.js|line:    if (args[index] === \"--\") break;"
+  "APP|None absorption stops at the end-of-options mark    |pinvou3-app/scripts/tauri/build.js|line:  let endOfOptions = false;"
+  "APP|Bundles value run consumes the space-separated run  |pinvou3-app/scripts/tauri/build.js|line:  while (cursor < args.length && !args[cursor].startsWith(\"-\")) {"
+  "APP|Attached-short none absorption reads the token tail |pinvou3-app/scripts/tauri/build.js|(argument.startsWith(\"-b\") && argument.length > 2 && argument.slice(2) === \"none\")"
+  "APP|Config attached-short spellings reach the scanners  |pinvou3-app/scripts/tauri/build.js|line:    } else if (args[index].startsWith(\"-c\") && args[index].length > 2) {"
+  "APP|Target group spellings feed the architecture gate   |pinvou3-app/scripts/tauri/build.js|line:      const group = shortGroupValue(args, i, \"t\");"
+  "APP|Dev detection reads the value-aware subcommand      |pinvou3-app/scripts/tauri/build.js|line:function tauriSubcommand(args) {"
+  "APP|WebP chunk walk stays inside the declared container |pinvou3-app/scripts/validate-pet-assets.mjs|line:  const riffEnd = 8 + buffer.readUInt32LE(4);"
+  "APP|Pet scan flags non-regular entries like symlinks    |pinvou3-app/scripts/validate-pet-assets.mjs|line:      errors.push(\`non-regular entry is not allowed in the pet asset tree: \${path.relative(assetRoot, entryPath).replaceAll('\\\\', '/')}\`);"
+  "APP|Pet manifest read refuses a symlinked manifest      |pinvou3-app/scripts/validate-pet-assets.mjs|line:      const manifestStat = await lstat(manifestPath);"
+  "APP|Registry loader map absence reports formatted       |pinvou3-app/scripts/validate-pet-assets.mjs|line:      check(false, 'registry must export a PET_LOADERS loader map');"
+  "APP|Release placeholder guard covers null elements      |pinvou3-app/scripts/validate-pet-assets.mjs|line:      const isObject = pet !== null && typeof pet === 'object';"
+  "APP|Audit reports the anonymous layer statement         |pinvou3-app/scripts/audit-compat.mjs|line:  if (keyword === '@layer') {"
+  "APP|Report prints the inverted suffix only when counted |pinvou3-app/scripts/engine-startup-report.mjs|line:  const inverted = metric.inverted_count > 0 ? \`, inverted=\${metric.inverted_count}\` : '';"
+  # Round-9 (2026-12-12): the dev boundary moved into explicit helpers — the
+  # subcommand slot index, dev's runner-args start, the exclusive scan limit
+  # derived from it, and the bundles/features inline-value family the
+  # boundary consumes; the pet gate's registry injection switched to a
+  # function replacer, so $-sequences in the inlined manifest JSON are
+  # inert. Five anchors pin the helper declarations and the replacer line.
+  "APP|Subcommand slot index shared by all scanners        |pinvou3-app/scripts/tauri/build.js|line:function tauriSubcommandIndex(args) {"
+  "APP|Dev runner args start located at one source         |pinvou3-app/scripts/tauri/build.js|line:function tauriDevArgsStart(args) {"
+  "APP|Value scanners honor the exclusive scan limit       |pinvou3-app/scripts/tauri/build.js|line:function tauriScanLimit(args) {"
+  "APP|Bundles/features inline values classified once      |pinvou3-app/scripts/tauri/build.js|line:function bundlesFeaturesInlineValues(args, index) {"
+  "APP|Pet registry injection replaces through a function  |pinvou3-app/scripts/validate-pet-assets.mjs|line:    () => \`const manifest = \${JSON.stringify(manifest)};\`,"
+  # Round-10 (2026-12-12): the dev boundary learned that inline-value
+  # spellings (`=`, attached shorts) END their value where the space-run
+  # spellings continue it; the staging presence checks follow no symlinks;
+  # manifest pet ids are contained to plain directory names; the engine
+  # report rejects negative corrupt values, caps oversized sidecars and
+  # announces skipped symlinked session dirs; the guard itself refuses a
+  # corrupted registration array via a syntax self-check.
+  "APP|Dev boundary ends inline value spellings there    |pinvou3-app/scripts/tauri/build.js|line:    if (spelling === 1) {"
+  "APP|Space-run value flags registered once             |pinvou3-app/scripts/tauri/build.js|line:const TAURI_SPACE_RUN_FLAGS = new Set([\"--bundles\", \"--features\", \"-b\", \"-f\"]);"
+  "APP|Config refusal wording shared across spellings    |pinvou3-app/scripts/tauri/build.js|line:function configValueMissingError() {"
+  "APP|Staging presence checks follow no symlinks        |pinvou3-app/scripts/tauri/build.js|line:    const stat = fs.lstatSync(requiredPath, { throwIfNoEntry: false });"
+  "APP|Staging presence requires real file/directory stat   |pinvou3-app/scripts/tauri/build.js|line:    const present = kind === \"directory\" ? stat?.isDirectory() : stat?.isFile();"
+  "APP|Manifest pet ids stay plain directory names       |pinvou3-app/scripts/validate-pet-assets.mjs|line:      typeof pet.id === 'string' && !/[/\\\\]/.test(pet.id) && pet.id !== '.' && pet.id !== '..',"
+  "APP|Per-id legs skip path-bearing ids                 |pinvou3-app/scripts/validate-pet-assets.mjs|if (/[/\\\\]/.test(id)"
+  "APP|Per-id path-bearing skip executes continue          |pinvou3-app/scripts/validate-pet-assets.mjs|id === '..') continue;"
+  "APP|Sidecar numbers must be finite and non-negative  |pinvou3-app/scripts/engine-startup-report.mjs|line:  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;"
+  "APP|Oversized sidecars read a bounded tail window|pinvou3-app/scripts/engine-startup-report.mjs|line:  const position = info.size - length;"
+  "APP|Symlinked session dirs announce their skip        |pinvou3-app/scripts/engine-startup-report.mjs|line:      console.error(\`engine startup report: skipping symlinked session directory \${entry.name}\`);"
+  "APP|Guard syntax self-check keeps corruption loud     |scripts/fork-guard.sh|line:if ! bash -n \"\$BASH_SOURCE\" 2>/dev/null; then"
+  "APP|Guard self-check top-level block verified   |scripts/fork-guard.sh|self_check_file\" != *\$'if ! bash -n"
 )
 
 for fp in "${fingerprints[@]}"; do
   IFS='|' read -r theme desc file pat <<<"$fp"
-  if grep -qF -- "$pat" "$REPO/$file" 2>/dev/null; then
+  exact_line=0
+  if [[ "$pat" == line:* ]]; then
+    exact_line=1
+    pat="${pat#line:}"
+  fi
+  # 空模式与全空白模式一并拒绝：`grep -qF -- ""` 匹配每一个文件，全空白
+  # 模式匹配任何含空格的行——两者都让锚点从此永久绿。
+  if [[ -z ${pat//[[:space:]]/} ]]; then
+    # 失败时带回条目在本脚本内的行号，便于定位。整条原文含转义（脚本里存
+    # 的是 \"、\` 等），按原文搜不到时退回按描述字段搜。
+    entry_line="$(grep -nF -- "$fp" "$REPO/scripts/fork-guard.sh" | head -1 | cut -d: -f1)"
+    if [[ -z $entry_line ]]; then
+      entry_line="$(grep -nF -- "$desc" "$REPO/scripts/fork-guard.sh" | head -1 | cut -d: -f1)"
+    fi
+    red "  ✗ ${theme} ${desc} — 指纹锚点模式为空或全空白（scripts/fork-guard.sh 第 ${entry_line:-?} 行）"
+    fail=1
+  elif [[ ! -f "$REPO/$file" ]]; then
+    red "  ✗ ${theme} ${desc} — 指纹文件缺失或已改名：$file"
+    fail=1
+  elif [[ $exact_line -eq 1 ]]; then
+    exact_hits="$(grep -Fxc -- "$pat" "$REPO/$file" 2>/dev/null || true)"
+    if [[ "$exact_hits" == "1" ]]; then
+      green "  ✓ ${theme} ${desc}"
+    else
+      red "  ✗ ${theme} ${desc} — 整行指纹需恰好匹配 1 行（实际 ${exact_hits:-0}）：$file"
+      fail=1
+    fi
+  elif grep -qF -- "$pat" "$REPO/$file" 2>/dev/null; then
     green "  ✓ ${theme} ${desc}"
   else
     red "  ✗ ${theme} ${desc} — 指纹消失于 $file"
     fail=1
   fi
 done
+
+# 自引用守卫：CI 运行的是仓内这份脚本，指纹数组本身就是被守护的登记面——
+# 逐条循环没有总数下限时，批量删除锚点只会让这一层空转着保持全绿（恰好
+# 是 >= 64 名字下限堵住的同一类静默收缩）。下限字面量钉在当前登记总数：删到
+# 低于字面量时本条件转红；新增锚点使实际数高于下限仍绿。一致性测试
+# scripts/tests/test_fork_guard_floor.py 另用本脚本的 bash 数组解析核对
+# len(fingerprints) == 字面量，因此新增锚点也应同步推进该字面量。
+fingerprint_total="${#fingerprints[@]}"
+if [[ "$fingerprint_total" -ge 459 ]]; then
+  green "  ✓ 指纹层至少保留 459 条登记锚点（实际 ${fingerprint_total}）"
+else
+  # 措辞刻意区别于 forkguard 名字下限的「登记下限为」：守卫一致性测试
+  # (scripts/tests/test_fork_guard_floor.py) 按短语逐条配对条件与消息，
+  # 两层下限共用同一短语会让它的搜索匹配到错误的那条。
+  red "  ✗ 指纹层锚点仅 ${fingerprint_total:-0}，低于登记下限 459"
+  fail=1
+fi
 
 forkguard_count="$(grep -Rho --include='*.rs' 'forkguard_[A-Za-z0-9_]*' "$CODEWHALE/crates" 2>/dev/null | sort -u | wc -l | tr -d ' ')"
 if [[ "$forkguard_count" -ge 64 ]]; then
