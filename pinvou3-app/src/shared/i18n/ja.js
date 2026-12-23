@@ -1075,8 +1075,10 @@ Object.assign(dictJa.uiToolStore, {
 Object.assign(dictJa, {
   remoteKbAddContent:'追加', remoteKbUploadFolder:'フォルダ追加',
   remoteKbDocumentTrashConfirm:'「{name}」をゴミ箱へ移動しますか？', remoteKbDocumentTrashHint:'「ゴミ箱を表示」から復元できます。', remoteKbDocumentTrashed:'ゴミ箱へ移動しました', remoteKbDocumentRestored:'文書を復元しました',
-  remoteKbUploadExisting:'登録済み', remoteKbUploadExistingIndexing:'登録済み・処理中', remoteKbUploadExistingStillIndexing:'登録済み・処理継続中', remoteKbUploadExistingFailed:'登録済み・処理失敗',
-  remoteKbUploadSuccess:'アップロード: {count}', remoteKbUploadExistingSummary:'登録済み: {count}', remoteKbUploadProcessingSummary:'処理中: {count}', remoteKbUploadFailedSummary:'失敗: {count}',
+  remoteKbUploadExisting:'登録済み', remoteKbUploadExistingIndexing:'登録済み・処理中', remoteKbUploadExistingStillIndexing:'登録済み・処理継続中', remoteKbUploadExistingFailed:'登録済み・処理失敗', remoteKbUploadExistingPartial:'登録済み・部分索引',
+  remoteKbUploadPartial:'部分索引', remoteKbReplacedPartial:'文書を更新しましたが、一部の内容を読み取れず、索引が不完全です',
+  remoteKbUploadPartialSummary:'部分索引: {count}', remoteKbUploadSuccess:'アップロード: {count}', remoteKbUploadExistingSummary:'登録済み: {count}', remoteKbUploadProcessingSummary:'処理中: {count}', remoteKbUploadFailedSummary:'失敗: {count}',
+  kbImportPartialTitle: '一部のファイルのみ部分索引されました', kbImportPartialMore: '…ほか {count} 件',
   remoteKbFolderSummary:'{count} 件の文書を検出', remoteKbFolderSkipped:'{count} 件をスキップ', remoteKbFolderEmpty:'インポート可能な文書がありません', remoteKbFolderLimitExceeded:'1 回のフォルダインポートは 10,000 件までです',
 });
 

@@ -1073,8 +1073,10 @@ Object.assign(dictEn.uiToolStore, {
 Object.assign(dictEn, {
   remoteKbAddContent:'Add', remoteKbUploadFolder:'Add folders',
   remoteKbDocumentTrashConfirm:'Move “{name}” to trash?', remoteKbDocumentTrashHint:'You can restore it from “Show trash”.', remoteKbDocumentTrashed:'Moved to trash', remoteKbDocumentRestored:'Document restored',
-  remoteKbUploadExisting:'Already exists', remoteKbUploadExistingIndexing:'Already exists, processing', remoteKbUploadExistingStillIndexing:'Already exists, still processing', remoteKbUploadExistingFailed:'Already exists, processing failed',
-  remoteKbUploadSuccess:'Uploaded: {count}', remoteKbUploadExistingSummary:'Already exists: {count}', remoteKbUploadProcessingSummary:'Processing: {count}', remoteKbUploadFailedSummary:'Failed: {count}',
+  remoteKbUploadExisting:'Already exists', remoteKbUploadExistingIndexing:'Already exists, processing', remoteKbUploadExistingStillIndexing:'Already exists, still processing', remoteKbUploadExistingFailed:'Already exists, processing failed', remoteKbUploadExistingPartial:'Already exists, partial index',
+  remoteKbUploadPartial:'Partial index', remoteKbReplacedPartial:'Document updated, but some content could not be read; the index is partial',
+  remoteKbUploadPartialSummary:'Partial: {count}', remoteKbUploadSuccess:'Uploaded: {count}', remoteKbUploadExistingSummary:'Already exists: {count}', remoteKbUploadProcessingSummary:'Processing: {count}', remoteKbUploadFailedSummary:'Failed: {count}',
+  kbImportPartialTitle: 'Some files were only partially indexed', kbImportPartialMore: '…and {count} more',
   remoteKbFolderSummary:'{count} documents found', remoteKbFolderSkipped:'{count} skipped', remoteKbFolderEmpty:'No supported documents were found in this folder', remoteKbFolderLimitExceeded:'A folder import can contain at most 10,000 documents',
 });
 

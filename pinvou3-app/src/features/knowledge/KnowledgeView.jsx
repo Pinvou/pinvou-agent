@@ -1235,6 +1235,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         try { await invokeTauri('kb_collection_delete', { id }); } catch { /* silently degrade */ }
         if (activeColl && activeColl.id === id) setActiveColl(null);
         loadColls();
+        try { replaceIndexState(await invokeTauri('kb_index_status')); } catch { /* silently degrade */ }
       };
       const removeDocument = async (document) => {
         setConfirmDoc(null);
@@ -1260,6 +1261,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         }
         if (activeCollRef.current) await loadDocs(activeCollRef.current.id);
         await loadColls();
+        try { replaceIndexState(await invokeTauri('kb_index_status')); } catch { /* silently degrade */ }
       };
       // 点知识库卡片=就地聚焦该集(再点同卡/「全部」取消),下方文件表随之切换。不再跳二级详情页。
       const openColl = (c) => { if (activeColl && activeColl.id === c.id) setActiveColl(null); else { setActiveColl(c); loadDocs(c.id); } };
@@ -1758,6 +1760,19 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                 {importError && (
                   <div data-testid="kb-import-error" role="alert" className="mb-3 rounded-xl border border-[#d63a3a]/30 bg-[#d63a3a]/10 px-4 py-3 text-[12px] text-[#b72f2f] dark:text-[#ff8a80]">
                     {importError}
+                  </div>
+                )}
+                {/* Partial-index notice: warnings come from current local documents,
+                    labels are filenames, and title/tail copy is localized via i18n. */}
+                {idx && Array.isArray(idx.partialWarnings) && idx.partialWarnings.length > 0 && (
+                  <div data-testid="kb-import-partial-warning" role="status" className="mb-3 rounded-xl border border-[#96600F]/30 bg-[#96600F]/10 px-4 py-3 text-[12px] text-[#96600F] dark:text-[#eab66f]">
+                    <div className="font-semibold">{t.kbImportPartialTitle}</div>
+                    {idx.partialWarnings.map((entry) => (
+                      <div key={entry} className="mt-0.5 truncate" title={entry}>{entry}</div>
+                    ))}
+                    {typeof idx.partialWarningsMore === 'number' && idx.partialWarningsMore > 0 && (
+                      <div className="mt-0.5">{t.kbImportPartialMore.replace('{count}', () => String(idx.partialWarningsMore))}</div>
+                    )}
                   </div>
                 )}
                 {idx && (idx.running || idx.resumable || idx.failed > 0 || idx.skippedByExcluder > 0) && (
