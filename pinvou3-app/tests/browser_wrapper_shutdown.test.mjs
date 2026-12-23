@@ -179,12 +179,22 @@ function atomicWriteJson(path, value) {
   renameSync(temporary, path);
 }
 
-function readAudit(path) {
+function readAudit(path, { tolerateTruncatedTail = false } = {}) {
   if (!existsSync(path)) return [];
-  return readFileSync(path, 'utf8')
+  const lines = readFileSync(path, 'utf8')
     .split(/\r?\n/)
-    .filter(Boolean)
-    .map((line) => JSON.parse(line));
+    .filter(Boolean);
+  if (tolerateTruncatedTail && lines.length > 0) {
+    // A concurrently appending fixture child can leave a trailing partial line
+    // during cleanup reads. Drop only an unparseable final line; a malformed
+    // line anywhere else stays a hard error.
+    try {
+      JSON.parse(lines[lines.length - 1]);
+    } catch {
+      lines.pop();
+    }
+  }
+  return lines.map((line) => JSON.parse(line));
 }
 
 function withTimeout(promise, timeoutMs, message) {
@@ -204,6 +214,36 @@ async function waitUntil(predicate, message, timeoutMs = 3_000) {
     await sleep(10);
   }
   assert.fail(typeof message === 'function' ? message() : message);
+}
+
+/**
+ * Run fixture teardown inside a test's finally block without masking the
+ * original test failure: when the body already threw, cleanup problems are
+ * logged but never replace the original error; with a clean body they still
+ * throw so a broken fixture fails the test.
+ */
+async function safeCleanup(cleanup, bodyError) {
+  try {
+    await cleanup();
+  } catch (cleanupError) {
+    if (bodyError) {
+      console.error(
+        '[browser_wrapper_shutdown] cleanup error (original test failure preserved):',
+        cleanupError,
+      );
+      return;
+    }
+    throw cleanupError;
+  }
+}
+
+function assertNoLifecycleDiagnostics(wrapper) {
+  const stderr = wrapper.stderrText();
+  assert.equal(
+    stderr.includes('lifecycle-diagnostic'),
+    false,
+    `lifecycle diagnostics must stay stderr-gated behind PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS=1; got: ${stderr.slice(-1000)}`,
+  );
 }
 
 async function makeFixture() {
@@ -496,7 +536,16 @@ function assertCleanNdjsonStdout(wrapper) {
   assert.equal(wrapper.remainingStdout(), '', 'stdout must not end with partial non-newline bytes');
   for (const message of wrapper.messages) {
     assert.ok(message && typeof message === 'object' && !Array.isArray(message));
-    assert.ok(Object.hasOwn(message, 'id'), `stdout message lacks id: ${JSON.stringify(message)}`);
+    // The zero-non-JSON-bytes invariant stays strict, but a real upstream may
+    // legitimately emit notification-shaped messages (method present, id
+    // absent) that the wrapper forwards verbatim; only responses must own id.
+    if (!Object.hasOwn(message, 'id')) {
+      assert.ok(
+        typeof message.method === 'string',
+        `stdout message is neither a response nor a notification: ${JSON.stringify(message)}`,
+      );
+      continue;
+    }
     assert.notEqual(message.id, null, 'notification/null-id response must never be emitted');
   }
 }
@@ -505,7 +554,7 @@ async function cleanupFixture(fixture, host, ...wrappers) {
   for (const wrapper of wrappers.filter(Boolean)) {
     await wrapper.stop();
   }
-  for (const entry of readAudit(fixture.auditPath)) {
+  for (const entry of readAudit(fixture.auditPath, { tolerateTruncatedTail: true })) {
     if (entry.kind === 'start' && typeof entry.pid === 'number' && entry.pid !== process.pid) {
       try { process.kill(entry.pid, 'SIGKILL'); } catch { /* already exited */ }
     }
@@ -522,6 +571,7 @@ test('non-cancel shutdown rejects queued managed requests (id 0 and string ids) 
   const fixture = await makeFixture();
   const host = createFakeHost(fixture);
   let wrapper = null;
+  let bodyError = null;
 
   try {
     wrapper = await startHostedProxy(fixture, host, 'queued-shutdown-test');
@@ -587,9 +637,15 @@ test('non-cancel shutdown rejects queued managed requests (id 0 and string ids) 
       .filter((entry) => entry.kind === 'tool' && entry.name === 'click')
       .map((entry) => entry.args?.uid);
     assert.deepEqual(clicks, [], 'queued and unreached pre-dispatch work must never reach upstream');
+    assertNoLifecycleDiagnostics(wrapper);
+  } catch (error) {
+    bodyError = error;
+    throw error;
   } finally {
-    host.releaseDeferredBegins();
-    await cleanupFixture(fixture, host, wrapper);
+    await safeCleanup(() => {
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
   }
 });
 
@@ -597,6 +653,7 @@ test('post-shutdown stdin arrivals reject id 0 and id 52 once and never answer n
   const fixture = await makeFixture();
   const host = createFakeHost(fixture);
   let wrapper = null;
+  let bodyError = null;
 
   try {
     wrapper = await startHostedProxy(fixture, host, 'post-shutdown-test');
@@ -652,9 +709,15 @@ test('post-shutdown stdin arrivals reject id 0 and id 52 once and never answer n
         assert.ok(message.error, `expected only JSON-RPC errors after startup: ${JSON.stringify(message)}`);
       }
     }
+    assertNoLifecycleDiagnostics(wrapper);
+  } catch (error) {
+    bodyError = error;
+    throw error;
   } finally {
-    host.releaseDeferredBegins();
-    await cleanupFixture(fixture, host, wrapper);
+    await safeCleanup(() => {
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
   }
 });
 
@@ -662,6 +725,7 @@ test('concurrent upstream exit, SIGTERM and stdin close run one clean shutdown w
   const fixture = await makeFixture();
   const host = createFakeHost(fixture);
   let wrapper = null;
+  let bodyError = null;
 
   try {
     wrapper = await startHostedProxy(fixture, host, 'reentrant-shutdown-test');
@@ -704,9 +768,15 @@ test('concurrent upstream exit, SIGTERM and stdin close run one clean shutdown w
       seen.add(key);
     }
     assert.equal(wrapper.responsesFor('race-active').length <= 1, true);
+    assertNoLifecycleDiagnostics(wrapper);
+  } catch (error) {
+    bodyError = error;
+    throw error;
   } finally {
-    host.releaseDeferredBegins();
-    await cleanupFixture(fixture, host, wrapper);
+    await safeCleanup(() => {
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
   }
 });
 
@@ -714,6 +784,7 @@ test('PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS=1 traces lifecycle phases on stderr 
   const fixture = await makeFixture();
   const host = createFakeHost(fixture);
   let wrapper = null;
+  let bodyError = null;
 
   try {
     wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
@@ -764,8 +835,11 @@ test('PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS=1 traces lifecycle phases on stderr 
     const diagnosticText = diagnosticLines.join('\n');
     assert.equal(diagnosticText.includes(SESSION_TOKEN), false, 'diagnostic fields must not contain session token');
     assert.equal(diagnosticText.includes('://'), false, 'diagnostic fields must not contain URLs');
+  } catch (error) {
+    bodyError = error;
+    throw error;
   } finally {
-    await cleanupFixture(fixture, host, wrapper);
+    await safeCleanup(() => cleanupFixture(fixture, host, wrapper), bodyError);
   }
 });
 
@@ -773,6 +847,7 @@ test('happy-path sanity: initialize, ping and managed list_pages roundtrip befor
   const fixture = await makeFixture();
   const host = createFakeHost(fixture);
   let wrapper = null;
+  let bodyError = null;
 
   try {
     wrapper = driveWrapper(fixture);
@@ -796,7 +871,119 @@ test('happy-path sanity: initialize, ping and managed list_pages roundtrip befor
     assert.equal(outcome.code, 0);
     assertCleanNdjsonStdout(wrapper);
     assert.equal(wrapper.messages.length, 3);
+    assertNoLifecycleDiagnostics(wrapper);
+  } catch (error) {
+    bodyError = error;
+    throw error;
   } finally {
-    await cleanupFixture(fixture, host, wrapper);
+    await safeCleanup(() => cleanupFixture(fixture, host, wrapper), bodyError);
+  }
+});
+
+test('queued rejection flooding a full stdout still runs exactly one shutdown pass', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+  let bodyError = null;
+
+  try {
+    wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+    await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'flood-shutdown-test', version: '0' },
+    });
+    wrapper.notify('notifications/initialized');
+    const warmUp = await wrapper.requestOnce('warmup-pages', 'tools/call', {
+      name: 'list_pages',
+      arguments: {},
+    });
+    assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
+
+    host.state.deferBeginOperation = true;
+    wrapper.request('flood-blocker', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'flood-blocker' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `flood blocker did not block in begin_agent_operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    // Each queued rejection line is roughly 120 bytes. The OS pipe holds ~64KB
+    // and protocolOutput's queued backlog limit is 1MB, so ~12000 queued
+    // rejections push the backlog past maxPendingBytes mid-pass. On the first
+    // tripped write, recordFailure -> onError re-enters gracefulShutdown
+    // synchronously while the rejection pass is still iterating; the barrier
+    // published before the pass must absorb that re-entry so exactly one
+    // shutdown body ever executes.
+    const FLOOD_SIZE = 12_000;
+    const floodBatch = [];
+    for (let i = 0; i < FLOOD_SIZE; i += 1) {
+      floodBatch.push({
+        jsonrpc: '2.0',
+        id: `flood-${i}`,
+        method: 'tools/call',
+        params: { name: 'click', arguments: { uid: `flood-${i}` } },
+      });
+    }
+    wrapper.sendBatch(floodBatch);
+    // tools/list bypasses the proxy queue and answers straight from the
+    // catalog, so its response proves stdin ingested every flood line above.
+    await wrapper.requestOnce('flood-sentinel', 'tools/list', {});
+
+    // Stop consuming stdout without closing it: closing the read end would
+    // surface EPIPE and turn this into the stdout-failure cancel flavor before
+    // the upstream-exit trigger fires. A blocked-but-open pipe wedges the
+    // active protocolOutput write so the queued rejections overflow the
+    // backlog limit during the pass.
+    wrapper.child.stdout.removeAllListeners('data');
+    wrapper.child.stdout.pause();
+
+    triggerUpstreamExit(fixture, 7);
+    host.releaseDeferredBegins();
+
+    const outcome = await wrapper.waitForClose(20_000);
+    assert.equal(
+      outcome.code,
+      1,
+      `protocol output failure must force exit 1 (process.exit(protocolOutput.failure ? 1 : exitCode)); stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+    );
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i,
+    );
+
+    // The single-pass discriminator: shutdown-pass-started logs once per
+    // shutdown body execution, ahead of the barrier guard's fast path. A
+    // regression that lets the protocol-output failure re-enter shutdown
+    // concurrently logs a second pass-started line here.
+    const stderrLines = wrapper.stderrText().split(/\r?\n/);
+    const passStartedLines = stderrLines.filter((line) =>
+      line.includes('"phase":"shutdown-pass-started"')
+    );
+    assert.equal(
+      passStartedLines.length,
+      1,
+      `shutdown body must run exactly one pass under protocol output failure; got ${passStartedLines.length} shutdown-pass-started lines: ${passStartedLines.join(' | ')}`,
+    );
+    const rejectedLines = stderrLines.filter((line) =>
+      line.includes('"phase":"queued-work-rejected"')
+    );
+    assert.equal(
+      rejectedLines.length,
+      1,
+      `queued-work-rejected must also fire exactly once; got ${rejectedLines.length}: ${rejectedLines.join(' | ')}`,
+    );
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    await safeCleanup(() => {
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
   }
 });
