@@ -272,17 +272,74 @@ assert.doesNotMatch(
   /return/m,
   "Assert-ChildPath must not gain an early return ahead of the containment check",
 );
-// The serializer-cap throws name the real 5.1 failure; both must stay named
-// throws (a bare throw loses the PowerShell-7 remediation advice).
+// Both manifest codec failure throws must stay named and contextual (a bare
+// throw loses the regeneration guidance). PowerShell 5.1's ConvertFrom-Json /
+// ConvertTo-Json raise JavaScriptSerializer.MaxJsonLength to Int32.MaxValue, so
+// the cmdlets do NOT fail at the 2 MB default of a standalone serializer; the
+// script must neither enforce nor claim a 2 MB cap nor assign MaxJsonLength
+// itself (Int32.MaxValue assignment is not portable serializer guidance).
 assert.match(
   stageScript,
   /^[^\r\n#]*throw "NSIS staging manifest\.json could not be parsed \(/mu,
-  "the reader's ~2 MB serializer-cap parse throw must stay named (statement-anchored)",
+  "the reader's manifest parse throw must stay named (statement-anchored)",
 );
 assert.match(
   stageScript,
   /^[^\r\n#]*throw "NSIS staging manifest\.json could not be serialized \(/mu,
-  "the writer's ~2 MB serializer-cap throw must stay named (statement-anchored)",
+  "the writer's manifest serialize throw must stay named (statement-anchored)",
+);
+const stageCodeLines = stageScript
+  .split(/\r?\n/u)
+  .filter((line) => !line.trimStart().startsWith("#"))
+  .join("\n");
+assert.doesNotMatch(
+  stageCodeLines,
+  /2\s*MB/iu,
+  "NSIS staging code/messages must not claim or enforce a 2 MB JSON cap",
+);
+assert.doesNotMatch(
+  stageScript,
+  /MaxJsonLength\s*=/u,
+  "NSIS staging must rely on ConvertFrom-Json/ConvertTo-Json rather than assigning MaxJsonLength",
+);
+
+// Robocopy exit handling: 0-7 succeed, negative crash codes and >=8 fail, and
+// $LASTEXITCODE must be reset before the native call and read immediately into
+// a local before output pipelines run.
+const copyContentsFn = stageScript.slice(
+  stageScript.indexOf("function Copy-DirectoryContents"),
+  stageScript.indexOf("function Clear-StagingTree"),
+);
+assert.ok(
+  copyContentsFn.length > 0 &&
+    copyContentsFn.includes("function Copy-DirectoryContents") &&
+    copyContentsFn.includes("& robocopy"),
+  "Copy-DirectoryContents function slice must locate the robocopy call",
+);
+assert.match(
+  copyContentsFn,
+  /& robocopy\.exe[^\r\n]*\/XJ/u,
+  "Copy-DirectoryContents must keep robocopy /XJ so junction targets are not copied",
+);
+assert.match(
+  copyContentsFn,
+  /^[^\r\n#]*\$robocopyExitCode = \$LASTEXITCODE\s*$/mu,
+  "Copy-DirectoryContents must capture $LASTEXITCODE into a local variable (statement-anchored)",
+);
+assert.match(
+  copyContentsFn,
+  /^[^\r\n#]*if \(\$robocopyExitCode -lt 0 -or \$robocopyExitCode -ge 8\) \{/mu,
+  "Copy-DirectoryContents must reject both negative exit codes and robocopy failure codes >= 8 (statement-anchored)",
+);
+assert.match(
+  copyContentsFn,
+  /robocopy exit code \$robocopyExitCode/u,
+  "Copy-DirectoryContents failure message must report the captured robocopy exit code, not a mutable $LASTEXITCODE",
+);
+assert.match(
+  copyContentsFn,
+  /\$global:LASTEXITCODE = 0\s*\r?\n\s*\$robocopyOutput = & robocopy\.exe[^\r\n]*\r?\n\s*\$robocopyExitCode = \$LASTEXITCODE/u,
+  "Copy-DirectoryContents must reset $global:LASTEXITCODE immediately before robocopy and capture $LASTEXITCODE on the very next line",
 );
 
 assert.match(installerTemplate, /!insertmacro PINVOU_INSTALL_STAGED_RESOURCES/u);
@@ -1000,6 +1057,19 @@ assert.match(
   clearFnBody,
   /\[System\.IO\.Directory\]::Delete\(\$root, \$false\)/u,
   "cleanup must remove the staging root itself through the extended-path namespace",
+);
+const rootStackPushIndex = clearFnBody.indexOf("$pendingDirectories.Push($root)");
+assert.ok(rootStackPushIndex > 0, "Clear-StagingTree must still walk a real directory root");
+const clearRootSetup = clearFnBody.slice(0, rootStackPushIndex);
+assert.match(
+  clearRootSetup,
+  /ReparsePoint/u,
+  "Clear-StagingTree must inspect the root itself for ReparsePoint before pushing it onto the walk stack",
+);
+assert.match(
+  clearRootSetup,
+  /return/u,
+  "Clear-StagingTree's root-reparse branch must return after unlinking without enumerating the target",
 );
 assert.match(
   stageScript,

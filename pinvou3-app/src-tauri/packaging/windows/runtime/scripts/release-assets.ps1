@@ -322,114 +322,15 @@ function Connect-RuntimeReleaseTunnel {
     $ProxyCertificateValidation, $TargetCertificateValidation)
 }
 
-# Pure lexical absolute-path normalization without Path.GetFullPath: on Windows
-# PowerShell 5.1 GetFullPath (and unprefixed GetDirectoryName) runs through
-# MAX_PATH-bounded Framework normalization and throws past 260 chars. Strip a
-# leading \\?\ prefix by shape (UNC-safe), anchor relative roots on the current
-# directory, and fold '.'/'..' segments in string space. Returns plain form.
-function ConvertTo-ReleaseLexicalPath {
-  param(
-    [string]$Path,
-    [bool]$WindowsStyle = ([IO.Path]::DirectorySeparatorChar -eq '\' -or $Path.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase) -or $Path -match '^[A-Za-z]:[\\/]')
-  )
-  if ([string]::IsNullOrWhiteSpace($Path)) {
-    throw 'Cannot normalize an empty path'
-  }
-  $sep = if ($WindowsStyle) { '\' } else { '/' }
-  $plain = $Path
-  if ($plain.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
-    $plain = '\\' + $plain.Substring(8)
-  } elseif ($plain.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
-    $plain = $plain.Substring(4)
-  }
-  if ($WindowsStyle) { $plain = $plain.Replace('/', '\') }
-
-  $prefix = ''
-  $rest = $plain
-  if ($WindowsStyle) {
-    if ($plain.StartsWith('\\', [StringComparison]::Ordinal)) {
-      $unc = $plain.TrimStart('\')
-      $serverEnd = $unc.IndexOf('\')
-      if ($serverEnd -gt 0) {
-        $afterServer = $unc.Substring($serverEnd + 1)
-        $shareEnd = $afterServer.IndexOf('\')
-        if ($shareEnd -ge 0) {
-          $prefix = '\\' + $unc.Substring(0, $serverEnd) + '\' + $afterServer.Substring(0, $shareEnd) + '\'
-          $rest = $afterServer.Substring($shareEnd + 1)
-        } else {
-          $prefix = '\\' + $unc + '\'
-          $rest = ''
-        }
-      } else {
-        $prefix = '\\' + $unc + '\'
-        $rest = ''
-      }
-    } elseif ($plain -match '^[A-Za-z]:') {
-      $prefix = $plain.Substring(0, 2) + '\'
-      $rest = $plain.Substring(2).TrimStart('\')
-    } else {
-      $plainCwd = ([Environment]::CurrentDirectory).Replace('/', '\').TrimEnd('\')
-      if ($plain.StartsWith('\', [StringComparison]::Ordinal)) {
-        $plain = [IO.Path]::GetPathRoot($plainCwd) + $plain.TrimStart('\')
-      } else {
-        $plain = $plainCwd + '\' + $plain
-      }
-      return (ConvertTo-ReleaseLexicalPath -Path $plain -WindowsStyle $true)
-    }
-  } else {
-    if ($plain.StartsWith('/', [StringComparison]::Ordinal)) {
-      $prefix = '/'
-      $rest = $plain.TrimStart('/')
-    } else {
-      return (ConvertTo-ReleaseLexicalPath -Path (([Environment]::CurrentDirectory).TrimEnd('/') + '/' + $plain) -WindowsStyle $false)
-    }
-  }
-
-  $segments = [System.Collections.Generic.List[string]]::new()
-  foreach ($segment in $rest.Split([char[]]@($sep), [StringSplitOptions]::None)) {
-    if ($segment -eq '' -or $segment -eq '.') { continue }
-    if ($segment -eq '..') {
-      if ($segments.Count -gt 0) { $segments.RemoveAt($segments.Count - 1) }
-      continue
-    }
-    $segments.Add($segment)
-  }
-  if ($segments.Count -eq 0) {
-    if ($prefix.Length -gt 1 -and $prefix.EndsWith($sep, [StringComparison]::Ordinal) -and -not $prefix.EndsWith(':\', [StringComparison]::Ordinal)) {
-      return $prefix.TrimEnd($sep)
-    }
-    return $prefix
-  }
-  return $prefix + ($segments -join $sep)
-}
-
-# Plain parent directory of an absolute path without unprefixed GetDirectoryName
-# or Split-Path provider normalization on deep >MAX_PATH paths.
-function Get-ReleasePlainParentPath {
-  param([string]$Path)
-  $sep = [IO.Path]::DirectorySeparatorChar
-  $index = $Path.LastIndexOf($sep)
-  if ($index -lt 0) { return '' }
-  if ($index -eq 0) { return [string]$sep }
-  if ($index -eq 2 -and $Path -match '^[A-Za-z]:') { return $Path.Substring(0, 3) }
-  return $Path.Substring(0, $index)
-}
-
 function Get-RuntimeReleaseChildPath {
   param([string]$Root, [string]$Relative)
   if ($Relative -cnotmatch '^[A-Za-z0-9_-][A-Za-z0-9_./-]*$' -or
       @($Relative.Split('/') | Where-Object { $_ -in @('', '.', '..') }).Count -gt 0) {
     throw 'Invalid path in the pinned Windows runtime manifest.'
   }
-  # $Relative is already segment-validated (no '.'/'..'/empty segments), so
-  # lexical $base + relative joining is canonical and never runs unprefixed
-  # GetFullPath on a >MAX_PATH root on Windows PowerShell 5.1.
-  $base = (ConvertTo-ReleaseLexicalPath $Root).TrimEnd('\', '/')
-  if ($base -match '^[A-Za-z]:$') { $base = $base + '\' }
-  $sep = [IO.Path]::DirectorySeparatorChar
-  $basePrefix = $base.TrimEnd('\', '/') + $sep
-  $target = $base.TrimEnd('\', '/') + $sep + $Relative.Replace('/', $sep)
-  if (-not $target.StartsWith($basePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+  $base = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+  $target = [IO.Path]::GetFullPath((Join-Path $base $Relative.Replace('/', [IO.Path]::DirectorySeparatorChar)))
+  if (-not $target.StartsWith($base + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Windows runtime payload must remain inside its owned directory.'
   }
   $current = $target
@@ -441,10 +342,8 @@ function Get-RuntimeReleaseChildPath {
         throw 'Windows runtime payload/cache paths must not contain reparse points.'
       }
     }
-    if ($current.Length -le $base.Length) { break }
-    $parent = Get-ReleasePlainParentPath $current
-    if ([string]::IsNullOrEmpty($parent)) { break }
-    $current = $parent
+    if ($current -eq $base) { break }
+    $current = [IO.Path]::GetDirectoryName($current)
   }
   return $target
 }
@@ -562,21 +461,15 @@ function Sync-RuntimeReleaseAssets {
   $repository = Assert-RuntimeReleaseLockIdentity -Lock $Lock -Commit $Commit
   # Crash-orphan sweep: prior interrupted runs can leave short-named temp
   # downloads behind; only unlink plain files >24h old at this one level.
-  # Check $CacheRoot itself for ReparsePoint BEFORE enumerating: enumerating a
-  # symlinked/junction cache root would otherwise delete external files before
-  # Get-RuntimeReleaseChildPath rejects the cache root later.
   try {
     $cacheRootExt = Get-ReleaseExtendedPath $CacheRoot
-    if ([IO.Directory]::Exists($cacheRootExt) -and
-        ([IO.DirectoryInfo]::new($cacheRootExt).Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+    if ([IO.Directory]::Exists($cacheRootExt)) {
       $cutoff = [DateTime]::UtcNow.AddHours(-24)
       foreach ($orphan in [IO.Directory]::EnumerateFiles($cacheRootExt, '.download-*', [IO.SearchOption]::TopDirectoryOnly)) {
         try {
-          $leaf = [IO.Path]::GetFileName($orphan)
-          if ($leaf -cnotmatch '^\.download-[0-9a-f]{32}$') { continue }
           $orphanInfo = [IO.FileInfo]::new($orphan)
           if (($orphanInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-          if ($orphanInfo.LastWriteTimeUtc -lt $cutoff) { [IO.File]::Delete((Get-ReleaseExtendedPath $orphan)) }
+          if ($orphanInfo.LastWriteTimeUtc -lt $cutoff) { [IO.File]::Delete($orphan) }
         } catch { }
       }
     }
@@ -586,7 +479,7 @@ function Sync-RuntimeReleaseAssets {
       (Get-ReleaseSha256 -Path $manifestPath) -cne [string]$Lock.manifest.sha256) {
     throw 'Runtime manifest SHA256 differs from the parent lock; no assets were downloaded.'
   }
-  $manifestJson = [IO.File]::ReadAllText((Get-ReleaseExtendedPath $manifestPath), [System.Text.Encoding]::UTF8)
+  $manifestJson = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8
   try {
     $manifest = $manifestJson | ConvertFrom-Json
   } catch {
@@ -639,7 +532,7 @@ function Sync-RuntimeReleaseAssets {
   $sweptParents = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
   foreach ($entry in $entries) {
     $sweepTarget = Get-RuntimeReleaseChildPath -Root $RuntimeRoot -Relative ([string]$entry.path)
-    $sweepParent = Get-ReleasePlainParentPath $sweepTarget
+    $sweepParent = Split-Path -Parent $sweepTarget
     if ($sweptParents.Add($sweepParent)) {
       Remove-StaleMaterializeTemps -ParentDirectory $sweepParent
     }
@@ -681,7 +574,7 @@ function Sync-RuntimeReleaseAssets {
         try { [IO.File]::Delete((Get-ReleaseExtendedPath $temporary)) } catch { }
       }
     }
-    $targetParent = Get-ReleasePlainParentPath $target
+    $targetParent = Split-Path -Parent $target
     [void][IO.Directory]::CreateDirectory((Get-ReleaseExtendedPath $targetParent))
     $temporary = Join-Path $targetParent ('.materialize-' + [Guid]::NewGuid().ToString('N'))
     try {

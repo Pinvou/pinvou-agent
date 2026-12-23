@@ -123,19 +123,14 @@ function Get-ExtendedPath {
   if ([System.IO.Path]::DirectorySeparatorChar -eq '/' -and $Path.StartsWith('/', [System.StringComparison]::Ordinal)) {
     return $Path
   }
-  # Fold '.'/'..' segments and duplicate separators in plain Win32 namespace
-  # BEFORE adding \\?\. Extended device paths bypass Win32 normalization: a
-  # path like '\\?\C:\\root\\.\\stage\\file' looks for a literal '.' child and
-  # misses the real file (breaking File.Exists and hashing on root variants
-  # containing '.\'). ConvertTo-LexicalFullPath strips any existing '\\?\'
-  # prefix by shape and normalizes lexically without Path.GetFullPath, which
-  # also keeps this helper idempotent and UNC-safe (\\?\UNC\server\share).
-  $plainPath = ConvertTo-LexicalFullPath -Path $Path -WindowsStyle $true
-  if ($plainPath.StartsWith('\\', [System.StringComparison]::Ordinal)) {
-    return '\\?\UNC\' + $plainPath.Substring(2)
+  if ($Path.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    return $Path.Replace('/', '\')
   }
-  if ($plainPath -match '^[A-Za-z]:') {
-    return '\\?\' + $plainPath
+  if ($Path.StartsWith('\\', [System.StringComparison]::Ordinal)) {
+    return '\\?\UNC\' + $Path.Substring(2).Replace('/', '\')
+  }
+  if ($Path -match '^[A-Za-z]:[\\/]') {
+    return '\\?\' + $Path.Replace('/', '\')
   }
   throw "Get-ExtendedPath requires an absolute drive or UNC path: $Path"
 }
@@ -159,95 +154,6 @@ function Get-PlainPath {
   return $Path
 }
 
-# Pure lexical absolute-path normalization without Path.GetFullPath: on Windows
-# PowerShell 5.1 (.NET Framework BlockLongPaths) GetFullPath on an unprefixed
-# path past MAX_PATH throws PathTooLongException, whereas on a \\?\ device path
-# it skips '.'/'..' collapsing. Strip the device prefix by shape (UNC-safe),
-# anchor relative inputs on the current directory, and fold '.'/'..' segments
-# purely in string space so deep staged children normalize cleanly. Relative
-# paths and device prefixes preserve their namespace semantics: the returned
-# form is always unprefixed (Get-ExtendedPath re-adds the prefix at I/O sites).
-function ConvertTo-LexicalFullPath {
-  param(
-    [string]$Path,
-    [bool]$WindowsStyle = ([System.IO.Path]::DirectorySeparatorChar -eq '\' -or $Path.StartsWith('\', [System.StringComparison]::Ordinal) -or $Path -match '^[A-Za-z]:[\\/]')
-  )
-  if ([string]::IsNullOrWhiteSpace($Path)) {
-    throw "Cannot normalize an empty path"
-  }
-  $sep = if ($WindowsStyle) { '\' } else { '/' }
-  $plain = $Path
-  if ($plain.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
-    $plain = '\\' + $plain.Substring(8)
-  } elseif ($plain.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase)) {
-    $plain = $plain.Substring(4)
-  }
-  if ($WindowsStyle) {
-    $plain = $plain.Replace('/', '\')
-  }
-
-  $prefix = ''
-  $rest = $plain
-  if ($WindowsStyle) {
-    if ($plain.StartsWith('\\', [System.StringComparison]::Ordinal)) {
-      # UNC path: pin the \\server\share root and fold only the tail.
-      $unc = $plain.TrimStart('\')
-      $serverEnd = $unc.IndexOf('\')
-      if ($serverEnd -gt 0) {
-        $afterServer = $unc.Substring($serverEnd + 1)
-        $shareEnd = $afterServer.IndexOf('\')
-        if ($shareEnd -ge 0) {
-          $prefix = '\\' + $unc.Substring(0, $serverEnd) + '\' + $afterServer.Substring(0, $shareEnd) + '\'
-          $rest = $afterServer.Substring($shareEnd + 1)
-        } else {
-          $prefix = '\\' + $unc + '\'
-          $rest = ''
-        }
-      } else {
-        $prefix = '\\' + $unc + '\'
-        $rest = ''
-      }
-    } elseif ($plain -match '^[A-Za-z]:') {
-      $prefix = $plain.Substring(0, 2) + '\'
-      $rest = $plain.Substring(2).TrimStart('\')
-    } else {
-      $plainCwd = ([Environment]::CurrentDirectory).Replace('/', '\').TrimEnd('\')
-      if ($plain.StartsWith('\', [System.StringComparison]::Ordinal)) {
-        $driveRoot = [System.IO.Path]::GetPathRoot($plainCwd)
-        $plain = $driveRoot + $plain.TrimStart('\')
-      } else {
-        $plain = $plainCwd + '\' + $plain
-      }
-      return (ConvertTo-LexicalFullPath -Path $plain -WindowsStyle $true)
-    }
-  } else {
-    if ($plain.StartsWith('/', [System.StringComparison]::Ordinal)) {
-      $prefix = '/'
-      $rest = $plain.TrimStart('/')
-    } else {
-      $plainCwd = ([Environment]::CurrentDirectory).TrimEnd('/')
-      return (ConvertTo-LexicalFullPath -Path ($plainCwd + '/' + $plain) -WindowsStyle $false)
-    }
-  }
-
-  $segments = [System.Collections.Generic.List[string]]::new()
-  foreach ($segment in $rest.Split([char[]]@($sep), [System.StringSplitOptions]::None)) {
-    if ($segment -eq '' -or $segment -eq '.') { continue }
-    if ($segment -eq '..') {
-      if ($segments.Count -gt 0) { $segments.RemoveAt($segments.Count - 1) }
-      continue
-    }
-    $segments.Add($segment)
-  }
-  if ($segments.Count -eq 0) {
-    if ($prefix.Length -gt 1 -and $prefix.EndsWith($sep, [System.StringComparison]::Ordinal) -and -not $prefix.EndsWith(':\', [System.StringComparison]::Ordinal)) {
-      return $prefix.TrimEnd($sep)
-    }
-    return $prefix
-  }
-  return $prefix + ($segments -join $sep)
-}
-
 # Depth-first file walk that enumerates through the \\?\ device namespace:
 # plain Get-ChildItem -Recurse materializes FileInfo objects through path
 # normalization and throws past MAX_PATH. Returns unprefixed absolute paths;
@@ -259,14 +165,8 @@ function Get-LongPathFiles {
   $files = [System.Collections.Generic.List[string]]::new()
   $pendingDirectories = [System.Collections.Generic.Stack[string]]::new()
   # Normalize dot segments in plain Win32 namespace BEFORE adding \\?\: Windows
-  # does not collapse . / .. segments behind a \\?\ device prefix. Lexical
-  # folding avoids unprefixed GetFullPath throwing on a deep root past MAX_PATH.
-  $plainRoot = ConvertTo-LexicalFullPath $Root
-  # Check existence/container kind via .NET on the canonical extended root,
-  # never Test-Path on raw $Root (PS 5.1 provider mangles \\?\ paths).
-  if (-not [System.IO.Directory]::Exists((Get-ExtendedPath $plainRoot))) {
-    return $files
-  }
+  # does not collapse . / .. segments behind a \\?\ device prefix.
+  $plainRoot = [System.IO.Path]::GetFullPath((Get-PlainPath $Root))
   $pendingDirectories.Push((Get-ExtendedPath $plainRoot))
   while ($pendingDirectories.Count -gt 0) {
     $directory = $pendingDirectories.Pop()
@@ -323,21 +223,7 @@ function Remove-TreeLongPath {
     }
     return
   }
-  # A pre-existing regular FILE at the staging root is a non-container target:
-  # Test-Path -PathType Container reports it as absent, which used to leave it
-  # behind (or throw missing) instead of removing it like Remove-Item -Force did.
-  if (-not [System.IO.Directory]::Exists($root)) {
-    if ([System.IO.File]::Exists($root)) {
-      try {
-        $rootFile = [System.IO.FileInfo]::new($root)
-        if ($rootFile.IsReadOnly) { $rootFile.IsReadOnly = $false }
-        [System.IO.File]::Delete($root)
-      } catch { }
-      if (-not [System.IO.File]::Exists($root)) {
-        return
-      }
-      throw "Windows runtime staging cleanup could not remove file root: $Path"
-    }
+  if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
     if ($MissingOk) {
       return
     }
@@ -401,15 +287,10 @@ function Remove-TreeLongPath {
 # paths -- fails the Assert-ChildPath check.
 function Expand-ZipArchiveLongPath {
   param([string]$ZipPath, [string]$Destination)
-  $plainDestination = ConvertTo-LexicalFullPath $Destination
-  $destSep = if ($plainDestination.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
-  $destPrefix = $plainDestination.TrimEnd('\', '/') + $destSep
   $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
   try {
     foreach ($entry in $archive.Entries) {
-      # Join lexically off the canonical plain destination rather than
-      # Join-Path on a possibly \\?\\-prefixed Destination (provider paths).
-      $entryTargetPath = $destPrefix + $entry.FullName.Replace('/', $destSep)
+      $entryTargetPath = Join-Path $Destination ($entry.FullName.Replace('/', '\'))
       Assert-ChildPath -Root $Destination -Path $entryTargetPath
       if ([string]::IsNullOrEmpty($entry.Name)) {
         # Directory entries carry an empty Name; file entries create their
@@ -440,19 +321,34 @@ function Assert-ChildPath {
   if ([string]::IsNullOrWhiteSpace($Root) -or [string]::IsNullOrWhiteSpace($Path)) {
     throw "Expected non-empty root and child paths. Root='$Root' Path='$Path'"
   }
-  # Traversal segments are refused outright: an interior '..' in archive entry
-  # names or manifest-derived paths must never reach containment at all.
-  # ConvertTo-LexicalFullPath strips any \\?\ device prefix by shape and folds
-  # segments purely in string space, so unprefixed children past MAX_PATH never
-  # hit PS 5.1's MAX_PATH-bound Path.GetFullPath and both sides compare in one
-  # plain namespace (an explicitly extended root or child is not mis-rejected).
+  # Traversal segments are refused outright: GetFullPath skips normalization
+  # on \\?\ device paths, so an interior '..' would no longer collapse before
+  # the containment comparison. Archive entry names and manifest-derived
+  # paths must never carry them.
   if (($Path -split '[\\/]') -contains '..') {
     throw "Refusing to use a path with traversal segments: $Path"
   }
-  $rootNorm = ConvertTo-LexicalFullPath $Root
-  $sep = if ($rootNorm.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
-  $rootFull = $rootNorm.TrimEnd('\', '/') + $sep
-  $pathFull = ConvertTo-LexicalFullPath $Path
+  # Root and child must reach the containment comparison in the SAME path
+  # namespace: GetFullPath keeps an explicit \\?\ prefix on the root while
+  # the child chain strips it, so an explicitly extended RuntimeRoot used to
+  # be mis-rejected as "outside the expected root" for its own children. Run
+  # both sides through the identical extend-canonicalize-strip chain (plain
+  # inputs keep their historical plain form, so default behavior is
+  # unchanged); Get-PlainPath strips the prefix by shape and keeps UNC valid.
+  # Evaluate the command result before appending the separator: in command
+  # parsing mode the trailing "+ '\'" after a bare command call would be bound
+  # as additional arguments (silently absorbed into $args by a simple
+  # function), leaving $rootFull without its trailing separator.
+  $sep = [string][System.IO.Path]::DirectorySeparatorChar
+  $rootInput = if ($sep -eq '\') { $Root.Replace('/', '\') } else { $Root }
+  $pathInput = if ($sep -eq '\') { $Path.Replace('/', '\') } else { $Path }
+  $rootFull = ([System.IO.Path]::GetFullPath((Get-PlainPath $rootInput))).TrimEnd('\', '/') + $sep
+  # Canonicalize through the \\?\ namespace: GetFullPath on an unprefixed
+  # child past MAX_PATH throws instead of comparing, and device paths skip
+  # normalization, so strip the pass-through prefix by shape (Get-PlainPath
+  # keeps UNC roots valid) before the containment comparison. Staging roots
+  # are short; children can exceed MAX_PATH.
+  $pathFull = [System.IO.Path]::GetFullPath((Get-PlainPath $pathInput))
   if (-not $pathFull.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Refusing to use a path outside the expected root: $Path"
   }
@@ -460,14 +356,14 @@ function Assert-ChildPath {
 
 function Get-RelativeStagePath {
   param([string]$Root, [string]$Path)
-  # Same namespace unification as Assert-ChildPath: lexical normalization
-  # strips \\?\ by shape and folds '.' segments without unprefixed GetFullPath
-  # (which throws past MAX_PATH on Windows PowerShell 5.1), so extended roots,
-  # deep children and './' roots all relativize against one canonical form.
-  $rootNorm = ConvertTo-LexicalFullPath $Root
-  $sep = if ($rootNorm.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
-  $rootFull = $rootNorm.TrimEnd('\', '/') + $sep
-  $pathFull = ConvertTo-LexicalFullPath $Path
+  # Same namespace unification as Assert-ChildPath: both sides must share one
+  # canonical form before containment and substring, or an explicitly
+  # extended root/path pair mis-rejects or emits a prefixed relative key.
+  $sep = [string][System.IO.Path]::DirectorySeparatorChar
+  $rootInput = if ($sep -eq '\') { $Root.Replace('/', '\') } else { $Root }
+  $pathInput = if ($sep -eq '\') { $Path.Replace('/', '\') } else { $Path }
+  $rootFull = ([System.IO.Path]::GetFullPath((Get-PlainPath $rootInput))).TrimEnd('\', '/') + $sep
+  $pathFull = [System.IO.Path]::GetFullPath((Get-PlainPath $pathInput))
   if (-not $pathFull.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Path is outside the Windows runtime staging root: $Path"
   }
@@ -793,26 +689,23 @@ function Get-CachedVerifiedManifest {
 function Get-StagedRelativePaths {
   param([string]$Root)
 
-  # Normalize $Root once to canonical plain form (no \\?\, dot-folded) and pass
-  # that same plain root to enumeration and relativization: enumerated plain
-  # children and root then always share one namespace. Existence/container
-  # check lives inside Get-LongPathFiles via .NET on the extended root, never
-  # Test-Path on raw $Root (PS 5.1 provider mangles \\?\ roots to UNC server '?').
-  $plainRoot = ConvertTo-LexicalFullPath $Root
+  if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
+    return @()
+  }
   $metadataPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
   [void]$metadataPaths.Add(".verified-lock")
   [void]$metadataPaths.Add(".stage-manifest.json")
   # Walk through the \\?\ namespace: Get-ChildItem -Recurse plus per-file
   # GetFullPath both normalize and throw past MAX_PATH on the staged node
   # tree (self-hosted windows-heavy runner roots push npm's bundled tree to
-  # ~263 chars). Relativize with Get-RelativeStagePath (lexical normalization
-  # plus boundary-separator check) rather than slicing a raw root string's
-  # length: for an already-extended root or a './' root that length mismatches
-  # the walked plain paths.
+  # ~263 chars). Relativize with Get-RelativeStagePath (plain-path GetFullPath
+  # normalization plus boundary-separator check) rather than
+  # slicing GetFullPath($Root)'s length: for an already-extended root or a
+  # './' root that length mismatches the walked plain paths.
   return @(
-    Get-LongPathFiles -Root $plainRoot |
+    Get-LongPathFiles -Root $Root |
       ForEach-Object {
-        $relativePath = Get-RelativeStagePath -Root $plainRoot -Path $_
+        $relativePath = Get-RelativeStagePath -Root $Root -Path $_
         if (-not $metadataPaths.Contains($relativePath)) {
           $relativePath
         }
@@ -824,13 +717,10 @@ function Get-StagedRelativePaths {
 function Get-StagedRelativeFiles {
   param([string]$Root)
 
-  $plainRoot = ConvertTo-LexicalFullPath $Root
-  $rootSep = if ($plainRoot.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
-  $rootPrefix = $plainRoot.TrimEnd('\', '/') + $rootSep
   return @(
-    Get-StagedRelativePaths -Root $plainRoot | ForEach-Object {
+    Get-StagedRelativePaths -Root $Root | ForEach-Object {
       $relativePath = [string]$_
-      $fullPath = $rootPrefix + $relativePath.Replace('/', $rootSep)
+      $fullPath = Join-Path $Root $relativePath.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
       # FileInfo through the \\?\ namespace: Get-Item normalizes and throws
       # past MAX_PATH (deep node tree on self-hosted runners).
       $item = [System.IO.FileInfo]::new((Get-ExtendedPath $fullPath))
@@ -854,9 +744,6 @@ function Test-StagedFilesAgainstTrustedManifest {
     if ($entries.Count -eq 0) {
       return $false
     }
-    $plainRoot = ConvertTo-LexicalFullPath $Root
-    $rootSep = if ($plainRoot.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
-    $plainRootPrefix = $plainRoot.TrimEnd('\', '/') + $rootSep
 
     $expectedByPath = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
     # Entries verified below are handed back so the caller can build the
@@ -881,7 +768,7 @@ function Test-StagedFilesAgainstTrustedManifest {
         return $false
       }
 
-      $fullPath = $plainRootPrefix + $relativePath.Replace('/', $rootSep)
+      $fullPath = Join-Path $Root $relativePath.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
       Assert-ChildPath -Root $Root -Path $fullPath
       # Existence/size checks through the \\?\ namespace: Test-Path and
       # Get-Item normalize their input and throw past MAX_PATH (deep staged

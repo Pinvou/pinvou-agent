@@ -4,14 +4,15 @@ $ErrorActionPreference = "Stop"
 # node contract suites pin the source, and this suite runs the real tunnel
 # (RuntimeReleaseTunnel.cs + release-assets.ps1 branch) against loopback
 # TLS fixtures under the same Windows PowerShell that the shipped entry
-# points spawn. The four-host allowlist in Assert-RuntimeReleaseUri stays
-# closed, so the fixtures drive Connect-RuntimeReleaseTunnel/SendRequest --
-# the production per-hop pieces -- directly; the redirect loop and the throw
-# statements that consume them are pinned in the contract suite.
+# points spawn. Per-hop framing, cert validation and cancellation run through
+# Connect-RuntimeReleaseTunnel/SendRequest directly, and Write-RuntimeReleaseDownload
+# itself is pinned via AST and driven behaviorally in an isolated child scope
+# (its https-proxy tunnel predicate forced on for pwsh 7 hosts too) so the
+# production tunnel call's cert/cancellation glue cannot silently regress.
 
 $appRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $transportPath = Join-Path $appRoot "src-tauri\packaging\windows\runtime\scripts\release-assets.ps1"
-. $transportPath -ImportFunctionsOnly
+. $transportPath
 # Load Body explicitly: release-assets.ps1 defines functions only and loads
 # RuntimeReleaseBody.cs lazily inside Write-RuntimeReleaseDownload.
 if (-not ('Pinvou.RuntimeRelease.Body' -as [type])) {
@@ -120,8 +121,66 @@ function New-FixtureCertificate {
   return [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($pfxPath, 'pinvou-fixture')
 }
 
+# An already-expired leaf (CN=github.com, matching the request target name) signed
+# by a throwaway local CA via openssl ca -startdate/-enddate, which both OpenSSL
+# and LibreSSL support. Used to witness expiry policy errors in target validation.
+function New-FixtureExpiredCertificate {
+  param([string]$WorkDirectory)
+  $caDirectory = Join-Path $WorkDirectory 'expired-ca'
+  New-Item -ItemType Directory -Path $caDirectory -Force | Out-Null
+  $caKey = Join-Path $caDirectory 'ca.key'
+  $caCert = Join-Path $caDirectory 'ca.crt'
+  $leafKey = Join-Path $caDirectory 'leaf.key'
+  $leafCsr = Join-Path $caDirectory 'leaf.csr'
+  $leafCert = Join-Path $caDirectory 'leaf.crt'
+  $leafPfx = Join-Path $caDirectory 'leaf.pfx'
+  $configPath = Join-Path $caDirectory 'ca.cnf'
+  $exitCode = Invoke-FixtureOpenSSL -Arguments @(
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+    '-keyout', $caKey, '-out', $caCert, '-days', '2', '-subj', '/CN=pinvou-expired-ca'
+  )
+  if ($exitCode -ne 0) { throw "openssl expired-CA generation failed (exit $exitCode)." }
+  $exitCode = Invoke-FixtureOpenSSL -Arguments @(
+    'req', '-newkey', 'rsa:2048', '-nodes',
+    '-keyout', $leafKey, '-out', $leafCsr, '-subj', '/CN=github.com'
+  )
+  if ($exitCode -ne 0) { throw "openssl expired-leaf CSR generation failed (exit $exitCode)." }
+  # Absolute forward-slash paths keep openssl ca's database/serial/.old/serial
+  # outputs inside $caDirectory regardless of the caller's working directory.
+  $caDirForward = $caDirectory.Replace('\', '/')
+  @(
+    '[ ca ]'
+    'default_ca = CA_default'
+    '[ CA_default ]'
+    "database = ""$caDirForward/index.txt"""
+    "serial = ""$caDirForward/serial.txt"""
+    'default_md = sha256'
+    'policy = policy_any'
+    "new_certs_dir = ""$caDirForward"""
+    '[ policy_any ]'
+    'commonName = supplied'
+  ) | Set-Content -LiteralPath $configPath -Encoding ASCII
+  [IO.File]::WriteAllText((Join-Path $caDirectory 'index.txt'), '')
+  [IO.File]::WriteAllText((Join-Path $caDirectory 'serial.txt'), '01')
+  $exitCode = Invoke-FixtureOpenSSL -Arguments @(
+    'ca', '-batch', '-config', $configPath, '-keyfile', $caKey, '-cert', $caCert,
+    '-in', $leafCsr, '-out', $leafCert,
+    '-startdate', '20200101000000Z', '-enddate', '20200102000000Z'
+  )
+  if ($exitCode -ne 0) { throw "openssl expired-leaf signing failed (exit $exitCode)." }
+  $exitCode = Invoke-FixtureOpenSSL -Arguments @(
+    'pkcs12', '-export', '-in', $leafCert, '-inkey', $leafKey, '-out', $leafPfx,
+    '-password', 'pass:pinvou-fixture', '-certpbe', 'PBE-SHA1-3DES', '-keypbe', 'PBE-SHA1-3DES',
+    '-certfile', $caCert
+  )
+  if ($exitCode -ne 0) { throw "openssl expired-leaf pkcs12 export failed (exit $exitCode)." }
+  return [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($leafPfx, 'pinvou-fixture')
+}
+
 $targetCertificate = New-FixtureCertificate -Name "pinvou-fixture-target" -WorkDirectory $fixtureRoot
 $proxyCertificate = New-FixtureCertificate -Name "pinvou-fixture-proxy" -WorkDirectory $fixtureRoot
+$expiredCertificate = New-FixtureExpiredCertificate -WorkDirectory $fixtureRoot
+$wrongHostCertificate = New-FixtureCertificate -Name "wrong-host.invalid" -WorkDirectory $fixtureRoot
 $targetThumbprint = $targetCertificate.Thumbprint
 $proxyThumbprint = $proxyCertificate.Thumbprint
 
@@ -166,11 +225,17 @@ namespace Pinvou.Fixture
 # byte stays on loopback.
 $targetState = [hashtable]::Synchronized(@{
   Requests = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+  Clients = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
   Mode = "ok"
+  RawHead = ""
+  RawBody = $null
+  AlternateCertificate = $null
   Stop = $false
 })
 $proxyState = [hashtable]::Synchronized(@{
   Requests = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+  Clients = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+  Upstreams = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
   Stop = $false
 })
 
@@ -189,7 +254,11 @@ param($State, $Listener, $Certificate)
 function Read-FixtureHead {
   param($Stream)
   $builder = New-Object System.Text.StringBuilder
+  $headDeadline = [DateTime]::UtcNow.AddSeconds(20)
   while ($true) {
+    if ($State.Stop -or [DateTime]::UtcNow -gt $headDeadline) {
+      throw "fixture head read aborted by stop flag or 20s deadline"
+    }
     $value = $Stream.ReadByte()
     if ($value -lt 0) {
       throw "fixture stream ended before the head completed"
@@ -202,6 +271,18 @@ function Read-FixtureHead {
     if ($builder.Length -ge 65536) {
       throw "fixture head exceeded the bound"
     }
+  }
+}
+function Invoke-FixtureServerTlsHandshake {
+  param($Tls, $Certificate)
+  $pending = $Tls.BeginAuthenticateAsServer($Certificate, $false, [System.Security.Authentication.SslProtocols]::Tls12, $false, $null, $null)
+  try {
+    if (-not $pending.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds(15))) {
+      throw "fixture server TLS handshake exceeded its 15-second bound"
+    }
+    $Tls.EndAuthenticateAsServer($pending)
+  } finally {
+    $pending.AsyncWaitHandle.Dispose()
   }
 }
 try {
@@ -218,13 +299,30 @@ try {
         Start-Sleep -Milliseconds 50
         continue
       }
+      $client.ReceiveTimeout = 15000
+      $client.SendTimeout = 15000
+      $null = $State.Clients.Add($client)
       $tls = [System.Net.Security.SslStream]::new($client.GetStream(), $false)
       try {
-        $tls.AuthenticateAsServer($Certificate, $false, [System.Security.Authentication.SslProtocols]::Tls12, $false)
+        $activeCertificate = $Certificate
+        if ($null -ne $State.AlternateCertificate) {
+          $activeCertificate = $State.AlternateCertificate
+        }
+        Invoke-FixtureServerTlsHandshake -Tls $tls -Certificate $activeCertificate
         $head = Read-FixtureHead -Stream $tls
         $null = $State.Requests.Add($head)
         $mode = [string]$State.Mode
-        if ($mode -eq "silent") {
+        if ($mode -eq "raw") {
+          $rawBytes = [System.Text.Encoding]::ASCII.GetBytes([string]$State.RawHead)
+          $tls.Write($rawBytes, 0, $rawBytes.Length)
+          if ($null -ne $State.RawBody) {
+            $rawBody = [byte[]]$State.RawBody
+            if ($rawBody.Length -gt 0) {
+              $tls.Write($rawBody, 0, $rawBody.Length)
+            }
+          }
+          $tls.Flush()
+        } elseif ($mode -eq "silent") {
           # Accepts the request and stalls: poll Stop/mode so the runspace
           # exits promptly when EndInvoke is awaited during teardown.
           while (-not $State.Stop -and $State.Mode -eq "silent") {
@@ -282,7 +380,11 @@ param($State, $Listener, $Certificate, $TargetPort, $ExpectedAuthorization)
 function Read-FixtureHead {
   param($Stream)
   $builder = New-Object System.Text.StringBuilder
+  $headDeadline = [DateTime]::UtcNow.AddSeconds(20)
   while ($true) {
+    if ($State.Stop -or [DateTime]::UtcNow -gt $headDeadline) {
+      throw "fixture head read aborted by stop flag or 20s deadline"
+    }
     $value = $Stream.ReadByte()
     if ($value -lt 0) {
       throw "fixture stream ended before the head completed"
@@ -295,6 +397,18 @@ function Read-FixtureHead {
     if ($builder.Length -ge 65536) {
       throw "fixture head exceeded the bound"
     }
+  }
+}
+function Invoke-FixtureServerTlsHandshake {
+  param($Tls, $Certificate)
+  $pending = $Tls.BeginAuthenticateAsServer($Certificate, $false, [System.Security.Authentication.SslProtocols]::Tls12, $false, $null, $null)
+  try {
+    if (-not $pending.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds(15))) {
+      throw "fixture server TLS handshake exceeded its 15-second bound"
+    }
+    $Tls.EndAuthenticateAsServer($pending)
+  } finally {
+    $pending.AsyncWaitHandle.Dispose()
   }
 }
 try {
@@ -314,9 +428,12 @@ try {
         Start-Sleep -Milliseconds 50
         continue
       }
+      $client.ReceiveTimeout = 15000
+      $client.SendTimeout = 15000
+      $null = $State.Clients.Add($client)
       $tls = [System.Net.Security.SslStream]::new($client.GetStream(), $false)
       try {
-        $tls.AuthenticateAsServer($Certificate, $false, [System.Security.Authentication.SslProtocols]::Tls12, $false)
+        Invoke-FixtureServerTlsHandshake -Tls $tls -Certificate $Certificate
         $head = Read-FixtureHead -Stream $tls
         $null = $State.Requests.Add($head)
         if ($ExpectedAuthorization -and (-not $head.Contains("Proxy-Authorization: Basic $ExpectedAuthorization"))) {
@@ -327,6 +444,7 @@ try {
           $tls.Write($granted, 0, $granted.Length)
           $tls.Flush()
           $target = [System.Net.Sockets.TcpClient]::new("127.0.0.1", $TargetPort)
+          $null = $State.Upstreams.Add($target)
           # Relay through the proxy-side SslStream, not the raw socket: the
           # client's tunneled inner-TLS records arrive encrypted in the outer
           # client-proxy layer, and the raw stream would carry those outer
@@ -430,21 +548,111 @@ try {
 
   $requestTarget = [Uri]'https://github.com/pinvou-runtime/locked.bin'
 
+  # Bounded negative-connect helper: any unexpectedly returned tunnel is
+  # disposed in finally BEFORE assertions run, so a cert-validation regression
+  # neither leaks an open tunnel nor hangs the fixture server/teardown. Every
+  # attempt carries a CTS deadline and must fail well inside it.
+  function Assert-TunnelConnectRejected {
+    param(
+      $Proxy, [Uri]$Target, $ProxyCertificateValidation, $TargetCertificateValidation,
+      [string]$Label, [int]$TimeoutSeconds = 20
+    )
+    $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSeconds))
+    $returnedTunnel = $null
+    $caught = $null
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+      try {
+        $connectArgs = @{
+          Proxy = $Proxy
+          Target = $Target
+          Cancellation = $deadline.Token
+        }
+        if ($null -ne $ProxyCertificateValidation) { $connectArgs.ProxyCertificateValidation = $ProxyCertificateValidation }
+        if ($null -ne $TargetCertificateValidation) { $connectArgs.TargetCertificateValidation = $TargetCertificateValidation }
+        $returnedTunnel = Connect-RuntimeReleaseTunnel @connectArgs
+      } catch {
+        $caught = $_
+      }
+    } finally {
+      if ($null -ne $returnedTunnel) {
+        try { $returnedTunnel.Dispose() } catch { }
+      }
+      $deadline.Dispose()
+      $timer.Stop()
+    }
+    Assert-True ($null -ne $caught) "$Label failed: the tunnel unexpectedly connected in $($timer.ElapsedMilliseconds) ms (unexpected tunnel disposed)"
+    Assert-True ($timer.ElapsedMilliseconds -lt ($TimeoutSeconds * 1000)) "$Label failed: rejection took $($timer.ElapsedMilliseconds) ms (bound $TimeoutSeconds s)"
+    return [string]$caught.Exception.ToString()
+  }
+
   # Shipped-path fail-closed control: the production call passes no
   # validation callbacks, so the throwaway fixture certificates must be
   # rejected exactly like a hostile certificate would be.
-  $rejected = $false
-  try {
-    $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(30))
-    try {
-      Connect-RuntimeReleaseTunnel -Proxy $httpsProxy -Target $requestTarget -Cancellation $deadline.Token | Out-Null
-    } finally {
-      $deadline.Dispose()
-    }
-  } catch {
-    $rejected = $true
+  $null = Assert-TunnelConnectRejected -Proxy $httpsProxy -Target $requestTarget -ProxyCertificateValidation $null -TargetCertificateValidation $null -Label "shipped default certificate validation"
+
+  # Target-only default validation: trust the fixture proxy cert so CONNECT
+  # succeeds, then verify the self-signed TARGET cert is still rejected by
+  # default SslStream validation when no target callback is passed.
+  $proxyRequestsBeforeDefaultTarget = $proxyState.Requests.Count
+  $defaultTargetError = Assert-TunnelConnectRejected -Proxy $httpsProxy -Target $requestTarget -ProxyCertificateValidation $proxyValidation -TargetCertificateValidation $null -Label "default target certificate validation"
+  Assert-True ($proxyState.Requests.Count -gt $proxyRequestsBeforeDefaultTarget) "default target cert check must pass the proxy CONNECT hop and fail at the target handshake (non-vacuous target validation witness; before=$proxyRequestsBeforeDefaultTarget after=$($proxyState.Requests.Count); error=$defaultTargetError)"
+
+  # Explicit strict target pinning callback: mismatch against a different
+  # thumbprint must be rejected and the callback must actually be consulted.
+  $wrongPinCallback = [System.Net.Security.RemoteCertificateValidationCallback] { param($sender, $certificate, $chain, $errors) $certificate.Thumbprint -ceq $proxyThumbprint }
+  $null = Assert-TunnelConnectRejected -Proxy $httpsProxy -Target $requestTarget -ProxyCertificateValidation $proxyValidation -TargetCertificateValidation $wrongPinCallback -Label "mismatched target thumbprint pin"
+
+  # Strict policy callback on a hostname-mismatched certificate: the tunnel
+  # must pass real SslPolicyErrors to -TargetCertificateValidation and honor
+  # its rejection (RemoteCertificateNameMismatch for CN=wrong-host.invalid
+  # presented to SNI/target github.com).
+  $nameProbe = @{ Errors = $null; Thumbprint = $null }
+  $strictPolicyCallback = [System.Net.Security.RemoteCertificateValidationCallback] {
+    param($sender, $certificate, $chain, $errors)
+    $nameProbe.Errors = $errors
+    $nameProbe.Thumbprint = $certificate.Thumbprint
+    return ($errors -eq [System.Net.Security.SslPolicyErrors]::None)
   }
-  Assert-True $rejected "the shipped tunnel must keep default certificate validation (a self-signed fixture must be rejected)"
+  $targetState.AlternateCertificate = $wrongHostCertificate
+  try {
+    $null = Assert-TunnelConnectRejected -Proxy $httpsProxy -Target $requestTarget -ProxyCertificateValidation $proxyValidation -TargetCertificateValidation $strictPolicyCallback -Label "target hostname mismatch under strict policy callback"
+  } finally {
+    $targetState.AlternateCertificate = $null
+  }
+  Assert-True ($nameProbe.Thumbprint -ceq $wrongHostCertificate.Thumbprint) "target policy callback must receive the wrong-host target certificate"
+  Assert-True (([int]$nameProbe.Errors -band [int][System.Net.Security.SslPolicyErrors]::RemoteCertificateNameMismatch) -ne 0) "target policy callback must receive RemoteCertificateNameMismatch (got: $($nameProbe.Errors))"
+
+  # Expiry enforcement: an expired cert (CN=github.com, NotAfter in 2020) is
+  # rejected both by default SslStream validation and by a strict policy
+  # callback, which observes RemoteCertificateChainErrors from SslStream.
+  $targetState.AlternateCertificate = $expiredCertificate
+  try {
+    $null = Assert-TunnelConnectRejected -Proxy $httpsProxy -Target $requestTarget -ProxyCertificateValidation $proxyValidation -TargetCertificateValidation $null -Label "expired target certificate under default validation"
+    $nameProbe.Errors = $null
+    $nameProbe.Thumbprint = $null
+    $null = Assert-TunnelConnectRejected -Proxy $httpsProxy -Target $requestTarget -ProxyCertificateValidation $proxyValidation -TargetCertificateValidation $strictPolicyCallback -Label "expired target certificate under strict policy callback"
+  } finally {
+    $targetState.AlternateCertificate = $null
+  }
+  Assert-True ($nameProbe.Thumbprint -ceq $expiredCertificate.Thumbprint) "expiry policy callback must receive the expired target certificate"
+  Assert-True (([int]$nameProbe.Errors -band [int][System.Net.Security.SslPolicyErrors]::RemoteCertificateChainErrors) -ne 0) "expired target certificate must surface chain errors to the callback (got: $($nameProbe.Errors))"
+  Assert-True ($expiredCertificate.NotAfter -lt [DateTime]::Now) "expiry fixture certificate must actually be expired on this host"
+
+  # Revocation policy witness through -TargetCertificateValidation: a pinning
+  # callback enforcing a revoked-thumbprint denylist must have its rejection
+  # honored by the tunnel handshake (checkCertificateRevocation on system
+  # stores stays false in production, so policy revocation belongs to the
+  # caller's callback; verify the tunnel enforces that callback decision).
+  $revocationProbe = @{ Calls = 0 }
+  $revocationCallback = [System.Net.Security.RemoteCertificateValidationCallback] {
+    param($sender, $certificate, $chain, $errors)
+    $revocationProbe.Calls++
+    $revokedThumbprints = @($targetThumbprint)
+    return ($certificate.Thumbprint -ceq $targetThumbprint -and $certificate.Thumbprint -notin $revokedThumbprints)
+  }
+  $null = Assert-TunnelConnectRejected -Proxy $httpsProxy -Target $requestTarget -ProxyCertificateValidation $proxyValidation -TargetCertificateValidation $revocationCallback -Label "revoked-thumbprint target pinning policy"
+  Assert-True ($revocationProbe.Calls -ge 1) "revocation policy callback must be invoked during target TLS validation"
   Start-Sleep -Milliseconds 300
 
   # Wrong Basic credentials trigger a 407 carrying a non-Basic scheme and a
@@ -474,12 +682,16 @@ try {
 
   # IPv6 loopback proxy connect: parameterless TcpClient() is IPv4-only on .NET
   # Framework, so an IPv6 proxy literal proves the per-family TcpClient path.
-  $v6Listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::IPv6Loopback, 0)
+  $v6Bound = $false
   try {
+    $v6Listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::IPv6Loopback, 0)
     $v6Listener.Start()
+    $v6Bound = $true
     $v6Port = $v6Listener.LocalEndpoint.Port
     $v6ProxyState = [hashtable]::Synchronized(@{
       Requests = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+      Clients = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+      Upstreams = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
       Stop = $false
     })
     $v6Server = Start-FixtureServer -Script $proxyScript -State $v6ProxyState -Listener $v6Listener -Certificate $proxyCertificate -TargetPort $targetPort -ExpectedAuthorization $expectedAuthorization
@@ -496,8 +708,12 @@ try {
       $v6Deadline.Dispose()
     }
   } catch [System.Net.Sockets.SocketException] {
-    if ($null -eq $v6Listener -or $v6Listener.LocalEndpoint -eq $null) {
-      Write-Warning "IPv6 loopback unavailable on this host; skipping IPv6 proxy connect check"
+    # TcpListener.LocalEndpoint is non-null even after a failed bind, so gate
+    # the skip on whether Start() actually bound. Failures AFTER a successful
+    # bind are transport regressions and must fail the suite.
+    if (-not $v6Bound) {
+      Write-Warning "IPv6 loopback unavailable on this host ($($_.Exception.SocketErrorCode)); skipping IPv6 proxy connect check"
+      if ($null -ne $v6Listener) { try { $v6Listener.Stop() } catch { } }
       $v6Listener = $null
     } else {
       throw
@@ -619,25 +835,284 @@ try {
     $deadline.Dispose()
   }
 
+  # Response framing witnesses through the real tunnel SendRequest parser.
+  # Each fixture response closes its connection after the raw head/body, and
+  # every attempt is bounded by a 20s CTS plus tunnel disposal in finally.
+  function Invoke-RawTunnelResponse {
+    param([string]$RawHead, [byte[]]$RawBody = $null)
+    $targetState.Mode = "raw"
+    $targetState.RawHead = $RawHead
+    $targetState.RawBody = $RawBody
+    $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(20))
+    $rawTunnel = $null
+    try {
+      $rawTunnel = Connect-RuntimeReleaseTunnel -Proxy $httpsProxy -Target $requestTarget -Cancellation $deadline.Token -ProxyCertificateValidation $proxyValidation -TargetCertificateValidation $targetValidation
+      try {
+        $status = $rawTunnel.SendRequest($requestTarget, 'pinvou-windows-runtime/1', $deadline.Token)
+        $headersCopy = @{}
+        foreach ($key in $rawTunnel.Headers.Keys) { $headersCopy[$key] = $rawTunnel.Headers[$key] }
+        return @{ Threw = $false; Status = $status; Headers = $headersCopy; ContentLength = $rawTunnel.ContentLength; Error = $null }
+      } finally {
+        $rawTunnel.Dispose()
+      }
+    } catch {
+      return @{ Threw = $true; Status = $null; Headers = $null; ContentLength = $null; Error = [string]$_.Exception.ToString() }
+    } finally {
+      $targetState.Mode = "ok"
+      $targetState.RawHead = ""
+      $targetState.RawBody = $null
+      $deadline.Dispose()
+    }
+  }
+
+  $chunkedBody = [byte[]]@(52, 13, 10, 87, 105, 107, 105, 13, 10, 48, 13, 10, 13, 10)
+  $teChunked = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nTransfer-Encoding: chunked`r`nConnection: close`r`n`r`n" -RawBody $chunkedBody
+  Assert-True ($teChunked.Threw -and $teChunked.Error.Contains('Transfer-Encoding')) "a 200 chunked body must be rejected before body copy (got: $($teChunked.Status) / $($teChunked.Error))"
+
+  $teDupA = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nTransfer-Encoding: chunked`r`nTransfer-Encoding: identity`r`nConnection: close`r`n`r`n"
+  Assert-True ($teDupA.Threw -and $teDupA.Error.Contains('Transfer-Encoding')) "duplicate TE headers (chunked then identity) must be rejected, never overwritten to identity (got: $($teDupA.Status))"
+  $teDupB = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nTransfer-Encoding: identity`r`nTransfer-Encoding: chunked`r`nConnection: close`r`n`r`n"
+  Assert-True ($teDupB.Threw -and $teDupB.Error.Contains('Transfer-Encoding')) "duplicate TE headers (identity then chunked) must be rejected"
+  $teDupSame = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nTransfer-Encoding: identity`r`nTransfer-Encoding: identity`r`nConnection: close`r`n`r`n"
+  Assert-True ($teDupSame.Threw) "duplicate identity TE header lines must also be refused closed"
+  $teList = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nTransfer-Encoding: chunked, identity`r`nConnection: close`r`n`r`n"
+  Assert-True ($teList.Threw -and $teList.Error.Contains('Transfer-Encoding')) "comma-listed TE codings must be rejected"
+  $teIdentityList = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nTransfer-Encoding: identity, identity`r`nConnection: close`r`n`r`n"
+  Assert-True ($teIdentityList.Threw -and $teIdentityList.Error.Contains('Transfer-Encoding')) "multi-value identity TE list must be rejected"
+
+  $teIdentityOnly = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nTransfer-Encoding: identity`r`nConnection: close`r`n`r`n"
+  Assert-True (-not $teIdentityOnly.Threw -and $teIdentityOnly.Status -eq 200) "single identity TE without Content-Length remains allowed per the tunnel's framing posture (got: $($teIdentityOnly.Error))"
+  $teClAmbiguous = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nTransfer-Encoding: identity`r`nContent-Length: 65536`r`nConnection: close`r`n`r`n"
+  Assert-True ($teClAmbiguous.Threw) "TE combined with Content-Length on a 200 must be refused as ambiguous framing"
+  $teChunkedCl = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nTransfer-Encoding: chunked`r`nContent-Length: 4`r`nConnection: close`r`n`r`n"
+  Assert-True ($teChunkedCl.Threw -and $teChunkedCl.Error.Contains('Transfer-Encoding')) "chunked TE + CL on a 200 must be rejected"
+
+  # Non-200 statuses are never body-copied by Write-RuntimeReleaseDownload:
+  # chunked redirects must surface 302 + Location for the redirect loop, and
+  # chunked CDN error pages must surface the real HTTP status.
+  $teRedirect = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 302 Found`r`nLocation: /final.bin`r`nTransfer-Encoding: chunked`r`nContent-Length: 0`r`nConnection: close`r`n`r`n" -RawBody $chunkedBody
+  Assert-True (-not $teRedirect.Threw -and $teRedirect.Status -eq 302) "302 + chunked must return 302 status rather than failing on TE framing (got: $($teRedirect.Error))"
+  Assert-True ([string]$teRedirect.Headers['Location'] -ceq '/final.bin') "302 + chunked must preserve the Location header for redirect following"
+  $teForbiddenChunked = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 403 Forbidden`r`nTransfer-Encoding: chunked`r`nConnection: close`r`n`r`n" -RawBody $chunkedBody
+  Assert-True (-not $teForbiddenChunked.Threw -and $teForbiddenChunked.Status -eq 403) "403 + chunked must surface HTTP 403 rather than masking it with a TE exception (got: $($teForbiddenChunked.Error))"
+  $teUnavailableChunked = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 503 Service Unavailable`r`nTransfer-Encoding: chunked`r`nConnection: close`r`n`r`n" -RawBody $chunkedBody
+  Assert-True (-not $teUnavailableChunked.Threw -and $teUnavailableChunked.Status -eq 503) "503 + chunked must surface HTTP 503 (got: $($teUnavailableChunked.Error))"
+
+  $clGarbage = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nContent-Length: not-a-number`r`nConnection: close`r`n`r`n"
+  Assert-True ($clGarbage.Threw -and $clGarbage.Error.Contains('Content-Length')) "unparseable Content-Length must fail closed instead of becoming null (got: $($clGarbage.Status))"
+  $clNegative = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nContent-Length: -5`r`nConnection: close`r`n`r`n"
+  Assert-True ($clNegative.Threw -and $clNegative.Error.Contains('Content-Length')) "negative Content-Length must be rejected"
+  $clSigned = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nContent-Length: +65536`r`nConnection: close`r`n`r`n"
+  Assert-True ($clSigned.Threw -and $clSigned.Error.Contains('Content-Length')) "signed Content-Length must be rejected (only digits allowed)"
+  $clConflict = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nContent-Length: 65536`r`nContent-Length: 10`r`nConnection: close`r`n`r`n"
+  Assert-True ($clConflict.Threw) "conflicting duplicate Content-Length must be rejected"
+  $clIdentical = Invoke-RawTunnelResponse -RawHead "HTTP/1.1 200 OK`r`nContent-Length: 65536`r`nContent-Length: 65536`r`nConnection: close`r`n`r`n"
+  Assert-True (-not $clIdentical.Threw -and $clIdentical.Status -eq 200 -and $clIdentical.ContentLength -eq 65536) "identical duplicate Content-Length headers remain accepted"
+
+  # S1 / S2 production witness: pin Write-RuntimeReleaseDownload's AST call
+  # statement (exact arguments, no cert-callback parameter, bounded deadline)
+  # AND drive the real Write-RuntimeReleaseDownload loop/tunnel branch in a
+  # child scope. AST parser APIs work identically on Windows PowerShell 5.1.
+  $parseTokens = $null
+  $parseErrors = $null
+  $transportAst = [System.Management.Automation.Language.Parser]::ParseFile($transportPath, [ref]$parseTokens, [ref]$parseErrors)
+  Assert-True ($parseErrors.Count -eq 0) "release-assets.ps1 must parse cleanly for AST witness checks"
+  $functionAsts = $transportAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
+  $downloadFnAst = @($functionAsts | Where-Object { $_.Name -eq 'Write-RuntimeReleaseDownload' })[0]
+  $connectFnAst = @($functionAsts | Where-Object { $_.Name -eq 'Connect-RuntimeReleaseTunnel' })[0]
+  Assert-True ($null -ne $downloadFnAst -and $null -ne $connectFnAst) "AST witness must locate Write-RuntimeReleaseDownload and Connect-RuntimeReleaseTunnel"
+
+  $downloadCalls = @($downloadFnAst.FindAll({
+    param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Connect-RuntimeReleaseTunnel'
+  }, $true))
+  Assert-True ($downloadCalls.Count -eq 1) "Write-RuntimeReleaseDownload must invoke Connect-RuntimeReleaseTunnel exactly once (found $($downloadCalls.Count))"
+  $callElements = $downloadCalls[0].CommandElements
+  $callParams = @{}
+  $cursor = 1
+  while ($cursor -lt $callElements.Count) {
+    $element = $callElements[$cursor]
+    Assert-True ($element -is [System.Management.Automation.Language.CommandParameterAst]) "production tunnel call must only use named parameters (no positional or splatted arguments); unexpected element: $($element.Extent.Text)"
+    Assert-True (($cursor + 1) -lt $callElements.Count) "tunnel call parameter $($element.ParameterName) must have an argument"
+    $argAst = $callElements[$cursor + 1]
+    Assert-True ($argAst -isnot [System.Management.Automation.Language.CommandParameterAst]) "tunnel call parameter $($element.ParameterName) must not swallow the next parameter as its argument"
+    $callParams[$element.ParameterName] = ($argAst.Extent.Text -replace '\s+', '')
+    $cursor += 2
+  }
+  Assert-True (($callParams.Keys | Sort-Object) -join ',' -ceq 'Cancellation,Proxy,Target') "production tunnel call must pass only Proxy, Target, Cancellation (no accept-all cert callback parameter); got: $(($callParams.Keys | Sort-Object) -join ',')"
+  Assert-True ($callParams['Proxy'] -ceq '$proxy' -and $callParams['Target'] -ceq '$Uri') "production tunnel call must pass -Proxy `$proxy -Target `$Uri"
+  Assert-True ($callParams['Cancellation'] -ceq '$deadline.Token') "production tunnel call must pass -Cancellation `$deadline.Token (got: $($callParams['Cancellation']))"
+  $assignmentParent = $downloadCalls[0].Parent
+  while ($null -ne $assignmentParent -and $assignmentParent -isnot [System.Management.Automation.Language.AssignmentStatementAst]) { $assignmentParent = $assignmentParent.Parent }
+  Assert-True ($null -ne $assignmentParent -and $assignmentParent.Left.Extent.Text.Trim() -ceq '$tunnel') "production tunnel call must assign its result to `$tunnel"
+  $downloadTextCompact = $downloadFnAst.Extent.Text -replace '\s+', ''
+  Assert-True ($downloadTextCompact -notmatch 'CancellationToken\]::None') "Write-RuntimeReleaseDownload must never pass CancellationToken.None"
+  $deadlineAssignments = @($downloadFnAst.FindAll({
+    param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text.Trim() -ceq '$deadline'
+  }, $true))
+  Assert-True ($deadlineAssignments.Count -eq 1 -and $deadlineAssignments[0].Right.Extent.Text -match 'CancellationTokenSource' -and $deadlineAssignments[0].Right.Extent.Text -match 'TimeSpan' -and $deadlineAssignments[0].Right.Extent.Text -notmatch 'Infinite') "per-hop `$deadline must be created from a bounded TimeSpan CancellationTokenSource"
+
+  $connectParams = $connectFnAst.Body.ParamBlock.Parameters
+  foreach ($callbackParamName in @('ProxyCertificateValidation', 'TargetCertificateValidation')) {
+    $paramAst = @($connectParams | Where-Object { $_.Name.VariablePath.UserPath -ceq $callbackParamName })[0]
+    Assert-True ($null -ne $paramAst -and $null -ne $paramAst.DefaultValue -and $paramAst.DefaultValue.Extent.Text.Trim() -ceq '$null') "Connect-RuntimeReleaseTunnel default -$callbackParamName must remain `$null (default SslStream validation)"
+  }
+  $tunnelConnectCalls = @($connectFnAst.FindAll({
+    param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Member.Extent.Text -eq 'Connect' -and $node.Expression.Extent.Text.Contains('Tunnel')
+  }, $true))
+  Assert-True ($tunnelConnectCalls.Count -eq 1) "Connect-RuntimeReleaseTunnel must call Tunnel.Connect once"
+  $tunnelArgs = $tunnelConnectCalls[0].Arguments
+  Assert-True ($tunnelArgs.Count -eq 9 -and ($tunnelArgs[6].Extent.Text -replace '\s+', '') -ceq '$Cancellation' -and ($tunnelArgs[7].Extent.Text -replace '\s+', '') -ceq '$ProxyCertificateValidation' -and ($tunnelArgs[8].Extent.Text -replace '\s+', '') -ceq '$TargetCertificateValidation') "Tunnel.Connect must receive the forwarded Cancellation and certificate callbacks unchanged"
+  Assert-True ($connectFnAst.Extent.Text -notmatch '\{\s*\$true\s*\}') "Connect-RuntimeReleaseTunnel must not synthesize an accept-all callback"
+
+  # Behavioral witness driving the REAL Write-RuntimeReleaseDownload tunnel
+  # branch (forced via child-scope Test-RuntimeReleaseUseTunnel override so
+  # pwsh 7 exercises the PS 5.1-only branch too) against our loopback TLS
+  # fixtures. The wrapper only substitutes thumbprint-scoped trust for the
+  # PROXY certificate so target TLS is reached; it forwards production's
+  # -TargetCertificateValidation and -Cancellation verbatim.
+  $script:witnessRealConnectTunnel = ${function:Connect-RuntimeReleaseTunnel}
+  $script:witnessProxyValidation = $proxyValidation
+  $script:witnessTargetValidation = $targetValidation
+  $savedEnv = @{}
+  foreach ($envName in @('HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy')) {
+    $savedEnv[$envName] = [Environment]::GetEnvironmentVariable($envName)
+  }
+  $prodDestination = Join-Path $fixtureRoot 'production-witness-download.bin'
+  try {
+    # Set BOTH case spellings: Windows env vars are case-insensitive, so
+    # clearing https_proxy right after setting HTTPS_PROXY deletes the value
+    # on PowerShell 5.1 (proxy becomes $null and tunnel branch is skipped).
+    $witnessProxyUrl = "https://proxy-user:proxy-secret@127.0.0.1:$proxyPort"
+    [Environment]::SetEnvironmentVariable('HTTPS_PROXY', $witnessProxyUrl)
+    [Environment]::SetEnvironmentVariable('https_proxy', $witnessProxyUrl)
+    [Environment]::SetEnvironmentVariable('NO_PROXY', $null)
+    [Environment]::SetEnvironmentVariable('no_proxy', $null)
+
+    & {
+      param($Witness)
+      function Test-RuntimeReleaseUseTunnel {
+        param($Proxy, [bool]$Bypassed, [int]$PSMajorVersion = $PSVersionTable.PSVersion.Major)
+        return ($null -ne $Proxy -and -not $Bypassed -and [string]$Proxy.Address.Scheme -ceq 'https')
+      }
+      function Connect-RuntimeReleaseTunnel {
+        param($Proxy, [Uri]$Target, $Cancellation, $ProxyCertificateValidation = $null, $TargetCertificateValidation = $null)
+        $Witness.CallCount++
+        $Witness.CancellationSeen = $Cancellation
+        $Witness.TargetCallbackSeen = $TargetCertificateValidation
+        $forwardArgs = @{
+          Proxy = $Proxy
+          Target = $Target
+          Cancellation = $Cancellation
+          ProxyCertificateValidation = $ProxyCertificateValidation
+        }
+        if ($null -eq $forwardArgs.ProxyCertificateValidation) { $forwardArgs.ProxyCertificateValidation = $script:witnessProxyValidation }
+        if ($PSBoundParameters.ContainsKey('TargetCertificateValidation')) {
+          $forwardArgs.TargetCertificateValidation = $TargetCertificateValidation
+        } elseif ($Witness.TrustFixtureTargetForControl) {
+          # Positive control only: isolate target trust so the witness also
+          # proves the full production loop + tunnel + Body.Copy succeeds when
+          # target validation is satisfied, making the negative run non-vacuous.
+          $forwardArgs.TargetCertificateValidation = $script:witnessTargetValidation
+        }
+        return & $script:witnessRealConnectTunnel @forwardArgs
+      }
+
+      # Negative control (production as shipped): target self-signed cert must
+      # be rejected by default target validation, producing no output file.
+      $Witness.CallCount = 0
+      $Witness.CancellationSeen = $null
+      $Witness.TargetCallbackSeen = 'unset'
+      $Witness.TrustFixtureTargetForControl = $false
+      $prodFailed = $false
+      $prodError = ''
+      $prodTimer = [System.Diagnostics.Stopwatch]::StartNew()
+      try {
+        Write-RuntimeReleaseDownload -Uri $requestTarget -Destination $Witness.Destination -ExpectedBytes ([long]65536)
+      } catch {
+        $prodFailed = $true
+        $prodError = [string]$_.Exception.ToString()
+      } finally {
+        $prodTimer.Stop()
+      }
+      $Witness.NegativeFailed = $prodFailed
+      $Witness.NegativeError = $prodError
+      $Witness.NegativeElapsedMs = $prodTimer.ElapsedMilliseconds
+      Assert-True ($prodFailed) "production Write-RuntimeReleaseDownload must reject the untrusted target certificate (download SUCCEEDED -> target cert callback is disabled!)"
+      Assert-True (-not [IO.File]::Exists($Witness.Destination)) "failed production download must not leave a destination payload file"
+      Assert-True ($prodTimer.ElapsedMilliseconds -lt 30000) "production cert rejection must fail fast (<30s), took $($prodTimer.ElapsedMilliseconds) ms"
+      Assert-True ($Witness.CallCount -eq 1) "production witness must attempt exactly one tunnel hop (got $($Witness.CallCount)); error was: $prodError"
+      Assert-True ($Witness.CancellationSeen -is [Threading.CancellationToken]) "production must pass a [CancellationToken] to Connect-RuntimeReleaseTunnel"
+      Assert-True ($Witness.CancellationSeen.CanBeCanceled -and $Witness.CancellationSeen -ne [Threading.CancellationToken]::None) "production must pass a real cancellable bounded token, not CancellationToken.None"
+      Assert-True ($null -eq $Witness.TargetCallbackSeen) "production must not pass an override -TargetCertificateValidation callback (got: $($Witness.TargetCallbackSeen))"
+
+      # Positive control: with thumbprint-scoped target trust supplied by the
+      # test harness (only when production omitted the callback), the same
+      # production function must complete the tunnel GET + exact-byte copy.
+      if (-not $prodFailed) { return }
+      $Witness.CallCount = 0
+      $Witness.TargetCallbackSeen = 'unset'
+      $Witness.TrustFixtureTargetForControl = $true
+      Write-RuntimeReleaseDownload -Uri $requestTarget -Destination $Witness.Destination -ExpectedBytes ([long]65536)
+      Assert-True ([IO.File]::Exists($Witness.Destination)) "positive control production download must write the payload file"
+      Assert-True ((Get-ReleaseSha256 -Path $Witness.Destination) -ceq (($bodySha -replace '-', '').ToLowerInvariant())) "positive control production download must deliver the exact fixture body bytes"
+    } @{
+      CallCount = 0
+      CancellationSeen = $null
+      TargetCallbackSeen = $null
+      TrustFixtureTargetForControl = $false
+      Destination = $prodDestination
+      NegativeFailed = $false
+      NegativeError = ''
+      NegativeElapsedMs = [long]0
+    } | Out-Null
+  } finally {
+    Remove-Item -LiteralPath $prodDestination -Force -ErrorAction SilentlyContinue
+    foreach ($envName in @('HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy')) {
+      [Environment]::SetEnvironmentVariable($envName, $savedEnv[$envName])
+    }
+  }
+
   Write-Host "Windows runtime transport behavior: ok"
 } finally {
   $targetState.Stop = $true
   $proxyState.Stop = $true
   if ($null -ne $v6ProxyState) { $v6ProxyState.Stop = $true }
-  $targetListener.Stop()
-  $proxyListener.Stop()
+  try { $targetListener.Stop() } catch { }
+  try { $proxyListener.Stop() } catch { }
   if ($null -ne $v6Listener) { try { $v6Listener.Stop() } catch { } }
+  # Close tracked client/upstream sockets so runspaces parked in a read or
+  # handshake unblock immediately, even after an assertion failure above.
+  foreach ($state in @($targetState, $proxyState, $v6ProxyState)) {
+    if ($null -eq $state) { continue }
+    foreach ($key in @('Clients', 'Upstreams')) {
+      if ($null -eq $state[$key]) { continue }
+      foreach ($socketClient in @($state[$key])) {
+        try { if ($null -ne $socketClient) { $socketClient.Dispose() } } catch { }
+      }
+    }
+  }
   $servers = @($targetServer, $proxyServer)
   if ($null -ne $v6Server) { $servers += $v6Server }
   foreach ($server in $servers) {
+    if ($null -eq $server) { continue }
+    # Bounded wait: EndInvoke is called only after the async handle signals;
+    # a wedged fixture runspace is Stopped and disposed rather than hanging CI.
+    $completedWait = $false
     try {
-      $null = $server.PowerShell.EndInvoke($server.Handle)
+      $completedWait = $server.Handle.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds(15))
     } catch {
-      # A listener torn down mid-accept exits with an exception; the Stop
-      # flag is the source of truth for the fixture lifecycle.
+      $completedWait = $false
     }
-    $server.PowerShell.Dispose()
-    $server.Runspace.Dispose()
+    if ($completedWait) {
+      try { $null = $server.PowerShell.EndInvoke($server.Handle) } catch { }
+    } else {
+      try { $server.PowerShell.Stop() } catch { }
+    }
+    try { $server.PowerShell.Dispose() } catch { }
+    try { $server.Runspace.Dispose() } catch { }
+  }
+  foreach ($fixtureCert in @($targetCertificate, $proxyCertificate, $expiredCertificate, $wrongHostCertificate)) {
+    try { if ($null -ne $fixtureCert) { $fixtureCert.Dispose() } } catch { }
   }
   Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
