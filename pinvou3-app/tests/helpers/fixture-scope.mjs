@@ -27,42 +27,131 @@ function deadlineMsFromEnv(name, fallback) {
   return Number.isSafeInteger(value) && value >= 1 && value <= 600_000 ? value : fallback;
 }
 
+// Live (never-released) receipt ids per ledger directory, or per scope when no
+// ledger is configured: two live registrations sharing an id would otherwise
+// overwrite <id>.json and mark one released while the other is still running.
+// Check-and-insert runs synchronously in register() so it cannot race on await.
+// An id is reusable once its receipt reaches released; unconfirmed or retained
+// ids stay reserved so their evidence receipt is never clobbered.
+const activeIdsByLedger = new Map();
+
 // Test resources only. Download/build caches never belong to this scope.
 export class FixtureScope {
   #resources = [];
   #closing;
   #backstop;
+  constructor({ ledger } = {}) {
+    this.ledger = ledger;
+  }
   register({ kind, id = randomUUID(), close, verify = async () => true, remove = async () => {}, closeTimeoutMs = DEFAULT_CLOSE_TIMEOUT_MS }) {
     if (this.#closing) throw new Error('fixture scope is already closing');
     if (typeof id !== 'string' || typeof kind !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id) || !/^[a-z][a-z0-9-]{0,40}$/.test(kind) || typeof close !== 'function'
       || !Number.isSafeInteger(closeTimeoutMs) || closeTimeoutMs < 1 || closeTimeoutMs > MAX_CLOSE_TIMEOUT_MS) {
       throw new Error('invalid fixture resource registration');
     }
+    const ledgerKey = this.ledger ? path.resolve(this.ledger) : this;
+    let activeIds = activeIdsByLedger.get(ledgerKey);
+    if (!activeIds) {
+      activeIds = new Set();
+      activeIdsByLedger.set(ledgerKey, activeIds);
+    }
+    if (activeIds.has(id)) throw new Error(`duplicate active fixture id: ${id}`);
+    activeIds.add(id);
+    const releaseId = () => {
+      activeIds.delete(id);
+      if (!activeIds.size) activeIdsByLedger.delete(ledgerKey);
+    };
+    const resource = { schema: 1, kind, id, state: 'registered', close, verify, remove };
+    const record = () => {
+      if (!this.ledger) return;
+      const directory = fs.lstatSync(this.ledger);
+      if (!directory.isDirectory() || directory.isSymbolicLink()) throw new Error('fixture ledger is not an owned directory');
+      const target = path.join(this.ledger, `${id}.json`);
+      const temporary = `${target}.${randomUUID()}.tmp`;
+      fs.writeFileSync(temporary, JSON.stringify({ schema: 1, kind, id, state: resource.state, pid: process.pid }), { flag: 'wx' });
+      fs.renameSync(temporary, target);
+    };
+    try {
+      record();
+    } catch (error) {
+      releaseId();
+      throw error;
+    }
     let closing;
     let removing;
     const closeOnly = () => closing ||= (async () => {
-      let timer;
       try {
-        await Promise.race([Promise.resolve().then(close), new Promise((resolve, reject) => {
-          timer = setTimeout(() => reject(new Error(`fixture ${kind} close deadline exceeded`)), closeTimeoutMs);
-        })]);
-      } finally { clearTimeout(timer); }
-      // verify sits outside the close race above: a hung verify would park
-      // closeOnly forever on a plain in-test close (nothing bounds this path
-      // except the stop()-level watchdogs, which do not exist there).
-      // Confirmations get the same budget as the close itself - an
-      // unconfirmed shutdown is the same failure class, just a later phase.
-      try {
-        await Promise.race([Promise.resolve(verify()).then((confirmed) => {
-          if (!confirmed) throw new Error(`fixture ${kind} shutdown was not confirmed`);
-        }), new Promise((resolve, reject) => {
-          timer = setTimeout(() => reject(new Error(`fixture ${kind} shutdown verification deadline exceeded`)), closeTimeoutMs);
-        })]);
-      } finally { clearTimeout(timer); }
+        let timer;
+        try {
+          await Promise.race([Promise.resolve().then(close), new Promise((resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`fixture ${kind} close deadline exceeded`)), closeTimeoutMs);
+          })]);
+        } finally { clearTimeout(timer); }
+        // verify sits outside the close race above: a hung verify would park
+        // closeOnly forever on a plain in-test close (nothing bounds this path
+        // except the stop()-level watchdogs, which do not exist there).
+        // Confirmations get the same budget as the close itself - an
+        // unconfirmed shutdown is the same failure class, just a later phase.
+        try {
+          await Promise.race([Promise.resolve(verify()).then((confirmed) => {
+            if (!confirmed) throw new Error(`fixture ${kind} shutdown was not confirmed`);
+          }), new Promise((resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`fixture ${kind} shutdown verification deadline exceeded`)), closeTimeoutMs);
+          })]);
+        } finally { clearTimeout(timer); }
+        resource.state = 'closed';
+        try {
+          record();
+        } catch (receiptError) {
+          // The close and its verification are already confirmed: a receipt
+          // persistence failure is reported on its own channel and must not
+          // demote the confirmed shutdown — demoting it would also skip the
+          // safe removal that follows (review P2). The removal phase still
+          // fails loudly if its own receipt cannot be written.
+          console.error(`fixture ${kind} ${id} closed and verified, but its receipt write failed: ${receiptError?.message}`);
+        }
+      } catch (error) {
+        resource.state = 'unconfirmed';
+        try { record(); } catch (receiptError) {
+          throw new AggregateError([error, receiptError], 'fixture close and receipt recording failed', { cause: receiptError });
+        }
+        throw error;
+      }
     })();
     const destroy = () => removing ||= (async () => {
       await closeOnly();
-      await remove();
+      let outcome;
+      try {
+        outcome = await remove();
+      } catch (error) {
+        resource.state = 'unconfirmed';
+        try { record(); } catch (receiptError) {
+          const causes = receiptError === error ? [error] : [error, receiptError];
+          throw new AggregateError(causes, 'fixture removal and receipt recording failed', { cause: receiptError });
+        }
+        throw error;
+      }
+      // remove() already ran to completion: a receipt write failure afterwards
+      // must not demote state to unconfirmed or re-attempt removal. The
+      // memoised removing promise keeps later release()/close() calls from
+      // running remove() a second time while still surfacing the failure.
+      if (outcome === 'retained') {
+        // A removal helper that deliberately kept its resource (identity
+        // could not be re-verified) must not be filed as released: the
+        // durable receipt distinguishes retained from fully released so
+        // the operator sees what is still on disk (review P2).
+        resource.state = 'retained';
+      } else {
+        resource.state = 'released';
+        releaseId();
+      }
+      try {
+        record();
+      } catch (receiptError) {
+        throw new AggregateError([receiptError], outcome === 'retained'
+          ? 'fixture retained but receipt recording failed'
+          : 'fixture removed but receipt recording failed', { cause: receiptError });
+      }
     })();
     const release = async () => { await closeOnly(); await destroy(); };
     this.#resources.push({ kind, id, closeOnly, destroy });
@@ -132,7 +221,14 @@ export class FixtureScope {
   }
 }
 
-export const fixtureScope = new FixtureScope();
+// Test-only environment contract (set by the CI frontend-test job, see
+// .github/workflows/pr-check.yml): PINVOU_CI_RESOURCE_LEDGER is the directory
+// the shared scope files its durable lifecycle receipts into, and
+// PINVOU_CI_FIXTURE_ROOT redirects ownedDirectory() bases below. Both stay
+// inert when unset, so local runs write nothing; when set, receipt production
+// is pinned by tests (fixture_scope.test.mjs) and by the CI job's non-empty
+// ledger check after the suite.
+export const fixtureScope = new FixtureScope({ ledger: process.env.PINVOU_CI_RESOURCE_LEDGER });
 
 // Shared owned-directory retirement options. Windows file handles (Defender,
 // indexer, chrome profile drains) can hold a just-written fixture dir briefly;
@@ -150,7 +246,29 @@ const SENTINEL_RETRY_DELAY_MS = 100;
 const sleepSync = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 export function ownedDirectory(label, { readFile = p => fs.readFileSync(p, 'utf8') } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), `pinvou-${label}-`));
+  const configured = process.env.PINVOU_CI_FIXTURE_ROOT;
+  const base = configured || os.tmpdir();
+  if (configured) {
+    // An operator-set root is used verbatim as a filesystem base. Reject
+    // anything that could redirect fixtures (relative path, symbolic link)
+    // and name the variable in every failure so CI misconfiguration is
+    // diagnosable instead of surfacing as a bare ENOENT from mkdtempSync.
+    const reject = reason => {
+      throw new Error(`PINVOU_CI_FIXTURE_ROOT ${reason}: ${configured}`);
+    };
+    if (!path.isAbsolute(configured)) reject('must be an absolute path');
+    const info = fs.lstatSync(configured, { throwIfNoEntry: false });
+    if (!info) reject('is not an existing directory');
+    if (!info.isDirectory() || info.isSymbolicLink()) reject('must be an existing directory, not a symbolic link');
+  }
+  let root;
+  try { root = fs.mkdtempSync(path.join(base, `pinvou-${label}-`)); }
+  catch (error) {
+    const message = configured
+      ? `PINVOU_CI_FIXTURE_ROOT could not create a fixture directory under ${configured}: ${error.message}`
+      : `could not create a fixture directory under ${base} (PINVOU_CI_FIXTURE_ROOT is not set): ${error.message}`;
+    throw new Error(message, { cause: error });
+  }
   // dev/ino alone cannot prove identity on Linux: ext4 reuses the freed inode
   // for an immediately recreated directory, so a replaced path passes the
   // numeric comparison and the guard would remove a directory it does not
@@ -160,6 +278,7 @@ export function ownedDirectory(label, { readFile = p => fs.readFileSync(p, 'utf8
   const token = randomUUID();
   const sentinelPath = path.join(root, '.pinvou-owned-sentinel');
   fs.writeFileSync(sentinelPath, token);
+
   const identity = fs.lstatSync(root, { bigint: true });
   return {
     path: root,
@@ -193,9 +312,11 @@ export function ownedDirectory(label, { readFile = p => fs.readFileSync(p, 'utf8
         // Deleting a directory whose identity could not be re-verified is
         // exactly what this guard exists to prevent, so a persistent transient
         // leaves the files in place and stays visible instead of failing the
-        // whole scope close for an environmental hiccup.
+        // whole scope close for an environmental hiccup. The caller learns the
+        // directory was kept so the durable receipt can distinguish retained
+        // from fully released (review P2).
         console.error(`owned fixture directory ${label} left in place: sentinel read stayed ${lastTransient?.code} after ${SENTINEL_READ_ATTEMPTS} attempts`);
-        return;
+        return 'retained';
       }
       if (sentinelToken !== token) {
         throw new Error('owned fixture directory identity changed');
@@ -203,6 +324,7 @@ export function ownedDirectory(label, { readFile = p => fs.readFileSync(p, 'utf8
       // force only tolerates an already-gone path; the identity guard above
       // still refuses anything unexpected.
       fs.rmSync(root, OWNED_DIRECTORY_REMOVAL);
+      return 'removed';
     },
   };
 }
