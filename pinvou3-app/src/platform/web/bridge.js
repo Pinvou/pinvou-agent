@@ -2350,11 +2350,18 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     const cachedBuffer = sessionStates[id];
     // Preserve only cached waiting notices still open in the freshly loaded
     // timing log (closed on disk stays dropped). Cold reopen never reconstructs
-    // persisted classic foreground rows from the timing log alone.
-    const cachedRecoveryNotices = globalThis.PinvouModelRecovery?.filterUnclosedRecoveryItems?.(
-      cachedBuffer?.chatItems,
-      turnTimeline,
-    ) || [];
+    // persisted classic foreground rows from the timing log alone. Computed
+    // lazily via getCachedRecoveryNotices so live-presentation merges never analyze.
+    let cachedRecoveryNoticesMemo = null;
+    const getCachedRecoveryNotices = () => {
+      if (!cachedRecoveryNoticesMemo) {
+        cachedRecoveryNoticesMemo = globalThis.PinvouModelRecovery?.filterUnclosedRecoveryItems?.(
+          cachedBuffer?.chatItems,
+          turnTimeline,
+        ) || [];
+      }
+      return cachedRecoveryNoticesMemo;
+    };
     if (hydrateLiveSession) {
       const liveBuffer = cachedBuffer || freshBuffer();
       loadWorkingSetFrom(liveBuffer);
@@ -2385,11 +2392,12 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
         const recoveryHelper = globalThis.PinvouModelRecovery;
         const recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || []);
         const unclosedLiveChatItems = liveChatItems.filter(function (item) {
-          return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline));
+          return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline, item.recoveryTurnId || null));
         });
         currentStreamId = mergeHydratedChatItems(unclosedLiveChatItems, liveCurrentStreamId);
       } else {
         resetPendingAssistant();
+        const cachedRecoveryNotices = getCachedRecoveryNotices();
         if (cachedRecoveryNotices.length) mergeHydratedChatItems(cachedRecoveryNotices, 0);
       }
       liveBuffer.loadedFromDisk = true;
@@ -2412,6 +2420,7 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       state.artifacts = mergeHydratedArtifacts(saved.artifacts, []);
       state.artifacts = filterSessionArtifacts(state.artifacts, state.activeSessionId);
       rerenderFromMessages();
+      const cachedRecoveryNotices = getCachedRecoveryNotices();
       if (cachedRecoveryNotices.length) mergeHydratedChatItems(cachedRecoveryNotices, 0);
     }
     // The full-load path rebuilds tool cards after the active workspace is

@@ -199,7 +199,13 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
     }
     if (event.event === 'model_recovery') {
       const receipt = event.model_recovery;
-      if (receipt && !receipt.agent_id) record.modelRecovery = receipt;
+      // Prefer the non-waiting terminal receipt over a trailing lagging/replayed
+      // waiting row on the same outer turn so Interrupted terminals keep their
+      // rate_limit recoveryOperationId and attempt wording.
+      const foregroundReceipt = receipt && (receipt.agent_id == null || receipt.agent_id === '');
+      if (foregroundReceipt && (!record.modelRecovery || receipt.state !== 'waiting' || record.modelRecovery.state === 'waiting')) {
+        record.modelRecovery = receipt;
+      }
       continue;
     }
     if (event.event === 'user_start') {
@@ -237,6 +243,48 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
 //     than turns the surplus is record noise (a parked-steer resume
 //     continuation whose assistant_done attached to the original turn id), so
 //     prefer records that actually carry a terminal.
+function assignTimelineRecord(target, record) {
+  Object.assign(target, {
+    status: record.status,
+    error: record.error,
+    userError: record.userError,
+    startedAt: record.startedAt,
+    completedAt: record.completedAt,
+    usage: record.usage,
+    lifecycleKnown: true,
+  });
+}
+
+// A persisted send_error turn has a user_start and an assistant_done with
+// status send_error. pairDeepSeekTimeline drops its record, so when user
+// bubbles include that rejected prompt 1:1, positional fallback would shift
+// the preceding Failed turn onto the rejected prompt. Align by the full
+// user_start sequence when counts and send_error presence match 1:1.
+function alignSendErrorTimelineRecords(userTurns, timeline, timelineEvents, assigned) {
+  const events = Array.isArray(timelineEvents) ? timelineEvents : [];
+  const sendErrorTurnIds = new Set(events
+    .filter(event => event?.event === 'assistant_done' && String(event.status || '').toLowerCase() === 'send_error' && event.turn_id)
+    .map(event => String(event.turn_id)));
+  if (sendErrorTurnIds.size === 0) return;
+  const orderedStartIds = [];
+  for (const event of events
+    .filter(event => event?.event === 'user_start' && event.turn_id)
+    .sort((left, right) => Number(left.timestamp || 0) - Number(right.timestamp || 0))) {
+    const id = String(event.turn_id);
+    if (!orderedStartIds.includes(id)) orderedStartIds.push(id);
+  }
+  if (orderedStartIds.length !== userTurns.length) return;
+  for (const record of timeline) {
+    if (assigned.has(record.id) || sendErrorTurnIds.has(record.id)) continue;
+    const userStartIndex = orderedStartIds.indexOf(record.id);
+    if (userStartIndex < 0) continue;
+    const target = userTurns[userStartIndex];
+    if (!target || target.lifecycleKnown) continue;
+    assignTimelineRecord(target, record);
+    assigned.add(record.id);
+  }
+}
+
 function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
   const timeline = pairDeepSeekTimeline(timelineEvents, options);
   const assigned = new Set();
@@ -246,17 +294,10 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
       assigned.add(record.id);
       continue;
     }
-    Object.assign(userTurns[record.turnIndex], {
-      status: record.status,
-      error: record.error,
-      userError: record.userError,
-      startedAt: record.startedAt,
-      completedAt: record.completedAt,
-      usage: record.usage,
-      lifecycleKnown: true,
-    });
+    assignTimelineRecord(userTurns[record.turnIndex], record);
     assigned.add(record.id);
   }
+  alignSendErrorTimelineRecords(userTurns, timeline, timelineEvents, assigned);
   const unassignedRecords = timeline.filter(record => !assigned.has(record.id));
   const unassignedTurns = userTurns.filter(turn => !turn.lifecycleKnown);
   const trailingSource = unassignedRecords.length > unassignedTurns.length
@@ -267,15 +308,7 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
   const trailingRecords = trailingSource.slice(-trailingPairCount);
   const trailingTurns = unassignedTurns.slice(-trailingPairCount);
   trailingRecords.forEach((record, index) => {
-    Object.assign(trailingTurns[index], {
-      status: record.status,
-      error: record.error,
-      userError: record.userError,
-      startedAt: record.startedAt,
-      completedAt: record.completedAt,
-      usage: record.usage,
-      lifecycleKnown: true,
-    });
+    assignTimelineRecord(trailingTurns[index], record);
   });
 }
 

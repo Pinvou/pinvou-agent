@@ -110,8 +110,23 @@ and reload unclosed saved foreground `waiting` rows only for live turns (idle
 or closed turns never resurrect them; saved child groups stay out of foreground
 turns). Classic desktop/web lanes preserve cached live waiting notices across
 cached restore only when the authoritative timeline leaves them open (and via
-edit rollback), but their cold reopen does not reconstruct persisted foreground
+edit rollback, which restores the prior transcript items in place without
+duplicating user or assistant bubbles or leaving optimistic streaming items),
+but their cold reopen does not reconstruct persisted foreground
 waiting rows from the timing log (turn error cards come from timeline terminals).
+Notice identity and closure share one operation/lineage model: receipts with an
+`operation_id` close or update only their own operation (with narrow
+single-lineage cross-form transitions during wire identity changes), and an
+unmatched child terminal whose `operation_id` is omitted never closes an
+op-bearing sibling wait or creates a phantom terminal bubble beside it. Disk
+timeline rows can lag live receipts, so unrecorded `operation_id` child waits
+stay open on fail-open checks, while foreground waits close once their owning
+turn finishes even if the receipt row itself was not persisted. `cancelled` and
+`stopped` observations can reopen on a strictly newer attempt; `recovered` and
+`interrupted` are episode-final and do not reopen. Foreground `waiting` bubbles
+deduplicate per owning turn and lineage (preferring the newer attempt/deadline),
+and terminal turn completion hides non-waiting foreground bubbles in both live
+and reloaded native lanes so presentation comes from one surface.
 Content-free recovery receipts are retained with the local timing timeline;
 the terminal event provides the end of cancelled or failed observations.
 A transport interruption notice only describes automatic recovery. A user

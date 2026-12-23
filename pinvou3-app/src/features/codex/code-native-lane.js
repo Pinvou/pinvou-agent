@@ -26,6 +26,14 @@ import {
 // session identifies the provider behind an error. During a session handoff
 // (or before controls load) no model attribution is safer than borrowing the
 // previous native session or the chat workspace's default model.
+function stringOrNull(value) {
+  return value == null || value === '' ? null : String(value);
+}
+
+function numberOrNull(value) {
+  return value == null || value === '' ? null : Number(value);
+}
+
 export function nativeModelServiceContext(sessionId, controlsSessionId, modelId, savedModels) {
   if (!sessionId || controlsSessionId !== sessionId || !modelId) return null;
   return { currentSessionModelId: modelId, savedModels };
@@ -52,6 +60,8 @@ export function createNativeLane() {
     // sweep (see applyNativeChatEvent); CodexAcpView.loadSession's get_pending_approvals
     // replay uses it to invalidate late snapshots as a whole batch (same as the main lane's sessions.js).
     approvalReplayTerminalSeq: 0,
+    turnSeq: 0,
+    optimisticRecoveryUndo: null,
     seq: 0,
   };
 }
@@ -264,7 +274,7 @@ function recordTurnStarted(lane, turnId, language) {
   // non-waiting and hide it from display; child waits survive across turns.
   settleRecoveryNotices(lane.items, 'Interrupted', null, language);
   for (const item of lane.items) {
-    if (item?.modelRecovery?.state === 'cancelled' && !recoveryAgentId(item.modelRecovery)) {
+    if (item?.modelRecovery?.state === 'cancelled' && recoveryAgentId(item.modelRecovery) === null) {
       item.legacyConversationOnly = true;
     }
   }
@@ -324,6 +334,22 @@ function finalizeReasoning(lane) {
 /// 发送前乐观插入用户气泡并记录 turn 起点；chat 命令同步失败时用
 /// removeLocalUserMessage 回滚。返回临时 item id。
 export function appendLocalUserMessage(lane, text) {
+  // Snapshot prior foreground notices before recordTurnStarted settles them so
+  // a synchronous send rejection (removeLocalUserMessage) can restore a still
+  // running prior turn's waiting card verbatim.
+  lane.optimisticRecoveryUndo = {
+    notices: lane.items
+      .filter(item => item?.modelRecovery && recoveryAgentId(item.modelRecovery) === null)
+      .map(item => ({
+        id: item.id,
+        modelRecovery: item.modelRecovery,
+        text: item.text,
+        legacyConversationOnly: item.legacyConversationOnly,
+        recoveryTurnId: item.recoveryTurnId,
+      })),
+    busy: lane.busy,
+    thinking: lane.thinking,
+  };
   const id = nextId(lane);
   lane.items.push({ id, type: 'user', text: String(text || ''), localEchoTs: Date.now() });
   recordTurnStarted(lane);
@@ -337,8 +363,24 @@ export function removeLocalUserMessage(lane, id) {
   // 该 turn 未被 engine 接纳（不会有 assistant_done），把乐观记录的 user_start 一并回滚。
   const open = openTimelineStart(lane);
   if (open) lane.timeline = lane.timeline.filter(event => event !== open);
-  lane.busy = false;
-  lane.thinking = null;
+  const undo = lane.optimisticRecoveryUndo;
+  lane.optimisticRecoveryUndo = null;
+  if (undo) {
+    for (const snap of undo.notices) {
+      const item = lane.items.find(candidate => candidate.id === snap.id);
+      if (!item) continue;
+      item.modelRecovery = snap.modelRecovery;
+      item.text = snap.text;
+      item.legacyConversationOnly = snap.legacyConversationOnly;
+      delete item.recoveryTurnId;
+      if (snap.recoveryTurnId !== undefined) item.recoveryTurnId = snap.recoveryTurnId;
+    }
+    lane.busy = undo.busy;
+    lane.thinking = undo.thinking;
+  } else {
+    lane.busy = false;
+    lane.thinking = null;
+  }
 }
 
 /// chat:* 事件 → lane 状态。payload 一律带 session_id（后端 forwarder 打 tag）。
@@ -547,24 +589,23 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
     case 'chat:transient_error': {
       if (p.model_recovery) {
         const agentId = recoveryAgentId(p.model_recovery);
-        if (!agentId) {
-          const open = openTimelineStart(lane);
-          if (open) {
-            const timestamp = Date.now();
-            lane.timeline.push({
-              turn_id: open.turn_id,
-              event: 'model_recovery',
-              timestamp,
-              ts: new Date(timestamp).toISOString(),
-              model_recovery: p.model_recovery,
-            });
-          }
-        }
+        const childReceipt = agentId !== null;
         const openTurn = openTimelineStart(lane);
-        const owningTurnId = agentId
+        if (!childReceipt && openTurn
+            && !isRegressiveForegroundWaitingRow(lane.timeline, openTurn.turn_id, p.model_recovery)) {
+          const timestamp = Date.now();
+          lane.timeline.push({
+            turn_id: openTurn.turn_id,
+            event: 'model_recovery',
+            timestamp,
+            ts: new Date(timestamp).toISOString(),
+            model_recovery: p.model_recovery,
+          });
+        }
+        const owningTurnId = childReceipt
           ? `agent:${agentId}`
           : (openTurn ? String(openTurn.turn_id) : null);
-        return upsertRecoveryNotice(p.model_recovery, agentId ? lane.items : lane.items.slice(currentTurnStart(lane)),
+        return upsertRecoveryNotice(p.model_recovery, lane.items,
           (text, extra) => { lane.items.push({ id: nextId(lane), type: 'system', text, ...extra }); }, options.language, owningTurnId);
       }
       if (!p.error) return false;
@@ -782,16 +823,15 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       return true;
     }
     case 'chat:done': {
+      lane.optimisticRecoveryUndo = null;
       settleRecoveryNotices(lane.items.slice(currentTurnStart(lane)), p.status, p.error, options.language);
-      // A Completed terminal carries no rate-limit error card: hide any
-      // leftover non-waiting foreground notice in place (e.g. a child was
-      // interrupted and the main turn still completed) so no orphan
-      // system_notice bubble remains.
-      if (!p.error && String(p.status || '').toLowerCase() === 'completed') {
-        for (const item of lane.items.slice(currentTurnStart(lane))) {
-          if (item?.modelRecovery && !recoveryAgentId(item.modelRecovery) && item.modelRecovery.state !== 'waiting') {
-            item.legacyConversationOnly = true;
-          }
+      // Hydration never restores non-waiting foreground recovery bubbles
+      // (terminal presentation comes from the collapsed timeline card). Hide
+      // lingering non-waiting foreground notices on every terminal status so
+      // live and post-hydration views agree; detached child notices are kept.
+      for (const item of lane.items.slice(currentTurnStart(lane))) {
+        if (item?.modelRecovery && recoveryAgentId(item.modelRecovery) === null && item.modelRecovery.state !== 'waiting') {
+          item.legacyConversationOnly = true;
         }
       }
       finalizeReasoning(lane);
@@ -926,6 +966,24 @@ function isPreservableLiveRecoveryNotice(item) {
     && item.modelRecovery.state === 'waiting');
 }
 
+function isRegressiveForegroundWaitingRow(timeline, turnId, receipt) {
+  if (receipt.state !== 'waiting') return false;
+  const operationId = stringOrNull(receipt.operation_id);
+  for (let index = timeline.length - 1; index >= 0; index -= 1) {
+    const row = timeline[index];
+    if (!row || row.event !== 'model_recovery' || row.turn_id !== turnId || !row.model_recovery) continue;
+    const prev = row.model_recovery;
+    const prevOp = stringOrNull(prev.operation_id);
+    if (operationId && prevOp && operationId !== prevOp) continue;
+    if (prev.state === 'recovered' || prev.state === 'interrupted') return true;
+    if (prev.state !== 'cancelled' && prev.state !== 'stopped') continue;
+    const prevAttempt = numberOrNull(prev.attempt);
+    const nextAttempt = numberOrNull(receipt.attempt);
+    if (prevAttempt == null || nextAttempt == null || nextAttempt <= prevAttempt) return true;
+  }
+  return false;
+}
+
 function normalizedRecoveryTurnId(event, localToFetchedTurnId) {
   const raw = event && event.turn_id != null && event.turn_id !== ''
     ? String(event.turn_id)
@@ -970,7 +1028,7 @@ function timelineSortRank(event) {
 }
 
 const MAX_LOCAL_START_PAIR_DELTA_MS = 10_000;
-const LOCAL_START_DONE_GRACE_MS = 2_000;
+const LOCAL_START_DONE_GRACE_MS = 250;
 
 function sendErrorTurnIds(events) {
   return new Set((Array.isArray(events) ? events : [])
@@ -983,7 +1041,7 @@ function fetchedTurnIdsByForegroundOperation(merged, fetchedStartIds, ghostTurnI
   const byOperation = new Map();
   for (const row of merged) {
     const receipt = row && row.model_recovery;
-    if (!row || row.event !== 'model_recovery' || !receipt || recoveryAgentId(receipt) || !receipt.operation_id || !row.turn_id) continue;
+    if (!row || row.event !== 'model_recovery' || !receipt || recoveryAgentId(receipt) !== null || !receipt.operation_id || !row.turn_id) continue;
     const turnId = String(row.turn_id);
     if (!fetchedStartIds.has(turnId) || ghostTurnIds.has(turnId)) continue;
     const operationId = String(receipt.operation_id);
@@ -1018,7 +1076,7 @@ function mapExactAndOperationLocalStarts(merged, prior, fetchedStartIds, ghostTu
   const candidateFetchedByLocal = new Map();
   for (const row of prior) {
     const receipt = row && row.model_recovery;
-    if (!row || row.event !== 'model_recovery' || !receipt || recoveryAgentId(receipt) || !receipt.operation_id || !row.turn_id) continue;
+    if (!row || row.event !== 'model_recovery' || !receipt || recoveryAgentId(receipt) !== null || !receipt.operation_id || !row.turn_id) continue;
     const localId = String(row.turn_id);
     if (replacedLocalStartIds.has(localId)) continue;
     const matched = fetchedByOp.get(String(receipt.operation_id));
@@ -1036,6 +1094,9 @@ function mapExactAndOperationLocalStarts(merged, prior, fetchedStartIds, ghostTu
 }
 
 function mapIndexedLocalStarts(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context) {
+  // Rust TimelineEvent rows omit ui_turn_index; only run the indexed pass when
+  // fetched rows actually carry it, avoiding a dead O(k x F) scan.
+  if (fetchedUserStarts.every(row => !Number.isSafeInteger(row.ui_turn_index))) return;
   const { usedFetchedIds, localToFetchedTurnId, replacedLocalStartIds } = context;
   for (const event of prior) {
     if (!event || event.event !== 'user_start' || !event.turn_id || !Number.isSafeInteger(event.ui_turn_index)) continue;
@@ -1121,31 +1182,20 @@ function mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior) {
 
 function collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replacedLocalStartIds) {
   // Merge by dedupe only; never drop local rows by a fetched max-timestamp
-  // watermark: the snapshot may be cut before later local model_recovery /
-  // assistant_done rows. Unpaired ui_native_* user_starts older than the fetched
-  // tail (without a raced local assistant_done) are dropped as duplicate turn
-  // records rather than left behind with a misleading local ui_turn_index.
+  // watermark: the snapshot may be cut before later local turns. Only local
+  // user_starts positively paired with a fetched start (replacedLocalStartIds)
+  // are removed as duplicates; an unpaired local user_start is a real local
+  // turn whose backend user_start is not in this snapshot and must survive so
+  // a later chat:done writes its assistant_done onto it.
   const keys = new Set(merged.map(event => timelineEventKey(event, localToFetchedTurnId)).filter(Boolean));
   const doneTurnIds = new Set(merged
     .filter(event => event.event === 'assistant_done' && event.turn_id)
-    .map(event => String(event.turn_id)));
-  const fetchedUserStarts = merged.filter(event => event.event === 'user_start' && event.turn_id);
-  const lastFetchedStartTs = fetchedUserStarts.length
-    ? Math.max(...fetchedUserStarts.map(event => Number(event.timestamp) || 0))
-    : 0;
-  const localDoneTurnIds = new Set(prior
-    .filter(event => event && event.event === 'assistant_done' && event.turn_id)
     .map(event => String(event.turn_id)));
   const extra = [];
   for (const event of prior) {
     if (event.event === 'user_start') {
       const localId = event.turn_id ? String(event.turn_id) : '';
       if (localId && replacedLocalStartIds.has(localId)) continue;
-      if (fetchedUserStarts.length > 0 && localId.startsWith('ui_native_')
-          && !localDoneTurnIds.has(localId)
-          && (Number(event.timestamp) || 0) <= lastFetchedStartTs + MAX_LOCAL_START_PAIR_DELTA_MS) {
-        continue;
-      }
     }
     if (event.event === 'assistant_done' && event.turn_id) {
       const mappedTurnId = localToFetchedTurnId.get(String(event.turn_id)) || String(event.turn_id);
@@ -1166,30 +1216,38 @@ function collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replace
 
 function rebindForegroundRecoveryTurnIds(combined, localToFetchedTurnId) {
   // Rebind a foreground model_recovery without a matching user_start in
-  // combined to the nearest preceding user_start (explicit confident mapping
-  // first, then timestamp-nearest start), so a leftover local turn_id does
-  // not make pairDeepSeekTimeline emit an orphaned empty startedAt record.
+  // combined to the nearest preceding OPEN user_start (explicit confident
+  // mapping first, then open start fallback), so a leftover local turn_id does
+  // not make pairDeepSeekTimeline emit an orphaned empty startedAt record and
+  // never attaches to an already completed turn.
   const startIds = new Set(combined
     .filter(event => event.event === 'user_start' && event.turn_id)
     .map(event => String(event.turn_id)));
-  let lastStartId = null;
+  const completedIds = new Set();
+  let lastOpenStartId = null;
   for (const event of combined) {
     if (event.event === 'user_start' && event.turn_id) {
-      lastStartId = String(event.turn_id);
+      const id = String(event.turn_id);
+      lastOpenStartId = completedIds.has(id) ? null : id;
       continue;
     }
-    if (event.event !== 'model_recovery' || !event.model_recovery || recoveryAgentId(event.model_recovery)) continue;
+    if (event.event === 'assistant_done' && event.turn_id) {
+      completedIds.add(String(event.turn_id));
+      if (lastOpenStartId === String(event.turn_id)) lastOpenStartId = null;
+      continue;
+    }
+    if (event.event !== 'model_recovery' || !event.model_recovery || recoveryAgentId(event.model_recovery) !== null) continue;
     const turnId = event.turn_id ? String(event.turn_id) : '';
     const mappedId = localToFetchedTurnId.get(turnId);
     if (mappedId) event.turn_id = mappedId;
-    else if ((!turnId || !startIds.has(turnId)) && lastStartId) event.turn_id = lastStartId;
+    else if ((!turnId || !startIds.has(turnId)) && lastOpenStartId) event.turn_id = lastOpenStartId;
   }
 }
 
 function mergeRecoveryTimeline(fetched, live) {
   const merged = (Array.isArray(fetched) ? fetched : []).filter(Boolean).map(event => ({ ...event }));
   const prior = (Array.isArray(live) ? live : []).filter(Boolean);
-  if (!prior.length) return merged;
+  if (!prior.length) return { timeline: merged, localToFetchedTurnId: new Map() };
 
   const fetchedUserStarts = merged.filter(event => event.event === 'user_start' && event.turn_id);
   const { localToFetchedTurnId, replacedLocalStartIds } = mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior);
@@ -1205,13 +1263,14 @@ function mergeRecoveryTimeline(fetched, live) {
   // Dedupe AFTER rebinding turn_id: rebinding can make a local row collide with
   // an existing fetched row on the same owning turn.
   const seen = new Set();
-  return combined.filter(event => {
+  const timeline = combined.filter(event => {
     const key = timelineEventKey(event, null);
     if (!key) return true;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
   });
+  return { timeline, localToFetchedTurnId };
 }
 
 function preferNewerRecoveryReceipt(left, right) {
@@ -1231,15 +1290,18 @@ function insertRecoveryNoticesIntoTurns(items, placements) {
     if (item && item.type === 'user') userIndices.push(index);
   });
   const byPosition = new Map();
-  for (const { item, uiTurnIndex, ordinal } of placements) {
-    let slot = null;
-    if (Number.isSafeInteger(uiTurnIndex) && uiTurnIndex >= 0 && uiTurnIndex < userIndices.length) slot = uiTurnIndex;
-    else if (Number.isSafeInteger(ordinal) && ordinal >= 0 && ordinal < userIndices.length) slot = ordinal;
-    // When no owning user bubble is found, append at the end (e.g. a
-    // detached child's cross-turn notice); otherwise insert at the end of
-    // that turn's slice (before the next user message), never after a later
-    // turn's messages.
-    const position = slot == null ? items.length : (userIndices[slot + 1] ?? items.length);
+  for (const { item, targetUserIndex, boundaryUserIndex } of placements) {
+    let position = items.length;
+    // Owning user bubble's slice end (before the next user bubble). An orphan
+    // without an owning user bubble but preceding a known later user turn is
+    // inserted immediately before that user bubble; otherwise appended at the
+    // end of items (detached child with no local turn context).
+    if (Number.isSafeInteger(targetUserIndex) && targetUserIndex >= 0 && targetUserIndex < userIndices.length) {
+      position = userIndices[targetUserIndex + 1] ?? items.length;
+    } else if (Number.isSafeInteger(boundaryUserIndex)
+        && boundaryUserIndex >= 0 && boundaryUserIndex < userIndices.length) {
+      position = userIndices[boundaryUserIndex];
+    }
     if (!byPosition.has(position)) byPosition.set(position, []);
     byPosition.get(position).push(item);
   }
@@ -1254,165 +1316,298 @@ function insertRecoveryNoticesIntoTurns(items, placements) {
   return result;
 }
 
-function findOwningUserStart(userStarts, userOrdinal, receiptTurnId) {
-  if (receiptTurnId) {
-    const exact = userStarts.find(event => String(event.turn_id) === String(receiptTurnId));
-    if (exact) return exact;
+function startTurnIdForReceipt(userStarts, itemRecoveryTurnId, receipt, recoveryTimeline, localToFetchedTurnId) {
+  const matched = recoveryTimeline.matchEntry(receipt, null);
+  if (matched && matched.turnId
+      && userStarts.some(event => String(event.turn_id) === String(matched.turnId))) {
+    return String(matched.turnId);
   }
-  if (userOrdinal >= 0) {
-    return userStarts.find(event => event.ui_turn_index === userOrdinal)
-      || userStarts[userOrdinal]
-      || null;
+  const mappedItemTurn = itemRecoveryTurnId
+    ? (localToFetchedTurnId.get(String(itemRecoveryTurnId)) || String(itemRecoveryTurnId))
+    : null;
+  if (mappedItemTurn && userStarts.some(event => String(event.turn_id) === mappedItemTurn)) {
+    return mappedItemTurn;
   }
   return null;
 }
 
-function recoveryCandidatePosition(start, fallbackUiIndex, fallbackOrdinal) {
-  return {
-    uiTurnIndex: start && Number.isSafeInteger(start.ui_turn_index) ? start.ui_turn_index : fallbackUiIndex,
-    ordinal: fallbackOrdinal,
-  };
+function liveCandidatePlacement(item, isChild, priorUserIndex, context) {
+  const { userStarts, recoveryTimeline, sliceForTurnId, priorUserSlices, allowOrdinalFallback, localToFetchedTurnId } = context;
+  if (isChild) {
+    const priorSlice = priorUserIndex >= 0 ? priorUserSlices[priorUserIndex] : null;
+    const sliceIndex = priorSlice == null
+      ? (allowOrdinalFallback && priorUserIndex >= 0 ? priorUserIndex : null)
+      : priorSlice;
+    return { outerTurnId: null, turnId: null, sliceIndex };
+  }
+  const outerTurnId = startTurnIdForReceipt(userStarts, item.recoveryTurnId, item.modelRecovery, recoveryTimeline, localToFetchedTurnId);
+  const turnId = outerTurnId
+    || (item.recoveryTurnId ? String(localToFetchedTurnId.get(String(item.recoveryTurnId)) || item.recoveryTurnId) : null);
+  const directSlice = sliceForTurnId(outerTurnId) ?? sliceForTurnId(item.recoveryTurnId);
+  const sliceIndex = directSlice == null && allowOrdinalFallback && priorUserIndex >= 0 ? priorUserIndex : directSlice;
+  return { outerTurnId, turnId, sliceIndex };
 }
 
-function collectLiveRecoveryCandidates(priorItems, userStarts, recoveryTimeline, isTurnLive) {
+function collectLiveRecoveryCandidates(priorItems, context) {
   const candidates = [];
-  let userCount = 0;
+  let priorUserIndex = -1;
   for (const item of priorItems) {
     if (item && item.type === 'user') {
-      userCount += 1;
+      priorUserIndex += 1;
       continue;
     }
     if (!item?.modelRecovery || !isPreservableLiveRecoveryNotice(item)) continue;
     const receipt = item.modelRecovery;
-    const receiptAgentId = recoveryAgentId(receipt);
-    if (!receiptAgentId && !isTurnLive) continue;
-    const userOrdinal = userCount - 1;
-    const outerTurnId = startTurnIdForReceipt(userStarts, userOrdinal, receipt, recoveryTimeline);
-    const start = outerTurnId
-      ? userStarts.find(event => String(event.turn_id) === outerTurnId) || null
-      : null;
-    const turnId = outerTurnId || (receiptAgentId
-      ? `agent:${receiptAgentId}`
-      : (receipt.turn_id ? String(receipt.turn_id) : null));
-    // Child entries live under outer timing turn agent:<id>, never the root
+    const agentId = recoveryAgentId(receipt);
+    const isChild = agentId !== null;
+    if (!isChild && !context.isTurnLive) continue;
+    const { outerTurnId, turnId, sliceIndex } = liveCandidatePlacement(item, isChild, priorUserIndex, context);
+    // Child entries live under outer timing group agent:<id>, never the root
     // user turn id, so child closure matching passes no root turn filter.
-    if (recoveryTimeline.isReceiptClosed(receipt, receiptAgentId ? null : turnId)) continue;
-    const exactTurnMatch = Boolean(start && receipt.turn_id && String(receipt.turn_id) === String(start.turn_id));
+    if (context.recoveryTimeline.isReceiptClosed(receipt, isChild ? null : (outerTurnId || null))) continue;
+    const recoveryScopeTurnId = isChild
+      ? `agent:${agentId}`
+      : (turnId || (item.recoveryTurnId ? String(item.recoveryTurnId) : null));
     candidates.push({
       item: { ...item },
       receipt,
-      turnId,
-      ...recoveryCandidatePosition(start, userOrdinal, userOrdinal),
-      slotPriority: exactTurnMatch ? 2 : (start ? 1 : 0),
+      turnId: isChild ? null : turnId,
+      recoveryScopeTurnId,
+      sliceIndex,
+      boundaryUserIndex: null,
+      slotPriority: sliceIndex == null ? 0 : 2,
     });
   }
   return candidates;
 }
 
-function startTurnIdForReceipt(userStarts, userOrdinal, receipt, recoveryTimeline) {
-  const initialStart = findOwningUserStart(userStarts, userOrdinal, receipt.turn_id);
-  if (initialStart) return String(initialStart.turn_id);
-  const matched = recoveryTimeline.matchEntry(receipt, recoveryAgentId(receipt) ? null : undefined);
-  if (!recoveryAgentId(receipt) && matched && matched.turnId
-      && userStarts.some(event => String(event.turn_id) === String(matched.turnId))) {
-    return String(matched.turnId);
-  }
-  return null;
+function sameLineageForSettledCheck(left, right) {
+  const leftOp = stringOrNull(left.operation_id);
+  const rightOp = stringOrNull(right.operation_id);
+  if (leftOp || rightOp) return Boolean(leftOp && rightOp && leftOp === rightOp);
+  return sameRecoveryReceiptIdentity(left, right);
 }
 
-function collectPersistedRecoveryCandidates(userStarts, recoveryTimeline, isTurnLive, priorItems = []) {
+function hiddenPriorSettles(hiddenPrior, receipt, turnId, sliceIndex, allowOrdinalFallback) {
+  return hiddenPrior.some(entry => {
+    if (!sameLineageForSettledCheck(entry.item.modelRecovery, receipt)) return false;
+    if (entry.mappedItemTurn && turnId) return entry.mappedItemTurn === String(turnId);
+    if (entry.sliceIndex != null && sliceIndex != null) return entry.sliceIndex === sliceIndex;
+    return Boolean(allowOrdinalFallback && sliceIndex != null && entry.priorUserIndex === sliceIndex);
+  });
+}
+
+function persistedSlotPriority(sliceIndex, boundaryUserIndex) {
+  if (sliceIndex == null) return boundaryUserIndex == null ? 0 : 1;
+  return 2;
+}
+
+function orphanBoundaryUserIndex(laneTimeline, visibleUserStarts, turnId, receipt) {
+  if (!turnId) return null;
+  const opKey = stringOrNull(receipt.operation_id);
+  const row = laneTimeline.find(event => event?.event === 'model_recovery' && String(event.turn_id) === String(turnId)
+    && (!opKey || String(event.model_recovery?.operation_id || '') === opKey));
+  const rowTs = Number(row?.timestamp) || 0;
+  if (rowTs <= 0) return null;
+  const nextIdx = visibleUserStarts.findIndex(event => Number(event.timestamp || 0) > rowTs);
+  return nextIdx >= 0 ? nextIdx : null;
+}
+
+function collectPersistedRecoveryCandidates(priorItems, context) {
+  const {
+    recoveryTimeline, isTurnLive, laneTimeline, visibleUserStarts,
+    sliceForTurnId, priorUserSlices, allowOrdinalFallback, localToFetchedTurnId,
+  } = context;
   if (!isTurnLive) return [];
   const candidates = [];
   const hiddenPrior = [];
-  let priorUserCount = 0;
+  let priorUserIndex = -1;
   for (const item of Array.isArray(priorItems) ? priorItems : []) {
     if (item && item.type === 'user') {
-      priorUserCount += 1;
+      priorUserIndex += 1;
       continue;
     }
     if (!item?.modelRecovery || isPreservableLiveRecoveryNotice(item)) continue;
-    hiddenPrior.push({ item, userOrdinal: priorUserCount - 1 });
+    const mappedItemTurn = item.recoveryTurnId
+      ? String(localToFetchedTurnId.get(String(item.recoveryTurnId)) || item.recoveryTurnId)
+      : null;
+    const sliceIndex = priorUserIndex >= 0 ? priorUserSlices[priorUserIndex] : null;
+    hiddenPrior.push({ item, mappedItemTurn, sliceIndex, priorUserIndex });
   }
   for (const { turnId, receipt } of recoveryTimeline.waitingForegroundEntries()) {
-    const startIndex = turnId == null
-      ? -1
-      : userStarts.findIndex(event => String(event.turn_id) === String(turnId));
-    const start = startIndex >= 0 ? userStarts[startIndex] : null;
-    // A lineage already settled/hidden locally in this turn must not be
-    // re-materialized into a fresh bubble by a lagging disk timeline that still
-    // shows a stale open waiting row.
-    const settledLocally = hiddenPrior.some(({ item, userOrdinal }) => {
-      if (!sameRecoveryReceiptIdentity(item.modelRecovery, receipt)) return false;
-      const itemTurn = item.recoveryTurnId ? String(item.recoveryTurnId) : null;
-      if (itemTurn && turnId && itemTurn !== String(turnId)) return false;
-      if (userOrdinal >= 0 && startIndex >= 0 && userOrdinal !== startIndex) return false;
-      return Boolean((itemTurn && turnId && itemTurn === String(turnId)) || (userOrdinal >= 0 && userOrdinal === startIndex));
-    });
-    if (settledLocally) continue;
+    const sliceIndex = sliceForTurnId(turnId);
+    // A lineage already settled/hidden locally in this same owning scope must
+    // not be re-materialized by a lagging disk waiting row. Scope comparison
+    // uses mapped outer turn ids / resolved slice indices, not raw turn ids.
+    if (hiddenPriorSettles(hiddenPrior, receipt, turnId, sliceIndex, allowOrdinalFallback)) continue;
+    const boundaryUserIndex = sliceIndex == null ? orphanBoundaryUserIndex(laneTimeline, visibleUserStarts, turnId, receipt) : null;
     candidates.push({
       item: null,
       receipt,
-      turnId: turnId ? String(turnId) : (start ? String(start.turn_id) : null),
-      ...recoveryCandidatePosition(start, startIndex, startIndex),
-      slotPriority: start ? 2 : 1,
+      turnId: turnId ? String(turnId) : null,
+      recoveryScopeTurnId: turnId ? String(turnId) : null,
+      sliceIndex,
+      boundaryUserIndex,
+      slotPriority: persistedSlotPriority(sliceIndex, boundaryUserIndex),
     });
   }
   return candidates;
+}
+
+function preferCandidateReceipt(left, right) {
+  const leftAttempt = Number(left.attempt) || 0;
+  const rightAttempt = Number(right.attempt) || 0;
+  const leftRetry = Number(left.next_retry_at_ms) || 0;
+  const rightRetry = Number(right.next_retry_at_ms) || 0;
+  if (leftAttempt === rightAttempt && leftRetry === rightRetry && left.operation_id && !right.operation_id) {
+    return left;
+  }
+  return preferNewerRecoveryReceipt(left, right);
+}
+
+function candidateSlotScore(candidate) {
+  return (Number.isSafeInteger(candidate.sliceIndex) ? 10 : 0)
+    + (Number.isSafeInteger(candidate.boundaryUserIndex) ? 5 : 0)
+    + (candidate.slotPriority || 0);
+}
+
+function reduceCandidateGroup(group) {
+  const merged = { ...group[0] };
+  for (let index = 1; index < group.length; index += 1) {
+    const candidate = group[index];
+    merged.receipt = preferCandidateReceipt(merged.receipt, candidate.receipt);
+    if (candidateSlotScore(candidate) > candidateSlotScore(merged)) {
+      merged.sliceIndex = candidate.sliceIndex;
+      merged.boundaryUserIndex = candidate.boundaryUserIndex;
+      merged.slotPriority = candidate.slotPriority;
+    }
+    if (!merged.turnId && candidate.turnId) merged.turnId = candidate.turnId;
+    if (!merged.recoveryScopeTurnId && candidate.recoveryScopeTurnId) {
+      merged.recoveryScopeTurnId = candidate.recoveryScopeTurnId;
+    }
+  }
+  return merged;
+}
+
+function candidateGroupKey(candidate) {
+  const operationId = stringOrNull(candidate.receipt.operation_id);
+  const agent = recoveryAgentId(candidate.receipt) || '';
+  if (operationId) return `op:${agent}:${operationId}`;
+  if (agent) return `child-turn:${agent}:${candidate.recoveryScopeTurnId || 'end'}`;
+  if (candidate.turnId) return `turn:${candidate.turnId}`;
+  const sliceKey = Number.isSafeInteger(candidate.sliceIndex) ? candidate.sliceIndex : 'end';
+  return `ordinal:${sliceKey}`;
+}
+
+function mergeReducedForegroundGroups(reduced) {
+  const result = [];
+  const fgByTurn = new Map();
+  for (const candidate of reduced) {
+    if (recoveryAgentId(candidate.receipt) !== null) {
+      result.push(candidate);
+      continue;
+    }
+    const turnKey = candidate.turnId || `slice:${candidate.sliceIndex ?? 'none'}:${candidate.recoveryScopeTurnId || ''}`;
+    if (!fgByTurn.has(turnKey)) fgByTurn.set(turnKey, []);
+    fgByTurn.get(turnKey).push(candidate);
+  }
+  for (const list of fgByTurn.values()) {
+    const opCandidates = list.filter(candidate => stringOrNull(candidate.receipt.operation_id) !== null);
+    if (opCandidates.length === 1 && list.length > 1) {
+      const merged = reduceCandidateGroup(list);
+      merged.receipt = list.reduce((acc, candidate) => preferCandidateReceipt(acc, candidate.receipt), opCandidates[0].receipt);
+      result.push(merged);
+    } else {
+      result.push(...list);
+    }
+  }
+  return result;
 }
 
 function mergeRecoveryCandidatesByTurnIdentity(candidates) {
   const groups = new Map();
   for (const candidate of candidates) {
-    const operationId = candidate.receipt.operation_id ? String(candidate.receipt.operation_id) : null;
-    const groupKey = operationId
-      ? `op:${recoveryAgentId(candidate.receipt) || ''}:${operationId}`
-      : (candidate.turnId
-        ? `turn:${candidate.turnId}`
-        : `ordinal:${candidate.ordinal >= 0 ? candidate.ordinal : 'end'}`);
+    const groupKey = candidateGroupKey(candidate);
     if (!groups.has(groupKey)) groups.set(groupKey, []);
-    const group = groups.get(groupKey);
-    const existing = group.find(entry => sameRecoveryReceiptIdentity(entry.receipt, candidate.receipt));
-    if (!existing) {
-      group.push({ ...candidate });
-      continue;
-    }
-    existing.receipt = preferNewerRecoveryReceipt(existing.receipt, candidate.receipt);
-    existing.item = existing.item || candidate.item;
-    if (!existing.turnId && candidate.turnId) existing.turnId = candidate.turnId;
-    // Prefer placement backed by an exact owning-turn match (slotPriority 2)
-    // over a positional fallback inferred from partial prior user bubbles.
-    const candidatePriority = candidate.slotPriority || 0;
-    const existingPriority = existing.slotPriority || 0;
-    const preferCandidateSlot = candidatePriority > existingPriority
-      || (candidatePriority === existingPriority && existing.ordinal < 0 && candidate.ordinal >= 0);
-    if (!preferCandidateSlot) continue;
-    existing.ordinal = candidate.ordinal;
-    existing.uiTurnIndex = candidate.uiTurnIndex;
-    existing.slotPriority = candidatePriority;
+    groups.get(groupKey).push(candidate);
   }
-  return [...groups.values()].flat();
+  // Collapse each identity group across attempts to its newest candidate
+  // (one bubble per retry lineage), then merge a foreground no-op group into
+  // the single op group on the same owning turn (mixed op/no-op wire forms of
+  // one foreground retry loop) — never merging two distinct op lineages.
+  const reduced = [...groups.values()].map(reduceCandidateGroup);
+  return mergeReducedForegroundGroups(reduced);
 }
 
 // Merge live preserved notices (unclosed waiting only; foreground requires
 // the turn to be live) with persisted unclosed foreground waiting notices
-// (materialized only on a live turn), dedupe by owning turn + receipt
-// identity, keep the newer attempt / next_retry_at_ms, and map each notice
-// to its owning user_start slice in the rebuilt items.
-function deriveHydrationRecoveryPlacements(priorItems, laneTimeline, recoveryTimeline, language, isTurnLive, nextIdFn) {
+// (materialized only on a live turn), dedupe by owning turn + lineage identity,
+// keep the newer attempt / next_retry_at_ms, and map each notice to its owning
+// user turn slice via outer turn ids (never raw inner receipt.turn_id).
+function deriveHydrationRecoveryPlacements(priorItems, rebuiltItems, priorTimeline, laneTimeline, recoveryTimeline, language, isTurnLive, nextIdFn, localToFetchedTurnId) {
   const userStarts = laneTimeline.filter(event => event && event.event === 'user_start' && event.turn_id);
+  const sendErrorIds = new Set(laneTimeline
+    .filter(event => event?.event === 'assistant_done' && String(event.status || '').toLowerCase() === 'send_error' && event.turn_id)
+    .map(event => String(event.turn_id)));
+  const visibleUserStarts = userStarts.filter(event => !sendErrorIds.has(String(event.turn_id)));
+  const rebuiltUserCount = rebuiltItems.filter(item => item && item.type === 'user').length;
+  // When saved messages still contain a rejected (send_error) user bubble, the
+  // rebuilt user bubbles align 1:1 with ALL user_starts (including the ghost
+  // start); otherwise they align with non-send_error user_starts.
+  const alignmentStarts = rebuiltUserCount === visibleUserStarts.length ? visibleUserStarts : userStarts;
+  const sliceForTurnId = outerTurnId => {
+    if (!outerTurnId) return null;
+    const index = alignmentStarts.findIndex(event => String(event.turn_id) === String(outerTurnId));
+    return index >= 0 && index < rebuiltUserCount ? index : null;
+  };
+  const priorSendErrorIds = new Set(priorTimeline
+    .filter(event => event?.event === 'assistant_done' && String(event.status || '').toLowerCase() === 'send_error' && event.turn_id)
+    .map(event => String(event.turn_id)));
+  const priorOuterTurnIds = [];
+  for (const event of priorTimeline) {
+    if (!event || event.event !== 'user_start' || !event.turn_id) continue;
+    const localId = String(event.turn_id);
+    if (priorSendErrorIds.has(localId)) continue;
+    const mapped = String(localToFetchedTurnId.get(localId) || localId);
+    if (!priorOuterTurnIds.includes(mapped)) priorOuterTurnIds.push(mapped);
+  }
+  const priorUserSlices = priorOuterTurnIds.map(outerTurnId => sliceForTurnId(outerTurnId));
+  const priorUserCount = priorItems.filter(item => item && item.type === 'user').length;
+  const context = {
+    userStarts,
+    visibleUserStarts,
+    laneTimeline,
+    recoveryTimeline,
+    isTurnLive,
+    sliceForTurnId,
+    priorUserSlices,
+    allowOrdinalFallback: priorUserCount === rebuiltUserCount && priorUserCount > 0,
+    localToFetchedTurnId,
+  };
   const candidates = [
-    ...collectLiveRecoveryCandidates(priorItems, userStarts, recoveryTimeline, isTurnLive),
-    ...collectPersistedRecoveryCandidates(userStarts, recoveryTimeline, isTurnLive, priorItems),
+    ...collectLiveRecoveryCandidates(priorItems, context),
+    ...collectPersistedRecoveryCandidates(priorItems, context),
   ];
   const merged = mergeRecoveryCandidatesByTurnIdentity(candidates);
   const placements = [];
   for (const candidate of merged) {
     const text = recoveryNotice(candidate.receipt, language);
     if (!text) continue;
-    const item = candidate.item
-      ? { ...candidate.item, id: nextIdFn(), modelRecovery: candidate.receipt, text, turnErrorNotice: true }
-      : { id: nextIdFn(), type: 'system', text, modelRecovery: candidate.receipt, turnErrorNotice: true };
-    placements.push({ item, uiTurnIndex: candidate.uiTurnIndex, ordinal: candidate.ordinal });
+    const item = {
+      ...candidate.item,
+      id: nextIdFn(),
+      type: 'system',
+      modelRecovery: candidate.receipt,
+      text,
+      turnErrorNotice: true,
+      legacyConversationOnly: false,
+    };
+    // Always refresh recoveryTurnId to the canonical scope: mapped outer turn
+    // id for foreground items, agent:<id> for child items (matching live upsert
+    // owningTurnId), never a stale pre-merge ui_native_*/inner turn id.
+    if (candidate.recoveryScopeTurnId) item.recoveryTurnId = candidate.recoveryScopeTurnId;
+    else delete item.recoveryTurnId;
+    placements.push({ item, targetUserIndex: candidate.sliceIndex, boundaryUserIndex: candidate.boundaryUserIndex });
   }
   return placements;
 }
@@ -1621,16 +1816,20 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
   // can still adopt recoveryOperationId. Closure and persisted open foreground
   // waiting rows are then computed once on the merged timeline. Persisted child
   // rows stay off foreground items; live child waits follow their own closure.
-  lane.timeline = mergeRecoveryTimeline(fetchedTimeline, priorTimeline);
+  const { timeline: mergedTimeline, localToFetchedTurnId } = mergeRecoveryTimeline(fetchedTimeline, priorTimeline);
+  lane.timeline = mergedTimeline;
   const recoveryTimeline = analyzeRecoveryTimeline(lane.timeline);
   const isTurnLive = options && options.busy != null ? options.busy === true : hadLiveTurn;
   const placements = deriveHydrationRecoveryPlacements(
     priorItems,
+    lane.items,
+    priorTimeline,
     lane.timeline,
     recoveryTimeline,
     options && options.language,
     isTurnLive,
     () => nextId(lane),
+    localToFetchedTurnId,
   );
   lane.items = insertRecoveryNoticesIntoTurns(lane.items, placements);
   // Restore the newest usage-bearing turn or compaction snapshot after the mutable lane is
@@ -1647,7 +1846,7 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     const max = Number(lastUsage.usage.context_window || 0);
     lane.tokens = { input: Number(lastUsage.usage.input_tokens), max: max > 0 ? max : lane.tokens.max };
   }
-  lane.busy = hadLiveTurn;
+  lane.busy = isTurnLive;
   if (!lane.busy) lane.thinking = null;
   lane.hydrated = true;
   return lane;
@@ -1726,17 +1925,24 @@ export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language,
   ]);
   if (typeof isStale === 'function' && isStale()) return { stale: true };
   const terminalFence = lane.approvalReplayTerminalSeq || 0;
+  const turnSeqFence = lane.turnSeq || 0;
   const pendingState = await invoke('get_pending_user_inputs', { sessionId }).catch(() => null);
   if (typeof isStale === 'function' && isStale()) return { stale: true };
   const fenceChanged = (lane.approvalReplayTerminalSeq || 0) !== terminalFence;
-  const busyOption = fenceChanged
+  // A chat:done fence only forces idle when NO newer live/local turn started
+  // after the fence was captured. A newer turn keeps its busy/thinking state and
+  // its open waiting notice (and uses fresh pendingState.busy via busyOption).
+  const hasLiveTurnAfterFence = (lane.turnSeq || 0) !== turnSeqFence
+    || Boolean(lane.busy || (lane.thinking && lane.thinking.active));
+  const forceIdleFence = fenceChanged && !hasLiveTurnAfterFence;
+  const busyOption = forceIdleFence
     ? false
     : (pendingState && typeof pendingState.busy === 'boolean' ? pendingState.busy : null);
   hydrateNativeLane(lane, saved, sessionTimeline || [], { language, busy: busyOption });
-  if (fenceChanged) {
+  if (forceIdleFence) {
     lane.busy = false;
     lane.thinking = null;
-  } else if (pendingState) {
+  } else if (pendingState && !fenceChanged) {
     (pendingState.pending || []).forEach(request => {
       if (!request || !request.id) return;
       const alreadyResolved = lane.items.some(item => (

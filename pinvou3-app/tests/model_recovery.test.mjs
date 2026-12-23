@@ -113,7 +113,7 @@ const waitingSystemNotice = { type: 'system', turnErrorNotice: true, modelRecove
 for (const lane of ['web', 'tauriMain']) {
   const shared = hydrationWindow.PinvouBridgeShared.create(lane, { state: { messages: [], chatItems: [] } });
   assert.equal(shared.liveChatItemKeptForHydration(waitingSystemNotice), true, lane);
-  assert.equal(shared.liveChatItemKeptForHydration({ type: 'system', turnErrorNotice: true, modelRecovery: base }), true, lane);
+  assert.equal(shared.liveChatItemKeptForHydration({ type: 'system', turnErrorNotice: true, modelRecovery: base }), false, lane);
   const replay = { itemIdSeq: { value: 12 }, toolMeta: { value: {} }, rebuildToolMeta() {}, sweepUnsettledTools() {}, emitPersonaAt() {} };
   shared.rerenderFromMessagesCore(replay, { keepItemIdSequence: true });
   assert.equal(replay.itemIdSeq.value, 12, lane);

@@ -342,6 +342,29 @@
     return foundInternal;
   }
 
+  function recoveryForegroundTurnId(state) {
+    if (window.PinvouBridgeShared && typeof window.PinvouBridgeShared.foregroundRecoveryTurnId === "function") {
+      return window.PinvouBridgeShared.foregroundRecoveryTurnId(state, null);
+    }
+    if (state.activeTurnTimelineId) return String(state.activeTurnTimelineId);
+    if (!Array.isArray(state.turnTimeline)) return null;
+    // Standalone fallback matching foregroundRecoveryTurnId: last user_start
+    // that has no assistant_done yet (completed turns never own a new wait).
+    const completedTurns = Object.create(null);
+    for (let tc = 0; tc < state.turnTimeline.length; tc++) {
+      const doneEvent = state.turnTimeline[tc];
+      if (doneEvent && doneEvent.event === "assistant_done") completedTurns[doneEvent.turn_id] = true;
+    }
+    for (let ti = state.turnTimeline.length - 1; ti >= 0; ti--) {
+      const timelineEvent = state.turnTimeline[ti];
+      if (timelineEvent && timelineEvent.event === "user_start" && timelineEvent.turn_id
+          && !completedTurns[timelineEvent.turn_id]) {
+        return String(timelineEvent.turn_id);
+      }
+    }
+    return null;
+  }
+
   window.PinvouBridgeMessages = Object.freeze({
     isInternalRuntimeUserMessage,
     // canonical <context_update> shape matcher: the fork/rewind ordinal
@@ -411,20 +434,9 @@
       state = state || {};
       if (payload.model_recovery && globalThis.PinvouModelRecovery) {
         const recoveryAgent = payload.model_recovery.agent_id;
-        let owningTurnId = null;
-        if (recoveryAgent != null && recoveryAgent !== "") {
-          owningTurnId = "agent:" + recoveryAgent;
-        } else if (state.activeTurnTimelineId) {
-          owningTurnId = String(state.activeTurnTimelineId);
-        } else if (Array.isArray(state.turnTimeline)) {
-          for (let ti = state.turnTimeline.length - 1; ti >= 0; ti--) {
-            const timelineEvent = state.turnTimeline[ti];
-            if (timelineEvent && timelineEvent.event === "user_start" && timelineEvent.turn_id) {
-              owningTurnId = String(timelineEvent.turn_id);
-              break;
-            }
-          }
-        }
+        const owningTurnId = recoveryAgent == null || recoveryAgent === ""
+          ? recoveryForegroundTurnId(state)
+          : "agent:" + recoveryAgent;
         return globalThis.PinvouModelRecovery.upsertRecoveryNotice(payload.model_recovery,
           state.chatItems || [], addSystemItem, state.settings && state.settings.language, owningTurnId);
       }
