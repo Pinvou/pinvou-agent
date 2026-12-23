@@ -149,9 +149,11 @@ sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 
 # rustls 直依赖:仅为在启动时调 aws_lc_rs::default_provider().install_default()
 # 选定进程级 CryptoProvider(见上方 panic 根因)。只声明 aws-lc-rs;ring 由传递依赖启用。
-# 锁 hold 0.23.46:0.23.48 把 ring 的 default_provider 标记为 deprecated("no support
-# for post-quantum algorithms"),而 CodeWhale 子模块 codewhale-release 直接调用该函数
-# 且 deny warnings——在该子模块迁移前,cargo update 到 0.23.48 会挂掉整个 workspace 构建。
+# 锁 hold 0.23.46 已解除(2026-12-24,PR #1064):该 hold 曾因 0.23.48 把 ring 的
+# default_provider 标记为 deprecated("no support for post-quantum algorithms")、
+# 而 CodeWhale 子模块 codewhale-release 在 deny warnings 下直接调用该函数;
+# CodeWhale#208 已把全部 provider-install 点迁移到 aws_lc_rs,冲突路径不复存在,
+# 三工作区统一 0.23.48(knowledge 此前已在 0.23.48)。
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 
 # Updater 用：sha256 校验；产物卡封面读 .pptx 里的 thumbnail。
