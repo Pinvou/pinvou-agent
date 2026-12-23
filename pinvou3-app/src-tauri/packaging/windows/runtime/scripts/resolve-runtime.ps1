@@ -164,7 +164,10 @@ function Get-LongPathFiles {
   param([string]$Root)
   $files = [System.Collections.Generic.List[string]]::new()
   $pendingDirectories = [System.Collections.Generic.Stack[string]]::new()
-  $pendingDirectories.Push((Get-ExtendedPath $Root))
+  # Normalize dot segments in plain Win32 namespace BEFORE adding \\?\: Windows
+  # does not collapse . / .. segments behind a \\?\ device prefix.
+  $plainRoot = [System.IO.Path]::GetFullPath((Get-PlainPath $Root))
+  $pendingDirectories.Push((Get-ExtendedPath $plainRoot))
   while ($pendingDirectories.Count -gt 0) {
     $directory = $pendingDirectories.Pop()
     foreach ($entry in [System.IO.Directory]::EnumerateFiles($directory, '*')) {
@@ -188,13 +191,44 @@ function Get-LongPathFiles {
 # Reparse-point directories are unlinked as links, never descended into.
 function Remove-TreeLongPath {
   param([string]$Path, [switch]$MissingOk)
+  $extendedRoot = Get-ExtendedPath $Path
+  $root = $extendedRoot.TrimEnd('\', '/')
+  if ([string]::IsNullOrEmpty($root)) { $root = $extendedRoot }
+  # Check the root itself before Test-Path -PathType Container or enumeration:
+  # both follow a directory symlink/junction into its target. Unlink a root
+  # reparse point only (never descend into its target), tolerating dangling
+  # links as well. File.GetAttributes returns link attributes without
+  # following and throws on missing paths (DirectoryInfo.Attributes yields -1
+  # on missing paths, whose bits would all test true).
+  $rootAttributes = $null
+  try {
+    $candidateAttributes = [System.IO.File]::GetAttributes($root)
+    if (($candidateAttributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+      $rootAttributes = $candidateAttributes
+    }
+  } catch { }
+  if ($null -ne $rootAttributes) {
+    try {
+      if ([System.IO.Directory]::Exists($root)) {
+        if (($rootAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+          [System.IO.DirectoryInfo]::new($root).Attributes = $rootAttributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+        }
+        [System.IO.Directory]::Delete($root, $false)
+      } else {
+        [System.IO.File]::Delete($root)
+      }
+    } catch { }
+    if (Test-Path -LiteralPath $Path) {
+      throw "Windows runtime staging cleanup could not remove link root: $Path"
+    }
+    return
+  }
   if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
     if ($MissingOk) {
       return
     }
     throw "Windows runtime staging cleanup target is missing: $Path"
   }
-  $root = (Get-ExtendedPath $Path).TrimEnd('\')
   $files = [System.Collections.Generic.List[string]]::new()
   $directories = [System.Collections.Generic.List[string]]::new()
   $reparseDirectories = [System.Collections.Generic.List[string]]::new()
@@ -308,13 +342,13 @@ function Assert-ChildPath {
   $sep = [string][System.IO.Path]::DirectorySeparatorChar
   $rootInput = if ($sep -eq '\') { $Root.Replace('/', '\') } else { $Root }
   $pathInput = if ($sep -eq '\') { $Path.Replace('/', '\') } else { $Path }
-  $rootFull = (Get-PlainPath ([System.IO.Path]::GetFullPath((Get-ExtendedPath $rootInput)))).TrimEnd('\', '/') + $sep
+  $rootFull = ([System.IO.Path]::GetFullPath((Get-PlainPath $rootInput))).TrimEnd('\', '/') + $sep
   # Canonicalize through the \\?\ namespace: GetFullPath on an unprefixed
   # child past MAX_PATH throws instead of comparing, and device paths skip
   # normalization, so strip the pass-through prefix by shape (Get-PlainPath
   # keeps UNC roots valid) before the containment comparison. Staging roots
   # are short; children can exceed MAX_PATH.
-  $pathFull = Get-PlainPath ([System.IO.Path]::GetFullPath((Get-ExtendedPath $pathInput)))
+  $pathFull = [System.IO.Path]::GetFullPath((Get-PlainPath $pathInput))
   if (-not $pathFull.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Refusing to use a path outside the expected root: $Path"
   }
@@ -328,8 +362,8 @@ function Get-RelativeStagePath {
   $sep = [string][System.IO.Path]::DirectorySeparatorChar
   $rootInput = if ($sep -eq '\') { $Root.Replace('/', '\') } else { $Root }
   $pathInput = if ($sep -eq '\') { $Path.Replace('/', '\') } else { $Path }
-  $rootFull = (Get-PlainPath ([System.IO.Path]::GetFullPath((Get-ExtendedPath $rootInput)))).TrimEnd('\', '/') + $sep
-  $pathFull = Get-PlainPath ([System.IO.Path]::GetFullPath((Get-ExtendedPath $pathInput)))
+  $rootFull = ([System.IO.Path]::GetFullPath((Get-PlainPath $rootInput))).TrimEnd('\', '/') + $sep
+  $pathFull = [System.IO.Path]::GetFullPath((Get-PlainPath $pathInput))
   if (-not $pathFull.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Path is outside the Windows runtime staging root: $Path"
   }
@@ -432,7 +466,11 @@ function Assert-RuntimeTrackedFilesClean {
   # Release downloads replace tiny LFS pointers with verified payloads outside
   # Git's smudge process. Compare filtered content rather than cached stat size;
   # check index and worktree separately so staged edits cannot be concealed.
-  foreach ($arguments in @(@('diff', '--cached', '--quiet', 'HEAD', '--'), @('diff', '--quiet', '--'))) {
+  # Worktree diff excludes payload/**: those materialized binaries are SHA-256
+  # locked by manifest verification, and running git-lfs clean over them here
+  # copies ~152 MiB into .git/lfs/objects on every cache resolve. Non-payload
+  # tracked files still run through the configured clean filter and fail closed.
+  foreach ($arguments in @(@('diff', '--cached', '--quiet', 'HEAD', '--'), @('diff', '--quiet', '--', '.', ':(exclude)payload/**'))) {
     $previousPreference = $ErrorActionPreference
     try {
       $ErrorActionPreference = 'Continue'
@@ -483,10 +521,7 @@ function Read-CompatibleRuntimeManifest {
   try {
     $manifest = $manifestJson | ConvertFrom-Json
   } catch {
-    # Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB; the locked manifest
-    # is small today, but name the real cause instead of the raw serializer
-    # error once an inventory outgrows it (same as the NSIS staging wraps).
-    throw "Windows runtime manifest could not be parsed ($($_.Exception.Message)). Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB."
+    throw "Windows runtime manifest could not be parsed ($($_.Exception.Message))."
   }
   if (
     [int]$manifest.schemaVersion -ne 2 -or
@@ -657,18 +692,20 @@ function Get-StagedRelativePaths {
   if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
     return @()
   }
-  $rootPrefix = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
   $metadataPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
   [void]$metadataPaths.Add(".verified-lock")
   [void]$metadataPaths.Add(".stage-manifest.json")
   # Walk through the \\?\ namespace: Get-ChildItem -Recurse plus per-file
   # GetFullPath both normalize and throw past MAX_PATH on the staged node
   # tree (self-hosted windows-heavy runner roots push npm's bundled tree to
-  # ~263 chars).
+  # ~263 chars). Relativize with Get-RelativeStagePath (plain-path GetFullPath
+  # normalization plus boundary-separator check) rather than
+  # slicing GetFullPath($Root)'s length: for an already-extended root or a
+  # './' root that length mismatches the walked plain paths.
   return @(
     Get-LongPathFiles -Root $Root |
       ForEach-Object {
-        $relativePath = $_.Substring($rootPrefix.Length).Replace('\', '/')
+        $relativePath = Get-RelativeStagePath -Root $Root -Path $_
         if (-not $metadataPaths.Contains($relativePath)) {
           $relativePath
         }
@@ -796,9 +833,7 @@ function Get-StageManifestContent {
   try {
     $json = $manifest | ConvertTo-Json -Depth 6
   } catch {
-    # Same Windows PowerShell 5.1 serializer cap as the NSIS staging manifest:
-    # name the real cause when a large staged inventory outgrows it.
-    throw "Stage manifest could not be serialized ($($_.Exception.Message)). Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB; shrink the staged inventory, or run this step manually under PowerShell 7 (every shipped pipeline entry point spawns Windows PowerShell 5.1)."
+    throw "Stage manifest could not be serialized ($($_.Exception.Message))."
   }
   return ($json + "`n")
 }
@@ -819,13 +854,6 @@ function Test-StageManifest {
 
   try {
     if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
-      return $false
-    }
-    if ([long]([System.IO.FileInfo]::new((Get-ExtendedPath $ManifestPath))).Length -ge 2MB) {
-      # Fail closed like any other unreadable manifest, but say why: past the
-      # ~2 MB serializer cap, reuse would otherwise degrade to a silent
-      # per-run restage that then dies at the serializer above.
-      Write-Warning "Stage manifest exceeds the ~2 MB Windows PowerShell 5.1 JSON cmdlets cap; refusing stage reuse (restaging)."
       return $false
     }
     $cached = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -933,9 +961,12 @@ function Expand-FlattenedRuntime {
       # quote on a native argument never sees a PS 5.1 \" escape.
       $requiredDirectory = [System.IO.Path]::GetDirectoryName($requiredPath).TrimEnd('\', '/')
       $robocopyDestination = $Destination.TrimEnd('\', '/')
+      # Reset LASTEXITCODE first so a failed launch cannot inherit an earlier
+      # process's 0; reject negative STATUS/crash codes as well as >=8.
+      $global:LASTEXITCODE = 0
       $robocopyOutput = & robocopy $requiredDirectory $robocopyDestination /E /R:3 /W:2 /XJ /NFL /NDL /NJH /NJS /NP
       $robocopyExitCode = $LASTEXITCODE
-      if ($robocopyExitCode -ge 8) {
+      if ($robocopyExitCode -lt 0 -or $robocopyExitCode -ge 8) {
         $robocopyTail = (@($robocopyOutput) | Select-Object -Last 5) -join ' | '
         throw ("Robocopy failed with exit code {0} while copying '{1}' to '{2}' (tail: {3})" -f $robocopyExitCode, $requiredDirectory, $Destination, $robocopyTail)
       }

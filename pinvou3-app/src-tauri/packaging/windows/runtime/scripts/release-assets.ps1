@@ -1,5 +1,3 @@
-param([switch]$ImportFunctionsOnly)
-
 # Release transport for the immutable manifest selected by the parent gitlink.
 # No credentials, latest-release lookup, or Git LFS downloads are used here.
 function Assert-RuntimeReleaseUri {
@@ -393,6 +391,64 @@ function Assert-RuntimeReleaseLockIdentity {
   return $repository
 }
 
+function Remove-StaleMaterializeTemps {
+  # Sweep orphaned .materialize-<guidN> temps left by hard-killed syncs. Only
+  # strict lowercase-N GUID names older than the 24h safety cutoff qualify;
+  # reparse-point entries (and reparse links inside a stale temp directory)
+  # are never followed so targets outside the verified parent stay intact.
+  param([string]$ParentDirectory, [DateTime]$CutoffUtc = [DateTime]::UtcNow.AddHours(-24))
+  try {
+    $parentExt = Get-ReleaseExtendedPath $ParentDirectory
+    if (-not [IO.Directory]::Exists($parentExt)) { return }
+    if (([IO.DirectoryInfo]::new($parentExt).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+    foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($parentExt, '*', [IO.SearchOption]::TopDirectoryOnly)) {
+      try {
+        $leaf = [IO.Path]::GetFileName($entry)
+        if ($leaf -cnotmatch '^\.materialize-[0-9a-f]{32}$') { continue }
+        $isDir = [IO.Directory]::Exists($entry)
+        $info = if ($isDir) { [IO.DirectoryInfo]::new($entry) } else { [IO.FileInfo]::new($entry) }
+        if (($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        if ($info.LastWriteTimeUtc -ge $CutoffUtc) { continue }
+        if (-not $isDir) {
+          if ($info.IsReadOnly) { $info.IsReadOnly = $false }
+          [IO.File]::Delete((Get-ReleaseExtendedPath $entry))
+          continue
+        }
+        $dirs = [System.Collections.Generic.List[string]]::new()
+        $stack = [System.Collections.Generic.Stack[string]]::new()
+        $stack.Push((Get-ReleaseExtendedPath $entry))
+        while ($stack.Count -gt 0) {
+          $current = $stack.Pop()
+          $dirs.Add($current)
+          foreach ($childDir in [IO.Directory]::EnumerateDirectories($current, '*', [IO.SearchOption]::TopDirectoryOnly)) {
+            try {
+              if (([IO.DirectoryInfo]::new($childDir).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                [IO.Directory]::Delete($childDir, $false)
+              } else {
+                $stack.Push($childDir)
+              }
+            } catch { }
+          }
+          foreach ($childFile in [IO.Directory]::EnumerateFiles($current, '*', [IO.SearchOption]::TopDirectoryOnly)) {
+            try {
+              $fileInfo = [IO.FileInfo]::new($childFile)
+              if ($fileInfo.IsReadOnly) { $fileInfo.IsReadOnly = $false }
+              [IO.File]::Delete($childFile)
+            } catch { }
+          }
+        }
+        foreach ($dirPath in ($dirs | Sort-Object { $_.Length } -Descending)) {
+          try {
+            $di = [IO.DirectoryInfo]::new($dirPath)
+            if ($di.Attributes -band [IO.FileAttributes]::ReadOnly) { $di.Attributes = $di.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly) }
+            [IO.Directory]::Delete($dirPath, $false)
+          } catch { }
+        }
+      } catch { }
+    }
+  } catch { }
+}
+
 function Sync-RuntimeReleaseAssets {
   param(
     [string]$RuntimeRoot, [string]$CacheRoot, $Lock, [string]$Commit,
@@ -427,10 +483,7 @@ function Sync-RuntimeReleaseAssets {
   try {
     $manifest = $manifestJson | ConvertFrom-Json
   } catch {
-    # Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB; name the real cause
-    # instead of surfacing the raw serializer error (same as the NSIS staging
-    # manifest wraps).
-    throw "Windows runtime manifest could not be parsed ($($_.Exception.Message)). Windows PowerShell 5.1's JSON cmdlets cap at ~2 MB."
+    throw "Windows runtime manifest could not be parsed ($($_.Exception.Message))."
   }
   if ([int]$manifest.schemaVersion -ne 2 -or [string]$manifest.target -cne 'windows-x86_64' -or @($manifest.files).Count -eq 0) {
     throw 'Unsupported runtime Release manifest.'
@@ -474,6 +527,16 @@ function Sync-RuntimeReleaseAssets {
     if ($entries.Count -ne 1) { throw 'The runtime manifest must declare exactly one ONNX asset.' }
   }
   $tag = 'runtime-' + $Commit
+  # Bounded hygiene sweep in each entry's verified target parent; runs on warm
+  # cache hits too so orphans are cleaned even when nothing is downloaded.
+  $sweptParents = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($entry in $entries) {
+    $sweepTarget = Get-RuntimeReleaseChildPath -Root $RuntimeRoot -Relative ([string]$entry.path)
+    $sweepParent = Split-Path -Parent $sweepTarget
+    if ($sweptParents.Add($sweepParent)) {
+      Remove-StaleMaterializeTemps -ParentDirectory $sweepParent
+    }
+  }
   foreach ($entry in $entries) {
     $target = Get-RuntimeReleaseChildPath -Root $RuntimeRoot -Relative ([string]$entry.path)
     $name = [IO.Path]::GetFileName([string]$entry.path)

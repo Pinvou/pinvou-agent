@@ -224,6 +224,172 @@ try {
     Assert-True ($threwRev -and $script:syncDownloadCalls -eq 0) 'case-insensitive reverse prefix collision must fail before download'
   }
 
+  Invoke-Case 'Sync-RuntimeReleaseAssets enforces manifest target windows-x86_64 before download' {
+    $payloadBytes = [System.Text.Encoding]::ASCII.GetBytes('target-check-payload')
+    $entry = [pscustomobject]@{
+      path = 'payload/target-check.zip'
+      bytes = $payloadBytes.Length
+      sha256 = (Get-IndependentSha256 $payloadBytes)
+      component = 'core'
+    }
+    foreach ($badTarget in @('linux-x64', 'windows-arm64', 'WINDOWS-X86_64')) {
+      $fx = New-SyncFixture -Name ('bad-target-' + $badTarget)
+      $manifestPath = Join-Path $fx.RuntimeDir 'windows-runtime.manifest.json'
+      $doc = [ordered]@{ schemaVersion = 2; target = $badTarget; files = @($entry) }
+      [System.IO.File]::WriteAllText($manifestPath, ($doc | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
+      $fx.Lock.manifest.sha256 = Get-IndependentSha256 ([System.IO.File]::ReadAllBytes($manifestPath))
+
+      $script:targetDownloadCalls = 0
+      $msg = ''
+      try {
+        Sync-RuntimeReleaseAssets -RuntimeRoot $fx.RuntimeDir -CacheRoot $fx.CacheDir -Lock $fx.Lock -Commit $fx.Commit -Download {
+          param($Uri, $Destination, $ExpectedBytes)
+          $script:targetDownloadCalls++
+          [System.IO.File]::WriteAllBytes($Destination, $payloadBytes)
+        }
+      } catch {
+        $msg = Get-BaseErrorText $_
+      }
+      Assert-True ($msg -ceq 'Unsupported runtime Release manifest.') "target '$badTarget' must fail the target gate with 'Unsupported runtime Release manifest.', got: '$msg'"
+      Assert-True ($script:targetDownloadCalls -eq 0) "target '$badTarget' invoked downloader $script:targetDownloadCalls times (expected 0)"
+      Assert-True (-not [System.IO.File]::Exists((Get-ReleaseExtendedPath (Join-Path $fx.RuntimeDir $entry.path)))) "target '$badTarget' must not materialize payload"
+    }
+
+    # Positive control: identical fixture with the exact target downloads and materializes.
+    $fxOk = New-SyncFixture -Name 'target-positive-control'
+    Set-SyncManifest -Fixture $fxOk -Files @($entry)
+    $script:targetDownloadCalls = 0
+    Sync-RuntimeReleaseAssets -RuntimeRoot $fxOk.RuntimeDir -CacheRoot $fxOk.CacheDir -Lock $fxOk.Lock -Commit $fxOk.Commit -Download {
+      param($Uri, $Destination, $ExpectedBytes)
+      $script:targetDownloadCalls++
+      [System.IO.File]::WriteAllBytes($Destination, $payloadBytes)
+    }
+    Assert-True ($script:targetDownloadCalls -eq 1) 'windows-x86_64 control fixture must download and materialize once'
+  }
+
+  Invoke-Case 'Commit format gate requires lowercase 40-hex independent of lock match' {
+    $commitBytes = [System.Text.Encoding]::ASCII.GetBytes('commit-format-payload')
+    $commitEntry = [pscustomobject]@{
+      path = 'payload/commit-check.zip'
+      bytes = $commitBytes.Length
+      sha256 = (Get-IndependentSha256 $commitBytes)
+      component = 'core'
+    }
+    foreach ($badCommit in @('abc', ('g' * 40), ('A' * 40), ('0' * 39), ('0' * 41))) {
+      $fx = New-SyncFixture -Name ('bad-commit-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+      Set-SyncManifest -Fixture $fx -Files @($commitEntry)
+      # Lock commit matches the malformed Commit so only the format regex leg
+      # (not lock-vs-argument mismatch) can reject it.
+      $fx.Lock.source.commit = $badCommit
+
+      $identityMsg = ''
+      try {
+        Assert-RuntimeReleaseLockIdentity -Lock $fx.Lock -Commit $badCommit | Out-Null
+      } catch {
+        $identityMsg = Get-BaseErrorText $_
+      }
+      Assert-True ($identityMsg -ceq 'Runtime Release must be bound to the locked GitHub repository and gitlink.') "Assert-RuntimeReleaseLockIdentity must reject Commit '$badCommit' even when lock matches, got: '$identityMsg'"
+
+      $script:commitDownloadCalls = 0
+      $syncMsg = ''
+      try {
+        Sync-RuntimeReleaseAssets -RuntimeRoot $fx.RuntimeDir -CacheRoot $fx.CacheDir -Lock $fx.Lock -Commit $badCommit -Download {
+          param($Uri, $Destination, $ExpectedBytes)
+          $script:commitDownloadCalls++
+          [System.IO.File]::WriteAllBytes($Destination, $commitBytes)
+        }
+      } catch {
+        $syncMsg = Get-BaseErrorText $_
+      }
+      Assert-True ($syncMsg -ceq 'Runtime Release must be bound to the locked GitHub repository and gitlink.') "sync must reject Commit '$badCommit' before fetch, got: '$syncMsg'"
+      Assert-True ($script:commitDownloadCalls -eq 0) "malformed Commit '$badCommit' must not invoke downloader (got $script:commitDownloadCalls)"
+    }
+
+    $fxOk = New-SyncFixture -Name 'good-commit-format'
+    Set-SyncManifest -Fixture $fxOk -Files @($commitEntry)
+    $repoSlug = Assert-RuntimeReleaseLockIdentity -Lock $fxOk.Lock -Commit $fxOk.Commit
+    Assert-True ($repoSlug -ceq 'Pinvou/pinvou3-windows-runtime') "valid lowercase 40-hex commit must return repo slug, got: $repoSlug"
+  }
+
+  Invoke-Case 'Manifest entry trailing-space segment rejection (line 503 segment loop)' {
+    $payloadBytes = [System.Text.Encoding]::ASCII.GetBytes('trailing-space-payload')
+    $entryFor = {
+      param($relPath)
+      [pscustomobject]@{
+        path = $relPath
+        bytes = $payloadBytes.Length
+        sha256 = (Get-IndependentSha256 $payloadBytes)
+        component = 'tool'
+      }
+    }
+
+    # Unshimmed end-to-end refusal: space-bearing paths never reach download.
+    foreach ($badPath in @('payload/bin /tool.exe', 'payload/tool.exe ', 'payload/tool .exe')) {
+      $fx = New-SyncFixture -Name ('space-raw-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+      Set-SyncManifest -Fixture $fx -Files @(& $entryFor $badPath)
+      $script:spaceDownloadCalls = 0
+      $threw = $false
+      try {
+        Sync-RuntimeReleaseAssets -RuntimeRoot $fx.RuntimeDir -CacheRoot $fx.CacheDir -Lock $fx.Lock -Commit $fx.Commit -Download {
+          param($Uri, $Destination, $ExpectedBytes)
+          $script:spaceDownloadCalls++
+          [System.IO.File]::WriteAllBytes($Destination, $payloadBytes)
+        }
+      } catch { $threw = $true }
+      Assert-True ($threw -and $script:spaceDownloadCalls -eq 0) "space-bearing path '$badPath' must be refused before download"
+      Assert-True (-not [System.IO.File]::Exists((Get-ReleaseExtendedPath (Join-Path $fx.RuntimeDir $badPath)))) "refused path '$badPath' must not be materialized"
+    }
+
+    # Segment-loop isolation: Get-RuntimeReleaseChildPath's character whitelist
+    # rejects spaces before the per-segment trailing-space loop runs. Replace it
+    # temporarily with a containment-only path resolver for space-bearing entry
+    # paths so removing $segment.EndsWith(' ') is observable on its own.
+    $originalChildPath = (Get-Command Get-RuntimeReleaseChildPath -CommandType Function).ScriptBlock
+    $containmentOnlyChildPath = {
+      param([string]$Root, [string]$Relative)
+      if ($Relative.Contains(' ')) {
+        $base = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+        $full = [IO.Path]::GetFullPath((Join-Path $base $Relative.Replace('/', [IO.Path]::DirectorySeparatorChar)))
+        if (-not $full.StartsWith($base + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+          throw 'Windows runtime payload must remain inside its owned directory.'
+        }
+        return $full
+      }
+      & $originalChildPath -Root $Root -Relative $Relative
+    }
+    Set-Item -Path 'Function:\script:Get-RuntimeReleaseChildPath' -Value $containmentOnlyChildPath
+    try {
+      foreach ($trailingPath in @('payload/bin /tool.exe', 'payload/tool.exe ')) {
+        $fx = New-SyncFixture -Name ('space-seg-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+        Set-SyncManifest -Fixture $fx -Files @(& $entryFor $trailingPath)
+        $script:spaceDownloadCalls = 0
+        $msg = ''
+        try {
+          Sync-RuntimeReleaseAssets -RuntimeRoot $fx.RuntimeDir -CacheRoot $fx.CacheDir -Lock $fx.Lock -Commit $fx.Commit -Download {
+            param($Uri, $Destination, $ExpectedBytes)
+            $script:spaceDownloadCalls++
+            [System.IO.File]::WriteAllBytes($Destination, $payloadBytes)
+          }
+        } catch { $msg = Get-BaseErrorText $_ }
+        Assert-True ($msg -ceq 'Invalid runtime Release payload identity.') "trailing-space segment '$trailingPath' must throw segment identity error, got '$msg' (downloads=$script:spaceDownloadCalls)"
+        Assert-True ($script:spaceDownloadCalls -eq 0) "trailing-space segment '$trailingPath' must fail before download (got $script:spaceDownloadCalls)"
+      }
+
+      # Positive control: a clean segment passes the same segment loop.
+      $fxClean = New-SyncFixture -Name 'space-seg-clean-control'
+      Set-SyncManifest -Fixture $fxClean -Files @(& $entryFor 'payload/bin/tool.exe')
+      $script:spaceDownloadCalls = 0
+      Sync-RuntimeReleaseAssets -RuntimeRoot $fxClean.RuntimeDir -CacheRoot $fxClean.CacheDir -Lock $fxClean.Lock -Commit $fxClean.Commit -Download {
+        param($Uri, $Destination, $ExpectedBytes)
+        $script:spaceDownloadCalls++
+        [System.IO.File]::WriteAllBytes($Destination, $payloadBytes)
+      }
+      Assert-True ($script:spaceDownloadCalls -eq 1) 'clean non-trailing-space segment must materialize via downloader once'
+    } finally {
+      Set-Item -Path 'Function:\script:Get-RuntimeReleaseChildPath' -Value $originalChildPath
+    }
+  }
+
   Invoke-Case 'Sync-RuntimeReleaseAssets happy path, short temp names, and 24h orphan sweep' {
     $fx = New-SyncFixture -Name 'sync-happy'
     [void][System.IO.Directory]::CreateDirectory($fx.CacheDir)
@@ -281,14 +447,11 @@ try {
   }
 
   # Loopback HTTP/1.1 server over TcpListener: no URLACL / elevation required
-  # on Windows, works identically on macOS and Linux.
-  $portProbe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-  $portProbe.Start()
-  $loopPort = $portProbe.LocalEndpoint.Port
-  $portProbe.Stop()
-
-  $loopListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $loopPort)
+  # on Windows, works identically on macOS and Linux. Bind port 0 directly so
+  # another process cannot claim a probe-released port before we bind it.
+  $loopListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
   $loopListener.Start()
+  $loopPort = $loopListener.LocalEndpoint.Port
   $loopbackListener = $loopListener
 
   $loopbackState = [hashtable]::Synchronized(@{
@@ -393,6 +556,7 @@ try {
 `$ErrorActionPreference = 'Stop'
 . '$rPath\init-submodule.ps1' -ImportFunctionsOnly
 if (`$ImportFunctionsOnly -ne `$true) { throw 'init-submodule clobbered ImportFunctionsOnly' }
+if (-not (Get-Command Sync-RuntimeReleaseAssets -ErrorAction SilentlyContinue)) { throw 'init-submodule import did not import release-assets functions' }
 . '$rPath\resolve-runtime.ps1' -ImportFunctionsOnly
 if (`$ImportFunctionsOnly -ne `$true) { throw 'resolve-runtime clobbered ImportFunctionsOnly' }
 . '$nPath\stage-resources.ps1' -ImportFunctionsOnly
@@ -495,7 +659,11 @@ Write-Output 'ALL_IMPORT_ONLY_OK'
     }
     $loopbackState.Stop = $true
     try { $loopListener.Stop() } catch { }
-    try { [void]$loopbackServer.PowerShell.EndInvoke($loopbackServer.Handle) } catch { }
+    try {
+      if ($loopbackServer.Handle.AsyncWaitHandle.WaitOne(5000)) {
+        [void]$loopbackServer.PowerShell.EndInvoke($loopbackServer.Handle)
+      }
+    } catch { }
     $loopbackServer.PowerShell.Dispose()
     $loopbackServer.Runspace.Dispose()
   }
@@ -590,6 +758,61 @@ Write-Output 'ALL_IMPORT_ONLY_OK'
     Remove-TreeLongPath -Path $deepTree -MissingOk
   }
 
+  Invoke-Case 'Test-VerifiedStageReusable requires matching .verified-lock marker content' {
+    $markerStageParent = Join-Path $fixtureRoot 'verified-marker-parent'
+    $script:stagingParent = $markerStageParent
+    $script:stagingRoot = Join-Path $markerStageParent $stageId
+    $script:stageManifestPath = Join-Path $script:stagingRoot '.stage-manifest.json'
+    $script:generatedConfigPath = Join-Path $markerStageParent 'tauri.generated.conf.json'
+    $script:runtimeDescriptorPath = Join-Path $markerStageParent 'runtime-descriptor.json'
+
+    foreach ($pair in @(@('payload/vc_redist/VC_redist.x64.exe', 'vc-redist-bytes'), @('expanded/python/python.exe', 'python-exe-bytes'))) {
+      $fullFile = Join-Path $script:stagingRoot ($pair[0].Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+      [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($fullFile))
+      [System.IO.File]::WriteAllText($fullFile, $pair[1], [System.Text.Encoding]::ASCII)
+    }
+
+    $trusted = @(Get-StagedRelativeFiles -Root $script:stagingRoot)
+    Write-StageManifest -Root $script:stagingRoot | Out-Null
+    $markerPath = Join-Path $script:stagingRoot '.verified-lock'
+    $manifestSha = Get-Sha256 -Path $script:stageManifestPath
+    $goodMarker = Get-VerificationMarkerContent -StageManifestSha256 $manifestSha
+    Write-Utf8WithoutBom -Path $markerPath -Content $goodMarker
+    $stageManifest = [pscustomobject]@{ stagedFiles = $trusted }
+    Write-TauriOverlay -StageId $stageId
+    Write-RuntimeDescriptor -Manifest $stageManifest -StageId $stageId
+
+    $probe = { param($PythonRoot) $true }
+    Assert-True (Test-VerifiedStageReusable -Manifest $stageManifest -PythonDependencyProbe $probe) 'matching .verified-lock must allow verified stage reuse'
+
+    # Payload files, .stage-manifest.json, overlay and descriptor all stay
+    # byte-identical: only the .verified-lock marker changes. Removing and then
+    # restoring the marker proves refusal came from the marker gate alone.
+    Remove-Item -LiteralPath $markerPath -Force
+    Assert-True (-not (Test-VerifiedStageReusable -Manifest $stageManifest -PythonDependencyProbe $probe)) 'missing .verified-lock must decline stage reuse even with intact verified payload'
+    Assert-True (-not (Test-VerificationMarker -Path $markerPath -StageManifestSha256 $manifestSha)) 'Test-VerificationMarker must return false for a missing marker file'
+    Write-Utf8WithoutBom -Path $markerPath -Content $goodMarker
+    Assert-True (Test-VerifiedStageReusable -Manifest $stageManifest -PythonDependencyProbe $probe) 'restoring the exact marker must restore reuse without reseeding payload'
+
+    Write-Utf8WithoutBom -Path $markerPath -Content (Get-VerificationMarkerContent -StageManifestSha256 ('d' * 64))
+    Assert-True (-not (Test-VerifiedStageReusable -Manifest $stageManifest -PythonDependencyProbe $probe)) 'wrong stageManifestSha256 in .verified-lock must decline stage reuse'
+
+    $wrongLockMarker = [ordered]@{
+      schemaVersion = $verificationSchemaVersion
+      sourceCommit = ([string]$lock.source.commit).ToLowerInvariant()
+      manifestSha256 = ([string]$lock.manifest.sha256).ToLowerInvariant()
+      lockFileSha256 = ('e' * 64)
+      target = [string]$lock.target
+      stageManifestSha256 = $manifestSha
+    }
+    Write-Utf8WithoutBom -Path $markerPath -Content (($wrongLockMarker | ConvertTo-Json -Depth 4) + "`n")
+    Assert-True (-not (Test-VerifiedStageReusable -Manifest $stageManifest -PythonDependencyProbe $probe)) 'wrong lockFileSha256 in .verified-lock must decline stage reuse'
+    Assert-True (-not (Test-VerificationMarker -Path $markerPath -StageManifestSha256 $manifestSha)) 'Test-VerificationMarker must reject mismatched lockFileSha256'
+
+    Write-Utf8WithoutBom -Path $markerPath -Content $goodMarker
+    Assert-True (Test-VerifiedStageReusable -Manifest $stageManifest -PythonDependencyProbe $probe) 'restoring valid marker after mismatch cases must restore reuse'
+  }
+
   Invoke-Case 'NSIS null-override mapping and backslash destinationSpec normalization (F6)' {
     $keys = @('target/release/nsis-stage/resources/python/', 'resources/common/tool.zip', 'src-tauri/icons/icon.ico')
     $overrides = New-NsisResourceNullOverrides -SourceSpecs $keys
@@ -659,6 +882,203 @@ Write-Output 'ALL_IMPORT_ONLY_OK'
     Clear-StagingTree -Path $tree
     Assert-True (-not (Test-Path -LiteralPath $tree)) 'Clear-StagingTree must remove the staging root'
     Assert-True ([System.IO.File]::Exists((Get-StageExtendedPath $canaryFile))) 'Clear-StagingTree must never delete link target contents'
+  }
+
+  Invoke-Case 'Remove-TreeLongPath unlinks reparse-point root without touching target canary' {
+    $outsideRoot = Join-Path $fixtureRoot 'root-link-target'
+    [void][System.IO.Directory]::CreateDirectory((Join-Path $outsideRoot 'sub'))
+    $canaryFile = Join-Path $outsideRoot 'canary.txt'
+    [System.IO.File]::WriteAllText($canaryFile, 'outside-canary', [System.Text.Encoding]::ASCII)
+    $canarySub = Join-Path $outsideRoot 'sub/nested.txt'
+    [System.IO.File]::WriteAllText($canarySub, 'nested', [System.Text.Encoding]::ASCII)
+
+    $linkRoot = Join-Path $fixtureRoot 'root-link'
+    if ($onWindows) {
+      New-Item -ItemType Junction -Path $linkRoot -Target $outsideRoot -ErrorAction Stop | Out-Null
+    } else {
+      New-Item -ItemType SymbolicLink -Path $linkRoot -Target $outsideRoot -ErrorAction Stop | Out-Null
+    }
+    # Pass a trailing separator to also pin root normalization before inspection.
+    Remove-TreeLongPath -Path ($linkRoot + [System.IO.Path]::DirectorySeparatorChar)
+    Assert-True ($null -eq (Get-Item -LiteralPath $linkRoot -Force -ErrorAction SilentlyContinue)) 'reparse-point root link itself must be unlinked'
+    Assert-True ([System.IO.File]::Exists($canaryFile) -and [System.IO.File]::Exists($canarySub)) 'outside canary files must survive root link removal'
+
+    # Dangling reparse-point root: create the link to a real directory, then
+    # delete the target so PS 5.1 target-existence checks never interfere.
+    $danglingTarget = Join-Path $fixtureRoot 'soon-dangling-target'
+    [void][System.IO.Directory]::CreateDirectory($danglingTarget)
+    $danglingRoot = Join-Path $fixtureRoot 'root-link-dangling'
+    try {
+      if ($onWindows) {
+        New-Item -ItemType Junction -Path $danglingRoot -Target $danglingTarget -ErrorAction Stop | Out-Null
+      } else {
+        New-Item -ItemType SymbolicLink -Path $danglingRoot -Target $danglingTarget -ErrorAction Stop | Out-Null
+      }
+      Remove-Item -LiteralPath $danglingTarget -Recurse -Force
+      Remove-TreeLongPath -Path $danglingRoot -MissingOk
+      Assert-True ($null -eq (Get-Item -LiteralPath $danglingRoot -Force -ErrorAction SilentlyContinue)) 'dangling reparse-point root must be removed'
+    } catch {
+      if ($_.Exception.Message -notmatch 'Administrator|privilege|elevation|Symlink|SymbolicLink') { throw }
+    }
+
+    $missingWithoutFlagThrew = $false
+    try {
+      Remove-TreeLongPath -Path (Join-Path $fixtureRoot 'definitely-missing-root')
+    } catch { $missingWithoutFlagThrew = $true }
+    Assert-True $missingWithoutFlagThrew 'missing root without -MissingOk must still throw'
+  }
+
+  Invoke-Case 'init-submodule child process runs CacheKeyOnly and full main body without ImportFunctionsOnly' {
+    $fixtureRepo = Join-Path $fixtureRoot 'init-production-fixture'
+    $fixtureScripts = Join-Path $fixtureRepo 'pinvou3-app/src-tauri/packaging/windows/runtime/scripts'
+    $fixtureLockDir = Join-Path $fixtureRepo 'pinvou3-app/src-tauri/config/platforms/windows/runtime'
+    [void][System.IO.Directory]::CreateDirectory($fixtureScripts)
+    [void][System.IO.Directory]::CreateDirectory($fixtureLockDir)
+    Copy-Item -LiteralPath (Join-Path $runtimeScripts 'init-submodule.ps1') -Destination (Join-Path $fixtureScripts 'init-submodule.ps1')
+    Copy-Item -LiteralPath (Join-Path $runtimeScripts 'release-assets.ps1') -Destination (Join-Path $fixtureScripts 'release-assets.ps1')
+    $fixtureInit = Join-Path $fixtureScripts 'init-submodule.ps1'
+
+    $subDir = Join-Path $fixtureRepo 'private-runtimes/windows'
+    [void][System.IO.Directory]::CreateDirectory($subDir)
+    [System.IO.File]::WriteAllText((Join-Path $subDir 'README.txt'), 'fixture runtime', [System.Text.Encoding]::ASCII)
+    & git -C $subDir init -q
+    Assert-True ($LASTEXITCODE -eq 0) 'fixture submodule git init failed'
+    & git -C $subDir config user.email 'fixture@example.com'
+    & git -C $subDir config user.name 'Fixture'
+    & git -C $subDir config commit.gpgsign false
+    & git -C $subDir add README.txt
+    & git -C $subDir commit -q -m 'fixture submodule commit'
+    $commitOut = & git -C $subDir rev-parse HEAD
+    Assert-True ($LASTEXITCODE -eq 0) 'fixture submodule commit failed'
+    $fixtureCommit = ([string]($commitOut | Select-Object -Last 1)).Trim().ToLowerInvariant()
+
+    $assetBytes = [System.Text.Encoding]::ASCII.GetBytes('production-main-body-payload-bytes')
+    $assetSha = Get-IndependentSha256 $assetBytes
+    $assetRel = 'payload/core/tool.zip'
+    $manifestDoc = [ordered]@{
+      schemaVersion = 2
+      target = 'windows-x86_64'
+      files = @([pscustomobject]@{ path = $assetRel; bytes = $assetBytes.Length; sha256 = $assetSha; component = 'core' })
+    }
+    $manifestPath = Join-Path $subDir 'windows-runtime.manifest.json'
+    [System.IO.File]::WriteAllText($manifestPath, ($manifestDoc | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+    $manifestSha = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $lockDoc = [ordered]@{
+      schemaVersion = 2
+      target = 'windows-x86_64'
+      source = [ordered]@{ type = 'git-submodule'; path = 'private-runtimes/windows'; url = 'https://github.com/Pinvou/pinvou3-windows-runtime.git'; commit = $fixtureCommit }
+      manifest = [ordered]@{ path = 'windows-runtime.manifest.json'; sha256 = $manifestSha }
+      vcRedist = [ordered]@{ minimumVersion = '14.51.36247.0' }
+    }
+    $lockPath = Join-Path $fixtureLockDir 'x86_64.lock.json'
+    [System.IO.File]::WriteAllText($lockPath, ($lockDoc | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
+    $lockShaPrefix = (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 16)
+
+    # Seed only the content cache, not the target, so the main body must run
+    # Sync-RuntimeReleaseAssets to materialize the payload offline from cache.
+    $releaseCache = Join-Path $fixtureRepo 'pinvou3-app/src-tauri/target/windows-runtime/release-assets'
+    [void][System.IO.Directory]::CreateDirectory($releaseCache)
+    [System.IO.File]::WriteAllBytes((Join-Path $releaseCache $assetSha), $assetBytes)
+
+    & git -C $fixtureRepo init -q
+    Assert-True ($LASTEXITCODE -eq 0) 'fixture superproject git init failed'
+    & git -C $fixtureRepo update-index --add --info-only --cacheinfo "160000,$fixtureCommit,private-runtimes/windows"
+    Assert-True ($LASTEXITCODE -eq 0) 'fixture gitlink index entry failed'
+
+    $hostExe = (Get-Process -Id $PID).Path
+    $keyOut = @(& $hostExe -NoProfile -ExecutionPolicy Bypass -File $fixtureInit -CacheKeyOnly 2>&1)
+    $keyExit = $LASTEXITCODE
+    $keyText = (($keyOut | Where-Object { $_ -is [string] }) -join "`n").Trim()
+    $expectedKey = "pinvou3-windows-runtime-v6-$fixtureCommit-$lockShaPrefix"
+    Assert-True ($keyExit -eq 0) "init-submodule -CacheKeyOnly child exited ${keyExit}: $($keyOut -join ' | ')"
+    Assert-True ($keyText -ceq $expectedKey) "init-submodule -CacheKeyOnly must emit non-empty exact cache key, got '$keyText'"
+
+    $mainOut = @(& $hostExe -NoProfile -ExecutionPolicy Bypass -File $fixtureInit 2>&1)
+    $mainExit = $LASTEXITCODE
+    $mainText = ($mainOut -join "`n")
+    Assert-True ($mainExit -eq 0) "init-submodule production child exited ${mainExit}: $mainText"
+    Assert-True ($mainText.Contains("PINVOU3_WINDOWS_RUNTIME_CACHE_KEY=$expectedKey")) "production child must emit cache key, got: $mainText"
+    $materialized = Join-Path $subDir $assetRel
+    Assert-True (Test-RuntimeReleaseFile -Path $materialized -Entry ([pscustomobject]@{ bytes = $assetBytes.Length; sha256 = $assetSha })) 'production main body must materialize and verify the payload asset'
+  }
+
+  Invoke-Case 'Sync-RuntimeReleaseAssets sweeps only stale .materialize-* temps reparse-safely' {
+    $fx = New-SyncFixture -Name 'materialize-sweep'
+    $assetBytes = [System.Text.Encoding]::ASCII.GetBytes('materialize-sweep-payload')
+    $entry = [pscustomobject]@{
+      path = 'payload/sub/materialize-check.zip'
+      bytes = $assetBytes.Length
+      sha256 = (Get-IndependentSha256 $assetBytes)
+      component = 'tool'
+    }
+    Set-SyncManifest -Fixture $fx -Files @($entry)
+    # Pre-seed the content cache only: first sync materializes offline from cache,
+    # second sync is a warm target reuse hit (sweep must run on both).
+    [void][System.IO.Directory]::CreateDirectory($fx.CacheDir)
+    [System.IO.File]::WriteAllBytes((Join-Path $fx.CacheDir $entry.sha256), $assetBytes)
+
+    $targetParent = Join-Path $fx.RuntimeDir 'payload/sub'
+    $canaryOutside = Join-Path $fixtureRoot 'materialize-outside-canary'
+    [void][System.IO.Directory]::CreateDirectory($canaryOutside)
+    $outsideCanaryFile = Join-Path $canaryOutside 'canary.txt'
+    [System.IO.File]::WriteAllText($outsideCanaryFile, 'keep', [System.Text.Encoding]::ASCII)
+
+    $seedOrphans = {
+      $staleDir = Join-Path $targetParent ('.materialize-' + [Guid]::NewGuid().ToString('N'))
+      $staleFile = Join-Path $targetParent ('.materialize-' + [Guid]::NewGuid().ToString('N'))
+      $freshDir = Join-Path $targetParent ('.materialize-' + [Guid]::NewGuid().ToString('N'))
+      $freshFile = Join-Path $targetParent ('.materialize-' + [Guid]::NewGuid().ToString('N'))
+      $decoyDir = Join-Path $targetParent '.materialize-not-a-guid'
+      $linkDir = Join-Path $targetParent ('.materialize-' + [Guid]::NewGuid().ToString('N'))
+      New-Item -ItemType Directory -Path $staleDir, $freshDir, $decoyDir -Force | Out-Null
+      [System.IO.File]::WriteAllText((Join-Path $staleDir 'partial.bin'), 'partial', [System.Text.Encoding]::ASCII)
+      # Reparse point inside a stale temp dir pointing outside: must be unlinked,
+      # never followed into canaryOutside.
+      $innerLink = Join-Path $staleDir 'inner-link'
+      if ($onWindows) {
+        New-Item -ItemType Junction -Path $innerLink -Target $canaryOutside -ErrorAction SilentlyContinue | Out-Null
+      } else {
+        New-Item -ItemType SymbolicLink -Path $innerLink -Target $canaryOutside -ErrorAction SilentlyContinue | Out-Null
+      }
+      [System.IO.File]::WriteAllText($staleFile, 'partial-file', [System.Text.Encoding]::ASCII)
+      [System.IO.File]::WriteAllText($freshFile, 'active', [System.Text.Encoding]::ASCII)
+      [System.IO.File]::SetLastWriteTimeUtc($staleFile, [DateTime]::UtcNow.AddDays(-2))
+      [System.IO.Directory]::SetLastWriteTimeUtc($staleDir, [DateTime]::UtcNow.AddDays(-2))
+      if ($onWindows) {
+        New-Item -ItemType Junction -Path $linkDir -Target $canaryOutside -ErrorAction SilentlyContinue | Out-Null
+      } else {
+        New-Item -ItemType SymbolicLink -Path $linkDir -Target $canaryOutside -ErrorAction SilentlyContinue | Out-Null
+      }
+      if (Test-Path -LiteralPath $linkDir) {
+        [System.IO.Directory]::SetLastWriteTimeUtc($linkDir, [DateTime]::UtcNow.AddDays(-2))
+      }
+      return [pscustomobject]@{
+        StaleDir = $staleDir; StaleFile = $staleFile
+        FreshDir = $freshDir; FreshFile = $freshFile
+        DecoyDir = $decoyDir; LinkDir = $linkDir
+      }
+    }
+
+    foreach ($phase in @('cold-materialize', 'warm-reuse')) {
+      $seeded = & $seedOrphans
+      Sync-RuntimeReleaseAssets -RuntimeRoot $fx.RuntimeDir -CacheRoot $fx.CacheDir -Lock $fx.Lock -Commit $fx.Commit -Download {
+        param($u, $d, $b) throw 'materialize sweep fixture must never hit the downloader when cache is seeded'
+      }
+      Assert-True (-not [IO.Directory]::Exists($seeded.StaleDir) -and -not (Test-Path -LiteralPath $seeded.StaleDir)) "$phase`: stale .materialize-* directory must be swept"
+      Assert-True (-not [IO.File]::Exists($seeded.StaleFile) -and -not (Test-Path -LiteralPath $seeded.StaleFile)) "$phase`: stale .materialize-* file must be swept"
+      Assert-True (Test-Path -LiteralPath $seeded.FreshDir) "$phase`: fresh .materialize-* directory must survive"
+      Assert-True (Test-Path -LiteralPath $seeded.FreshFile) "$phase`: fresh .materialize-* file must survive"
+      Assert-True (Test-Path -LiteralPath $seeded.DecoyDir) "$phase`: non-matching .materialize-* name must survive"
+      Assert-True ([IO.File]::Exists($outsideCanaryFile)) "$phase`: outside canary file must survive sweep and inner-link unlink"
+      foreach ($freshTemp in @($seeded.FreshDir, $seeded.FreshFile)) {
+        Remove-Item -LiteralPath $freshTemp -Force -Recurse -ErrorAction SilentlyContinue
+      }
+    }
+    Assert-True (Test-RuntimeReleaseFile -Path (Join-Path $fx.RuntimeDir $entry.path) -Entry $entry) 'materialized target must verify after sweep sync'
+    # Clean up the surviving root-level link without following it.
+    if ([IO.Directory]::Exists((Get-ReleaseExtendedPath $seeded.LinkDir))) {
+      [IO.Directory]::Delete((Get-ReleaseExtendedPath $seeded.LinkDir), $false)
+    }
   }
 
 } finally {

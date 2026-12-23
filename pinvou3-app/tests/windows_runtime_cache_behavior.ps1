@@ -291,7 +291,172 @@ try {
   $escapingEntry = [pscustomobject]@{ path = "../escape.dll"; bytes = 0; sha256 = ("0" * 64) }
   Assert-True -Condition (-not (Test-StagedFilesAgainstTrustedManifest -Root $stagingRoot -TrustedEntries @($escapingEntry))) -Message "trusted paths escaping the staging root must be rejected"
 
+  # Get-StagedRelativePaths must relativize by path boundary, never by a
+  # mismatched GetFullPath($Root) string length, and preserve file casing.
+  $relBase = Join-Path $testRoot "rel-boundary"
+  $relRoot = Join-Path $relBase "root"
+  $relRoot2 = Join-Path $relBase "root2"
+  Write-TestFile -Path (Join-Path $relRoot "sub\ab.txt") -Content "ab"
+  Write-TestFile -Path (Join-Path $relRoot "CaseKeep.TXT") -Content "case"
+  Write-TestFile -Path (Join-Path $relRoot ".verified-lock") -Content "meta"
+  Write-TestFile -Path (Join-Path $relRoot ".stage-manifest.json") -Content "meta"
+  Write-TestFile -Path (Join-Path $relRoot "nested\.verified-lock") -Content "meta"
+  Write-TestFile -Path (Join-Path $relRoot2 "escaped.txt") -Content "outside"
+
+  $sepChar = [System.IO.Path]::DirectorySeparatorChar
+  $rootVariants = @($relRoot, ($relRoot + $sepChar), ($relRoot + '/'), (Join-Path $relBase ".\root"))
+  if ($sepChar -eq '\') {
+    $rootVariants += ($relRoot + '\')
+    $rootVariants += ('\\?\' + $relRoot)
+  }
+  foreach ($rootVariant in $rootVariants) {
+    $got = @(Get-StagedRelativePaths -Root $rootVariant)
+    Assert-True -Condition ($got.Count -eq 3) -Message "expected 3 relative staged paths for '$rootVariant', got $($got.Count): $($got -join ',')"
+    Assert-True -Condition ($got -ccontains 'sub/ab.txt') -Message "sub/ab.txt must be relativized cleanly for '$rootVariant', got: $($got -join ',')"
+    Assert-True -Condition ($got -ccontains 'CaseKeep.TXT') -Message "file casing must be preserved for '$rootVariant', got: $($got -join ',')"
+    Assert-True -Condition ($got -ccontains 'nested/.verified-lock') -Message "nested metadata must be kept for '$rootVariant', got: $($got -join ',')"
+    Assert-True -Condition ($got -notcontains 'ab.txt' -and $got -notcontains 'xt') -Message "root length slicing must not corrupt leading characters for '$rootVariant'"
+  }
+  $root2EscapeThrew = $false
+  try {
+    Get-RelativeStagePath -Root $relRoot -Path (Join-Path $relRoot2 "escaped.txt") | Out-Null
+  } catch {
+    $root2EscapeThrew = $_.Exception.Message -match 'outside the Windows runtime staging root'
+  }
+  Assert-True -Condition $root2EscapeThrew -Message "prefix-collision sibling 'root2' must not be treated as inside 'root'"
+
+  # Robocopy negative exit codes (crash / STATUS codes like 0xC000013A) must be
+  # rejected just like >=8, while 0..7 stay valid success codes.
+  $rbSourceDir = Join-Path $testRoot "robocopy-src"
+  Write-TestFile -Path (Join-Path $rbSourceDir "runtime\node.exe") -Content "exe-payload"
+  $rbZip = Join-Path $testRoot "robocopy-src.zip"
+  [System.IO.Compression.ZipFile]::CreateFromDirectory($rbSourceDir, $rbZip)
+  $rbCaseIndex = 0
+  try {
+    foreach ($rbCase in @(
+      @{ Exit = -1073741510; ShouldFail = $true },
+      @{ Exit = -1; ShouldFail = $true },
+      @{ Exit = 8; ShouldFail = $true },
+      @{ Exit = 0; ShouldFail = $false },
+      @{ Exit = 1; ShouldFail = $false },
+      @{ Exit = 7; ShouldFail = $false }
+    )) {
+      $rbCaseIndex++
+      $global:mockRobocopyExit = [int]$rbCase.Exit
+      function global:robocopy {
+        $global:LASTEXITCODE = $global:mockRobocopyExit
+        return "mock robocopy exit $global:mockRobocopyExit"
+      }
+      $rbDest = Join-Path $testRoot ("robocopy-dest-" + $rbCaseIndex)
+      $rbThrew = $false
+      $rbMessage = ""
+      try {
+        Expand-FlattenedRuntime -ZipPath $rbZip -Destination $rbDest -RequiredFile "node.exe"
+      } catch {
+        $rbThrew = $true
+        $rbMessage = $_.Exception.Message
+      }
+      if ($rbCase.ShouldFail) {
+        Assert-True -Condition $rbThrew -Message "robocopy exit $($rbCase.Exit) must fail Expand-FlattenedRuntime"
+        Assert-True -Condition ($rbMessage -match [regex]::Escape("Robocopy failed with exit code $($rbCase.Exit)")) -Message "robocopy failure message must include exit code, got: $rbMessage"
+      } else {
+        Assert-True -Condition (-not $rbThrew) -Message "robocopy exit $($rbCase.Exit) must succeed, got: $rbMessage"
+        Assert-True -Condition ($global:LASTEXITCODE -eq 0) -Message "Expand-FlattenedRuntime must clear LASTEXITCODE on robocopy success"
+      }
+    }
+  } finally {
+    Remove-Item -LiteralPath Function:\robocopy -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath Function:\global:robocopy -Force -ErrorAction SilentlyContinue
+    Remove-Variable -Name mockRobocopyExit -Scope Global -Force -ErrorAction SilentlyContinue
+  }
+
+  # Assert-RuntimeTrackedFilesClean must not run git-lfs clean over materialized
+  # Release payloads (which writes ~152 MiB into .git/lfs/objects), while still
+  # failing closed on non-payload worktree edits, staged edits, and non-payload LFS edits.
+  $lfsAvailable = $false
+  $prevLfsEap = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = 'Continue'
+    $null = & git lfs version 2>&1
+    $lfsAvailable = ($LASTEXITCODE -eq 0)
+  } catch {
+    $lfsAvailable = $false
+  } finally { $ErrorActionPreference = $prevLfsEap }
+
+  if ($lfsAvailable) {
+    $lfsRepo = Join-Path $testRoot "lfs-clean-filter-repo"
+    New-Item -ItemType Directory -Path $lfsRepo, (Join-Path $lfsRepo "payload"), (Join-Path $lfsRepo "src") -Force | Out-Null
+    & git -C $lfsRepo init -q
+    & git -C $lfsRepo config user.email "fixture@example.com"
+    & git -C $lfsRepo config user.name "Fixture"
+    & git -C $lfsRepo config commit.gpgsign false
+    & git -C $lfsRepo config filter.lfs.clean "git lfs clean -- %f"
+    & git -C $lfsRepo config filter.lfs.smudge "git lfs smudge -- %f"
+    & git -C $lfsRepo config filter.lfs.process "git lfs filter-process"
+    & git -C $lfsRepo config filter.lfs.required true
+    [System.IO.File]::WriteAllText((Join-Path $lfsRepo ".gitattributes"), "*.bin filter=lfs diff=lfs merge=lfs -text`n", [System.Text.UTF8Encoding]::new($false))
+    $pointerTool = "version https://git-lfs.github.com/spec/v1`noid sha256:" + ('1' * 64) + "`nsize 4096`n"
+    $pointerOther = "version https://git-lfs.github.com/spec/v1`noid sha256:" + ('2' * 64) + "`nsize 4096`n"
+    [System.IO.File]::WriteAllText((Join-Path $lfsRepo "payload/tool.bin"), $pointerTool, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText((Join-Path $lfsRepo "src/other.bin"), $pointerOther, [System.Text.UTF8Encoding]::new($false))
+    Write-TestFile -Path (Join-Path $lfsRepo "src/keep.txt") -Content "original-keep"
+    & git -C $lfsRepo add .gitattributes payload/tool.bin src/other.bin src/keep.txt
+    Assert-True -Condition ($LASTEXITCODE -eq 0) -Message "LFS fixture git add failed"
+    & git -C $lfsRepo commit -q -m "lfs fixture"
+    Assert-True -Condition ($LASTEXITCODE -eq 0) -Message "LFS fixture git commit failed"
+
+    # Count only files physically inside .git/lfs/objects: any LFS clean of a
+    # materialized payload during `git diff` materializes its blob here.
+    $countLfsObjects = {
+      $objDir = Join-Path $lfsRepo ".git/lfs/objects"
+      if (-not [System.IO.Directory]::Exists($objDir)) { return 0 }
+      return @([System.IO.Directory]::EnumerateFiles($objDir, '*', [System.IO.SearchOption]::AllDirectories)).Count
+    }
+    $lfsObjDir = Join-Path $lfsRepo ".git/lfs/objects"
+    if ([System.IO.Directory]::Exists($lfsObjDir)) {
+      Remove-Item -LiteralPath $lfsObjDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # Simulate Release materialization over the LFS pointer.
+    $materializedBytes = [byte[]]::new(8192)
+    for ($k = 0; $k -lt $materializedBytes.Length; $k++) { $materializedBytes[$k] = [byte]($k % 251) }
+    [System.IO.File]::WriteAllBytes((Join-Path $lfsRepo "payload/tool.bin"), $materializedBytes)
+    Assert-RuntimeTrackedFilesClean -Root $lfsRepo
+    $afterPayloadObjects = & $countLfsObjects
+    Assert-True -Condition ($afterPayloadObjects -eq 0) -Message "materialized payload check must not write objects into .git/lfs/objects (wrote $afterPayloadObjects)"
+
+    # Non-payload tracked worktree edit must still fail closed, and restoring it recovers.
+    Write-TestFile -Path (Join-Path $lfsRepo "src/keep.txt") -Content "modified-keep"
+    $nonPayloadDirtyThrew = $false
+    try { Assert-RuntimeTrackedFilesClean -Root $lfsRepo } catch { $nonPayloadDirtyThrew = ($_.Exception.Message -match 'differs from HEAD') }
+    Assert-True -Condition $nonPayloadDirtyThrew -Message "non-payload worktree edit must still fail Assert-RuntimeTrackedFilesClean"
+    Write-TestFile -Path (Join-Path $lfsRepo "src/keep.txt") -Content "original-keep"
+    Assert-RuntimeTrackedFilesClean -Root $lfsRepo
+
+    # Staged edit check must remain intact.
+    Write-TestFile -Path (Join-Path $lfsRepo "src/keep.txt") -Content "staged-keep"
+    & git -C $lfsRepo add src/keep.txt
+    $stagedDirtyThrew = $false
+    try { Assert-RuntimeTrackedFilesClean -Root $lfsRepo } catch { $stagedDirtyThrew = ($_.Exception.Message -match 'differs from HEAD') }
+    Assert-True -Condition $stagedDirtyThrew -Message "staged non-payload edit must still fail Assert-RuntimeTrackedFilesClean"
+    Write-TestFile -Path (Join-Path $lfsRepo "src/keep.txt") -Content "original-keep"
+    & git -C $lfsRepo add src/keep.txt
+
+    # Non-payload LFS files outside payload/ must still be clean-filter checked.
+    [System.IO.File]::WriteAllBytes((Join-Path $lfsRepo "src/other.bin"), $materializedBytes)
+    $otherLfsDirtyThrew = $false
+    try { Assert-RuntimeTrackedFilesClean -Root $lfsRepo } catch { $otherLfsDirtyThrew = ($_.Exception.Message -match 'differs from HEAD') }
+    Assert-True -Condition $otherLfsDirtyThrew -Message "non-payload LFS file outside payload/ must still be clean-filter checked and rejected"
+  } else {
+    Write-Warning "git-lfs is not available; skipping real LFS clean-filter behavior check"
+  }
+
   Write-Host "Windows runtime cache behavior: ok"
 } finally {
-  Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath Function:\robocopy -Force -ErrorAction SilentlyContinue
+  try {
+    Remove-TreeLongPath -Path $testRoot -MissingOk
+  } catch {
+    Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }

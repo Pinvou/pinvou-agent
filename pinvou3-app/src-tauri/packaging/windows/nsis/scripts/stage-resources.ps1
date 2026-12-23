@@ -283,10 +283,51 @@ function Copy-DirectoryContents {
   $Source = $Source.TrimEnd('\', '/')
   $Destination = $Destination.TrimEnd('\', '/')
   New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+  # Clear any prior native exit code before launching robocopy, then read it
+  # back on the very next line (before any pipeline runs). Robocopy success
+  # codes are 0-7; negative process-crash codes and >=8 both fail.
+  $global:LASTEXITCODE = 0
   $robocopyOutput = & robocopy.exe $Source $Destination /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /XJ /NFL /NDL /NJH /NJS /NP
-  if ($LASTEXITCODE -gt 7) {
+  $robocopyExitCode = $LASTEXITCODE
+  if ($robocopyExitCode -lt 0 -or $robocopyExitCode -ge 8) {
     $robocopyTail = (@($robocopyOutput) | Select-Object -Last 5 | ForEach-Object { "$_" }) -join " | "
-    throw "Failed to stage resource directory (robocopy exit code $LASTEXITCODE): $Source. Output tail: $robocopyTail"
+    throw "Failed to stage resource directory (robocopy exit code $robocopyExitCode): $Source. Output tail: $robocopyTail"
+  }
+  $global:LASTEXITCODE = 0
+}
+
+function Test-StageReparsePoint {
+  param([string]$Path)
+  # DirectoryInfo.Attributes stats the entry itself (link attributes on
+  # Windows, lstat on Unix), so broken links also report ReparsePoint. On Unix
+  # a missing path can surface as Attributes = -1 (all bits set), so exclude -1
+  # explicitly rather than testing bits on it.
+  try {
+    $attributes = [System.IO.DirectoryInfo]::new($Path).Attributes
+    if ([int]$attributes -eq -1) {
+      return $false
+    }
+    return (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+  } catch {
+    return $false
+  }
+}
+
+function Remove-StageReparseLink {
+  param([string]$Entry)
+  # Non-recursive Directory.Delete unlinks a junction/symlink without touching
+  # its target. Never use recursive deletion on a reparse-point directory.
+  try {
+    $item = [System.IO.DirectoryInfo]::new($Entry)
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+      $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+    }
+  } catch { }
+  try { [System.IO.Directory]::Delete($Entry, $false) } catch { }
+  # Some runtimes resolve the target during non-recursive Delete and throw on
+  # a broken link; provider removal without -Recurse unlinks the link itself.
+  if (Test-StageReparsePoint -Path $Entry) {
+    try { Remove-Item -LiteralPath (Get-PlainStagePath $Entry) -Force -Confirm:$false -ErrorAction Stop } catch { }
   }
 }
 
@@ -297,14 +338,22 @@ function Copy-DirectoryContents {
 # the root behind, which made the next collection abort at the fail-closed
 # root-exists check below. Files are made writable first (Remove-Item -Force
 # also cleared the read-only attribute; Directory.Delete does not), hidden
-# entries are included, and reparse-point directories are deleted as links
-# without ever being descended into, so nothing outside the tree is touched.
+# entries are included, and reparse-point directories (children AND the root
+# itself) are deleted as links without ever being descended into, so nothing
+# outside the tree is touched.
 function Clear-StagingTree {
   param([string]$Path)
+  $root = Get-StageExtendedPath $Path
+  # Inspect the root before Test-Path (which follows links) and before pushing
+  # it onto the walk stack: a staging root pre-existing as a junction/symlink
+  # must be unlinked as a link, never enumerated into its target.
+  if (Test-StageReparsePoint -Path $root) {
+    Remove-StageReparseLink -Entry $root
+    return
+  }
   if (-not (Test-Path -LiteralPath $Path)) {
     return
   }
-  $root = Get-StageExtendedPath $Path
   $files = [System.Collections.Generic.List[string]]::new()
   $directories = [System.Collections.Generic.List[string]]::new()
   $reparseDirectories = [System.Collections.Generic.List[string]]::new()
@@ -329,7 +378,7 @@ function Clear-StagingTree {
   # Per-entry try/catch: one locked entry must not abort unrelated deletions.
   # Leftovers stay on disk and trip the caller's fail-closed root-exists check.
   foreach ($entry in $reparseDirectories) {
-    try { [System.IO.Directory]::Delete($entry, $false) } catch { }
+    Remove-StageReparseLink -Entry $entry
   }
   foreach ($entry in $files) {
     try {
@@ -371,11 +420,11 @@ if ($ValidateOnly) {
   try {
     $manifest = ConvertFrom-Json -InputObject $manifestJson
   } catch {
-    # Windows PowerShell 5.1's JSON cmdlets cap at JavaScriptSerializer's
-    # ~2 MB MaxJsonLength; a large staged inventory fails there before any
-    # schema check. Name the real cause instead of surfacing the raw
-    # serializer error.
-    throw "NSIS staging manifest.json could not be parsed ($($_.Exception.Message)). Windows PowerShell 5.1's JSON parser fails once the document exceeds ~2 MB; shrink the staged inventory, or run this step manually under PowerShell 7 (every shipped pipeline entry point spawns Windows PowerShell 5.1)."
+    # Windows PowerShell 5.1's ConvertFrom-Json raises MaxJsonLength to
+    # Int32.MaxValue, so realistic staged manifests do not hit the 2 MB
+    # default of a standalone JavaScriptSerializer. Name the parse failure
+    # and give actionable regeneration guidance on both PowerShell editions.
+    throw "NSIS staging manifest.json could not be parsed ($($_.Exception.Message)). Run 'npm run build:nsis:stage' to regenerate the staged manifest."
   }
   if ([int]$manifest.schemaVersion -ne 3) {
     throw "NSIS staging manifest schema is outdated. Run 'npm run build:nsis:stage' again."
@@ -526,9 +575,9 @@ $manifest = [ordered]@{
 try {
   $manifestJson = $manifest | ConvertTo-Json -Depth 8
 } catch {
-  # Same 5.1 JavaScriptSerializer cap as the -ValidateOnly parser: name the
-  # real cause when a large staged inventory outgrows the serializer.
-  throw "NSIS staging manifest.json could not be serialized ($($_.Exception.Message)). Windows PowerShell 5.1's JSON serializer fails once the document exceeds ~2 MB; shrink the staged inventory, or run this step manually under PowerShell 7 (every shipped pipeline entry point spawns Windows PowerShell 5.1)."
+  # Same as the -ValidateOnly parser above: keep the failure named and
+  # actionable without claiming an inaccurate 2 MB cmdlet size cap.
+  throw "NSIS staging manifest.json could not be serialized ($($_.Exception.Message)). Inspect the staged resource inventory and run 'npm run build:nsis:stage' again."
 }
 Write-Utf8WithoutBom -Path $manifestPath -Content $manifestJson
 
