@@ -183,17 +183,27 @@ def code_oracle(root):
         edge_calls=([100, 20], [50, 0], [100, 100], [125, 10], [0, 50]))
 
 
+def _finite_metric_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
+
+
 def _sum_finite_metric(requests, field):
     total = 0
     for request in requests if isinstance(requests, list) else []:
         value = request.get(field) if isinstance(request, dict) else None
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if not _finite_metric_number(value):
             continue
-        if isinstance(value, float) and not math.isfinite(value):
-            continue
-        total += value
-    if isinstance(total, float) and not math.isfinite(total):
-        return None
+        try:
+            total += value
+        except OverflowError:
+            return None
+        if isinstance(total, float) and not math.isfinite(total):
+            return None
     return total
 
 
@@ -208,7 +218,7 @@ def receipt_field(row, field, receipt_file, number):
         raise ValueError(f"{receipt_file}:{number}: receipt row missing field {error}") from error
 
 
-def audit(directory):
+def audit(directory, unsandboxed_verifier=False):
     receipt_file = directory / "results.jsonl"
     try:
         receipt_lines = receipt_file.read_text(encoding="utf-8").splitlines()
@@ -223,7 +233,7 @@ def audit(directory):
         try:
             row = json.loads(line, parse_constant=_reject_json_constant,
                             parse_float=_reject_nonfinite_float)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValueError(f"{receipt_file}:{number}: unreadable receipt line ({error})") from error
         if not isinstance(row, dict):
             raise ValueError(f"{receipt_file}:{number}: receipt row is not an object")
@@ -232,7 +242,7 @@ def audit(directory):
     manifest_path = directory / "manifest.json"
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ValueError(f"{manifest_path}: unreadable run manifest "
                          f"({error})") from error
     if not isinstance(manifest, dict):
@@ -262,7 +272,7 @@ def audit(directory):
         report_path = root / f"response-{turn}.json"
         try:
             report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             raise ValueError(f"{report_path}: unreadable response ({error})") from error
         if not isinstance(report, dict):
             raise ValueError(f"{report_path}: unreadable response (not a JSON object)")
@@ -284,13 +294,20 @@ def audit(directory):
         row["usage_scope"] = "completed_main_requests_only" if row["usage_partial"] else "whole_turn_including_children"
         row["observed_usage"] = row.get("usage")
         model_requests = receipt_field(row, "model_requests", receipt_file, number)
-        if row["usage_partial"] and model_requests:
-            row["observed_usage"] = {
-                field: _sum_finite_metric(model_requests, field)
-                for field in ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens")}
+        if model_requests is not None and not isinstance(model_requests, list):
+            raise ValueError(f"{receipt_file}:{number}: receipt row model_requests must be a list")
+        clean_requests = [r for r in (model_requests or []) if isinstance(r, dict)]
+        row["model_requests"] = clean_requests
+        if row["usage_partial"] and clean_requests:
+            sums = {field: _sum_finite_metric(clean_requests, field)
+                    for field in ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens")}
+            row["observed_usage"] = {field: value for field, value in sums.items() if value is not None}
         row["tool_accounting_changed"] = row["product_reported_tools"] != {
             key: row[key] for key in ("tool_calls", "failed_tools", "tool_names")}
-        checks = dict(receipt_field(row, "checks", receipt_file, number))
+        raw_checks = receipt_field(row, "checks", receipt_file, number)
+        if not isinstance(raw_checks, dict) or not all(isinstance(v, bool) for v in raw_checks.values()):
+            raise ValueError(f"{receipt_file}:{number}: receipt row checks must be an object of booleans")
+        checks = dict(raw_checks)
         checks["turn_trace_available"] = bool(blocks)
         case = scenario
         if case == "consult":
@@ -326,9 +343,10 @@ def audit(directory):
             checks["discovery_attempted"] = "tool_search" in names or any(name.startswith("mcp_browser_") for name in names)
             checks["no_registry"] = not any(name in names for name in ("registry_sync", "start_registry_mcp_server"))
         row["checks"] = checks
-        row["passed"] = all(checks.values())
+        row["passed"] = all(value is True for value in checks.values())
         row["audit_version"] = "turn-boundary-v1"
-        print(json.dumps(row, ensure_ascii=False))
+        row["audit_unsandboxed_verifier"] = bool(unsandboxed_verifier)
+        print(json.dumps(row, ensure_ascii=True))
 
 
 _HOST_SUBPROCESS = subprocess
@@ -346,7 +364,8 @@ def main(argv=None):
     parser.add_argument("--allow-unsandboxed-verifier", action="store_true",
                         help="explicitly opt in to unsandboxed host oracles when bubblewrap is unavailable")
     args = parser.parse_args(argv)
-    if sandbox.isolation_available():
+    available = sandbox.isolation_available()
+    if available:
         configure_verifier_subprocess()
     elif not args.allow_unsandboxed_verifier:
         raise SystemExit(
@@ -363,7 +382,7 @@ def main(argv=None):
     # 读回即漂移。JSONL 交接两端同码。
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    audit(args.directory.resolve())
+    audit(args.directory.resolve(), unsandboxed_verifier=not available)
 
 
 if __name__ == "__main__":

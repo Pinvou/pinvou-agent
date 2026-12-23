@@ -169,10 +169,13 @@ def read_rows(path):
             raise ValueError(f"{path}:{number}: unreadable JSONL line ({error})") from error
         if not isinstance(row, dict):
             raise ValueError(f"{path}:{number}: JSONL row is not an object")
+        run_id = row.get("run_id")
+        if run_id is not None and (not isinstance(run_id, str) or not run_id):
+            raise ValueError(f"{path}:{number}: receipt row run_id is unhashable or not a non-empty string")
         try:
             key = tuple(row[field] for field in KEY_FIELDS)
             hash(key)
-            hash(row.get("run_id"))
+            hash(run_id)
         except KeyError as error:
             raise ValueError(f"{path}:{number}: receipt row missing field {error}") from error
         except TypeError as error:
@@ -191,22 +194,24 @@ def verify_manifest_binding(receipts, row_runs):
         if not manifest.is_file():
             continue
         try:
-            declared = json.loads(manifest.read_text(encoding="utf-8")).get("run_id")
-        except (OSError, ValueError, AttributeError) as error:
+            manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
+            if not isinstance(manifest_data, dict):
+                raise ValueError("manifest is not a JSON object")
+            declared = manifest_data.get("run_id")
+        except (OSError, ValueError, RecursionError) as error:
             # manifest 存在但不可读/非 JSON/非对象：绑定核验无法进行，与其
             # 让校准带着裸 traceback 死掉，不如指名道姓地失败（缺 run_id
             # 的历史档案仍按 docstring 语义跳过）。
             raise SystemExit(f"unreadable run manifest beside receipts: {manifest}: {error}") from error
-        if declared:
-            try:
-                manifest_runs.add(declared)
-            except TypeError as error:
-                raise SystemExit(f"manifest run_id is not hashable: {manifest}") from error
+        if declared is not None:
+            if not isinstance(declared, str) or not declared:
+                raise SystemExit(f"manifest run_id must be a non-empty string: {manifest}")
+            manifest_runs.add(declared)
     bound_rows = {value for value in row_runs if value is not None}
     if manifest_runs and bound_rows and manifest_runs != bound_rows:
         raise SystemExit(f"receipts do not belong to the run manifest beside them: "
-                         f"manifest run_id {sorted(manifest_runs)!r} vs receipt run_id "
-                         f"{sorted(bound_rows)!r}")
+                         f"manifest run_id {sorted(map(str, manifest_runs))!r} vs receipt run_id "
+                         f"{sorted(map(str, bound_rows))!r}")
 
 
 if __name__ == "__main__":

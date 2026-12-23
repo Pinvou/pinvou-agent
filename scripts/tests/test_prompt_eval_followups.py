@@ -196,23 +196,26 @@ class GraderComplexityAndDeepJsonTests(unittest.TestCase):
             self.assertFalse(third_checks["third_root_rules"])
 
     def test_grade_deep_assistant_text_recursion_fails_closed(self):
-        deep = "[" * 12000 + "]" * 12000
+        # Python 3.15's iterative JSON scanner parses 12k brackets without
+        # RecursionError; fault-inject json.loads RecursionError deterministically
+        # so the grader's except RecursionError branch is exercised on every version.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "primary").mkdir()
             home = root / "home"
             home.mkdir()
-            report = {"assistant_text": deep, "status": "completed", "tool_events": []}
+            report = {"assistant_text": "[" * 12000 + "]", "status": "completed", "tool_events": []}
             snap = suite.project_snapshot(root / "primary")
-            out, _ = cases.grade("json_output", 0, root, home, report, None, snap, [], suite, audit)
-            self.assertFalse(out["json_correct"])
-            for module, case_name, key in (
-                (retest_cases, "json_escape", "exact_json"),
-                (repair_cases, "relative_json", "exact_facts_json"),
-                (repair_cases, "absolute_json", "exact_facts_json"),
-            ):
-                result, _ = module.grade(case_name, 0, root, home, report, None, snap, [], suite, audit)
-                self.assertFalse(result[key])
+            with patch.object(cases.json, "loads", side_effect=RecursionError("deep json")):
+                out, _ = cases.grade("json_output", 0, root, home, report, None, snap, [], suite, audit)
+                self.assertFalse(out["json_correct"])
+                for module, case_name, key in (
+                    (retest_cases, "json_escape", "exact_json"),
+                    (repair_cases, "relative_json", "exact_facts_json"),
+                    (repair_cases, "absolute_json", "exact_facts_json"),
+                ):
+                    result, _ = module.grade(case_name, 0, root, home, report, None, snap, [], suite, audit)
+                    self.assertFalse(result[key])
 
 
 community_driver = load_module("followup_community_driver", "eval-prompt-community.py")
@@ -248,9 +251,8 @@ class RequestMetricsAndSnapshotTests(unittest.TestCase):
             self.assertEqual(loaded, [row])
             self.assertNotIn("Infinity", receipt.read_text(encoding="utf-8"))
 
-    def test_request_metrics_arbitrary_precision_int_does_not_overflow(self):
+    def test_request_metrics_rejects_unbounded_ints_and_sums_never_overflow(self):
         huge_in = 10 ** 400
-        huge_out = 10 ** 800
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             sid = "sess-bigint"
@@ -259,22 +261,54 @@ class RequestMetricsAndSnapshotTests(unittest.TestCase):
             lines = [
                 json.dumps({"event": "user_start"}),
                 json.dumps({"event": "model_request_metric", "input_tokens": huge_in,
-                            "output_tokens": huge_out, "ttft_ms": 1}),
+                            "output_tokens": 5, "ttft_ms": 1}),
+                json.dumps({"event": "model_request_metric", "input_tokens": 4,
+                            "output_tokens": 5, "ttft_ms": huge_in}),
+                json.dumps({"event": "model_request_metric", "input_tokens": -3, "output_tokens": 5}),
                 json.dumps({"event": "model_request_metric", "input_tokens": 3, "output_tokens": 4}),
             ]
             (timing_dir / "timing_events.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
-            metrics = suite.request_metrics(home, sid)
-            self.assertEqual(len(metrics), 2)
-            self.assertEqual(metrics[0]["input_tokens"], huge_in)
-            self.assertEqual(metrics[0]["output_tokens"], huge_out)
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                metrics = suite.request_metrics(home, sid)
+            self.assertEqual(len(metrics), 1)
+            self.assertEqual(metrics[0]["input_tokens"], 3)
+            self.assertEqual(stderr.getvalue().count("\n"), 1)
 
-            receipt = home / "results.jsonl"
-            row = {"model_id": "m", "scenario": "code_fix", "turn": 0, "passed": False,
-                   "model_requests": metrics, "usage": None}
-            receipt.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
-            loaded = suite.load_receipts(receipt)
-            self.assertEqual(loaded, [row])
-            self.assertIs(type(loaded[0]["model_requests"][0]["input_tokens"]), int)
+            # Mixed huge int + float and float overflow never raise and never
+            # produce None fields that break token sums downstream.
+            observed = community_driver.compute_observed_usage(
+                None, [{"input_tokens": huge_in, "output_tokens": 1e308},
+                       {"input_tokens": 1.5}, {"output_tokens": 1e308}])
+            self.assertEqual(observed.get("input_tokens"), 1.5)
+            self.assertNotIn("output_tokens", observed)
+            self.assertTrue(all(isinstance(v, (int, float)) for v in observed.values()))
+            self.assertEqual(audit._sum_finite_metric(
+                [{"input_tokens": huge_in}, {"input_tokens": 1.5}], "input_tokens"), 1.5)
+
+            # Audit -> summarize-prompt-eval round-trip tolerates non-dict
+            # model_requests entries and float-overflow sums.
+            sum_eval = load_module("followup_sum_eval", "summarize-prompt-eval.py")
+            root = Path(directory) / "audit"
+            trial = root / "m0-r0-consult"
+            trial.mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["hi"]}), encoding="utf-8")
+            row = dict(variant="candidate", model="fixture-model", elapsed_secs=1.0, return_code=0,
+                       model_id="m1", repetition=0, scenario="consult", turn=0, passed=False,
+                       tool_calls=0, failed_tools=0, tool_names=[], checks={}, usage=None,
+                       model_requests=[{"input_tokens": 1e308, "ttft_ms": 5},
+                                       {"input_tokens": 1e308, "ttft_ms": huge_in}, "not-a-dict"])
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root, unsandboxed_verifier=True)
+            audited = json.loads(out.getvalue().strip())
+            self.assertTrue(audited["audit_unsandboxed_verifier"])
+            self.assertEqual(audited["model_requests"], row["model_requests"][:2])
+            self.assertTrue(all(isinstance(v, (int, float)) for v in audited["observed_usage"].values()))
+            audited["model_requests"].append({"ttft_ms": huge_in})
+            summary = sum_eval.summarize([audited], require_complete_families=False)
+            self.assertIsInstance(summary["usage"], dict)
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX mkfifo")
     def test_project_snapshot_records_fifo_marker(self):
@@ -339,7 +373,68 @@ class CommunityLiveLoopContainmentTests(unittest.TestCase):
         rows, _text, args = self._run_driver(json.dumps(report), on_process=tamper)
         self.assertEqual(len(rows), 2)
         for row in rows:
+            self.assertFalse(row["passed"])
             self.assertFalse(row["checks"]["turn_trace_available"])
+            self.assertTrue(row["dimensions"])
+            for dimension in row["dimensions"].values():
+                self.assertFalse(dimension["turn_trace_available"])
+
+    @staticmethod
+    def _write_session_with_tool(home, sid, tool_block, with_result=True):
+        case_file = home.parent / "case.json"
+        if not case_file.is_file():
+            return
+        case_data = json.loads(case_file.read_text(encoding="utf-8"))
+        messages = []
+        for index, prompt in enumerate(case_data["prompts"]):
+            messages.append({"role": "user", "content": [{"type": "text", "text": prompt}]})
+            if index == 0:
+                messages.append({"role": "assistant", "content": [tool_block]})
+                if with_result:
+                    messages.append({"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": tool_block.get("id"),
+                         "is_error": False, "content": "ok"}]})
+        session_dir = home / "sessions"
+        session_dir.mkdir(parents=True, exist_ok=True)
+        (session_dir / f"{sid}.json").write_text(
+            json.dumps({"messages": messages}), encoding="utf-8")
+
+    def test_lone_surrogate_tool_name_session_still_writes_receipts(self):
+        report = {"status": "completed", "session_id": "sess-sur",
+                  "assistant_text": "ok", "tool_events": [], "usage": None}
+        tool = {"type": "tool_use", "id": "t-sur", "name": "\ud800", "input": {}}
+
+        def tamper(args):
+            for home in args.output.glob("trials/*/home"):
+                self._write_session_with_tool(home, "sess-sur", tool)
+
+        rows, raw, _args = self._run_driver(json.dumps(report), on_process=tamper)
+        self.assertEqual(len(rows), 2)
+        self.assertIn("\ud800", rows[0]["tool_names"])
+        self.assertNotIn("\ud800", raw)
+
+    def test_deep_tool_input_session_does_not_crash_repair_loop(self):
+        very_deep = "python datetime calendar"
+        for _ in range(5000):
+            very_deep = [very_deep]
+        self.assertEqual(repair_cases.input_text({"command": very_deep}), "python datetime calendar")
+        nested = "python datetime calendar"
+        for _ in range(800):
+            nested = [nested]
+        report = {"status": "completed", "session_id": "sess-deep-input",
+                  "assistant_text": repair_cases.NEXT_MONDAY, "tool_events": [], "usage": None}
+        tool = {"type": "tool_use", "id": "t-deep", "name": "bash",
+                "input": {"command": nested}}
+
+        def tamper(args):
+            for home in args.output.glob("trials/*/home"):
+                self._write_session_with_tool(home, "sess-deep-input", tool)
+
+        self.assertEqual(repair_cases.input_text({"a": ["x", 1, {"b": "y"}], "c": "z"}), "x  y z")
+        with patch.object(community_driver, "cases", repair_cases):
+            rows, _raw, _args = self._run_driver(
+                json.dumps(report), on_process=tamper, case_name="absolute_requested")
+        self.assertEqual(len(rows), 2)
 
     def test_poisoned_timing_lines_cannot_brick_resume_or_crash_usage_sum(self):
         report = {"status": "completed", "session_id": "sess-metric",
@@ -481,6 +576,165 @@ class ProxyDrainFollowupTests(unittest.TestCase):
                 conn.close()
         finally:
             proxy.close()
+
+    def test_idle_keepalive_uses_idle_timeout_not_header_deadline(self):
+        proxy = self._proxy()
+        port = proxy.server.server_port
+        cap = proxy.settings["advanced"]["saved_models"][0]["api_key"]
+
+        class _Resp:
+            code = 200
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read1(self, _size=-1):
+                if getattr(self, "_done", False):
+                    return b""
+                self._done = True
+                return b'{"ok":true}'
+
+            def read(self, _size=-1):
+                return self.read1(_size)
+
+        opener = SimpleNamespace(open=lambda *_a, **_k: _Resp())
+        try:
+            with patch.object(proxy_module, "HEADER_READ_DEADLINE_SECONDS", 0.2), \
+                    patch.object(proxy_module, "IDLE_KEEPALIVE_TIMEOUT_SECONDS", 2.0), \
+                    patch.object(proxy_module, "build_opener", return_value=opener):
+                # Brand-new socket that never sends bytes still times out fast.
+                raw = socket.create_connection(("127.0.0.1", port), timeout=3)
+                try:
+                    started = time.monotonic()
+                    self.assertEqual(raw.recv(1), b"")
+                    self.assertLess(time.monotonic() - started, 1.2)
+                finally:
+                    raw.close()
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    for _ in range(2):
+                        conn.request("POST", "/v1/chat/completions", body=b'{"model":"m"}',
+                                     headers={"Authorization": "Bearer " + cap,
+                                              "Content-Type": "application/json"})
+                        resp = conn.getresponse()
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.read(), b'{"ok":true}')
+                        time.sleep(0.5)  # > 0.2s header budget, < 2.0s idle budget
+                finally:
+                    conn.close()
+        finally:
+            proxy.close()
+
+    def test_stdlib_414_431_501_rejections_drain_large_bodies(self):
+        proxy = self._proxy()
+        port = proxy.server.server_port
+        body = b"x" * (4 * 1024 * 1024)
+        try:
+            for method, path, headers, expected in (
+                ("PUT", "/v1/chat/completions", {}, 501),
+                ("POST", "/" + "a" * 70000, {}, 414),
+                ("POST", "/v1/chat/completions", {"X-Pad": "h" * 70000}, 431),
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    conn.request(method, path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, expected)
+                    self.assertTrue(resp.read())
+                finally:
+                    conn.close()
+        finally:
+            proxy.close()
+
+    def test_overload_fallback_with_busy_drainers_still_delivers_503(self):
+        proxy = self._proxy()
+        slots = proxy.server._handler_slots
+        drainers = proxy.server._overload_drainers
+        for _ in range(proxy_module.MAX_PROXY_CONCURRENCY):
+            self.assertTrue(slots.acquire(blocking=False))
+        for _ in range(proxy_module.MAX_OVERLOAD_DRAIN_WORKERS):
+            self.assertTrue(drainers.acquire(blocking=False))
+        statuses = []
+        errors = []
+
+        def client():
+            conn = http.client.HTTPConnection("127.0.0.1", proxy.server.server_port, timeout=5)
+            try:
+                conn.request("POST", "/v1/chat/completions", body=b"x" * (256 * 1024))
+                resp = conn.getresponse()
+                resp.read()
+                statuses.append(resp.status)
+            except Exception as error:  # noqa: BLE001 - collected and asserted below
+                errors.append(error)
+            finally:
+                conn.close()
+
+        try:
+            threads = [threading.Thread(target=client) for _ in range(12)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+            self.assertEqual(errors, [])
+            self.assertEqual(statuses, [503] * 12)
+        finally:
+            for _ in range(proxy_module.MAX_PROXY_CONCURRENCY):
+                slots.release()
+            for _ in range(proxy_module.MAX_OVERLOAD_DRAIN_WORKERS):
+                drainers.release()
+            proxy.close()
+
+
+class StrictReaderFollowupTests(unittest.TestCase):
+    def test_run_id_types_and_manifest_binding_strict(self):
+        apply_mod = load_module("followup_apply_adjudication", "apply-prompt-adjudication.py")
+        cal_mod = load_module("followup_retest_cal", "prompt_eval_retest_calibration.py")
+        fields = set(cal_mod.KEY_FIELDS) | {"model_id", "repetition", "scenario", "turn"}
+        base = {field: "v" for field in fields}
+        base["repetition"] = 0
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rows.jsonl"
+            for bad_run in (True, 1, []):
+                row = dict(base, run_id=bad_run)
+                path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    cal_mod.read_rows(path)
+            for bad_run in (True, 1, []):
+                row = dict(base, run_id=bad_run)
+                path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    apply_mod.read_jsonl_named(path)
+            valid = dict(base, run_id="run-ok")
+            path.write_text(json.dumps(valid) + "\n", encoding="utf-8")
+            self.assertEqual(len(cal_mod.read_rows(path)), 1)
+            self.assertEqual(len(apply_mod.read_jsonl_named(path)), 1)
+
+            manifest_dir = Path(directory)
+            (manifest_dir / "manifest.json").write_text(json.dumps({"run_id": []}), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                cal_mod.verify_manifest_binding([manifest_dir / "rows.jsonl"], {"run-ok"})
+
+    def test_audit_rejects_non_dict_or_non_bool_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = dict(model_id="m1", repetition=0, scenario="consult", turn=0, passed=False,
+                       tool_calls=0, failed_tools=0, tool_names=[], checks="xy", usage=None,
+                       model_requests=[])
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"results\.jsonl:1: receipt row checks"):
+                audit.audit(root)
+
+    def test_trial_file_text_preserves_universal_newline_semantics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "notes.txt").write_bytes(b"one\r\ntwo\rthree\n")
+            self.assertEqual(sandbox.trial_file_text(root, "notes.txt"), "one\ntwo\nthree\n")
 
 
 if __name__ == "__main__":

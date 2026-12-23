@@ -105,6 +105,7 @@ class BoundedThreadingMixIn:
                     request.sendall(OVERLOAD_RESPONSE)
                 except OSError:
                     pass
+                drain_socket_bounded(request, budget=0.02)
                 self.shutdown_request(request)
                 return
             try:
@@ -116,6 +117,7 @@ class BoundedThreadingMixIn:
                     request.sendall(OVERLOAD_RESPONSE)
                 except OSError:
                     pass
+                drain_socket_bounded(request, budget=0.02)
                 self.shutdown_request(request)
             return
         thread = threading.Thread(target=self._process_bounded_request,
@@ -161,6 +163,9 @@ class _HeaderDeadlineStream:
         self._raw = raw
         self._buffer = bytearray()
         self._deadline = None
+
+    def has_buffered_data(self):
+        return bool(self._buffer)
 
     def begin_headers(self, budget_seconds):
         self._deadline = time.monotonic() + budget_seconds
@@ -238,8 +243,8 @@ def validate_upstream_key(key):
     static (credential-free) configuration error before serving."""
     if not isinstance(key, str):
         raise ValueError("configured model credential must be a string")
-    stripped = key.strip()
-    if not stripped or "\r" in stripped or "\n" in stripped or "\x00" in stripped:
+    stripped = key.strip(" \t\r\n")
+    if not stripped or any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in stripped):
         raise ValueError("configured model credential is empty or contains invalid characters")
     try:
         stripped.encode("latin-1")
@@ -317,13 +322,30 @@ class ModelProxy:
 
             def setup(self):
                 super().setup()
+                self._served_requests = 0
                 self._header_stream = _HeaderDeadlineStream(self.connection, self.rfile)
                 self.rfile = self._header_stream
 
             def handle_one_request(self):
+                # Established keep-alive idle waits use IDLE_KEEPALIVE_TIMEOUT_SECONDS;
+                # a brand-new connection that never sends byte one still gets only
+                # HEADER_READ_DEADLINE_SECONDS so idle fresh sockets cannot hold slots.
+                if not self._header_stream.has_buffered_data():
+                    idle_budget = (IDLE_KEEPALIVE_TIMEOUT_SECONDS if self._served_requests
+                                   else HEADER_READ_DEADLINE_SECONDS)
+                    try:
+                        self.connection.settimeout(idle_budget)
+                        ready, _, _ = select.select([self.connection], [], [], idle_budget)
+                    except OSError:
+                        self.close_connection = True
+                        return
+                    if not ready:
+                        self.close_connection = True
+                        return
                 self._header_stream.begin_headers(HEADER_READ_DEADLINE_SECONDS)
                 try:
                     super().handle_one_request()
+                    self._served_requests += 1
                 finally:
                     self._header_stream.end_headers()
                     try:
@@ -340,16 +362,28 @@ class ModelProxy:
             def do_POST(self):
                 self.forward()
 
-            def reject(self, code, message=None):
-                self.close_connection = True
+            def send_error(self, code, message=None, explain=None):
                 try:
-                    self.send_error(code, message)
+                    super().send_error(code, message, explain)
+                finally:
+                    if self.close_connection:
+                        self._drain_reject_body(0.1 if code == 408 else 0.3)
+
+            def _drain_reject_body(self, budget):
+                if getattr(self, "_reject_drained", False):
+                    return
+                self._reject_drained = True
+                try:
                     self.wfile.flush()
                 except OSError:
                     pass
                 # Runs on a handler thread (never the accept loop): drain unread
                 # request bytes so clients receive the HTTP status before FIN.
-                drain_socket_bounded(self.connection, budget=0.1 if code == 408 else 0.3)
+                drain_socket_bounded(self.connection, budget=budget)
+
+            def reject(self, code, message=None):
+                self.close_connection = True
+                self.send_error(code, message)
 
             def content_length(self):
                 values = self.headers.get_all("Content-Length")

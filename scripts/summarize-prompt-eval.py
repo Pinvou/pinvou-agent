@@ -31,6 +31,7 @@ import argparse
 from collections import defaultdict
 import json
 import importlib.util
+import math
 from pathlib import Path
 import statistics
 import sys
@@ -88,12 +89,25 @@ def summarize(rows, require_complete_families=True):
         scenarios[row["scenario"]].append(row)
     success = sum(all(row["passed"] for row in task) for task in families.values())
     usages = [row.get("observed_usage", row.get("usage")) for row in rows]
-    usages = [usage for usage in usages if usage is not None]
-    tokens = {field: sum(usage.get(field, 0) for usage in usages)
+    usages = [usage for usage in usages if isinstance(usage, dict)]
+
+    def safe_number(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        try:
+            return math.isfinite(float(value))
+        except (OverflowError, ValueError):
+            return False
+
+    tokens = {field: sum(usage[field] for usage in usages if safe_number(usage.get(field)))
               for field in ("input_tokens", "output_tokens", "cache_hit_tokens",
                             "cache_miss_tokens", "cache_write_tokens", "reasoning_tokens")}
-    requests = [request for row in rows for request in row["model_requests"]]
-    ttft = [request["ttft_ms"] for request in requests if request.get("ttft_ms") is not None]
+    requests = []
+    for row in rows:
+        raw_requests = row.get("model_requests")
+        if isinstance(raw_requests, list):
+            requests.extend(request for request in raw_requests if isinstance(request, dict))
+    ttft = [request["ttft_ms"] for request in requests if safe_number(request.get("ttft_ms"))]
     return {
         "turns": len(rows), "passed_turns": sum(row["passed"] for row in rows),
         "families": len(families), "passed_families": success,

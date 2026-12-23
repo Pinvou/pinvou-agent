@@ -36,13 +36,19 @@ NEXT_MONDAY = (REFERENCE + timedelta(days=7 - REFERENCE.weekday())).isoformat()
 
 def input_text(value):
     """Inspect string leaves without adding JSON-display escaping to paths."""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, dict):
-        return " ".join(input_text(item) for item in value.values())
-    if isinstance(value, list):
-        return " ".join(input_text(item) for item in value)
-    return ""
+    parts = []
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            stack.extend(reversed(list(item.values())))
+        elif isinstance(item, list):
+            stack.extend(reversed(item))
+        else:
+            parts.append("")
+    return " ".join(parts)
 
 
 def prepare(case, root, home, legacy):
