@@ -113,32 +113,39 @@ A transport interruption notice only describes automatic recovery. A user
 can continue a turn from a checkpoint once the Engine has actually saved it.
 Off-turn/background child observations persist in an independent `agent:<id>`
 group with their operation identity. Anonymous `waiting` receipts (missing
-`operation_id`) continue one existing same-turn anonymous pending candidate
+`operation_id`) continue one existing same-`turn_id` anonymous pending candidate
 with `entry.attempt <= receipt.attempt`, picked deterministically (unique exact
 attempt, else highest qualifying attempt then lowest sequence number), and only
 mint a fresh per-agent `pinvou-anonymous-N` id when no continuation candidate
-exists; minting skips ids already present in live pending entries or tombstones.
-Anonymous terminals consider all same-turn anonymous pending entries (no
-cross-turn fallback) and use the same deterministic selector extended with a
-lowest-sequence fallback when every candidate is ahead of the terminal's
-attempt: they stamp the chosen entry's synthetic `operation_id` and remove only
-that entry. An unmatched anonymous terminal with zero same-turn candidates is
-neither published live nor written to the timeline, because
+exists; minting skips ids already present in live pending entries or tombstones,
+and per-agent counters are never reset within a forwarder's lifetime so closed
+card ids are never re-minted (equal-attempt initial waits intentionally coalesce
+into one card). Anonymous terminals match only same-`turn_id` anonymous entries
+whose `attempt <= receipt.attempt` via the same selector: they stamp the chosen
+entry's synthetic `operation_id` and remove only that entry. A behind-attempt
+terminal with only ahead candidates and any unmatched anonymous terminal are
+suppressed — neither published live nor written to the timeline — because
 `upsertRecoveryNotice` matches cards strictly by `(agent_id, operation_id)`
-while every forwarder anonymous card carries a synthetic `operation_id` — an
-unstamped terminal would open a new orphan card and row instead of closing a
-live card. Named terminals always pass through with their `operation_id`.
-Concurrent operations on one child are tracked separately. Tombstones are
-bounded and operation-scoped, and apply only to `recovered` receipts and
-worker-terminal settlement — `interrupted` removes the live pending entry
-immediately (closing its card) without tombstoning it, because CodeWhale's
-non-429 budget-exhaustion path can return the inner error and have the outer
-subagent loop retry `waiting` on the same round `operation_id`. `cancelled` and
-`stopped` likewise remove the live entry without tombstoning it, and anonymous
-terminals never create tombstones. Tombstoned operations ignore late waiting
-admissions without blocking later operations on the same agent, and pending-cap
-overflow settles evicted entries to `stopped` (published before the new
-`waiting`) rather than leaking live cards. Typed child terminal events settle
+while every forwarder anonymous card carries a synthetic `operation_id` (an
+unstamped non-`recovered` terminal would open a new orphan card and row, and an
+unstamped `recovered` would still append an orphan timeline row). Named
+terminals always pass through with their `operation_id`. Concurrent operations
+on one child are tracked separately; `turn_id: None` receipts only match other
+`turn_id: None` entries, so producers omitting `turn_id` share that scope.
+Tombstones are bounded and operation-scoped, and apply to `recovered` and
+`interrupted` receipts and worker-terminal settlement. `interrupted` is
+round-final in pinned CodeWhale: on non-429 budget exhaustion the cached
+`OperationRecovery` budget (`started`/`attempts`) is monotonic and immediately
+re-exhausts on the outer subagent retry with `QuotaWindow` before any new HTTP
+attempt or `waiting` (`llm_client/mod.rs:1215-1245`, `client.rs:5135-5167`),
+and the other `interrupted` sites carry `RateLimited`/`QuotaWindow` errors the
+outer loop aborts on. `cancelled` and `stopped` remove the live entry without
+tombstoning it because active-timeout and transport-stop paths can genuinely
+reopen the same `operation_id` with remaining budget, and anonymous terminals
+never create tombstones. Tombstoned operations ignore late waiting admissions
+without blocking later operations on the same agent, and pending-cap overflow
+settles evicted entries to `stopped` (published before the new `waiting`)
+rather than leaking live cards. Typed child terminal events settle
 live waiting notices without waiting for the parent turn to end. Live notices
 are emitted before durable timeline rows are serialized by one ordered
 background writer, which is flushed under a bounded timeout before
