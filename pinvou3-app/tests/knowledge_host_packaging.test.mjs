@@ -348,6 +348,7 @@ test('model_complete recognizes every MODEL_ONNX_CANDIDATES layout', () => {
   assert.ok(match, 'model_complete function must exist in helper');
   const script = `${match[0]}\nmodel_complete "$1"\n`;
   const completeNames = ['tokenizer.json', 'config.json', 'special_tokens_map.json', 'tokenizer_config.json'];
+  if (process.platform === 'win32') return;
   const tmp = mkdtempSync(path.join(tmpdir(), 'kh-model-complete-'));
   const cases = [
     { weights: ['model.onnx'], complete: true },
