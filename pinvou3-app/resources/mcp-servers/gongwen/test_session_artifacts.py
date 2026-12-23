@@ -1,0 +1,733 @@
+import errno
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+PACKAGE = Path(__file__).resolve().parent
+SERVER_PATH = PACKAGE / "server.py"
+MODULE_NAME = "pinvou_gongwen_server_test"
+
+
+def _load_server_module():
+    spec = importlib.util.spec_from_file_location(MODULE_NAME, SERVER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[MODULE_NAME] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(MODULE_NAME, None)
+        raise
+    return module
+
+
+try:
+    server = _load_server_module()
+except ModuleNotFoundError as exc:
+    try:
+        import pytest
+    except ModuleNotFoundError:
+        print("[SKIP] gongwen server dependencies unavailable: %s" % exc)
+        raise SystemExit(0)
+    pytest.skip("gongwen server dependencies unavailable: %s" % exc, allow_module_level=True)
+
+gbt9704_styles = server.gbt9704_styles
+
+REQUEST = {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {
+        "name": "make_gongwen",
+        "arguments": {
+            "filename": "session-fixture",
+            "文种": "通知",
+            "标题": "关于测试的通知",
+            "主送机关": "测试组：",
+            "正文": "请核实会话归属。",
+            "成文日期": "2026年11月26日",
+            "发文机关": "测试办公室",
+        },
+    },
+}
+INIT_MESSAGES = [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+]
+
+
+def _docx_text(path):
+    with zipfile.ZipFile(path) as document:
+        return document.read("word/document.xml").decode("utf-8")
+
+
+def _mcp_subprocess(args, requests, env=None, timeout=60):
+    stdin = "".join(json.dumps(m, ensure_ascii=False) + "\n" for m in requests)
+    proc = subprocess.run(
+        [sys.executable, "-B", str(SERVER_PATH), *args],
+        input=stdin.encode("utf-8"),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+    )
+    messages = {}
+    for line in proc.stdout.decode("utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        if isinstance(msg, dict) and "id" in msg:
+            messages[msg["id"]] = msg
+    return proc, messages
+
+
+def generate(artifacts, fallback, filename=REQUEST["params"]["arguments"]["filename"]):
+    request = {
+        **REQUEST,
+        "params": {
+            **REQUEST["params"],
+            "arguments": {**REQUEST["params"]["arguments"], "filename": filename},
+        },
+    }
+    proc, messages = _mcp_subprocess(
+        [f"--session-artifacts-dir={artifacts}"],
+        [*INIT_MESSAGES, request],
+        env={**os.environ, "PINVOU3_SESSION_ARTIFACTS": str(fallback)},
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"server exited {proc.returncode}: {proc.stderr.decode('utf-8', errors='replace')}"
+        )
+    init = messages[1].get("result", {})
+    assert init.get("serverInfo", {}).get("name") == "pinvou3-gongwen", init
+    call_result = messages[2].get("result") or {}
+    content = call_result.get("content") or []
+    if not content:
+        raise AssertionError(f"tools/call returned no content: {messages[2]}")
+    return json.loads(content[0]["text"])
+
+
+def _directory_redirect(path, target):
+    if os.name == "nt":
+        # A directory junction exercises the reparse-point check without
+        # requiring the Windows symbolic-link privilege on the test runner.
+        import _winapi
+
+        _winapi.CreateJunction(target, path)
+    else:
+        os.symlink(target, path, target_is_directory=True)
+
+
+class _IsolatedTestCase(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self._had_env = "PINVOU3_SESSION_ARTIFACTS" in os.environ
+        self._old_env = os.environ.get("PINVOU3_SESSION_ARTIFACTS")
+        self._old_session_dir = server._session_artifacts_dir
+        self._env_dir_ctx = tempfile.TemporaryDirectory(prefix="gongwen_test_env_")
+        os.environ["PINVOU3_SESSION_ARTIFACTS"] = self._env_dir_ctx.name
+        server._session_artifacts_dir = None
+
+    def tearDown(self):
+        server._session_artifacts_dir = self._old_session_dir
+        if self._had_env:
+            os.environ["PINVOU3_SESSION_ARTIFACTS"] = self._old_env
+        else:
+            os.environ.pop("PINVOU3_SESSION_ARTIFACTS", None)
+        self._env_dir_ctx.cleanup()
+        super().tearDown()
+
+
+class GongwenSessionArtifactsTest(_IsolatedTestCase):
+    def test_managed_connector_publishes_only_in_its_own_session(self):
+        with tempfile.TemporaryDirectory() as root:
+            sessions = Path(root) / "sessions"
+            first = sessions / "controlled-a" / "artifacts"
+            second = sessions / "controlled-b" / "artifacts"
+            fallback = sessions / "default" / "artifacts"
+
+            for destination in (first, second):
+                result = generate(destination, fallback)
+                self.assertTrue(result["ok"], result)
+                published = destination / "session-fixture.docx"
+                self.assertEqual(Path(result["path"]), published)
+                self.assertEqual(list(destination.iterdir()), [published])
+                self.assertIn("请核实会话归属。", _docx_text(published))
+
+            self.assertFalse(fallback.exists())
+
+    def test_hidden_and_office_lock_names_are_discoverable(self):
+        with tempfile.TemporaryDirectory() as root:
+            artifacts = Path(root) / "controlled" / "artifacts"
+            fallback = Path(root) / "default"
+            for filename in [".draft", "~$draft"]:
+                result = generate(artifacts, fallback, filename)
+                self.assertTrue(result["ok"], result)
+                published = artifacts / f"公文-{filename}.docx"
+                self.assertEqual(Path(result["path"]), published)
+                self.assertTrue(published.is_file())
+            self.assertFalse(fallback.exists())
+
+    def test_unavailable_session_directory_never_falls_back(self):
+        with tempfile.TemporaryDirectory() as root:
+            blocked = Path(root) / "unavailable"
+            blocked.write_text("blocked directory", encoding="utf-8")
+            fallback = Path(root) / "default"
+            fields = dict(REQUEST["params"]["arguments"])
+            fields.pop("filename")
+            with patch.object(server, "_session_artifacts_dir", str(blocked / "artifacts")):
+                result = server.make_gongwen(filename="session-fixture", **fields)
+            self.assertFalse(result["ok"], result)
+            self.assertNotIn("path", result)
+            self.assertEqual(list(Path(root).iterdir()), [blocked])
+            self.assertFalse(fallback.exists())
+
+    def test_env_session_artifacts_path_uses_staging_and_publish(self):
+        # Flag absent (_session_artifacts_dir is None): today's production
+        # PINVOU3_SESSION_ARTIFACTS path stages hidden temp renders and claims a
+        # fresh visible name without leaving stage dirs behind.
+        with tempfile.TemporaryDirectory() as root:
+            env_dir = os.path.join(root, "sessions", "default", "artifacts")
+            os.makedirs(env_dir)
+            fields = dict(REQUEST["params"]["arguments"])
+            fields.pop("filename")
+            with patch.dict(os.environ, {"PINVOU3_SESSION_ARTIFACTS": env_dir}):
+                first = server.make_gongwen(filename="result", **fields)
+                second = server.make_gongwen(filename="result", **fields)
+            self.assertTrue(first["ok"] and second["ok"], (first, second))
+            self.assertEqual(os.path.dirname(first["path"]), env_dir)
+            self.assertNotEqual(first["path"], second["path"])
+            self.assertEqual(sorted(os.listdir(env_dir)), ["result (2).docx", "result.docx"])
+            self.assertTrue(all(os.path.isfile(p) for p in (first["path"], second["path"])))
+
+    def test_env_session_artifacts_partial_render_leaves_nothing_visible(self):
+        with tempfile.TemporaryDirectory() as root:
+            env_dir = os.path.join(root, "artifacts")
+            os.makedirs(env_dir)
+            fields = dict(REQUEST["params"]["arguments"])
+            fields.pop("filename")
+
+            def render_then_fail(_fields, path):
+                with open(path, "wb") as handle:
+                    handle.write(b"partial")
+                raise OSError("injected write failure")
+
+            with patch.dict(os.environ, {"PINVOU3_SESSION_ARTIFACTS": env_dir}):
+                with patch.object(gbt9704_styles, "render_gongwen", side_effect=render_then_fail):
+                    failed = server.make_gongwen(filename="result", **fields)
+            self.assertFalse(failed["ok"], failed)
+            self.assertEqual(os.listdir(env_dir), [])
+
+
+class GongwenStagingGuardTest(_IsolatedTestCase):
+    def test_redirected_session_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "other-session")
+            session = os.path.join(root, "sessions", "controlled")
+            os.mkdir(target)
+            os.makedirs(os.path.dirname(session))
+            _directory_redirect(session, target)
+            destination = os.path.join(session, "artifacts")
+            with patch.object(server, "_session_artifacts_dir", destination):
+                result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertFalse(result["ok"], result)
+            self.assertIn("产物目录", result["error"], result)
+            self.assertEqual(os.listdir(target), [], "不得在重定向目标下创建产物目录")
+
+    def test_redirected_artifact_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "other-artifacts")
+            artifacts = os.path.join(root, "sessions", "controlled", "artifacts")
+            os.mkdir(target)
+            os.makedirs(os.path.dirname(artifacts))
+            _directory_redirect(artifacts, target)
+            with patch.object(server, "_session_artifacts_dir", artifacts):
+                result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertFalse(result["ok"], result)
+            self.assertIn("产物目录", result["error"], result)
+            self.assertEqual(os.listdir(target), [], "不得写入重定向的产物目录")
+
+    def test_relative_artifacts_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                with patch.object(
+                    server, "_session_artifacts_dir", os.path.join("rel", "sess", "artifacts")
+                ):
+                    result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            finally:
+                os.chdir(cwd)
+            self.assertFalse(result["ok"], result)
+            self.assertIn("产物目录", result["error"], result)
+            self.assertEqual(os.listdir(root), [], "相对路径配置不得在进程当前目录建目录或落盘")
+
+    def test_stage_cleanup_failure_after_publish_still_reports_success(self):
+        with tempfile.TemporaryDirectory() as root:
+            destination = os.path.join(root, "sessions", "controlled", "artifacts")
+            real_tempdir = tempfile.TemporaryDirectory
+
+            class FlakyCleanup(real_tempdir):
+                def __exit__(self, *args):
+                    raise OSError("fixture cleanup failure")
+
+            with patch.object(
+                server, "tempfile", SimpleNamespace(TemporaryDirectory=FlakyCleanup)
+            ):
+                with patch.object(server, "_session_artifacts_dir", destination):
+                    result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(os.path.isfile(result["path"]), result)
+
+    def test_partial_render_stage_is_cleaned_and_recovery_publishes(self):
+        with tempfile.TemporaryDirectory() as root:
+            destination = os.path.join(root, "sessions", "controlled", "artifacts")
+            os.makedirs(destination)
+            fields = dict(REQUEST["params"]["arguments"])
+            fields.pop("filename")
+
+            def render_then_fail(_fields, path):
+                with open(path, "wb") as handle:
+                    handle.write(b"incomplete docx")
+                staged = os.listdir(destination)
+                self.assertTrue(
+                    staged and all(name.startswith(".gongwen-") for name in staged),
+                    f"render must run inside the hidden stage directory: {staged}",
+                )
+                raise OSError("fixture write failure after partial output")
+
+            with patch.object(server, "_session_artifacts_dir", destination):
+                with patch.object(
+                    gbt9704_styles, "render_gongwen", side_effect=render_then_fail
+                ):
+                    failed = server.make_gongwen(filename="result", **fields)
+                self.assertFalse(failed["ok"], failed)
+                self.assertEqual(os.listdir(destination), [], "半成品文档或残留 stage 目录不得留在产物目录")
+                recovered = server.make_gongwen(filename="result", **fields)
+            self.assertTrue(recovered["ok"], recovered)
+            self.assertEqual(os.listdir(destination), ["result.docx"])
+
+    def test_relocated_sessions_root_is_supported(self):
+        # Positive control: the trust anchor is the session directory itself, so
+        # relocating a symlinked ancestor above it stays allowed.
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "relocated-sessions")
+            sessions = os.path.join(root, "sessions")
+            os.mkdir(target)
+            _directory_redirect(sessions, target)
+            destination = os.path.join(sessions, "controlled", "artifacts")
+            with patch.object(server, "_session_artifacts_dir", destination):
+                result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(Path(result["path"]), Path(destination) / "session-fixture.docx", result)
+            published = Path(target) / "controlled" / "artifacts" / "session-fixture.docx"
+            self.assertTrue(published.is_file())
+
+    def test_stale_stage_dir_sweep(self):
+        with tempfile.TemporaryDirectory() as root:
+            stale = os.path.join(root, ".gongwen-stale")
+            fresh = os.path.join(root, ".gongwen-fresh")
+            keep = os.path.join(root, "result.docx")
+            for directory in (stale, fresh):
+                os.mkdir(directory)
+            old = time.time() - 2 * 3600
+            os.utime(stale, (old, old))
+            with open(keep, "wb") as handle:
+                handle.write(b"document")
+            server._sweep_stale_stage_dirs(root, now=time.time())
+            self.assertFalse(os.path.exists(stale), "超龄 stage 目录应被回收")
+            self.assertTrue(os.path.isdir(fresh), "新鲜 stage 目录不得被误删")
+            self.assertTrue(os.path.isfile(keep), "非 stage 前缀的产物不得被动")
+
+    def test_trailing_separator_artifact_directory_is_rejected(self):
+        # normpath before lstat prevents trailing "/", "/.", "//" from making
+        # lstat follow a symlinked final component or dirname strip the parent.
+        for suffix in ("/", "/.", "/./", "//"):
+            with tempfile.TemporaryDirectory() as root:
+                target = os.path.join(root, "outside")
+                artifacts = os.path.join(root, "sessions", "controlled", "artifacts")
+                os.mkdir(target)
+                os.makedirs(os.path.dirname(artifacts))
+                _directory_redirect(artifacts, target)
+                with patch.object(server, "_session_artifacts_dir", artifacts + suffix):
+                    result = server.make_gongwen(**REQUEST["params"]["arguments"])
+                self.assertFalse(result["ok"], (suffix, result))
+                self.assertIn("产物目录", result["error"], (suffix, result))
+                self.assertEqual(os.listdir(target), [], "尾随分隔符不得绕过重定向守卫: %r" % suffix)
+
+    def test_trailing_separator_session_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "other-session")
+            session = os.path.join(root, "sessions", "controlled")
+            os.mkdir(target)
+            os.makedirs(os.path.dirname(session))
+            _directory_redirect(session, target)
+            destination = os.path.join(session, "artifacts") + "/"
+            with patch.object(server, "_session_artifacts_dir", destination):
+                result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertFalse(result["ok"], result)
+            self.assertIn("产物目录", result["error"], result)
+            self.assertEqual(os.listdir(target), [], "尾随分隔符不得绕过会话目录守卫")
+
+    def test_publish_claim_takes_next_free_name(self):
+        with tempfile.TemporaryDirectory() as root:
+            existing = os.path.join(root, "result.docx")
+            with open(existing, "wb") as handle:
+                handle.write(b"previous artifact")
+            pending = os.path.join(root, ".gongwen-stage-pending")
+            with open(pending, "wb") as handle:
+                handle.write(b"new artifact")
+            out = server._publish_claim(pending, root, "result")
+            self.assertEqual(os.path.basename(out), "result (2).docx", out)
+            with open(existing, "rb") as handle:
+                self.assertEqual(handle.read(), b"previous artifact", "已发布产物不得被覆盖")
+
+    def test_sweep_does_not_follow_symlinked_artifacts_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "outside")
+            os.mkdir(target)
+            stale = os.path.join(target, ".gongwen-stale")
+            os.mkdir(stale)
+            old = time.time() - 2 * 3600
+            os.utime(stale, (old, old))
+            link = os.path.join(root, "artifacts")
+            _directory_redirect(link, target)
+            server._sweep_stale_stage_dirs(link, now=time.time())
+            self.assertTrue(os.path.isdir(stale), "符号链接产物根不得被穿透清扫")
+            self.assertTrue(os.path.isdir(link), "符号链接本体不得被改动")
+
+    def test_sweep_skips_relative_artifacts_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            stale_root = os.path.join(root, "rel-artifacts")
+            stale = os.path.join(stale_root, ".gongwen-stale")
+            os.makedirs(stale)
+            old = time.time() - 2 * 3600
+            os.utime(stale, (old, old))
+            cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                server._sweep_stale_stage_dirs("rel-artifacts", now=time.time())
+            finally:
+                os.chdir(cwd)
+            self.assertTrue(os.path.isdir(stale), "相对路径产物根不得被启动清扫")
+
+    def test_dangling_symlink_collision_takes_suffix(self):
+        if os.name != "posix" or not hasattr(os, "symlink"):
+            self.skipTest("symlink semantics required")
+        with tempfile.TemporaryDirectory() as root:
+            destination = os.path.join(root, "sessions", "controlled", "artifacts")
+            os.makedirs(destination)
+            link = os.path.join(destination, "session-fixture.docx")
+            os.symlink(os.path.join(root, "missing-target.docx"), link)
+            with patch.object(server, "_session_artifacts_dir", destination):
+                result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(
+                Path(result["path"]).name,
+                "session-fixture (2).docx",
+                "悬空符号链接占用产物名时必须取下一个后缀",
+            )
+            self.assertTrue(os.path.islink(link), "悬空符号链接本身不得被替换或删除")
+            self.assertFalse(
+                os.path.exists(os.path.join(root, "missing-target.docx")),
+                "不得通过悬空链接向目标路径写入",
+            )
+            self.assertTrue(Path(result["path"]).is_file())
+
+    def test_returned_path_is_lexically_normalized(self):
+        with tempfile.TemporaryDirectory() as root:
+            raw = os.path.join(root, "sessions") + "/./" + os.path.join("controlled", "artifacts") + "//"
+            with patch.object(server, "_session_artifacts_dir", raw):
+                result = server.make_gongwen(**REQUEST["params"]["arguments"])
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["path"], os.path.normpath(result["path"]))
+            self.assertNotIn("/./", result["path"])
+            self.assertNotIn("//", result["path"])
+
+    def test_win32_stdout_rewrap_is_platform_gated(self):
+        source = SERVER_PATH.read_text(encoding="utf-8")
+        self.assertIn(
+            'if sys.platform == "win32" and hasattr(sys.stdout, "buffer"):',
+            source,
+        )
+
+
+class GongwenPublishFallbackTest(_IsolatedTestCase):
+    def test_non_eexist_link_errors_never_overwrite_existing_output(self):
+        for err in (errno.ENOTSUP, errno.EPERM, errno.EXDEV, errno.EACCES):
+            with self.subTest(errno=err):
+                with tempfile.TemporaryDirectory() as root:
+                    existing = os.path.join(root, "result.docx")
+                    with open(existing, "wb") as handle:
+                        handle.write(b"ORIGINAL")
+                    pending = os.path.join(root, "pending.docx")
+                    with open(pending, "wb") as handle:
+                        handle.write(b"NEW PAYLOAD")
+                    with patch.object(os, "link", side_effect=OSError(err, os.strerror(err))):
+                        out = server._publish_claim(pending, root, "result")
+                    self.assertNotEqual(out, existing)
+                    self.assertEqual(os.path.basename(out), "result (2).docx")
+                    self.assertFalse(os.path.lexists(pending))
+                    with open(existing, "rb") as handle:
+                        self.assertEqual(handle.read(), b"ORIGINAL")
+                    with open(out, "rb") as handle:
+                        self.assertEqual(handle.read(), b"NEW PAYLOAD")
+
+    def test_two_sequential_calls_on_linkless_fs_get_distinct_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            fields = dict(REQUEST["params"]["arguments"])
+            fields.pop("filename")
+            with patch.object(server, "_session_artifacts_dir", root):
+                with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "link unsupported")):
+                    first = server.make_gongwen(filename="result", **fields)
+                    first_bytes = Path(first["path"]).read_bytes() if first["ok"] else b""
+                    second_fields = {**fields, "正文": "第二次正文内容"}
+                    second = server.make_gongwen(filename="result", **second_fields)
+            self.assertTrue(first["ok"] and second["ok"], (first, second))
+            self.assertNotEqual(first["path"], second["path"])
+            self.assertEqual(Path(first["path"]).read_bytes(), first_bytes)
+            self.assertIn("第二次正文内容", _docx_text(second["path"]))
+            self.assertEqual(sorted(os.listdir(root)), sorted(["result.docx", "result (2).docx"]))
+
+    def test_real_permission_error_from_open_propagates_without_spinning(self):
+        real_open = os.open
+
+        def deny_create(path, flags, *args, **kwargs):
+            if flags & os.O_CREAT:
+                raise PermissionError(errno.EACCES, "permission denied")
+            return real_open(path, flags, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as root:
+            pending = os.path.join(root, "pending.docx")
+            with open(pending, "wb") as handle:
+                handle.write(b"data")
+            with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "unsupported")):
+                with patch.object(os, "open", side_effect=deny_create):
+                    with self.assertRaises(PermissionError):
+                        server._publish_claim(pending, root, "result")
+
+            fields = dict(REQUEST["params"]["arguments"])
+            with patch.object(server, "_session_artifacts_dir", os.path.join(root, "out")):
+                with patch.object(os, "link", side_effect=OSError(errno.EPERM, "denied")):
+                    with patch.object(os, "open", side_effect=deny_create):
+                        failed = server.make_gongwen(**fields)
+            self.assertFalse(failed["ok"], failed)
+            self.assertEqual(os.listdir(os.path.join(root, "out")), [])
+
+    def test_dangling_symlink_not_followed_on_linkless_fs(self):
+        if os.name != "posix" or not hasattr(os, "symlink"):
+            self.skipTest("symlink semantics required")
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "outside-missing-target")
+            link = os.path.join(root, "result.docx")
+            os.symlink(target, link)
+            pending = os.path.join(root, "pending.docx")
+            with open(pending, "wb") as handle:
+                handle.write(b"payload")
+            with patch.object(os, "link", side_effect=OSError(errno.EXDEV, "cross-device")):
+                out = server._publish_claim(pending, root, "result")
+            self.assertEqual(os.path.basename(out), "result (2).docx")
+            self.assertTrue(os.path.islink(link))
+            self.assertFalse(os.path.exists(target))
+
+    def test_partial_fallback_copy_removes_claimed_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            pending = os.path.join(root, "pending.docx")
+            with open(pending, "wb") as handle:
+                handle.write(b"complete payload")
+            real_copy = server.shutil.copyfileobj
+
+            def partial_copy(source, dest, length=0):
+                dest.write(b"half")
+                raise OSError("injected copy failure")
+
+            with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "unsupported")):
+                with patch.object(server.shutil, "copyfileobj", side_effect=partial_copy):
+                    with self.assertRaises(OSError):
+                        server._publish_claim(pending, root, "result")
+            self.assertEqual(os.listdir(root), ["pending.docx"])
+
+    def test_eight_threads_linkless_fs_produce_distinct_intact_artifacts(self):
+        with tempfile.TemporaryDirectory() as root:
+            dest = os.path.join(root, "artifacts")
+            fields = dict(REQUEST["params"]["arguments"])
+            fields.pop("filename")
+            with patch.object(server, "_session_artifacts_dir", dest):
+                with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "link-less FS")):
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        futures = [
+                            pool.submit(
+                                server.make_gongwen,
+                                filename="race",
+                                **{**fields, "正文": f"线程专属正文标记{i}号"},
+                            )
+                            for i in range(8)
+                        ]
+                        results = [f.result(timeout=30) for f in futures]
+            self.assertTrue(all(r["ok"] for r in results), results)
+            paths = [r["path"] for r in results]
+            self.assertEqual(len(set(paths)), 8)
+            for i, path in enumerate(paths):
+                self.assertIn(f"线程专属正文标记{i}号", _docx_text(path))
+            entries = os.listdir(dest)
+            self.assertEqual(len(entries), 8, entries)
+            self.assertTrue(all(name.endswith(".docx") for name in entries), entries)
+
+    def test_eight_threads_hardlink_fs_publish_distinct_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            dest = os.path.join(root, "artifacts")
+            fields = dict(REQUEST["params"]["arguments"])
+            fields.pop("filename")
+            with patch.object(server, "_session_artifacts_dir", dest):
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    futures = [
+                        pool.submit(
+                            server.make_gongwen,
+                            filename="hardlink-race",
+                            **{**fields, "正文": f"硬链接并发标记{i}号"},
+                        )
+                        for i in range(8)
+                    ]
+                    results = [f.result(timeout=30) for f in futures]
+            self.assertTrue(all(r["ok"] for r in results), results)
+            paths = [r["path"] for r in results]
+            self.assertEqual(len(set(paths)), 8)
+            for i, path in enumerate(paths):
+                self.assertIn(f"硬链接并发标记{i}号", _docx_text(path))
+            self.assertEqual(len(os.listdir(dest)), 8, os.listdir(dest))
+
+
+class GongwenFlagParsingAndStartupTest(_IsolatedTestCase):
+    def test_parse_session_artifacts_arg_forms_and_passthrough(self):
+        parse = server._parse_session_artifacts_arg
+        self.assertIsNone(parse([]))
+        self.assertEqual(parse(["--session-artifacts-dir=/abs/path"]), "/abs/path")
+        self.assertEqual(parse(["--session-artifacts-dir", "/abs/path"]), "/abs/path")
+        self.assertEqual(
+            parse(["--unknown-flag", "value", "--session-artifacts-dir=/abs/path", "--other=1"]),
+            "/abs/path",
+        )
+        self.assertEqual(parse(["--session-artifacts-dir", "/tmp/dir with spaces"]), "/tmp/dir with spaces")
+        self.assertEqual(parse(["--session-artifacts-dir=-leading-dash"]), "-leading-dash")
+        # add_help=False: --help passes through without printing help or exiting.
+        self.assertIsNone(parse(["--help"]))
+
+    def test_parse_rejects_empty_and_whitespace_values(self):
+        for argv in (
+            ["--session-artifacts-dir="],
+            ["--session-artifacts-dir=   "],
+            ["--session-artifacts-dir", ""],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(ValueError):
+                    server._parse_session_artifacts_arg(argv)
+        with self.assertRaises(SystemExit):
+            server._parse_session_artifacts_arg(["--session-artifacts-dir"])
+
+    def _assert_startup_rejected(self, args):
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(SERVER_PATH), *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            # stdin pipe stays open: a server that reads stdin would block instead
+            # of exiting, and wait(timeout=5) would raise TimeoutExpired.
+            rc = proc.wait(timeout=5)
+            self.assertNotEqual(rc, 0, "expected non-zero startup exit")
+            stderr = proc.stderr.read().decode("utf-8", errors="replace")
+            self.assertTrue(stderr.strip(), "expected concise error on stderr")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream:
+                    stream.close()
+
+    def test_startup_fail_fast_on_invalid_flag_values(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "outside")
+            os.makedirs(target)
+            link_artifacts = os.path.join(root, "sessions", "linked", "artifacts")
+            os.makedirs(os.path.dirname(link_artifacts))
+            _directory_redirect(link_artifacts, target)
+            cases = [
+                ["--session-artifacts-dir=relative/bad"],
+                ["--session-artifacts-dir", "relative/bad"],
+                ["--session-artifacts-dir="],
+                ["--session-artifacts-dir=   "],
+                [f"--session-artifacts-dir={link_artifacts}"],
+            ]
+            for args in cases:
+                with self.subTest(args=args):
+                    self._assert_startup_rejected(args)
+            self.assertEqual(os.listdir(target), [])
+
+    def test_startup_space_form_path_with_spaces_creates_and_serves(self):
+        with tempfile.TemporaryDirectory() as root:
+            artifacts = os.path.join(root, "sessions", "session with spaces", "artifacts dir")
+            fallback = os.path.join(root, "fallback")
+            self.assertFalse(os.path.exists(artifacts))
+            request = {
+                **REQUEST,
+                "params": {
+                    **REQUEST["params"],
+                    "arguments": {**REQUEST["params"]["arguments"], "filename": "space-doc"},
+                },
+            }
+            proc, messages = _mcp_subprocess(
+                ["--session-artifacts-dir", artifacts],
+                [*INIT_MESSAGES, request],
+                env={**os.environ, "PINVOU3_SESSION_ARTIFACTS": fallback},
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                proc.stderr.decode("utf-8", errors="replace"),
+            )
+            payload = json.loads(messages[2]["result"]["content"][0]["text"])
+            self.assertTrue(payload["ok"], payload)
+            expected = os.path.normpath(os.path.join(artifacts, "space-doc.docx"))
+            self.assertEqual(payload["path"], expected)
+            self.assertTrue(os.path.isfile(expected))
+            self.assertIn("请核实会话归属。", _docx_text(expected))
+            self.assertFalse(os.path.exists(fallback))
+
+    def test_startup_sweep_uses_resolved_root_and_flag_overrides_env(self):
+        with tempfile.TemporaryDirectory() as root:
+            flag_root = os.path.join(root, "flag", "artifacts")
+            env_root = os.path.join(root, "env", "artifacts")
+            os.makedirs(flag_root)
+            os.makedirs(env_root)
+            old = time.time() - 2 * 3600
+            flag_stale = os.path.join(flag_root, ".gongwen-stale")
+            env_stale_in_flag_run = os.path.join(env_root, ".gongwen-stale")
+            for stale in (flag_stale, env_stale_in_flag_run):
+                os.mkdir(stale)
+                os.utime(stale, (old, old))
+            env = {**os.environ, "PINVOU3_SESSION_ARTIFACTS": env_root}
+            proc, _ = _mcp_subprocess([f"--session-artifacts-dir={flag_root}"], [], env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(os.path.exists(flag_stale), "启动清扫应回收旗标根里的超龄 stage")
+            self.assertTrue(os.path.exists(env_stale_in_flag_run), "旗标设置时不得清扫 env 回退根")
+
+            proc2, _ = _mcp_subprocess([], [], env=env)
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            self.assertFalse(os.path.exists(env_stale_in_flag_run), "未给旗标时启动清扫应回收 env 根的残留")
+
+
+if __name__ == "__main__":
+    unittest.main()

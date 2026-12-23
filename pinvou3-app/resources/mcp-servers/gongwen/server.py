@@ -8,13 +8,15 @@
 写作(文种/话术/序号)由 skill 指导模型产出进字段;此 server 只做确定性套版与校验,
 一个字不改写内容。渲染细节见同目录 gbt9704_styles.py。
 """
-import sys, os, io, json, re
+import sys, os, io, json, re, shutil, stat, tempfile, time, argparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gbt9704_styles  # noqa: E402
 
 # Windows 默认 stdout/stdin 是 GBK;MCP 协议要求 UTF-8 且 stdout 只能有 JSON-RPC。
-if hasattr(sys.stdout, "buffer"):
+# 与 pptx/server.py 相同的 win32 门控:在非 Windows 平台重包 pytest 的 capture
+# 流会在回收阶段抛 "I/O operation on closed file",使整个测试会话不可收集。
+if sys.platform == "win32" and hasattr(sys.stdout, "buffer"):
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
     sys.stdin = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
 
@@ -167,22 +169,149 @@ def _unique_path(d, base, ext=".docx"):
     """文件名碰撞时自动加 (2)(3)…,避免跨会话同标题相互覆盖丢件。"""
     p = os.path.join(d, base + ext)
     n = 2
-    while os.path.exists(p):
+    while os.path.lexists(p):
         p = os.path.join(d, "%s (%d)%s" % (base, n, ext))
         n += 1
     return p
 
 
-def _artifacts_dir():
-    # 落盘:优先 app 注入的会话产物目录;否则 ~/.pinvou3 默认。绝不用 cwd(release 下是程序目录,不可写)。
+def _publish_claim(pending, directory, base, ext=".docx"):
+    """把隐藏 stage 里的 pending 发布成 directory 下第一个空位的可见名(绝不覆盖)。
+
+    按 `base + ext`、`base (2)ext`… 顺序用 os.link 原子占位:EEXIST(含悬空符号链接)
+    换下一个空位。硬链接不可用或其它 OSError(EPERM/EACCES/EXDEV/ENOTSUP)时,退回
+    O_CREAT|O_EXCL 独占创建候选名,而非原子硬链接发布 —— 并发读者在拷贝期间可能短暂
+    看到文件增长,但绝不覆盖已有文件或悬空符号链接,并发发布者也不会抢到同名。os.open
+    的非 EEXIST 错误(如目录无写权限)直接抛出,不空转。fallback 完整拷贝后删除
+    pending(半成品失败时同样删除已占用的 out);调用方清理 stage 目录容忍 pending 已删。"""
+    n = 1
+    while True:
+        out = (os.path.join(directory, base + ext) if n == 1
+               else os.path.join(directory, "%s (%d)%s" % (base, n, ext)))
+        n += 1
+        try:
+            os.link(pending, out)
+            return out
+        except FileExistsError:
+            continue
+        except OSError:
+            pass
+        try:
+            fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        except FileExistsError:
+            # O_EXCL 对悬空符号链接同样报 EEXIST(POSIX;Windows 为 CREATE_NEW 语义)。
+            continue
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                with open(pending, "rb") as source:
+                    shutil.copyfileobj(source, handle)
+        except Exception:
+            try:
+                os.unlink(out)
+            except OSError:
+                pass
+            raise
+        try:
+            os.unlink(pending)
+        except FileNotFoundError:
+            pass
+        return out
+
+
+_session_artifacts_dir = None
+
+
+def _prepare_session_artifacts_dir(directory):
+    # 先词法归一再守卫:尾随分隔符/「.」后缀会被 dirname 剥掉、并让 os.lstat
+    # 解析(跟随)末组件 —— 符号链接重定向会因此绕过下面的检查。normpath 不
+    # 解析符号链接,恰好让 lstat 看到末组件本体;普通路径归一后不变。返回归一后的目录。
+    directory = os.path.normpath(directory)
+    if not os.path.isabs(directory):
+        raise OSError("Invalid session output directory")
+    # 会话根之上允许重定位;会话目录与产物目录本体不得是符号链接/重解析点。
+    for path in (os.path.dirname(directory), directory):
+        os.makedirs(path, exist_ok=True)
+        metadata = os.lstat(path)
+        if not stat.S_ISDIR(metadata.st_mode) or (
+            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise OSError("Redirected session output directory")
+    return directory
+
+
+def _session_artifacts_root():
+    """启动清扫与发布共用的唯一解析根:显式 --session-artifacts-dir 优先,
+    未给旗标时用 PINVOU3_SESSION_ARTIFACTS,再缺省 ~/.pinvou3 默认会话产物目录。"""
+    if _session_artifacts_dir is not None:
+        return _session_artifacts_dir
     default = os.path.join(os.path.expanduser("~"), ".pinvou3", "sessions", "default", "artifacts")
-    art = os.environ.get("PINVOU3_SESSION_ARTIFACTS") or default
+    return os.environ.get("PINVOU3_SESSION_ARTIFACTS") or default
+
+
+def _artifacts_dir():
+    return _prepare_session_artifacts_dir(_session_artifacts_root())
+
+
+def _parse_session_artifacts_arg(argv):
+    """解析 --session-artifacts-dir(未提供返回 None)。
+
+    同时接受 `--session-artifacts-dir=/abs/dir` 与 `--session-artifacts-dir /abs/dir`;
+    值以 `-` 开头时须用 `=` 形式(argparse 在空格形式会把 `-` 开头的值当选项)。
+    parse_known_args 放行未知参数;空串/纯空白值抛 ValueError,缺值由 argparse
+    以 SystemExit(2) 退出;add_help=False 保证不劫持宿主 --help。
+    """
+    parser = argparse.ArgumentParser(prog="pinvou3-gongwen", add_help=False)
+    parser.add_argument("--session-artifacts-dir", default=None)
+    args, _ = parser.parse_known_args(argv)
+    value = args.session_artifacts_dir
+    if value is not None and not value.strip():
+        raise ValueError("--session-artifacts-dir must be a non-empty path")
+    return value
+
+
+# 崩溃残留:进程被 SIGKILL/OOM 杀死时,隐藏的 .gongwen-* stage 目录会永远留在产物目录里
+# (会话 inventory 按隐藏名约定跳过它们,增长不可见)。启动时清扫 mtime 早于 1 小时的
+# 前缀目录:活跃渲染只持续数秒到数分钟,并发进程刚建的 stage 不会被误删。清扫全程
+# 忽略失败,绝不阻塞服务启动;只删本工具前缀的目录,不跟随符号链接(与 pptx 同口径)。
+_STAGE_DIR_PREFIX = ".gongwen-"
+_STAGE_DIR_MAX_AGE_SECONDS = 3600
+
+
+def _sweep_stale_stage_dirs(artifacts_root, now=None):
+    now = time.time() if now is None else now
+    # 先验证根,再清扫:符号链接的产物根会让扫描落进本会话并不拥有的真实目录
+    # (链接 TARGET),把别人的 stage 残留当成自己的删掉;相对路径则依赖未经
+    # 验证的启动 cwd(发布侧守卫同样拒绝相对会话目录)。逐项用 lstat 检查
+    # dirname 与根本体(与发布守卫同口径:会话根之上的重定位仍放行);祖先
+    # 组件里的符号链接(macOS /var → /private/var)解析后就是发布用的同一
+    # 目录,不受影响。验证不过就放弃清扫(清扫只是机会性回收)。
+    root = os.path.normpath(artifacts_root)
+    if not os.path.isabs(root):
+        return
+    for path in (os.path.dirname(root), root):
+        try:
+            metadata = os.lstat(path)
+        except OSError:
+            return
+        if not stat.S_ISDIR(metadata.st_mode) or (
+            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            return
     try:
-        os.makedirs(art, exist_ok=True)
-    except Exception:
-        art = os.path.join(os.path.expanduser("~"), ".pinvou3")
-        os.makedirs(art, exist_ok=True)
-    return art
+        entries = list(os.scandir(root))
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(_STAGE_DIR_PREFIX):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if now - entry.stat(follow_symlinks=False).st_mtime < _STAGE_DIR_MAX_AGE_SECONDS:
+                continue
+            shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError:
+            continue
 
 
 def _check(d):
@@ -274,9 +403,28 @@ def make_gongwen(filename=None, **fields):
                 "hint": "存在 error 级硬伤,未渲染。请按 issues 补全字段后重调 make_gongwen。"}
 
     fname = _sanitize_filename(filename or d.get("标题") or "公文")
-    out = _unique_path(_artifacts_dir(), fname)
+    if fname.startswith((".", "~$")):
+        # Session inventories skip hidden files and office lock files.
+        fname = "公文-" + fname
     try:
-        gbt9704_styles.render_gongwen(d, out)
+        directory = _artifacts_dir()
+    except OSError:
+        return {"ok": False, "error": "无法创建已配置的公文产物目录。"}
+    try:
+        # Publish into the resolved root shared with the startup sweep, whether
+        # set via flag or PINVOU3_SESSION_ARTIFACTS. A stage-cleanup failure
+        # after publishing must not flip an already published document into a
+        # reported failure and a colliding retry.
+        published = False
+        try:
+            with tempfile.TemporaryDirectory(prefix=".gongwen-", dir=directory) as stage:
+                pending = os.path.join(stage, "document.docx")
+                gbt9704_styles.render_gongwen(d, pending)
+                out = _publish_claim(pending, directory, fname)
+                published = True
+        except Exception:
+            if not published:
+                raise
     except Exception as e:
         return {"ok": False, "error": "套版渲染失败:%s" % e}
     return {"ok": True, "path": out, "文种": d.get("文种"), "validate": v,
@@ -373,6 +521,16 @@ def _handle(msg):
 
 
 def main():
+    global _session_artifacts_dir
+    try:
+        requested = _parse_session_artifacts_arg(sys.argv[1:])
+        if requested is not None:
+            _session_artifacts_dir = _prepare_session_artifacts_dir(requested)
+    except (ValueError, OSError) as exc:
+        print("Invalid session artifacts directory: %s" % exc, file=sys.stderr)
+        raise SystemExit(2)
+    # 清扫与发布共用的解析根(旗标覆盖环境变量)。
+    _sweep_stale_stage_dirs(_session_artifacts_root())
     for line in sys.stdin:
         line = line.lstrip("﻿").strip()
         if not line:

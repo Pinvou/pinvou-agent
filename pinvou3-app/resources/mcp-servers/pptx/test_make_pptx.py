@@ -1,66 +1,129 @@
 # -*- coding: utf-8 -*-
 """
-pptx 工具(make_pptx)测试用例 —— 覆盖本次 PR 的可确定性核心逻辑。
+pptx 工具(make_pptx)测试用例 —— 覆盖主题、版式、缩略图、schema 钉与会话产物暂存发布加固。
 
 跑法(用自带 python-pptx 的解释器):
-    python test_make_pptx.py
-全过 → 退出码 0;有失败 → 打印 [FAIL] 明细并退出码 1。
+    python -B test_make_pptx.py
+全过 → 退出码 0;有失败 → 打印 [FAIL] 明细并退出码 1。pytest 亦可直接收集执行。
 
-覆盖范围(对应本次 PR 的功能点):
+覆盖范围:
   1. 主题名中→英归一(_resolve_theme):中文/英文/大小写/长串/未知兜底
   2. make_pptx 基本:生成合法 .pptx、可被 python-pptx 打开、页数对
-  3. 落盘位置:写进会话产物目录(PINVOU3_SESSION_ARTIFACTS),绝不写进程当前目录
+  3. 落盘位置与产物暂存/发布:会话产物目录(PINVOU3_SESSION_ARTIFACTS 或旗标覆盖)、
+     隐藏 stage、无覆盖原子占位(含无硬链接文件系统回退)、重定向/符号链接守卫、启动清扫
   4. 9 套主题全部能渲染
-  5. 封面缩略图:画得出真封面 → 注入且不得是模板纯白占位图;画不出 → 剥离占位(产物卡封面靠它)
-  6. 10 种 layout 全渲染、页数对、文件合法
-  7. slides 传成 JSON 字符串也兼容(模型有时这么传)
-  8. 回归:不再产生调试落盘文件 ~/_make_pptx_debug.json
-  9. MCP 协议冒烟(子进程):initialize / tools/list / tools/call(make_pptx)
-  10. malformed-JSON salvage / fully empty loud error
-  11. slides inputSchema per-layout anyOf pinned (branch type:object / per-branch required / layout enum partition / typed nested arrays)
-  12. explicit-null optional fields are safe (DeepSeek strict mode rewrites every property required+nullable)
-  13. kpi numeric 0 / agenda dict items (allowed by the schema anyOf) render as data, not swallowed by `or`
-  14. null array elements (salvage path bypasses the schema) fall back instead of leaking str(None) or error pages
-  15. non-string salvage elements are dropped (reprs never render, no phantom ordinals)
-  16. 无封面时剥离模板占位缩略图(monkeypatch 强制 None,.rels 无悬空关系、包 XML 良构、pptx 仍可打开)
-  17. 封面绘制异常兜底返回 None(broken theme dict),剥离路不被异常绕过
+  5. 封面缩略图:注入真封面或剥离纯白占位
+  6. 10 种 layout 全渲染
+  7. slides JSON 字符串兼容 / 8. 调试文件回归 / 9. MCP stdio 协议与子进程会话目录
+  10–17. JSON 抢救、per-layout anyOf schema、explicit-null、falsy 值、坏元素过滤、缩略图剥离
 
-注意:测试把 PINVOU3_SESSION_ARTIFACTS 指向临时目录,不污染 ~/.pinvou3。
+环境隔离:导入模块不修改 os.environ;每个 @case 在临时子目录设置
+PINVOU3_SESSION_ARTIFACTS 并在结束时恢复原环境变量与全局状态。
 """
+import atexit
+import errno
+import functools
+import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
-
-# ── 所有产物落到临时目录,别污染真实 ~/.pinvou3 ──────────────────────────
-_TMP = tempfile.mkdtemp(prefix="pptx_test_")
-os.environ["PINVOU3_SESSION_ARTIFACTS"] = _TMP
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import patch
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, _HERE)
-import server  # noqa: E402  (要先设 env / sys.path)
+_SERVER_PATH = os.path.join(_HERE, "server.py")
+_MODULE_NAME = "pinvou_pptx_server_test"
 
-from pptx import Presentation  # noqa: E402  (校验产物合法性)
+# 仅保留一个临时根路径供断言引用;不改动 PINVOU3_SESSION_ARTIFACTS。
+_TMP = tempfile.mkdtemp(prefix="pptx_test_")
+atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
 
-# ── 迷你测试框架 ─────────────────────────────────────────────────────────
+
+def _load_server_module():
+    spec = importlib.util.spec_from_file_location(_MODULE_NAME, _SERVER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[_MODULE_NAME] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(_MODULE_NAME, None)
+        raise
+    return module
+
+
+try:
+    server = _load_server_module()
+    from pptx import Presentation
+except ModuleNotFoundError as exc:
+    try:
+        import pytest
+    except ModuleNotFoundError:
+        print("[SKIP] pptx server dependencies unavailable: %s" % exc)
+        raise SystemExit(0)
+    pytest.skip("pptx server dependencies unavailable: %s" % exc, allow_module_level=True)
+
+
+from contextlib import contextmanager  # noqa: E402
+
 _RESULTS = []
+
+
+@contextmanager
+def _isolated_env():
+    had_env = "PINVOU3_SESSION_ARTIFACTS" in os.environ
+    old_env = os.environ.get("PINVOU3_SESSION_ARTIFACTS")
+    old_session_dir = server._session_artifacts_dir
+    with tempfile.TemporaryDirectory(prefix="case_", dir=_TMP) as case_dir:
+        os.environ["PINVOU3_SESSION_ARTIFACTS"] = case_dir
+        server._session_artifacts_dir = None
+        try:
+            yield case_dir
+        finally:
+            server._session_artifacts_dir = old_session_dir
+            if had_env:
+                os.environ["PINVOU3_SESSION_ARTIFACTS"] = old_env
+            else:
+                os.environ.pop("PINVOU3_SESSION_ARTIFACTS", None)
+
+
+@contextmanager
+def _assert_raises(exc_type):
+    try:
+        yield
+    except exc_type:
+        return
+    else:
+        raise AssertionError("expected %r to be raised" % (exc_type,))
 
 
 def case(name):
     def deco(fn):
+        @functools.wraps(fn)
         def run():
             try:
-                fn()
-                _RESULTS.append((name, True, ""))
-                print("[PASS] %s" % name)
+                with _isolated_env():
+                    fn()
             except AssertionError as e:
                 _RESULTS.append((name, False, str(e)))
                 print("[FAIL] %s -> %s" % (name, e))
+                # 自带 runner 只记录不抛出;pytest 执行时 PYTEST_CURRENT_TEST 存在,
+                # 重新抛出使 pytest 同样判失败,两个运行器都不会假绿。
+                if os.environ.get("PYTEST_CURRENT_TEST"):
+                    raise
             except Exception as e:
                 _RESULTS.append((name, False, "异常: %s" % e))
                 print("[FAIL] %s -> 异常: %s" % (name, e))
+                if os.environ.get("PYTEST_CURRENT_TEST"):
+                    raise
+            else:
+                _RESULTS.append((name, True, ""))
+                print("[PASS] %s" % name)
         run._is_case = True
         return run
     return deco
@@ -124,6 +187,296 @@ def test_output_location():
     cwd = os.path.abspath(os.getcwd())
     assert not p.startswith(cwd) or _TMP.startswith(cwd), "不应落进进程当前目录: %s" % p
     assert "target" not in p and "Program Files" not in p, "不应落进构建/安装目录: %s" % p
+
+
+@case("会话模式: 已配置的产物目录不可用时报告失败")
+def test_configured_output_directory_unavailable():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        blocked = os.path.join(root, "artifacts")
+        with open(blocked, "w", encoding="utf-8") as f:
+            f.write("already a file")
+        with patch.object(server, "_session_artifacts_dir", blocked):
+            result = server.make_pptx(slides=[{"layout": "cover", "title": "位置测试"}])
+        assert result.get("ok") is False, result
+        assert "产物目录" in result.get("error", ""), result
+        assert os.listdir(root) == ["artifacts"], "不得改写到会话之外"
+
+
+@case("会话模式: 相对路径产物目录被拒绝且不写 cwd")
+def test_relative_configured_directory_is_rejected():
+    with tempfile.TemporaryDirectory(dir=_TMP) as scratch:
+        cwd = os.getcwd()
+        os.chdir(scratch)
+        try:
+            with patch.object(server, "_session_artifacts_dir", os.path.join("rel", "sess", "artifacts")):
+                result = server.make_pptx(slides=[{"layout": "cover", "title": "相对路径"}])
+        finally:
+            os.chdir(cwd)
+        assert result.get("ok") is False, result
+        assert "产物目录" in result.get("error", ""), result
+        assert os.listdir(scratch) == [], "相对路径配置不得在进程当前目录建目录或落盘"
+
+
+@case("会话模式: 产物发布后清理失败仍报成功")
+def test_stage_cleanup_failure_after_publish_still_reports_success():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        destination = os.path.join(root, "sessions", "controlled-session", "artifacts")
+        real_tempdir = tempfile.TemporaryDirectory
+
+        class FlakyCleanup(real_tempdir):
+            def __exit__(self, *args):
+                raise OSError("fixture cleanup failure")
+
+        def render_ok(_spec, path):
+            with open(path, "wb") as f:
+                f.write(b"not a real package, publish-path only")
+
+        with patch.object(server, "tempfile", SimpleNamespace(TemporaryDirectory=FlakyCleanup)):
+            with patch.object(server, "_session_artifacts_dir", destination):
+                with patch.object(server, "render", side_effect=render_ok):
+                    result = server.make_pptx(slides=[{"layout": "cover", "title": "清理失败"}])
+        assert result.get("ok") is True, result
+        assert os.path.isfile(result["path"]), result
+
+
+@case("会话模式: 半成品渲染失败不发布且清理 stage")
+def test_partial_scoped_output_is_not_published():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        destination = os.path.join(root, "sessions", "controlled-session", "artifacts")
+        deck = [{"layout": "cover", "title": "位置测试"}]
+
+        def render_then_fail(_spec, path):
+            with open(path, "wb") as f:
+                f.write(b"incomplete PPT package")
+            staged = os.listdir(destination)
+            assert staged and all(os.path.isdir(os.path.join(destination, name))
+                                  for name in staged)
+            # 会话清单按隐藏名约定跳过 stage 目录:渲染必须发生在 .pptx- 前缀
+            # 的隐藏 stage 目录里(与 gongwen 套件的同名断言同口径)。
+            assert all(name.startswith(".pptx-") for name in staged), \
+                "render must run inside the hidden stage directory: %r" % staged
+            raise OSError("fixture write failure after partial output")
+
+        with patch.object(server, "_session_artifacts_dir", destination):
+            with patch.object(server, "render", side_effect=render_then_fail):
+                failed = server.make_pptx(slides=deck, filename="result")
+            assert not failed["ok"] and os.listdir(destination) == [], failed
+            recovered = server.make_pptx(slides=deck, filename="result")
+        assert recovered["ok"], recovered
+        assert os.listdir(destination) == ["result.pptx"]
+        assert len(Presentation(recovered["path"]).slides) == 1
+
+
+def _directory_redirect(path, target):
+    if os.name == "nt":
+        # A directory junction exercises the reparse-point check without
+        # requiring the Windows symbolic-link privilege on the test runner.
+        import _winapi
+
+        _winapi.CreateJunction(target, path)
+    else:
+        os.symlink(target, path, target_is_directory=True)
+
+
+def _dangling_link(path, target):
+    # nt uses a directory junction (target may not exist and no symlink privilege
+    # is needed); other platforms use a plain symbolic link.
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(target, path)
+    else:
+        os.symlink(target, path)
+
+
+@case("会话模式: 拒绝重定向的会话目录")
+def test_redirected_session_directory_is_rejected():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        target = os.path.join(root, "other-session")
+        session = os.path.join(root, "sessions", "controlled-session")
+        os.mkdir(target)
+        os.makedirs(os.path.dirname(session))
+        _directory_redirect(session, target)
+        destination = os.path.join(session, "artifacts")
+        with patch.object(server, "_session_artifacts_dir", destination):
+            result = server.make_pptx(slides=[{"layout": "cover", "title": "会话目录"}])
+        assert result.get("ok") is False and "产物目录" in result.get("error", ""), result
+        assert os.listdir(target) == [], "不得在重定向目标下创建产物目录"
+
+
+@case("会话模式: 拒绝重定向的产物目录")
+def test_redirected_artifact_directory_is_rejected():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        target = os.path.join(root, "other-artifacts")
+        session = os.path.join(root, "sessions", "controlled-session")
+        os.mkdir(target)
+        os.makedirs(session)
+        destination = os.path.join(session, "artifacts")
+        _directory_redirect(destination, target)
+        with patch.object(server, "_session_artifacts_dir", destination):
+            result = server.make_pptx(slides=[{"layout": "cover", "title": "产物目录"}])
+        assert result.get("ok") is False and "产物目录" in result.get("error", ""), result
+        assert os.listdir(target) == [], "不得写入重定向的产物目录"
+
+
+@case("会话模式: 允许重定位会话根目录之上的祖先")
+def test_relocated_sessions_root_is_supported():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        target = os.path.join(root, "relocated-sessions")
+        sessions = os.path.join(root, "sessions")
+        os.mkdir(target)
+        _directory_redirect(sessions, target)
+        destination = os.path.join(sessions, "controlled-session", "artifacts")
+        with patch.object(server, "_session_artifacts_dir", destination):
+            result = server.make_pptx(
+                slides=[{"layout": "cover", "title": "会话根目录"}],
+                filename="relocated",
+            )
+        assert result.get("ok") is True, result
+        assert result["path"] == os.path.join(destination, "relocated.pptx"), result
+        stored = os.path.join(target, "controlled-session", "artifacts", "relocated.pptx")
+        assert len(Presentation(stored).slides) == 1
+
+
+@case("会话模式: office 锁文件名加前缀保证可见")
+def test_session_lock_filename_is_prefixed():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        destination = os.path.join(root, "sessions", "controlled-session", "artifacts")
+        with patch.object(server, "_session_artifacts_dir", destination):
+            result = server.make_pptx(
+                slides=[{"layout": "cover", "title": "锁文件名"}],
+                filename="~$final",
+            )
+        assert result.get("ok") is True, result
+        # 会话清单跳过 ~$ 锁文件;不加前缀产物会写成功却对用户不可见。
+        assert os.path.basename(result["path"]) == "PPT-~$final.pptx", result
+        assert os.listdir(destination) == ["PPT-~$final.pptx"]
+
+
+@case("会话模式: 悬空符号链接占用名取后缀不穿透")
+def test_dangling_symlink_collision_takes_suffix():
+    # 撞名占位必须识别悬空链接本体(os.link EEXIST / _unique_path lexists)
+    # 并取下一个空位后缀,链接与链接目标都保持原样。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        outside = os.path.join(root, "outside")
+        os.mkdir(outside)
+        destination = os.path.join(root, "sessions", "controlled-session", "artifacts")
+        os.makedirs(destination)
+        _dangling_link(
+            os.path.join(destination, "result.pptx"),
+            os.path.join(outside, "payload.txt"),
+        )
+        with patch.object(server, "_session_artifacts_dir", destination):
+            result = server.make_pptx(
+                slides=[{"layout": "cover", "title": "悬空链接"}],
+                filename="result",
+            )
+        assert result.get("ok") is True, result
+        assert os.path.basename(result["path"]) == "result(1).pptx", result
+        assert os.path.lexists(os.path.join(destination, "result.pptx")), "悬空链接应保持原样"
+        assert not os.path.exists(os.path.join(outside, "payload.txt")), "不得跟随悬空链接把产物写到目录外"
+
+
+@case("启动清扫: 回收超龄 stage 目录")
+def test_stale_stage_dir_sweep():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        stale = os.path.join(root, ".pptx-stale")
+        fresh = os.path.join(root, ".pptx-fresh")
+        keep = os.path.join(root, "result.pptx")
+        for d in (stale, fresh):
+            os.mkdir(d)
+        old = time.time() - 2 * 3600
+        os.utime(stale, (old, old))
+        with open(keep, "wb") as f:
+            f.write(b"deck")
+        server._sweep_stale_stage_dirs(root, now=time.time())
+        assert not os.path.exists(stale), "超龄 stage 目录应被回收"
+        assert os.path.isdir(fresh), "新鲜 stage 目录不得被误删"
+        assert os.path.isfile(keep), "非 stage 前缀的产物不得被动"
+
+
+@case("会话模式: 尾随分隔符不绕过产物目录重定向守卫")
+def test_trailing_separator_artifact_directory_is_rejected():
+    # 回归钉:os.lstat 对「path/」「path/.」会解析(跟随)末组件,dirname 又会
+    # 剥掉尾随分隔符 —— 不先做词法归一,符号链接重定向可借尾随分隔符绕过
+    # 守卫,产物被写进重定向目标。
+    for suffix in ("/", "/.", "/./", "//"):
+        with tempfile.TemporaryDirectory(dir=_TMP) as root:
+            target = os.path.join(root, "outside")
+            destination = os.path.join(root, "sessions", "controlled-session", "artifacts")
+            os.mkdir(target)
+            os.makedirs(os.path.dirname(destination))
+            _directory_redirect(destination, target)
+            with patch.object(server, "_session_artifacts_dir", destination + suffix):
+                result = server.make_pptx(slides=[{"layout": "cover", "title": "尾随分隔符"}])
+            assert result.get("ok") is False and "产物目录" in result.get("error", ""), \
+                (suffix, result)
+            assert os.listdir(target) == [], "尾随分隔符不得绕过重定向守卫: %r" % suffix
+
+
+@case("会话模式: 尾随分隔符不绕过会话目录重定向守卫")
+def test_trailing_separator_session_directory_is_rejected():
+    # dirname 会剥掉尾随分隔符:带尾斜杠的会话目录让 dirname 指向产物目录
+    # 本身,父级(符号链接的会话目录)从未被 lstat 检查 —— 归一后必须原样拒绝。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        target = os.path.join(root, "other-session")
+        session = os.path.join(root, "sessions", "controlled-session")
+        os.mkdir(target)
+        os.makedirs(os.path.dirname(session))
+        _directory_redirect(session, target)
+        destination = os.path.join(session, "artifacts") + "/"
+        with patch.object(server, "_session_artifacts_dir", destination):
+            result = server.make_pptx(slides=[{"layout": "cover", "title": "会话目录"}])
+        assert result.get("ok") is False and "产物目录" in result.get("error", ""), result
+        assert os.listdir(target) == [], "尾随分隔符不得绕过会话目录守卫"
+
+
+@case("启动清扫: 跳过符号链接或相对路径根")
+def test_sweep_does_not_follow_symlinked_root():
+    # 启动清扫必须在根验证之后:符号链接的产物根会让扫描落进本会话并不拥有
+    # 的真实目录(链接 TARGET),把别人的 stage 残留当成自己的删掉;相对路径
+    # 根依赖未经守卫的启动 cwd,同样不得清扫。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        target = os.path.join(root, "outside")
+        os.mkdir(target)
+        stale = os.path.join(target, ".pptx-stale")
+        os.mkdir(stale)
+        old = time.time() - 2 * 3600
+        os.utime(stale, (old, old))
+        link = os.path.join(root, "artifacts")
+        _directory_redirect(link, target)
+        server._sweep_stale_stage_dirs(link, now=time.time())
+        assert os.path.isdir(stale), "符号链接产物根不得被穿透清扫"
+        assert os.path.isdir(link), "符号链接本体不得被改动"
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        stale_root = os.path.join(root, "rel-artifacts")
+        stale = os.path.join(stale_root, ".pptx-stale")
+        os.makedirs(stale)
+        os.utime(stale, (old, old))
+        cwd = os.getcwd()
+        os.chdir(root)
+        try:
+            server._sweep_stale_stage_dirs("rel-artifacts", now=time.time())
+        finally:
+            os.chdir(cwd)
+        assert os.path.isdir(stale), "相对路径产物根不得被启动清扫"
+
+
+@case("发布占位: 可见名被占时取后缀不覆盖已有产物")
+def test_publish_claim_takes_next_free_name():
+    # 撞名发布的原子占位:可见名已被占用(含并发进程抢先)时不得覆盖,必须
+    # 按 _safe_join 同一序列落到下一个后缀。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        existing = os.path.join(root, "result.pptx")
+        with open(existing, "wb") as f:
+            f.write(b"previous artifact")
+        pending = os.path.join(root, ".pptx-stage-pending")
+        with open(pending, "wb") as f:
+            f.write(b"new artifact")
+        out = server._publish_claim(pending, root, "result", ".pptx")
+        assert os.path.basename(out) == "result(1).pptx", out
+        with open(existing, "rb") as f:
+            assert f.read() == b"previous artifact", "已发布产物不得被覆盖"
 
 
 # ── 4. 9 套主题全渲染 ────────────────────────────────────────────────────
@@ -252,6 +605,7 @@ def test_mcp_protocol():
     proc = subprocess.run(
         [sys.executable, os.path.join(_HERE, "server.py")],
         input=stdin.encode("utf-8"),
+        env=env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         timeout=60,
     )
@@ -275,6 +629,65 @@ def test_mcp_protocol():
     payload = json.loads(content[0]["text"])
     assert payload.get("ok") is True and os.path.isfile(payload["path"]), \
         "tools/call(make_pptx) 应生成文件,实际 %r" % payload
+
+
+def _run_mcp_stdio(extra_args, call_arguments, env=None, timeout=60):
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "make_pptx", "arguments": call_arguments}},
+    ]
+    stdin = "".join(json.dumps(m, ensure_ascii=False) + "\n" for m in messages)
+    proc = subprocess.Popen(
+        [sys.executable, "-B", _SERVER_PATH, *extra_args],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        out, err = proc.communicate(input=stdin.encode("utf-8"), timeout=timeout)
+    except Exception:
+        proc.kill()
+        proc.wait(timeout=10)
+        raise
+    by_id = {}
+    for line in out.decode("utf-8").splitlines():
+        line = line.strip()
+        if line:
+            obj = json.loads(line)
+            if isinstance(obj, dict) and "id" in obj:
+                by_id[obj["id"]] = obj
+    return proc.returncode, by_id, err.decode("utf-8", errors="replace")
+
+
+@case("会话子进程: --session-artifacts-dir 旗标决定落盘且不写 env 回退目录")
+def test_mcp_session_output():
+    arguments = {"filename": "same-output", "slides": [{"layout": "cover", "title": "MCP 测试"}]}
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        fallback = os.path.join(root, "env-fallback", "artifacts")
+        env = {**os.environ, "PINVOU3_SESSION_ARTIFACTS": fallback}
+        outputs = []
+        for session in ("session-a", "session-b"):
+            destination = os.path.normpath(
+                os.path.join(root, "sessions-${literal}", session, "artifacts")
+            )
+            rc, resp, stderr = _run_mcp_stdio(
+                ["--session-artifacts-dir=" + destination], arguments, env=env
+            )
+            assert rc == 0, stderr
+            assert resp[1]["result"]["serverInfo"]["name"] == "pinvou3-pptx", resp.get(1)
+            tools = resp[2]["result"]["tools"]
+            assert tools == server.TOOL_DEFS, "tools/list schema surface must be unchanged"
+            payload = json.loads(resp[3]["result"]["content"][0]["text"])
+            assert payload["ok"], payload
+            assert payload["path"] == os.path.join(destination, "same-output.pptx"), payload
+            assert os.path.normpath(payload["path"]) == payload["path"]
+            assert len(Presentation(payload["path"]).slides) == 1
+            assert os.listdir(destination) == ["same-output.pptx"], os.listdir(destination)
+            outputs.append(payload["path"])
+        assert len(set(outputs)) == 2
+        assert not os.path.lexists(fallback), "旗标目录生效时不得向 env 回退目录写入"
 
 
 # ── 10. 非法 JSON 抢救 + 彻底空报错(本次修复:模型大纲一长常生成坏 JSON)──
@@ -320,11 +733,15 @@ def test_slides_schema_items_pin():
     assert isinstance(branches, list) and branches, "items must be an anyOf union, got %r" % branches
     # One branch per layout. The count is the layout set, NOT a budget
     # boundary: the constrained-route resource budgets are aligned to the
-    # walle conf.go source defaults since 2026-11-05 (anyOf ≤ 500
-    # branches, ≤ 3000 properties, depth ≤ 30) and are the shipped caps
-    # since the 2026-11-24 close-out re-pin landed the T11 engine batch
-    # (CodeWhale #143–#146) on the parent gitlink — adding a layout is an
-    # ordinary branch addition.
+    # walle conf.go source defaults since 2026-11-05 (anyOf ≤ 500 branches,
+    # ≤ 3000 properties, depth ≤ 30), and since the close-out re-pin
+    # (2026-11-24, cc2adf8ef9) the pinned engine enforces those budgets
+    # directly, so the union's ceiling is the layout count. (Historical
+    # pre-T11 window: the engine capped anyOf at 10 and these 10 branches
+    # sat exactly AT that shipped limit — adding a layout made the pinned
+    # engine omit the make_pptx tool from that request with a warning; the
+    # build kept the remaining tools and failed outright only when an
+    # explicit tool_choice forced the omitted tool.)
     assert len(branches) == len(server.LAYOUTS), \
         "one branch per layout (%d), got %d" % (len(server.LAYOUTS), len(branches))
     # Per-branch required = exactly the fields the renderer reads and draws
@@ -620,6 +1037,358 @@ def test_strip_placeholder_when_no_cover():
 def test_cover_thumbnail_draw_failure_returns_none():
     # th 缺全部颜色键 → 绘制第一步 KeyError;兜底后必须返回 None 而不是抛上去
     assert server._cover_thumbnail({"slides": [{"layout": "cover", "title": "x"}]}, {}) is None
+
+
+def _pptx_text(path):
+    prs = Presentation(path)
+    return "\n".join(
+        shape.text_frame.text
+        for slide in prs.slides
+        for shape in slide.shapes
+        if shape.has_text_frame
+    )
+
+
+@case("env 会话路径: 无旗标时同样走隐藏 stage 与不覆盖发布")
+def test_env_artifacts_staging_and_collision():
+    deck = [{"layout": "cover", "title": "env 模式"}]
+    r1 = server.make_pptx(slides=deck, filename="env-result")
+    r2 = server.make_pptx(slides=deck, filename="env-result")
+    assert r1["ok"] and r2["ok"], (r1, r2)
+    assert r1["path"] != r2["path"]
+    assert os.path.basename(r1["path"]) == "env-result.pptx", r1["path"]
+    assert os.path.basename(r2["path"]) == "env-result(1).pptx", r2["path"]
+    art = os.path.dirname(r1["path"])
+    assert sorted(os.listdir(art)) == ["env-result(1).pptx", "env-result.pptx"], os.listdir(art)
+
+    def render_then_fail(_spec, path):
+        with open(path, "wb") as f:
+            f.write(b"partial")
+        raise OSError("injected partial render failure")
+
+    with patch.object(server, "render", side_effect=render_then_fail):
+        failed = server.make_pptx(slides=deck, filename="never-visible")
+    assert not failed["ok"], failed
+    assert "never-visible.pptx" not in os.listdir(art)
+    assert not any(name.startswith(".pptx-") for name in os.listdir(art)), os.listdir(art)
+
+
+@case("会话模式: 返回路径为词法归一后的规范路径")
+def test_returned_path_is_lexically_normalized():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        raw = os.path.join(root, "sessions") + "/./" + os.path.join("controlled", "artifacts") + "//"
+        with patch.object(server, "_session_artifacts_dir", raw):
+            r = server.make_pptx(slides=[{"layout": "cover", "title": "归一"}], filename="norm")
+        assert r["ok"], r
+        assert r["path"] == os.path.normpath(r["path"]), r["path"]
+        assert "/./" not in r["path"] and "//" not in r["path"], r["path"]
+
+
+@case("发布回退: 非 EEXIST 的 os.link 失败绝不覆盖已有产物")
+def test_publish_claim_non_eexist_fallback_preserves_original():
+    for err in (errno.ENOTSUP, errno.EPERM, errno.EXDEV, errno.EACCES):
+        with tempfile.TemporaryDirectory(dir=_TMP) as root:
+            existing = os.path.join(root, "result.pptx")
+            with open(existing, "wb") as f:
+                f.write(b"ORIGINAL")
+            pending = os.path.join(root, "pending.pptx")
+            with open(pending, "wb") as f:
+                f.write(b"NEW PAYLOAD")
+            with patch.object(os, "link", side_effect=OSError(err, os.strerror(err))):
+                out = server._publish_claim(pending, root, "result", ".pptx")
+            assert os.path.basename(out) == "result(1).pptx", (err, out)
+            assert not os.path.lexists(pending), "回退拷贝完成后临时文件应已清理"
+            with open(existing, "rb") as f:
+                assert f.read() == b"ORIGINAL", "已有产物被覆盖: err=%r" % err
+            with open(out, "rb") as f:
+                assert f.read() == b"NEW PAYLOAD"
+
+
+@case("发布回退: 无硬链接时连续两次同名调用生成两个独立产物")
+def test_linkless_sequential_calls_get_distinct_paths():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        with patch.object(server, "_session_artifacts_dir", root):
+            with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "link-less FS")):
+                r1 = server.make_pptx(
+                    slides=[{"layout": "cover", "title": "第一轮标题"}], filename="result"
+                )
+                first_bytes = open(r1["path"], "rb").read() if r1["ok"] else b""
+                r2 = server.make_pptx(
+                    slides=[{"layout": "cover", "title": "第二轮标题"}], filename="result"
+                )
+            assert r1["ok"] and r2["ok"], (r1, r2)
+            assert r1["path"] != r2["path"]
+            assert sorted(os.path.basename(p) for p in (r1["path"], r2["path"])) == sorted(
+                ["result.pptx", "result(1).pptx"]
+            )
+            assert open(r1["path"], "rb").read() == first_bytes, "第一次产物内容不得被第二次调用改动"
+            assert "第二轮标题" in _pptx_text(r2["path"]) and "第一轮标题" in _pptx_text(r1["path"])
+
+
+@case("发布回退: 真实权限错误立即抛出且不留半成品或 stage")
+def test_publish_claim_real_permission_error_propagates():
+    real_open = os.open
+
+    def deny_create(path, flags, *args, **kwargs):
+        if flags & os.O_CREAT:
+            raise PermissionError(errno.EACCES, "permission denied")
+        return real_open(path, flags, *args, **kwargs)
+
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        pending = os.path.join(root, "pending.pptx")
+        with open(pending, "wb") as f:
+            f.write(b"data")
+        with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "unsupported")):
+            with patch.object(os, "open", side_effect=deny_create):
+                with _assert_raises(PermissionError):
+                    server._publish_claim(pending, root, "result", ".pptx")
+
+        dest = os.path.join(root, "out")
+        with patch.object(server, "_session_artifacts_dir", dest):
+            with patch.object(os, "link", side_effect=OSError(errno.EPERM, "denied")):
+                with patch.object(os, "open", side_effect=deny_create):
+                    failed = server.make_pptx(
+                        slides=[{"layout": "cover", "title": "权限拒绝"}], filename="result"
+                    )
+        assert failed["ok"] is False, failed
+        assert os.listdir(dest) == [], os.listdir(dest)
+
+
+@case("发布回退: O_EXCL 回退不穿透已有悬空符号链接")
+def test_publish_claim_dangling_symlink_on_linkless_fs():
+    if os.name != "posix" or not hasattr(os, "symlink"):
+        print("[SKIP] posix symlink required")
+        return
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        target = os.path.join(root, "missing-target")
+        link = os.path.join(root, "result.pptx")
+        os.symlink(target, link)
+        pending = os.path.join(root, "pending.pptx")
+        with open(pending, "wb") as f:
+            f.write(b"payload")
+        with patch.object(os, "link", side_effect=OSError(errno.EXDEV, "cross-device")):
+            out = server._publish_claim(pending, root, "result", ".pptx")
+        assert os.path.basename(out) == "result(1).pptx", out
+        assert os.path.islink(link), "悬空符号链接不得被替换"
+        assert not os.path.exists(target), "不得向悬空链接目标写入"
+
+
+@case("发布回退: 拷贝中途失败清理已占用文件名并抛错")
+def test_publish_claim_partial_copy_cleans_claimed_output():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        pending = os.path.join(root, "pending.pptx")
+        with open(pending, "wb") as f:
+            f.write(b"complete")
+
+        def partial_copy(source, dest, length=0):
+            dest.write(b"half")
+            raise OSError("injected copy failure")
+
+        with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "unsupported")):
+            with patch.object(server.shutil, "copyfileobj", side_effect=partial_copy):
+                with _assert_raises(OSError):
+                    server._publish_claim(pending, root, "result", ".pptx")
+        assert os.listdir(root) == ["pending.pptx"], os.listdir(root)
+
+
+@case("发布并发: 无硬链接文件系统上 8 线程同名并发得到 8 份独立完整产物")
+def test_eight_threads_linkless_fs_distinct_payloads():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        dest = os.path.join(root, "artifacts")
+        with patch.object(server, "_session_artifacts_dir", dest):
+            with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "link-less FS")):
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    futures = [
+                        pool.submit(
+                            server.make_pptx,
+                            slides=[{"layout": "cover", "title": f"并发专属标题{i}号"}],
+                            filename="race",
+                        )
+                        for i in range(8)
+                    ]
+                    results = [f.result(timeout=60) for f in futures]
+        assert all(r["ok"] for r in results), results
+        paths = [r["path"] for r in results]
+        assert len(set(paths)) == 8, paths
+        for i, path in enumerate(paths):
+            assert f"并发专属标题{i}号" in _pptx_text(path), (i, path)
+        entries = os.listdir(dest)
+        assert len(entries) == 8 and all(e.endswith(".pptx") for e in entries), entries
+
+
+@case("发布并发: 硬链接文件系统上 8 线程同名并发原子占位互不覆盖")
+def test_eight_threads_hardlink_fs_distinct_payloads():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        dest = os.path.join(root, "artifacts")
+        with patch.object(server, "_session_artifacts_dir", dest):
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                futures = [
+                    pool.submit(
+                        server.make_pptx,
+                        slides=[{"layout": "cover", "title": f"硬链接并发标题{i}号"}],
+                        filename="hardlink-race",
+                    )
+                    for i in range(8)
+                ]
+                results = [f.result(timeout=60) for f in futures]
+        assert all(r["ok"] for r in results), results
+        paths = [r["path"] for r in results]
+        assert len(set(paths)) == 8, paths
+        for i, path in enumerate(paths):
+            assert f"硬链接并发标题{i}号" in _pptx_text(path), (i, path)
+        entries = os.listdir(dest)
+        assert len(entries) == 8 and all(e.endswith(".pptx") for e in entries), entries
+
+
+@case("旗标解析: 等号/空格两种形式与未知参数透传")
+def test_parse_session_artifacts_arg_forms():
+    parse = server._parse_session_artifacts_arg
+    assert parse([]) is None
+    assert parse(["--session-artifacts-dir=/abs/path"]) == "/abs/path"
+    assert parse(["--session-artifacts-dir", "/abs/path"]) == "/abs/path"
+    assert parse(["--foo", "bar", "--session-artifacts-dir=/abs/path", "--baz=1"]) == "/abs/path"
+    assert parse(["--session-artifacts-dir", "/tmp/dir with spaces"]) == "/tmp/dir with spaces"
+    assert parse(["--session-artifacts-dir=-leading-dash"]) == "-leading-dash"
+    # add_help=False: --help 不劫持、直接透传。
+    assert parse(["--help"]) is None
+
+
+@case("旗标解析: 空串/纯空白值拒绝,裸旗标缺值退出")
+def test_parse_session_artifacts_arg_rejects_empty():
+    for argv in (
+        ["--session-artifacts-dir="],
+        ["--session-artifacts-dir=   "],
+        ["--session-artifacts-dir", ""],
+    ):
+        with _assert_raises(ValueError):
+            server._parse_session_artifacts_arg(argv)
+    with _assert_raises(SystemExit):
+        server._parse_session_artifacts_arg(["--session-artifacts-dir"])
+
+
+def _assert_startup_rejected(extra_args):
+    proc = subprocess.Popen(
+        [sys.executable, "-B", _SERVER_PATH, *extra_args],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        # stdin 管道保持不关闭:若 server 进入 MCP stdin 读取循环会挂住超时,
+        # 只有启动阶段 fail-fast 才能在超时内直接退出。
+        rc = proc.wait(timeout=5)
+        assert rc != 0, "expected non-zero startup exit code"
+        stderr = proc.stderr.read().decode("utf-8", errors="replace")
+        assert stderr.strip(), "expected concise startup error on stderr"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream:
+                stream.close()
+
+
+@case("启动校验: 相对路径/空值/重定向目录旗标在读取 stdin 前非零退出")
+def test_startup_fail_fast_on_invalid_session_artifacts_dir():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        target = os.path.join(root, "outside")
+        os.makedirs(target)
+        link_artifacts = os.path.join(root, "sessions", "linked", "artifacts")
+        os.makedirs(os.path.dirname(link_artifacts))
+        _directory_redirect(link_artifacts, target)
+        for args in (
+            ["--session-artifacts-dir=relative/bad"],
+            ["--session-artifacts-dir", "relative/bad"],
+            ["--session-artifacts-dir="],
+            ["--session-artifacts-dir=   "],
+            [f"--session-artifacts-dir={link_artifacts}"],
+        ):
+            _assert_startup_rejected(args)
+        assert os.listdir(target) == [], "重定向守卫不得在目标目录建产物目录"
+
+
+@case("启动解析: 带空格路径两种旗标形式均可创建目录并正常提供 MCP 服务")
+def test_startup_space_form_path_with_spaces():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        for idx, style in enumerate(("space", "equals")):
+            artifacts = os.path.join(root, f"session dir {idx}", "artifacts folder")
+            fallback = os.path.join(root, "fallback")
+            args = (
+                ["--session-artifacts-dir", artifacts]
+                if style == "space"
+                else [f"--session-artifacts-dir={artifacts}"]
+            )
+            rc, resp, stderr = _run_mcp_stdio(
+                args,
+                {"filename": f"space-deck-{idx}", "slides": [{"layout": "cover", "title": "空格路径"}]},
+                env={**os.environ, "PINVOU3_SESSION_ARTIFACTS": fallback},
+            )
+            assert rc == 0, stderr
+            payload = json.loads(resp[3]["result"]["content"][0]["text"])
+            assert payload["ok"], payload
+            expected = os.path.normpath(os.path.join(artifacts, f"space-deck-{idx}.pptx"))
+            assert payload["path"] == expected, (payload["path"], expected)
+            assert len(Presentation(expected).slides) == 1
+            assert not os.path.exists(fallback)
+            assert os.listdir(os.path.normpath(artifacts)) == [os.path.basename(expected)]
+
+
+@case("启动清扫: 与发布解析根一致且旗标覆盖 env 回退根")
+def test_startup_sweep_root_matches_publish_root():
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        flag_root = os.path.join(root, "flag", "artifacts")
+        env_root = os.path.join(root, "env", "artifacts")
+        os.makedirs(flag_root)
+        os.makedirs(env_root)
+        old = time.time() - 2 * 3600
+        flag_stale = os.path.join(flag_root, ".pptx-stale")
+        env_stale = os.path.join(env_root, ".pptx-stale")
+        for stale in (flag_stale, env_stale):
+            os.mkdir(stale)
+            os.utime(stale, (old, old))
+        env = {**os.environ, "PINVOU3_SESSION_ARTIFACTS": env_root}
+        proc = subprocess.run(
+            [sys.executable, "-B", _SERVER_PATH, f"--session-artifacts-dir={flag_root}"],
+            input=b"", capture_output=True, env=env, timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert not os.path.exists(flag_stale), "旗标根中的超龄 stage 应被启动清扫回收"
+        assert os.path.exists(env_stale), "旗标设置时不得清扫 env 回退根"
+
+        proc2 = subprocess.run(
+            [sys.executable, "-B", _SERVER_PATH],
+            input=b"", capture_output=True, env=env, timeout=30,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        assert not os.path.exists(env_stale), "无旗标时启动清扫应回收 env 根的超龄 stage"
+
+
+@case("测试框架: @case 在 pytest 环境重抛失败、自带 runner 记录失败")
+def test_case_decorator_rethrow_honesty():
+    @case("synthetic failure self-check")
+    def _synthetic_failure():
+        raise AssertionError("synthetic failure")
+
+    import contextlib
+    import io
+
+    before = len(_RESULTS)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            env_with = dict(os.environ, PYTEST_CURRENT_TEST="synthetic (call)")
+            with patch.dict(os.environ, env_with, clear=True):
+                raised = False
+                try:
+                    _synthetic_failure()
+                except AssertionError:
+                    raised = True
+                assert raised, "PYTEST_CURRENT_TEST set must re-raise AssertionError to pytest"
+
+            env_without = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+            with patch.dict(os.environ, env_without, clear=True):
+                _synthetic_failure()  # must record failure without raising
+        assert len(_RESULTS) == before + 2 and all(not ok for _, ok, _ in _RESULTS[before:])
+    finally:
+        del _RESULTS[before:]
 
 
 # ── 跑全部 ───────────────────────────────────────────────────────────────
