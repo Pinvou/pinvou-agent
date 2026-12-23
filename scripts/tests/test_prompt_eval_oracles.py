@@ -1369,16 +1369,13 @@ class RequestMetricsAndReceiptJsonTests(unittest.TestCase):
                 '"ttft_ms":true,"request_duration_ms":12.5,"cache_hit_tokens":7}\n'
                 '{"event":"model_request_metric","input_tokens":100,"output_tokens":5}\n',
                 encoding="utf-8")
-            metrics = suite.request_metrics(home, "s1")
-            self.assertEqual(len(metrics), 2)
-            first, second = metrics
-            self.assertIsNone(first["input_tokens"])
-            self.assertIsNone(first["output_tokens"])
-            self.assertIsNone(first["ttft_ms"])
-            self.assertEqual(first["request_duration_ms"], 12.5)
-            self.assertEqual(first["cache_hit_tokens"], 7)
-            self.assertEqual(second["input_tokens"], 100)
-            self.assertIsNone(second["cache_hit_tokens"])
+            with contextlib.redirect_stderr(io.StringIO()):
+                metrics = suite.request_metrics(home, "s1")
+            self.assertEqual(len(metrics), 1)
+            only = metrics[0]
+            self.assertEqual(only["input_tokens"], 100)
+            self.assertEqual(only["output_tokens"], 5)
+            self.assertIsNone(only["cache_hit_tokens"])
 
             observed = community.compute_observed_usage(None, metrics)
             self.assertEqual(observed["input_tokens"], 100)

@@ -248,6 +248,34 @@ class RequestMetricsAndSnapshotTests(unittest.TestCase):
             self.assertEqual(loaded, [row])
             self.assertNotIn("Infinity", receipt.read_text(encoding="utf-8"))
 
+    def test_request_metrics_arbitrary_precision_int_does_not_overflow(self):
+        huge_in = 10 ** 400
+        huge_out = 10 ** 800
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            sid = "sess-bigint"
+            timing_dir = home / "sessions" / sid
+            timing_dir.mkdir(parents=True)
+            lines = [
+                json.dumps({"event": "user_start"}),
+                json.dumps({"event": "model_request_metric", "input_tokens": huge_in,
+                            "output_tokens": huge_out, "ttft_ms": 1}),
+                json.dumps({"event": "model_request_metric", "input_tokens": 3, "output_tokens": 4}),
+            ]
+            (timing_dir / "timing_events.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            metrics = suite.request_metrics(home, sid)
+            self.assertEqual(len(metrics), 2)
+            self.assertEqual(metrics[0]["input_tokens"], huge_in)
+            self.assertEqual(metrics[0]["output_tokens"], huge_out)
+
+            receipt = home / "results.jsonl"
+            row = {"model_id": "m", "scenario": "code_fix", "turn": 0, "passed": False,
+                   "model_requests": metrics, "usage": None}
+            receipt.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            loaded = suite.load_receipts(receipt)
+            self.assertEqual(loaded, [row])
+            self.assertIs(type(loaded[0]["model_requests"][0]["input_tokens"]), int)
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX mkfifo")
     def test_project_snapshot_records_fifo_marker(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -338,12 +366,11 @@ class CommunityLiveLoopContainmentTests(unittest.TestCase):
             self.assertEqual(row["model_requests"][0]["input_tokens"], 6)
 
     def test_deep_report_sanitize_recursion_writes_host_error_receipts(self):
-        nested = []
-        for _ in range(1500):
-            nested = [nested]
-        report = {"status": "completed", "session_id": "s1",
-                  "assistant_text": "ok", "tool_events": [], "extra": nested}
-        rows, _text, _args = self._run_driver(json.dumps(report))
+        raw_report = (
+            '{"status":"completed","session_id":"s1","assistant_text":"ok",'
+            '"tool_events":[],"extra":' + "[" * 1500 + "]" * 1500 + "}"
+        )
+        rows, _text, _args = self._run_driver(raw_report)
         self.assertEqual(len(rows), 2)
         for row in rows:
             self.assertEqual(row["status"], "host_error")
