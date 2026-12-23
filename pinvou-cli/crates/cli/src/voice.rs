@@ -2198,6 +2198,13 @@ fn call_postprocess_model(
     }
 }
 
+fn postprocess_chat_request_builder(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+) -> reqwest::blocking::RequestBuilder {
+    client.post(pinvou3_lib::model_probe::chat_completions_url(base_url))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn postprocess_http_exchange(
     base_url: String,
@@ -2309,7 +2316,7 @@ fn postprocess_http_exchange(
 
     let mut body = postprocess_chat_body(&model_name, system, &user, max_tokens);
     apply_postprocess_reasoning_controls(&mut body, preset, provider.as_str(), &model_name);
-    let mut request = client.post(pinvou3_lib::model_probe::chat_completions_url(&base_url));
+    let mut request = postprocess_chat_request_builder(&client, &base_url);
     // Same conditional gateway header as the Anthropic lane above.
     request = with_opencode_session(request);
     // Keyless parity (round-5 review): a keyless-declared endpoint receives
@@ -2807,8 +2814,8 @@ mod tests {
         anthropic_stop_reason_says_truncated, apply_postprocess_reasoning_controls,
         asr_download_max_bytes, asr_preflight, asr_timeout_secs, download_to, execute,
         native_engine_timeout_secs, postprocess_anthropic_body, postprocess_chat_body,
-        postprocess_http_exchange, transcribe_with, voice_postprocess_input_clipped,
-        voice_postprocess_max_tokens, voice_postprocess_prompt,
+        postprocess_chat_request_builder, postprocess_http_exchange, transcribe_with,
+        voice_postprocess_input_clipped, voice_postprocess_max_tokens, voice_postprocess_prompt,
     };
 
     /// Serves `body` exactly once on a loopback `std::net::TcpListener` (no
@@ -3155,6 +3162,74 @@ content-length: {}\r\n\r\n{}",
         );
         // Sanity on the request that reached the wire: this is the Anthropic
         // Messages route with the version header, not the chat/completions one.
+    }
+
+    #[test]
+    fn postprocess_chat_request_builder_uses_expected_wire_urls() {
+        let client = reqwest::blocking::Client::new();
+        for (base, expected) in [
+            (
+                "https://api.moonshot.ai",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn//",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn/v1/",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://gateway.example/v1",
+                "https://gateway.example/v1/chat/completions",
+            ),
+        ] {
+            let request = postprocess_chat_request_builder(&client, base)
+                .build()
+                .expect("request builds");
+            assert_eq!(request.url().as_str(), expected, "{base}");
+            assert_eq!(request.method(), reqwest::Method::POST, "{base}");
+        }
+
+        // reqwest::Url strips the default https port :443 when serializing;
+        // check the path stays fail-closed without an inserted /v1.
+        let request = postprocess_chat_request_builder(&client, "https://api.moonshot.ai:443")
+            .build()
+            .expect("request builds");
+        assert_eq!(request.url().path(), "/chat/completions");
+
+        let source = include_str!("voice.rs");
+        let start = source
+            .find("fn postprocess_http_exchange(")
+            .expect("postprocess_http_exchange definition");
+        let body = &source[start..];
+        let end = body
+            .find("\n}\n")
+            .map(|offset| offset + 3)
+            .expect("postprocess_http_exchange end");
+        let region = &body[..end];
+        assert!(
+            region.contains("postprocess_chat_request_builder(&client, &base_url)"),
+            "postprocess_http_exchange must build its chat POST through the shared builder"
+        );
+        assert_eq!(
+            region.matches("chat_completions_url(").count(),
+            0,
+            "postprocess_http_exchange must not bypass the helper with a second chat URL builder"
+        );
     }
 
     /// The postprocess lane must suppress thinking for the same deterministic
