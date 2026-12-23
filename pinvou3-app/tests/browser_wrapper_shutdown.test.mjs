@@ -1,0 +1,802 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+import test from 'node:test';
+
+const WRAPPER = process.env.BROWSER_WRAPPER_TEST_TARGET || fileURLToPath(new URL(
+  '../src-tauri/resources/common/bundle/mcp-servers/browser-wrapper.mjs',
+  import.meta.url,
+));
+const SESSION_ID = 'browser-shutdown-test';
+const SESSION_TOKEN = '0123456789abcdef';
+const SHUTTING_DOWN_ERROR = 'browser/wrapper-shutting-down: browser wrapper is shutting down';
+
+const PLATFORM_PRELOAD = `
+Object.defineProperty(process, 'platform', { value: 'win32' });
+`;
+
+const FAKE_MCP = String.raw`
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+
+const workspacePath = process.env.FAKE_BROWSER_WORKSPACE;
+const modePath = process.env.FAKE_BROWSER_MCP_MODE;
+const auditPath = process.env.FAKE_BROWSER_MCP_AUDIT;
+const exitFilePath = process.env.FAKE_BROWSER_MCP_EXIT_FILE;
+let input = '';
+
+function audit(value) {
+  appendFileSync(auditPath, JSON.stringify({ pid: process.pid, at: Date.now(), ...value }) + '\n');
+}
+
+function mode() {
+  try { return JSON.parse(readFileSync(modePath, 'utf8')); } catch { return {}; }
+}
+
+function write(message) {
+  process.stdout.write(JSON.stringify(message) + '\n');
+}
+
+function result(id, value) {
+  write({ jsonrpc: '2.0', id, result: value });
+}
+
+audit({ kind: 'start' });
+process.stdin.on('end', () => process.exit(0));
+process.stdin.on('data', (chunk) => {
+  input += chunk;
+  let newline;
+  while ((newline = input.indexOf('\n')) >= 0) {
+    const line = input.slice(0, newline);
+    input = input.slice(newline + 1);
+    if (!line.trim()) continue;
+    const message = JSON.parse(line);
+    if (message.method === 'initialize') {
+      result(message.id, {
+        protocolVersion: message.params?.protocolVersion || '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'fake-shutdown-mcp', version: '0' },
+      });
+      continue;
+    }
+    if (message.method === 'tools/list') {
+      result(message.id, {
+        tools: [
+          { name: 'list_pages', inputSchema: { type: 'object', properties: {} } },
+          {
+            name: 'select_page',
+            inputSchema: {
+              type: 'object',
+              properties: { pageId: { type: 'number' } },
+              required: ['pageId'],
+            },
+          },
+          {
+            name: 'click',
+            annotations: { category: 'input' },
+            inputSchema: {
+              type: 'object',
+              properties: {
+                pageId: { type: 'number' },
+                uid: { type: 'string' },
+              },
+              required: ['pageId', 'uid'],
+            },
+          },
+        ],
+      });
+      continue;
+    }
+    if (message.method !== 'tools/call' || message.id == null) continue;
+
+    const name = message.params?.name;
+    const args = message.params?.arguments ?? {};
+    audit({ kind: 'tool', name, args, requestId: message.id });
+    if (name === 'list_pages') {
+      const workspace = JSON.parse(readFileSync(workspacePath, 'utf8'));
+      const active = workspace.tabs.find((candidate) => candidate.token === workspace.active_tab);
+      const pages = workspace.tabs.map((tab, index) => ({
+        id: index + 1,
+        target_id: tab.target_id,
+        url: 'about:blank',
+        title: 'Page ' + (index + 1),
+        selected: tab.token === active?.token,
+      }));
+      result(message.id, {
+        content: [{ type: 'text', text: '## Pages' }],
+        structuredContent: { pages },
+      });
+      continue;
+    }
+    if (name === 'select_page') {
+      result(message.id, { content: [{ type: 'text', text: 'selected' }] });
+      continue;
+    }
+    if (name === 'click' && mode().hangClick) continue;
+    result(message.id, { content: [{ type: 'text', text: 'ok:' + name + ':' + (args.uid || '') }] });
+  }
+});
+
+if (exitFilePath) {
+  setInterval(() => {
+    if (!existsSync(exitFilePath)) return;
+    const code = Number(readFileSync(exitFilePath, 'utf8').trim()) || 7;
+    audit({ kind: 'exit', code });
+    process.exit(code);
+  }, 10);
+}
+`;
+
+const CATALOG = {
+  initializeResult: {
+    protocolVersion: '2024-11-05',
+    capabilities: { tools: {} },
+    serverInfo: { name: 'fake-shutdown-mcp', version: '0' },
+  },
+  toolsListResult: {
+    tools: [
+      { name: 'list_pages', inputSchema: { type: 'object', properties: {} } },
+      {
+        name: 'select_page',
+        inputSchema: {
+          type: 'object',
+          properties: { pageId: { type: 'number' } },
+          required: ['pageId'],
+        },
+      },
+      {
+        name: 'click',
+        annotations: { category: 'input' },
+        inputSchema: {
+          type: 'object',
+          properties: {
+            pageId: { type: 'number' },
+            uid: { type: 'string' },
+          },
+          required: ['pageId', 'uid'],
+        },
+      },
+    ],
+  },
+};
+
+function atomicWriteJson(path, value) {
+  const temporary = `${path}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
+  writeFileSync(temporary, JSON.stringify(value));
+  renameSync(temporary, path);
+}
+
+function readAudit(path) {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, 'utf8')
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function withTimeout(promise, timeoutMs, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => { reject(new Error(message)); }, timeoutMs);
+    }),
+  ]).finally(() => { clearTimeout(timer); });
+}
+
+async function waitUntil(predicate, message, timeoutMs = 3_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await sleep(10);
+  }
+  assert.fail(typeof message === 'function' ? message() : message);
+}
+
+async function makeFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'pinvou-browser-shutdown-'));
+  const binDirectory = join(root, 'pkg', 'build', 'src', 'bin');
+  const workspaceDirectory = join(root, 'workspaces');
+  mkdirSync(binDirectory, { recursive: true });
+  mkdirSync(workspaceDirectory, { recursive: true });
+
+  const mcpBin = join(binDirectory, 'fake-mcp.mjs');
+  const workspacePath = join(workspaceDirectory, `${SESSION_TOKEN}.json`);
+  const modePath = join(root, 'mcp-mode.json');
+  const auditPath = join(root, 'mcp-audit.ndjson');
+  const portPath = join(root, 'cdp-port.json');
+  const exitFile = join(root, 'mcp-exit-code');
+  const preloadPath = join(root, 'hosted-platform-preload.cjs');
+  writeFileSync(mcpBin, FAKE_MCP);
+  writeFileSync(join(root, 'pkg', 'catalog-shim.json'), JSON.stringify(CATALOG));
+  writeFileSync(modePath, '{}');
+  writeFileSync(auditPath, '');
+  writeFileSync(preloadPath, PLATFORM_PRELOAD);
+  atomicWriteJson(portPath, { port: 1, owner: 'app' });
+
+  const cdp = createServer((request, response) => {
+    if (request.url === '/json/version') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{"webSocketDebuggerUrl":"ws://127.0.0.1/devtools/browser/fake"}');
+    } else {
+      response.writeHead(404);
+      response.end();
+    }
+  });
+  await new Promise((resolve, reject) => {
+    cdp.once('error', reject);
+    cdp.listen(0, '127.0.0.1', resolve);
+  });
+  atomicWriteJson(portPath, { port: cdp.address().port, owner: 'app' });
+
+  return {
+    root,
+    mcpBin,
+    workspacePath,
+    modePath,
+    auditPath,
+    portPath,
+    exitFile,
+    preloadPath,
+    cdp,
+  };
+}
+
+function createFakeHost(fixture) {
+  const requestDirectory = join(fixture.root, 'host-requests');
+  const handled = new Set();
+  const state = {
+    generation: 0,
+    deferBeginOperation: false,
+    deferredBegins: [],
+    failure: null,
+  };
+
+  const respond = (request, response) => {
+    atomicWriteJson(
+      join(requestDirectory, `${SESSION_TOKEN}-${request.request_id}.response`),
+      {
+        protocol_version: request.protocol_version,
+        request_id: request.request_id,
+        idempotency_key: request.idempotency_key,
+        ...response,
+      },
+    );
+  };
+
+  const publishWorkspace = () => {
+    state.generation += 1;
+    atomicWriteJson(fixture.workspacePath, {
+      version: 2,
+      mapping_authority: 'host',
+      revision: state.generation,
+      session_token: SESSION_TOKEN,
+      active_tab: SESSION_TOKEN,
+      tabs: [{ token: SESSION_TOKEN, target_id: 'target-shutdown-1' }],
+    });
+  };
+
+  const timer = setInterval(() => {
+    if (!existsSync(requestDirectory) || state.failure) return;
+    try {
+      for (const name of readdirSync(requestDirectory)) {
+        if (!name.endsWith('.json') || handled.has(name)) continue;
+        let raw;
+        try {
+          raw = readFileSync(join(requestDirectory, name), 'utf8');
+        } catch (error) {
+          if (!['ENOENT', 'EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) throw error;
+          continue;
+        }
+        const request = JSON.parse(raw);
+        if (request.operation === 'begin_agent_operation' && state.deferBeginOperation) {
+          if (state.deferredBegins.some((entry) => entry.request_id === request.request_id)) {
+            continue;
+          }
+          handled.add(name);
+          state.deferredBegins.push(request);
+          continue;
+        }
+        handled.add(name);
+
+        if (request.operation === 'prepare') {
+          publishWorkspace();
+          respond(request, { ok: true, result: { ready: true } });
+          continue;
+        }
+        if (request.operation === 'activate_tab') {
+          const workspace = JSON.parse(readFileSync(fixture.workspacePath, 'utf8'));
+          const tab = workspace.tabs.find((candidate) => candidate.token === request.tab_token) ||
+            workspace.tabs[0];
+          respond(request, {
+            ok: true,
+            result: {
+              sessionId: SESSION_ID,
+              tabToken: tab.token,
+              targetId: tab.target_id,
+              revision: workspace.revision,
+              owner: 'agent',
+              lease: 'a'.repeat(32),
+            },
+          });
+          continue;
+        }
+        if (request.operation === 'close_tab') {
+          respond(request, { ok: true, result: {} });
+          continue;
+        }
+        if ([
+          'assert_host_lease',
+          'begin_agent_operation',
+          'refresh_agent_input',
+          'refresh_agent_operation',
+          'end_agent_operation',
+        ].includes(request.operation)) {
+          respond(request, { ok: true, result: { accepted: true } });
+          continue;
+        }
+        respond(request, { ok: false, error: `unexpected operation: ${request.operation}` });
+      }
+    } catch (error) {
+      state.failure = error;
+    }
+  }, 5);
+
+  return {
+    state,
+    releaseDeferredBegins() {
+      for (const request of state.deferredBegins.splice(0)) {
+        respond(request, { ok: false, error: 'browser/agent-operation-aborted' });
+      }
+    },
+    close() {
+      clearInterval(timer);
+      if (state.failure) throw state.failure;
+    },
+  };
+}
+
+function driveWrapper(fixture, env = {}) {
+  const child = spawn(process.execPath, [
+    '--require',
+    fixture.preloadPath,
+    WRAPPER,
+    fixture.mcpBin,
+    fixture.portPath,
+  ], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      PINVOU3_BROWSER_SESSION_ID: SESSION_ID,
+      PINVOU3_BROWSER_SESSION_TOKEN: SESSION_TOKEN,
+      FAKE_BROWSER_WORKSPACE: fixture.workspacePath,
+      FAKE_BROWSER_MCP_MODE: fixture.modePath,
+      FAKE_BROWSER_MCP_AUDIT: fixture.auditPath,
+      FAKE_BROWSER_MCP_EXIT_FILE: fixture.exitFile,
+      ...env,
+    },
+  });
+
+  let lineBuffer = '';
+  let stderr = '';
+  const rawLines = [];
+  const messages = [];
+  const parseFailures = [];
+  let closeInfo = null;
+
+  child.stdout.on('data', (chunk) => {
+    lineBuffer += chunk.toString('utf8');
+    let newline;
+    while ((newline = lineBuffer.indexOf('\n')) >= 0) {
+      const line = lineBuffer.slice(0, newline);
+      lineBuffer = lineBuffer.slice(newline + 1);
+      rawLines.push(line);
+      try {
+        messages.push(JSON.parse(line));
+      } catch (error) {
+        parseFailures.push(`${line}: ${error.message}`);
+      }
+    }
+  });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.on('error', (error) => { stderr += `\n[test-spawn-error] ${error.message}\n`; });
+
+  const closed = new Promise((resolve) => {
+    child.once('close', (code, signal) => {
+      closeInfo = { code, signal };
+      resolve(closeInfo);
+    });
+  });
+
+  return {
+    child,
+    messages,
+    rawLines,
+    parseFailures,
+    stderrText: () => stderr,
+    remainingStdout: () => lineBuffer,
+    closeInfo: () => closeInfo,
+    closed,
+    send(message) {
+      child.stdin.write(`${JSON.stringify(message)}\n`);
+    },
+    sendBatch(items) {
+      child.stdin.write(items.map((item) => `${JSON.stringify(item)}\n`).join(''));
+    },
+    request(id, method, params = {}) {
+      this.send({ jsonrpc: '2.0', id, method, params });
+    },
+    notify(method, params = {}) {
+      this.send({ jsonrpc: '2.0', method, params });
+    },
+    responsesFor(id) {
+      return this.messages.filter((message) => message && message.id === id);
+    },
+    async requestOnce(id, method, params = {}, timeoutMs = 8_000) {
+      this.request(id, method, params);
+      await waitUntil(
+        () => this.responsesFor(id).length >= 1,
+        () => `no response for id ${String(id)} (${method}); stderr: ${stderr}`,
+        timeoutMs,
+      );
+      return this.responsesFor(id)[0];
+    },
+    waitForClose(timeoutMs = 10_000) {
+      return withTimeout(
+        closed,
+        timeoutMs,
+        `wrapper did not exit within ${timeoutMs}ms; stderr: ${stderr.slice(-2000)}`,
+      );
+    },
+    async stop() {
+      if (child.exitCode == null && child.signalCode == null) {
+        try { child.kill('SIGKILL'); } catch { /* already exited */ }
+        await withTimeout(closed, 2_000, 'wrapper close timeout after SIGKILL').catch(() => {});
+      }
+    },
+  };
+}
+
+async function startHostedProxy(fixture, host, clientName) {
+  const wrapper = driveWrapper(fixture);
+  await wrapper.requestOnce(1, 'initialize', {
+    protocolVersion: '2024-11-05',
+    capabilities: {},
+    clientInfo: { name: clientName, version: '0' },
+  });
+  wrapper.notify('notifications/initialized');
+  const warmUp = await wrapper.requestOnce('warmup-pages', 'tools/call', {
+    name: 'list_pages',
+    arguments: {},
+  });
+  assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
+  assert.equal(Array.isArray(warmUp.result?.structuredContent?.pages), true);
+  return wrapper;
+}
+
+function triggerUpstreamExit(fixture, code = 7) {
+  writeFileSync(fixture.exitFile, String(code));
+}
+
+function assertCleanNdjsonStdout(wrapper) {
+  assert.deepEqual(wrapper.parseFailures, [], 'every stdout line must be complete JSON');
+  assert.equal(wrapper.remainingStdout(), '', 'stdout must not end with partial non-newline bytes');
+  for (const message of wrapper.messages) {
+    assert.ok(message && typeof message === 'object' && !Array.isArray(message));
+    assert.ok(Object.hasOwn(message, 'id'), `stdout message lacks id: ${JSON.stringify(message)}`);
+    assert.notEqual(message.id, null, 'notification/null-id response must never be emitted');
+  }
+}
+
+async function cleanupFixture(fixture, host, ...wrappers) {
+  for (const wrapper of wrappers.filter(Boolean)) {
+    await wrapper.stop();
+  }
+  for (const entry of readAudit(fixture.auditPath)) {
+    if (entry.kind === 'start' && typeof entry.pid === 'number' && entry.pid !== process.pid) {
+      try { process.kill(entry.pid, 'SIGKILL'); } catch { /* already exited */ }
+    }
+  }
+  await new Promise((resolve) => { fixture.cdp.close(resolve); });
+  try {
+    host.close();
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+test('non-cancel shutdown rejects queued managed requests (id 0 and string ids) once before cleanup barrier release', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+
+  try {
+    wrapper = await startHostedProxy(fixture, host, 'queued-shutdown-test');
+    host.state.deferBeginOperation = true;
+
+    wrapper.request('active-blocker', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'blocker-button' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `active click did not block in begin_agent_operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    wrapper.sendBatch([
+      { jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'click', arguments: { uid: 'queued-zero' } } },
+      { jsonrpc: '2.0', id: 'req-abc', method: 'tools/call', params: { name: 'click', arguments: { uid: 'queued-string' } } },
+      { jsonrpc: '2.0', id: 'req-queued-2', method: 'tools/call', params: { name: 'click', arguments: { uid: 'queued-two' } } },
+      { jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: 'queued-notify', progress: 0.5 } },
+    ]);
+    await sleep(100);
+    assert.equal(
+      host.state.deferredBegins.length,
+      1,
+      'proxy queue must still be blocked behind the active operation before shutdown',
+    );
+
+    const startedAt = Date.now();
+    triggerUpstreamExit(fixture, 7);
+
+    const queuedIds = [0, 'req-abc', 'req-queued-2'];
+    await waitUntil(
+      () => queuedIds.every((id) => wrapper.responsesFor(id).length === 1),
+      () => `queued work was not rejected promptly; got ${JSON.stringify(wrapper.messages)}; stderr: ${wrapper.stderrText()}`,
+      2_500,
+    );
+    for (const id of queuedIds) {
+      const responses = wrapper.responsesFor(id);
+      assert.equal(responses.length, 1);
+      assert.deepEqual(responses[0].error, {
+        code: -32000,
+        message: SHUTTING_DOWN_ERROR,
+      });
+    }
+    assert.equal(
+      wrapper.closeInfo(),
+      null,
+      'queued rejections must be emitted before the active cleanup barrier settles and before exit',
+    );
+
+    host.releaseDeferredBegins();
+    const outcome = await wrapper.waitForClose(10_000);
+    assert.equal(outcome.code, 7);
+    assert.equal(outcome.signal, null);
+    assert.ok(Date.now() - startedAt < 10_000, 'shutdown from upstream exit must finish within 10s');
+
+    assertCleanNdjsonStdout(wrapper);
+    for (const id of [...queuedIds, 'active-blocker']) {
+      assert.equal(wrapper.responsesFor(id).length, 1, `id ${String(id)} must be answered exactly once`);
+    }
+    const clicks = readAudit(fixture.auditPath)
+      .filter((entry) => entry.kind === 'tool' && entry.name === 'click')
+      .map((entry) => entry.args?.uid);
+    assert.deepEqual(clicks, [], 'queued and unreached pre-dispatch work must never reach upstream');
+  } finally {
+    host.releaseDeferredBegins();
+    await cleanupFixture(fixture, host, wrapper);
+  }
+});
+
+test('post-shutdown stdin arrivals reject id 0 and id 52 once and never answer notifications', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+
+  try {
+    wrapper = await startHostedProxy(fixture, host, 'post-shutdown-test');
+    host.state.deferBeginOperation = true;
+
+    wrapper.request('active-post', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'post-blocker-button' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `active click did not reach deferred host operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    wrapper.request(64, 'tools/call', { name: 'click', arguments: { uid: 'already-queued-64' } });
+    await sleep(50);
+    triggerUpstreamExit(fixture, 7);
+
+    await waitUntil(
+      () => wrapper.responsesFor(64).length === 1,
+      () => `pre-shutdown queued request 64 was not rejected; stderr: ${wrapper.stderrText()}`,
+      2_500,
+    );
+    assert.equal(wrapper.responsesFor(64)[0].error?.message, SHUTTING_DOWN_ERROR);
+
+    wrapper.sendBatch([
+      { jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'click', arguments: { uid: 'post-zero' } } },
+      { jsonrpc: '2.0', id: 52, method: 'tools/call', params: { name: 'click', arguments: { uid: 'post-52' } } },
+      { jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: 'post-progress', progress: 1 } },
+      { jsonrpc: '2.0', method: 'tools/call', params: { name: 'click', arguments: { uid: 'post-idless-tool' } } },
+    ]);
+
+    await waitUntil(
+      () => wrapper.responsesFor(0).length === 1 && wrapper.responsesFor(52).length === 1,
+      () => `post-shutdown arrivals were not rejected; got ${JSON.stringify(wrapper.messages)}`,
+      2_500,
+    );
+
+    host.releaseDeferredBegins();
+    const outcome = await wrapper.waitForClose(10_000);
+    assert.equal(outcome.code, 7);
+    assertCleanNdjsonStdout(wrapper);
+
+    for (const id of [0, 52, 64]) {
+      const responses = wrapper.responsesFor(id);
+      assert.equal(responses.length, 1, `id ${id} must receive exactly one response`);
+      assert.deepEqual(responses[0].error, { code: -32000, message: SHUTTING_DOWN_ERROR });
+    }
+    assert.equal(wrapper.responsesFor('active-post').length, 1);
+    for (const message of wrapper.messages) {
+      if (![1, 'warmup-pages'].includes(message.id)) {
+        assert.ok(message.error, `expected only JSON-RPC errors after startup: ${JSON.stringify(message)}`);
+      }
+    }
+  } finally {
+    host.releaseDeferredBegins();
+    await cleanupFixture(fixture, host, wrapper);
+  }
+});
+
+test('concurrent upstream exit, SIGTERM and stdin close run one clean shutdown without duplicate responses', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+
+  try {
+    wrapper = await startHostedProxy(fixture, host, 'reentrant-shutdown-test');
+    host.state.deferBeginOperation = true;
+
+    wrapper.request('race-active', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'race-button' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      'race test active request did not block in host begin operation',
+      5_000,
+    );
+    wrapper.sendBatch([
+      { jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'click', arguments: { uid: 'race-zero' } } },
+      { jsonrpc: '2.0', id: 'race-str', method: 'tools/call', params: { name: 'click', arguments: { uid: 'race-str' } } },
+    ]);
+    await sleep(50);
+
+    triggerUpstreamExit(fixture, 7);
+    wrapper.child.kill('SIGTERM');
+    wrapper.child.stdin.end();
+    await sleep(200);
+    host.releaseDeferredBegins();
+
+    const outcome = await wrapper.waitForClose(10_000);
+    assert.ok(
+      [0, 7, 143].includes(outcome.code),
+      `unexpected exit outcome: ${JSON.stringify(outcome)}; stderr: ${wrapper.stderrText()}`,
+    );
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(wrapper.stderrText(), /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i);
+
+    assertCleanNdjsonStdout(wrapper);
+    const seen = new Set();
+    for (const message of wrapper.messages) {
+      const key = `${typeof message.id}:${String(message.id)}`;
+      assert.equal(seen.has(key), false, `duplicate response for id ${String(message.id)}`);
+      seen.add(key);
+    }
+    assert.equal(wrapper.responsesFor('race-active').length <= 1, true);
+  } finally {
+    host.releaseDeferredBegins();
+    await cleanupFixture(fixture, host, wrapper);
+  }
+});
+
+test('PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS=1 traces lifecycle phases on stderr without polluting stdout or leaking secrets', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+
+  try {
+    wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+    await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'diag', version: '0' },
+    });
+    wrapper.notify('notifications/initialized');
+    const pages = await wrapper.requestOnce('diag-pages', 'tools/call', {
+      name: 'list_pages',
+      arguments: {},
+    });
+    assert.equal(pages.result?.structuredContent?.pages?.length, 1);
+    wrapper.child.stdin.end();
+
+    const outcome = await wrapper.waitForClose(10_000);
+    assert.equal(outcome.code, 0);
+    assertCleanNdjsonStdout(wrapper);
+
+    const stderr = wrapper.stderrText();
+    assert.ok(stderr.length > 0, 'diagnostics stderr must be non-empty on shutdown');
+    const diagnosticLines = stderr.split(/\r?\n/).filter((line) => line.includes('lifecycle-diagnostic'));
+    assert.ok(diagnosticLines.length > 0, 'expected lifecycle-diagnostic stderr traces');
+    const phases = [];
+    const allowedKeys = new Set([
+      'phase',
+      'monotonic_ms',
+      'already_armed',
+      'queued',
+      'mapped',
+      'awaiting_real_settlement',
+    ]);
+    for (const line of diagnosticLines) {
+      const markerIndex = line.indexOf('lifecycle-diagnostic ');
+      assert.notEqual(markerIndex, -1, `unexpected diagnostic format: ${line}`);
+      const payload = JSON.parse(line.slice(markerIndex + 'lifecycle-diagnostic '.length));
+      phases.push(payload.phase);
+      assert.equal(typeof payload.phase, 'string');
+      assert.equal(typeof payload.monotonic_ms, 'number');
+      for (const key of Object.keys(payload)) {
+        assert.ok(allowedKeys.has(key), `unexpected diagnostic field ${key}`);
+        assert.ok(['string', 'number', 'boolean'].includes(typeof payload[key]));
+      }
+    }
+    assert.ok(phases.includes('shutdown-entered'), `missing shutdown-entered phase: ${phases.join(',')}`);
+    assert.ok(phases.includes('queued-work-rejected'), `missing queued-work-rejected phase: ${phases.join(',')}`);
+    const diagnosticText = diagnosticLines.join('\n');
+    assert.equal(diagnosticText.includes(SESSION_TOKEN), false, 'diagnostic fields must not contain session token');
+    assert.equal(diagnosticText.includes('://'), false, 'diagnostic fields must not contain URLs');
+  } finally {
+    await cleanupFixture(fixture, host, wrapper);
+  }
+});
+
+test('happy-path sanity: initialize, ping and managed list_pages roundtrip before clean stdin shutdown', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+
+  try {
+    wrapper = driveWrapper(fixture);
+    const initialized = await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'happy-path', version: '0' },
+    });
+    assert.equal(initialized.result?.serverInfo?.name, 'fake-shutdown-mcp');
+    wrapper.notify('notifications/initialized');
+
+    const pong = await wrapper.requestOnce(2, 'ping');
+    assert.deepEqual(pong.result, {});
+
+    const pages = await wrapper.requestOnce(3, 'tools/call', { name: 'list_pages', arguments: {} });
+    assert.equal(pages.result?.structuredContent?.pages?.length, 1);
+    assert.equal(wrapper.child.exitCode, null);
+
+    wrapper.child.stdin.end();
+    const outcome = await wrapper.waitForClose(10_000);
+    assert.equal(outcome.code, 0);
+    assertCleanNdjsonStdout(wrapper);
+    assert.equal(wrapper.messages.length, 3);
+  } finally {
+    await cleanupFixture(fixture, host, wrapper);
+  }
+});
