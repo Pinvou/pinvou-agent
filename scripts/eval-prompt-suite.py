@@ -416,9 +416,9 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
         trace_available = bool(blocks)
     else:
         trace_available = None
-    tools = {event.get("name", "") for event in [*events, *report.get("tool_events", [])]}
+    text, report_tools = safe_report_fields(report)
+    tools = {event.get("name", "") for event in [*events, *report_tools]}
     successful_tools = {event.get("name") for event in events if event.get("failed") is False}
-    text = report.get("assistant_text", "")
 
     def presented(path):
         return event_audit.presented(events, path)
@@ -538,25 +538,41 @@ def request_metrics(home, session_id):
     fields = ("request_duration_ms", "ttft_ms", "stream_duration_ms", "input_tokens",
               "output_tokens", "cache_hit_tokens", "cache_miss_tokens")
     metrics = []
+    skipped_metrics = 0
     for event in events[start:]:
         if event.get("event") != "model_request_metric":
             continue
-        # timing_events.jsonl lives under model-writable home: non-finite (1e400
-        # or NaN) or non-numeric values would otherwise poison receipts that
-        # strict readers (load_receipts/audit/summarize) reject or crash on sums.
-        # math.isfinite converts ints to C double and raises OverflowError on
-        # arbitrary-precision JSON integers (e.g. 10**400): check finiteness on
-        # floats only; ints are exact and round-trip losslessly through JSON.
-        invalid = any(value is not None and (isinstance(value, bool)
-                                           or not isinstance(value, (int, float))
-                                           or (isinstance(value, float) and not math.isfinite(value)))
-                      for value in (event.get(key) for key in fields))
-        if invalid:
-            print(f"[prompt-eval] ignoring non-finite/non-numeric metric line: {str(event)[:80]!r}",
-                  file=sys.stderr)
+        # timing_events.jsonl lives under model-writable home: admit only None
+        # or non-negative numbers that convert to finite floats. Arbitrary-size
+        # ints (10**400) must not pass here either — downstream sums, percentile
+        # math and mixed int+float addition convert them to float and would
+        # raise OverflowError before receipts or inside summarize.
+        if any(value is not None and not _finite_metric_number(value)
+               for value in (event.get(key) for key in fields)):
+            skipped_metrics += 1
             continue
         metrics.append({key: event.get(key) for key in fields})
+    if skipped_metrics:
+        print(f"[prompt-eval] ignored {skipped_metrics} invalid model_request_metric line(s)",
+              file=sys.stderr)
     return metrics
+
+
+def _finite_metric_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
+
+
+def safe_report_fields(report):
+    text = report.get("assistant_text")
+    raw_tools = report.get("tool_events")
+    tools = [t for t in raw_tools if isinstance(t, dict) and isinstance(t.get("name"), str)] \
+        if isinstance(raw_tools, list) else []
+    return (text if isinstance(text, str) else ""), tools
 
 
 def stored_run_manifest(manifest_file):
@@ -761,7 +777,7 @@ def _run_locked(args, output):
                         write(root / f"response-{turn}.json", json.dumps(report))
                     elapsed = time.monotonic() - started
                     checks = checks_for(case, turn, root, home, report, before, snapshot)
-                    tools = report.get("tool_events", [])
+                    _text, tools = safe_report_fields(report)
                     row = {"variant": args.variant, "model_id": model_id,
                            "grader_revision": grader_revision, "run_id": manifest["run_id"],
                            "model": configured[model_id]["model"], "repetition": repetition,
@@ -773,12 +789,12 @@ def _run_locked(args, output):
                            "unsandboxed_verifier": bool(getattr(args, "unsandboxed_verifier", False)),
                            "model_requests": request_metrics(home, report.get("session_id"))}
                     with receipt.open("a", encoding="utf-8") as sink:
-                        sink.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        sink.write(json.dumps(row, ensure_ascii=True) + "\n")
                     # 回执落盘后立即并入 done：重复的 --cases 条目（如
                     # `--cases consult,consult`）否则会重跑真实模型 turn 并
                     # 产生重复回执行，下游汇总按行计数即被双计。
                     done.add((model_id, repetition, case, turn))
-                    print(json.dumps({k: row[k] for k in ("variant", "model", "scenario", "turn", "passed", "status", "elapsed_secs", "tool_calls")}, ensure_ascii=False), flush=True)
+                    print(json.dumps({k: row[k] for k in ("variant", "model", "scenario", "turn", "passed", "status", "elapsed_secs", "tool_calls")}, ensure_ascii=True), flush=True)
                     if report.get("session_id"):
                         request["session_id"] = report["session_id"]
                     else:
@@ -788,7 +804,7 @@ def _run_locked(args, output):
                                            tool_calls=0, failed_tools=0, tool_names=[], usage=None, model_requests=[])
                             write(root / f"response-{remaining}.json", "{}")
                             with receipt.open("a", encoding="utf-8") as sink:
-                                sink.write(json.dumps(skipped, ensure_ascii=False) + "\n")
+                                sink.write(json.dumps(skipped, ensure_ascii=True) + "\n")
                             done.add((model_id, repetition, case, remaining))
                         break
 

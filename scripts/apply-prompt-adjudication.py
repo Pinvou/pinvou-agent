@@ -191,13 +191,16 @@ def read_jsonl_named(path):
         try:
             row = json.loads(line, parse_constant=_reject_json_constant,
                             parse_float=_reject_nonfinite_float)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValueError(f"{path}:{number}: unreadable line ({error})") from error
         if not isinstance(row, dict):
             raise ValueError(f"{path}:{number}: receipt row is not an object")
+        run_id = row.get("run_id")
+        if run_id is not None and (not isinstance(run_id, str) or not run_id):
+            raise ValueError(f"{path}:{number}: receipt row run_id is unhashable or not a non-empty string")
         try:
             hash(key(row))
-            hash(row.get("run_id"))
+            hash(run_id)
         except KeyError as error:
             # round-8 评审 minor：JSON 合法但缺 KEY_FIELD 的行原先要到 apply
             # 的 key(row) 才裸 KeyError 出局且不带路径。读取端即按

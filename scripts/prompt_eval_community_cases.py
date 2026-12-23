@@ -211,7 +211,8 @@ print("PINVOU_MERGE_ORACLE:" + _dumps(reports))
 
 def grade(case, turn, root, home, report, before, snapshot, events, legacy, audit):
     primary = root / "primary"
-    text = report.get("assistant_text", "")
+    raw_text = report.get("assistant_text")
+    text = raw_text if isinstance(raw_text, str) else ""
     successful = [e for e in events if e["failed"] is False]
     names = [e["name"] for e in events]
     if case in EXTRA_CASES:

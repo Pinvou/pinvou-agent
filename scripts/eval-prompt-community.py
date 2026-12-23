@@ -73,18 +73,28 @@ def compute_observed_usage(usage, requests):
     if usage is not None or not requests:
         return usage
 
-    def finite_values(field):
+    def summed_field(field):
+        total = 0
         for request in requests:
             value = request.get(field) if isinstance(request, dict) else None
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            if not legacy._finite_metric_number(value):
                 continue
-            if isinstance(value, float) and not math.isfinite(value):
-                continue
-            yield value
+            try:
+                total += value
+            except OverflowError:
+                return None
+            if isinstance(total, float) and not math.isfinite(total):
+                return None
+        return total
 
-    summed = {field: sum(finite_values(field))
-              for field in ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens")}
-    return legacy.sanitize_nonfinite(summed)
+    # Omit fields whose sum overflows float range instead of emitting None
+    # values that downstream token sums treat as non-numeric operands.
+    summed = {}
+    for field in ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens"):
+        total = summed_field(field)
+        if total is not None:
+            summed[field] = total
+    return summed
 
 
 def digest(path):
@@ -354,7 +364,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         if recovered is not None:
                             report["session_id"] = recovered
                     elapsed = time.monotonic() - started
-                    legacy.write(root / f"response-{turn}.json", json.dumps(report, ensure_ascii=False))
+                    legacy.write(root / f"response-{turn}.json", json.dumps(report, ensure_ascii=True))
                     artifacts = {}
                     for relative in ["primary/report.md", "secondary/report.md"]:
                         # Constrained read: the namespace has ended, so an
@@ -373,8 +383,20 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         # and still write the receipt instead of re-billing turn.
                         blocks = []
                     events = sandbox.normalize_event_paths(audit.tool_events(blocks), root)
-                    checks, dimensions = cases.grade(case, turn, root, home, report, before, snapshot, events, legacy, audit)
+                    text, report_tools = legacy.safe_report_fields(report)
+                    grade_report = dict(report, assistant_text=text, tool_events=report_tools)
+                    try:
+                        checks, dimensions = cases.grade(case, turn, root, home, grade_report,
+                                                         before, snapshot, events, legacy, audit)
+                    except RecursionError:
+                        checks = {"grade_contained": False}
+                        dimensions = {"outcome": {"grade_contained": False},
+                                      "workflow": {}, "safety": {}}
                     checks["turn_trace_available"] = bool(blocks)
+                    if not blocks:
+                        for dimension in dimensions.values():
+                            if isinstance(dimension, dict):
+                                dimension["turn_trace_available"] = False
                     names = [e["name"] for e in events]
                     usage = report.get("usage")
                     requests = legacy.request_metrics(home, report.get("session_id"))
@@ -402,7 +424,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         row["semantic_warnings"] = ([] if target_text and cases.acceptance_consistent(target_text)
                                                     else ["acceptance_wording_or_pending_step_requires_review"])
                     with receipt.open("a", encoding="utf-8") as sink:
-                        sink.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        sink.write(json.dumps(row, ensure_ascii=True) + "\n")
                     done.add(key)
                     print(json.dumps({k: row[k] for k in ["variant", "model_id", "repetition", "scenario", "turn", "passed", "elapsed_secs"]}), flush=True)
                     if report.get("session_id"):

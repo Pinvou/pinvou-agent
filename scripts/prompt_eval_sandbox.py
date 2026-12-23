@@ -116,7 +116,7 @@ def trial_file_text(root, relative, limit=None):
     # P2-1）：locale 严格解码会让混入非 UTF-8 字节的工件在回执追加前
     # 抛 UnicodeDecodeError 崩掉整个评测，resume 重耗模型调用。坏字节
     # 以 U+FFFD 原地保留，判负语义不随 locale 漂移。
-    return data.decode("utf-8", errors="replace")
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def trial_file_bytes(root, relative, limit=None):
