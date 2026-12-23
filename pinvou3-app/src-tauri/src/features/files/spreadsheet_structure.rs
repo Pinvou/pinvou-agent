@@ -1,9 +1,10 @@
-//! XLSX-only structural metadata extraction.
+//! XLSX structural metadata extraction.
 //!
-//! Calamine intentionally exposes cell values rather than presentation styles.
+//! Calamine exposes cell values and formulas rather than presentation styles.
 //! Some spreadsheets encode essential meaning in fill colors or merged
 //! regions, so retain those OOXML facts as compact text annotations. Formula
-//! extraction stays on calamine so shared formulas are expanded correctly.
+//! extraction and its span precheck both use calamine's own readers so shared
+//! formulas are expanded identically and parser semantics cannot diverge.
 
 use quick_xml::escape::unescape;
 use quick_xml::events::{BytesStart, Event};
@@ -14,21 +15,47 @@ use std::io::{Cursor, Read, Seek};
 const MAX_STYLE_CELLS: usize = 4_096;
 const MAX_MERGED_RANGES: usize = 1_024;
 const MAX_XML_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
-/// The formula-span prescan decompresses XML per sheet; each sheet is bounded
-/// by `MAX_XML_ENTRY_BYTES` and the total is capped too, so many sheets at
-/// 32 MiB each cannot cause unbounded decompression/scanning. Exceeding it is
-/// fail-closed.
-const MAX_FORMULA_PRESCAN_BYTES: u64 = 64 * 1024 * 1024;
-/// calamine coordinate grid cap (1-based max row/column), mirroring its
-/// get_row/get_row_column.
-const MAX_EXCEL_ROWS: u64 = 1_048_576;
-const MAX_EXCEL_COLUMNS: u64 = 16_384;
+/// Cumulative decompressed-byte budget for structure annotation reads; per
+/// sheet failures (including budget exhaustion) omit only later/invalid sheet
+/// notes rather than discarding healthy sheets already collected.
+const MAX_STRUCTURE_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 
-/// 上限单个工作表公式格张成面积。calamine 的 `worksheet_formula` 会按公式格
-/// `r` 属性极值把 `Range<String>` 物化成稠密网格（`Range::from_sparse`），
-/// 恶意文件两个对角公式格即可触发 PB 级单次分配并 abort 宿主进程，必须在
-/// 调用前按内容预扫跨度。
+/// Max bounding-box area of non-empty formula cells before calling calamine's
+/// `worksheet_formula`. calamine densifies `Range<String>` from sparse min/max
+/// coordinates (`Range::from_sparse`); its own `MAX_CELLS` backstop allows
+/// 100M cells (~2.4 GB of `String` slots), so this tighter app cap rejects huge
+/// spans before allocation. A 4M-cell `Vec<String>` is ~96 MiB.
 pub(super) const MAX_FORMULA_SPAN_CELLS: u64 = 4 * 1024 * 1024;
+
+/// Incremental min/max tracker for non-empty formula cell positions. Pushing
+/// positions is monotone, so exceeding the cap early proves the final
+/// bounding box also exceeds the cap.
+pub(super) struct FormulaSpanBounds(Option<(u32, u32, u32, u32)>);
+
+impl FormulaSpanBounds {
+    pub(super) fn new() -> Self {
+        Self(None)
+    }
+
+    /// Returns `true` while the bounding-box area stays within cap.
+    pub(super) fn push(&mut self, row: u32, col: u32) -> bool {
+        let bounds = self.0.get_or_insert((row, col, row, col));
+        bounds.0 = bounds.0.min(row);
+        bounds.1 = bounds.1.min(col);
+        bounds.2 = bounds.2.max(row);
+        bounds.3 = bounds.3.max(col);
+        self.area() <= MAX_FORMULA_SPAN_CELLS
+    }
+
+    fn area(&self) -> u64 {
+        match self.0 {
+            Some((min_row, min_col, max_row, max_col)) => {
+                (u64::from(max_row - min_row) + 1).saturating_mul(u64::from(max_col - min_col) + 1)
+            }
+            None => 0,
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct Fill {
@@ -66,7 +93,12 @@ struct SheetAnnotations {
     merges_truncated: bool,
 }
 
-pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<Option<String>, String> {
+/// Returns `(markdown, incomplete)`. Per-sheet relationship/XML/parse/budget
+/// failures omit only that sheet's structure notes and set `incomplete = true`,
+/// preserving healthy sheets' annotations; non-worksheet parts (chartsheets etc.)
+/// carry no cell fill/merge notes and are skipped without flagging incompleteness.
+/// Global failures (unreadable workbook/rels) still return `Err`.
+pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<(Option<String>, bool), String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| format!("打开 XLSX 结构失败: {error}"))?;
     let indices = normalized_zip_indices(&archive);
@@ -86,27 +118,56 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<Option<String>,
         &mut scanned_bytes,
     )?
     .ok_or_else(|| "XLSX 缺少 workbook relationships".to_string())?;
-    let style_fills = read_zip_text_at(
+    let mut incomplete = false;
+    let style_fills = match read_zip_text_at(
         &mut archive,
         &indices,
         &format!("{base}styles.xml"),
         &mut scanned_bytes,
-    )?
-    .map(|styles| parse_style_fills(&styles))
-    .transpose()?
-    .unwrap_or_default();
+    ) {
+        Ok(Some(styles)) => parse_style_fills(&styles)?,
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            log::warn!("XLSX styles.xml 读取失败，填充注记省略: {error}");
+            incomplete = true;
+            Vec::new()
+        }
+    };
     let relationship_targets = parse_relationship_targets(&relationships)?;
     let sheets = parse_sheets(&workbook)?;
 
     let mut rendered = String::new();
     for (sheet_name, relationship_id) in sheets {
-        let (target, _) = relationship_targets
-            .get(&relationship_id)
-            .ok_or_else(|| format!("XLSX 工作表缺少关系: {relationship_id}"))?;
+        let Some((target, rel_type)) = relationship_targets.get(&relationship_id) else {
+            log::warn!("XLSX 工作表缺少关系，跳过其结构注记: {relationship_id}");
+            incomplete = true;
+            continue;
+        };
+        if !rel_type.ends_with("/worksheet") {
+            continue;
+        }
         let path = sheet_zip_path(&base, target);
-        let xml = read_zip_text_at(&mut archive, &indices, &path, &mut scanned_bytes)?
-            .ok_or_else(|| format!("XLSX 工作表 XML 缺失或路径歧义: {path}"))?;
-        let annotations = parse_sheet_annotations(&xml, &style_fills)?;
+        let xml = match read_zip_text_at(&mut archive, &indices, &path, &mut scanned_bytes) {
+            Ok(Some(xml)) => xml,
+            Ok(None) => {
+                log::warn!("XLSX 工作表 XML 缺失，跳过其结构注记: {path}");
+                incomplete = true;
+                continue;
+            }
+            Err(error) => {
+                log::warn!("XLSX 工作表 XML 读取失败，跳过其结构注记: {path}: {error}");
+                incomplete = true;
+                continue;
+            }
+        };
+        let annotations = match parse_sheet_annotations(&xml, &style_fills) {
+            Ok(annotations) => annotations,
+            Err(error) => {
+                log::warn!("XLSX 工作表结构解析失败，跳过其结构注记: {path}: {error}");
+                incomplete = true;
+                continue;
+            }
+        };
         if annotations.fills.is_empty() && annotations.merged_ranges.is_empty() {
             continue;
         }
@@ -133,14 +194,8 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<Option<String>,
         }
         rendered.push('\n');
     }
-
-    Ok((!rendered.is_empty()).then_some(rendered))
+    Ok(((!rendered.is_empty()).then_some(rendered), incomplete))
 }
-
-/// Span sentinel for a single sheet's XML read/parse failure: with
-/// `saturating_mul` it always exceeds `MAX_FORMULA_SPAN_CELLS`, rejecting only
-/// that sheet without polluting healthy sibling sheets.
-const OVER_CAP_FORMULA_SPAN: (u64, u64) = (u64::MAX, u64::MAX);
 
 /// Mirrors calamine `normalize_zip_path`: `\` → `/`, ASCII lowercase.
 fn normalize_zip_path(path: &[u8]) -> Vec<u8> {
@@ -175,58 +230,6 @@ fn lookup_zip_index(indices: &HashMap<Vec<u8>, Option<usize>>, path: &str) -> Op
     }
 }
 
-/// Per-sheet formula-cell span `(rows, cols)` (indexed by flattened sheet
-/// name). `None` means only a GLOBAL prescan failure (not a zip, root
-/// `.rels`/`workbook.xml`/workbook rels read or parse failure, global path
-/// collision ambiguity, unclosed `workbook.xml`, flattened sheet-name key
-/// collision, etc.). A missing single-sheet XML, path collision, per-sheet
-/// over-limit, parse failure, or exhausted cumulative decompression budget
-/// only writes the `OVER_CAP_FORMULA_SPAN` sentinel for that sheet's key
-/// (after the budget is exhausted the remaining unread sheets are also not
-/// decompressed and each gets the sentinel), never touching healthy sheets
-/// already scanned; non-worksheet relationships (chartsheet etc.) also get
-/// the sentinel (their value path usually fails and skips first, never
-/// requesting formulas).
-/// Callers under `is_xlsx` must treat `None` as whole-workbook fail-closed.
-pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> Option<HashMap<String, (u64, u64)>> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
-    let indices = normalized_zip_indices(&archive);
-    let mut scanned_bytes = 0u64;
-    let (base, workbook_name) =
-        workbook_location(&mut archive, &indices, &mut scanned_bytes).ok()?;
-    let workbook = read_global_zip_text(
-        &mut archive,
-        &indices,
-        &format!("{base}{workbook_name}"),
-        &mut scanned_bytes,
-    )?;
-    let relationships = read_global_zip_text(
-        &mut archive,
-        &indices,
-        &format!("{base}_rels/{workbook_name}.rels"),
-        &mut scanned_bytes,
-    )?;
-    let relationship_targets = parse_relationship_targets(&relationships).ok()?;
-    let mut limits = HashMap::new();
-    for (sheet_name, relationship_id) in parse_sheets(&workbook).ok()? {
-        let key = flatten_text(&sheet_name);
-        let span = worksheet_span(
-            &mut archive,
-            &indices,
-            &base,
-            relationship_targets.get(&relationship_id),
-            &mut scanned_bytes,
-        );
-        // Flattened keys must be unique: `A\nB` and `A B` collapse to the same
-        // key and would inherit the other sheet's span, so duplicate keys
-        // always fail closed.
-        if limits.insert(key, span).is_some() {
-            return None;
-        }
-    }
-    Some(limits)
-}
-
 fn sheet_zip_path(base: &str, target: &str) -> String {
     if let Some(absolute) = target.strip_prefix('/') {
         absolute.to_string()
@@ -235,86 +238,37 @@ fn sheet_zip_path(base: &str, target: &str) -> String {
     }
 }
 
-fn worksheet_span<R: Read + Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    indices: &HashMap<Vec<u8>, Option<usize>>,
-    base: &str,
-    relationship: Option<&(String, String)>,
-    scanned_bytes: &mut u64,
-) -> (u64, u64) {
-    let Some((target, rel_type)) = relationship else {
-        return OVER_CAP_FORMULA_SPAN;
-    };
-    if !rel_type.ends_with("/worksheet") {
-        // chartsheet / macro sheets are not worksheet formula sources; write
-        // the sentinel fail-closed.
-        return OVER_CAP_FORMULA_SPAN;
-    }
-    let path = sheet_zip_path(base, target);
-    let Some(index) = lookup_zip_index(indices, &path) else {
-        return OVER_CAP_FORMULA_SPAN;
-    };
-    let Ok(xml) = read_zip_entry_capped(archive, index, scanned_bytes) else {
-        return OVER_CAP_FORMULA_SPAN;
-    };
-    formula_cell_span(&xml).unwrap_or(OVER_CAP_FORMULA_SPAN)
-}
-
-fn read_global_zip_text<R: Read + Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    indices: &HashMap<Vec<u8>, Option<usize>>,
-    path: &str,
-    scanned_bytes: &mut u64,
-) -> Option<String> {
-    let index = lookup_zip_index(indices, path)?;
-    read_zip_entry_capped(archive, index, scanned_bytes).ok()
-}
-
-/// Reads XML text by zip index; per-entry cap `MAX_XML_ENTRY_BYTES`, with the
-/// cumulative read counted in `scanned_bytes` (exhausted budget fails;
-/// truncated text is never parsed as complete XML).
+/// Reads zip XML by index with per-entry `MAX_XML_ENTRY_BYTES` and cumulative
+/// `MAX_STRUCTURE_SCAN_BYTES` caps. Bytes are counted from the decompressed
+/// `Vec<u8>` BEFORE UTF-8 conversion (including on UTF-8 failure) so invalid
+/// UTF-8 payloads cannot decompress gigabytes without charging the budget.
 fn read_zip_entry_capped<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     index: usize,
     scanned_bytes: &mut u64,
 ) -> Result<String, String> {
-    let remaining_budget = MAX_FORMULA_PRESCAN_BYTES.saturating_sub(*scanned_bytes);
+    let remaining_budget = MAX_STRUCTURE_SCAN_BYTES.saturating_sub(*scanned_bytes);
     if remaining_budget == 0 {
-        return Err("XLSX 公式预扫累计读取预算耗尽".to_string());
+        return Err("XLSX 结构累计读取预算耗尽".to_string());
     }
     let file = archive
         .by_index(index)
         .map_err(|error| format!("读取 XLSX 条目失败: {error}"))?;
     let read_limit = remaining_budget.min(MAX_XML_ENTRY_BYTES + 1);
-    let mut text = String::new();
-    let read_result = file.take(read_limit).read_to_string(&mut text);
-    *scanned_bytes = (*scanned_bytes).saturating_add(text.len() as u64);
+    let mut bytes = Vec::new();
+    let read_result = file.take(read_limit).read_to_end(&mut bytes);
+    *scanned_bytes = (*scanned_bytes).saturating_add(bytes.len() as u64);
     read_result.map_err(|error| format!("读取 XLSX XML 失败: {error}"))?;
-    if text.len() as u64 > MAX_XML_ENTRY_BYTES {
+    if bytes.len() as u64 > MAX_XML_ENTRY_BYTES {
         return Err(format!(
             "XLSX XML 条目超过 {} MiB 限制",
             MAX_XML_ENTRY_BYTES / 1024 / 1024
         ));
     }
-    if *scanned_bytes >= MAX_FORMULA_PRESCAN_BYTES {
-        return Err("XLSX 公式预扫累计读取预算耗尽".to_string());
+    if *scanned_bytes > MAX_STRUCTURE_SCAN_BYTES {
+        return Err("XLSX 结构累计读取预算耗尽".to_string());
     }
-    Ok(text)
-}
-
-/// Whether a sheet can safely call `worksheet_formula`. A missing sheet key,
-/// missing prescan, or over-cap span all return false (fail-closed).
-pub(super) fn formula_span_allows_extraction(
-    limits: Option<&HashMap<String, (u64, u64)>>,
-    sheet_name: &str,
-) -> bool {
-    let Some(limits) = limits else {
-        return false;
-    };
-    let Some(&(rows, cols)) = limits.get(&flatten_text(sheet_name)) else {
-        return false;
-    };
-    rows.saturating_mul(cols) <= MAX_FORMULA_SPAN_CELLS
+    String::from_utf8(bytes).map_err(|error| format!("XLSX XML 非 UTF-8: {error}"))
 }
 
 /// Mirror of calamine `Xlsx::read_package_relationships`: the workbook
@@ -390,222 +344,6 @@ fn workbook_location<R: Read + Seek>(
 /// array `ref` corners alone are not positions unless a `<c>` exists there.
 /// Mirrors calamine `XlsxCellReader::new` and `next_formula`'s event loop and
 /// quick-xml config; any parse/attribute/EOF anomaly returns `None`.
-fn formula_cell_span(xml: &str) -> Option<(u64, u64)> {
-    let mut reader = Reader::from_str(xml);
-    let config = reader.config_mut();
-    config.check_end_names = false;
-    config.trim_text(false);
-    config.check_comments = false;
-    config.expand_empty_elements = true;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(element)) => match element.local_name().as_ref() {
-                "dimension" => {
-                    let reference = raw_attr(&element, "ref").ok()??;
-                    parse_dimension(&reference)?;
-                }
-                "sheetData" => break,
-                _ => {}
-            },
-            Ok(Event::Eof) | Err(_) => return None,
-            _ => {}
-        }
-    }
-
-    let mut bounds: Option<(u64, u64, u64, u64)> = None;
-    let extend = |bounds: &mut Option<(u64, u64, u64, u64)>, row: u64, col: u64| match bounds {
-        Some((min_row, min_col, max_row, max_col)) => {
-            *min_row = (*min_row).min(row);
-            *min_col = (*min_col).min(col);
-            *max_row = (*max_row).max(row);
-            *max_col = (*max_col).max(col);
-        }
-        None => *bounds = Some((row, col, row, col)),
-    };
-    let mut array_ranges: Vec<((u64, u64), (u64, u64))> = Vec::new();
-    let mut row_index = 0u64;
-    let mut col_index = 0u64;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(element)) if element.local_name().as_ref() == "row" => {
-                if let Some(r) = raw_attr(&element, "r").ok()? {
-                    row_index = parse_row_reference(&r)?;
-                }
-            }
-            Ok(Event::End(element)) if element.local_name().as_ref() == "row" => {
-                row_index = row_index.checked_add(1)?;
-                col_index = 0;
-            }
-            Ok(Event::Start(element)) if element.local_name().as_ref() == "c" => {
-                let pos = if let Some(r) = raw_attr(&element, "r").ok()? {
-                    let (row, col) = parse_cell_reference(&r)?;
-                    col_index = col;
-                    (row, col)
-                } else {
-                    (row_index, col_index)
-                };
-                let mut has_formula = false;
-                loop {
-                    match reader.read_event() {
-                        Ok(Event::Start(child)) => match child.local_name().as_ref() {
-                            "is" | "v" => {
-                                reader.read_to_end(child.name()).ok()?;
-                            }
-                            "f" => {
-                                let mut has_text = false;
-                                loop {
-                                    match reader.read_event() {
-                                        Ok(Event::End(end)) if end.name() == child.name() => break,
-                                        Ok(Event::Text(text)) if !text.as_ref().is_empty() => {
-                                            has_text = true;
-                                        }
-                                        Ok(Event::CData(text)) if !text.as_ref().is_empty() => {
-                                            has_text = true;
-                                        }
-                                        Ok(Event::Eof) | Err(_) => return None,
-                                        _ => {}
-                                    }
-                                }
-                                let t_attr = raw_attr(&child, "t").ok()?;
-                                let ref_attr = raw_attr(&child, "ref").ok()?;
-                                if t_attr.as_deref() == Some("shared") {
-                                    let si = raw_attr(&child, "si").ok()??;
-                                    si.parse::<usize>().ok()?;
-                                    if let Some(range) = ref_attr {
-                                        parse_dimension(&range)?;
-                                    }
-                                } else if t_attr.as_deref() == Some("array") {
-                                    if let Some(range) = ref_attr {
-                                        let range = parse_dimension(&range)?;
-                                        if has_text {
-                                            array_ranges.push(range);
-                                        }
-                                    }
-                                }
-                                has_formula = true;
-                            }
-                            _ => return None,
-                        },
-                        Ok(Event::End(child)) if child.local_name().as_ref() == "c" => break,
-                        Ok(Event::Eof) | Err(_) => return None,
-                        _ => {}
-                    }
-                }
-                let covered_by_array = if array_ranges.is_empty() {
-                    false
-                } else {
-                    array_ranges.retain(|(_, end)| end.0 >= pos.0);
-                    array_ranges.iter().any(|(start, end)| {
-                        pos.0 >= start.0 && pos.0 <= end.0 && pos.1 >= start.1 && pos.1 <= end.1
-                    })
-                };
-                if has_formula || covered_by_array {
-                    extend(&mut bounds, pos.0, pos.1);
-                }
-                col_index = col_index.checked_add(1)?;
-            }
-            Ok(Event::End(element)) if element.local_name().as_ref() == "sheetData" => {
-                return Some(match bounds {
-                    Some((min_row, min_col, max_row, max_col)) => {
-                        (max_row - min_row + 1, max_col - min_col + 1)
-                    }
-                    None => (0, 0),
-                });
-            }
-            Ok(Event::Eof) | Err(_) => return None,
-            _ => {}
-        }
-    }
-}
-
-/// A1-style reference (optionally with column, or row-only; mirrors calamine
-/// `get_row_and_optional_column`) → zero-based `(row, Option<col>)`; out of
-/// the XLSX grid or malformed input returns `None`.
-fn parse_row_and_optional_column(reference: &str) -> Option<(u64, Option<u64>)> {
-    let bytes = reference.as_bytes();
-    let len = bytes.len();
-    let mut index = 0usize;
-    let mut columns = 0u64;
-    let mut row = 0u64;
-    while index < len {
-        match bytes[index] {
-            byte @ b'A'..=b'Z' => {
-                columns = columns
-                    .checked_mul(26)?
-                    .checked_add(u64::from(byte - b'A') + 1)?;
-            }
-            byte @ b'a'..=b'z' => {
-                columns = columns
-                    .checked_mul(26)?
-                    .checked_add(u64::from(byte - b'a') + 1)?;
-            }
-            byte @ b'0'..=b'9' => {
-                row = u64::from(byte - b'0');
-                index += 1;
-                break;
-            }
-            _ => return None,
-        }
-        if columns > MAX_EXCEL_COLUMNS {
-            return None;
-        }
-        index += 1;
-    }
-    while index < len {
-        match bytes[index] {
-            byte @ b'0'..=b'9' => {
-                row = row.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
-            }
-            _ => return None,
-        }
-        if row > MAX_EXCEL_ROWS {
-            return None;
-        }
-        index += 1;
-    }
-    let row = row.checked_sub(1)?;
-    let column = if columns == 0 {
-        None
-    } else {
-        Some(columns.checked_sub(1)?)
-    };
-    Some((row, column))
-}
-
-fn parse_row_reference(reference: &str) -> Option<u64> {
-    parse_row_and_optional_column(reference).map(|(row, _)| row)
-}
-
-/// A1-style cell reference → zero-based `(row, col)`; missing column,
-/// malformed, or out of range returns `None`.
-fn parse_cell_reference(reference: &str) -> Option<(u64, u64)> {
-    let (row, column) = parse_row_and_optional_column(reference)?;
-    Some((row, column?))
-}
-
-/// Mirror of calamine `get_dimension`: `start:end` (or a single reference),
-/// reversed order is normalized automatically; any invalid corner returns
-/// `None`.
-fn parse_dimension(dimension: &str) -> Option<((u64, u64), (u64, u64))> {
-    let parts: Vec<&str> = dimension.split(':').collect();
-    match parts.len() {
-        1 => {
-            let cell = parse_cell_reference(parts[0])?;
-            Some((cell, cell))
-        }
-        2 => {
-            let start = parse_cell_reference(parts[0])?;
-            let end = parse_cell_reference(parts[1])?;
-            Some((
-                (start.0.min(end.0), start.1.min(end.1)),
-                (start.0.max(end.0), start.1.max(end.1)),
-            ))
-        }
-        _ => None,
-    }
-}
-
 /// 注记文本会拼进 ingest 正文「一行 = 一条记录」的行网格，控制空白必须与值
 /// 路径同样折叠，防止用字符引用（如 `&#10;`）伪造 `###` 节结构。
 pub(super) fn flatten_text(value: &str) -> String {
@@ -618,10 +356,11 @@ fn read_zip_text_at<R: Read + Seek>(
     path: &str,
     scanned_bytes: &mut u64,
 ) -> Result<Option<String>, String> {
-    let Some(index) = lookup_zip_index(indices, path) else {
-        return Ok(None);
-    };
-    read_zip_entry_capped(archive, index, scanned_bytes).map(Some)
+    match indices.get(&normalize_zip_path(path.as_bytes())) {
+        None => Ok(None),
+        Some(None) => Err(format!("XLSX 条目路径歧义: {path}")),
+        Some(Some(index)) => read_zip_entry_capped(archive, *index, scanned_bytes).map(Some),
+    }
 }
 
 fn attr(element: &BytesStart<'_>, key: &str) -> Option<String> {
@@ -638,10 +377,9 @@ fn attr(element: &BytesStart<'_>, key: &str) -> Option<String> {
         })
 }
 
-/// Reads a literal attribute name using calamine `raw_attr` semantics (no
-/// namespace local-name matching, no entity decoding/whitespace
-/// normalization); a malformed or duplicate key returns an error so prescan
-/// never disagrees with calamine's last-match attribute reader.
+/// Reads a literal attribute name (no namespace local-name matching, no
+/// entity decoding); duplicate exact keys return an error as an intentional
+/// stricter fail-closed policy for structure notes.
 fn raw_attr(element: &BytesStart<'_>, key: &str) -> Result<Option<String>, String> {
     let mut value = None;
     for attribute in element.attributes().with_checks(false) {
@@ -966,7 +704,7 @@ pub(super) fn synthetic_xlsx_fixture() -> Vec<u8> {
 }
 
 #[cfg(test)]
-fn xlsx_fixture(files: &[(&str, &str)]) -> Vec<u8> {
+pub(super) fn xlsx_fixture(files: &[(&str, &str)]) -> Vec<u8> {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 
@@ -983,7 +721,7 @@ fn xlsx_fixture(files: &[(&str, &str)]) -> Vec<u8> {
     bytes.into_inner()
 }
 
-const TEST_CONTENT_TYPES: &str = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+pub(super) const TEST_CONTENT_TYPES: &str = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
 
 #[cfg(test)]
 pub(super) fn distant_formula_fixture() -> Vec<u8> {
@@ -1291,19 +1029,10 @@ pub(super) fn healthy_and_broken_sheet_formula_fixture() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use calamine::{Reader, open_workbook_auto_from_rs};
 
     const DIFF_ROOT_RELS: &str = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+
     const DIFF_ONE_SHEET_WORKBOOK: &str = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
-
-    const BIG_FORMULA_SHEET: &str = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="1000000"><c r="E1000000"><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
-    const SMALL_FORMULA_SHEET: &str = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row></sheetData></worksheet>"#;
-
-    fn diff_rels(inner: &str) -> String {
-        format!(
-            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{inner}</Relationships>"#
-        )
-    }
 
     fn worksheet_rel(id: &str, target: &str) -> String {
         format!(
@@ -1311,306 +1040,13 @@ mod tests {
         )
     }
 
-    fn calamine_formula_area(bytes: &[u8], sheet: &str) -> Option<usize> {
-        let mut wb =
-            open_workbook_auto_from_rs(Cursor::new(bytes)).expect("calamine 应能打开 fixture");
-        let range = wb.worksheet_formula(sheet).ok()?;
-        Some(range.height().saturating_mul(range.width()))
-    }
-
-    #[test]
-    fn differential_workbook_rels_ignore_trailing_after_close() {
-        // Forged rId1 -> small after the closing tag: calamine still reads the
-        // in-closure big (5M cells), and the guard must reject it.
-        let inner_big = worksheet_rel("rId1", "worksheets/big.xml");
-        let rels_negative = diff_rels(&inner_big) + &worksheet_rel("rId1", "worksheets/small.xml");
-        let bytes = xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            ("_rels/.rels", DIFF_ROOT_RELS),
-            ("xl/workbook.xml", DIFF_ONE_SHEET_WORKBOOK),
-            ("xl/_rels/workbook.xml.rels", &rels_negative),
-            ("xl/worksheets/big.xml", BIG_FORMULA_SHEET),
-            ("xl/worksheets/small.xml", SMALL_FORMULA_SHEET),
-        ]);
-        let calamine_area = calamine_formula_area(&bytes, "Map").expect("calamine 应读出 big 公式");
-        assert!(
-            calamine_area > MAX_FORMULA_SPAN_CELLS as usize,
-            "{calamine_area}"
-        );
-        let limits = xlsx_formula_span_limits(&bytes).expect("全局 map 完整");
-        assert!(!formula_span_allows_extraction(Some(&limits), "Map"));
-
-        // Reverse positive control: the in-closure target points to small (a
-        // small span) and a forged post-closure target points to big; both the
-        // guard and calamine must read small and pass.
-        let inner_small = worksheet_rel("rId1", "worksheets/small.xml");
-        let rels_positive = diff_rels(&inner_small) + &worksheet_rel("rId1", "worksheets/big.xml");
-        let positive = xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            ("_rels/.rels", DIFF_ROOT_RELS),
-            ("xl/workbook.xml", DIFF_ONE_SHEET_WORKBOOK),
-            ("xl/_rels/workbook.xml.rels", &rels_positive),
-            ("xl/worksheets/big.xml", BIG_FORMULA_SHEET),
-            ("xl/worksheets/small.xml", SMALL_FORMULA_SHEET),
-        ]);
-        let positive_area =
-            calamine_formula_area(&positive, "Map").expect("calamine 应读出 small 公式");
-        assert!(positive_area > 0 && positive_area <= MAX_FORMULA_SPAN_CELLS as usize);
-        let positive_limits = xlsx_formula_span_limits(&positive).expect("正对照 map 完整");
-        assert!(formula_span_allows_extraction(
-            Some(&positive_limits),
-            "Map"
-        ));
-    }
-
-    #[test]
-    fn differential_root_rels_ignore_office_document_after_close() {
-        // A second officeDocument Target appended after root `_rels/.rels`
-        // closes: calamine only recognizes the in-closure xl/workbook.xml.
-        let root_negative = format!(
-            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships><Relationship Id="rAlt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="alt/workbook.xml"/>"#
-        );
-        let alt_workbook = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rAlt"/></sheets></workbook>"#;
-        let main_rels = diff_rels(&worksheet_rel("rId1", "worksheets/big.xml"));
-        let alt_rels = diff_rels(&worksheet_rel("rAlt", "worksheets/small.xml"));
-        let bytes = xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            ("_rels/.rels", &root_negative),
-            ("xl/workbook.xml", DIFF_ONE_SHEET_WORKBOOK),
-            ("xl/_rels/workbook.xml.rels", &main_rels),
-            ("xl/worksheets/big.xml", BIG_FORMULA_SHEET),
-            ("alt/workbook.xml", alt_workbook),
-            ("alt/_rels/workbook.xml.rels", &alt_rels),
-            ("alt/worksheets/small.xml", SMALL_FORMULA_SHEET),
-        ]);
-        let calamine_area = calamine_formula_area(&bytes, "Map").expect("calamine 应读出 big 公式");
-        assert!(
-            calamine_area > MAX_FORMULA_SPAN_CELLS as usize,
-            "{calamine_area}"
-        );
-        let limits = xlsx_formula_span_limits(&bytes).expect("全局 map 完整");
-        assert_eq!(limits.get("Map"), Some(&(1_000_000, 5)));
-        assert!(!formula_span_allows_extraction(Some(&limits), "Map"));
-
-        // Positive control: clean root relationships without a trailing
-        // forged element; main workbook points to small and alt to big.
-        let root_positive = DIFF_ROOT_RELS;
-        let main_small_rels = diff_rels(&worksheet_rel("rId1", "worksheets/small.xml"));
-        let alt_big_rels = diff_rels(&worksheet_rel("rAlt", "worksheets/big.xml"));
-        let positive = xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            ("_rels/.rels", &root_positive),
-            ("xl/workbook.xml", DIFF_ONE_SHEET_WORKBOOK),
-            ("xl/_rels/workbook.xml.rels", &main_small_rels),
-            ("xl/worksheets/small.xml", SMALL_FORMULA_SHEET),
-            ("alt/workbook.xml", alt_workbook),
-            ("alt/_rels/workbook.xml.rels", &alt_big_rels),
-            ("alt/worksheets/big.xml", BIG_FORMULA_SHEET),
-        ]);
-        let positive_area = calamine_formula_area(&positive, "Map")
-            .expect("calamine 应读出主 workbook 的 small 公式");
-        assert!(positive_area > 0 && positive_area <= MAX_FORMULA_SPAN_CELLS as usize);
-        assert!(formula_span_allows_extraction(
-            xlsx_formula_span_limits(&positive).as_ref(),
-            "Map"
-        ));
-    }
-
-    #[test]
-    fn differential_sheet_id_attribute_last_local_match_wins() {
-        // `id` first, `r:id` later: calamine takes the last rBig; the prescan
-        // must also take rBig and reject the big span.
-        let wb_last_big = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" id="rSmall" r:id="rBig"/></sheets></workbook>"#;
-        let rels = diff_rels(
-            &(worksheet_rel("rSmall", "worksheets/small.xml")
-                + &worksheet_rel("rBig", "worksheets/big.xml")),
-        );
-        let bytes = xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            ("_rels/.rels", DIFF_ROOT_RELS),
-            ("xl/workbook.xml", wb_last_big),
-            ("xl/_rels/workbook.xml.rels", &rels),
-            ("xl/worksheets/big.xml", BIG_FORMULA_SHEET),
-            ("xl/worksheets/small.xml", SMALL_FORMULA_SHEET),
-        ]);
-        let calamine_area = calamine_formula_area(&bytes, "Map").expect("calamine 应读 rBig 表");
-        assert!(
-            calamine_area > MAX_FORMULA_SPAN_CELLS as usize,
-            "{calamine_area}"
-        );
-        assert!(!formula_span_allows_extraction(
-            xlsx_formula_span_limits(&bytes).as_ref(),
-            "Map"
-        ));
-
-        // Positive control: `id="rBig"` first, `r:id="rSmall"` later → both
-        // take rSmall and pass.
-        let wb_last_small = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" id="rBig" r:id="rSmall"/></sheets></workbook>"#;
-        let positive = xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            ("_rels/.rels", DIFF_ROOT_RELS),
-            ("xl/workbook.xml", wb_last_small),
-            ("xl/_rels/workbook.xml.rels", &rels),
-            ("xl/worksheets/big.xml", BIG_FORMULA_SHEET),
-            ("xl/worksheets/small.xml", SMALL_FORMULA_SHEET),
-        ]);
-        let positive_area =
-            calamine_formula_area(&positive, "Map").expect("calamine 应读 rSmall 表");
-        assert!(positive_area > 0 && positive_area <= MAX_FORMULA_SPAN_CELLS as usize);
-        assert!(formula_span_allows_extraction(
-            xlsx_formula_span_limits(&positive).as_ref(),
-            "Map"
-        ));
-    }
-
-    #[test]
-    fn differential_zip_case_collision_denies_only_collided_sheet() {
-        // Two zip entries with the same normalized key: calamine takes the
-        // later one (big); the prescan must reject the sheet fail-closed on
-        // the collision.
-        let rels = diff_rels(&worksheet_rel("rId1", "worksheets/sheet1.xml"));
-        let bytes = xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            ("_rels/.rels", DIFF_ROOT_RELS),
-            ("xl/workbook.xml", DIFF_ONE_SHEET_WORKBOOK),
-            ("xl/_rels/workbook.xml.rels", &rels),
-            ("xl/worksheets/sheet1.xml", SMALL_FORMULA_SHEET),
-            ("xl/worksheets/SHEET1.XML", BIG_FORMULA_SHEET),
-        ]);
-        let calamine_area = calamine_formula_area(&bytes, "Map").expect("calamine 应读到最后条目");
-        assert!(
-            calamine_area > MAX_FORMULA_SPAN_CELLS as usize,
-            "{calamine_area}"
-        );
-        let limits = xlsx_formula_span_limits(&bytes).expect("碰撞只影响单表而非全局");
-        assert_eq!(limits.get("Map"), Some(&OVER_CAP_FORMULA_SPAN));
-        assert!(!formula_span_allows_extraction(Some(&limits), "Map"));
-
-        // Collision-free case/backslash differences: the normalized index
-        // opens the sole entry by_index, reading the same XML as calamine.
-        let wb_bs = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
-        let rels_bs = diff_rels(&worksheet_rel("rId1", r"worksheets\Sheet1.xml"));
-        let unique_case = xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            ("_rels/.rels", DIFF_ROOT_RELS),
-            ("xl/workbook.xml", wb_bs),
-            ("xl/_rels/workbook.xml.rels", &rels_bs),
-            ("xl/worksheets/Sheet1.xml", SMALL_FORMULA_SHEET),
-        ]);
-        let unique_area =
-            calamine_formula_area(&unique_case, "Map").expect("calamine 规范化路径可读");
-        assert!(unique_area > 0 && unique_area <= MAX_FORMULA_SPAN_CELLS as usize);
-        assert!(formula_span_allows_extraction(
-            xlsx_formula_span_limits(&unique_case).as_ref(),
-            "Map"
-        ));
-    }
-
-    #[test]
-    fn differential_nested_row_inside_v_does_not_reset_position() {
-        let nested_sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="G1"><f>1</f><v>1</v></c></row><row r="1000000"><c r="A1"><v><row r="1"/></v></c><c><f>1</f></c></row></sheetData></worksheet>"#;
-        let bytes = single_sheet_workbook_fixture(nested_sheet);
-        {
-            let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes.as_slice())).unwrap();
-            let values = wb.worksheet_range("Map").expect("值路径可读");
-            assert!(values.height() * values.width() <= 4);
-            let formulas = wb.worksheet_formula("Map").expect("calamine 公式物化成功");
-            assert!(
-                formulas.height() * formulas.width() > MAX_FORMULA_SPAN_CELLS as usize,
-                "calamine 公式跨度 {}x{} 应超帽",
-                formulas.height(),
-                formulas.width()
-            );
-        }
-        let limits = xlsx_formula_span_limits(&bytes).expect("预扫 map 完整");
-        assert!(!formula_span_allows_extraction(Some(&limits), "Map"));
-
-        // Positive control: a no-`r` formula cell after plain `<v>` text is
-        // inferred sequentially, with position and span accurately passed.
-        let normal = single_sheet_workbook_fixture(&sheet_xml(
-            r#"<row r="3"><c r="A3"><v>42</v></c><c><f>SUM(A1)</f></c></row>"#,
-        ));
-        assert_eq!(
-            xlsx_formula_span_limits(&normal).and_then(|l| l.get("Map").copied()),
-            Some((1, 1))
-        );
-        {
-            let mut wb = open_workbook_auto_from_rs(Cursor::new(normal.as_slice())).unwrap();
-            let formulas = wb.worksheet_formula("Map").unwrap();
-            assert_eq!(formulas.start(), Some((2, 1)), "{formulas:?}");
-            assert_eq!((formulas.height(), formulas.width()), (1, 1));
-        }
-        assert!(formula_span_allows_extraction(
-            xlsx_formula_span_limits(&normal).as_ref(),
-            "Map"
-        ));
-        let area = calamine_formula_area(&normal, "Map").expect("calamine 公式可读");
-        assert!(area > 0 && area <= MAX_FORMULA_SPAN_CELLS as usize);
-    }
-
-    #[test]
-    fn chartsheet_and_missing_sheet_do_not_poison_healthy_sibling() {
-        let chart_bytes = chartsheet_with_data_formula_fixture();
-        let limits =
-            xlsx_formula_span_limits(&chart_bytes).expect("chartsheet 不得使全局预扫返回 None");
-        assert_eq!(limits.get("Data"), Some(&(1, 1)));
-        assert!(formula_span_allows_extraction(Some(&limits), "Data"));
-        let data_area = calamine_formula_area(&chart_bytes, "Data").expect("Data 公式应可读");
-        assert!(data_area > 0);
-
-        let broken_bytes = healthy_and_broken_sheet_formula_fixture();
-        let limits = xlsx_formula_span_limits(&broken_bytes).expect("单表失败不应返回全局 None");
-        assert_eq!(limits.get("Good"), Some(&(1, 1)));
-        assert!(formula_span_allows_extraction(Some(&limits), "Good"));
-        assert_eq!(limits.get("Missing"), Some(&OVER_CAP_FORMULA_SPAN));
-        assert!(!formula_span_allows_extraction(Some(&limits), "Missing"));
-        assert_eq!(limits.get("Broken"), Some(&OVER_CAP_FORMULA_SPAN));
-        assert!(!formula_span_allows_extraction(Some(&limits), "Broken"));
-        let good_area = calamine_formula_area(&broken_bytes, "Good").expect("Good 公式应可读");
-        assert!(good_area > 0);
-    }
-
-    #[test]
-    fn global_relationship_and_workbook_structure_failures_return_none() {
-        // Root rels unclosed: global failure returns None.
-        let bad_root = xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            (
-                "_rels/.rels",
-                r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>"#,
-            ),
-            ("xl/workbook.xml", DIFF_ONE_SHEET_WORKBOOK),
-        ]);
-        assert!(xlsx_formula_span_limits(&bad_root).is_none());
-
-        // workbook.xml.rels unclosed: global failure returns None (forged
-        // relationships at the EOF truncation are not read).
-        let bad_rels = xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            ("_rels/.rels", DIFF_ROOT_RELS),
-            ("xl/workbook.xml", DIFF_ONE_SHEET_WORKBOOK),
-            (
-                "xl/_rels/workbook.xml.rels",
-                r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>"#,
-            ),
-            ("xl/worksheets/sheet1.xml", SMALL_FORMULA_SHEET),
-        ]);
-        assert!(xlsx_formula_span_limits(&bad_rels).is_none());
-
-        // Global workbook.xml / _rels/.rels normalized path collision (two
-        // entries differing in case) → global None.
-        let collided_root_rels = xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            ("_rels/.rels", DIFF_ROOT_RELS),
-            ("_RELS/.RELS", DIFF_ROOT_RELS),
-            ("xl/workbook.xml", DIFF_ONE_SHEET_WORKBOOK),
-        ]);
-        assert!(xlsx_formula_span_limits(&collided_root_rels).is_none());
+    fn structure_annotations_ok(bytes: &[u8]) -> Result<Option<String>, String> {
+        xlsx_structure_annotations(bytes).map(|(text, _)| text)
     }
 
     #[test]
     fn preserves_fills_and_merged_ranges() {
-        let rendered = xlsx_structure_annotations(&synthetic_xlsx_fixture())
+        let rendered = structure_annotations_ok(&synthetic_xlsx_fixture())
             .unwrap()
             .unwrap();
         assert!(rendered.contains("### 工作表结构：Map"));
@@ -1663,132 +1099,6 @@ mod tests {
     }
 
     #[test]
-    fn formula_span_limits_track_formula_cells_only() {
-        let limits = xlsx_formula_span_limits(&synthetic_xlsx_fixture()).unwrap();
-        // 只有 D3/D4 带公式；值格 A1/C2 不参与张成。
-        assert_eq!(limits.get("Map"), Some(&(2, 1)));
-    }
-
-    #[test]
-    fn non_ooxml_bytes_have_no_formula_span_limits() {
-        assert!(xlsx_formula_span_limits(b"not a zip").is_none());
-    }
-
-    #[test]
-    fn distant_formula_cells_exceed_span_limit() {
-        // fixture 钉在 XLSX 规范上限（row 1048576 × XFD）：跨度 1.7e10 格
-        // 远超 4 MiB 帽，守卫算术必须触发。
-        let limits = xlsx_formula_span_limits(&distant_formula_fixture()).unwrap();
-        let &(rows, cols) = limits.get("Map").expect("恶意 fixture 应解析出 Map");
-        assert_eq!((rows, cols), (1_048_576, 16_384));
-        assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
-    }
-
-    #[test]
-    fn overspec_rows_fail_prescan_closed() {
-        // Over-spec row number (2^32-1): calamine get_row/get_row_column
-        // rejects it outright; the prescan mirrors its parsing semantics and
-        // writes the over-cap sentinel for that sheet when it cannot locate
-        // reliably (fail-closed), so callers skip that sheet's formula
-        // extraction without dragging down other healthy sheets.
-        let limits = xlsx_formula_span_limits(&overspec_row_fixture()).expect("全局结构完整");
-        assert_eq!(limits.get("Map"), Some(&OVER_CAP_FORMULA_SPAN));
-        assert!(!formula_span_allows_extraction(Some(&limits), "Map"));
-    }
-
-    #[test]
-    fn unreferenced_cells_and_row_r_are_counted() {
-        let limits = xlsx_formula_span_limits(&unreferenced_cells_row_span_fixture()).unwrap();
-        let &(rows, cols) = limits.get("Map").expect("应解析出 Map");
-        assert_eq!((rows, cols), (1_048_576, 5));
-        assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
-    }
-
-    #[test]
-    fn array_formula_ref_range_extends_span() {
-        let limits = xlsx_formula_span_limits(&array_formula_ref_span_fixture()).unwrap();
-        let &(rows, cols) = limits.get("Map").expect("应解析出 Map");
-        assert_eq!((rows, cols), (1_000_000, 5));
-        assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
-    }
-
-    #[test]
-    fn literal_r_attribute_is_matched_not_namespaced_local_name() {
-        let limits = xlsx_formula_span_limits(&literal_r_attribute_span_fixture()).unwrap();
-        let &(rows, cols) = limits.get("Map").expect("应解析出 Map");
-        assert_eq!((rows, cols), (1_048_576, 16_384));
-        assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
-    }
-
-    #[test]
-    fn mismatched_end_tag_does_not_truncate_guard_scan() {
-        let limits =
-            xlsx_formula_span_limits(&mismatched_end_tag_before_distant_formula_fixture()).unwrap();
-        let &(rows, cols) = limits.get("Map").expect("应解析出 Map");
-        assert_eq!((rows, cols), (1_048_576, 16_384));
-    }
-
-    #[test]
-    fn prescan_parse_error_fails_closed_never_partial() {
-        for bytes in [
-            malformed_formula_xml_fixture(),
-            truncated_formula_xml_fixture(),
-            control_whitespace_reference_fixture(),
-        ] {
-            let limits = xlsx_formula_span_limits(&bytes).expect("全局结构完整");
-            assert_eq!(limits.get("Map"), Some(&OVER_CAP_FORMULA_SPAN));
-            assert!(!formula_span_allows_extraction(Some(&limits), "Map"));
-        }
-    }
-
-    #[test]
-    fn duplicate_flattened_sheet_keys_fail_closed() {
-        assert!(xlsx_formula_span_limits(&duplicate_flattened_sheet_key_fixture()).is_none());
-    }
-
-    #[test]
-    fn missing_sheet_key_and_guard_state_fail_closed() {
-        let mut limits = HashMap::new();
-        limits.insert("Present".to_string(), (1u64, 1u64));
-        limits.insert("Huge".to_string(), (1_048_576u64, 16_384u64));
-        assert!(formula_span_allows_extraction(Some(&limits), "Present"));
-        assert!(!formula_span_allows_extraction(Some(&limits), "Missing"));
-        assert!(!formula_span_allows_extraction(Some(&limits), "Huge"));
-        assert!(!formula_span_allows_extraction(None, "Present"));
-    }
-
-    #[test]
-    fn folded_sheet_name_resolves_span_with_control_whitespace() {
-        let limits = xlsx_formula_span_limits(&folded_formula_fixture()).unwrap();
-        assert_eq!(limits.get("Fold X"), Some(&(1, 1)));
-    }
-
-    #[test]
-    fn guard_resolves_nonstandard_base_folder() {
-        let bytes = xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            (
-                "_rels/.rels",
-                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="deep/workbook.xml"/></Relationships>"#,
-            ),
-            (
-                "deep/workbook.xml",
-                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Base" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-            ),
-            (
-                "deep/_rels/workbook.xml.rels",
-                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
-            ),
-            (
-                "deep/worksheets/sheet1.xml",
-                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="B2"><f>A1</f></c></row></sheetData></worksheet>"#,
-            ),
-        ]);
-        let limits = xlsx_formula_span_limits(&bytes).unwrap();
-        assert_eq!(limits.get("Base"), Some(&(1, 1)));
-    }
-
-    #[test]
     fn self_closing_fill_keeps_style_indices() {
         let bytes = xlsx_fixture(&[
             ("[Content_Types].xml", TEST_CONTENT_TYPES),
@@ -1813,7 +1123,7 @@ mod tests {
                 r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="B2" s="0"/></row></sheetData></worksheet>"#,
             ),
         ]);
-        let rendered = xlsx_structure_annotations(&bytes).unwrap().unwrap();
+        let rendered = structure_annotations_ok(&bytes).unwrap().unwrap();
         // `<fill/>` 占据 fillId 0：跳过它会让 fillId=1 越界、注记整个丢失。
         assert!(rendered.contains("fill #00FF00: B2"), "{rendered}");
     }
@@ -1843,7 +1153,7 @@ mod tests {
                 r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A&#10;1" s="0"/></row></sheetData><mergeCells count="1"><mergeCell ref="C&#10;3:D4"/></mergeCells></worksheet>"#,
             ),
         ]);
-        let rendered = xlsx_structure_annotations(&bytes).unwrap().unwrap();
+        let rendered = structure_annotations_ok(&bytes).unwrap().unwrap();
         assert!(
             rendered.contains("### 工作表结构：Bad ### 工作表结构：X"),
             "{rendered}"
@@ -1872,66 +1182,6 @@ mod tests {
         assert_eq!(label, "background indexed:6 4");
     }
 
-    fn one_sheet_xml_workbook(sheet_xml: &str) -> Vec<u8> {
-        let rels = diff_rels(&worksheet_rel("rId1", "worksheets/sheet1.xml"));
-        xlsx_fixture(&[
-            ("[Content_Types].xml", TEST_CONTENT_TYPES),
-            ("_rels/.rels", DIFF_ROOT_RELS),
-            ("xl/workbook.xml", DIFF_ONE_SHEET_WORKBOOK),
-            ("xl/_rels/workbook.xml.rels", &rels),
-            ("xl/worksheets/sheet1.xml", sheet_xml),
-        ])
-    }
-
-    #[test]
-    fn duplicate_formula_attributes_fail_closed_for_both_variants() {
-        let variants = [
-            r#"<f t="array" ref="A1:A1" ref="A1:E1000000">SUM(1)</f>"#,
-            r#"<f t="normal" t="array" ref="A1:E1000000">SUM(1)</f>"#,
-        ];
-        for formula in variants {
-            let sheet = format!(
-                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:A1"/><sheetData><row r="1"><c r="A1">{formula}<v>1</v></c></row><row r="1000000"><c r="E1000000"/></row></sheetData></worksheet>"#
-            );
-            assert!(formula_cell_span(&sheet).is_none(), "{formula}");
-            let bytes = one_sheet_xml_workbook(&sheet);
-            let limits = xlsx_formula_span_limits(&bytes).expect("prescan map exists");
-            assert_eq!(limits.get("Map"), Some(&OVER_CAP_FORMULA_SPAN), "{formula}");
-            assert!(!formula_span_allows_extraction(Some(&limits), "Map"));
-        }
-    }
-
-    #[test]
-    fn duplicate_cell_row_sheet_and_relationship_attributes_fail_closed() {
-        let cell_dup = r#"<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" r="E1000000"><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
-        assert!(formula_cell_span(cell_dup).is_none());
-        let row_dup = r#"<?xml version="1.0"?><worksheet><sheetData><row r="1" r="1000000"><c><f>SUM(1)</f></c></row></sheetData></worksheet>"#;
-        assert!(formula_cell_span(row_dup).is_none());
-
-        let wb_dup_name = r#"<?xml version="1.0"?><workbook><sheets><sheet name="Map" name="Other" r:id="rId1"/></sheets></workbook>"#;
-        assert!(parse_sheets(wb_dup_name).is_err());
-        let rels_dup_target = r#"<Relationships><Relationship Id="rId1" Target="worksheets/a.xml" Target="worksheets/b.xml" Type="worksheet"/></Relationships>"#;
-        assert!(parse_relationship_targets(rels_dup_target).is_err());
-        let rels_dup_id = r#"<Relationships><Relationship Id="rId1" Id="rId2" Target="worksheets/a.xml"/></Relationships>"#;
-        assert!(parse_relationship_targets(rels_dup_id).is_err());
-    }
-
-    #[test]
-    fn lone_sparse_formula_is_allowed_while_array_span_stays_guarded() {
-        let sparse_sheet = r#"<?xml version="1.0"?><worksheet><sheetData><row r="1000000"><c r="E1000000"><f>SUM(1)</f><v>1</v></c></row></sheetData></worksheet>"#;
-        let sparse_bytes = one_sheet_xml_workbook(sparse_sheet);
-        let limits = xlsx_formula_span_limits(&sparse_bytes).unwrap();
-        assert_eq!(limits.get("Map"), Some(&(1, 1)), "{limits:?}");
-        assert!(formula_span_allows_extraction(Some(&limits), "Map"));
-        assert_eq!(calamine_formula_area(&sparse_bytes, "Map"), Some(1));
-
-        let array_sheet = r#"<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1"><f t="array" ref="A1:E1000000">1</f><v>1</v></c></row><row r="1000000"><c r="E1000000"><v>1</v></c></row></sheetData></worksheet>"#;
-        let array_bytes = one_sheet_xml_workbook(array_sheet);
-        let array_limits = xlsx_formula_span_limits(&array_bytes).unwrap();
-        assert_eq!(array_limits.get("Map"), Some(&(1_000_000, 5)));
-        assert!(!formula_span_allows_extraction(Some(&array_limits), "Map"));
-    }
-
     #[test]
     fn structure_annotations_resolve_nonstandard_base_and_backslash_case_targets() {
         let style_xml = r#"<styleSheet><fills><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF00FF00"/></patternFill></fill></fills><cellXfs count="2"><xf fillId="0"/><xf fillId="1"/></cellXfs></styleSheet>"#;
@@ -1948,7 +1198,7 @@ mod tests {
             ("deep/worksheets/sheet1.xml", deep_sheet),
             ("deep/styles.xml", style_xml),
         ]);
-        let deep_rendered = xlsx_structure_annotations(&deep_bytes).unwrap().unwrap();
+        let deep_rendered = structure_annotations_ok(&deep_bytes).unwrap().unwrap();
         assert!(
             deep_rendered.contains("### 工作表结构：Base"),
             "{deep_rendered}"
@@ -1967,9 +1217,7 @@ mod tests {
             ("xl/WORKSHEETS/sheet1.xml", deep_sheet),
             ("xl/styles.xml", style_xml),
         ]);
-        let backslash_rendered = xlsx_structure_annotations(&backslash_bytes)
-            .unwrap()
-            .unwrap();
+        let backslash_rendered = structure_annotations_ok(&backslash_bytes).unwrap().unwrap();
         assert!(
             backslash_rendered.contains("fill #00FF00: A1, B1"),
             "{backslash_rendered}"
@@ -1978,5 +1226,144 @@ mod tests {
             backslash_rendered.contains("合并区域: A1:B1"),
             "{backslash_rendered}"
         );
+    }
+
+    fn two_sheet_zip(
+        second_target: &str,
+        include_second_xml: bool,
+        extra: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let mut files = vec![
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                "<Relationships><Relationship Id=\"r1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
+            ),
+            (
+                "xl/workbook.xml",
+                "<workbook><sheets><sheet name=\"Good\" r:id=\"rG\"/><sheet name=\"Second\" r:id=\"rS\"/></sheets></workbook>",
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                "<Relationships><Relationship Id=\"rG\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/good.xml\"/><Relationship Id=\"rS\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"TARGET_S\"/><Relationship Id=\"rC\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet\" Target=\"chartsheets/missing.xml\"/></Relationships>",
+            ),
+            ("xl/styles.xml", synthetic_styles_xml()),
+            (
+                "xl/worksheets/good.xml",
+                "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" s=\"1\"/></row></sheetData><mergeCells><mergeCell ref=\"A1:B1\"/></mergeCells></worksheet>",
+            ),
+        ];
+        let rels = files[3].1.replace("TARGET_S", second_target);
+        files[3].1 = Box::leak(rels.into_boxed_str());
+        if include_second_xml {
+            files.push((
+                "xl/worksheets/good2.xml",
+                "<worksheet><mergeCell ref=\"C1:C2\"/></worksheet>",
+            ));
+        }
+        files.extend_from_slice(extra);
+        xlsx_fixture(&files)
+    }
+
+    fn synthetic_styles_xml() -> &'static str {
+        "<styleSheet><fills><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF00FF00\"/></patternFill></fill></fills><cellXfs><xf fillId=\"0\"/><xf fillId=\"1\"/></cellXfs></styleSheet>"
+    }
+
+    #[test]
+    fn missing_sheet_xml_keeps_healthy_structure_and_flags_incomplete() {
+        let zip = two_sheet_zip("worksheets/absent.xml", false, &[]);
+        let (text, incomplete) = xlsx_structure_annotations(&zip).unwrap();
+        assert!(
+            incomplete,
+            "missing sheet XML must report partial structure omission"
+        );
+        let text = text.unwrap();
+        assert!(
+            text.contains("fill #00FF00: A1") && text.contains("合并区域: A1:B1"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn nonworksheet_relationships_do_not_flag_structure_incomplete() {
+        let zip = two_sheet_zip("worksheets/absent2.xml", false, &[]);
+        // Also drop nothing healthy; Good is present, Missing Second omitted -> incomplete true.
+        let (_t, inc) = xlsx_structure_annotations(&zip).unwrap();
+        assert!(inc);
+
+        // A workbook with only Good worksheet plus a chartsheet with missing XML:
+        let files = [
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                "<Relationships><Relationship Id=\"r1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
+            ),
+            (
+                "xl/workbook.xml",
+                "<workbook><sheets><sheet name=\"Good\" r:id=\"rG\"/><sheet name=\"Chart\" r:id=\"rC\"/></sheets></workbook>",
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                "<Relationships><Relationship Id=\"rG\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/good.xml\"/><Relationship Id=\"rC\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet\" Target=\"chartsheets/missing.xml\"/></Relationships>",
+            ),
+            ("xl/styles.xml", synthetic_styles_xml()),
+            (
+                "xl/worksheets/good.xml",
+                "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" s=\"1\"/></row></sheetData></worksheet>",
+            ),
+        ];
+        let zip = xlsx_fixture(&files);
+        let (text, incomplete) = xlsx_structure_annotations(&zip).unwrap();
+        assert!(
+            !incomplete,
+            "chartsheet parts must not fail worksheet annotations: {text:?}"
+        );
+        assert!(text.unwrap().contains("fill #00FF00: A1"));
+    }
+
+    #[test]
+    fn ambiguous_styles_collision_flags_partial_but_keeps_merges() {
+        let zip = two_sheet_zip(
+            "worksheets/good2.xml",
+            true,
+            &[("XL/STYLES.XML", synthetic_styles_xml())],
+        );
+        let (text, incomplete) = xlsx_structure_annotations(&zip).unwrap();
+        assert!(
+            incomplete,
+            "ambiguous styles.xml must flag partial structure omission"
+        );
+        let text = text.unwrap();
+        assert!(text.contains("合并区域: A1:B1"), "{text}");
+        assert!(
+            !text.contains("fill #00FF00"),
+            "ambiguous fills must not be guessed: {text}"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_reads_still_charge_cumulative_byte_budget() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let mut bytes = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut bytes);
+            for name in ["a.xml", "b.xml"] {
+                zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                let mut payload = vec![b' '; 100_000];
+                payload.push(0xFF);
+                zip.write_all(&payload).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let mut archive = zip::ZipArchive::new(bytes).unwrap();
+        let mut scanned = 0u64;
+        assert!(read_zip_entry_capped(&mut archive, 0, &mut scanned).is_err());
+        assert_eq!(
+            scanned, 100_001,
+            "bytes read before UTF-8 failure must be charged"
+        );
+        assert!(read_zip_entry_capped(&mut archive, 1, &mut scanned).is_err());
+        assert_eq!(scanned, 200_002);
     }
 }

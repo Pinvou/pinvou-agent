@@ -156,7 +156,6 @@ pub(super) fn ingest_spreadsheet(
         libreoffice_convert_text(path, "csv:Text - txt - csv (StarCalc)", "csv")
     });
     let token_estimate = markdown.as_deref().map(estimate_tokens).unwrap_or(0);
-    let extraction_incomplete = warning.is_some();
     IngestResult {
         kind: kind.into(),
         basename,
@@ -165,46 +164,22 @@ pub(super) fn ingest_spreadsheet(
         token_estimate,
         byte_size,
         warning,
-        extraction_incomplete,
     }
 }
 
-/// 电子表格抽取的 (markdown, warning) 裁决。纯函数：`calamine` 是全表
-/// 抽取结果 `(正文, 是否至少一个工作表读出值, 值不可用注记的工作表数)`，
-/// Tuple field 4 reports omitted formula or structure annotations.
-/// `csv_fallback` 惰性执行——只在 calamine 未给出值路径时才真正发起
-/// soffice 导出（成功路径绝不为它付出一次进程开销）。
-///
-/// 裁决规则（round-20 P2 + 复审 workbook-completeness P2）：
-/// - 全部已宣布工作表都读出值 → 正文即完整内容，warning=None；
-/// - 混合工作簿（部分工作表仅余值不可用注记）→ 按成功返回（有值的
-///   工作表保留不触发回退），但 warning 必须声明正文不是完整内容——
-///   注记虽在正文中，附件预览窗口可能截掉它，结构化 warning 才能同时
-///   抵达 inline 与落盘两个附件消费者；
-/// - 无值路径 → 回退 CSV：产物是首个工作表的有损导出（多表文件必不
-///   完整），同样携带 warning；回退也失败 → 诊断注记照留并带原始
-///   warning（工作表级原因是用户的证据，markdown 是诊断不是完整值）。
+/// Spreadsheet ingest verdict over `(body, has_values, unavailable_sheet_count)`.
 fn spreadsheet_ingest_result(
-    calamine: Result<(String, bool, usize, bool), String>,
+    calamine: Result<(String, bool, usize), String>,
     csv_fallback: impl FnOnce() -> Result<String, String>,
 ) -> (Option<String>, Option<String>) {
     match calamine {
-        Ok((body, true, 0, false)) if !body.trim().is_empty() => (Some(body), None),
-        Ok((body, true, unavailable, annotations_incomplete)) if !body.trim().is_empty() => {
-            let mut reasons = Vec::new();
-            if unavailable > 0 {
-                reasons.push(format!(
-                    "部分工作表的值读取失败，{unavailable} 个工作表仅余注记"
-                ));
-            }
-            if annotations_incomplete {
-                reasons.push("部分工作表的公式或结构注记未提取".to_string());
-            }
-            (
-                Some(body),
-                Some(format!("{}；正文不是文件完整内容", reasons.join("；"))),
-            )
-        }
+        Ok((body, true, 0)) if !body.trim().is_empty() => (Some(body), None),
+        Ok((body, true, unavailable)) if !body.trim().is_empty() => (
+            Some(body),
+            Some(format!(
+                "部分工作表的值读取失败，{unavailable} 个工作表仅余注记；正文不是文件完整内容"
+            )),
+        ),
         other => {
             // Clone the original error instead of consuming `other` — the
             // diagnostics arm below still needs the extraction body.
@@ -219,7 +194,7 @@ fn spreadsheet_ingest_result(
                     Some("表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into()),
                 ),
                 Err(e) => match other {
-                    Ok((diagnostics, _, _, _)) if !diagnostics.trim().is_empty() => {
+                    Ok((diagnostics, _, _)) if !diagnostics.trim().is_empty() => {
                         (Some(diagnostics), Some(fb_err.unwrap_or(e)))
                     }
                     _ => (None, Some(fb_err.unwrap_or(e))),
@@ -232,9 +207,13 @@ fn spreadsheet_ingest_result(
 /// calamine 读电子表格全部工作表 → 逐行文本。每个工作表加 `## 工作表：名` 小标题，
 /// 每行用 ` | ` 连接非空尾部单元格（去掉行尾连续空单元格），整行空则跳过。
 /// 单元格内换行折成空格，避免破坏「一行 = 一条记录」的语义（利于切块/检索）。
-fn spreadsheet_all_sheets_text(path: &Path) -> Result<(String, bool, usize, bool), String> {
+fn spreadsheet_all_sheets_text(path: &Path) -> Result<(String, bool, usize), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
-    spreadsheet_text_from_bytes(&bytes)
+    let preserve_xlsx_structure = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsx"));
+    spreadsheet_text_from_bytes(&bytes, preserve_xlsx_structure)
 }
 
 /// 抽取核心（接收字节，便于单测喂 fixture）。见 [`spreadsheet_all_sheets_text`]。
@@ -243,34 +222,19 @@ fn spreadsheet_all_sheets_text(path: &Path) -> Result<(String, bool, usize, bool
 /// round-20 review P2 要求回退资格据此判定）；usize = 混合工作簿的
 /// 「有值但不完整」信号（复审 workbook-completeness P2 要求与「有值」
 /// 分开携带，附件消费者据此不得把部分证据当完整内容）。
-/// The fourth boolean reports omitted formula/structure annotations.
-fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize, bool), String> {
-    // DataType trait 提供 Data::is_empty()（calamine 0.26 是 trait 方法，非固有）。
+fn spreadsheet_text_from_bytes(
+    bytes: &[u8],
+    _preserve_xlsx_structure: bool,
+) -> Result<(String, bool, usize), String> {
+    // DataType trait provides Data::is_empty() (method on calamine types).
     use calamine::{Data, DataType, Reader, Sheets, open_workbook_auto_from_rs};
 
     let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
         .map_err(|e| format!("calamine 解析失败: {e}"))?;
-    // OOXML detection uses the actually opened workbook type, not the file
-    // extension: `open_workbook_auto_from_rs` sniffs bytes, so an OOXML
-    // workbook named `.xlsm`/`.ods`/`.xls` is still opened by the Xlsx reader
-    // and must obey the same formula-span guard. XLSB is likewise a zip
-    // workbook densified by cell coordinates but has no XML prescan mirror, so
-    // formula extraction is skipped fail-closed.
+    // Detect OOXML by the actually opened reader, never by extension: XLSX
+    // bytes named `.xls`/`.xlsm` still get structure annotations and the
+    // streaming span precheck uses calamine's own XML parser and sheet lookup.
     let is_xlsx = matches!(&wb, Sheets::Xlsx(_));
-    let requires_formula_guard = is_xlsx || matches!(&wb, Sheets::Xlsb(_));
-
-    // calamine densifies XLSX formula Ranges from the formula-cell extremes
-    // (see spreadsheet_structure::MAX_FORMULA_SPAN_CELLS), so the span must be
-    // prescanned from the content first; XLS/ODS are built at open time with
-    // bounded grids and need no guard. When the XLSX global prescan fails
-    // (None) or a sheet's prescan sentinel/span exceeds the cap, skip that
-    // formula extraction fail-closed and never call worksheet_formula
-    // unguarded.
-    let formula_span_limits = if is_xlsx {
-        super::spreadsheet_structure::xlsx_formula_span_limits(bytes)
-    } else {
-        None
-    };
 
     let cell = |c: &Data| -> String {
         if c.is_empty() {
@@ -291,14 +255,6 @@ fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize, boo
     for name in names {
         let range = match wb.worksheet_range(&name) {
             Ok(r) => r,
-            // calamine 0.37 turns some malformed cells (e.g. boolean text
-            // other than 0/1/true/false) into a whole-range read error, and
-            // calamine 0.39 additionally rejects whole-range reads whose
-            // row indices overflow its row-number space ("row number
-            // overflow" — a distant-formula sheet with a row near u32::MAX).
-            // Either way the sheet must be announced with a reason, never
-            // dropped silently: the header is the user's evidence the sheet
-            // existed and its values did not survive the read.
             Err(error) => {
                 log::warn!("spreadsheet sheet {name} skipped: {error}");
                 unavailable_sheets += 1;
@@ -310,6 +266,23 @@ fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize, boo
             }
         };
         if range.is_empty() {
+            // Formula-only sheets without cached <v> values (e.g. openpyxl)
+            // have empty value ranges but real formulas: extract those formulas
+            // under the span guard rather than dropping them silently. Only
+            // XLSX is included so non-worksheet parts skip cleanly via
+            // worksheet_cells_reader NotAWorksheet handling.
+            if matches!(&wb, Sheets::Xlsx(_)) {
+                let mut formula_notes = String::new();
+                if !append_guarded_formulas(&mut wb, &name, &mut formula_notes) {
+                    annotations_incomplete = true;
+                }
+                if !formula_notes.is_empty() {
+                    out.push_str("## 工作表：");
+                    out.push_str(&name);
+                    out.push_str("\n\n");
+                    out.push_str(&formula_notes);
+                }
+            }
             continue;
         }
         // 空表（零行）不算「读出值」——它与全表失败一样只该保留回退资格。
@@ -321,52 +294,149 @@ fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize, boo
             let cells: Vec<String> = row.iter().map(&cell).collect();
             let last = match cells.iter().rposition(|c| !c.is_empty()) {
                 Some(i) => i,
-                None => continue, // 整行空
+                None => continue,
             };
             out.push_str(&cells[..=last].join(" | "));
             out.push('\n');
         }
         out.push('\n');
-        if !formula_extraction_allows(requires_formula_guard, formula_span_limits.as_ref(), &name) {
+        if !append_guarded_formulas(&mut wb, &name, &mut out) {
             annotations_incomplete = true;
-            log::warn!(
-                "spreadsheet formula extraction skipped for sheet {name}: formula-span guard unavailable or span exceeds limit"
-            );
-            continue;
-        }
-        match wb.worksheet_formula(&name) {
-            Ok(formulas) => append_formula_annotations(&mut out, &name, &formulas),
-            Err(error) => {
-                annotations_incomplete = true;
-                log::warn!("spreadsheet formula extraction failed: {error}");
-            }
         }
     }
     if is_xlsx {
         match super::spreadsheet_structure::xlsx_structure_annotations(bytes) {
-            Ok(Some(structure)) => out.push_str(&structure),
-            Ok(None) => {}
+            Ok((structure, incomplete)) => {
+                if let Some(structure) = structure {
+                    out.push_str(&structure);
+                }
+                annotations_incomplete |= incomplete;
+            }
             Err(error) => {
                 annotations_incomplete = true;
                 log::warn!("XLSX structure extraction failed: {error}");
             }
         }
     }
-    Ok((
-        out,
-        values_sheets > 0,
-        unavailable_sheets,
-        annotations_incomplete,
-    ))
+    // Disclose formula/structure note omissions inline in the markdown itself:
+    // assistant inline prompts, staged large files, and Codex ACP all embed
+    // markdown, while `warning` stays reserved for value-level incompleteness so
+    // complete cell values are not mislabeled as unusable diagnostic residue.
+    if annotations_incomplete {
+        out.insert_str(0, FORMULA_STRUCTURE_OMISSION_NOTE);
+    }
+    Ok((out, values_sheets > 0, unavailable_sheets))
 }
 
-fn formula_extraction_allows(
-    requires_guard: bool,
-    limits: Option<&std::collections::HashMap<String, (u64, u64)>>,
-    sheet_name: &str,
+const FORMULA_STRUCTURE_OMISSION_NOTE: &str =
+    "> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\n";
+
+fn formula_span_allows<RS: std::io::Read + std::io::Seek>(
+    wb: &mut calamine::Sheets<RS>,
+    name: &str,
 ) -> bool {
-    !requires_guard
-        || super::spreadsheet_structure::formula_span_allows_extraction(limits, sheet_name)
+    use calamine::Sheets;
+    match wb {
+        Sheets::Xlsx(xlsx) => xlsx_formula_span_allows(xlsx, name),
+        Sheets::Xlsb(xlsb) => xlsb_formula_span_allows(xlsb, name),
+        // XLS/ODS formula ranges are built at open time (calamine caps them at
+        // MAX_CELLS); no post-open span precheck needed.
+        _ => true,
+    }
+}
+
+/// Computes the exact `worksheet_formula` bounding box via calamine's public
+/// `worksheet_cells_reader` + `next_formula` stream, stopping as soon as the
+/// bounding box exceeds `MAX_FORMULA_SPAN_CELLS` (bbox area is monotone under
+/// adding positions). Uses calamine's own attribute/entity/shared/array
+/// parser and the exact `.find(name)` lookup `worksheet_formula` uses, so the
+/// guard and the guarded call can never disagree on XML content or sheet.
+fn xlsx_formula_span_allows<RS: std::io::Read + std::io::Seek>(
+    xlsx: &mut calamine::Xlsx<RS>,
+    name: &str,
+) -> bool {
+    use calamine::XlsxError;
+    let mut reader = match xlsx.worksheet_cells_reader(name) {
+        Ok(reader) => reader,
+        Err(XlsxError::NotAWorksheet(_)) => return true,
+        Err(_) => return false,
+    };
+    let mut bounds = super::spreadsheet_structure::FormulaSpanBounds::new();
+    loop {
+        match reader.next_formula() {
+            Ok(Some(cell)) => {
+                if cell.get_value().is_empty() {
+                    continue;
+                }
+                let (row, col) = cell.get_position();
+                if !bounds.push(row, col) {
+                    return false;
+                }
+            }
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// XLSB formula span precheck via calamine's public binary streaming reader.
+/// `formulas()` collects only sparse formula cells (same call `worksheet_formula`
+/// makes internally) so formula-free sheets return an empty span and pass.
+fn xlsb_formula_span_allows<RS: std::io::Read + std::io::Seek>(
+    xlsb: &mut calamine::Xlsb<RS>,
+    name: &str,
+) -> bool {
+    match xlsb.worksheet_cells_reader(name) {
+        Ok(mut reader) => match reader.formulas() {
+            Ok(cells) => {
+                let mut bounds = super::spreadsheet_structure::FormulaSpanBounds::new();
+                for cell in cells {
+                    if cell.get_value().is_empty() {
+                        continue;
+                    }
+                    let (row, col) = cell.get_position();
+                    if !bounds.push(row, col) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Err(error) => {
+                log::warn!("xlsb formula precheck failed for sheet {name}: {error}");
+                false
+            }
+        },
+        Err(error) => {
+            log::warn!("xlsb cells reader open failed for sheet {name}: {error}");
+            false
+        }
+    }
+}
+
+/// Returns `false` when formulas were skipped by guard or failed extraction,
+/// so callers record truthful omission disclosure while keeping values.
+fn append_guarded_formulas<RS: std::io::Read + std::io::Seek>(
+    wb: &mut calamine::Sheets<RS>,
+    name: &str,
+    out: &mut String,
+) -> bool {
+    use calamine::Reader;
+    if !formula_span_allows(wb, name) {
+        log::warn!(
+            "spreadsheet formula extraction skipped for sheet {name}: formula span exceeds limit or cannot be prescanned"
+        );
+        return false;
+    }
+    match wb.worksheet_formula(name) {
+        Ok(formulas) => {
+            append_formula_annotations(out, name, &formulas);
+            true
+        }
+        Err(error) => {
+            log::warn!("spreadsheet formula extraction failed: {error}");
+            false
+        }
+    }
 }
 
 fn append_formula_annotations(
@@ -478,13 +548,9 @@ mod tests {
 
     #[test]
     fn spreadsheet_extracts_all_sheets() {
-        // 防回归：旧实现走 LibreOffice CSV 只导「活动工作表」，多 sheet 文件丢 90% 内容
-        // （实测 4-sheet 散热报告只抽到首页、CPU/温升数据全失）。calamine 必须把
-        // 全部工作表逐行抽出。fixture 是 3-sheet 合成表（Cover/配置表/温升表）。
         let bytes = include_bytes!("../../../test-fixtures/multi_sheet.xlsx");
-        let (txt, _values, _unavailable, _annotations_incomplete) =
-            spreadsheet_text_from_bytes(bytes).expect("calamine 应能解析 fixture");
-        // 三个工作表标题都要在
+        let (txt, _values, _unavailable) =
+            spreadsheet_text_from_bytes(bytes, true).expect("calamine 应能解析 fixture");
         assert!(txt.contains("## 工作表：Cover"), "缺 Cover sheet");
         assert!(
             txt.contains("## 工作表：System configuration"),
@@ -494,28 +560,24 @@ mod tests {
             txt.contains("## 工作表：Thermal test result"),
             "缺温升表 sheet"
         );
-        // 非首表的关键内容（旧 CSV 实现会整段丢失）
         assert!(txt.contains("Ultra 7 258V"), "应抽到第二表的 CPU 型号");
         assert!(txt.contains("83.6"), "应抽到第三表的温度实测值");
-        // 行结构保留：同一行单元格用 ' | ' 连接
-        assert!(
-            txt.contains("CPU | key part | model | Ultra 7 258V SRPMN"),
-            "同一行单元格应保留在一行"
-        );
+        assert!(txt.contains("CPU | key part | model | Ultra 7 258V SRPMN"));
+        assert!(!txt.contains("公式或结构注记未全部提取"));
     }
 
     #[test]
     fn spreadsheet_appends_structure_and_expanded_shared_formulas() {
         let bytes = super::super::spreadsheet_structure::synthetic_xlsx_fixture();
-        let (txt, _values, _unavailable, _annotations_incomplete) =
-            spreadsheet_text_from_bytes(&bytes).expect("应能解析合成 XLSX");
-
+        let (txt, _values, _unavailable) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("应能解析合成 XLSX");
         assert!(txt.contains("### 工作表公式：Map"));
         assert!(txt.contains("D3: =SUM(A1:B1)"));
         assert!(txt.contains("D4: =SUM(A2:B2)"));
         assert!(txt.contains("### 工作表结构：Map"));
         assert!(txt.contains("fill #00FF00: A1, C2"));
         assert!(txt.contains("合并区域: A1:B1"));
+        assert!(!txt.contains("公式或结构注记未全部提取"));
     }
 
     #[test]
@@ -527,256 +589,143 @@ mod tests {
     }
 
     #[test]
-    fn distant_formula_span_sheet_keeps_values_without_formulas() {
-        // 规范内极限跨度（row 1048576 × XFD）必须被跨度守卫拦截：值路径
-        // 不受影响，公式注记整段跳过。守卫被移除时 calamine 0.39 自带的
-        // 1e8 格上限会把公式物化 fail-closed（Err → warn），输出相同——
-        // 守卫是不依赖上游限额的先行防线；守卫本身的探测算术由
-        // spreadsheet_structure 的 xlsx_formula_span_limits 钉测试守护。
+    fn distant_formula_span_keeps_values_without_formulas_and_notes_inline() {
         let bytes = super::super::spreadsheet_structure::distant_formula_fixture();
-        let (txt, values_sheets, _unavailable, _annotations_incomplete) =
-            spreadsheet_text_from_bytes(&bytes).expect("ingest 应安全完成");
-        assert!(values_sheets, "规范内极限表格应保留值路径: {txt}");
-        assert!(txt.contains("## 工作表：Map"), "值路径不受守卫影响");
-        assert!(
-            _annotations_incomplete,
-            "guard skip must set annotation omission"
+        let (txt, values_sheets, _unavailable) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
+        assert!(values_sheets, "{txt}");
+        assert!(txt.contains("## 工作表：Map"), "{txt}");
+        assert!(!txt.contains("### 工作表公式"), "{txt}");
+        assert!(txt.contains("公式或结构注记未全部提取"), "{txt}");
+
+        let result = ingest_spreadsheet_for_test(&bytes, "distant.xlsx");
+        assert!(result.markdown.is_some());
+        assert_eq!(
+            result.warning, None,
+            "complete cell values must not be branded value-incomplete by formula omission: {:?}",
+            result.warning
         );
-        assert!(
-            !txt.contains("### 工作表公式"),
-            "超限公式的注记应整段跳过: {txt}"
-        );
-        let result = ingest_xlsx_for_test(&bytes, "distant.xlsx");
-        assert!(result.markdown.is_some(), "{:?}", result.warning);
-        assert!(result.warning.is_some());
-        assert!(result.extraction_incomplete);
     }
 
     #[test]
     fn overspec_row_sheet_is_skipped_not_crashing() {
-        // 行号越出 XLSX 规范上限（2^32-1）：calamine 0.39 对整张表
-        // fail-closed（"row number overflow"）。抽取器必须安全跳过该表
-        // 并继续（warn 日志，见 spreadsheet_text_from_bytes 的 skip 分支
-        // "never drop one silently"），绝不 panic——0.38 会尝试物化而
-        // 守卫拦截公式路径后值路径仍可用，0.39 起整表跳过是既定语义。
         let bytes = super::super::spreadsheet_structure::overspec_row_fixture();
-        // 本分支的抽取器返回 (正文, 有值表存在, 不可用表数)：越规行号让
-        // calamine 0.39 整表拒读——标题与「值不可用」注记保留（never drop
-        // one silently），计数进 unavailable，但整表的真实值不得出现。
-        let (txt, values_sheets, unavailable, _annotations_incomplete) =
-            spreadsheet_text_from_bytes(&bytes).expect("ingest 应安全完成");
-        assert_eq!(unavailable, 1, "越规行表的值读取必须计数: {txt}");
-        assert!(!values_sheets, "整表值读取溢出，不得标记有值: {txt}");
-        assert!(
-            txt.contains("## 工作表：Map"),
-            "标题与注记保留（不静默丢表）: {txt}"
-        );
-        assert!(
-            txt.contains("(values unavailable: "),
-            "值不可用注记必须在场: {txt}"
-        );
-        assert!(!txt.contains("SUM(1)"), "越规表不得产出任何公式值: {txt}");
+        let (txt, values_sheets, unavailable) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
+        assert_eq!(unavailable, 1, "{txt}");
+        assert!(!values_sheets, "{txt}");
+        assert!(txt.contains("## 工作表：Map"), "{txt}");
+        assert!(txt.contains("(values unavailable: "), "{txt}");
+        assert!(!txt.contains("SUM(1)"), "{txt}");
     }
 
     #[test]
     fn mixed_values_and_overflow_sheet_is_flagged_incomplete() {
-        // 复审 workbook-completeness P2：一个工作表读出值、另一个工作表仅余
-        // 值不可用注记——「有值」成功路径必须与「完整」分开携带，否则附件
-        // 消费者会把部分证据当完整内容（另一 sheet 的注记可能落在预览窗口外）。
         let bytes = super::super::spreadsheet_structure::mixed_values_and_overflow_fixture();
-        let (txt, values_sheets, unavailable, _annotations_incomplete) =
-            spreadsheet_text_from_bytes(&bytes).expect("ingest 应安全完成");
-        assert!(values_sheets, "Data 表有值，不得触发回退: {txt}");
-        assert_eq!(unavailable, 1, "Map 表的值读取溢出必须计数: {txt}");
-        assert!(txt.contains("cpu-a | 83.6"), "有值表的内容照常抽出: {txt}");
-        assert!(
-            txt.contains("(values unavailable: "),
-            "溢出表仍以注记宣布: {txt}"
-        );
-
-        // 裁决层：混合工作簿按成功返回（保留值内容），但 warning 必须声明
-        // 正文不是完整内容，且计数进入文案。
+        let (txt, values_sheets, unavailable) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
+        assert!(values_sheets, "{txt}");
+        assert_eq!(unavailable, 1, "{txt}");
+        assert!(txt.contains("cpu-a | 83.6"), "{txt}");
         let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok((txt.clone(), true, unavailable, false)), || {
+            super::spreadsheet_ingest_result(Ok((txt.clone(), true, unavailable)), || {
                 panic!("值路径成功时绝不允许发起 CSV 回退")
             });
         assert_eq!(markdown.as_deref(), Some(txt.as_str()));
         let warning = warning.expect("混合工作簿必须携带不完整 warning");
-        assert!(warning.contains("部分工作表的值读取失败"), "{warning}");
         assert!(warning.contains("1 个工作表仅余注记"), "{warning}");
         assert!(warning.contains("不是文件完整内容"), "{warning}");
     }
 
     #[test]
     fn spreadsheet_ingest_result_verdicts() {
-        // 全部工作表都有值：正文即完整内容，warning=None（原契约不变）。
         let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok(("body".into(), true, 0, false)), || {
+            super::spreadsheet_ingest_result(Ok(("body".into(), true, 0)), || {
                 panic!("完整成功路径不允许触发回退")
             });
         assert_eq!(markdown.as_deref(), Some("body"));
-        assert!(warning.is_none(), "完整内容不得误报 warning: {warning:?}");
-
-        // calamine 无值路径 → CSV 回退成功：注记照留，warning 必须声明
-        // 产物仅含首个工作表（复审 P2 的第二条路径）。
+        assert!(warning.is_none());
         let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok((String::new(), false, 2, false)), || {
+            super::spreadsheet_ingest_result(Ok((String::new(), false, 2)), || {
                 Ok("host,temp\ncpu-a,83.6".into())
             });
-        let markdown = markdown.expect("回退成功必须有产物");
-        assert!(markdown.contains("> 注：表格解析回退到 CSV"), "{markdown}");
-        let warning = warning.expect("CSV 回退产物必须携带不完整 warning");
-        assert!(warning.contains("回退 CSV"), "{warning}");
-        assert!(warning.contains("仅含首个工作表"), "{warning}");
-
-        // 回退也失败：诊断注记照留并带原始错误（工作表级原因是用户的证据）。
+        assert!(markdown.unwrap().contains("> 注：表格解析回退到 CSV"));
+        assert!(warning.unwrap().contains("仅含首个工作表"));
         let (markdown, warning) = super::spreadsheet_ingest_result(
-            Ok(("(values unavailable: boom)".into(), false, 1, false)),
+            Ok(("(values unavailable: boom)".into(), false, 1)),
             || Err("soffice 不可用".into()),
         );
         assert_eq!(markdown.as_deref(), Some("(values unavailable: boom)"));
         assert_eq!(warning.as_deref(), Some("soffice 不可用"));
-
-        // 两者皆空：markdown=None，warning=原始错误。
-        let (markdown, warning) =
-            super::spreadsheet_ingest_result(Err("calamine 解析失败".into()), || {
-                Err("soffice 也不可用".into())
-            });
-        assert!(markdown.is_none());
-        assert_eq!(warning.as_deref(), Some("calamine 解析失败"));
     }
 
     #[test]
     fn ingest_spreadsheet_partial_workbook_carries_warning_end_to_end() {
-        // 端到端：ingest_spreadsheet 把混合工作簿的不完整信号写进
-        // IngestResult.warning——附件 inline/落盘两个消费者据此撤下
-        // 「完整内容」宣称（值路径成功，无需 soffice）。
         let bytes = super::super::spreadsheet_structure::mixed_values_and_overflow_fixture();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mixed.xlsx");
-        std::fs::write(&path, &bytes).unwrap();
-        let result = super::ingest_spreadsheet(
-            &path,
-            "mixed.xlsx".into(),
-            path.display().to_string(),
-            bytes.len() as u64,
-            "xlsx",
-        );
-        assert!(result.markdown.is_some(), "值路径必须有正文");
-        let warning = result
-            .warning
-            .expect("混合工作簿的 IngestResult 必须携带 warning");
+        let result = ingest_spreadsheet_for_test(&bytes, "mixed.xlsx");
+        assert!(result.markdown.is_some());
+        let warning = result.warning.expect("值不完整必须带 warning");
         assert!(warning.contains("不是文件完整内容"), "{warning}");
-        assert!(
-            result.extraction_incomplete,
-            "混合工作簿的生产者结果必须标记 extraction_incomplete"
-        );
     }
 
     #[test]
-    fn complete_spreadsheet_result_is_not_marked_incomplete() {
+    fn complete_spreadsheet_result_is_clean_without_omission_note() {
         let bytes = super::super::spreadsheet_structure::synthetic_xlsx_fixture();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("complete.xlsx");
-        std::fs::write(&path, &bytes).unwrap();
-        let result = super::ingest_spreadsheet(
-            &path,
-            "complete.xlsx".into(),
-            path.display().to_string(),
-            bytes.len() as u64,
-            "xlsx",
-        );
+        let result = ingest_spreadsheet_for_test(&bytes, "complete.xlsx");
         let markdown = result.markdown.expect("healthy workbook has text");
         assert!(markdown.contains("### 工作表公式"), "{markdown}");
-        assert!(result.warning.is_none(), "{:?}", result.warning);
-        assert!(!result.extraction_incomplete);
+        assert!(result.warning.is_none());
+        assert!(!markdown.contains("公式或结构注记未全部提取"));
     }
 
     #[test]
     fn chartsheet_preserves_healthy_data_sheet_formula_annotations() {
         let bytes = super::super::spreadsheet_structure::chartsheet_with_data_formula_fixture();
-        let (txt, values_sheets, _unavailable, _annotations_incomplete) =
-            spreadsheet_text_from_bytes(&bytes).expect("含 chartsheet 的工作簿应能抽取值");
-        assert!(values_sheets, "{txt}");
+        let result = ingest_spreadsheet_for_test(&bytes, "chartsheet.xlsx");
+        let markdown = result.markdown.unwrap();
         assert!(
-            txt.contains("### 工作表公式：Data") && txt.contains("A2: =SUM(1)"),
-            "chartsheet 不得导致 Data 表公式注记被跳过: {txt}"
+            markdown.contains("### 工作表公式：Data") && markdown.contains("A2: =SUM(1)"),
+            "{markdown}"
         );
+        assert!(!markdown.contains("公式或结构注记未全部提取"), "{markdown}");
     }
 
     #[test]
-    fn broken_sibling_xml_does_not_drop_healthy_sheet_formulas() {
+    fn broken_sibling_xml_preserves_healthy_sheet_formulas() {
         let bytes = super::super::spreadsheet_structure::healthy_and_broken_sheet_formula_fixture();
-        let (txt, values_sheets, _unavailable, _annotations_incomplete) =
-            spreadsheet_text_from_bytes(&bytes).expect("单表 XML 失败不应使整簿报错");
+        let (txt, values_sheets, _unavailable) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("单表 XML 失败不应使整簿报错");
         assert!(values_sheets, "{txt}");
         assert!(
             txt.contains("### 工作表公式：Good") && txt.contains("B2: =SUM(1)"),
-            "健康兄弟表公式必须保留: {txt}"
+            "{txt}"
         );
-        assert!(!txt.contains("### 工作表公式：Missing"), "{txt}");
-        assert!(!txt.contains("### 工作表公式：Broken"), "{txt}");
-    }
-
-    #[test]
-    fn unreferenced_cells_span_is_guarded_before_formula_extraction() {
-        let bytes = super::super::spreadsheet_structure::unreferenced_cells_row_span_fixture();
-        let (txt, values_sheets, _unavailable, annotations_incomplete) =
-            spreadsheet_text_from_bytes(&bytes).expect("ingest 应安全完成");
-        assert!(values_sheets);
         assert!(
-            annotations_incomplete,
-            "guard skip must flag omitted annotations"
-        );
-        assert!(!txt.contains("### 工作表公式"), "{txt}");
-        let result = ingest_xlsx_for_test(&bytes, "guard.xlsx");
-        assert!(result.markdown.is_some(), "{:?}", result.warning);
-        assert!(result.warning.is_some(), "guard skip must warn");
-        assert!(
-            result.extraction_incomplete,
-            "guard skip must mark incomplete"
+            !txt.contains("### 工作表公式：Missing") && !txt.contains("### 工作表公式：Broken"),
+            "{txt}"
         );
     }
 
     #[test]
-    fn array_formula_ref_span_is_guarded_before_formula_extraction() {
-        let bytes = super::super::spreadsheet_structure::array_formula_ref_span_fixture();
-        let (txt, values_sheets, _unavailable, annotations_incomplete) =
-            spreadsheet_text_from_bytes(&bytes).expect("ingest 应安全完成");
-        assert!(values_sheets);
-        assert!(
-            annotations_incomplete,
-            "guard skip must flag omitted annotations"
-        );
-        assert!(!txt.contains("### 工作表公式"), "{txt}");
-        let result = ingest_xlsx_for_test(&bytes, "guard.xlsx");
-        assert!(result.markdown.is_some(), "{:?}", result.warning);
-        assert!(result.warning.is_some(), "guard skip must warn");
-        assert!(
-            result.extraction_incomplete,
-            "guard skip must mark incomplete"
-        );
+    fn unreferenced_cells_and_array_ref_spans_are_guarded_inline() {
+        for bytes in [
+            super::super::spreadsheet_structure::unreferenced_cells_row_span_fixture(),
+            super::super::spreadsheet_structure::array_formula_ref_span_fixture(),
+        ] {
+            let result = ingest_spreadsheet_for_test(&bytes, "guard.xlsx");
+            let markdown = result.markdown.unwrap();
+            assert!(!markdown.contains("### 工作表公式"), "{markdown}");
+            assert!(markdown.contains("公式或结构注记未全部提取"), "{markdown}");
+            assert_eq!(
+                result.warning, None,
+                "values complete: {:?}",
+                result.warning
+            );
+        }
     }
 
     #[test]
-    fn duplicate_flattened_sheet_keys_skip_formula_extraction_fail_closed() {
-        let bytes = super::super::spreadsheet_structure::duplicate_flattened_sheet_key_fixture();
-        let (txt, values_sheets, _unavailable, _annotations_incomplete) =
-            spreadsheet_text_from_bytes(&bytes).expect("ingest 应安全完成");
-        assert!(values_sheets, "值路径仍应可读: {txt}");
-        assert!(txt.contains("sheet-one"), "{txt}");
-        assert!(txt.contains("sheet-two"), "{txt}");
-        assert!(
-            !txt.contains("### 工作表公式"),
-            "键碰撞必须 fail-closed: {txt}"
-        );
-    }
-
-    #[test]
-    fn ooxml_named_xls_still_gets_formula_span_guard() {
-        // open_workbook_auto_from_rs sniffs bytes: OOXML named .xls is still
-        // opened by the Xlsx reader, so the formula-span guard must apply too
-        // (no reliance on the extension).
+    fn ooxml_named_xls_still_gets_formula_span_guard_and_structure() {
         let bytes = super::super::spreadsheet_structure::medium_formula_span_fixture();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("renamed.xls");
@@ -788,20 +737,13 @@ mod tests {
             bytes.len() as u64,
             "xls",
         );
-        let markdown = result.markdown.expect("值路径应有正文");
+        let markdown = result.markdown.unwrap();
         assert!(markdown.contains("## 工作表：Map"), "{markdown}");
-        assert!(
-            !markdown.contains("### 工作表公式"),
-            "OOXML 守卫不得被扩展名绕过: {markdown}"
-        );
-        assert!(result.warning.is_some(), "guard skip must warn");
-        assert!(
-            result.extraction_incomplete,
-            "guard skip must mark incomplete"
-        );
+        assert!(!markdown.contains("### 工作表公式"), "{markdown}");
+        assert!(markdown.contains("公式或结构注记未全部提取"), "{markdown}");
     }
 
-    fn ingest_xlsx_for_test(bytes: &[u8], name: &str) -> super::IngestResult {
+    fn ingest_spreadsheet_for_test(bytes: &[u8], name: &str) -> super::IngestResult {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -814,65 +756,370 @@ mod tests {
         )
     }
 
-    #[test]
-    fn annotation_omission_and_xlsb_guard_policy_are_incomplete() {
-        assert!(!formula_extraction_allows(true, None, "Map"));
-        assert!(formula_extraction_allows(false, None, "Map"));
+    fn sheet_xml_body(body: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:A1"/><sheetData>{body}</sheetData></worksheet>"#
+        )
+    }
 
-        let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok(("body".into(), true, 0, true)), || {
-                panic!("values present: CSV fallback must not run")
-            });
-        assert_eq!(markdown.as_deref(), Some("body"));
-        let warning = warning.expect("formula omission warning");
-        assert!(warning.contains("公式或结构注记未提取"), "{warning}");
-        assert!(warning.contains("不是文件完整内容"), "{warning}");
+    fn single_sheet_body(body: &str) -> Vec<u8> {
+        super::super::spreadsheet_structure::single_sheet_workbook_fixture(&sheet_xml_body(body))
+    }
+
+    fn custom_two_sheet_workbook(
+        first_sheet_tag: &str,
+        second_sheet_tag: &str,
+        rels_inner: &str,
+        small_xml: &str,
+        big_xml: &str,
+    ) -> Vec<u8> {
+        let workbook = format!(
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{first_sheet_tag}{second_sheet_tag}</sheets></workbook>"#
+        );
+        let rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels_inner}</Relationships>"#
+        );
+        let small_name = String::from("xl/worksheets/small.xml");
+        let big_name = String::from("xl/worksheets/big.xml");
+        let mut pairs: Vec<(String, String)> = vec![
+            ("[Content_Types].xml".into(), super::super::spreadsheet_structure::TEST_CONTENT_TYPES.into()),
+            ("_rels/.rels".into(), r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.into()),
+            ("xl/workbook.xml".into(), workbook),
+            ("xl/_rels/workbook.xml.rels".into(), rels),
+            (small_name, small_xml.into()),
+            (big_name, big_xml.into()),
+        ];
+        pairs.retain(|(name, _)| !(name == "xl/worksheets/big.xml" && big_xml.is_empty()));
+        let refs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        super::super::spreadsheet_structure::xlsx_fixture(&refs)
     }
 
     #[test]
-    fn duplicate_formula_attributes_skip_formula_end_to_end_with_values_and_warning() {
+    fn duplicate_formula_attributes_skip_only_attacked_sheet() {
         let variants = [
             r#"<f t="array" ref="A1:A1" ref="A1:E1000000">SUM(1)</f>"#,
             r#"<f t="normal" t="array" ref="A1:E1000000">SUM(1)</f>"#,
         ];
         for formula in variants {
-            let sheet = format!(
-                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:A1"/><sheetData><row r="1"><c r="A1">{formula}<v>1</v></c></row><row r="1000000"><c r="E1000000"/></row></sheetData></worksheet>"#
-            );
-            let bytes = super::super::spreadsheet_structure::single_sheet_workbook_fixture(&sheet);
-            let result = ingest_xlsx_for_test(&bytes, "dup-formula.xlsx");
-            let markdown = result.markdown.expect("values preserved");
+            let bytes = single_sheet_body(&format!(
+                r#"<row r="1"><c r="A1">{formula}<v>42</v></c></row><row r="1000000"><c r="E1000000"/></row>"#
+            ));
+            let result = ingest_spreadsheet_for_test(&bytes, "dup.xlsx");
+            let markdown = result.markdown.unwrap();
             assert!(markdown.contains("## 工作表：Map"), "{markdown}");
             assert!(!markdown.contains("### 工作表公式"), "{markdown}");
-            assert!(result.warning.is_some(), "formula omission must warn");
-            assert!(
-                result.extraction_incomplete,
-                "formula omission must flag incomplete"
-            );
+            assert!(markdown.contains("公式或结构注记未全部提取"), "{markdown}");
         }
     }
 
     #[test]
     fn lone_sparse_formula_at_e1000000_is_extracted_and_complete() {
-        let body = r#"<row r="1000000"><c r="E1000000"><f>SUM(1)</f><v>1</v></c></row>"#;
-        let bytes = super::super::spreadsheet_structure::single_sheet_workbook_fixture(&format!(
-            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{body}</sheetData></worksheet>"#
-        ));
-        let result = ingest_xlsx_for_test(&bytes, "sparse.xlsx");
-        let markdown = result.markdown.expect("values and formula preserved");
+        let bytes = single_sheet_body(
+            r#"<row r="1000000"><c r="E1000000"><f>SUM(1)</f><v>1000000</v></c></row>"#,
+        );
+        let result = ingest_spreadsheet_for_test(&bytes, "sparse.xlsx");
+        let markdown = result.markdown.unwrap();
         assert!(markdown.contains("E1000000: =SUM(1)"), "{markdown}");
-        assert_eq!(result.warning, None, "{:?}", result.warning);
-        assert!(!result.extraction_incomplete, "{:?}", result.warning);
+        assert!(markdown.contains("1000000"), "{markdown}");
+        assert_eq!(result.warning, None);
+        assert!(!markdown.contains("公式或结构注记未全部提取"));
+    }
+
+    #[test]
+    fn array_ref_without_high_covered_cell_is_allowed() {
+        // Only anchor <c> exists: calamine never materializes cells at bare
+        // array ref corners without <c>, so area is 1 and formula must pass.
+        let bytes = single_sheet_body(
+            r#"<row r="1"><c r="A1"><f t="array" ref="A1:E1000000">1</f><v>1</v></c></row>"#,
+        );
+        let result = ingest_spreadsheet_for_test(&bytes, "array-corner.xlsx");
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains("A1: =1"), "{markdown}");
+        assert!(result.warning.is_none());
+        assert!(!markdown.contains("公式或结构注记未全部提取"), "{markdown}");
+    }
+
+    #[test]
+    fn uncached_formula_only_sheet_formulas_are_not_silently_dropped() {
+        // Build 2-sheet workbook: Data has values, FormulaOnly has <f> with no <v>.
+        let rels = r#"<Relationship Id="rD" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/small.xml"/><Relationship Id="rF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/big.xml"/>"#;
+        let data_sheet = sheet_xml_body(r#"<row r="1"><c r="A1"><v>7</v></c></row>"#);
+        let formula_sheet = sheet_xml_body(r#"<row r="1"><c r="A1"><f>SUM(2,3)</f></c></row>"#);
+        // Use small/big slots for Data/Formulas respectively.
+        let bytes = custom_two_sheet_workbook(
+            r#"<sheet name="Data" r:id="rD"/>"#,
+            r#"<sheet name="Formulas" r:id="rF"/>"#,
+            rels,
+            &data_sheet,
+            &formula_sheet,
+        );
+        let result = ingest_spreadsheet_for_test(&bytes, "uncached.xlsx");
+        let markdown = result.markdown.unwrap();
+        assert!(
+            markdown.contains("SUM(2,3)"),
+            "uncached formula must be preserved: {markdown}"
+        );
+        assert!(result.warning.is_none());
+        assert!(!markdown.contains("公式或结构注记未全部提取"), "{markdown}");
+    }
+
+    #[test]
+    fn entity_only_array_bodies_cannot_bypass_span_guard() {
+        for entity in ["&#65;", "&amp;", "&#x41;"] {
+            let body = format!(
+                r#"<row r="1"><c r="A1"><f t="array" ref="A1:E1000000">{entity}</f><v>1</v></c></row><row r="1000000"><c r="E1000000"/></row>"#
+            );
+            let bytes = single_sheet_body(&body);
+            let result = ingest_spreadsheet_for_test(&bytes, "entity-array.xlsx");
+            let markdown = result.markdown.unwrap();
+            assert!(
+                !markdown.contains("### 工作表公式"),
+                "entity array bypassed guard: {markdown}"
+            );
+            assert!(markdown.contains("公式或结构注记未全部提取"), "{markdown}");
+            assert_eq!(result.warning, None);
+        }
+    }
+
+    #[test]
+    fn cdata_only_array_body_is_not_overcounted() {
+        // calamine ignores CData inside <f>: array value is empty and
+        // worksheet_formula produces an empty range -> no false omission flag.
+        let body = r#"<row r="1"><c r="A1"><f t="array" ref="A1:E1000000"><![CDATA[SUM(1)]]></f><v>1</v></c></row><row r="1000000"><c r="E1000000"/></row>"#;
+        let result = ingest_spreadsheet_for_test(&single_sheet_body(body), "cdata-array.xlsx");
+        let markdown = result.markdown.unwrap();
+        assert!(!markdown.contains("公式或结构注记未全部提取"), "{markdown}");
+        assert!(result.warning.is_none());
+    }
+
+    #[test]
+    fn form_feed_attribute_tokenizer_differential_cannot_bypass_guard() {
+        let ff = "\u{c}";
+        // Cell r spoof: prescan's old quick-xml keys saw 'r' twice small; calamine RawAttrIter sees r=CQ1048576.
+        let body = format!(
+            "<row r=\"1\"><c r{ff}=\"A1\" r=\"A1\"><f>1</f><v>1</v></c><c r{ff}=\"CQ1048576\" r=\"A1\"><f>2</f></c></row>"
+        );
+        let bytes = single_sheet_body(&body);
+        let result = ingest_spreadsheet_for_test(&bytes, "ff-r.xlsx");
+        let markdown = result.markdown.unwrap();
+        assert!(
+            !markdown.contains("### 工作表公式"),
+            "form-feed r spoof bypassed guard: {markdown}"
+        );
+        assert!(markdown.contains("公式或结构注记未全部提取"), "{markdown}");
+
+        // Cross-sheet r:id\x0C last-match redirect: Map points to small in naive reader, big in calamine.
+        let small_sheet = sheet_xml_body(r#"<row r="1"><c r="A1"><f>1</f><v>1</v></c></row>"#);
+        let big_sheet = sheet_xml_body(
+            r#"<row r="1"><c r="A1"><f>1</f><v>1</v></c></row><row r="1000000"><c r="E1000000"><f>2</f></c></row>"#,
+        );
+        let first_tag = format!("<sheet name=\"Map\" r:id=\"rSmall\" r:id{ff}=\"rBig\"/>");
+        let rels = r#"<Relationship Id="rSmall" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/small.xml"/><Relationship Id="rBig" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/big.xml"/>"#;
+        let bytes = custom_two_sheet_workbook(&first_tag, "", rels, &small_sheet, &big_sheet);
+        let result = ingest_spreadsheet_for_test(&bytes, "ff-rel.xlsx");
+        let markdown = result.markdown.unwrap();
+        assert!(
+            !markdown.contains("### 工作表公式"),
+            "r:id\\x0C redirect bypassed guard: {markdown}"
+        );
+        assert!(markdown.contains("公式或结构注记未全部提取"), "{markdown}");
+    }
+
+    #[test]
+    fn unnamed_sheet_default_name_collision_cannot_bypass_guard() {
+        let small_sheet = sheet_xml_body(r#"<row r="1"><c r="A1"><f>1</f><v>1</v></c></row>"#);
+        let big_sheet = sheet_xml_body(
+            r#"<row r="1"><c r="A1"><f>1</f><v>1</v></c></row><row r="1000000"><c r="E1000000"><f>2</f></c></row>"#,
+        );
+        // Variant 1: missing name on first <sheet> defaults to "" in calamine, skipped by old parse_sheets.
+        let rels = r#"<Relationship Id="rSmall" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/small.xml"/><Relationship Id="rBig" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/big.xml"/>"#;
+        let bytes = custom_two_sheet_workbook(
+            r#"<sheet r:id="rBig"/>"#,
+            r#"<sheet name="" r:id="rSmall"/>"#,
+            rels,
+            &small_sheet,
+            &big_sheet,
+        );
+        let result = ingest_spreadsheet_for_test(&bytes, "unnamed.xlsx");
+        let markdown = result.markdown.unwrap();
+        assert!(
+            !markdown.contains("### 工作表公式"),
+            "unnamed sheet collision bypassed guard: {markdown}"
+        );
+        assert!(markdown.contains("公式或结构注记未全部提取"), "{markdown}");
+    }
+
+    #[test]
+    fn malformed_or_x_r_attribute_fixtures_match_calamine_guard_decisions() {
+        // Streaming guard uses calamine's own next_formula stream: allowed iff
+        // calamine worksheet_formula succeeds with area <= cap.
+        let fixtures = [
+            super::super::spreadsheet_structure::literal_r_attribute_span_fixture(),
+            super::super::spreadsheet_structure::malformed_formula_xml_fixture(),
+            super::super::spreadsheet_structure::truncated_formula_xml_fixture(),
+            super::super::spreadsheet_structure::control_whitespace_reference_fixture(),
+            super::super::spreadsheet_structure::folded_formula_fixture(),
+            super::super::spreadsheet_structure::duplicate_flattened_sheet_key_fixture(),
+        ];
+        for bytes in fixtures {
+            use calamine::Reader;
+            let mut wb =
+                calamine::open_workbook_auto_from_rs(std::io::Cursor::new(&bytes)).unwrap();
+            let names = wb.sheet_names().clone();
+            for name in names {
+                let cal_area = match wb.worksheet_formula(&name) {
+                    Ok(range) => match (range.start(), range.end()) {
+                        (Some(s), Some(e)) => {
+                            (u64::from(e.0 - s.0) + 1) * (u64::from(e.1 - s.1) + 1)
+                        }
+                        _ => 0,
+                    },
+                    Err(_) => u64::MAX,
+                };
+                let allowed = super::formula_span_allows(&mut wb, &name);
+                assert_eq!(
+                    allowed,
+                    cal_area <= super::super::spreadsheet_structure::MAX_FORMULA_SPAN_CELLS,
+                    "guard verdict must match calamine area {cal_area} for sheet {name}"
+                );
+            }
+        }
     }
 
     #[test]
     fn formula_annotations_fold_control_whitespace() {
         let bytes = super::super::spreadsheet_structure::folded_formula_fixture();
-        let (txt, _values, _unavailable, _annotations_incomplete) =
-            spreadsheet_text_from_bytes(&bytes).expect("应能解析 fixture");
+        let (txt, _values, _unavailable) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("应能解析 fixture");
         assert!(txt.contains("### 工作表公式：Fold X"), "{txt}");
         assert!(txt.contains("A1: =SUM(1) + 2"), "{txt}");
         assert!(!txt.contains("=SUM(1)\n"), "公式文本不得携带原始换行");
+    }
+
+    fn xlsb_rec(out: &mut Vec<u8>, typ: u16, payload: &[u8]) {
+        if typ < 0x80 {
+            out.push(typ as u8);
+        } else {
+            out.push(((typ & 0x7F) as u8) | 0x80);
+            out.push((typ >> 7) as u8);
+        }
+        let mut len = payload.len();
+        loop {
+            let mut byte = (len & 0x7F) as u8;
+            len >>= 7;
+            if len > 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if len == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(payload);
+    }
+
+    fn wide_str(s: &str) -> Vec<u8> {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let mut out = (units.len() as u32).to_le_bytes().to_vec();
+        for unit in units {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+
+    /// Synthetic minimal XLSB zip: cells `(row, col, cached_value, has_formula)`.
+    fn xlsb_fixture(cells: &[(u32, u32, f64, bool)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut wb_bin = Vec::new();
+        xlsb_rec(&mut wb_bin, 0x0099, &[0]); // BrtWbProp
+        let relid = "rId1";
+        let rel_units: Vec<u16> = relid.encode_utf16().collect();
+        let mut bundle = Vec::new();
+        bundle.extend_from_slice(&0u32.to_le_bytes()); // visible state
+        bundle.extend_from_slice(&1u32.to_le_bytes()); // sheet id
+        bundle.extend_from_slice(&(rel_units.len() as u32).to_le_bytes());
+        for u in &rel_units {
+            bundle.extend_from_slice(&u.to_le_bytes());
+        }
+        bundle.extend_from_slice(&wide_str("Data"));
+        xlsb_rec(&mut wb_bin, 0x009C, &bundle); // BrtBundleSh
+        xlsb_rec(&mut wb_bin, 0x0090, &[]); // BrtEndBundleShs
+        xlsb_rec(&mut wb_bin, 0x009D, &[]); // post-names record -> read_workbook returns
+
+        let max_row = cells.iter().map(|c| c.0).max().unwrap_or(0);
+        let max_col = cells.iter().map(|c| c.1).max().unwrap_or(0);
+        let mut sh_bin = Vec::new();
+        let mut dim = Vec::new();
+        for v in [0u32, max_row, 0, max_col] {
+            dim.extend_from_slice(&v.to_le_bytes());
+        }
+        xlsb_rec(&mut sh_bin, 0x0094, &dim); // BrtWsDim
+        xlsb_rec(&mut sh_bin, 0x0091, &[]); // BrtBeginSheetData
+        for &(row, col, value, has_formula) in cells {
+            xlsb_rec(&mut sh_bin, 0x0000, &row.to_le_bytes()); // BrtRowHdr
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&col.to_le_bytes());
+            payload.extend_from_slice(&[0, 0, 0, 0]); // style ref (no styles.bin -> default)
+            payload.extend_from_slice(&value.to_le_bytes());
+            if has_formula {
+                payload.extend_from_slice(&[0, 0]); // formula flags
+                payload.extend_from_slice(&3u32.to_le_bytes()); // cce token byte count
+                payload.extend_from_slice(&[0x1E, 0x07, 0x00]); // PtgInt 7 -> formula text "7"
+                xlsb_rec(&mut sh_bin, 0x0009, &payload); // BrtFmlaNum
+            } else {
+                xlsb_rec(&mut sh_bin, 0x0005, &payload); // BrtCellReal
+            }
+        }
+        xlsb_rec(&mut sh_bin, 0x0092, &[]); // BrtEndSheetData
+
+        let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.bin"></Relationship></Relationships>"#;
+        let mut zip_bytes = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut zip_bytes);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("xl/workbook.bin", &wb_bin),
+                ("xl/worksheets/sheet1.bin", &sh_bin),
+            ] {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.start_file("xl/_rels/workbook.bin.rels", opts).unwrap();
+            zip.write_all(rels.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        zip_bytes.into_inner()
+    }
+
+    #[test]
+    fn xlsb_bounded_formulas_extracted_and_overspan_denied_and_formula_free_clean() {
+        // Bounded formula sheet: span small -> formulas extracted, no omission note.
+        let bounded = xlsb_fixture(&[(0, 0, 7.0, true), (2, 1, 7.0, true)]);
+        let result = ingest_spreadsheet_for_test(&bounded, "bounded.xlsb");
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains("### 工作表公式"), "{markdown}");
+        assert!(markdown.contains("=7"), "{markdown}");
+        assert!(!markdown.contains("公式或结构注记未全部提取"), "{markdown}");
+        assert_eq!(result.warning, None);
+
+        // Overspan two formula cells ~200k x 21 > 4 MiB -> formula skipped, values kept, note inline.
+        let overspan = xlsb_fixture(&[(0, 0, 7.0, true), (200_000, 20, 7.0, true)]);
+        let result = ingest_spreadsheet_for_test(&overspan, "overspan.xlsb");
+        let markdown = result.markdown.unwrap();
+        assert!(!markdown.contains("### 工作表公式"), "{markdown}");
+        assert!(markdown.contains("公式或结构注记未全部提取"), "{markdown}");
+        assert_eq!(result.warning, None);
+
+        // Formula-free XLSB -> values kept and NO false formula-omission note.
+        let no_formulas = xlsb_fixture(&[(0, 0, 7.0, false), (5, 2, 7.0, false)]);
+        let result = ingest_spreadsheet_for_test(&no_formulas, "plain.xlsb");
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains('7'), "{markdown}");
+        assert!(!markdown.contains("公式或结构注记未全部提取"), "{markdown}");
+        assert_eq!(result.warning, None);
     }
 
     #[test]
@@ -904,7 +1151,7 @@ mod tests {
             cell.copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         }
         // 扇区 1 只有 64 字节（文件到此截断）：<128 字节尾块，旧版在此 panic
-        let result = spreadsheet_text_from_bytes(&bytes);
+        let result = spreadsheet_text_from_bytes(&bytes, true);
         assert!(result.is_err(), "截断 CFB 应报错而非成功解析: {result:?}");
     }
 

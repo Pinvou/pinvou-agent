@@ -170,10 +170,6 @@ pub struct IngestResult {
     pub byte_size: u64,
     /// 警告或错误消息：超大、缺工具、不支持视觉等。前端 chip 上 ⚠️ 显示。
     pub warning: Option<String>,
-    /// Whether extracted markdown is incomplete rather than full content.
-    /// Producers without omission tracking leave this false.
-    #[serde(default)]
-    pub extraction_incomplete: bool,
 }
 
 impl IngestResult {
@@ -197,7 +193,6 @@ impl IngestResult {
             token_estimate: 0,
             byte_size,
             warning: Some(warning.into()),
-            extraction_incomplete: true,
         }
     }
 
@@ -222,7 +217,6 @@ impl IngestResult {
             token_estimate,
             byte_size,
             warning: None,
-            extraction_incomplete: false,
         }
     }
 
@@ -237,7 +231,6 @@ impl IngestResult {
             token_estimate: 0,
             byte_size,
             warning: None,
-            extraction_incomplete: false,
         }
     }
 }
@@ -625,7 +618,6 @@ mod tests {
             token_estimate: 0,
             byte_size: 5,
             warning: Some("缺工具".into()),
-            extraction_incomplete: true,
         };
         assert_eq!(via_ctor.kind, literal.kind);
         assert_eq!(via_ctor.basename, literal.basename);
@@ -649,7 +641,6 @@ mod tests {
             token_estimate: estimate_tokens(&md),
             byte_size: 5,
             warning: None,
-            extraction_incomplete: false,
         };
         assert_eq!(via_ctor.kind, literal.kind);
         assert_eq!(via_ctor.path, literal.path);

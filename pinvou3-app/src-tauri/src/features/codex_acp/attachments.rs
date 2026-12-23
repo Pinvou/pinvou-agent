@@ -215,7 +215,6 @@ mod tests {
             token_estimate: tokens,
             byte_size: fs::metadata(path).unwrap().len(),
             warning: None,
-            extraction_incomplete: false,
         }
     }
 
