@@ -215,6 +215,7 @@ mod tests {
             token_estimate: tokens,
             byte_size: fs::metadata(path).unwrap().len(),
             warning: None,
+            partial_warnings: Vec::new(),
         }
     }
 

@@ -665,6 +665,15 @@ pub(super) fn ocr_pdf(
                         "\n\n> ⚠️ 有 {failed_pages} 页 OCR 处理失败（可能超时），内容可能不完整"
                     ));
                 }
+                let mut partial_warnings = Vec::new();
+                if truncated {
+                    partial_warnings.push(format!(
+                        "OCR processed only the first {PDF_OCR_MAX_PAGES} PDF pages"
+                    ));
+                }
+                if failed_pages > 0 && !parts.is_empty() {
+                    partial_warnings.push(format!("{failed_pages} PDF page(s) failed OCR"));
+                }
                 if content.trim().is_empty() {
                     IngestResult::warning(
                         "pdf",
@@ -685,6 +694,7 @@ pub(super) fn ocr_pdf(
                         token_estimate: tokens,
                         byte_size,
                         warning: Some("扫描件 PDF，内容由 OCR 提取，可能有识别误差".into()),
+                        partial_warnings,
                     }
                 }
             }

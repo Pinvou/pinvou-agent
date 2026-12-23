@@ -87,7 +87,84 @@ pub struct ImportJobState {
     /// the column existed (pre-v5 stores).
     #[serde(default)]
     pub skipped_by_excluder: u64,
+    /// Disambiguated labels of currently partial local documents, read from
+    /// `documents` (never job item history). Scope is all current local
+    /// `parsed` documents with non-empty `parse_warnings`, so `state(None)`,
+    /// `state(Some(id))` and `latest_state()` agree. Labels are bare filenames
+    /// when unique among partial documents, otherwise parent-qualified names
+    /// (falling back to full path if parent names also collide).
+    #[serde(default)]
+    pub partial_warnings: Vec<String>,
+    /// Number of further partial documents not listed in `partial_warnings`.
+    #[serde(default)]
+    pub partial_warnings_more: usize,
     pub failed_files: Vec<FailedImportFile>,
+}
+
+const PARTIAL_WARNINGS_KEEP: usize = 5;
+
+fn load_partial_warnings(c: &Connection) -> rusqlite::Result<(Vec<String>, usize)> {
+    let mut stmt = c.prepare(
+        "SELECT path,name FROM documents \
+         WHERE parse_status='parsed' AND parse_warnings<>'' AND parse_warnings<>'[]' \
+         ORDER BY path,collection_id",
+    )?;
+    let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for pair in mapped {
+        let pair = pair?;
+        if seen_paths.insert(pair.0.clone()) {
+            rows.push(pair);
+        }
+    }
+    if rows.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
+    let mut name_counts = std::collections::HashMap::<String, usize>::new();
+    for (_, name) in &rows {
+        *name_counts.entry(name.clone()).or_insert(0) += 1;
+    }
+    let mut labels: Vec<String> = rows
+        .iter()
+        .map(|(path, name)| {
+            if name_counts.get(name).copied().unwrap_or(1) == 1 {
+                name.clone()
+            } else {
+                let parent = std::path::Path::new(path)
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().into_owned());
+                match parent {
+                    Some(parent) if !parent.is_empty() => std::path::PathBuf::from(parent)
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned(),
+                    _ => path.clone(),
+                }
+            }
+        })
+        .collect();
+
+    let mut label_counts = std::collections::HashMap::<String, usize>::new();
+    for label in &labels {
+        *label_counts.entry(label.clone()).or_insert(0) += 1;
+    }
+    let colliding: Vec<usize> = labels
+        .iter()
+        .enumerate()
+        .filter(|(_, label)| label_counts.get(*label).copied().unwrap_or(1) > 1)
+        .map(|(index, _)| index)
+        .collect();
+    for index in colliding {
+        labels[index] = rows[index].0.clone();
+    }
+
+    let total = labels.len();
+    let more = total.saturating_sub(PARTIAL_WARNINGS_KEEP);
+    labels.truncate(PARTIAL_WARNINGS_KEEP);
+    Ok((labels, more))
 }
 
 #[derive(Clone)]
@@ -618,6 +695,7 @@ impl ImportJobStore {
         let (current_path, current_chunks_done, current_chunks_total) = current
             .map(|(path, done, total)| (Some(path), done as u64, total as u64))
             .unwrap_or((None, 0, 0));
+        let (partial_warnings, partial_warnings_more) = load_partial_warnings(&c)?;
         let skipped_by_excluder: i64 = c.query_row(
             "SELECT COALESCE(skipped_by_excluder,0) FROM knowledge_import_jobs WHERE id=?1",
             params![id],
@@ -637,6 +715,8 @@ impl ImportJobStore {
             current_chunks_total,
             updated_at,
             skipped_by_excluder: skipped_by_excluder.max(0) as u64,
+            partial_warnings,
+            partial_warnings_more,
             failed_files,
         }))
     }

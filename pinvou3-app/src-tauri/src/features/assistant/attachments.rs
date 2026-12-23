@@ -796,6 +796,7 @@ mod read_only_prompt_tests {
             token_estimate,
             byte_size: 128,
             warning: None,
+            partial_warnings: Vec::new(),
         }
     }
 
@@ -883,6 +884,7 @@ mod read_only_prompt_tests {
             token_estimate: 0,
             byte_size: 64,
             warning: None,
+            partial_warnings: Vec::new(),
         };
         let without_tools = build_read_only_message_with_attachments(
             "inspect".into(),

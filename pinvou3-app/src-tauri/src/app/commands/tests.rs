@@ -1742,6 +1742,7 @@ fn mk_image_attachment(
         token_estimate: 0,
         byte_size,
         warning: None,
+        partial_warnings: Vec::new(),
     }
 }
 
@@ -1960,6 +1961,7 @@ fn mk_attachment(
         token_estimate: tokens,
         byte_size: 1,
         warning: None,
+        partial_warnings: Vec::new(),
     }
 }
 
