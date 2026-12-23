@@ -204,7 +204,12 @@ def cargo_deny_commands(workflow):
     scalar_lines = set()
     reviewed_actions = {'actions/checkout', 'actions/setup-node', 'actions/setup-python',
                         'actions/cache/restore', 'actions/cache/save', 'dorny/paths-filter',
-                        'dtolnay/rust-toolchain', 'Swatinem/rust-cache', 'taiki-e/install-action'}
+                        'dtolnay/rust-toolchain', 'Swatinem/rust-cache', 'taiki-e/install-action',
+                        # frontend-test uploads the fixture receipt ledger and
+                        # browser diagnostics after the suite: it runs no cargo
+                        # commands, so the two cargo-deny scans stay the only
+                        # mandatory locked-scan consumers.
+                        'actions/upload-artifact'}
     for index, line in enumerate(lines):
         if index in scalar_lines or line.lstrip().startswith('#'):
             continue

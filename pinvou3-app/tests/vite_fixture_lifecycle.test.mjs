@@ -222,6 +222,8 @@ for (const mode of ['http', 'middleware', 'mixed', 'beforeExit']) {
   test(`native Vite and signal-exit wait for shared peer cleanup: ${mode}`, () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-signal-probe-'));
     try {
+      const ledger = path.join(directory, 'resources');
+      fs.mkdirSync(ledger);
       const scope = new URL('./helpers/fixture-scope.mjs', import.meta.url).href;
       const vite = new URL('./helpers/vite-fixture.mjs', import.meta.url).href;
       const source = `
@@ -244,21 +246,28 @@ for (const mode of ['http', 'middleware', 'mixed', 'beforeExit']) {
       `;
       // 外层预算须严格大于 fixture-scope 的 30s 强退看门狗，慢机上方 SIGKILL 才不会抢先于内层强退。
       const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
-        env: { ...process.env }, encoding: 'utf8', timeout: 60_000, windowsHide: true,
+        env: { ...process.env, PINVOU_CI_RESOURCE_LEDGER: ledger }, encoding: 'utf8', timeout: 60_000, windowsHide: true,
       });
       assert.equal(result.status, mode === 'mixed' ? 130 : 143, result.stderr);
       assert.match(result.stdout, /PEER_CLOSED/);
       assert.match(result.stdout, /PEER_REMOVED/);
+      const receipts = fs.readdirSync(ledger).map(file => JSON.parse(fs.readFileSync(path.join(ledger, file))));
+      assert.equal(receipts.length, 3);
+      assert.ok(receipts.every(receipt => receipt.state === 'released'));
     } finally { fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL); }
   });
 }
 
-test('a failed setup must not leave an unconfirmed resource behind', async () => {
-  // 反例：createViteServer 抛错时旧 verify 以 setupFailed 中毒，
+test('a failed setup must retire the owned directory and confirm the receipt', async () => {
+  // 反例（round-6 评审）：createViteServer 抛错时旧 verify 以 setupFailed 中毒，
   // closeOnly 永远不确认 → destroy 跳过 → 从未启动的服务器泄漏一个
-  // pinvou-vite-* 缓存目录。
+  // pinvou-vite-* 缓存目录，并给资源台账留下误导性的 unconfirmed 回执。
   // 修复后：从未启动 = 无需确认 = 关闭确认通过、目录随 remove 退役。
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-setup-fail-'));
+  const ledger = path.join(directory, 'ledger');
+  const fixtureRoot = path.join(directory, 'fixtures');
+  fs.mkdirSync(ledger);
+  fs.mkdirSync(fixtureRoot);
   const fixtureModule = fileURLToPath(new URL('./helpers/vite-fixture.mjs', import.meta.url));
   const scopeModule = fileURLToPath(new URL('./helpers/fixture-scope.mjs', import.meta.url));
   const source = `
@@ -276,14 +285,22 @@ test('a failed setup must not leave an unconfirmed resource behind', async () =>
   `;
   try {
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
-      env: { ...process.env },
+      env: { ...process.env, PINVOU_CI_RESOURCE_LEDGER: ledger, PINVOU_CI_FIXTURE_ROOT: fixtureRoot },
       encoding: 'utf8', timeout: 60_000, windowsHide: true,
     });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /SETUP_FAILED: boom/);
     assert.doesNotMatch(result.stdout, /UNEXPECTED_SETUP_SUCCESS/);
     assert.match(result.stdout, /SCOPE_CLOSED/);
+    const receipts = fs.readdirSync(ledger).map(file => JSON.parse(fs.readFileSync(path.join(ledger, file))));
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].kind, 'vite');
+    assert.equal(receipts[0].state, 'released',
+      'a never-started fixture must file a confirmed release, not an unconfirmed retention');
     assert.doesNotMatch(result.stderr, /was not confirmed/u);
+    // The receipt alone is not proof: assert the owned directory is really gone.
+    assert.deepEqual(fs.readdirSync(fixtureRoot), [],
+      'a never-started fixture must retire its owned directory, not leak a pinvou-vite-* cache dir');
   } finally { fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL); }
 });
 
@@ -294,13 +311,20 @@ test('teardown overlapping an unsettled setup confirms nothing and still closes 
   // later server.close() then never closed the native server and the bound port
   // survived.
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-inflight-'));
+  const ledger = path.join(directory, 'ledger');
+  const fixtureRoot = path.join(directory, 'fixtures');
   const gate = path.join(directory, 'release-gate');
+  fs.mkdirSync(ledger);
+  fs.mkdirSync(fixtureRoot);
   const fixtureModule = fileURLToPath(new URL('./helpers/vite-fixture.mjs', import.meta.url));
   const scopeModule = fileURLToPath(new URL('./helpers/fixture-scope.mjs', import.meta.url));
   const source = `
     import fs from 'node:fs';
+    import path from 'node:path';
     import { createServer } from ${JSON.stringify(fixtureModule)};
     import { fixtureScope } from ${JSON.stringify(scopeModule)};
+    const ledger = ${JSON.stringify(ledger)};
+    const fixtureRoot = ${JSON.stringify(fixtureRoot)};
     const gate = ${JSON.stringify(gate)};
     const pending = createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'error',
       optimizeDeps: { noDiscovery: true },
@@ -313,21 +337,33 @@ test('teardown overlapping an unsettled setup confirms nothing and still closes 
     const closing = fixtureScope.close();
     closing.catch(() => {});
     await new Promise(resolve => setTimeout(resolve, 300));
+    const interim = fs.readdirSync(ledger).map(file => JSON.parse(fs.readFileSync(path.join(ledger, file), 'utf8')).state);
+    console.log('INTERIM_RECEIPTS:' + JSON.stringify(interim));
+    console.log('INTERIM_FIXTURE_DIRS:' + JSON.stringify(fs.readdirSync(fixtureRoot)));
     fs.writeFileSync(gate, 'release');
     const server = await pending;
     await closing;
     console.log('LISTENING_AFTER_CLOSE:' + server.httpServer.listening);
+    console.log('FINAL_RECEIPTS:' + JSON.stringify(fs.readdirSync(ledger)
+      .map(file => JSON.parse(fs.readFileSync(path.join(ledger, file), 'utf8')).state)));
+    console.log('FINAL_FIXTURE_DIRS:' + JSON.stringify(fs.readdirSync(fixtureRoot)));
     // Every marker is already published and the scope is closed. Exit now so a
     // leaked listener cannot turn this assertion into a spawnSync timeout.
     process.exit(0);
   `;
   try {
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
-      env: { ...process.env },
+      env: { ...process.env, PINVOU_CI_RESOURCE_LEDGER: ledger, PINVOU_CI_FIXTURE_ROOT: fixtureRoot },
       encoding: 'utf8', timeout: 60_000, windowsHide: true,
     });
+    assert.match(result.stdout, /INTERIM_RECEIPTS:\["registered"\]/,
+      'an unsettled setup must never be confirmed or filed as released');
+    assert.match(result.stdout, /INTERIM_FIXTURE_DIRS:\["pinvou-vite-/,
+      'an unsettled setup must keep the owned cacheDir a starting server still needs');
     assert.match(result.stdout, /LISTENING_AFTER_CLOSE:false/,
       'a server that did start must always be closed, leaving no bound port');
+    assert.match(result.stdout, /FINAL_RECEIPTS:\["released"\]/);
+    assert.match(result.stdout, /FINAL_FIXTURE_DIRS:\[\]/);
     assert.equal(result.status, 0, result.stderr);
   } finally { fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL); }
 });
