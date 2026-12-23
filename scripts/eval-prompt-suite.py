@@ -544,9 +544,12 @@ def request_metrics(home, session_id):
         # timing_events.jsonl lives under model-writable home: non-finite (1e400
         # or NaN) or non-numeric values would otherwise poison receipts that
         # strict readers (load_receipts/audit/summarize) reject or crash on sums.
+        # math.isfinite converts ints to C double and raises OverflowError on
+        # arbitrary-precision JSON integers (e.g. 10**400): check finiteness on
+        # floats only; ints are exact and round-trip losslessly through JSON.
         invalid = any(value is not None and (isinstance(value, bool)
                                            or not isinstance(value, (int, float))
-                                           or not math.isfinite(value))
+                                           or (isinstance(value, float) and not math.isfinite(value)))
                       for value in (event.get(key) for key in fields))
         if invalid:
             print(f"[prompt-eval] ignoring non-finite/non-numeric metric line: {str(event)[:80]!r}",
