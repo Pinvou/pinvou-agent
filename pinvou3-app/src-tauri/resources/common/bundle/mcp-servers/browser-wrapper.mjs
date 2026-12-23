@@ -2560,6 +2560,11 @@ function gracefulShutdown(
     failShutdown = reject;
   });
   void (async () => {
+    // Per-pass witness: logged exactly when a shutdown body starts executing.
+    // `shutdown-entered` sits behind the barrier guard above, so a re-entry
+    // absorbed by the barrier logs nothing there; counting body starts is what
+    // makes a re-entrant double pass observable instead of silent.
+    lifecycleDiagnostic('shutdown-pass-started', { queued: queuedManagedProxyRequests.size });
     if (cancelAcceptedRequests) {
       // A caller disconnect/signal abandons every request already accepted from
       // stdin before an awaited startup/queue can make further progress.
