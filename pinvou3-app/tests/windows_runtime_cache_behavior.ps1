@@ -145,11 +145,11 @@ try {
     $env:PATH = $previousPath
   }
 
-  # Behavioral coverage for the LFS relocation contract: the submodule update
-  # must run with GIT_LFS_SKIP_SMUDGE=1 in effect (pointers only), so the
-  # explicit `git lfs pull -c lfs.storage=...` stays the single
-  # materialization step into the relocated cache, and the previous env value
-  # must be restored afterwards.
+  # Behavioral coverage for the pointer-free checkout contract: the submodule
+  # update must run with GIT_LFS_SKIP_SMUDGE=1 in effect (pointers only), so
+  # Sync-RuntimeReleaseAssets stays the single payload-materialization step
+  # into the release-assets cache, and the previous env value must be
+  # restored afterwards.
   $script:lfsRecorderCalls = New-Object System.Collections.Generic.List[object]
   function Invoke-Git {
     param(
@@ -176,7 +176,7 @@ try {
   }
   Assert-True -Condition ($script:lfsRecorderCalls.Count -eq 1) -Message "the submodule update must invoke Git exactly once"
   $lfsRecorderCall = $script:lfsRecorderCalls[0]
-  Assert-True -Condition ($lfsRecorderCall.SkipSmudge -ceq "1") -Message "the submodule update must run under GIT_LFS_SKIP_SMUDGE=1 so pointers are materialized only by the explicit lfs pull"
+  Assert-True -Condition ($lfsRecorderCall.SkipSmudge -ceq "1") -Message "the submodule update must run under GIT_LFS_SKIP_SMUDGE=1 so payload bytes are materialized only by Sync-RuntimeReleaseAssets"
   Assert-True -Condition (@($lfsRecorderCall.Arguments) -ccontains "submodule" -and @($lfsRecorderCall.Arguments) -ccontains "update") -Message "the submodule update arguments must drive the gitlink checkout"
   Assert-True -Condition ($null -eq $env:GIT_LFS_SKIP_SMUDGE) -Message "GIT_LFS_SKIP_SMUDGE must be restored after the submodule update"
 
