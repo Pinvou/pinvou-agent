@@ -1,37 +1,21 @@
 #!/usr/bin/env node
+const finishFixtures = require('./helpers/fixture-exit.cjs');
 /**
  * 输入框工具菜单 smoke：验证独立“技能”按钮已消失，技能合并进“工具”菜单。
  * 依赖先运行 `npm run build:ui`。
  */
 const fs = require('fs'), path = require('path'), os = require('os');
 const { startUiTestServer } = require('./ui_test_server');
+const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
 
 function loadPuppeteer() {
-  try { return require('puppeteer-core'); } catch { /* fall through */ }
-  const npx = path.join(os.homedir(), '.npm', '_npx');
-  if (fs.existsSync(npx)) for (const d of fs.readdirSync(npx)) {
-    const p = path.join(npx, d, 'node_modules', 'puppeteer-core');
-    if (fs.existsSync(p)) try { return require(p); } catch { /* next */ }
-  }
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* the helper already scanned the npx cache */ }
   console.error('SKIP: 找不到 puppeteer-core');
   process.exit(2);
 }
 
 const puppeteer = loadPuppeteer();
-const chromeCandidates = [
-  '/snap/bin/chromium',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-  '/usr/bin/google-chrome',
-  '/usr/bin/google-chrome-stable',
-  path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
-  path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
-  path.join(process.env.LOCALAPPDATA || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
-  path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-  path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-].filter(Boolean);
-const CHROME = process.env.CHROME ||
-  chromeCandidates.find(fs.existsSync);
+const CHROME = findBrowserExecutable();
 if (!CHROME) { console.error('SKIP: 未找到 chromium/chrome'); process.exit(2); }
 const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-composer-tools-'));
 
@@ -189,10 +173,10 @@ const sleep = ms => new Promise(r => { setTimeout(r, ms); });
   fs.rmSync(PROFILE, { recursive: true, force: true });
   const failed = results.filter(r => !r.pass).length;
   console.log(failed ? `\n❌ ${failed}/${results.length} FAILED` : `\n✅ ALL ${results.length} PASS`);
-  process.exit(failed ? 1 : 0);
-// eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
+  finishFixtures(failed ? 1 : 0);
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；catch 兜底承担清理与退出码语义
 })().catch(e => {
-  try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch { /* profile dir already gone */ }
+  try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch { /* ignore */ }
   console.error('FATAL', e.stack || e);
-  process.exit(1);
+  finishFixtures(1);
 });

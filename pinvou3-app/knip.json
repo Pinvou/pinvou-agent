@@ -33,7 +33,7 @@
   "project": [
     "src/**/*.{js,jsx}",
     "scripts/**/*.{js,mjs}",
-    "tests/**/*.{js,mjs}"
+    "tests/**/*.{js,mjs,cjs}"
   ],
   "paths": {
     "/src/*": ["./src/*"]

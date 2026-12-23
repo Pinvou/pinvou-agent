@@ -57,7 +57,14 @@ export function createNativeToolOutputHarness({ eventSource, shellTasks = () => 
     performance: window.performance, Date: ClockDate,
   });
   const html = fs.readFileSync(path.join(appRoot, 'src/index.html'), 'utf8');
-  const scripts = [...html.matchAll(/<script src="%BASE_URL%(shared\/bridge-messages\.js|shared\/bridge-shared-helpers\.js|platform\/tauri\/bridge(?:\.js|\/[^"]+))"[^>]*><\/script>/g)].map(match => match[1]);
+  // index.html interleaves feature logic scripts inside the bridge cluster
+  // (messages, tool-store events, shared helpers, update-notice and the
+  // per-feature bridge modules). Loading the two extra feature scripts keeps
+  // the harness context faithful to index.html's real load order; it is not a
+  // crash fix — the narrower list loads cleanly too, and a load-time throw
+  // here fails the consuming test loudly, which is the desired behavior (no
+  // consumer guards this harness with try/catch).
+  const scripts = [...html.matchAll(/<script src="%BASE_URL%(shared\/bridge-messages\.js|shared\/tool-store-events\.js|shared\/bridge-shared-helpers\.js|features\/updater\/update-notice-logic\.js|platform\/tauri\/bridge(?:\.js|\/[^"]+))"[^>]*><\/script>/g)].map(match => match[1]);
   for (const relative of scripts) {
     const source = relative === 'platform/tauri/bridge/chat-events.js' && eventSource !== undefined
       ? eventSource : fs.readFileSync(path.join(appRoot, 'src', relative), 'utf8');

@@ -95,7 +95,7 @@ const removedFiles = [
   ["lark-skills", "lark-calendar", "references", "lark-calendar-freebusy.md"],
 ];
 for (const parts of removedFiles) {
-  assert.ok(!fs.existsSync(bundle(...parts)), `${parts.join("/")}: 已删除文件复发（排除理由见对应 NOTICE）`);
+  assert.ok(!fs.existsSync(bundle(...parts)), `${parts.join("/")}: 已删除文件复发（见 NOTICE 登记）`);
 }
 
 // 2) 引擎工具名唯一口径 + 自更新禁令
@@ -880,5 +880,6 @@ for (const pin of dwsPresencePins) {
     `${rel(p)}: 本地硬约束丢失（${pin.needle}）—— ${pin.why}`,
   );
 }
+
 
 console.log("✓ connector skills pinvou-contract lint passed");
