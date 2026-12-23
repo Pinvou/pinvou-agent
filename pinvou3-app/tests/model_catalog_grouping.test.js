@@ -2111,7 +2111,7 @@ test('exposed whitespace before trailing slash folds identically across catalog 
   // their import-free vm contract) to assert catalog + picker agreement on
   // exact canonical key and draftEffectiveRoute.
   const pickerPath = path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js');
-  let pickerCode = fs.readFileSync(pickerPath, 'utf8')
+  const pickerCode = fs.readFileSync(pickerPath, 'utf8')
     .replace(/\bexport\s+\{[^}]+\};?/g, '').replace(/\bexport\s+/g, '');
   const pickerCtx = {};
   vm.createContext(pickerCtx);
