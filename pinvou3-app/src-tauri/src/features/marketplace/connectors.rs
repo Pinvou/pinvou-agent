@@ -2121,7 +2121,7 @@ mod pip_rounds_tests {
     /// must pass the shipped `PIP_SATISFIED_PROBE_TIMEOUT` constant.
     #[test]
     fn pip_satisfied_probe_wiring_is_bounded() {
-        let source = include_str!("connectors.rs");
+        let source = include_str!("connectors.rs").replace("\r\n", "\n");
         let start = source
             .find("let mut probe = std::process::Command::new(python_cmd);")
             .expect("probe construction site present");
@@ -2168,7 +2168,7 @@ mod pip_rounds_tests {
     /// message shape itself).
     #[test]
     fn pip_spawn_classification_uses_the_shared_prefix() {
-        let source = include_str!("connectors.rs");
+        let source = include_str!("connectors.rs").replace("\r\n", "\n");
         let start = source
             .find("Only a spawn failure means")
             .expect("spawn-failure classification comment present");
@@ -2249,23 +2249,29 @@ mod pip_rounds_tests {
 
     #[test]
     fn pip_failure_tail_redacts_apostrophe_and_fragment_or_semicolon_query_secrets() {
-        for secret in [
+        for (case_index, secret) in [
             "https://user:pa'ssword@mirror.example/simple",
             "https://host/path#token=fragsecret",
             "https://host/path#access_token=fragsecret",
             "https://host/?a=b;token=semisecret",
             "https://h/a#f,https://k/b?token=secrettwo",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let tail = pip_failure_tail(&format!("pip failed fetching {secret}"));
             for leaked in ["ssword", "fragsecret", "semisecret", "secrettwo"] {
                 assert!(
                     !tail.contains(leaked),
-                    "leaked {leaked} in {tail} from {secret}"
+                    "redaction leaked fixture secret in case {case_index}"
                 );
             }
         }
         let benign = pip_failure_tail("pip fetching https://mirror.example/simple?from=index");
-        assert!(benign.contains("mirror.example/simple"), "{benign}");
+        assert!(
+            benign.contains("mirror.example/simple"),
+            "benign URL must survive redaction"
+        );
     }
 
     #[test]
@@ -2273,34 +2279,55 @@ mod pip_rounds_tests {
         let text = "download https://user:secret@mirror.example/simple failed\n\
                     Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz0123456789";
         let tail = pip_failure_tail(text);
-        assert!(!tail.contains("user:secret"), "{tail}");
-        assert!(tail.contains("mirror.example"), "{tail}");
+        assert!(
+            !tail.contains("user:secret"),
+            "userinfo secret must be redacted"
+        );
+        assert!(
+            tail.contains("mirror.example"),
+            "host must survive redaction"
+        );
         assert!(
             !tail.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
-            "{tail}"
+            "bearer token must be redacted"
         );
-        assert!(tail.contains("[REDACTED]"), "{tail}");
+        assert!(
+            tail.contains("[REDACTED]"),
+            "redaction marker must be present"
+        );
     }
 
     #[test]
     fn pip_failure_tail_redacts_url_userinfo_and_query_leaks() {
-        for text in [
+        for (case_index, text) in [
             "https://user:pa,ssword@mirror.example/simple",
             "https://user:pa;ssword@mirror.example/simple",
             "https://user:pa)ssword@mirror.example/simple",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let redacted = redact_pip_url_secrets(text);
             assert_eq!(
                 redacted, "https://[REDACTED]@mirror.example/simple",
-                "pure pass must strip whole userinfo: {redacted}"
+                "pure pass must strip whole userinfo in case {case_index}"
             );
             let tail = pip_failure_tail(text);
-            assert!(!tail.contains("ssword"), "password leaked: {tail}");
-            assert!(!tail.contains("<invalid URL>"), "{tail}");
-            assert!(tail.contains("mirror.example/simple"), "{tail}");
+            assert!(
+                !tail.contains("ssword"),
+                "password must be redacted in case {case_index}"
+            );
+            assert!(
+                !tail.contains("<invalid URL>"),
+                "redaction must not emit an invalid URL in case {case_index}"
+            );
+            assert!(
+                tail.contains("mirror.example/simple"),
+                "host must survive redaction in case {case_index}"
+            );
         }
 
-        for (url, expected_query) in [
+        for (case_index, (url, expected_query)) in [
             (
                 "https://mirror.example/simple?token=secretvalue",
                 "token=[REDACTED]",
@@ -2309,16 +2336,29 @@ mod pip_rounds_tests {
                 "https://mirror.example/simple?api_key=abcdefgh",
                 "api_key=[REDACTED]",
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let pure = redact_pip_url_secrets(url);
             assert_eq!(
                 pure,
-                format!("https://mirror.example/simple?{expected_query}")
+                format!("https://mirror.example/simple?{expected_query}"),
+                "query redaction mismatch in case {case_index}"
             );
             let tail = pip_failure_tail(url);
-            assert!(!tail.contains("secretvalue"), "{tail}");
-            assert!(!tail.contains("abcdefgh"), "{tail}");
-            assert!(tail.contains("mirror.example/simple"), "{tail}");
+            assert!(
+                !tail.contains("secretvalue"),
+                "query token must be redacted in case {case_index}"
+            );
+            assert!(
+                !tail.contains("abcdefgh"),
+                "query api key must be redacted in case {case_index}"
+            );
+            assert!(
+                tail.contains("mirror.example/simple"),
+                "host must survive query redaction in case {case_index}"
+            );
         }
 
         let mixed =
@@ -2347,7 +2387,7 @@ mod pip_rounds_tests {
     /// `add_to_mcp_json` (or elsewhere) can never be mistaken for the ladder's.
     #[test]
     fn pip_ladder_wiring_pins_budget_precheck_terminal_arm_and_attempt_timeout() {
-        let source = include_str!("connectors.rs");
+        let source = include_str!("connectors.rs").replace("\r\n", "\n");
         let production = &source[..source
             .find("#[cfg(test)]\nmod pip_rounds_tests {")
             .expect("test module boundary must exist")];
