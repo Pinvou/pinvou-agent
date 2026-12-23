@@ -746,15 +746,24 @@ test('concurrent upstream exit, SIGTERM and stdin close run one clean shutdown w
     ]);
     await sleep(50);
 
-    triggerUpstreamExit(fixture, 7);
-    wrapper.child.kill('SIGTERM');
-    wrapper.child.stdin.end();
+    // On win32 Node maps SIGTERM to TerminateProcess: the wrapper's SIGTERM
+    // handler never runs and the process dies with exit code 1, so the
+    // three-trigger race below is not portable. Windows exercises the portable
+    // stdin-end trigger alone (a cancel flavor that exits 0); POSIX keeps the
+    // concurrent upstream-exit + SIGTERM + stdin-end race unchanged.
+    if (process.platform === 'win32') {
+      wrapper.child.stdin.end();
+    } else {
+      triggerUpstreamExit(fixture, 7);
+      wrapper.child.kill('SIGTERM');
+      wrapper.child.stdin.end();
+    }
     await sleep(200);
     host.releaseDeferredBegins();
 
     const outcome = await wrapper.waitForClose(10_000);
     assert.ok(
-      [0, 7, 143].includes(outcome.code),
+      process.platform === 'win32' ? outcome.code === 0 : [0, 7, 143].includes(outcome.code),
       `unexpected exit outcome: ${JSON.stringify(outcome)}; stderr: ${wrapper.stderrText()}`,
     );
     assert.equal(outcome.signal, null);
