@@ -1,4 +1,4 @@
-import { analyzeRecoveryTimeline, recoveryNotice, sameRecoveryReceiptIdentity, upsertRecoveryNotice, settleRecoveryNotices } from '../conversation/model-recovery.js';
+import { analyzeRecoveryTimeline, recoveryAgentId, recoveryNotice, sameRecoveryReceiptIdentity, upsertRecoveryNotice, settleRecoveryNotices } from '../conversation/model-recovery.js';
 // 代码模块原生（品悟 Engine）会话的本地会话车道。
 //
 // ACP 会话由后端维护 timeline（get_codex_acp_timeline）；原生会话复用主聊天的
@@ -264,7 +264,7 @@ function recordTurnStarted(lane, turnId, language) {
   // non-waiting and hide it from display; child waits survive across turns.
   settleRecoveryNotices(lane.items, 'Interrupted', null, language);
   for (const item of lane.items) {
-    if (item?.modelRecovery?.state === 'cancelled' && !item.modelRecovery.agent_id) {
+    if (item?.modelRecovery?.state === 'cancelled' && !recoveryAgentId(item.modelRecovery)) {
       item.legacyConversationOnly = true;
     }
   }
@@ -546,7 +546,8 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
     }
     case 'chat:transient_error': {
       if (p.model_recovery) {
-        if (!p.model_recovery.agent_id) {
+        const agentId = recoveryAgentId(p.model_recovery);
+        if (!agentId) {
           const open = openTimelineStart(lane);
           if (open) {
             const timestamp = Date.now();
@@ -560,10 +561,10 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
           }
         }
         const openTurn = openTimelineStart(lane);
-        const owningTurnId = p.model_recovery.agent_id
-          ? `agent:${p.model_recovery.agent_id}`
+        const owningTurnId = agentId
+          ? `agent:${agentId}`
           : (openTurn ? String(openTurn.turn_id) : null);
-        return upsertRecoveryNotice(p.model_recovery, p.model_recovery.agent_id ? lane.items : lane.items.slice(currentTurnStart(lane)),
+        return upsertRecoveryNotice(p.model_recovery, agentId ? lane.items : lane.items.slice(currentTurnStart(lane)),
           (text, extra) => { lane.items.push({ id: nextId(lane), type: 'system', text, ...extra }); }, options.language, owningTurnId);
       }
       if (!p.error) return false;
@@ -788,7 +789,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       // system_notice bubble remains.
       if (!p.error && String(p.status || '').toLowerCase() === 'completed') {
         for (const item of lane.items.slice(currentTurnStart(lane))) {
-          if (item?.modelRecovery && !item.modelRecovery.agent_id && item.modelRecovery.state !== 'waiting') {
+          if (item?.modelRecovery && !recoveryAgentId(item.modelRecovery) && item.modelRecovery.state !== 'waiting') {
             item.legacyConversationOnly = true;
           }
         }
@@ -946,7 +947,7 @@ function timelineEventKey(event, localToFetchedTurnId) {
     // suppress each other. waiting / interrupted, different attempts and
     // different retry deadlines always stay distinct.
     const receipt = event.model_recovery;
-    const agent = receipt.agent_id || '';
+    const agent = recoveryAgentId(receipt) || '';
     const operation = receipt.operation_id ? String(receipt.operation_id) : '';
     const attempt = receipt.attempt == null ? '' : receipt.attempt;
     const nextRetry = receipt.next_retry_at_ms == null ? '' : receipt.next_retry_at_ms;
@@ -982,7 +983,7 @@ function fetchedTurnIdsByForegroundOperation(merged, fetchedStartIds, ghostTurnI
   const byOperation = new Map();
   for (const row of merged) {
     const receipt = row && row.model_recovery;
-    if (!row || row.event !== 'model_recovery' || !receipt || receipt.agent_id || !receipt.operation_id || !row.turn_id) continue;
+    if (!row || row.event !== 'model_recovery' || !receipt || recoveryAgentId(receipt) || !receipt.operation_id || !row.turn_id) continue;
     const turnId = String(row.turn_id);
     if (!fetchedStartIds.has(turnId) || ghostTurnIds.has(turnId)) continue;
     const operationId = String(receipt.operation_id);
@@ -1017,7 +1018,7 @@ function mapExactAndOperationLocalStarts(merged, prior, fetchedStartIds, ghostTu
   const candidateFetchedByLocal = new Map();
   for (const row of prior) {
     const receipt = row && row.model_recovery;
-    if (!row || row.event !== 'model_recovery' || !receipt || receipt.agent_id || !receipt.operation_id || !row.turn_id) continue;
+    if (!row || row.event !== 'model_recovery' || !receipt || recoveryAgentId(receipt) || !receipt.operation_id || !row.turn_id) continue;
     const localId = String(row.turn_id);
     if (replacedLocalStartIds.has(localId)) continue;
     const matched = fetchedByOp.get(String(receipt.operation_id));
@@ -1177,7 +1178,7 @@ function rebindForegroundRecoveryTurnIds(combined, localToFetchedTurnId) {
       lastStartId = String(event.turn_id);
       continue;
     }
-    if (event.event !== 'model_recovery' || !event.model_recovery || event.model_recovery.agent_id) continue;
+    if (event.event !== 'model_recovery' || !event.model_recovery || recoveryAgentId(event.model_recovery)) continue;
     const turnId = event.turn_id ? String(event.turn_id) : '';
     const mappedId = localToFetchedTurnId.get(turnId);
     if (mappedId) event.turn_id = mappedId;
@@ -1283,18 +1284,19 @@ function collectLiveRecoveryCandidates(priorItems, userStarts, recoveryTimeline,
     }
     if (!item?.modelRecovery || !isPreservableLiveRecoveryNotice(item)) continue;
     const receipt = item.modelRecovery;
-    if (!receipt.agent_id && !isTurnLive) continue;
+    const receiptAgentId = recoveryAgentId(receipt);
+    if (!receiptAgentId && !isTurnLive) continue;
     const userOrdinal = userCount - 1;
     const outerTurnId = startTurnIdForReceipt(userStarts, userOrdinal, receipt, recoveryTimeline);
     const start = outerTurnId
       ? userStarts.find(event => String(event.turn_id) === outerTurnId) || null
       : null;
-    const turnId = outerTurnId || (receipt.agent_id
-      ? `agent:${receipt.agent_id}`
+    const turnId = outerTurnId || (receiptAgentId
+      ? `agent:${receiptAgentId}`
       : (receipt.turn_id ? String(receipt.turn_id) : null));
     // Child entries live under outer timing turn agent:<id>, never the root
     // user turn id, so child closure matching passes no root turn filter.
-    if (recoveryTimeline.isReceiptClosed(receipt, receipt.agent_id ? null : turnId)) continue;
+    if (recoveryTimeline.isReceiptClosed(receipt, receiptAgentId ? null : turnId)) continue;
     const exactTurnMatch = Boolean(start && receipt.turn_id && String(receipt.turn_id) === String(start.turn_id));
     candidates.push({
       item: { ...item },
@@ -1310,8 +1312,8 @@ function collectLiveRecoveryCandidates(priorItems, userStarts, recoveryTimeline,
 function startTurnIdForReceipt(userStarts, userOrdinal, receipt, recoveryTimeline) {
   const initialStart = findOwningUserStart(userStarts, userOrdinal, receipt.turn_id);
   if (initialStart) return String(initialStart.turn_id);
-  const matched = recoveryTimeline.matchEntry(receipt, receipt.agent_id ? null : undefined);
-  if (!receipt.agent_id && matched && matched.turnId
+  const matched = recoveryTimeline.matchEntry(receipt, recoveryAgentId(receipt) ? null : undefined);
+  if (!recoveryAgentId(receipt) && matched && matched.turnId
       && userStarts.some(event => String(event.turn_id) === String(matched.turnId))) {
     return String(matched.turnId);
   }
@@ -1363,7 +1365,7 @@ function mergeRecoveryCandidatesByTurnIdentity(candidates) {
   for (const candidate of candidates) {
     const operationId = candidate.receipt.operation_id ? String(candidate.receipt.operation_id) : null;
     const groupKey = operationId
-      ? `op:${candidate.receipt.agent_id || ''}:${operationId}`
+      ? `op:${recoveryAgentId(candidate.receipt) || ''}:${operationId}`
       : (candidate.turnId
         ? `turn:${candidate.turnId}`
         : `ordinal:${candidate.ordinal >= 0 ? candidate.ordinal : 'end'}`);
