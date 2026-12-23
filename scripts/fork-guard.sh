@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CodeWhale v0.9.12 clean re-fork guard: 170 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
+# CodeWhale v0.9.12 clean re-fork guard: 184 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,9 +38,27 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # to its exact turn), #210 (host tool availability, MCP tool policy and
 # session policy integration), #212 (isolated shell glob rejection
 # fixtures), and #203 (custom-endpoint model-id namespaces in runtime
-# API, subagent, and fleet) merged.
-EXPECTED_HEAD="a4ece58d9ef761a4e3ed00ee5198ef3600cb0af7"
-EXPECTED_COMMITS=170
+# API, subagent, and fleet) merged, plus the 2026-12-23 consumption
+# batch (all DCO-signed squashes): #215 (workflow disclosure-screening
+# redaction for assignment/CJK-embedded secrets), #216 (multi-dash npm
+# flag and slash-source operand refusal), #217 (hook exit-code metadata
+# from failed ToolError), #219 (fleet legacy launch-spec deny-ledger
+# migration), #222 (type-array siblings projected onto nullable union
+# branches), #220 (route request admission on base clients and /models
+# reads), #213/#231 (bare Moonshot/MiniMax official hosts in official
+# route scope), #214 (base_url redaction in the forced tool_choice
+# downgrade diagnostic), #221 (hidden tool aliases gated and routed to
+# host availability), #227 (malformed-arguments sentinel payload bounded
+# to 4 KiB), #183 (DeepSeek strict shaping held to the documented
+# subset), #228 (search response body caps and same-origin redirects),
+# and #208 (workspace dependency refresh: advisory floors, rmcp 3.13 /
+# rquickjs 0.15 / jsonschema 0.61.2 majors, vendored unicode-width 0.2.3,
+# TLS provider ring -> aws-lc-rs across all provider-install sites,
+# Cargo.lock pruned 684 -> 651 entries, web toolchain refresh, with a
+# signed follow-up migrating the two #220 test-helper provider installs
+# to aws_lc_rs) merged.
+EXPECTED_HEAD="feda3212085caa8282dcf12d7bc9b44ec85c0b31"
+EXPECTED_COMMITS=184
 # Published maintenance base of this integration.
 MAINTENANCE_BASE="11cba403dc6bd6ca5c4dca55042785b03449ac8e"
 # The immutable r1 closure must remain an ancestor of the registered head.

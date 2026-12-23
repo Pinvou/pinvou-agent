@@ -23,9 +23,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 # Each lock must hold exactly one rustls copy at the documented version.
+# The 2026-12-24 gitlink consumption (parent PR #1064) lifted the former
+# app/CLI hold at 0.23.46: CodeWhale#208 migrated every provider-install
+# site to aws_lc_rs, so the ring default_provider deprecation no longer
+# fires and all three locks now sit at 0.23.48.
 EXPECTED_RUSTLS_VERSIONS = {
-    "pinvou3-app/src-tauri/Cargo.lock": "0.23.46",
-    "pinvou-cli/Cargo.lock": "0.23.46",
+    "pinvou3-app/src-tauri/Cargo.lock": "0.23.48",
+    "pinvou-cli/Cargo.lock": "0.23.48",
     "pinvou-knowledge/Cargo.lock": "0.23.48",
 }
 
