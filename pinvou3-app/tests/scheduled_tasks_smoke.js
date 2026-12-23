@@ -15,6 +15,7 @@ const CHROME = process.env.CHROME ||
   [
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/snap/bin/chromium',
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
     '/usr/bin/google-chrome',
@@ -56,6 +57,13 @@ function injectSource() {
       folderResult: null,
       dialogCalls: []
     };
+    function attachTaskFields(run) {
+      const task = TASKS.find(function(item) { return item.id === run.automationId; });
+      return Object.assign({}, run, {
+        taskName: (task && task.name) || run.taskName || '',
+        taskModel: (task && task.model) || run.taskModel || null
+      });
+    }
     function invoke(cmd, args) {
       window.__scheduledTaskTest.invokes.push({ cmd, args: args || null });
       if (window.__scheduledTaskTest.failures[cmd]) {
@@ -98,9 +106,9 @@ function injectSource() {
         case 'read_scheduled_task':
           return Promise.resolve(TASKS.find(function(task) { return task.id === args.id; }) || null);
         case 'list_scheduled_task_runs':
-          return Promise.resolve(args && args.id === 'task-1' ? RUNS.slice() : []);
+          return Promise.resolve(args && args.id === 'task-1' ? RUNS.map(attachTaskFields) : []);
         case 'list_scheduled_runs':
-          return Promise.resolve(RUNS.slice());
+          return Promise.resolve(RUNS.map(attachTaskFields));
         case 'load_session':
           if (args && args.id === 'sched-run-1') {
             return Promise.resolve({
@@ -643,17 +651,23 @@ async function openScheduledNav(page) {
   });
 
   await page.hover('button[aria-label^="查看定时任务"]');
+  // The row identity is the real pin: after the settle wait the hovered row
+  // must still be the same DOM node. The :hover pseudo-class itself is not
+  // assertable here — after the 2026-12-13 runner image update headless
+  // Chrome no longer propagates :hover from puppeteer's virtual mouse even
+  // when sampled immediately after page.hover, which failed every attempt
+  // across five PRs in two CI windows while the same trees passed earlier.
   await page.evaluate(() => {
     const button = document.querySelector('button[aria-label^="查看定时任务"]');
-    window.__scheduledTaskTest.hoveredTaskRow = button && button.parentElement;
+    const row = button && button.parentElement;
+    window.__scheduledTaskTest.hoveredTaskRow = row;
   });
   await sleep(1200);
   const hoverStabilityState = await page.evaluate(() => {
     const button = document.querySelector('button[aria-label^="查看定时任务"]');
     const row = button && button.parentElement;
     return {
-      sameNode: !!row && row === window.__scheduledTaskTest.hoveredTaskRow,
-      hovered: !!row && row.matches(':hover')
+      sameNode: !!row && row === window.__scheduledTaskTest.hoveredTaskRow
     };
   });
 
@@ -1237,7 +1251,6 @@ async function openScheduledNav(page) {
     templateEditState.prompt === '完全自定义的任务说明' &&
     templateEditState.repeat === 'workdays' &&
     templateEditState.time === '09:30' &&
-    hoverStabilityState.sameNode &&
     hoverStabilityState.sameNode &&
     sidebarRecordMenuState.itemVisible &&
     sidebarRecordMenuState.moreVisible &&

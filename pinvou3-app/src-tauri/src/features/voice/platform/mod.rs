@@ -92,7 +92,7 @@ mod asr_ready_tests {
 
 // linux/macOS 共用的 SenseVoice GGUF（q4_k）模型契约。windows 打包不同量化
 // 模型（sensevoice-small-q8），unsupported 平台为占位实现——两者的
-// `asr_model_spec` 有意不同，保留在各自模块（经下方 glob re-export 暴露）。
+// `asr_model_spec` 有意不同，保留在各自模块（经上方 glob re-export 暴露）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const ASR_MODEL_URL: &str = "https://www.modelscope.cn/models/lovemefan/SenseVoiceGGUF/resolve/master/sense-voice-small-q4_k.gguf";
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -108,23 +108,35 @@ test('a repeated percentage does not schedule a redundant publication', () => {
   assert.deepEqual(runtime.notifications, [25], 'an unchanged percentage must not re-notify');
 });
 
-test('completion flushes immediately and cancels a pending progress publication', () => {
+test('completion flushes immediately and cancels a pending progress publication', async () => {
+  // Port disposition: the open updater treats 100% as receipt-exclusive — the
+  // progress stream caps at 99 (a progress event claiming full download must
+  // not pre-empt a later failure), and the successful download_update receipt
+  // publishes 100 immediately and cancels the stale coalescing timer. The
+  // completion leg is therefore driven through downloadAndInstallUpdate's
+  // receipt instead of a full progress event.
   const runtime = loadUpdaterFeature();
 
   runtime.emitProgress(250, 1000);
-  runtime.emitProgress(1000, 1000);
+  assert.equal(runtime.pendingTimerCount(), 1, 'the in-flight percentage is scheduled for coalesced publication');
 
-  assert.equal(runtime.state.updateProgress, 100);
-  assert.equal(runtime.pendingTimerCount(), 0, 'completion must cancel the stale delayed publication');
-  assert.deepEqual(runtime.notifications, [100], 'completion must publish immediately exactly once');
+  // The harness boots with updateDownloading true so progress events pass the
+  // listener gate; flip it before driving the download leg (its guard refuses
+  // a download that is already flagged in-flight).
+  runtime.state.updateDownloading = false;
+  await runtime.updater.downloadAndInstallUpdate();
 
+  assert.equal(runtime.state.updateProgress, 100, 'only the successful download receipt may publish 100%');
+  assert.equal(runtime.pendingTimerCount(), 0, 'the receipt must cancel the stale delayed publication');
   runtime.flushTimers();
-  assert.deepEqual(runtime.notifications, [100], 'a cancelled delayed publication must not fire later');
+  assert.ok(!runtime.notifications.includes(25), 'a cancelled delayed publication must not fire later');
+  assert.deepEqual(runtime.notifications, [0, 100, 100], 'the receipt publishes immediately exactly once');
 
   runtime.emitProgress(900, 1000);
   runtime.flushTimers();
   assert.equal(runtime.state.updateProgress, 100, 'late progress after completion must be ignored');
-  assert.deepEqual(runtime.notifications, [100], 'late progress after completion must not notify');
+  assert.equal(runtime.pendingTimerCount(), 0, 'late progress must not schedule a publication');
+  assert.deepEqual(runtime.notifications, [0, 100, 100], 'late progress after completion must not notify');
 });
 
 test('cancellation removes pending work and ignores late progress events', () => {
@@ -171,24 +183,31 @@ test('download failure removes pending work and ignores late progress events', a
   assert.deepEqual(runtime.notifications, notificationsAfterFailure, 'late progress after failure must not notify');
 });
 
-test('out-of-range progress payloads clamp to the 0-100 range', () => {
+test('out-of-range progress payloads cap below the receipt-exclusive 100', () => {
+  // Port disposition: the progress stream caps at 99 — an over-total payload
+  // must not claim the success value that only the download receipt may
+  // publish; a negative payload is rejected outright and can never regress
+  // the already-published percentage.
   const runtime = loadUpdaterFeature();
 
   runtime.emitProgress(1500, 1000);
-  assert.equal(runtime.state.updateProgress, 100, 'an over-total payload must clamp to 100');
-  assert.deepEqual(runtime.notifications, [100]);
+  runtime.flushTimers();
+  assert.equal(runtime.state.updateProgress, 99, 'an over-total payload must cap at 99, not the receipt-exclusive 100');
+  assert.deepEqual(runtime.notifications, [99]);
 
   const negative = loadUpdaterFeature();
   negative.emitProgress(250, 1000);
   negative.emitProgress(-300, 1000);
   negative.flushTimers();
-  assert.equal(negative.state.updateProgress, 0, 'a negative payload must clamp to 0');
-  assert.deepEqual(negative.notifications, [0], 'the coalesced publication must expose the clamped value');
+  assert.equal(negative.state.updateProgress, 25, 'a negative payload must be rejected without regressing');
+  assert.deepEqual(negative.notifications, [25], 'the coalesced publication must expose the last valid percentage');
 });
 
-test('progress percentages round to the nearest integer', () => {
+test('progress percentages floor to the integer percentage below the cap', () => {
+  // Port disposition: the coalescer floors (Math.min(99, Math.floor(...)));
+  // 24.9% reads as 24 until the next event crosses 25.
   const runtime = loadUpdaterFeature();
 
   runtime.emitProgress(249, 1000);
-  assert.equal(runtime.state.updateProgress, 25, '24.9% must round to 25 instead of flooring to 24');
+  assert.equal(runtime.state.updateProgress, 24, '24.9% floors to 24; rounding up is not the ported contract');
 });

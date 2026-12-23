@@ -5,6 +5,7 @@
 //! 渲染（render）多处复用，集中放这里避免循环依赖。纯函数，行为与原实现一致。
 // architecture-guard: allow-target-cfg -- Windows 瞬态锁判定需按 os 错误码分支（ERROR_SHARING_VIOLATION 等），无跨平台抽象可复用
 
+use std::error::Error as _;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -65,6 +66,10 @@ pub fn clean_id(value: &str) -> String {
         .chars()
         .take(80)
         .collect()
+}
+
+pub(super) fn stable_id_from_text(value: &str) -> String {
+    stable_id_with_prefix("rw", value)
 }
 
 pub(super) fn stable_id_with_prefix(prefix: &str, value: &str) -> String {
@@ -192,14 +197,43 @@ pub(super) fn read_text_recovering_unlocked(
 /// an antivirus scan or another process without read-sharing fails
 /// `fs::read_to_string` this way. Treat those codes as transient so recovery
 /// never promotes a stale backup over a still-valid authoritative file.
+///
+/// 2026-11-27 评审 P2：文件打开成功后的读锁冲突经共享读取
+/// （`platform::filesystem` 的有界私态原语）包装——原始 [`io::Error`] 被挂进
+/// 路径上下文包装类型的 `source()` 链，外层 `io::Error::new(kind, custom)` 的
+/// `raw_os_error()` 恒为 `None`。恢复入口必须沿错误链下溯取原始码，否则
+/// 这类暂时性读失败不再被识别，恢复分支会用旧备份覆盖仍有效的当前文件。
 #[cfg(windows)]
 pub(super) fn is_transient_windows_lock(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(32) | Some(33))
+    matches!(chained_raw_os_error(error), Some(32 | 33))
 }
 
 #[cfg(not(windows))]
 pub(super) fn is_transient_windows_lock(_error: &io::Error) -> bool {
     false
+}
+
+/// 沿 `source()` 链取第一个携带原始 OS 码的 [`io::Error`]：先看外层自身的
+/// `raw_os_error()`，再逐层 `downcast_ref::<io::Error>()` 下溯。共享读取的
+/// 路径包装（`PathedIoError`）把原始错误存在链上，任何中间层都不改写它。
+///
+/// 跨平台编译以获得类型检查；32/33 只有在 Windows 语义下才表示暂时性锁
+/// 冲突，非 Windows 的 [`is_transient_windows_lock`] 分支不消费本函数
+/// （`dead_code` 在本 crate 为 allow，非 Windows 目标上的非测试构建不调用）。
+pub(super) fn chained_raw_os_error(error: &io::Error) -> Option<i32> {
+    if let Some(code) = error.raw_os_error() {
+        return Some(code);
+    }
+    let mut current = error.source();
+    while let Some(err) = current {
+        if let Some(io_err) = err.downcast_ref::<io::Error>() {
+            if let Some(code) = io_err.raw_os_error() {
+                return Some(code);
+            }
+        }
+        current = err.source();
+    }
+    None
 }
 
 pub(super) fn read_text_recovering_unlocked_with(

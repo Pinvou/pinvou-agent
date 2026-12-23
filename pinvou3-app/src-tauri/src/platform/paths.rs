@@ -233,6 +233,29 @@ pub fn bundle_skills_dir() -> PathBuf {
 pub fn bundles_root() -> PathBuf {
     pinvou3_home().join("bundles")
 }
+
+/// Released executable files for one marketplace MCP package.
+/// round-12 L10-4 / round-13 F-26：id 必须是单分量普通文件名——`../` 形
+/// id 会让派生路径逃出 `bundles/`。校验改为**运行时生效**（round-12 只有
+/// `debug_assert!`，release 构建零防护，f3462230c 提交信息「rejects
+/// path-escaping ids」名不副实）：非法 id 返回 `None`，调用方显式处理。
+/// 同时拒绝 `:`（如 `"C:"` / `"C:foo"`），避免在 Windows 上拼出盘符相对路径。
+pub(crate) fn bundle_mcp_package_dir(id: &str) -> Option<PathBuf> {
+    let valid = !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains(':')
+        && !id.contains('/')
+        && !id.contains('\\')
+        && id != ".pinvou3";
+    if !valid {
+        return None;
+    }
+    Some(bundles_root().join(id).join("mcp"))
+}
+pub(crate) fn marketplace_python_envs_dir() -> PathBuf {
+    pinvou3_home().join("marketplace").join("python-envs")
+}
 pub fn bundle_mcp_json() -> PathBuf {
     bundle_root().join("mcp.json")
 }
@@ -640,6 +663,13 @@ fn sanitize_memory_runtime_id(raw: &str) -> String {
     }
 }
 
+/// `~/.pinvou3/updates/` — the app-local update staging directory (download
+/// and install handoff files live here rather than in tmpfs, so a staged
+/// update survives a reboot).
+pub fn updates_dir() -> PathBuf {
+    pinvou3_home().join("updates")
+}
+
 /// `~/.pinvou3/feedback/`.
 fn feedback_root() -> PathBuf {
     pinvou3_home().join("feedback")
@@ -788,6 +818,27 @@ pub(crate) mod tests {
     pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     pub(crate) use crate::platform::test_support::EnvRestore as EnvVarGuard;
+
+    #[test]
+    fn bundle_mcp_package_dir_rejects_colon_and_traversal_ids() {
+        crate::platform::test_support::with_temp_home("pinvou-bundle-mcp-pkg-id", || {
+            for bad in [
+                "C:", "C:foo", "../x", "/abs", "..\\x", "a/b", "", ".", "..", ".pinvou3",
+            ] {
+                assert!(
+                    bundle_mcp_package_dir(bad).is_none(),
+                    "id {bad:?} must be rejected"
+                );
+            }
+            for good in ["pptx", "gongwen", "my-tool_1.0"] {
+                let dir = bundle_mcp_package_dir(good).expect("normal package id accepted");
+                assert!(
+                    dir.ends_with(std::path::Path::new("bundles").join(good).join("mcp")),
+                    "unexpected dir for {good}: {dir:?}"
+                );
+            }
+        });
+    }
 
     #[test]
     fn env_var_guard_restores_preexisting_absent_and_panic_paths() {

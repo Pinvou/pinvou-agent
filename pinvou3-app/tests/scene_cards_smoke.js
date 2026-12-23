@@ -147,6 +147,18 @@ function injectSource() {
 
 const sleep = ms => new Promise(r => { setTimeout(r, ms); });
 
+// 场景发送的载荷经能力准备/欢迎包_opt-in 等异步步骤后才落钩子；轮询而非固定
+// 睡眠，避免慢环境下读空。deadlineMs 内仍未到返回 null。
+async function waitForSentMessage(page, deadlineMs = 8000) {
+  const started = Date.now();
+  for (;;) {
+    const sent = await page.evaluate(() => (window.__PINVOU_TEST_SENT_MESSAGES || [])[0] || null);
+    if (sent) return sent;
+    if (Date.now() - started > deadlineMs) return null;
+    await sleep(150);
+  }
+}
+
 async function clickExactButton(page, text) {
   return page.evaluate((text) => {
     const node = [...document.querySelectorAll('button,div,span,a')]
@@ -343,19 +355,15 @@ async function clickExactButton(page, text) {
   await page.focus('textarea');
   await page.keyboard.type('运动');
   await page.keyboard.press('Enter');
-  await sleep(350);
-  const personalSceneOnlyPayload = await page.evaluate(() => {
-    const sent = (window.__PINVOU_TEST_SENT_MESSAGES || [])[0] || null;
-    return sent && {
-      text: sent.text,
-      scene: sent.meta && sent.meta.pinvouScene,
-      payload: sent.meta && sent.meta.pinvouPayloadText,
-      textareaAfterSend: document.querySelector('textarea')?.value || '',
-      userBubbleText: [...document.querySelectorAll('[data-testid="chat-message-user"], .chat-message-user')]
-        .map(node => node.textContent || '')
-        .join('\n'),
-    };
-  });
+  const personalSceneOnlyPayload = await waitForSentMessage(page);
+  if (personalSceneOnlyPayload) {
+    personalSceneOnlyPayload.scene = personalSceneOnlyPayload.meta && personalSceneOnlyPayload.meta.pinvouScene;
+    personalSceneOnlyPayload.payload = personalSceneOnlyPayload.meta && personalSceneOnlyPayload.meta.pinvouPayloadText;
+    personalSceneOnlyPayload.textareaAfterSend = await page.evaluate(() => document.querySelector('textarea')?.value || '');
+    personalSceneOnlyPayload.userBubbleText = await page.evaluate(() => [...document.querySelectorAll('[data-testid="chat-message-user"], .chat-message-user')]
+      .map(node => node.textContent || '')
+      .join('\n'));
+  }
   rec('the personal workbench scene card expands the template card grid; free input uses the default expert hidden prompt and the UI shows only the user text',
     personalWorkbenchState.placeholder === '选择模板后可编辑完整提示词' &&
       !personalWorkbenchState.legacyTemplatePicker &&
@@ -367,7 +375,8 @@ async function clickExactButton(page, text) {
       personalSceneOnlyPayload.text === '运动' &&
       personalSceneOnlyPayload.scene === 'work:personal-workbench' &&
       /个人数字工作台/.test(personalSceneOnlyPayload.payload || '') &&
-      /用户需求：\n运动/.test(personalSceneOnlyPayload.payload || '') &&
+      // 载荷正文头带 composer 来源标记（2026-11-28 评审 P3 设计：标记随载荷进引擎与转写）
+      /用户需求：\n⟦pinvu:composer⟧运动/.test(personalSceneOnlyPayload.payload || '') &&
       !/个人数字工作台/.test(personalSceneOnlyPayload.userBubbleText || '') &&
       personalSceneOnlyPayload.textareaAfterSend === '',
     JSON.stringify({ personalWorkbenchState, personalSceneOnlyPayload }));
@@ -383,22 +392,18 @@ async function clickExactButton(page, text) {
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
   }, longCustomWorkbenchPrompt);
   await page.keyboard.press('Enter');
-  await sleep(350);
-  const personalTemplateReplacedPayload = await page.evaluate(() => {
-    const sent = (window.__PINVOU_TEST_SENT_MESSAGES || [])[0] || null;
-    return sent && {
-      text: sent.text,
-      scene: sent.meta && sent.meta.pinvouScene,
-      payload: sent.meta && sent.meta.pinvouPayloadText,
-      textareaAfterSend: document.querySelector('textarea')?.value || '',
-    };
-  });
+  const personalTemplateReplacedPayload = await waitForSentMessage(page);
+  if (personalTemplateReplacedPayload) {
+    personalTemplateReplacedPayload.scene = personalTemplateReplacedPayload.meta && personalTemplateReplacedPayload.meta.pinvouScene;
+    personalTemplateReplacedPayload.payload = personalTemplateReplacedPayload.meta && personalTemplateReplacedPayload.meta.pinvouPayloadText;
+    personalTemplateReplacedPayload.textareaAfterSend = await page.evaluate(() => document.querySelector('textarea')?.value || '');
+  }
   rec('a personal workbench template fully replaced by edits is treated as free input',
     personalTemplateReplacedPayload &&
       personalTemplateReplacedPayload.text === longCustomWorkbenchPrompt &&
       personalTemplateReplacedPayload.scene === 'work:personal-workbench' &&
       /个人数字工作台/.test(personalTemplateReplacedPayload.payload || '') &&
-      personalTemplateReplacedPayload.payload.includes(`用户需求：\n${longCustomWorkbenchPrompt}`) &&
+      personalTemplateReplacedPayload.payload.includes(`用户需求：\n⟦pinvu:composer⟧${longCustomWorkbenchPrompt}`) &&
       personalTemplateReplacedPayload.textareaAfterSend === '',
     JSON.stringify(personalTemplateReplacedPayload));
 

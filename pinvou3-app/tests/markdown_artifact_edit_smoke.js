@@ -135,6 +135,18 @@ function injectSource() {
 }
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+// Poll-with-deadline for DOM transitions (the repo's smoke pattern): a fixed
+// sleep both flakes on slow renders and hides ordering bugs. Failure mode is
+// a false red, never a masked pass.
+const waitFor = async (probe, timeoutMs = 8000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await probe();
+    if (value) return value;
+    await sleep(150);
+  }
+  return await probe();
+};
 
 async function clickText(page, text) {
   return page.evaluate((needle) => {
@@ -499,6 +511,36 @@ async function rec(results, name, pass, detail) {
       removed.text.includes('本地未保存内容不能被外部刷新覆盖') &&
       removed.bodyText.includes('文件已在外部删除'),
     JSON.stringify({ hasEditable: removed.hasEditable, text: removed.text.slice(0, 160) }),
+  );
+
+  // PR #940 审查 L08 P0 回归：此刻写回恒被拒绝（__MD_EXISTS__ === false），
+  // saveNow 持续返回 false。全屏面板的进入/退出是纯导航动作，不得被 flush
+  // 的落定口径吞掉——否则用户被困在整屏 portal 里只能重启应用。
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="artifact-fullscreen-toggle"]')?.click();
+  });
+  const enteredFullscreen = await waitFor(() => page.evaluate(() => !!document.querySelector('[data-testid="artifact-fullscreen-panel"]')));
+  await rec(
+    results,
+    'enters fullscreen while saves keep failing',
+    enteredFullscreen,
+    JSON.stringify({ enteredFullscreen }),
+  );
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="artifact-fullscreen-panel"] [data-testid="artifact-fullscreen-toggle"]')?.click();
+  });
+  // 退出是纯导航动作:落定条件是「整屏 portal 消失且侧栏面板仍在」,轮询
+  // 直到该状态或超时(超时落下原值,断言照常红)。
+  const exitedFullscreen = (await waitFor(() => page.evaluate(() => {
+    const fullscreen = !!document.querySelector('[data-testid="artifact-fullscreen-panel"]');
+    const sidePanel = !!document.querySelector('[data-testid="artifact-side-panel"]');
+    return !fullscreen && sidePanel ? { fullscreen, sidePanel } : null;
+  }))) || { fullscreen: true, sidePanel: false };
+  await rec(
+    results,
+    'exits fullscreen while saveNow keeps returning false',
+    !exitedFullscreen.fullscreen && exitedFullscreen.sidePanel,
+    JSON.stringify(exitedFullscreen),
   );
 
   if (pageErrors.length) {

@@ -1049,6 +1049,11 @@ mod tests {
             has_secret: false,
             credential_action: None::<CredentialEditAction>,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+
+            context_window_edit_requested: false,
+
+            reasoning_effort_only: false,
         }
     }
 

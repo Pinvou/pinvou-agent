@@ -1,5 +1,6 @@
-// UI 词典核心:zh 全量内嵌(启动即用),en/ja 按语言惰性 chunk(见 i18n/ 目录)。
-// 浏览器入口在首帧前 ensureLanguage(<初始语言>);切换语言先 ensureLanguage 再改状态。
+// UI 词典核心:zh/en/ja 三语均按语言惰性 chunk(见 i18n/ 目录;zh 因启动预算
+// 并入惰性装载,#586)。浏览器入口在首帧前 ensureLanguage(<初始语言>);
+// 切换语言先 ensureLanguage 再改状态。
 // Node contract tests and any consumer needing all three languages import
 // '../../tests/helpers/i18n-all.js' (aggregate shim, statically pulling in all three).
 // 维护约定:en/ja 覆盖 zh 的全部叶子 key(parity 断言在 ui_language_coverage;en/ja
@@ -9,7 +10,9 @@
 // dynamic loaders — the eager 152 kB dictionary pushed the main entry
 // past the 500 kB budget. The dict fills via ensureLanguage (the same
 // async flow en/ja already ride); a read before load resolves through
-// the language gate's fallback (createLatestLanguageGate).
+// the language gate's fallback (createLatestLanguageGate) and the
+// render-leg `dict[language] || zhDict()` tail. Node tests needing all
+// three languages statically fill the dict via tests/helpers/i18n-all.js.
 const dict = {};
 
 // UI 语言 ↔ 后端 UserPrefs language(BCP 47 tag)映射。加语言时三处同步:
