@@ -15,6 +15,10 @@ Set-StrictMode -Version 2.0
 # directory or carries pwsh entries; plain 5.1 consoles and the NSIS install
 # context already match and are left untouched.
 if ($PSVersionTable.PSVersion.Major -lt 6) {
+  # The real system module directory comes from the process system root, NOT
+  # the -WindowsRoot parameter: -WindowsRoot exists so the directory repair
+  # (and the win32 contract smoke) can target a fake Windows tree, while
+  # module loading must always use the host's actual built-in modules.
   $systemModulePath = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\Modules"
   $modulePathEntries = @(
     [System.Environment]::GetEnvironmentVariable("PSModulePath", "Process") -split ";"
