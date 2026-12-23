@@ -1834,7 +1834,7 @@ pub fn memory_organize_preflight() -> Result<UserPrefs, String> {
     match UserPrefs::load_for_validation_detail() {
         SettingsValidationLoad::Loaded(prefs) => {
             if prefs.memory_enabled {
-                Ok(prefs)
+                Ok(*prefs)
             } else {
                 Err("memory disabled".to_string())
             }

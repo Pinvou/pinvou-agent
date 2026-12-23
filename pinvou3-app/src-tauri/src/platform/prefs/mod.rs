@@ -1446,7 +1446,7 @@ pub enum SettingsValidationLoad {
     /// `settings.json` returned `ErrorKind::NotFound` on open/read.
     Missing,
     /// `settings.json` was read and decoded cleanly (normalized in memory).
-    Loaded(UserPrefs),
+    Loaded(Box<UserPrefs>),
     /// `std::fs::read` failed with a non-`NotFound` IO error (transient or
     /// permission/sharing failure); callers may retry rather than quarantine.
     IoError(std::io::Error),
@@ -1498,7 +1498,7 @@ impl ScheduledPrefsGate {
 /// directory with that name never latches the refusal).
 pub fn scheduled_prefs_gate() -> ScheduledPrefsGate {
     match UserPrefs::load_for_validation_detail() {
-        SettingsValidationLoad::Loaded(prefs) => ScheduledPrefsGate::Healthy(Box::new(prefs)),
+        SettingsValidationLoad::Loaded(prefs) => ScheduledPrefsGate::Healthy(prefs),
         SettingsValidationLoad::Missing => {
             if scheduled_quarantine_evidence_present() {
                 ScheduledPrefsGate::QuarantinedAbsent
@@ -1721,7 +1721,7 @@ impl UserPrefs {
     pub fn load_for_validation() -> Option<Self> {
         let _guard = lock_user_prefs();
         match Self::load_for_validation_detail_unlocked() {
-            SettingsValidationLoad::Loaded(prefs) => Some(prefs),
+            SettingsValidationLoad::Loaded(prefs) => Some(*prefs),
             SettingsValidationLoad::Missing => Self::validation_prefs_from_text(None),
             SettingsValidationLoad::IoError(_) | SettingsValidationLoad::Degraded => None,
         }
@@ -1749,7 +1749,7 @@ impl UserPrefs {
             return SettingsValidationLoad::Degraded;
         };
         match Self::validation_prefs_from_text(Some(raw_text)) {
-            Some(prefs) => SettingsValidationLoad::Loaded(prefs),
+            Some(prefs) => SettingsValidationLoad::Loaded(Box::new(prefs)),
             None => SettingsValidationLoad::Degraded,
         }
     }
