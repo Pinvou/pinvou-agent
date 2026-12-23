@@ -24,6 +24,16 @@ use tauri::AppHandle;
 
 mod platform;
 
+// S10 PORT of the upstream update-health ledger (update-health.json, local
+// file, no network): the community updater below is a static-HTTP stub (no
+// download/install legs yet), so only the boot-time observe half is consumed
+// today; record/commit helpers stay test-only fixtures until wired.
+mod health;
+
+pub(crate) fn observe_pending_update_health() {
+    health::observe_pending_update(env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+}
+
 pub(crate) fn cleanup_stale_backup() {
     platform::cleanup_stale_backup();
 }

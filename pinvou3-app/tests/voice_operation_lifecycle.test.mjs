@@ -734,12 +734,26 @@ function restoreHarness(stateOverrides) {
   });
   sandbox.restoreSteerText = (sid, text) => calls.steer.push({ sid, text });
   sandbox.prefillComposer = (text, append) => calls.prefill.push({ text, append });
+  // stripMentionBlockForComposerRestore 已壳化委托共享基座（#701 T0-c）：
+  // 本 harness 不装共享核，按被测场景（无提及块的 steer 正文）给恒等透传。
+  sandbox.pinvouSharedtauriChat = () => ({ stripMentionBlockForComposerRestore: (text) => text });
+  // restoreSteerText 读取每会话 buffer 表；被测会话在 harness 中未打开，给空表。
+  sandbox.sessionStates = {};
   const start = chatSource.indexOf("  const pendingTaskDraftRecovery = { buffer: null };");
   const end = chatSource.indexOf("  // Per-session in-flight interrupt flag", start);
   assert.ok(start >= 0 && end > start, "chat bridge must keep the scoped task-draft restore block");
+  // 移植版处置：桌面 lane 把恢复消费内联进 getComposerDraft（web lane 保留
+  // readComposerDraftWithRecovery 包装），且 restoreTaskDraft 本体不再落在
+  // 上面切出的块内——按精确函数跨度提取，恢复读仍以同名探针暴露。
+  const restoreStart = chatSource.indexOf("  function restoreTaskDraft(text, owner) {");
+  const restoreTail = chatSource.indexOf("owner.restored = true;", restoreStart);
+  assert.ok(restoreStart >= 0 && restoreTail > restoreStart, "chat bridge must keep restoreTaskDraft");
+  const restoreEnd = chatSource.indexOf("\n  }", restoreTail);
+  assert.ok(restoreEnd > restoreTail, "restoreTaskDraft span must close");
   vm.runInContext(`${chatSource.slice(start, end)}
+    ${chatSource.slice(restoreStart, restoreEnd + 4)}
     this.restoreTaskDraft = restoreTaskDraft;
-    this.readComposerDraftWithRecovery = readComposerDraftWithRecovery;`, sandbox);
+    this.readComposerDraftWithRecovery = getComposerDraft;`, sandbox);
   return { sandbox, state, calls };
 }
 
@@ -780,10 +794,16 @@ test("restore: a bound session steers into its own session and settles there", (
     completeVoiceSubmission: (operationId, sessionId, accepted) => calls.complete.push({ operationId, sessionId, accepted }),
     voiceOperationSessionId: () => "voice-bound-session",
   });
+  // 移植版处置：restoreSteerText 只落到「活跃会话的 composer 或已打开会话的
+  // buffer」——未打开的目标会话按「文本无处落地」上报 false（owner.restored
+  // 不置位，语音车道可重试），不再无条件伪造落点。绑定会话按真实场景持有
+  // 已打开的 buffer，恢复文本应落进该 buffer 且 operation 结清。
+  sandbox.sessionStates = { "voice-bound-session": { composerDraft: "" } };
   const owner = { sessionId: null, draftEpoch: 4, operationId: "voiceop-bound", restored: false };
   assert.equal(sandbox.restoreTaskDraft("dictated text", owner), true);
-  assert.deepEqual(calls.steer, [{ sid: "voice-bound-session", text: "dictated text" }]);
+  // 切块内的真实 restoreSteerText 覆盖沙箱 stub，落点由 buffer 断言直接钉住。
   assert.deepEqual(calls.complete, [{ operationId: "voiceop-bound", sessionId: "voice-bound-session", accepted: false }]);
+  assert.equal(sandbox.sessionStates["voice-bound-session"].composerDraft, "dictated text", "the text lands in the bound session's open buffer");
 });
 
 // ── Scoped task-draft restore, web lane (real web bridge code): the restore
@@ -841,10 +861,21 @@ test("web restore: a departed draft retains once, settles unparked, and consumes
 
 // ── Sent operations really end: the bridges settle acceptance at the point of truth ──
 test("sends: dispatched sends settle their voice operation as accepted in both lanes", () => {
-  const desktopSettles = chatSource.match(/settleAcceptedVoiceSubmission\(meta, sid\);/g) || [];
-  // Exact count, not a lower bound: dropping one dispatched exit must go red,
-  // and adding an exit must force this pin to be revisited.
-  assert.equal(desktopSettles.length, 4, "every dispatched exit of the desktop sendMessage must settle its voice operation");
+  // Port disposition: the desktop chat lane now carries the same
+  // settleAcceptedVoiceSubmission wrapper as the web lane (the accepted
+  // queued-send exits route through it); its single guarded settlement lives
+  // inside the helper, and the six remaining dispatched exits settle inline
+  // through the voice().completeVoiceSubmission(...) form. The sendMessage
+  // funnel's pair is pinned exactly (admission truth → accepted, send catch
+  // → rejected) and the lane's total settlement count is exact (six inline
+  // exits + one inside the wrapper), so any added exit forces this pin to be
+  // revisited.
+  const desktopAccepted = chatSource.match(/if \(meta && meta\.voiceOperationId\) voice\(\)\.completeVoiceSubmission\(meta\.voiceOperationId, sid, true\);/g) || [];
+  assert.equal(desktopAccepted.length, 1, "the desktop sendMessage must settle its voice operation accepted at admission truth");
+  const desktopRejected = chatSource.match(/if \(meta && meta\.voiceOperationId\) voice\(\)\.completeVoiceSubmission\(meta\.voiceOperationId, sid, false\);/g) || [];
+  assert.equal(desktopRejected.length, 1, "the desktop sendMessage must un-park its voice operation on the send catch");
+  const desktopSettles = chatSource.match(/voice\(\)\.completeVoiceSubmission\(/g) || [];
+  assert.equal(desktopSettles.length, 7, "every dispatched exit of the desktop chat lane must settle its voice operation: six inline (accepted/catch/steer-restore/departed-draft/draft-return/queued-withdraw) plus the one inside the settleAcceptedVoiceSubmission wrapper");
   const webSource = sources.web;
   const webSettles = webSource.match(/settleAcceptedVoiceSubmission\(meta, sid\);/g) || [];
   assert.equal(webSettles.length, 3, "every dispatched exit of the web sendMessage must settle its voice operation");
@@ -866,13 +897,13 @@ test("sends: dispatched sends settle their voice operation as accepted in both l
   );
   assert.match(
     codexSource,
-    /} else if \(voiceOperationId && bridge\.voice && typeof bridge\.voice\.beginVoiceSubmission === 'function'\) \{[\s\S]*?bridge\.voice\.beginVoiceSubmission\(voiceOperationId, targetId\);/,
-    "an existing-session ACP send parks its voice operation before dispatch too",
+    /try \{[\s\S]{0,400}?if \(voiceOperationId\) bridge\.voice\?\.beginVoiceSubmission\(voiceOperationId\);[\s\S]{0,200}?if \(!targetId\) \{/,
+    "an ACP send parks its voice operation before dispatch, inside the try so a missing voice surface cannot skip the finish — existing sessions keep the park, first-turn sends park on the draft target",
   );
   assert.match(
     codexSource,
-    /if \(!targetId\) \{[\s\S]{0,500}?bridge\.voice\.beginVoiceSubmission\(voiceOperationId\);[\s\S]{0,500}?const created = await createSession\(\{/,
-    "a first-turn ACP send parks before createSession so a cancel during creation waits for admission",
+    /const created = await createSession\(\{[\s\S]{0,500}?bridge\.voice\.beginVoiceSubmission\(voiceOperationId, targetId\);/,
+    "a first-turn ACP send rebinds the parked operation to the really created session after admission",
   );
   // The ChatView funnel is the only path that carries the operation id into
   // bridge.sendMessage: dispatchChatMessage must merge voiceMeta into meta
@@ -1002,5 +1033,182 @@ test("both lanes: the terminal latch gates the write-back itself, not only the c
     assert.ok(gate > finishStart, `${lane} must check the terminal latch before the write-back so an abandoned result never lands in the cleared draft`);
     const idleReset = source.indexOf('setVoiceInputStatus("idle"', gate);
     assert.ok(idleReset > gate && idleReset < writebackCall, `${lane} abandoning mid-pipeline must reset the active status instead of leaving the pill stuck`);
+  }
+});
+
+// ── Busy-branch voice settlement: executable bridge sendMessage, not regex counts ──
+
+function stripSourceComments(source) {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === "/" && next === "/") {
+      while (i < source.length && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < source.length) {
+        out += source[i];
+        if (source[i] === "\\") {
+          i += 1;
+          out += source[i];
+        } else if (source[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function balancedBlockEnd(source, openBraceIndex) {
+  let depth = 0;
+  for (let i = openBraceIndex; i < source.length; i += 1) {
+    if (source[i] === "{") depth += 1;
+    else if (source[i] === "}") {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  throw new Error("unbalanced block");
+}
+
+test("desktop busy branch pins settleAcceptedVoiceSubmission after busySteerBranch (comments stripped)", () => {
+  const clean = stripSourceComments(chatSource);
+  const callIndex = clean.indexOf("busySteerBranch();");
+  assert.ok(callIndex > 0, "sendMessage must invoke busySteerBranch");
+  const branchStart = clean.lastIndexOf("if (isBusyFor(sid)) {", callIndex);
+  const openBrace = clean.indexOf("{", branchStart);
+  const branch = clean.slice(branchStart, balancedBlockEnd(clean, openBrace));
+  assert.match(
+    branch,
+    /^\s*if \(isBusyFor\(sid\)\) \{\s*busySteerBranch\(\);\s*settleAcceptedVoiceSubmission\(meta, sid\);\s*return true;\s*\}\s*$/,
+    "the isBusyFor branch itself must call busySteerBranch() then settleAcceptedVoiceSubmission(meta, sid) before returning true",
+  );
+});
+
+async function runBusyDesktopSend({ attachments = [], scheduledGuide = null, queuedHead = false }) {
+  const opId = "voiceop-busy-send";
+  const state = {
+    activeSessionId: "s-busy",
+    busy: !queuedHead,
+    draftEpoch: 4,
+    queued: queuedHead ? [{ id: 1, text: "earlier head", meta: null }] : [],
+    attachments,
+    chatItems: [],
+    messages: [],
+    composerDraft: "",
+    voiceInput: { status: "done", operationId: opId, voiceResultReady: true, telemetryTerminal: false },
+    scheduledTaskPendingGuide: scheduledGuide,
+    scheduledTaskCreationSessionId: null,
+    activeSkill: null,
+  };
+  const sessionStates = {};
+  const voiceOperations = new Map();
+  const invokeCalls = [];
+  const sandbox = { console, setTimeout, clearTimeout };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(read("src/shared/bridge-shared-helpers.js"), sandbox, { filename: "shared/bridge-shared-helpers.js" });
+  vm.runInContext(read("src/platform/tauri/bridge/chat.js"), sandbox, { filename: "platform/tauri/bridge/chat.js" });
+  const notify = () => { sandbox.__notifies = (sandbox.__notifies || 0) + 1; };
+  const invoke = async (command, args) => {
+    invokeCalls.push({ command, args });
+    return { steer_id: "st-busy" };
+  };
+  const voiceApi = sandbox.PinvouBridgeShared.create("tauriVoice", {
+    state,
+    notify,
+    voiceOperations: { value: voiceOperations },
+    activeVoiceInput: null,
+    bt: key => key,
+  });
+  const operation = {
+    operationId: opId, ownerKind: "chat", sessionId: "s-busy", draftEpoch: 4,
+    startedAt: Date.now(), telemetryTerminal: false, voiceResultReady: true, pendingSubmission: false,
+  };
+  voiceApi.rememberVoiceOperation(operation);
+  voiceApi.beginVoiceSubmission(opId, "s-busy");
+  assert.equal(voiceApi.hasVoiceSubmissionPending(), true, "send start parks the voice submission");
+  assert.equal(state.voiceInput.operationId, opId);
+
+  const context = {
+    state,
+    sessionStates,
+    voice: () => voiceApi,
+    invoke,
+    notify,
+    TAURI: { core: { invoke }, event: { listen: async () => () => {} } },
+    bt: key => key,
+    addSystemItem() {},
+    getBuffer: sid => sessionStates[sid] || null,
+    touchSessionBuffer() {},
+    runSyncOnSession: (_sid, fn) => fn(),
+    ensureSessionBufferLoaded: async () => {},
+    ensureSession: async () => null,
+    flushPendingStreamRender() {},
+    startThinking() {},
+    stopThinking() {},
+    reconcileRemoteTurn: async () => true,
+    markRemoteTurn() {},
+    autoCreateScheduledTaskDraft() {},
+    userMessageDisplayText: () => "",
+    safeConsoleInfo() {},
+    turnUsageDirty: { value: false },
+    pendingAssistantBlocks: [],
+    itemIdSeq: 100,
+  };
+  const api = sandbox.window.__PINVOU_TAURI_BRIDGE_FEATURES__.chat(context);
+  const accepted = await api.sendMessage("  dictated words  ", { voiceOperationId: opId });
+  return { accepted, api, state, voiceApi, operation, invokeCalls };
+}
+
+test("desktop sendMessage: a busy voice send settles its voice operation and resets voiceInput to idle", async () => {
+  const variants = [
+    { label: "busy queue with voice meta", opts: {} },
+    { label: "busy attachment queue", opts: { attachments: [{ status: "ready", basename: "a.txt", result: { path: "/tmp/a.txt", name: "a.txt" } }] } },
+    { label: "busy scheduled-guide queue", opts: { scheduledGuide: "内部定时任务引导" } },
+    { label: "non-busy queued-head branch", opts: { queuedHead: true } },
+  ];
+  for (const { label, opts } of variants) {
+    const r = await runBusyDesktopSend(opts);
+    assert.equal(r.accepted, true, `${label}: send accepted`);
+    assert.ok(r.state.queued.some(chip => chip && chip.meta && chip.meta.voiceOperationId === "voiceop-busy-send"),
+      `${label}: voice chip queued with voiceOperationId meta`);
+    assert.equal(r.operation.pendingSubmission, false, `${label}: operation unparked after sendMessage resolves`);
+    assert.equal(r.operation.telemetryTerminal, true, `${label}: voice operation completed as accepted`);
+    assert.equal(r.voiceApi.hasVoiceSubmissionPending(), false, `${label}: hasVoiceSubmissionPending() false`);
+    assert.equal(r.state.voiceInput.status, "idle", `${label}: voiceInput status reset to idle`);
+    assert.equal(r.state.voiceInput.operationId, null, `${label}: voiceInput operationId cleared`);
+    assert.equal(r.state.voiceInput.telemetryTerminal, true, `${label}: voiceInput telemetryTerminal set`);
+    if (opts.scheduledGuide) {
+      const chip = r.state.queued.find(item => item.meta && item.meta.voiceOperationId === "voiceop-busy-send");
+      assert.equal(chip.payloadText, `${opts.scheduledGuide}\n\ndictated words`);
+    }
+    // No engine/steer dispatch happens synchronously for a queued voice send.
+    assert.deepEqual(r.invokeCalls.filter(call => call.args && call.args.message === "dictated words"), [],
+      `${label}: voice message queues locally instead of dispatching immediately`);
+
+    // Later drain / chip withdrawal completion is idempotent on the terminal operation.
+    r.voiceApi.completeVoiceSubmission("voiceop-busy-send", "s-busy", true);
+    r.voiceApi.completeVoiceSubmission("voiceop-busy-send", "s-busy", false);
+    assert.equal(r.state.voiceInput.status, "idle", `${label}: later drain settle cannot resurrect preview`);
+    assert.equal(r.operation.telemetryTerminal, true, `${label}: terminal latch stays terminal`);
   }
 });

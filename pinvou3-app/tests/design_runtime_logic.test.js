@@ -28,6 +28,10 @@ assert.strictEqual(DESIGN_MESSAGE_TYPES.APPLY_CHANGE, 'pinvou:design-apply-chang
 assert.strictEqual(DESIGN_MESSAGE_TYPES.CHANGE_APPLIED, 'pinvou:design-change-applied');
 assert.strictEqual(DESIGN_MESSAGE_TYPES.CLEAR_CHANGES, 'pinvou:design-clear-changes');
 assert.strictEqual(DESIGN_MESSAGE_TYPES.DESTROY, 'pinvou:design-runtime-destroy');
+// 全量两levels钉死:模块常量与内联运行时脚本各自出现同一字符串,单侧
+// 改名(尤其无消费方 pin 的 ELEMENT_MUTATED/ERROR)必须红而不是静默分叉。
+assert.strictEqual(DESIGN_MESSAGE_TYPES.ELEMENT_MUTATED, 'pinvou:design-element-mutated');
+assert.strictEqual(DESIGN_MESSAGE_TYPES.ERROR, 'pinvou:design-runtime-error');
 
 const script = buildDesignRuntimeScript();
 assert.ok(script.includes('pinvou:design-runtime-ready'));
@@ -36,6 +40,8 @@ assert.ok(script.includes('pinvou:design-apply-change'));
 assert.ok(script.includes('pinvou:design-change-applied'));
 assert.ok(script.includes('pinvou:design-clear-changes'));
 assert.ok(script.includes('pinvou:design-runtime-destroy'));
+assert.ok(script.includes('pinvou:design-element-mutated'));
+assert.ok(script.includes('pinvou:design-runtime-error'));
 assert.ok(script.includes('data-pinvou-design-hover'));
 assert.ok(script.includes("Object.prototype.hasOwnProperty.call(payload, 'oldValue')"));
 assert.ok(script.includes('hasOriginalValue ? String(originalValue'));

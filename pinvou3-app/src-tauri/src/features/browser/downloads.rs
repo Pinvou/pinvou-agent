@@ -2356,7 +2356,7 @@ mod tests {
         let same = "https://site.invalid/file?token=one-time";
         let mut registry = Registry::default();
         for id in ["a", "b", "c"] {
-            registry.begin(record(id, same));
+            let _ = registry.begin(record(id, same));
         }
         // A completion without a written path cannot name its owner while two
         // other transfers stream the same URL: it waits.
@@ -2391,8 +2391,8 @@ mod tests {
     #[test]
     fn same_url_completions_without_a_path_wait_until_all_have_reported() {
         let mut registry = Registry::default();
-        registry.begin(record("a", URL_A));
-        registry.begin(record("b", URL_A));
+        let _ = registry.begin(record("a", URL_A));
+        let _ = registry.begin(record("b", URL_A));
         // The first pathless completion is ambiguous and waits.
         assert_eq!(registry.transfer_finished(URL_A, None, true), vec![]);
         assert_eq!(registry.downloads["a"].transfer, Transfer::InFlight);
@@ -2427,8 +2427,8 @@ mod tests {
     #[test]
     fn ambiguous_completions_that_disagree_fail_closed_instead_of_guessing() {
         let mut registry = Registry::default();
-        registry.begin(record("a", URL_A));
-        registry.begin(record("b", URL_A));
+        let _ = registry.begin(record("a", URL_A));
+        let _ = registry.begin(record("b", URL_A));
         assert_eq!(registry.answer("a", Some(chosen("a"))), vec![prompt("b")]);
         assert_eq!(registry.answer("b", Some(chosen("b"))), vec![]);
         // One transfer succeeded and one failed, but which is which is unknowable:
@@ -2525,7 +2525,7 @@ mod tests {
         finish_ok(&mut registry, "a");
         // The first transfer is complete and still waits for the user when
         // the page starts the same download again.
-        registry.begin(record("b", URL_A));
+        let _ = registry.begin(record("b", URL_A));
         // An engine that reports no path must match the streaming transfer.
         assert_eq!(
             registry.transfer_finished(URL_A, None, false),

@@ -289,6 +289,29 @@ pub(crate) fn skill_gating_owner_with(tools: &[super::ToolManifest], skill_name:
     skill_name.to_string()
 }
 
+/// Materialization's deny decision over one caller-owned manifest snapshot.
+/// A preset directory can carry a skill name distinct from its marketplace id.
+/// Consult that alias whenever the resolved owner is NOT denied (even when a
+/// manifest claimed it); never change the owner used by import or UI listing.
+pub(crate) fn skill_gating_is_disabled_with(
+    tools: &[super::ToolManifest],
+    skill_name: &str,
+    disabled: &std::collections::HashSet<String>,
+) -> bool {
+    let owner = skill_gating_owner_with(tools, skill_name);
+    denied_owner_or_preset(&owner, disabled, || {
+        super::skill_marketplace::preset_id_for_skill_name(skill_name)
+    })
+}
+
+fn denied_owner_or_preset(
+    owner: &str,
+    disabled: &std::collections::HashSet<String>,
+    preset: impl FnOnce() -> Option<&'static str>,
+) -> bool {
+    disabled.contains(owner) || preset().is_some_and(|id| disabled.contains(id))
+}
+
 /// 包是否已安装：BundleStore 记录优先；store 不可读时回退 installed.json——
 /// 与 `list_bundles` 的 V5 认领判定同口径（Phase 2 过渡期 installed.json 仍权威）。
 ///
@@ -797,13 +820,14 @@ fn dedup_credential_declarations<T>(
 }
 
 /// The reason copy written into a record's `degraded` field when its
-/// authorization is disconnected. Both writers (the desktop
-/// `features::connectors::connector_cli::bundle_store_on_disconnected` and the
-/// headless `pinvou-cli` mirror in connectors.rs) import THIS constant; the
-/// connectors → marketplace dependency direction matches the standing module
-/// boundary. Publishing the judgment and the copy in the same module shrinks
-/// the drift surface from "two literals drifting independently" to "edit this
-/// one constant".
+/// authorization is disconnected. Both writers end up writing THIS constant:
+/// the desktop `features::connectors::connector_cli::bundle_store_on_disconnected`
+/// routes through `store::BundleStore::mark_cli_disconnected`（内部把本常量
+/// 传给 `mark_degraded`）, and the headless `pinvou-cli` mirror in connectors.rs
+/// imports it directly; the connectors → marketplace dependency direction
+/// matches the standing module boundary. Publishing the judgment and the copy
+/// in the same module shrinks the drift surface from "two literals drifting
+/// independently" to "edit this one constant".
 ///
 /// The judgment matches by prefix, not full equality (see this module's
 /// `degraded_by_disconnect`): the copy is human-facing hint text whose tail
@@ -1241,6 +1265,25 @@ mod tests {
                 "the landing-backup (.old) arm is excluded too"
             );
         });
+    }
+
+    #[test]
+    fn deny_decision_keeps_lazy_alias_and_claimed_owner_fallback() {
+        let denied = ["owner".to_string(), "preset".to_string()]
+            .into_iter()
+            .collect();
+        assert!(super::denied_owner_or_preset("owner", &denied, || {
+            panic!("a denied owner must short-circuit alias lookup")
+        }));
+        assert!(super::denied_owner_or_preset(
+            "allowed-claimed-owner",
+            &denied,
+            || Some("preset")
+        ));
+        assert!(!super::denied_owner_or_preset("allowed", &denied, || Some(
+            "allowed-preset"
+        )));
+        assert!(!super::denied_owner_or_preset("allowed", &denied, || None));
     }
 
     #[test]

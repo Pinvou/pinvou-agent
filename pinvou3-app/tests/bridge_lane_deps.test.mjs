@@ -254,12 +254,17 @@ const EXPECTED_SURFACE = {
   // shared sendMessageToSession queued arms) read only `notify` and
   // `flushQueued` — both already destructured deps the consuming clusters
   // (web, tauriChat) pass for the arms' previous bare calls; no cluster
-  // literal gains a dep — count only (+2 → 340 after the main rebase).
-  sharedFnCount: 344,
+  // literal gains a dep — count only.
   // PR #1040 review fixes (+4): settleModeSwitchFailure, isModeSwitchAttemptStale,
   // rememberConfirmedAskOnGuardrail, lastConfirmedAskOnGuardrail are pure base-local
   // helpers over the module-scope mode fence/confirmed-ask maps — no cluster literal
-  // gains a dep; tauriMain + tauriInteraction export the new names.
+  // gains a dep; tauriInteraction exports all four and tauriMain exports
+  // rememberConfirmedAskOnGuardrail (its only lane-level consumer call).
+  // PR #940 rebase net (+2 vs 340): sceneProvenanceMarkStripper, provenanceAwarePayloadEnvelope,
+  // and compactNow join the base while persistMessagesFor returns to the lanes;
+  // #940 also adds loadMemoryOverview to FORWARDER_DEP_NAMES and drops persistMessagesFor
+  // from the web / tauriMain cluster surfaces.
+  sharedFnCount: 346,
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement
@@ -402,6 +407,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'pendingAssistantText',
     'personaPlaceholderTitles',
     'recordAuthoritySyncDiagnostic',
+    'reportSidecarReadFailure',
     'rerenderFromMessages',
     'resetPendingAssistant',
     'restoreSteeredWorkingSet',
@@ -695,19 +701,28 @@ const EXPECTED_FORWARDER_DEP_NAMES = [
   'createNewSession',
   'extractArtifactPaths',
   'flushAssistantMessageToHistory',
+  'freshBuffer',
   'getBuffer',
+  'hydratedMessageKey',
   'invalidateScheduledRecentRunsForSession',
   'isBusyFor',
   'isDefaultChatTitle',
   'isDeliverable',
   'isScheduledRunSession',
   'isScheduledRunTerminal',
+  'loadMemoryOverview',
   'loadScheduledTaskRecentRuns',
+  'loadWorkingSetFrom',
+  'messageHasToolBlock',
+  'parseToolResultPayload',
+  'pollMonitor',
   'prefillComposer',
   'rememberScheduledRunOwner',
   'runOnSession',
+  'saveWorkingSetTo',
   'setScheduledTaskError',
   'startThinking',
+  'summonPinvou',
   'timeStr',
   'touchSessionBuffer',
   'userMessageDisplayText',

@@ -1,6 +1,6 @@
 //! Tauri 命令实现。前端通过 `invoke(name, args)` 调到这里。
 //!
-//! This module is split into dozens of domain submodules registering ~400
+//! This module is split into dozens of domain submodules registering 463
 //! commands; the itemized list is not maintained here. The authoritative
 //! command surface is `lib.rs`'s `generate_handler!`, and `protocol_tests.rs`
 //! pins each domain module's source-side command list as its protocol

@@ -427,17 +427,21 @@ fn reject_actual_cap(max_bytes: u64) -> String {
 /// SKILL.md 读改写段也持同一把锁——导入的「rename → 重基线备份」与编辑的
 /// 「读 SKILL.md/备份 → 写回」因此真正互斥（锁序一致：本锁 → store file_lock，
 /// 无死锁面），不再是仅靠注释声明的弱约定。
+static IMPORT_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Weak<std::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
 pub(crate) fn import_lock_for(id: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
-    static LOCKS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
-    > = std::sync::OnceLock::new();
-    let table = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
-    table
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .entry(id.to_string())
-        .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
-        .clone()
+    let table =
+        IMPORT_LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let mut table = table.lock().unwrap_or_else(|p| p.into_inner());
+    table.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(lock) = table.get(id).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+    table.insert(id.to_string(), std::sync::Arc::downgrade(&lock));
+    lock
 }
 
 /// [`import_lock_for`] 的跨进程补充：进程内互斥表看不见另一个进程，而
@@ -1864,7 +1868,9 @@ pub fn import_plugin_package_gated(
     // 下次卸载会误删用户唯一副本（四轮评审 BLOCKER 1）。
     let mgr = super::MarketplaceManager::new();
     if !det.mcp_servers.is_empty() {
-        if let Err(e) = mgr.install_upload(
+        // 本调用已持全局市场写锁：供给走 skip-op-lock 变体，避免与并发
+        // install 的 op → flock 顺序互倒（见 install_upload_under_global_flock）。
+        if let Err(e) = mgr.install_upload_under_global_flock(
             &id,
             super::store::BundleSource::Upload(display_name.to_string()),
         ) {
