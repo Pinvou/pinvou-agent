@@ -5,10 +5,10 @@ export function isActiveRecoveryNotice(item) {
 }
 
 export function isActiveChildRecoveryNotice(item) {
-  return Boolean(isActiveRecoveryNotice(item) && item.modelRecovery.agent_id);
+  return Boolean(isActiveRecoveryNotice(item) && recoveryAgentId(item.modelRecovery));
 }
 
-function recoveryAgentId(receipt) {
+export function recoveryAgentId(receipt) {
   return receipt && receipt.agent_id != null && receipt.agent_id !== '' ? String(receipt.agent_id) : null;
 }
 
@@ -446,7 +446,11 @@ export function restoreChildRecoveryNotices(previous, current) {
     used.add(index);
     return currList[index];
   });
-  return [...restored, ...currList.filter((_, index) => !used.has(index))];
+  // Only unmatched recovery notices from the optimistic window are appended:
+  // previous already carries the full prior transcript (user/assistant rows),
+  // so appending every unmatched current row would duplicate the optimistic
+  // transcript after a failed edit rollback.
+  return [...restored, ...currList.filter((item, index) => !used.has(index) && Boolean(item?.modelRecovery))];
 }
 
 export function recoveryNotice(receipt, language) {
@@ -456,14 +460,15 @@ export function recoveryNotice(receipt, language) {
   const next = new Date(Number(receipt.next_retry_at_ms));
   const time = next.getTime() > Date.now()
     ? next.toLocaleString(lang === 'zh' ? 'zh-CN' : lang === 'ja' ? 'ja-JP' : 'en-US') : '';
+  const agentId = recoveryAgentId(receipt);
   const key = {
-    waiting: receipt.agent_id ? 'modelRecoveryChildWaiting' : 'modelRecoveryWaiting',
+    waiting: agentId ? 'modelRecoveryChildWaiting' : 'modelRecoveryWaiting',
     interrupted: 'modelRecoveryInterrupted',
     cancelled: 'modelRecoveryCancelled',
-    stopped: receipt.agent_id ? 'modelRecoveryChildStopped' : 'modelRecoveryStopped',
+    stopped: agentId ? 'modelRecoveryChildStopped' : 'modelRecoveryStopped',
   }[receipt.state];
   if (receipt.state === 'recovered') return '';
-  const prefix = receipt.agent_id ? copy.modelRecoveryAgent.replace('{agent}', () => receipt.agent_id) : '';
+  const prefix = agentId ? copy.modelRecoveryAgent.replace('{agent}', () => agentId) : '';
   return prefix + copy[key].replace('{attempt}', () => String(receipt.attempt))
     .replace('{max}', () => String(receipt.max_attempts))
     .replace('{time}', () => time || copy.modelRecoveryUnknownTime);
@@ -556,7 +561,7 @@ export function settleRecoveryNotices(items, status, error, language) {
     if (item?.modelRecovery?.state !== 'waiting') continue;
     // Detached children outlive a foreground turn. Only their own recovery or
     // terminal receipt can settle the notice, including its visibility.
-    if (item.modelRecovery.agent_id) continue;
+    if (recoveryAgentId(item.modelRecovery)) continue;
     const state = !error && outcome === 'completed' ? 'recovered'
       : !error && ['interrupted', 'cancelled', 'canceled'].includes(outcome) ? 'cancelled' : 'stopped';
     const receipt = { ...item.modelRecovery, state };
@@ -579,6 +584,7 @@ globalThis.PinvouModelRecovery = {
   isActiveRecoveryNotice,
   isActiveChildRecoveryNotice,
   restoreChildRecoveryNotices,
+  recoveryAgentId,
   sameRecoveryReceiptIdentity,
   analyzeRecoveryTimeline,
   // Deprecated (no in-repo callers) — kept only for the frozen classic-bridge

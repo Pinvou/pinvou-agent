@@ -765,3 +765,35 @@ test('Tauri chat-events recorder writes model_recovery row with ts for foregroun
     'child receipts (including agent_id 0) skipped on foreground timeline');
 });
 
+
+test('Review follow-up: restoreChildRecoveryNotices appends only unmatched recovery notices', () => {
+  const previous = [
+    { type: 'user', text: 'old question' },
+    { type: 'assistant', text: 'old answer' },
+    { text: 'waiting notice', modelRecovery: { agent_id: 'c', state: 'waiting', attempt: 1, max_attempts: 5 } },
+  ];
+  const current = [
+    { type: 'user', text: 'optimistic question' },
+    { type: 'assistant', text: '', streaming: true },
+    { text: 'other notice', modelRecovery: { agent_id: 'd', state: 'waiting', attempt: 1, max_attempts: 5 } },
+  ];
+  const restored = restoreChildRecoveryNotices(previous, current);
+  assert.equal(restored.length, 4, 'prior transcript plus one unmatched recovery notice');
+  assert.equal(restored[0].text, 'old question');
+  assert.equal(restored[1].text, 'old answer');
+  assert.equal(restored[2].modelRecovery.agent_id, 'c');
+  assert.equal(restored[3].modelRecovery.agent_id, 'd');
+  assert.ok(!restored.some(item => item.text === 'optimistic question'), 'optimistic user row must not duplicate');
+});
+
+test('Review follow-up: agent_id 0 is a child in the native lane owning-turn scope', () => {
+  const lane = createNativeLane();
+  applyNativeChatEvent(lane, 'chat:transient_error', {
+    model_recovery: { state: 'waiting', agent_id: 0, attempt: 1, max_attempts: 5, next_retry_at_ms: deadline },
+  }, { language: 'en' });
+  const notice = lane.items.find(item => item.modelRecovery);
+  assert.ok(notice, 'agent_id 0 child notice exists');
+  assert.equal(notice.recoveryTurnId, 'agent:0', 'numeric 0 is a real child agent id');
+  assert.equal(lane.timeline.filter(event => event.event === 'model_recovery').length, 0,
+    'child receipt with agent_id 0 stays off the foreground timeline');
+});
