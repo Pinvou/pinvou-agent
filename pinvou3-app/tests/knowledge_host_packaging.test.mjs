@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
@@ -340,6 +341,43 @@ test('existing standalone data and model are adopted with a complete rollback pa
   assert.match(helper, /trap 'rollback_install; exit 129' HUP/u);
   assert.match(helper, /trap 'rollback_install; exit 130' INT/u);
   assert.match(helper, /trap 'rollback_install; exit 143' TERM/u);
+});
+
+test('model_complete recognizes every MODEL_ONNX_CANDIDATES layout', () => {
+  const match = helper.match(/^model_complete\(\) \{\n[\s\S]*?^\}/mu);
+  assert.ok(match, 'model_complete function must exist in helper');
+  const script = `${match[0]}\nmodel_complete "$1"\n`;
+  const completeNames = ['tokenizer.json', 'config.json', 'special_tokens_map.json', 'tokenizer_config.json'];
+  const tmp = mkdtempSync(path.join(tmpdir(), 'kh-model-complete-'));
+  const cases = [
+    { weights: ['model.onnx'], complete: true },
+    { weights: ['onnx/model_int8.onnx'], complete: true },
+    { weights: ['onnx/model.onnx'], complete: true },
+    { weights: [], complete: false },
+  ];
+  try {
+    for (const [index, entry] of cases.entries()) {
+      const dir = path.join(tmp, `case-${index}`);
+      mkdirSync(dir, { recursive: true });
+      for (const rel of entry.weights) {
+        const full = path.join(dir, rel);
+        mkdirSync(path.dirname(full), { recursive: true });
+        writeFileSync(full, 'onnx');
+      }
+      for (const name of completeNames) {
+        writeFileSync(path.join(dir, name), '{}');
+      }
+      const r = spawnSync('sh', ['-c', script, 'sh', dir], { encoding: 'utf8' });
+      assert.equal(r.status === 0, entry.complete, `weights=${JSON.stringify(entry.weights)} stderr=${r.stderr}`);
+      if (entry.complete) {
+        rmSync(path.join(dir, 'config.json'));
+        const missingTokenizer = spawnSync('sh', ['-c', script, 'sh', dir], { encoding: 'utf8' });
+        assert.notEqual(missingTokenizer.status, 0, 'missing tokenizer/config file must still be incomplete');
+      }
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('permanent removal validates the fixed data directory before recursive deletion', () => {
