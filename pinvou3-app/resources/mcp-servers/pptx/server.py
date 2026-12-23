@@ -630,19 +630,12 @@ def _sanitize_filename(name):
     return name[:80]
 
 
-def _safe_join(base, name):
-    full = os.path.abspath(os.path.join(base, name))
-    base_abs = os.path.abspath(base)
-    if not (full == base_abs or full.startswith(base_abs + os.sep)):  # 防 .. 越界
-        full = os.path.join(base_abs, "演示文稿.pptx")
-    stem, ext = os.path.splitext(full)
-    i = 1
-    while os.path.lexists(full):                         # 重名加序号
-        full = "%s(%d)%s" % (stem, i, ext)
-        i += 1
-    return full
-
-
+# DELIBERATE DUPLICATION: pptx and gongwen ship as self-contained packages
+# (mcp_catalog.rs extracts a per-file list for each package; no shared import
+# across packages), so the session-artifacts staging/publish/sweep machinery is
+# intentionally duplicated — every guard/security fix must be applied to BOTH
+# copies (gongwen/server.py). Suffix styles intentionally differ per server's
+# pre-PR convention: pptx 名(1).ext, gongwen 标题 (2).ext.
 def _publish_claim(pending, directory, stem, ext):
     """Publish the staged deck to the first free visible name, never overwriting.
 
@@ -687,7 +680,11 @@ def _publish_claim(pending, directory, stem, ext):
             raise
         try:
             os.unlink(pending)
-        except FileNotFoundError:
+        except OSError:
+            # Tolerate every OSError, not just FileNotFoundError: the caller's
+            # TemporaryDirectory cleanup removes the stage anyway, and a
+            # transient AV/indexer lock on the fresh file must not flip a
+            # completed publish into a reported failure.
             pass
         return out
 
@@ -787,12 +784,25 @@ def _parse_session_artifacts_arg(argv):
     Both `--session-artifacts-dir=/abs/dir` and `--session-artifacts-dir /abs/dir`
     are accepted. Prefer the `=` form when a value could start with `-` (argparse
     treats a leading `-` token in space form as an option). Unknown arguments
-    pass through so host/MCP flags are unaffected. Empty/whitespace values raise
-    ValueError; a bare `--session-artifacts-dir` without a value raises SystemExit(2).
+    pass through so host/MCP flags are unaffected — except abbreviations and
+    near-miss spellings of this flag (e.g. `--session-artif=...` or the typo
+    `--session-artifact-dir=...`), which fail fast on stderr with SystemExit(2)
+    instead of being silently swallowed into a publish into the env/default
+    root. Empty/whitespace values raise ValueError; a bare
+    `--session-artifacts-dir` without a value raises SystemExit(2).
     """
-    parser = argparse.ArgumentParser(prog="pinvou3-pptx", add_help=False)
+    parser = argparse.ArgumentParser(prog="pinvou3-pptx", add_help=False,
+                                     allow_abbrev=False)
     parser.add_argument("--session-artifacts-dir", default=None)
-    args, _ = parser.parse_known_args(argv)
+    args, unknown = parser.parse_known_args(argv)
+    for token in unknown:
+        # allow_abbrev=False already rejects prefix shortcuts; this scan also
+        # catches near-miss spellings. The correctly spelled flag is consumed
+        # by the parser and never lands in unknown.
+        if token.startswith("--session-artif"):
+            print("Unknown flag: %s (expected --session-artifacts-dir)" % token,
+                  file=sys.stderr)
+            raise SystemExit(2)
     value = args.session_artifacts_dir
     if value is not None and not value.strip():
         raise ValueError("--session-artifacts-dir must be a non-empty path")
@@ -807,6 +817,10 @@ _STAGE_DIR_PREFIX = ".pptx-"
 _STAGE_DIR_MAX_AGE_SECONDS = 3600
 
 
+# DELIBERATE DUPLICATION: same rationale as _publish_claim above — pptx and
+# gongwen are self-contained packages, so this sweep is duplicated on purpose;
+# sync every guard/security fix to gongwen/server.py (the stage prefix and
+# suffix styles stay per-server by design).
 def _sweep_stale_stage_dirs(artifacts_root, now=None):
     now = time.time() if now is None else now
     # Validate the root before sweeping: a symlinked artifacts root makes the
@@ -871,7 +885,15 @@ def make_pptx(theme="business-blue", slides=None, filename="演示文稿"):
     spec = {"theme": theme, "slides": slides}
     try:
         art = _prepare_session_artifacts_dir(_session_artifacts_root())
-    except OSError:
+    except OSError as e:
+        # Differentiate guard causes without leaking configured paths:
+        # "Redirected" = symlink/junction rejection, "Invalid" = relative or
+        # otherwise malformed path, any other OSError = creation failure.
+        if "Redirected" in str(e):
+            return {"ok": False,
+                    "error": "配置的会话产物目录是符号链接/junction 重定向，已拒绝写入。"}
+        if "Invalid" in str(e):
+            return {"ok": False, "error": "已配置的会话产物目录路径无效（必须是绝对路径）。"}
         return {"ok": False, "error": "无法创建已配置的 PPT 产物目录。"}
     try:
         # The remote inventory scans this directory as soon as the turn
@@ -926,19 +948,13 @@ def make_pptx(theme="business-blue", slides=None, filename="演示文稿"):
 # ≤30, enum values ≤1000, enum literals ≤75000 bytes; encoded bytes 120000
 # and the enum-length check threshold 250 unchanged; source comparison, not
 # a documented clause). Loosening them means changing the CodeWhale
-# constants and syncing the parent-repo mirror scripts. The T11 engine batch
-# (CodeWhale #143–#147) landed on the parent gitlink through the close-out
-# re-pin (2026-11-24, cc2adf8ef9), so the pinned engine now enforces these
-# aligned budgets directly: the union's ceiling is the layout count and
-# adding a layout is "just add a branch". (Historical pre-T11 window: the
-# engine's anyOf branch cap was 10 and this schema's 10 branches sat exactly
-# at that cap, so a new layout made the pinned engine omit the make_pptx
-# tool from that request with a warning while the remaining tools still
-# shipped; the build failed outright only when an explicit tool_choice
-# forced the omitted tool.) The union
-# itself is legal on the current engine: nested multi-branch anyOf
-# is kept and accepted as-is (flattening happens only at the root
-# combination level).
+# constants and syncing the parent-repo mirror scripts. The T11 engine
+# batch (CodeWhale #143–#146) landed on the parent gitlink through the
+# 2026-11-24 close-out re-pin, so the aligned budgets are the shipped
+# caps: the union's ceiling is the layout count and an 11th layout is an
+# ordinary branch addition ("just add a branch"). The union itself is
+# legal on the shipped engine: nested multi-branch anyOf is kept and
+# accepted as-is (flattening happens only at the root combination level).
 def _slides_item_branch(layout, layout_label, required, blurb, fields):
     """Build one per-layout branch of slides.items: explicit type:object
     plus that layout's own required.

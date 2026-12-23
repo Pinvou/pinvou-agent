@@ -165,16 +165,12 @@ def _sanitize_filename(name):
     return re.sub(r'[\\/:*?"<>|\r\n]+', "_", name)[:80]
 
 
-def _unique_path(d, base, ext=".docx"):
-    """文件名碰撞时自动加 (2)(3)…,避免跨会话同标题相互覆盖丢件。"""
-    p = os.path.join(d, base + ext)
-    n = 2
-    while os.path.lexists(p):
-        p = os.path.join(d, "%s (%d)%s" % (base, n, ext))
-        n += 1
-    return p
-
-
+# DELIBERATE DUPLICATION: gongwen and pptx ship as self-contained packages
+# (mcp_catalog.rs extracts a per-file list for each package; no shared import
+# across packages), so the session-artifacts staging/publish/sweep machinery is
+# intentionally duplicated — every guard/security fix must be applied to BOTH
+# copies (pptx/server.py). Suffix styles intentionally differ per server's
+# pre-PR convention: gongwen 标题 (2).ext, pptx 名(1).ext.
 def _publish_claim(pending, directory, base, ext=".docx"):
     """把隐藏 stage 里的 pending 发布成 directory 下第一个空位的可见名(绝不覆盖)。
 
@@ -213,7 +209,11 @@ def _publish_claim(pending, directory, base, ext=".docx"):
             raise
         try:
             os.unlink(pending)
-        except FileNotFoundError:
+        except OSError:
+            # Tolerate every OSError, not just FileNotFoundError: the caller's
+            # TemporaryDirectory cleanup removes the stage anyway, and a
+            # transient AV/indexer lock on the fresh file must not flip a
+            # completed publish into a reported failure.
             pass
         return out
 
@@ -257,12 +257,23 @@ def _parse_session_artifacts_arg(argv):
 
     同时接受 `--session-artifacts-dir=/abs/dir` 与 `--session-artifacts-dir /abs/dir`;
     值以 `-` 开头时须用 `=` 形式(argparse 在空格形式会把 `-` 开头的值当选项)。
-    parse_known_args 放行未知参数;空串/纯空白值抛 ValueError,缺值由 argparse
-    以 SystemExit(2) 退出;add_help=False 保证不劫持宿主 --help。
+    parse_known_args 放行未知参数,但本旗标的缩写与近似拼写(如 `--session-artif=...`
+    或误写 `--session-artifact-dir=...`)必须 fail-fast(stderr 一行 + SystemExit(2)),
+    而不是被静默吞掉后把产物写进 env/默认根:allow_abbrev 已关闭,残余参数里任何
+    `--session-artif` 前缀的 token 都拒绝。空串/纯空白值抛 ValueError,缺值由
+    argparse 以 SystemExit(2) 退出;add_help=False 保证不劫持宿主 --help。
     """
-    parser = argparse.ArgumentParser(prog="pinvou3-gongwen", add_help=False)
+    parser = argparse.ArgumentParser(prog="pinvou3-gongwen", add_help=False,
+                                     allow_abbrev=False)
     parser.add_argument("--session-artifacts-dir", default=None)
-    args, _ = parser.parse_known_args(argv)
+    args, unknown = parser.parse_known_args(argv)
+    for token in unknown:
+        # allow_abbrev=False 已挡掉前缀缩写;这里再拦近似拼写。拼写正确的旗标
+        # 会被解析器识别,不会落入 unknown。
+        if token.startswith("--session-artif"):
+            print("Unknown flag: %s (expected --session-artifacts-dir)" % token,
+                  file=sys.stderr)
+            raise SystemExit(2)
     value = args.session_artifacts_dir
     if value is not None and not value.strip():
         raise ValueError("--session-artifacts-dir must be a non-empty path")
@@ -277,6 +288,10 @@ _STAGE_DIR_PREFIX = ".gongwen-"
 _STAGE_DIR_MAX_AGE_SECONDS = 3600
 
 
+# DELIBERATE DUPLICATION: same rationale as _publish_claim above — gongwen and
+# pptx are self-contained packages, so this sweep is duplicated on purpose;
+# sync every guard/security fix to pptx/server.py (the stage prefix and suffix
+# styles stay per-server by design).
 def _sweep_stale_stage_dirs(artifacts_root, now=None):
     now = time.time() if now is None else now
     # 先验证根,再清扫:符号链接的产物根会让扫描落进本会话并不拥有的真实目录
@@ -408,7 +423,15 @@ def make_gongwen(filename=None, **fields):
         fname = "公文-" + fname
     try:
         directory = _artifacts_dir()
-    except OSError:
+    except OSError as e:
+        # Differentiate guard causes without leaking configured paths:
+        # "Redirected" = symlink/junction rejection, "Invalid" = relative or
+        # otherwise malformed path, any other OSError = creation failure.
+        if "Redirected" in str(e):
+            return {"ok": False,
+                    "error": "配置的会话产物目录是符号链接/junction 重定向，已拒绝写入。"}
+        if "Invalid" in str(e):
+            return {"ok": False, "error": "已配置的会话产物目录路径无效（必须是绝对路径）。"}
         return {"ok": False, "error": "无法创建已配置的公文产物目录。"}
     try:
         # Publish into the resolved root shared with the startup sweep, whether

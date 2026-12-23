@@ -34,12 +34,17 @@ def _load_server_module():
 try:
     server = _load_server_module()
 except ModuleNotFoundError as exc:
-    try:
+    # Dep-less host: under pytest collection ("pytest" is already in
+    # sys.modules) use the module-level skip so pytest reports a clean skip;
+    # under the plain native runner print the [SKIP] line and exit 0 — a
+    # missing optional dependency must never become a failure exit or a
+    # traceback.
+    if "pytest" in sys.modules:
         import pytest
-    except ModuleNotFoundError:
-        print("[SKIP] gongwen server dependencies unavailable: %s" % exc)
-        raise SystemExit(0)
-    pytest.skip("gongwen server dependencies unavailable: %s" % exc, allow_module_level=True)
+        pytest.skip("gongwen server dependencies unavailable: %s" % exc,
+                    allow_module_level=True)
+    print("[SKIP] gongwen server dependencies unavailable: %s" % exc)
+    sys.exit(0)
 
 gbt9704_styles = server.gbt9704_styles
 
@@ -243,6 +248,9 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
                 result = server.make_gongwen(**REQUEST["params"]["arguments"])
             self.assertFalse(result["ok"], result)
             self.assertIn("产物目录", result["error"], result)
+            # Redirect rejections must carry the redirect-specific message
+            # (no longer collapsed into the generic creation failure).
+            self.assertIn("重定向", result["error"], result)
             self.assertEqual(os.listdir(target), [], "不得在重定向目标下创建产物目录")
 
     def test_redirected_artifact_directory_is_rejected(self):
@@ -256,6 +264,7 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
                 result = server.make_gongwen(**REQUEST["params"]["arguments"])
             self.assertFalse(result["ok"], result)
             self.assertIn("产物目录", result["error"], result)
+            self.assertIn("重定向", result["error"], result)
             self.assertEqual(os.listdir(target), [], "不得写入重定向的产物目录")
 
     def test_relative_artifacts_directory_is_rejected(self):
@@ -271,6 +280,8 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
                 os.chdir(cwd)
             self.assertFalse(result["ok"], result)
             self.assertIn("产物目录", result["error"], result)
+            # Relative-path rejection must carry the invalid-path message.
+            self.assertIn("无效", result["error"], result)
             self.assertEqual(os.listdir(root), [], "相对路径配置不得在进程当前目录建目录或落盘")
 
     def test_stage_cleanup_failure_after_publish_still_reports_success(self):
@@ -364,6 +375,7 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
                     result = server.make_gongwen(**REQUEST["params"]["arguments"])
                 self.assertFalse(result["ok"], (suffix, result))
                 self.assertIn("产物目录", result["error"], (suffix, result))
+                self.assertIn("重定向", result["error"], (suffix, result))
                 self.assertEqual(os.listdir(target), [], "尾随分隔符不得绕过重定向守卫: %r" % suffix)
 
     def test_trailing_separator_session_directory_is_rejected(self):
@@ -378,6 +390,7 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
                 result = server.make_gongwen(**REQUEST["params"]["arguments"])
             self.assertFalse(result["ok"], result)
             self.assertIn("产物目录", result["error"], result)
+            self.assertIn("重定向", result["error"], result)
             self.assertEqual(os.listdir(target), [], "尾随分隔符不得绕过会话目录守卫")
 
     def test_publish_claim_takes_next_free_name(self):
@@ -483,6 +496,38 @@ class GongwenPublishFallbackTest(_IsolatedTestCase):
                         self.assertEqual(handle.read(), b"ORIGINAL")
                     with open(out, "rb") as handle:
                         self.assertEqual(handle.read(), b"NEW PAYLOAD")
+
+    def test_stage_unlink_failure_after_fallback_publish_still_succeeds(self):
+        # Regression pin: the O_EXCL fallback's final unlink of the stage
+        # pending must tolerate every OSError (e.g. a transient Windows
+        # AV/indexer lock on the fresh file — exactly the link-less/sandbox
+        # environments the fallback targets) instead of flipping a completed
+        # publish into a reported failure and a colliding retry. The caller's
+        # TemporaryDirectory cleanup removes the stage anyway, so the unlink
+        # is redundant and must never mask success.
+        with tempfile.TemporaryDirectory() as root:
+            existing = os.path.join(root, "result.docx")
+            with open(existing, "wb") as handle:
+                handle.write(b"ORIGINAL")
+            pending = os.path.join(root, "pending.docx")
+            with open(pending, "wb") as handle:
+                handle.write(b"NEW PAYLOAD")
+            real_unlink = os.unlink
+
+            def flaky_unlink(path, *args, **kwargs):
+                if os.path.abspath(str(path)) == os.path.abspath(pending):
+                    raise PermissionError(errno.EACCES, "fixture AV/indexer lock")
+                return real_unlink(path, *args, **kwargs)
+
+            with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "unsupported")):
+                with patch.object(os, "unlink", side_effect=flaky_unlink):
+                    out = server._publish_claim(pending, root, "result")
+            self.assertEqual(os.path.basename(out), "result (2).docx", out)
+            self.assertTrue(os.path.isfile(out), out)
+            with open(out, "rb") as handle:
+                self.assertEqual(handle.read(), b"NEW PAYLOAD")
+            with open(existing, "rb") as handle:
+                self.assertEqual(handle.read(), b"ORIGINAL")
 
     def test_two_sequential_calls_on_linkless_fs_get_distinct_paths(self):
         with tempfile.TemporaryDirectory() as root:
@@ -632,8 +677,34 @@ class GongwenFlagParsingAndStartupTest(_IsolatedTestCase):
             with self.subTest(argv=argv):
                 with self.assertRaises(ValueError):
                     server._parse_session_artifacts_arg(argv)
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(SystemExit) as ctx:
             server._parse_session_artifacts_arg(["--session-artifacts-dir"])
+        # Exit-code contract: startup failures must exit exactly 2.
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_parse_rejects_abbreviated_and_typoed_flag(self):
+        # allow_abbrev=False rejects prefix abbreviations; the unknown-arg scan
+        # also rejects near-miss spellings. Both must fail fast with
+        # SystemExit(2) instead of being silently swallowed into a publish
+        # into the env/default root.
+        for argv in (
+            ["--session-artif=/abs/path"],
+            ["--session-artifact-dir=/abs/path"],
+            ["--session-artifacts=/abs/path"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit) as ctx:
+                    server._parse_session_artifacts_arg(argv)
+                self.assertEqual(ctx.exception.code, 2)
+        # The correctly spelled flag still works in both forms.
+        self.assertEqual(
+            server._parse_session_artifacts_arg(["--session-artifacts-dir=/abs/path"]),
+            "/abs/path",
+        )
+        self.assertEqual(
+            server._parse_session_artifacts_arg(["--session-artifacts-dir", "/abs/path"]),
+            "/abs/path",
+        )
 
     def _assert_startup_rejected(self, args):
         proc = subprocess.Popen(
@@ -646,7 +717,8 @@ class GongwenFlagParsingAndStartupTest(_IsolatedTestCase):
             # stdin pipe stays open: a server that reads stdin would block instead
             # of exiting, and wait(timeout=5) would raise TimeoutExpired.
             rc = proc.wait(timeout=5)
-            self.assertNotEqual(rc, 0, "expected non-zero startup exit")
+            # Exit-code contract: startup failures must exit exactly 2.
+            self.assertEqual(rc, 2, "expected fail-fast startup exit 2")
             stderr = proc.stderr.read().decode("utf-8", errors="replace")
             self.assertTrue(stderr.strip(), "expected concise error on stderr")
         finally:
@@ -670,6 +742,10 @@ class GongwenFlagParsingAndStartupTest(_IsolatedTestCase):
                 ["--session-artifacts-dir="],
                 ["--session-artifacts-dir=   "],
                 [f"--session-artifacts-dir={link_artifacts}"],
+                # Abbreviated / typo'd flags fail fast too (the value itself is
+                # a valid directory; rejection is solely the misspelled flag).
+                [f"--session-artif={target}"],
+                [f"--session-artifact-dir={target}"],
             ]
             for args in cases:
                 with self.subTest(args=args):

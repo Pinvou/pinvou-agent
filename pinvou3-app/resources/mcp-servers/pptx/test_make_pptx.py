@@ -61,12 +61,15 @@ try:
     server = _load_server_module()
     from pptx import Presentation
 except ModuleNotFoundError as exc:
-    try:
+    # 缺依赖宿主的干净跳过:pytest 收集中(pytest 已在 sys.modules)用模块级 skip
+    # 让 pytest 报 skip;原生 runner 则打印 [SKIP] 行后以 0 退出 —— 缺可选依赖
+    # 绝不能变成失败退出码或 traceback。
+    if "pytest" in sys.modules:
         import pytest
-    except ModuleNotFoundError:
-        print("[SKIP] pptx server dependencies unavailable: %s" % exc)
-        raise SystemExit(0)
-    pytest.skip("pptx server dependencies unavailable: %s" % exc, allow_module_level=True)
+        pytest.skip("pptx server dependencies unavailable: %s" % exc,
+                    allow_module_level=True)
+    print("[SKIP] pptx server dependencies unavailable: %s" % exc)
+    sys.exit(0)
 
 
 from contextlib import contextmanager  # noqa: E402
@@ -214,6 +217,8 @@ def test_relative_configured_directory_is_rejected():
             os.chdir(cwd)
         assert result.get("ok") is False, result
         assert "产物目录" in result.get("error", ""), result
+        # 相对路径拒绝必须带回「路径无效」专属文案。
+        assert "无效" in result.get("error", ""), result
         assert os.listdir(scratch) == [], "相对路径配置不得在进程当前目录建目录或落盘"
 
 
@@ -301,6 +306,8 @@ def test_redirected_session_directory_is_rejected():
         with patch.object(server, "_session_artifacts_dir", destination):
             result = server.make_pptx(slides=[{"layout": "cover", "title": "会话目录"}])
         assert result.get("ok") is False and "产物目录" in result.get("error", ""), result
+        # 重定向拒绝必须带回重定向专属文案(不再折叠成笼统的「无法创建」)。
+        assert "重定向" in result.get("error", ""), result
         assert os.listdir(target) == [], "不得在重定向目标下创建产物目录"
 
 
@@ -316,6 +323,8 @@ def test_redirected_artifact_directory_is_rejected():
         with patch.object(server, "_session_artifacts_dir", destination):
             result = server.make_pptx(slides=[{"layout": "cover", "title": "产物目录"}])
         assert result.get("ok") is False and "产物目录" in result.get("error", ""), result
+        # 重定向拒绝必须带回重定向专属文案。
+        assert "重定向" in result.get("error", ""), result
         assert os.listdir(target) == [], "不得写入重定向的产物目录"
 
 
@@ -355,7 +364,7 @@ def test_session_lock_filename_is_prefixed():
 
 @case("会话模式: 悬空符号链接占用名取后缀不穿透")
 def test_dangling_symlink_collision_takes_suffix():
-    # 撞名占位必须识别悬空链接本体(os.link EEXIST / _unique_path lexists)
+    # 撞名占位必须识别悬空链接本体(_publish_claim 的 os.link EEXIST 原子占位)
     # 并取下一个空位后缀,链接与链接目标都保持原样。
     with tempfile.TemporaryDirectory(dir=_TMP) as root:
         outside = os.path.join(root, "outside")
@@ -411,6 +420,7 @@ def test_trailing_separator_artifact_directory_is_rejected():
                 result = server.make_pptx(slides=[{"layout": "cover", "title": "尾随分隔符"}])
             assert result.get("ok") is False and "产物目录" in result.get("error", ""), \
                 (suffix, result)
+            assert "重定向" in result.get("error", ""), (suffix, result)
             assert os.listdir(target) == [], "尾随分隔符不得绕过重定向守卫: %r" % suffix
 
 
@@ -428,6 +438,7 @@ def test_trailing_separator_session_directory_is_rejected():
         with patch.object(server, "_session_artifacts_dir", destination):
             result = server.make_pptx(slides=[{"layout": "cover", "title": "会话目录"}])
         assert result.get("ok") is False and "产物目录" in result.get("error", ""), result
+        assert "重定向" in result.get("error", ""), result
         assert os.listdir(target) == [], "尾随分隔符不得绕过会话目录守卫"
 
 
@@ -465,7 +476,7 @@ def test_sweep_does_not_follow_symlinked_root():
 @case("发布占位: 可见名被占时取后缀不覆盖已有产物")
 def test_publish_claim_takes_next_free_name():
     # 撞名发布的原子占位:可见名已被占用(含并发进程抢先)时不得覆盖,必须
-    # 按 _safe_join 同一序列落到下一个后缀。
+    # 按 _publish_claim 的同一后缀序列落到下一个空位。
     with tempfile.TemporaryDirectory(dir=_TMP) as root:
         existing = os.path.join(root, "result.pptx")
         with open(existing, "wb") as f:
@@ -580,13 +591,15 @@ def test_slides_json_string():
 # ── 8. 回归:不再产生调试落盘文件 ───────────────────────────────────────
 @case("8. 回归:不产生 ~/_make_pptx_debug.json")
 def test_no_debug_dump():
-    debug = os.path.join(os.path.expanduser("~"), "_make_pptx_debug.json")
-    if os.path.exists(debug):
-        os.remove(debug)  # 清掉旧版可能残留的,确保是干净判断
-    server.make_pptx(theme="business-blue",
-                     slides=[{"layout": "cover", "title": "debug 回归"}],
-                     filename="test_nodebug")
-    assert not os.path.exists(debug), "make_pptx 不应再写调试文件 %s" % debug
+    # HOME 指向测试临时目录:清理与断言只落在临时区,绝不触碰真实用户主目录。
+    with patch.dict(os.environ, {"HOME": _TMP}):
+        debug = os.path.join(os.path.expanduser("~"), "_make_pptx_debug.json")
+        if os.path.exists(debug):
+            os.remove(debug)  # 清掉旧版可能残留的,确保是干净判断
+        server.make_pptx(theme="business-blue",
+                         slides=[{"layout": "cover", "title": "debug 回归"}],
+                         filename="test_nodebug")
+        assert not os.path.exists(debug), "make_pptx 不应再写调试文件 %s" % debug
 
 
 # ── 9. MCP 协议冒烟(子进程)─────────────────────────────────────────────
@@ -733,15 +746,11 @@ def test_slides_schema_items_pin():
     assert isinstance(branches, list) and branches, "items must be an anyOf union, got %r" % branches
     # One branch per layout. The count is the layout set, NOT a budget
     # boundary: the constrained-route resource budgets are aligned to the
-    # walle conf.go source defaults since 2026-11-05 (anyOf ≤ 500 branches,
-    # ≤ 3000 properties, depth ≤ 30), and since the close-out re-pin
-    # (2026-11-24, cc2adf8ef9) the pinned engine enforces those budgets
-    # directly, so the union's ceiling is the layout count. (Historical
-    # pre-T11 window: the engine capped anyOf at 10 and these 10 branches
-    # sat exactly AT that shipped limit — adding a layout made the pinned
-    # engine omit the make_pptx tool from that request with a warning; the
-    # build kept the remaining tools and failed outright only when an
-    # explicit tool_choice forced the omitted tool.)
+    # walle conf.go source defaults since 2026-11-05 (anyOf ≤ 500
+    # branches, ≤ 3000 properties, depth ≤ 30) and are the shipped caps
+    # since the 2026-11-24 close-out re-pin landed the T11 engine batch
+    # (CodeWhale #143–#146) on the parent gitlink — adding a layout is an
+    # ordinary branch addition.
     assert len(branches) == len(server.LAYOUTS), \
         "one branch per layout (%d), got %d" % (len(server.LAYOUTS), len(branches))
     # Per-branch required = exactly the fields the renderer reads and draws
@@ -1104,6 +1113,38 @@ def test_publish_claim_non_eexist_fallback_preserves_original():
                 assert f.read() == b"NEW PAYLOAD"
 
 
+@case("发布回退: 收尾 unlink 失败不翻转已完成的发布")
+def test_stage_unlink_failure_after_fallback_publish_still_succeeds():
+    # 回归钉:O_EXCL 回退里删除 stage pending 的收尾 unlink 若抛出非
+    # FileNotFoundError 的 OSError(如 Windows AV/索引器短暂锁住新文件 —— 正是
+    # 回退针对的无硬链接/沙箱环境),不得把已完成的发布翻转成 ok:False + 抢占
+    # 重复后缀名的重试。stage 目录由调用方的 TemporaryDirectory 清理兜底,
+    # 收尾 unlink 本身是冗余的,必须容忍所有 OSError。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        existing = os.path.join(root, "result.pptx")
+        with open(existing, "wb") as f:
+            f.write(b"ORIGINAL")
+        pending = os.path.join(root, "pending.pptx")
+        with open(pending, "wb") as f:
+            f.write(b"NEW PAYLOAD")
+        real_unlink = os.unlink
+
+        def flaky_unlink(path, *args, **kwargs):
+            if os.path.abspath(str(path)) == os.path.abspath(pending):
+                raise PermissionError(errno.EACCES, "fixture AV/indexer lock")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "unsupported")):
+            with patch.object(os, "unlink", side_effect=flaky_unlink):
+                out = server._publish_claim(pending, root, "result", ".pptx")
+        assert os.path.basename(out) == "result(1).pptx", out
+        assert os.path.isfile(out), out
+        with open(out, "rb") as f:
+            assert f.read() == b"NEW PAYLOAD", out
+        with open(existing, "rb") as f:
+            assert f.read() == b"ORIGINAL", out
+
+
 @case("发布回退: 无硬链接时连续两次同名调用生成两个独立产物")
 def test_linkless_sequential_calls_get_distinct_paths():
     with tempfile.TemporaryDirectory(dir=_TMP) as root:
@@ -1262,8 +1303,33 @@ def test_parse_session_artifacts_arg_rejects_empty():
     ):
         with _assert_raises(ValueError):
             server._parse_session_artifacts_arg(argv)
-    with _assert_raises(SystemExit):
+    try:
         server._parse_session_artifacts_arg(["--session-artifacts-dir"])
+    except SystemExit as exc:
+        # 退出码契约:启动失败必须正好是 2(下游 #940 生产者按码分派)。
+        assert exc.code == 2, "bare flag without a value must exit 2, got %r" % exc.code
+    else:
+        raise AssertionError("bare --session-artifacts-dir must raise SystemExit(2)")
+
+
+@case("旗标解析: 缩写/误写旗标快速拒绝,不静默吞掉")
+def test_parse_session_artifacts_arg_rejects_abbrev_and_typo():
+    # allow_abbrev=False 挡前缀缩写;unknown 扫描拦近似拼写 —— 否则一次生产者
+    # 侧的笔误会静默落进 env/默认根。两条路都走 stderr + SystemExit(2)。
+    for argv in (
+        ["--session-artif=/abs/path"],
+        ["--session-artifact-dir=/abs/path"],
+        ["--session-artifacts=/abs/path"],
+    ):
+        try:
+            server._parse_session_artifacts_arg(argv)
+        except SystemExit as exc:
+            assert exc.code == 2, "typo flag must exit 2, got %r" % exc.code
+        else:
+            raise AssertionError("typo/abbrev flag %r must be rejected" % argv)
+    # 正确拼写不受影响(= 与空格两种形式仍然都收)。
+    assert server._parse_session_artifacts_arg(["--session-artifacts-dir=/abs/path"]) == "/abs/path"
+    assert server._parse_session_artifacts_arg(["--session-artifacts-dir", "/abs/path"]) == "/abs/path"
 
 
 def _assert_startup_rejected(extra_args):
@@ -1275,7 +1341,8 @@ def _assert_startup_rejected(extra_args):
         # stdin 管道保持不关闭:若 server 进入 MCP stdin 读取循环会挂住超时,
         # 只有启动阶段 fail-fast 才能在超时内直接退出。
         rc = proc.wait(timeout=5)
-        assert rc != 0, "expected non-zero startup exit code"
+        # 退出码契约:启动失败必须正好是 2(#940 生产者按码分派)。
+        assert rc == 2, "expected fail-fast startup exit code 2, got %r" % rc
         stderr = proc.stderr.read().decode("utf-8", errors="replace")
         assert stderr.strip(), "expected concise startup error on stderr"
     finally:
@@ -1301,6 +1368,9 @@ def test_startup_fail_fast_on_invalid_session_artifacts_dir():
             ["--session-artifacts-dir="],
             ["--session-artifacts-dir=   "],
             [f"--session-artifacts-dir={link_artifacts}"],
+            # 缩写/误写旗标同样 fail-fast(值本身合法,拒绝只因为旗标拼错)。
+            [f"--session-artif={target}"],
+            [f"--session-artifact-dir={target}"],
         ):
             _assert_startup_rejected(args)
         assert os.listdir(target) == [], "重定向守卫不得在目标目录建产物目录"
