@@ -7,8 +7,10 @@
 //! search saves, the CLI model add/edit/search-set lanes, remote knowledge,
 //! and IMA (the capture, the restore record, and the peer-guarded undo). The
 //! CLI `models edit` mutate-error rollback also routes through
-//! `restore_credential_after_failed_commit` here; only the provider lanes
-//! (`providers/mod.rs`) keep their own peer-guard shapes on purpose. All
+//! `restore_credential_after_failed_commit` here; provider Replace and
+//! KeepExisting-with-key capture and commit-failure restore also call into this
+//! module (only provider-specific take-back/Delete divergence guards stay local
+//! in `providers/mod.rs`). All
 //! callers of this helper share the non-CAS peer-guard residuals stated on
 //! `restore_credential_after_failed_commit` (guard read and restoring
 //! set/delete are separate per-key acquisitions, and the comparison is
@@ -51,16 +53,13 @@ pub enum CredentialRestore {
     /// reported failure still leaves the resolved credential working (the
     /// prior absence, including the empty-prior-configuration case, is
     /// preserved by the rollback).
-    /// Scope, stated honestly (review round-5, reconciled round-52): Absent
-    /// covers BOTH a verified absence (the capture gate ran the read and
-    /// answered None on a reachable keyring — the GUI Replace arm over an
-    /// existing record) and a shape whose capture gate either SKIPS the read
-    /// (the GUI Replace/KeepExisting arms on a fresh id) or ASSUMES absence on
-    /// an unreachable miss (the GUI/CLI search first key and the CLI add
-    /// lane, where the fresh-key carve-out proceeds) — a skipped or unverified read
-    /// assumes absence, so the peer guard still deletes only what this save wrote,
-    /// but an orphaned pre-existing secret sitting at the reference is
-    /// overwritten without capture (tracked in #992).
+    /// Scope, stated honestly: Absent covers BOTH a verified absence (the
+    /// capture read ran and answered `None` on a reachable keyring — the GUI
+    /// Replace arm over a previously empty slot and fresh ids) and a first-key
+    /// carve-out that ASSUMES absence on an unreachable miss (the GUI/CLI
+    /// search first key and the CLI add lane, where the fresh-key carve-out
+    /// proceeds on an ambiguous `None` miss). On a reachable backend the peer
+    /// guard deletes only the `written` value this save put in place.
     Absent {
         reference: CredentialReference,
         /// The value this save wrote under `reference`; the restore only
@@ -221,9 +220,16 @@ pub fn restore_credential_after_failed_commit(
         return Ok(());
     }
     match previous {
-        Some(previous) => store
-            .set(reference, previous)
-            .map_err(|error| CredentialRestoreFailure::Restore(error.user_message())),
+        Some(previous) => {
+            if previous == written {
+                // Guard already verified current == written: identical value
+                // needs no extra keyring write (avoids a duplicate ACL prompt).
+                return Ok(());
+            }
+            store
+                .set(reference, previous)
+                .map_err(|error| CredentialRestoreFailure::Restore(error.user_message()))
+        }
         None => store
             .delete(reference)
             .map_err(|error| CredentialRestoreFailure::Delete(error.user_message())),

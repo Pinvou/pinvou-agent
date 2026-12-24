@@ -1062,12 +1062,15 @@ impl SavedModel {
             .unwrap_or_else(|| CredentialReference::for_model(&self.id))
     }
 
-    /// The stored pointer this model may follow: only a non-empty-account
-    /// reference in the model API key service namespace. A foreign-service
-    /// pointer (hand-edited settings naming a search/connector/ACP slot) is
-    /// ignored for reads, overwrites and deletes. Cross-record accounts
-    /// claimed by live sibling models are rewritten to this model's canonical
-    /// reference by `UserPrefs` load/transaction normalization.
+    /// The stored pointer this model may follow: only a non-empty-account,
+    /// expected-version reference in the model API key service namespace. A
+    /// foreign-service pointer (hand-edited settings naming a
+    /// search/connector/ACP slot) is ignored for reads, overwrites and deletes.
+    /// `UserPrefs` normalization moves non-owner duplicates of a custom account
+    /// and claimants of another row's canonical slot to this model's canonical
+    /// reference (the deterministic first owner is never rewritten). Hand-edited
+    /// permutations of two distinct custom slots cannot be disambiguated
+    /// statelessly and are not claimed to be caught here.
     pub fn validated_credential_reference(&self) -> Option<CredentialReference> {
         let expected = CredentialReference::for_model(&self.id);
         self.credential_ref
@@ -1576,6 +1579,29 @@ pub(crate) fn scheduled_quarantine_evidence_present() -> bool {
                 && entry.file_type().is_ok_and(|kind| kind.is_file())
         })
     })
+}
+
+/// Account comparison for credential cross-record guards. Windows Credential
+/// Manager `TargetName` values are case-insensitive (`CREDENTIALW`), while other
+/// platforms' account strings are compared exactly.
+#[cfg(windows)]
+pub(crate) fn credential_accounts_match(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn credential_accounts_match(a: &str, b: &str) -> bool {
+    a == b
+}
+
+#[cfg(windows)]
+pub(crate) fn credential_account_key(account: &str) -> String {
+    account.to_ascii_lowercase()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn credential_account_key(account: &str) -> String {
+    account.to_string()
 }
 
 impl UserPrefs {
@@ -2418,37 +2444,74 @@ impl UserPrefs {
     /// claims stay honored. Returns true when any pointer changed so load
     /// normalization can persist the repair.
     pub fn normalize_credential_pointers(&mut self) -> bool {
+        // Repair only:
+        //  - empty-account pointers -> own canonical (no keyring entry can exist
+        //    under an empty account, so this never detaches a live key), and
+        //  - canonical-slot claims of ANOTHER live record (canonical accounts
+        //    are owned by their named id; the named record itself is never
+        //    rewritten because `own canonical` short-circuits first), and
+        //  - non-owner duplicates of a shared noncanonical custom account: ONE
+        //    deterministic first claimant per custom account (saved_models Vec
+        //    order for models; fixed provider priority for search) KEEPS the
+        //    custom pointer, while later non-owner claimants fall back to their
+        //    own canonical slots in memory. That way duplicating a record block
+        //    never detaches the original row from its custom secret.
+        // Only validated pointers claim accounts: version-mismatched refs are
+        // ignored by validators and must not evict a valid custom pointer.
+        // Honest boundary: stateless load cannot distinguish a hand-edited
+        // permutation of two DIFFERENT custom slots from two intentional custom
+        // slots (each has one claimant). App/CLI saves never synthesize or swap
+        // custom pointers; they always write server-derived canonical slots.
         let models = &mut self.advanced.saved_models;
         let model_service = CredentialReference::for_model("").service;
         let canonical_accounts: Vec<String> = models
             .iter()
             .map(|model| CredentialReference::for_model(&model.id).account)
             .collect();
-        let tracked_accounts: Vec<Option<String>> = models
+        let validated_accounts: Vec<Option<String>> = models
             .iter()
             .map(|model| {
                 model
-                    .credential_ref
-                    .as_ref()
-                    .filter(|reference| reference.service == model_service)
-                    .map(|reference| reference.account.clone())
+                    .validated_credential_reference()
+                    .map(|reference| reference.account)
             })
             .collect();
+        let own_canonical_accounts: Vec<String> = canonical_accounts.clone();
+        let mut custom_owners: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (index, account) in validated_accounts.iter().enumerate() {
+            if let Some(account) = account
+                && !credential_accounts_match(account, &own_canonical_accounts[index])
+            {
+                custom_owners
+                    .entry(credential_account_key(account))
+                    .or_insert(index);
+            }
+        }
         let mut changed = false;
 
         for (index, model) in models.iter_mut().enumerate() {
             let own_canonical = CredentialReference::for_model(&model.id);
             let replace = match model.credential_ref.as_ref() {
                 Some(reference) if reference.service == model_service => {
-                    let sibling_claims_account = canonical_accounts
-                        .iter()
-                        .enumerate()
-                        .any(|(other, account)| other != index && account == &reference.account)
-                        || tracked_accounts.iter().enumerate().any(|(other, account)| {
-                            other != index && account.as_deref() == Some(reference.account.as_str())
-                        });
-                    reference.account.is_empty()
-                        || (sibling_claims_account && reference.account != own_canonical.account)
+                    if reference.account.is_empty() {
+                        true
+                    } else if reference.version != own_canonical.version
+                        || credential_accounts_match(&reference.account, &own_canonical.account)
+                    {
+                        false
+                    } else {
+                        canonical_accounts
+                            .iter()
+                            .enumerate()
+                            .any(|(other, account)| {
+                                other != index
+                                    && credential_accounts_match(account, &reference.account)
+                            })
+                            || custom_owners
+                                .get(&credential_account_key(&reference.account))
+                                .is_some_and(|owner| *owner != index)
+                    }
                 }
                 _ => false,
             };
@@ -2459,27 +2522,45 @@ impl UserPrefs {
         }
 
         let search_service = SearchProvider::Tavily.credential_reference().service;
+        // Fixed deterministic priority: Tavily (default primary provider)
+        // first, then remaining providers in fixed order — never HashMap key
+        // iteration order, which is randomized per process.
         let all_search_providers = [
+            SearchProvider::Tavily,
             SearchProvider::Bing,
             SearchProvider::Metaso,
             SearchProvider::Bocha,
             SearchProvider::Baidu,
-            SearchProvider::Tavily,
         ];
-        let search_keys: Vec<SearchProvider> = self.search.credentials.keys().copied().collect();
-        let search_tracked: Vec<Option<String>> = search_keys
+        let search_keys: Vec<SearchProvider> = all_search_providers
+            .iter()
+            .copied()
+            .filter(|provider| self.search.credentials.contains_key(provider))
+            .collect();
+        let search_validated: Vec<Option<String>> = search_keys
             .iter()
             .map(|provider| {
                 self.search
                     .credentials
                     .get(provider)
-                    .and_then(|credential| credential.credential_ref.as_ref())
-                    .filter(|reference| reference.service == search_service)
-                    .map(|reference| reference.account.clone())
+                    .and_then(|credential| credential.stored_reference(*provider))
+                    .map(|reference| reference.account)
             })
             .collect();
+        let mut search_custom_owners: std::collections::HashMap<String, SearchProvider> =
+            std::collections::HashMap::new();
+        for (pos, account) in search_validated.iter().enumerate() {
+            if let Some(account) = account {
+                let own = search_keys[pos].credential_reference().account;
+                if !credential_accounts_match(account, &own) {
+                    search_custom_owners
+                        .entry(credential_account_key(account))
+                        .or_insert(search_keys[pos]);
+                }
+            }
+        }
 
-        for (index, provider) in search_keys.iter().enumerate() {
+        for provider in &search_keys {
             let own_canonical = provider.credential_reference();
             let replace = match self
                 .search
@@ -2488,17 +2569,25 @@ impl UserPrefs {
                 .and_then(|credential| credential.credential_ref.as_ref())
             {
                 Some(reference) if reference.service == search_service => {
-                    let other_canonical_slot = all_search_providers.iter().any(|other| {
-                        other != provider
-                            && other.credential_reference().account == reference.account
-                    });
-                    let sibling_tracked_account =
-                        search_tracked.iter().enumerate().any(|(other, account)| {
-                            other != index && account.as_deref() == Some(reference.account.as_str())
+                    if reference.account.is_empty() {
+                        true
+                    } else if reference.version != own_canonical.version
+                        || credential_accounts_match(&reference.account, &own_canonical.account)
+                    {
+                        false
+                    } else {
+                        let other_canonical_slot = all_search_providers.iter().any(|other| {
+                            *other != *provider
+                                && credential_accounts_match(
+                                    &other.credential_reference().account,
+                                    &reference.account,
+                                )
                         });
-                    reference.account.is_empty()
-                        || ((other_canonical_slot || sibling_tracked_account)
-                            && reference.account != own_canonical.account)
+                        let non_owner_custom = search_custom_owners
+                            .get(&credential_account_key(&reference.account))
+                            .is_some_and(|owner| owner != provider);
+                        other_canonical_slot || non_owner_custom
+                    }
                 }
                 _ => false,
             };
@@ -7987,6 +8076,78 @@ mod tests {
     }
 
     #[test]
+    fn normalize_credential_pointers_preserves_original_owner_on_load_and_ignores_invalid_version_claims()
+     {
+        crate::platform::test_support::with_temp_home("normalize-owner-preserved", || {
+            let model_service = CredentialReference::for_model("m").service;
+            let custom_ptr = |account: &str, version: u32| CredentialReference {
+                service: model_service.clone(),
+                account: account.to_string(),
+                version,
+            };
+            let mut prefs = UserPrefs::default();
+            prefs.migrate_models();
+            let base = prefs.advanced.saved_models[0].clone();
+            let row = |id: &str, reference: CredentialReference| {
+                let mut r = base.clone();
+                r.id = id.to_string();
+                r.credential_ref = Some(reference);
+                r
+            };
+            let shared_custom = custom_ptr("legacy:original-owner-custom", 1);
+            prefs.advanced.saved_models = vec![
+                row("owner-a", shared_custom.clone()),
+                row("duplicate-b", shared_custom.clone()),
+            ];
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, serde_json::to_vec_pretty(&prefs).unwrap()).unwrap();
+
+            let loaded = UserPrefs::load();
+            assert_eq!(
+                loaded
+                    .model_by_id("owner-a")
+                    .and_then(|m| m.validated_credential_reference()),
+                Some(shared_custom.clone()),
+                "load() must never detach the original owner from its custom pointer"
+            );
+            assert_eq!(
+                loaded
+                    .model_by_id("duplicate-b")
+                    .and_then(|m| m.credential_ref.clone()),
+                Some(CredentialReference::for_model("duplicate-b")),
+                "the non-owner duplicate falls back to its own canonical slot"
+            );
+            let on_disk: UserPrefs =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                on_disk
+                    .model_by_id("owner-a")
+                    .and_then(|m| m.credential_ref.clone()),
+                Some(shared_custom.clone()),
+                "owner's on-disk credential_ref stays on its custom slot after load persist"
+            );
+
+            let mut p2 = UserPrefs::default();
+            p2.migrate_models();
+            let base2 = p2.advanced.saved_models[0].clone();
+            let mut c_row = base2.clone();
+            c_row.id = "impostor-c".into();
+            c_row.credential_ref = Some(custom_ptr("legacy:d-valid-custom", 99));
+            let mut d_row = base2;
+            d_row.id = "valid-d".into();
+            d_row.credential_ref = Some(custom_ptr("legacy:d-valid-custom", 1));
+            p2.advanced.saved_models = vec![c_row, d_row];
+            assert!(!p2.normalize_credential_pointers());
+            assert_eq!(
+                p2.model_by_id("valid-d")
+                    .and_then(|m| m.credential_ref.clone()),
+                Some(custom_ptr("legacy:d-valid-custom", 1)),
+                "a version-99 invalid pointer never evicts a valid version-1 custom pointer"
+            );
+        });
+    }
+
     fn normalize_credential_pointers_rewrites_sibling_claims_and_keeps_unclaimed() {
         let model_service = CredentialReference::for_model("m").service;
         let custom_ptr = |account: &str| CredentialReference {
@@ -8067,8 +8228,8 @@ mod tests {
         );
         assert_eq!(
             reference_for(&prefs, "model-a"),
-            Some(CredentialReference::for_model("model-a")),
-            "a noncanonical account claimed by two live records is ambiguous and falls back for both"
+            Some(a_tracked.clone()),
+            "the deterministic first claimant keeps its custom account so the original owner is never detached"
         );
 
         let bocha = &prefs.search.credentials[&SearchProvider::Bocha];

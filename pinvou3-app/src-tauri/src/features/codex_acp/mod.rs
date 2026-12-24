@@ -111,12 +111,34 @@ use lifecycle::{
 };
 use operation_gate::admit_prompt_turn;
 pub use providers::{
-    AcpProvidersView, ImportResult, ProviderManager, ProviderRecord, ProviderWireApi,
+    AcpProvidersView, ImportResult, ProviderKeyMissingError, ProviderKeyReadError,
+    ProviderKeyUnavailableError, ProviderManager, ProviderRecord, ProviderWireApi,
 };
 // `CLAUDE_MODEL_SLOTS` 通过本 facade 公开再导出：同仓 `pinvou-cli` 的
 // `providers add` 预检与 `ProviderManager::save` 共用同一 claude 模型槽位
 // 列表，消除手工副本漂移；行为不变。
 pub use providers::CLAUDE_MODEL_SLOTS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKeyRefusalKind {
+    Unavailable,
+    Missing,
+}
+
+pub fn classify_provider_key_refusal(error: &anyhow::Error) -> Option<ProviderKeyRefusalKind> {
+    if error
+        .downcast_ref::<ProviderKeyUnavailableError>()
+        .is_some()
+    {
+        Some(ProviderKeyRefusalKind::Unavailable)
+    } else if error.downcast_ref::<ProviderKeyMissingError>().is_some() {
+        Some(ProviderKeyRefusalKind::Missing)
+    } else if error.downcast_ref::<ProviderKeyReadError>().is_some() {
+        Some(ProviderKeyRefusalKind::Unavailable)
+    } else {
+        None
+    }
+}
 use resource_ledger::{AcpResourceLedger, RuntimeResourceRoot};
 // `GIT_OVERRIDE_KEYS` (from `platform::process`) is published through this
 // facade re-export: the workspace git env scrubbing in the same-repo
@@ -1183,25 +1205,45 @@ impl AgentRuntimeErrors {
     }
 }
 
-/// Internal (never serialized) map of provider id → validated credential
-/// pointer whose keyring deletion failed during an uninstall cleanup. Retained
-/// across repeat `cleanup=true` runs so a provider already removed from the
-/// store still has its stranded keyring entry retried and its warning kept
-/// until a pass actually deletes it from a reachable OS keyring.
-type UnresolvedKeyringCleanup =
-    HashMap<String, crate::platform::credential_store::CredentialReference>;
+/// Internal (never serialized) map of unique pointer key → (provider id for
+/// display, validated credential pointer) whose keyring deletion failed during
+/// an uninstall cleanup. Keyed by POINTER (not provider id) so a later re-import
+/// at a new canonical slot cannot conflate two different stranded pointers.
+type UnresolvedKeyringCleanup = HashMap<
+    String,
+    (
+        String,
+        crate::platform::credential_store::CredentialReference,
+    ),
+>;
+
+fn unresolved_pointer_key(
+    pointer: &crate::platform::credential_store::CredentialReference,
+) -> String {
+    format!(
+        "{}:{}:{}{}",
+        pointer.service.len(),
+        pointer.service,
+        pointer.version,
+        pointer.account
+    )
+}
 
 /// Formats the structured warning for the providers whose keyring residue is
-/// still unresolved. Details carry provider ids only (sorted for stability);
-/// the frontend renders the localized sentence.
+/// still unresolved. Details carry distinct provider ids only (sorted for
+/// stability); count matches the number of distinct reported providers.
 fn cleanup_warning_for_unresolved(
     unresolved: &UnresolvedKeyringCleanup,
 ) -> Option<KeyringCleanupWarning> {
     if unresolved.is_empty() {
         return None;
     }
-    let mut providers: Vec<String> = unresolved.keys().cloned().collect();
+    let mut providers: Vec<String> = unresolved
+        .values()
+        .map(|(provider_id, _)| provider_id.clone())
+        .collect();
     providers.sort_unstable();
+    providers.dedup();
     Some(KeyringCleanupWarning {
         count: providers.len(),
         details: providers.join(", "),
@@ -1210,10 +1252,10 @@ fn cleanup_warning_for_unresolved(
 
 /// Runs one `cleanup=true` provider pass on a blocking worker. Store records
 /// are deleted via `ProviderManager::delete` (commit-first); a prior unresolved
-/// provider no longer in the store is retried directly at its retained pointer.
-/// A previously warned provider is dropped from `unresolved` ONLY when this
-/// pass actually retried its keyring deletion against a reachable OS keyring
-/// and succeeded. Returns the updated unresolved map and its warning.
+/// pointer not attempted by a live store pass this round is retried at its
+/// retained pointer (only when no live store record claims it). Each pointer
+/// entry is dropped ONLY when its OWN deletion against a reachable OS keyring
+/// succeeded — never because another pointer for the same provider id succeeded.
 fn run_provider_keyring_cleanup(
     providers: &ProviderManager,
     agent_id: &str,
@@ -1221,12 +1263,22 @@ fn run_provider_keyring_cleanup(
 ) -> (UnresolvedKeyringCleanup, Option<KeyringCleanupWarning>) {
     let mut unresolved = prior_unresolved.clone();
     let store_providers = providers.store().state_after_reload(agent_id).providers;
-    let mut seen_ids = HashSet::new();
+    let mut attempted_pointers = HashSet::new();
     for record in &store_providers {
-        seen_ids.insert(record.id.clone());
+        let record_pointer = record.validated_credential_pointer(agent_id);
+        if let Some(pointer) = &record_pointer {
+            attempted_pointers.insert(unresolved_pointer_key(pointer));
+        }
         match providers.delete(agent_id, &record.id) {
             Ok(removal) if removal.keyring_warning.is_none() => {
-                unresolved.remove(&record.id);
+                let deleted_pointer = removal
+                    .removed
+                    .as_ref()
+                    .and_then(|removed| removed.validated_credential_pointer(agent_id))
+                    .or(record_pointer);
+                if let Some(pointer) = deleted_pointer {
+                    unresolved.remove(&unresolved_pointer_key(&pointer));
+                }
             }
             Ok(removal) => {
                 if let Some(warning) = removal.keyring_warning.as_ref() {
@@ -1239,35 +1291,32 @@ fn run_provider_keyring_cleanup(
                     .removed
                     .as_ref()
                     .and_then(|removed| removed.validated_credential_pointer(agent_id))
-                    .or_else(|| record.validated_credential_pointer(agent_id))
+                    .or_else(|| record_pointer.clone())
                     .unwrap_or_else(|| CredentialReference::for_acp_provider(agent_id, &record.id));
-                unresolved.entry(record.id.clone()).or_insert(pointer);
+                unresolved
+                    .entry(unresolved_pointer_key(&pointer))
+                    .or_insert_with(|| (record.id.clone(), pointer));
             }
             Err(error) => {
-                // `ProviderManager::delete` failed before its post-commit
-                // keyring delete ran — a prior unresolved entry must NOT be
-                // treated as retried/resolved by this pass.
                 log::warn!(
                     "uninstall cleanup provider delete failed for {}: {error:#}",
                     record.id
                 );
-                unresolved.entry(record.id.clone()).or_insert_with(|| {
-                    record
-                        .validated_credential_pointer(agent_id)
-                        .unwrap_or_else(|| {
-                            CredentialReference::for_acp_provider(agent_id, &record.id)
-                        })
-                });
             }
         }
     }
-    for (provider_id, pointer) in prior_unresolved {
-        if seen_ids.contains(provider_id) {
+    for (key, (provider_id, pointer)) in prior_unresolved {
+        if attempted_pointers.contains(key) || !unresolved.contains_key(key) {
             continue;
         }
-        match providers.delete_retained_keyring_pointer(pointer) {
-            Ok(()) => {
-                unresolved.remove(provider_id);
+        match providers.delete_retained_keyring_pointer_if_unclaimed(agent_id, pointer) {
+            Ok(true) => {
+                unresolved.remove(key);
+            }
+            Ok(false) => {
+                log::warn!(
+                    "uninstall cleanup retained keyring pointer for {provider_id} is now claimed by a live provider record; keeping residue warning and skipping delete"
+                );
             }
             Err(error) => {
                 log::warn!(
@@ -1281,6 +1330,44 @@ fn run_provider_keyring_cleanup(
     }
     let warning = cleanup_warning_for_unresolved(&unresolved);
     (unresolved, warning)
+}
+
+/// Pool-level uninstall keyring cleanup entry point containing the real
+/// `cleanup` gate and retained-map read/write. Extracted so tests execute the
+/// exact guard and pool-map lifecycle instead of manual local maps.
+async fn run_pool_keyring_cleanup_pass(
+    providers: &Arc<ProviderManager>,
+    backend: AgentBackend,
+    agent_id: &str,
+    cleanup: bool,
+    keyring_cleanup_unresolved: &parking_lot::RwLock<
+        HashMap<AgentBackend, UnresolvedKeyringCleanup>,
+    >,
+    keyring_cleanup_warnings: &parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>,
+) -> Result<()> {
+    if !cleanup {
+        return Ok(());
+    }
+    let prior_unresolved = keyring_cleanup_unresolved
+        .read()
+        .get(&backend)
+        .cloned()
+        .unwrap_or_default();
+    let providers = providers.clone();
+    let cleanup_agent = agent_id.to_string();
+    let (unresolved, cleanup_warning) = tokio::task::spawn_blocking(move || {
+        run_provider_keyring_cleanup(&providers, &cleanup_agent, &prior_unresolved)
+    })
+    .await
+    .context("Provider 清理任务异常退出")?;
+    apply_provider_keyring_cleanup_result(
+        backend,
+        unresolved,
+        cleanup_warning,
+        keyring_cleanup_unresolved,
+        keyring_cleanup_warnings,
+    );
+    Ok(())
 }
 
 fn apply_provider_keyring_cleanup_result(
@@ -1357,19 +1444,16 @@ mod uninstall_cleanup_aggregation_tests {
     /// remains — swallowing a still-unresolved provider would strand residue.
     #[test]
     fn formats_sorted_unresolved_providers_and_stays_none_when_clean() {
+        use super::unresolved_pointer_key;
         assert_eq!(
             cleanup_warning_for_unresolved(&UnresolvedKeyringCleanup::new()),
             None
         );
+        let p3 = CredentialReference::for_acp_provider("codex", "p3");
+        let p1 = CredentialReference::for_acp_provider("codex", "p1");
         let unresolved: UnresolvedKeyringCleanup = [
-            (
-                "p3".to_owned(),
-                CredentialReference::for_acp_provider("codex", "p3"),
-            ),
-            (
-                "p1".to_owned(),
-                CredentialReference::for_acp_provider("codex", "p1"),
-            ),
+            (unresolved_pointer_key(&p3), ("p3".to_owned(), p3)),
+            (unresolved_pointer_key(&p1), ("p1".to_owned(), p1)),
         ]
         .into_iter()
         .collect();
@@ -1407,6 +1491,327 @@ mod uninstall_cleanup_aggregation_tests {
 #[cfg(test)]
 mod keyring_cleanup_lifecycle_tests {
     use super::*;
+
+    struct SelectiveDeleteFailStore {
+        values: parking_lot::Mutex<HashMap<String, String>>,
+        fail_accounts: parking_lot::Mutex<HashSet<String>>,
+    }
+
+    impl SelectiveDeleteFailStore {
+        fn new() -> Self {
+            Self {
+                values: parking_lot::Mutex::new(HashMap::new()),
+                fail_accounts: parking_lot::Mutex::new(HashSet::new()),
+            }
+        }
+        fn key(reference: &CredentialReference) -> String {
+            format!("{}:{}", reference.service, reference.account)
+        }
+    }
+
+    impl CredentialStore for SelectiveDeleteFailStore {
+        fn get(
+            &self,
+            reference: &CredentialReference,
+        ) -> std::result::Result<Option<String>, crate::platform::credential_store::CredentialError>
+        {
+            Ok(self.values.lock().get(&Self::key(reference)).cloned())
+        }
+        fn get_authoritative(
+            &self,
+            reference: &CredentialReference,
+        ) -> std::result::Result<Option<String>, crate::platform::credential_store::CredentialError>
+        {
+            self.get(reference)
+        }
+        fn set(
+            &self,
+            reference: &CredentialReference,
+            value: &str,
+        ) -> std::result::Result<(), crate::platform::credential_store::CredentialError> {
+            self.values
+                .lock()
+                .insert(Self::key(reference), value.to_string());
+            Ok(())
+        }
+        fn delete(
+            &self,
+            reference: &CredentialReference,
+        ) -> std::result::Result<(), crate::platform::credential_store::CredentialError> {
+            if self.fail_accounts.lock().contains(&reference.account) {
+                return Err(crate::platform::credential_store::CredentialError::new(
+                    "injected keyring delete failure",
+                ));
+            }
+            self.values.lock().remove(&Self::key(reference));
+            Ok(())
+        }
+        fn os_keyring_unreachable(&self, _reference: &CredentialReference) -> bool {
+            false
+        }
+    }
+
+    fn write_store_records(store_file: &std::path::Path, records: Vec<serde_json::Value>) {
+        let value = serde_json::json!({
+            "version": 1,
+            "agents": {
+                "codex": {
+                    "providers": records,
+                    "current_provider_id": null
+                }
+            }
+        });
+        std::fs::write(store_file, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    }
+
+    fn record_json(id: &str, pointer: &CredentialReference) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "name": id,
+            "base_url": "https://pv.example.com/v1",
+            "wire_api": "openai",
+            "credential": {
+                "service": pointer.service,
+                "account": pointer.account,
+                "version": pointer.version,
+            },
+            "created_at": "2026-01-01T00:00:00Z",
+        })
+    }
+
+    #[test]
+    fn retained_cleanup_tracks_pointers_independently_across_reimport() {
+        let root = cleanup_test_root("retained-by-pointer");
+        let store_file = root.join("acp-providers.json");
+        let store_double = Arc::new(SelectiveDeleteFailStore::new());
+        let manager = ProviderManager::new_for_test(&root, store_double.clone());
+
+        let p_old = CredentialReference {
+            service: CredentialReference::for_acp_provider("codex", "pv-1").service,
+            account: "legacy:pv-1-old-custom".to_string(),
+            version: 1,
+        };
+        let p_canon = CredentialReference::for_acp_provider("codex", "pv-1");
+
+        // Pass 1: record uses legacy custom pointer P_old; its delete fails.
+        write_store_records(&store_file, vec![record_json("pv-1", &p_old)]);
+        store_double.set(&p_old, "sk-old-pold").unwrap();
+        store_double
+            .fail_accounts
+            .lock()
+            .insert(p_old.account.clone());
+        let (u1, w1) =
+            run_provider_keyring_cleanup(&manager, "codex", &UnresolvedKeyringCleanup::new());
+        assert!(u1.contains_key(&unresolved_pointer_key(&p_old)));
+        assert!(w1.is_some());
+        assert!(
+            manager
+                .store()
+                .record_after_reload("codex", "pv-1")
+                .is_none()
+        );
+
+        // User re-imports pv-1 at canonical pointer P_canon.
+        write_store_records(&store_file, vec![record_json("pv-1", &p_canon)]);
+        store_double.set(&p_canon, "sk-new-pcanon").unwrap();
+
+        // Scenario A: P_canon delete succeeds while P_old still fails -> P_old must stay retained + warning kept.
+        let (u2, w2) = run_provider_keyring_cleanup(&manager, "codex", &u1);
+        assert!(
+            u2.contains_key(&unresolved_pointer_key(&p_old)),
+            "P_old must NOT be dropped just because P_canon succeeded"
+        );
+        assert!(
+            w2.is_some(),
+            "residue warning for still-stranded P_old stays"
+        );
+        assert_eq!(
+            store_double.get_authoritative(&p_old).unwrap().as_deref(),
+            Some("sk-old-pold")
+        );
+        assert_eq!(
+            store_double.get_authoritative(&p_canon).unwrap(),
+            None,
+            "P_canon itself was deleted"
+        );
+
+        // Scenario B: both P_old and a re-imported P_canon fail -> BOTH tracked (not masked by or_insert).
+        write_store_records(&store_file, vec![record_json("pv-1", &p_canon)]);
+        store_double.set(&p_canon, "sk-new-pcanon-2").unwrap();
+        store_double
+            .fail_accounts
+            .lock()
+            .insert(p_canon.account.clone());
+        // Also simulate separate prior P_old still failing by removing pv-1 store record manually? Loop 1 attempts pv-1 delete on store -> fails at keyring after commit -> adds P_canon; prior P_old retried -> fails -> kept.
+        let (u3, w3) = run_provider_keyring_cleanup(&manager, "codex", &u2);
+        assert!(
+            u3.contains_key(&unresolved_pointer_key(&p_old))
+                && u3.contains_key(&unresolved_pointer_key(&p_canon)),
+            "both failed pointers must be retained: {:?}",
+            u3.keys()
+        );
+        assert_eq!(u3.len(), 2);
+        assert_eq!(
+            w3.as_ref().map(|w| w.count),
+            Some(1),
+            "distinct provider ids counted once in display"
+        );
+
+        // Scenario C: only P_old resolves; P_canon still failing keeps warning & P_canon entry.
+        store_double.fail_accounts.lock().remove(&p_old.account);
+        let (u4, w4) = run_provider_keyring_cleanup(&manager, "codex", &u3);
+        assert!(!u4.contains_key(&unresolved_pointer_key(&p_old)));
+        assert!(u4.contains_key(&unresolved_pointer_key(&p_canon)));
+        assert!(
+            w4.is_some(),
+            "warning stays while any pointer is still unresolved"
+        );
+
+        store_double.fail_accounts.lock().clear();
+        let (u5, w5) = run_provider_keyring_cleanup(&manager, "codex", &u4);
+        assert!(u5.is_empty() && w5.is_none());
+        assert_eq!(store_double.get_authoritative(&p_canon).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retained_retry_skips_pointers_claimed_by_live_records() {
+        let root = cleanup_test_root("retained-claimed-skip");
+        let store_file = root.join("acp-providers.json");
+        let store_double = Arc::new(SelectiveDeleteFailStore::new());
+        let manager = ProviderManager::new_for_test(&root, store_double.clone());
+        let live_ptr = CredentialReference::for_acp_provider("codex", "pv-2");
+        write_store_records(&store_file, vec![record_json("pv-2", &live_ptr)]);
+        store_double.set(&live_ptr, "sk-live-new-secret").unwrap();
+
+        // Even when invoked directly for a retained pointer, an unclaimed-check refuses to delete live secret.
+        let result = manager
+            .delete_retained_keyring_pointer_if_unclaimed("codex", &live_ptr)
+            .unwrap();
+        assert!(
+            !result,
+            "claimed pointer returns Ok(false) without deleting"
+        );
+        assert_eq!(
+            store_double
+                .get_authoritative(&live_ptr)
+                .unwrap()
+                .as_deref(),
+            Some("sk-live-new-secret")
+        );
+
+        let orphan_ptr = CredentialReference::for_acp_provider("codex", "pv-absent");
+        store_double.set(&orphan_ptr, "sk-orphan").unwrap();
+        assert!(
+            manager
+                .delete_retained_keyring_pointer_if_unclaimed("codex", &orphan_ptr)
+                .unwrap(),
+            "unclaimed orphan pointer is deleted"
+        );
+        assert_eq!(store_double.get_authoritative(&orphan_ptr).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pool_cleanup_helper_executes_cleanup_gate_and_pool_maps() {
+        let root = cleanup_test_root("pool-helper-gate");
+        let store_double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_for_test(&root, store_double.clone());
+        let created = manager
+            .save(
+                "codex",
+                None,
+                "Cleanup Target".into(),
+                "https://cleanup.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-pool-secret".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        let pointer = CredentialReference::for_acp_provider("codex", &created.id);
+        let providers = Arc::new(manager);
+        let unresolved_map: parking_lot::RwLock<HashMap<AgentBackend, UnresolvedKeyringCleanup>> =
+            parking_lot::RwLock::new(HashMap::new());
+        let warnings_map: parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>> =
+            parking_lot::RwLock::new(HashMap::new());
+        let backend = AgentBackend::CodexAcp;
+
+        // cleanup=false must leave store and maps untouched.
+        run_pool_keyring_cleanup_pass(
+            &providers,
+            backend,
+            "codex",
+            false,
+            &unresolved_map,
+            &warnings_map,
+        )
+        .await
+        .unwrap();
+        assert!(
+            providers
+                .store()
+                .record_after_reload("codex", &created.id)
+                .is_some(),
+            "cleanup=false must never remove provider records"
+        );
+        assert!(warnings_map.read().is_empty());
+
+        // cleanup=true failed pass -> unresolved map & warning populated in pool maps.
+        store_double.fail_delete();
+        run_pool_keyring_cleanup_pass(
+            &providers,
+            backend,
+            "codex",
+            true,
+            &unresolved_map,
+            &warnings_map,
+        )
+        .await
+        .unwrap();
+        assert!(warnings_map.read().get(&backend).is_some());
+        assert!(
+            unresolved_map
+                .read()
+                .get(&backend)
+                .is_some_and(|m| m.len() == 1)
+        );
+
+        // cleanup=false retry with store record absent must leave prior map intact.
+        run_pool_keyring_cleanup_pass(
+            &providers,
+            backend,
+            "codex",
+            false,
+            &unresolved_map,
+            &warnings_map,
+        )
+        .await
+        .unwrap();
+        assert!(warnings_map.read().get(&backend).is_some());
+
+        // cleanup=true success clears pool maps AND deletes stranded secret — passing an empty prior map here fails this assert.
+        store_double.clear_fail_delete();
+        run_pool_keyring_cleanup_pass(
+            &providers,
+            backend,
+            "codex",
+            true,
+            &unresolved_map,
+            &warnings_map,
+        )
+        .await
+        .unwrap();
+        assert!(warnings_map.read().get(&backend).is_none());
+        assert!(!unresolved_map.read().contains_key(&backend));
+        assert_eq!(store_double.get_authoritative(&pointer).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use crate::platform::credential_store::{
         CredentialEditAction, CredentialStore, RecordingCredentialStore,
     };
@@ -1491,7 +1896,7 @@ mod keyring_cleanup_lifecycle_tests {
             .get(&backend)
             .cloned()
             .unwrap_or_default();
-        assert!(prior2.contains_key(&created.id));
+        assert!(prior2.contains_key(&unresolved_pointer_key(&pointer)));
         let (unresolved2, warning2) = run_provider_keyring_cleanup(&manager, "codex", &prior2);
         apply_provider_keyring_cleanup_result(
             backend,
@@ -1510,7 +1915,7 @@ mod keyring_cleanup_lifecycle_tests {
             unresolved_map
                 .read()
                 .get(&backend)
-                .is_some_and(|map| map.contains_key(&created.id))
+                .is_some_and(|map| map.contains_key(&unresolved_pointer_key(&pointer)))
         );
         assert_eq!(
             store_double.get_authoritative(&pointer).unwrap().as_deref(),
@@ -1518,8 +1923,7 @@ mod keyring_cleanup_lifecycle_tests {
             "secret still stranded after failed cleanup #2"
         );
 
-        // A retry pass on a non-cleanup uninstall never runs the cleanup helper,
-        // leaving the maps untouched (guarded by `if cleanup` at call site).
+        // `cleanup=false` is pinned behaviorally below through the real pool helper.
 
         // Cleanup #3: keyring delete now succeeds → warning cleared AND the
         // stranded secret is actually removed from the keyring store.
@@ -1570,9 +1974,13 @@ mod keyring_cleanup_lifecycle_tests {
         let pointer = CredentialReference::for_acp_provider("codex", "pv-residue");
         let warnings =
             parking_lot::RwLock::new(HashMap::from([(AgentBackend::ClaudeAcp, warning.clone())]));
+        let pointer_key = unresolved_pointer_key(&pointer);
         let unresolved = parking_lot::RwLock::new(HashMap::from([(
             AgentBackend::ClaudeAcp,
-            UnresolvedKeyringCleanup::from([("pv-residue".to_string(), pointer)]),
+            UnresolvedKeyringCleanup::from([(
+                pointer_key.clone(),
+                ("pv-residue".to_string(), pointer),
+            )]),
         )]));
 
         let login_states = parking_lot::RwLock::new(HashMap::new());
@@ -1618,7 +2026,7 @@ mod keyring_cleanup_lifecycle_tests {
             unresolved
                 .read()
                 .get(&AgentBackend::ClaudeAcp)
-                .is_some_and(|map| map.contains_key("pv-residue")),
+                .is_some_and(|map| map.contains_key(&pointer_key)),
             "failed readiness check must retain unresolved retry pointer"
         );
 
@@ -4348,8 +4756,9 @@ impl AcpPool {
 
     /// 删除 Provider；若删除的是当前 Provider，自动恢复官方登录并重启 runtime。
     /// 配置回退在 `ProviderManager::delete` 内部完成（先 revert 后删 store）。
-    /// 返回值携带删除后的状态与 keyring 删除失败的在带警告（提交先行，该
-    /// 失败无法让命令报错，只能如实带回——见 [`DeletedAcpProvider`]）。
+    /// Returns the post-removal status plus an in-band keyring-deletion warning
+    /// (commit-first: a keyring failure cannot fail the command, so it is
+    /// reported truthfully in-band — see [`DeletedAcpProvider`]).
     pub async fn delete_acp_provider(
         &self,
         agent: &str,
@@ -4694,37 +5103,25 @@ impl AcpPool {
         }
         self.refresh_agent_cli_probe(backend).await;
         if cleanup {
-            let agent_id = backend.agent_id().context("非 ACP 后端")?;
             let config_paths = providers::lifecycle::config_paths(backend);
             tokio::task::spawn_blocking(move || remove_agent_paths(config_paths))
                 .await
                 .context("删除 Agent 配置任务异常退出")??;
-            // 与上面同一 fresh-read 纪律：CLI 在本 GUI 启动后 add 的受管
-            // Provider 也要进清理集合，否则其凭据与受管配置在卸载后残留。
-            // Retain prior unresolved (provider id → pointer) pairs across
-            // cleanup runs so a provider already removed from the store on an
-            // earlier failed pass is retried at its retained pointer and its
-            // warning is never dropped by a non-covering pass.
-            let providers = self.providers.clone();
-            let cleanup_agent = agent_id.to_string();
-            let prior_unresolved = self
-                .keyring_cleanup_unresolved
-                .read()
-                .get(&backend)
-                .cloned()
-                .unwrap_or_default();
-            let (unresolved, cleanup_warning) = tokio::task::spawn_blocking(move || {
-                run_provider_keyring_cleanup(&providers, &cleanup_agent, &prior_unresolved)
-            })
-            .await
-            .context("Provider 清理任务异常退出")?;
-            apply_provider_keyring_cleanup_result(
+        }
+        if let Some(agent_id) = if cleanup {
+            Some(backend.agent_id().context("非 ACP 后端")?)
+        } else {
+            backend.agent_id()
+        } {
+            run_pool_keyring_cleanup_pass(
+                &self.providers,
                 backend,
-                unresolved,
-                cleanup_warning,
+                agent_id,
+                cleanup,
                 self.keyring_cleanup_unresolved.as_ref(),
                 self.keyring_cleanup_warnings.as_ref(),
-            );
+            )
+            .await?;
         }
         // 渠道翻转防护：卸载后仍探测到「已安装」说明存在另一渠道的安装（如
         // 脚本目录删除后探测回落到 npm/PATH 的另一份）。如实告知，避免

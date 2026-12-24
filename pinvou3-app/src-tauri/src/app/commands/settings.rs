@@ -2320,70 +2320,27 @@ fn capture_search_replace_restores(
     Ok(restores)
 }
 
-fn peer_moved_our_reference(
-    store: &dyn CredentialStore,
-    reference: &CredentialReference,
-    written: &str,
-) -> Result<bool, String> {
-    let current = store
-        .get_authoritative(reference)
-        .map_err(|e| e.user_message())?;
-    Ok(current.as_deref() != Some(written))
-}
-
-pub(super) fn restore_search_credential_writes(
-    store: &dyn CredentialStore,
-    restores: &mut Vec<(CredentialReference, Option<String>, String)>,
-) -> Result<(), String> {
-    let mut failures = Vec::new();
-    while let Some((reference, previous, written)) = restores.pop() {
-        match peer_moved_our_reference(store, &reference, &written) {
-            Ok(true) => continue,
-            Ok(false) => {
-                let result = match previous {
-                    Some(value) => store.set(&reference, &value),
-                    None => store.delete(&reference),
-                };
-                if let Err(error) = result {
-                    failures.push(format!(
-                        "search credential {} restore failed: {}",
-                        reference.account,
-                        error.user_message()
-                    ));
-                }
-            }
-            Err(error) => {
-                failures.push(format!(
-                    "search credential {} peer check failed: {error}",
-                    reference.account
-                ));
-            }
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
-    }
-}
-
 /// The commit-failure hook shared by the persist lanes that run the
 /// plaintext migration (round-51 review): undoes every captured keyring
 /// write through the shared peer-guarded restore, with each failure
 /// surfaced — never swallowed — in the returned message.
-fn run_search_restore_hooks(
+pub(super) fn run_search_restore_hooks(
     store: &dyn CredentialStore,
     restores: &std::cell::RefCell<Vec<CredentialRestore>>,
 ) -> Result<(), String> {
     let mut failures = Vec::new();
     for restore in restores.borrow_mut().drain(..) {
+        let account = match &restore {
+            CredentialRestore::Previous { reference, .. }
+            | CredentialRestore::Absent { reference, .. } => reference.account.clone(),
+        };
         if let Err(failure) = restore_credential_after_failed_commit(store, &restore) {
-            let message = match failure {
-                CredentialRestoreFailure::PeerCheck(message)
-                | CredentialRestoreFailure::Restore(message)
-                | CredentialRestoreFailure::Delete(message) => message,
+            let (stage, message) = match failure {
+                CredentialRestoreFailure::PeerCheck(message) => ("peer check failed", message),
+                CredentialRestoreFailure::Restore(message) => ("restore failed", message),
+                CredentialRestoreFailure::Delete(message) => ("delete failed", message),
             };
-            failures.push(message);
+            failures.push(format!("search credential {account} {stage}: {message}"));
         }
     }
     if failures.is_empty() {

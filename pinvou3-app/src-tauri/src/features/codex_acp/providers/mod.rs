@@ -97,15 +97,14 @@ pub struct ProviderRecord {
 }
 
 impl ProviderRecord {
-    /// The credential pointer this record is allowed to follow: a non-empty
-    /// account in the ACP provider `service` namespace
-    /// (`pinvou3-acp-provider-key`). `account` is not restricted to the
-    /// canonical `agent:id` format: legacy/hand-migrated records may name any
-    /// noncanonical account inside this service that no live sibling claims
-    /// (sibling-claimed accounts are rewritten to the record's own canonical
-    /// slot by `AcpProvidersStore` load/reload/upsert normalization). A
-    /// foreign-service or empty-account pointer (hand-edited store file /
-    /// legacy corruption) is ignored for reads, deletes and restore targeting.
+    /// The stored pointer this provider record may follow: a non-empty account in
+    /// the ACP provider key service namespace (version is unused in keyring
+    /// addressing). Foreign-service and empty-account pointers are rejected here
+    /// rather than followed. Store normalization moves non-owner duplicates of a
+    /// shared custom account and claimants of another record's canonical slot to
+    /// this record's own canonical slot while keeping the deterministic first
+    /// owner's custom pointer. Hand-edited permutations of distinct custom slots
+    /// are outside stateless disambiguation.
     pub fn validated_credential_pointer(&self, agent: &str) -> Option<CredentialReference> {
         let expected = CredentialReference::for_acp_provider(agent, &self.id);
         self.credential
@@ -277,46 +276,75 @@ fn store_version() -> u32 {
 /// unusable account falls back to `Some(own canonical)`; `None` and
 /// foreign-service pointers stay untouched so keyless records stay keyless.
 fn normalize_acp_provider_pointers(agents: &mut HashMap<String, AgentProvidersState>) {
+    // Deterministic order: sorted agent keys then providers Vec order — never
+    // HashMap iteration order. Mirrors UserPrefs::normalize_credential_pointers:
+    // repairs empty accounts, claims of another record's canonical slot, and
+    // non-owner duplicates of a shared custom account; the deterministic first
+    // claimant of a custom account always keeps its custom pointer.
+    use crate::platform::prefs::{credential_account_key, credential_accounts_match};
+
+    let mut agent_ids: Vec<String> = agents.keys().cloned().collect();
+    agent_ids.sort();
+
     struct PointerClaim {
-        agent: String,
-        index: usize,
         canonical_account: String,
-        tracked_account: Option<String>,
+        valid_account: Option<String>,
     }
 
     let mut claims = Vec::new();
-    for (agent, state) in agents.iter() {
-        let service = CredentialReference::for_acp_provider(agent, "").service;
-        for (index, record) in state.providers.iter().enumerate() {
+    let mut custom_owners: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for agent in &agent_ids {
+        let Some(state) = agents.get(agent) else {
+            continue;
+        };
+        for record in &state.providers {
+            let canonical_account =
+                CredentialReference::for_acp_provider(agent, &record.id).account;
+            let valid_account = record
+                .validated_credential_pointer(agent)
+                .map(|pointer| pointer.account);
+            let flat = claims.len();
+            if let Some(account) = &valid_account
+                && !credential_accounts_match(account, &canonical_account)
+            {
+                custom_owners
+                    .entry(credential_account_key(account))
+                    .or_insert(flat);
+            }
             claims.push(PointerClaim {
-                agent: agent.clone(),
-                index,
-                canonical_account: CredentialReference::for_acp_provider(agent, &record.id).account,
-                tracked_account: record
-                    .credential
-                    .as_ref()
-                    .filter(|pointer| pointer.service == service)
-                    .map(|pointer| pointer.account.clone()),
+                canonical_account,
+                valid_account,
             });
         }
     }
 
-    for (agent, state) in agents.iter_mut() {
-        for (index, record) in state.providers.iter_mut().enumerate() {
+    let mut flat = 0usize;
+    for agent in &agent_ids {
+        let Some(state) = agents.get_mut(agent) else {
+            continue;
+        };
+        for record in &mut state.providers {
             let own_canonical = CredentialReference::for_acp_provider(agent, &record.id);
+            let claim = &claims[flat];
             let needs_fallback = match record.credential.as_ref() {
                 Some(pointer) if pointer.service == own_canonical.service => {
                     if pointer.account.is_empty() {
                         true
-                    } else if pointer.account == own_canonical.account {
+                    } else if credential_accounts_match(&pointer.account, &own_canonical.account) {
+                        false
+                    } else if claim.valid_account.is_none() {
                         false
                     } else {
-                        claims.iter().any(|claim| {
-                            (claim.agent != *agent || claim.index != index)
-                                && (claim.canonical_account == pointer.account
-                                    || claim.tracked_account.as_deref()
-                                        == Some(pointer.account.as_str()))
-                        })
+                        claims.iter().enumerate().any(|(other, other_claim)| {
+                            other != flat
+                                && credential_accounts_match(
+                                    &other_claim.canonical_account,
+                                    &pointer.account,
+                                )
+                        }) || custom_owners
+                            .get(&credential_account_key(&pointer.account))
+                            .is_some_and(|owner| *owner != flat)
                     }
                 }
                 _ => false,
@@ -324,6 +352,7 @@ fn normalize_acp_provider_pointers(agents: &mut HashMap<String, AgentProvidersSt
             if needs_fallback {
                 record.credential = Some(own_canonical);
             }
+            flat += 1;
         }
     }
 }
@@ -1098,6 +1127,50 @@ fn combine_save_warnings(
     error
 }
 
+/// Typed failure for an unreachable OS keyring on a record's stored pointer.
+/// Returned as `anyhow::Error` so GUI and CLI callers classify via downcast
+/// rather than matching localized prose; Display is English and carries no
+/// file-backend remedy (file-only writes shadow keys on heal).
+#[derive(Debug)]
+pub struct ProviderKeyUnavailableError(pub String);
+
+impl std::fmt::Display for ProviderKeyUnavailableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not read API key for provider '{}': the OS keyring is unreachable and the key cannot be read from file fallback",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ProviderKeyUnavailableError {}
+
+/// Typed failure for an `Err` from `get_authoritative` (e.g. ACL denial on a
+/// second prompt or corrupt credential blob), distinct from unreachable `None`.
+#[derive(Debug)]
+pub struct ProviderKeyReadError(pub String);
+
+impl std::fmt::Display for ProviderKeyReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ProviderKeyReadError {}
+
+/// Typed failure for a verified/keyless `None` key on a provider switch.
+#[derive(Debug)]
+pub struct ProviderKeyMissingError(pub String);
+
+impl std::fmt::Display for ProviderKeyMissingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "provider '{}' has no configured API key", self.0)
+    }
+}
+
+impl std::error::Error for ProviderKeyMissingError {}
+
 impl ProviderManager {
     pub fn new(credentials: SystemCredentialStore) -> Result<Self> {
         let home = crate::platform::os::user_home_dir();
@@ -1235,14 +1308,12 @@ impl ProviderManager {
         let Some(pointer) = record.validated_credential_pointer(agent) else {
             return Ok(None);
         };
-        let value = self.credentials.get_authoritative(&pointer)?;
+        let value = self
+            .credentials
+            .get_authoritative(&pointer)
+            .map_err(|error| ProviderKeyReadError(error.user_message()))?;
         if value.is_none() && self.credentials.os_keyring_unreachable(&pointer) {
-            anyhow::bail!(
-                "could not read API key for provider '{}': the OS keyring is unreachable and the \
-                 key cannot be read from file fallback; repair system credential access or set \
-                 CODEWHALE_SECRET_BACKEND=file and retry",
-                record.id
-            );
+            return Err(ProviderKeyUnavailableError(record.id.clone()).into());
         }
         Ok(value)
     }
@@ -1260,6 +1331,43 @@ impl ProviderManager {
             return Err("the OS keyring is unreachable during keyring cleanup".to_string());
         }
         delete_result.map_err(|error| error.user_message())
+    }
+
+    /// Retained-cleanup retry guarded against deleting a secret that a live
+    /// provider record now claims. Returns `Ok(true)` only when the keyring
+    /// entry was deleted and the OS keyring was reachable; `Ok(false)` when a
+    /// live store record claims `pointer` so the caller keeps the entry and
+    /// its warning.
+    pub(crate) fn delete_retained_keyring_pointer_if_unclaimed(
+        &self,
+        agent: &str,
+        pointer: &CredentialReference,
+    ) -> std::result::Result<bool, String> {
+        validate_agent(agent).map_err(|e| e.to_string())?;
+        let lock = self.switch_lock(agent);
+        let _switch_guard = lock.lock();
+        let _section = self.store.section_lock();
+        let claimed = {
+            let mut agents = self.store.agents.write();
+            AcpProvidersStore::reload_into(&mut agents, &self.store.path);
+            agents.iter().any(|(record_agent, state)| {
+                state.providers.iter().any(|record| {
+                    record
+                        .validated_credential_pointer(record_agent)
+                        .is_some_and(|candidate| {
+                            candidate.service == pointer.service
+                                && crate::platform::prefs::credential_accounts_match(
+                                    &candidate.account,
+                                    &pointer.account,
+                                )
+                        })
+                })
+            })
+        };
+        if claimed {
+            return Ok(false);
+        }
+        self.delete_retained_keyring_pointer(pointer).map(|()| true)
     }
 
     pub fn store(&self) -> &AcpProvidersStore {
@@ -1678,22 +1786,26 @@ impl ProviderManager {
                 // deleting it here could race a peer that re-pointed between
                 // the read above and this write — tracked with the #992
                 // residue follow-ups.
-                let previous = match capture_previous_credential(
-                    self.credentials.as_ref(),
-                    &reference,
-                ) {
-                    PreviousCredential::Present(value) => Some(value),
-                    PreviousCredential::Absent => None,
-                    PreviousCredential::Unreachable if stored_pointer.is_none() => None,
-                    PreviousCredential::Unreachable => {
-                        anyhow::bail!(
-                            "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝覆盖；请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 改用文件凭据后端后重试"
-                        );
-                    }
-                    PreviousCredential::ReadFailed(message) => {
-                        anyhow::bail!("读取 Provider 现有凭据失败，已拒绝覆盖：{message}");
-                    }
-                };
+                let unverified_message = "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝覆盖；请恢复系统凭据访问后重试";
+                let previous =
+                    match capture_previous_credential(self.credentials.as_ref(), &reference) {
+                        PreviousCredential::Present(value) => {
+                            if stored_pointer.is_some()
+                                && self.credentials.os_keyring_unreachable(&reference)
+                            {
+                                anyhow::bail!(unverified_message);
+                            }
+                            Some(value)
+                        }
+                        PreviousCredential::Absent => None,
+                        PreviousCredential::Unreachable if stored_pointer.is_none() => None,
+                        PreviousCredential::Unreachable => {
+                            anyhow::bail!(unverified_message);
+                        }
+                        PreviousCredential::ReadFailed(message) => {
+                            anyhow::bail!("读取 Provider 现有凭据失败，已拒绝覆盖：{message}");
+                        }
+                    };
                 self.credentials.set(&reference, key)?;
                 written_credential = Some(reference.clone());
                 written_key_value = Some(key.to_string());
@@ -1732,7 +1844,7 @@ impl ProviderManager {
                         Some(_) => true,
                         None if self.credentials.os_keyring_unreachable(pointer) => {
                             anyhow::bail!(
-                                "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝保留/写入；请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 改用文件凭据后端后重试"
+                                "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝保留/写入；请恢复系统凭据访问后重试"
                             );
                         }
                         None => false,
@@ -1744,17 +1856,23 @@ impl ProviderManager {
                 } else {
                     match api_key {
                         Some(key) => {
+                            let unverified_message = "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝写入；请恢复系统凭据访问后重试";
                             let previous = match capture_previous_credential(
                                 self.credentials.as_ref(),
                                 &reference,
                             ) {
-                                PreviousCredential::Present(value) => Some(value),
+                                PreviousCredential::Present(value) => {
+                                    if stored_pointer.is_some()
+                                        && self.credentials.os_keyring_unreachable(&reference)
+                                    {
+                                        anyhow::bail!(unverified_message);
+                                    }
+                                    Some(value)
+                                }
                                 PreviousCredential::Absent => None,
                                 PreviousCredential::Unreachable if stored_pointer.is_none() => None,
                                 PreviousCredential::Unreachable => {
-                                    anyhow::bail!(
-                                        "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝写入；请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 改用文件凭据后端后重试"
-                                    );
+                                    anyhow::bail!(unverified_message);
                                 }
                                 PreviousCredential::ReadFailed(message) => {
                                     anyhow::bail!(
@@ -1792,7 +1910,7 @@ impl ProviderManager {
                         && self.credentials.os_keyring_unreachable(pointer)
                     {
                         anyhow::bail!(
-                            "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝删除；请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 改用文件凭据后端后重试"
+                            "系统凭据库不可达，无法确认 Provider 现有凭据，拒绝删除；请恢复系统凭据访问后重试"
                         );
                     }
                     // Pre-commit: nothing has been written yet (no keyring
@@ -2272,12 +2390,11 @@ impl ProviderManager {
         // `record_api_key` (`get_authoritative`, bypassing VALUE_CACHE) from
         // the fresh record's validated pointer under the lock — matching the
         // current-provider save arm. A read error propagates BEFORE
-        // `writer.apply` (no bogus/None key is written on a failed read). On a
-        // `None` read, `os_keyring_unreachable` is consulted only when the
-        // fresh record names a validated pointer (a backend read has just run
-        // for it) to distinguish an unreachable OS keyring from a genuinely
-        // missing key; a keyless record names no pointer and never probes or
-        // touches the keyring. SECTION_LOCK_TIMEOUT bounds a PEER's wait for
+        // `writer.apply` (no bogus/None key is written on a failed read).
+        // `record_api_key` returns typed `ProviderKeyUnavailableError` on an
+        // unreachable OS keyring; its `None` is therefore a verified/keyless
+        // miss (`ProviderKeyMissingError`). A keyless record names no pointer
+        // and never probes or touches the keyring. SECTION_LOCK_TIMEOUT bounds a PEER's wait for
         // this section (after which the peer proceeds unlocked with a
         // warning); it does not bound this holder's keychain prompt duration.
         let _section = self.store.section_lock();
@@ -2289,19 +2406,11 @@ impl ProviderManager {
             .store
             .record_fresh_locked(agent, provider_id)
             .with_context(|| format!("Provider 不存在: {provider_id}"))?;
-        let fresh_pointer = record.validated_credential_pointer(agent);
+        // `record_api_key` returns typed `ProviderKeyUnavailableError` on an
+        // unreachable-keyring miss; a `None` from it is a verified/keyless miss.
         let key = match self.record_api_key(agent, &record)? {
             Some(key) => key,
-            None => {
-                if let Some(pointer) = fresh_pointer.as_ref()
-                    && self.credentials.os_keyring_unreachable(pointer)
-                {
-                    anyhow::bail!(
-                        "无法读取 Provider 的 API key：系统凭据库不可达，请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 后重试"
-                    );
-                }
-                anyhow::bail!("Provider 未配置 API key，无法切换；请先保存 API key")
-            }
+            None => return Err(ProviderKeyMissingError(record.id.clone()).into()),
         };
         let writer = self.writer_for(agent)?;
         // 官方 default_model 只在首次切换时记录；连切 A→B 时 config 的
@@ -6010,6 +6119,10 @@ mod tests {
             format!("{replace_error:#}").contains("系统凭据库不可达"),
             "Replace refusal names the unreachable keyring: {replace_error:#}"
         );
+        assert!(
+            format!("{replace_error:#}").contains("拒绝覆盖"),
+            "Replace must report the Replace arm (拒绝覆盖), not another arm: {replace_error:#}"
+        );
 
         let keep_error = manager
             .save(
@@ -6082,6 +6195,214 @@ mod tests {
             Some("sk-first-key-outage")
         );
         let _ = fs::remove_dir_all(&home);
+    }
+
+    struct FallbackHitUnreachableStore {
+        inner: std::sync::Mutex<HashMap<String, String>>,
+        set_ops: std::sync::Mutex<usize>,
+    }
+
+    impl FallbackHitUnreachableStore {
+        fn empty() -> Self {
+            Self {
+                inner: std::sync::Mutex::new(HashMap::new()),
+                set_ops: std::sync::Mutex::new(0),
+            }
+        }
+    }
+
+    impl CredentialStore for FallbackHitUnreachableStore {
+        fn get(
+            &self,
+            reference: &CredentialReference,
+        ) -> std::result::Result<Option<String>, crate::platform::credential_store::CredentialError>
+        {
+            Ok(self
+                .inner
+                .lock()
+                .unwrap()
+                .get(&format!("{}:{}", reference.service, reference.account))
+                .cloned())
+        }
+        fn get_authoritative(
+            &self,
+            reference: &CredentialReference,
+        ) -> std::result::Result<Option<String>, crate::platform::credential_store::CredentialError>
+        {
+            self.get(reference)
+        }
+        fn set(
+            &self,
+            reference: &CredentialReference,
+            value: &str,
+        ) -> std::result::Result<(), crate::platform::credential_store::CredentialError> {
+            *self.set_ops.lock().unwrap() += 1;
+            self.inner.lock().unwrap().insert(
+                format!("{}:{}", reference.service, reference.account),
+                value.to_string(),
+            );
+            Ok(())
+        }
+        fn delete(
+            &self,
+            reference: &CredentialReference,
+        ) -> std::result::Result<(), crate::platform::credential_store::CredentialError> {
+            self.inner
+                .lock()
+                .unwrap()
+                .remove(&format!("{}:{}", reference.service, reference.account));
+            Ok(())
+        }
+        fn os_keyring_unreachable(&self, _reference: &CredentialReference) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn fallback_some_on_unreachable_keyring_refuses_provider_replace_with_zero_writes() {
+        let (_lock, _env, home) = locked_provider_env("fallback-some-provider");
+        let shared = Arc::new(FallbackHitUnreachableStore::empty());
+        let manager = ProviderManager::new_with_credential_store(shared.clone());
+        let created = manager
+            .save(
+                "codex",
+                None,
+                "Keyed".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-seed-key".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("seed save on first-key carve-out succeeds");
+        let pref_ref = created.validated_credential_pointer("codex").unwrap();
+        // Simulate file fallback holding stale K1 while OS keyring (unreachable)
+        // holds another K2: reads on this double serve file fallback Some(K1).
+        shared.inner.lock().unwrap().clear();
+        shared.inner.lock().unwrap().insert(
+            format!("{}:{}", pref_ref.service, pref_ref.account),
+            "sk-file-fallback-k1".to_string(),
+        );
+        *shared.set_ops.lock().unwrap() = 0;
+
+        let err = manager
+            .save(
+                "codex",
+                Some(&created.id),
+                "Keyed".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-new-k3".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect_err("provider Replace over fallback Some with unreachable keyring must refuse");
+        assert!(format!("{err:#}").contains("拒绝覆盖"), "{err:#}");
+        assert_eq!(
+            *shared.set_ops.lock().unwrap(),
+            0,
+            "refusal precedes any store.set"
+        );
+        assert_eq!(
+            shared
+                .inner
+                .lock()
+                .unwrap()
+                .get(&format!("{}:{}", pref_ref.service, pref_ref.account))
+                .map(String::as_str),
+            Some("sk-file-fallback-k1"),
+            "fallback prior value is not overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn classify_provider_key_refusal_downcasts_across_anyhow_context() {
+        use crate::features::codex_acp::{ProviderKeyRefusalKind, classify_provider_key_refusal};
+        let e: anyhow::Error = ProviderKeyUnavailableError("pv".into()).into();
+        let wrapped = e.context("section lock read");
+        assert_eq!(
+            classify_provider_key_refusal(&wrapped),
+            Some(ProviderKeyRefusalKind::Unavailable)
+        );
+        let m: anyhow::Error = ProviderKeyMissingError("pv".into()).into();
+        assert_eq!(
+            classify_provider_key_refusal(&m.context("switch")),
+            Some(ProviderKeyRefusalKind::Missing)
+        );
+        let r: anyhow::Error = ProviderKeyReadError("read denied".into()).into();
+        assert_eq!(
+            classify_provider_key_refusal(&r.context("under-lock read")),
+            Some(ProviderKeyRefusalKind::Unavailable)
+        );
+        assert_eq!(
+            classify_provider_key_refusal(&anyhow::anyhow!("disk")),
+            None
+        );
+    }
+
+    #[test]
+    fn switch_under_lock_failed_key_read_is_classified_unavailable() {
+        use crate::features::codex_acp::{ProviderKeyRefusalKind, classify_provider_key_refusal};
+        let (_lock, _env, home) = locked_provider_env("switch-failed-read-typed");
+        let store_double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_with_credential_store(store_double.clone());
+        let keyed = manager
+            .save(
+                "codex",
+                None,
+                "Keyed".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-switch-key".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed seed saves");
+        store_double.fail_get();
+        let err = manager
+            .switch("codex", &keyed.id)
+            .expect_err("failing under-lock key read must fail switch");
+        assert_eq!(
+            classify_provider_key_refusal(&err),
+            Some(ProviderKeyRefusalKind::Unavailable),
+            "second/under-lock get_authoritative Err must classify as credential_unavailable: {err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn switch_under_lock_missing_key_returns_typed_missing_error() {
+        let (_lock, _env, home) = locked_provider_env("switch-typed-missing");
+        let store_double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_with_credential_store(store_double);
+        let keyless = manager
+            .save(
+                "codex",
+                None,
+                "Keyless".into(),
+                "https://api.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                None,
+                CredentialEditAction::KeepExisting,
+            )
+            .expect("keyless provider saves");
+        let err = manager
+            .switch("codex", &keyless.id)
+            .expect_err("switch on keyless provider must fail");
+        assert!(
+            err.downcast_ref::<ProviderKeyMissingError>().is_some(),
+            "switch missing-key refusal must be typed ProviderKeyMissingError, got: {err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Absent-restore cleanup of the first-key carve-out when the store commit
@@ -6190,6 +6511,80 @@ mod tests {
     /// B's own canonical slot. B's read/export/Replace/Delete must never read,
     /// overwrite, or delete A's keyring entry.
     #[test]
+    fn acp_shared_custom_pointer_keeps_original_owner_and_survives_persisting_mutators() {
+        let root = section_test_dir("cross-record-owner-keep-");
+        let store_double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_for_test(&root, store_double.clone());
+
+        let a_custom = CredentialReference {
+            service: CredentialReference::for_acp_provider("codex", "pv-a").service,
+            account: "legacy:acp-owner-custom-a".to_string(),
+            version: 1,
+        };
+        store_double.seed(
+            &format!("{}:{}", a_custom.service, a_custom.account),
+            "sk-a-real-custom-secret",
+        );
+        let a_canonical = CredentialReference::for_acp_provider("codex", "pv-a");
+        store_double.seed(
+            &format!("{}:{}", a_canonical.service, a_canonical.account),
+            "sk-unrelated-orphan-at-a-canonical",
+        );
+
+        let mut agents = HashMap::new();
+        agents.insert(
+            "codex".to_string(),
+            AgentProvidersState {
+                current_provider_id: None,
+                official_default_model: None,
+                providers: vec![
+                    cross_record_provider_fixture("pv-a", Some(a_custom.clone())),
+                    cross_record_provider_fixture("pv-b", Some(a_custom.clone())),
+                ],
+            },
+        );
+        fs::write(
+            &manager.store().path,
+            serde_json::to_vec_pretty(&AcpProvidersFile {
+                version: STORE_VERSION,
+                agents,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        manager.store().set_current("codex", Some("pv-b")).unwrap();
+
+        let a_record = manager
+            .store()
+            .record_after_reload("codex", "pv-a")
+            .expect("A record still present");
+        assert_eq!(
+            a_record.credential,
+            Some(a_custom.clone()),
+            "original owner's stored custom pointer is unchanged on disk"
+        );
+        assert_eq!(
+            manager
+                .record_api_key("codex", &a_record)
+                .unwrap()
+                .as_deref(),
+            Some("sk-a-real-custom-secret"),
+            "A still reads its real custom secret, never the orphan at its canonical slot"
+        );
+        let b_record = manager
+            .store()
+            .record_after_reload("codex", "pv-b")
+            .expect("B record present");
+        assert_eq!(
+            b_record.validated_credential_pointer("codex"),
+            Some(CredentialReference::for_acp_provider("codex", "pv-b")),
+            "non-owner duplicate B falls back to its own canonical slot"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn acp_cross_record_pointer_falls_back_and_never_touches_sibling_secret() {
         let root = section_test_dir("cross-record-alias-");
         let store_double = Arc::new(RecordingCredentialStore::new());

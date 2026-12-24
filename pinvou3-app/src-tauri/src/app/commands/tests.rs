@@ -3294,7 +3294,7 @@ fn fallback_some_on_unreachable_keyring_still_refuses_model_and_search_replace()
         let model_err = super::settings::save_model_inner(model, Some(true), &model_store)
             .expect_err("fallback Some under an unreachable OS keyring must still refuse");
         assert!(
-            model_err.ends_with(super::settings::PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE),
+            model_err.ends_with(crate::platform::prefs::PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE),
             "{model_err}"
         );
         assert!(model_store.ops().iter().all(|op| !op.starts_with("set:")));
@@ -3305,14 +3305,14 @@ fn fallback_some_on_unreachable_keyring_still_refuses_model_and_search_replace()
         );
 
         seed_search_deletion_prefs();
-        let search_ref = SearchProvider::Metaso.credential_reference();
+        let search_ref = SearchProvider::Tavily.credential_reference();
         let search_store = PerRefFaultStore::new();
         search_store.seed(&search_ref, "sk-file-fallback-old-search");
         search_store.unreachable_for(&search_ref);
         let mut search = search_deletion_payload(None);
         let entry = search
             .credentials
-            .entry(SearchProvider::Metaso)
+            .entry(SearchProvider::Tavily)
             .or_default();
         entry.api_key = "sk-new-search".to_string();
         entry.credential_action = Some(CredentialEditAction::Replace);
@@ -3320,7 +3320,7 @@ fn fallback_some_on_unreachable_keyring_still_refuses_model_and_search_replace()
         let search_err = super::settings::persist_search_settings_inner(search, &search_store)
             .expect_err("search Replace over fallback Some + unreachable keyring must refuse");
         assert!(
-            search_err.ends_with(super::settings::PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE),
+            search_err.ends_with(crate::platform::prefs::PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE),
             "{search_err}"
         );
         assert!(search_store.ops().iter().all(|op| !op.starts_with("set:")));
@@ -3583,7 +3583,7 @@ impl CredentialStore for GuardReadFailsAfterSet {
     ) -> Result<Option<String>, CredentialError> {
         // The inner call records the op; the open gate then discards the
         // answer so the caller sees a backend READ FAILURE — the shape
-        // `peer_moved_our_reference` must propagate.
+        // shared peer guard must propagate.
         let value = self.inner.get_authoritative(reference);
         if *self.sets_done.lock().expect("guard gate lock") >= self.gate_after_sets {
             return Err(CredentialError::new("injected get failure"));
@@ -3610,7 +3610,7 @@ impl CredentialStore for GuardReadFailsAfterSet {
 
 /// App-side twin of the CLI's
 /// `search_set_rollback_guard_read_failure_is_surfaced_not_skipped`: the GUI
-/// recovery hook's peer guard (`peer_moved_our_reference`) propagates a
+/// recovery hook's shared peer guard propagates a
 /// guard-READ failure via `?`, and only the CLI lane pinned that arm. The
 /// failed save must SURFACE the guard failure (appended to the save error),
 /// never silently skip the rollback — a silent skip would report a clean save
@@ -6081,28 +6081,32 @@ fn search_restore_guard_failure_does_not_abort_other_providers() {
     // First popped tuple is tavily (last pushed): its guard read fails.
     store.fail_get_for(&tavily);
 
-    let mut restores = vec![
-        (
+    let restores = std::cell::RefCell::new(vec![
+        crate::platform::prefs::CredentialRestore::for_write(
             bocha.clone(),
             Some("old-bocha".to_string()),
             "written-bocha".to_string(),
         ),
-        (metaso.clone(), None, "written-metaso".to_string()),
-        (
+        crate::platform::prefs::CredentialRestore::for_write(
+            metaso.clone(),
+            None,
+            "written-metaso".to_string(),
+        ),
+        crate::platform::prefs::CredentialRestore::for_write(
             tavily.clone(),
             Some("old-tavily".to_string()),
             "written-tavily".to_string(),
         ),
-    ];
-    let error = super::settings::restore_search_credential_writes(&store, &mut restores)
+    ]);
+    let error = super::settings::run_search_restore_hooks(&store, &restores)
         .expect_err("one failed guard must still be reported");
     assert!(error.contains("search:tavily"), "{error}");
     assert!(error.contains("peer check failed"), "{error}");
     assert!(!error.contains("search:bocha"), "{error}");
     assert!(!error.contains("search:metaso"), "{error}");
     assert!(
-        restores.is_empty(),
-        "all tuples visited and consumed via pop"
+        restores.borrow().is_empty(),
+        "all records visited and drained"
     );
     assert_eq!(store.value(&bocha).as_deref(), Some("old-bocha"));
     assert_eq!(
@@ -6132,27 +6136,37 @@ fn search_restore_set_and_delete_failures_do_not_stop_siblings() {
     store.fail_set_for(&tavily);
     store.fail_delete_for(&metaso);
 
-    let mut restores = vec![
-        (
+    let restores = std::cell::RefCell::new(vec![
+        crate::platform::prefs::CredentialRestore::for_write(
             bocha.clone(),
             Some("old-bocha".to_string()),
             "written-bocha".to_string(),
         ),
-        (metaso.clone(), None, "written-metaso".to_string()),
-        (baidu.clone(), None, "written-baidu".to_string()),
-        (
+        crate::platform::prefs::CredentialRestore::for_write(
+            metaso.clone(),
+            None,
+            "written-metaso".to_string(),
+        ),
+        crate::platform::prefs::CredentialRestore::for_write(
+            baidu.clone(),
+            None,
+            "written-baidu".to_string(),
+        ),
+        crate::platform::prefs::CredentialRestore::for_write(
             tavily.clone(),
             Some("old-tavily".to_string()),
             "written-tavily".to_string(),
         ),
-    ];
-    let error = super::settings::restore_search_credential_writes(&store, &mut restores)
+    ]);
+    let error = super::settings::run_search_restore_hooks(&store, &restores)
         .expect_err("restore set and delete failures must be joined");
     assert!(error.contains("search:tavily"), "{error}");
     assert!(error.contains("search:metaso"), "{error}");
     assert!(!error.contains("search:bocha"), "{error}");
     assert!(!error.contains("search:baidu"), "{error}");
-    assert!(restores.is_empty());
+    assert!(error.contains("restore failed"), "{error}");
+    assert!(error.contains("delete failed"), "{error}");
+    assert!(restores.borrow().is_empty());
     assert_eq!(store.value(&bocha).as_deref(), Some("old-bocha"));
     assert_eq!(store.value(&tavily).as_deref(), Some("written-tavily"));
     assert_eq!(store.value(&metaso).as_deref(), Some("written-metaso"));
