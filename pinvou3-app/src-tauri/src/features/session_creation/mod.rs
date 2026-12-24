@@ -354,11 +354,20 @@ fn resolve_creation_model(
             // the `"settings read degraded"` marker. A non-NotFound IO error is
             // transient and must NEVER match `is_permanent_creation_error` so
             // the spool watcher spends its retry budget instead of poisoning
-            // the request on attempt 1. A clean Missing read keeps the prior
-            // synthesized-defaults lookup (no persisting default load).
+            // the request on attempt 1. Only a clean Missing read (no
+            // quarantine evidence) keeps the synthesized-defaults lookup;
+            // post-quarantine absence is retryable and must NOT look up custom
+            // model ids against defaults (which would poison them on attempt 1
+            // via the "does not match a saved model" permanent marker).
             let prefs = match UserPrefs::load_for_validation_detail() {
                 crate::platform::prefs::SettingsValidationLoad::Loaded(prefs) => *prefs,
                 crate::platform::prefs::SettingsValidationLoad::Missing => {
+                    if crate::platform::prefs::scheduled_quarantine_evidence_present() {
+                        return Err(
+                            "settings store is recovering from quarantine; retry shortly once settings are saved or the app restarts so saved models can be verified again"
+                                .to_string(),
+                        );
+                    }
                     UserPrefs::defaults_for_validation()
                 }
                 crate::platform::prefs::SettingsValidationLoad::Degraded => {
@@ -2632,6 +2641,38 @@ pub(crate) fn spawn_session_creation_watcher(
 mod tests {
     use super::*;
     use crate::features::sessions::MAX_SESSIONS_PER_KIND;
+
+    #[test]
+    fn post_quarantine_missing_keeps_custom_model_id_spool_retryable() {
+        crate::platform::test_support::with_temp_home("session-post-quarantine-missing", || {
+            let settings = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            let evidence = settings.with_file_name("settings.json.corrupt-test-evidence");
+            std::fs::write(&evidence, b"{ old corrupt bytes }").unwrap();
+            assert!(!settings.exists());
+
+            let error = resolve_creation_model(
+                || ("stock-default".to_string(), None),
+                Some("my-custom-model"),
+            )
+            .expect_err("custom model id cannot be verified against rebuilt defaults");
+            assert!(
+                !is_permanent_creation_error(&error),
+                "post-quarantine absence must be retryable, not attempt-1 poison: {error}"
+            );
+            assert!(!error.contains("does not match a saved model"));
+
+            // Positive control: a clean first-run Missing without evidence
+            // keeps the prior unknown-model refusal for custom ids.
+            std::fs::remove_file(&evidence).unwrap();
+            let clean_missing_err = resolve_creation_model(
+                || ("stock-default".to_string(), None),
+                Some("my-custom-model"),
+            )
+            .expect_err("clean Missing defaults only carry stock default row");
+            assert!(is_permanent_creation_error(&clean_missing_err));
+        });
+    }
     use std::sync::Mutex as SyncMutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

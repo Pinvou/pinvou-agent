@@ -186,18 +186,22 @@ const notifyInFlightRelease = () => {
 // (模块计数跨实例存活,实例级 ref做不到)。
 let modelFormEpoch = 0;
 
-// 批量确认后的逐行落库聚合(复审 M9 / 复审 P2×2):从 confirmAddAllEndpointModels
-// 原样抽出(round-38 review P1:确认入口自身的分支 + 本循环的逐行分支超出
-// sonarjs cognitive-complexity 阈值 33 > 30),行为与原内联循环逐字节一致——
-// 循环内逐行查册+入册(复审 P2×2):确认弹窗挂着期间,另一入口(本地
-// 行/表单保存)可能已把快照里的某行落库——命中在途或已保存身份的行
-// 跳过,不重复落库;批量互查与单行入口共用同一册。
+// Per-row save aggregation after batch confirmation (review M9 / review P2x2):
+// extracted verbatim from confirmAddAllEndpointModels (round-38 review P1:
+// the confirm entry's branches plus this loop's per-row branches exceeded the
+// sonarjs cognitive-complexity threshold, 33 > 30) with byte-identical behavior
+// to the original inline loop — per-row registry check + booking inside the
+// loop (review P2x2): while the confirm dialog is open, another entry (a local
+// row / form save) may already have persisted a row from the snapshot — rows
+// hitting an in-flight or saved identity are skipped instead of saved again;
+// batch mutual checks and single-row entry share the same registry.
 // One row's refusal must not discard the rest of the batch: an occupied
 // identity is now a surfaced refusal (it used to resolve silently to the
 // existing record), so a row the stale list still offered can be rejected by
 // the backend mid-batch — the loop keeps going and the aggregate reports
-// what actually landed ({added, rowFailures} 返回;写后证据基线经共享的
-// closing 盒逐写回填,收尾刷新失败处理所需的输入由确认入口继续持有)。
+// what actually landed (returns {added, rowFailures}; the post-write evidence
+// baseline is back-filled per write through the shared closing box, with the
+// remaining inputs for closing-refresh failure handling held by the confirm entry).
 async function saveBatchRows({
   addable, confirmBaseUrl, confirmPreset, endpointMode, vendor,
   inFlightModelCreates, endpointGenuineSavedKeys, pendingSavedKeys,
@@ -208,8 +212,8 @@ async function saveBatchRows({
   let added = 0;
   const rowFailures = [];
   for (const row of addable) {
-    // 快照 URL/preset(round-5 审 m1):循环期间改 URL 只影响下一轮,
-    // 本批行永远落在确认时刻的端点上。
+    // Snapshot URL/preset (round-5 review m1): editing the URL during the loop
+    // only affects the next batch; every row here lands on the confirm-time endpoint.
     // Round-37 review: the booking keys derive from exactly the
     // values the save below persists — the CONFIRMED preset (the
     // payload override) with the mode/vendor/base URL the payload
@@ -217,10 +221,11 @@ async function saveBatchRows({
     // will carry: it neither blocks a real duplicate nor retires
     // cleanly against the list that confirms the row.
     const rowKeys = modelDuplicationKeys(row.id, confirmBaseUrl, draftEffectiveRoute(endpointMode, confirmPreset, row.id, confirmBaseUrl, vendor), confirmPreset);
-    // 复审 P2 r5:实时镜像(模块级 live listed set)是本行的权威——
-    // 闭包三源停在首次 await 前,重开弹窗在本行等待期间落库的同一
-    // 身份只出现在实时镜像里。双键查册(round-35 review P2):exact
-    // 与 lane-canonical 任一命中即跳过。
+    // Review P2 r5: the live mirror (module-level live listed set) is the
+    // authority for this row — the three closure sources froze before the
+    // first await, so an identity persisted while this row was awaiting only
+    // shows up in the live mirror after the dialog reopens. Dual-key registry
+    // check (round-35 review P2): skip on either an exact or lane-canonical hit.
     // Round-36 review (zhuowp P2, round twelve): the skip chain
     // reads the genuine eligibility like the planner and the display
     // — reservations (in-flight/committed/pending) stay
@@ -239,15 +244,18 @@ async function saveBatchRows({
       rowFailures.push(rowError);
       continue;
     }
-    // 已落库:进父层「已提交未确认」簿——若收尾的统一刷新失败,身份仍被拦。
-    // deferred 簿键无缺席地板只认 present;回退路径(老桥无统一刷新)
-    // 跑全链,裁定照常生效(复审 P2×2,见 bookSaveOutcome)。
+    // Persisted: enter the parent's "committed, unconfirmed" book — if the
+    // closing unified refresh fails, the identity stays blocked.
+    // Deferred book keys have no absence floor (present-only); the fallback
+    // path (older bridge without unified refresh) runs the full chain and its
+    // verdict applies as usual (review P2x2, see bookSaveOutcome).
     bookSaveOutcome(rowKeys, outcome);
     added += 1;
-    // 逐写基线(round-36 review J P2 + zhuowp P2-4):基线跟踪**最后
-    // 一次写入**之后的受理序号——批量中途的已受理发布(如 A 落库后
-    // 的 A-only 列表)对后续行 B 是"写入前"证据,不得作为 B 的缺席
-    // 地板凭据;被弃的收尾读取因此不再清掉 B 的预订。
+    // Per-write baseline (round-36 review J P2 + zhuowp P2-4): the baseline
+    // tracks the accepted seq after the LAST write — an accepted publication
+    // mid-batch (e.g. an A-only list after A persisted) is pre-write evidence
+    // for a later row B and must not certify B's absence floor; a discarded
+    // closing read therefore no longer clears B's reservation.
     const evidenceNow = readPublishedEvidence();
     if (evidenceNow && evidenceNow.seq != null) closing.seq = evidenceNow.seq;
     // Round-36 review (zhuowp P2-3, round three): the ack boundary
@@ -682,17 +690,23 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         for (const bookedKey of bookedKeys) {
           onSaveCommitted(bookedKey, {
             exactKey: bookedKey === primary && exactKey != null && exactKey !== primary ? exactKey : null,
-            // 缺席地板只给裁定 ok/failed(链跑过刷新尾);superseded(r10 复审
-            // P2)与 deferred/旧桥一样 present-only——**地板授予 superseded 被
-            // 活体证伪**:被作废窗口内镜像本身就是 upsert 前的旧世界,booking
-            // 后的首次 effect pass 就会拿「缺席+地板」把新鲜预订自我退休
-            // (⑦.9h 首跑即红,独立探针实证),present-only 的保护缺口只余
-            // 「预订期间被真删」一种交错,其代价与评审「未知证据保留保护」
-            // 的处方一致,由应用重载兜底。
+            // Absence floor only for verdicts ok/failed (the chain ran its
+            // refresh tail); superseded (r10 review P2) is present-only like
+            // deferred/old-bridge — **granting a floor to superseded is
+            // disproved by live evidence**: during the superseded window the
+            // mirror itself is still the pre-upsert old world, so the first
+            // effect pass after booking would self-retire a fresh booking via
+            // "absent + floor" (reproduced red on first run of the 7.9h probe,
+            // confirmed by an independent probe). The remaining present-only
+            // protection gap is only the interleaving "truly deleted while
+            // booked", whose cost matches the review's "retain protection on
+            // unknown evidence" prescription and is backstopped by app reload.
             absentRetirable: !!(outcome && (outcome.refresh === 'ok' || outcome.refresh === 'failed')),
-            // superseded 链携带自己的受理请求序号(r13 复审 P2:迟到删除释放)
-            // ——此后任何代际更新的**受理**发布缺席该键即可退休(镜像 effect
-            // 按代际判;deferred/旧桥无序号,维持 present-only)。
+            // A superseded chain carries its own accepted request seq (r13
+            // review P2: late-delete release) — afterwards any **accepted**
+            // publication of a newer generation omitting this key retires it
+            // (the mirror effect judges by generation; deferred/old-bridge
+            // carries no seq and stays present-only).
             // Round-36 review (J P2, round seven): ok/failed verdicts carry
             // the save pipeline's post-upsert read fence too — booking it
             // gives the reservation a boundary known to precede all
@@ -897,9 +911,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         noControlThinking: localNoControlThinking,
         reasoningEffortDisplay,
       } = useModelReasoningTierState({
-        model: { preset, model, vendor, base_url: baseUrl, provider_kind: providerKind, endpoint_mode: endpointMode },
+        // Feed the exact JS-trimmed values doSave persists so a U+FEFF BOM or
+        // edge space never exposes an effort the saved payload drops on Rust.
+        model: { preset, model: model.trim(), vendor, base_url: baseUrl.trim(), provider_kind: providerKind, endpoint_mode: endpointMode },
         storedEffort: reasoningEffort,
-        baseUrl,
+        baseUrl: baseUrl.trim(),
         apiKey,
         modelId: initial.__new ? null : initial.id,
         debounceMs: 400,
@@ -986,9 +1002,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       }
       function handleModelIdChange(value) {
         setModel(value);
-        // 与渲染档表的描述子同形(审阅 P2 跟进 @a087b1fe2):显式选中的
-        // Responses 路由下,手输模型 ID 的档位归一也必须带 endpoint_mode,
-        // 否则按隐式 chat 路由归一会清掉合法档位。
+        // Same shape as the descriptor feeding the rendered tier table
+        // (review P2 follow-up @a087b1fe2): on an explicitly selected Responses
+        // route, manual model-ID effort normalization must also carry
+        // endpoint_mode, or normalizing as implicit chat clears a valid tier.
         renormalizeReasoningEffort({
           preset,
           model: value,
@@ -1008,7 +1025,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // URL 已被直接编辑：旧端口校验错误针对的是改写前的地址，随编辑清除，
         // 避免红色提示挂在已修正的 URL 上（端口框下次输入会重新校验）。
         setBaseUrlPortError(null);
-        // 同上:base URL 手动编辑的档位归一带同一完整描述子(含 endpoint_mode)。
+        // Same here: manual base-URL edit renormalizes with endpoint_mode included.
         renormalizeReasoningEffort({
           preset,
           model,
@@ -1334,9 +1351,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const readModelsReadGeneration = () => (typeof bridge.models?.readModelsReadGeneration === 'function'
           ? bridge.models.readModelsReadGeneration()
           : null);
-        // 基线收进同一只盒(saveBatchRows 逐写回填):盒引用共享,循环中途
-        // 同步抛出时 catch 里的收尾裁定仍看到已完成的行推进过的基线——与
-        // 原内联 let 双变量的语义逐字节一致。
+        // Baseline kept in one shared box (back-filled per write by
+        // saveBatchRows): the box reference is shared, so if a synchronous
+        // throw happens mid-loop the catch block's closing verdict still sees
+        // the baseline advanced by completed rows — byte-identical in meaning
+        // to the original inline pair of let variables.
         const closing = { seq: readPublishedEvidence()?.seq ?? null, gen: readModelsReadGeneration() };
         const grantBatchClosingFloor = before => {
           const after = readPublishedEvidence();
@@ -1422,9 +1441,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
         };
         try {
-          // 逐行落库聚合抽到模块级 saveBatchRows(round-38 review P1 lint):
-          // {added, rowFailures} 从此处拿回;写后证据基线经共享的 closing
-          // 盒逐写回填,行为与原内联循环逐字节一致(见 saveBatchRows 头注)。
+          // Per-row save aggregation extracted to module-level saveBatchRows
+          // (round-38 review P1 lint): {added, rowFailures} comes back from
+          // here; the post-write evidence baseline is back-filled per write
+          // via the shared closing box, byte-identical to the original inline
+          // loop (see the saveBatchRows header note).
           const { added, rowFailures } = await saveBatchRows({
             addable,
             confirmBaseUrl,
@@ -1463,12 +1484,17 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               const receiptRefreshFailed =
                 (reload && reload.failed === true) ||
                 (reload && reload.accepted === false && reload.publishedFailed === true);
-              // 最终裁定读活体显示证据（审阅 P2 跟进 @4789b5310 / P3 陈旧失败回执）：
-              // wrapper 的回执在尾部其它 settings 读取的 await 窗口里会陈旧——
-              // 既可能是回执成功而窗口内一次更新读取失败清空了显示列表，也可能
-              // 是回执失败而后续健康读取已经恢复了显示列表。活体证据可读时以
-              // 它现值为准（两个方向都覆盖）；仅当活体证据不可用时回退回执。
-              // readPublishedModelsEvidence 只回读共享闭包现值（不发起读取）。
+              // Final verdict reads live display evidence (review P2 follow-up
+              // @4789b5310 / P3 stale failure receipt): the wrapper's receipt
+              // can go stale during the await window of other trailing
+              // settings reads — either the receipt succeeded while a newer
+              // read in that window failed and emptied the display list, or the
+              // receipt failed while a later healthy read already restored the
+              // display list. When live evidence is readable, its current
+              // value governs (covering both directions); only fall back to
+              // the receipt when live evidence is unavailable.
+              // readPublishedModelsEvidence only reads the shared closure's
+              // current value (it triggers no read).
               const liveEvidence =
                 typeof bridge.models?.readPublishedModelsEvidence === 'function'
                   ? bridge.models.readPublishedModelsEvidence()
@@ -1925,10 +1951,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         const defs = MODEL_PRESET_DEFS.local_vllm;
         setPreset('local_vllm');
         setModel('');
-        // 显式切换到本地预设时一并清掉云端残留的 vendor 路由元数据(复审
-        // P2)：否则 reasoning 默认计算会在 local_vllm 回退之前解析出旧
-        // vendor 的档位（DeepSeek 草稿会保留 cloud High 而不是本地 Low），
-        // 表单后续的路由解析也会带着不可信的旧 vendor。
+        // When explicitly switching to a local preset, also clear leftover
+        // cloud vendor routing metadata (review P2): otherwise reasoning
+        // default resolution picks the old vendor's ladder before the
+        // local_vllm fallback (a DeepSeek draft keeps cloud High instead of
+        // local Low), and later form route resolution carries an untrusted
+        // stale vendor.
         setVendor('');
         setProviderKey('');
         setProviderKind('');
@@ -3954,14 +3982,18 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       };
       // filter already returns a fresh array; no extra spread needed.
       const userModels = (savedModels || []).filter(model => model && model.id);
-      // 已保存身份的**实时镜像**+committed 簿清理(复审 P2 r5,zhuowp「检查
-      // 与提交共享实时身份状态」):两者都必须活在 **SettingsView 层**——
-      // modal 内的 effect 随弹窗实例死亡;旧批次的闭包正是旧实例,新弹窗
-      // 在其等待期间落库的身份只有这一层能同时记账与出簿。Set 突变,
-      // 无 setState——本组件渲染链实测脆弱(不做 setState-in-effect)。
-      // (ROUND-6 REVIEW 更正:该约束已按 effect 放宽——下方镜像 effect 的
-      // 刷新尾部 setJustSavedVersion 现在刻意不带 disable 直接调用
-      // setState,见那处的注释;此处保留的仅是这个较旧代码块自身的约定。)
+      // Live mirror of saved identities + committed-book cleanup (review P2 r5,
+      // zhuowp "share live identity state between check and commit"): both must
+      // live at the **SettingsView layer** — an effect inside the modal dies
+      // with the modal instance, and the old batch's closure belongs to the old
+      // instance, so an identity persisted while it waits is visible to only
+      // this layer for both bookkeeping and book removal. Mutates a Set with
+      // no setState — this component's render chain is empirically fragile (no
+      // setState-in-effect here).
+      // (ROUND-6 REVIEW correction: that constraint was relaxed by effect — the
+      // mirror effect below now deliberately calls setJustSavedVersion in its
+      // refresh tail without a disable comment; only this older block keeps its
+      // own convention.)
       // While the models-list read is failed (the shared loadModels catch
       // sets bs.modelsListLoadFailed and empties the list) the empty list
       // is NOT an authoritative result: freeze the last successfully read

@@ -1425,9 +1425,10 @@ struct ParsedSettings {
     /// 回退默认值,但这次「成功读取」不是权威观察。由 load 的 provenance
     /// 向上传递,list_models 据此给前端打 fallback 标记。
     degraded: bool,
-    /// 语法级损坏(不是合法 JSON)——与 `degraded` 分开:合法 JSON 但本构建
-    /// 无法解码是「降级安装」而非损坏,隔离它会在版本回退时清空用户设置。
-    /// 只有这一位为真时 load 才允许把文件移到一旁。
+    /// Syntax-level corruption (not valid JSON) — distinct from `degraded`:
+    /// valid JSON that this build cannot decode is a downgrade install, and
+    /// quarantining it would wipe user settings on version rollback. Only when
+    /// this flag is true may `load` move the file aside.
     syntax_corrupt: bool,
     /// Set when `color_scheme` was just derived from `theme` because the old
     /// settings lacked the key (see the parse comment). Counted into the
@@ -1463,8 +1464,11 @@ pub enum ScheduledPrefsGate {
     /// settings.json parsed cleanly or is absent with no quarantine evidence;
     /// carries the in-memory snapshot (synthesized defaults on clean Missing).
     Healthy(Box<UserPrefs>),
-    /// settings.json is present but unreadable/undecodable (or had an IO error).
+    /// settings.json is present but unparseable/undecodable by this build.
     Degraded,
+    /// settings.json could not be read due to a transient/permission I/O error;
+    /// the file itself was never observed to be corrupt or quarantined.
+    IoUnreadable,
     /// settings.json is absent AND regular `settings.json.corrupt-*` evidence
     /// files exist beside it: a prior quarantine has not been recreated yet.
     QuarantinedAbsent,
@@ -1473,15 +1477,23 @@ pub enum ScheduledPrefsGate {
 impl ScheduledPrefsGate {
     /// Cause-specific refusal text for a rejected operation. `action` is the
     /// clause naming what was refused and its consequence (no trailing
-    /// punctuation). Both branches keep the `"settings read degraded"` marker
-    /// used by error-classification pins, but only the present-unreadable
-    /// branch suggests fixing/removing `settings.json`.
+    /// punctuation). Every non-`Healthy` branch keeps the `"settings read
+    /// degraded"` marker used by error-classification pins. Only `Degraded`
+    /// suggests fixing/removing `settings.json`; `IoUnreadable` (a retryable I/O
+    /// fault on a possibly healthy file) never advises removal and
+    /// `QuarantinedAbsent` points at save/restart because removal cannot heal
+    /// an already-absent file.
     pub fn refusal_message(&self, action: &str) -> Option<String> {
         match self {
             Self::Healthy(_) => None,
             Self::Degraded => Some(format!(
                 "settings read degraded: the existing settings file could not be read or parsed; \
                  {action} (fix or remove settings.json, then retry)"
+            )),
+            Self::IoUnreadable => Some(format!(
+                "settings read degraded: settings.json is temporarily unreadable due to an I/O \
+                 error; {action} (retry shortly once file access recovers; keep settings.json \
+                 in place)"
             )),
             Self::QuarantinedAbsent => Some(format!(
                 "settings read degraded: settings.json was quarantined to a backup copy and has not \
@@ -1506,13 +1518,12 @@ pub fn scheduled_prefs_gate() -> ScheduledPrefsGate {
                 ScheduledPrefsGate::Healthy(Box::new(UserPrefs::defaults_for_validation()))
             }
         }
-        SettingsValidationLoad::IoError(_) | SettingsValidationLoad::Degraded => {
-            ScheduledPrefsGate::Degraded
-        }
+        SettingsValidationLoad::IoError(_) => ScheduledPrefsGate::IoUnreadable,
+        SettingsValidationLoad::Degraded => ScheduledPrefsGate::Degraded,
     }
 }
 
-fn scheduled_quarantine_evidence_present() -> bool {
+pub(crate) fn scheduled_quarantine_evidence_present() -> bool {
     let settings = super::paths::settings_path();
     let prefix = format!(
         "{}.corrupt-",
@@ -1769,14 +1780,16 @@ impl UserPrefs {
             return None;
         }
         let mut prefs = parsed.prefs;
-        // Mirror load's in-memory model view (legacy single-model configs
-        // synthesize the stock `default` row; stored metadata gets suffix /
-        // provider normalization) without persisting or touching keyrings.
+        // Mirror load's pure in-memory steps (in the same order as
+        // `load_unlocked_with_migration`) without persisting or touching
+        // keyrings: local-thinking default migration, model migration /
+        // metadata normalization, memory-locale fold, and plaintext key
+        // strip so callers never consume fields `load()` removes.
+        prefs.migrate_legacy_local_thinking_default();
         prefs.migrate_models();
         prefs.normalize_saved_model_metadata();
-        // Mirror load's memory-locale policy in memory only, without
-        // persisting the folded flag back to settings.json.
         prefs.enforce_memory_locale_policy();
+        prefs.sanitize_plaintext_api_keys();
         Some(prefs)
     }
 
@@ -2711,18 +2724,19 @@ impl UserPrefs {
 
     /// 增或改(按 id)一条模型。返回实际保留的记录 id。
     ///
-    /// 冲突语义：incoming id 命中=原地更新（用户显式选择的记录）；否则若
-    /// 规范化身份与其他 id 的记录一致 → Err 冲突（一个 Add 到达被占身份
-    /// 不得替换用户未选择的记录）。身份与前端 `modelDuplicationKeys` 同一
-    /// 契约：端点键 `canonical_url_key`（官方 DeepSeek 非 beta 拼写
-    /// origin/`/v1` 折叠到 origin，`/beta` 折叠到自己的 canonical 键
-    /// ——独立 wire 面（round-11 finding 5）；OpenAI 官方宿主 origin/
-    /// `:443`/`/v1` 折叠；其他宿主保留 path）；model 精确字节相等跨表单，或两侧
-    /// `local_vllm` 按 `canonical_model_id` 折叠，或两侧均为显式 `:11434`
-    /// Ollama 端点按 `ollama_canonical_name` 折叠；生效路由
-    /// （`effective_route`）也是身份的一部分——同一网关可在同一 base URL
-    /// 下以两种协议服务同一模型。与 `resolve_model_identity` /
-    /// `destination_conflicts` 同一线。
+    /// Collision semantics: matching incoming id updates in place (the record
+    /// the user explicitly chose); otherwise a normalized identity match with
+    /// another record's id is an `Err` conflict (a fresh Add must never replace
+    /// a record the user did not select). Shares the frontend `modelDuplicationKeys`
+    /// contract: endpoint key `canonical_url_key` (official DeepSeek non-beta
+    /// origin/`/v1` fold to origin while `/beta` folds to its own canonical key as
+    /// a separate strict-tool wire surface; official OpenAI origin/`:443`/`/v1`
+    /// fold; other hosts preserve path); model equality by exact bytes across
+    /// presets, `canonical_model_id` fold when both are `local_vllm`, or
+    /// `ollama_canonical_name` fold when both name explicit `:11434` Ollama
+    /// endpoints; and `effective_route` is part of identity because one gateway
+    /// can serve the same model over two protocols at one base URL. Same rule as
+    /// `resolve_model_identity` and `destination_conflicts`.
     pub fn upsert_model(&mut self, mut m: SavedModel) -> Result<String, String> {
         m.normalize_record();
         if let Some(existing) = self.advanced.saved_models.iter_mut().find(|x| x.id == m.id) {
@@ -2794,12 +2808,14 @@ impl UserPrefs {
         true
     }
 
-    /// 身份解析：返回与本记录规范化身份一致的既有记录 id（若存在），否则
-    /// 返回本记录自己的 id。供凭据处理前的 save_model 调用方使用——凭据
-    /// arm 必须把保留记录视为 old（keep-existing 键保住保留记录的密钥而非
-    /// 降级 Missing）。判定与 `upsert_model` / `identity_ids_conflict` /
-    /// 前端 `modelDuplicationKeys` 同一契约：端点键 `canonical_url_key`、
-    /// 生效路由相等，model 走精确/本地家族/Ollama 端点三臂。
+    /// Identity resolution: returns an existing record id with this record's
+    /// normalized identity (when one exists), else this record's own id. Used by
+    /// `save_model` callers before credential handling so the credential arm
+    /// treats a retained record as `old` (keep-existing preserves that record's
+    /// key instead of degrading to Missing). Same contract as `upsert_model`,
+    /// `identity_ids_conflict`, and frontend `modelDuplicationKeys`: canonical
+    /// endpoint key, equal effective route, and exact / local-family / Ollama
+    /// endpoint model lanes.
     pub fn resolve_model_identity(
         &self,
         model: &str,
@@ -5312,8 +5328,9 @@ mod tests {
     /// survivor proof), so the needle is the only guard.
     #[test]
     fn quarantine_reverify_stays_wired() {
-        // 只扫生产区（tests module 之前）——include_str 全文含本测试自身的
-        // needle 字面量，删调用点也恒绿（r9 突变复核抓出的自反引坑）。
+        // Scan production code only (before the tests module): scanning full
+        // include_str text would match this test's own needle literals and stay
+        // green even when the production call site is deleted.
         let source = include_str!("mod.rs");
         let prod_end = source.find("mod tests {").expect("tests module present");
         let region = &source[..prod_end];
@@ -7257,6 +7274,47 @@ mod tests {
 
     /// SavedModel fixture with only the fields the legacy-thinking-off
     /// migration reads; everything else at neutral defaults.
+    #[test]
+    fn validation_snapshot_runs_pure_local_thinking_and_plaintext_sanitize_steps() {
+        let mut model = legacy_model_fixture(
+            "local-migration-m",
+            ModelPreset::LocalVllm,
+            "http://127.0.0.1:8000/v1",
+            None,
+            Some("off"),
+        );
+        model.api_key = "sk-plain-model-value".to_string();
+        let mut prefs = UserPrefs::default();
+        prefs.local_thinking_default_migrated = false;
+        prefs.advanced.saved_models = vec![model];
+        prefs.search.api_key = Some("sk-plain-search-value".to_string());
+
+        let mut raw = serde_json::to_value(&prefs).expect("serialize fixture");
+        raw["local_thinking_default_migrated"] = serde_json::json!(false);
+        raw["advanced"]["saved_models"][0]["api_key"] = serde_json::json!("sk-plain-model-value");
+        raw["search"]["api_key"] = serde_json::json!("sk-plain-search-value");
+        let raw_text = serde_json::to_string(&raw).expect("serialize raw text");
+
+        let snapshot = UserPrefs::validation_prefs_from_text(Some(&raw_text))
+            .expect("valid fixture parses for validation");
+        assert!(
+            snapshot.local_thinking_default_migrated,
+            "local-thinking migration flag is folded in memory"
+        );
+        assert_eq!(
+            snapshot.advanced.saved_models[0].reasoning_effort, None,
+            "machine-written local off is migrated in validation snapshot like load()"
+        );
+        assert!(
+            snapshot.advanced.saved_models[0].api_key.is_empty(),
+            "model plaintext api_key is stripped from validation snapshot"
+        );
+        assert!(
+            snapshot.search.api_key.is_none(),
+            "search plaintext api_key is stripped from validation snapshot"
+        );
+    }
+
     fn legacy_model_fixture(
         id: &str,
         preset: ModelPreset,

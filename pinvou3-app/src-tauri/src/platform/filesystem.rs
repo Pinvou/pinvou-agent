@@ -2788,8 +2788,15 @@ fn quarantine_secret_file_at(path: &Path, quarantine: &Path) -> io::Result<PathB
                 );
                 Ok(quarantine.to_path_buf())
             }
-            // Move-aside or final cleanup failed after the copy landed; any
-            // bytes not removed stay on disk and the evidence copy remains.
+            // Move-aside failed before moving anything (`path` is still live):
+            // inner helper removed this attempt's copy. Fall back to the inode
+            // rename quarantine when the filesystem rejects no-replace rename.
+            Err(remove_error)
+                if is_noreplace_unsupported_error(&remove_error)
+                    && std::fs::symlink_metadata(path).is_ok() =>
+            {
+                quarantine_secret_file_by_rename(path)
+            }
             Err(remove_error) => Err(remove_error),
         };
     }
@@ -2894,7 +2901,13 @@ fn unlink_source_when_the_copy_still_matches(path: &Path, quarantine: &Path) -> 
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(error) => return Err(error),
+        Err(error) => {
+            // Move-aside never happened: drop this attempt's fsynced copy so
+            // repeated loads on filesystems rejecting RENAME_EXCL /
+            // RENAME_NOREPLACE do not accumulate one orphan copy per load.
+            let _ = std::fs::remove_file(quarantine);
+            return Err(error);
+        }
     }
 
     let diverged_result = || -> io::Result<bool> {
@@ -2950,9 +2963,48 @@ fn unlink_source_when_the_copy_still_matches(path: &Path, quarantine: &Path) -> 
         drop(moved_anchor);
         return diverged_result();
     }
+    // Tighten permissions on the open handle (fchmod never follows a symlink)
+    // and promote the staged inode itself to the evidence destination by
+    // atomically replacing only this call's own copy. Never unlink the inode:
+    // bytes written through an already-open fd land inside retained evidence
+    // rather than disappearing into an unlinked inode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if moved_anchor
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .is_err()
+        {
+            drop(moved_anchor);
+            return diverged_result();
+        }
+    }
     drop(moved_anchor);
-    std::fs::remove_file(&staged)?;
-    Ok(true)
+    match std::fs::rename(&staged, quarantine) {
+        Ok(()) => {
+            if let Some(parent) = quarantine.parent() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(true)
+        }
+        Err(_) => diverged_result(),
+    }
+}
+
+fn is_noreplace_unsupported_error(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        return code == ::libc::ENOTSUP
+            || code == ::libc::EOPNOTSUPP
+            || code == ::libc::EINVAL
+            || code == ::libc::ENOSYS;
+    }
+    false
 }
 
 fn quarantine_staging_destination(path: &Path) -> PathBuf {
@@ -4048,8 +4100,9 @@ pub(crate) mod tests {
         // Round-11 复审 minor(源码契约钉):副本必须以 0600 create_new 直接
         // 创建——终态 0600 断言看不见 `fs::copy` 先按 0644 落盘再收紧的
         // copy+chmod 窗口;回退成 copy-then-chmod 时本钉变红。unix 专属
-        // 窗口语义,Windows 腿保留 fs::copy(目录 ACL 继承与占用拒绝,
-        // 见函数文档)。
+        // window semantics; the Windows leg creates with create_new and
+        // streams the copy (inheriting the directory ACL and refusing occupied
+        // destinations — see the function doc).
         #[cfg(unix)]
         {
             let source = include_str!("filesystem.rs");
@@ -4472,16 +4525,18 @@ pub(crate) mod tests {
             .expect("diverged moved bytes must be restored via no-replace rename");
         let identity_at = helper
             .find("reserved_target_is_unchanged(&moved_anchor, &staged)")
-            .expect("staging unlink must re-check inode identity on the open handle");
-        let remove_at = helper
-            .rfind("remove_file(&staged)")
-            .expect("only the verified staging file may be removed");
+            .expect("staging promotion must re-check inode identity on the open handle");
+        let promote_at = helper
+            .find("std::fs::rename(&staged, quarantine)")
+            .expect("the verified original inode must be promoted to the evidence path");
+        let after_identity = &helper[identity_at..promote_at];
         assert!(
             fsync_at < move_aside_at
                 && move_aside_at < restore_at
-                && identity_at < remove_at
+                && identity_at < promote_at
+                && !after_identity.contains("remove_file(&staged)")
                 && !helper.contains("remove_file(path)"),
-            "durability, move-aside, restore, identity, then staging-only removal order is required"
+            "durability, move-aside, restore, identity, then inode promotion (never unlink) order is required"
         );
         // (c) Windows leg: create_new, stream copy, then sync_all.
         let windows_at = normalized
@@ -4517,6 +4572,104 @@ pub(crate) mod tests {
             windows.contains("remove_file(quarantine)"),
             "a failed Windows copy/sync must clean up the partial destination"
         );
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_to_replace_an_occupied_destination() {
+        let root = std::env::temp_dir().join(format!(
+            "pinvou3-noreplace-collision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.json");
+        let target = root.join("target.json");
+        std::fs::write(&source, b"source-bytes").unwrap();
+        std::fs::write(&target, b"target-bytes").unwrap();
+
+        let error = super::rename_noreplace(&source, &target)
+            .expect_err("no-replace rename must fail on an occupied destination");
+        assert!(
+            std::fs::read(&source).unwrap() == b"source-bytes",
+            "source must remain in place after a refused no-replace rename: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"target-bytes",
+            "occupied destination bytes must never be overwritten"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_retains_original_inode_for_preopened_fd_writes() {
+        use std::io::{Seek, SeekFrom, Write as _};
+
+        let root = std::env::temp_dir().join(format!(
+            "pinvou3-quarantine-open-fd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = root.join("settings.json");
+        let corrupt = b"{ corrupt original settings bytes }";
+        std::fs::write(&settings, corrupt).unwrap();
+        let mut writer_fd = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&settings)
+            .unwrap();
+
+        let evidence = super::quarantine_secret_file(&settings)
+            .expect("quarantine must succeed on a local temp directory");
+        assert!(
+            !settings.exists(),
+            "source entry is moved aside to evidence"
+        );
+
+        // Simulate a concurrent writer that already held an fd on the inode:
+        // its later writes must land inside retained evidence, never an
+        // unlinked inode whose bytes vanish.
+        writer_fd.seek(SeekFrom::Start(0)).unwrap();
+        writer_fd.write_all(b"{ fresh open-fd write }").unwrap();
+        writer_fd
+            .set_len("{ fresh open-fd write }".len() as u64)
+            .unwrap();
+        drop(writer_fd);
+
+        assert_eq!(
+            std::fs::read(&evidence).unwrap(),
+            b"{ fresh open-fd write }",
+            "evidence path must reference the original inode (not an unlinked copy target)"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn noreplace_unsupported_error_classifies_filesystem_rejections() {
+        assert!(super::is_noreplace_unsupported_error(&std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported"
+        )));
+        assert!(!super::is_noreplace_unsupported_error(
+            &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")
+        ));
+        #[cfg(unix)]
+        {
+            assert!(super::is_noreplace_unsupported_error(
+                &std::io::Error::from_raw_os_error(::libc::ENOTSUP)
+            ));
+            assert!(!super::is_noreplace_unsupported_error(
+                &std::io::Error::from_raw_os_error(::libc::ENOENT)
+            ));
+        }
     }
 
     #[test]

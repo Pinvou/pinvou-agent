@@ -3280,6 +3280,57 @@ fn unreachable_previous_credential_refuses_the_replace() {
     });
 }
 
+#[test]
+fn fallback_some_on_unreachable_keyring_still_refuses_model_and_search_replace() {
+    crate::platform::test_support::with_temp_home("replace-fallback-some-unreachable", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-fb", true)]);
+        let model_ref = CredentialReference::for_model("m-fb");
+        let model_store = PerRefFaultStore::new();
+        model_store.seed(&model_ref, "sk-file-fallback-old-model");
+        model_store.unreachable_for(&model_ref);
+
+        let mut model = model_deletion_test_model("m-fb", true);
+        model.api_key = "sk-new-model".to_string();
+        let model_err = super::settings::save_model_inner(model, Some(true), &model_store)
+            .expect_err("fallback Some under an unreachable OS keyring must still refuse");
+        assert!(
+            model_err.ends_with(super::settings::PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL),
+            "{model_err}"
+        );
+        assert!(model_store.ops().iter().all(|op| !op.starts_with("set:")));
+        assert_eq!(
+            model_store.value(&model_ref).as_deref(),
+            Some("sk-file-fallback-old-model"),
+            "prior fallback value is left untouched"
+        );
+
+        seed_search_deletion_prefs();
+        let search_ref = SearchProvider::Metaso.credential_reference();
+        let search_store = PerRefFaultStore::new();
+        search_store.seed(&search_ref, "sk-file-fallback-old-search");
+        search_store.unreachable_for(&search_ref);
+        let mut search = search_deletion_payload(None);
+        let entry = search
+            .credentials
+            .entry(SearchProvider::Metaso)
+            .or_default();
+        entry.api_key = "sk-new-search".to_string();
+        entry.credential_action = Some(CredentialEditAction::Replace);
+
+        let search_err = super::settings::persist_search_settings_inner(search, &search_store)
+            .expect_err("search Replace over fallback Some + unreachable keyring must refuse");
+        assert!(
+            search_err.ends_with(super::settings::PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL),
+            "{search_err}"
+        );
+        assert!(search_store.ops().iter().all(|op| !op.starts_with("set:")));
+        assert_eq!(
+            search_store.value(&search_ref).as_deref(),
+            Some("sk-file-fallback-old-search")
+        );
+    });
+}
+
 // ---- commit-failure credential restore (review P2: the restore must run in
 // the same critical section as the overwrite it undoes) ----
 

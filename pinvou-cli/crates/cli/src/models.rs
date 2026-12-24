@@ -2091,13 +2091,11 @@ fn edit<S: CredentialStore>(
                     let previous = store
                         .get_authoritative(&reference)
                         .map_err(|error| error.user_message())?;
-                    let previous = honest_reference_get(store, &reference, previous, || {
-                        "the previous credential could not be verified because the OS keyring is unreachable; \
-                         refusing to replace it — the saved configuration is left unchanged; select \
-                         the file backend (CODEWHALE_SECRET_BACKEND=file) and retry if replacing \
-                         is intended"
-                            .to_string()
-                    })?;
+                    if store.os_keyring_unreachable(&reference)
+                        && (previous.is_some() || updated.credential_ref.is_some())
+                    {
+                        return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
+                    }
                     store
                         .set(&reference, key)
                         .map_err(|error| format!("credential store unavailable: {error}"))?;
@@ -2387,6 +2385,10 @@ fn resolve_saved_model_key_honest<S: CredentialStore>(
 /// rule fires only on a miss, and each lane supplies its exact
 /// unreachable-keyring message (the model key can still be revealed from a
 /// process that reaches the keyring; the search key only verified).
+const PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE: &str = "the previous credential could not be verified because the OS keyring is unreachable; \
+     refusing to replace it — the saved configuration is left unchanged; restore OS keychain \
+     access and retry once the OS keyring is reachable";
+
 fn honest_reference_get<S: CredentialStore>(
     store: &S,
     reference: &CredentialReference,
@@ -5603,22 +5605,16 @@ fn search_set<S: CredentialStore>(
                 // actually holds a stored credential reference: a first-time
                 // set on an unreachable keyring has no previous credential to
                 // verify and must keep succeeding.
-                let previous = if prefs
+                let has_stored_pointer = prefs
                     .search
                     .credentials
                     .get(&provider)
-                    .is_some_and(|credential| credential.credential_ref.is_some())
+                    .is_some_and(|credential| credential.credential_ref.is_some());
+                if store.os_keyring_unreachable(&reference)
+                    && (previous.is_some() || has_stored_pointer)
                 {
-                    honest_reference_get(store, &reference, previous, || {
-                        "the previous credential could not be verified because the OS keyring is unreachable; \
-                         refusing to replace it — the saved configuration is left unchanged; select \
-                         the file backend (CODEWHALE_SECRET_BACKEND=file) and retry if replacing \
-                         is intended"
-                            .to_string()
-                    })?
-                } else {
-                    previous
-                };
+                    return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
+                }
                 // Normalized exactly like `models add` and the GUI
                 // (`platform/prefs` `apply_model_credential`). This call site
                 // used to pass `key` verbatim, so a `--api-key-env` secret with
@@ -13639,8 +13635,12 @@ mod tests {
         assert_eq!(error.exit_code(), ExitCode::Failed);
         assert!(error.to_string().contains("OS keyring is unreachable"));
         assert!(
-            error.to_string().contains("CODEWHALE_SECRET_BACKEND=file"),
-            "the refusal must name the file-backend remedy (same shape as the search-set refusal)"
+            error.to_string().contains("restore OS keychain access"),
+            "the refusal must name the retry-once-reachable remedy: {error}"
+        );
+        assert!(
+            !error.to_string().contains("CODEWHALE_SECRET_BACKEND=file"),
+            "the refusal must not recommend file-only retry that shadows keys on heal: {error}"
         );
         assert!(
             unreachable
@@ -14136,9 +14136,12 @@ mod tests {
         assert_eq!(error.exit_code(), ExitCode::Failed);
         assert!(error.to_string().contains("OS keyring is unreachable"));
         assert!(
-            error.to_string().contains("CODEWHALE_SECRET_BACKEND=file"),
-            "the refusal must name the remedy — selecting the file backend makes the replace \
-             retryable without touching the unreachable keyring: {error}"
+            error.to_string().contains("restore OS keychain access"),
+            "the refusal must name restoring OS keychain access and retrying: {error}"
+        );
+        assert!(
+            !error.to_string().contains("CODEWHALE_SECRET_BACKEND=file"),
+            "the refusal must not recommend file-only retry that shadows keys on heal: {error}"
         );
         assert!(
             unreachable
@@ -14157,6 +14160,57 @@ mod tests {
                 .credential_state,
             CredentialState::Configured,
             "the working credential posture is untouched"
+        );
+    }
+
+    #[test]
+    fn fallback_some_on_unreachable_keyring_refuses_edit_and_search_set_replace() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("fallback-some-unreachable-replace");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-old");
+        let store = RecordingStore::new();
+        let id = add_model(
+            &store,
+            "FallbackSome",
+            "M",
+            "https://api.deepseek.com",
+            Some("MODELS_UNIT_TEST_KEY"),
+        );
+        let model_ref = CredentialReference::for_model(&id);
+        let _metaso = TempEnv::set("METASO_API_KEY", "sk-search-old");
+        search_set_key(&store, Some("METASO_API_KEY"), false)
+            .expect("seed search key succeeds on healthy store");
+        let search_ref = SearchProvider::Metaso.credential_reference();
+
+        let _new = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-new");
+        let unreachable = RecordingStore::unreachable_keyring();
+        {
+            let mut state = unreachable.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.insert(
+                (model_ref.service.clone(), model_ref.account.clone()),
+                "sk-file-fallback-model".to_string(),
+            );
+            state.insert(
+                (search_ref.service.clone(), search_ref.account.clone()),
+                "sk-file-fallback-search".to_string(),
+            );
+        }
+
+        let edit_err = edit_credential(&unreachable, &id, Some("MODELS_UNIT_TEST_KEY"), false)
+            .expect_err("edit Replace must refuse on fallback Some + unreachable keyring");
+        assert!(edit_err.to_string().contains("OS keyring is unreachable"));
+
+        let _search_new = TempEnv::set("METASO_API_KEY", "sk-search-new");
+        let search_err = search_set_key(&unreachable, Some("METASO_API_KEY"), false)
+            .expect_err("search set Replace must refuse on fallback Some + unreachable keyring");
+        assert!(search_err.to_string().contains("OS keyring is unreachable"));
+        assert!(
+            unreachable
+                .operations()
+                .iter()
+                .all(|op| !op.starts_with("set:")),
+            "refusal must precede any keyring/fallback write: {:?}",
+            unreachable.operations()
         );
     }
 

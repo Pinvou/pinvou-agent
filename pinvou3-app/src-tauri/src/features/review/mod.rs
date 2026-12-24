@@ -1130,20 +1130,15 @@ fn review_model_preset(bridge: &Pinvou3Bridge) -> ModelPreset {
         .unwrap_or_else(|| bridge.prefs.advanced.model_preset.unwrap_or_default())
 }
 
-/// Behavior-equivalent mirror of the foundation's exact-route predicate
-/// `is_exact_https_route`（CodeWhale crates/config/src/provider.rs）: scheme
-/// and host compare ASCII case-insensitively, the path is case-sensitive, and
-/// ALL trailing slashes are insignificant — the transport trims them all
-/// before dialing (`trim_end_matches('/')`), so a repeated-trailing-slash
-/// spelling still reaches the exact endpoint. Round-11 finding 10: the
-/// former single-slash `strip_suffix('/')` drifted from that foundation
-/// semantics (and from the prefs twin). 端口属于 authority，故
-/// `ollama.com:443` 是另一 authority。Round-10 review 整合：语义与
-/// `prefs::is_exact_https_route_base_url` 逐字段一致（trim 集合、scheme+host
-/// ASCII 折叠、path 大小写敏感、尾斜杠全剪、参数序相同），本体收敛为委托，
-/// 镜像契约由 prefs 单点维护。
+/// Exact HTTPS route match delegating to the foundation's
+/// `codewhale_config::provider::is_exact_https_route`: scheme and authority
+/// compare ASCII case-insensitively, the path is case-sensitive, surrounding
+/// whitespace and ALL trailing slashes are insignificant (`trim_end_matches('/')`,
+/// so a repeated-trailing-slash spelling still reaches the endpoint), and
+/// `host` is an authority — a port belongs to the authority, so
+/// `ollama.com:443` is a different authority.
 fn is_exact_https_host_path(base_url: &str, host: &str, path: &str) -> bool {
-    crate::platform::prefs::is_exact_https_route_base_url(base_url, host, path)
+    codewhale_config::provider::is_exact_https_route(base_url, host, path)
 }
 
 /// Exact https authority match for the Kimi family URL sniff below, without
@@ -1225,21 +1220,24 @@ fn is_version_segment(segment: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
 }
 
-/// Moonshot 的两个 K3 路由（底座 config.rs 守卫逐字镜像）：Kimi Code 会员端点
-/// 是精确 `api.kimi.com/coding/v1` 或官方海外别名 `api.kimi.ai/coding/v1`
-/// （底座 `is_exact_kimi_code_route` 的双臂 — round-11 finding 10 补齐
-/// api.kimi.ai parity hunk，round-10 review 落地 942bfe371 "fix(prefs):
-/// align official DeepSeek and Kimi parity"）；直连按量平台是精确
-/// `api.moonshot.ai|cn /v1`。
+/// Whether `base_url` is an exact Kimi Code membership endpoint
+/// (`https://api.kimi.com/coding/v1` or the official overseas alias
+/// `https://api.kimi.ai/coding/v1`); delegates to the foundation's
+/// `is_exact_kimi_code_route` with `ProviderKind::Moonshot`. Direct
+/// pay-as-you-go Moonshot routes are matched separately by
+/// `is_exact_moonshot_platform_route`.
 fn is_exact_kimi_code_route(base_url: &str) -> bool {
-    is_exact_https_host_path(base_url, "api.kimi.com", "coding/v1")
-        || is_exact_https_host_path(base_url, "api.kimi.ai", "coding/v1")
+    codewhale_config::provider::is_exact_kimi_code_route(
+        codewhale_config::ProviderKind::Moonshot,
+        base_url,
+    )
 }
 
-/// 底座 `is_exact_moonshot_platform_route`（config/provider.rs，`pub`）直接委托：
-/// 精确 `api.moonshot.ai|cn /v1` 加裸 authority 臂；端口、其他 path、http 降级由
-/// 底座谓词统一 fail-closed（裸 host 的 kimi-k3 记录审查线随引擎主对话发
-/// `max_completion_tokens`）。
+/// Delegates directly to the foundation's `pub`
+/// `codewhale_config::provider::is_exact_moonshot_platform_route`: exact
+/// `api.moonshot.ai|cn /v1` plus bare-authority arms. Ports, other paths, and
+/// HTTP downgrades fail closed in the foundation predicate (a bare-host
+/// kimi-k3 record review sends `max_completion_tokens` like the main chat).
 fn is_exact_moonshot_platform_route(base_url: &str) -> bool {
     codewhale_config::provider::is_exact_moonshot_platform_route(
         codewhale_config::ProviderKind::Moonshot,
@@ -1247,9 +1245,11 @@ fn is_exact_moonshot_platform_route(base_url: &str) -> bool {
     )
 }
 
-/// 底座 `is_exact_minimax_chat_route`（config/provider.rs，`pub`）URL 侧直接委托
-/// （kind 传 `ProviderKind::Minimax`）：精确 `api.minimax.io|minimaxi.com /v1` 加
-/// 裸 authority 臂；端口、其他 path、http 降级由底座谓词统一 fail-closed。
+/// URL-side delegation to the foundation's `pub`
+/// `codewhale_config::provider::is_exact_minimax_chat_route` (passing
+/// `ProviderKind::Minimax`): exact `api.minimax.io|minimaxi.com /v1` plus
+/// bare-authority arms; ports, other paths, and HTTP downgrades fail closed
+/// in the foundation predicate.
 fn is_exact_minimax_chat_route_base_url(base_url: &str) -> bool {
     codewhale_config::provider::is_exact_minimax_chat_route(
         codewhale_config::ProviderKind::Minimax,
@@ -1763,11 +1763,11 @@ fn openai_reasoning_family_model(model_lower: &str) -> bool {
 /// 身份按引擎同源 ApiProvider 分类（见 model_review 注）：`kimi`/`moonshotai`/
 /// `MoonShot` 等拼写都归一 Moonshot kind，不再有原文比较劈开字段决策的洞
 /// （2026-11-07 r3 审 M7）；MiniMax 类先做底座同款型号规范化
-/// （`canonical_minimax_model_id` M3 收敛分支，M8）。两个第一方路由门的
-/// 裸 authority 臂（无 path 的 `https://api.moonshot.ai|cn`、
-/// `https://api.minimax.io|minimaxi.com`——客户端补 `/v1` 拨同一端点）与底座
-/// `is_exact_moonshot_platform_route` / `is_exact_minimax_chat_route` 的四臂
-/// 同形（round-10 review 补齐），文档注 "逐字镜像" 重新为真、含裸臂。
+/// (the foundation `canonical_minimax_model_id` M3 convergence branch, M8).
+/// Both first-party route gates also accept the bare authority — a path-less
+/// `https://api.moonshot.ai|cn` or `https://api.minimax.io|minimaxi.com` to which
+/// the client appends `/v1` before dialing — matching all four arms of the
+/// foundation `is_exact_moonshot_platform_route` / `is_exact_minimax_chat_route`.
 fn direct_moonshot_max_completion_model(model_lower: &str) -> bool {
     // Foundation mirror: `MOONSHOT_DIRECT_PLATFORM_MODELS` union
     // `MOONSHOT_KIMI_K31_MODELS` (`CodeWhale/crates/tui/src/config.rs`
@@ -1936,9 +1936,10 @@ fn review_chat_wire_api(wire_api: ApiProvider, route_provider: &str, model: &str
 ///   Telecomjs/Edenai/Concentrate、Antigravity 墓碑等）：底座 low 档零字段 →
 ///   审查零字段。（旧注把 DeepseekAnthropic 列在零字段臂——不准：Deepseek 臂
 ///   的 base 含 api.deepseek.com 判定会先吃掉官方 /anthropic 基址，审查发
-///   effort+enabled；审查 chat URL 与主对话 `api_url_with_suffix` 同源（该
-///   base 为 path-bearing 非版本尾段，底座会追加 `/v1`），且此拼写仅
-///   `DEEPSEEK_PROVIDER` env pin 可达（r9 审 NIT 订正，URL 段 round-12 对齐）。）
+///   effort+enabled; the review chat URL shares the main-line
+///   `api_url_with_suffix` source (for that path-bearing non-version base the
+///   foundation appends `/v1`), and this spelling is reachable only via the
+///   `DEEPSEEK_PROVIDER` env pin.)
 /// - **Anthropic preset 例外**：preset Anthropic 在 `model_review` 里走 Messages
 ///   直连，不经本函数、当前不发思考字段——主对话 Messages adapter 会在 low 档写
 ///   `thinking:{enabled,budget_tokens}`/`{adaptive}`（client/anthropic.rs），省略
@@ -3982,9 +3983,10 @@ mod tests {
             "规范收敛 M3 精确路由 adaptive: {m3_alias}"
         );
 
-        // Round-10 review:裸 authority 臂与 token 字段门同一四臂镜像——裸
-        // `https://api.minimax.io` 宿主的 M3 记录同样拿到 adaptive;显式
-        // `:443`/http 仍 fail-closed(只 split,无 thinking)。
+        // The bare-authority arm shares the same four-arm mirror as the token
+        // field gate: an M3 record on bare `https://api.minimax.io` also gets
+        // adaptive thinking, while explicit `:443` and http stay fail-closed
+        // (reasoning_split only, no thinking field).
         let mut m3_bare = json!({});
         apply_review_thinking_controls(
             &mut m3_bare,
@@ -3997,7 +3999,7 @@ mod tests {
         assert_eq!(
             m3_bare["thinking"],
             json!({ "type": "adaptive" }),
-            "裸 host M3 必须与 /v1 拼写同线 adaptive: {m3_bare}"
+            "bare-host M3 must wire the same adaptive thinking as the /v1 spelling: {m3_bare}"
         );
         let mut m3_port = json!({});
         apply_review_thinking_controls(
@@ -4009,7 +4011,7 @@ mod tests {
         );
         assert!(
             m3_port.get("thinking").is_none(),
-            "显式端口仍 fail-closed: {m3_port}"
+            "an explicit port must stay fail-closed: {m3_port}"
         );
 
         // r6 审 m5：底座 google 路由门整 URL 小写（含 path）——大写 path 变体
@@ -4419,12 +4421,12 @@ mod tests {
         assert_eq!(
             review_max_tokens_field(review_api("moonshot"), "https://api.moonshot.ai", "kimi-k3"),
             "max_completion_tokens",
-            "裸海外 host 与 /v1 拼写拨同一端点——直连平台换名"
+            "bare overseas host dials the same endpoint as /v1 — direct platform swaps the field name"
         );
         assert_eq!(
             review_max_tokens_field(review_api("moonshot"), "https://api.moonshot.cn", "kimi-k3"),
             "max_completion_tokens",
-            "裸国内 host 同样换名"
+            "bare mainland host swaps the field name too"
         );
         assert_eq!(
             review_max_tokens_field(
@@ -4433,7 +4435,7 @@ mod tests {
                 "MiniMax-M3"
             ),
             "max_completion_tokens",
-            "裸 minimax host 是同一第一方 Chat 路由——M3 换名"
+            "bare minimax host is the same first-party chat route — M3 swaps the field name"
         );
         assert_eq!(
             review_max_tokens_field(
@@ -4442,12 +4444,12 @@ mod tests {
                 "kimi-k3"
             ),
             "max_tokens",
-            "显式端口是另一 authority——裸臂不认"
+            "an explicit port is a different authority — the bare-host arm rejects it"
         );
         assert_eq!(
             review_max_tokens_field(review_api("moonshot"), "http://api.moonshot.ai", "kimi-k3"),
             "max_tokens",
-            "http 降级 fail-closed"
+            "http downgrade fails closed"
         );
         assert_eq!(
             review_max_tokens_field(
@@ -4456,12 +4458,12 @@ mod tests {
                 "kimi-k3"
             ),
             "max_tokens",
-            "邻 path 不是文档端点"
+            "a neighboring path is not the documented endpoint"
         );
         assert_eq!(
             review_max_tokens_field(review_api("moonshot"), "https://api.kimi.com", "kimi-k3"),
             "max_tokens",
-            "Kimi Code 会员端点没有裸臂——只有 coding/v1 精确拼写"
+            "the Kimi Code membership endpoint has no bare-host arm — only the exact coding/v1 path"
         );
     }
 

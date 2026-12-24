@@ -41,6 +41,8 @@ vm.runInContext(
   `this.isOllamaEndpoint = isOllamaEndpoint;\n` +
   `this.ollamaCanonicalName = ollamaCanonicalName;\n` +
   `this.normalizeBaseUrlKey = normalizeBaseUrlKey;\n` +
+  `this.stripChatCompletionsSuffixOnce = stripChatCompletionsSuffixOnce;\n` +
+  `this.stripChatCompletionsSuffixProbe = stripChatCompletionsSuffixProbe;\n` +
   `this.isOfficialDeepSeekBetaBaseUrl = isOfficialDeepSeekBetaBaseUrl;\n` +
   `this.ollamaModelKey = ollamaModelKey;\n` +
   `this.identityPair = identityPair;\n` +
@@ -2221,4 +2223,30 @@ test('vendor route folds are ASCII-only in both route lanes (round-8 review MAJO
     '',
     'the explicit arm still recognizes the real vendor (positive control)',
   );
+});
+
+test('suffix strip reaches the tail fixpoint in one pass and books spaced DeepSeek URLs consistently', () => {
+  const { stripChatCompletionsSuffixOnce, stripChatCompletionsSuffixProbe } = ctx;
+  const battery = [
+    'https://api.deepseek.com / /',
+    'https://api.deepseek.com /chat/completions /chat/completions',
+    'https://relay.example/v1 /chat/completions / /chat/completions',
+    'https://api.openai.com/v1\u00A0/\u0085/',
+    ' /',
+    '',
+    'https://api.deepseek.com/v1/chat/completions\u{FEFF}/chat/completions',
+  ];
+  for (const input of battery) {
+    const once = stripChatCompletionsSuffixOnce(input);
+    assert.equal(stripChatCompletionsSuffixOnce(once), once, `Once idempotent on ${JSON.stringify(input)}`);
+    assert.equal(stripChatCompletionsSuffixProbe(input), once, `Probe equals Once on ${JSON.stringify(input)}`);
+    assert.equal(stripChatCompletionsSuffixProbe(once), once, `Probe idempotent on ${JSON.stringify(input)}`);
+  }
+  assert.equal(stripChatCompletionsSuffixOnce('https://api.deepseek.com / /'), 'https://api.deepseek.com');
+  assert.equal(stripChatCompletionsSuffixOnce('https://api.deepseek.com /chat/completions /chat/completions'), 'https://api.deepseek.com');
+  assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com / /'), true, 'trailing-space slash paste hits official DeepSeek surface');
+  assert.equal(isOfficialDeepSeekBaseUrl('https://api.deepseek.com /chat/completions /chat/completions'), true, 'wrapped multi-suffix paste hits official DeepSeek surface');
+  assert.equal(normalizeBaseUrlKey('https://api.deepseek.com / /'), 'https://api.deepseek.com', 'booking key lands on clean origin, not a trailing-space key');
+  assert.equal(normalizeBaseUrlKey('https://api.deepseek.com /chat/completions /chat/completions'), 'https://api.deepseek.com');
+  assert.equal(isOfficialOpenaiBaseUrl('https://api.openai.com / /'), true, 'OpenAI official gate agrees on trailing slash-whitespace paste');
 });

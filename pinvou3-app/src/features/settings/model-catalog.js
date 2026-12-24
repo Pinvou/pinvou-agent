@@ -39,14 +39,10 @@ const rustTrim = (value) => {
   return text.slice(start, end);
 };
 // Tail-only half of the Rust trim (str::trim_end): the same RUST_TRIM_EDGE
-// set, applied after each suffix strip — NOT ECMAScript \s, whose set
-// differs both ways (U+0085 NEL is Rust whitespace but outside \s; the BOM
-// U+FEFF is \s but not Rust whitespace). Local twin of
-// endpoint-model-picker-logic.js rustTrimEndText (this file must stay
-// import-free for the vm harness); the deepseek surface strip consumes it
-// per iteration, mirroring prefs/model.rs strip_chat_completions_suffix's
-// per-iteration `trim()` (exposed whitespace first, then the exposed
-// slashes).
+// set — NOT ECMAScript \s, whose set differs both ways (U+0085 NEL is Rust
+// whitespace but outside \s; the BOM U+FEFF is \s but not Rust whitespace).
+// Local twin of the endpoint-model-picker-logic.js tail helper (this file
+// must stay import-free for the vm harness).
 const rustTrimEnd = (value) => {
   const text = String(value ?? '');
   let end = text.length;
@@ -60,26 +56,38 @@ const stripTailSlashes = (text) => {
   return text.slice(0, end);
 };
 
-// Local twin of endpoint-model-picker-logic.js stripChatCompletionsSuffixOnce
-// (verbatim one pass of Rust prefs/model.rs strip_chat_completions_suffix:
-// trim_url_tail entry, then per suffix strip `rustTrimEnd` then slash strip;
-// this file must stay import-free for the vm harness).
-const stripChatCompletionsSuffixOnce = (value) => {
-  let text = stripTailSlashes(rustTrim(value ?? ''));
-  const suffix = '/chat/completions';
-  while (asciiLowercase(text.slice(-suffix.length)) === suffix) {
-    text = stripTailSlashes(rustTrimEnd(text.slice(0, -suffix.length)));
+// Local twin of endpoint-model-picker-logic.js trimUrlTailEnd: tail half of
+// Rust `trim_url_tail`, alternating trailing slash and `rustTrimEnd` strips
+// until length stops shrinking. Index-only scan, O(N), no string copies.
+const trimUrlTailEnd = (text, end = text.length) => {
+  for (;;) {
+    const before = end;
+    while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
+    while (end > 0 && RUST_TRIM_EDGE.includes(text.charAt(end - 1))) end -= 1;
+    if (end === before) return end;
   }
-  return text;
 };
 
-// Two composed Rust passes, mirroring `canonical_url_key`'s probe over the
-// once-normalized persisted base_url: the second pass's entry `trim()` re-trims
-// trailing whitespace exposed by the first pass's slash strip (`" /"`).
-const stripChatCompletionsSuffixProbe = (value) => {
-  const once = stripChatCompletionsSuffixOnce(value);
-  return stripChatCompletionsSuffixOnce(once);
+// Local twin of endpoint-model-picker-logic.js stripChatCompletionsSuffixOnce:
+// one pass IS the fixpoint of Rust prefs/model.rs strip_chat_completions_suffix
+// (entry `rustTrim` + `trimUrlTailEnd` fixpoint, then per `/chat/completions`
+// strip the same `trimUrlTailEnd` fixpoint). Output is always non-whitespace/
+// non-slash terminated and free of trailing `/chat/completions`, so Once is
+// idempotent in one pass (this file must stay import-free for the vm harness).
+const stripChatCompletionsSuffixOnce = (value) => {
+  const text = rustTrim(value ?? '');
+  const suffix = '/chat/completions';
+  let end = trimUrlTailEnd(text);
+  while (end >= suffix.length && asciiLowercase(text.slice(end - suffix.length, end)) === suffix) {
+    end = trimUrlTailEnd(text, end - suffix.length);
+  }
+  return text.slice(0, end);
 };
+
+// Idempotent probe alias of stripChatCompletionsSuffixOnce: one pass already
+// reaches the full tail fixpoint (`" /"`, `"\u00A0/"` and exposed suffixes
+// included), matching Rust `canonical_url_key` over the normalized base_url.
+const stripChatCompletionsSuffixProbe = (value) => stripChatCompletionsSuffixOnce(value);
 // The foundation `is_bare_https_authority` comparison (prefs/mod.rs
 // `is_bare_https_authority_base_url`), hand-parser style like the
 // isExactHttpsRoute twin below: leading/trailing whitespace trimmed (the
@@ -2276,42 +2284,49 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 //    and is_exact_*_base_url). For compatible gateways / same-model
 //    misconfigurations the base fails closed (no injection), and the frontend
 //    falls back to generic tiers, aligned with the base behavior.
-// 对齐 prefs/model.rs `deepseek_official_surface`（round-11 finding 5 后的
-// foundation 对齐语义）：官方 DeepSeek 端点判定按底座 canonical 表
-// （DEEPSEEK_CANONICAL_BETA_URLS vs NON_BETA_URLS）逐字镜像——归一化只有
-// 裁掉结尾斜杠 + ASCII 小写折叠；无空白 trim、无 :443 剥离、无
-// /beta+/v1 后缀不动点（旧 option B 折叠随对齐一并 rescinded，底座从未
-// 把这些拼写当作官方——重开的重复行格子登记在 #992）。成员恰共三种拼写
-// （non-beta 面两种、beta 面一种；含尾斜杠 / ASCII 大小写变体，折叠先于
-// 比较）：non-beta = {origin, /v1}，beta = {/beta}（beta 是独立 wire 面：
-// beta/chat/completions 保留 function.strict，绝不折到 origin）。
-// 其余拼写（:443、/beta/v1、/v1/beta、带空白/路径变体）在两层都在官方族
-// 之外，档位路由由 preset 臂兜底（:443 的 booking key 仍经 raw 键的默认
-// 端口省略折到 origin/beta 键——残余披露见 Rust 门与 picker 双胞胎）。
-// JS-only 的 /chat/completions 预剥离循环保留（Rust 谓词由持久化层
-// normalize_provider_metadata 预剥该后缀、identity 探针探的也是剥后形状
-// ——本函数的消费方吃 raw 表单输入，故此处必须同样折叠该拼写，REVIEW
-// round-4）。循环形态与 Rust strip_chat_completions_suffix 及
-// endpoint-model-picker-logic.js 的 deepseekOfficialSurface 逐步相同：
-// 每 iteration 只 ASCII 小写 17 字符尾切片判匹配，剥掉后缀先重剥暴露的
-// 尾部空白（rustTrimEnd，包裹粘贴），再剥暴露的尾斜杠——与 Rust 每轮
-// trim()+trim_end_matches('/') 同序（round-10 982 P2-6：旧循环每轮只重
-// 剥斜杠，剥后缀暴露的空白留在探针里，`/v1\n/chat/completions` 判不出
-// 官方面，档位从 deepseek 落到 preset 兜底）。那边有行为钉；本文件的
-// 机械钉只覆盖 canonical_route_key /
-// vendor_provider / openai_responses_wire_model，本函数由
-// model_catalog_grouping 的行为钉承载——round-7 勘误）。本文件只消费
-// 并集谓词（bridge provider() 第一臂对两个 surface 都返回 deepseek）；
-// booking key 的 beta 半谓词 isOfficialDeepSeekBetaBaseUrl 只在 picker
-// 双胞胎里（normalizeBaseUrlKey 的 Rust canonical_url_key 臂序）。
+// Mirrors prefs/model.rs `deepseek_official_surface` (foundation-aligned
+// semantics after round-11 finding 5): official DeepSeek endpoint membership
+// follows the foundation canonical tables (DEEPSEEK_CANONICAL_NON_BETA_URLS
+// vs BETA_URLS) verbatim — normalization is trailing-slash strip + ASCII
+// lowercase fold only, with NO whitespace trim, NO :443 strip, and NO
+// /beta+/v1 suffix fixpoint (the old option-B fold was rescinded; the
+// foundation never treated those spellings as official — reopened duplicate
+// cells are tracked in #992). Membership is exactly three spellings (two on
+// the non-beta surface, one on beta; trailing-slash / ASCII case variants
+// included since folding precedes comparison): non-beta = {origin, /v1},
+// beta = {/beta} (beta is its own wire surface: beta/chat/completions keeps
+// function.strict and never folds onto origin). Every other spelling (:443,
+// /beta/v1, /v1/beta, whitespace/path variants) sits outside the official
+// family on both layers, and tier routing falls back to the preset arm
+// (:443 booking keys still fold onto origin/beta keys via raw-key default-port
+// omission — see the Rust gate and picker twin for residual notes).
+// The JS-only `/chat/completions` pre-strip stays (the Rust predicate is fed
+// by persistence layer `normalize_provider_metadata` which pre-strips that
+// suffix, and the identity probe probes the post-strip shape — consumers of
+// THIS function pass raw form input, so it must fold the same spellings,
+// REVIEW round-4). It runs the exact 1-pass fixpoint of Rust
+// strip_chat_completions_suffix (mirrored by stripChatCompletionsSuffixProbe
+// in endpoint-model-picker-logic.js): each iteration ASCII-lowercases only
+// the 17-char tail slice, and after each suffix strip re-runs the
+// `trim_url_tail` tail fixpoint (alternating trailing slashes and
+// `rustTrimEnd` whitespace until stable). Only a single-pass non-fixpoint
+// trim used to leave slash-exposed tail whitespace in the probe, missing
+// spellings like `/v1\n/chat/completions` or `" /"` and dropping tiers to the
+// preset fallback (round-10 982 P2-6 + review fixpoint finding). Behavioral
+// pins for this helper live in model_catalog_grouping; this file consumes
+// the union predicate (bridge provider()'s first arm returns deepseek for
+// both surfaces), while the beta-half predicate
+// isOfficialDeepSeekBetaBaseUrl lives only in the picker twin
+// (normalizeBaseUrlKey's Rust canonical_url_key arm order).
 // api.deepseeki.com is an unofficial domain (never listed in the official
 // documentation; the community reports it does not resolve,
 // deepseek-ai/awesome-deepseek-agent#311, checked 2026-09-11) and has been
 // removed.
 function deepseekOfficialSurface(baseUrl) {
-  // JS-only `/chat/completions` 预剥离（Rust 面谓词本身只 trim_end_matches('/')）：
-  // 两轮 Rust strip_chat_completions_suffix 组合探针，第二轮入口 trim 清掉第一轮
-  // 剥斜杠暴露的尾空白（`" /"`、`"\u00A0/"`），再跑底座三拼写精确成员判定。
+  // JS-only `/chat/completions` pre-strip (the raw Rust surface predicate only
+  // runs trim_end_matches('/')): the 1-pass fixpoint stripChatCompletionsSuffixProbe
+  // clears whitespace/slash-exposed tails (`" /"`, `"\u00A0/"`) to a true fixpoint
+  // before running the foundation's exact three-spelling membership check.
   const routeProbe = stripChatCompletionsSuffixProbe(baseUrl);
   const normalized = routeProbe.replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
   if (normalized === 'https://api.deepseek.com' || normalized === 'https://api.deepseek.com/v1') {
@@ -2320,8 +2335,8 @@ function deepseekOfficialSurface(baseUrl) {
   if (normalized === 'https://api.deepseek.com/beta') return 'beta';
   return null;
 }
-// 并集谓词——is_official_deepseek_base_url（surface.is_some()）的镜像：
-// dispatch/provider 折叠对 non-beta 与 beta 两半都命中。
+// Union predicate — mirror of is_official_deepseek_base_url (surface.is_some()):
+// dispatch/provider folds hit on both the non-beta and beta halves.
 function isOfficialDeepseekBaseUrl(baseUrl) {
   return deepseekOfficialSurface(baseUrl) !== null;
 }
@@ -2338,7 +2353,7 @@ function isOfficialDeepseekBaseUrl(baseUrl) {
 // narrows its tier exposure accordingly.
 function isExactHttpsRoute(baseUrl, expectedAuthority, expectedPath) {
   let normalized = rustTrim(String(baseUrl || ''));
-  // 对齐底座 trim_end_matches('/')：尾部斜杠全部不计入 path 比较。
+  // Mirror the foundation's trim_end_matches('/'): trailing slashes never count in the path compare.
   let normalizedEnd = normalized.length;
   while (normalizedEnd > 0 && normalized.charAt(normalizedEnd - 1) === '/') normalizedEnd -= 1;
   normalized = normalized.slice(0, normalizedEnd);
@@ -2714,11 +2729,20 @@ function alwaysThinkingSpecForModel(modelId) {
 // base fails closed, so the frontend no longer exposes invalid or mutually
 // equivalent options.
 function reasoningEffortTiersForModel(model) {
+  const modelName = asciiLowercase(rustTrim((model && model.model) || ''));
+  // Rust `is_moonshot_k31_route` drops stored reasoning_effort in
+  // `normalize_record` after `normalize_provider_metadata` stripped the
+  // suffix on base_url, for ANY preset/vendor when either the kimi/moonshot
+  // vendor stamp OR the official Kimi/Moonshot URL arm attaches. Hoist the
+  // same no-control exit ahead of provider dispatch so non-moonshot preset
+  // or vendor rows on official Kimi URLs also offer no ladder. The URL arm
+  // inside `moonshotK31ContractAttaches` pre-strips `/chat/completions` so a
+  // raw pasted draft classifies like Rust's normalized `base_url`.
+  if (moonshotK31NoControlExit(model, modelName)) return null;
   const provider = reasoningProviderForModel(model);
   if (!provider) return null;
   const tiers = REASONING_EFFORT_TIERS[provider];
   if (!tiers) return null;
-  const modelName = asciiLowercase(rustTrim((model && model.model) || ''));
   const baseUrl = (model && model.base_url) || '';
   // Local routes (vllm preset / local loopback openai_compatible endpoint) that
   // hit the always-thinking knowledge table: noControl → null (reusing the
@@ -2761,7 +2785,9 @@ function reasoningEffortTiersForModel(model) {
 // Only these "exact endpoint + model name" combinations enter the tiered
 // low/high/max routing.
 function isExactMoonshotK3Route(model, modelName) {
-  const baseUrl = (model && model.base_url) || '';
+  // Probe the post-save URL shape: Rust `normalize_provider_metadata` strips
+  // `/chat/completions` from persisted base_url before route tier checks.
+  const baseUrl = stripChatCompletionsSuffixProbe((model && model.base_url) || '');
   if (modelName === 'kimi-k3') return isExactMoonshotPlatformBaseUrl(baseUrl);
   if (modelName === 'k3' || modelName === 'k3-256k') return isExactKimiCodeBaseUrl(baseUrl);
   return false;
@@ -2792,18 +2818,24 @@ function isExactMoonshotK3Route(model, modelName) {
 function moonshotK31ContractAttaches(model) {
   const vendor = asciiLowercase(rustTrim((model && model.vendor) || ''));
   if (vendor === 'kimi' || vendor === 'moonshot') return true;
-  const baseUrl = (model && (model.base_url || model.baseUrl)) || '';
+  const rawBaseUrl = (model && (model.base_url || model.baseUrl)) || '';
   // The attachment arm consumes the APP-side vendor-own gate
   // (is_official_kimi_route_base_url) — the foundation is_exact_https_route
   // comparison over the four path-bearing canonical routes PLUS the two
   // bare moonshot-host arms (is_bare_https_authority, round-10 982 P2-5),
-  // same semantics as the foundation-family exact-route twins above.
-  return isOfficialKimiRouteBaseUrl(baseUrl);
+  // same semantics as the foundation-family exact-route twins above. Probe
+  // the `/chat/completions`-stripped fixpoint URL because Rust evaluates
+  // is_moonshot_k31_route on `self.base_url` after normalize_provider_metadata.
+  return isOfficialKimiRouteBaseUrl(stripChatCompletionsSuffixProbe(rawBaseUrl));
+}
+
+function moonshotK31NoControlExit(model, modelName) {
+  return isMoonshotK31ModelName(modelName) && moonshotK31ContractAttaches(model);
 }
 
 function moonshotReasoningLadder(model, modelName, genericTiers) {
   if (isExactMoonshotK3Route(model, modelName)) return ['low', 'high', 'max'];
-  if (isMoonshotK31ModelName(modelName) && moonshotK31ContractAttaches(model)) {
+  if (moonshotK31NoControlExit(model, modelName)) {
     // K3.1 spellings (kimi-k3.1-pro[-highspeed] on the platform base,
     // k3.1-pro[-highspeed] on Kimi Code) are always-reasoning: the vendor
     // contract controls depth via top-level reasoning_effort low/high/max

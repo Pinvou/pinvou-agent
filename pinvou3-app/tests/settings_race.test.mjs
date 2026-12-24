@@ -177,6 +177,7 @@ test('stale loadModels failure keeps both the newer list and the newer snapshot'
 // runs inside the vm realm so Set/Map identity checks (keysHit) stay in-realm.
 
 const settingsViewSource = readUtf8Lf(path.join(here, '..', 'src', 'features', 'settings', 'SettingsView.jsx'), 'utf8');
+const composerSharedSource = readUtf8Lf(path.join(here, '..', 'src', 'features', 'settings', 'composer-shared.jsx'), 'utf8');
 const endpointPickerSource = readUtf8Lf(path.join(here, '..', 'src', 'features', 'settings', 'endpoint-model-picker.jsx'), 'utf8');
 const pickerLogicSource = readUtf8Lf(path.join(here, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
 const pickerLogicCode = pickerLogicSource.replace(/\bexport\s+\{[^}]+\};?/g, '').replace(/\bexport\s+/g, '');
@@ -187,6 +188,37 @@ function runWithPickerLogic(program) {
   vm.createContext(ctx);
   vm.runInContext(`${pickerLogicCode}\n${program}`, ctx);
   return ctx.result;
+}
+
+// Extract a function/arrow declaration verbatim from shipped source and run it
+// against a stub scope so mutations in the shipped body change the outcome.
+function extractFunctionBlock(source, startMarker, endMarker) {
+  const start = source.indexOf(startMarker);
+  assert.ok(start >= 0, `${startMarker} must stay extractable`);
+  const endBoundary = source.indexOf(endMarker, start + startMarker.length);
+  assert.ok(endBoundary > start, `${endMarker} must follow ${startMarker}`);
+  const end = source.lastIndexOf('}', endBoundary);
+  assert.ok(end > start, `${startMarker} must close before ${endMarker}`);
+  return source.slice(start, end + 1);
+}
+
+const normalizeSaveErrorSrc = (() => {
+  const start = settingsViewSource.indexOf('const normalizeSaveError = (');
+  assert.ok(start >= 0, 'normalizeSaveError declaration must stay extractable');
+  const end = settingsViewSource.indexOf('\n};', start);
+  assert.ok(end > start, 'normalizeSaveError body must terminate');
+  return settingsViewSource.slice(start, end + 3);
+})();
+
+function runExtractedWithStubs(fnSrc, fnName, env) {
+  const noop = () => {};
+  const passThrough = new Set(['Object', 'Array', 'Number', 'String', 'Boolean', 'Symbol', 'Math', 'JSON', 'Promise', 'Set', 'Map', 'undefined', 'NaN', 'Infinity']);
+  const scope = new Proxy(env, {
+    has: (_target, key) => key !== '__scope' && !passThrough.has(key),
+    get: (target, key) => (key === Symbol.unscopables ? undefined : (key in target ? target[key] : noop)),
+    set: (target, key, value) => { target[key] = value; return true; },
+  });
+  return new Function('__scope', `with (__scope) {\n${fnSrc}\nreturn ${fnName};\n}`)(scope);
 }
 
 const REGISTRY_SRC = `
@@ -607,12 +639,7 @@ const settingsCopy = {
   modelsListRefreshDegraded: 'list-degraded',
   saveModelUnknownError: 'save-unknown',
 };
-const normalizeSaveError = (error, fallback = '') => {
-  const raw = typeof error === 'string'
-    ? error
-    : (error && typeof error.message === 'string' ? error.message : '');
-  return raw.trim() || fallback;
-};
+const normalizeSaveError = new Function(${JSON.stringify(normalizeSaveErrorSrc)} + '; return normalizeSaveError;')();
 const saveBatchRowsSrc = ${JSON.stringify(rowsSrc)};
 const tailSrc = ${JSON.stringify(tailSrc)};
 function runBatch(mode) {
@@ -669,10 +696,12 @@ function runBatch(mode) {
           if (mode === 'recoverAfterFailedLiveFailed') return { accepted: true, failed: true, requestedSeq: 2 };
           return { accepted: true, models: [], requestedSeq: 1 };
         },
-        // 活体显示证据(review P2 跟进 @4789b5310):wrapper 回执在尾部其它
-        // settings 读取的 await 窗口里会陈旧——另一个保存的更新列表读取恰
-        // 在此窗口失败并清掉显示列表时,回执仍是成功形状,裁定必须读共享闭
-        // 包现值。reloadOkLiveFailed 钉这个时序。
+        // Live display evidence (review P2 follow-up @4789b5310): the wrapper
+        // receipt can go stale during the await window of other trailing
+        // settings reads — when a newer model-list read from another save fails
+        // in that window and clears the displayed list, the receipt still has a
+        // success shape, so the verdict must read the shared closure's current
+        // value. reloadOkLiveFailed pins this exact timing.
         readPublishedModelsEvidence:
           mode === 'reloadOkLiveFailed' || mode === 'recoverAfterFailedLiveFailed'
             ? () => ({ seq: 3, models: [], failed: true })
@@ -913,13 +942,147 @@ test('manual-edit handlers renormalize with the same complete descriptor (review
   for (const handler of ['function handleModelIdChange(value) {', 'function handleBaseUrlChange(value) {']) {
     const start = settingsViewSource.indexOf(handler);
     assert.ok(start >= 0, `${handler} must stay extractable`);
-    const body = settingsViewSource.slice(start, start + 900);
+    const nextFn = settingsViewSource.indexOf('\n      function ', start + handler.length);
+    const body = settingsViewSource.slice(start, nextFn > start ? nextFn : start + 2000);
     assert.match(
       body,
       /renormalizeReasoningEffort\(\{[^}]*endpoint_mode: endpointMode/,
       `${handler} must pass endpoint_mode in its renormalizeReasoningEffort descriptor (same complete descriptor as the rendered tier table)`,
     );
+    if (handler.startsWith('function handleBaseUrlChange')) {
+      assert.match(
+        body,
+        /renormalizeReasoningEffort\(\{[^}]*base_url: value,\s*endpoint_mode: endpointMode/,
+        'handleBaseUrlChange must pass the new base_url value (not stale closure baseUrl) — kills M22',
+      );
+    }
   }
+
+  // Behavioral M22 pin: execute the real handler and inspect the descriptor.
+  const handleBaseUrlSrc = extractFunctionBlock(settingsViewSource, 'function handleBaseUrlChange(value) {', 'function parseHttpUrl(');
+  const calls = [];
+  const renormalizeReasoningEffort = (descriptor) => { calls.push(descriptor); };
+  runExtractedWithStubs(handleBaseUrlSrc, 'handleBaseUrlChange', {
+    preset: 'openai',
+    model: 'gpt-6.1-sol',
+    vendor: 'openai',
+    endpointMode: 'responses',
+    renormalizeReasoningEffort,
+  })('new-base');
+  assert.equal(calls.length, 1, 'handleBaseUrlChange renormalizes once per edit');
+  assert.equal(calls[0].base_url, 'new-base', 'M22: renormalizeReasoningEffort must receive base_url: value');
+  assert.equal(calls[0].endpoint_mode, 'responses');
+});
+
+test('normalizeSaveError executes the shipped SettingsView declaration (kills M19/M20)', () => {
+  const normalizeSaveError = new Function(`${normalizeSaveErrorSrc}\nreturn normalizeSaveError;`)();
+  const fallback = 'saveModelUnknownError';
+  assert.equal(normalizeSaveError('backend refusal text', fallback), 'backend refusal text', 'M19: plain string rejection arm');
+  assert.equal(normalizeSaveError('   ', fallback), fallback, 'M20: whitespace-only rejection floors to fallback after trim');
+  assert.equal(normalizeSaveError('  backend padded  ', fallback), 'backend padded', 'string rejection is trimmed');
+  assert.equal(normalizeSaveError({ message: '  plain msg  ' }, fallback), 'plain msg', 'object .message is trimmed');
+  assert.equal(normalizeSaveError(null, fallback), fallback, 'null rejection floors to fallback');
+  assert.equal(normalizeSaveError({ message: 42 }, fallback), fallback, 'non-string message floors to fallback');
+  assert.match(
+    settingsViewSource,
+    /setSaveError\(normalizeSaveError\(e, settingsCopy\.saveModelUnknownError\)\);/,
+    'doSave catch passes settingsCopy.saveModelUnknownError as the fallback reason',
+  );
+});
+
+test('composer effort-save catch surfaces plain strings and floors blank rejections (kills M24/M25)', () => {
+  const fnStart = composerSharedSource.indexOf('function setReasoningEffortForCurrent(tier) {');
+  assert.ok(fnStart > 0, 'setReasoningEffortForCurrent must exist in composer-shared.jsx');
+  const catchStart = composerSharedSource.indexOf('.catch(', fnStart);
+  const closeParenAt = composerSharedSource.indexOf('});', catchStart);
+  const closeBraceAt = composerSharedSource.lastIndexOf('}', closeParenAt);
+  assert.ok(catchStart > fnStart && closeParenAt > catchStart && closeBraceAt > catchStart, 'effort-save catch arrow must stay extractable');
+  const catchArrowSrc = composerSharedSource.slice(catchStart + '.catch('.length, closeBraceAt + 1);
+  assert.ok(catchArrowSrc.trimStart().startsWith('(error) => {'), 'extracted fragment must be the real catch arrow');
+
+  const fallbackCopy = 'localized-save-failed';
+  const t = { saveModelFailed: fallbackCopy };
+  const runCatch = (rejection) => {
+    let lastState = 'unset';
+    const setEffortSaveError = (next) => { lastState = next; };
+    const handler = new Function('setEffortSaveError', 't', `return (${catchArrowSrc});`)(setEffortSaveError, t);
+    handler(rejection);
+    return lastState;
+  };
+
+  const cases = [
+    ['backend refusal text', 'backend refusal text'],
+    ['   ', fallbackCopy],
+    [new Error(''), fallbackCopy],
+    [new Error('specific failure'), 'specific failure'],
+    [{ message: 42 }, fallbackCopy],
+    [null, fallbackCopy],
+  ];
+  for (const [rejection, expected] of cases) {
+    const state = runCatch(rejection);
+    assert.equal(state, expected, `rejection ${String(rejection && rejection.message || rejection)} must set expected banner copy`);
+    assert.ok(state && state.length > 0, 'non-empty error state passes the effortSaveError && (...) banner render gate');
+  }
+  assert.match(composerSharedSource, /\{effortSaveError && \(/, 'banner renders when effortSaveError is non-empty');
+});
+
+test('manual-local and catalog-switch handlers call setVendor with the cleared/new vendor (kills M15/M16)', () => {
+  const manualSrc = extractFunctionBlock(settingsViewSource, 'function startManualLocalModel() {', 'const catalogSectionTitleClass');
+  const manualVendorCalls = [];
+  const startManual = runExtractedWithStubs(manualSrc, 'startManualLocalModel', {
+    MODEL_PRESET_DEFS: { local_vllm: { baseUrl: 'http://127.0.0.1:8000/v1' } },
+    settingsCopy: { localModelName: (name) => (name || 'local') },
+    imageCapabilityTouched: true,
+    reasoningEffortForModelSwitch: () => null,
+    setVendor: (value) => { manualVendorCalls.push(value); },
+  });
+  startManual();
+  assert.deepEqual(manualVendorCalls, [''], 'startManualLocalModel must actually call setVendor(\'\') — if (false) leaves this empty');
+
+  const catalogSrc = extractFunctionBlock(settingsViewSource, 'function applyCatalogItem(group, item) {', 'function handleModelIdChange(value)');
+  for (const groupVendor of ['', 'deepseek']) {
+    const catalogVendorCalls = [];
+    const applyCatalog = runExtractedWithStubs(catalogSrc, 'applyCatalogItem', {
+      MODEL_PRESET_DEFS: { openai_compatible: { model: 'def-model', baseUrl: 'https://relay.example/v1' } },
+      localVllmSupported: true,
+      PROVIDER_KIND_CUSTOM: 'custom',
+      PROVIDER_KIND_OFFICIAL_API: 'official_api',
+      normalizedProviderBaseUrl: (group) => group.baseUrl || '',
+      nameTouched: true,
+      imageCapabilityTouched: true,
+      t: {},
+      initial: { __new: true },
+      settingsCopy: { localModelName: () => 'local' },
+      presetProviderLabel: () => 'preset',
+      reasoningEffortForModelSwitch: () => null,
+      setVendor: (value) => { catalogVendorCalls.push(value); },
+    });
+    applyCatalog(
+      { key: 'openai_compatible', preset: 'openai_compatible', vendor: groupVendor, baseUrl: 'https://relay.example/v1', providerKind: 'custom' },
+      { model: 'my-model' },
+    );
+    assert.deepEqual(
+      catalogVendorCalls,
+      [groupVendor],
+      `applyCatalogItem must call setVendor(group.vendor || '') with ${JSON.stringify(groupVendor)} — if (false) leaves this empty (M16)`,
+    );
+  }
+});
+
+test('form tier state hook receives the same JS-trimmed model/base URL that doSave persists (FEFF parity)', () => {
+  const hookCallStart = settingsViewSource.indexOf('useModelReasoningTierState({', settingsViewSource.indexOf('function ModelFormModal'));
+  const anchor = hookCallStart > 0 ? hookCallStart : settingsViewSource.indexOf('useModelReasoningTierState({');
+  assert.ok(anchor >= 0, 'form useModelReasoningTierState call must exist');
+  const hookCallEnd = settingsViewSource.indexOf('});', anchor);
+  const callSrc = settingsViewSource.slice(anchor, hookCallEnd + 3);
+  assert.match(callSrc, /model: model\.trim\(\)/, 'form tier hook model descriptor must use model.trim()');
+  assert.match(callSrc, /base_url: baseUrl\.trim\(\)/, 'form tier hook model descriptor must use base_url: baseUrl.trim()');
+  assert.match(callSrc, /baseUrl: baseUrl\.trim\(\)/, 'form tier hook baseUrl prop must use baseUrl.trim()');
+  assert.match(
+    settingsViewSource,
+    /reasoning_effort: reasoningEffortTiers\.length > 0 \? \(reasoningEffort \|\| null\) : null,\s*\n\s*model: model\.trim\(\), base_url: baseUrl\.trim\(\),/,
+    'doSave must gate reasoning_effort on the trimmed-input tiers and persist model.trim()/baseUrl.trim()',
+  );
 });
 
 test('batch closing floor: the discarded-read max fence and every-key present floor execute (round-8/14)', () => {

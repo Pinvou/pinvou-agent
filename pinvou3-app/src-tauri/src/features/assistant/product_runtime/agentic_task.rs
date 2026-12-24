@@ -1217,11 +1217,28 @@ fn ensure_model_exists(model_id: &str) -> Result<()> {
     // unreadable — the same distinction `ensure_existing_chat_session`
     // draws between a missing and an unreadable session record. Both arms
     // fail loud; only the diagnosis differs.
-    let Some(prefs) = UserPrefs::load_for_validation() else {
-        anyhow::bail!(
-            "agent_config_unreadable: settings.json could not be read or parsed; \
-             model '{model_id}' cannot be verified against the configured models"
-        );
+    use crate::platform::prefs::SettingsValidationLoad;
+
+    let prefs = match UserPrefs::load_for_validation_detail() {
+        SettingsValidationLoad::Loaded(prefs) => prefs,
+        SettingsValidationLoad::Missing
+            if !crate::platform::prefs::scheduled_quarantine_evidence_present() =>
+        {
+            Box::new(UserPrefs::defaults_for_validation())
+        }
+        SettingsValidationLoad::IoError(_) => {
+            anyhow::bail!(
+                "agent_config_unreadable: settings.json is temporarily unreadable (io error); \
+                 retry shortly to verify model '{model_id}' against the configured models"
+            );
+        }
+        SettingsValidationLoad::Missing | SettingsValidationLoad::Degraded => {
+            anyhow::bail!(
+                "agent_config_unreadable: settings.json could not be read or parsed or is \
+                 awaiting quarantine recovery; model '{model_id}' cannot be verified against \
+                 the configured models"
+            );
+        }
     };
     if prefs.model_by_id(model_id).is_none() {
         anyhow::bail!("agent_model_not_found: model '{model_id}' is not configured");

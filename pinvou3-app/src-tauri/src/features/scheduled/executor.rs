@@ -517,21 +517,17 @@ impl TaskExecutor for ScheduledChatExecutor {
         // first-run: `Healthy` carries the synthesized defaults.
         let prefs = match self.runtime.fire_prefs() {
             ScheduledPrefsGate::Healthy(prefs) => prefs,
-            ScheduledPrefsGate::Degraded => {
+            ref refused_gate => {
+                let refusal = refused_gate
+                    .refusal_message(
+                        "the scheduled fire was refused before running so it cannot run \
+                         against silently defaulted preferences",
+                    )
+                    .unwrap_or_else(|| "settings read degraded: fire refused".to_string());
                 log::error!(
-                    "[scheduled] scheduled fire for automation {automation_id} skipped: settings.json exists but could not be read or parsed (settings read degraded); the fire was refused so it cannot quarantine the file or run against silently defaulted preferences (allow_shell would default true) — fix or remove settings.json, then rerun the task"
+                    "[scheduled] scheduled fire for automation {automation_id} skipped: {refusal}"
                 );
-                return failed(
-                    "scheduled fire skipped: settings read degraded (the settings file exists but could not be read or parsed; fix or remove settings.json, then rerun the task)",
-                );
-            }
-            ScheduledPrefsGate::QuarantinedAbsent => {
-                log::error!(
-                    "[scheduled] scheduled fire for automation {automation_id} skipped (settings read degraded): settings.json was quarantined to a backup copy and has not been recreated; the fire was refused so it cannot run against silently defaulted preferences — save settings or restart the app to write a fresh settings.json, then rerun the task"
-                );
-                return failed(
-                    "scheduled fire skipped: settings read degraded (settings.json was quarantined to a backup copy and has not been recreated; save settings or restart the app to write a fresh settings.json, then rerun the task)",
-                );
+                return failed(format!("scheduled fire skipped: {refusal}"));
             }
         };
         // Same Shell switch as an ordinary Yolo conversation, resolved from
@@ -792,7 +788,7 @@ mod tests {
         /// Arms the fire gate's degraded verdict (round-10 pin): the stub's
         /// `fire_prefs` reports a corrupt settings.json so the executor-level
         /// refusal can be pinned without touching real user state.
-        prefs_degraded: AtomicBool,
+        prefs_gate_kind: AtomicUsize,
         organize_calls: AtomicUsize,
         organize_error: Mutex<Option<String>>,
         organize_hang_after_cancel: AtomicBool,
@@ -836,7 +832,7 @@ mod tests {
                 model_bindings: Mutex::new(HashMap::new()),
                 next_session: AtomicUsize::new(1),
                 yolo_allow_shell: AtomicBool::new(true),
-                prefs_degraded: AtomicBool::new(false),
+                prefs_gate_kind: AtomicUsize::new(0),
                 organize_calls: AtomicUsize::new(0),
                 organize_error: Mutex::new(None),
                 organize_hang_after_cancel: AtomicBool::new(false),
@@ -858,7 +854,12 @@ mod tests {
         }
 
         fn set_prefs_degraded(&self, degraded: bool) {
-            self.prefs_degraded.store(degraded, Ordering::SeqCst);
+            self.prefs_gate_kind
+                .store(usize::from(degraded), Ordering::SeqCst);
+        }
+
+        fn set_prefs_gate_kind(&self, kind: usize) {
+            self.prefs_gate_kind.store(kind, Ordering::SeqCst);
         }
 
         fn set_organize_hang_after_cancel(&self, hang: bool) {
@@ -901,8 +902,11 @@ mod tests {
     #[async_trait]
     impl ScheduledConversationRuntime for ScriptedRuntime {
         fn fire_prefs(&self) -> ScheduledPrefsGate {
-            if self.prefs_degraded.load(Ordering::SeqCst) {
-                return ScheduledPrefsGate::Degraded;
+            match self.prefs_gate_kind.load(Ordering::SeqCst) {
+                1 => return ScheduledPrefsGate::Degraded,
+                2 => return ScheduledPrefsGate::QuarantinedAbsent,
+                3 => return ScheduledPrefsGate::IoUnreadable,
+                _ => {}
             }
             // Healthy: the stub's snapshot carries the injected Shell switch
             // where the live probe would read `prefs.advanced.allow_shell`.
@@ -1829,6 +1833,70 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn quarantined_absent_and_io_unreadable_fires_refuse_before_effects() -> Result<()> {
+        for (kind, expected_clause, forbidden_clause) in [
+            (
+                2usize,
+                "save settings or restart the app",
+                "fix or remove settings.json",
+            ),
+            (
+                3usize,
+                "retry shortly once file access recovers",
+                "remove settings.json",
+            ),
+        ] {
+            let runtime = Arc::new(ScriptedRuntime::new([Script::Complete {
+                turn_id: format!("turn-gate-{kind}"),
+            }]));
+            runtime.set_prefs_gate_kind(kind);
+            let (_root, manager) = manager_with_runtime(runtime.clone()).await?;
+            let queued = manager.add_task(request("gated fire")).await?;
+            let finished =
+                wait_for_terminal_state(&manager, &queued.id, std::time::Duration::from_secs(5))
+                    .await?;
+
+            assert_eq!(finished.status, TaskStatus::Failed);
+            let error = finished
+                .error
+                .as_deref()
+                .expect("the refusal carries a verdict");
+            assert!(error.contains("settings read degraded"), "{error}");
+            assert!(
+                error.contains(expected_clause),
+                "verdict must carry the gate's cause-specific remedy: {error}"
+            );
+            assert!(
+                !error.contains(forbidden_clause),
+                "verdict must not carry an unsafe or inapplicable remedy: {error}"
+            );
+            assert!(runtime.profiles().is_empty(), "no session on refused fire");
+            assert!(runtime.calls().is_empty(), "no turn on refused fire");
+            manager.shutdown();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn io_unreadable_gate_maps_from_io_error_and_never_advises_removal() {
+        crate::platform::test_support::with_temp_home("scheduled-prefs-gate-io", || {
+            let settings = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(&settings).unwrap();
+            assert!(
+                matches!(scheduled_prefs_gate(), ScheduledPrefsGate::IoUnreadable),
+                "a non-file read failure on settings.json must classify as IoUnreadable, not Degraded/Missing"
+            );
+            let message = scheduled_prefs_gate()
+                .refusal_message("refusing the operation")
+                .expect("IoUnreadable refuses");
+            assert!(message.contains("settings read degraded"));
+            assert!(message.contains("retry shortly"));
+            assert!(!message.contains("remove settings.json"));
+            std::fs::remove_dir(&settings).unwrap();
+        });
+    }
+
     /// Round-11 review: exercise the production `scheduled_prefs_gate`
     /// wiring against a real corrupt settings file (the stub arms above pin
     /// only the executor branch, not the read-only probe itself).
@@ -1912,15 +1980,18 @@ mod tests {
         let dispatch = execute
             .find("self.dispatch_snapshot(")
             .expect("the dispatch snapshot must come after the gate");
+        let refusal_fn = execute
+            .find("refusal_message(")
+            .expect("non-Healthy refusals must come from ScheduledPrefsGate::refusal_message");
         let log_line = execute
-            .find("settings.json exists but could not be read or parsed (settings read degraded)")
-            .expect("the log must name the degraded settings");
+            .find("log::error!(")
+            .expect("refusal must be logged on the loud channel");
         let skipped = execute
-            .find("scheduled fire skipped: settings read degraded")
-            .expect("the run-record verdict must name the skipped fire");
+            .find("return failed(")
+            .expect("refusal must return a failed run verdict");
         assert!(
-            gate < dispatch,
-            "the gate must refuse before any dispatch/kind work"
+            gate < refusal_fn && refusal_fn < log_line && log_line < skipped && skipped < dispatch,
+            "the gate must refuse via refusal_message, log, and failed verdict before any dispatch/kind work"
         );
         assert!(
             log_line < skipped && execute.find("log::error!(").is_some(),

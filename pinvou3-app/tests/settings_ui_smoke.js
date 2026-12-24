@@ -322,7 +322,10 @@ assert.match(
 // 既有列表/picker/挂起批量;在飞探测 resolve 时发现 URL 已变也必须静默丢弃。
 const baseUrlChangeStart = settingsViewSource.indexOf('function handleBaseUrlChange(');
 assert.notStrictEqual(baseUrlChangeStart, -1, 'base URL change handler must exist');
-const baseUrlChangeSource = settingsViewSource.slice(baseUrlChangeStart, baseUrlChangeStart + 800);
+const baseUrlChangeSource = settingsViewSource.slice(
+  baseUrlChangeStart,
+  settingsViewSource.indexOf('function parseHttpUrl(', baseUrlChangeStart),
+);
 assert.match(
   baseUrlChangeSource,
   /setEndpointListing\(null\);\s*setEndpointPickerOpen\(false\);\s*setAddAllModelsConfirm\(null\);/,
@@ -489,6 +492,16 @@ const catalogItemHandlerSource = settingsViewSource.slice(
   settingsViewSource.indexOf('function applyCatalogItem(group, item)'),
   settingsViewSource.indexOf('function handleModelIdChange(value)'),
 );
+const catalogNonCommentLines = catalogItemHandlerSource.split('\n')
+  .map(line => line.trim())
+  .filter(line => line && !line.startsWith('//'));
+const catalogVendorIdx = catalogNonCommentLines.indexOf("setVendor(group.vendor || '');");
+assert.ok(
+  catalogVendorIdx > 0
+    && catalogNonCommentLines[catalogVendorIdx - 1].startsWith('setProviderKind(')
+    && catalogNonCommentLines[catalogVendorIdx + 1] === "setEndpointMode(group.endpointMode || '');",
+  'applyCatalogItem must call setVendor(group.vendor || \'\') directly between setProviderKind and setEndpointMode — an if (false) wrapper or deleted arm fails this pin (M16)',
+);
 assert.match(
   catalogItemHandlerSource,
   /setFetchModelsMessage\(null\);/,
@@ -502,6 +515,16 @@ assert.match(
 const manualLocalHandlerSource = settingsViewSource.slice(
   settingsViewSource.indexOf('function startManualLocalModel()'),
   settingsViewSource.indexOf('const catalogSectionTitleClass', settingsViewSource.indexOf('function startManualLocalModel()')),
+);
+const manualNonCommentLines = manualLocalHandlerSource.split('\n')
+  .map(line => line.trim())
+  .filter(line => line && !line.startsWith('//'));
+const manualVendorIdx = manualNonCommentLines.indexOf("setVendor('');");
+assert.ok(
+  manualVendorIdx > 0
+    && manualNonCommentLines[manualVendorIdx - 1] === "setModel('');"
+    && manualNonCommentLines[manualVendorIdx + 1] === "setProviderKey('');",
+  'startManualLocalModel must call setVendor(\'\') directly between setModel and setProviderKey — an if (false) wrapper fails this pin (M15)',
 );
 assert.match(
   manualLocalHandlerSource,
@@ -525,8 +548,13 @@ assert.match(
 );
 assert.match(
   composerSharedSource,
-  /typeof message === 'string' \? message\.trim\(\) : ''/,
-  'the composer effort editor must fall back to localized copy for non-string rejection payloads instead of rendering [object Object]',
+  /const message = error && typeof error === 'object' \? error\.message : error;\s*const raw = typeof message === 'string' \? message\.trim\(\) : '';\s*setEffortSaveError\(raw \|\| t\.saveModelFailed\);/,
+  'the composer effort editor catch must keep plain-string rejections verbatim and floor blank/non-string rejections to t.saveModelFailed (kills M24 dropped string arm and M25 dropped floor)',
+);
+assert.match(
+  composerSharedSource,
+  /\{effortSaveError && \(/,
+  'the composer effort editor must render a non-empty effortSaveError banner',
 );
 // round-3 审 minor(获取失败提示的 resolve 时刻守卫):handleFetchModels 的
 // catch 与 try 同一 URL 守卫——URL A 的探测失败不许在 URL B 下渲染。
@@ -936,7 +964,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const readModelsReadGeneration = \(\) => \(typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,400}const closing = \{ seq: readPublishedEvidence\(\)\?\.seq \?\? null, gen: readModelsReadGeneration\(\) \};\s*\n\s*const grantBatchClosingFloor = before => \{[\s\S]{0,600}const staleStart = after == null \|\| after\.seq == null\s*\n\s*\|\| closing\.gen == null \|\| after\.seq <= closing\.gen;[\s\S]{0,400}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before \|\| staleStart\) \{[\s\S]{0,2600}const fenceCandidates = \[existing, after && after\.seq, ackGen\]\.filter\([\s\S]{0,300}Math\.max\(\.\.\.fenceCandidates\)[\s\S]{0,500}inFlightModelCreates\.requestSeqByKey\.set\(bookedKey, fence\);[\s\S]{0,400}return;\s*\n\s*\}[\s\S]{0,1800}if \(closingExact\.has\(booking\.primary\)\) \{[\s\S]{0,400}for \(const key of booking\.keys\) \{[\s\S]{0,200}inFlightModelCreates\.absentRetirable\.add\(key\);/,
+  /const readModelsReadGeneration = \(\) => \(typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,1000}const closing = \{ seq: readPublishedEvidence\(\)\?\.seq \?\? null, gen: readModelsReadGeneration\(\) \};\s*\n\s*const grantBatchClosingFloor = before => \{[\s\S]{0,1400}const staleStart = after == null \|\| after\.seq == null\s*\n\s*\|\| closing\.gen == null \|\| after\.seq <= closing\.gen;[\s\S]{0,1000}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before \|\| staleStart\) \{[\s\S]{0,2600}const fenceCandidates = \[existing, after && after\.seq, ackGen\]\.filter\([\s\S]{0,800}Math\.max\(\.\.\.fenceCandidates\)[\s\S]{0,1200}inFlightModelCreates\.requestSeqByKey\.set\(bookedKey, fence\);[\s\S]{0,1000}return;\s*\n\s*\}[\s\S]{0,1800}if \(closingExact\.has\(booking\.primary\)\) \{[\s\S]{0,1000}for \(const key of booking\.keys\) \{[\s\S]{0,600}inFlightModelCreates\.absentRetirable\.add\(key\);/,
   'the floor gate must refuse when the evidence seq did not advance OR the closing read STALE-STARTED (started at or before the last ack — its list pre-dates the write behind an advanced seq and its absence is not deletion evidence), AND split the grant branch: bookings ABSENT from a certified post-ack closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation on every identity key (round-36 review zhuowp P2-2 round two + P2-3 round three)',
 );
 assert.match(
@@ -1028,7 +1056,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const bookSaveOutcome = \(keys, outcome\) => \{[\s\S]{0,2600}if \(keysHit\(keys, inFlightModelCreates\.acceptedAbsence\)\) \{[\s\S]{0,400}return;\s*\}[\s\S]{0,2400}const bookedKeys = \[\.\.\.keys\];\s*const \[primary, exactKey\] = bookedKeys;\s*for \(const bookedKey of bookedKeys\) \{\s*onSaveCommitted\(bookedKey, \{[\s\S]{0,900}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,900}requestSeq: outcome && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\}\s*\};/,
+  /const bookSaveOutcome = \(keys, outcome\) => \{[\s\S]{0,2600}if \(keysHit\(keys, inFlightModelCreates\.acceptedAbsence\)\) \{[\s\S]{0,1000}return;\s*\}[\s\S]{0,2400}const bookedKeys = \[\.\.\.keys\];\s*const \[primary, exactKey\] = bookedKeys;\s*for \(const bookedKey of bookedKeys\) \{\s*onSaveCommitted\(bookedKey, \{[\s\S]{0,2000}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,2000}requestSeq: outcome && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\}\s*\};/,
   'the verdict gate must skip booking exactly when the successful accepted tail list lacks the identity (deleted mid-tail; either identity key — round-35 review P2) and grant the absence floor only for chains that ran the reload tail (ok/failed; superseded stays present-only with its accepted request seq); the exact companion travels with the booking so cross-form byte-equal ids hit the registry; EVERY identity key is booked (the Ollama O: channel included) because a candidate can collide through any of them',
 );
 // r13 wave guard pins (each fix keeps a source pin; behavioral coverage in ⑦.9k-⑦.9o):
@@ -1102,8 +1130,8 @@ assert.equal(
 // fold must loop to the suffix-free form, same as the Rust arm.
 assert.match(
   readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
-  /const stripChatCompletionsSuffixOnce = \(value\) => \{\s*let text = stripTailSlashes\(rustTrimText\(String\(value \?\? ''\)\)\);\s*const suffix = '\/chat\/completions';\s*while \(asciiLowercaseText\(text\.slice\(-suffix\.length\)\) === suffix\) \{\s*text = stripTailSlashes\(rustTrimEndText\(text\.slice\(0, -suffix\.length\)\)\);\s*\}\s*return text;[\s\S]{0,2000}?const stripChatCompletionsSuffixProbe = \(value\) => \{\s*const once = stripChatCompletionsSuffixOnce\(value\);\s*return stripChatCompletionsSuffixOnce\(once\);/,
-  'normalizeBaseUrlKey must fold the /chat/completions suffix IDEMPOTENTLY like the Rust persistence arm via stripChatCompletionsSuffixOnce (trim_url_tail entry + loop re-trimming exposed whitespace then slashes, linear index scans) composed twice in stripChatCompletionsSuffixProbe to re-trim slash-exposed tail whitespace',
+  /const trimUrlTailEnd = \(text, end = text\.length\) => \{[\s\S]{0,1400}?const stripChatCompletionsSuffixOnce = \(value\) => \{\s*const text = rustTrimText\(String\(value \?\? ''\)\);\s*const suffix = '\/chat\/completions';\s*let end = trimUrlTailEnd\(text\);\s*while \(end >= suffix\.length && asciiLowercaseText\(text\.slice\(end - suffix\.length, end\)\) === suffix\) \{\s*end = trimUrlTailEnd\(text, end - suffix\.length\);\s*\}\s*return text\.slice\(0, end\);\s*\};[\s\S]{0,1500}?const stripChatCompletionsSuffixProbe = \(value\) => stripChatCompletionsSuffixOnce\(value\);/,
+  'normalizeBaseUrlKey must fold /chat/completions to a true 1-pass fixpoint via stripChatCompletionsSuffixOnce (trim_url_tail alternating slash/whitespace tail fixpoint at entry and after every strip, linear index scans), with stripChatCompletionsSuffixProbe as its idempotent alias',
 );
 // The minimax-origin swap must sit AFTER the suffix arm and BEFORE the
 // return: the swap lives in its named helper (migrateMinimaxLegacyOrigin —
@@ -1127,16 +1155,16 @@ assert.match(
 {
   const pickerSource = readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
   const onceFn = pickerSource.indexOf('const stripChatCompletionsSuffixOnce = (value) => {');
-  const suffixArm = pickerSource.indexOf("while (asciiLowercaseText(text.slice(-suffix.length)) === suffix) {", onceFn);
-  const reStrip = pickerSource.indexOf("text = stripTailSlashes(rustTrimEndText(text.slice(0, -suffix.length)));", suffixArm);
-  const probeFn = pickerSource.indexOf('const stripChatCompletionsSuffixProbe = (value) => {', reStrip);
+  const suffixArm = pickerSource.indexOf('while (end >= suffix.length && asciiLowercaseText(text.slice(end - suffix.length, end)) === suffix) {', onceFn);
+  const reStrip = pickerSource.indexOf('end = trimUrlTailEnd(text, end - suffix.length);', suffixArm);
+  const probeFn = pickerSource.indexOf('const stripChatCompletionsSuffixProbe = (value) =>', reStrip);
   const keyRawFn = pickerSource.indexOf('const normalizeBaseUrlKeyRaw = baseUrl => {', probeFn);
   const keyRawProbe = pickerSource.indexOf('let text = stripChatCompletionsSuffixProbe(baseUrl);', keyRawFn);
   const minimax = pickerSource.indexOf('text = migrateMinimaxLegacyOrigin(text);', keyRawProbe);
   const ret = pickerSource.indexOf('return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;', minimax);
   assert.ok(
     onceFn >= 0 && suffixArm > onceFn && reStrip > suffixArm && probeFn > reStrip && keyRawFn > probeFn && keyRawProbe > keyRawFn && minimax > keyRawProbe && ret > minimax,
-    'normalizeBaseUrlKey must keep the order idempotent suffix fold → exposed-slash re-trim → minimax swap → scheme/host fold with userinfo preservation and default-port removal',
+    'normalizeBaseUrlKey must keep the order 1-pass fixpoint suffix fold → tail fixpoint re-trim → minimax swap → scheme/host fold with userinfo preservation and default-port removal',
   );
 }
 // Round-16 (zhuowp P2): the identity fold must remap the official OpenAI

@@ -96,54 +96,50 @@ const stripEdgeChars = (value, edge) => {
   return text.slice(start, end);
 };
 const rustTrimText = (value) => stripEdgeChars(value, RUST_TRIM_EDGE);
-// Tail-only half of the Rust trim (str::trim_end): the same RUST_TRIM_EDGE
-// set, applied after each suffix strip — NOT ECMAScript \s, whose set
-// differs both ways (U+0085 NEL is Rust whitespace but outside \s; the BOM
-// U+FEFF is \s but not Rust whitespace).
-const rustTrimEndText = (value) => {
-  const text = String(value ?? '');
-  let end = text.length;
-  while (end > 0 && RUST_TRIM_EDGE.includes(text.charAt(end - 1))) end -= 1;
-  return text.slice(0, end);
-};
-
+// Tail whitespace scans (RUST_TRIM_EDGE, NOT ECMAScript \s) live in
+// trimUrlTailEnd below: U+0085 NEL is Rust whitespace but outside \s, and
+// BOM U+FEFF is \s but not Rust whitespace.
 const stripTailSlashes = (text) => {
   let end = text.length;
   while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
   return text.slice(0, end);
 };
 
-// One verbatim pass of Rust `strip_chat_completions_suffix`
-// (src-tauri/src/platform/prefs/model.rs:190): entry `trim_url_tail`
-// (`str::trim` + `trim_end_matches('/')`), then a suffix fixpoint loop where
-// each `/chat/completions` strip re-trims exposed tail whitespace first
-// (`rustTrimEndText`, the tail half of `str::trim`) and exposed slashes second.
-// O(N) overall: only the 17-char tail slice is ASCII-lowercased per iteration.
-const stripChatCompletionsSuffixOnce = (value) => {
-  let text = stripTailSlashes(rustTrimText(String(value ?? '')));
-  const suffix = '/chat/completions';
-  while (asciiLowercaseText(text.slice(-suffix.length)) === suffix) {
-    text = stripTailSlashes(rustTrimEndText(text.slice(0, -suffix.length)));
+// Tail half of Rust `trim_url_tail`: alternately strip trailing `'/'` and
+// trailing `str::trim_end` whitespace (`RUST_TRIM_EDGE`) until the length
+// stops shrinking. Pure index scan — O(N) total, zero string copies.
+const trimUrlTailEnd = (text, end = text.length) => {
+  for (;;) {
+    const before = end;
+    while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
+    while (end > 0 && RUST_TRIM_EDGE.includes(text.charAt(end - 1))) end -= 1;
+    if (end === before) return end;
   }
-  return text;
 };
 
-// Two composed `strip_chat_completions_suffix` passes — the shape Rust's
-// `canonical_url_key` actually probes (`strip_chat_completions_suffix` over the
-// already-once-stripped `normalize_provider_metadata` base_url). The second
-// pass's entry `trim()` + slash strip re-trims whitespace EXPOSED by the first
-// pass's slash strip (`"https://api.openai.com /"` → `"https://api.openai.com "`
-// → `"https://api.openai.com"`) and strips any `/chat/completions` suffix that
-// re-trim exposes (`"…/chat/completions /"`). Raw form drafts are probed through
-// this helper so booking keys and route folds land on the same endpoint Rust
-// computes after persistence normalization. Output is slash-free and
-// suffix-free, though its tail can still end in whitespace exposed by the
-// last slash strip — callers pass raw input to each arm rather than chaining
-// probes on an already-probed intermediate.
-const stripChatCompletionsSuffixProbe = (value) => {
-  const once = stripChatCompletionsSuffixOnce(value);
-  return stripChatCompletionsSuffixOnce(once);
+// One pass IS the fixpoint of Rust `strip_chat_completions_suffix`
+// (src-tauri/src/platform/prefs/model.rs): entry `str::trim` + `trim_url_tail`
+// tail fixpoint (slashes and Rust whitespace alternately), then strip every
+// trailing `/chat/completions` re-running that exact `trim_url_tail` fixpoint
+// after each strip. Always ends non-whitespace/non-slash and without a
+// trailing `/chat/completions`, so `Once(Once(x)) === Once(x)` for all x.
+// O(N) overall: only the 17-char tail slice is ASCII-lowercased per iteration.
+const stripChatCompletionsSuffixOnce = (value) => {
+  const text = rustTrimText(String(value ?? ''));
+  const suffix = '/chat/completions';
+  let end = trimUrlTailEnd(text);
+  while (end >= suffix.length && asciiLowercaseText(text.slice(end - suffix.length, end)) === suffix) {
+    end = trimUrlTailEnd(text, end - suffix.length);
+  }
+  return text.slice(0, end);
 };
+
+// `stripChatCompletionsSuffixOnce` already reaches the full `(whitespace ∪ '/')`
+// + `/chat/completions` tail fixpoint in one pass, so probing a raw form draft
+// through this helper lands on the exact `base_url` Rust computes after
+// persistence normalization (`canonical_url_key` over the normalized record).
+// Kept as the named probe entry point for callers; idempotent by construction.
+const stripChatCompletionsSuffixProbe = (value) => stripChatCompletionsSuffixOnce(value);
 
 // The canonical coding-plan endpoints `identify_coding_plan_endpoint`
 // (src-tauri/src/platform/prefs/model.rs) rewrites a recognized base_url to
@@ -180,12 +176,11 @@ const migrateMinimaxLegacyOrigin = text => {
 };
 
 const normalizeBaseUrlKeyRaw = baseUrl => {
-  // Form-side mirror of the persisted base_url probe: two composed Rust
-  // `strip_chat_completions_suffix` passes (entry `trim_url_tail` + suffix
-  // fixpoint re-trimming exposed whitespace then slashes each round). The
-  // second pass removes whitespace exposed by the first pass's slash strip
-  // (`"https://api.openai.com /"` → `"https://api.openai.com"`) just like
-  // Rust `canonical_url_key` probing the once-normalized stored URL. Linear
+  // Form-side mirror of the persisted base_url probe: one Rust
+  // `strip_chat_completions_suffix` fixpoint pass (entry `str::trim` +
+  // `trim_url_tail` fixpoint, re-trimming exposed whitespace and slashes to
+  // a true fixpoint after every strip). Lands directly on the same key Rust
+  // `canonical_url_key` computes over the normalized stored URL. Linear
   // index scans keep all-slash inputs O(N) (no super-linear regex).
   let text = stripChatCompletionsSuffixProbe(baseUrl);
   text = migrateMinimaxLegacyOrigin(text);
