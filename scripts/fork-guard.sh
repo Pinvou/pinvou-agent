@@ -553,6 +553,8 @@ fingerprints=(
   "APP|MCP secret 经 resolver 钩子下发  |pinvou3-app/src-tauri/src/features/marketplace/mod.rs|pub fn install_mcp_secret_resolver()"
   "APP|进程 env 写收口到启动窗口         |pinvou3-app/src-tauri/src/lib.rs|pub(crate) fn startup_process_env()"
   "APP|工具卡隐藏内部 runtime suffix    |pinvou3-app/src/shared/bridge-shared-helpers.js|function stripInternalToolRuntimeSuffix("
+  "APP|信封按块前缀独立于剥除识别       |pinvou3-app/src/shared/bridge-shared-helpers.js|const hasBlockPrefix = blockText && requested.startsWith(blockText);"
+  "APP|卡顿节流窗口保留至环形淘汰       |pinvou3-app/src/shared/render-stage-probe.js|if (!ringSessionIds.has(throttleKeys[i])) delete lastStallRecordAt[throttleKeys[i]];"
   "APP|落盘编辑截断与底座同口径           |pinvou3-app/src-tauri/src/features/sessions/tests.rs|fn forkguard_admitted_display_fallback_edit_cuts_before_trailing_tool_result"
   "APP|不支持的新用户内容不回退旧轮       |pinvou3-app/src-tauri/src/features/sessions/tests.rs|fn forkguard_admitted_display_fallback_does_not_skip_unsupported_user_turn"
   "APP|Shell 任务按稳定来源对账         |pinvou3-app/src-tauri/src/features/assistant/shell_output.rs|fn forkguard_shell_monitor_assigns_identical_commands_by_stable_origin"
@@ -739,13 +741,13 @@ done
 # scripts/tests/test_fork_guard_floor.py 另用本脚本的 bash 数组解析核对
 # len(fingerprints) == 字面量，因此新增锚点也应同步推进该字面量。
 fingerprint_total="${#fingerprints[@]}"
-if [[ "$fingerprint_total" -ge 459 ]]; then
-  green "  ✓ 指纹层至少保留 459 条登记锚点（实际 ${fingerprint_total}）"
+if [[ "$fingerprint_total" -ge 461 ]]; then
+  green "  ✓ 指纹层至少保留 461 条登记锚点（实际 ${fingerprint_total}）"
 else
   # 措辞刻意区别于 forkguard 名字下限的「登记下限为」：守卫一致性测试
   # (scripts/tests/test_fork_guard_floor.py) 按短语逐条配对条件与消息，
   # 两层下限共用同一短语会让它的搜索匹配到错误的那条。
-  red "  ✗ 指纹层锚点仅 ${fingerprint_total:-0}，低于登记下限 459"
+  red "  ✗ 指纹层锚点仅 ${fingerprint_total:-0}，低于登记下限 461"
   fail=1
 fi
 
