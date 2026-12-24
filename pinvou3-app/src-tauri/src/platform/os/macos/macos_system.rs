@@ -136,7 +136,7 @@ pub fn libreoffice_missing_message() -> &'static str {
 pub fn email_dependency_packages() -> &'static str {
     // msgconvert 需要 Perl 模块 Email::Outlook::Message，Homebrew 无对应 formula，
     // 无法一键安装。返回空串 → check_dependencies 的 apt 字段为空 → 前端不显示
-    // 「一键安装」按钮，用户需自行通过 `sudo cpan -i Email::Outlook::Message` 安装。
+    // 「一键安装」按钮，用户按 msgconvert_missing_message 的指引手动安装。
     ""
 }
 
@@ -154,6 +154,9 @@ pub fn email_manual_hint() -> Option<&'static str> {
 pub fn nvidia_smi_candidates() -> Vec<&'static str> {
     Vec::new()
 }
+
+// 注：本文件没有 docker_candidates——全树也不存在 "docker" 平台接口（unsupported
+// 桩与之同名一说为移植期误记，round-9 审已核对 base 与 head 均无此符号）。
 
 /// `command_exists` is spawn-faithful here even though it also scans
 /// `extra_lookup_dirs()`: `lib.rs` `ensure_release_env` prepends every one of those

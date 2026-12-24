@@ -825,6 +825,7 @@ pub(crate) async fn prepare_app_restart(app: &tauri::AppHandle) {
         browser.shutdown_before_restart().await;
     }
     harvest_child_processes(app).await;
+    startup::mark_lifecycle_clean_exit("restart");
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -938,6 +939,7 @@ pub fn run() {
     tauri::async_runtime::set(async_runtime.handle().clone());
     startup::init();
     startup::mark("environment:ready");
+    features::updater::observe_pending_update_health();
     // 必须早于 Tauri Builder/WebView 创建：避免升级后 WebKit 复用旧 index.html，
     // 却在新包内找不到旧 CSS，退化成裸 HTML 页面。
     crate::platform::ui_cache::migrate_before_webview();
@@ -1146,7 +1148,7 @@ pub fn run() {
             // degraded-XWayland-session diagnostic is emitted here instead of
             // inside capabilities::current(), whose first call (builder
             // construction) runs before any logger exists.
-            crate::platform::capabilities::warn_if_global_shortcut_session_is_ambiguous();
+            crate::features::global_shortcut::warn_if_ambiguous_session();
             crate::platform::window_startup::arm_hidden_main_window_fallback(app.handle());
 
             // Linux webview(webkit2gtk)默认拒绝 getUserMedia,语音输入点麦克风会被拒。
@@ -2195,10 +2197,14 @@ pub fn run() {
         .build(context)
         .expect("error while building tauri application");
     startup::mark("tauri:build:done");
+    startup::begin_lifecycle();
     startup::mark("tauri:event_loop:run_enter");
     let mut resumed_reported = false;
     app.run(move |app, event| match event {
-        tauri::RunEvent::Ready => startup::mark("tauri:event_loop:ready"),
+        tauri::RunEvent::Ready => {
+            startup::mark("tauri:event_loop:ready");
+            startup::mark_lifecycle_ready();
+        }
         tauri::RunEvent::Exit => {
             startup::mark("tauri:event_loop:exit");
             features::system_tray::on_exit();
@@ -2218,6 +2224,7 @@ pub fn run() {
             startup::mark("exit:cleanup:start");
             tauri::async_runtime::block_on(harvest_child_processes(app));
             startup::mark("exit:cleanup:done");
+            startup::mark_lifecycle_clean_exit("exit_event");
         }
         tauri::RunEvent::Resumed if !resumed_reported => {
             resumed_reported = true;
@@ -2225,6 +2232,9 @@ pub fn run() {
         }
         _ => {}
     });
+    // Defensive fallback if a future runtime/platform lets the event loop return
+    // without an observable Exit callback. Current desktop event loops do not return.
+    startup::mark_lifecycle_clean_exit("event_loop_returned");
     startup::mark("process:exit");
 }
 

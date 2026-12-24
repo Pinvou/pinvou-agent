@@ -14,15 +14,15 @@
     "rust_cyclic_feature_dependencies": {
       "assistant->connectors": 2,
       "assistant->knowledge": 1,
-      "assistant->marketplace": 77,
+      "assistant->marketplace": 76,
       "assistant->remote_control": 24,
       "assistant->runtime_bundle": 1,
-      "connectors->marketplace": 116,
+      "connectors->marketplace": 7,
       "connectors->runtime_bundle": 4,
       "knowledge->assistant": 9,
       "marketplace->assistant": 1,
       "remote_control->connectors": 2,
-      "runtime_bundle->marketplace": 79
+      "runtime_bundle->marketplace": 78
     },
     "rust_external_group_kill_spawn": {},
     "rust_feature_depends_on_app": {},

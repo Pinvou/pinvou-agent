@@ -120,11 +120,11 @@ pub(super) enum WebSessionOperation {
     LoadSessionChunk,
     GetOrCreateAuxSession,
     ResetAuxSession,
+    ListHostFiles,
+    IngestFile,
     ReadConversationAttachmentChunk,
     ReadArtifactChunk,
     ArtifactAccess,
-    ListHostFiles,
-    IngestFile,
 }
 
 impl WebSessionOperation {
@@ -137,11 +137,11 @@ impl WebSessionOperation {
             Self::LoadSessionChunk => "load_session_chunk",
             Self::GetOrCreateAuxSession => "get_or_create_aux_session",
             Self::ResetAuxSession => "reset_aux_session",
+            Self::ListHostFiles => "list_host_files",
+            Self::IngestFile => "ingest_file",
             Self::ReadConversationAttachmentChunk => "read_conversation_attachment_chunk",
             Self::ReadArtifactChunk => "read_artifact_chunk",
             Self::ArtifactAccess => "artifact_access",
-            Self::ListHostFiles => "list_host_files",
-            Self::IngestFile => "ingest_file",
         }
     }
 }
@@ -167,6 +167,7 @@ pub(super) fn web_session_result<T, E: std::fmt::Display>(
     operation: WebSessionOperation,
     result: Result<T, E>,
 ) -> Result<T, String> {
+    // 原生链（store 链内嵌宿主路径）在折叠前先落桌面日志，浏览器只收稳定码。
     web_operation_result("Web session", "web_session", operation.as_str(), result)
 }
 
@@ -201,6 +202,15 @@ fn fold_web_session_error(operation: WebSessionOperation, error: String) -> Stri
 /// refusals enter the chain only via the `reserve Web chat turn: ` segment
 /// (the engine bails only that one bare marker).
 fn fold_web_chat_error(error: String) -> String {
+    // 发送前图片能力拒绝(chat.rs 的 IMAGE_INPUT_UNSUPPORTED_ERROR /
+    // IMAGE_INPUT_UNKNOWN_ERROR)是本仓自有的稳定码+三语指引文案,不是
+    // 不可信原生链——不含宿主路径,透传是安全的。Web 前端
+    // (platform/web/bridge.js displayTurnError)按 `image_input_unsupported`
+    // 前缀 + 「能力未知」分流为两档本地化指引;折叠成 web_session_chat_failed
+    // 会让手机端只看到通用失败而丢掉指引(round-14 评审 P3)。
+    if error == "image_input_unsupported" || error.starts_with("image_input_unsupported:") {
+        return error;
+    }
     if error.contains("reserve Web chat turn: session_turn_in_progress") {
         log::warn!("[remote_control] Web session chat refused: turn already in progress");
         return "web_session_turn_in_progress".to_string();
@@ -1012,6 +1022,7 @@ pub async fn web_access_chat(
     attachment_handles: Option<Vec<String>>,
     session_id: String,
     restrict_tools: Option<bool>,
+    title_text: Option<String>,
     manager: State<'_, RemoteControlManager>,
     pool: State<'_, EnginePool>,
     store: State<'_, SessionStore>,
@@ -1022,6 +1033,7 @@ pub async fn web_access_chat(
         attachment_handles,
         session_id,
         restrict_tools,
+        title_text,
         &manager,
         &pool,
         &store,
@@ -1069,9 +1081,9 @@ pub async fn web_access_create_codex_acp_session(
                 // revocation cannot complete binding inside the TTL window.
                 manager.require_host_workspace_authorized()
             };
-            let workspace_verifier = workspace_reservation.as_ref().map(|_| {
-                &verify_workspace as &(dyn Fn(&Path) -> Result<(), String> + Send + Sync)
-            });
+            let workspace_verifier = workspace_reservation
+                .as_ref()
+                .map(|_| &verify_workspace as &(dyn Fn(&Path) -> Result<(), String> + Send + Sync));
             super::codex::create_codex_acp_session_with_workspace_binding(
                 workspace_path,
                 Some(agent_id),
@@ -1097,9 +1109,7 @@ pub async fn web_access_create_codex_acp_session(
                     .map(|reservation| manager.restore_web_workspace_grant(reservation))
                     .is_some_and(|restored| !restored)
                 {
-                    log::warn!(
-                        "[remote_control] failed to restore Web workspace authorization after Session creation failure"
-                    );
+                    log::warn!("[remote_control] failed to restore Web workspace authorization after Session creation failure");
                 }
                 return Err(error);
             }
@@ -1175,69 +1185,6 @@ pub async fn web_access_cancel_codex_acp(
     web_acp_result(WebAcpOperation::Cancel, result)
 }
 
-/// Unified orchestration of Web attachment reservations (ACP prompt and chat entries share it):
-/// reserve handles → stage into the session workspace (release on failure) → run `submit`
-/// → clean up staged copies on submit failure → finalize (consume on success, release on failure).
-/// Error folding is byte-for-byte identical; a success-path finalize failure is only logged,
-/// never reported to the browser — otherwise it would resubmit the turn (never-double-submit
-/// contract). The two message parameters keep each entry's own log wording.
-#[allow(clippy::too_many_arguments)]
-async fn with_web_attachments<'ctx, T>(
-    manager: &'ctx RemoteControlManager,
-    attachment_handles: &[String],
-    session_id: &'ctx str,
-    store: &'ctx SessionStore,
-    stage_release_label: &str,
-    finalize_accepted_label: &str,
-    submit: impl FnOnce(
-        Vec<crate::features::files::file_ingest::IngestResult>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'ctx>,
-    >,
-) -> Result<T, String> {
-    let (attachment_reservation, attachments) =
-        manager.reserve_web_attachments(attachment_handles)?;
-    let (attachments, staged_sources) =
-        match stage_uploaded_attachments(attachments, session_id, store) {
-            Ok(staged) => staged,
-            Err(error) => {
-                if let Err(release_error) = manager.finish_web_attachment_reservation(
-                    &attachment_reservation,
-                    attachment_handles,
-                    false,
-                ) {
-                    eprintln!("[web-access] release {stage_release_label} failed: {release_error}");
-                }
-                return Err(error);
-            }
-        };
-    match submit(attachments).await {
-        Ok(value) => {
-            if let Err(error) = manager.finish_web_attachment_reservation(
-                &attachment_reservation,
-                attachment_handles,
-                true,
-            ) {
-                eprintln!("[web-access] {finalize_accepted_label}: {error}");
-            }
-            Ok(value)
-        }
-        Err(submit_error) => {
-            cleanup_staged_attachment_sources(&staged_sources);
-            if let Err(error) = manager.finish_web_attachment_reservation(
-                &attachment_reservation,
-                attachment_handles,
-                false,
-            ) {
-                return Err(format!(
-                    "{submit_error}; additionally failed to release attachments: {error}"
-                ));
-            }
-            Err(submit_error)
-        }
-    }
-}
-
 /// Web-safe ACP prompt entry point. Browser and host-picked attachments are
 /// represented only by one-shot opaque handles; native paths and parsed
 /// contents never cross Relay. The underlying ACP command remains the single
@@ -1263,25 +1210,68 @@ pub async fn web_access_codex_acp_prompt(
         }
 
         let attachment_handles = attachment_handles.unwrap_or_default();
-        with_web_attachments(
-            &manager,
-            &attachment_handles,
-            &session_id,
+        let (attachment_reservation, attachments) =
+            manager.reserve_web_attachments(&attachment_handles)?;
+        let staged = stage_uploaded_attachments(attachments, &session_id, &store);
+        let (attachments, staged_sources) = match staged {
+            Ok(staged) => staged,
+            Err(error) => {
+                if let Err(release_error) = manager.finish_web_attachment_reservation(
+                    &attachment_reservation,
+                    &attachment_handles,
+                    false,
+                ) {
+                    // A failed release leaves the reservation handle parked
+                    // ("already in use" on every later reserve) — the browser
+                    // must see why its retry will fail; raw chains here are
+                    // desktop-log-only (no host paths in this error).
+                    log::warn!(
+                        "[remote_control] failed to release web attachments after staging failure: {release_error}"
+                    );
+                }
+                return Err(error);
+            }
+        };
+        let result = super::codex::codex_acp_prompt_with_attachments(
+            session_id,
+            message,
+            attachments,
+            workspace_references.unwrap_or_default(),
             &store,
-            "ACP attachment reservation",
-            "finalize accepted ACP attachments failed",
-            |attachments| {
-                Box::pin(super::codex::codex_acp_prompt_with_attachments(
-                    session_id.clone(),
-                    message.clone(),
-                    attachments,
-                    workspace_references.clone().unwrap_or_default(),
-                    &store,
-                    &acp_pool,
-                ))
-            },
+            &acp_pool,
         )
-        .await
+        .await;
+        if result.is_err() {
+            cleanup_staged_attachment_sources(&staged_sources);
+        }
+        let consume = result.is_ok();
+        // The engine already accepted the turn: a failed release must never
+        // mask the submission outcome with a false failure (the browser would
+        // submit again). Only a failed non-consumed run surfaces the release
+        // error alongside the original failure.
+        if let Err(error) = manager.finish_web_attachment_reservation(
+            &attachment_reservation,
+            &attachment_handles,
+            consume,
+        ) {
+            if consume {
+                // The turn already went through; a parked reservation handle
+                // would fail every later reserve with "already in use", so
+                // the operator needs the release failure in the log even
+                // though the submission outcome must stay a success.
+                log::warn!("[remote_control] accepted-turn attachment release failed: {error}");
+            } else {
+                return Err(format!(
+                    "{}; additionally failed to release attachments: {error}",
+                    result
+                        .as_ref()
+                        .err()
+                        .cloned()
+                        .unwrap_or_else(|| "ACP prompt submission failed".to_string())
+                ));
+            }
+        }
+        result
     }
     .await;
     web_acp_result(WebAcpOperation::Prompt, outcome)
@@ -1380,10 +1370,8 @@ pub async fn web_access_set_codex_acp_model(
     model_id: String,
     acp_pool: State<'_, AcpPool>,
 ) -> Result<Value, String> {
-    let outcome = acp_pool
-        .set_model(&session_id, &model_id)
-        .await
-        .and_then(project_acp_session_info_for_web);
+    let outcome = acp_pool.set_model(&session_id, &model_id).await;
+    let outcome = outcome.and_then(project_acp_session_info_for_web);
     web_acp_result(WebAcpOperation::SetModel, outcome)
 }
 
@@ -1530,11 +1518,16 @@ async fn web_access_chat_for_session(
     attachment_handles: Option<Vec<String>>,
     session_id: String,
     restrict_tools: Option<bool>,
+    title_text: Option<String>,
     manager: &RemoteControlManager,
     pool: &EnginePool,
     store: &SessionStore,
     app: &AppHandle,
 ) -> Result<(), String> {
+    // Round-8 复审:拒绝串不回显原始 id——校验错误的根因串内嵌未过字符集
+    // 校验的原文,理论上可拼出 `reserve Web chat turn: …` 忙锚点,经下方
+    // fold 把桌面主 WebView 路径的硬失败伪装成忙碌。中继侧 preflight 已用
+    // 稳定码先行拒绝非法 id,这里保留稳定前缀、丢弃原文即可。
     crate::features::sessions::validate_session_id(&session_id)
         .map_err(|error| format!("invalid Session id: {error:#}"))?;
     let mode_state = store.mode_state(&session_id);
@@ -1550,27 +1543,68 @@ async fn web_access_chat_for_session(
         .reserve_turn(&session_id)
         .map_err(|error| format!("reserve Web chat turn: {error:#}"))?;
     let attachment_handles = attachment_handles.unwrap_or_default();
-    with_web_attachments(
-        manager,
-        &attachment_handles,
-        &session_id,
+    let (attachment_reservation, attachments) =
+        manager.reserve_web_attachments(&attachment_handles)?;
+    let staged = stage_uploaded_attachments(attachments, &session_id, store);
+    let (attachments, staged_sources) = match staged {
+        Ok(staged) => staged,
+        Err(error) => {
+            if let Err(release_error) = manager.finish_web_attachment_reservation(
+                &attachment_reservation,
+                &attachment_handles,
+                false,
+            ) {
+                // See the twin site above: a failed release parks the
+                // reservation handle; surface it on the desktop log.
+                log::warn!(
+                    "[remote_control] failed to release web attachments after staging failure: {release_error}"
+                );
+            }
+            return Err(error);
+        }
+    };
+    let result = super::chat::chat_with_reservation(
+        message,
+        Some(attachments),
+        session_id,
+        restrict_tools,
+        // Web scene/scheduled-guide sends wrap the composer text exactly like
+        // the desktop bridge (#2806 re-review): the bridge hands over the
+        // unwrapped original so first-send auto-titling records what the user
+        // actually typed. Plain sends pass None and fall through to the body.
+        title_text,
+        turn_reservation,
+        pool,
         store,
-        "staged attachment reservation",
-        "finalize accepted attachment reservation failed",
-        |attachments| {
-            Box::pin(super::chat::chat_with_reservation(
-                message.clone(),
-                Some(attachments),
-                session_id.clone(),
-                restrict_tools,
-                turn_reservation,
-                pool,
-                store,
-                app,
-            ))
-        },
+        app,
     )
-    .await
+    .await;
+    if result.is_err() {
+        cleanup_staged_attachment_sources(&staged_sources);
+    }
+    let consume = result.is_ok();
+    if let Err(error) = manager.finish_web_attachment_reservation(
+        &attachment_reservation,
+        &attachment_handles,
+        consume,
+    ) {
+        if consume {
+            // The engine already accepted the turn. Never report a false
+            // failure that could cause the browser to submit it again; the
+            // parked handle would fail every later reserve, so log it.
+            log::warn!("[remote_control] accepted-turn attachment release failed: {error}");
+        } else {
+            return Err(format!(
+                "{}; additionally failed to release attachments: {error}",
+                result
+                    .as_ref()
+                    .err()
+                    .cloned()
+                    .unwrap_or_else(|| "chat submission failed".to_string())
+            ));
+        }
+    }
+    result
 }
 
 /// The web side may only continue sessions without multi-agent mode. The web UI has
@@ -1673,30 +1707,32 @@ fn cleanup_staged_attachment_sources(paths: &[std::path::PathBuf]) {
 #[tauri::command]
 pub async fn web_access_transcribe_voice_audio(
     audio_base64: String,
-    session_id: String,
+    session_id: Option<String>,
     store: State<'_, SessionStore>,
 ) -> Result<super::voice::VoiceTranscriptionResponse, super::voice::VoiceCommandError> {
-    crate::features::sessions::validate_session_id(&session_id).map_err(|error| {
-        super::voice::VoiceCommandError::new(
-            "session_mismatch",
-            "context_mismatch",
-            "transcribing",
-            format!("invalid Session id: {error:#}"),
-        )
-    })?;
-    // The `code` field drives the browser's trilingual copy (the voice flow
-    // maps it by code and demotes `message` to diagnostics), but `message`
-    // still crosses Relay verbatim: keep store chains (which embed host
-    // paths) in the desktop log and carry a short path-free summary only.
-    store.load(&session_id).map_err(|error| {
-        log::warn!("[remote_control] Web voice Session {session_id} load failed: {error:#}");
-        super::voice::VoiceCommandError::new(
-            "session_load_failed",
-            "context_mismatch",
-            "transcribing",
-            format!("load Session {session_id} failed"),
-        )
-    })?;
+    if let Some(session_id) = session_id.as_deref() {
+        crate::features::sessions::validate_session_id(session_id).map_err(|error| {
+            super::voice::VoiceCommandError::new(
+                "session_mismatch",
+                "context_mismatch",
+                "transcribing",
+                format!("invalid Session id: {error:#}"),
+            )
+        })?;
+        // The `code` field drives the browser's trilingual copy (the voice flow
+        // maps it by code and demotes `message` to diagnostics), but `message`
+        // still crosses Relay verbatim: keep store chains (which embed host
+        // paths) in the desktop log and carry a short path-free summary only.
+        store.load(session_id).map_err(|error| {
+            log::warn!("[remote_control] Web voice Session {session_id} load failed: {error:#}");
+            super::voice::VoiceCommandError::new(
+                "session_load_failed",
+                "context_mismatch",
+                "transcribing",
+                format!("load Session {session_id} failed"),
+            )
+        })?;
+    }
     let audio_bytes = base64::engine::general_purpose::STANDARD
         .decode(audio_base64)
         .map_err(|error| {
@@ -1899,6 +1935,13 @@ mod tests {
     use serde_json::{Value, json};
     use std::path::Path;
 
+    // 源码钉（round-14 评审 P3）：图片能力拒绝透传臂必须在 busy 臂之前存在——
+    // 删除透传臂后此钉即红（锁定测试的透传断言同守）。
+    // 注意：`fold_web_chat_error` 的生产体按精确错误码 token（裸码或 `码:` 边界）
+    // 判定，避免误透传 `image_input_unsupported_extra` 等同前缀错误；锁定测试断言
+    // UNSUPPORTED/UNKNOWN 原文透传。
+    const IMAGE_PASSTHROUGH_ARM: &str = "if error == \"image_input_unsupported\" || error.starts_with(\"image_input_unsupported:\")";
+
     #[test]
     fn cancel_download_gate_uses_the_mint_side_ownership_rule() {
         // The gate must accept exactly what `begin_web_session_download` mints
@@ -1945,6 +1988,8 @@ mod tests {
             ),
             ("pub async fn web_access_chat(", "fold_web_chat_error("),
             (
+                // The retired legacy command denies via fold_web_chat_error;
+                // pin its boundary fold directly.
                 "pub async fn web_access_create_session_and_chat(",
                 "fold_web_chat_error(",
             ),
@@ -2034,14 +2079,14 @@ mod tests {
         }
     }
 
-    /// Issue #840: the ten gated bridge commands must inject a `Webview`
-    /// (whose handle survives a multi-webview main window) instead of a
+    /// Issue #840: the gated bridge commands must inject a `Webview` (whose
+    /// handle survives a multi-webview main window) instead of a
     /// `WebviewWindow` — once a browser-tab child WebView is attached to the
     /// main window, Tauri's single-WebView `WebviewWindow` injection fails
-    /// and every bridge command errors before its body runs. Each command
-    /// body must also keep the main-WebView caller gate so browser-tab child
-    /// WebViews stay isolated from the bridge, and the gate itself must
-    /// accept exactly the `main` label.
+    /// and every gated bridge command errors before its body runs. Each
+    /// command body must also keep the main-WebView caller gate so
+    /// browser-tab child WebViews stay isolated from the bridge, and the
+    /// gate itself must accept exactly the `main` label.
     #[test]
     fn web_access_bridge_commands_inject_a_webview_and_gate_on_the_main_label() {
         let source = include_str!("remote_control.rs");
@@ -2145,6 +2190,25 @@ mod tests {
         // `web_access_contract.test.mjs` additionally pins the mapping from
         // each web_access_* command to its operation. Renaming an operation
         // must change this list and the JS regex in the same PR.
+        // Source pin (round-14 review P3): the image-capability passthrough
+        // arm must stay the FIRST branch of fold_web_chat_error; deleting it
+        // turns both model-capability refusals into the generic chat code and
+        // the phone loses the actionable guidance.
+        assert_eq!(
+            IMAGE_PASSTHROUGH_ARM,
+            "if error == \"image_input_unsupported\" || error.starts_with(\"image_input_unsupported:\")",
+        );
+        let fold_source = include_str!("remote_control.rs");
+        let passthrough_at = fold_source
+            .find(IMAGE_PASSTHROUGH_ARM)
+            .expect("image passthrough arm must exist in fold_web_chat_error");
+        let busy_at = fold_source
+            .find("reserve Web chat turn: session_turn_in_progress")
+            .expect("busy marker must exist");
+        assert!(
+            passthrough_at < busy_at,
+            "image passthrough arm must be checked before the busy arm",
+        );
         let acp_codes: Vec<String> = [
             WebAcpOperation::SessionCreate,
             WebAcpOperation::Cancel,
@@ -2256,6 +2320,24 @@ mod tests {
                 "load Session session_turn_in_progress: no such session".to_string()
             ),
             "web_session_chat_failed"
+        );
+        // round-14 评审 P3：两类图片能力拒绝是自有稳定码+三语指引，原样透传
+        // （UNKNOWN 与 UNSUPPORTED 都以 image_input_unsupported 前缀分流）；
+        // 非图片错误不得搭车透传。
+        assert_eq!(
+            fold_web_chat_error(
+                crate::app::commands::chat::IMAGE_INPUT_UNSUPPORTED_ERROR.to_string()
+            ),
+            crate::app::commands::chat::IMAGE_INPUT_UNSUPPORTED_ERROR,
+        );
+        assert_eq!(
+            fold_web_chat_error(crate::app::commands::chat::IMAGE_INPUT_UNKNOWN_ERROR.to_string()),
+            crate::app::commands::chat::IMAGE_INPUT_UNKNOWN_ERROR,
+        );
+        assert_eq!(
+            fold_web_chat_error("image_input_unsupported: forged tail".to_string()),
+            "image_input_unsupported: forged tail",
+            "同一精确码 token 下的稳定码族按契约整体透传（前端再按两档分流）"
         );
         assert_eq!(
             web_session_result(WebSessionOperation::ReadConversationAttachmentChunk, error)
@@ -2377,10 +2459,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn image_input_passthrough_requires_code_token_boundary() {
+        for passthrough in [
+            "image_input_unsupported",
+            crate::app::commands::chat::IMAGE_INPUT_UNSUPPORTED_ERROR,
+            crate::app::commands::chat::IMAGE_INPUT_UNKNOWN_ERROR,
+        ] {
+            assert_eq!(fold_web_chat_error(passthrough.to_string()), passthrough);
+        }
+        for unrelated in [
+            "image_input_unsupported_extra: unrelated failure",
+            "image_input_unsupported2: unrelated failure",
+            "image_input_unsupported-suffix",
+        ] {
+            assert_eq!(
+                fold_web_chat_error(unrelated.to_string()),
+                "web_session_chat_failed",
+                "non-code-token prefix must not bypass error folding: {unrelated}"
+            );
+        }
+    }
+
     /// web_access_chat_for_session's session gates (validate_session_id →
-    /// multi_agent rejection → store.load existence) do not go through
+    /// multi_agent rejection → executable-posture check → store.load existence)
+    /// do not go through
     /// list(). Auxiliary conversations (`aux-` prefixed) are filtered out of
-    /// the ordinary session list by store.list(), but all three gates pass
+    /// the ordinary session list by store.list(), but all four gates pass
     /// for them naturally — the WebUI auxChat domain (auxChatSend →
     /// web_access_chat) is not hit by the visibility filtering.
     #[test]
@@ -2418,8 +2523,10 @@ mod tests {
                 .any(|metadata| metadata.id == aux.id),
             "aux sessions must stay out of the ordinary chat list"
         );
-        // web_access_chat_for_session's three session gates each pass:
+        // web_access_chat_for_session's session gates pass for aux sessions:
         crate::features::sessions::validate_session_id(&aux.id).expect("aux id charset");
+        ensure_web_chat_posture_executable(store.mode_state(&aux.id).mode)
+            .expect("aux sessions pin a non-Auto posture from their parent");
         ensure_web_chat_session_supported(store.mode_state(&aux.id).multi_agent).expect(
             "fresh aux sessions default to single-agent mode, and the flag cannot be \
                      flipped on them at all: set_multi_agent_mode rejects aux- ids \

@@ -17,12 +17,18 @@
   const MAX_STRING_CHARS = 2048;
   const ALLOWED_EVENTS = new Set([
     "authority_sync_notice_shown",
+    "browser_network_offline",
+    "browser_network_online",
     "chat_done_classified",
+    "connection_state_changed",
+    "diagnostics_initialized",
+    "document_visibility_changed",
     "local_send_blocked_by_remote_sync",
     "local_turn_admission_failed", "local_turn_admitted", "local_turn_claimed",
     "reconcile_attempt_failed", "reconcile_attempt_rejected", "reconcile_deferred_busy",
     "reconcile_exhausted", "reconcile_joined_inflight", "reconcile_started",
     "reconcile_succeeded", "remote_sync_blocked_action", "remote_turn_marked",
+    "render_stage_stall",
     "session_download_capability_wait_failed", "session_download_cleanup",
     "transcript_committed_event_received",
   ]);
@@ -38,6 +44,7 @@
     "baseline_message_count", "minimum_terminal_message_count", "attempt", "attempts", "elapsed_ms",
     "saved_message_count", "chunk_count", "bytes_received", "declared_total_bytes",
     "cleanup_requested_count", "cleanup_failed_count", "cleanup_succeeded_count",
+    "restored_queue_count", "stage_seq", "recv_to_dispatch_ms", "dispatch_to_frame_ms",
   ]);
   const BOOLEAN_FIELDS = new Set([
     "buffer_present", "local_turn_owned", "remote_turn_active", "remote_terminal_seen",
@@ -45,6 +52,7 @@
     "snapshot_present", "completed_local_turn", "requires_authority_reconcile", "terminal_error_present",
     "terminal_seen_before_event",
     "concurrent_turn", "error_present", "cancellable_lease", "cancel_requested", "cancel_succeeded",
+    "desktop_online",
   ]);
   const ENUM_FIELDS = {
     reason: new Set(["assistant_identity_missing", "invalid_snapshot", "load_session_error", "message_count_short", "revision_mismatch"]),
@@ -56,11 +64,22 @@
     notice: new Set(["desktop_done_sync_pending", "remote_done_unsynced"]),
     terminal_status: new Set(["Cancelled", "Canceled", "Completed", "Failed", "Interrupted", "cancelled", "canceled", "completed", "failed", "interrupted"]),
     transport_kind: new Set(["desktop_invoke", "web_chunked_rpc"]),
+    // round-12 L21-2：与 connection_status 的 12 值白名单对齐——此前 5 个
+    // 终态（credentials_missing/denied/incompatible_desktop/replaced/
+    // revoked）能进 connection_status，却会在 status 明细字段上被丢（
+    // closePermanently 进入终态时 connection_state_changed 的 status 明细
+    // 静默消失）。Rust 侧 diagnostics.rs 的同名枚举同批扩展。
+    status: new Set([
+      "connected", "connecting", "credentials_missing", "denied", "desktop_offline", "error",
+      "idle", "incompatible_desktop", "local", "replaced", "revoked", "unknown",
+    ]),
+    visibility: new Set(["hidden", "prerender", "unknown", "visible"]),
   };
   let queue = [];
   let sequence = 0;
   let flushing = false;
   let retryTimer = null;
+  let lastConnectionSignature = "";
 
   function randomId(prefix) {
     try {
@@ -264,12 +283,44 @@
     return entry.event_id;
   }
 
+  function recordConnection(state) {
+    const signature = JSON.stringify({
+      status: state && state.status || "unknown",
+      desktop_online: !!(state && state.desktop_online),
+      browser_online: !root.navigator || root.navigator.onLine !== false,
+    });
+    if (signature === lastConnectionSignature) {
+      flush();
+      return;
+    }
+    lastConnectionSignature = signature;
+    // The queue is ordered, so the previous connection_state_changed entry
+    // already carries the prior state; a `previous_signature` field would be
+    // dead weight — the JSON-blob signature cannot pass the identifier
+    // charset whitelist, so normalizeDetails stripped it before sending.
+    record("connection_state_changed", {
+      status: state && state.status || "unknown",
+      desktop_online: !!(state && state.desktop_online),
+    });
+  }
+
   loadQueue();
   const platform = root.PinvouPlatform || {};
   // 连接恢复时补投断连期间积压的队列：这是本模块「离线暂存、恢复续传」承诺的
-  // 触发点。早期的 connection_state_changed 记录事件已随诊断面收窄移除。
+  // 触发点；连接签名变化时记录 connection_state_changed（与 Rust 白名单契约配对）。
   if (typeof platform.onConnectionChange === "function") {
-    platform.onConnectionChange(function () { flush(); });
+    platform.onConnectionChange(recordConnection);
+  }
+  if (typeof root.addEventListener === "function") {
+    root.addEventListener("online", function () { record("browser_network_online", {}); });
+    root.addEventListener("offline", function () { record("browser_network_offline", {}); });
+  }
+  if (root.document && typeof root.document.addEventListener === "function") {
+    root.document.addEventListener("visibilitychange", function () {
+      record("document_visibility_changed", {
+        visibility: root.document && root.document.visibilityState || "unknown",
+      });
+    });
   }
 
   root.PinvouAuthoritySyncDiagnostics = Object.freeze({
@@ -277,6 +328,7 @@
     flush,
     pendingCount: function () { return queue.length; },
   });
-  // 恢复的队列在页面加载时立即补投一次。
-  flush();
+  // 恢复条数在本次 record 入队前度量，此刻 queue.length 即恢复规模；
+  // record 入队后照常触发补投。
+  record("diagnostics_initialized", { restored_queue_count: queue.length });
 })(window);

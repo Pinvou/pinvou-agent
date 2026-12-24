@@ -7,6 +7,7 @@ import { ConfirmDialog } from '../../components/ConfirmDialog.jsx';
 import { invokeTauri } from '../../platform/tauri/client.js';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { bridge } from '../../hooks/useBridge.js';
+
 import {
   ACP_MODEL_1M_VARIANTS, ACP_MODEL_PRESETS, ACP_PROVIDER_PRESETS, CLAUDE_MODEL_SLOT_IDS,
 } from './acp-provider-catalog.js';

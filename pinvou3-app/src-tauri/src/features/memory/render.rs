@@ -1,7 +1,7 @@
 //! 运行时记忆渲染：注入块（`<pinvou_user_memory>`）拼装、设备快照文档生成，
 //! 以及 runtime prompt 文件刷新/保证存在。
 //!
-//! 抽离自 `mod.rs`。`render_from_parts` 与快照文档是纯函数；`runtime_snapshot`
+//! 抽离自 `mod.rs`。`render_from_parts` 与快照文档是纯函数；`refresh_runtime_prompt`
 //! 等会触发过期归档并落盘 runtime 文件。
 
 use std::io as stdio;
@@ -211,15 +211,7 @@ pub(super) fn render_from_parts(
     (block, items)
 }
 
-pub fn ensure_runtime_prompt(session_id: &str) -> stdio::Result<PathBuf> {
-    let path = io::runtime_prompt_path(session_id);
-    if !path.exists() {
-        let _ = runtime_snapshot(session_id)?;
-    }
-    Ok(path)
-}
-
-pub fn runtime_snapshot(session_id: &str) -> stdio::Result<RuntimeMemorySnapshot> {
+pub fn refresh_runtime_prompt(session_id: &str) -> stdio::Result<RuntimeMemorySnapshot> {
     let _guard = io::write_lock().lock();
     if !io::memory_enabled() {
         return io::disabled_runtime_snapshot(session_id);
@@ -237,6 +229,18 @@ pub fn runtime_snapshot(session_id: &str) -> stdio::Result<RuntimeMemorySnapshot
         block,
         items,
     })
+}
+
+pub fn ensure_runtime_prompt(session_id: &str) -> stdio::Result<PathBuf> {
+    let path = io::runtime_prompt_path(session_id);
+    if !path.exists() {
+        let _ = refresh_runtime_prompt(session_id)?;
+    }
+    Ok(path)
+}
+
+pub fn runtime_snapshot(session_id: &str) -> stdio::Result<RuntimeMemorySnapshot> {
+    refresh_runtime_prompt(session_id)
 }
 
 pub fn write_memory_snapshot_document(
@@ -289,6 +293,8 @@ fn render_memory_snapshot_document(
     let _ = writeln!(
         &mut doc,
         "- 来源目录：{}",
+        // 与上方来源目录行同口径:落盘诊断件里的路径一律折叠存储根前缀
+        // (~/.pinvou3/…),防止该文档经未来的同步/回显通道把绝对路径带出本机。
         io::display_redacted(&paths::user_memory_dir())
     );
     let _ = writeln!(
@@ -440,6 +446,8 @@ fn render_memory_snapshot_document(
     let raw = serde_json::json!({
         "schema": "pinvou-memory-snapshot/v1",
         "generated_at": generated_at,
+        // 与上方来源目录行同口径:落盘诊断件里的路径一律折叠存储根前缀
+        // (~/.pinvou3/…),防止该文档经未来的同步/回显通道把绝对路径带出本机。
         "source_dir": io::display_redacted(&paths::user_memory_dir()),
         "files": {
             "profile": io::display_redacted(&io::profile_path()),

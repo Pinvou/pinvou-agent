@@ -9,6 +9,7 @@ import { AlertTriangle, RefreshCw, X } from '../../components/icons.jsx';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { useDialogFocusRestore } from '../../hooks/useDialogFocusRestore.js';
 import { useDialogFocusTrap } from '../../hooks/useDialogFocusTrap.js';
+import { runRebindWorkspace } from './rebind-workspace-action.js';
 
 const RebindFolderDialog = ({ from, to, warnExisting, errorMessage, partial, busySessionIds, t, busy, restoreTargetRef, onCancel, onConfirm }) => {
   const dialogRef = useRef(null);
@@ -208,7 +209,7 @@ const RebindFolderDialog = ({ from, to, warnExisting, errorMessage, partial, bus
             type="button"
             ref={confirmButtonRef}
             disabled={busy}
-            onClick={() => onConfirm(!!warnExisting)}
+            onClick={() => onConfirm(!!warnExisting, runRebindWorkspace)}
             className="flex-1 h-10 rounded-full bg-[#0B57D0] text-white text-[14px] font-medium hover:bg-[#0A4CB8] disabled:opacity-50"
           >
             {partial ? t.uiProjects.rebindRetryRemaining : t.uiProjects.rebindConfirm}

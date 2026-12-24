@@ -42,6 +42,14 @@ function isDeliverable(path) { return pinvouSharedtauriArtifactTracker().isDeliv
         // 已有同名:write_file 跟踪的是相对路径、disk watcher 推的是绝对路径——同一文件
         // 两种 path 会重复。新 path 绝对而旧的相对则用绝对替换(open 可靠),否则忽略重复。
         if (isAbsPath(path) && !isAbsPath(state.artifacts[i].path)) {
+          // round-13 F-12:路径形迁移点。旧形键下的未保存 Markdown 草稿
+          // 必须随换形搬到新形键(features 层的 markdown-draft-cache 经此
+          // 钩子自注册;钩子缺位说明面板从未装载过、无草稿可迁),否则
+          // 重挂后逐字查找漏掉旧形键——恰在草稿救援的目标场景丢草稿。
+          // 归属由本替换的「同名同一文件」语义天然保证,不需要模糊匹配。
+          if (typeof window !== "undefined" && typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__ === "function") {
+            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(state.artifacts[i].path, path); } catch { /* 草稿迁移失败不阻塞跟踪 */ }
+          }
           state.artifacts[i] = { path, basename: bn };
           notify();
         }

@@ -599,8 +599,11 @@ pub(crate) fn recycle_upload_package(
 /// import → recycle → store), serializing the restore chain (take_back
 /// → registration rebuild → supply) against concurrent same-id **skill-channel**
 /// imports — the lock is taken before take_back so a concurrent import's
-/// "rename → backup re-baseline" cannot interleave; `install_upload`
-/// takes only the global transaction lock and does not re-enter this one.
+/// "rename → backup re-baseline" cannot interleave. restore itself holds
+/// the global market flock and goes through `install_upload_under_global_flock`
+/// (the skip-op-lock variant); the op-lock-taking `install_upload` sibling
+/// must never be called while holding the flock (round-12 L9-2: the old
+/// sentence described the pre-funnel contract).
 /// Round-33 minor 2 (review #455), stated the honest way (same style as
 /// mod.rs's boundary note): the **MCP channel's uninstall holds only the
 /// transaction lock** and its consent cleanup takes no per-id lock, so the two
@@ -853,7 +856,9 @@ pub fn restore_plugin(pkg_id: &str) -> Result<RestoreRecycledResult, String> {
             log::info!(
                 "[recycle-bin] 恢复 {pkg_id}：manifest 声明了 secrets，凭据已在卸载时删除，跳过 MCP 供给，待用户重填凭据"
             );
-        } else if let Err(e) = mgr.install_upload(pkg_id, record.source.clone()) {
+        // 本调用已持全局市场写锁（锁序见上方注释）：供给走 skip-op-lock 变体。
+        } else if let Err(e) = mgr.install_upload_under_global_flock(pkg_id, record.source.clone())
+        {
             // 供给失败整体回滚到回收站（mcp.json/installed.json 已由 install_upload
             // 内部事务回滚）：目录搬回 + 清单条目复原 + 登记移除，用户可从回收站
             // 重试；不回滚会残留「记录已安装、无供给面、条目已消费无从重试」的
@@ -973,8 +978,8 @@ mod tests {
             id: id.to_string(),
             source: BundleSource::Upload(format!("{id}.zip")),
             installed: true,
-            assets: Vec::new(),
             content_fingerprint: Some("fp".to_string()),
+            assets: Vec::new(),
             installed_at: "2026-08-20T00:00:00+00:00".to_string(),
             degraded: None,
             extra: serde_json::Map::new(),

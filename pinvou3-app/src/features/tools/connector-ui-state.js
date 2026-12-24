@@ -38,11 +38,6 @@ export const CONNECT_CONSENT_SYNC_FAILURE_MARKER =
 export const CONNECT_GRANT_COMMIT_FAILURE_MARKER =
   "finalizing the connector's connect-enabled consent failed";
 
-// Stable machine-readable error codes for user-facing messages. Backends
-// attach a snake_case `code` (or prefix the message with `code: ...`); the
-// UI maps the code to a localized string and never shows raw backend text
-// that may be in a different language than the current UI. The parsing
-// itself is `errorCode` from the shared helper, imported above.
 // Fallback code per flow step when the backend did not attach a code. The map
 // covers the flow card's whole step vocabulary: `runtime` / `connect` cannot
 // fail today (nothing runs while only those steps are active), but the total
@@ -61,29 +56,28 @@ function connectorErrorCodeForStep(step) {
   return STEP_ERROR_CODES[String(step || '').trim().toLowerCase()] || 'unknown';
 }
 
-// Own-key lookup for the flow card's copy. A bare `errors[code]` would resolve
-// Object.prototype members (`constructor`, `toString`, `valueOf` all pass the
-// snake_case pattern) to inherited functions — truthy, and crashing React when
-// rendered. Codes only ever come from this repo's emitters today; this keeps
-// the render safe if a future source ever forwards an outside string.
-function connectorErrorCopy(errors, code) {
-  if (!errors || typeof code !== 'string' || !Object.prototype.hasOwnProperty.call(errors, code)) return '';
-  const copy = errors[code];
-  return typeof copy === 'string' ? copy : '';
-}
-
 function connectorFailure(value, step) {
   return {
     errorCode: errorCode(value) || connectorErrorCodeForStep(step),
   };
 }
 
-// Map a backend phase onto the flow-card step that should turn red.
-// Backend phases: register (feishu app registration) / authorize (QR or
-// browser sign-in); UI steps: runtime / cli / connect / qr.
-// The phase-only step (null flow) is the canonical step for that phase; the
-// applied step may differ once the card's active step has advanced (e.g. a
-// register-phase failure after the QR showed still marks `qr` red).
+// Own-key lookup for the flow card's copy. A bare `errors[code]` would resolve
+// Object.prototype members (`constructor`, `toString`, `valueOf` all pass the
+// snake_case pattern) to inherited functions — truthy, and crashing React when
+// rendered. Codes only ever come from this repo's emitters today; this keeps
+// the render safe if a future source ever forwards an outside string.
+function connectorErrorCopy(errors, code) {
+  // biome-ignore lint/suspicious/noPrototypeBuiltins: Safari 14 floor; Object.hasOwn is unavailable and this call is already the safe form
+  if (!errors || typeof code !== 'string' || !Object.prototype.hasOwnProperty.call(errors, code)) return '';
+  const copy = errors[code];
+  return typeof copy === 'string' ? copy : '';
+}
+
+// 后端阶段 → 前端流程步的映射：authorize 失败发生在二维码已出之后，仍把
+// 卡片标红在 qr 步；register 阶段只有从 qr 步进入的才回 qr（直接 connect
+// 的注册失败标 connect）——删掉这段映射注释曾让下一个读者以为可以简化成
+// 直通（round-10 审：恢复 load-bearing 说明）。
 function connectorUiStep(flow, phase) {
   const active = String((flow && flow.active) || '').trim().toLowerCase();
   const normalizedPhase = String(phase || '').trim().toLowerCase();
@@ -104,4 +98,19 @@ function applyConnectorFailure(flow, value, phase) {
   };
 }
 
-export { applyConnectorFailure, connectorErrorCopy, connectorErrorCodeForStep, connectorFailure, connectorUiStep, errorCode };
+/**
+ * 释放共享忙碌槽位：只释放属于自己的那次操作。
+ *
+ * 连接器的完成/失败事件是**异步**送达的，期间用户完全可能已经收起了本连接器的
+ * 登录弹窗（收起不取消后台流程）并发起了另一个工具操作，此时 busyId 已经易主。
+ * 无条件 `setBusyId(null)` 会把别人未完成的忙碌态一并抹掉：按钮只按
+ * `busyId === tool.backendId` 判断禁用，于是正在跑的安装/卸载/导入会提前放闸，
+ * 可以被重复触发。
+ *
+ * 用法：`setBusyId(busy => releaseBusy(busy, 'wecom'))`。
+ */
+function releaseBusy(busyId, toolId) {
+  return busyId === toolId ? null : busyId;
+}
+
+export { applyConnectorFailure, connectorErrorCopy, connectorErrorCodeForStep, connectorFailure, connectorUiStep, errorCode, releaseBusy };

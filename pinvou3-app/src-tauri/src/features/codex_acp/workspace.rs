@@ -248,7 +248,7 @@ pub fn preview_workspace_file(root: &Path, relative_path: &str) -> Result<Worksp
         let bytes = fs::read(&path).with_context(|| format!("读取图片失败: {}", path.display()))?;
         // Extension→MIME goes through attachments' shared mapping table; extensions
         // outside the table keep the original fallback to image/png.
-        let mime = crate::platform::filesystem::image_mime_type(&path).unwrap_or("image/png");
+        let mime = super::attachments::image_mime_type(&path).unwrap_or("image/png");
         return Ok(WorkspacePreview {
             name,
             relative_path: relative,
@@ -1142,7 +1142,8 @@ pub(super) fn resolve_workspace_references(
     let mut unique = BTreeSet::new();
     let mut references = Vec::new();
     for raw in relative_paths {
-        let relative = normalize_relative_path(raw)?;
+        let relative = normalize_relative_path(raw)
+            .map_err(|error| super::AcpPromptValidationError(error.to_string()))?;
         // Lexical judgment under the same constraint as preview: the caller's spelling
         // passes the blacklist once before resolution (the first half of the
         // double-check the doc mentions; the resolved landing gets the second).
@@ -1163,7 +1164,9 @@ pub(super) fn resolve_workspace_references(
             .metadata()
             .with_context(|| format!("读取工作区文件失败: {}", absolute_path.display()))?;
         if !metadata.is_file() {
-            bail!("工作区引用不是文件: {relative}");
+            bail!(super::AcpPromptValidationError(format!(
+                "工作区引用不是文件: {relative}"
+            )));
         }
         references.push(WorkspacePromptReference {
             relative_path: relative,
@@ -3014,6 +3017,23 @@ mod tests {
         let resolved = resolve_workspace_references(root.path(), &["notes.md".to_string()])
             .expect("ordinary references stay allowed");
         assert_eq!(resolved.len(), 1);
+    }
+
+    #[test]
+    fn workspace_prompt_reference_distinguishes_invalid_input_from_io_error() {
+        let root = TestDir::new("prompt-validation");
+        fs::create_dir(root.path().join("directory")).unwrap();
+        for path in ["../notes.md", "directory"] {
+            let error = resolve_workspace_references(root.path(), &[path.into()])
+                .err()
+                .expect("invalid prompt reference");
+            assert!(error.is::<super::super::AcpPromptValidationError>());
+        }
+        let error = resolve_workspace_references(root.path(), &["missing.md".into()])
+            .err()
+            .expect("missing prompt reference");
+        assert!(error.is::<std::io::Error>());
+        assert!(!error.is::<super::super::AcpPromptValidationError>());
     }
 
     /// A clean-named symlink (`notes.txt -> .env`) must be caught at the judgment on
