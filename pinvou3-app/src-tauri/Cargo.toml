@@ -129,11 +129,11 @@ codewhale-execpolicy = { path = "../../CodeWhale/crates/execpolicy" }
 # Monitor 用：vLLM HTTP probe（/v1/models + Prometheus /metrics）
 # 0.13 与 CodeWhale 子模块对齐；feature `rustls`(0.13 改名,自带 aws-lc-rs)。
 # aws-lc-rs 构建需 cmake,CI 已加安装步骤。
-# 注意:hf-hub(经 reqwest 0.12 传递)会把 rustls 0.23 的 `ring` feature 拉进图,
-# 使 rustls 同时启用 aws-lc-rs + ring。tokio-tungstenite 的无参 ClientConfig::builder()
-# 在两 provider 共存时会 panic,故需在启动时显式 install_default(见 lib.rs)。
-# (CodeWhale#122 已把底座 oauth2 改为 default-features=false,不再经它引入 reqwest 0.12;
-# ring 的另一 requirer 仍在,本备注因此保持有效。)
+# `ring` is still enabled on rustls 0.23 by `ureq` (the ort-sys download chain)
+# alongside `aws-lc-rs`, so keep explicit
+# aws_lc_rs::default_provider().install_default() at startup (see lib.rs) to pin
+# the process CryptoProvider. pinvou-knowledge disables fastembed's default
+# `hf-hub-native-tls` feature, so reqwest 0.12 is no longer in this graph.
 # system-proxy: reqwest 0.13 的 default feature,读 macOS SystemConfiguration /
 # Windows 系统代理设置(非环境变量)。此前 default-features=false 把它关掉,
 # 导致用「系统代理」模式(非 TUN)的用户模型请求直连而被代理工具的路由规则
@@ -240,19 +240,13 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 rand = "0.10"
-# Keep 0.22: the real 0.22 requirer chain is codewhale-tui, oauth2 (via
-# codewhale-tui and rmcp 3.13's auth+client), pinvou-knowledge,
-# pinvou3-tauri (this crate), reqwest 0.12.28 (via hf-hub 0.4.3), ureq
-# 2.12.1 (hf-hub runtime + ort-sys build) and termwiz — age 0.13 already
-# requires ^0.23 (hf-hub and ort-sys have no direct base64 dependency —
-# theirs arrives transitively via reqwest and ureq; verify against
-# Cargo.lock before listing a holdout here). rmcp 3 declares
-# base64 0.23 as an optional dependency enabled only by its
-# default/request-state/client-side-sse/skills-fs/auth-enterprise-managed/
-# server-side-http features; this graph enables just auth + client
-# (default-features = false), so rmcp adds no 0.23 requirement
-# here either. A solo 0.23 bump would leave those holdouts on a separate
-# 0.22 copy. Revisit once upstreams align.
+# Keep 0.22: the remaining direct base64 0.22.1 edges in Cargo.lock are oauth2
+# (still resolving to 0.22), pinvou-knowledge, pinvou3-tauri (this crate), and
+# ureq 2.12.1 (pulled by the ort-sys build script). codewhale-tui and age 0.13
+# already resolve to 0.23, and hf-hub / reqwest 0.12 are no longer in the lock
+# after disabling fastembed's default hf-hub-native-tls feature, but the four
+# 0.22 edges above still keep base64 0.22.1 alongside 0.23.1. Revisit once
+# oauth2 and ureq realign on 0.23.
 base64 = "0.22"
 tempfile = "3"
 # 0.13 把经典 x25519 身份挪到 legacy-decrypt 门后（native::x25519 顶层再导出）；
