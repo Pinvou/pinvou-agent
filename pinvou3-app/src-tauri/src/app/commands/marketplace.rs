@@ -639,10 +639,10 @@ pub async fn uninstall_marketplace_tool(
             runtime.block_on(worker_pool.prepare_upload_uninstall())
         })
     })
-        .await
-        // The join-failure copy matches the neighboring commands' 任务执行失败
-        // siblings.
-        .map_err(|e| format!("任务执行失败: {e}"))??;
+    .await
+    // The join-failure copy matches the neighboring commands' 任务执行失败
+    // siblings.
+    .map_err(|e| format!("任务执行失败: {e}"))??;
     // mcp.json 可能移除了 server：递增修订号让在线引擎下一轮 get_or_spawn
     // 安全重建（同 install 路径，mark_mcp_config_updated 契约），残留的已卸
     // 连接器工具不再出现在模型目录。
