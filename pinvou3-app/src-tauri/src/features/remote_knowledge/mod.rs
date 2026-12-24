@@ -475,15 +475,19 @@ impl RemoteKnowledgeService {
         // verify, so an unreachable OS keyring (auto file fallback active)
         // must not refuse its first write. Only a REPLACEMENT over an
         // existing connection fails closed on an ambiguous miss.
+        let unverified_message =
+            "系统凭据库不可达，无法确认现有远程知识库凭据，拒绝覆盖；请恢复系统凭据访问后重试";
         let previous = match capture_previous_credential(self.credentials.as_ref(), reference) {
-            PreviousCredential::Present(value) => Some(value),
+            PreviousCredential::Present(value) => {
+                if !fresh_slot && self.credentials.os_keyring_unreachable(reference) {
+                    return Err(unverified_message.to_string());
+                }
+                Some(value)
+            }
             PreviousCredential::Absent => None,
             PreviousCredential::Unreachable if fresh_slot => None,
             PreviousCredential::Unreachable => {
-                return Err(
-                    "系统凭据库不可达，无法确认现有远程知识库凭据，拒绝覆盖；请修复系统凭据访问，或设置 CODEWHALE_SECRET_BACKEND=file 改用文件凭据后端后重试"
-                        .to_string(),
-                );
+                return Err(unverified_message.to_string());
             }
             PreviousCredential::ReadFailed(message) => {
                 return Err(format!("读取远程知识库现有凭据失败：{message}"));

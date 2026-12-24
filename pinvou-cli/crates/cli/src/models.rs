@@ -2308,10 +2308,6 @@ fn resolve_saved_model_key_honest<S: CredentialStore>(
 /// rule fires only on a miss, and each lane supplies its exact
 /// unreachable-keyring message (the model key can still be revealed from a
 /// process that reaches the keyring; the search key only verified).
-const PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE: &str = "the previous credential could not be verified because the OS keyring is unreachable; \
-     refusing to replace it — the saved configuration is left unchanged; restore OS keychain \
-     access and retry once the OS keyring is reachable";
-
 fn honest_reference_get<S: CredentialStore>(
     store: &S,
     reference: &CredentialReference,

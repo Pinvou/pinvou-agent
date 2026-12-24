@@ -3449,6 +3449,30 @@ fn providers_remove(
     Ok(success(render(output, human, &value)))
 }
 
+fn map_switch_key_error(
+    agent: &str,
+    provider_id: &str,
+    kind: Option<pinvou3_lib::features::codex_acp::ProviderKeyRefusalKind>,
+    error: &dyn std::fmt::Display,
+) -> CliError {
+    use pinvou3_lib::features::codex_acp::ProviderKeyRefusalKind;
+    if kind == Some(ProviderKeyRefusalKind::Unavailable) {
+        CliError::failed(format!(
+            "credential_unavailable: the stored API key for provider '{provider_id}' \
+             (agent {agent}) could not be read from the keyring; repair system credential \
+             access or set CODEWHALE_SECRET_BACKEND=file and save the key again"
+        ))
+    } else if kind == Some(ProviderKeyRefusalKind::Missing) {
+        CliError::failed(format!(
+            "provider_api_key_missing: provider '{provider_id}' for agent {agent} has no \
+             stored API key; save one first with `pinvou code providers update {provider_id} \
+             --agent {agent} --api-key-env/--api-key-stdin`"
+        ))
+    } else {
+        crate::support::store_error("code", "providers switch", provider_id, error)
+    }
+}
+
 fn providers_switch(
     agent: &str,
     provider_id: &str,
@@ -3505,33 +3529,21 @@ fn providers_switch(
         match manager.record_api_key(agent, &record) {
             Ok(value) => value,
             Err(error) => {
-                return Err(CliError::failed(format!(
-                    "credential_unavailable: the stored API key for provider '{provider_id}' \
-                     (agent {agent}) could not be read from the keyring: {error}; repair system \
-                     credential access or set CODEWHALE_SECRET_BACKEND=file and save the key again"
-                )));
+                return Err(map_switch_key_error(
+                    agent,
+                    provider_id,
+                    pinvou3_lib::features::codex_acp::classify_provider_key_refusal(&error),
+                    &error,
+                ));
             }
         }
     } else {
         None
     };
     if stored_key.is_none() {
-        // Round-51 follow-up: the classification must come from the store
-        // INSTANCE that answered the read above — `SystemCredentialStore`
-        // records a failed OS-keyring probe per instance, so a freshly
-        // constructed store always reports `false` and this guard could
-        // never fire.
-        if pointer
-            .as_ref()
-            .is_some_and(|pointer| manager.credential_os_keyring_unreachable(pointer))
-        {
-            return Err(CliError::failed(format!(
-                "credential_unavailable: the OS keyring holding the stored API key for \
-                 provider '{provider_id}' (agent {agent}) is unreachable from this \
-                 process; the stored key cannot be verified here — repair system credential \
-                 access or set CODEWHALE_SECRET_BACKEND=file and save the key again"
-            )));
-        }
+        // `record_api_key` already turns an unreachable-keyring `Ok(None)` into
+        // `ProviderKeyUnavailableError`, so only a verified/keyless miss reaches
+        // this branch.
         return Err(CliError::failed(format!(
             "provider_api_key_missing: provider '{provider_id}' for agent {agent} has no \
              stored API key; save one first with `pinvou code providers update {provider_id} \
@@ -3544,7 +3556,12 @@ fn providers_switch(
     // value rotation between this pre-check and the switch is what gets
     // applied (the pre-check value is deliberately not carried over).
     manager.switch(agent, provider_id).map_err(|error| {
-        crate::support::store_error("code", "providers switch", provider_id, error)
+        map_switch_key_error(
+            agent,
+            provider_id,
+            pinvou3_lib::features::codex_acp::classify_provider_key_refusal(&error),
+            &error,
+        )
     })?;
     let value = serde_json::json!({
         "agent": agent,
@@ -6294,6 +6311,33 @@ mod tests {
     /// `provider_api_key_missing` and a script could conclude the key is
     /// gone and overwrite it. A verified miss on a reachable keyring keeps
     /// the actionable `provider_api_key_missing`.
+    #[test]
+    #[test]
+    fn switch_under_lock_typed_errors_map_to_documented_codes_and_single_remedy() {
+        use pinvou3_lib::features::codex_acp::ProviderKeyRefusalKind as K;
+        let e1 = map_switch_key_error(
+            "codex",
+            "pv-under-lock",
+            Some(K::Unavailable),
+            &"keyring unreachable",
+        );
+        let s1 = e1.to_string();
+        assert!(s1.contains("credential_unavailable:"), "{s1}");
+        assert_eq!(
+            s1.matches("CODEWHALE_SECRET_BACKEND=file").count(),
+            1,
+            "{s1}"
+        );
+
+        let e2 = map_switch_key_error("codex", "pv-under-lock", Some(K::Missing), &"no key");
+        let s2 = e2.to_string();
+        assert!(s2.contains("provider_api_key_missing:"), "{s2}");
+        assert!(s2.is_ascii(), "{s2}");
+
+        let e3 = map_switch_key_error("codex", "pv-under-lock", None, &"io disk failure");
+        assert!(e3.to_string().contains("code providers switch"), "{e3}");
+    }
+
     #[test]
     fn providers_switch_classifies_a_failed_credential_read_as_unavailable() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
