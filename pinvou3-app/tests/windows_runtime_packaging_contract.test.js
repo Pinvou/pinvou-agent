@@ -802,6 +802,11 @@ if (process.platform === "win32") {
   } finally {
     fs.rmSync(smokeRoot, { recursive: true, force: true });
   }
+} else {
+  // Loud skip, matching the house style of registering platform-gated
+  // legs instead of bypassing them silently on Linux (the leg can only
+  // ever run on the Windows CI lane, which does execute it).
+  console.log("    # skipped: the vcredist preflight smoke runs only on win32");
 }
 for (const [name, version] of [
   ["MAJOR", vcMajor],
@@ -880,16 +885,38 @@ assert.ok(
 );
 assert.match(
   buildScript,
-  /isDev && process\.platform === "win32" \? stageWindowsOnnxRuntime\(\) : null/,
+  /isDev && process\.platform === "win32"\s*\?\s*stageWindowsOnnxRuntime\(\)\s*:\s*null/u,
   "Windows dev must stage only the pinned ONNX Runtime before starting Tauri",
 );
 // Positive anchor: only a build/bundle command may widen into the full
 // packaging runtime. A negative "(hasTauriBuildCommand || isDev)" scan would
-// also hit the unrelated Windows toolchain-check gate above.
-assert.match(
-  buildScript,
-  /hasTauriBuildCommand && process\.platform === "win32"\s*\?\s*stageWindowsRuntime\(\)/u,
-  "only a build/bundle command must stage the complete packaging runtime",
+// also hit the unrelated Windows toolchain-check gate above. The detector
+// call is hoisted above the build/dev gate (the door refusal runs on every
+// subcommand), and the widened arm reads its single result
+// (`? (validatedNsisStaging ? describeWindowsRuntime()
+// : stageWindowsRuntime())`), so the anchor pins that expression together
+// with the hoisted call feeding it. Round 9: the anchor must also cover the
+// outer ternary's fallback arm — stopping at the inner `stageWindowsRuntime()`
+// call let a `: null` → `: stageWindowsRuntime()` edit stage the full
+// packaging runtime on every platform and subcommand without turning red.
+// Anchor the two const declarations individually and compare positions rather
+// than joining them with `\s*`, so a comment/blank line inserted between the
+// declarations never breaks a purely cosmetic edit while any change to the
+// ternary arms (`: null` outer fallback, `describeWindowsRuntime` arm, or the
+// hoisted detector call) still fails one of the two anchors.
+const validatedStagingDecl = "const validatedNsisStaging = usesValidatedNsisStaging(args);";
+const validatedStagingAt = buildScript.indexOf(validatedStagingDecl);
+const windowsRuntimeDeclMatch = buildScript.match(
+  /const windowsRuntime = hasTauriBuildCommand && process\.platform === "win32"\s*\?\s*\(\s*validatedNsisStaging\s*\?\s*describeWindowsRuntime\(\)\s*:\s*stageWindowsRuntime\(\)\s*\)\s*:\s*null;/u,
+);
+assert.ok(
+  validatedStagingAt >= 0,
+  "the hoisted validated-staging detector call must feed windowsRuntime",
+);
+assert.ok(
+  windowsRuntimeDeclMatch
+    && windowsRuntimeDeclMatch.index > validatedStagingAt,
+  "only a build/bundle command must stage the complete packaging runtime (the outer fallback arm must stay null on every other platform and subcommand), computed from the hoisted detector",
 );
 assert.match(
   buildScript,
@@ -975,10 +1002,16 @@ const prValidationJob = prWorkflow.slice(
   windowsPrValidationStart,
   macosPrValidationStart,
 );
-assert.match(prValidationJob, /npm --prefix pinvou3-app run test:windows-runtime/);
+// $-anchored: `test:windows-runtime-manifest` shares the prefix, and an
+// unanchored match cannot tell the two steps apart.
+assert.match(prValidationJob, /npm --prefix pinvou3-app run test:windows-runtime$/m);
+// Round 9: $-anchored like the windows-runtime pin above — a future step
+// sharing the `test:codex-acp-windows-runtime` prefix (a `-cache` sibling,
+// for example) would otherwise satisfy this pin while never running the
+// suite itself.
 assert.match(
   prValidationJob,
-  /npm --prefix pinvou3-app run test:codex-acp-windows-runtime/,
+  /npm --prefix pinvou3-app run test:codex-acp-windows-runtime$/m,
 );
 assert.doesNotMatch(
   prValidationJob,

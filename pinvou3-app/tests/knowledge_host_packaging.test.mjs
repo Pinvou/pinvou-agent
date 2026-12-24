@@ -82,6 +82,15 @@ test('Linux dev stages an explicit user-owned host resource without weakening pa
   });
   assert.match(buildScript, /prepareKnowledgeHost\(\{ development: true \}\)/u);
   assert.match(buildScript, /additionalConfigs\.push\(developmentHost\.configSpec\)/u);
+  // The marker injection must stay a function replacer. (`$VAR` sequences in
+  // the searched source are never interpreted — only `$`-sequences in the
+  // REPLACEMENT literal are — so the point is future-proofing: a function
+  // replacer stays verbatim even if a future literal picks up `$`-sequences
+  // that a string replacer would expand as replacement patterns.)
+  assert.match(
+    knowledgeHostBuildScript,
+    /source\.replace\(DEVELOPMENT_MARKER,\s*\(\) => 'DEVELOPMENT_RESOURCE=1'\)/u,
+  );
   assert.match(helper, /\[ "\$DEVELOPMENT_RESOURCE" -eq 1 \] \|\| fail "请使用正式安装的 PINVOU/u);
   assert.match(helper, /\[ "\$owner" -eq "\$service_uid" \]/u);
   assert.match(helper, /\[ "\$helper_owner" -eq "\$service_uid" \]/u);
