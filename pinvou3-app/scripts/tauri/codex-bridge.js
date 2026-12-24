@@ -68,13 +68,18 @@ const BUNDLED_CODEX_SPAWN =
   "spawn(process.execPath, [bundledCodexPath, ...appServerStartupArgs], { env: spawnEnv })";
 const HIDDEN_BUNDLED_CODEX_SPAWN =
   "spawn(process.execPath, [bundledCodexPath, ...appServerStartupArgs], { env: spawnEnv, windowsHide: true })";
+// Every optional package in codex-bridge-runtime's lockfile is a Codex or
+// Claude native platform binary that pruneWindowsPlatformPackages deletes and
+// the package never ships. Omit them at install time instead of downloading
+// hundreds of MB of binaries only to delete them; pruning and
+// platformPackagesValid remain as defense-in-depth.
 const WINDOWS_NPM_CI_ARGS = [
   "ci",
   "--prefer-offline",
   "--no-audit",
   "--no-fund",
   "--omit=dev",
-  "--include=optional",
+  "--omit=optional",
   "--os=win32",
   "--cpu=x64",
 ];
