@@ -117,7 +117,7 @@ assert.equal(featureCalls(mainCalls, 'remote-control', 'startDesktopProxy').leng
 const startupPublishing = await initialize('', { notifyDuringStartup: true });
 assert.equal(startupPublishing.getNotifications(), 1,
   'startup loaders must publish one coherent bridge snapshot instead of exposing intermediate state');
-await startupPublishing.bridge.scheduled.loadScheduledTasks();
+await startupPublishing.bridge.platform.loadPlatformCapabilities();
 assert.equal(startupPublishing.getNotifications(), 2,
   'state updates after startup must continue publishing immediately');
 

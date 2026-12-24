@@ -1,39 +1,45 @@
 #!/usr/bin/env node
+const finishFixtures = require('./helpers/fixture-exit.cjs');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { startUiTestServer } = require('./ui_test_server');
 
+const { findBrowserExecutable } = require('./helpers/browser-executable.cjs');
+
 function loadPuppeteer() {
-  try { return require('puppeteer-core'); } catch { /* fall through */ }
-  const npx = path.join(os.homedir(), '.npm', '_npx');
-  if (fs.existsSync(npx)) {
-    for (const directory of fs.readdirSync(npx)) {
-      const candidate = path.join(npx, directory, 'node_modules', 'puppeteer-core');
-      if (fs.existsSync(candidate)) {
-        try { return require(candidate); } catch { /* try next */ }
-      }
-    }
-  }
-  throw new Error('找不到 puppeteer-core');
+  try { return require('./helpers/puppeteer-fixture.cjs'); } catch { /* the helper already scanned the npx cache */ }
+  // Same skip contract as every sibling smoke: line-start SKIP marker plus
+  // exit 2. run-user-journey-tests.sh skips on that pairing;
+  // run-frontend-smokes.mjs suppresses its retry on exit 2 and still reports
+  // the lane red, with the marker naming the cause.
+  console.error('SKIP: puppeteer-core not found');
+  process.exit(2);
 }
 
 const puppeteer = loadPuppeteer();
-const CHROME = process.env.CHROME || [
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  '/usr/bin/chromium',
-  '/usr/bin/google-chrome',
-].find((candidate) => fs.existsSync(candidate));
+const CHROME = findBrowserExecutable();
 
-if (!CHROME) throw new Error('未找到 Chrome/Edge，可通过 CHROME 指定');
+if (!CHROME) {
+  console.error('SKIP: 未找到 Chrome/Edge，可通过 CHROME 指定');
+  process.exit(2);
+}
+
+// Pet settings scenarios use an existing local model, so model onboarding
+// does not isolate the sidebar before the smoke opens the settings page.
+const LOCAL_MODEL = {
+  id: 'pet-smoke-local',
+  name: 'Pet smoke local',
+  preset: 'local_vllm',
+  model: 'pet-smoke-local',
+  base_url: 'http://127.0.0.1:8000/v1',
+};
 
 function tauriMockSource({ failImages = false } = {}) {
   return `(function () {
     var handlers = Object.create(null);
     var selectedPet = 'lingling';
+    var localModel = ${JSON.stringify(LOCAL_MODEL)};
     function emit(name, payload) {
       return Promise.all((handlers[name] || []).slice().map(function (handler) {
         return handler({ payload: payload });
@@ -47,7 +53,13 @@ function tauriMockSource({ failImages = false } = {}) {
           if (args && args.id === 'langlang') return Promise.reject(new Error('simulated persistence failure'));
           selectedPet = args.id;
           return emit('pet:selected_changed', { selected_pet: selectedPet });
-        case 'get_effective_model_config': return Promise.resolve(null);
+        case 'get_effective_model_config': return Promise.resolve({
+          ...localModel, model_id: localModel.id, requires_user_api_key: false,
+        });
+        case 'list_models': return Promise.resolve({
+          models: [localModel], active_model_id: localModel.id,
+          default_model_ref: { source: 'LOCAL_CONFIG', saved_model_id: localModel.id },
+        });
         case 'list_sessions': return Promise.resolve([]);
         case 'get_super_permission_status': return Promise.resolve(false);
         case 'list_personas': return Promise.resolve([]);
@@ -191,6 +203,8 @@ async function main() {
     userDataDir: profile,
   });
 
+  let primaryFailure = null;
+  let teardownFailure = null;
   try {
     const page = await browser.newPage();
     const pageErrors = [];
@@ -384,7 +398,13 @@ async function main() {
             .catch((error) => sharedDispatchErrors.push(error.message));
           return null;
         }
-        case 'get_effective_model_config': return null;
+        case 'get_effective_model_config':
+          return { ...LOCAL_MODEL, model_id: LOCAL_MODEL.id, requires_user_api_key: false };
+        case 'list_models':
+          return {
+            models: [LOCAL_MODEL], active_model_id: LOCAL_MODEL.id,
+            default_model_ref: { source: 'LOCAL_CONFIG', saved_model_id: LOCAL_MODEL.id },
+          };
         case 'list_sessions': return [];
         case 'get_super_permission_status': return false;
         case 'list_personas': return [];
@@ -445,14 +465,33 @@ async function main() {
     }
 
     console.log('pet selector Chromium tests passed');
+  } catch (error) {
+    primaryFailure = error;
+    throw error;
   } finally {
-    await browser.close();
-    fs.rmSync(profile, { recursive: true, force: true });
+    // Teardown legs are independent: a rejecting browser.close() must not skip
+    // profile retirement (leaking the temp dir), and a teardown failure must
+    // not replace the assertion stack that actually failed.
+    const teardownErrors = [];
+    try { await browser.close(); } catch (error) { teardownErrors.push(error); }
+    try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { teardownErrors.push(error); }
+    if (teardownErrors.length > 0) {
+      // Warn rather than mask when an assertion already failed; a teardown
+      // failure on an otherwise green run must still fail the smoke. Every
+      // error is printed so one rejecting leg cannot hide the others.
+      if (primaryFailure) {
+        for (const teardownError of teardownErrors) console.error('WARN (fixture teardown):', teardownError?.stack || teardownError);
+      } else {
+        for (const teardownError of teardownErrors) console.error('FAIL (fixture teardown):', teardownError?.stack || teardownError);
+        teardownFailure = new Error(`fixture teardown failed: ${teardownErrors.length} error(s), stacks printed above`);
+      }
+    }
   }
+  if (teardownFailure) throw teardownFailure;
 }
 
-// eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
+// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS script (no type:module): top-level await is unavailable; main().catch owns cleanup and the exit code
 main().catch((error) => {
   console.error('FAIL:', error && error.stack ? error.stack : error);
-  process.exit(1);
+  finishFixtures(1);
 });
