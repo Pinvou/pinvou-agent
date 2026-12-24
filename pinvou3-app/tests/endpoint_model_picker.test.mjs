@@ -175,7 +175,7 @@ test('modelDuplicationKey folds the MiniMax legacy origin exactly like the Rust 
     modelDuplicationKey('glm-5', 'https://api.minimax.chat.example.com/v1'),
     modelDuplicationKey('glm-5', 'https://api.minimaxi.com/v1'),
   );
-  // 其他域名不受影响:键逐字保留原端点,不参与迁移折叠。
+  // Other hosts are unaffected: their keys keep the exact endpoint verbatim and skip migration folds.
   assert.equal(
     modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
     'glm-5\nhttps://api.example.com/v1\n',

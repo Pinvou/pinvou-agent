@@ -242,37 +242,20 @@ pub(super) fn apply_model_credential_with_refusal(
             CredentialEditAction::KeepExisting if key.is_empty() => {
                 model.mark_missing();
             }
-            CredentialEditAction::KeepExisting => {
-                // Fresh-id KeepExisting+key has no stored record to verify:
-                // skip the capture read so an unreachable keyring does not
-                // block a first key, write to the server-derived canonical
-                // slot, and arm the Absent restore so a failed prefs commit
-                // deletes this save's own write.
-                let reference = server_reference;
-                store.set(&reference, &key).map_err(|error| {
-                    *refusal = Some(credential_write_refusal(&error));
-                    error.user_message()
-                })?;
-                credential_restore = Some(CredentialRestore::for_write(
-                    reference.clone(),
-                    None,
-                    key.clone(),
-                ));
-                model.mark_configured(reference);
-            }
             CredentialEditAction::Replace if key.is_empty() => {
                 model.mark_missing();
             }
-            CredentialEditAction::Replace => {
+            CredentialEditAction::KeepExisting | CredentialEditAction::Replace => {
                 // Never derive the write target from the client's
                 // `model.credential_ref` (`credential_reference()` prefers it):
                 // only the stored validated pointer or this model id's
                 // deterministic slot may receive the write.
                 let reference = server_reference;
                 // Capture unconditionally from the authoritative backend —
-                // including fresh ids — so an orphaned prior value at our
-                // canonical slot is restored too. A read error refuses
-                // before any keyring effect.
+                // including fresh ids and KeepExisting-with-key (both write to
+                // keyring below) — so an orphaned prior value at our canonical
+                // slot is restored rather than deleted on a failed commit. A
+                // read error refuses before any keyring effect.
                 let previous = match store.get_authoritative(&reference) {
                     Ok(value) => value,
                     Err(e) => {
