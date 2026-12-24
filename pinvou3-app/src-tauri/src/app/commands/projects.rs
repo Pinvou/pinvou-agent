@@ -5131,15 +5131,17 @@ mod tests {
     /// deleting a fence call fails the find.
     #[test]
     fn rebind_clears_approval_memory_at_the_binding_commit_point() {
-        let src = production_source();
+        let raw_src = production_source();
+        let compacted = raw_src.split_whitespace().collect::<String>();
+        let src = compacted.as_str();
         let codex_lane = src
-            .find("let prefix_outcome = super::settings::join_blocking(\"rebind_workspace_root\", move || {")
+            .find("letprefix_outcome=super::settings::join_blocking(\"rebind_workspace_root\",move||{")
             .expect("the codex join_blocking lane must exist");
         let codex_fence = src
             .find("pending_approvals::commit_rebind_publication(")
             .expect("the codex binding publish must be fenced");
         let plain_fence = src
-            .find("let plain_rebind = super::settings::join_blocking(\"rebind_workspace_root_plain\", move || {")
+            .find("letplain_rebind=super::settings::join_blocking(\"rebind_workspace_root_plain\",move||{")
             .expect("the plain binding publish must be fenced too");
         // Round CR 5798123981: a third production fence now exists — the
         // recovery repair (stranded-index re-key) rides the same boundary;
@@ -5148,16 +5150,16 @@ mod tests {
         // this pin re-anchors the plain fence on its own lane instead of
         // "last fence in the file", which the repair fence displaced.
         let codex_publish = src
-            .find("agents\n                    .rebind_workspace_prefix(")
+            .find("agents.rebind_workspace_prefix(&from_for_agents,&to_for_agents)")
             .expect("the codex publish must stay inside its fence closure");
         let plain_publish = src
-            .find("|| plain_store.apply_rebind_workspace_bindings(plain_plan)")
+            .find("||plain_store.apply_rebind_workspace_bindings(plain_plan)")
             .expect("the plain publish must stay inside its fence closure");
         let plain_rebind_let = src
-            .find("let plain_rebind =")
+            .find("letplain_rebind=")
             .expect("the plain fence result must bind plain_rebind");
         let set_ws = src
-            .find("sessions.set_workspace(session_id, new_path.clone())")
+            .find("sessions.set_workspace(session_id,new_path.clone())")
             .expect("set_workspace must exist");
         assert!(
             codex_lane < codex_fence && codex_fence < codex_publish,
@@ -5172,10 +5174,10 @@ mod tests {
             "both moved populations must fence at the binding commit point, before any metadata step can fail"
         );
         let plain_affected = src[plain_fence..]
-            .find("outcome.rebound.iter().map(|(sid, _)| sid.clone()).collect()")
+            .find("outcome.rebound.iter().map(|(sid,_)|sid.clone()).collect()")
             .expect("the plain fence must advance/clear the plain rebound set");
         let codex_affected = src[codex_fence..plain_fence]
-            .find("outcome.affected.iter().map(|(sid, _)| sid.clone()).collect()")
+            .find("outcome.affected.iter().map(|(sid,_)|sid.clone()).collect()")
             .expect("the codex fence must advance/clear the codex affected set");
         assert!(
             codex_fence + codex_affected > codex_publish,
@@ -5190,15 +5192,15 @@ mod tests {
             "the metadata-success-gated clear must be gone (it skipped failure arms and pre-sync-unknown)"
         );
         assert!(
-            !src.contains("let mut pre_sync_workspace"),
+            !src.contains("letmutpre_sync_workspace"),
             "the pre-sync snapshot for the removed clear must be gone with it"
         );
         assert!(
-            !src.contains("if let Some(previous_workspace) = &pre_sync_workspace {"),
+            !src.contains("ifletSome(previous_workspace)=&pre_sync_workspace{"),
             "the Ok-arm gate for the removed clear must be gone with it"
         );
         assert!(
-            !src.contains("fn clear_approval_memory_for_rebound_sessions<"),
+            !src.contains("fnclear_approval_memory_for_rebound_sessions<"),
             "the two-step helper must be gone: publishes and their identity advance/clear share one fence"
         );
     }
