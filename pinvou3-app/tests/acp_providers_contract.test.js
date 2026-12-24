@@ -1037,4 +1037,160 @@ assert.match(
   '上下文窗口字段必须仅对 codex/kimi 展示（claude 用 [1m] 变体）'
 );
 
+// Keyring-residue warnings must stay in the tri-lingual dictionary and the GUI
+// must render the structured uninstall warning + localized provider toast.
+// Comment-strip (preserving line breaks and string contents) before matching so
+// a commented-out key or field initializer cannot satisfy the pins.
+function stripCodeComments(source, { rust = false } = {}) {
+  let out = '';
+  let i = 0;
+  let quote = null;
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < source.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || (!rust && (ch === "'" || ch === '`'))) {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') {
+        out += ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < source.length) {
+        if (source[i] === '*' && source[i + 1] === '/') {
+          out += '  ';
+          i += 2;
+          break;
+        }
+        out += source[i] === '\n' ? '\n' : ' ';
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+const i18nByLocale = ['zh', 'en', 'ja'].map((l) => {
+  const source = fs.readFileSync(path.join(ROOT, 'src', 'shared', 'i18n', `${l}.js`), 'utf8');
+  const clusterStart = source.search(/const\s+acpProviders\w+\s*=\s*\{/);
+  assert.ok(clusterStart >= 0, `uiAcpProviders cluster must exist in ${l} i18n`);
+  const clusterEnd = source.indexOf('\n};', clusterStart);
+  assert.ok(clusterEnd > clusterStart, `uiAcpProviders cluster must close in ${l} i18n`);
+  return [l, stripCodeComments(source.slice(clusterStart, clusterEnd + 3))];
+});
+for (const key of ['providerKeyringWarning', 'keyringCleanupWarning']) {
+  for (const [locale, section] of i18nByLocale) {
+    assert.match(
+      section,
+      new RegExp(`\\b${key}\\s*:`),
+      `${key} must exist in the uiAcpProviders section of the ${locale} i18n dictionary`
+    );
+  }
+}
+const PROVIDERS_SECTION_CODE = stripCodeComments(PROVIDERS_SECTION);
+assert.ok(
+  PROVIDERS_SECTION_CODE.includes('keyring_cleanup_warning'),
+  'ProvidersSection must consume the structured keyring_cleanup_warning status field'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /if\s*\(\s*result\?\.keyringWarning\s*\)\s*\{[\s\S]{0,300}notify\(warning,\s*'warn'\)/,
+  'provider removal keyringWarning must render as a warning-styled toast'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /data-testid="acp-providers-keyring-warning"[\s\S]{0,200}bg-\[#FFFBEB\]/,
+  'the structured cleanup warning must render in its own amber warning banner'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /acp-providers-notice[\s\S]{0,400}noticeKind === 'warn'|noticeKind === 'warn'[\s\S]{0,400}acp-providers-notice/,
+  'warning notices must use the warning style branch'
+);
+assert.ok(
+  PROVIDERS_SECTION_CODE.includes('(displayedError || statusCleanupWarning || notice) &&'),
+  'the sticky notice container must render when only the cleanup warning is present'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /data-testid="acp-providers-keyring-warning"[\s\S]{0,120}role="status"/,
+  'the cleanup warning must expose status semantics'
+);
+const codexAcpModSource = fs.readFileSync(
+  path.join(TAU, 'features', 'codex_acp', 'mod.rs'),
+  'utf8'
+);
+const statusForStart = codexAcpModSource.search(/\bfn\s+status_for\s*\(/);
+assert.ok(statusForStart >= 0, 'mod.rs must define status_for');
+const statusForTail = codexAcpModSource.slice(statusForStart + 1);
+const nextMethodAfterStatusFor = statusForTail.match(
+  /\n {4}(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w/,
+);
+const statusForCode = stripCodeComments(
+  statusForTail.slice(0, nextMethodAfterStatusFor ? nextMethodAfterStatusFor.index : undefined),
+  { rust: true }
+);
+const statusLiterals = [];
+{
+  const literalRe = /=\s*CodexAcpStatus\s*\{/g;
+  let match;
+  while ((match = literalRe.exec(statusForCode)) !== null) {
+    const openBrace = match.index + match[0].length - 1;
+    let depth = 0;
+    let end = -1;
+    for (let i = openBrace; i < statusForCode.length; i += 1) {
+      if (statusForCode[i] === '{') depth += 1;
+      else if (statusForCode[i] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    assert.ok(end > openBrace, 'each CodexAcpStatus literal in status_for must close');
+    statusLiterals.push(statusForCode.slice(openBrace, end));
+    literalRe.lastIndex = end;
+  }
+}
+assert.strictEqual(
+  statusLiterals.length,
+  2,
+  `status_for must construct exactly two CodexAcpStatus literals (found ${statusLiterals.length})`
+);
+for (const [index, literal] of statusLiterals.entries()) {
+  assert.match(
+    literal,
+    /keyring_cleanup_warning:\s*self\s*\.keyring_cleanup_warnings\s*\.read\(\)\s*\.get\(&backend\)\s*\.cloned\(\)/,
+    `CodexAcpStatus literal #${index + 1} in status_for must populate keyring_cleanup_warning from the map`
+  );
+  assert.doesNotMatch(
+    literal,
+    /keyring_cleanup_warning:\s*None\b/,
+    `CodexAcpStatus literal #${index + 1} in status_for must not hardcode keyring_cleanup_warning to None`
+  );
+}
+
 console.log('acp_providers_contract: OK (all invariants hold)');

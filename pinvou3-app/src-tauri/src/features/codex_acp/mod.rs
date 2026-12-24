@@ -78,6 +78,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use wait_timeout::ChildExt;
 
 use crate::features::sessions::SessionStore;
+use crate::platform::credential_store::CredentialReference;
 // ACP 空闲回收阈值/巡检间隔（IDLE_EVICT_AFTER_SECS / REAP_INTERVAL_SECS）、
 // 回收判定本体、锁内复核 + 原子移除（take_session_if_still_idle）与巡检
 // 句柄/循环（IdleReaperGuard / start_idle_reaper）收敛到 `core::reaper`：
@@ -110,12 +111,34 @@ use lifecycle::{
 };
 use operation_gate::admit_prompt_turn;
 pub use providers::{
-    AcpProvidersView, ImportResult, ProviderManager, ProviderRecord, ProviderWireApi,
+    AcpProvidersView, ImportResult, ProviderKeyMissingError, ProviderKeyReadError,
+    ProviderKeyUnavailableError, ProviderManager, ProviderRecord, ProviderWireApi,
 };
 // `CLAUDE_MODEL_SLOTS` 通过本 facade 公开再导出：同仓 `pinvou-cli` 的
 // `providers add` 预检与 `ProviderManager::save` 共用同一 claude 模型槽位
 // 列表，消除手工副本漂移；行为不变。
 pub use providers::CLAUDE_MODEL_SLOTS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKeyRefusalKind {
+    Unavailable,
+    Missing,
+}
+
+pub fn classify_provider_key_refusal(error: &anyhow::Error) -> Option<ProviderKeyRefusalKind> {
+    if error
+        .downcast_ref::<ProviderKeyUnavailableError>()
+        .is_some()
+    {
+        Some(ProviderKeyRefusalKind::Unavailable)
+    } else if error.downcast_ref::<ProviderKeyMissingError>().is_some() {
+        Some(ProviderKeyRefusalKind::Missing)
+    } else if error.downcast_ref::<ProviderKeyReadError>().is_some() {
+        Some(ProviderKeyRefusalKind::Unavailable)
+    } else {
+        None
+    }
+}
 use resource_ledger::{AcpResourceLedger, RuntimeResourceRoot};
 // `GIT_OVERRIDE_KEYS` (from `platform::process`) is published through this
 // facade re-export: the workspace git env scrubbing in the same-repo
@@ -167,10 +190,10 @@ pub(crate) const SECTION_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Round-46 review: the known hold-length aggravator is keychain I/O
 /// inside a section — a parked keychain prompt extends the hold past the
 /// timeout by minutes, and only the WAITING side sees the warning.
-/// `ProviderManager::switch` therefore fetches its key before the section
-/// (providers/mod.rs); `save`'s active-provider re-apply and `delete`'s
-/// best-effort keychain delete keep their short reads/writes inside, with
-/// the residual named at those sites.
+/// `ProviderManager::switch` and `save`'s active-provider arm read the key
+/// authoritatively inside the section for value freshness, and `delete`
+/// rechecks/deletes inside to avoid orphaning peer writes; the residual is
+/// named at those sites.
 pub(crate) fn cross_process_section_lock(lock_path: &Path, label: &str) -> Option<std::fs::File> {
     // The lock file is a sibling of the store file, so on a first-ever
     // mutation in a fresh home its parent does not exist yet — the open
@@ -1088,6 +1111,11 @@ pub struct CodexAcpStatus {
     /// 前端靠本字段跨挂载恢复「执行命令」行；安装结束由收口逻辑清除。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_command: Option<String>,
+    /// Structured uninstall credential-cleanup warning: the frontend
+    /// localizes the zh/en/ja sentence from `count` + redacted `details`
+    /// instead of rendering a backend single-language string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring_cleanup_warning: Option<KeyringCleanupWarning>,
     /// 安装进行中的输出最新一行（同样供重挂载恢复展示）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_latest_line: Option<String>,
@@ -1177,6 +1205,868 @@ impl AgentRuntimeErrors {
     }
 }
 
+/// Internal (never serialized) map of unique pointer key → (provider id for
+/// display, validated credential pointer) whose keyring deletion failed during
+/// an uninstall cleanup. Keyed by POINTER (not provider id) so a later re-import
+/// at a new canonical slot cannot conflate two different stranded pointers.
+type UnresolvedKeyringCleanup = HashMap<
+    String,
+    (
+        String,
+        crate::platform::credential_store::CredentialReference,
+    ),
+>;
+
+fn unresolved_pointer_key(
+    pointer: &crate::platform::credential_store::CredentialReference,
+) -> String {
+    format!(
+        "{}:{}:{}{}",
+        pointer.service.len(),
+        pointer.service,
+        pointer.version,
+        pointer.account
+    )
+}
+
+/// Formats the structured warning for the providers whose keyring residue is
+/// still unresolved. Details carry distinct provider ids only (sorted for
+/// stability); count matches the number of distinct reported providers.
+fn cleanup_warning_for_unresolved(
+    unresolved: &UnresolvedKeyringCleanup,
+) -> Option<KeyringCleanupWarning> {
+    if unresolved.is_empty() {
+        return None;
+    }
+    let mut providers: Vec<String> = unresolved
+        .values()
+        .map(|(provider_id, _)| provider_id.clone())
+        .collect();
+    providers.sort_unstable();
+    providers.dedup();
+    Some(KeyringCleanupWarning {
+        count: providers.len(),
+        details: providers.join(", "),
+    })
+}
+
+/// Runs one `cleanup=true` provider pass on a blocking worker. Store records
+/// are deleted via `ProviderManager::delete` (commit-first); a prior unresolved
+/// pointer not attempted by a live store pass this round is retried at its
+/// retained pointer (only when no live store record claims it). Each pointer
+/// entry is dropped ONLY when its OWN deletion against a reachable OS keyring
+/// succeeded — never because another pointer for the same provider id succeeded.
+fn run_provider_keyring_cleanup(
+    providers: &ProviderManager,
+    agent_id: &str,
+    prior_unresolved: &UnresolvedKeyringCleanup,
+) -> (UnresolvedKeyringCleanup, Option<KeyringCleanupWarning>) {
+    let mut unresolved = prior_unresolved.clone();
+    let store_providers = providers.store().state_after_reload(agent_id).providers;
+    let mut attempted_pointers = HashSet::new();
+    for record in &store_providers {
+        let record_pointer = record.validated_credential_pointer(agent_id);
+        if let Some(pointer) = &record_pointer {
+            attempted_pointers.insert(unresolved_pointer_key(pointer));
+        }
+        match providers.delete(agent_id, &record.id) {
+            Ok(removal) if removal.keyring_warning.is_none() => {
+                let deleted_pointer = removal
+                    .removed
+                    .as_ref()
+                    .and_then(|removed| removed.validated_credential_pointer(agent_id))
+                    .or(record_pointer);
+                if let Some(pointer) = deleted_pointer {
+                    unresolved.remove(&unresolved_pointer_key(&pointer));
+                }
+            }
+            Ok(removal) => {
+                if let Some(warning) = removal.keyring_warning.as_ref() {
+                    log::warn!(
+                        "uninstall cleanup keyring warning for {}: {warning}",
+                        record.id
+                    );
+                }
+                let pointer = removal
+                    .removed
+                    .as_ref()
+                    .and_then(|removed| removed.validated_credential_pointer(agent_id))
+                    .or_else(|| record_pointer.clone())
+                    .unwrap_or_else(|| CredentialReference::for_acp_provider(agent_id, &record.id));
+                unresolved
+                    .entry(unresolved_pointer_key(&pointer))
+                    .or_insert_with(|| (record.id.clone(), pointer));
+            }
+            Err(error) => {
+                log::warn!(
+                    "uninstall cleanup provider delete failed for {}: {error:#}",
+                    record.id
+                );
+            }
+        }
+    }
+    for (key, (provider_id, pointer)) in prior_unresolved {
+        if attempted_pointers.contains(key) || !unresolved.contains_key(key) {
+            continue;
+        }
+        match providers.delete_retained_keyring_pointer_if_unclaimed(agent_id, pointer) {
+            Ok(true) => {
+                unresolved.remove(key);
+            }
+            Ok(false) => {
+                log::warn!(
+                    "uninstall cleanup retained keyring pointer for {provider_id} is now claimed by a live provider record; keeping residue warning and skipping delete"
+                );
+            }
+            Err(error) => {
+                log::warn!(
+                    "uninstall cleanup keyring retry still failing for {provider_id}: {error}"
+                );
+            }
+        }
+    }
+    if let Err(error) = providers.store().set_current(agent_id, None) {
+        log::warn!("uninstall cleanup could not clear current provider for {agent_id}: {error:#}");
+    }
+    let warning = cleanup_warning_for_unresolved(&unresolved);
+    (unresolved, warning)
+}
+
+/// Pool-level uninstall keyring cleanup entry point containing the real
+/// `cleanup` gate and retained-map read/write. Extracted so tests execute the
+/// exact guard and pool-map lifecycle instead of manual local maps.
+async fn run_pool_keyring_cleanup_pass(
+    providers: &Arc<ProviderManager>,
+    backend: AgentBackend,
+    agent_id: &str,
+    cleanup: bool,
+    keyring_cleanup_unresolved: &parking_lot::RwLock<
+        HashMap<AgentBackend, UnresolvedKeyringCleanup>,
+    >,
+    keyring_cleanup_warnings: &parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>,
+) -> Result<()> {
+    if !cleanup {
+        return Ok(());
+    }
+    let prior_unresolved = keyring_cleanup_unresolved
+        .read()
+        .get(&backend)
+        .cloned()
+        .unwrap_or_default();
+    let providers = providers.clone();
+    let cleanup_agent = agent_id.to_string();
+    let (unresolved, cleanup_warning) = tokio::task::spawn_blocking(move || {
+        run_provider_keyring_cleanup(&providers, &cleanup_agent, &prior_unresolved)
+    })
+    .await
+    .context("Provider 清理任务异常退出")?;
+    apply_provider_keyring_cleanup_result(
+        backend,
+        unresolved,
+        cleanup_warning,
+        keyring_cleanup_unresolved,
+        keyring_cleanup_warnings,
+    );
+    Ok(())
+}
+
+fn apply_provider_keyring_cleanup_result(
+    backend: AgentBackend,
+    unresolved: UnresolvedKeyringCleanup,
+    warning: Option<KeyringCleanupWarning>,
+    keyring_cleanup_unresolved: &parking_lot::RwLock<
+        HashMap<AgentBackend, UnresolvedKeyringCleanup>,
+    >,
+    keyring_cleanup_warnings: &parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>,
+) {
+    {
+        let mut retained = keyring_cleanup_unresolved.write();
+        if unresolved.is_empty() {
+            retained.remove(&backend);
+        } else {
+            retained.insert(backend, unresolved);
+        }
+    }
+    let mut warnings = keyring_cleanup_warnings.write();
+    match warning {
+        Some(warning) => {
+            warnings.insert(backend, warning);
+        }
+        None => {
+            warnings.remove(&backend);
+        }
+    }
+}
+
+/// Checks CLI install readiness BEFORE clearing the keyring-residue warning
+/// (or its retained retry pointers). An installer exit 0 whose resulting CLI
+/// fails readiness did not touch keyring residue and must leave the warning.
+fn ensure_agent_install_ready_and_clear_keyring_warning(
+    backend: AgentBackend,
+    status: &CodexAcpStatus,
+    clear_keyring_warning: bool,
+    keyring_cleanup_warnings: &parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>,
+    keyring_cleanup_unresolved: &parking_lot::RwLock<
+        HashMap<AgentBackend, UnresolvedKeyringCleanup>,
+    >,
+) -> Result<()> {
+    latest::ensure_agent_cli_ready(backend, status)?;
+    if clear_keyring_warning {
+        keyring_cleanup_warnings.write().remove(&backend);
+        keyring_cleanup_unresolved.write().remove(&backend);
+    }
+    Ok(())
+}
+
+/// Merges new uninstall warnings with any pre-existing status error without
+/// dropping either; a warning already contained in the existing error is not
+/// duplicated.
+fn merge_uninstall_warning(existing: Option<String>, warning: &str) -> String {
+    match existing {
+        Some(existing) if !existing.is_empty() && !existing.contains(warning) => {
+            format!("{existing}; {warning}")
+        }
+        Some(existing) if !existing.is_empty() => existing,
+        _ => warning.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod uninstall_cleanup_aggregation_tests {
+    use super::{
+        KeyringCleanupWarning, UnresolvedKeyringCleanup, cleanup_warning_for_unresolved,
+        merge_uninstall_warning,
+    };
+    use crate::platform::credential_store::CredentialReference;
+
+    /// The warning must cover the remaining unresolved providers (sorted,
+    /// deduplicated by map key) and stay None only when nothing unresolved
+    /// remains — swallowing a still-unresolved provider would strand residue.
+    #[test]
+    fn formats_sorted_unresolved_providers_and_stays_none_when_clean() {
+        use super::unresolved_pointer_key;
+        assert_eq!(
+            cleanup_warning_for_unresolved(&UnresolvedKeyringCleanup::new()),
+            None
+        );
+        let p3 = CredentialReference::for_acp_provider("codex", "p3");
+        let p1 = CredentialReference::for_acp_provider("codex", "p1");
+        let unresolved: UnresolvedKeyringCleanup = [
+            (unresolved_pointer_key(&p3), ("p3".to_owned(), p3)),
+            (unresolved_pointer_key(&p1), ("p1".to_owned(), p1)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            cleanup_warning_for_unresolved(&unresolved),
+            Some(KeyringCleanupWarning {
+                count: 2,
+                details: "p1, p3".to_owned(),
+            }),
+            "provider ids must be reported once each in stable order"
+        );
+    }
+
+    /// A cleanup warning must survive a prior login/channel-flip error and an
+    /// existing channel-flip warning must survive the cleanup warning: the
+    /// old overwrite path lost one of the two.
+    #[test]
+    fn merge_keeps_existing_and_new_warnings() {
+        assert_eq!(
+            merge_uninstall_warning(Some("login failed".to_owned()), "cleanup warning"),
+            "login failed; cleanup warning"
+        );
+        assert_eq!(
+            merge_uninstall_warning(None, "cleanup warning"),
+            "cleanup warning"
+        );
+        assert_eq!(
+            merge_uninstall_warning(Some("cleanup warning".to_owned()), "cleanup warning"),
+            "cleanup warning",
+            "an already-present warning must not be duplicated"
+        );
+    }
+}
+
+#[cfg(test)]
+mod keyring_cleanup_lifecycle_tests {
+    use super::*;
+
+    struct SelectiveDeleteFailStore {
+        values: parking_lot::Mutex<HashMap<String, String>>,
+        fail_accounts: parking_lot::Mutex<HashSet<String>>,
+    }
+
+    impl SelectiveDeleteFailStore {
+        fn new() -> Self {
+            Self {
+                values: parking_lot::Mutex::new(HashMap::new()),
+                fail_accounts: parking_lot::Mutex::new(HashSet::new()),
+            }
+        }
+        fn key(reference: &CredentialReference) -> String {
+            format!("{}:{}", reference.service, reference.account)
+        }
+    }
+
+    impl CredentialStore for SelectiveDeleteFailStore {
+        fn get(
+            &self,
+            reference: &CredentialReference,
+        ) -> std::result::Result<Option<String>, crate::platform::credential_store::CredentialError>
+        {
+            Ok(self.values.lock().get(&Self::key(reference)).cloned())
+        }
+        fn get_authoritative(
+            &self,
+            reference: &CredentialReference,
+        ) -> std::result::Result<Option<String>, crate::platform::credential_store::CredentialError>
+        {
+            self.get(reference)
+        }
+        fn set(
+            &self,
+            reference: &CredentialReference,
+            value: &str,
+        ) -> std::result::Result<(), crate::platform::credential_store::CredentialError> {
+            self.values
+                .lock()
+                .insert(Self::key(reference), value.to_string());
+            Ok(())
+        }
+        fn delete(
+            &self,
+            reference: &CredentialReference,
+        ) -> std::result::Result<(), crate::platform::credential_store::CredentialError> {
+            if self.fail_accounts.lock().contains(&reference.account) {
+                return Err(crate::platform::credential_store::CredentialError::new(
+                    "injected keyring delete failure",
+                ));
+            }
+            self.values.lock().remove(&Self::key(reference));
+            Ok(())
+        }
+        fn os_keyring_unreachable(&self, _reference: &CredentialReference) -> bool {
+            false
+        }
+    }
+
+    fn write_store_records(store_file: &std::path::Path, records: Vec<serde_json::Value>) {
+        let value = serde_json::json!({
+            "version": 1,
+            "agents": {
+                "codex": {
+                    "providers": records,
+                    "current_provider_id": null
+                }
+            }
+        });
+        std::fs::write(store_file, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    }
+
+    fn record_json(id: &str, pointer: &CredentialReference) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "name": id,
+            "base_url": "https://pv.example.com/v1",
+            "wire_api": "openai",
+            "credential": {
+                "service": pointer.service,
+                "account": pointer.account,
+                "version": pointer.version,
+            },
+            "created_at": "2026-01-01T00:00:00Z",
+        })
+    }
+
+    #[test]
+    fn retained_cleanup_tracks_pointers_independently_across_reimport() {
+        let root = cleanup_test_root("retained-by-pointer");
+        let store_file = root.join("acp-providers.json");
+        let store_double = Arc::new(SelectiveDeleteFailStore::new());
+        let manager = ProviderManager::new_for_test(&root, store_double.clone());
+
+        let p_old = CredentialReference {
+            service: CredentialReference::for_acp_provider("codex", "pv-1").service,
+            account: "legacy:pv-1-old-custom".to_string(),
+            version: 1,
+        };
+        let p_canon = CredentialReference::for_acp_provider("codex", "pv-1");
+
+        // Pass 1: record uses legacy custom pointer P_old; its delete fails.
+        write_store_records(&store_file, vec![record_json("pv-1", &p_old)]);
+        store_double.set(&p_old, "sk-old-pold").unwrap();
+        store_double
+            .fail_accounts
+            .lock()
+            .insert(p_old.account.clone());
+        let (u1, w1) =
+            run_provider_keyring_cleanup(&manager, "codex", &UnresolvedKeyringCleanup::new());
+        assert!(u1.contains_key(&unresolved_pointer_key(&p_old)));
+        assert!(w1.is_some());
+        assert!(
+            manager
+                .store()
+                .record_after_reload("codex", "pv-1")
+                .is_none()
+        );
+
+        // User re-imports pv-1 at canonical pointer P_canon.
+        write_store_records(&store_file, vec![record_json("pv-1", &p_canon)]);
+        store_double.set(&p_canon, "sk-new-pcanon").unwrap();
+
+        // Scenario A: P_canon delete succeeds while P_old still fails -> P_old must stay retained + warning kept.
+        let (u2, w2) = run_provider_keyring_cleanup(&manager, "codex", &u1);
+        assert!(
+            u2.contains_key(&unresolved_pointer_key(&p_old)),
+            "P_old must NOT be dropped just because P_canon succeeded"
+        );
+        assert!(
+            w2.is_some(),
+            "residue warning for still-stranded P_old stays"
+        );
+        assert_eq!(
+            store_double.get_authoritative(&p_old).unwrap().as_deref(),
+            Some("sk-old-pold")
+        );
+        assert_eq!(
+            store_double.get_authoritative(&p_canon).unwrap(),
+            None,
+            "P_canon itself was deleted"
+        );
+
+        // Scenario B: both P_old and a re-imported P_canon fail -> BOTH tracked (not masked by or_insert).
+        write_store_records(&store_file, vec![record_json("pv-1", &p_canon)]);
+        store_double.set(&p_canon, "sk-new-pcanon-2").unwrap();
+        store_double
+            .fail_accounts
+            .lock()
+            .insert(p_canon.account.clone());
+        // Also simulate separate prior P_old still failing by removing pv-1 store record manually? Loop 1 attempts pv-1 delete on store -> fails at keyring after commit -> adds P_canon; prior P_old retried -> fails -> kept.
+        let (u3, w3) = run_provider_keyring_cleanup(&manager, "codex", &u2);
+        assert!(
+            u3.contains_key(&unresolved_pointer_key(&p_old))
+                && u3.contains_key(&unresolved_pointer_key(&p_canon)),
+            "both failed pointers must be retained: {:?}",
+            u3.keys()
+        );
+        assert_eq!(u3.len(), 2);
+        assert_eq!(
+            w3.as_ref().map(|w| w.count),
+            Some(1),
+            "distinct provider ids counted once in display"
+        );
+
+        // Scenario C: only P_old resolves; P_canon still failing keeps warning & P_canon entry.
+        store_double.fail_accounts.lock().remove(&p_old.account);
+        let (u4, w4) = run_provider_keyring_cleanup(&manager, "codex", &u3);
+        assert!(!u4.contains_key(&unresolved_pointer_key(&p_old)));
+        assert!(u4.contains_key(&unresolved_pointer_key(&p_canon)));
+        assert!(
+            w4.is_some(),
+            "warning stays while any pointer is still unresolved"
+        );
+
+        store_double.fail_accounts.lock().clear();
+        let (u5, w5) = run_provider_keyring_cleanup(&manager, "codex", &u4);
+        assert!(u5.is_empty() && w5.is_none());
+        assert_eq!(store_double.get_authoritative(&p_canon).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retained_retry_skips_pointers_claimed_by_live_records() {
+        let root = cleanup_test_root("retained-claimed-skip");
+        let store_file = root.join("acp-providers.json");
+        let store_double = Arc::new(SelectiveDeleteFailStore::new());
+        let manager = ProviderManager::new_for_test(&root, store_double.clone());
+        let live_ptr = CredentialReference::for_acp_provider("codex", "pv-2");
+        write_store_records(&store_file, vec![record_json("pv-2", &live_ptr)]);
+        store_double.set(&live_ptr, "sk-live-new-secret").unwrap();
+
+        // Even when invoked directly for a retained pointer, an unclaimed-check refuses to delete live secret.
+        let result = manager
+            .delete_retained_keyring_pointer_if_unclaimed("codex", &live_ptr)
+            .unwrap();
+        assert!(
+            !result,
+            "claimed pointer returns Ok(false) without deleting"
+        );
+        assert_eq!(
+            store_double
+                .get_authoritative(&live_ptr)
+                .unwrap()
+                .as_deref(),
+            Some("sk-live-new-secret")
+        );
+
+        let orphan_ptr = CredentialReference::for_acp_provider("codex", "pv-absent");
+        store_double.set(&orphan_ptr, "sk-orphan").unwrap();
+        assert!(
+            manager
+                .delete_retained_keyring_pointer_if_unclaimed("codex", &orphan_ptr)
+                .unwrap(),
+            "unclaimed orphan pointer is deleted"
+        );
+        assert_eq!(store_double.get_authoritative(&orphan_ptr).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pool_cleanup_helper_executes_cleanup_gate_and_pool_maps() {
+        let root = cleanup_test_root("pool-helper-gate");
+        let store_double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_for_test(&root, store_double.clone());
+        let created = manager
+            .save(
+                "codex",
+                None,
+                "Cleanup Target".into(),
+                "https://cleanup.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-pool-secret".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        let pointer = CredentialReference::for_acp_provider("codex", &created.id);
+        let providers = Arc::new(manager);
+        let unresolved_map: parking_lot::RwLock<HashMap<AgentBackend, UnresolvedKeyringCleanup>> =
+            parking_lot::RwLock::new(HashMap::new());
+        let warnings_map: parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>> =
+            parking_lot::RwLock::new(HashMap::new());
+        let backend = AgentBackend::CodexAcp;
+
+        // cleanup=false must leave store and maps untouched.
+        run_pool_keyring_cleanup_pass(
+            &providers,
+            backend,
+            "codex",
+            false,
+            &unresolved_map,
+            &warnings_map,
+        )
+        .await
+        .unwrap();
+        assert!(
+            providers
+                .store()
+                .record_after_reload("codex", &created.id)
+                .is_some(),
+            "cleanup=false must never remove provider records"
+        );
+        assert!(warnings_map.read().is_empty());
+
+        // cleanup=true failed pass -> unresolved map & warning populated in pool maps.
+        store_double.fail_delete();
+        run_pool_keyring_cleanup_pass(
+            &providers,
+            backend,
+            "codex",
+            true,
+            &unresolved_map,
+            &warnings_map,
+        )
+        .await
+        .unwrap();
+        assert!(warnings_map.read().get(&backend).is_some());
+        assert!(
+            unresolved_map
+                .read()
+                .get(&backend)
+                .is_some_and(|m| m.len() == 1)
+        );
+
+        // cleanup=false retry with store record absent must leave prior map intact.
+        run_pool_keyring_cleanup_pass(
+            &providers,
+            backend,
+            "codex",
+            false,
+            &unresolved_map,
+            &warnings_map,
+        )
+        .await
+        .unwrap();
+        assert!(warnings_map.read().get(&backend).is_some());
+
+        // cleanup=true success clears pool maps AND deletes stranded secret — passing an empty prior map here fails this assert.
+        store_double.clear_fail_delete();
+        run_pool_keyring_cleanup_pass(
+            &providers,
+            backend,
+            "codex",
+            true,
+            &unresolved_map,
+            &warnings_map,
+        )
+        .await
+        .unwrap();
+        assert!(warnings_map.read().get(&backend).is_none());
+        assert!(!unresolved_map.read().contains_key(&backend));
+        assert_eq!(store_double.get_authoritative(&pointer).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    use crate::platform::credential_store::{
+        CredentialEditAction, CredentialStore, RecordingCredentialStore,
+    };
+
+    fn cleanup_test_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "acp-cleanup-lifecycle-{tag}-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create cleanup test root");
+        dir
+    }
+
+    /// Review scenario: failed cleanup #1 removes provider from store but
+    /// records a keyring-residue warning; cleanup #2 `cleanup=true` (provider
+    /// no longer in store) must retain the warning until a pass retries and
+    /// succeeds at keyring deletion; cleanup #3 with a working keyring clears it.
+    #[test]
+    fn repeat_cleanup_retains_unresolved_keyring_warning_until_delete_succeeds() {
+        let root = cleanup_test_root("repeat-cleanup");
+        let store_double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_for_test(&root, store_double.clone());
+        let created = manager
+            .save(
+                "codex",
+                None,
+                "Cleanup Target".into(),
+                "https://cleanup.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-stranded-secret".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        let pointer = CredentialReference::for_acp_provider("codex", &created.id);
+
+        let unresolved_map: parking_lot::RwLock<HashMap<AgentBackend, UnresolvedKeyringCleanup>> =
+            parking_lot::RwLock::new(HashMap::new());
+        let warnings_map: parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>> =
+            parking_lot::RwLock::new(HashMap::new());
+        let backend = AgentBackend::CodexAcp;
+
+        // Cleanup #1: keyring delete fails after provider removed from store.
+        store_double.fail_delete();
+        let (unresolved1, warning1) =
+            run_provider_keyring_cleanup(&manager, "codex", &UnresolvedKeyringCleanup::new());
+        apply_provider_keyring_cleanup_result(
+            backend,
+            unresolved1,
+            warning1,
+            &unresolved_map,
+            &warnings_map,
+        );
+        assert!(
+            manager
+                .store()
+                .record_after_reload("codex", &created.id)
+                .is_none(),
+            "provider record is removed commit-first on pass 1"
+        );
+        let warning_after_1 = warnings_map
+            .read()
+            .get(&backend)
+            .cloned()
+            .expect("pass 1 records keyring cleanup warning");
+        assert_eq!(warning_after_1.count, 1);
+        assert!(warning_after_1.details.contains(&created.id));
+        assert_eq!(
+            store_double.get_authoritative(&pointer).unwrap().as_deref(),
+            Some("sk-stranded-secret"),
+            "failed keyring delete leaves the secret stranded in the keyring"
+        );
+
+        // Cleanup #2: provider already gone from store and keyring delete still
+        // fails; warning and retained retry entry must NOT disappear.
+        let prior2 = unresolved_map
+            .read()
+            .get(&backend)
+            .cloned()
+            .unwrap_or_default();
+        assert!(prior2.contains_key(&unresolved_pointer_key(&pointer)));
+        let (unresolved2, warning2) = run_provider_keyring_cleanup(&manager, "codex", &prior2);
+        apply_provider_keyring_cleanup_result(
+            backend,
+            unresolved2,
+            warning2,
+            &unresolved_map,
+            &warnings_map,
+        );
+        let warning_after_2 = warnings_map
+            .read()
+            .get(&backend)
+            .cloned()
+            .expect("warning must survive a non-covering empty-store cleanup pass");
+        assert_eq!(warning_after_2, warning_after_1);
+        assert!(
+            unresolved_map
+                .read()
+                .get(&backend)
+                .is_some_and(|map| map.contains_key(&unresolved_pointer_key(&pointer)))
+        );
+        assert_eq!(
+            store_double.get_authoritative(&pointer).unwrap().as_deref(),
+            Some("sk-stranded-secret"),
+            "secret still stranded after failed cleanup #2"
+        );
+
+        // `cleanup=false` is pinned behaviorally below through the real pool helper.
+
+        // Cleanup #3: keyring delete now succeeds → warning cleared AND the
+        // stranded secret is actually removed from the keyring store.
+        store_double.clear_fail_delete();
+        let prior3 = unresolved_map
+            .read()
+            .get(&backend)
+            .cloned()
+            .unwrap_or_default();
+        let (unresolved3, warning3) = run_provider_keyring_cleanup(&manager, "codex", &prior3);
+        apply_provider_keyring_cleanup_result(
+            backend,
+            unresolved3,
+            warning3,
+            &unresolved_map,
+            &warnings_map,
+        );
+        assert!(warnings_map.read().get(&backend).is_none());
+        assert!(!unresolved_map.read().contains_key(&backend));
+        assert_eq!(
+            store_double.get_authoritative(&pointer).unwrap(),
+            None,
+            "cleanup #3 must actually delete the stranded keyring secret"
+        );
+
+        // A fallback-only Ok while OS keyring is unreachable is not proof of deletion.
+        let unreachable_ref = CredentialReference::for_acp_provider("codex", "pv-unreachable");
+        store_double.set_keyring_unreachable();
+        assert!(
+            manager
+                .delete_retained_keyring_pointer(&unreachable_ref)
+                .is_err(),
+            "unreachable OS keyring must not report a confirmed keyring deletion"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `finalize_agent_install` helper must run `ensure_agent_cli_ready` before
+    /// deleting the keyring-residue warning: an exit-0 installer whose CLI is
+    /// still missing/unready returns Err and leaves both warning maps intact.
+    #[test]
+    fn finalize_readiness_failure_keeps_keyring_cleanup_warning_until_ready() {
+        let warning = KeyringCleanupWarning {
+            count: 1,
+            details: "pv-residue".to_string(),
+        };
+        let pointer = CredentialReference::for_acp_provider("codex", "pv-residue");
+        let warnings =
+            parking_lot::RwLock::new(HashMap::from([(AgentBackend::ClaudeAcp, warning.clone())]));
+        let pointer_key = unresolved_pointer_key(&pointer);
+        let unresolved = parking_lot::RwLock::new(HashMap::from([(
+            AgentBackend::ClaudeAcp,
+            UnresolvedKeyringCleanup::from([(
+                pointer_key.clone(),
+                ("pv-residue".to_string(), pointer),
+            )]),
+        )]));
+
+        let login_states = parking_lot::RwLock::new(HashMap::new());
+        let installing_agents = parking_lot::RwLock::new(HashSet::new());
+        let install_active = parking_lot::RwLock::new(HashSet::new());
+        let runtime_errors = AgentRuntimeErrors::default();
+        let runtime_probe = parking_lot::RwLock::new(RuntimeProbeCache::default());
+        let codex_upgrade_required = AtomicBool::new(false);
+        let bundled_claude_adapter = None;
+        let context = StatusContext {
+            app: StatusApp(None),
+            login_states: &login_states,
+            installing_agents: &installing_agents,
+            install_active: &install_active,
+            runtime_errors: &runtime_errors,
+            keyring_cleanup_warnings: &warnings,
+            runtime_probe: &runtime_probe,
+            codex_upgrade_required: &codex_upgrade_required,
+            bundled_adapter: None,
+            bundled_claude_adapter: &bundled_claude_adapter,
+            cli_probe_for: &|_| None,
+            cached_agent_authenticated: &|_, _| false,
+            resolve_node: &|_| None,
+        };
+        let mut status = context.status_for(AgentBackend::ClaudeAcp);
+        assert!(!status.installed, "probe-less status starts not installed");
+
+        let error = ensure_agent_install_ready_and_clear_keyring_warning(
+            AgentBackend::ClaudeAcp,
+            &status,
+            true,
+            &warnings,
+            &unresolved,
+        )
+        .expect_err("unready CLI must fail finalize readiness");
+        assert!(!format!("{error:#}").is_empty());
+        assert_eq!(
+            warnings.read().get(&AgentBackend::ClaudeAcp),
+            Some(&warning),
+            "failed readiness check must leave keyring cleanup warning intact"
+        );
+        assert!(
+            unresolved
+                .read()
+                .get(&AgentBackend::ClaudeAcp)
+                .is_some_and(|map| map.contains_key(&pointer_key)),
+            "failed readiness check must retain unresolved retry pointer"
+        );
+
+        // Even a ready CLI with clear_error=false (upgrade gate not cleared) must
+        // keep the warning; only a successful pass with clear_error=true clears it.
+        status.installed = true;
+        ensure_agent_install_ready_and_clear_keyring_warning(
+            AgentBackend::ClaudeAcp,
+            &status,
+            false,
+            &warnings,
+            &unresolved,
+        )
+        .expect("ready CLI passes readiness");
+        assert!(warnings.read().get(&AgentBackend::ClaudeAcp).is_some());
+
+        ensure_agent_install_ready_and_clear_keyring_warning(
+            AgentBackend::ClaudeAcp,
+            &status,
+            true,
+            &warnings,
+            &unresolved,
+        )
+        .expect("ready CLI with clear_error=true succeeds and clears warning");
+        assert!(!warnings.read().contains_key(&AgentBackend::ClaudeAcp));
+        assert!(!unresolved.read().contains_key(&AgentBackend::ClaudeAcp));
+    }
+}
+
+/// Structured in-band warning from `uninstall_acp_agent(cleanup=true)`:
+/// `count` is the number of provider cleanup outcomes that failed or left
+/// a keyring residue; `details` carries provider ids only (comma-separated),
+/// so the frontend can render the localized zh/en/ja sentence without
+/// embedding untranslated per-provider backend diagnostics.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct KeyringCleanupWarning {
+    pub count: usize,
+    pub details: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CodexAcpModel {
     pub id: String,
@@ -1203,6 +2093,24 @@ pub struct CodexAcpWorkspaceInfo {
     pub workspace_kind: CodexWorkspaceKind,
     pub workspace_path: String,
     pub workspace_available: bool,
+}
+
+/// The provider-removal outcome: the refreshed agent status plus, when the
+/// keychain delete failed after the store removal committed, the store's
+/// in-band warning. The removal is commit-first, so that failure can
+/// neither fail the command nor roll it back — the GUI has no user-visible
+/// log view, and dropping the warning showed a clean removal while the
+/// keychain entry survived untracked (round-51 review: the CLI renders the
+/// same warning via its stderr note + JSON `keyring_warning` field; the GUI
+/// settings UI renders the returned warning as a localized warning toast).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedAcpProvider {
+    pub status: CodexAcpStatus,
+    /// Why the keyring entry could not be deleted after the removal
+    /// committed. Absent on a clean delete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyring_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1711,6 +2619,12 @@ pub struct AcpPool {
     login_inputs: Arc<Mutex<HashMap<AgentBackend, ChildStdin>>>,
     codex_upgrade_required: Arc<AtomicBool>,
     runtime_errors: AgentRuntimeErrors,
+    keyring_cleanup_warnings:
+        Arc<parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>>,
+    /// Internal unresolved keyring-residue pointers backing
+    /// `keyring_cleanup_warnings`; never exposed through status JSON.
+    keyring_cleanup_unresolved:
+        Arc<parking_lot::RwLock<HashMap<AgentBackend, UnresolvedKeyringCleanup>>>,
     runtime_probe: Arc<parking_lot::RwLock<RuntimeProbeCache>>,
     runtime_probe_gate: Arc<Mutex<()>>,
     runtime_probe_generation: Arc<AtomicU64>,
@@ -2007,6 +2921,313 @@ fn npm_move_aside_needed(resolved: Option<&Path>, script_paths: &[PathBuf]) -> b
     }
 }
 
+/// Borrowed `AppHandle` holder for [`StatusContext`]: derefs to the inner
+/// handle when present (production), while unit tests pass `None` and skip
+/// the install progress/outcome fills via `is_some()`.
+struct StatusApp<'a>(Option<&'a AppHandle>);
+
+impl StatusApp<'_> {
+    fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl std::ops::Deref for StatusApp<'_> {
+    type Target = AppHandle;
+
+    // Every deref site is guarded by `is_some()`: production always holds
+    // `Some(&AppHandle)`, while unit tests hold `None` and skip the install
+    // progress/outcome fills entirely. The expect documents that invariant.
+    #[allow(clippy::expect_used)]
+    fn deref(&self) -> &AppHandle {
+        self.0.expect("status app handle is present")
+    }
+}
+
+/// Borrowed fields and probe callbacks for [`AcpPool::status_for`], so both
+/// production status branches can run hermetically in unit tests without an
+/// `AppHandle` (Tauri's `mock_app` uses `MockRuntime`, and macOS forbids
+/// building a `Wry` event loop off the main test thread). `app` is present in
+/// production and `None` in unit tests, skipping only install progress/outcome
+/// store lookup.
+struct StatusContext<'a> {
+    app: StatusApp<'a>,
+    login_states: &'a parking_lot::RwLock<HashMap<AgentBackend, AgentLoginState>>,
+    installing_agents: &'a parking_lot::RwLock<HashSet<AgentBackend>>,
+    install_active: &'a parking_lot::RwLock<HashSet<AgentBackend>>,
+    runtime_errors: &'a AgentRuntimeErrors,
+    keyring_cleanup_warnings: &'a parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>,
+    runtime_probe: &'a parking_lot::RwLock<RuntimeProbeCache>,
+    codex_upgrade_required: &'a AtomicBool,
+    bundled_adapter: Option<&'a Path>,
+    bundled_claude_adapter: &'a Option<PathBuf>,
+    cli_probe_for: &'a dyn Fn(AgentBackend) -> Option<ResolvedCli>,
+    cached_agent_authenticated: &'a dyn Fn(AgentBackend, &Path) -> bool,
+    resolve_node: &'a dyn Fn(&Path) -> Option<PathBuf>,
+}
+
+impl StatusContext<'_> {
+    fn status_for(&self, backend: AgentBackend) -> CodexAcpStatus {
+        let login = self
+            .login_states
+            .read()
+            .get(&backend)
+            .cloned()
+            .unwrap_or_default();
+        if backend == AgentBackend::KimiAcp {
+            let kimi = (self.cli_probe_for)(backend);
+            // status.installing covers the whole install_agent lifecycle
+            // (preflight and the post-command probe/finalize window alike);
+            // the authenticated gate keeps looking at the install lock only —
+            // probes keep running inside the active window and an installed,
+            // authenticated agent must not flash as unauthenticated.
+            let guard_installing = self.installing_agents.read().contains(&backend);
+            let installing = guard_installing || self.install_active.read().contains(&backend);
+            let kimi_version = kimi.as_ref().and_then(|cli| cli.version.clone());
+            let install_source = kimi
+                .as_ref()
+                .and_then(|cli| cli.install_source)
+                .map(str::to_string);
+            let version_supported = kimi_version.as_deref().is_some_and(kimi_version_supported);
+            // Kimi 直接 spawn 原生 CLI（kimi acp）：先表达最低版本门禁；官方
+            // latest 门禁由异步 status_for_async 在联网查询完成后统一叠加。
+            let cli_ready = kimi.is_some() && version_supported;
+            let installed = cli_ready;
+            let authenticated = !login.in_progress
+                && !guard_installing
+                && kimi
+                    .as_ref()
+                    .is_some_and(|cli| (self.cached_agent_authenticated)(backend, &cli.path));
+            let mut status = CodexAcpStatus {
+                agent_id: "kimi",
+                agent_name: "Kimi",
+                version: kimi_version,
+                latest_version: None,
+                installed,
+                update_available: false,
+                update_required: false,
+                // Kimi 直接运行原生 CLI，不依赖独立 Bridge。CLI 是否可用由
+                // installed 单独表达，避免未安装时被前端 Bridge 错误分支截断。
+                bridge_ready: true,
+                // Kimi 不经 Node bridge，Node 字段不适用；node_supported 视为无门槛满足。
+                node_supported: true,
+                codex_available: cli_ready,
+                runtime_source: kimi.as_ref().map(|_| "system"),
+                min_version: MIN_KIMI_VERSION,
+                install_action: if installed {
+                    "none"
+                } else {
+                    install_action_for(
+                        kimi.as_ref().and_then(|cli| cli.install_source),
+                        npm_executable().is_some(),
+                        official_script_supported(backend),
+                    )
+                },
+                install_source,
+                authenticated,
+                login_in_progress: login.in_progress,
+                login_url: login.url,
+                login_code: login.code,
+                login_input_required: false,
+                installing,
+                error: login.error.or_else(|| self.runtime_errors.get(backend)),
+                keyring_cleanup_warning: self
+                    .keyring_cleanup_warnings
+                    .read()
+                    .get(&backend)
+                    .cloned(),
+                install_command: None,
+                install_latest_line: None,
+                install_finished: None,
+                setup_hint: if !cli_ready {
+                    Some("kimi_cli_missing")
+                } else if !authenticated {
+                    Some("kimi_auth_required")
+                } else {
+                    None
+                },
+            };
+            if self.app.is_some() {
+                fill_install_progress(&self.app, backend, &mut status);
+                fill_install_outcome(&self.app, backend, &mut status);
+            }
+            return status;
+        }
+
+        let (agent_id, agent_name, adapter) = match backend {
+            AgentBackend::CodexAcp => {
+                ("codex", "Codex", resolve_adapter_from(self.bundled_adapter))
+            }
+            AgentBackend::ClaudeAcp => (
+                "claude",
+                "Claude Code",
+                resolve_claude_adapter_from(self.bundled_claude_adapter.as_deref()),
+            ),
+            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+        };
+        let probe = (backend == AgentBackend::CodexAcp).then(|| self.runtime_probe.read().clone());
+        let node_version = if let Some(probe) = probe.as_ref() {
+            probe.node_version.clone()
+        } else {
+            adapter
+                .as_deref()
+                .and_then(|adapter| (self.resolve_node)(adapter))
+                .as_deref()
+                .and_then(installed_node_version)
+        };
+        let node_supported = node_version
+            .as_deref()
+            .and_then(node_major_version)
+            .is_some_and(|major| major >= 20);
+        let codex = probe.as_ref().and_then(|probe| probe.codex.clone());
+        let claude = (backend == AgentBackend::ClaudeAcp)
+            .then(|| (self.cli_probe_for)(backend))
+            .flatten();
+        let claude_supported = claude
+            .as_ref()
+            .and_then(|cli| cli.version.as_deref())
+            .is_some_and(claude_version_supported);
+        // 「可用」要求 CLI 存在且版本满足最低门禁；版本过旧与未安装一样进入安装流程。
+        let provider_available = match backend {
+            AgentBackend::CodexAcp => codex.is_some(),
+            AgentBackend::ClaudeAcp => claude.is_some() && claude_supported,
+            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+        };
+        let provider_version = match backend {
+            AgentBackend::CodexAcp => codex.as_ref().map(|resolved| resolved.version.clone()),
+            AgentBackend::ClaudeAcp => claude.as_ref().and_then(|cli| cli.version.clone()),
+            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+        };
+        let bridge_ready = adapter.is_some() && node_supported;
+        let codex_available = provider_available;
+        let dynamic_codex_upgrade_required = backend == AgentBackend::CodexAcp
+            && self.codex_upgrade_required.load(Ordering::Acquire);
+        let installed = match backend {
+            AgentBackend::CodexAcp => {
+                bridge_ready && codex_available && !dynamic_codex_upgrade_required
+            }
+            AgentBackend::ClaudeAcp => provider_available,
+            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+        };
+        let install_action = match backend {
+            AgentBackend::CodexAcp => {
+                if codex.is_some() && !dynamic_codex_upgrade_required {
+                    "none"
+                } else {
+                    // 过旧 CLI 按安装来源分派 brew/npm 升级；无 CLI、脚本来源或
+                    // 来源未知时统一运行官方安装脚本。
+                    install_action_for(
+                        probe.as_ref().and_then(|probe| probe.codex_install_source),
+                        npm_executable().is_some(),
+                        official_script_supported(backend),
+                    )
+                }
+            }
+            AgentBackend::ClaudeAcp => {
+                if installed {
+                    "none"
+                } else {
+                    install_action_for(
+                        claude.as_ref().and_then(|cli| cli.install_source),
+                        npm_executable().is_some(),
+                        official_script_supported(backend),
+                    )
+                }
+            }
+            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+        };
+        // 登录命令运行期间不要再启动同一 CLI 的 auth status。部分 CLI 会让两条
+        // 命令争用凭证锁，原来的 750ms 状态轮询因此可能拖住 Tauri 的 IPC/UI。
+        // status.installing covers the whole install_agent lifecycle (preflight
+        // and the post-command probe/finalize window alike) so that
+        // `installing=false` implies `install_finished` is already in place;
+        // the authenticated gate keeps looking at the install lock only —
+        // probes keep running inside the active window and an authenticated
+        // agent must not flash as unauthenticated.
+        let guard_installing = self.installing_agents.read().contains(&backend);
+        let installing = guard_installing || self.install_active.read().contains(&backend);
+        let authenticated = !login.in_progress
+            && !guard_installing
+            && match backend {
+                AgentBackend::CodexAcp => codex.as_ref().is_some_and(|resolved| {
+                    (self.cached_agent_authenticated)(backend, &resolved.probe_path)
+                }),
+                AgentBackend::ClaudeAcp => claude
+                    .as_ref()
+                    .is_some_and(|cli| (self.cached_agent_authenticated)(backend, &cli.path)),
+                AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+            };
+        let mut status = CodexAcpStatus {
+            agent_id,
+            agent_name,
+            version: provider_version,
+            latest_version: None,
+            installed,
+            update_available: false,
+            update_required: dynamic_codex_upgrade_required,
+            bridge_ready,
+            node_supported,
+            codex_available,
+            runtime_source: if backend == AgentBackend::CodexAcp {
+                codex.as_ref().map(|resolved| resolved.source.as_str())
+            } else {
+                // Claude adapter 可能来自内置资源或 PATH，按实际来源上报。
+                adapter.as_deref().map(|path| {
+                    if self.bundled_claude_adapter.as_deref() == Some(path) {
+                        "bundled"
+                    } else {
+                        "system"
+                    }
+                })
+            },
+            min_version: match backend {
+                AgentBackend::CodexAcp => MIN_CODEX_VERSION,
+                AgentBackend::ClaudeAcp => MIN_CLAUDE_VERSION,
+                AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+            },
+            install_action,
+            install_source: match backend {
+                AgentBackend::CodexAcp => probe
+                    .as_ref()
+                    .and_then(|probe| probe.codex_install_source)
+                    .map(str::to_string),
+                AgentBackend::ClaudeAcp => claude
+                    .as_ref()
+                    .and_then(|cli| cli.install_source)
+                    .map(str::to_string),
+                AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
+            },
+            authenticated,
+            login_in_progress: login.in_progress,
+            login_url: login.url,
+            login_code: login.code,
+            login_input_required: login.input_required,
+            // 安装状态按 Agent 隔离；Claude/Kimi 的任务不会污染 Codex 状态，反之亦然。
+            installing,
+            error: login.error.or_else(|| self.runtime_errors.get(backend)),
+            keyring_cleanup_warning: self.keyring_cleanup_warnings.read().get(&backend).cloned(),
+            // installed=false 多为桥或 Node 缺失，不属于认证问题，不给认证类提示；
+            // Claude Code 不再随包内置；仅在 CLI 缺失或低于最低版本时给 missing
+            // 提示，低于 latest 的升级提示由 update_available 单独表达。
+            setup_hint: if backend == AgentBackend::ClaudeAcp && !provider_available {
+                Some("claude_cli_missing")
+            } else if backend == AgentBackend::ClaudeAcp && provider_available && !authenticated {
+                Some("claude_auth_required")
+            } else {
+                None
+            },
+            install_command: None,
+            install_latest_line: None,
+            install_finished: None,
+        };
+        if self.app.is_some() {
+            fill_install_progress(&self.app, backend, &mut status);
+            fill_install_outcome(&self.app, backend, &mut status);
+        }
+        status
+    }
+}
+
 impl AcpPool {
     pub fn new(app: AppHandle, session_store: SessionStore) -> Result<Self> {
         let resource_root = app.path().resource_dir().ok();
@@ -2139,6 +3360,8 @@ impl AcpPool {
             login_inputs: Arc::new(Mutex::new(HashMap::new())),
             codex_upgrade_required: Arc::new(AtomicBool::new(false)),
             runtime_errors: AgentRuntimeErrors::default(),
+            keyring_cleanup_warnings: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            keyring_cleanup_unresolved: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             runtime_probe: Arc::new(parking_lot::RwLock::new(RuntimeProbeCache::default())),
             runtime_probe_gate: Arc::new(Mutex::new(())),
             runtime_probe_generation: Arc::new(AtomicU64::new(0)),
@@ -2410,247 +3633,26 @@ impl AcpPool {
     }
 
     fn status_for(&self, backend: AgentBackend) -> CodexAcpStatus {
-        let login = self
-            .login_states
-            .read()
-            .get(&backend)
-            .cloned()
-            .unwrap_or_default();
-        if backend == AgentBackend::KimiAcp {
-            let kimi = self.cli_probe_for(backend);
-            // status.installing covers the whole install_agent lifecycle
-            // (preflight and the post-command probe/finalize window alike);
-            // the authenticated gate keeps looking at the install lock only —
-            // probes keep running inside the active window and an installed,
-            // authenticated agent must not flash as unauthenticated.
-            let guard_installing = self.installing_agents.read().contains(&backend);
-            let installing = guard_installing || self.install_active.read().contains(&backend);
-            let kimi_version = kimi.as_ref().and_then(|cli| cli.version.clone());
-            let install_source = kimi
-                .as_ref()
-                .and_then(|cli| cli.install_source)
-                .map(str::to_string);
-            let version_supported = kimi_version.as_deref().is_some_and(kimi_version_supported);
-            // Kimi 直接 spawn 原生 CLI（kimi acp）：先表达最低版本门禁；官方
-            // latest 门禁由异步 status_for_async 在联网查询完成后统一叠加。
-            let cli_ready = kimi.is_some() && version_supported;
-            let installed = cli_ready;
-            let authenticated = !login.in_progress
-                && !guard_installing
-                && kimi
-                    .as_ref()
-                    .is_some_and(|cli| self.cached_agent_authenticated(backend, &cli.path));
-            let mut status = CodexAcpStatus {
-                agent_id: "kimi",
-                agent_name: "Kimi",
-                version: kimi_version,
-                latest_version: None,
-                installed,
-                update_available: false,
-                update_required: false,
-                // Kimi 直接运行原生 CLI，不依赖独立 Bridge。CLI 是否可用由
-                // installed 单独表达，避免未安装时被前端 Bridge 错误分支截断。
-                bridge_ready: true,
-                // Kimi 不经 Node bridge，Node 字段不适用；node_supported 视为无门槛满足。
-                node_supported: true,
-                codex_available: cli_ready,
-                runtime_source: kimi.as_ref().map(|_| "system"),
-                min_version: MIN_KIMI_VERSION,
-                install_action: if installed {
-                    "none"
-                } else {
-                    install_action_for(
-                        kimi.as_ref().and_then(|cli| cli.install_source),
-                        npm_executable().is_some(),
-                        official_script_supported(backend),
-                    )
-                },
-                install_source,
-                authenticated,
-                login_in_progress: login.in_progress,
-                login_url: login.url,
-                login_code: login.code,
-                login_input_required: false,
-                installing,
-                error: login.error.or_else(|| self.runtime_errors.get(backend)),
-                install_command: None,
-                install_latest_line: None,
-                install_finished: None,
-                setup_hint: if !cli_ready {
-                    Some("kimi_cli_missing")
-                } else if !authenticated {
-                    Some("kimi_auth_required")
-                } else {
-                    None
-                },
-            };
-            fill_install_progress(&self.app, backend, &mut status);
-            fill_install_outcome(&self.app, backend, &mut status);
-            return status;
+        let cli_probe_for = |backend| self.cli_probe_for(backend);
+        let cached_agent_authenticated =
+            |backend, path: &Path| self.cached_agent_authenticated(backend, path);
+        let resolve_node = |adapter: &Path| self.resolve_node(adapter);
+        StatusContext {
+            app: StatusApp(Some(&self.app)),
+            login_states: self.login_states.as_ref(),
+            installing_agents: self.installing_agents.as_ref(),
+            install_active: self.install_active.as_ref(),
+            runtime_errors: &self.runtime_errors,
+            keyring_cleanup_warnings: self.keyring_cleanup_warnings.as_ref(),
+            runtime_probe: self.runtime_probe.as_ref(),
+            codex_upgrade_required: self.codex_upgrade_required.as_ref(),
+            bundled_adapter: self.bundled_adapter.as_deref(),
+            bundled_claude_adapter: &self.bundled_claude_adapter,
+            cli_probe_for: &cli_probe_for,
+            cached_agent_authenticated: &cached_agent_authenticated,
+            resolve_node: &resolve_node,
         }
-
-        let (agent_id, agent_name, adapter) = match backend {
-            AgentBackend::CodexAcp => ("codex", "Codex", self.resolve_adapter()),
-            AgentBackend::ClaudeAcp => ("claude", "Claude Code", self.resolve_claude_adapter()),
-            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-        };
-        let probe = (backend == AgentBackend::CodexAcp).then(|| self.runtime_probe.read().clone());
-        let node_version = if let Some(probe) = probe.as_ref() {
-            probe.node_version.clone()
-        } else {
-            adapter
-                .as_deref()
-                .and_then(|adapter| self.resolve_node(adapter))
-                .as_deref()
-                .and_then(installed_node_version)
-        };
-        let node_supported = node_version
-            .as_deref()
-            .and_then(node_major_version)
-            .is_some_and(|major| major >= 20);
-        let codex = probe.as_ref().and_then(|probe| probe.codex.clone());
-        let claude = (backend == AgentBackend::ClaudeAcp)
-            .then(|| self.cli_probe_for(backend))
-            .flatten();
-        let claude_supported = claude
-            .as_ref()
-            .and_then(|cli| cli.version.as_deref())
-            .is_some_and(claude_version_supported);
-        // 「可用」要求 CLI 存在且版本满足最低门禁；版本过旧与未安装一样进入安装流程。
-        let provider_available = match backend {
-            AgentBackend::CodexAcp => codex.is_some(),
-            AgentBackend::ClaudeAcp => claude.is_some() && claude_supported,
-            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-        };
-        let provider_version = match backend {
-            AgentBackend::CodexAcp => codex.as_ref().map(|resolved| resolved.version.clone()),
-            AgentBackend::ClaudeAcp => claude.as_ref().and_then(|cli| cli.version.clone()),
-            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-        };
-        let bridge_ready = adapter.is_some() && node_supported;
-        let codex_available = provider_available;
-        let dynamic_codex_upgrade_required = backend == AgentBackend::CodexAcp
-            && self.codex_upgrade_required.load(Ordering::Acquire);
-        let installed = match backend {
-            AgentBackend::CodexAcp => {
-                bridge_ready && codex_available && !dynamic_codex_upgrade_required
-            }
-            AgentBackend::ClaudeAcp => provider_available,
-            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-        };
-        let install_action = match backend {
-            AgentBackend::CodexAcp => {
-                if codex.is_some() && !dynamic_codex_upgrade_required {
-                    "none"
-                } else {
-                    // 过旧 CLI 按安装来源分派 brew/npm 升级；无 CLI、脚本来源或
-                    // 来源未知时统一运行官方安装脚本。
-                    install_action_for(
-                        probe.as_ref().and_then(|probe| probe.codex_install_source),
-                        npm_executable().is_some(),
-                        official_script_supported(backend),
-                    )
-                }
-            }
-            AgentBackend::ClaudeAcp => {
-                if installed {
-                    "none"
-                } else {
-                    install_action_for(
-                        claude.as_ref().and_then(|cli| cli.install_source),
-                        npm_executable().is_some(),
-                        official_script_supported(backend),
-                    )
-                }
-            }
-            AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-        };
-        // 登录命令运行期间不要再启动同一 CLI 的 auth status。部分 CLI 会让两条
-        // 命令争用凭证锁，原来的 750ms 状态轮询因此可能拖住 Tauri 的 IPC/UI。
-        // status.installing covers the whole install_agent lifecycle (preflight
-        // and the post-command probe/finalize window alike) so that
-        // `installing=false` implies `install_finished` is already in place;
-        // the authenticated gate keeps looking at the install lock only —
-        // probes keep running inside the active window and an authenticated
-        // agent must not flash as unauthenticated.
-        let guard_installing = self.installing_agents.read().contains(&backend);
-        let installing = guard_installing || self.install_active.read().contains(&backend);
-        let authenticated = !login.in_progress
-            && !guard_installing
-            && match backend {
-                AgentBackend::CodexAcp => codex.as_ref().is_some_and(|resolved| {
-                    self.cached_agent_authenticated(backend, &resolved.probe_path)
-                }),
-                AgentBackend::ClaudeAcp => claude
-                    .as_ref()
-                    .is_some_and(|cli| self.cached_agent_authenticated(backend, &cli.path)),
-                AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-            };
-        let mut status = CodexAcpStatus {
-            agent_id,
-            agent_name,
-            version: provider_version,
-            latest_version: None,
-            installed,
-            update_available: false,
-            update_required: dynamic_codex_upgrade_required,
-            bridge_ready,
-            node_supported,
-            codex_available,
-            runtime_source: if backend == AgentBackend::CodexAcp {
-                codex.as_ref().map(|resolved| resolved.source.as_str())
-            } else {
-                // Claude adapter 可能来自内置资源或 PATH，按实际来源上报。
-                adapter.as_deref().map(|path| {
-                    if self.bundled_claude_adapter.as_deref() == Some(path) {
-                        "bundled"
-                    } else {
-                        "system"
-                    }
-                })
-            },
-            min_version: match backend {
-                AgentBackend::CodexAcp => MIN_CODEX_VERSION,
-                AgentBackend::ClaudeAcp => MIN_CLAUDE_VERSION,
-                AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-            },
-            install_action,
-            install_source: match backend {
-                AgentBackend::CodexAcp => probe
-                    .as_ref()
-                    .and_then(|probe| probe.codex_install_source)
-                    .map(str::to_string),
-                AgentBackend::ClaudeAcp => claude
-                    .as_ref()
-                    .and_then(|cli| cli.install_source)
-                    .map(str::to_string),
-                AgentBackend::Deepseek | AgentBackend::KimiAcp => unreachable!(),
-            },
-            authenticated,
-            login_in_progress: login.in_progress,
-            login_url: login.url,
-            login_code: login.code,
-            login_input_required: login.input_required,
-            // 安装状态按 Agent 隔离；Claude/Kimi 的任务不会污染 Codex 状态，反之亦然。
-            installing,
-            error: login.error.or_else(|| self.runtime_errors.get(backend)),
-            // installed=false 多为桥或 Node 缺失，不属于认证问题，不给认证类提示；
-            // Claude Code 不再随包内置；仅在 CLI 缺失或低于最低版本时给 missing
-            // 提示，低于 latest 的升级提示由 update_available 单独表达。
-            setup_hint: if backend == AgentBackend::ClaudeAcp && !provider_available {
-                Some("claude_cli_missing")
-            } else if backend == AgentBackend::ClaudeAcp && provider_available && !authenticated {
-                Some("claude_auth_required")
-            } else {
-                None
-            },
-            install_command: None,
-            install_latest_line: None,
-            install_finished: None,
-        };
-        fill_install_progress(&self.app, backend, &mut status);
-        fill_install_outcome(&self.app, backend, &mut status);
-        status
+        .status_for(backend)
     }
 
     async fn refresh_runtime_probe(&self, force: bool) {
@@ -2821,12 +3823,23 @@ impl AcpPool {
             self.runtime_errors.clear(backend);
             if backend == AgentBackend::CodexAcp && status.update_required {
                 self.codex_upgrade_required.store(false, Ordering::Release);
-                status = self.status_for_async(backend).await;
+                status.update_required = false;
             }
         }
-        if let Err(error) = latest::ensure_agent_cli_ready(backend, &status) {
+        if let Err(error) = ensure_agent_install_ready_and_clear_keyring_warning(
+            backend,
+            &status,
+            clear_error,
+            self.keyring_cleanup_warnings.as_ref(),
+            self.keyring_cleanup_unresolved.as_ref(),
+        ) {
             self.runtime_errors.set(backend, format!("{error:#}"));
             return Err(error);
+        }
+        if clear_error {
+            // Re-fetch after the keyring warning was cleared so the returned
+            // status never carries the pre-clear snapshot.
+            status = self.status_for_async(backend).await;
         }
         Ok(status)
     }
@@ -3582,6 +4595,8 @@ impl AcpPool {
                     Ok(()) => {
                         *state = AgentLoginState::default();
                         pool.runtime_errors.clear(backend);
+                        pool.keyring_cleanup_warnings.write().remove(&backend);
+                        pool.keyring_cleanup_unresolved.write().remove(&backend);
                     }
                     Err(error) => {
                         state.error = Some(format!(
@@ -3663,7 +4678,20 @@ impl AcpPool {
         let providers = self.providers.clone();
         let agent = agent.to_string();
         let provider_id = provider_id.to_string();
-        on_blocking(move || providers.api_key(&agent, &provider_id)).await
+        on_blocking(move || {
+            // The pointer the record names, not the deterministic slot
+            // (round-51 review follow-up): a legacy record's real key sits
+            // at a noncanonical slot, and a keyless record reveals nothing
+            // even when an orphan sits at the synthesized slot — the old
+            // deterministic read showed the user whatever unrelated value
+            // lived there. A missing record answers None: no record, no
+            // key to reveal.
+            match providers.store().record_after_reload(&agent, &provider_id) {
+                Some(record) => providers.record_api_key(&agent, &record),
+                None => Ok(None),
+            }
+        })
+        .await
     }
 
     /// 保存 Provider。若保存的是**生效中**的 Provider，配置已重写但运行中的
@@ -3728,11 +4756,14 @@ impl AcpPool {
 
     /// 删除 Provider；若删除的是当前 Provider，自动恢复官方登录并重启 runtime。
     /// 配置回退在 `ProviderManager::delete` 内部完成（先 revert 后删 store）。
+    /// Returns the post-removal status plus an in-band keyring-deletion warning
+    /// (commit-first: a keyring failure cannot fail the command, so it is
+    /// reported truthfully in-band — see [`DeletedAcpProvider`]).
     pub async fn delete_acp_provider(
         &self,
         agent: &str,
         provider_id: &str,
-    ) -> Result<CodexAcpStatus> {
+    ) -> Result<DeletedAcpProvider> {
         let backend = AgentBackend::parse(Some(agent))?;
         // 与 save 同一 fresh-read 纪律：CLI 在本 GUI 背后的 switch 不得让
         // 重启判定沿用启动时的内存值。Round-46 review: both the fresh read
@@ -3741,18 +4772,25 @@ impl AcpPool {
         let providers = self.providers.clone();
         let agent = agent.to_string();
         let provider_id = provider_id.to_string();
-        let was_current = on_blocking(move || {
+        let (was_current, keyring_warning) = on_blocking(move || {
             let was_current = providers.store().current_after_reload(&agent).as_deref()
                 == Some(provider_id.as_str());
-            providers.delete(&agent, &provider_id)?;
-            Ok(was_current)
+            // The removal is commit-first: a keyring-delete failure arrives
+            // in band and must reach the frontend, not the app log alone
+            // (round-51 review — the GUI never rendered it before).
+            let removal = providers.delete(&agent, &provider_id)?;
+            Ok((was_current, removal.keyring_warning))
         })
         .await?;
         if was_current {
             self.invalidate_auth_cache(backend);
             self.restart_agent_sessions(backend).await;
         }
-        Ok(self.status_for_async(backend).await)
+        let status = self.status_for_async(backend).await;
+        Ok(DeletedAcpProvider {
+            status,
+            keyring_warning,
+        })
     }
 
     /// 切换 Provider：写入 CLI 配置文件 → store 持久化 → 刷新探测缓存 → 重启
@@ -3869,8 +4907,24 @@ impl AcpPool {
     /// The decision reads poll the cross-process section lock (up to
     /// SECTION_LOCK_TIMEOUT) and reload the store from disk, and the key
     /// itself comes from the keychain — all blocking, so they run on a
-    /// blocking worker. The only caller is the async spawn path, whose
-    /// runtime workers also drive the ACP engine session pumps.
+    /// blocking worker. The only caller is `get_or_spawn`'s async spawn
+    /// path, which currently holds the pool-wide `sessions` mutex while
+    /// this runs (a parked keychain prompt therefore serializes all ACP
+    /// session entrypoints for its duration; `spawn_blocking` keeps it off
+    /// the runtime workers, and credential-read errors return before the
+    /// spawn-error arm so they do not consume the crash budget).
+    ///
+    /// Deliberate cost, disclosed (round-51 review): the key is read with
+    /// `record_api_key` → `get_authoritative`, BYPASSING the process
+    /// VALUE_CACHE on every spawn. A cached answer could inject a key a
+    /// peer process already rotated or deleted into a config that is being
+    /// (re)spawned right now — the stale-injection this PR exists to close.
+    /// The trade-off is keyring latency per session spawn and, on macOS
+    /// ad-hoc-signed builds, a possible re-prompt on spawns that would
+    /// previously have been served from the cache (the cache's
+    /// 「避免反复弹窗」 fast path, credential_store.rs). Frequency is
+    /// session-start (and the restart_agent_sessions fan-out after every
+    /// switch/save/delete), not per-request.
     async fn session_provider_api_key(&self, session_id: &str) -> Result<Option<String>> {
         let backend = self.backend(session_id);
         let Some(agent) = backend.agent_id() else {
@@ -3901,14 +4955,36 @@ impl AcpPool {
             let Some(provider_id) = provider_id else {
                 return Ok(None);
             };
-            if !state
+            // The pointer the record names, not the deterministic slot
+            // (round-51 review follow-up): this key is INJECTED into live
+            // ACP sessions, so a legacy record must contribute its real
+            // secret (the synthesized slot may hold an unrelated sentinel
+            // the endpoint would 401 on), and a keyless record must inject
+            // nothing even when an orphan sits at the synthesized slot.
+            let Some(record) = state
                 .providers
                 .iter()
-                .any(|candidate| candidate.id == provider_id)
-            {
+                .find(|candidate| candidate.id == provider_id)
+            else {
                 return Ok(None);
+            };
+            let key = providers.record_api_key(&agent, record)?;
+            // A keyed record's miss on an unreachable OS keyring is an
+            // AMBIGUOUS credential failure, not "no key": the file fallback
+            // answered None while the real secret sits in the OS keyring.
+            // Report it before spawn instead of injecting nothing and
+            // failing later at the endpoint. A keyless record names no
+            // pointer and legitimately contributes no key.
+            if key.is_none()
+                && let Some(pointer) = record.validated_credential_pointer(&agent)
+                && providers.credential_os_keyring_unreachable(&pointer)
+            {
+                return Err(anyhow::anyhow!(
+                    "无法读取 Provider '{}' 的 API key：系统凭据库不可达，请修复系统凭据访问后重试",
+                    provider_id
+                ));
             }
-            providers.api_key(&agent, &provider_id)
+            Ok(key)
         })
         .await
     }
@@ -4027,45 +5103,43 @@ impl AcpPool {
         }
         self.refresh_agent_cli_probe(backend).await;
         if cleanup {
-            let agent_id = backend.agent_id().context("非 ACP 后端")?;
             let config_paths = providers::lifecycle::config_paths(backend);
             tokio::task::spawn_blocking(move || remove_agent_paths(config_paths))
                 .await
                 .context("删除 Agent 配置任务异常退出")??;
-            // 与上面同一 fresh-read 纪律：CLI 在本 GUI 启动后 add 的受管
-            // Provider 也要进清理集合，否则其凭据与受管配置在卸载后残留。
-            // The fresh read (section lock + disk reload) and every delete
-            // (keychain removal + vendor config rewrite) block — run the
-            // whole cleanup on a blocking worker, matching the uninstall
-            // lanes above.
-            let providers = self.providers.clone();
-            let cleanup_agent = agent_id.to_string();
-            tokio::task::spawn_blocking(move || {
-                for record in providers
-                    .store()
-                    .state_after_reload(&cleanup_agent)
-                    .providers
-                {
-                    let _ = providers.delete(&cleanup_agent, &record.id);
-                }
-                let _ = providers.store().set_current(&cleanup_agent, None);
-            })
-            .await
-            .context("Provider 清理任务异常退出")?;
+        }
+        if let Some(agent_id) = if cleanup {
+            Some(backend.agent_id().context("非 ACP 后端")?)
+        } else {
+            backend.agent_id()
+        } {
+            run_pool_keyring_cleanup_pass(
+                &self.providers,
+                backend,
+                agent_id,
+                cleanup,
+                self.keyring_cleanup_unresolved.as_ref(),
+                self.keyring_cleanup_warnings.as_ref(),
+            )
+            .await?;
         }
         // 渠道翻转防护：卸载后仍探测到「已安装」说明存在另一渠道的安装（如
         // 脚本目录删除后探测回落到 npm/PATH 的另一份）。如实告知，避免
         // 「卸不掉」的错觉；再次卸载会按新探测到的渠道处理另一份。
-        let status = self.status_for_async(backend).await;
+        // The structured cleanup warning rides its own status field (localized
+        // by the frontend), so it coexists with the channel-flip error and is
+        // never overwritten by it; `status.error` still carries the channel
+        // flip (merged with any pre-existing status/login error, not replaced).
+        let mut status = self.status_for_async(backend).await;
         if status.installed {
-            self.runtime_errors.set(
-                backend,
-                format!(
-                    "{} 已按 {} 渠道卸载，但检测到另一渠道的安装仍存在；如需一并移除请再次卸载",
-                    backend.display_name(),
-                    install_source.as_deref().unwrap_or("script"),
-                ),
+            let warning = format!(
+                "{} 已按 {} 渠道卸载，但检测到另一渠道的安装仍存在；如需一并移除请再次卸载",
+                backend.display_name(),
+                install_source.as_deref().unwrap_or("script"),
             );
+            let merged_stored = merge_uninstall_warning(self.runtime_errors.get(backend), &warning);
+            self.runtime_errors.set(backend, merged_stored);
+            status.error = Some(merge_uninstall_warning(status.error.take(), &warning));
         }
         Ok(status)
     }
@@ -5348,6 +6422,36 @@ impl AcpPool {
             );
             bail!("{reason}；{retry_hint}后可重试");
         }
+        // Resolve the Codex provider key BEFORE spawning so a keychain read
+        // failure is reported as itself instead of consuming a crash-budget
+        // slot and masquerading as "ACP 运行时在短时间窗口内多次退出". The
+        // pool-wide sessions lock is held for the spawn by design; this read
+        // therefore still runs under it, which is the disclosed trade-off
+        // (see `session_provider_api_key`).
+        let codex_provider_key = if backend == AgentBackend::CodexAcp
+            && !std::env::var_os("OPENAI_API_KEY").is_some_and(|value| !value.is_empty())
+        {
+            // Keep the resolution inside shutdown.run so a shutdown/restart
+            // cancels this wait (and releases the pool-wide sessions lock)
+            // instead of blocking quit behind a parked keychain prompt.
+            match self
+                .shutdown
+                .run(self.session_provider_api_key(session_id))
+                .await?
+            {
+                Ok(key) => key,
+                Err(error) => {
+                    diagnostics::write(
+                        &operation_id,
+                        "session:provider_key_failed",
+                        format!("session_id={session_id} error={error:#}"),
+                    );
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         diagnostics::write(
             &operation_id,
             "session:spawn_start",
@@ -5359,7 +6463,7 @@ impl AcpPool {
             .wrapping_add(1);
         let spawned = self
             .shutdown
-            .run(self.spawn_session(session_id, &operation_id, generation))
+            .run(self.spawn_session(session_id, &operation_id, generation, codex_provider_key))
             .await?;
         let runtime = match spawned {
             Ok(runtime) => Arc::new(runtime),
@@ -5466,6 +6570,7 @@ impl AcpPool {
         pinvou_session_id: &str,
         operation_id: &str,
         generation: u64,
+        codex_provider_key: Option<String>,
     ) -> Result<AcpSession> {
         let backend = self.backend(pinvou_session_id);
         let (mut command, adapter, package_name, package_version) = match backend {
@@ -5473,8 +6578,11 @@ impl AcpPool {
                 let adapter = self.resolve_adapter().context("Codex ACP 尚未安装")?;
                 let mut command = self.adapter_command(&adapter)?;
                 self.configure_codex_path(&mut command)?;
-                self.configure_codex_provider_env(&mut command, pinvou_session_id)
-                    .await?;
+                self.configure_codex_provider_env(
+                    &mut command,
+                    pinvou_session_id,
+                    codex_provider_key,
+                )?;
                 (
                     command,
                     adapter,
@@ -6112,15 +7220,13 @@ impl AcpPool {
 
     /// Codex 的 Provider key 注入：config.toml 只支持 env_key 引用，实际 key 在
     /// spawn 时注入子进程 env。进程 env 已设置时优先（用户显式配置），不覆盖。
-    async fn configure_codex_provider_env(
+    fn configure_codex_provider_env(
         &self,
         command: &mut Command,
         pinvou_session_id: &str,
+        provider_key: Option<String>,
     ) -> Result<()> {
-        if std::env::var_os("OPENAI_API_KEY").is_some_and(|value| !value.is_empty()) {
-            return Ok(());
-        }
-        let Some(key) = self.session_provider_api_key(pinvou_session_id).await? else {
+        let Some(key) = provider_key else {
             return Ok(());
         };
         command.env("OPENAI_API_KEY", key);
@@ -6591,6 +7697,70 @@ fn codex_client_capabilities() -> ClientCapabilities {
 mod tests {
     use super::*;
 
+    /// Both production `status_for` branches (Kimi early-return arm and the
+    /// Codex/Claude tail) populate `keyring_cleanup_warning` from the pool's
+    /// `keyring_cleanup_warnings` map, with `count` and provider-id `details`
+    /// preserved. Runs the real branch code on a `StatusContext` with `app:
+    /// None` (no `AppHandle` needed, no keychain or CLI probe runs because the
+    /// probe closures return None).
+    #[test]
+    fn status_for_both_branches_populate_keyring_cleanup_warning() {
+        crate::platform::test_support::with_temp_home("acp-status-cleanup-warning", || {
+            let kimi_warning = KeyringCleanupWarning {
+                count: 2,
+                details: "pv-k1, pv-k2".to_string(),
+            };
+            let codex_warning = KeyringCleanupWarning {
+                count: 1,
+                details: "pv-c1".to_string(),
+            };
+            let warnings = parking_lot::RwLock::new(HashMap::from([
+                (AgentBackend::KimiAcp, kimi_warning.clone()),
+                (AgentBackend::CodexAcp, codex_warning.clone()),
+            ]));
+            let login_states = parking_lot::RwLock::new(HashMap::new());
+            let installing_agents = parking_lot::RwLock::new(HashSet::new());
+            let install_active = parking_lot::RwLock::new(HashSet::new());
+            let runtime_errors = AgentRuntimeErrors::default();
+            let runtime_probe = parking_lot::RwLock::new(RuntimeProbeCache::default());
+            let codex_upgrade_required = AtomicBool::new(false);
+            let bundled_claude_adapter = None;
+            let context = StatusContext {
+                app: StatusApp(None),
+                login_states: &login_states,
+                installing_agents: &installing_agents,
+                install_active: &install_active,
+                runtime_errors: &runtime_errors,
+                keyring_cleanup_warnings: &warnings,
+                runtime_probe: &runtime_probe,
+                codex_upgrade_required: &codex_upgrade_required,
+                bundled_adapter: None,
+                bundled_claude_adapter: &bundled_claude_adapter,
+                cli_probe_for: &|_| None,
+                cached_agent_authenticated: &|_, _| false,
+                resolve_node: &|_| None,
+            };
+
+            let kimi_status = context.status_for(AgentBackend::KimiAcp);
+            assert_eq!(
+                kimi_status.keyring_cleanup_warning,
+                Some(kimi_warning),
+                "Kimi branch must carry the seeded cleanup warning"
+            );
+            let codex_status = context.status_for(AgentBackend::CodexAcp);
+            assert_eq!(
+                codex_status.keyring_cleanup_warning,
+                Some(codex_warning),
+                "non-Kimi branch must carry the seeded cleanup warning"
+            );
+            let claude_status = context.status_for(AgentBackend::ClaudeAcp);
+            assert_eq!(
+                claude_status.keyring_cleanup_warning, None,
+                "an unseeded backend must serialize without a cleanup warning"
+            );
+        });
+    }
+
     #[test]
     fn official_script_degrade_covers_reachable_unreachable_and_no_npm() {
         // Script source reachable: run as-is, regardless of npm availability.
@@ -6727,6 +7897,53 @@ mod tests {
             missing.contains("cancel_runtime_pending_cards(session_id, None)"),
             "the Missing arm must settle leftover cards before spawning \
              the replacement"
+        );
+        let compact_missing: String = missing.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            compact_missing.contains(".run(self.session_provider_api_key(session_id))"),
+            "the provider-key resolution must stay inside shutdown.run so quit/restart can \
+             cancel it and release the pool sessions lock"
+        );
+        let key_read_at = missing
+            .find("session_provider_api_key(session_id)")
+            .expect("get_or_spawn resolves the provider key");
+        let spawn_marker_at = missing
+            .find("session:spawn_start")
+            .expect("get_or_spawn records the spawn start stage");
+        let match_spawned_at = missing
+            .find("match spawned {")
+            .expect("get_or_spawn matches on the spawned result");
+        let spawn_err_arm_at = match_spawned_at
+            + missing[match_spawned_at..]
+                .find("Err(error) => {")
+                .expect("the spawn match has an Err(error) arm");
+        let spawn_err_arm_end = spawn_err_arm_at
+            + missing[spawn_err_arm_at..]
+                .find("return Err(error);")
+                .expect("the spawn Err arm returns its error");
+        let crash_budget_at = spawn_err_arm_at
+            + missing[spawn_err_arm_at..spawn_err_arm_end]
+                .find("record_crash_at(Instant::now())")
+                .expect("the spawn error arm records a crash-budget slot inside its Err arm");
+        assert!(
+            key_read_at < spawn_marker_at
+                && spawn_marker_at < spawn_err_arm_at
+                && spawn_marker_at < crash_budget_at
+                && crash_budget_at < spawn_err_arm_end,
+            "a credential-read error must return before the spawn-error crash-budget arm \
+             (a keychain failure must not consume a crash-budget slot)"
+        );
+        let key_injector_start = src
+            .find("fn configure_codex_provider_env")
+            .expect("the injector helper exists");
+        let key_injector_rest = &src[key_injector_start..];
+        let key_injector_end = key_injector_rest
+            .find("\n    fn ")
+            .expect("the injector is followed by another fn");
+        let key_injector = &key_injector_rest[..key_injector_end];
+        assert!(
+            !key_injector.contains(".await"),
+            "configure_codex_provider_env must stay a pure injector taking the pre-resolved key"
         );
         assert!(
             missing.contains(

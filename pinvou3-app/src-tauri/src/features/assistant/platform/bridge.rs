@@ -1867,9 +1867,9 @@ impl Pinvou3Bridge {
         local_endpoint: bool,
         credential_context: &str,
     ) -> String {
-        if let Some(reference) = &model.credential_ref {
+        if let Some(reference) = model.validated_credential_reference() {
             let store = shared_credential_store();
-            match store.get(reference) {
+            match store.get(&reference) {
                 Ok(Some(key)) if !key.trim().is_empty() => return key,
                 Ok(_) => {}
                 Err(err) => {
@@ -2047,9 +2047,9 @@ impl Pinvou3Bridge {
             }
         }
         if let Some(credential) = self.prefs.search.credentials.get(&provider) {
-            if let Some(reference) = &credential.credential_ref {
+            if let Some(reference) = credential.stored_reference(provider) {
                 let store = shared_credential_store();
-                match store.get(reference) {
+                match store.get(&reference) {
                     Ok(Some(key)) if !key.trim().is_empty() => return Some(key),
                     Ok(_) => {}
                     Err(err) => {
@@ -2170,13 +2170,9 @@ impl Pinvou3Bridge {
             saved.is_some_and(|saved| saved.is_operator_owned_endpoint());
         let output_tokens = configured_output
             .or_else(|| {
-                is_operator_owned_endpoint
-                    .then_some(())
-                    .and_then(|()| {
-                        crate::core::model_context::operator_owned_output_declaration(
-                            context_tokens,
-                        )
-                    })
+                is_operator_owned_endpoint.then_some(()).and_then(|()| {
+                    crate::core::model_context::operator_owned_output_declaration(context_tokens)
+                })
             })
             // Documented-output anchors (core::model_context): cloud models the
             // base catalog has no output row for would otherwise ride the

@@ -13,6 +13,11 @@ use crate::platform::credential_store::{
     CredentialReference, CredentialState, CredentialStore, SystemCredentialStore,
 };
 
+mod credential;
+pub use credential::{
+    CredentialRestore, CredentialRestoreFailure, PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE,
+    PreviousCredential, capture_previous_credential, restore_credential_after_failed_commit,
+};
 mod search;
 pub use search::{SearchCredential, SearchPrefs, SearchProvider};
 
@@ -793,8 +798,28 @@ impl SavedModel {
     /// `codewhale_config::auth_mode_disables_api_key`). Probe surfaces
     /// (app ladder, CLI `models test`) consult this so a residual stored
     /// credential never rides a probe against a declared-keyless endpoint.
+    /// Scope, stated precisely (round-51 review): the read-side keyless
+    /// guards cover PROBES and REQUESTS — an explicit user reveal
+    /// (`pinvou models show --reveal-key`, the GUI reveal command) still
+    /// reads and returns a retained secret on purpose; do not cite this
+    /// gate as keeping the record credential-free for reveal paths.
     pub fn declares_keyless_auth(&self) -> bool {
         codewhale_config::auth_mode_disables_api_key(self.auth_mode.as_deref())
+    }
+
+    /// Plaintext-migration helper for a record that DECLARES keyless auth:
+    /// drop the plaintext residue and configured bookkeeping WITHOUT
+    /// clearing an existing tracked `credential_ref`. Keeping the reference
+    /// lets the explicit clear lane still find and delete the retained
+    /// keyring entry (and report `cleared` instead of `unchanged`); the
+    /// read-side keyless guards keep the record credential-free meanwhile
+    /// (probes and requests only — an explicit `--reveal-key` / GUI reveal
+    /// still reads the retained entry; deliberate, see
+    /// `declares_keyless_auth`'s scope note).
+    fn mark_keyless_residue_missing(&mut self) {
+        self.credential_state = CredentialState::Missing;
+        self.has_secret = false;
+        self.clear_plaintext_key();
     }
 
     /// ONE definition of "these two records occupy the same identity slot"
@@ -1037,12 +1062,25 @@ impl SavedModel {
             .unwrap_or_else(|| CredentialReference::for_model(&self.id))
     }
 
-    /// Server-validated stored credential pointer: only the canonical model
-    /// keyring service/account for this model id is accepted. Client-supplied
-    /// cross-service or cross-model pointers never survive this filter.
+    /// The stored pointer this model may follow: only a non-empty-account,
+    /// expected-version reference in the model API key service namespace. A
+    /// foreign-service pointer (hand-edited settings naming a
+    /// search/connector/ACP slot) is ignored for reads, overwrites and deletes.
+    /// `UserPrefs` normalization moves non-owner duplicates of a custom account
+    /// and claimants of another row's canonical slot to this model's canonical
+    /// reference (the deterministic first owner is never rewritten). Hand-edited
+    /// permutations of two distinct custom slots cannot be disambiguated
+    /// statelessly and are not claimed to be caught here.
     pub fn validated_credential_reference(&self) -> Option<CredentialReference> {
-        let reference = self.credential_ref.clone()?;
-        (reference == CredentialReference::for_model(&self.id)).then_some(reference)
+        let expected = CredentialReference::for_model(&self.id);
+        self.credential_ref
+            .as_ref()
+            .filter(|reference| {
+                reference.service == expected.service
+                    && reference.version == expected.version
+                    && !reference.account.is_empty()
+            })
+            .cloned()
     }
 }
 
@@ -1543,6 +1581,29 @@ pub(crate) fn scheduled_quarantine_evidence_present() -> bool {
     })
 }
 
+/// Account comparison for credential cross-record guards. Windows Credential
+/// Manager `TargetName` values are case-insensitive (`CREDENTIALW`), while other
+/// platforms' account strings are compared exactly.
+#[cfg(windows)]
+pub(crate) fn credential_accounts_match(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn credential_accounts_match(a: &str, b: &str) -> bool {
+    a == b
+}
+
+#[cfg(windows)]
+pub(crate) fn credential_account_key(account: &str) -> String {
+    account.to_ascii_lowercase()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn credential_account_key(account: &str) -> String {
+    account.to_string()
+}
+
 impl UserPrefs {
     /// One-time migration for #622 ("local models default to the lowest
     /// thinking tier"): pre-#622 settings pages prefilled the local default
@@ -1788,6 +1849,7 @@ impl UserPrefs {
         prefs.migrate_legacy_local_thinking_default();
         prefs.migrate_models();
         prefs.normalize_saved_model_metadata();
+        prefs.normalize_credential_pointers();
         prefs.enforce_memory_locale_policy();
         prefs.sanitize_plaintext_api_keys();
         Some(prefs)
@@ -2057,6 +2119,7 @@ impl UserPrefs {
         prefs.migrate_legacy_local_thinking_default();
         prefs.migrate_models();
         prefs.normalize_saved_model_metadata();
+        let credential_pointers_changed = prefs.normalize_credential_pointers();
         // deferred_search_deletes is intentionally ignored here: a Delete
         // action never reaches disk through the app's own flows
         // (mark_missing clears credential_action before anything persists),
@@ -2077,7 +2140,8 @@ impl UserPrefs {
             || local_thinking_default_migrated
             || migration.settings_sanitized
             || memory_policy_changed
-            || color_scheme_derived;
+            || color_scheme_derived
+            || credential_pointers_changed;
         if should_persist_normalization(
             allow_normalization_persist,
             persist_normalized,
@@ -2163,6 +2227,7 @@ impl UserPrefs {
         normalized.search.normalize();
         normalized.enforce_memory_locale_policy();
         normalized.normalize_saved_model_metadata();
+        normalized.normalize_credential_pointers();
         for model in &mut normalized.advanced.saved_models {
             model.normalize_route_limits();
         }
@@ -2333,6 +2398,7 @@ impl UserPrefs {
                 }
             });
         }
+        prefs.normalize_credential_pointers();
         if let Err(error) = prefs.save_unlocked() {
             // In-lock recovery (review P2): the caller's failure rollback
             // runs BEFORE either lock is released — a restore executed
@@ -2369,6 +2435,169 @@ impl UserPrefs {
         for model in &mut self.advanced.saved_models {
             model.normalize_record();
         }
+    }
+
+    /// Rewrites stored credential pointers that name an empty account, another
+    /// live sibling model's canonical slot, or another live search credential's
+    /// canonical slot / tracked `credential_ref` account back to the record's
+    /// own canonical reference. Legacy noncanonical accounts that no sibling
+    /// claims stay honored. Returns true when any pointer changed so load
+    /// normalization can persist the repair.
+    pub fn normalize_credential_pointers(&mut self) -> bool {
+        // Repair only:
+        //  - empty-account pointers -> own canonical (no keyring entry can exist
+        //    under an empty account, so this never detaches a live key), and
+        //  - canonical-slot claims of ANOTHER live record (canonical accounts
+        //    are owned by their named id; the named record itself is never
+        //    rewritten because `own canonical` short-circuits first), and
+        //  - non-owner duplicates of a shared noncanonical custom account: ONE
+        //    deterministic first claimant per custom account (saved_models Vec
+        //    order for models; fixed provider priority for search) KEEPS the
+        //    custom pointer, while later non-owner claimants fall back to their
+        //    own canonical slots in memory. That way duplicating a record block
+        //    never detaches the original row from its custom secret.
+        // Only validated pointers claim accounts: version-mismatched refs are
+        // ignored by validators and must not evict a valid custom pointer.
+        // Honest boundary: stateless load cannot distinguish a hand-edited
+        // permutation of two DIFFERENT custom slots from two intentional custom
+        // slots (each has one claimant). App/CLI saves never synthesize or swap
+        // custom pointers; they always write server-derived canonical slots.
+        let models = &mut self.advanced.saved_models;
+        let model_service = CredentialReference::for_model("").service;
+        let canonical_accounts: Vec<String> = models
+            .iter()
+            .map(|model| CredentialReference::for_model(&model.id).account)
+            .collect();
+        let validated_accounts: Vec<Option<String>> = models
+            .iter()
+            .map(|model| {
+                model
+                    .validated_credential_reference()
+                    .map(|reference| reference.account)
+            })
+            .collect();
+        let own_canonical_accounts: Vec<String> = canonical_accounts.clone();
+        let mut custom_owners: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (index, account) in validated_accounts.iter().enumerate() {
+            if let Some(account) = account
+                && !credential_accounts_match(account, &own_canonical_accounts[index])
+            {
+                custom_owners
+                    .entry(credential_account_key(account))
+                    .or_insert(index);
+            }
+        }
+        let mut changed = false;
+
+        for (index, model) in models.iter_mut().enumerate() {
+            let own_canonical = CredentialReference::for_model(&model.id);
+            let replace = match model.credential_ref.as_ref() {
+                Some(reference) if reference.service == model_service => {
+                    if reference.account.is_empty() {
+                        true
+                    } else if reference.version != own_canonical.version
+                        || credential_accounts_match(&reference.account, &own_canonical.account)
+                    {
+                        false
+                    } else {
+                        canonical_accounts
+                            .iter()
+                            .enumerate()
+                            .any(|(other, account)| {
+                                other != index
+                                    && credential_accounts_match(account, &reference.account)
+                            })
+                            || custom_owners
+                                .get(&credential_account_key(&reference.account))
+                                .is_some_and(|owner| *owner != index)
+                    }
+                }
+                _ => false,
+            };
+            if replace {
+                model.credential_ref = Some(own_canonical);
+                changed = true;
+            }
+        }
+
+        let search_service = SearchProvider::Tavily.credential_reference().service;
+        // Fixed deterministic priority: Tavily (default primary provider)
+        // first, then remaining providers in fixed order — never HashMap key
+        // iteration order, which is randomized per process.
+        let all_search_providers = [
+            SearchProvider::Tavily,
+            SearchProvider::Bing,
+            SearchProvider::Metaso,
+            SearchProvider::Bocha,
+            SearchProvider::Baidu,
+        ];
+        let search_keys: Vec<SearchProvider> = all_search_providers
+            .iter()
+            .copied()
+            .filter(|provider| self.search.credentials.contains_key(provider))
+            .collect();
+        let search_validated: Vec<Option<String>> = search_keys
+            .iter()
+            .map(|provider| {
+                self.search
+                    .credentials
+                    .get(provider)
+                    .and_then(|credential| credential.stored_reference(*provider))
+                    .map(|reference| reference.account)
+            })
+            .collect();
+        let mut search_custom_owners: std::collections::HashMap<String, SearchProvider> =
+            std::collections::HashMap::new();
+        for (pos, account) in search_validated.iter().enumerate() {
+            if let Some(account) = account {
+                let own = search_keys[pos].credential_reference().account;
+                if !credential_accounts_match(account, &own) {
+                    search_custom_owners
+                        .entry(credential_account_key(account))
+                        .or_insert(search_keys[pos]);
+                }
+            }
+        }
+
+        for provider in &search_keys {
+            let own_canonical = provider.credential_reference();
+            let replace = match self
+                .search
+                .credentials
+                .get(provider)
+                .and_then(|credential| credential.credential_ref.as_ref())
+            {
+                Some(reference) if reference.service == search_service => {
+                    if reference.account.is_empty() {
+                        true
+                    } else if reference.version != own_canonical.version
+                        || credential_accounts_match(&reference.account, &own_canonical.account)
+                    {
+                        false
+                    } else {
+                        let other_canonical_slot = all_search_providers.iter().any(|other| {
+                            *other != *provider
+                                && credential_accounts_match(
+                                    &other.credential_reference().account,
+                                    &reference.account,
+                                )
+                        });
+                        let non_owner_custom = search_custom_owners
+                            .get(&credential_account_key(&reference.account))
+                            .is_some_and(|owner| owner != provider);
+                        other_canonical_slot || non_owner_custom
+                    }
+                }
+                _ => false,
+            };
+            if replace && let Some(credential) = self.search.credentials.get_mut(provider) {
+                credential.credential_ref = Some(own_canonical);
+                changed = true;
+            }
+        }
+
+        changed
     }
 
     fn enforce_memory_locale_policy(&mut self) -> bool {
@@ -2468,9 +2697,16 @@ impl UserPrefs {
         &mut self,
         store: &dyn CredentialStore,
     ) -> CredentialMigrationResult {
+        self.normalize_credential_pointers();
         let mut result = CredentialMigrationResult::default();
+        // The models the per-model loop already counted as skipped (round-51
+        // review): the profile-level branch can target the SAME model, and
+        // counting it again made `skipped_count` double-count a keyless
+        // profile target (informational only, but honest counts are the
+        // contract).
+        let mut skipped_model_indices = std::collections::HashSet::new();
 
-        for model in &mut self.advanced.saved_models {
+        for (model_index, model) in self.advanced.saved_models.iter_mut().enumerate() {
             let key = model.api_key.trim().to_string();
             if key.is_empty() {
                 // 明文 key 为空(keep_existing 场景):不盲改 credential_state。
@@ -2479,12 +2715,35 @@ impl UserPrefs {
                 // 会导致存储里是空值却显示"已配置"(假阳性 → 401)。
                 if model.credential_ref.is_none() {
                     result.skipped_count += 1;
+                    skipped_model_indices.insert(model_index);
                 }
                 model.clear_plaintext_key();
                 continue;
             }
 
-            let reference = model.credential_reference();
+            // A record that DECLARES keyless auth must not gain a stored
+            // credential: migrating its plaintext residue would recreate
+            // the declared+configured dual state the GUI's intercept and
+            // the CLI's keyless edit exist to dismantle — the declaration
+            // wins (round-51 review). The residue is dropped with the file
+            // sanitize and the record's configured state is cleared while
+            // an existing tracked `credential_ref` is preserved, so the
+            // explicit clear lane can still delete the retained keyring
+            // entry; that entry is NOT deleted here — on the load path a
+            // delete cannot be ordered after a commit (the same benign-
+            // orphan direction as `deferred_search_deletes`), and the
+            // read-side guards keep it inert meanwhile.
+            if model.declares_keyless_auth() {
+                model.mark_keyless_residue_missing();
+                result.skipped_count += 1;
+                skipped_model_indices.insert(model_index);
+                result.settings_sanitized = true;
+                continue;
+            }
+
+            let reference = model
+                .validated_credential_reference()
+                .unwrap_or_else(|| CredentialReference::for_model(&model.id));
             match store.set(&reference, &key) {
                 Ok(()) => {
                     model.mark_configured(reference);
@@ -2520,22 +2779,44 @@ impl UserPrefs {
                 .or_else(|| (!self.advanced.saved_models.is_empty()).then_some(0));
             if let Some(index) = model_index {
                 let model = &mut self.advanced.saved_models[index];
-                let reference = model.credential_reference();
-                match store.set(&reference, &key) {
-                    Ok(()) => {
-                        model.mark_configured(reference);
-                        result.migrated_count += 1;
-                        result.settings_sanitized = true;
-                        self.advanced.custom_api_key = None;
+                if model.declares_keyless_auth() {
+                    // The profile-level legacy credential obeys the same
+                    // declaration-wins rule as the per-model plaintext
+                    // field (round-51 review): no keyring write and no
+                    // configured stamp for a declared-keyless target, drop
+                    // the plaintext field with the sanitize, and keep any
+                    // tracked reference so explicit clear can delete it.
+                    model.mark_keyless_residue_missing();
+                    // One skip per model: when the profile target is the
+                    // same model the per-model loop already counted (an
+                    // empty ref-less model, or a keyless residue), adding
+                    // a second count here double-counted it (round-51
+                    // review).
+                    if !skipped_model_indices.contains(&index) {
+                        result.skipped_count += 1;
                     }
-                    Err(err) => {
-                        eprintln!(
-                            "[pinvou3-app] custom_api_key migration failed for model {}: {}",
-                            model.id,
-                            err.user_message()
-                        );
-                        model.credential_state = CredentialState::Unavailable;
-                        result.failed_model_ids.push(model.id.clone());
+                    result.settings_sanitized = true;
+                    self.advanced.custom_api_key = None;
+                } else {
+                    let reference = model
+                        .validated_credential_reference()
+                        .unwrap_or_else(|| CredentialReference::for_model(&model.id));
+                    match store.set(&reference, &key) {
+                        Ok(()) => {
+                            model.mark_configured(reference);
+                            result.migrated_count += 1;
+                            result.settings_sanitized = true;
+                            self.advanced.custom_api_key = None;
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[pinvou3-app] custom_api_key migration failed for model {}: {}",
+                                model.id,
+                                err.user_message()
+                            );
+                            model.credential_state = CredentialState::Unavailable;
+                            result.failed_model_ids.push(model.id.clone());
+                        }
                     }
                 }
             }
@@ -2543,8 +2824,7 @@ impl UserPrefs {
             self.advanced.custom_api_key = None;
         }
 
-        if self.search.normalized_api_key().is_some() {
-            self.search.promote_legacy_top_level_api_key();
+        if self.search.promote_legacy_api_key() {
             result.settings_sanitized = true;
         } else if self.search.api_key.is_some() {
             self.search.api_key = None;
@@ -2569,7 +2849,11 @@ impl UserPrefs {
                         credential.mark_missing();
                         result.settings_sanitized = true;
                     } else {
-                        let reference = provider.credential_reference();
+                        // The STORED pointer is authoritative (round-51
+                        // review, aligned with the CLI's Replace lane and
+                        // `models edit`): a legacy record's live secret sits
+                        // at the slot its `credential_ref` names.
+                        let reference = credential.replace_reference(*provider);
                         match store.set(&reference, &key) {
                             Ok(()) => {
                                 credential.mark_configured(reference);
@@ -2606,7 +2890,7 @@ impl UserPrefs {
                     // failure merely orphans the credential (the benign
                     // direction — the reference is deterministic per provider,
                     // so a re-set overwrites the orphan).
-                    if let Some(reference) = credential.credential_ref.clone().or_else(|| {
+                    if let Some(reference) = credential.stored_reference(*provider).or_else(|| {
                         provider
                             .supports_api_key()
                             .then(|| provider.credential_reference())
@@ -2655,11 +2939,12 @@ impl UserPrefs {
             }
             if env_override {
                 model.credential_state = CredentialState::EnvOverride;
-                model.has_secret = model.credential_ref.is_some();
+                model.has_secret = model.validated_credential_reference().is_some();
                 model.clear_plaintext_key();
                 continue;
             }
-            let Some(reference) = model.credential_ref.clone() else {
+            let Some(reference) = model.validated_credential_reference() else {
+                model.credential_ref = None;
                 model.mark_missing();
                 continue;
             };
@@ -2685,11 +2970,12 @@ impl UserPrefs {
                     .unwrap_or(false)
             }) {
                 credential.credential_state = CredentialState::EnvOverride;
-                credential.has_secret = credential.credential_ref.is_some();
+                credential.has_secret = credential.stored_reference(*provider).is_some();
                 credential.clear_plaintext_key();
                 continue;
             }
-            let Some(reference) = credential.credential_ref.clone() else {
+            let Some(reference) = credential.stored_reference(*provider) else {
+                credential.credential_ref = None;
                 credential.mark_missing();
                 continue;
             };
@@ -7743,6 +8029,378 @@ mod tests {
     }
 
     #[test]
+    fn validated_credential_reference_accepts_only_model_service_namespace() {
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        let mut model = prefs.advanced.saved_models[0].clone();
+        model.id = "m-ns".to_owned();
+        assert_eq!(model.validated_credential_reference(), None);
+
+        for foreign in [
+            CredentialReference::for_search_provider("tavily"),
+            CredentialReference::for_acp_provider("codex", "p1"),
+        ] {
+            model.credential_ref = Some(foreign);
+            assert_eq!(
+                model.validated_credential_reference(),
+                None,
+                "foreign-service pointers are ignored"
+            );
+        }
+
+        let canonical = CredentialReference::for_model(&model.id);
+        model.credential_ref = Some(canonical.clone());
+        assert_eq!(model.validated_credential_reference(), Some(canonical));
+
+        let noncanonical = CredentialReference {
+            service: CredentialReference::for_model(&model.id).service,
+            account: "legacy:custom-model-slot".to_owned(),
+            version: 1,
+        };
+        model.credential_ref = Some(noncanonical.clone());
+        assert_eq!(
+            model.validated_credential_reference(),
+            Some(noncanonical),
+            "legacy noncanonical accounts in the model service stay honored"
+        );
+
+        model.credential_ref = Some(CredentialReference {
+            account: String::new(),
+            ..model.credential_reference()
+        });
+        assert_eq!(
+            model.validated_credential_reference(),
+            None,
+            "an empty account is rejected (keyring Cred::build rejects it too)"
+        );
+    }
+
+    #[test]
+    fn normalize_credential_pointers_preserves_original_owner_on_load_and_ignores_invalid_version_claims()
+     {
+        crate::platform::test_support::with_temp_home("normalize-owner-preserved", || {
+            let model_service = CredentialReference::for_model("m").service;
+            let custom_ptr = |account: &str, version: u32| CredentialReference {
+                service: model_service.clone(),
+                account: account.to_string(),
+                version,
+            };
+            let mut prefs = UserPrefs::default();
+            prefs.migrate_models();
+            let base = prefs.advanced.saved_models[0].clone();
+            let row = |id: &str, reference: CredentialReference| {
+                let mut r = base.clone();
+                r.id = id.to_string();
+                r.credential_ref = Some(reference);
+                r
+            };
+            let shared_custom = custom_ptr("legacy:original-owner-custom", 1);
+            prefs.advanced.saved_models = vec![
+                row("owner-a", shared_custom.clone()),
+                row("duplicate-b", shared_custom.clone()),
+            ];
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, serde_json::to_vec_pretty(&prefs).unwrap()).unwrap();
+
+            let loaded = UserPrefs::load();
+            assert_eq!(
+                loaded
+                    .model_by_id("owner-a")
+                    .and_then(|m| m.validated_credential_reference()),
+                Some(shared_custom.clone()),
+                "load() must never detach the original owner from its custom pointer"
+            );
+            assert_eq!(
+                loaded
+                    .model_by_id("duplicate-b")
+                    .and_then(|m| m.credential_ref.clone()),
+                Some(CredentialReference::for_model("duplicate-b")),
+                "the non-owner duplicate falls back to its own canonical slot"
+            );
+            let on_disk: UserPrefs =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                on_disk
+                    .model_by_id("owner-a")
+                    .and_then(|m| m.credential_ref.clone()),
+                Some(shared_custom.clone()),
+                "owner's on-disk credential_ref stays on its custom slot after load persist"
+            );
+
+            let mut p2 = UserPrefs::default();
+            p2.migrate_models();
+            let base2 = p2.advanced.saved_models[0].clone();
+            let mut c_row = base2.clone();
+            c_row.id = "impostor-c".into();
+            c_row.credential_ref = Some(custom_ptr("legacy:d-valid-custom", 99));
+            let mut d_row = base2;
+            d_row.id = "valid-d".into();
+            d_row.credential_ref = Some(custom_ptr("legacy:d-valid-custom", 1));
+            p2.advanced.saved_models = vec![c_row, d_row];
+            assert!(!p2.normalize_credential_pointers());
+            assert_eq!(
+                p2.model_by_id("valid-d")
+                    .and_then(|m| m.credential_ref.clone()),
+                Some(custom_ptr("legacy:d-valid-custom", 1)),
+                "a version-99 invalid pointer never evicts a valid version-1 custom pointer"
+            );
+        });
+    }
+
+    fn normalize_credential_pointers_rewrites_sibling_claims_and_keeps_unclaimed() {
+        let model_service = CredentialReference::for_model("m").service;
+        let custom_ptr = |account: &str| CredentialReference {
+            service: model_service.clone(),
+            account: account.to_string(),
+            version: 1,
+        };
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        let base = prefs.advanced.saved_models[0].clone();
+        let model_row = |id: &str, reference: Option<CredentialReference>| {
+            let mut row = base.clone();
+            row.id = id.to_string();
+            row.credential_ref = reference;
+            row
+        };
+        let a_tracked = custom_ptr("legacy:model-a-slot");
+        prefs.advanced.saved_models = vec![
+            model_row("model-a", Some(a_tracked.clone())),
+            model_row("model-b", Some(CredentialReference::for_model("model-a"))),
+            model_row("model-c", Some(a_tracked.clone())),
+            model_row("model-d", Some(custom_ptr(""))),
+            model_row("model-e", Some(custom_ptr("legacy:unclaimed-model-e"))),
+        ];
+
+        let search_custom = |account: &str| CredentialReference {
+            service: SearchProvider::Tavily.credential_reference().service,
+            account: account.to_string(),
+            version: 1,
+        };
+        let tavily_tracked = search_custom("legacy:tavily-custom-slot");
+        prefs.search.credentials = [
+            (
+                SearchProvider::Tavily,
+                SearchCredential {
+                    credential_ref: Some(tavily_tracked.clone()),
+                    has_secret: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                SearchProvider::Bocha,
+                SearchCredential {
+                    credential_ref: Some(SearchProvider::Tavily.credential_reference()),
+                    has_secret: true,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        assert!(prefs.normalize_credential_pointers());
+
+        let reference_for = |prefs: &UserPrefs, id: &str| {
+            prefs
+                .model_by_id(id)
+                .and_then(|model| model.validated_credential_reference())
+        };
+        assert_eq!(
+            reference_for(&prefs, "model-b"),
+            Some(CredentialReference::for_model("model-b"))
+        );
+        assert_eq!(
+            reference_for(&prefs, "model-c"),
+            Some(CredentialReference::for_model("model-c")),
+            "a sibling's tracked noncanonical credential_ref account is also protected"
+        );
+        assert_eq!(
+            reference_for(&prefs, "model-d"),
+            Some(CredentialReference::for_model("model-d")),
+            "an empty stored account normalizes to the model's canonical ref"
+        );
+        assert_eq!(
+            reference_for(&prefs, "model-e"),
+            Some(custom_ptr("legacy:unclaimed-model-e")),
+            "an unclaimed legacy noncanonical account stays honored"
+        );
+        assert_eq!(
+            reference_for(&prefs, "model-a"),
+            Some(a_tracked.clone()),
+            "the deterministic first claimant keeps its custom account so the original owner is never detached"
+        );
+
+        let bocha = &prefs.search.credentials[&SearchProvider::Bocha];
+        assert_eq!(
+            bocha.stored_reference(SearchProvider::Bocha),
+            Some(SearchProvider::Bocha.credential_reference())
+        );
+        assert_eq!(
+            prefs
+                .search
+                .credentials
+                .get(&SearchProvider::Tavily)
+                .and_then(|credential| credential.stored_reference(SearchProvider::Tavily)),
+            Some(search_custom("legacy:tavily-custom-slot"))
+        );
+
+        // Bocha pointing at Tavily's TRACKED noncanonical slot must also fall back.
+        prefs
+            .search
+            .credentials
+            .get_mut(&SearchProvider::Bocha)
+            .unwrap()
+            .credential_ref = Some(tavily_tracked);
+        assert!(prefs.normalize_credential_pointers());
+        assert_eq!(
+            prefs.search.credentials[&SearchProvider::Bocha]
+                .replace_reference(SearchProvider::Bocha),
+            SearchProvider::Bocha.credential_reference()
+        );
+        // Idempotent once clean.
+        assert!(!prefs.normalize_credential_pointers());
+    }
+
+    /// The migration must not PRODUCE the declared+configured dual state
+    /// the GUI's intercept and the CLI's keyless edit exist to dismantle
+    /// (round-51 review): a record declaring `auth_mode: "none"` with a
+    /// plaintext residue keeps the declaration, drops the residue with the
+    /// file sanitize, and is marked missing — WITHOUT a keyring write, and
+    /// a stale entry a pre-guard migration already put under the record's
+    /// reference is left alone (the benign-orphan direction on the load
+    /// path). This record has no tracked reference to carry; the sibling
+    /// test below pins that an ALREADY-TRACKED reference is preserved so
+    /// explicit clear can still remove its keyring entry.
+    #[test]
+    fn migrate_declared_keyless_record_drops_the_residue_without_a_keyring_write() {
+        let store = MemoryCredentialStore::default();
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        let reference = prefs.advanced.saved_models[0].credential_reference();
+        store
+            .set(&reference, "sk-earlier-migration")
+            .expect("seed the stale dual-state entry");
+        prefs.advanced.saved_models[0].auth_mode = Some("none".to_owned());
+        prefs.advanced.saved_models[0].api_key = "sk-legacy-residue".to_owned();
+
+        let result = prefs.migrate_plaintext_api_keys_with_store(&store);
+
+        assert_eq!(result.migrated_count, 0);
+        assert_eq!(result.skipped_count, 1);
+        assert!(result.settings_sanitized);
+        assert!(result.failed_model_ids.is_empty());
+        let model = &prefs.advanced.saved_models[0];
+        assert!(
+            model.declares_keyless_auth(),
+            "the keyless declaration must be kept"
+        );
+        assert_eq!(model.credential_state, CredentialState::Missing);
+        assert!(model.credential_ref.is_none());
+        assert!(model.api_key.is_empty());
+        assert_eq!(
+            store.get(&reference).unwrap().as_deref(),
+            Some("sk-earlier-migration"),
+            "the stale entry must be left alone, not deleted on load"
+        );
+    }
+
+    /// Round-51 review: a declared-keyless record that already TRACKS a
+    /// credential reference must keep that reference through migration even
+    /// while its configured state is cleared — otherwise the retained
+    /// keyring entry becomes untracked and a later explicit clear reports
+    /// `unchanged` instead of deleting it. The migration still performs no
+    /// keyring write/delete and drops the plaintext residue.
+    #[test]
+    fn migrate_declared_keyless_record_preserves_tracked_reference_for_explicit_clear() {
+        let store = MemoryCredentialStore::default();
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        let tracked = CredentialReference::for_model(&prefs.advanced.saved_models[0].id);
+        store
+            .set(&tracked, "sk-tracked-before-migration")
+            .expect("seed the tracked entry");
+        let model = &mut prefs.advanced.saved_models[0];
+        model.auth_mode = Some("none".to_owned());
+        model.api_key = "sk-legacy-residue".to_owned();
+        model.credential_ref = Some(tracked.clone());
+        model.credential_state = CredentialState::Configured;
+        model.has_secret = true;
+
+        let result = prefs.migrate_plaintext_api_keys_with_store(&store);
+
+        assert_eq!(result.migrated_count, 0);
+        assert_eq!(result.skipped_count, 1);
+        assert!(result.settings_sanitized);
+        assert!(result.failed_model_ids.is_empty());
+        let model = &prefs.advanced.saved_models[0];
+        assert!(model.declares_keyless_auth());
+        assert_eq!(model.credential_state, CredentialState::Missing);
+        assert!(!model.has_secret);
+        assert!(model.api_key.is_empty());
+        assert_eq!(
+            model.credential_ref,
+            Some(tracked.clone()),
+            "the tracked reference must survive migration so explicit clear can delete it"
+        );
+        assert_eq!(
+            store.get(&tracked).unwrap().as_deref(),
+            Some("sk-tracked-before-migration"),
+            "the keyring entry is retained for the explicit clear lane"
+        );
+    }
+
+    /// Round-51 review: the legacy PROFILE-LEVEL credential
+    /// (`advanced.custom_api_key`) obeys the same declaration-wins rule as
+    /// the per-model plaintext field. When the selected target declares
+    /// keyless auth, migration must not write the keyring or stamp it
+    /// configured; it drops the plaintext field and preserves any tracked
+    /// reference for explicit cleanup.
+    #[test]
+    fn migrate_profile_level_custom_api_key_respects_declared_keyless_model() {
+        let store = MemoryCredentialStore::default();
+        let mut prefs = UserPrefs::default();
+        prefs.migrate_models();
+        let tracked = CredentialReference::for_model(&prefs.advanced.saved_models[0].id);
+        store
+            .set(&tracked, "sk-tracked-profile")
+            .expect("seed the tracked entry");
+        prefs.advanced.active_model_id = Some(prefs.advanced.saved_models[0].id.clone());
+        let model = &mut prefs.advanced.saved_models[0];
+        model.auth_mode = Some("none".to_owned());
+        model.credential_ref = Some(tracked.clone());
+        model.credential_state = CredentialState::Configured;
+        model.has_secret = true;
+        prefs.advanced.custom_api_key = Some("sk-legacy-profile-secret".into());
+
+        let result = prefs.migrate_plaintext_api_keys_with_store(&store);
+
+        assert_eq!(result.migrated_count, 0);
+        assert_eq!(result.skipped_count, 1);
+        assert!(result.settings_sanitized);
+        assert!(result.failed_model_ids.is_empty());
+        assert!(
+            prefs.advanced.custom_api_key.is_none(),
+            "the profile-level plaintext field must be dropped, not persisted"
+        );
+        let model = &prefs.advanced.saved_models[0];
+        assert!(model.declares_keyless_auth());
+        assert_eq!(model.credential_state, CredentialState::Missing);
+        assert!(!model.has_secret);
+        assert_eq!(
+            model.credential_ref,
+            Some(tracked.clone()),
+            "the tracked reference must survive migration for explicit clear"
+        );
+        assert_eq!(
+            store.get(&tracked).unwrap().as_deref(),
+            Some("sk-tracked-profile"),
+            "migration must not overwrite the keyring entry with the legacy profile key"
+        );
+    }
+
+    #[test]
     fn migrate_custom_api_key_to_active_model_with_memory_store() {
         let store = MemoryCredentialStore::default();
         let mut prefs = UserPrefs::default();
@@ -8650,7 +9308,8 @@ mod tests {
             vision_model_id: None,
             api_key: String::new(),
             credential_ref: Some(crate::platform::credential_store::CredentialReference {
-                service: "pinvou3-test".to_string(),
+                service: crate::platform::credential_store::CredentialReference::for_model("m1")
+                    .service,
                 account: "m1".to_string(),
                 version: 1,
             }),

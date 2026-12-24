@@ -61,9 +61,11 @@ use pinvou3_lib::platform::credential_store::{
     CredentialReference, CredentialState, CredentialStore, SystemCredentialStore, redact_secret,
 };
 use pinvou3_lib::platform::prefs::{
-    ColorScheme, CredentialStateOps, Language, MODEL_API_KEY_ENV_OVERRIDE,
-    MODEL_PROVIDER_KIND_CODING_PLAN, MODEL_PROVIDER_KIND_CUSTOM, MODEL_PROVIDER_KIND_OFFICIAL_API,
-    ModelPreset, SavedModel, SearchProvider, Theme, UserPrefs,
+    ColorScheme, CredentialRestore, CredentialRestoreFailure, CredentialStateOps, Language,
+    MODEL_API_KEY_ENV_OVERRIDE, MODEL_PROVIDER_KIND_CODING_PLAN, MODEL_PROVIDER_KIND_CUSTOM,
+    MODEL_PROVIDER_KIND_OFFICIAL_API, ModelPreset, PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE,
+    PreviousCredential, SavedModel, SearchProvider, Theme, UserPrefs, capture_previous_credential,
+    restore_credential_after_failed_commit,
 };
 
 use crate::support::{
@@ -1447,6 +1449,19 @@ fn add<S: CredentialStore>(
     // reported without side effects.
     let secret = resolve_secret(&api_key_env, api_key_stdin)?;
     let stores_secret = secret.is_some();
+    // The EXACT string the keyring write stores (the trimmed secret), kept
+    // for the commit-failure rollback: the shared restore's peer guard
+    // compares the backend against what THIS call wrote, so it must be the
+    // stored bytes. The snapshot is taken before the transaction owns
+    // `saved` (the api_key is fixed at setup — only the id mutates inside
+    // the conversion branch); `resolve_secret` already trims and
+    // `apply_new_model_credential` trims again through `secret_for_storage`,
+    // so the two agree byte for byte.
+    let written_secret = secret
+        .as_deref()
+        .map(secret_for_storage)
+        .unwrap_or_default()
+        .to_owned();
     let id = new_model_id();
     let saved = SavedModel {
         id: id.clone(),
@@ -1480,30 +1495,18 @@ fn add<S: CredentialStore>(
     // retains the stock id, because the reference the write creates then
     // differs from the fresh id's (round-36 review J P2, round five).
     let rollback_reference = std::cell::RefCell::new(saved.credential_reference());
-    // The secret value THIS transaction will write, snapshotted before the
-    // transaction owns `saved`: the rollback's peer guard compares the
-    // backend against exactly what the write put there (the api_key is fixed
-    // at setup — only the id mutates inside the conversion branch).
-    let rollback_written = secret_for_storage(&saved.api_key).to_owned();
     // Whether the keyring write actually happened inside the closure: a
     // failure BEFORE it (the vision-model gate below) must not delete a
     // reference nothing was stored under — a never-written reference errors
     // on most keyrings, and the module's other rollback lanes gate on
     // "written" for exactly that reason.
     let credential_written = std::sync::atomic::AtomicBool::new(false);
-    // Scope honesty (round-10 review): this lane runs NO capture read, so
-    // the recovery hook's `Some(Ok(None))` snapshot assumes absence instead
-    // of verifying it. The stock-conversion branch repoints
-    // `rollback_reference` and can then overwrite a PRE-EXISTING secret at
-    // the repointed reference without capturing it — an uncaptured-orphan
-    // residual specific to this CLI add lane (the GUI `apply_model_credential`
-    // lane now captures its canonical slot unconditionally; tracked in #992).
-    // Reachable only
-    // via hand-edited settings.json carrying first_run_synthesized +
-    // credential_ref on the synthesized stock row; the pre-change base was
-    // strictly worse (no in-lock rollback at all). On a failed commit the
-    // peer-guarded delete then removes the overwritten entry rather than
-    // restoring the uncaptured secret.
+    // Restore record armed right before the keyring write: captures the
+    // previous value at the (possibly stock-converted) rollback reference
+    // authoritatively so a failed commit restores it instead of deleting an
+    // uncaptured pre-existing secret. `Unreachable` keeps the fresh-add
+    // first-key carve-out (a CLI add has no stored pointer verified).
+    let credential_restore = std::cell::RefCell::new(None::<CredentialRestore>);
     // The upsert may reconcile the fresh id onto an existing record with the
     // same canonical identity (review P2); callers must print/activate the
     // id that actually persisted, captured from inside the transaction.
@@ -1618,8 +1621,27 @@ fn add<S: CredentialStore>(
                     ));
                 }
             }
+            let rollback_reference_now = rollback_reference.borrow().clone();
+            let previous = if stores_secret {
+                match capture_previous_credential(store, &rollback_reference_now) {
+                    PreviousCredential::Present(value) => Some(value),
+                    PreviousCredential::Absent | PreviousCredential::Unreachable => None,
+                    PreviousCredential::ReadFailed(message) => {
+                        return Err(format!("credential store unavailable: {message}"));
+                    }
+                }
+            } else {
+                None
+            };
             let stored = apply_new_model_credential(store, saved.clone())
                 .map_err(|error| format!("credential store unavailable: {error}"))?;
+            if stores_secret {
+                *credential_restore.borrow_mut() = Some(CredentialRestore::for_write(
+                    rollback_reference_now,
+                    previous,
+                    written_secret.clone(),
+                ));
+            }
             credential_written.store(true, std::sync::atomic::Ordering::Release);
             let persisted = prefs.upsert_model(stored)?;
             if retired_stock_was_active.get() {
@@ -1635,40 +1657,38 @@ fn add<S: CredentialStore>(
         || {
             // In-lock rollback (runs while BOTH prefs guards are still held):
             // the closure may have stored the keyring secret before the save
-            // failed — delete it so no orphaned entry outlives the model.
-            // `rollback_reference` names the reference the write actually
-            // created (the conversion branch repoints it at the retained
-            // stock id), covering both the fresh and the collision paths.
-            // REVIEW round-8 (review MAJOR follow-up): the peer guard used to
-            // be re-implemented inline (get_authoritative → compare →
-            // delete), the third copy of `rollback_keyring_write`'s flow and
-            // clause text in this file; the helper now carries it — same
-            // authoritative (cache-bypassing) comparison, same
-            // skip-if-peer-moved, same surfaced clauses, verified by the add
-            // lane's peer pin (`add_commit_failure_leaves_a_peer_
-            // committed_secret_alone`). Residual (disclosed in the helper's
-            // doc): a NON-flock writer can still commit inside the guard→
-            // delete sub-window — the settings flock serializes only app
-            // writers.
+            // failed — undo that write so no orphaned entry outlives the
+            // model. `rollback_reference` names the reference the write
+            // actually created (the conversion branch repoints it at the
+            // retained stock id), covering both the fresh and the collision
+            // paths.
+            //
+            // The undo runs through the shared peer-guarded restore
+            // (consolidated from the former local rollback helper): a
+            // concurrent writer that committed ITS OWN secret for the same
+            // reference inside the window must keep it, and the captured
+            // previous value (taken authoritatively before the write) is
+            // restored when the failed save overwrote one — on the stock
+            // conversion path the rollback reference is the RETAINED stock
+            // id, a reference another process can legitimately own. The
+            // guard compares the BACKEND against the value THIS call wrote
+            // (`written_secret`), so a reference that moved is left alone.
+            // Residual (the same unclosable sub-window the shared restore's
+            // doc discloses): a NON-flock writer can still commit between
+            // the guard read and the restoring set/delete — the settings
+            // flock serializes only app writers.
             if stores_secret && credential_written.load(std::sync::atomic::Ordering::Acquire) {
                 let reference = rollback_reference.borrow().clone();
-                // `Some(Ok(None))` records verified absence, but no capture
-                // read ran on this lane — absence is assumed. Scope honesty:
-                // the CLI add lane's own uncaptured-orphan residual (the GUI
-                // lane now captures unconditionally; tracked in #992) — the stock-conversion
-                // branch can overwrite a pre-existing secret at the
-                // repointed reference without capture (hand-edited
-                // settings.json with first_run_synthesized + credential_ref
-                // only), so a failed commit deletes the overwritten entry
-                // instead of restoring the uncaptured secret (base was
-                // strictly worse). See the snapshot comment at
-                // `credential_written` above.
-                rollback_keyring_write(
-                    store,
-                    &reference,
-                    Some(rollback_written.clone()),
-                    Some(Ok(None)),
-                )
+                let restore = credential_restore.borrow_mut().take().unwrap_or_else(|| {
+                    // Defensive fallback: the write happened without a
+                    // captured restore record (should be unreachable).
+                    CredentialRestore::Absent {
+                        reference,
+                        written: written_secret.clone(),
+                    }
+                });
+                restore_credential_after_failed_commit(store, &restore)
+                    .map_err(shared_restore_failure_message)
             } else {
                 Ok(())
             }
@@ -1747,141 +1767,20 @@ fn apply_model_edit(model: &mut SavedModel, changes: &ModelEdit) {
     }
 }
 
-/// Single home for the failed-write keyring rollback `edit` and
-/// `settings search set` share. The restore is narrowed to the value THIS
-/// call wrote (`wrote`) — a peer rotation landing in the post-flock window
-/// must not be rolled back to a stale secret, so if the reference no longer
-/// holds what this call wrote (or the check cannot be done) the keyring is
-/// left untouched. A pre-transaction read error means the old state is
-/// unknown, and unknown leaves the keyring alone rather than destroy a
-/// secret prefs may still reference (a stale orphaned entry is the benign
-/// direction). `previous` being `None` means this call wrote nothing and
-/// there is nothing to roll back. Residual (round-49 review): a peer write
-/// landing between this re-read and the restoring set/delete is the last
-/// unclosable sub-window without a keyring compare-and-swap — every CLI
-/// caller (`models add`/`edit` and `settings search set`) re-reads the
-/// guard under both prefs locks, so only writers that ignore the settings
-/// flock can land in that guard→restore sub-window.
-///
-/// A failed restore is RETURNED, never swallowed: a restore that cannot run
-/// leaves the keyring holding the failed save's secret while prefs
-/// references the previous one, and the caller must be told — the returned
-/// string is the full clause naming the arm (round-6 review: the Absent arm
-/// deletes, it does not restore, so a blanket "restoring the previous
-/// credential" misdescribed it), and all call sites (add/edit/search set)
-/// append it to the save error in the same combined shape the GUI recovery
-/// hook uses (review round-5: the `let _ =` here was the only rollback lane
-/// still discarding that failure). A failed GUARD read is surfaced too, not
-/// silently skipped: the skip leaves the keyring possibly holding the
-/// failed save's secret, and a clean save error would hide that (round-6
-/// review; the GUI's `peer_moved_our_reference` already propagates the same
-/// condition).
-fn rollback_keyring_write<S: CredentialStore>(
-    store: &S,
-    reference: &CredentialReference,
-    wrote: Option<String>,
-    previous: Option<Result<Option<String>, String>>,
-) -> Result<(), String> {
-    // Nothing of ours is in the keyring: there is nothing to verify and
-    // nothing to roll back, so the backend is not touched at all (REVIEW
-    // round-7: the guard read used to run unconditionally and its result
-    // was discarded on this arm — a wasted keychain touch, potentially an
-    // ad-hoc authorization prompt, on every rollback where `wrote` is
-    // None).
-    if matches!(&previous, Some(Err(_))) {
-        // The capture read failed, so no restore/delete can run regardless
-        // of what the guard would say; do not spend an authoritative
-        // keychain read (which may prompt) just to reach the unknown-state
-        // clause.
-        return finish_rollback(store, reference, previous, true);
-    }
-    let Some(written_value) = wrote.as_deref() else {
-        // REVIEW round-8 (review P3): fail-safe skip, not `false` — with
-        // `wrote = None` the guard's precondition ("the keyring still holds
-        // exactly what the failed save wrote") is unknowable, and
-        // `peer_moved = false` would let a future caller's
-        // `previous = Some(..)` RESTORE or DELETE blind: the exact
-        // clobber-a-peer shape this guard exists to prevent. Every current
-        // caller guarantees `wrote = None ⟹ previous = None` (a no-op
-        // either way — edit's arm is behind `written.borrow_mut().take()`,
-        // search set sets both in the same `if let Some(key)`); the flag
-        // keeps the contract honest if that invariant ever changes.
-        return finish_rollback(store, reference, previous, true);
-    };
-    // The comparison reads the BACKEND, not this process's cache: the
-    // cache was populated by this call's own `set`, so a cached read would
-    // always answer `wrote` and the guard would never fire (review
-    // follow-up).
-    let read_result = store
-        .get_authoritative(reference)
-        .map_err(|e| e.user_message());
-    let peer_moved = match read_result {
-        Ok(current) => current.as_deref() != Some(written_value),
-        // We WROTE a secret and cannot verify the reference's current
-        // value: restoring/deleting blind could clobber a peer's committed
-        // secret, so the keyring is left untouched — but the uncertainty is
-        // surfaced (round-6 review).
-        Err(read_error) => {
-            return Err(format!(
-                "verifying the failed save's credential also failed ({read_error}); \
-                 the rollback was skipped and the keyring may still hold the failed save's secret"
-            ));
+/// The CLI's own wording for a failed shared restore — shared with the CLI
+/// IMA mirror so every CLI caller surfaces identical clauses per arm.
+pub(crate) fn shared_restore_failure_message(failure: CredentialRestoreFailure) -> String {
+    match failure {
+        CredentialRestoreFailure::PeerCheck(message) => format!(
+            "verifying the failed save's credential also failed ({message}); \
+             the rollback was skipped and the keyring may still hold the failed save's secret"
+        ),
+        CredentialRestoreFailure::Restore(message) => {
+            format!("restoring the previous credential failed: {message}")
         }
-    };
-    finish_rollback(store, reference, previous, peer_moved)
-}
-
-/// The restore/delete half of [`rollback_keyring_write`], after the peer
-/// guard settled (`peer_moved == false` means the keyring still holds
-/// exactly what the failed save wrote). Callers that wrote nothing pass
-/// `true`: nothing of ours is verifiable, so nothing may be restored or
-/// deleted (round-8 review P3 — the lazy arm used to pass `false`, which
-/// left a blind restore/delete available to a future `previous = Some(..)`
-/// caller).
-fn finish_rollback<S: CredentialStore>(
-    store: &S,
-    reference: &CredentialReference,
-    previous: Option<Result<Option<String>, String>>,
-    peer_moved: bool,
-) -> Result<(), String> {
-    match previous {
-        // A previous secret existed and the failed write destroyed it: put
-        // it back — unless a peer moved the reference meanwhile.
-        Some(Ok(Some(old))) if !peer_moved => store.set(reference, old.as_str()).map_err(|e| {
-            format!(
-                "restoring the previous credential failed: {}",
-                e.user_message()
-            )
-        }),
-        Some(Ok(Some(_))) => Ok(()),
-        // Nothing was there before: remove what was just stored — unless a
-        // peer re-pointed/rewrote the reference meanwhile (deleting would
-        // destroy the peer's secret).
-        Some(Ok(None)) if !peer_moved => store.delete(reference).map_err(|e| {
-            format!(
-                "removing the failed save's credential failed: {}",
-                e.user_message()
-            )
-        }),
-        Some(Ok(None)) => Ok(()),
-        // Pre-transaction state unknown (the capture read failed): leave it
-        // alone rather than delete a secret prefs may still reference — but
-        // surface the uncertainty like the guard-read skip (REVIEW round-7:
-        // the error used to be erased to `()` at the search_set call site
-        // and this arm answered Ok(()), hiding that the keyring may still
-        // hold the failed save's secret). Round-8 wording: this arm is
-        // reachable in TWO sub-cases — the write landed and the save failed
-        // later (the keyring DOES hold the failed save's secret), and the
-        // write itself failed (nothing of ours landed). The clause cannot
-        // distinguish them, so it names both truthfully.
-        Some(Err(read_error)) => Err(format!(
-            "reading the pre-transaction credential failed ({read_error}); \
-             the rollback was skipped and the keyring is left untouched — \
-             if this run's keyring write landed before the failure, it may \
-             still hold the failed save's secret"
-        )),
-        // No write happened (nothing to store), so no rollback.
-        None => Ok(()),
+        CredentialRestoreFailure::Delete(message) => {
+            format!("removing the failed save's credential failed: {message}")
+        }
     }
 }
 
@@ -1908,9 +1807,19 @@ fn delete_after_commit<S: CredentialStore>(
 /// (`new_model_id`) and therefore orphans per-session model bindings and
 /// scheduled-task model pins — the edit that silently breaks other features.
 ///
-/// The credential lanes mirror the GUI's `apply_model_credential`:
+/// The credential lanes mirror the GUI's `apply_model_credential` for
+/// Replace and Delete; the keyless `KeepExisting` arm intentionally differs
+/// (CLI metadata edits take no `--yes`, so they preserve a declared-keyless
+/// record's residual credential/pointer instead of deleting it):
 /// - no credential flag  -> `KeepExisting`: `credential_ref`,
-///   `credential_state` and `has_secret` are carried over untouched;
+///   `credential_state` and `has_secret` are carried over untouched. A
+///   metadata edit takes no credential option and no `--yes` confirmation,
+///   so it never removes a stored credential — a record that DECLARES
+///   keyless auth (`auth_mode = "none"`) keeps any residual stored
+///   credential here (probes and requests already treat it credential-free;
+///   an explicit `--reveal-key` still reads the retained secret on purpose);
+///   cleanup stays on the explicit `--clear-api-key --yes` lane or an
+///   explicit key replacement, which clears the stale declaration;
 /// - `--api-key-env` / `--api-key-stdin` -> `Replace`: `.set()` runs INSIDE
 ///   the transaction closure, so a save failure never leaves a model marked
 ///   configured against a secret that was never written;
@@ -1922,8 +1831,10 @@ fn delete_after_commit<S: CredentialStore>(
 ///   model's stored `credential_ref`: a never-configured model has no keyring
 ///   entry, so there is nothing to delete (the same gate `models remove` and
 ///   `search set --clear` apply).
-///   Round-50 review: the post-flock rollback is single-homed in
-///   [`rollback_keyring_write`] — the two write lanes used to carry
+///   Round-50 review: both the COMMIT-failure and the mutate-error
+///   (`upsert_model`) rollbacks run through the shared
+///   `restore_credential_after_failed_commit` (with failures formatted by
+///   `shared_restore_failure_message`). The two write lanes used to carry
 ///   line-for-line copies of the module's subtlest invariant, where a
 ///   one-line divergence would be invisible.
 fn edit<S: CredentialStore>(
@@ -1984,9 +1895,10 @@ fn edit<S: CredentialStore>(
     // against a concurrent replacement of the same deterministic reference —
     // the same barrier the GUI's `save_model_inner` applies. A delete that
     // ran after the lock released could destroy a secret that replacement
-    // had just committed. `cleared_stored_reference` keeps the
-    // "was there actually something to clear" bit the `cleared`/`unchanged`
-    // receipt below reports (the hook consumes the reference itself).
+    // had just committed. `cleared_stored_reference` keeps the "was a stored
+    // `credential_ref` removed from settings" bit the `cleared`/`unchanged`
+    // receipt below reports (the hook consumes the keyring reference, which
+    // stays None for a foreign-service pointer `mark_missing` drops).
     let deferred_delete = std::cell::RefCell::new(Option::<CredentialReference>::None);
     let cleared_stored_reference = std::cell::Cell::new(false);
     // What the closure actually wrote, and what was under that reference
@@ -2003,12 +1915,7 @@ fn edit<S: CredentialStore>(
     // P2), so the stored previous state is always authoritative: Some =
     // a value that must come back on rollback, None = verified absent
     // (the failed save's key may be deleted outright).
-    let written = std::cell::RefCell::new(Option::<(CredentialReference, Option<String>)>::None);
-    // A clone of the replacement key for the in-lock rollback paths: both
-    // the mutate-error rollback and the commit-failure recovery hook need
-    // what the failed lane wrote, and the mutate closure still borrows
-    // `replacement` itself.
-    let rollback_replacement = replacement.clone();
+    let written = std::cell::RefCell::new(Option::<CredentialRestore>::None);
     let transaction = UserPrefs::update_transaction_with_recovery(
         |prefs| {
             let Some(existing) = prefs.model_by_id(&id) else {
@@ -2061,20 +1968,22 @@ fn edit<S: CredentialStore>(
                     // An explicit replacement is the caller deliberately
                     // re-authenticating the endpoint, so a stale keyless
                     // declaration yields — the same explicit-key-outranks-
-                    // declaration precedence the probe lanes document.
-                    // Without this, `edit` is the one CLI writer that could
-                    // persist the declared+configured dual state the GUI's
-                    // `apply_model_credential` intercept exists to prevent
-                    // (`add` hardcodes `auth_mode: None`; a hand-edited
-                    // settings.json can carry the declaration). KeepExisting
-                    // deliberately does NOT clear: an unrelated field edit
-                    // must not silently mutate the credential posture, and
-                    // that residual dual state stays inert under the
-                    // read-side guards.
+                    // declaration precedence the probe lanes document, and
+                    // the same precedence the GUI's form applies (its payload
+                    // builder drops the typed key under a keyless
+                    // declaration, so a typed key there means "not
+                    // keyless"). The KeepExisting arm below does NOT strip a
+                    // residual credential from a declared-keyless record: an
+                    // ordinary metadata edit takes no credential option or
+                    // `--yes` confirmation, so cleanup stays explicit (the
+                    // GUI intercept still prevents a new save from producing
+                    // the dual state).
                     if updated.declares_keyless_auth() {
                         updated.auth_mode = None;
                     }
-                    let reference = updated.credential_reference();
+                    let reference = updated
+                        .validated_credential_reference()
+                        .unwrap_or_else(|| CredentialReference::for_model(&updated.id));
                     // A failed previous-secret read refuses the replacement
                     // BEFORE any keyring effect (review P2): proceeding with
                     // the overwrite would strand the new key over a secret
@@ -2088,18 +1997,27 @@ fn edit<S: CredentialStore>(
                     // reference, so a cached capture would restore a stale
                     // locally observed value over the last committed one on
                     // rollback.
-                    let previous = store
-                        .get_authoritative(&reference)
-                        .map_err(|error| error.user_message())?;
-                    if store.os_keyring_unreachable(&reference)
-                        && (previous.is_some() || updated.credential_ref.is_some())
-                    {
-                        return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
-                    }
+                    let previous = match capture_previous_credential(store, &reference) {
+                        PreviousCredential::Present(value) => {
+                            if store.os_keyring_unreachable(&reference) {
+                                return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
+                            }
+                            Some(value)
+                        }
+                        PreviousCredential::Absent => None,
+                        PreviousCredential::Unreachable => {
+                            return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
+                        }
+                        PreviousCredential::ReadFailed(message) => return Err(message),
+                    };
                     store
                         .set(&reference, key)
                         .map_err(|error| format!("credential store unavailable: {error}"))?;
-                    *written.borrow_mut() = Some((reference.clone(), previous));
+                    *written.borrow_mut() = Some(CredentialRestore::for_write(
+                        reference.clone(),
+                        previous,
+                        key.clone(),
+                    ));
                     updated.mark_configured(reference);
                 }
                 // Delete: the record is cleared now, the keyring entry in the
@@ -2113,13 +2031,23 @@ fn edit<S: CredentialStore>(
                 // keyring entry) already apply; all three deletion lanes share
                 // one contract.
                 (_, true) => {
-                    let reference = updated.credential_ref.clone();
-                    cleared_stored_reference.set(reference.is_some());
-                    *deferred_delete.borrow_mut() = reference;
+                    // Only a validated model-service pointer is queued for
+                    // keyring deletion, but `mark_missing` clears ANY stored
+                    // `credential_ref` from settings — so a foreign-service
+                    // pointer removed here still earns the `cleared` receipt.
+                    cleared_stored_reference.set(updated.credential_ref.is_some());
+                    *deferred_delete.borrow_mut() = updated.validated_credential_reference();
                     updated.mark_missing();
                 }
                 // KeepExisting: the clone already carries the stored credential
-                // bookkeeping, so there is nothing to do.
+                // bookkeeping, so there is nothing to do. In particular an
+                // ordinary metadata edit on a declared-keyless record must
+                // NOT clear a residual stored credential (round-51 review):
+                // it has no credential option and no `--yes` confirmation,
+                // the explicit `--clear-api-key --yes` lane owns destructive
+                // cleanup, and the read/probe guards already keep a keyless
+                // declaration credential-free. The explicit replacement above
+                // remains the other cleanup path (it clears the declaration).
                 _ => {}
             }
             // The plaintext key never reaches settings.json.
@@ -2139,18 +2067,13 @@ fn edit<S: CredentialStore>(
             // previous one.
             let upsert_result = prefs.upsert_model(updated);
             if let Err(upsert_error) = upsert_result {
-                if let Some((reference, previous)) = written.borrow_mut().take()
-                    && let Err(restore_error) = rollback_keyring_write(
-                        store,
-                        &reference,
-                        rollback_replacement.clone(),
-                        Some(Ok(previous)),
-                    )
-                {
-                    // The clause names its arm (restore / remove / skipped
-                    // guard); appending it keeps the combined shape the
-                    // other rollback lanes use.
-                    return Err(format!("{upsert_error}; {restore_error}"));
+                if let Some(restore) = written.borrow_mut().take() {
+                    if let Err(restore_error) =
+                        restore_credential_after_failed_commit(store, &restore)
+                            .map_err(shared_restore_failure_message)
+                    {
+                        return Err(format!("{upsert_error}; {restore_error}"));
+                    }
                 }
                 return Err(upsert_error);
             }
@@ -2163,48 +2086,41 @@ fn edit<S: CredentialStore>(
         // lock; a failed commit never reaches it, so the secret survives a
         // failed clear (the ordering the unit lane pins).
         || {
-            delete_after_commit(
-                store,
-                deferred_delete.borrow_mut().take(),
-                &format!(
-                    "model {id} api key cleared from settings, but its keyring \
-                     entry could not be deleted"
-                ),
+            // The explicit `--clear-api-key` removal deletes the keyring
+            // entry after the commit; the warning separates removal of the
+            // saved reference from successful keyring cleanup, so a leftover
+            // entry is not read as a clean delete.
+            let warning = format!(
+                "model {id} api key cleared from settings, but its keyring \
+                 entry could not be deleted"
             );
+            delete_after_commit(store, deferred_delete.borrow_mut().take(), &warning);
         },
         // Commit-failure rollback (review P2): runs INSIDE the transaction's
         // critical section — the previous out-of-transaction rollback raced
         // a concurrent writer that could commit a newer secret for the same
         // reference between the failed save and the restore, and the stale
-        // restore would silently undo it. Unlike the mutate-error rollback
-        // above (best-effort: the primary upsert error is the surfaced
-        // failure), this hook PROPAGATES restore failures — a restore that
-        // cannot run leaves the retained record pointing at a reference
-        // that now holds the failed save's key, and the user must be told
-        // instead of reading a clean success shape.
-        // The peer guard matches `rollback_keyring_write`: only undo OUR
-        // write — a reference that no longer holds what this transaction
-        // stored was moved by a concurrent writer and must stay untouched.
+        // restore would silently undo it. Like the mutate-error rollback
+        // above, this hook PROPAGATES restore failures by appending them to
+        // the transaction error — a restore that cannot run leaves the
+        // retained record pointing at a reference that now holds the failed
+        // save's key, and the user must be told instead of reading a clean
+        // success shape.
+        // The peer guard in `restore_credential_after_failed_commit` only
+        // undoes OUR write — a reference that no longer holds what this
+        // transaction stored was moved by a concurrent writer and must stay
+        // untouched.
         || {
-            let Some((reference, previous)) = written.borrow_mut().take() else {
+            let Some(restore) = written.borrow_mut().take() else {
                 return Ok(());
             };
-            // REVIEW round-8 (review MAJOR follow-up): the guard used to be
-            // re-implemented inline (get_authoritative → compare vs
-            // `rollback_replacement` → set/delete), the second copy of
-            // `rollback_keyring_write`'s flow and clause text in this file;
-            // the helper now carries it — same authoritative
-            // (cache-bypassing) comparison, same skip-if-peer-moved, same
-            // surfaced clauses, verified by this lane's pins. The restore
-            // clause gains the helper's "also failed" wording (the former
-            // inline copy dropped it — round-6's copy harmonization missed
-            // this site).
-            rollback_keyring_write(
-                store,
-                &reference,
-                rollback_replacement.clone(),
-                Some(Ok(previous)),
-            )
+            // The shared restore owns the peer guard (the BACKEND read
+            // compared against the value THIS call wrote) and the
+            // verified-absence delete — the same rules the GUI runs. The
+            // wording stays the CLI's own: a restore that cannot run must
+            // name itself in the save error.
+            restore_credential_after_failed_commit(store, &restore)
+                .map_err(shared_restore_failure_message)
         },
     );
     if let Err(error) = transaction {
@@ -2217,7 +2133,10 @@ fn edit<S: CredentialStore>(
         // Round-42 review: mirror `settings search set --clear`'s doctrine —
         // a model with no stored credential reference has nothing to clear,
         // and reporting "cleared" was a success-shaped no-op. `cleared` now
-        // means the stored reference was actually removed.
+        // means the stored reference was actually removed from settings; the
+        // post-commit keyring delete can still fail with its own stderr
+        // warning (leaving an orphaned entry), so the receipt does not claim
+        // successful keyring cleanup.
         if had_stored_reference {
             "cleared"
         } else {
@@ -2297,7 +2216,7 @@ fn remove<S: CredentialStore>(
             }
             if let Some(reference) = prefs
                 .model_by_id(id)
-                .and_then(|model| model.credential_ref.clone())
+                .and_then(|model| model.validated_credential_reference())
             {
                 *deferred_delete.borrow_mut() = Some(reference);
             }
@@ -2347,9 +2266,11 @@ fn find_model(prefs: &UserPrefs, id: &str) -> Result<SavedModel, CliError> {
 }
 
 /// Resolves a stored credential exactly like the GUI's
-/// `resolve_saved_model_key`: read the reference out of the saved model and
-/// fetch it from the credential store. A model without `credential_ref` has
-/// no stored secret.
+/// `resolve_saved_model_key`: read the validated model-service reference out
+/// of the saved model and fetch it from the credential store. A model without
+/// `credential_ref` — or with a foreign-service `credential_ref` that
+/// `validated_credential_reference` rejects — has no model secret to follow
+/// and resolves `Ok(None)` without reading that reference.
 ///
 /// Round-48 review: under the file-fallback valves, a `get` miss cannot
 /// distinguish "never stored" from "stored in the OS keyring this process
@@ -2363,11 +2284,13 @@ fn resolve_saved_model_key_honest<S: CredentialStore>(
     store: &S,
     model: &SavedModel,
 ) -> Result<Option<String>, String> {
-    let Some(reference) = &model.credential_ref else {
+    let Some(reference) = model.validated_credential_reference() else {
         return Ok(None);
     };
-    let resolved = store.get(reference).map_err(|error| error.user_message())?;
-    honest_reference_get(store, reference, resolved, || {
+    let resolved = store
+        .get(&reference)
+        .map_err(|error| error.user_message())?;
+    honest_reference_get(store, &reference, resolved, || {
         format!(
             "the OS keyring holding {} is unreachable from this process; the stored key cannot be revealed or verified here",
             reference.account
@@ -2385,10 +2308,6 @@ fn resolve_saved_model_key_honest<S: CredentialStore>(
 /// rule fires only on a miss, and each lane supplies its exact
 /// unreachable-keyring message (the model key can still be revealed from a
 /// process that reaches the keyring; the search key only verified).
-const PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE: &str = "the previous credential could not be verified because the OS keyring is unreachable; \
-     refusing to replace it — the saved configuration is left unchanged; restore OS keychain \
-     access and retry once the OS keyring is reachable";
-
 fn honest_reference_get<S: CredentialStore>(
     store: &S,
     reference: &CredentialReference,
@@ -5543,8 +5462,10 @@ fn search_set<S: CredentialStore>(
     // right after the save and BEFORE the settings flock releases — a
     // concurrent replacement of the same deterministic reference is then
     // totally ordered against it instead of racing a post-lock delete.
-    // `cleared_stored_reference` keeps the "was there actually something to
-    // clear" bit the receipt below reports (the hook consumes the reference).
+    // `cleared_stored_reference` keeps the "was a stored `credential_ref`
+    // removed from settings" bit the receipt below reports (the hook consumes
+    // the keyring reference, which stays None for a foreign-service pointer
+    // `mark_missing` drops).
     let deferred_delete = std::cell::RefCell::new(Option::<CredentialReference>::None);
     let cleared_stored_reference = std::cell::Cell::new(false);
     // Replacing an existing key OVERWRITES it in the keyring, so the
@@ -5584,7 +5505,27 @@ fn search_set<S: CredentialStore>(
                 prefs.search.provider = provider;
             }
             if let Some(key) = &stored {
-                let reference = provider.credential_reference();
+                // The STORED pointer is authoritative (round-51 review,
+                // aligned with `models edit` and the Clear/Delete lanes
+                // below, which already read `credential_ref`): a legacy
+                // record whose `credential_ref` names a noncanonical slot
+                // must have its secret overwritten — and rolled back on a
+                // failed commit — THERE. Capturing, writing, or restoring
+                // at the synthesized deterministic slot would orphan the
+                // legacy secret and put the restored value where
+                // `resolve_search_key` does not look. A first key
+                // synthesizes the deterministic slot.
+                // The gate's stored-pointer read is hoisted ABOVE the
+                // `entry()` call: the entry's mutable borrow lives until
+                // `mark_configured` below, so an immutable re-read between
+                // the two is an E0502.
+                let has_stored_pointer = prefs
+                    .search
+                    .credentials
+                    .get(&provider)
+                    .is_some_and(|credential| credential.stored_reference(provider).is_some());
+                let credential = prefs.search.credentials.entry(provider).or_default();
+                let reference = credential.replace_reference(provider);
                 // The capture must read the BACKEND, like `edit`'s: a plain
                 // `get` is served by the process VALUE_CACHE and can answer a
                 // stale secret this process wrote earlier, so a failed commit
@@ -5605,11 +5546,6 @@ fn search_set<S: CredentialStore>(
                 // actually holds a stored credential reference: a first-time
                 // set on an unreachable keyring has no previous credential to
                 // verify and must keep succeeding.
-                let has_stored_pointer = prefs
-                    .search
-                    .credentials
-                    .get(&provider)
-                    .is_some_and(|credential| credential.credential_ref.is_some());
                 if store.os_keyring_unreachable(&reference)
                     && (previous.is_some() || has_stored_pointer)
                 {
@@ -5625,19 +5561,14 @@ fn search_set<S: CredentialStore>(
                     .set(&reference, secret_for_storage(key))
                     .map_err(|error| error.user_message())?;
                 // Recorded only AFTER the write landed, so the rollback hook
-                // rolls back exactly a write that happened.
+                // rolls back exactly a write that happened (at the stored
+                // slot the record names).
                 *previous_secret.borrow_mut() = Some((reference.clone(), previous));
-                prefs
-                    .search
-                    .credentials
-                    .entry(provider)
-                    .or_default()
-                    .mark_configured(reference);
+                credential.mark_configured(reference);
             }
             if clear && let Some(credential) = prefs.search.credentials.get_mut(&provider) {
-                let reference = credential.credential_ref.clone();
-                cleared_stored_reference.set(reference.is_some());
-                *deferred_delete.borrow_mut() = reference;
+                cleared_stored_reference.set(credential.credential_ref.is_some());
+                *deferred_delete.borrow_mut() = credential.stored_reference(provider);
                 credential.mark_missing();
             }
             Ok(())
@@ -5666,19 +5597,28 @@ fn search_set<S: CredentialStore>(
         // transaction's failure and the restore, and the stale restore would
         // silently undo it. An overwrite restores the previous secret; a
         // verified-absent previous deletes; the peer guard inside
-        // `rollback_keyring_write` only undoes OUR write. Recovery errors
-        // are appended to the save error by the transaction wrapper, never
-        // swallowed.
+        // `restore_credential_after_failed_commit` only undoes OUR write.
+        // Recovery errors are appended to the save error by the transaction
+        // wrapper, never swallowed.
         || {
             let Some((reference, previous)) = previous_secret.borrow_mut().take() else {
                 return Ok(());
             };
-            rollback_keyring_write(
+            // The shared restore (round-51 review consolidation): the same
+            // peer guard and Previous/Absent arms the former local rollback
+            // helper implemented inline, now single-homed with the edit lane.
+            // The wording mapping is the edit lane's, clause for clause. The
+            // None arm preserves the former helper's fail-safe skip
+            // (wrote=None while a capture is recorded is an impossible state
+            // today — both are set in the same arm — and stays a no-op).
+            let Some(written) = rollback_written.clone() else {
+                return Ok(());
+            };
+            restore_credential_after_failed_commit(
                 store,
-                &reference,
-                rollback_written.clone(),
-                Some(Ok(previous)),
+                &CredentialRestore::for_write(reference, previous, written),
             )
+            .map_err(shared_restore_failure_message)
         },
     );
     // The transaction's own return value is the post-save prefs, so the
@@ -6681,7 +6621,7 @@ fn resolve_search_key<S: CredentialStore>(
     let Some(credential) = prefs.search.credentials.get(&provider) else {
         return Ok(None);
     };
-    let Some(reference) = credential.credential_ref.clone() else {
+    let Some(reference) = credential.stored_reference(provider) else {
         return Ok(None);
     };
     // A keychain failure is a credential-store problem, not "no key":
@@ -11357,13 +11297,11 @@ mod tests {
         fail_authoritative_from_set: std::sync::Mutex<Option<usize>>,
         /// One-shot variant (round-8 review P3): the FIRST authoritative read
         /// at or after the armed count fails, later reads succeed — stages a
-        /// CAPTURE-read failure. The same PR's fail-closed capture makes
-        /// `finish_rollback`'s `Some(Err(..))` arm CALLER-UNREACHABLE (all
-        /// four call sites pass verified-Ok snapshots, and a failed capture
-        /// ?-aborts before any set), retained for contract honesty; this
-        /// fixture pins the refusal ordering
-        /// (`search_set_capture_read_failure_refuses_the_write_before_any_
-        /// keyring_effect`), not the arm.
+        /// CAPTURE-read failure. Fail-closed capture makes a post-write
+        /// capture-error arm CALLER-UNREACHABLE today (all callers refuse on
+        /// a failed capture before any set); this fixture pins the refusal
+        /// ordering (`search_set_capture_read_failure_refuses_the_write_before_any_
+        /// keyring_effect`) rather than any post-write arm.
         fail_next_authoritative_from_set: std::sync::Mutex<Option<usize>>,
         sets_done: std::sync::Mutex<usize>,
     }
@@ -11389,8 +11327,8 @@ mod tests {
 
         /// One-shot authoritative-failure gate (round-8 review P3): true
         /// exactly once — the first `get_authoritative` once `sets_done` has
-        /// reached the armed count — then disarms, so a later guard read
-        /// succeeds and `finish_rollback`'s capture-error arm is reachable.
+        /// reached the armed count — then disarms, so a later authoritative
+        /// guard read succeeds after a capture-time failure.
         fn take_one_shot_authoritative_failure(&self) -> bool {
             let done = *self.sets_done.lock().unwrap_or_else(|p| p.into_inner());
             let mut gate = self
@@ -11507,17 +11445,15 @@ mod tests {
 
         /// One-shot variant (round-8 review P3): the FIRST authoritative read
         /// at or after the Nth `set` fails and later reads succeed — stages a
-        /// CAPTURE-read failure. `finish_rollback`'s `Some(Err(..))` arm (the
-        /// surfaced capture clause) is currently CALLER-UNREACHABLE: the
-        /// fail-closed capture ?-aborts before any set and all four call
-        /// sites pass verified-Ok snapshots, so the arm is retained for
-        /// contract honesty and this fixture pins the refusal ordering
-        /// instead (`search_set_capture_read_failure_refuses_the_write_
+        /// CAPTURE-read failure. Fail-closed capture ?-aborts before any set,
+        /// so this fixture pins the pre-write refusal ordering
+        /// (`search_set_capture_read_failure_refuses_the_write_
         /// before_any_keyring_effect`). The persistent
         /// `failing_guard_reads_after_set` gate cannot stage a capture
-        /// failure: its open gate fails the guard read too, and the guard
-        /// clause takes precedence in `rollback_keyring_write`. unix-gated
-        /// like its callers (the staging needs a read-only data dir).
+        /// failure: its open gate fails the peer-guard read too, and
+        /// `restore_credential_after_failed_commit`'s peer-check clause takes
+        /// precedence. unix-gated like its callers (the staging needs a
+        /// read-only data dir).
         #[cfg(unix)]
         fn failing_capture_read_after_set(after_sets: usize) -> Self {
             Self {
@@ -12352,24 +12288,346 @@ mod tests {
     /// (`require_known_vision_model`, the store write itself) all run BEFORE
     /// `apply_new_model_credential` stores, so the only reachable
     /// "stored, then failed" ordering is a COMMIT failure in
-    /// `UserPrefs::update_transaction`'s `save_unlocked`. Forced
-    /// deterministically here: a directory named `settings.json` makes the
-    /// atomic write's rename fail (EISDIR/enotempty) while the closure —
-    /// which loads from a missing file into defaults — still succeeds and
-    /// stores the secret.
+    /// `UserPrefs::update_transaction`'s `save_unlocked`.
+    ///
+    /// Only the commit is broken; the READ stays authoritative (a parseable
+    /// settings.json), so the degraded-read gate lets the closure run and
+    /// store the secret first:
+    ///  - unix: a read-only data dir fails the atomic write's staging
+    ///    (`create_new` tmp file) while settings.json stays readable;
+    ///  - windows: `ReplaceFileW` refuses to replace a read-only target
+    ///    (ERROR_ACCESS_DENIED), the replace state machine converges back to
+    ///    the old file and `atomic_write` reports the failure.
+    /// Both arms therefore pin the headline path on Windows too, where the
+    /// chmod-only rotation/conversion fixtures below cannot run.
     #[test]
     fn add_rollback_deletes_the_orphaned_secret() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let home = TempHome::new("add-rollback");
         let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-rollback");
         let store = RecordingStore::new();
-        // settings.json as a DIRECTORY: the read is degraded (the path
-        // exists but holds no parseable file), and since the degraded-read
-        // gate the transaction now aborts BEFORE the closure runs — no
-        // store.set ever happens, so there is no orphaned secret to roll
-        // back. The secret-storage-then-failed-save ordering is covered by
-        // the edit-rotation rollback fixture (a read-only home dir fails
-        // the commit after the closure's store.set).
+        let settings = home.join("settings.json");
+        std::fs::write(&settings, "{}").expect("seed an authoritative settings file");
+        // The lock file must exist BEFORE the commit is broken: on unix a
+        // non-writable data dir would fail the lock ACQUISITION instead —
+        // before the closure, with nothing stored and nothing to roll back.
+        std::fs::File::create(home.join("settings.json.lock"))
+            .expect("pre-create the settings lock file");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+                .expect("make the data dir read-only");
+        }
+        // Probe that the read-only mode actually blocks writes before
+        // trusting the fixture: a root/CAP_DAC_OVERRIDE host would otherwise
+        // make the add succeed and turn the expect_err below into a panic
+        // instead of an honest skip (the GUI pins' convention).
+        #[cfg(unix)]
+        let fault_induced = std::fs::write(home.join(".persist-fault-probe"), b"x").is_err();
+        // The original permissions are kept so the cleanup can restore them: a
+        // read-only file cannot be deleted on Windows (ERROR_ACCESS_DENIED),
+        // and the scratch cleanup would fail on it as well.
+        #[cfg(not(unix))]
+        let original_permissions = std::fs::metadata(&settings)
+            .expect("settings metadata")
+            .permissions();
+        #[cfg(not(unix))]
+        {
+            let mut permissions = original_permissions.clone();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&settings, permissions).expect("make settings.json read-only");
+        }
+
+        let result = add(
+            &store,
+            AddModel {
+                preset: ModelPreset::Deepseek,
+                name: "Roll".to_owned(),
+                model: "M".to_owned(),
+                base_url: "https://api.deepseek.com".to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        );
+
+        // Restore write access first so `TempHome`'s cleanup can delete.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+                .expect("restore the data dir");
+        }
+        // Nothing reads settings.json after the failed add, and a read-only
+        // file cannot be deleted on Windows - restore the original
+        // permissions before dropping it, or the scratch cleanup fails too.
+        #[cfg(not(unix))]
+        {
+            std::fs::set_permissions(&settings, original_permissions)
+                .expect("restore the settings file permissions");
+            std::fs::remove_file(&settings).expect("drop the settings file");
+        }
+
+        #[cfg(unix)]
+        if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
+            return;
+        }
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            error.message.contains("save settings failed"),
+            "the failure must be the prefs COMMIT, not a pre-write refusal: {}",
+            error.message
+        );
+        let operations = store.operations();
+        let set_index = operations
+            .iter()
+            .position(|op| op.starts_with("set:"))
+            .expect(
+                "the fixture must store the secret BEFORE the commit fails, \
+                 or the rollback below is never exercised",
+            );
+        // The delete must come AFTER the set it undoes: index order pins
+        // the documented store → commit-failure → recovery-hook sequence,
+        // not merely two unrelated operations somewhere in the log.
+        let delete_index = operations
+            .iter()
+            .position(|op| op.starts_with("delete:"))
+            .expect("the failed commit must delete the secret this call wrote");
+        assert!(
+            set_index < delete_index,
+            "the rollback delete must run after the store write it undoes: \
+             {operations:?}"
+        );
+        assert!(
+            store.entries().is_empty(),
+            "no credential may outlive the failed add: {:?}",
+            store.entries()
+        );
+    }
+
+    /// The `add` lane's commit-failure rollback is PEER-GUARDED: a
+    /// concurrent writer that committed ITS OWN secret for the same
+    /// reference inside the window must keep it (the former helper was
+    /// already peer-guarded; this pins the consolidated shared-restore path,
+    /// most visibly on the stock conversion path where the rollback
+    /// reference is the RETAINED stock id ("default"), a reference another
+    /// process can legitimately own).
+    ///
+    /// The fixture converts the synthesized stock row, so the written
+    /// reference is the deterministic `model:default` (a fresh add mints a
+    /// random id, which no peer commit could be armed against), and the
+    /// commit is broken the way the sibling `add` rollback fixture breaks
+    /// it: a read-only data dir, with the lock file pre-created so the
+    /// failure lands on the COMMIT and not on the lock acquisition.
+    #[test]
+    #[cfg(unix)]
+    fn add_rollback_leaves_a_peer_committed_secret_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("add-rollback-peer-guard");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-writer-a");
+        let store = RecordingStore::new();
+        let settings = home.join("settings.json");
+        std::fs::write(&settings, "{}").expect("seed an authoritative settings file");
+        // The lock file must exist BEFORE the commit is broken: on unix a
+        // non-writable data dir would fail the lock ACQUISITION instead —
+        // before the closure, with nothing stored and nothing to roll back.
+        std::fs::File::create(home.join("settings.json.lock"))
+            .expect("pre-create the settings lock file");
+
+        // The synthesized stock row is active, so the add below CONVERTS it
+        // and retains its id "default" — the deterministic reference the
+        // rollback addresses.
+        let preset = ModelPreset::default();
+        UserPrefs::load();
+        let _earlier = add_model(
+            &store,
+            "Earlier",
+            "earlier-model",
+            "http://127.0.0.1:9/v1",
+            None,
+        );
+        assert_eq!(
+            UserPrefs::load().advanced.active_model_id.as_deref(),
+            Some("default"),
+            "fixture: the synthesized stock row starts active"
+        );
+
+        // A concurrent writer commits its own secret for the same reference
+        // right after this transaction's write, before the commit fails.
+        store.arm_peer_commit_after_set(&CredentialReference::for_model("default"), "sk-peer");
+
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let fault_induced = std::fs::write(home.join(".persist-fault-probe"), b"x").is_err();
+        let result = add(
+            &store,
+            AddModel {
+                preset,
+                name: "Writer A".to_owned(),
+                model: preset.default_model().to_owned(),
+                base_url: preset.default_base_url().to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        );
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+        if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
+            return;
+        }
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert_eq!(
+            store.entries(),
+            vec!["sk-peer".to_owned()],
+            "the peer's committed secret must survive the failed add's rollback, \
+             and this lane's own write must not survive it either"
+        );
+        assert!(
+            store
+                .operations()
+                .iter()
+                .all(|op| !op.starts_with("delete:")),
+            "the peer-guarded rollback must not delete a reference a peer owns: {:?}",
+            store.operations()
+        );
+    }
+
+    /// A failed `models add` commit over a PRE-EXISTING secret at the
+    /// stock-converted reference restores the captured value rather than
+    /// deleting it (the Absent arm would delete the pre-existing secret, and
+    /// skipping capture would do the same).
+    #[cfg(unix)]
+    #[test]
+    fn add_commit_failure_restores_the_pre_existing_stock_slot_secret() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("add-restore-pre-existing-stock");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-failed-add-key");
+        let store = RecordingStore::new();
+        let preset = ModelPreset::default();
+        UserPrefs::load();
+        let _earlier = add_model(
+            &store,
+            "Earlier",
+            "earlier-model",
+            "http://127.0.0.1:9/v1",
+            None,
+        );
+        assert_eq!(
+            UserPrefs::load().advanced.active_model_id.as_deref(),
+            Some("default"),
+            "fixture: the synthesized stock row starts active"
+        );
+
+        // The stock conversion retains id "default", so capture, write and
+        // rollback all address `model:default`.
+        let stock_reference = CredentialReference::for_model("default");
+        store
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                (
+                    stock_reference.service.clone(),
+                    stock_reference.account.clone(),
+                ),
+                "sk-pre-existing".to_owned(),
+            );
+
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let fault_induced = std::fs::write(home.join(".persist-fault-probe"), b"x").is_err();
+        let result = add(
+            &store,
+            AddModel {
+                preset,
+                name: "Stock conversion".to_owned(),
+                model: preset.default_model().to_owned(),
+                base_url: preset.default_base_url().to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: false,
+            },
+            OutputMode::Human,
+        );
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+        if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
+            return;
+        }
+
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            error.message.contains("save settings failed"),
+            "the failure must be the prefs commit: {}",
+            error.message
+        );
+        assert_eq!(
+            store.entries(),
+            vec!["sk-pre-existing".to_owned()],
+            "the failed add must restore the pre-existing secret, not delete it or leave its own key: {:?}",
+            store.entries()
+        );
+        let prefix = format!(
+            "set:{}/{}=",
+            stock_reference.service, stock_reference.account
+        );
+        let operations = store.operations();
+        let own_write_index = operations
+            .iter()
+            .position(|op| op == &format!("{prefix}sk-failed-add-key"))
+            .expect("the failing add wrote its replacement before the commit failed");
+        let restore_index = operations
+            .iter()
+            .position(|op| op == &format!("{prefix}sk-pre-existing"))
+            .expect("the rollback wrote the previous secret back");
+        assert!(
+            own_write_index < restore_index,
+            "the restore must follow the failed add's overwrite: {operations:?}"
+        );
+    }
+
+    /// A degraded settings read is not an authoritative observation, so the
+    /// transaction refuses BEFORE the closure runs and the keyring is never
+    /// touched — there is nothing to roll back. This is the gate that made a
+    /// directory-shaped `settings.json` unusable as a commit-failure
+    /// fixture, so it keeps its own coverage instead of standing in for the
+    /// rollback pin above.
+    #[test]
+    fn add_refuses_a_degraded_settings_read_before_any_credential_write() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("add-degraded-read");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-rollback");
+        let store = RecordingStore::new();
+        // settings.json as a DIRECTORY: the path exists but holds no
+        // parseable file, so the read is degraded.
         std::fs::create_dir_all(home.join("settings.json")).expect("place the degraded read");
 
         let error = add(
@@ -12391,6 +12649,15 @@ mod tests {
         )
         .expect_err("must fail: the settings read degraded");
         assert_eq!(error.exit_code(), ExitCode::Failed);
+        // Round-51 review: the pin must assert the REFUSAL REASON, not just
+        // the exit code — a generic save failure with the same code would
+        // otherwise satisfy it.
+        assert!(
+            error.to_string().contains(
+                "settings read degraded: the existing settings file could not be read or parsed"
+            ),
+            "the refusal must name the degraded read: {error}"
+        );
         let operations = store.operations();
         assert!(
             !operations.iter().any(|op| op.starts_with("set:")),
@@ -12558,6 +12825,692 @@ mod tests {
             store.entries(),
             vec!["sk-peer".to_owned()],
             "the peer's committed secret must survive the failed add's delete"
+        );
+    }
+
+    /// A record that DECLARES keyless auth (`auth_mode = "none"`) with a
+    /// residual stored credential must survive an ordinary metadata edit
+    /// with that credential intact (round-51 review). The edit carries no
+    /// credential option and no `--yes` confirmation, so it must not perform
+    /// destructive cleanup behind the caller's back — the explicit
+    /// `--clear-api-key --yes` lane (and an explicit replacement) own that.
+    /// The declaration itself is kept, and the explicit clear still deletes
+    /// the tracked entry and reports `credential: cleared`.
+    #[test]
+    fn edit_of_a_keyless_record_preserves_the_stored_credential_until_explicit_clear() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("edit-keyless-declaration");
+        let store = RecordingStore::new();
+        let id = "keyless-model";
+        let reference = CredentialReference::for_model(id);
+        // The dual state the GUI's intercept exists to prevent: a record
+        // that DECLARES keyless auth while a credential is stored under its
+        // reference. Only a hand-written settings.json (or another writer)
+        // can produce it — `models add` hardcodes `auth_mode: None`.
+        store
+            .set(&reference, "sk-stored")
+            .expect("seed the stored credential");
+        UserPrefs::update_transaction(|prefs| {
+            prefs.advanced.saved_models.push(SavedModel {
+                auth_mode: Some("none".to_owned()),
+                id: id.to_owned(),
+                name: "Keyless".to_owned(),
+                alias: None,
+                preset: ModelPreset::OpenaiCompatible,
+                context_window_tokens: None,
+                max_output_tokens: None,
+                reasoning_effort: None,
+                model: "keyless-model".to_owned(),
+                base_url: "https://gateway.example.test/v1".to_owned(),
+                provider_kind: None,
+                vendor: None,
+                endpoint_mode: None,
+                image_capability_override: Default::default(),
+                vision_model_id: None,
+                api_key: String::new(),
+                credential_ref: Some(reference.clone()),
+                credential_state: CredentialState::Configured,
+                has_secret: true,
+                credential_action: None,
+                first_run_synthesized: false,
+            });
+            Ok(())
+        })
+        .expect("the keyless record is planted");
+
+        // An unrelated field edit, no credential flag: nothing may be
+        // deleted, and the receipt must say so.
+        let outcome = edit(
+            &store,
+            EditModel {
+                id: id.to_owned(),
+                changes: Box::new(ModelEdit {
+                    name: Some("Keyless renamed".to_owned()),
+                    ..ModelEdit::default()
+                }),
+                api_key_env: None,
+                api_key_stdin: false,
+                clear_api_key: false,
+                yes: false,
+                set_active: false,
+            },
+            OutputMode::Human,
+        )
+        .expect("the edit succeeds");
+
+        assert!(
+            outcome.stdout.contains("credential: unchanged"),
+            "the metadata edit must not claim a credential change: {}",
+            outcome.stdout
+        );
+        assert_eq!(
+            store.entries(),
+            vec!["sk-stored".to_owned()],
+            "the declared-keyless record's stored credential must be preserved: {:?}",
+            store.entries()
+        );
+        let prefs = UserPrefs::load();
+        let record = prefs.model_by_id(id).expect("the record survives the edit");
+        assert_eq!(
+            record.auth_mode.as_deref(),
+            Some("none"),
+            "the keyless declaration must be kept"
+        );
+        assert_eq!(
+            record.credential_state,
+            CredentialState::Configured,
+            "the stored credential bookkeeping must be carried over"
+        );
+        assert_eq!(
+            record.credential_ref,
+            Some(reference.clone()),
+            "the tracked credential reference must be kept"
+        );
+        assert!(record.has_secret);
+
+        // The explicit clear lane still owns cleanup: it deletes the tracked
+        // entry and reports `cleared`.
+        let outcome = edit_credential(&store, id, None, true).expect("the clear succeeds");
+        assert!(
+            outcome.stdout.contains("credential: cleared"),
+            "the explicit clear must report the cleared credential: {}",
+            outcome.stdout
+        );
+        assert!(
+            store.entries().is_empty(),
+            "the explicit clear must delete the tracked credential: {:?}",
+            store.entries()
+        );
+        let prefs = UserPrefs::load();
+        let record = prefs
+            .model_by_id(id)
+            .expect("the record survives the clear");
+        assert_eq!(record.auth_mode.as_deref(), Some("none"));
+        assert_eq!(record.credential_state, CredentialState::Missing);
+        assert!(record.credential_ref.is_none());
+    }
+
+    /// Round-51 review (cross-lane): a declared-keyless record carrying a
+    /// legacy plaintext residue AND an already-tracked credential reference
+    /// must keep that reference through the load-time migration, or a later
+    /// explicit clear sees no tracked entry and reports `unchanged` while
+    /// the keyring entry survives. The explicit `--clear-api-key --yes`
+    /// lane here runs after `UserPrefs::load` migrates the residue and must
+    /// still delete the entry and report `cleared`.
+    #[test]
+    fn explicit_clear_removes_tracked_credential_after_keyless_plaintext_migration() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("edit-keyless-migrate-clear");
+        let store = RecordingStore::new();
+        let id = "keyless-migrated";
+        let reference = CredentialReference::for_model(id);
+        store
+            .set(&reference, "sk-tracked-migrated")
+            .expect("seed the tracked credential");
+        UserPrefs::update_transaction(|prefs| {
+            prefs.advanced.saved_models.push(SavedModel {
+                auth_mode: Some("none".to_owned()),
+                id: id.to_owned(),
+                name: "Keyless migrated".to_owned(),
+                alias: None,
+                preset: ModelPreset::OpenaiCompatible,
+                context_window_tokens: None,
+                max_output_tokens: None,
+                reasoning_effort: None,
+                model: "keyless-migrated".to_owned(),
+                base_url: "https://gateway.example.test/v1".to_owned(),
+                provider_kind: None,
+                vendor: None,
+                endpoint_mode: None,
+                image_capability_override: Default::default(),
+                vision_model_id: None,
+                api_key: String::new(),
+                credential_ref: Some(reference.clone()),
+                credential_state: CredentialState::Configured,
+                has_secret: true,
+                credential_action: None,
+                first_run_synthesized: false,
+            });
+            Ok(())
+        })
+        .expect("the tracked keyless record is planted");
+
+        // `SavedModel::api_key` is skip_serializing; inject the legacy
+        // plaintext residue as the on-disk value shape the migration scrubs.
+        let settings = home.join("settings.json");
+        let raw = std::fs::read_to_string(&settings).expect("read settings");
+        let mut document: serde_json::Value = serde_json::from_str(&raw).expect("parse settings");
+        let row = document["advanced"]["saved_models"]
+            .as_array_mut()
+            .expect("saved models array")
+            .iter_mut()
+            .find(|row| row["id"] == id)
+            .expect("planted row");
+        row["api_key"] = serde_json::json!("sk-legacy-residue");
+        std::fs::write(&settings, serde_json::to_string_pretty(&document).unwrap())
+            .expect("write settings with legacy residue");
+
+        // The edit pre-check loads prefs read-only (no migration); the
+        // migration runs later inside the clear transaction load, and the
+        // clear must still observe the tracked reference via the injected
+        // store (the CLI transaction's migration store is the production
+        // system store; this test pins the post-migration clear receipt and
+        // the prefs-level keyless guard pins live in platform/prefs tests).
+        let outcome = edit_credential(&store, id, None, true).expect("the clear succeeds");
+        assert!(
+            outcome.stdout.contains("credential: cleared"),
+            "the explicit clear must report the cleared credential: {}",
+            outcome.stdout
+        );
+        assert!(
+            store.entries().is_empty(),
+            "the tracked keyring entry must be deleted after migration: {:?}",
+            store.entries()
+        );
+        let prefs = UserPrefs::load();
+        let record = prefs
+            .model_by_id(id)
+            .expect("the record survives the clear");
+        assert_eq!(record.auth_mode.as_deref(), Some("none"));
+        assert_eq!(record.credential_state, CredentialState::Missing);
+        assert!(record.credential_ref.is_none());
+    }
+
+    /// A record that declares keyless auth and has NO stored credential
+    /// reference across all three edit lanes (round-51 review, strengthening
+    /// the round-51 pin that only rejected `set:`/`delete:` ops on an
+    /// unreachable-in-practice empty edit):
+    ///
+    /// - an ordinary metadata edit (a real `--name` change, no credential
+    ///   flag — the shape `parse_edit` accepts) must touch the KEYRING NOT
+    ///   AT ALL: synthesizing `model:{id}` would fire a spurious delete
+    ///   against a reference this lane never wrote (the round-20-M1
+    ///   spurious-delete class this fixture family exists to prevent), so
+    ///   the op log stays EMPTY and the receipt says `unchanged`;
+    /// - the explicit `--clear-api-key --yes` lane on the same shape has
+    ///   nothing stored to clear — it must also stay a no-op (`unchanged`,
+    ///   zero ops), not invent a reference to delete;
+    /// - an explicit key replacement is the caller deliberately
+    ///   re-authenticating: the stale declaration yields, the key lands at
+    ///   the synthesized deterministic slot, and the record ends
+    ///   configured.
+    #[test]
+    fn edit_of_a_keyless_record_without_a_stored_reference_never_touches_the_keyring() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("edit-keyless-no-ref");
+        let store = RecordingStore::new();
+        let id = "keyless-bare-model";
+        UserPrefs::update_transaction(|prefs| {
+            prefs.advanced.saved_models.push(SavedModel {
+                auth_mode: Some("none".to_owned()),
+                id: id.to_owned(),
+                name: "Keyless bare".to_owned(),
+                alias: None,
+                preset: ModelPreset::OpenaiCompatible,
+                context_window_tokens: None,
+                max_output_tokens: None,
+                reasoning_effort: None,
+                model: "keyless-bare-model".to_owned(),
+                base_url: "https://gateway.example.test/v1".to_owned(),
+                provider_kind: None,
+                vendor: None,
+                endpoint_mode: None,
+                image_capability_override: Default::default(),
+                vision_model_id: None,
+                api_key: String::new(),
+                credential_ref: None,
+                credential_state: CredentialState::Missing,
+                has_secret: false,
+                credential_action: None,
+                first_run_synthesized: false,
+            });
+            Ok(())
+        })
+        .expect("the bare keyless record is planted");
+
+        // Leg 1: a REACHABLE metadata edit (a name change, no credential
+        // flag) — the store must not be touched AT ALL, and the receipt
+        // must say `unchanged`.
+        let outcome = edit(
+            &store,
+            EditModel {
+                id: id.to_owned(),
+                changes: Box::new(ModelEdit {
+                    name: Some("Keyless bare renamed".to_owned()),
+                    ..ModelEdit::default()
+                }),
+                api_key_env: None,
+                api_key_stdin: false,
+                clear_api_key: false,
+                yes: false,
+                set_active: false,
+            },
+            OutputMode::Human,
+        )
+        .expect("the metadata edit succeeds");
+        assert!(
+            outcome.stdout.contains("credential: unchanged"),
+            "the receipt must report `unchanged` when there was nothing to \
+             remove, not a success-shaped `cleared`: {}",
+            outcome.stdout
+        );
+        assert!(
+            store.operations().is_empty(),
+            "the metadata edit must not touch the keyring at all: {:?}",
+            store.operations()
+        );
+
+        // Leg 2: the explicit clear on the same declared-keyless, no-ref
+        // shape — nothing stored, so it stays a zero-op no-op too.
+        let outcome = edit_credential(&store, id, None, true).expect("the clear succeeds");
+        assert!(
+            outcome.stdout.contains("credential: unchanged"),
+            "a clear with no stored reference must report `unchanged`: {}",
+            outcome.stdout
+        );
+        assert!(
+            store.operations().is_empty(),
+            "the clear must not synthesize a reference to delete: {:?}",
+            store.operations()
+        );
+        let prefs = UserPrefs::load();
+        let record = prefs
+            .model_by_id(id)
+            .expect("the record survives the clear");
+        assert_eq!(
+            record.auth_mode.as_deref(),
+            Some("none"),
+            "the keyless declaration must be kept"
+        );
+        assert_eq!(
+            record.credential_state,
+            CredentialState::Missing,
+            "the record stays missing"
+        );
+
+        // Leg 3: an explicit key replacement — the stale declaration yields,
+        // the key lands at the synthesized deterministic slot, and the
+        // record ends configured.
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-replacement");
+        let outcome = edit_credential(&store, id, Some("MODELS_UNIT_TEST_KEY"), false)
+            .expect("the replacement succeeds");
+        assert!(
+            outcome.stdout.contains("credential: replaced"),
+            "the replacement must report its receipt: {}",
+            outcome.stdout
+        );
+        assert_eq!(
+            store.operations(),
+            vec![
+                "get_authoritative:pinvou3-model-api-key/model:keyless-bare-model".to_owned(),
+                "set:pinvou3-model-api-key/model:keyless-bare-model=sk-replacement".to_owned(),
+            ],
+            "exactly the replacement's capture and write, at the synthesized slot: {:?}",
+            store.operations()
+        );
+        let prefs = UserPrefs::load();
+        let record = prefs
+            .model_by_id(id)
+            .expect("the record survives the replacement");
+        assert_eq!(
+            record.auth_mode.as_deref(),
+            None,
+            "the explicit replacement clears the stale keyless declaration"
+        );
+        assert_eq!(record.credential_state, CredentialState::Configured);
+        assert_eq!(
+            record.credential_ref.as_ref().map(|r| r.account.as_str()),
+            Some("model:keyless-bare-model"),
+            "the synthesized reference is tracked"
+        );
+    }
+
+    fn model_with_pointer(id: &str, reference: CredentialReference) -> SavedModel {
+        SavedModel {
+            auth_mode: None,
+            id: id.to_owned(),
+            name: format!("Model {id}"),
+            alias: None,
+            preset: ModelPreset::OpenaiCompatible,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            model: format!("wire-{id}"),
+            base_url: format!("https://{id}.example.test/v1"),
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            image_capability_override: Default::default(),
+            vision_model_id: None,
+            api_key: String::new(),
+            credential_ref: Some(reference),
+            credential_state: CredentialState::Configured,
+            has_secret: true,
+            credential_action: None,
+            first_run_synthesized: false,
+        }
+    }
+
+    fn foreign_model_slot_reference() -> CredentialReference {
+        CredentialReference {
+            service: "pinvou3-search-api-key".to_owned(),
+            account: "search:tavily".to_owned(),
+            version: 1,
+        }
+    }
+
+    fn seed_backend_secret(store: &RecordingStore, reference: &CredentialReference, secret: &str) {
+        store
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                (reference.service.clone(), reference.account.clone()),
+                secret.to_owned(),
+            );
+    }
+
+    fn backend_secret(store: &RecordingStore, reference: &CredentialReference) -> Option<String> {
+        store
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(reference.service.clone(), reference.account.clone()))
+            .cloned()
+    }
+
+    /// A foreign-service `credential_ref` on a model is dropped from settings
+    /// by `--clear-api-key --yes` (reporting `cleared`), while the foreign
+    /// keyring slot is neither read nor deleted.
+    #[test]
+    fn edit_clear_with_a_foreign_credential_pointer_removes_pointer_not_secret() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("edit-clear-foreign-pointer");
+        let _env = TempEnv::unset(MODEL_API_KEY_ENV_OVERRIDE);
+        let store = RecordingStore::new();
+        let foreign = foreign_model_slot_reference();
+        seed_backend_secret(&store, &foreign, "sk-foreign-tavily");
+        let id = "foreign-pointer-model";
+        UserPrefs::update_transaction(|prefs| {
+            prefs
+                .advanced
+                .saved_models
+                .push(model_with_pointer(id, foreign.clone()));
+            Ok(())
+        })
+        .expect("plant the foreign-pointer model");
+
+        let ops_before = store.operations().len();
+        let outcome = edit(
+            &store,
+            EditModel {
+                id: id.to_owned(),
+                changes: Box::new(ModelEdit::default()),
+                api_key_env: None,
+                api_key_stdin: false,
+                clear_api_key: true,
+                yes: true,
+                set_active: false,
+            },
+            OutputMode::Json,
+        )
+        .expect("clear succeeds");
+        let json: serde_json::Value =
+            serde_json::from_str(&outcome.stdout).expect("JSON receipt parses");
+
+        assert_eq!(
+            json["credential"],
+            serde_json::json!("cleared"),
+            "a stored pointer removed from settings reports cleared: {json}"
+        );
+        let record = UserPrefs::load()
+            .model_by_id(id)
+            .expect("the model row survives clear")
+            .clone();
+        assert_eq!(record.credential_ref, None);
+        assert_eq!(record.credential_state, CredentialState::Missing);
+        assert_eq!(
+            backend_secret(&store, &foreign).as_deref(),
+            Some("sk-foreign-tavily"),
+            "the foreign keyring slot must never be deleted"
+        );
+        let operations = store.operations();
+        assert!(
+            operations[ops_before..].is_empty(),
+            "clear must not issue any keyring op for a foreign pointer: {:?}",
+            &operations[ops_before..]
+        );
+    }
+
+    /// `models remove` on a foreign-pointer row drops the row and leaves the
+    /// foreign slot untouched.
+    #[test]
+    fn remove_with_a_foreign_credential_pointer_leaves_the_foreign_secret() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("remove-foreign-pointer");
+        let _env = TempEnv::unset(MODEL_API_KEY_ENV_OVERRIDE);
+        let store = RecordingStore::new();
+        let _other = add_model(
+            &store,
+            "Other",
+            "other-model",
+            "https://other.example.test/v1",
+            None,
+        );
+        let foreign = foreign_model_slot_reference();
+        seed_backend_secret(&store, &foreign, "sk-foreign-tavily");
+        let id = "foreign-remove-model";
+        UserPrefs::update_transaction(|prefs| {
+            prefs
+                .advanced
+                .saved_models
+                .push(model_with_pointer(id, foreign.clone()));
+            Ok(())
+        })
+        .expect("plant the foreign-pointer model");
+
+        let ops_before = store.operations().len();
+        let outcome = remove(&store, id, true, OutputMode::Json).expect("remove succeeds");
+        let json: serde_json::Value =
+            serde_json::from_str(&outcome.stdout).expect("JSON receipt parses");
+
+        assert_eq!(json["removed"], serde_json::json!(id));
+        assert!(
+            UserPrefs::load().model_by_id(id).is_none(),
+            "the model row must be removed"
+        );
+        assert_eq!(
+            backend_secret(&store, &foreign).as_deref(),
+            Some("sk-foreign-tavily"),
+            "remove must not delete the foreign keyring slot"
+        );
+        let operations = store.operations();
+        assert!(
+            operations[ops_before..].is_empty(),
+            "remove must not issue any keyring op for a foreign pointer: {:?}",
+            &operations[ops_before..]
+        );
+    }
+
+    /// Honest key resolution and `show --reveal-key` never follow a
+    /// foreign-service pointer (or emit its secret).
+    #[test]
+    fn foreign_credential_pointer_is_not_read_by_resolve_or_reveal() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("resolve-foreign-pointer");
+        let _env = TempEnv::unset(MODEL_API_KEY_ENV_OVERRIDE);
+        let store = RecordingStore::new();
+        let foreign = foreign_model_slot_reference();
+        seed_backend_secret(&store, &foreign, "sk-foreign-tavily");
+        let id = "foreign-reveal-model";
+        UserPrefs::update_transaction(|prefs| {
+            prefs
+                .advanced
+                .saved_models
+                .push(model_with_pointer(id, foreign.clone()));
+            Ok(())
+        })
+        .expect("plant the foreign-pointer model");
+
+        let model = UserPrefs::load_for_validation()
+            .and_then(|prefs| prefs.model_by_id(id).cloned())
+            .expect("planted model loads");
+        let ops_before = store.operations().len();
+        assert_eq!(
+            resolve_saved_model_key_honest(&store, &model),
+            Ok(None),
+            "a foreign pointer resolves as no model secret"
+        );
+        assert!(
+            store.operations()[ops_before..].is_empty(),
+            "foreign resolution must not touch the store at all: {:?}",
+            &store.operations()[ops_before..]
+        );
+
+        let shown = show(&store, id, true, OutputMode::Json).expect("show succeeds");
+        let json: serde_json::Value =
+            serde_json::from_str(&shown.stdout).expect("JSON reveal parses");
+        assert_eq!(json["api_key"], serde_json::Value::Null);
+        assert_eq!(json["api_key_source"], serde_json::json!("none"));
+        assert!(!shown.stdout.contains("sk-foreign-tavily"));
+        let operations = store.operations();
+        assert!(
+            operations[ops_before..]
+                .iter()
+                .all(|op| !op.contains(&foreign.account)),
+            "reveal must not read the foreign slot: {:?}",
+            &operations[ops_before..]
+        );
+    }
+
+    /// Positive control for the namespace gate: a NONCANONICAL account inside
+    /// the model service namespace IS followed by resolve and clear, so the
+    /// foreign-pointer pins above cannot pass on broken plumbing.
+    #[test]
+    fn noncanonical_same_service_model_pointer_is_followed_and_cleared() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("resolve-custom-model-pointer");
+        let _env = TempEnv::unset(MODEL_API_KEY_ENV_OVERRIDE);
+        let store = RecordingStore::new();
+        let custom = CredentialReference {
+            service: CredentialReference::for_model("custom-model").service,
+            account: "custom-model-slot".to_owned(),
+            version: 1,
+        };
+        seed_backend_secret(&store, &custom, "sk-custom-slot");
+        let id = "custom-model";
+        UserPrefs::update_transaction(|prefs| {
+            prefs
+                .advanced
+                .saved_models
+                .push(model_with_pointer(id, custom.clone()));
+            Ok(())
+        })
+        .expect("plant the noncanonical model pointer");
+
+        let model = UserPrefs::load_for_validation()
+            .and_then(|prefs| prefs.model_by_id(id).cloned())
+            .expect("planted model loads");
+        assert_eq!(
+            resolve_saved_model_key_honest(&store, &model)
+                .unwrap()
+                .as_deref(),
+            Some("sk-custom-slot"),
+            "same-service noncanonical pointers must resolve their stored secret"
+        );
+
+        let outcome = edit_credential(&store, id, None, true).expect("clear succeeds");
+        assert!(
+            outcome.stdout.contains("credential: cleared"),
+            "clear must report cleared: {}",
+            outcome.stdout
+        );
+        assert_eq!(
+            backend_secret(&store, &custom),
+            None,
+            "clear must delete the tracked noncanonical model slot"
+        );
+    }
+
+    /// `settings search set --clear --yes` also reports `credential: cleared`
+    /// when it drops a foreign-service pointer from settings while leaving
+    /// the foreign slot intact.
+    #[test]
+    fn search_clear_with_a_foreign_credential_pointer_reports_cleared_without_deleting() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("search-clear-foreign-pointer");
+        let store = RecordingStore::new();
+        let foreign_model_ref = CredentialReference::for_model("some-model");
+        seed_backend_secret(&store, &foreign_model_ref, "sk-foreign-model-secret");
+        UserPrefs::update_transaction(|prefs| {
+            let credential = prefs
+                .search
+                .credentials
+                .entry(SearchProvider::Metaso)
+                .or_default();
+            credential.credential_ref = Some(foreign_model_ref.clone());
+            credential.credential_state = CredentialState::Configured;
+            credential.has_secret = true;
+            Ok(())
+        })
+        .expect("plant the foreign-pointer search credential");
+
+        let ops_before = store.operations().len();
+        let outcome = search_set(
+            &store,
+            SearchProvider::Metaso,
+            &None,
+            true,
+            true,
+            OutputMode::Json,
+        )
+        .expect("search clear succeeds");
+        let json: serde_json::Value =
+            serde_json::from_str(&outcome.stdout).expect("JSON receipt parses");
+
+        assert_eq!(json["credential"], serde_json::json!("cleared"));
+        let saved = UserPrefs::load();
+        assert!(
+            saved
+                .search
+                .credentials
+                .get(&SearchProvider::Metaso)
+                .is_none_or(|credential| {
+                    credential.credential_ref.is_none()
+                        && credential.credential_state == CredentialState::Missing
+                }),
+            "cleared foreign pointer must not remain tracked on the provider"
+        );
+        assert_eq!(
+            backend_secret(&store, &foreign_model_ref).as_deref(),
+            Some("sk-foreign-model-secret"),
+            "the foreign model slot must not be deleted"
+        );
+        let operations = store.operations();
+        assert!(
+            operations[ops_before..].is_empty(),
+            "search clear must not issue any keyring op for a foreign pointer: {:?}",
+            &operations[ops_before..]
         );
     }
 
@@ -13093,9 +14046,9 @@ mod tests {
     /// here by making the product data dir non-writable: the closure still
     /// reads settings.json fine, while the commit's `create_new` tmp write
     /// fails. Unix-only (chmod), the same pattern as the code family's
-    /// undiffable-file test; the portable variant of commit failure is pinned
-    /// by `add_rollback_deletes_the_orphaned_secret` (EISDIR needs no
-    /// permissions).
+    /// undiffable-file test; the Windows-reachable variant of commit failure
+    /// is pinned by `add_rollback_deletes_the_orphaned_secret` (a read-only
+    /// settings.json target makes `ReplaceFileW` refuse the replace).
     /// Round-36 review (J P2, round five): a stock conversion carrying an
     /// explicit key writes the credential under the CONVERTED id's
     /// reference; a failed prefs commit must roll that reference back, not
@@ -13123,7 +14076,7 @@ mod tests {
     #[test]
     fn stock_conversion_conflicting_identity_refuses_before_the_credential_write() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let home = TempHome::new("add-stock-conflict-precheck");
+        let _home = TempHome::new("add-stock-conflict-precheck");
         let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-conflict");
         let store = RecordingStore::new();
 
@@ -13937,8 +14890,8 @@ mod tests {
     }
 
     /// A restore that ITSELF fails must be REPORTED, not swallowed (review
-    /// round-5): `rollback_keyring_write`'s `let _ =` used to discard the
-    /// restore failure, so the user saw only the commit error while the
+    /// round-5): the former local rollback helper discarded the restore
+    /// failure, so the user saw only the commit error while the
     /// keyring kept the failed save's secret and prefs referenced the old
     /// one. Staged on the Absent arm: the Metaso reference is verified
     /// absent, the save's write succeeds, the commit fails (read-only data
@@ -13985,15 +14938,14 @@ mod tests {
         );
     }
 
-    /// Round-6 review: a failed GUARD read inside `rollback_keyring_write`
-    /// must be surfaced too, not silently skipped. The silent skip
+    /// Round-6/51 review: a failed GUARD read inside a commit-failure
+    /// restore must be surfaced too, not silently skipped. The silent skip
     /// (`_ => true`) answered a backend read failure with a clean save
     /// error while the keyring may still hold the failed save's secret —
-    /// the same condition the GUI's `peer_moved_our_reference` propagates
-    /// and the edit lane's commit-failure hook propagates. Staged on the
-    /// `search set` lane (the caller that hands its COMMIT failure to the
-    /// transaction's in-lock recovery hook, which runs
-    /// `rollback_keyring_write` under both prefs locks — round-11 finding
+    /// the shared `restore_credential_after_failed_commit`'s peer check
+    /// propagates it. Staged on the `search set` lane (the caller that hands
+    /// its COMMIT failure to the transaction's in-lock recovery hook, which
+    /// runs the shared restore under both prefs locks — round-11 finding
     /// 4b): the Metaso key is seeded with a first set, the second set's
     /// commit fails (read-only data dir), and the
     /// rollback's guard read then fails (`failing_guard_reads_after_set`,
@@ -14021,9 +14973,14 @@ mod tests {
         let _second = TempEnv::set("METASO_API_KEY", "sk-m2");
         std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
             .expect("make the data dir read-only");
+        let fault_induced = std::fs::write(home.join(".persist-fault-probe"), b"x").is_err();
         let result = search_set_key(&store, Some("METASO_API_KEY"), false);
         std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
             .expect("restore the data dir");
+        if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
+            return;
+        }
 
         let error = result.expect_err("must fail: the settings commit fails");
         assert_eq!(error.exit_code(), ExitCode::Failed);
@@ -14043,6 +15000,132 @@ mod tests {
             vec!["sk-m2".to_owned()],
             "the skipped rollback must not have restored or deleted anything: the keyring may \
              still hold the failed save's secret"
+        );
+    }
+
+    /// Round-51 review regression: the Replace lane must capture, overwrite
+    /// and roll back at the pointer the STORED record names, not the
+    /// synthesized deterministic slot. A legacy record whose `credential_ref`
+    /// names a noncanonical slot has its secret rotated in place by a
+    /// successful set (the synthesized slot stays untouched —
+    /// `resolve_search_key` reads the stored pointer, so a synthesized-slot
+    /// write would be invisible to search), and a failed commit restores the
+    /// previous legacy value to the LEGACY slot.
+    #[cfg(unix)]
+    #[test]
+    fn search_set_targets_the_stored_pointer_not_the_synthesized_slot() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("search-stored-pointer");
+        let store = RecordingStore::new();
+        // The legacy writer's shape: same service, a NONCANONICAL account
+        // the deterministic `search:metaso` slot does not name.
+        let legacy = CredentialReference {
+            service: "pinvou3-search-api-key".to_owned(),
+            account: "legacy:metaso".to_owned(),
+            version: 1,
+        };
+        let synthesized = CredentialReference::for_search_provider("metaso");
+        store
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                (legacy.service.clone(), legacy.account.clone()),
+                "sk-legacy".to_owned(),
+            );
+        UserPrefs::update_transaction(|prefs| {
+            let credential = prefs
+                .search
+                .credentials
+                .entry(SearchProvider::Metaso)
+                .or_default();
+            credential.credential_ref = Some(legacy.clone());
+            credential.credential_state = CredentialState::Configured;
+            credential.has_secret = true;
+            Ok(())
+        })
+        .expect("plant the legacy search credential");
+
+        // Leg 1: a successful set ROTATES THE LEGACY SLOT in place; the
+        // synthesized slot stays untouched and the stored pointer is kept.
+        let key = TempEnv::set("METASO_API_KEY", "sk-new");
+        let outcome = search_set_key(&store, Some("METASO_API_KEY"), false)
+            .expect("the stored-pointer set succeeds");
+        assert!(
+            outcome.stdout.contains("credential: configured"),
+            "the set must report configured: {}",
+            outcome.stdout
+        );
+        {
+            let state = store.state.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(
+                state
+                    .get(&(legacy.service.clone(), legacy.account.clone()))
+                    .map(String::as_str),
+                Some("sk-new"),
+                "the legacy slot must be overwritten in place"
+            );
+            assert!(
+                !state.contains_key(&(synthesized.service.clone(), synthesized.account.clone())),
+                "the synthesized slot must not be touched: {:?}",
+                state.get(&(synthesized.service.clone(), synthesized.account.clone()))
+            );
+        }
+        assert_eq!(
+            UserPrefs::load()
+                .search
+                .credentials
+                .get(&SearchProvider::Metaso)
+                .and_then(|credential| credential.credential_ref.clone()),
+            Some(legacy.clone()),
+            "the stored pointer must be kept"
+        );
+        // End to end: the resolver reads the STORED pointer, so the rotated
+        // value is what search would use (the env override is dropped first).
+        drop(key);
+        assert_eq!(
+            resolve_search_key(&store, SearchProvider::Metaso)
+                .expect("the resolver reads the stored pointer")
+                .as_deref(),
+            Some("sk-new"),
+            "search must resolve the key at the stored slot"
+        );
+
+        // Leg 2: a failed commit on a read-only data dir — the in-lock
+        // rollback restores the PREVIOUS value to the LEGACY slot (the old
+        // derivation captured and rolled back at the synthesized slot, so
+        // the legacy secret would have stayed rotated or been restored to
+        // a slot the resolver never reads).
+        let _second = TempEnv::set("METASO_API_KEY", "sk-rollback");
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let fault_induced = std::fs::write(home.join(".persist-fault-probe"), b"x").is_err();
+        let result = search_set_key(&store, Some("METASO_API_KEY"), false);
+        std::fs::set_permissions(&*home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+        if !fault_induced {
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
+            return;
+        }
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert!(
+            error.to_string().contains("save settings failed"),
+            "the error must be the commit failure the fault induced: {error}"
+        );
+        let state = store.state.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            state
+                .get(&(legacy.service.clone(), legacy.account.clone()))
+                .map(String::as_str),
+            Some("sk-new"),
+            "the rollback must restore the previous value at the stored slot, not delete it \
+             or write to the synthesized slot"
+        );
+        assert!(
+            !state.contains_key(&(synthesized.service.clone(), synthesized.account.clone())),
+            "the synthesized slot must still not exist"
         );
     }
 
@@ -14861,8 +15944,11 @@ mod tests {
     /// record shape the GUI can never produce). An explicit replacement is
     /// the caller deliberately re-authenticating the endpoint, so the stale
     /// declaration yields (the same explicit-key-outranks-declaration
-    /// precedence the probe lanes document); keep-existing edits must not
-    /// silently mutate the posture.
+    /// precedence the probe lanes document). Round-51 review: an ordinary
+    /// keep-existing edit preserves any residual stored credential
+    /// (`edit_of_a_keyless_record_preserves_the_stored_credential_until_explicit_clear`);
+    /// this test's keep-existing segment exercises the plain carry-over
+    /// after phase 1's explicit replacement already cleared the declaration.
     #[test]
     fn models_edit_yields_keyless_declaration_to_explicit_key() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -14913,10 +15999,10 @@ mod tests {
             record.credential_state
         );
 
-        // Keep-existing edit (no key flags): the posture is untouched — an
-        // unrelated field edit must not silently rewrite the declaration or
-        // the bookkeeping. (The residual dual state stays inert under the
-        // read-side guards, exactly as the probe lanes neutralize it.)
+        // Keep-existing edit (no key flags) on this NO-LONGER-declared
+        // record: the posture is untouched and the stored credential is
+        // carried over unchanged. (The declared-keyless preservation and its
+        // no-reference sibling are pinned by the dedicated tests above.)
         let outcome = edit_credential(&store, &id, None, false).expect("keep-existing edit");
         assert!(
             outcome.stdout.contains("credential: unchanged"),

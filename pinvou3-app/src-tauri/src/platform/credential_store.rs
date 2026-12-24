@@ -1740,6 +1740,10 @@ impl RecordingCredentialStore {
         *self.fail_delete.lock().expect("recording fail lock") = true;
     }
 
+    pub fn clear_fail_delete(&self) {
+        *self.fail_delete.lock().expect("recording fail lock") = false;
+    }
+
     pub fn set_keyring_unreachable(&self) {
         *self
             .keyring_unreachable

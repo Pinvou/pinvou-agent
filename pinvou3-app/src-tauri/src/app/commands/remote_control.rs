@@ -1493,6 +1493,10 @@ fn project_acp_status_for_web(
     status.install_command = None;
     status.install_latest_line = None;
     status.install_finished = None;
+    // `keyring_cleanup_warning.details` carries provider ids only
+    // (`aggregate_cleanup_warnings` joins provider ids and never backend
+    // error chains or host paths), so it is safe to keep for the localized
+    // web warning sentence.
     status
 }
 
@@ -1898,6 +1902,57 @@ mod tests {
     use deepseek_tui::session_manager::{SavedSession, create_saved_session};
     use serde_json::{Value, json};
     use std::path::Path;
+
+    #[test]
+    fn web_acp_status_projection_keeps_provider_id_cleanup_details() {
+        use crate::features::codex_acp::{CodexAcpStatus, KeyringCleanupWarning};
+
+        let status = CodexAcpStatus {
+            agent_id: "codex",
+            agent_name: "Codex",
+            version: Some("0.144.6".to_string()),
+            latest_version: None,
+            installed: true,
+            update_available: false,
+            update_required: false,
+            bridge_ready: true,
+            node_supported: true,
+            codex_available: true,
+            runtime_source: Some("system"),
+            min_version: "0.144.6",
+            install_action: "none",
+            install_source: Some("script".to_string()),
+            authenticated: true,
+            login_in_progress: false,
+            login_url: Some("https://example.invalid/login".to_string()),
+            login_code: Some("private-login-code".to_string()),
+            login_input_required: false,
+            installing: false,
+            error: Some("raw error chain".to_string()),
+            keyring_cleanup_warning: Some(KeyringCleanupWarning {
+                count: 2,
+                details: "codex, claude".to_string(),
+            }),
+            install_command: Some("curl example | sh".to_string()),
+            install_latest_line: Some("raw install output".to_string()),
+            install_finished: None,
+            setup_hint: None,
+        };
+
+        let projected = super::project_acp_status_for_web(status);
+        assert_eq!(
+            projected
+                .keyring_cleanup_warning
+                .map(|w| (w.count, w.details)),
+            Some((2, "codex, claude".to_string())),
+            "web projection keeps the provider-id details needed by the localized sentence"
+        );
+        assert_eq!(projected.login_url, None);
+        assert_eq!(projected.login_code, None);
+        assert_eq!(projected.error, None);
+        assert_eq!(projected.install_command, None);
+        assert_eq!(projected.install_latest_line, None);
+    }
 
     #[test]
     fn cancel_download_gate_uses_the_mint_side_ownership_rule() {

@@ -67,9 +67,7 @@ use pinvou3_lib::features::codex_acp::{
     acp_session_model_name, version_at_least,
 };
 use pinvou3_lib::features::sessions::{SessionKind, SessionStore, is_aux_session_id};
-use pinvou3_lib::platform::credential_store::{
-    CredentialEditAction, CredentialStore, SystemCredentialStore,
-};
+use pinvou3_lib::platform::credential_store::{CredentialEditAction, SystemCredentialStore};
 use pinvou3_lib::platform::paths;
 use wait_timeout::ChildExt;
 
@@ -3383,6 +3381,21 @@ fn providers_save(input: ProviderSaveInput, output: OutputMode) -> Result<CliOut
     Ok(success(render(output, human, &value)))
 }
 
+fn provider_remove_value(
+    agent: &str,
+    provider_id: &str,
+    removed: bool,
+    keyring_warning: Option<String>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "agent": agent,
+        "action": "removed",
+        "provider_id": provider_id,
+        "removed": removed,
+        "keyring_warning": keyring_warning,
+    })
+}
+
 fn providers_remove(
     agent: &str,
     provider_id: &str,
@@ -3407,9 +3420,18 @@ fn providers_remove(
     {
         return Err(provider_not_found(agent, provider_id));
     }
-    let removed = manager.delete(agent, provider_id).map_err(|error| {
+    let removal = manager.delete(agent, provider_id).map_err(|error| {
         crate::support::store_error("code", "providers remove", provider_id, error)
     })?;
+    let removed = removal.removed;
+    // Round-51 review: the removal is commit-first, so a failed keyring
+    // delete can neither fail this command nor roll the removal back — but
+    // it must reach this terminal (the CLI has no log sink) and the JSON
+    // result, or the exit-0 shape would claim a clean removal while the
+    // provider's secret survives untracked in the keychain.
+    if let Some(warning) = removal.keyring_warning.as_deref() {
+        crate::note!("pinvou: warning: {warning}");
+    }
     // The human line must not claim a removal that did not happen (a peer
     // delete landing before ours leaves nothing to remove; the JSON field
     // already reports `removed: false`).
@@ -3418,13 +3440,37 @@ fn providers_remove(
     } else {
         format!("{provider_id} was already absent from {agent}")
     };
-    let value = serde_json::json!({
-        "agent": agent,
-        "action": "removed",
-        "provider_id": provider_id,
-        "removed": removed.is_some(),
-    });
+    let value = provider_remove_value(
+        agent,
+        provider_id,
+        removed.is_some(),
+        removal.keyring_warning,
+    );
     Ok(success(render(output, human, &value)))
+}
+
+fn map_switch_key_error(
+    agent: &str,
+    provider_id: &str,
+    kind: Option<pinvou3_lib::features::codex_acp::ProviderKeyRefusalKind>,
+    error: &dyn std::fmt::Display,
+) -> CliError {
+    use pinvou3_lib::features::codex_acp::ProviderKeyRefusalKind;
+    if kind == Some(ProviderKeyRefusalKind::Unavailable) {
+        CliError::failed(format!(
+            "credential_unavailable: the stored API key for provider '{provider_id}' \
+             (agent {agent}) could not be read from the keyring; repair system credential \
+             access or set CODEWHALE_SECRET_BACKEND=file and save the key again"
+        ))
+    } else if kind == Some(ProviderKeyRefusalKind::Missing) {
+        CliError::failed(format!(
+            "provider_api_key_missing: provider '{provider_id}' for agent {agent} has no \
+             stored API key; save one first with `pinvou code providers update {provider_id} \
+             --agent {agent} --api-key-env/--api-key-stdin`"
+        ))
+    } else {
+        crate::support::store_error("code", "providers switch", provider_id, error)
+    }
 }
 
 fn providers_switch(
@@ -3444,43 +3490,60 @@ fn providers_switch(
     // contains the keychain wait) still surfaces the store's Chinese
     // "Provider 不存在" verbatim; that residual is disclosed, not fixed
     // here.
-    if manager
-        .store()
-        .record_after_reload(agent, provider_id)
-        .is_none()
-    {
-        return Err(provider_not_found(agent, provider_id));
-    }
+    let record = match manager.store().record_after_reload(agent, provider_id) {
+        Some(record) => record,
+        None => return Err(provider_not_found(agent, provider_id)),
+    };
     // Round-41 review M4: pre-check credential presence the same way —
     // keyless providers are a first-class import product, so `import →
     // switch` is a normal flow, and without this gate the store's
     // untranslated "Provider 未配置 API key，无法切换" reached the terminal
     // verbatim (the sibling save rules are mirrored in English and pinned
-    // `is_ascii` by tests). Same read the store's switch gate makes
-    // (`api_key` folds a credential-read error into "absent"), so the two
-    // cannot disagree; the store re-checks authoritatively under its lock.
-    // Round-51 review: a folded keyring-read error must not read as "no
-    // stored API key" — `os_keyring_unreachable` re-classifies that miss as
-    // the honest `credential_unavailable` (the same doctrine the models
-    // family's `resolve_saved_model_key_honest` applies), so a script cannot
-    // conclude the key is gone and overwrite it.
-    if manager
-        .api_key(agent, provider_id)
-        .unwrap_or(None)
-        .is_none()
-    {
-        let reference =
-            pinvou3_lib::platform::credential_store::CredentialReference::for_acp_provider(
-                agent,
-                provider_id,
-            );
-        if SystemCredentialStore::new().os_keyring_unreachable(&reference) {
-            return Err(CliError::failed(format!(
-                "credential_unavailable: the OS keyring holding the stored API key for \
-                 provider '{provider_id}' (agent {agent}) is unreachable from this \
-                 process; the stored key cannot be verified here"
-            )));
+    // `is_ascii` by tests). This pre-check exists to classify refusals into
+    // English error codes before manager `switch` runs; the manager `switch`
+    // itself performs its own authoritative key read under its section lock
+    // for value freshness.
+    //
+    // The read follows the pointer the record NAMES (round-51 review
+    // follow-up): a legacy/hand-migrated provider keeps its real secret at
+    // a noncanonical slot, and classifying the synthesized slot there
+    // reported "missing" for a provider whose key works. A keyless record
+    // (no pointer) is missing BY DOCTRINE — `record_api_key` answers None
+    // without touching the keyring, so the unreachable classification is
+    // meaningless there (no backend read ran; the probe-or-read caveat
+    // below) and the honest answer is `provider_api_key_missing`.
+    // Round-51 review (probe-or-read classification): a FAILED read is
+    // `credential_unavailable` outright — the old `.unwrap_or(None)` folded
+    // the honest error back into "absent". A VERIFIED miss classifies
+    // through `os_keyring_unreachable` ON THE SAME INSTANCE at the very
+    // reference that was read, which is only sound because the read just
+    // consulted the backend: the authoritative read bypasses the process
+    // VALUE_CACHE, so this instance's OS-keyring probe actually ran (or
+    // its file fallback registered) for this very observation. A
+    // plain-`get` miss can answer from the VALUE_CACHE without ever
+    // touching the backend — the probe never runs and the per-instance
+    // answer would silently read `false`; do not re-classify through a
+    // plain `get`.
+    let pointer = record.validated_credential_pointer(agent);
+    let stored_key = if pointer.is_some() {
+        match manager.record_api_key(agent, &record) {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(map_switch_key_error(
+                    agent,
+                    provider_id,
+                    pinvou3_lib::features::codex_acp::classify_provider_key_refusal(&error),
+                    &error,
+                ));
+            }
         }
+    } else {
+        None
+    };
+    if stored_key.is_none() {
+        // `record_api_key` already turns an unreachable-keyring `Ok(None)` into
+        // `ProviderKeyUnavailableError`, so only a verified/keyless miss reaches
+        // this branch.
         return Err(CliError::failed(format!(
             "provider_api_key_missing: provider '{provider_id}' for agent {agent} has no \
              stored API key; save one first with `pinvou code providers update {provider_id} \
@@ -3488,8 +3551,17 @@ fn providers_switch(
              to name `providers add --id`, a flag `add` does not take)"
         )));
     }
+    // Pre-check passed: the manager re-reads the record and its validated
+    // pointer's key AUTHORITATIVELY under its section lock, so a same-pointer
+    // value rotation between this pre-check and the switch is what gets
+    // applied (the pre-check value is deliberately not carried over).
     manager.switch(agent, provider_id).map_err(|error| {
-        crate::support::store_error("code", "providers switch", provider_id, error)
+        map_switch_key_error(
+            agent,
+            provider_id,
+            pinvou3_lib::features::codex_acp::classify_provider_key_refusal(&error),
+            &error,
+        )
     })?;
     let value = serde_json::json!({
         "agent": agent,
@@ -6181,6 +6253,241 @@ fn checkpoints_undo(session: &str, yes: bool, output: OutputMode) -> Result<CliO
 mod tests {
     use super::*;
     use crate::ExitCode;
+    use crate::support::{ENV_LOCK, test_support::TempHome};
+
+    /// Save-and-restore guard for one environment variable, mirroring the
+    /// models.rs fixture: the credential-lane tests steer the product
+    /// through the process-wide environment and must not leak values into
+    /// sibling tests. The caller holds `ENV_LOCK` itself in a guard declared
+    /// BEFORE this one (and declares `TempHome` before this guard too): locals
+    /// drop in reverse declaration order, so `TempEnv` restores the environment
+    /// before `TempHome` removes the temp dir and while the `ENV_LOCK` guard is
+    /// still held.
+    struct TempEnv(&'static str, Option<std::ffi::OsString>);
+
+    impl TempEnv {
+        fn set(name: &'static str, value: &std::ffi::OsStr) -> Self {
+            let previous = std::env::var_os(name);
+            unsafe { std::env::set_var(name, value) };
+            Self(name, previous)
+        }
+    }
+
+    impl Drop for TempEnv {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(value) => unsafe { std::env::set_var(self.0, value) },
+                None => unsafe { std::env::remove_var(self.0) },
+            }
+        }
+    }
+
+    #[test]
+    fn providers_remove_json_carries_nullable_keyring_warning() {
+        let clean = provider_remove_value("codex", "pv-clean", true, None);
+        assert_eq!(clean["removed"], serde_json::json!(true));
+        assert!(clean.get("keyring_warning").is_some());
+        assert!(clean["keyring_warning"].is_null());
+
+        let warned = provider_remove_value(
+            "codex",
+            "pv-warned",
+            true,
+            Some("credential cleanup incomplete".to_string()),
+        );
+        assert_eq!(
+            warned["keyring_warning"],
+            serde_json::json!("credential cleanup incomplete")
+        );
+        assert_eq!(warned["action"], serde_json::json!("removed"));
+    }
+
+    /// Round-51 review regression: the `providers switch` credential
+    /// pre-check classifies probe-or-read honestly. A FAILED authoritative
+    /// read must answer `credential_unavailable` with the store's own
+    /// reason — the old `.unwrap_or(None)` folded it into "absent", and on
+    /// a fresh file-backed instance the per-instance unreachable check
+    /// reads `false` (no OS probe ever ran), so the caller saw the lying
+    /// `provider_api_key_missing` and a script could conclude the key is
+    /// gone and overwrite it. A verified miss on a reachable keyring keeps
+    /// the actionable `provider_api_key_missing`.
+    #[test]
+    #[test]
+    fn switch_under_lock_typed_errors_map_to_documented_codes_and_single_remedy() {
+        use pinvou3_lib::features::codex_acp::ProviderKeyRefusalKind as K;
+        let e1 = map_switch_key_error(
+            "codex",
+            "pv-under-lock",
+            Some(K::Unavailable),
+            &"keyring unreachable",
+        );
+        let s1 = e1.to_string();
+        assert!(s1.contains("credential_unavailable:"), "{s1}");
+        assert_eq!(
+            s1.matches("CODEWHALE_SECRET_BACKEND=file").count(),
+            1,
+            "{s1}"
+        );
+
+        let e2 = map_switch_key_error("codex", "pv-under-lock", Some(K::Missing), &"no key");
+        let s2 = e2.to_string();
+        assert!(s2.contains("provider_api_key_missing:"), "{s2}");
+        assert!(s2.is_ascii(), "{s2}");
+
+        let e3 = map_switch_key_error("codex", "pv-under-lock", None, &"io disk failure");
+        assert!(e3.to_string().contains("code providers switch"), "{e3}");
+    }
+
+    #[test]
+    fn providers_switch_classifies_a_failed_credential_read_as_unavailable() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("providers-switch-classify");
+        let root: std::path::PathBuf = home.clone();
+        let _backend = TempEnv::set("CODEWHALE_SECRET_BACKEND", std::ffi::OsStr::new("file"));
+        let _cw_home = TempEnv::set("CODEWHALE_HOME", root.as_os_str());
+        let _user_home = TempEnv::set("HOME", root.as_os_str());
+        let _user_profile = TempEnv::set("USERPROFILE", root.as_os_str());
+        let _home_drive = TempEnv::set("HOMEDRIVE", root.as_os_str());
+        let _home_path = TempEnv::set("HOMEPATH", std::ffi::OsStr::new(""));
+        let secrets_dir = root.join("secrets");
+        std::fs::create_dir_all(&secrets_dir).expect("create the secrets dir");
+
+        // Seed ONE keyed provider record through the real store file
+        // (`credential` names the deterministic slot the read targets).
+        let store = serde_json::json!({
+            "version": 1,
+            "agents": {
+                "codex": {
+                    "providers": [{
+                        "id": "pv-classify",
+                        "name": "Classify",
+                        "base_url": "https://api.example.com/v1",
+                        "wire_api": "openai",
+                        "credential": {
+                            "service": "pinvou3-acp-provider-key",
+                            "account": "codex:pv-classify",
+                            "version": 1,
+                        },
+                        "created_at": "2026-01-01T00:00:00Z",
+                    }]
+                }
+            }
+        });
+        std::fs::write(
+            root.join("acp-providers.json"),
+            serde_json::to_vec_pretty(&store).unwrap(),
+        )
+        .expect("seed the provider store");
+
+        // Leg 1: a CORRUPT blob → the authoritative read fails → the guard
+        // must answer `credential_unavailable`, not fold the error into
+        // "missing".
+        std::fs::write(secrets_dir.join("secrets.json"), "{not json")
+            .expect("corrupt the secrets blob");
+        let error = providers_switch("codex", "pv-classify", OutputMode::Human)
+            .expect_err("a corrupt credential store must fail the switch pre-check");
+        let message = error.to_string();
+        assert!(
+            message.contains("credential_unavailable"),
+            "a failed read must classify as credential_unavailable: {message}"
+        );
+        assert!(
+            !message.contains("provider_api_key_missing"),
+            "the folded misclassification must stay gone: {message}"
+        );
+
+        // Leg 2: a verified miss on a reachable keyring keeps the
+        // actionable missing-key classification.
+        std::fs::remove_file(secrets_dir.join("secrets.json"))
+            .expect("empty the keyring for the verified-miss leg");
+        let error = providers_switch("codex", "pv-classify", OutputMode::Human)
+            .expect_err("an empty keyring must fail the switch pre-check");
+        let message = error.to_string();
+        assert!(
+            message.contains("provider_api_key_missing"),
+            "a verified miss on a reachable keyring stays provider_api_key_missing: {message}"
+        );
+    }
+
+    /// Round-51 review follow-up: the switch pre-check must read the
+    /// pointer the record NAMES. A legacy/hand-migrated provider keeps its
+    /// real secret at a noncanonical slot; the old deterministic read
+    /// answered None there and the pre-check refused a provider whose key
+    /// works with the lying `provider_api_key_missing`. With the pointer
+    /// read the same shape passes the pre-check and switches. Reverting the
+    /// pre-check to a synthesized `for_acp_provider(agent, provider_id)` slot
+    /// read turns this pin red (it misses the legacy slot and refuses with
+    /// `provider_api_key_missing` before the switch can run). The pre-check's
+    /// role is early English `credential_unavailable` vs
+    /// `provider_api_key_missing` classification; manager `switch` performs
+    /// the fresh under-lock authoritative value read for config application.
+    #[test]
+    fn providers_switch_precheck_follows_the_stored_pointer() {
+        use pinvou3_lib::platform::credential_store::CredentialStore as _;
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("providers-switch-pointer");
+        let root: std::path::PathBuf = home.clone();
+        let _backend = TempEnv::set("CODEWHALE_SECRET_BACKEND", std::ffi::OsStr::new("file"));
+        let _cw_home = TempEnv::set("CODEWHALE_HOME", root.as_os_str());
+        let _user_home = TempEnv::set("HOME", root.as_os_str());
+        let _user_profile = TempEnv::set("USERPROFILE", root.as_os_str());
+        let _home_drive = TempEnv::set("HOMEDRIVE", root.as_os_str());
+        let _home_path = TempEnv::set("HOMEPATH", std::ffi::OsStr::new(""));
+        let secrets_dir = root.join("secrets");
+        std::fs::create_dir_all(&secrets_dir).expect("create the secrets dir");
+        // The switch applies the codex writer config under the isolated user
+        // home (user_home_dir, which derives from USERPROFILE on Windows);
+        // seed a parseable config.toml so the apply succeeds on the first
+        // write (the pin targets the pre-check's pointer read).
+        let codex_dir = root.join(".codex");
+        std::fs::create_dir_all(&codex_dir).expect("create the codex root");
+        std::fs::write(codex_dir.join("config.toml"), "model = \"gpt-5.2\"\n")
+            .expect("seed the codex config");
+
+        // The record names a NONCANONICAL slot (the legacy-writer shape the
+        // stored-pointer lanes target) and the REAL secret sits there; the
+        // synthesized slot stays empty.
+        let store = serde_json::json!({
+            "version": 1,
+            "agents": {
+                "codex": {
+                    "providers": [{
+                        "id": "pv-pointer",
+                        "name": "Pointer",
+                        "base_url": "https://api.example.com/v1",
+                        "wire_api": "openai",
+                        "credential": {
+                            "service": "pinvou3-acp-provider-key",
+                            "account": "codex:legacy-pv-pointer",
+                            "version": 1,
+                        },
+                        "created_at": "2026-01-01T00:00:00Z",
+                    }]
+                }
+            }
+        });
+        std::fs::write(
+            root.join("acp-providers.json"),
+            serde_json::to_vec_pretty(&store).unwrap(),
+        )
+        .expect("seed the provider store");
+        let reference = pinvou3_lib::platform::credential_store::CredentialReference {
+            service: "pinvou3-acp-provider-key".to_string(),
+            account: "codex:legacy-pv-pointer".to_string(),
+            version: 1,
+        };
+        SystemCredentialStore::new()
+            .set(&reference, "sk-round51-legacy")
+            .expect("seed the named slot's real secret");
+
+        let outcome = providers_switch("codex", "pv-pointer", OutputMode::Human)
+            .expect("a provider whose key sits at its named slot must switch");
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::Success,
+            "the stored-pointer pre-check must pass, not report a missing key: {outcome:?}"
+        );
+    }
 
     /// Round-52 review: an unknown `--model-slot` slot used to parse fine
     /// and then be silently dropped — the add gate only checks that the

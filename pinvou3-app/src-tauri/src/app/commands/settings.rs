@@ -2,7 +2,11 @@ use super::prelude::*;
 use crate::platform::credential_store::{
     CREDENTIAL_STORE_UNAVAILABLE_ERROR, CredentialReference, CredentialStore,
 };
-use crate::platform::prefs::MODEL_API_KEY_ENV_OVERRIDE;
+use crate::platform::prefs::{
+    CredentialRestore, CredentialRestoreFailure, MODEL_API_KEY_ENV_OVERRIDE,
+    PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE, PreviousCredential, capture_previous_credential,
+    restore_credential_after_failed_commit,
+};
 
 /// Round-51 review: the settings transaction holds the cross-process
 /// settings.json.lock across keychain I/O (the CLI's models family writes
@@ -23,10 +27,6 @@ where
         .await
         .map_err(|error| format!("{label} 任务失败: {error}"))?
 }
-
-pub(super) const PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL: &str = "the previous credential could not be verified because the OS keyring is unreachable; \
-     refusing to replace it — the saved configuration is left unchanged; restore OS keychain \
-     access and retry once the OS keyring is reachable";
 
 /// 从 disk 读最新 UserPrefs。
 /// 注意走 disk 而非 engine.bridge.prefs——如果用户手改 settings.json，
@@ -75,6 +75,7 @@ fn prepare_prefs_for_save(
     store: &dyn CredentialStore,
 ) -> Result<(UserPrefs, Vec<CredentialReference>), String> {
     prefs.normalize_saved_model_metadata();
+    prefs.search.promote_legacy_top_level_api_key();
     let migration = prefs.migrate_plaintext_api_keys_with_store(store);
     if migration.has_failures() {
         return Err(CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string());
@@ -167,10 +168,14 @@ pub(super) fn apply_model_credential(
         // Server-derived reference only: never trust the client's
         // credential_ref for a delete (a forged cross-service reference
         // could remove another secret).
-        let live_reference = old.and_then(|m| m.credential_ref.clone());
+        let live_reference = old.and_then(|m| m.validated_credential_reference());
         let typed_key = !model.api_key.trim().is_empty();
         model.mark_missing();
         if live_reference.is_some() || typed_key {
+            // Even with no recorded reference, the deterministic model
+            // reference is where a legacy writer's store.set would have
+            // landed — attempt the removal (a benign miss downgrades to the
+            // post-commit warning).
             deferred_delete =
                 Some(live_reference.unwrap_or_else(|| CredentialReference::for_model(&model.id)));
         }
@@ -182,9 +187,11 @@ pub(super) fn apply_model_credential(
         match action {
             CredentialEditAction::KeepExisting if old.is_some() => {
                 if let Some(old) = old {
-                    model.credential_ref = old.credential_ref.clone();
+                    model.credential_ref = old.validated_credential_reference();
                     model.credential_state = old.credential_state;
-                    model.has_secret = old.has_secret;
+                    model.has_secret = old
+                        .validated_credential_reference()
+                        .is_some_and(|_| old.has_secret);
                 }
             }
             CredentialEditAction::KeepExisting | CredentialEditAction::Replace
@@ -219,7 +226,7 @@ pub(super) fn apply_model_credential(
                 if store.os_keyring_unreachable(&reference)
                     && (previous.is_some() || old.is_some_and(|m| m.credential_ref.is_some()))
                 {
-                    return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL.to_string());
+                    return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
                 }
                 store.set(&reference, &key).map_err(|e| e.user_message())?;
                 // Crash window (tracked in #992): a crash between this set and
@@ -241,7 +248,7 @@ pub(super) fn apply_model_credential(
             }
             CredentialEditAction::Delete => {
                 let reference = old
-                    .and_then(|m| m.credential_ref.clone())
+                    .and_then(|m| m.validated_credential_reference())
                     .unwrap_or_else(|| CredentialReference::for_model(&model.id));
                 model.mark_missing();
                 deferred_delete = Some(reference);
@@ -250,31 +257,6 @@ pub(super) fn apply_model_credential(
     }
     model.clear_plaintext_key();
     Ok((model, deferred_delete, credential_restore))
-}
-
-/// A captured working secret to restore when the preferences commit fails
-/// after a Replace overwrote it (review P2): restoring keeps the saved
-/// model's credential working instead of silently switching it to the key
-/// the failed save wrote.
-pub(super) enum CredentialRestore {
-    /// A Replace overwrote a working secret — restore the previous value.
-    Previous {
-        reference: CredentialReference,
-        previous: String,
-        /// The value this save wrote under `reference`; the restore only
-        /// undoes OUR write.
-        written: String,
-    },
-    /// An authoritative read verified the target reference ABSENT before
-    /// this save wrote it (including fresh-id Replace and KeepExisting+key):
-    /// a failed commit must DELETE the newly written entry so the reported
-    /// failure does not leave the failed save's secret working.
-    Absent {
-        reference: CredentialReference,
-        /// The value this save wrote under `reference`; the restore only
-        /// undoes OUR write.
-        written: String,
-    },
 }
 
 /// 探测用凭据解析的模型选择规则:指定了 id 却查不到(如前端即时生成、
@@ -363,10 +345,10 @@ fn resolve_saved_model_key_with(
     if codewhale_config::auth_mode_disables_api_key(model.auth_mode.as_deref()) {
         return Ok(None);
     }
-    let Some(reference) = &model.credential_ref else {
+    let Some(reference) = model.validated_credential_reference() else {
         return Ok(None);
     };
-    store.get(reference).map_err(|e| e.user_message())
+    store.get(&reference).map_err(|e| e.user_message())
 }
 
 #[tauri::command]
@@ -633,11 +615,17 @@ pub async fn probe_local_server_kind(
     })
 }
 
-/// 用户在编辑模型弹窗里主动点击“显示”时，读取该模型已保存的 API Key。
-/// 环境变量覆盖的凭据不回显，避免给出一个前端并不拥有、保存也不会覆盖的值。
-/// 边界（round-5 review）：这里刻意不查 keyless 声明——「显示」回答的是
-/// 「这条记录的钥匙串里存了什么」，而正常 UI 流程下声明记录的密钥行已隐藏、
-/// 按钮不可达；残留凭据（手改 settings.json 的双状态）如实回显。
+/// Reads the saved API Key of a model when the user explicitly clicks "Show" in
+/// the model editor. Credentials overridden by environment variables are not
+/// echoed back, so the UI is never handed a value it does not own and a save
+/// would not overwrite.
+/// Boundary (round-5 review): the keyless declaration is deliberately NOT
+/// consulted here — "Show" answers "what is stored in the keychain for this
+/// record", and normal UI flow hides the key row for a keyless declaration so
+/// the button is unreachable; residual credentials inside the model-service
+/// namespace (a hand-edited double state in settings.json) are echoed truthfully.
+/// Cross-service `credential_ref` values (pointing at search/ACP or other
+/// namespaces) are never followed and return None.
 #[tauri::command]
 pub async fn reveal_model_api_key(id: String) -> Result<Option<String>, String> {
     // Round-51 review: the prefs load + the keyring get below are blocking
@@ -651,11 +639,11 @@ pub async fn reveal_model_api_key(id: String) -> Result<Option<String>, String> 
         if model.credential_state == CredentialState::EnvOverride {
             return Ok(None);
         }
-        let Some(reference) = &model.credential_ref else {
+        let Some(reference) = model.validated_credential_reference() else {
             return Ok(None);
         };
         SystemCredentialStore::new()
-            .get(reference)
+            .get(&reference)
             .map_err(|e| sanitize_command_error("reveal_model_api_key", e.user_message()))
     })
     .await
@@ -686,33 +674,6 @@ pub async fn save_model(
     // have reconciled the fresh allocation onto an existing record.
     pool.mark_model_updated(&persisted);
     Ok(())
-}
-
-/// Whether a concurrent writer committed a different secret for
-/// `reference` after this transaction wrote `written` — in which case the
-/// commit-failure restore must leave the reference alone.
-///
-/// The comparison reads the BACKEND (`get_authoritative`), never the plain
-/// `get`: this process's VALUE_CACHE was populated by this very
-/// transaction's `set`, so a cached read always answers `written` and the
-/// guard could never fire in production — the restore would then silently
-/// clobber a peer process's committed secret. A read error propagates, so
-/// an unverifiable reference is never overwritten.
-///
-/// Residual, the same unclosable sub-window the CLI's
-/// `rollback_keyring_write` doc discloses: the guard read and the restoring
-/// set/delete are two separate per-key acquisitions, so a NON-flock writer
-/// (Keychain Access, a direct codewhale-secrets client) can still commit in
-/// between — the settings flock serializes only app writers (GUI, CLI).
-fn peer_moved_our_reference(
-    store: &dyn CredentialStore,
-    reference: &CredentialReference,
-    written: &str,
-) -> Result<bool, String> {
-    let current = store
-        .get_authoritative(reference)
-        .map_err(|e| e.user_message())?;
-    Ok(current.as_deref() != Some(written))
 }
 
 /// Testable core of [`save_model`]: the engine-pool notification stays with
@@ -910,25 +871,18 @@ pub(super) fn save_model_inner(
         || {
             match credential_restore.borrow_mut().take() {
                 None => Ok(()),
-                Some(CredentialRestore::Previous {
-                    reference,
-                    previous,
-                    written,
-                }) => {
-                    if peer_moved_our_reference(store, &reference, &written)? {
-                        return Ok(());
-                    }
-                    store.set(&reference, &previous).map_err(|e| e.user_message())
-                }
-                Some(CredentialRestore::Absent { reference, written }) => {
-                    // Round-36 review (zhuowp P2 / J P2): the prior absence
-                    // was VERIFIED before the save wrote the new entry — a
-                    // failed commit must delete it, or the reported failure
-                    // still leaves the resolved credential working.
-                    if peer_moved_our_reference(store, &reference, &written)? {
-                        return Ok(());
-                    }
-                    store.delete(&reference).map_err(|e| e.user_message())
+                // The shared restore owns the peer guard (the BACKEND read
+                // compared against the value THIS save wrote) and the
+                // verified-absence delete — the same rules the CLI runs.
+                // Every failure is reported with the store's own message.
+                Some(restore) => {
+                    restore_credential_after_failed_commit(store, &restore).map_err(|failure| {
+                        match failure {
+                            CredentialRestoreFailure::PeerCheck(message)
+                            | CredentialRestoreFailure::Restore(message)
+                            | CredentialRestoreFailure::Delete(message) => message,
+                        }
+                    })
                 }
             }
         },
@@ -966,7 +920,10 @@ pub(super) fn delete_model_inner(id: &str, store: &dyn CredentialStore) -> Resul
             if prefs.advanced.saved_models.len() <= 1 {
                 return Err("至少保留一个模型".to_string());
             }
-            if let Some(reference) = prefs.model_by_id(id).and_then(|m| m.credential_ref.clone()) {
+            if let Some(reference) = prefs
+                .model_by_id(id)
+                .and_then(|m| m.validated_credential_reference())
+            {
                 *reference_to_delete.borrow_mut() = Some(reference);
             }
             prefs.remove_model(id);
@@ -2186,9 +2143,13 @@ fn apply_general_settings_patch(current: &mut UserPrefs, patch: GeneralSettingsP
     }
     if let Some(mut advanced) = patch.advanced {
         // The model list and active model have dedicated write commands; an advanced-settings patch built from a
-        // stale snapshot must not overwrite them.
+        // stale snapshot must not overwrite them. The legacy plaintext
+        // `custom_api_key` is likewise never accepted from a patch: it would
+        // reach the migration's keyring write with no capture/restore armed
+        // if the commit then failed.
         advanced.saved_models = current.advanced.saved_models.clone();
         advanced.active_model_id = current.advanced.active_model_id.clone();
+        advanced.custom_api_key = current.advanced.custom_api_key.clone();
         current.advanced = advanced;
     }
 }
@@ -2202,9 +2163,25 @@ fn persist_general_settings(patch: GeneralSettingsPatch) -> Result<UserPrefs, St
     // replacement cannot slip a fresh secret between the commit and the
     // delete (an aborted transaction never reaches the hook at all).
     let deferred_deletes = std::cell::RefCell::new(Vec::new());
-    UserPrefs::update_transaction_with_post_commit(
+    // Round-51 review: the migration inside `prepare_prefs_for_save` can
+    // write keyring entries (a Replace-marked search credential), so the
+    // same capture/restore contract as the search settings save arms here.
+    // Honest scope: in THIS lane the arming is always empty — the LOAD-time
+    // migration already consumed any Replace-marked/plaintext search
+    // credential before a general patch can observe one, and
+    // `apply_general_settings_patch` carries no search payload (it
+    // explicitly preserves `saved_models`). The contract stays armed as
+    // defense in depth: a future patch surface that ever delivers a
+    // Replace payload gets the restore for free.
+    let replaces = std::cell::RefCell::new(Vec::new());
+    UserPrefs::update_transaction_with_recovery(
         |current| {
             apply_general_settings_patch(current, patch);
+            let stored_search = current.search.clone();
+            current
+                .search
+                .merge_stored_pointers_for_save(&stored_search);
+            *replaces.borrow_mut() = capture_search_replace_restores(current, &store)?;
             let (prepared, deferred) = prepare_prefs_for_save(current.clone(), &store)?;
             *current = prepared;
             *deferred_deletes.borrow_mut() = deferred;
@@ -2213,6 +2190,7 @@ fn persist_general_settings(patch: GeneralSettingsPatch) -> Result<UserPrefs, St
         || {
             delete_deferred_search_credentials("update_settings", &store, deferred_deletes.take());
         },
+        || run_search_restore_hooks(&store, &replaces),
     )
     .map(refresh_safe_prefs)
 }
@@ -2235,20 +2213,26 @@ fn sanitize_client_search_credentials(search: &mut SearchPrefs, stored: &SearchP
         });
         match action {
             CredentialEditAction::KeepExisting => {
-                credential.credential_ref = old.and_then(|c| c.credential_ref.clone());
+                credential.credential_ref = old.and_then(|c| c.stored_reference(*provider));
                 credential.credential_state = old
                     .map(|c| c.credential_state.clone())
                     .unwrap_or(CredentialState::Missing);
-                credential.has_secret = old.is_some_and(|c| c.has_secret);
+                credential.has_secret = old
+                    .and_then(|c| c.stored_reference(*provider))
+                    .is_some_and(|_| old.is_some_and(|c| c.has_secret));
             }
             CredentialEditAction::Replace => {
-                credential.credential_ref = None;
+                // Preserve the STORED validated pointer: merge_stored_pointers_for_save
+                // already ignored any payload-supplied ref, and a legacy
+                // pointer in the search service must stay the Replace,
+                // capture and rollback target.
+                credential.credential_ref = old.and_then(|c| c.stored_reference(*provider));
                 credential.credential_state = CredentialState::Missing;
                 credential.has_secret = false;
             }
             CredentialEditAction::Delete => {
                 credential.credential_ref =
-                    old.and_then(|c| c.credential_ref.clone()).or_else(|| {
+                    old.and_then(|c| c.stored_reference(*provider)).or_else(|| {
                         provider
                             .supports_api_key()
                             .then(|| provider.credential_reference())
@@ -2260,75 +2244,103 @@ fn sanitize_client_search_credentials(search: &mut SearchPrefs, stored: &SearchP
     }
 }
 
-/// Capture the previous value for each search credential Replace this save
-/// will write, so a failed commit can restore/delete in-lock. Mirrors the
-/// model Replace gate: authoritative read, refuse before any keyring effect
-/// when the prior pointer exists and an unreachable keyring makes the miss
-/// ambiguous, and record exactly the value this transaction writes.
-fn capture_search_credential_restores(
-    search: &SearchPrefs,
-    stored: &SearchPrefs,
+fn persist_search_settings(search: SearchPrefs) -> Result<UserPrefs, String> {
+    persist_search_settings_inner(search, &SystemCredentialStore::new())
+}
+
+/// The commit-failure restores for the search credentials a save REPLACES
+/// (round-51 review): one capture per Replace-with-key credential, taken
+/// INSIDE the transaction immediately before the migration's keyring
+/// writes. The AUTHORITATIVE read fails closed — a read error refuses the
+/// save before any keyring effect, exactly like the model Replace arm —
+/// with the same fresh-id carve-out the CLI `settings search set` lane
+/// applies: only a Replace over a STORED pointer must verify what it
+/// overwrites; a first key has nothing to verify and proceeds.
+/// The derivation must MATCH the migration's Replace arm — both go through
+/// `SearchCredential::replace_reference` — or the restore would target a
+/// different slot than the write.
+fn capture_search_replace_restores(
+    prefs: &UserPrefs,
     store: &dyn CredentialStore,
-) -> Result<Vec<(CredentialReference, Option<String>, String)>, String> {
+) -> Result<Vec<CredentialRestore>, String> {
     let mut restores = Vec::new();
-    for (provider, credential) in &search.credentials {
-        let key = credential.api_key.trim().to_string();
+    for (provider, credential) in &prefs.search.credentials {
         let action = credential.credential_action.unwrap_or_else(|| {
-            if key.is_empty() {
+            if credential.api_key.trim().is_empty() {
                 CredentialEditAction::KeepExisting
             } else {
                 CredentialEditAction::Replace
             }
         });
-        if action != CredentialEditAction::Replace || key.is_empty() {
+        if action != CredentialEditAction::Replace || credential.api_key.trim().is_empty() {
             continue;
         }
-        let reference = provider.credential_reference();
-        let previous = store.get_authoritative(&reference).map_err(|error| {
-            format!(
-                "the previous credential could not be read from the keyring ({}); refusing to replace it — the saved configuration is left unchanged",
-                error.user_message()
-            )
-        })?;
-        let has_stored_pointer = stored
-            .credentials
-            .get(provider)
-            .is_some_and(|credential| credential.credential_ref.is_some());
-        if store.os_keyring_unreachable(&reference) && (previous.is_some() || has_stored_pointer) {
-            return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL.to_string());
-        }
-        restores.push((reference, previous, key));
+        let reference = credential.replace_reference(*provider);
+        let key = credential.api_key.trim().to_string();
+        let has_stored_pointer = credential.stored_reference(*provider).is_some();
+        let previous = match capture_previous_credential(store, &reference) {
+            PreviousCredential::Present(value) => {
+                if store.os_keyring_unreachable(&reference) && has_stored_pointer {
+                    return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
+                }
+                Some(value)
+            }
+            PreviousCredential::Absent => None,
+            PreviousCredential::Unreachable => {
+                // Verified-absence refusal, gated like the CLI
+                // `settings search set` lane: under an active file fallback
+                // an ambiguous keyring miss reads as "absent", so overwriting
+                // a STORED pointer's secret without verification could
+                // strand it under the slot the record still names while the
+                // healed keyring later shadows the just-saved key. A FIRST
+                // key names no stored pointer — there is nothing to verify,
+                // the Absent-shape restore below deletes only what this save
+                // writes (the write lands in the fallback, so the rollback
+                // cannot reach the unreachable OS keyring either), and
+                // refusing it would make a fresh search key impossible to
+                // bootstrap during a keyring outage the CLI rides through.
+                // Gate on the VALIDATED pointer (same search service as the
+                // provider): a foreign-service ref falls back to the fresh
+                // canonical slot above and has nothing stored to verify.
+                if has_stored_pointer {
+                    return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
+                }
+                None
+            }
+            PreviousCredential::ReadFailed(message) => {
+                return Err(format!(
+                    "the previous credential could not be read from the keyring ({}); \
+                     refusing to save — the existing configuration is left unchanged",
+                    message
+                ));
+            }
+        };
+        restores.push(CredentialRestore::for_write(reference, previous, key));
     }
     Ok(restores)
 }
 
-pub(super) fn restore_search_credential_writes(
+/// The commit-failure hook shared by the persist lanes that run the
+/// plaintext migration (round-51 review): undoes every captured keyring
+/// write through the shared peer-guarded restore, with each failure
+/// surfaced — never swallowed — in the returned message.
+pub(super) fn run_search_restore_hooks(
     store: &dyn CredentialStore,
-    restores: &mut Vec<(CredentialReference, Option<String>, String)>,
+    restores: &std::cell::RefCell<Vec<CredentialRestore>>,
 ) -> Result<(), String> {
     let mut failures = Vec::new();
-    while let Some((reference, previous, written)) = restores.pop() {
-        match peer_moved_our_reference(store, &reference, &written) {
-            Ok(true) => continue,
-            Ok(false) => {
-                let result = match previous {
-                    Some(value) => store.set(&reference, &value),
-                    None => store.delete(&reference),
-                };
-                if let Err(error) = result {
-                    failures.push(format!(
-                        "search credential {} restore failed: {}",
-                        reference.account,
-                        error.user_message()
-                    ));
-                }
-            }
-            Err(error) => {
-                failures.push(format!(
-                    "search credential {} peer check failed: {error}",
-                    reference.account
-                ));
-            }
+    for restore in restores.borrow_mut().drain(..) {
+        let account = match &restore {
+            CredentialRestore::Previous { reference, .. }
+            | CredentialRestore::Absent { reference, .. } => reference.account.clone(),
+        };
+        if let Err(failure) = restore_credential_after_failed_commit(store, &restore) {
+            let (stage, message) = match failure {
+                CredentialRestoreFailure::PeerCheck(message) => ("peer check failed", message),
+                CredentialRestoreFailure::Restore(message) => ("restore failed", message),
+                CredentialRestoreFailure::Delete(message) => ("delete failed", message),
+            };
+            failures.push(format!("search credential {account} {stage}: {message}"));
         }
     }
     if failures.is_empty() {
@@ -2336,10 +2348,6 @@ pub(super) fn restore_search_credential_writes(
     } else {
         Err(failures.join("; "))
     }
-}
-
-fn persist_search_settings(search: SearchPrefs) -> Result<UserPrefs, String> {
-    persist_search_settings_inner(search, &SystemCredentialStore::new())
 }
 
 /// Testable core of [`persist_search_settings`]: the credential store is
@@ -2357,16 +2365,22 @@ pub(super) fn persist_search_settings_inner(
     // write also runs under the prefs lock. A failed post-commit delete is
     // downgraded to a warning.
     let deferred_deletes = std::cell::RefCell::new(Vec::new());
-    let credential_restores = std::cell::RefCell::new(Vec::new());
+    // Round-51 review: the migration's search Replace arm writes the
+    // keyring INSIDE this transaction, so a failed prefs commit left the
+    // new key in place over the old one with the committed settings never
+    // naming it. The capture runs in-transaction before the migration and
+    // the shared peer-guarded restore undoes the write when the commit
+    // fails — the same contract the model save runs.
+    let replaces = std::cell::RefCell::new(Vec::new());
     UserPrefs::update_transaction_with_recovery(
         |prefs| {
             let stored_search = prefs.search.clone();
-            let mut incoming = search.clone();
+            let mut incoming = search;
             incoming.promote_legacy_top_level_api_key();
+            incoming.merge_stored_pointers_for_save(&stored_search);
             sanitize_client_search_credentials(&mut incoming, &stored_search);
-            let restores = capture_search_credential_restores(&incoming, &stored_search, store)?;
-            *credential_restores.borrow_mut() = restores;
             prefs.search = incoming;
+            *replaces.borrow_mut() = capture_search_replace_restores(prefs, store)?;
             let (prepared, deferred) = prepare_prefs_for_save(prefs.clone(), store)?;
             *prefs = prepared;
             *deferred_deletes.borrow_mut() = deferred;
@@ -2379,7 +2393,7 @@ pub(super) fn persist_search_settings_inner(
                 deferred_deletes.take(),
             );
         },
-        || restore_search_credential_writes(store, &mut credential_restores.borrow_mut()),
+        || run_search_restore_hooks(store, &replaces),
     )
     .map(refresh_safe_prefs)
     .map_err(|e| sanitize_command_error("save search settings", e))
@@ -2404,20 +2418,24 @@ pub(super) fn persist_web_settings_inner(
     // write also runs under the prefs lock. A failed post-commit delete is
     // downgraded to a warning.
     let deferred_deletes = std::cell::RefCell::new(Vec::new());
-    let credential_restores = std::cell::RefCell::new(Vec::new());
+    // Round-51 review: a Replace-marked search credential in the patch
+    // writes the keyring inside this transaction — the same capture/restore
+    // contract as the search settings save applies.
+    let replaces = std::cell::RefCell::new(Vec::new());
     UserPrefs::update_transaction_with_recovery(
         |prefs| {
             if let Some(memory_enabled) = patch.memory_enabled {
                 prefs.memory_enabled = memory_enabled;
             }
-            if let Some(mut search) = patch.search.clone() {
-                let stored_search = prefs.search.clone();
+            let stored_search = prefs.search.clone();
+            if let Some(mut search) = patch.search {
                 search.promote_legacy_top_level_api_key();
+                search.merge_stored_pointers_for_save(&stored_search);
                 sanitize_client_search_credentials(&mut search, &stored_search);
-                let restores = capture_search_credential_restores(&search, &stored_search, store)?;
-                *credential_restores.borrow_mut() = restores;
                 prefs.search = search;
             }
+            prefs.search.merge_stored_pointers_for_save(&stored_search);
+            *replaces.borrow_mut() = capture_search_replace_restores(prefs, store)?;
             let (prepared, deferred) = prepare_prefs_for_save(prefs.clone(), store)?;
             *prefs = prepared;
             *deferred_deletes.borrow_mut() = deferred;
@@ -2426,7 +2444,7 @@ pub(super) fn persist_web_settings_inner(
         || {
             delete_deferred_search_credentials("save_web_settings", store, deferred_deletes.take());
         },
-        || restore_search_credential_writes(store, &mut credential_restores.borrow_mut()),
+        || run_search_restore_hooks(store, &replaces),
     )
     .map(refresh_safe_prefs)
     .map_err(|e| sanitize_command_error("save web settings", e))
@@ -2476,7 +2494,7 @@ mod tests {
     use super::*;
     use crate::platform::paths::tests::ENV_LOCK;
     // SearchProvider 已从 commands prelude 收窄（lib 侧仅测试仍引用）。
-    use crate::platform::prefs::SearchProvider;
+    use crate::platform::prefs::{SearchCredential, SearchProvider};
 
     #[test]
     fn model_connection_http_result_maps_actionable_categories() {
@@ -3802,6 +3820,7 @@ mod tests {
         current.migrate_models();
         current.search.provider = SearchProvider::Metaso;
         current.pet.enabled = true;
+        current.advanced.custom_api_key = Some("sk-existing".into());
         let saved_models = current.advanced.saved_models.clone();
         let active_model_id = current.advanced.active_model_id.clone();
 
@@ -3809,6 +3828,10 @@ mod tests {
             &mut current,
             GeneralSettingsPatch {
                 language: Some(Language::En),
+                advanced: Some(AdvancedPrefs {
+                    custom_api_key: Some("sk-injected".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         );
@@ -3819,6 +3842,163 @@ mod tests {
         assert!(current.pet.enabled);
         assert_eq!(current.advanced.saved_models, saved_models);
         assert_eq!(current.advanced.active_model_id, active_model_id);
+        assert_eq!(
+            current.advanced.custom_api_key.as_deref(),
+            Some("sk-existing"),
+            "a patch must never inject or clear the migration-owned custom_api_key"
+        );
+    }
+
+    #[test]
+    fn delete_model_inner_ignores_foreign_pointer_and_deletes_model_service_slot() {
+        use crate::platform::credential_store::RecordingCredentialStore;
+
+        crate::platform::test_support::with_temp_home("delete-model-foreign-ref", || {
+            let foreign_ref = SearchProvider::Tavily.credential_reference();
+            let normal_ref = CredentialReference::for_model("m-normal");
+            let foreign_label = format!("{}:{}", foreign_ref.service, foreign_ref.account);
+            let normal_label = format!("{}:{}", normal_ref.service, normal_ref.account);
+
+            UserPrefs::update_transaction(|prefs| {
+                prefs.migrate_models();
+                let base = prefs.advanced.saved_models[0].clone();
+                let row = |id: &str, model: &str, reference: CredentialReference| {
+                    let mut row = base.clone();
+                    row.id = id.to_owned();
+                    row.name = id.to_owned();
+                    row.model = model.to_owned();
+                    row.base_url = format!("https://{id}.example.com/v1");
+                    row.api_key = String::new();
+                    row.auth_mode = None;
+                    row.credential_ref = Some(reference);
+                    row.credential_state = CredentialState::Configured;
+                    row.has_secret = true;
+                    row
+                };
+                prefs.advanced.saved_models = vec![
+                    row("m-foreign", "model-a", foreign_ref.clone()),
+                    row("m-normal", "model-b", normal_ref.clone()),
+                    row(
+                        "m-keep",
+                        "model-c",
+                        CredentialReference::for_model("m-keep"),
+                    ),
+                ];
+                prefs.advanced.active_model_id = Some("m-keep".to_owned());
+                Ok(())
+            })
+            .expect("seed prefs with foreign and model-service pointers");
+
+            let store = RecordingCredentialStore::new();
+            store.seed(&foreign_label, "sk-search-victim");
+            store.seed(&normal_label, "sk-model-owned");
+
+            delete_model_inner("m-foreign", &store)
+                .expect("removing the foreign-pointer model commits");
+            assert!(
+                prefs_contains_model("m-keep") && !prefs_contains_model("m-foreign"),
+                "the model row itself is removed"
+            );
+            assert_eq!(
+                store.get(&foreign_ref).unwrap().as_deref(),
+                Some("sk-search-victim"),
+                "a foreign-service secret must survive model removal"
+            );
+            assert!(
+                store
+                    .ops()
+                    .iter()
+                    .all(|op| op != &format!("delete:{foreign_label}")),
+                "no delete may target the foreign slot: {:?}",
+                store.ops()
+            );
+
+            // Positive control: a model-service pointer on a removed model
+            // still drives the post-commit keyring delete.
+            delete_model_inner("m-normal", &store).expect("removing the normal model commits");
+            assert_eq!(
+                store.get(&normal_ref).unwrap(),
+                None,
+                "the model's own keyring secret must be deleted"
+            );
+            assert!(
+                store.ops().contains(&format!("delete:{normal_label}")),
+                "positive control must record the model-slot delete: {:?}",
+                store.ops()
+            );
+        });
+    }
+
+    fn prefs_contains_model(id: &str) -> bool {
+        UserPrefs::load_for_validation()
+            .expect("seeded settings stay readable")
+            .model_by_id(id)
+            .is_some()
+    }
+
+    #[test]
+    fn resolve_saved_model_key_ignores_foreign_pointer_and_keeps_noncanonical_model_ref() {
+        use crate::platform::credential_store::RecordingCredentialStore;
+
+        crate::platform::test_support::with_temp_home("probe-model-foreign-ref", || {
+            let foreign_ref = SearchProvider::Tavily.credential_reference();
+            let legacy_ref = CredentialReference {
+                service: CredentialReference::for_model("m-legacy").service,
+                account: "legacy:slot-42".to_owned(),
+                version: 1,
+            };
+            let legacy_label = format!("{}:{}", legacy_ref.service, legacy_ref.account);
+
+            UserPrefs::update_transaction(|prefs| {
+                prefs.migrate_models();
+                let base = prefs.advanced.saved_models[0].clone();
+                let row = |id: &str, model: &str, reference: CredentialReference| {
+                    let mut row = base.clone();
+                    row.id = id.to_owned();
+                    row.name = id.to_owned();
+                    row.model = model.to_owned();
+                    row.base_url = format!("https://{id}.example.com/v1");
+                    row.api_key = String::new();
+                    row.auth_mode = None;
+                    row.credential_ref = Some(reference);
+                    row.credential_state = CredentialState::Configured;
+                    row.has_secret = true;
+                    row
+                };
+                prefs.advanced.saved_models = vec![
+                    row("m-foreign", "model-a", foreign_ref.clone()),
+                    row("m-legacy", "model-b", legacy_ref.clone()),
+                ];
+                prefs.advanced.active_model_id = Some("m-legacy".to_owned());
+                Ok(())
+            })
+            .expect("seed prefs with foreign and noncanonical model pointers");
+
+            let store = RecordingCredentialStore::new();
+            store.seed("pinvou3-search-api-key:search:tavily", "sk-search-victim");
+            store.seed(&legacy_label, "sk-legacy-model-key");
+
+            assert_eq!(
+                resolve_saved_model_key_with(&store, Some("m-foreign")).unwrap(),
+                None,
+                "a foreign-service pointer must not resolve a probe key"
+            );
+            assert!(
+                !store
+                    .ops()
+                    .iter()
+                    .any(|op| op == "get" || op == "get_authoritative"),
+                "a foreign-service pointer must not even be read on the store: {:?}",
+                store.ops()
+            );
+
+            assert_eq!(
+                resolve_saved_model_key_with(&store, Some("m-legacy")).unwrap(),
+                Some("sk-legacy-model-key".to_owned()),
+                "a legacy noncanonical account in the model service still resolves"
+            );
+            assert!(store.ops().iter().any(|op| op == "get"));
+        });
     }
 
     #[test]
@@ -4569,5 +4749,380 @@ mod tests {
             serde_json::from_value::<WebSettingsPatch>(serde_json::json!({"memory_enabled":false}))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn model_sibling_alias_pointer_never_reads_overwrites_or_deletes_sibling_secret() {
+        use crate::platform::credential_store::RecordingCredentialStore;
+
+        crate::platform::test_support::with_temp_home("model-cross-record-pointer", || {
+            let a_canonical = CredentialReference::for_model("m-a");
+            let b_canonical = CredentialReference::for_model("m-b");
+            let a_custom = CredentialReference {
+                service: a_canonical.service.clone(),
+                account: "legacy:model-a-custom-slot".to_string(),
+                version: 1,
+            };
+            let b_unclaimed = CredentialReference {
+                service: a_canonical.service.clone(),
+                account: "legacy:model-b-unclaimed-slot".to_string(),
+                version: 1,
+            };
+
+            UserPrefs::update_transaction(|prefs| {
+                prefs.migrate_models();
+                let base = prefs.advanced.saved_models[0].clone();
+                let row = |id: &str| {
+                    let mut row = base.clone();
+                    row.id = id.to_string();
+                    row.name = id.to_string();
+                    row.model = id.to_string();
+                    row.base_url = format!("https://{id}.example.com/v1");
+                    row.api_key = String::new();
+                    row.auth_mode = None;
+                    row.credential_ref = Some(CredentialReference::for_model(id));
+                    row
+                };
+                prefs.advanced.saved_models = vec![row("m-a"), row("m-b"), row("m-c")];
+                prefs.advanced.active_model_id = Some("m-c".to_string());
+                Ok(())
+            })
+            .expect("seed base model prefs");
+
+            let store = RecordingCredentialStore::new();
+            for (reference, value) in [
+                (&a_canonical, "sk-A-canonical"),
+                (&a_custom, "sk-A-custom"),
+                (&b_canonical, "sk-B-original"),
+            ] {
+                store.seed(
+                    &format!("{}:{}", reference.service, reference.account),
+                    value,
+                );
+            }
+
+            let settings_path = crate::platform::paths::settings_path();
+            let base_disk_text =
+                std::fs::read_to_string(&settings_path).expect("read seeded settings.json");
+
+            let b_aliased_options = [
+                Some(a_canonical.clone()),
+                Some(a_custom.clone()),
+                Some(CredentialReference {
+                    account: String::new(),
+                    ..a_canonical.clone()
+                }),
+            ];
+            for b_pointer in b_aliased_options {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&base_disk_text).expect("parse base settings JSON");
+                let models = value["advanced"]["saved_models"]
+                    .as_array_mut()
+                    .expect("saved_models array");
+                for row in models.iter_mut() {
+                    let id = row["id"].as_str().unwrap_or_default().to_string();
+                    if id == "m-a" {
+                        row["credential_ref"] = serde_json::json!(&a_custom);
+                    } else if id == "m-b" {
+                        row["credential_ref"] = serde_json::json!(&b_pointer);
+                    }
+                }
+                std::fs::write(
+                    &settings_path,
+                    serde_json::to_vec_pretty(&value).expect("encode settings JSON"),
+                )
+                .expect("write hand-edited settings.json");
+                store
+                    .set(&b_canonical, "sk-B-original")
+                    .expect("reseed B's own slot for this round");
+
+                // Load normalization (in-memory validation probe used by probes/CLI).
+                let loaded = UserPrefs::load_for_validation().expect("settings load");
+                let b_loaded = loaded.model_by_id("m-b").expect("B present");
+                assert_eq!(
+                    b_loaded.validated_credential_reference(),
+                    Some(b_canonical.clone()),
+                    "B's validated pointer must fall back to B's canonical ref"
+                );
+                // Read/probe lane must read B's secret, never A's.
+                assert_eq!(
+                    resolve_saved_model_key_with(&store, Some("m-b"))
+                        .expect("probe key resolution"),
+                    Some("sk-B-original".to_string()),
+                    "B's read must not return A's secret"
+                );
+
+                // Replace lane on B must write B's canonical slot only.
+                let mut b_edit = b_loaded.clone();
+                b_edit.api_key = "sk-B-replaced".to_string();
+                b_edit.credential_action = Some(CredentialEditAction::Replace);
+                b_edit.auth_mode = None;
+                save_model_inner(b_edit, Some(true), &store).expect("B Replace commits");
+                assert_eq!(
+                    store.get_authoritative(&b_canonical).unwrap().as_deref(),
+                    Some("sk-B-replaced")
+                );
+                assert_eq!(
+                    store.get_authoritative(&a_canonical).unwrap().as_deref(),
+                    Some("sk-A-canonical")
+                );
+                assert_eq!(
+                    store.get_authoritative(&a_custom).unwrap().as_deref(),
+                    Some("sk-A-custom")
+                );
+
+                // Delete lane on B must delete B's slot only (re-seed B first).
+                std::fs::write(
+                    &settings_path,
+                    serde_json::to_vec_pretty(&value).expect("encode settings JSON"),
+                )
+                .expect("restore B hand-edited settings");
+                delete_model_inner("m-b", &store).expect("B Delete commits");
+                assert_eq!(
+                    store.get_authoritative(&a_canonical).unwrap().as_deref(),
+                    Some("sk-A-canonical"),
+                    "deleting B must never delete A's canonical secret"
+                );
+                assert_eq!(
+                    store.get_authoritative(&a_custom).unwrap().as_deref(),
+                    Some("sk-A-custom"),
+                    "deleting B must never delete A's tracked custom secret"
+                );
+                let a_delete = format!("delete:{}:{}", a_canonical.service, a_canonical.account);
+                let a_custom_delete = format!("delete:{}:{}", a_custom.service, a_custom.account);
+                let a_custom_set = format!("set:{}:{}", a_custom.service, a_custom.account);
+                assert!(
+                    store.ops().iter().all(|op| op != &a_delete
+                        && op != &a_custom_delete
+                        && !op.starts_with(&a_custom_set)),
+                    "no Replace/Delete op may target A's slots: {:?}",
+                    store.ops()
+                );
+            }
+
+            // Positive control: unclaimed noncanonical pointer still resolves on load and read.
+            let mut unclaimed_value: serde_json::Value =
+                serde_json::from_str(&base_disk_text).expect("parse base JSON");
+            for row in unclaimed_value["advanced"]["saved_models"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+            {
+                if row["id"].as_str() == Some("m-b") {
+                    row["credential_ref"] = serde_json::json!(&b_unclaimed);
+                }
+            }
+            store.seed(
+                &format!("{}:{}", b_unclaimed.service, b_unclaimed.account),
+                "sk-B-unclaimed-custom",
+            );
+            std::fs::write(
+                &settings_path,
+                serde_json::to_vec_pretty(&unclaimed_value).unwrap(),
+            )
+            .unwrap();
+            let loaded = UserPrefs::load_for_validation().expect("settings load");
+            assert_eq!(
+                loaded
+                    .model_by_id("m-b")
+                    .and_then(|m| m.validated_credential_reference()),
+                Some(b_unclaimed.clone())
+            );
+            assert_eq!(
+                resolve_saved_model_key_with(&store, Some("m-b")).unwrap(),
+                Some("sk-B-unclaimed-custom".to_string())
+            );
+        });
+    }
+
+    #[test]
+    fn search_sibling_alias_pointer_never_overwrites_or_deletes_tavily_secret() {
+        use crate::platform::credential_store::RecordingCredentialStore;
+
+        crate::platform::test_support::with_temp_home("search-cross-record-pointer", || {
+            let tavily = SearchProvider::Tavily;
+            let bocha = SearchProvider::Bocha;
+            let tavily_canonical = tavily.credential_reference();
+            let bocha_canonical = bocha.credential_reference();
+            let tavily_custom = CredentialReference {
+                service: tavily_canonical.service.clone(),
+                account: "legacy:search-tavily-custom".to_string(),
+                version: 1,
+            };
+            let bocha_custom = CredentialReference {
+                service: tavily_canonical.service.clone(),
+                account: "legacy:search-bocha-custom".to_string(),
+                version: 1,
+            };
+
+            UserPrefs::update_transaction(|prefs| {
+                prefs.search.credentials = [
+                    (
+                        tavily,
+                        SearchCredential {
+                            credential_ref: Some(tavily_canonical.clone()),
+                            credential_state: CredentialState::Configured,
+                            has_secret: true,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        bocha,
+                        SearchCredential {
+                            credential_ref: Some(bocha_canonical.clone()),
+                            credential_state: CredentialState::Configured,
+                            has_secret: true,
+                            ..Default::default()
+                        },
+                    ),
+                ]
+                .into_iter()
+                .collect();
+                Ok(())
+            })
+            .expect("seed search prefs");
+
+            let store = RecordingCredentialStore::new();
+            for (reference, value) in [
+                (&tavily_canonical, "sk-tavily-canonical-secret"),
+                (&tavily_custom, "sk-tavily-custom-secret"),
+                (&bocha_canonical, "sk-bocha-old-secret"),
+            ] {
+                store.seed(
+                    &format!("{}:{}", reference.service, reference.account),
+                    value,
+                );
+            }
+
+            let settings_path = crate::platform::paths::settings_path();
+            let base_disk_text =
+                std::fs::read_to_string(&settings_path).expect("read seeded settings.json");
+
+            for bocha_pointer in [
+                tavily_canonical.clone(),
+                tavily_custom.clone(),
+                CredentialReference {
+                    account: String::new(),
+                    ..tavily_canonical.clone()
+                },
+            ] {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&base_disk_text).expect("parse base settings");
+                let credentials = value["search"]["credentials"]
+                    .as_object_mut()
+                    .expect("search.credentials object");
+                let mut tavily_entry = credentials
+                    .get("tavily")
+                    .expect("tavily entry seeded")
+                    .clone();
+                tavily_entry["credential_ref"] = serde_json::json!(&tavily_custom);
+                let mut bocha_entry = credentials
+                    .get("bocha")
+                    .expect("bocha entry seeded")
+                    .clone();
+                bocha_entry["credential_ref"] = serde_json::json!(&bocha_pointer);
+                credentials.insert("tavily".into(), tavily_entry);
+                credentials.insert("bocha".into(), bocha_entry);
+                std::fs::write(&settings_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+                let loaded = UserPrefs::load_for_validation().expect("settings load");
+                let bocha_loaded = &loaded.search.credentials[&bocha];
+                assert_eq!(
+                    bocha_loaded.stored_reference(bocha),
+                    Some(bocha_canonical.clone()),
+                    "Bocha's stored pointer must fall back to search:bocha"
+                );
+                assert_eq!(bocha_loaded.replace_reference(bocha), bocha_canonical);
+
+                // Replace Bocha via the real GUI save lane.
+                let mut incoming = loaded.search.clone();
+                if let Some(credential) = incoming.credentials.get_mut(&bocha) {
+                    credential.api_key = "sk-bocha-new-secret".to_string();
+                    credential.credential_action = Some(CredentialEditAction::Replace);
+                }
+                persist_search_settings_inner(incoming, &store)
+                    .expect("Bocha Replace save commits");
+                assert_eq!(
+                    store
+                        .get_authoritative(&bocha_canonical)
+                        .unwrap()
+                        .as_deref(),
+                    Some("sk-bocha-new-secret")
+                );
+                assert_eq!(
+                    store
+                        .get_authoritative(&tavily_canonical)
+                        .unwrap()
+                        .as_deref(),
+                    Some("sk-tavily-canonical-secret"),
+                    "Bocha Replace must not overwrite Tavily's canonical slot"
+                );
+                assert_eq!(
+                    store.get_authoritative(&tavily_custom).unwrap().as_deref(),
+                    Some("sk-tavily-custom-secret"),
+                    "Bocha Replace must not overwrite Tavily's tracked custom slot"
+                );
+
+                // Delete Bocha via the real GUI save lane (restore aliased Bocha disk first).
+                std::fs::write(&settings_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+                let mut delete_incoming = UserPrefs::load_for_validation()
+                    .expect("settings load")
+                    .search;
+                if let Some(credential) = delete_incoming.credentials.get_mut(&bocha) {
+                    credential.api_key = String::new();
+                    credential.credential_action = Some(CredentialEditAction::Delete);
+                }
+                persist_search_settings_inner(delete_incoming, &store)
+                    .expect("Bocha Delete save commits");
+                assert_eq!(
+                    store.get_authoritative(&bocha_canonical).unwrap(),
+                    None,
+                    "Bocha's own canonical slot is deleted by Bocha's Delete"
+                );
+                assert_eq!(
+                    store
+                        .get_authoritative(&tavily_canonical)
+                        .unwrap()
+                        .as_deref(),
+                    Some("sk-tavily-canonical-secret")
+                );
+                assert_eq!(
+                    store.get_authoritative(&tavily_custom).unwrap().as_deref(),
+                    Some("sk-tavily-custom-secret")
+                );
+                let tavily_delete = format!(
+                    "delete:{}:{}",
+                    tavily_canonical.service, tavily_canonical.account
+                );
+                let tavily_custom_delete =
+                    format!("delete:{}:{}", tavily_custom.service, tavily_custom.account);
+                let tavily_set_prefix = format!(
+                    "set:{}:{}",
+                    tavily_canonical.service, tavily_canonical.account
+                );
+                assert!(store.ops().iter().all(|op| {
+                    op != &tavily_delete
+                        && op != &tavily_custom_delete
+                        && !op.starts_with(&tavily_set_prefix)
+                }));
+            }
+
+            // Positive control: unclaimed Bocha legacy noncanonical slot still resolves.
+            let mut positive: serde_json::Value = serde_json::from_str(&base_disk_text).unwrap();
+            let credentials = positive["search"]["credentials"].as_object_mut().unwrap();
+            let mut bocha_entry = credentials.get("bocha").unwrap().clone();
+            bocha_entry["credential_ref"] = serde_json::json!(&bocha_custom);
+            credentials.insert("bocha".into(), bocha_entry);
+            std::fs::write(
+                &settings_path,
+                serde_json::to_vec_pretty(&positive).unwrap(),
+            )
+            .unwrap();
+            let loaded = UserPrefs::load_for_validation().expect("settings load");
+            assert_eq!(
+                loaded.search.credentials[&bocha].replace_reference(bocha),
+                bocha_custom
+            );
+        });
     }
 }

@@ -149,7 +149,9 @@ function injectSource() {
           var index = state.providers.findIndex(function (p) { return p.id === args.providerId; });
           if (index >= 0) state.providers.splice(index, 1);
           if (state.currentProviderId === args.providerId) state.currentProviderId = null;
-          return Promise.resolve(statusByAgent[args.agent]);
+          // Command returns { status, keyringWarning } (keyring delete failure in band;
+          // mock always deletes cleanly -> no warning). UI reads keyringWarning only.
+          return Promise.resolve({ status: statusByAgent[args.agent], keyringWarning: null });
         }
         case 'export_acp_providers':
           return Promise.resolve(JSON.stringify(providersByAgent[args.agent].providers.map(function (p) { return Object.assign({}, p, { api_key: 'test-api-key-exported' }); }), null, 2));
