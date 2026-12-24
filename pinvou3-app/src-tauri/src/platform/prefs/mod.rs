@@ -60,7 +60,7 @@ pub enum SettingsRefusal {
     /// whole-document overwrite was refused. No permission change and no
     /// other write happens on this arm: the file is left byte-for-byte in
     /// place. When the quarantine DOES succeed, the file is moved aside by
-    /// the copy + unlink primitive (`quarantine_secret_file`: the
+    /// the verified copy + no-replace move-aside/inode-promotion primitive (`quarantine_secret_file`: the
     /// destination copy is created owner-only and the source is unlinked
     /// only after re-verifying it still holds the copied bytes) and the
     /// refusal for the next save is
@@ -71,19 +71,20 @@ pub enum SettingsRefusal {
     /// Distinct from [`SettingsRefusal::SettingsReadDegraded`] because the
     /// remediation differs: the unparseable file is gone (preserved next to
     /// where it was), so "fix or remove settings.json" would be a lie —
-    /// after the quarantine a NEW record saves normally, while retrying an
-    /// edit of an existing record is refused again with
-    /// [`SettingsRefusal::RecordRemovedDuringEdit`] (the rebuilt table no
-    /// longer holds the edited record).
+    /// after the quarantine a NEW record saves normally, and editing a record
+    /// still absent from the rebuilt defaults is refused with
+    /// [`SettingsRefusal::RecordRemovedDuringEdit`] (or
+    /// `SettingsReadQuarantined` while `settings.json` is still absent — the
+    /// stock rebuilt `default` row is re-synthesized so its edit succeeds).
     SettingsReadQuarantined,
     /// A record with the same canonical identity already exists.
     DuplicateModelIdentity,
-    /// The previous credential could not be read from the keyring during a
-    /// `Replace` capture (`old` is `Some`), so the save was refused before
-    /// any keyring write effect. Only `Replace` calls
-    /// `capture_previous_credential`: `KeepExisting` never captures (it
-    /// copies the stored credential state or writes a fresh typed key), so
-    /// this capture refusal never comes from a `KeepExisting` save.
+    /// The previous credential could not be read from the credential store
+    /// during capture (`store.get_authoritative`) before a non-empty-key write
+    /// (`Replace`, or `KeepExisting` with a typed key on a fresh id — both write
+    /// to keyring, so both capture first, including fresh IDs `old: None`).
+    /// `KeepExisting` on an existing record (`old.is_some()`) only copies the
+    /// stored credential state and never captures.
     CredentialReadFailed,
     /// The OS keyring is unreachable, so the previous credential could not
     /// be verified, or the new secret could not be written, and the save
@@ -113,6 +114,22 @@ pub enum SettingsRefusal {
     DestinationIdentityOccupied,
 }
 
+/// Map a plaintext-migration failure kind to its refusal family, matching
+/// non-migration write classification (`credential_write_refusal`): genuine
+/// keyring outages -> `KeyringUnreachable`, other file/format/size write
+/// failures -> `CredentialWriteFailed`, store-unavailable/unknown ->
+/// `CredentialStoreUnavailable`.
+fn migration_failure_refusal(
+    kind: Option<crate::platform::credential_store::CredentialErrorKind>,
+) -> SettingsRefusal {
+    use crate::platform::credential_store::CredentialErrorKind as K;
+    match kind {
+        Some(K::KeyringUnreachable) => SettingsRefusal::KeyringUnreachable,
+        Some(K::Other) => SettingsRefusal::CredentialWriteFailed,
+        Some(K::StoreUnavailable) | None => SettingsRefusal::CredentialStoreUnavailable,
+    }
+}
+
 impl SettingsRefusal {
     /// The wire spelling carried by the `[refusal:<code>]` token.
     pub const fn as_str(self) -> &'static str {
@@ -134,10 +151,11 @@ impl SettingsRefusal {
 
 /// A failed settings transaction: `message` is byte-identical to the string
 /// the unclassified entry points return (CLI and logs keep printing it),
-/// `refusal` names the wrapper's own classification: the read-gate codes
-/// (`SettingsReadDegraded` / `SettingsReadQuarantined`), credential migration
-/// store-unavailable, settings lock acquisition, and `save_unlocked` commit
-/// failures. Closure-level classifications never appear here; the GUI
+/// `refusal` names the wrapper's own classification when present: the read-gate
+/// codes (`SettingsReadDegraded` / `SettingsReadQuarantined`), plaintext
+/// migration failure codes (by `CredentialErrorKind`: keyring-unreachable,
+/// store-unavailable, or write-failed), settings lock acquisition failure, and
+/// `save_unlocked` commit failures (`SettingsWriteFailed`). Closure-level classifications never appear here; the GUI
 /// command layer classifies its closure arms through its own side-channel.
 #[derive(Debug, Clone)]
 pub struct TransactionError {
@@ -2473,9 +2491,11 @@ impl UserPrefs {
 
     /// [`Self::update_transaction_with_recovery`] with the machine-readable
     /// classification attached: `message` is exactly the string the
-    /// unclassified entry point returns, `refusal` names the classification
-    /// when the write was REFUSED before it could touch the document (the
-    /// degraded-read gate) instead of merely failing.
+    /// unclassified entry point returns, `refusal` names the transaction-level
+    /// classification when one applies (pre-write degraded-read or plaintext
+    /// migration gate, settings lock failure, or `save_unlocked` commit
+    /// failure; otherwise `None`, with closure-level refusals carried on the
+    /// GUI side channel).
     ///
     /// Additive on purpose: the CLI calls the unclassified entry point and
     /// prints its message verbatim, so nothing about the existing contract
@@ -2504,7 +2524,7 @@ impl UserPrefs {
         if migration.has_failures() {
             return Err(TransactionError {
                 message: CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string(),
-                refusal: Some(SettingsRefusal::CredentialStoreUnavailable),
+                refusal: Some(migration_failure_refusal(migration.first_error_kind)),
             });
         }
         // 读取降级闸门（review P2）：文件存在但读不出/不可解析 ≠ 首次运行的
@@ -2527,7 +2547,7 @@ impl UserPrefs {
                 message: match quarantined {
                     // Borrow: the same value classifies the refusal below.
                     Some(ref target) => format!(
-                        "settings read degraded: settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} (the original bytes are kept there); this read is not authoritative, so the save was refused — on retry a NEW model saves normally into the rebuilt defaults, while retrying an edit of an existing model is refused again (save it as a new model instead)",
+                        "settings read degraded: settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} (the original bytes are kept there); this read is not authoritative, so the save was refused — on retry a NEW model saves normally into the rebuilt defaults, while retrying an edit of a record absent from the rebuilt defaults is refused again (save it as a new model instead)",
                         target.display()
                     ),
                     None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
@@ -2914,6 +2934,9 @@ impl UserPrefs {
                     result.settings_sanitized = true;
                 }
                 Err(err) => {
+                    if result.first_error_kind.is_none() {
+                        result.first_error_kind = Some(err.kind());
+                    }
                     eprintln!(
                         "[pinvou3-app] credential migration failed for model {}: {}",
                         model.id,
@@ -2972,6 +2995,9 @@ impl UserPrefs {
                             self.advanced.custom_api_key = None;
                         }
                         Err(err) => {
+                            if result.first_error_kind.is_none() {
+                                result.first_error_kind = Some(err.kind());
+                            }
                             eprintln!(
                                 "[pinvou3-app] custom_api_key migration failed for model {}: {}",
                                 model.id,
@@ -3024,6 +3050,9 @@ impl UserPrefs {
                                 result.settings_sanitized = true;
                             }
                             Err(err) => {
+                                if result.first_error_kind.is_none() {
+                                    result.first_error_kind = Some(err.kind());
+                                }
                                 eprintln!(
                                     "[pinvou3-app] search credential migration failed for {}: {}",
                                     provider.as_str(),
@@ -7850,6 +7879,27 @@ mod tests {
 
     /// SavedModel fixture with only the fields the legacy-thinking-off
     /// migration reads; everything else at neutral defaults.
+    #[test]
+    fn migration_failure_refusal_maps_kinds_like_write_failures() {
+        use crate::platform::credential_store::CredentialErrorKind as K;
+        assert_eq!(
+            migration_failure_refusal(Some(K::KeyringUnreachable)),
+            SettingsRefusal::KeyringUnreachable
+        );
+        assert_eq!(
+            migration_failure_refusal(Some(K::Other)),
+            SettingsRefusal::CredentialWriteFailed
+        );
+        assert_eq!(
+            migration_failure_refusal(Some(K::StoreUnavailable)),
+            SettingsRefusal::CredentialStoreUnavailable
+        );
+        assert_eq!(
+            migration_failure_refusal(None),
+            SettingsRefusal::CredentialStoreUnavailable
+        );
+    }
+
     #[test]
     fn validation_snapshot_runs_pure_local_thinking_and_plaintext_sanitize_steps() {
         let mut model = legacy_model_fixture(

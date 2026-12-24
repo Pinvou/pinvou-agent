@@ -10,7 +10,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { dict } from './helpers/i18n-all.js';
-import { saveFailureBody, saveFailureText } from '../src/features/settings/save-refusal-logic.js';
+import { parseSaveRefusal, refusalCopyFor, saveFailureBody, saveFailureText } from '../src/features/settings/save-refusal-logic.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const readUtf8Lf = (file, encoding) => fs.readFileSync(file, encoding).replace(/\r\n/g, '\n');
@@ -338,6 +338,50 @@ function extractMirrorEffectBody() {
   assert.ok(body.includes('const evidenceModels ='), 'the extracted body must be the round-37 mirror effect (walks the evidence list), not an earlier effect');
   return body;
 }
+
+test('mirror effect: bookedGen fallback arm (no requestSeqByKey) pins strict > and >0 fence (deferred booking lane)', () => {
+  const body = extractMirrorEffectBody();
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+const effect = new Function(${JSON.stringify(MIRROR_EFFECT_PARAMS.join(','))}, ${JSON.stringify(body)});
+const preWriteList = [{ id: 'other', model: 'other', base_url: 'https://x/v1' }];
+const keys = modelDuplicationKeys('demo', 'http://127.0.0.1:8000/v1', draftEffectiveRoute('', 'local_vllm', 'demo', 'http://127.0.0.1:8000/v1', ''), 'local_vllm');
+const primary = [...keys][0];
+function runGenOnlyPass(pairedEvidence) {
+  const registry = makeRegistry();
+  registry.committed.add(primary);
+  // Floor-less deferred booking with NO requestSeqByKey: bookedSeq == null so
+  // only the bookedGen fallback arm decides retirement (kills deleting that
+  // arm or loosening > to >= or > 0).
+  registry.requestGenByKey.set(primary, 5);
+  let retiredBumps = 0;
+  effect(
+    { modelsListLoadFailed: false },
+    preWriteList,
+    savedModelKeys,
+    savedIdentityPairs,
+    registry,
+    { models: { readPublishedModelsEvidence: () => ({ seq: pairedEvidence.seq, models: [], failed: false }) } },
+    () => false,
+    () => {},
+    (updater) => { retiredBumps += 1; void updater; },
+    pairedEvidence,
+  );
+  return { survived: registry.committed.has(primary), retiredBumps };
+}
+this.result = {
+  olderGen: runGenOnlyPass({ seq: 3, models: [], failed: false }),
+  equalGen: runGenOnlyPass({ seq: 5, models: [], failed: false }),
+  newerGen: runGenOnlyPass({ seq: 6, models: [], failed: false }),
+};
+`);
+  assert.equal(result.olderGen.survived, true, 'older paired read (seq 3 <= bookedGen 5) must not retire floor-less gen-only booking');
+  assert.equal(result.olderGen.retiredBumps, 0);
+  assert.equal(result.equalGen.survived, true, 'seq === bookedGen (5) must NOT retire (strict > kills >= and >0 mutants; deleting arm also caught by newerGen control)');
+  assert.equal(result.equalGen.retiredBumps, 0);
+  assert.equal(result.newerGen.survived, false, 'positive control: seq 6 > bookedGen 5 DOES retire floor-less gen-only booking (deleting bookedGen arm fails here)');
+  assert.equal(result.newerGen.retiredBumps, 1);
+});
 
 test('mirror effect: a floor-less booking survives a pass pairing a pre-write list with post-write evidence (round-37)', () => {
   const body = extractMirrorEffectBody();
@@ -1128,7 +1172,7 @@ test('normalizeSaveError executes the shipped SettingsView declaration (kills M1
   );
 });
 
-test('composer effort-save catch surfaces plain strings and floors blank rejections (kills M24/M25)', () => {
+test('composer effort-save catch localizes refusal tokens and floors unclassified or blank rejections (kills M24/M25)', () => {
   const fnStart = composerSharedSource.indexOf('function setReasoningEffortForCurrent(tier) {');
   assert.ok(fnStart > 0, 'setReasoningEffortForCurrent must exist in composer-shared.jsx');
   const catchStart = composerSharedSource.indexOf('.catch(', fnStart);
@@ -1139,20 +1183,26 @@ test('composer effort-save catch surfaces plain strings and floors blank rejecti
   assert.ok(catchArrowSrc.trimStart().startsWith('(error) => {'), 'extracted fragment must be the real catch arrow');
 
   const fallbackCopy = 'localized-save-failed';
-  const t = { saveModelFailed: fallbackCopy };
+  const t = {
+    saveModelFailed: fallbackCopy,
+    uiSettingsDetail: { modelSaveRefusals: { duplicate_identity: 'localized-duplicate' } },
+  };
   const runCatch = (rejection) => {
     let lastState = 'unset';
     const setEffortSaveError = (next) => { lastState = next; };
-    const handler = new Function('setEffortSaveError', 't', `return (${catchArrowSrc});`)(setEffortSaveError, t);
+    const handler = new Function('setEffortSaveError', 't', 'parseSaveRefusal', 'refusalCopyFor', `return (${catchArrowSrc});`)(
+      setEffortSaveError, t, parseSaveRefusal, refusalCopyFor,
+    );
     handler(rejection);
     return lastState;
   };
 
   const cases = [
-    ['backend refusal text', 'backend refusal text'],
+    ['[refusal:duplicate_identity] model identity already exists', 'localized-duplicate'],
+    ['backend refusal text', fallbackCopy],
     ['   ', fallbackCopy],
     [new Error(''), fallbackCopy],
-    [new Error('specific failure'), 'specific failure'],
+    [new Error('specific failure'), fallbackCopy],
     [{ message: 42 }, fallbackCopy],
     [null, fallbackCopy],
   ];

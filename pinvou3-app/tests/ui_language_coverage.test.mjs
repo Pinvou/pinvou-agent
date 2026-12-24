@@ -993,7 +993,9 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   // not inflate the variant census into a false alarm — same doctrine as
   // the composer positives below.
   const prefsSource = stripComments(tauriSource('platform/prefs/mod.rs'));
-  const asStrAt = prefsSource.indexOf('pub const fn as_str');
+  const implAt = prefsSource.indexOf('impl SettingsRefusal {');
+  assert.ok(implAt > 0, 'impl SettingsRefusal block must exist');
+  const asStrAt = prefsSource.indexOf('pub const fn as_str', implAt);
   assert.ok(asStrAt > 0, 'SettingsRefusal::as_str must exist');
   const asStrBody = prefsSource.slice(asStrAt, prefsSource.indexOf('\n    }\n', asStrAt));
   const wireCodes = [...asStrBody.matchAll(/=> "([a-z0-9_]+)"/g)].map(m => m[1]);
@@ -1015,7 +1017,7 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   // with a non-standard arm it bypasses both censuses and the digit-free
   // contract; that needs two simultaneous departures from the rustfmt norm,
   // so it stays a documented residual rather than a closed hole.
-  const enumAt = prefsSource.indexOf('pub enum SettingsRefusal');
+  const enumAt = prefsSource.search(/\bpub enum SettingsRefusal\s*\{/);
   assert.ok(enumAt > 0, 'SettingsRefusal must exist');
   const enumBody = prefsSource.slice(enumAt, prefsSource.indexOf('\n}', enumAt));
   const variants = [...enumBody.matchAll(/^ {4}([A-Z][A-Za-z0-9]+),\s*$/gm)].map(m => m[1]);

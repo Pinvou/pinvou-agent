@@ -204,6 +204,11 @@ pub struct CredentialMigrationResult {
     /// delete merely orphans the credential (the benign direction).
     #[serde(default)]
     pub deferred_search_deletes: Vec<CredentialReference>,
+    /// Kind of the first `store.set` failure recorded by the migration (in-memory
+    /// only; skipped on serde wire) so save refusal codes preserve write-failure
+    /// vs keyring-unavailable vs store-unavailable families.
+    #[serde(skip)]
+    pub first_error_kind: Option<CredentialErrorKind>,
 }
 
 impl CredentialMigrationResult {

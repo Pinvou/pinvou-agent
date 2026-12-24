@@ -3544,11 +3544,11 @@ fn fallback_some_on_unreachable_keyring_still_refuses_model_and_search_replace()
 }
 
 #[test]
-fn keep_existing_fresh_key_ignores_unreachable_capture() {
+fn keep_existing_fresh_key_captures_on_an_unreachable_keyring() {
     crate::platform::test_support::with_temp_home("save-keep-existing-unreachable", || {
-        // A fresh id has no previous credential to capture. KeepExisting
-        // therefore writes the first key without reading the keyring, even
-        // when that read would report an unreachable backend.
+        // Fresh KeepExisting+key writes to keyring so it captures first (like
+        // Replace). A pure first key (verified None in fallback, no stored
+        // pointer) still keeps its unreachable-keyring first-key carve-out.
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
         store.set_keyring_unreachable();
         let mut model = model_deletion_test_model("m-keep", false);
@@ -3556,7 +3556,7 @@ fn keep_existing_fresh_key_ignores_unreachable_capture() {
         model.credential_action = Some(CredentialEditAction::KeepExisting);
 
         let saved_id = super::settings::save_model_inner(model, None, &store)
-            .expect("a fresh keep-existing key must not require a capture read");
+            .expect("a pure first keep-existing key keeps its unreachable first-key carve-out");
         assert_eq!(saved_id, "m-keep");
         assert!(
             store.ops().iter().any(|op| op.starts_with("set:")),
@@ -3564,8 +3564,11 @@ fn keep_existing_fresh_key_ignores_unreachable_capture() {
             store.ops()
         );
         assert!(
-            store.ops().iter().all(|op| !op.starts_with("get")),
-            "the fresh-id arm must skip the capture read: {:?}",
+            store
+                .ops()
+                .iter()
+                .any(|op| op.starts_with("get_authoritative")),
+            "the KeepExisting write arm must run the authoritative capture read: {:?}",
             store.ops()
         );
         assert!(UserPrefs::load().model_by_id("m-keep").is_some());
@@ -3573,7 +3576,7 @@ fn keep_existing_fresh_key_ignores_unreachable_capture() {
 }
 
 #[test]
-fn keep_existing_fresh_key_ignores_failed_capture() {
+fn keep_existing_fresh_key_refuses_failed_capture_with_read_failed_code() {
     crate::platform::test_support::with_temp_home("save-keep-existing-read-error", || {
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
         store.fail_get();
@@ -3581,19 +3584,74 @@ fn keep_existing_fresh_key_ignores_failed_capture() {
         model.api_key = "sk-new".to_string();
         model.credential_action = Some(CredentialEditAction::KeepExisting);
 
-        let saved_id = super::settings::save_model_inner(model, None, &store)
-            .expect("a fresh keep-existing key must not require a capture read");
-        assert_eq!(saved_id, "m-keep");
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("an unreadable prior secret must refuse before overwriting it");
         assert!(
-            store.ops().iter().any(|op| op.starts_with("set:")),
-            "the first key must reach the keyring write: {:?}",
+            error.starts_with("save_model: [refusal:credential_read_failed] "),
+            "KeepExisting capture read failure must carry credential_read_failed: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "capture refusal precedes any keyring write: {:?}",
             store.ops()
         );
-        assert!(
-            store.ops().iter().all(|op| !op.starts_with("get")),
-            "the fresh-id arm must skip the capture read: {:?}",
-            store.ops()
+        assert!(UserPrefs::load().model_by_id("m-keep").is_none());
+    });
+}
+
+#[test]
+fn keep_existing_fresh_key_restores_preexisting_orphan_on_commit_failure() {
+    crate::platform::test_support::with_temp_home("keep-existing-orphan-restore", || {
+        seed_model_deletion_prefs(&[]);
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        let reference =
+            crate::platform::credential_store::CredentialReference::for_model("m-orphan");
+        store.seed(
+            &format!("{}:{}", reference.service, reference.account),
+            "sk-prior-orphan-secret",
         );
+        let mut model = model_deletion_test_model("m-orphan", false);
+        model.api_key = "sk-new-replacement".to_string();
+        model.credential_action = Some(CredentialEditAction::KeepExisting);
+
+        let error = {
+            let _save_fault = crate::platform::prefs::fail_settings_saves_for_test();
+            super::settings::save_model_inner(model, None, &store)
+        }
+        .expect_err("injected commit failure must fail the save");
+        assert!(error.contains("save settings failed"), "{error}");
+        let restored = crate::platform::credential_store::CredentialStore::get_authoritative(
+            &store, &reference,
+        )
+        .expect("authoritative read after rollback");
+        assert_eq!(
+            restored.as_deref(),
+            Some("sk-prior-orphan-secret"),
+            "failed commit must restore the pre-existing orphan, never delete it: {restored:?}"
+        );
+    });
+}
+
+#[test]
+fn credential_store_unavailable_kind_maps_to_store_unavailable_token() {
+    use crate::platform::credential_store::{CredentialError, CredentialErrorKind};
+    crate::platform::test_support::with_temp_home("save-store-unavailable-refusal", || {
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.fail_set_with(CredentialError::with_kind(
+            "platform credential store unavailable",
+            CredentialErrorKind::StoreUnavailable,
+        ));
+        let mut model = model_deletion_test_model("m-store-unavail", false);
+        model.api_key = "sk-new".to_string();
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("StoreUnavailable write failure must refuse the save");
+        assert!(
+            error.starts_with("save_model: [refusal:credential_store_unavailable] "),
+            "StoreUnavailable write failure must carry credential_store_unavailable: {error}"
+        );
+        assert_single_refusal_wrap(&error);
     });
 }
 
@@ -4464,12 +4522,11 @@ fn replace_overwrites_the_stored_pointer_not_a_synthesized_slot() {
 }
 
 /// KeepExisting on a FRESH id with a typed key matches the Replace fresh-id
-/// arm: no previous record exists, so the capture read is skipped (an
-/// unreachable keyring must not refuse a first key), and a commit-failure
-/// restore record is still armed so the failed save's write is deleted.
+/// arm: capture runs first (deleting verified-absent write on a failed commit
+/// when prior was absent, restoring prior orphan when present).
 #[cfg(unix)]
 #[test]
-fn keep_existing_fresh_key_arms_the_restore_without_a_capture_read() {
+fn keep_existing_fresh_key_captures_and_arms_restore() {
     use std::os::unix::fs::PermissionsExt as _;
     crate::platform::test_support::with_temp_home("keep-existing-fresh-key", || {
         seed_model_deletion_prefs(&[]);

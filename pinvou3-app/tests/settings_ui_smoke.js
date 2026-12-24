@@ -279,7 +279,7 @@ assert.notStrictEqual(localDetectEnd, -1, 'local picker detect handler boundary 
 const localDetectSource = settingsViewSource.slice(localDetectStart, localDetectEnd);
 // 复审 minor-14:手动添加本地模型是显式路由切换,与 applyCatalogItem 同一纪律——
 // 上一个表单残留的端点探测状态(候选列表/picker/挂起批量/添加提示)必须清空,
-// 绝不许在新表单下复用。
+// never reuse the old tombstone state on a new form instance.
 // Behavioural pin (settings_race.test.mjs): the shipped handler is extracted
 // and executed against recording setters — a dropped reset fails there.
 
@@ -545,7 +545,7 @@ assert.match(
 // Behavioural pin (settings_race.test.mjs): the shipped handler is extracted
 // and executed against recording setters — a dropped reset fails there.
 
-// 测试连接自动填入:仅空字段、绝不覆盖非空值(规格决策 4)。
+// Test-connection autofill: fill empty fields only, never overwrite non-empty values (spec decision 4).
 // Behavioural pin (settings_race.test.mjs): the shipped applyProbedFacts unit
 // is extracted and executed in a vm realm — the fill-empty-only condition and
 // the M6 latestFieldsRef read-at-resolve shape (the resolve-time input, not
@@ -781,13 +781,21 @@ assert.match(
   /inFlightModelCreates\.committed = new Set\(\);\s*inFlightModelCreates\.absentRetirable = new Set\(\);\s*inFlightModelCreates\.listed = new Set\(\);[\s\S]{0,700}inFlightModelCreates\.requestSeqByKey = new Map\(\);/,
   'the module-level committed-unlisted book, its absence-floor marker set, the live listed mirror and the r13 superseded-request-seq map must live on the registry (instance props survive modal remounts and settings reopen; top-level bindings are chunk-boundary hazards)',
 );
-// Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
-// executed in a vm realm against the real identity logic — a revert of the
-// guarded behaviour fails there, not on a source regex.
+// Behavioural pin (settings_race.test.mjs): both bookedSeq and bookedGen mirror
+// lanes are extracted and executed in a vm realm — strict > boundaries and
+// deleting either arm fail those tests, backed by explicit structure pins.
 assert.match(
   settingsViewSource,
   /inFlightModelCreates\.listed = listed;[\s\S]{0,1600}inFlightModelCreates\.listedPairs = listedPairs;[\s\S]{0,300}if \(failed\) \{[\s\S]{0,700}if \(reconcileFailedReadAgainstRetainedSuccess\(bridge\)\) bumpInFlightRegistryVersion\(\);[\s\S]{0,600}let retired = false;[\s\S]{0,2400}const exactKey = inFlightModelCreates\.exactByKey\.get\(key\);[\s\S]{0,300}const presentGenuine =[\s\S]{0,300}const presentRaw =[\s\S]{0,200}if \(presentRaw && !presentGenuine\) \{[\s\S]{0,500}continue;[\s\S]{0,400}\}[\s\S]{0,600}const floorRetires = inFlightModelCreates\.absentRetirable\.has\(key\);[\s\S]{0,200}if \(!presentGenuine && !floorRetires\) \{[\s\S]{0,400}const bookedSeq = inFlightModelCreates\.requestSeqByKey\.get\(key\);[\s\S]{0,1200}if \(!newerEvidence\) continue;[\s\S]{0,1200}if \(retired\) setJustSavedVersion\(version => version \+ 1\);/,
   'the SettingsView effect must refresh the live listed mirror and retire committed keys on a successful list — present (confirmed, ⑦.8) or absent with the floor (deleted mid-tail, review P2×2: the save chain refresh is a post-upsert read under last-write-wins, so a later successful list lacking the identity means deletion; a stranded reservation would block the legitimate re-add until reload) — with the failed-read freeze preceding both; a retirement must flush one bounded re-render (the retiring commit\'s derived pendingSavedKeys still carries the pre-retirement book, so without the flush the consuming rows stay disabled forever — the r10 absent+floor path proved this live) — and a present-only booking carrying its superseded request seq releases when a NEWER accepted publication (live seq greater than the booked seq) confirms the absence (r13 late-deletion release; observations at or below the booked seq stay without evidence)',
+);
+assert.ok(
+  settingsViewSource.includes('const bookedGen = inFlightModelCreates.requestGenByKey.get(key);'),
+  'mirror effect must read bookedGen for deferred bookings without requestSeq',
+);
+assert.ok(
+  settingsViewSource.includes('|| (bookedSeq == null && bookedGen != null && listEvidence.seq > bookedGen)'),
+  'mirror effect must keep the bookedGen strict-greater fallback arm verbatim (deleting it fails behavioral mirror tests too)',
 );
 assert.match(
   settingsViewSource,
