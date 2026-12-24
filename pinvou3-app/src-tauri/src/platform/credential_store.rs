@@ -531,13 +531,14 @@ impl SystemCredentialStore {
             started_at.elapsed().as_millis()
         );
         // 仅缓存 Ok 结果(含 Ok(None));Err 不缓存,允许下次重试自愈。
-        // 但“探测失败下的文件回退 None”是一个歧义 miss：它可能只是 OS keyring
-        // 不可达，不代表凭据真的不存在。无论普通 get 还是 authoritative 读取，
-        // 都不能用它覆盖/顶替进程缓存里的可用值，也不能把这个 None 写进进程级
-        // VALUE_CACHE——fallback_services 是实例级状态，实例 A 的一次瞬时探测
-        // 失败不应让同进程里已经健康的实例 B 从全局缓存读到 None 而误报
-        // Missing（以及跨进程写入文件回退后本进程永远看不到新值）。
-        // 只有探测可达（真正确认不存在）或读到 Some 时才回写缓存。
+        // A file-fallback `None` after a failed OS keyring probe is an
+        // ambiguous miss: the keyring may merely be unreachable rather than
+        // empty. Neither plain `get` nor authoritative reads may overwrite a
+        // usable cached value or write that `None` into process-global
+        // VALUE_CACHE (fallback_services is per-instance state; one instance's
+        // transient outage must not poison healthy instances' cache or hide
+        // cross-process file-fallback writes forever). Only write back to cache
+        // on a reachable probe (confirmed absence) or a `Some` value.
         if let Ok(value) = &result {
             let preserve_cached_secret = value.is_none() && self.os_keyring_unreachable(reference);
             if !preserve_cached_secret && let Ok(mut cache) = value_cache().lock() {

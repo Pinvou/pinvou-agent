@@ -51,17 +51,24 @@ pub const MODEL_PROVIDER_KIND_OFFICIAL_API: &str = "official_api";
 pub const MODEL_PROVIDER_KIND_CUSTOM: &str = "custom";
 
 pub(super) fn trim_url_tail(value: &str) -> String {
-    value.trim().trim_end_matches('/').to_string()
+    let mut tail = value.trim();
+    loop {
+        let next = tail.trim_end_matches('/').trim_end();
+        if next.len() == tail.len() {
+            break;
+        }
+        tail = next;
+    }
+    tail.to_string()
 }
 
-/// 身份键的模型规范线（review P2，作用域化别名）：trim；仅当 preset 属于
-/// 本地家族（`local_vllm`）时再小写并剥一个尾 `:latest`。这是 preset 作用
-/// 域的折叠：Ollama 端点上的 `{name}`/`{name}:latest` 端点别名由
-/// [`identity_ids_conflict`] 第 3 支按端点作用域单独处理，与本函数无关。
-/// custom/云网关对精确 ID 定义各自语义——精确匹配网关（如 FastChat 可同
-/// 时注册 `Foo` 与 `foo` 两个不同 ID 并按精确匹配校验）要求保留精确大小
-/// 写，不做任何别名折叠——同一网关的精确 ID 与带 `:latest` 字面量后缀
-/// 的 ID 是两条合法配置。
+/// Scoped model identity key: trim; lowercase and strip one trailing `:latest`
+/// only when `preset` is in the local family (`local_vllm`). Ollama endpoint
+/// aliases (`{name}` vs `{name}:latest`) are handled endpoint-scoped in the third
+/// lane of [`identity_ids_conflict`], not here. Custom and cloud gateways define
+/// their own exact ID semantics — exact-match gateways (e.g. FastChat) can
+/// register `Foo` and `foo` as distinct IDs — so case is preserved and a literal
+/// `:latest` suffix is not stripped outside local presets.
 pub(crate) fn canonical_model_id(model: &str, preset: ModelPreset) -> String {
     let trimmed = model.trim();
     if preset == ModelPreset::LocalVllm {
@@ -188,22 +195,16 @@ pub(super) fn same_identity_slot(
 }
 
 pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
-    // 幂等折叠（review P2，三重后缀证人）：归一化在多个阶段各跑一次
-    // （save_model_inner 的 normalize_model_record、upsert_model 的记录
-    // 三连、save_unlocked 的整列表 normalize_saved_model_metadata）——单条
-    // strip 让每阶段只剥一个后缀，`destination_conflicts` 用同一规范线比较
-    // 的是中间态 URL（`/v1/chat/completions`），漏判会在持久化终点与既有
-    // `/v1` 身份相撞的编辑。循环剥到无后缀为止（每轮剥后重trim 尾斜杠，
-    // 与多阶段持久化的实际折叠结果逐字节一致），身份在任一阶段都取终态。
+    // Single-pass idempotent fold: `trim_url_tail` is itself a whitespace/slash
+    // fixpoint, so after the suffix loop finishes `trimmed[..end]` neither ends
+    // in a slash/whitespace nor carries `/chat/completions`. Repeated
+    // normalization stages (`save_model_inner`, `upsert_model`, `save_unlocked`)
+    // therefore all observe the exact same terminal URL.
     //
-    // Linearized (round-11 finding 7): the loop used to lowercase the whole
-    // remaining string EVERY iteration — O(N²) on repeated suffixes
-    // (measured seconds on an 850KB spelling). One lowercase snapshot now
-    // drives every iteration: each strip only removes a suffix (and the
-    // re-trim only trims the tail), so the current `trimmed` is always a
-    // prefix of the snapshot's source and ASCII lowercasing maps bytes 1:1
-    // — `lower[..end]` stays byte-identical to
-    // `trimmed[..end].to_ascii_lowercase()`, outcomes unchanged.
+    // Linear O(N) without per-iteration full-string lowercase: one lowercase
+    // snapshot drives every iteration (`end` only decreases, so `lower[..end]`
+    // stays byte-identical to `trimmed[..end].to_ascii_lowercase()`), and
+    // `trim_url_tail` advances only newly exposed tail characters.
     let mut trimmed = trim_url_tail(value);
     let lower = trimmed.to_ascii_lowercase();
     const SUFFIX: &[u8] = b"/chat/completions";
@@ -214,11 +215,8 @@ pub(crate) fn strip_chat_completions_suffix(value: &str) -> String {
             break;
         }
         end -= SUFFIX.len();
-        // Same re-trim the per-iteration `trim_url_tail` call applied to the
-        // truncated string: a stripped suffix can expose trailing whitespace
-        // of the original (`trim()` first, then trailing slashes).
-        let rest = trimmed[..end].trim();
-        end = rest.trim_end_matches('/').len();
+        let rest = trim_url_tail(&trimmed[..end]);
+        end = rest.len();
     }
     trimmed.truncate(end);
     trimmed

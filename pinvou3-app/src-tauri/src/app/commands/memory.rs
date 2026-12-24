@@ -585,21 +585,24 @@ pub async fn organize_memory(
     // degrade to the pool's shared bridge with global prefs loaded directly,
     // the same `get_image_input_capability` fallback.
     let bridge = match resolve_session_id(None, &store) {
-        Some(sid) => pool.fresh_bridge_for(&sid).await.map_err(|e| {
-            // Endpoint/credential probing details + storage root must both be
-            // scrubbed before this web-visible arm returns (Round-15 review
-            // minor: the organize command folds with the same caliber as the other
-            // memory commands).
-            // Round-20 review (S10-1): fold first — the old sanitize→fold order let
-            // redact_secret's whitespace tokens consume the tail of the folded needle
-            // on whitespace-containing homes, leaving drive-letter+username fragments
-            // to egress in cleartext; fold first, then run the uniform secret scan,
-            // and no home fragment leaks in any shape.
-            sanitize_command_error(
-                &format!("organize memory: resolve bridge for {sid}"),
-                crate::platform::paths::redact_storage_prefix(&format!("{e:#}")),
-            )
-        })?,
+        Some(sid) => pool
+            .fresh_bridge_for_with_prefs(&sid, prefs)
+            .await
+            .map_err(|e| {
+                // Endpoint/credential probing details + storage root must both be
+                // scrubbed before this web-visible arm returns (Round-15 review
+                // minor: the organize command folds with the same caliber as the other
+                // memory commands).
+                // Round-20 review (S10-1): fold first — the old sanitize→fold order let
+                // redact_secret's whitespace tokens consume the tail of the folded needle
+                // on whitespace-containing homes, leaving drive-letter+username fragments
+                // to egress in cleartext; fold first, then run the uniform secret scan,
+                // and no home fragment leaks in any shape.
+                sanitize_command_error(
+                    &format!("organize memory: resolve bridge for {sid}"),
+                    crate::platform::paths::redact_storage_prefix(&format!("{e:#}")),
+                )
+            })?,
         None => {
             let mut bridge = pool.bridge.clone();
             bridge.prefs = prefs;

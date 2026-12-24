@@ -1840,6 +1840,12 @@ pub fn memory_organize_preflight() -> Result<UserPrefs, String> {
             }
         }
         SettingsValidationLoad::Missing => {
+            if crate::platform::prefs::scheduled_quarantine_evidence_present() {
+                return Err(
+                    "settings read degraded: settings.json was quarantined and has not been recreated; save settings or restart the app to write fresh settings, then retry memory organize"
+                        .to_string(),
+                );
+            }
             let prefs = UserPrefs::defaults_for_validation();
             if prefs.memory_enabled {
                 Ok(prefs)
@@ -1848,7 +1854,7 @@ pub fn memory_organize_preflight() -> Result<UserPrefs, String> {
             }
         }
         SettingsValidationLoad::Degraded => Err(
-            "settings read degraded: settings.json could not be read or parsed; refusing memory organize rather than running on defaulted settings (fix settings or let an interactive settings load quarantine it, then retry)"
+            "settings read degraded: settings.json could not be parsed by this build; refusing memory organize rather than running on defaulted settings (repair settings.json or save settings to rebuild it, then retry — settings are left unquarantined by this probe)"
                 .to_string(),
         ),
         SettingsValidationLoad::IoError(_) => Err(

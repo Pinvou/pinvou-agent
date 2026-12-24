@@ -43,6 +43,8 @@ vm.runInContext(
   `this.catalogImageCapableForModel = catalogImageCapableForModel;\n` +
   `this.deepseekOfficialSurface = deepseekOfficialSurface;\n` +
   `this.isOfficialDeepseekBaseUrl = isOfficialDeepseekBaseUrl;\n` +
+  `this.stripChatCompletionsSuffixOnce = stripChatCompletionsSuffixOnce;\n` +
+  `this.stripChatCompletionsSuffixProbe = stripChatCompletionsSuffixProbe;\n` +
   `this.normalizeEndpointUrl = normalizeEndpointUrl;\n` +
   `this.normalizeOpenAiBaseUrl = normalizeOpenAiBaseUrl;\n` +
   `this.isOfficialKimiRouteBaseUrl = isOfficialKimiRouteBaseUrl;\n`,
@@ -992,7 +994,7 @@ test('OpenAI 档位路由：Responses wire 家族切 openai_responses 表，Chat
 test('reasoningEffortTiersForModel：精确路由语义对齐底座 is_exact_https_route', () => {
   const tiers = model => [...reasoningEffortTiersForModel(model) || []];
   const mkZai = baseUrl => ({ preset: 'glm', vendor: 'glm', model: 'glm-5.2', base_url: baseUrl });
-  // 尾斜杠全部无意义（底座 trim_end_matches('/')），仍为精确端点
+  // Trailing slashes are all insignificant (foundation trim_end_matches('/')); still the exact route.
   assert.deepStrictEqual(tiers(mkZai('https://api.z.ai/api/paas/v4/')), ['off', 'high', 'max']);
   assert.deepStrictEqual(tiers(mkZai('https://api.z.ai/api/paas/v4//')), ['off', 'high', 'max']);
   // path 大小写敏感：API/paas/v4 是相邻路由，不是官方端点
@@ -2073,6 +2075,8 @@ test('isOfficialKimiRouteBaseUrl matches the 6-arm official gate and fail-closed
   // Scheme+authority ASCII case-insensitive, path case-sensitive.
   assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl('HTTPS://API.MOONSHOT.AI/V1'), false, 'path V1 stays fail-closed');
   assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl('HTTPS://API.MOONSHOT.AI/v1'), true, 'host/scheme case folds');
+  assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl('https://api.Kimi.com/coding/v1'), false, 'Kelvin U+212A host homoglyph must not fold onto api.kimi.com');
+  assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl('https://api.kimi.com/coding/v1'), true, 'ASCII api.kimi.com positive control');
 
   const failClosedNeighbors = [
     // Explicit :443 ports (authority includes port, bare helper never strips it)
@@ -2191,6 +2195,116 @@ test('explicit endpoint_mode chat suppresses the openai_responses tier table (ro
     reasoningProviderForModel({ preset: 'openai_responses', vendor: '', model: 'x', base_url: 'https://relay.example/v1' }),
     'openai_responses',
     'no explicit mode keeps the Responses group',
+  );
+});
+
+test('suffix strip Once and Probe reach the 1-pass tail fixpoint and are idempotent', () => {
+  const once = ctx.stripChatCompletionsSuffixOnce;
+  const probe = ctx.stripChatCompletionsSuffixProbe;
+  const battery = [
+    'https://api.deepseek.com / /',
+    'https://api.deepseek.com /chat/completions /chat/completions',
+    'https://api.deepseek.com/chat/completions / /chat/completions///',
+    'https://api.deepseek.com/v1\u00A0/\u0085/',
+    'https://relay.example/v1 /',
+    ' /',
+    '',
+    'https://relay.example/v1/chat/completions\u{FEFF}/chat/completions',
+    'https://relay.example/v1/chat/completions\u{85}/chat/completions',
+  ];
+  for (const input of battery) {
+    const out = once(input);
+    assert.strictEqual(once(out), out, `Once idempotent on ${JSON.stringify(input)}`);
+    assert.strictEqual(probe(input), out, `Probe equals Once on ${JSON.stringify(input)}`);
+    assert.strictEqual(probe(out), out, `Probe idempotent on ${JSON.stringify(input)}`);
+  }
+  assert.strictEqual(once('https://api.deepseek.com / /'), 'https://api.deepseek.com');
+  assert.strictEqual(once('https://api.deepseek.com /chat/completions /chat/completions'), 'https://api.deepseek.com');
+  assert.strictEqual(ctx.deepseekOfficialSurface('https://api.deepseek.com / /'), 'non-beta');
+  assert.strictEqual(ctx.deepseekOfficialSurface('https://api.deepseek.com /chat/completions /chat/completions'), 'non-beta');
+  assert.strictEqual(ctx.deepseekOfficialSurface('https://api.deepseek.com/beta / /'), 'beta');
+});
+
+test('K3.1 effort-drop tiers match Rust is_moonshot_k31_route across presets, suffix URLs and fail-closed neighbors', () => {
+  const tiersOf = model => [...(reasoningEffortTiersForModel(model) || [])];
+  const nullCases = [
+    { preset: 'deepseek', vendor: 'deepseek', model: 'kimi-k3.1-pro', base_url: 'https://api.moonshot.ai/v1' },
+    { preset: 'deepseek', vendor: 'deepseek', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/v1' },
+    { preset: 'openai_compatible', vendor: '', model: 'kimi-k3.1-pro-highspeed', base_url: 'https://api.moonshot.cn' },
+    { preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.moonshot.ai/chat/completions' },
+    { preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.ai/coding/v1/chat/completions' },
+    { preset: 'deepseek', vendor: 'moonshot', model: 'k3.1-pro[1m]', base_url: 'https://relay.example/v1' },
+  ];
+  for (const model of nullCases) {
+    assert.strictEqual(reasoningEffortTiersForModel(model), null, `Rust drops stored effort for ${JSON.stringify(model)}: ${model.base_url}`);
+  }
+
+  // Negative controls: ports, HTTP downgrades, path case and wrong paths stay
+  // outside the official gate on the normalized URL and keep the preset ladder.
+  const deepseekGeneric = tiersOf({ preset: 'deepseek', vendor: 'deepseek', model: 'deepseek-flash', base_url: 'https://relay.example/v1' });
+  assert.deepStrictEqual(deepseekGeneric, ['off', 'low', 'high', 'max']);
+  for (const baseUrl of [
+    'https://api.moonshot.ai:443/v1',
+    'https://api.moonshot.ai:443',
+    'http://api.moonshot.ai/v1',
+    'https://api.moonshot.ai/V1',
+    'https://api.moonshot.ai/v1?x=1',
+    'https://api.moonshot.ai:443/chat/completions',
+    'http://api.moonshot.ai/v1/chat/completions',
+    'https://api.moonshot.ai/V1/chat/completions',
+  ]) {
+    assert.deepStrictEqual(
+      tiersOf({ preset: 'deepseek', vendor: 'deepseek', model: 'kimi-k3.1-pro', base_url: baseUrl }),
+      deepseekGeneric,
+      `fail-closed neighbor ${baseUrl} must keep the original deepseek ladder`,
+    );
+  }
+  for (const baseUrl of [
+    'https://api.kimi.com',
+    'https://api.kimi.com:443/coding/v1',
+    'https://api.kimi.com/coding/V1',
+    'https://api.kimi.com/coding/V1/chat/completions',
+    'http://api.moonshot.ai/v1/chat/completions',
+  ]) {
+    assert.deepStrictEqual(
+      tiersOf({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: baseUrl }),
+      ['off', 'high'],
+      `fail-closed neighbor ${baseUrl} must keep the generic moonshot ladder`,
+    );
+  }
+
+  // K3 ladder and K3.1 gates agree on the pre-stripped `/chat/completions` URL.
+  assert.deepStrictEqual(
+    tiersOf({ preset: 'kimi', vendor: 'kimi', model: 'kimi-k3', base_url: 'https://api.moonshot.ai/v1/chat/completions' }),
+    ['low', 'high', 'max'],
+  );
+  // isOfficialKimiRouteBaseUrl itself stays a raw predicate (no hidden suffix strip).
+  assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl('https://api.moonshot.ai/v1/chat/completions'), false);
+});
+
+test('form tier probes on JS-trimmed values match doSave persistence for BOM/FEFF drafts', () => {
+  const tiersOf = model => [...(reasoningEffortTiersForModel(model) || [])];
+  const bomModel = '\uFEFFkimi-k3.1-pro';
+  assert.strictEqual(
+    reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: bomModel.trim(), base_url: 'https://api.moonshot.ai/v1' }),
+    null,
+    'model.trim() strips U+FEFF so the saved model lands on the K3.1 no-control contract',
+  );
+  assert.deepStrictEqual(
+    tiersOf({ preset: 'kimi', vendor: '', model: bomModel, base_url: 'https://api.moonshot.ai/v1' }),
+    ['off', 'high'],
+    'untrimmed FEFF model would offer the generic ladder — which is why the form must pass model.trim()',
+  );
+  const bomUrl = '\uFEFFhttps://api.moonshot.ai/v1';
+  assert.deepStrictEqual(
+    tiersOf({ preset: 'kimi', vendor: 'kimi', model: 'kimi-k3', base_url: bomUrl.trim() }),
+    ['low', 'high', 'max'],
+    'baseUrl.trim() strips U+FEFF so K3 attaches the K3 ladder',
+  );
+  assert.deepStrictEqual(
+    tiersOf({ preset: 'kimi', vendor: 'kimi', model: 'kimi-k3', base_url: bomUrl }),
+    ['off', 'high'],
+    'untrimmed FEFF URL misses the K3 route — confirming the form must pass baseUrl.trim()',
   );
 });
 

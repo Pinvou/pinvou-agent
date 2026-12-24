@@ -24,6 +24,10 @@ where
         .map_err(|error| format!("{label} 任务失败: {error}"))?
 }
 
+pub(super) const PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL: &str = "the previous credential could not be verified because the OS keyring is unreachable; \
+     refusing to replace it — the saved configuration is left unchanged; restore OS keychain \
+     access and retry once the OS keyring is reachable";
+
 /// 从 disk 读最新 UserPrefs。
 /// 注意走 disk 而非 engine.bridge.prefs——如果用户手改 settings.json，
 /// `get_settings()` 能立刻拿到，不需要 reload bridge。
@@ -208,15 +212,14 @@ pub(super) fn apply_model_credential(
                         ));
                     }
                 };
-                if previous.is_none()
-                    && old.is_some_and(|m| m.credential_ref.is_some())
-                    && store.os_keyring_unreachable(&reference)
+                // Refuse whenever the OS keyring is unreachable AND there is an
+                // existing prior value (even from file fallback) or stored
+                // pointer: overwriting on ambiguous fallback state lands in
+                // the file store and gets shadowed by the healed OS keyring.
+                if store.os_keyring_unreachable(&reference)
+                    && (previous.is_some() || old.is_some_and(|m| m.credential_ref.is_some()))
                 {
-                    return Err(
-                        "the previous credential could not be verified because the OS keyring is unreachable; \
-                         refusing to replace it — the saved configuration is left unchanged"
-                            .to_string(),
-                    );
+                    return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL.to_string());
                 }
                 store.set(&reference, &key).map_err(|e| e.user_message())?;
                 // Crash window (tracked in #992): a crash between this set and
@@ -776,9 +779,9 @@ pub(super) fn save_model_inner(
                 // 编辑意图 + 已选 id 消失（review P2）：表单在保存用户显式
                 // 选中的既有记录；id 已不在表（编辑期间被删，身份可能已
                 // 被重建或没有）时，把这次编辑折叠进撞身份的既有记录会静默
-                // 丢弃用户的修改。拒绝并让编辑器保持打开。（ROUND-6 REVIEW
-                // 更正：旧注释说"无键 Add 的幂等契约在下一分支原样保留"——
-                // 该契约已随本 PR 移除，下一分支对两种命中形态都是拒绝。）
+                // discard the user's edits: refuse and keep the editor open.
+                // Both collision shapes are refused here rather than applying
+                // an implicit idempotent add.
                 // REVIEW round-7: bare message — the transaction's single
                 // outer map_err below adds the `save_model: ` prefix and the
                 // redaction exactly once (the former inner wrap doubled the
@@ -2287,18 +2290,12 @@ fn capture_search_credential_restores(
                 error.user_message()
             )
         })?;
-        if previous.is_none()
-            && stored
-                .credentials
-                .get(provider)
-                .is_some_and(|credential| credential.credential_ref.is_some())
-            && store.os_keyring_unreachable(&reference)
-        {
-            return Err(
-                "the previous credential could not be verified because the OS keyring is unreachable; \
-                 refusing to replace it — the saved configuration is left unchanged                  (select CODEWHALE_SECRET_BACKEND=file and retry if replacing is intended)"
-                    .to_string(),
-            );
+        let has_stored_pointer = stored
+            .credentials
+            .get(provider)
+            .is_some_and(|credential| credential.credential_ref.is_some());
+        if store.os_keyring_unreachable(&reference) && (previous.is_some() || has_stored_pointer) {
+            return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL.to_string());
         }
         restores.push((reference, previous, key));
     }
@@ -3758,7 +3755,7 @@ mod tests {
             // Server-derived reference: the STORED record's reference wins;
             // a client-supplied stale/forged ref never directs a delete.
             Some("model:old-fixtured".to_string()),
-            "残留引用必须进 post-commit 延迟删除 (stored reference only)"
+            "stored-only reference must enter post-commit deferred delete"
         );
         assert!(
             saved.has_secret == false && matches!(saved.credential_state, CredentialState::Missing)
