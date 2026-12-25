@@ -385,8 +385,17 @@ def _sweep_stale_stage_dirs(artifacts_root, now=None):
         try:
             if not entry.is_dir(follow_symlinks=False):
                 continue
-            if now - entry.stat(follow_symlinks=False).st_mtime < _STAGE_DIR_MAX_AGE_SECONDS:
+            st = entry.stat(follow_symlinks=False)  # DirEntry 缓存 lstat
+            if now - st.st_mtime < _STAGE_DIR_MAX_AGE_SECONDS:
                 continue
+            # rmtree 只拒绝符号链接(os.path.islink);Windows junction 不是 symlink
+            # (3.8 起 islink 对 junction 返回 False),却是 reparse point —— junction
+            # 能通过 is_dir(follow_symlinks=False),rmtree 却会直接删穿 junction 的
+            # TARGET。发布守卫用同一 reparse-bit 判据拒绝 junction 目录,删除前必须
+            # 同口径跳过:被植入的 ".gongwen-old" junction 只能跳过,绝不能跟进。
+            # Posix 上符号链接已被 is_dir(follow_symlinks=False) 排除,此检查惰性。
+            if getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                continue  # never rmtree through a junction/reparse point
             shutil.rmtree(entry.path, ignore_errors=True)
         except OSError:
             continue

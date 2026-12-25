@@ -2,6 +2,7 @@ import errno
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -458,6 +459,58 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
 
         with patch.object(os, "scandir", side_effect=forbidden_scandir):
             server._sweep_stale_stage_dirs("/", now=time.time())
+
+    def test_sweep_skips_reparse_points_and_symlink_entries(self):
+        # 变异钉(镜像 fs-root 钉的 mock 模式):Windows junction 不是符号链接
+        # (3.8 起 os.path.islink 对 junction 返回 False),rmtree 只拒绝 symlink,
+        # 会直接删穿 junction 的 TARGET —— 删除前必须用发布守卫同一 reparse-bit
+        # 判据跳过。三个假 DirEntry 一轮扫描分别钉住:
+        #   (a) reparse 点 stage 条目 → rmtree 不得被调用(删掉 reparse 检查 → 红);
+        #   (b) 无 reparse 位的同型对照条目 → rmtree 恰好一次(对照防止过度跳过);
+        #   (c) 符号链接形状条目(is_dir(follow_symlinks=False)=False)→ 不删除
+        #       (删掉 follow_symlinks=False kwarg → 假条目的 is_dir 在跟随语义下
+        #       返回 True → rmtree 被调用 → 红,钉住 kwarg 确实传入)。
+        class FakeStageEntry:
+            def __init__(self, name, path, *, is_dir_lstat, is_symlink, reparse):
+                self.name = name
+                self.path = path
+                self._is_dir_lstat = is_dir_lstat
+                # 跟随语义视图:符号链接指向目录时 is_dir() 为 True(正是 kwarg
+                # 缺失变异会走的分支)。
+                self._is_dir_followed = is_dir_lstat or is_symlink
+                self._st = SimpleNamespace(
+                    st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT if reparse else 0,
+                    st_mtime=time.time() - 2 * 3600,  # 超龄:删除判定只取决于 reparse/类型
+                    st_mode=stat.S_IFDIR | 0o755,
+                )
+
+            def is_dir(self, follow_symlinks=True):
+                return self._is_dir_followed if follow_symlinks else self._is_dir_lstat
+
+            def stat(self, follow_symlinks=True):
+                return self._st  # DirEntry 缓存 lstat:两种语义都返回同一份
+
+        removed = []
+
+        def recording_rmtree(path, *args, **kwargs):
+            removed.append(path)
+
+        entries = [
+            FakeStageEntry(".gongwen-junction", "/fake/.gongwen-junction",
+                           is_dir_lstat=True, is_symlink=False, reparse=True),
+            FakeStageEntry(".gongwen-real-old", "/fake/.gongwen-real-old",
+                           is_dir_lstat=True, is_symlink=False, reparse=False),
+            FakeStageEntry(".gongwen-symlink", "/fake/.gongwen-symlink",
+                           is_dir_lstat=False, is_symlink=True, reparse=False),
+        ]
+        junction, real_old, symlink = entries
+        with tempfile.TemporaryDirectory() as root:
+            with patch.object(os, "scandir", return_value=iter(entries)):
+                with patch.object(server.shutil, "rmtree", side_effect=recording_rmtree):
+                    server._sweep_stale_stage_dirs(root, now=time.time())
+        self.assertNotIn(junction.path, removed, "junction/reparse 点条目不得被 rmtree")
+        self.assertEqual(removed.count(real_old.path), 1, removed)
+        self.assertNotIn(symlink.path, removed, "符号链接形状条目不得被 rmtree")
 
     def test_dangling_symlink_collision_takes_suffix(self):
         if os.name != "posix" or not hasattr(os, "symlink"):
