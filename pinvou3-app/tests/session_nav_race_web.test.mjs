@@ -567,11 +567,15 @@ test('web archiveSession（scheduled run）：归档失败且无导航 → activ
   await primeScheduledRun(rt, 'sched-run-1');
 
   const list = rt.defer('list_sessions');
+  // 失败回滚分支现在回读 runs（定时运行会话的磁盘真值）；「backend down」
+  // 场景磁盘未变，runs 真值仍含该 id → 非 ghost → 成对回滚保持。
+  const runs = rt.defer('list_scheduled_runs');
   const set = rt.defer('set_session_archived');
   const p = rt.sessions.archiveSession('sched-run-1');
   await new Promise(r => { setTimeout(r, 0); });
   set.reject(new Error('backend down'));
   list.resolve([]);
+  runs.resolve([{ id: 'run-1', automationId: 'task-1', sessionId: 'sched-run-1', status: 'completed', archived: false }]);
   assert.equal(await p, false);
   assert.equal(rt.view().activeSessionId, 'sched-run-1', '无新导航时成对回滚');
 });

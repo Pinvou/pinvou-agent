@@ -2594,6 +2594,51 @@ pub(crate) fn reserved_target_is_unchanged(_file: &File, path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
+/// Evidence cap per quarantined file stem: every quarantine of the same
+/// path lands a fresh `<stem>.corrupt-<ts>.<nanos>` copy, and without a cap
+/// a repeatedly corrupting file (a wedged index the user cannot fix by hand)
+/// accumulates evidence forever — the checkpoint-diff janitor only sweeps
+/// `.checkpoint-diff-*`. The newest [`MAX_QUARANTINE_EVIDENCE_PER_STEM`]
+/// files stay; the embedded timestamp + zero-padded nanos make
+/// lexicographic name order chronological, so "oldest" is a plain sort.
+const MAX_QUARANTINE_EVIDENCE_PER_STEM: usize = 5;
+
+/// Best-effort prune of older same-stem `.corrupt-*` evidence after a
+/// quarantine rename landed: delete the oldest files past
+/// [`MAX_QUARANTINE_EVIDENCE_PER_STEM`], logging each removal. Failures are
+/// swallowed — the prune must never turn a completed quarantine into an
+/// error (the evidence rename itself already succeeded).
+fn cap_quarantine_evidence(quarantine: &Path) {
+    let name = match quarantine.file_name().and_then(|name| name.to_str()) {
+        Some(name) => name,
+        None => return,
+    };
+    let marker = match name.find(".corrupt-") {
+        Some(at) => at + ".corrupt-".len(),
+        None => return,
+    };
+    let parent = quarantine.parent().unwrap_or(Path::new("."));
+    let mut evidence: Vec<String> = match std::fs::read_dir(parent) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(String::from))
+            .filter(|candidate| candidate.starts_with(&name[..marker]))
+            .collect(),
+        Err(_) => return,
+    };
+    if evidence.len() <= MAX_QUARANTINE_EVIDENCE_PER_STEM {
+        return;
+    }
+    evidence.sort();
+    for stale in &evidence[..evidence.len() - MAX_QUARANTINE_EVIDENCE_PER_STEM] {
+        if std::fs::remove_file(parent.join(stale)).is_ok() {
+            eprintln!(
+                "[filesystem] pruned quarantine evidence past the per-stem cap ({MAX_QUARANTINE_EVIDENCE_PER_STEM}): {stale}"
+            );
+        }
+    }
+}
+
 /// Move a corrupt file aside, preserving its bytes for inspection, under a
 /// unique timestamped name. The sub-second suffix matters: `rename` silently
 /// replaces an existing destination on Unix, so two corruptions landing in
@@ -2603,6 +2648,9 @@ pub(crate) fn reserved_target_is_unchanged(_file: &File, path: &Path) -> bool {
 pub(crate) fn quarantine_corrupt_file(path: &Path) -> io::Result<PathBuf> {
     let quarantine = quarantine_destination(path);
     std::fs::rename(path, &quarantine)?;
+    // The rename committed the new evidence: cap the accumulated same-stem
+    // copies so a persistently corrupt file cannot grow them unboundedly.
+    cap_quarantine_evidence(&quarantine);
     Ok(quarantine)
 }
 
@@ -3708,6 +3756,69 @@ pub(crate) mod tests {
         assert_ne!(re_quarantine, first_quarantine);
         assert_eq!(std::fs::read(&re_quarantine).unwrap(), b"corrupt A2");
         assert_eq!(std::fs::read(&first_quarantine).unwrap(), b"corrupt A");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // 每 stem 的 .corrupt-* 取证文件必须有上限：反复损坏的文件（例如用户
+    // 无法手工修复的 wedged index）此前会无限累积证据副本。预置 6 份旧证据
+    // 再触发一次隔离 → 总量 7 份超上限 → 最旧的 2 份被清理，最新 4 份旧证据
+    // 与新证据保留，隔离本身仍返回 Ok。
+    #[test]
+    fn quarantine_caps_same_stem_evidence_files() {
+        let root = std::env::temp_dir().join(format!(
+            "pinvou3-quarantine-cap-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        // Descending-age stale evidence; names embed a fixed-width timestamp
+        // so lexicographic order is chronological (the cap's sort premise).
+        let stale_names = [
+            "index.json.corrupt-20250101T000001.000000001",
+            "index.json.corrupt-20250101T000002.000000002",
+            "index.json.corrupt-20250101T000003.000000003",
+            "index.json.corrupt-20250101T000004.000000004",
+            "index.json.corrupt-20250101T000005.000000005",
+            "index.json.corrupt-20250101T000006.000000006",
+        ];
+        for (index, stale) in stale_names.iter().enumerate() {
+            std::fs::write(root.join(stale), format!("stale {index}")).unwrap();
+        }
+        let corrupt = root.join("index.json");
+        std::fs::write(&corrupt, b"corrupt now").unwrap();
+
+        let quarantined = quarantine_corrupt_file(&corrupt).expect("quarantine must succeed");
+        assert!(!corrupt.exists());
+
+        let remaining: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(String::from))
+            .collect();
+        assert!(
+            remaining.len() <= 5,
+            "same-stem evidence must be capped at 5 total: {remaining:?}"
+        );
+        // The two oldest stale copies are pruned; the newest stale copies and
+        // the fresh evidence survive.
+        assert!(
+            !root.join(stale_names[0]).exists(),
+            "oldest evidence pruned"
+        );
+        assert!(
+            !root.join(stale_names[1]).exists(),
+            "second-oldest evidence pruned"
+        );
+        for stale in &stale_names[2..] {
+            assert!(
+                root.join(stale).exists(),
+                "newer stale evidence must survive the cap: {stale}"
+            );
+        }
+        assert!(quarantined.exists(), "the fresh evidence must survive");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -457,6 +457,47 @@ fn validate_checkpoint_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// 拒绝把形状非法的 commit 引用交给 git argv 的标记错误（fail-closed）。
+/// `meta.commit` 源自 index.json，而手工构造的索引可以把 `--index-output=…`
+/// 这类 git 选项塞进 commit 槽位——`read-tree` 会照单全收并把影子 index 写到
+/// 攻击者选择的路径。拒绝必须发生在任何子进程派生之前；本类型让调用方/测试
+/// 能用 `downcast_ref` 精确断言「是形状拒绝，不是别的 git 失败」。
+#[derive(Debug)]
+struct InvalidCheckpointCommitRef(String);
+
+impl std::fmt::Display for InvalidCheckpointCommitRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "checkpoint 索引的 commit 值不是合法的 40/64 位小写十六进制 SHA，已拒绝执行 git: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidCheckpointCommitRef {}
+
+/// 40 位 SHA-1 或 64 位 SHA-256 小写十六进制。本模块写入的 commit 恒为
+/// `commit-tree` 输出的全小写十六进制；任何其他形态一律视为手工构造的索引。
+fn is_valid_commit_sha(commit: &str) -> bool {
+    (commit.len() == 40 || commit.len() == 64)
+        && commit
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// 所有把索引中的 commit 值内插进 git argv 的调用点共用的前置闸：在任何
+/// 子进程派生之前拒绝。
+fn require_valid_commit_sha(commit: &str) -> Result<()> {
+    if is_valid_commit_sha(commit) {
+        Ok(())
+    } else {
+        Err(anyhow::Error::new(InvalidCheckpointCommitRef(
+            commit.to_string(),
+        )))
+    }
+}
+
 /// 执行根必须存在且是目录；否则如实报错（项目目录被删、权限不足都走这里）。
 fn canonical_execution_root(execution_root: &Path) -> Result<PathBuf> {
     let canonical = fs::canonicalize(execution_root)
@@ -1202,6 +1243,9 @@ fn create_checkpoint_preserving_deferred(
     let head_before = read_checkpoint_ref_sha(&repo, "refs/checkpoints/head");
     let commit = match index_hint.entries.last() {
         Some(previous) => {
+            // index hint 的 commit 槽位同样可能被手工构造的索引污染：先过形状闸，
+            // 不让选项形态的值进 rev-parse argv。
+            require_valid_commit_sha(&previous.commit)?;
             let previous_tree = git_ok(
                 &repo,
                 &execution_root,
@@ -1946,6 +1990,10 @@ pub fn restore_checkpoint_preserving_deferred(
     extra_preserve: &[&str],
 ) -> Result<(CheckpointMeta, Option<CheckpointRefCleanup>)> {
     let meta = find_checkpoint(ledger_root, checkpoint_id)?;
+    // 手工构造的 index 可以把 `--index-output=…` 等 git 选项塞进 commit 槽位
+    // （read-tree 会照单全收）。形状闸必须先于一切 git 调用（含下面的
+    // PreRestore 快照）fail-closed，让恢复/回退在子进程派生前拒绝。
+    require_valid_commit_sha(&meta.commit)?;
     let execution_root = canonical_execution_root(execution_root)?;
     // 回滚点快照失败必须中止：没有可反悔的兜底就不能动用户文件。
     // preserve 传入恢复目标（及调用方额外保留的条目）：PreRestore 触发的
@@ -2212,6 +2260,11 @@ pub fn matching_retry_pre_restore_id(
 /// failure (bad object, missing repo) returns `false` (fail closed: do not
 /// rebind prior P1 without positive evidence).
 pub fn checkpoint_trees_match(ledger_root: &Path, commit_a: &str, commit_b: &str) -> bool {
+    // 同一 fail-closed 契约：形状非法（手工构造索引的 commit 槽位）的值不进
+    // rev-parse argv，直接按「不匹配」处理。
+    if !is_valid_commit_sha(commit_a) || !is_valid_commit_sha(commit_b) {
+        return false;
+    }
     let repo = repo_dir(ledger_root);
     let tree_of = |commit: &str| -> Option<String> {
         let output = git_ref(&repo, &["rev-parse", &format!("{commit}^{{tree}}")]).ok()?;
@@ -3658,6 +3711,116 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list_checkpoints(ledger.path()).unwrap().len(), 1);
+    }
+
+    /// 取证文件按 stem 封顶（MAX_QUARANTINE_EVIDENCE_PER_STEM）：反复损坏的
+    /// index 此前每次隔离都会新增一份 `index.json.corrupt-<ts>` 副本且无限
+    /// 累积（janitor 只清 `.checkpoint-diff-*`）。预置 6 份旧证据后触发一次
+    /// 隔离：总量收到上限内，最旧的副本被清理，最新的旧副本与新证据保留，
+    /// 隔离路径本身仍 Ok。
+    #[test]
+    fn corrupt_index_quarantine_caps_accumulated_evidence() {
+        let ledger = TestDir::new("corrupt-cap-ledger");
+        fs::create_dir_all(checkpoints_dir(ledger.path())).unwrap();
+        let stale_names = [
+            "index.json.corrupt-20250101T000001.000000001",
+            "index.json.corrupt-20250101T000002.000000002",
+            "index.json.corrupt-20250101T000003.000000003",
+            "index.json.corrupt-20250101T000004.000000004",
+            "index.json.corrupt-20250101T000005.000000005",
+            "index.json.corrupt-20250101T000006.000000006",
+        ];
+        for (index, stale) in stale_names.iter().enumerate() {
+            fs::write(
+                checkpoints_dir(ledger.path()).join(stale),
+                format!("stale {index}"),
+            )
+            .unwrap();
+        }
+        fs::write(index_path(ledger.path()), b"{ not valid json !!!").unwrap();
+
+        let index = load_index_rmw(ledger.path()).expect("quarantined load");
+        assert!(index.entries.is_empty(), "quarantine still rebuilds empty");
+
+        let remaining: Vec<String> = fs::read_dir(checkpoints_dir(ledger.path()))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(String::from))
+            .filter(|name| name.starts_with("index.json.corrupt-"))
+            .collect();
+        assert!(
+            remaining.len() <= 5,
+            "per-stem evidence must be capped at 5 total: {remaining:?}"
+        );
+        assert!(
+            !checkpoints_dir(ledger.path()).join(stale_names[0]).exists(),
+            "the oldest evidence must be pruned"
+        );
+        assert!(
+            !checkpoints_dir(ledger.path()).join(stale_names[1]).exists(),
+            "the second-oldest evidence must be pruned"
+        );
+        assert!(
+            checkpoints_dir(ledger.path()).join(stale_names[5]).exists(),
+            "the newest stale evidence must survive"
+        );
+        assert!(
+            !index_path(ledger.path()).exists(),
+            "the corrupt index itself stays quarantined"
+        );
+    }
+
+    /// 手工构造的 index（`--index-output=…` 塞进 commit 槽位）必须在任何 git
+    /// argv 派生前 fail-closed：恢复以专用类型拒绝（downcast 断言，不执行
+    /// git），树比对按「不匹配」处理。
+    #[test]
+    fn crafted_index_commit_ref_is_refused_before_any_git() {
+        let ledger = TestDir::new("crafted-commit-ledger");
+        let exec = TestDir::new("crafted-commit-exec");
+        exec.write("a.txt", "a\n");
+        fs::create_dir_all(checkpoints_dir(ledger.path())).unwrap();
+        let crafted_commit = "--index-output=/tmp/evil";
+        save_index(
+            ledger.path(),
+            &CheckpointIndex {
+                version: 1,
+                entries: vec![CheckpointMeta {
+                    id: "c1-1".to_string(),
+                    turn: Some(1),
+                    kind: CheckpointKind::Turn,
+                    label: "crafted".to_string(),
+                    commit: crafted_commit.to_string(),
+                    created_at: 1,
+                }],
+            },
+        )
+        .unwrap();
+
+        // 恢复/回退路径：在任何子进程派生前拒绝（错误类型可精确 downcast）。
+        let error = restore_checkpoint(ledger.path(), exec.path(), "c1-1")
+            .expect_err("a crafted commit ref must refuse the restore");
+        assert!(
+            error.downcast_ref::<InvalidCheckpointCommitRef>().is_some(),
+            "the refusal must carry the typed commit-shape error: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("--index-output=/tmp/evil"),
+            "the refusal quotes the refused value for diagnosis: {error}"
+        );
+
+        // 树比对：形状非法按「不匹配」处理（fail-closed），不派生 git。
+        assert!(
+            !checkpoint_trees_match(ledger.path(), crafted_commit, "0".repeat(40).as_str()),
+            "a crafted commit side must refuse the tree comparison"
+        );
+
+        // 形状闸本身：40 位/64 位小写十六进制合法；大写、短值、选项形态拒绝。
+        assert!(is_valid_commit_sha(&"a".repeat(40)));
+        assert!(is_valid_commit_sha(&"f".repeat(64)));
+        assert!(!is_valid_commit_sha(&"A".repeat(40)));
+        assert!(!is_valid_commit_sha(&"a".repeat(39)));
+        assert!(!is_valid_commit_sha(crafted_commit));
+        assert!(!is_valid_commit_sha(""));
     }
 
     /// 评审 M4 回归：嵌套 git 仓库在 changes 清单中标注为 gitlink（快照不跟踪

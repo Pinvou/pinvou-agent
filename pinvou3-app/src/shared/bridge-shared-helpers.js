@@ -2398,6 +2398,18 @@
         console.warn("set_session_archived failed", e);
         // When the backend returns Err after confirming eviction, the record is no longer on disk: refresh the list from disk facts so a ghost row cannot reappear.
         await refreshHistoryList().catch(function () {});
+        // 与普通会话分支的磁盘真值守卫同源（半提交归档 Err 后 runs 磁盘真值
+        // 已无此 id）：回滚不得把 ghost id 拽回 active/scheduledRunContext，
+        // 乐观回滚的 recentRuns 行也不得复活已消失的会话。定时运行会话不在
+        // refreshHistoryList 的普通列表里，runs 回读才是它的磁盘真值；读不到
+        // runs 真值时保守维持回滚现状，不得踢出可能仍存活的会话。
+        const runsOnDisk = await loadScheduledTaskRecentRuns().catch(function () { return null; });
+        const ghost = !!runsOnDisk
+          && (state.sessions || []).every(function (session) { return !session || session.id !== id; })
+          && (runsOnDisk || []).every(function (run) { return !run || run.sessionId !== id; });
+        if (ghost && state.activeSessionId === id) {
+          leaveSessionView(id);
+        }
         notify();
         return false;
       } finally {

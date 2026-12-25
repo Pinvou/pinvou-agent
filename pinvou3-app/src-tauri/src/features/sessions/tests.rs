@@ -13238,3 +13238,44 @@ fn retention_admission_contention_reconciles_profiles_and_keeps_throttle_due() {
         "the next persist after contention must retry the sweep immediately"
     );
 }
+
+/// Lock-order source pin (PR #1025 review blocker 5): inside
+/// `SessionStore::delete_with_admission` the cross-process rewind admission
+/// flock must be acquired BEFORE the in-process `scheduled_mutation` mutex —
+/// the whole point of that body is "bounded global flock first, then the
+/// cheap process-local lock" (`delete`/`delete_with_admission_wait` funnel
+/// here). A swap mutant (mutation mutex first, admission after) serializes
+/// process-local state behind a 180 s global-flock wait and reorders the
+/// documented lock graph (turn_lock → pool → scheduled_mutation; admission
+/// is upstream of scheduled_mutation by contract); whitespace-squeezed
+/// adjacency pin, mirroring the idiom of app/commands/checkpoints.rs's
+/// order pins, so the mutant turns this test red.
+#[test]
+fn delete_with_admission_acquires_admission_before_scheduled_mutation() {
+    let source = include_str!("store.rs");
+    let start = source
+        .find("pub(crate) fn delete_with_admission<F>")
+        .expect("delete_with_admission must exist");
+    let end = source[start..]
+        .find("pub(crate) fn delete_with_admission_wait")
+        .expect("the bounded-wait twin must follow delete_with_admission");
+    let region = &source[start..start + end];
+    // Whitespace-squeeze so rustfmt line breaks cannot flake the pin, while
+    // any real reorder (or an inserted statement between the two acquisitions)
+    // breaks the adjacency.
+    let squeezed: String = region.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        squeezed.contains(
+            "let _admission = acquire_admission() .context(\"acquiring rewind admission \
+             lock failed; session deletion aborted\")?; let _mutation = \
+             self.scheduled_mutation.lock();",
+        ),
+        "the admission flock must be acquired immediately before scheduled_mutation \
+         inside delete_with_admission; region was: {region}"
+    );
+    assert_eq!(
+        region.matches("acquire_admission()").count(),
+        1,
+        "delete_with_admission must acquire admission exactly once"
+    );
+}

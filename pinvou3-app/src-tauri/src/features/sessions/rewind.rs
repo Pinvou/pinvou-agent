@@ -1,4 +1,4 @@
-// architecture-guard: allow-target-cfg -- the purge rewrite-fault regression uses cfg(unix) to gate a chmod-0o555 fault-injection test: PermissionsExt/from_mode do not exist on Windows and no platform selection leaks into shared code.
+// architecture-guard: allow-target-cfg -- this file carries FIVE cfg(unix)-gated fault-injection regression tests (the purge rewrite-fault and unclassified-refusal regressions, the locked-precheck oversized/corrupt-sidecar refusals, and the recheck-after-lock reread-error propagation); each gates on unix-only PermissionExt/from_mode chmod fault injection (one also on unix-only symlink): those APIs do not exist on Windows and no platform selection leaks into shared code.
 //! 代码模式「改动随对话回退」的对话侧：把 transcript 截断到第 N 个用户 turn 末尾。
 //!
 //! 设计文档 `docs/code-mode-改动随对话回退-设计.md` §4：
@@ -219,14 +219,26 @@ pub(super) fn try_lock_rewound_turns_file() -> Option<std::fs::File> {
     }
 }
 
-/// Non-blocking admission acquisition for best-effort sweepers (e.g. the
-/// engine pool's late-sweep cleanup): `Some(file)` on acquire, `None` on
-/// contention or an open/lock error — the caller skips instead of waiting.
+/// Non-blocking admission acquisition: `Some(file)` on acquire, `None` on
+/// contention or an open/lock error. Production sweepers must use
+/// [`try_lock_rewind_admission_tri_state`] so their skip log can tell a held
+/// lock from a broken lock path; this collapsing twin stays for the
+/// lock-behavior tests that only need the two-way `Option` shape.
+#[cfg(test)]
 pub(crate) fn try_lock_rewind_admission() -> Option<std::fs::File> {
-    match try_lock_rewound_turns_file_tri_state() {
+    match try_lock_rewind_admission_tri_state() {
         TryLockRewind::Acquired(file) => Some(file),
         TryLockRewind::Contended | TryLockRewind::Error(_) => None,
     }
+}
+
+/// Tri-state twin of [`try_lock_rewind_admission`], same shape as
+/// [`try_lock_rewound_turns_file_tri_state`]: the skip-log of a best-effort
+/// sweeper can then distinguish "rewind admission held" (`Contended`) from
+/// "rewind admission lock unavailable" (`Error`) instead of collapsing a
+/// broken lock path into perpetual-looking contention.
+pub(crate) fn try_lock_rewind_admission_tri_state() -> TryLockRewind {
+    try_lock_rewound_turns_file_tri_state()
 }
 
 /// sidecar 文件名（与 `_session_models.json` 等并列在 sessions 根下）。
