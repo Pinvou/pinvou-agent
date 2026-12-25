@@ -150,3 +150,70 @@ test('a rejected deliverables refresh renders an error with retry over the last 
     assert.match(source, /kbOutRetry: '/);
   }
 });
+
+test('partial spreadsheet indexing surfaces in the shared KB upload and replace results', async () => {
+  const { dict } = await import('./helpers/i18n-all.js');
+  const keys = [
+    'remoteKbUploadPartial',
+    'remoteKbUploadExistingPartial',
+    'remoteKbUploadPartialSummary',
+    'remoteKbReplacedPartial',
+  ];
+  await Promise.all(['zh', 'en', 'ja'].map(async (lang) => {
+    for (const key of keys) {
+      assert.equal(typeof dict[lang][key], 'string', `${lang}.${key} must be a string`);
+      assert.ok(dict[lang][key].length > 0, `${lang}.${key} must not be empty`);
+    }
+    assert.ok(dict[lang].remoteKbUploadPartialSummary.includes('{count}'));
+    const localeSource = await readFile(new URL(`../src/shared/i18n/${lang}.js`, import.meta.url), 'utf8');
+    for (const key of keys) {
+      const count = localeSource.split(`${key}:`).length - 1;
+      assert.equal(count, 1, `${lang} must define ${key} exactly once`);
+    }
+  }));
+
+  // ready + non-empty parseWarnings classifies as partial (and duplicate_partial),
+  // shared by upload finalization and polling, never rendered as plain success.
+  assert.match(remoteKnowledgeSource, /function classifyUploadedDocument\(document, duplicate\)/);
+  assert.match(remoteKnowledgeSource, /Array\.isArray\(document\?\.parseWarnings\) && document\.parseWarnings\.length > 0/);
+  assert.match(remoteKnowledgeSource, /'duplicate_partial'/);
+  assert.match(remoteKnowledgeSource, /status: classifyUploadedDocument\(document, duplicate\)/);
+  assert.match(remoteKnowledgeSource, /status: classifyUploadedDocument\(document, item\.status === 'duplicate_pending'\)/);
+  assert.match(remoteKnowledgeSource, /warning: uploadedPartialWarning\(document\)/);
+  // Tooltips surface all warnings joined, not only parseWarnings[0].
+  assert.match(remoteKnowledgeSource, /document\.parseWarnings\.filter\(Boolean\)\.join\('\\n'\)/);
+  assert.match(remoteKnowledgeSource, /title=\{item\.warning\}/);
+  // Partial ready rows show the partial label instead of Available next to the amber dot.
+  assert.match(remoteKnowledgeSource, /t\.remoteKbUploadPartial : documentStatusLabel\(document\.status\)/);
+  assert.match(remoteKnowledgeSource, /partial: t\.remoteKbUploadPartial/);
+  assert.match(remoteKnowledgeSource, /duplicate_partial: t\.remoteKbUploadExistingPartial/);
+  assert.match(remoteKnowledgeSource, /t\.remoteKbUploadPartialSummary\.replace\('\{count\}'/);
+  assert.match(remoteKnowledgeSource, /partial \? t\.remoteKbReplacedPartial : t\.remoteKbReplaced/);
+});
+
+test('local L1 partial-index notice renders localized title and tail over document-derived warnings', async () => {
+  const { dict } = await import('./helpers/i18n-all.js');
+  for (const lang of ['zh', 'en', 'ja']) {
+    assert.equal(typeof dict[lang].kbImportPartialTitle, 'string');
+    assert.ok(dict[lang].kbImportPartialTitle.length > 0);
+    assert.equal(typeof dict[lang].kbImportPartialMore, 'string');
+    assert.ok(dict[lang].kbImportPartialMore.includes('{count}'), `${lang}.kbImportPartialMore interpolates {count}`);
+  }
+
+  const bannerStart = knowledgeSource.indexOf('data-testid="kb-import-partial-warning"');
+  assert.ok(bannerStart > 0, 'local partial warning banner exists');
+  const banner = knowledgeSource.slice(Math.max(0, bannerStart - 300), bannerStart + 1100);
+  assert.match(banner, /Array\.isArray\(idx\.partialWarnings\)/);
+  assert.match(banner, /\{t\.kbImportPartialTitle\}/);
+  assert.match(banner, /t\.kbImportPartialMore\.replace\('\{count\}', \(\) => String\(idx\.partialWarningsMore\)\)/);
+  assert.doesNotMatch(banner, /\.\.\.and /);
+
+  const importJobsSource = await readFile(
+    new URL('../src-tauri/src/features/knowledge/import_jobs.rs', import.meta.url),
+    'utf8',
+  );
+  assert.match(importJobsSource, /fn load_partial_warnings\(/);
+  assert.match(importJobsSource, /partial_warnings_more/);
+  assert.match(importJobsSource, /total\.saturating_sub\(PARTIAL_WARNINGS_KEEP\)/);
+  assert.doesNotMatch(importJobsSource, /partially indexed file\(s\)/);
+});

@@ -639,6 +639,7 @@ mod attachment_record_tests {
             token_estimate: 0,
             byte_size: 1,
             warning: None,
+            partial_warnings: Vec::new(),
         }];
         assert_eq!(
             display_chat_message("请分析", &attachments),

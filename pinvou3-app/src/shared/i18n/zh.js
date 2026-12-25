@@ -1117,8 +1117,10 @@ Object.assign(dictZh.uiToolStore, {
 Object.assign(dictZh, {
   remoteKbAddContent:'添加', remoteKbUploadFolder:'添加文件夹',
   remoteKbDocumentTrashConfirm:'将“{name}”移入回收站？', remoteKbDocumentTrashHint:'可在“显示回收站”中恢复。', remoteKbDocumentTrashed:'已移入回收站', remoteKbDocumentRestored:'文档已恢复',
-  remoteKbUploadExisting:'已存在', remoteKbUploadExistingIndexing:'已存在，处理中', remoteKbUploadExistingStillIndexing:'已存在，仍在处理', remoteKbUploadExistingFailed:'已存在，处理失败',
-  remoteKbUploadSuccess:'已上传 {count}', remoteKbUploadExistingSummary:'已存在 {count}', remoteKbUploadProcessingSummary:'处理中 {count}', remoteKbUploadFailedSummary:'失败 {count}',
+  remoteKbUploadExisting:'已存在', remoteKbUploadExistingIndexing:'已存在，处理中', remoteKbUploadExistingStillIndexing:'已存在，仍在处理', remoteKbUploadExistingFailed:'已存在，处理失败', remoteKbUploadExistingPartial:'已存在，部分索引',
+  remoteKbUploadPartial:'部分索引', remoteKbReplacedPartial:'文档已更新，但部分内容无法读取，索引不完整',
+  remoteKbUploadPartialSummary:'部分索引 {count}', remoteKbUploadSuccess:'已上传 {count}', remoteKbUploadExistingSummary:'已存在 {count}', remoteKbUploadProcessingSummary:'处理中 {count}', remoteKbUploadFailedSummary:'失败 {count}',
+  kbImportPartialTitle: '部分文件仅完成了部分索引', kbImportPartialMore: '…以及其他 {count} 个文件',
   remoteKbFolderSummary:'找到 {count} 份文档', remoteKbFolderSkipped:'已跳过 {count} 个', remoteKbFolderEmpty:'文件夹中没有可导入的文档', remoteKbFolderLimitExceeded:'单次最多从文件夹导入 10000 份文档',
 });
 
