@@ -738,10 +738,11 @@ where
     G: FnOnce(),
 {
     let turn_lock = turn_locks.for_session(session_id).await;
-    let _turn = match gate_wait {
-        None => turn_lock.lock().await,
+    let turn_guard = match gate_wait {
+        None => turn_lock.clone().lock_owned().await,
         Some(wait) => {
-            let Ok(_turn) = tokio::time::timeout(wait, turn_lock.lock()).await else {
+            let Ok(turn_guard) = tokio::time::timeout(wait, turn_lock.clone().lock_owned()).await
+            else {
                 // Gate-timeout skip: nothing was touched (the recheck below
                 // never ran), so keeping the session is the whole outcome.
                 // The bounded waits only arrive from the headless builds'
@@ -755,7 +756,7 @@ where
                 ));
                 return Ok(false);
             };
-            _turn
+            turn_guard
         }
     };
     let holds = match recheck {
@@ -783,13 +784,31 @@ where
     evict_locked().await;
     // SessionStore::delete polls the cross-process rewind admission flock for
     // up to 180 s (std::thread::sleep loop): never run it directly on a Tokio
-    // worker thread. _turn stays in scope until function exit, so the per-session
-    // turn gate remains held across the offloaded delete.
+    // worker thread. The owned turn guard moves into a spawned task that owns
+    // the offloaded delete; if this outer future is cancelled while the delete
+    // is still in flight, the task keeps the per-session turn gate held until
+    // the blocking delete (and its join) completes; on the normal path the
+    // task returns the guard so it still spans `forget` and timing cleanup.
+    // Headless lanes pass a bounded gate wait, so their cleanup delete uses
+    // the matching bounded admission wait instead of the unbounded GUI
+    // `delete`.
     let delete_store: SessionStore = SessionStore::clone(store);
     let delete_id = session_id.to_string();
-    tokio::task::spawn_blocking(move || delete_store.delete(&delete_id))
+    let delete_admission_wait = gate_wait;
+    let delete_task = tokio::spawn(async move {
+        let delete_result = tokio::task::spawn_blocking(move || match delete_admission_wait {
+            Some(wait) => delete_store.delete_with_admission_wait(&delete_id, wait),
+            None => delete_store.delete(&delete_id),
+        })
         .await
-        .map_err(|error| anyhow::anyhow!("session delete task join failed: {error}"))??;
+        .map_err(|error| anyhow::anyhow!("session delete task join failed: {error}"))
+        .and_then(|result| result);
+        (delete_result, turn_guard)
+    });
+    let (delete_result, _turn) = delete_task
+        .await
+        .map_err(|error| anyhow::anyhow!("session delete task join failed: {error}"))?;
+    delete_result?;
     forget();
     // timing is process-level state within the same feature, so keys can
     // be cleared directly (no dependency inversion needed). This covers
@@ -3616,29 +3635,56 @@ impl EnginePool {
         tauri::async_runtime::spawn(async move {
             for delay_ms in [2000u64, 6000] {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                Self::sweep_attempt_remove_dir(&dir, label, |message| {
-                    // Plain eprintln!: this twin is compiled in default
-                    // (non-benchmark) builds, and the closed-stderr panic
-                    // it risks is bounded to a detached best-effort sweep.
-                    eprintln!("{message}")
-                });
+                Self::sweep_attempt_remove_dir(
+                    &dir,
+                    label,
+                    || true,
+                    |message| {
+                        // Plain eprintln!: this twin is compiled in default
+                        // (non-benchmark) builds, and the closed-stderr panic
+                        // it risks is bounded to a detached best-effort sweep.
+                        eprintln!("{message}")
+                    },
+                );
             }
         });
     }
 
     /// One sweep attempt's disk half, shared by both late-sweep entry
-    /// points: remove the directory, swallow a missing target as converged,
-    /// and hand every other failure to the entry point's own logging choice
-    /// (plain `eprintln!` for the default-build twin, `note_stderr` for the
-    /// cfg-gated backstop twin).
-    fn sweep_attempt_remove_dir(dir: &std::path::Path, label: &str, report: impl FnOnce(String)) {
-        match std::fs::remove_dir_all(dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => report(format!(
-                "[engine_pool] {label} {} failed: {error}",
+    /// points: acquire the cross-process rewind admission lock without
+    /// blocking, run `may_remove` while it is held, then remove the
+    /// directory. A held admission lock (rewind/delete in progress) skips
+    /// this attempt without touching the directory — removing it would
+    /// destroy the session's checkpoint repo or unlink the rewind-held
+    /// `index.json.lock` mid-rewind. `may_remove` is the adoption/state
+    /// recheck, which must observe the state under the same guard so a
+    /// concurrent delete cannot commit between the recheck and removal.
+    fn sweep_attempt_remove_dir(
+        dir: &std::path::Path,
+        label: &str,
+        may_remove: impl FnOnce() -> bool,
+        mut report: impl FnMut(String),
+    ) -> bool {
+        let Some(_admission) = crate::features::sessions::try_lock_rewind_admission() else {
+            report(format!(
+                "[engine_pool] {label} {} skipped: rewind admission held",
                 dir.display()
-            )),
+            ));
+            return false;
+        };
+        if !may_remove() {
+            return false;
+        }
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => {
+                report(format!(
+                    "[engine_pool] {label} {} failed: {error}",
+                    dir.display()
+                ));
+                false
+            }
         }
     }
 
@@ -3656,10 +3702,12 @@ impl EnginePool {
         tauri::async_runtime::spawn(async move {
             for delay_ms in [2000u64, 6000] {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                if !Self::sweep_may_remove_session_dir(&store, &session_id) {
-                    continue;
-                }
-                Self::sweep_attempt_remove_dir(&dir, label, |message| note_stderr(&message));
+                Self::sweep_attempt_remove_dir(
+                    &dir,
+                    label,
+                    || Self::sweep_may_remove_session_dir(&store, &session_id),
+                    |message| note_stderr(&message),
+                );
             }
         });
     }
@@ -3994,25 +4042,43 @@ impl EnginePool {
         match model_selection {
             None => {
                 let (model, model_id) = self.default_model_for_new_session();
-                self.store.create_empty_with_id(
-                    session_id.to_string(),
-                    model,
-                    model_id,
-                    metadata_workspace
-                        .clone()
-                        .unwrap_or_else(|| self.bridge.workspace.clone()),
-                )?;
+                let create_store = SessionStore::clone(&self.store);
+                let create_id = session_id.to_string();
+                let create_workspace = metadata_workspace
+                    .clone()
+                    .unwrap_or_else(|| self.bridge.workspace.clone());
+                tokio::task::spawn_blocking(move || {
+                    create_store.create_empty_with_id(create_id, model, model_id, create_workspace)
+                })
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("prepare_eval_session: create join failed: {error}")
+                })??;
                 self.get_or_spawn(session_id).await?;
             }
             Some(selection) => {
                 self.eval_model_snapshots
                     .bind_to_session(session_id, selection)?;
-                let prepare_result = self.store.create_empty_with_id(
-                    session_id.to_string(),
-                    selection.wire_model().to_string(),
-                    selection.model_id().map(str::to_string),
-                    metadata_workspace.unwrap_or_else(|| self.bridge.workspace.clone()),
-                );
+                let create_store = SessionStore::clone(&self.store);
+                let create_id = session_id.to_string();
+                let create_model = selection.wire_model().to_string();
+                let create_model_id = selection.model_id().map(str::to_string);
+                let create_workspace =
+                    metadata_workspace.unwrap_or_else(|| self.bridge.workspace.clone());
+                let prepare_result = tokio::task::spawn_blocking(move || {
+                    create_store.create_empty_with_id(
+                        create_id,
+                        create_model,
+                        create_model_id,
+                        create_workspace,
+                    )
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    Err(anyhow::anyhow!(
+                        "prepare_eval_session: create join failed: {error}"
+                    ))
+                });
                 if let Err(error) = prepare_result {
                     self.eval_model_snapshots.forget_session(session_id);
                     return Err(error);
@@ -12785,6 +12851,175 @@ mod tests {
         }
         drop(env_restore);
         drop(env_lock);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Finding 4: the delayed sweep after a delete/failed-delete must not
+    /// remove a session directory while a rewind/delete holds the cross-process
+    /// admission lock, and must re-check its state guard under that lock.
+    #[test]
+    fn late_sweep_attempt_skips_while_rewind_admission_is_held() {
+        let (_env_lock, _env_restore) =
+            crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let home = std::env::temp_dir().join(format!(
+            "pinvou3-late-sweep-admission-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        // SAFETY: the caller's test holds platform::paths::tests::ENV_LOCK throughout.
+        unsafe { std::env::set_var("PINVOU3_HOME", &home) };
+
+        let dir = crate::platform::paths::sessions_root().join("late-sweep-target");
+        std::fs::create_dir_all(&dir).expect("create target session dir");
+        std::fs::write(dir.join("marker"), b"still here").expect("seed marker");
+        let held_admission =
+            crate::features::sessions::lock_rewind_admission().expect("hold admission");
+
+        let mut reports = Vec::new();
+        let removed = crate::features::assistant::engine_pool::EnginePool::sweep_attempt_remove_dir(
+            &dir,
+            "late sweep test",
+            || panic!("the state guard must not run before admission is acquired"),
+            |message| reports.push(message),
+        );
+        assert!(!removed, "held admission must skip the sweep attempt");
+        assert!(
+            dir.exists(),
+            "the session directory must survive while rewind admission is held"
+        );
+        assert!(
+            reports
+                .iter()
+                .any(|message| message.contains("skipped: rewind admission held")),
+            "the skip must be reported: {reports:?}"
+        );
+
+        drop(held_admission);
+        let mut guard_checked = false;
+        let removed = crate::features::assistant::engine_pool::EnginePool::sweep_attempt_remove_dir(
+            &dir,
+            "late sweep test",
+            || {
+                guard_checked = true;
+                assert!(
+                    crate::features::sessions::try_lock_rewind_admission().is_none(),
+                    "the state guard must run while the sweep holds admission"
+                );
+                false
+            },
+            |message| panic!("a state-guard skip must not report an error: {message}"),
+        );
+        assert!(!removed);
+        assert!(
+            guard_checked,
+            "the state guard must run under the admission lock"
+        );
+        assert!(dir.exists(), "a false state guard must keep the directory");
+
+        let mut reports = Vec::new();
+        let removed = crate::features::assistant::engine_pool::EnginePool::sweep_attempt_remove_dir(
+            &dir,
+            "late sweep test",
+            || true,
+            |message| reports.push(message),
+        );
+        assert!(removed, "admission released must allow removal");
+        assert!(
+            !dir.exists(),
+            "the directory is removed once admission is free"
+        );
+        assert!(
+            reports.is_empty(),
+            "a successful removal must not report an error: {reports:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Finding 5: cancelling the outer gated-delete future must not release
+    /// the per-session turn gate while the offloaded durable delete is still
+    /// blocked on the rewind admission flock. The spawned task owns the owned
+    /// turn guard until the blocking delete (and its join) finishes.
+    #[tokio::test]
+    async fn cancelled_gated_delete_keeps_turn_gate_while_delete_is_in_flight() {
+        use crate::features::assistant::engine_pool::{
+            DeleteGateRecheck, SessionTurnLocks, delete_chat_session_with_gate,
+        };
+        use crate::features::sessions::SessionStore;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (_env_lock, _env_restore) =
+            crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let home = std::env::temp_dir().join(format!(
+            "pinvou3-delete-cancel-guard-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        // SAFETY: the caller's test holds platform::paths::tests::ENV_LOCK throughout.
+        unsafe { std::env::set_var("PINVOU3_HOME", &home) };
+
+        let store = SessionStore::boot().expect("session store");
+        let session_id = store
+            .create_new("wire-model".to_string(), None, home.join("workspace"))
+            .expect("session")
+            .metadata
+            .id;
+        let locks = Arc::new(SessionTurnLocks::default());
+        let held_admission =
+            crate::features::sessions::lock_rewind_admission().expect("hold admission");
+
+        let task_locks = Arc::clone(&locks);
+        let task_store = SessionStore::clone(&store);
+        let task_id = session_id.clone();
+        let delete = tokio::spawn(async move {
+            delete_chat_session_with_gate(
+                &task_locks,
+                &task_store,
+                &task_id,
+                None,
+                DeleteGateRecheck::Unconditional,
+                || async {},
+                || {},
+            )
+            .await
+        });
+        // Let the delete pass evict_locked and enter the admission flock wait
+        // on its blocking thread before cancelling the outer future.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        delete.abort();
+        let _ = delete.await;
+
+        let gate = locks.for_session(&session_id).await;
+        let probe =
+            tokio::time::timeout(Duration::from_millis(200), gate.clone().lock_owned()).await;
+        assert!(
+            probe.is_err(),
+            "the turn gate must remain held by the detached delete task after outer cancellation"
+        );
+
+        drop(held_admission);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let attempt =
+                tokio::time::timeout(Duration::from_millis(100), gate.clone().lock_owned()).await;
+            if attempt.is_ok() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the turn gate must be released after the in-flight delete finishes"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            store.load(&session_id).is_err(),
+            "the in-flight delete must have completed once the guard was released"
+        );
+
         let _ = std::fs::remove_dir_all(&home);
     }
 }

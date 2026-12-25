@@ -264,7 +264,12 @@ impl SessionStore {
             if recover_interrupted_tools {
                 store.recover_interrupted_tool_histories_locked()?;
             }
-            store.enforce_session_retention_locked()?;
+            // A retention-admission error must not abort boot: the sweep
+            // already skips deletions and reconciles scheduled profiles
+            // before returning the error, so report it and continue.
+            if let Err(error) = store.enforce_session_retention_locked() {
+                eprintln!("[sessions] retention reconciliation failed after boot: {error:#}");
+            }
         }
         store.purge_all_scheduled_side_maps();
         Ok(store)
@@ -660,9 +665,30 @@ impl SessionStore {
         // cascade error naming an aux id that was never a session
         // (round-34 minor 5). Validate before paying for the flock.
         super::validators::validate_session_id(id)?;
-        let _admission = acquire_admission().context("获取回退准入锁失败，已中止会话删除")?;
+        // The scheduled-run prefix refusal is pure (no disk state) and must
+        // not wait behind a global admission flock: a `sched-*` delete is
+        // refused by policy regardless of any in-flight rewind.
+        if super::validators::is_sched_session_id(id) {
+            bail!("Scheduled-run sessions are deleted through their automation");
+        }
+        let _admission = acquire_admission()
+            .context("acquiring rewind admission lock failed; session deletion aborted")?;
         let _mutation = self.scheduled_mutation.lock();
         self.delete_locked(id)
+    }
+
+    /// [`Self::delete`] with a bounded rewind-admission wait, for callers
+    /// (e.g. the headless cleanup path) that must not park for the full 180 s
+    /// admission budget. Same validation, ordering and error contract; only
+    /// the admission wait budget differs.
+    pub(crate) fn delete_with_admission_wait(
+        &self,
+        id: &str,
+        wait: std::time::Duration,
+    ) -> Result<()> {
+        self.delete_with_admission(id, || {
+            super::rewind::lock_rewound_turns_file_with_wait(wait, true)
+        })
     }
 
     /// Locking contract of [`Self::delete`]: the caller holds BOTH the rewind

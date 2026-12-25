@@ -528,14 +528,16 @@ pub(crate) fn open_private_lock_file(path: &Path) -> io::Result<std::fs::File> {
 /// points at) and `O_NONBLOCK` (a planted FIFO must not block the `open`);
 /// on Windows the open pins the full share mode so a concurrent writer's
 /// atomic rename-replace (`MoveFileEx` persist) is never blocked by this
-/// reader. The post-open gate is platform-general: it refuses anything that is not a
-/// regular file (a FIFO or device node would otherwise feed the reader
-/// forever — `/dev/zero` is an unbounded read) plus anything larger than the
-/// caller's size bound ([`MAX_PRIVATE_DATA_READ_BYTES`] for the state-file
-/// family). The open-time size check is the fail-fast half: it refuses at
-/// one `stat` before any read; `read_capped` below closes the
-/// append-after-gate window and bounds the allocation either way.
+/// reader. The post-open gate is platform-general: it refuses anything that
+/// is not a regular file (a FIFO or device node would otherwise feed the
+/// reader forever — `/dev/zero` is an unbounded read).
 /// Unlike the lock file this is read-intent: no create, no mode tightening.
+///
+/// This open is UNBOUNDED streaming: it enforces no size cap, so callers that
+/// read into memory must bound their own reads (use
+/// [`open_private_data_file_within`] for the fail-fast open-time bound plus
+/// [`read_capped`], or an equivalent bounded streaming loop). A huge regular
+/// file is the caller's responsibility, not a refusal here.
 ///
 /// Cohort note: a state file that is itself a symlink —
 /// a dotfile manager pointing it at a synced store — previously read
@@ -547,13 +549,6 @@ pub(crate) fn open_private_lock_file(path: &Path) -> io::Result<std::fs::File> {
 /// instead. Windows has no `O_NOFOLLOW` equivalent; the same documented
 /// residual applies (profile-directory ACL reliance, consistent with the
 /// rest of the application data tree).
-///
-/// The state-file callers use the default cap; with a caller-chosen size
-/// bound, the marketplace same-content comparison reads landed package
-/// payloads whose legitimate size is the import package budget, not the
-/// state-file cap — bounding the disk read below what the importer accepts
-/// would make an identical re-import of a large package report conflicting
-/// content.
 pub(crate) fn open_private_data_file(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -583,6 +578,13 @@ pub(crate) fn open_private_data_file(path: &Path) -> io::Result<std::fs::File> {
 /// check is the fail-fast half (one extra `fstat` on the already-gated
 /// handle, refused before any read); [`read_capped`] closes the
 /// append-after-gate window and bounds the allocation either way.
+///
+/// The state-file callers use the default cap
+/// ([`MAX_PRIVATE_DATA_READ_BYTES`]); with a caller-chosen size bound, the
+/// marketplace same-content comparison reads landed package payloads whose
+/// legitimate size is the import package budget, not the state-file cap —
+/// bounding the disk read below what the importer accepts would make an
+/// identical re-import of a large package report conflicting content.
 fn open_private_data_file_within(path: &Path, max_bytes: u64) -> io::Result<std::fs::File> {
     let file = open_private_data_file(path)?;
     if file.metadata()?.len() > max_bytes {

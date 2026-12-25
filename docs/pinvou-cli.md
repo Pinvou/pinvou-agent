@@ -151,31 +151,56 @@ cargo build --manifest-path pinvou-cli/Cargo.toml --bin pinvou
   are serialized through two cross-process locks: a per-session lock (checkpoint
   `rewind`/`undo`/`diff`, `workspace checkout`) and a per-execution-root lock
   (`rewind`/`undo`, `diff`, `checkout`) so two different sessions bound to the same
-  project directory cannot interleave working-tree restores. Before the workspace restore, `code checkpoints rewind` also runs the same backup-admission precheck as the desktop orchestrator (per-record 8 MiB cap + projected 32 MiB map budget, reserving the full 64-char checkpoint-id bound — stricter-than-authoritative by design): a refusal exits 1 with `backup precheck failed, aborting before any change` before ANY disk state moves, so both surfaces share one rejection semantics. `checkpoints undo` does NOT run that backup-admission precheck — on both surfaces it takes the operation-level rewind admission flock and then the undoability precheck only.
+  project directory cannot interleave working-tree restores. Before the workspace restore, `code checkpoints rewind` also runs the same backup-admission precheck as the desktop orchestrator (per-record 8 MiB cap + projected 32 MiB map budget, reserving the full 64-char checkpoint-id bound — stricter-than-authoritative by design): a refusal exits 1 with `backup precheck failed, aborting before any change` before ANY disk state moves, so both surfaces share one rejection semantics. `checkpoints undo` does NOT run that backup-admission precheck — on both surfaces it takes the operation-level rewind admission flock and then the undoability precheck only, using the caller-holds-lock sidecar readers while admission is held (so a corrupt or oversized sidecar is surfaced and quarantined under the held lock instead of self-conflicting in `TryLockAndRecheck`).
   On both desktop and CLI, checkpoint `rewind` and `undo` acquire that
   cross-process operation-level rewind admission flock (`lock_rewind_admission`
-  on `_rewound_turns.json.lock`) BEFORE stale-snapshot reconciliation and
-  precheck, holding it across workspace restore and transcript
-  truncate/restore; `lock_rewind_admission` polls `try_lock` every 25 ms up to
-  `REWIND_ADMISSION_LOCK_WAIT` (180 s) and fails closed with an explicit
-  timeout error before any irreversible change. Destructive `SessionStore::delete`
-  also acquires that 180 s admission flock first (`delete_with_admission`,
-  aborting before removing any file on failure), and the async agent-task
-  delete path offloads `store.delete` to `tokio::task::spawn_blocking` so the
-  25 ms flock-polling sleep loop never parks a Tokio worker. Checkpoint index
+  on `_rewound_turns.json.lock`) BEFORE the per-session/per-root locks or turn
+  reservation, stale-snapshot reconciliation, and precheck, holding it across
+  workspace restore and transcript truncate/restore; lock order is consistently
+  admission → root lock. `lock_rewind_admission` polls `try_lock` every 25 ms up
+  to `REWIND_ADMISSION_LOCK_WAIT` (180 s) and fails closed with an explicit
+  timeout error before any irreversible change. Two-tier lock budgets cover the
+  two hold durations: the long 180 s admission lock for operation-level
+  rewind/undo/delete (workspace-restore holds), and the short 10 s
+  `REWIND_BACKUP_LOCK_WAIT` for sidecar whole-map RMW (`lock_rewound_turns_file`);
+  purge/retention degrade non-blockingly via `try_lock`. Destructive
+  `SessionStore::delete` also acquires that 180 s admission flock first
+  (`delete_with_admission`, aborting before removing any file on failure; the
+  pure `sched-*` refusal precedes the flock). Async delete paths offload the
+  whole store delete to `tokio::task::spawn_blocking` so the 25 ms
+  flock-polling sleep loop never parks a Tokio worker: the agent-task delete
+  gate holds its per-session turn guard across the spawned delete task (headless
+  lanes use the bounded admission wait instead), bind-failure rollback runs its
+  `store.delete` inside `spawn_blocking`, and `SessionStore::create_new` (whose
+  save-failure rollback calls `delete`) is offloaded by its async caller
+  (`PoolCreator::create`). Checkpoint index
   read-modify-write is separately serialized per ledger by `index.json.lock`
   (`lock_checkpoint_index`, 10 s `CHECKPOINT_INDEX_LOCK_WAIT` at 25 ms poll)
   across load → mutate → save ONLY, with no git calls inside that lock and
   external ref/gc cleanup deferred outside both it and the rewind admission
-  guard; pure unlocked index reads (`load_index`) never quarantine-rename
-  `index.json`, which is moved aside only under `_index_lock` on a fresh RMW
-  read (failing closed without rebuilding if the quarantine rename fails).
-  Deferred ref cleanup (`CheckpointRefCleanup`) logs failed ref deletions
-  instead of silently discarding them, runs still-pending ref deletions (no
-  `gc`) from `Drop` if dropped before `finish()`, and post-eviction/invalidation
-  sweeps (`sweep_orphan_checkpoint_refs`, outside `_index_lock`) reclaim leaked
-  `refs/checkpoints/c<seq>-<nanos>` refs older than 60 s absent from a readable
-  committed index — never touching `refs/checkpoints/head`, nested or
+  guard — including the slow eviction ref deletion/sweep/gc triggered by a
+  restore's automatic PreRestore (`restore_checkpoint_preserving_deferred`
+  returns a `CheckpointRefCleanup` finished after admission drop). Pure
+  unlocked index reads (`load_index`) never quarantine-rename `index.json`; the
+  index is moved aside only under `_index_lock` on a fresh RMW read
+  (locked-only quarantine, failing closed without rebuilding if the quarantine
+  rename fails), and the rewind sidecar is quarantined only under its
+  cross-process lock (unlocked readers try-lock and re-read before any rename,
+  leaving the file untouched on contention; admission holders use the
+  caller-holds-lock path; an unquarantinable corrupt/oversized sidecar is
+  surfaced as an error rather than silently dropped). Deferred ref cleanup
+  (`CheckpointRefCleanup`) logs failed ref deletions instead of silently
+  discarding them, hands still-pending ref deletions (no `gc`) to a detached
+  thread from `Drop` if dropped before `finish()`, and runs the bounded
+  fail-safe orphan sweep (`sweep_orphan_checkpoint_refs`, outside
+  `_index_lock`, triggered after create-eviction and after
+  scheduled-invalidation cleanups finish): it reads the committed index once
+  through the capped/hardened private reader (32 MiB and row-cap enforced),
+  builds the live set from that same parse, and aborts without deleting
+  anything whenever the live set cannot be positively established
+  (missing/corrupt/unreadable/over-cap index); only with a proven live set
+  does it reclaim leaked `refs/checkpoints/c<seq>-<nanos>` refs older than 60 s
+  absent from it — never touching `refs/checkpoints/head`, nested or
   non-standard names, or younger refs, and deleting via compare-and-swap on
   the listed object sha.
   Scheduled CLI

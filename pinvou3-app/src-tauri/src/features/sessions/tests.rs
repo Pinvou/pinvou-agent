@@ -6757,6 +6757,10 @@ fn rewind_truncates_at_turn_boundary_with_interleaved_tool_results() {
         transcript_revision(&kept).expect("kept revision")
     );
     assert_eq!(record.pre_restore_checkpoint_id, None);
+    assert_eq!(
+        record.kept_message_count, 4,
+        "keptMessageCount records the kept prefix length (messages[..cut]) for durable stale-reconcile evidence"
+    );
     assert_eq!(record.removed_messages, messages[4..]);
 }
 
@@ -6792,6 +6796,13 @@ fn rewound_sidecar_stays_readable_by_older_readers() {
         }]
     });
     let sidecar = paths::sessions_root().join("_rewound_turns.json");
+    let legacy_record: super::rewind::RewoundTurnsRecord =
+        serde_json::from_value(legacy[id_a.as_str()][0].clone())
+            .expect("legacy record without keptMessageCount must deserialize");
+    assert_eq!(
+        legacy_record.kept_message_count, 0,
+        "a legacy record missing keptMessageCount deserializes as 0 (no prefix evidence)"
+    );
     std::fs::write(&sidecar, serde_json::to_vec_pretty(&legacy).expect("json"))
         .expect("write legacy sidecar");
 
@@ -6838,6 +6849,21 @@ fn rewound_sidecar_stays_readable_by_older_readers() {
         new_record[0].original_revision,
         transcript_revision(&messages_b).expect("pre-truncation revision"),
         "original_revision must be the full pre-truncation transcript revision"
+    );
+    assert_eq!(
+        new_record[0].kept_message_count, 2,
+        "the newly rewritten record must carry keptMessageCount (kept prefix = user1 + assistant1)"
+    );
+    let raw: serde_json::Value = serde_json::from_slice(&bytes).expect("raw sidecar json");
+    assert_eq!(
+        raw[id_a.as_str()][0]["keptMessageCount"].as_u64(),
+        Some(0),
+        "a legacy record rewritten by this build preserves its unknown prefix as 0"
+    );
+    assert_eq!(
+        raw[id_b.as_str()][0]["keptMessageCount"].as_u64(),
+        Some(2),
+        "the camelCase field is what older-compatible readers see on disk"
     );
 }
 
@@ -12997,6 +13023,11 @@ fn store_delete_respects_rewind_admission_and_fails_cleanly_on_timeout() {
         "timeout error should name the admission lock: {timeout_err:#}"
     );
     assert!(
+        format!("{timeout_err:#}")
+            .contains("acquiring rewind admission lock failed; session deletion aborted"),
+        "delete-side admission context must be English: {timeout_err:#}"
+    );
+    assert!(
         !store.durable_session_record_is_absent(&id),
         "refused delete must leave the session record intact"
     );
@@ -13062,5 +13093,148 @@ fn retention_deletions_skip_while_rewind_admission_is_held() {
     assert!(
         store.durable_session_record_is_absent(aux_id),
         "once admission is released the next sweep reclaims the orphan aux"
+    );
+}
+
+/// The pure scheduled-run prefix refusal runs before the admission flock:
+/// a `sched-*` delete is refused by policy without ever acquiring admission.
+#[test]
+fn store_delete_refuses_sched_prefix_before_acquiring_admission() {
+    let (store, _g) = isolated_store();
+    let error = store
+        .delete_with_admission("sched-prefix-probe", || {
+            panic!("sched prefix refusal must precede admission acquisition")
+        })
+        .expect_err("a scheduled-run prefixed id must be refused");
+    assert!(
+        format!("{error:#}").contains("Scheduled-run sessions"),
+        "the refusal must be the scheduled-run policy error: {error:#}"
+    );
+}
+
+/// Bounded admission wait for the headless-gated delete path: a short budget
+/// times out promptly with the admission timeout text and leaves the record.
+#[test]
+fn store_delete_with_admission_wait_bounds_timeout() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create session");
+    let id = session.metadata.id.clone();
+    let peer = super::rewind::lock_rewound_turns_file().expect("peer admission flock");
+
+    let started = std::time::Instant::now();
+    let error = store
+        .delete_with_admission_wait(&id, std::time::Duration::from_millis(80))
+        .expect_err("short admission wait must time out while a peer holds the flock");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the short injected wait budget must return promptly"
+    );
+    let detail = format!("{error:#}");
+    assert!(
+        detail.contains("回退准入锁超时"),
+        "the error must be the admission timeout: {detail}"
+    );
+    assert!(
+        detail.contains("acquiring rewind admission lock failed; session deletion aborted"),
+        "the delete-side context must be English: {detail}"
+    );
+    assert!(
+        !store.durable_session_record_is_absent(&id),
+        "a timed-out delete must leave the session record intact"
+    );
+    drop(peer);
+
+    store
+        .delete_with_admission_wait(&id, std::time::Duration::from_millis(500))
+        .expect("delete succeeds once admission is free");
+    assert!(store.durable_session_record_is_absent(&id));
+}
+
+/// Tri-state admission handling in retention: an unusable lock path is an
+/// Error (not silently folded into "contended"), still skips deletions
+/// fail-safe, and still reconciles stale scheduled profiles.
+#[test]
+fn retention_lock_error_skips_deletions_and_still_reconciles_profiles() {
+    let (store, _g) = isolated_store();
+    let stale = store
+        .create_scheduled_run(scheduled_profile("task-lockerr-stale"))
+        .expect("create scheduled run")
+        .metadata
+        .id;
+    std::fs::remove_file(store.manager.sessions_dir().join(format!("{stale}.json")))
+        .expect("remove transcript to make the profile stale");
+    let aux_id = "aux-lockerr-probe";
+    seed_orphan_aux_record(&store, aux_id);
+    store.invalidate_list_cache();
+
+    let lock_path = paths::sessions_root().join("_rewound_turns.json.lock");
+    if lock_path.is_file() {
+        std::fs::remove_file(&lock_path).expect("remove the lock file");
+    }
+    std::fs::create_dir_all(&lock_path).expect("plant a directory at the lock path");
+
+    let error = store
+        .enforce_session_retention_locked()
+        .expect_err("an unusable lock path must surface as Err, not silently Ok");
+    std::fs::remove_dir_all(&lock_path).expect("remove the lock-path directory");
+    assert!(
+        format!("{error:#}").contains("rewind admission lock"),
+        "the error must name the admission lock: {error:#}"
+    );
+    assert!(
+        !store.durable_session_record_is_absent(aux_id),
+        "lock-path errors must skip deletions fail-safe"
+    );
+    assert!(
+        store.scheduled_profile(&stale).is_none(),
+        "scheduled profile reconciliation must still run when admission is unavailable"
+    );
+}
+
+/// Admission contention skips only deletions: scheduled profiles still
+/// reconcile, and the save-path throttle is restored so the next persist
+/// retries instead of waiting a full interval.
+#[test]
+fn retention_admission_contention_reconciles_profiles_and_keeps_throttle_due() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let stale = store
+        .create_scheduled_run(scheduled_profile("task-contended-stale"))
+        .expect("create scheduled run")
+        .metadata
+        .id;
+    std::fs::remove_file(store.manager.sessions_dir().join(format!("{stale}.json")))
+        .expect("remove transcript to make the profile stale");
+
+    let peer = super::rewind::lock_rewound_turns_file().expect("peer admission flock");
+    store.clear_last_retention_sweep_for_test();
+    let aux_id = "aux-contended-probe";
+    let probe = store.manager.sessions_dir().join(format!("{aux_id}.json"));
+    seed_orphan_aux_record(&store, aux_id);
+    store
+        .persist_then_reconcile(&session, "contended update")
+        .expect("persist");
+    assert!(
+        probe.exists(),
+        "save-path sweep must skip deletions under admission contention"
+    );
+    assert!(
+        store.scheduled_profile(&stale).is_none(),
+        "scheduled profile reconciliation must still run under admission contention"
+    );
+    drop(peer);
+
+    // Contention did not consume the throttle (it was reset to due): the very
+    // next update persist must immediately retry and reclaim the orphan.
+    store
+        .persist_then_reconcile(&session, "retry update")
+        .expect("persist");
+    assert!(
+        !probe.exists(),
+        "the next persist after contention must retry the sweep immediately"
     );
 }
