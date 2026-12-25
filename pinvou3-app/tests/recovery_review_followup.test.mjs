@@ -24,6 +24,7 @@ import {
   hydrateNativeLane,
   projectNativeLane,
   loadNativeSessionLaneSnapshot,
+  markNativeLaneAuthoritativeReload,
 } from '../src/features/codex/code-native-lane.js';
 import { pairDeepSeekTimeline, projectDeepSeekConversation } from '../src/features/conversation/deepseek-conversation.js';
 
@@ -490,7 +491,7 @@ test('unpaired local turn-2 user_start survives lagging snapshot and later chat:
       operation_id: 'op-late-local', state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: t0 + 90_000,
     } },
   );
-  hydrateNativeLane(lane, { messages: [userMsg('turn 2 prompt')] }, [
+  hydrateNativeLane(lane, { messages: [userMsg('turn 1 prompt'), userMsg('turn 2 prompt')] }, [
     { turn_id: 'turn_be_1', event: 'user_start', timestamp: t0 },
     { turn_id: 'turn_be_1', event: 'assistant_done', timestamp: t0 + 1000, status: 'Completed' },
   ], { language: 'en', busy: true });
@@ -1166,6 +1167,29 @@ test('P1-6 stale local ui_turn_index never overwrites hydrated turn error and 30
   assert.ok(skewLane.timeline.filter(event => event.event === 'model_recovery')
     .every(event => event.turn_id === 'turn_skew'), 'recovery row stays on mapped backend turn');
   assert.ok(skewT0);
+
+  // Multi-turn op-less skew with an exact anchor calibrating clock offset:
+  // local clock runs 30s ahead of backend timestamps; the second op-less turn
+  // must still pair by calibrated proximity rather than remain a duplicate.
+  const base = Date.now() - 60_000;
+  const skewed = createNativeLane();
+  skewed.items.push({ id: 1, type: 'user', text: 'anchor prompt' }, { id: 2, type: 'user', text: 'second prompt' });
+  skewed.timeline.push(
+    { turn_id: 'turn_exact_anchor', event: 'user_start', timestamp: base + 30_000 },
+    { turn_id: 'turn_exact_anchor', event: 'assistant_done', timestamp: base + 31_000, status: 'Completed' },
+    { turn_id: 'ui_native_second', event: 'user_start', timestamp: base + 30_100 },
+    { turn_id: 'ui_native_second', event: 'assistant_done', timestamp: base + 31_100, status: 'Completed' },
+  );
+  hydrateNativeLane(skewed, { messages: [userMsg('anchor prompt'), userMsg('second prompt')] }, [
+    { turn_id: 'turn_exact_anchor', event: 'user_start', timestamp: base },
+    { turn_id: 'turn_exact_anchor', event: 'assistant_done', timestamp: base + 1000, status: 'Completed' },
+    { turn_id: 'turn_backend_second', event: 'user_start', timestamp: base + 100 },
+    { turn_id: 'turn_backend_second', event: 'assistant_done', timestamp: base + 1100, status: 'Completed' },
+  ], { language: 'en', busy: false });
+  assert.deepEqual(skewed.timeline.filter(event => event.event === 'user_start').map(event => event.turn_id),
+    ['turn_exact_anchor', 'turn_backend_second'], 'op-less second turn pairs under 30s skew using calibrated offset');
+  assert.deepEqual(projectNativeLane(skewed, 'skew-multi', { language: 'en' }).turns.map(turn => turn.status),
+    ['Completed', 'Completed'], 'both op-less skewed turns project their own lifecycle');
 });
 
 test('P1-7 rewind/undo authoritative reload drops prior timeline extras', () => {
@@ -1267,11 +1291,15 @@ test('P2-1 live upsert and analyzer agree: op-less terminal never closes op-bear
   applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: opLessInterrupted }, { language: 'en' });
   assert.equal(visibleWaits(lane.items).filter(item => item.modelRecovery.operation_id === 'op-keep-open').length, 1,
     'live op-bearing card stays open against op-less terminal');
+  assert.equal(lane.items.filter(item => item.modelRecovery).length, 1,
+    'no separate interrupted bubble beside the open op-bearing wait');
   const analysis = analyzeRecoveryTimeline(lane.timeline);
   assert.equal(analysis.isReceiptClosed(opWait, null), false, 'analyzer keeps op-bearing wait open');
   hydrateNativeLane(lane, { messages: [userMsg('q')] }, lane.timeline.map(event => ({ ...event })), { language: 'en', busy: true });
   assert.equal(visibleWaits(lane.items).filter(item => item.modelRecovery.operation_id === 'op-keep-open').length, 1,
     'hydrate round-trip agrees with live upsert');
+  assert.equal(lane.items.filter(item => item.modelRecovery).length, 1,
+    'hydrate bubble count matches live suppression');
 });
 
 test('P2-2 restoreChildRecoveryNotices dedupes mixed-form one lineage across attempts', () => {
@@ -1371,12 +1399,14 @@ test('P2-3 web background agent_id 0 child event stays presentationOnly', async 
     error: 'Rate limit exceeded: child',
     model_recovery: { agent_id: 0, operation_id: 'zero-bg-op', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline },
   });
+  assert.equal(rt.view().sessionBusy?.['bg-zero-child'] ?? false, false,
+    'agent_id 0 child is presentation-only: background buffer is not busy/remoteTurnActive');
   assert.equal(await rt.sessions.switchToSession('bg-zero-child'), true);
   assert.equal(durableLoads, before + 1,
     'agent_id 0 child is presentation-only and must not mark the background buffer as a remote turn');
 });
 
-test('P2-4 untagged closed fallback tie fails closed', () => {
+test('P2-5 untagged closed fallback tie fails closed', () => {
   const a = { state: 'stopped', attempt: 1, max_attempts: 5, next_retry_at_ms: null };
   const b = { ...a };
   const analysis = analyzeRecoveryTimeline([
@@ -1388,7 +1418,7 @@ test('P2-4 untagged closed fallback tie fails closed', () => {
   assert.equal(analysis.isReceiptClosed(query), true, 'all-closed tie fails closed');
 });
 
-test('P2-5 deepseek terminal enrichment handles trailing/op-less receipt and dedupes legacy card', () => {
+test('P2-6 deepseek terminal enrichment handles trailing/op-less receipt and dedupes legacy card', () => {
   const events = [
     { turn_id: 'T1', event: 'user_start', timestamp: 1000 },
     { turn_id: 'T1', event: 'assistant_done', timestamp: 2000, status: 'Interrupted', error: 'Rate limit exceeded: fixture' },
@@ -1439,7 +1469,7 @@ test('P2-5 deepseek terminal enrichment handles trailing/op-less receipt and ded
     && item.legacyItem?.modelRecovery?.agent_id === 0).length, 1, 'agent_id 0 child card stays visible');
 });
 
-test('P2-6 optimistic rollback across hydration never removes fetched start or restores stale busy', () => {
+test('P2-7 optimistic rollback across hydration never removes fetched start or restores stale busy', () => {
   const t0 = Date.now();
   const lane = createNativeLane();
   hydrateNativeLane(lane, { messages: [userMsg('old')] }, [
@@ -1472,7 +1502,7 @@ test('P2-6 optimistic rollback across hydration never removes fetched start or r
   assert.ok(lane.thinking && lane.thinking.active);
 });
 
-test('P2-7 stale regressive waiting receipt creates no phantom notice bubble', () => {
+test('P2-8 stale regressive waiting receipt creates no phantom notice bubble', () => {
   const lane = createNativeLane();
   const wait = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline };
   hydrateNativeLane(lane, { messages: [userMsg('q')] }, [
@@ -1486,7 +1516,7 @@ test('P2-7 stale regressive waiting receipt creates no phantom notice bubble', (
     'stale regressive waiting does not create a phantom card when timeline already interrupted');
 });
 
-test('P2-3 model_recovery_terminal rejects regressive attempt and keeps closedAgents closed', () => {
+test('P2-4 model_recovery_terminal rejects regressive attempt and keeps closedAgents closed', () => {
   const waiting3 = { agent_id: 'c-term', operation_id: 'op-term', state: 'waiting', attempt: 3, max_attempts: 5, next_retry_at_ms: deadline };
   const regressive = analyzeRecoveryTimeline([
     { turn_id: 'agent:c-term', event: 'model_recovery', timestamp: 1, model_recovery: waiting3 },
@@ -1505,4 +1535,294 @@ test('P2-3 model_recovery_terminal rejects regressive attempt and keeps closedAg
   const unmatchedOpLess = { agent_id: 'c2', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
   assert.equal(stale.isReceiptClosed(unmatchedOpLess, 'unrelated-group'), true,
     'rejected stale wait leaves closedAgents tombstone intact');
+});
+
+
+// ── Verification-lane fix-wave regressions (2026-12-25) ─────────────────────
+
+async function pendingHydrationLane({ saved, timeline, sessionId = 'V1' }) {
+  const lane = createNativeLane();
+  const pendingReached = deferred();
+  const pendingReply = deferred();
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: saved || [] });
+    if (cmd === 'get_session_timeline') return Promise.resolve(timeline || []);
+    if (cmd === 'get_pending_user_inputs') {
+      pendingReached.resolve();
+      return pendingReply.promise;
+    }
+    return Promise.resolve([]);
+  };
+  const run = loadNativeSessionLaneSnapshot({ lane, sessionId, language: 'en', invoke });
+  await pendingReached.promise;
+  return { lane, run, resolvePending: pendingReply.resolve };
+}
+
+test('V-P1-1 completed live assistant/tool/question/plan during pending await survive hydration', async () => {
+  {
+    const h = await pendingHydrationLane({});
+    applyNativeChatEvent(h.lane, 'chat:user_message', { session_id: 'V1', content: 'hello' }, { language: 'en' });
+    applyNativeChatEvent(h.lane, 'chat:delta', { session_id: 'V1', text: 'THE ANSWER' }, { language: 'en' });
+    applyNativeChatEvent(h.lane, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+    h.resolvePending({ busy: false, pending: [] });
+    const result = await h.run;
+    assert.equal(result.lane.busy, false);
+    assert.equal(result.lane.items.filter(item => item.type === 'user' && item.text === 'hello').length, 1);
+    const assistants = result.lane.items.filter(item => item.type === 'assistant');
+    assert.equal(assistants.length, 1, 'completed assistant during await is preserved');
+    assert.equal(assistants[0].text, 'THE ANSWER');
+    assert.equal(assistants[0].streaming, false);
+  }
+  {
+    const h = await pendingHydrationLane({});
+    applyNativeChatEvent(h.lane, 'chat:user_message', { session_id: 'V1', content: 'run tool' }, { language: 'en' });
+    applyNativeChatEvent(h.lane, 'chat:tool_start', { session_id: 'V1', id: 'tool-v', name: 'shell', args: { cmd: 'ls' } }, { language: 'en' });
+    applyNativeChatEvent(h.lane, 'chat:tool_end', { session_id: 'V1', id: 'tool-v', name: 'shell', output: 'ok', success: true }, { language: 'en' });
+    applyNativeChatEvent(h.lane, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+    h.resolvePending({ busy: false, pending: [] });
+    const result = await h.run;
+    const tools = result.lane.items.filter(item => item.type === 'tool' && item.toolId === 'tool-v');
+    assert.equal(tools.length, 1, 'completed tool card during await is preserved');
+    assert.equal(tools[0].state, 'done');
+    assert.equal(tools[0].success, true);
+    assert.equal(tools[0].output, 'ok');
+  }
+  {
+    const h = await pendingHydrationLane({});
+    applyNativeChatEvent(h.lane, 'chat:user_message', { session_id: 'V1', content: 'ask' }, { language: 'en' });
+    applyNativeChatEvent(h.lane, 'chat:user_input_required', {
+      session_id: 'V1', id: 'req-v', questions: [{ id: 'q', question: 'Pick?' }],
+    }, { language: 'en' });
+    applyNativeChatEvent(h.lane, 'chat:tool_end', {
+      session_id: 'V1', id: 'req-v', name: 'request_user_input', success: true,
+    }, { language: 'en' });
+    applyNativeChatEvent(h.lane, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+    h.resolvePending({ busy: false, pending: [] });
+    const result = await h.run;
+    const cards = result.lane.items.filter(item => item.type === 'user_input' && item.toolCallId === 'req-v');
+    assert.equal(cards.length, 1, 'resolved question card during await is preserved');
+    assert.equal(cards[0].resolved, true);
+    assert.equal(cards[0].cardState, 'submitted');
+  }
+  {
+    const h = await pendingHydrationLane({});
+    applyNativeChatEvent(h.lane, 'chat:user_message', { session_id: 'V1', content: 'plan' }, { language: 'en' });
+    applyNativeChatEvent(h.lane, 'chat:plan_ready', {
+      session_id: 'V1', plan_id: 'plan-v', plan_snapshot: { items: [{ step: 'a', status: 'pending' }] },
+    }, { language: 'en' });
+    applyNativeChatEvent(h.lane, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+    h.resolvePending({ busy: false, pending: [] });
+    const result = await h.run;
+    const cards = result.lane.items.filter(item => item.type === 'plan_card' && item.planId === 'plan-v');
+    assert.equal(cards.length, 1, 'plan card created during await is preserved');
+    assert.equal(cards[0].cardState, 'active');
+  }
+});
+
+test('V-P1-2 repeated user text during load never lets local start steal fetched turn index', async () => {
+  const t0 = Date.now() - 60_000;
+  const h = await pendingHydrationLane({
+    saved: [userMsg('continue')],
+    timeline: [
+      { turn_id: 'T1', event: 'user_start', timestamp: t0 },
+      { turn_id: 'T1', event: 'assistant_done', timestamp: t0 + 1000, status: 'Interrupted', error: 'Rate limit exceeded: old' },
+    ],
+  });
+  appendLocalUserMessage(h.lane, 'continue');
+  applyNativeChatEvent(h.lane, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+  h.resolvePending({ busy: false, pending: [] });
+  const result = await h.run;
+  const starts = result.lane.timeline.filter(event => event.event === 'user_start');
+  const localStart = starts.find(event => String(event.turn_id).startsWith('ui_native_'));
+  assert.ok(localStart);
+  assert.equal(localStart.ui_turn_index, undefined, 'local extra start never claims the fetched start slot');
+  const turns = projectNativeLane(result.lane, 'V1', { language: 'en' }).turns;
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].status, 'Interrupted', 'fetched turn keeps its terminal status');
+  assert.ok(String(turns[0].error || '').includes('Rate limit exceeded: old'));
+});
+
+test('V-P1-3 namespace fallback prefers open compatible lineage and fails open on ambiguous open', () => {
+  const oldWait = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline };
+  const timeline = [
+    { turn_id: 'turn_old', event: 'user_start', timestamp: 1 },
+    { turn_id: 'turn_old', event: 'model_recovery', timestamp: 2, model_recovery: oldWait },
+    { turn_id: 'turn_old', event: 'model_recovery', timestamp: 3,
+      model_recovery: { ...oldWait, state: 'stopped', next_retry_at_ms: null } },
+    { turn_id: 'turn_new', event: 'user_start', timestamp: 4 },
+    { turn_id: 'turn_new', event: 'model_recovery', timestamp: 5,
+      model_recovery: { ...oldWait, attempt: 3 } },
+  ];
+  const cached = { type: 'system', turnErrorNotice: true, modelRecovery: oldWait, recoveryTurnId: 'ui_local_9' };
+  assert.equal(filterUnclosedRecoveryItems([cached], timeline).length, 1,
+    'open compatible lineage keeps active wait despite older closed attempt match');
+  assert.equal(filterUnclosedRecoveryItems([cached], timeline.slice(0, 3)).length, 0,
+    'closed-only timeline still drops the cached wait');
+
+  const ambiguousOpen = [
+    ...timeline,
+    { turn_id: 'turn_new_2', event: 'user_start', timestamp: 6 },
+    { turn_id: 'turn_new_2', event: 'model_recovery', timestamp: 7,
+      model_recovery: { ...oldWait, attempt: 4 } },
+  ];
+  assert.equal(filterUnclosedRecoveryItems([cached], ambiguousOpen).length, 1,
+    'ambiguous open candidates fail open instead of hiding an active wait');
+});
+
+test('V-P1-4 authoritative reload stays pending across stale load and is consumed on switch back', async () => {
+  const t0 = Date.now() - 60_000;
+  const lane = createNativeLane();
+  hydrateNativeLane(lane, {
+    messages: [userMsg('one'), asstMsg('a1'), userMsg('two'), asstMsg('a2'), userMsg('three')],
+  }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: t0 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: t0 + 1000, status: 'Interrupted', error: 'Rate limit exceeded: turn1' },
+    { turn_id: 'T2', event: 'user_start', timestamp: t0 + 2000 },
+    { turn_id: 'T2', event: 'assistant_done', timestamp: t0 + 3000, status: 'Failed', error: 'boom' },
+    { turn_id: 'T3', event: 'user_start', timestamp: t0 + 4000 },
+  ], { language: 'en', busy: true });
+  markNativeLaneAuthoritativeReload(lane);
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('one'), asstMsg('a1')] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([
+      { turn_id: 'T1', event: 'user_start', timestamp: t0 },
+      { turn_id: 'T1', event: 'assistant_done', timestamp: t0 + 1000, status: 'Interrupted', error: 'Rate limit exceeded: turn1' },
+    ]);
+    if (cmd === 'get_pending_user_inputs') return Promise.resolve({ busy: false, pending: [] });
+    return Promise.resolve([]);
+  };
+  // Stale authoritative in-flight load (user switched away while loading).
+  const staleResult = await loadNativeSessionLaneSnapshot({
+    lane, sessionId: 'auth', language: 'en', invoke, isStale: () => true, authoritative: true,
+  });
+  assert.equal(staleResult.stale, true);
+  assert.equal(lane.needsAuthoritativeReload, true, 'stale authoritative load stays pending');
+  // Switching back issues a normal (non-authoritative) loadSession call.
+  const reloaded = await loadNativeSessionLaneSnapshot({ lane, sessionId: 'auth', language: 'en', invoke });
+  assert.equal(reloaded.authoritative, true, 'next load consumes pending authority flag');
+  assert.equal(lane.needsAuthoritativeReload, false);
+  const turns = projectNativeLane(lane, 'auth', { language: 'en' }).turns;
+  assert.equal(turns.length, 1, 'truncated turns dropped on switch-back');
+  assert.ok(String(turns[0].error || '').includes('Rate limit exceeded: turn1'));
+});
+
+test('V-P1-4 CodexAcpView marks authority before rewind/undo backend mutation and guarded reload', () => {
+  const source = readSrc('src/features/codex/CodexAcpView.jsx');
+  const rewindCall = source.indexOf("invoke('rewind_to_turn'");
+  const rewindMark = source.lastIndexOf('markNativeLaneAuthoritativeReload', rewindCall);
+  assert.ok(rewindCall > 0 && rewindMark > 0 && rewindMark < rewindCall,
+    'rewind marks lane authoritative before invoking rewind_to_turn');
+  const undoCall = source.indexOf("invoke('undo_last_rewind'");
+  const undoMark = source.lastIndexOf('markNativeLaneAuthoritativeReload', undoCall);
+  assert.ok(undoCall > 0 && undoMark > 0 && undoMark < undoCall,
+    'undo marks lane authoritative before invoking undo_last_rewind');
+  const guarded = source.slice(source.indexOf('function guardedReload'), source.indexOf('// 打开回退确认弹窗'));
+  assert.match(guarded, /markNativeLaneAuthoritativeReload/,
+    'guardedReload persists authority even when the immediate reload is skipped');
+});
+
+test('V-P2 fenceChanged live new turn re-fetches fresh pending and drops stale pre-fence request', async () => {
+  const lane = createNativeLane();
+  const pendingReached = deferred();
+  const pendingReply = deferred();
+  let pendingCalls = 0;
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('q1')] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([
+      { turn_id: 'T1', event: 'user_start', timestamp: Date.now() - 10_000 },
+      { turn_id: 'T1', event: 'assistant_done', timestamp: Date.now() - 9_000, status: 'Completed' },
+    ]);
+    if (cmd === 'get_pending_user_inputs') {
+      pendingCalls += 1;
+      if (pendingCalls === 1) {
+        pendingReached.resolve();
+        return pendingReply.promise;
+      }
+      return Promise.resolve({ busy: true, pending: [{ id: 'req-fresh', questions: [{ id: 'n', question: 'New?' }] }] });
+    }
+    return Promise.resolve([]);
+  };
+  const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 'freshp', language: 'en', invoke });
+  await pendingReached.promise;
+  applyNativeChatEvent(lane, 'chat:done', { session_id: 'freshp', status: 'Completed' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:user_message', { session_id: 'freshp', content: 'q2' }, { language: 'en' });
+  pendingReply.resolve({ busy: true, pending: [{ id: 'req-stale', questions: [{ id: 'o', question: 'Old?' }] }] });
+  const result = await run;
+  assert.ok(pendingCalls >= 2, 'pending registry re-fetched after fence for live new turn');
+  assert.equal(result.fenceChanged, true);
+  assert.equal(result.lane.busy, true);
+  assert.equal(result.lane.items.filter(item => item.type === 'user_input' && item.toolCallId === 'req-stale').length, 0,
+    'stale pre-fence pending request is not replayed');
+  assert.equal(result.lane.items.filter(item => item.type === 'user_input' && item.toolCallId === 'req-fresh').length, 1,
+    'fresh post-fence pending request is replayed');
+});
+
+test('V-P2 live tool/delta/optimistic events during await keep liveness despite stale busy=false', async () => {
+  {
+    const h = await pendingHydrationLane({});
+    applyNativeChatEvent(h.lane, 'chat:tool_start', { session_id: 'V1', id: 't-live', name: 'shell', args: {} }, { language: 'en' });
+    h.resolvePending({ busy: false, pending: [] });
+    const result = await h.run;
+    assert.equal(result.lane.busy, true, 'tool_start during await keeps lane busy');
+    assert.ok(result.lane.thinking && result.lane.thinking.active);
+    assert.equal(result.lane.items.filter(item => item.type === 'tool' && item.toolId === 't-live').length, 1);
+  }
+  {
+    const h = await pendingHydrationLane({});
+    applyNativeChatEvent(h.lane, 'chat:delta', { session_id: 'V1', text: 'partial live' }, { language: 'en' });
+    h.resolvePending({ busy: false, pending: [] });
+    const result = await h.run;
+    assert.equal(result.lane.busy, true, 'delta during await keeps lane busy');
+    assert.equal(result.lane.streamText, 'partial live');
+    assert.equal(result.lane.items.filter(item => item.type === 'assistant' && item.streaming).length, 1);
+  }
+  {
+    const h = await pendingHydrationLane({});
+    appendLocalUserMessage(h.lane, 'optimistic live');
+    h.resolvePending({ busy: false, pending: [] });
+    const result = await h.run;
+    assert.equal(result.lane.busy, true, 'optimistic append during await keeps lane busy');
+    assert.equal(result.lane.items.filter(item => item.type === 'user' && item.text === 'optimistic live').length, 1);
+    assert.equal(result.lane.timeline.filter(event => event.event === 'user_start').length, 1);
+  }
+});
+
+test('V-P2 stream supersede check is scoped to same turn and attachments dedupe on hydration', async () => {
+  {
+    const h = await pendingHydrationLane({
+      saved: [userMsg('old prompt'), asstMsg('Hello world from old turn')],
+      timeline: [],
+    });
+    applyNativeChatEvent(h.lane, 'chat:user_message', { session_id: 'V1', content: 'new prompt' }, { language: 'en' });
+    applyNativeChatEvent(h.lane, 'chat:delta', { session_id: 'V1', text: 'Hello' }, { language: 'en' });
+    h.resolvePending({ busy: true, pending: [] });
+    const result = await h.run;
+    const streaming = result.lane.items.filter(item => item.type === 'assistant' && item.streaming);
+    assert.equal(streaming.length, 1, 'new turn stream sharing an old assistant prefix is not suppressed');
+    assert.equal(streaming[0].text, 'Hello');
+    assert.equal(result.lane.streamText, 'Hello');
+  }
+  {
+    const lane = createNativeLane();
+    lane.items.push({ id: 1, type: 'user', text: 'see a.png\n📎 file.png', localEchoTs: Date.now() });
+    hydrateNativeLane(lane, { messages: [userMsg('see a.png')] }, [], { language: 'en', busy: true });
+    const users = lane.items.filter(item => item.type === 'user');
+    assert.equal(users.length, 1, 'decorated optimistic attachment bubble does not duplicate saved plain text');
+    assert.equal(users[0].text, 'see a.png');
+    assert.ok(users[0].localEchoTs, 'matched saved user keeps the local echo marker');
+  }
+});
+
+test('V-P2 crossFormRecoveryItemMatch requires monotonic attempt and scoped lineage', () => {
+  const noOuterPrev = { text: 'prev', modelRecovery: { agent_id: 'c', state: 'waiting', attempt: 1, max_attempts: 5 } };
+  const noOuterCurr = { text: 'curr', modelRecovery: { agent_id: 'c', operation_id: 'op-x', state: 'waiting', attempt: 2, max_attempts: 5 } };
+  assert.equal(restoreChildRecoveryNotices([noOuterPrev], [noOuterCurr]).length, 2,
+    'child lineages without outer turn are not conflated');
+  const innerPrev = { text: 'prev', modelRecovery: { agent_id: 'c', turn_id: 'inner-1', state: 'waiting', attempt: 1, max_attempts: 5 } };
+  const innerCurr = { text: 'curr', modelRecovery: { agent_id: 'c', turn_id: 'inner-1', operation_id: 'op-x', state: 'waiting', attempt: 2, max_attempts: 5 } };
+  assert.equal(restoreChildRecoveryNotices([innerPrev], [innerCurr]).length, 1,
+    'same inner turn cross-form attempt N->N+1 merges one lineage');
+  const regressiveCurr = { text: 'stale', modelRecovery: { agent_id: 'c', turn_id: 'inner-1', operation_id: 'op-y', state: 'waiting', attempt: 1, max_attempts: 5 } };
+  assert.equal(restoreChildRecoveryNotices([innerCurr], [regressiveCurr]).length, 2,
+    'regressive attempt never matches a newer cross-form lineage');
 });
