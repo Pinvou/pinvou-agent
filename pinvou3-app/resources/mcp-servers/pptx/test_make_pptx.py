@@ -1531,6 +1531,21 @@ def test_startup_rejects_short_truncation_flag_without_creating_dir():
         assert os.listdir(env_root) == [], "被拒绝旗标不得静默落进 env 根"
 
 
+@case("启动校验: 父路径是文件时归入 creation failed 类别且不回显路径")
+def test_startup_creation_failed_category_for_file_parent():
+    # NotADirectoryError/FileExistsError 一类创建失败必须归入 creation failed
+    # 类别(不折叠成 invalid),rc=2、stderr 只带类别、不回显配置路径。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        parent = os.path.join(root, "file.txt")
+        with open(parent, "wb") as f:
+            f.write(b"not a directory")
+        stderr = _assert_startup_rejected(
+            ["--session-artifacts-dir=%s" % os.path.join(parent, "subdir")]
+        )
+        assert "creation failed" in stderr, stderr
+        assert parent not in stderr, "启动错误不得泄露配置路径: %r" % stderr
+
+
 @case("启动解析: 带空格路径两种旗标形式均可创建目录并正常提供 MCP 服务")
 def test_startup_space_form_path_with_spaces():
     with tempfile.TemporaryDirectory(dir=_TMP) as root:
@@ -1619,6 +1634,35 @@ def test_utf8_stdio_is_enforced_cross_platform():
         # stdin 里的中文标题经解码→渲染→落盘→读回后必须原样存活。
         assert "中文往返测试" in _pptx_text(payload["path"]), \
             "中文标题必须在敌意 locale 下完整落盘: %r" % _pptx_text(payload["path"])
+
+
+@case("默认根: 无旗标无 env 时落进 <home>/.pinvou3 默认产物目录")
+def test_default_root_resolves_under_home_when_no_flag_or_env():
+    # 默认根解析钉:无旗标、无 PINVOU3_SESSION_ARTIFACTS 时,真实启动路径必须
+    # 落进 _default_artifacts_dir() 的计算结果 <home>/.pinvou3/sessions/default/
+    # artifacts,且绝不写真实主目录(HOME/USERPROFILE 整体指到临时目录)。
+    with tempfile.TemporaryDirectory(dir=_TMP) as home:
+        env = {k: v for k, v in os.environ.items() if k != "PINVOU3_SESSION_ARTIFACTS"}
+        env["HOME"] = home
+        if os.name == "nt":
+            env["USERPROFILE"] = home
+        rc, resp, stderr = _run_mcp_stdio(
+            [],
+            {"filename": "default-root-pin", "slides": [{"layout": "cover", "title": "默认根"}]},
+            env=env,
+        )
+        assert rc == 0, stderr
+        payload = json.loads(resp[3]["result"]["content"][0]["text"])
+        assert payload.get("ok") is True, payload
+        expected = os.path.join(
+            home, ".pinvou3", "sessions", "default", "artifacts", "default-root-pin.pptx"
+        )
+        assert payload["path"] == expected, (payload["path"], expected)
+        assert len(Presentation(expected).slides) == 1
+        # 真实主目录不得被写入。
+        assert not os.path.lexists(
+            os.path.join(server._default_artifacts_dir(), "default-root-pin.pptx")
+        ), "默认根调用不得写真实主目录"
 
 
 @case("测试框架: @case 在 pytest 环境重抛失败、自带 runner 记录失败")

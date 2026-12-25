@@ -918,6 +918,51 @@ class GongwenFlagParsingAndStartupTest(_IsolatedTestCase):
                     self.assertFalse(os.path.lexists(sess_value), "被拒绝旗标的值处不得建目录")
             self.assertEqual(os.listdir(env_root), [], "被拒绝旗标不得静默落进 env 根")
 
+    def test_startup_creation_failed_category_for_file_parent(self):
+        # NotADirectoryError/FileExistsError 一类创建失败必须归入 creation
+        # failed 类别(不折叠成 invalid),rc=2、stderr 只带类别、不回显配置路径。
+        with tempfile.TemporaryDirectory() as root:
+            parent = os.path.join(root, "file.txt")
+            with open(parent, "wb") as handle:
+                handle.write(b"not a directory")
+            stderr = self._assert_startup_rejected(
+                ["--session-artifacts-dir=%s" % os.path.join(parent, "subdir")]
+            )
+            self.assertIn("creation failed", stderr, stderr)
+            self.assertNotIn(parent, stderr, "启动错误不得泄露配置路径")
+
+    def test_default_root_resolves_under_home_when_no_flag_or_env(self):
+        # 默认根解析钉:无旗标、无 PINVOU3_SESSION_ARTIFACTS 时,真实启动路径
+        # 必须落进 _session_artifacts_root 的内联缺省计算 <home>/.pinvou3/
+        # sessions/default/artifacts,且绝不写真实主目录。
+        with tempfile.TemporaryDirectory() as home:
+            env = {k: v for k, v in os.environ.items() if k != "PINVOU3_SESSION_ARTIFACTS"}
+            env["HOME"] = home
+            if os.name == "nt":
+                env["USERPROFILE"] = home
+            request = {
+                **REQUEST,
+                "params": {
+                    **REQUEST["params"],
+                    "arguments": {**REQUEST["params"]["arguments"],
+                                  "filename": "default-root-pin"},
+                },
+            }
+            proc, messages = _mcp_subprocess([], [*INIT_MESSAGES, request], env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+            payload = json.loads(messages[2]["result"]["content"][0]["text"])
+            self.assertTrue(payload["ok"], payload)
+            expected = os.path.join(
+                home, ".pinvou3", "sessions", "default", "artifacts", "default-root-pin.docx"
+            )
+            self.assertEqual(payload["path"], expected, payload)
+            self.assertIn("请核实会话归属。", _docx_text(expected))
+            leaked = os.path.join(
+                os.path.expanduser("~"), ".pinvou3", "sessions", "default", "artifacts",
+                "default-root-pin.docx",
+            )
+            self.assertFalse(os.path.lexists(leaked), "默认根调用不得写真实主目录")
+
     def test_startup_space_form_path_with_spaces_creates_and_serves(self):
         with tempfile.TemporaryDirectory() as root:
             artifacts = os.path.join(root, "sessions", "session with spaces", "artifacts dir")
