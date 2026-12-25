@@ -1223,6 +1223,11 @@ const PIPE_HIGH_WATER_MARK_BYTES = process.stdout?.writableHighWaterMark > 0
   : 64 * 1024;
 const SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES = PIPE_HIGH_WATER_MARK_BYTES;
 const SHUTDOWN_REJECTION_DRAIN_QUIET_MS = 200;
+// The final shutdown flush waits at most this long for the peer to drain the
+// remaining protocol output. A peer that stopped draining must not wedge the
+// wrapper (and its MCP child) forever; the bound exits 1 and discards the
+// pending output instead.
+const PROTOCOL_FLUSH_BOUND_MS = 2000;
 function lifecycleDiagnostic(phase, fields = {}) {
   if (!lifecycleDiagnostics) return;
   try {
@@ -2731,12 +2736,25 @@ function gracefulShutdown(
     // End/rollback/tombstone requests need the same live epoch during cleanup.
     // Revoke the epoch only after both queues reached their real terminal state.
     stopHostCallerHeartbeat();
-    // Do not exit ahead of queued JSON-RPC output. When the peer closes stdout,
-    // the queue fails instead of waiting forever and forces a non-zero exit.
+    // Deliver queued JSON-RPC output before exiting, but never wait forever:
+    // the final flush is raced against a wall-clock bound so a peer that
+    // stopped draining (or a wedged active write) exits 1 within
+    // PROTOCOL_FLUSH_BOUND_MS and discards pending output instead of hanging
+    // the wrapper and its MCP child. A flush that resolves still proves every
+    // queued response reached the stream and keeps the flavor's exit code.
     try {
-      await protocolOutput.flush();
+      await Promise.race([
+        protocolOutput.flush(),
+        new Promise((_, rejectFlushBound) => {
+          // Not unref'd: the process always exits right after this race.
+          setTimeout(() => {
+            rejectFlushBound(new Error(`protocol stdout flush exceeded ${PROTOCOL_FLUSH_BOUND_MS}ms`));
+          }, PROTOCOL_FLUSH_BOUND_MS);
+        }),
+      ]);
     } catch (error) {
-      console.error('[browser-wrapper] failed to flush protocol stdout:', error);
+      console.error('[browser-wrapper] protocol stdout did not drain before shutdown exit; discarding pending output');
+      process.exit(1);
     }
     // An abandoned rejection pass proves the peer is not draining, so exit 1
     // even when the queue itself never observed a failure.
