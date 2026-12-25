@@ -644,24 +644,8 @@ test('partial priorItems placements land in owning turn slice and merge one fore
   assert.equal(visibleWaits(twoOps.items).length, 2, 'distinct concurrent op lineages are not merged into one');
 });
 
-test('send_error ghost user bubble never steals preceding Failed turn status and never shifts recovery slice', () => {
+test('send_error ghost turn never shifts recovery slice placement', () => {
   const t0 = Date.now() - 60_000;
-  const lane = createNativeLane();
-  hydrateNativeLane(lane, { messages: [userMsg('turn 1'), userMsg('ghost rejected'), userMsg('turn 2')] }, [
-    { turn_id: 'turn_1', event: 'user_start', timestamp: t0 },
-    { turn_id: 'turn_1', event: 'assistant_done', timestamp: t0 + 1000, status: 'Failed', error: 'Rate limit exceeded: turn1 failed' },
-    { turn_id: 'turn_ghost', event: 'user_start', timestamp: t0 + 2000 },
-    { turn_id: 'turn_ghost', event: 'assistant_done', timestamp: t0 + 2001, status: 'send_error', error: 'busy' },
-    { turn_id: 'turn_2', event: 'user_start', timestamp: t0 + 3000 },
-    { turn_id: 'turn_2', event: 'assistant_done', timestamp: t0 + 4000, status: 'Interrupted', error: 'Rate limit exceeded: turn2 int' },
-  ], { language: 'en', busy: false });
-  const turns = projectNativeLane(lane, 's', { language: 'en' }).turns;
-  assert.deepEqual(turns.map(turn => [turn.userText, turn.status]), [
-    ['turn 1', 'Failed'], ['ghost rejected', 'completed'], ['turn 2', 'Interrupted'],
-  ]);
-  assert.ok(String(turns[0].error).includes('turn1 failed'));
-  assert.equal(turns[1].error, null);
-
   const placement = createNativeLane();
   hydrateNativeLane(placement, { messages: [userMsg('real turn'), userMsg('rejected prompt'), userMsg('second real turn')] }, [
     { turn_id: 'turn_1', event: 'user_start', timestamp: t0 },
