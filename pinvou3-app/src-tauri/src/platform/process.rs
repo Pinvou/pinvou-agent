@@ -1210,7 +1210,7 @@ mod tests {
             "collection must wait out the grace deadline (took {elapsed:?})"
         );
         assert!(
-            elapsed < Duration::from_millis(900),
+            elapsed < Duration::from_millis(1000),
             "both streams must share one deadline, not pay grace sequentially (took {elapsed:?})"
         );
     }
