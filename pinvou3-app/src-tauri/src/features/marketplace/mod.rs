@@ -357,6 +357,39 @@ fn pause_install_after_environment_for_test(tool_id: &str) {
     }
 }
 
+#[cfg(test)]
+type LandingLeaseParkSlot = (
+    String,
+    std::sync::mpsc::Sender<String>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+/// Test-only handshake slot for deterministic landing-lease race tests.
+#[cfg(test)]
+static LANDING_LEASE_PARK: Mutex<Option<LandingLeaseParkSlot>> = Mutex::new(None);
+
+/// Test-only deterministic handshake placed immediately before a caller blocks
+/// on the per-tool landing lease (after the manifest/material pre-check or
+/// repair Phase-1a pre-pass). No-op outside tests so production ordering is
+/// unchanged.
+fn test_park_before_landing_lease(_tool_id: &str) {
+    #[cfg(test)]
+    {
+        let mut slot = LANDING_LEASE_PARK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches = slot
+            .as_ref()
+            .is_some_and(|(target, _, _)| target == _tool_id);
+        if matches {
+            let (_, reached, release) = slot.take().expect("matched park slot must exist");
+            drop(slot);
+            let _ = reached.send(_tool_id.to_string());
+            let _ = release.recv();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct MarketplaceStateSnapshot {
     installed: Option<Vec<u8>>,
@@ -1633,18 +1666,18 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         // fd so re-locking it here would self-block the calling process.
         let lease_id = landing_lease_key(tool_id)?;
         // Cheap side-effect-free pre-check: an id with neither an embedded
-        // manifest nor any package material (current/old layout dir, live
+        // manifest nor any package material (current bundle layout dir, live
         // import landing) fails with `unknown_tool_error` without planting a
         // lease file. A package whose manifest is transiently absent during a
         // rename gap still has its directory, so it proceeds to wait on the
         // lease and re-resolve below instead of failing spuriously.
         let has_material = mcp_catalog::embedded_manifest(tool_id)?.is_some()
             || mcp_catalog::package_mcp_dir(tool_id).exists()
-            || paths::bundle_mcp_servers_dir().join(tool_id).exists()
             || plugin_import::landing_in_progress(tool_id);
         if !has_material {
             return Err(unknown_tool_error(tool_id));
         }
+        test_park_before_landing_lease(tool_id);
         let mut install_landing_lease = if landing_lease_held {
             // Caller already holds the lease on another fd; opening/re-locking
             // here would self-block and planting the lock file is unnecessary.
@@ -2700,6 +2733,7 @@ impl<S: CredentialStore> MarketplaceManager<S> {
                                 ManagedDependencyError,
                             >,
                         > {
+                            test_park_before_landing_lease(&tool_id);
                             let lease_id = match landing_lease_key(&tool_id) {
                                 Ok(lease_id) => lease_id,
                                 Err(error) => {
@@ -2725,14 +2759,54 @@ impl<S: CredentialStore> MarketplaceManager<S> {
                                     ))));
                                 }
                             };
-                            match self.try_installed_ids() {
-                                Ok(current) if current.iter().any(|id| id == &tool_id) => {}
+                            let current_installed = match self.try_installed_ids() {
+                                Ok(current) if current.iter().any(|id| id == &tool_id) => current,
                                 Ok(_) => return None,
                                 Err(error) => {
                                     return Some(Err(ManagedDependencyError::Transient(format!(
                                         "installed registry unavailable before preparing '{tool_id}': {error}"
                                     ))));
                                 }
+                            };
+                            // The Phase-1a snapshot may be stale after waiting
+                            // on the lease: a peer Upload reinstall or a
+                            // manifest change can commit in between. Recompute
+                            // provenance and the trusted manifest under the
+                            // lease and skip preparation on any mismatch so a
+                            // stale Preset declaration (including the legacy
+                            // pip --user fallback) never runs.
+                            let record_result = store::BundleStore::new().get(&tool_id);
+                            if repair_provenance_key(&record_result) != snapshot.provenance {
+                                return None;
+                            }
+                            let manifest_result = match &record_result {
+                                Ok(record) => self.trusted_dependency_manifest_with(
+                                    &tool_id,
+                                    None,
+                                    record.as_ref(),
+                                    Some(&current_installed),
+                                ),
+                                Err(error) => Err(ManagedDependencyError::Untrusted(format!(
+                                    "dependency provenance for '{tool_id}' is unavailable: {error}"
+                                ))),
+                            };
+                            if repair_manifest_state_key(&manifest_result)
+                                != snapshot.manifest_state
+                            {
+                                return None;
+                            }
+                            let manifest_matches = match &manifest_result {
+                                Ok(Some(current_manifest)) => match (
+                                    serde_json::to_value(current_manifest),
+                                    serde_json::to_value(&*manifest),
+                                ) {
+                                    (Ok(current), Ok(expected)) => current == expected,
+                                    _ => false,
+                                },
+                                _ => false,
+                            };
+                            if !manifest_matches {
+                                return None;
                             }
                             Some(self.install_python_deps(&manifest, python_override, true))
                         })();
@@ -6336,6 +6410,56 @@ pub(crate) mod tests {
         }
     }
 
+    static LEASE_PARK_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
+    struct LandingLeaseParkReset {
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Drop for LandingLeaseParkReset {
+        fn drop(&mut self) {
+            *LANDING_LEASE_PARK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            let _ = self.release.send(());
+        }
+    }
+
+    /// Deterministic lease-race handshake: waits until the worker reaches
+    /// `test_park_before_landing_lease` (after its pre-check/pre-pass) before
+    /// the test mutates state and releases the held lease.
+    struct LandingLeasePark {
+        reached: std::sync::mpsc::Receiver<String>,
+        reset: Option<LandingLeaseParkReset>,
+    }
+
+    impl LandingLeasePark {
+        fn arm(tool_id: &str) -> Self {
+            let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *LANDING_LEASE_PARK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((tool_id.to_string(), reached_tx, release_rx));
+            Self {
+                reached: reached_rx,
+                reset: Some(LandingLeaseParkReset {
+                    release: release_tx,
+                }),
+            }
+        }
+
+        fn wait_reached(&self) -> String {
+            self.reached
+                .recv_timeout(Duration::from_secs(10))
+                .expect("worker must reach the landing-lease handshake")
+        }
+
+        fn release(mut self) {
+            drop(self.reset.take());
+        }
+    }
+
     fn write_pip_fallback_python_tool(tool_id: &str, python_version: &str) {
         let manifest = serde_json::json!({
             "id": tool_id,
@@ -6636,7 +6760,7 @@ pub(crate) mod tests {
             // 无主孤儿环境：活跃锁集合不含它，只有干净启动的 prune 才允许清掉。
             let stale_env = python_dependencies::environments_root_for_test().join("a".repeat(64));
             std::fs::create_dir_all(&stale_env).unwrap();
-            python_dependencies::fail_next_download_for_test();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
 
             let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
             let errors = manager
@@ -6664,7 +6788,7 @@ pub(crate) mod tests {
             );
 
             // 冷却期内不再触达下载器，只上报延期；下个冷却窗口外的启动重试。
-            python_dependencies::fail_next_download_for_test();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
             let deferred = manager
                 .repair_installed_python_tools_with_python(&python)
                 .unwrap();
@@ -7084,7 +7208,7 @@ pub(crate) mod tests {
                 &version,
                 false,
             );
-            python_dependencies::fail_next_download_for_test();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
             let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
             manager
                 .install_upload(
@@ -7282,7 +7406,7 @@ pub(crate) mod tests {
         with_temp_home(|| {
             let (python, version) = test_python();
             write_locked_python_tool("trusted-upload-lock", "trusted_upload_fixture", &version);
-            python_dependencies::fail_next_download_for_test();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
             let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
             manager
                 .install_upload(
@@ -7327,7 +7451,7 @@ pub(crate) mod tests {
             store::BundleStore::new().remove("missing-mirror").unwrap();
             let installed_before = manager_installed_bytes();
             let mcp_before = std::fs::read(paths::mcp_config_path()).unwrap();
-            python_dependencies::fail_next_download_for_test();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
 
             let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
             let errors = manager
@@ -7351,7 +7475,7 @@ pub(crate) mod tests {
             std::fs::write(store::BundleStore::new().file_path(), b"{not-json").unwrap();
             let installed_before = manager_installed_bytes();
             let mcp_before = std::fs::read(paths::mcp_config_path()).unwrap();
-            python_dependencies::fail_next_download_for_test();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
 
             let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
             let errors = manager
@@ -7750,20 +7874,21 @@ pub(crate) mod tests {
             let mut lease =
                 plugin_import::open_landing_lease(&lease_key).expect("open fixture landing lease");
             let guard = lease.write().expect("test holds the landing lease");
-            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let _park_serial = LEASE_PARK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let park = LandingLeasePark::arm(tool_id);
             let (result_tx, result_rx) = std::sync::mpsc::channel();
             let installer = std::thread::spawn(move || {
-                let _ = started_tx.send(());
                 let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
                     .install(tool_id, &std::collections::HashMap::new());
                 let _ = result_tx.send(result);
             });
-            started_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("installer thread must start");
-            // Let the cheap material pre-check finish and the installer block
-            // on the lease, then replace the disk manifest while it waits.
-            std::thread::sleep(Duration::from_millis(250));
+            assert_eq!(
+                park.wait_reached(),
+                tool_id,
+                "install must reach the lease wait after its material pre-check"
+            );
             write_tool_manifest_fixture(
                 tool_id,
                 "Disk Fresh",
@@ -7771,6 +7896,7 @@ pub(crate) mod tests {
             );
             drop(guard);
             drop(lease);
+            park.release();
             installer.join().expect("installer thread must join");
             result_rx
                 .recv_timeout(Duration::from_secs(10))
@@ -7804,22 +7930,26 @@ pub(crate) mod tests {
             let mut lease =
                 plugin_import::open_landing_lease(&lease_key).expect("open fixture landing lease");
             let guard = lease.write().expect("test holds the landing lease");
-            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let _park_serial = LEASE_PARK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let park = LandingLeasePark::arm(tool_id);
             let (result_tx, result_rx) = std::sync::mpsc::channel();
             let installer = std::thread::spawn(move || {
-                let _ = started_tx.send(());
                 let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
                     .install(tool_id, &std::collections::HashMap::new());
                 let _ = result_tx.send(result);
             });
-            started_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("installer thread must start");
-            std::thread::sleep(Duration::from_millis(250));
+            assert_eq!(
+                park.wait_reached(),
+                tool_id,
+                "install must reach the lease wait after its material pre-check"
+            );
             std::fs::remove_dir_all(mcp_catalog::package_mcp_dir(tool_id))
                 .expect("remove fixture package dir");
             drop(guard);
             drop(lease);
+            park.release();
             installer.join().expect("installer thread must join");
             let error = result_rx
                 .recv_timeout(Duration::from_secs(10))
@@ -7846,6 +7976,137 @@ pub(crate) mod tests {
                 !manager.installed_ids().contains(&tool_id.to_string()),
                 "no ghost installed.json entry may be committed"
             );
+        });
+    }
+
+    /// P2 residual regression: a peer Upload reinstall committed while repair
+    /// Phase 1b waits on the landing lease must make repair skip the stale
+    /// Preset preparation (zero legacy pip activity) instead of running pip.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn repair_skips_upload_swap_while_waiting_for_landing_lease() {
+        if crate::platform::capabilities::is_windows() {
+            return;
+        }
+        with_temp_home(|| {
+            let _park_serial = LEASE_PARK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (python, version) = test_python();
+            let tool_id = "repair-lease-upload-swap";
+            write_pip_fallback_python_tool(tool_id, &version);
+            write_legacy_python_state(tool_id);
+            let mcp_before = std::fs::read(paths::mcp_config_path()).unwrap();
+            let lease_key =
+                landing_lease_key(tool_id).expect("fixture tool id must have a valid lease key");
+            let mut lease =
+                plugin_import::open_landing_lease(&lease_key).expect("open fixture landing lease");
+            let guard = lease.write().expect("test holds the landing lease");
+            connectors::set_next_pip_install_result_for_test(2);
+            let park = LandingLeasePark::arm(tool_id);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repair_python = python.clone();
+            let worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .repair_installed_python_tools_with_python(&repair_python);
+                let _ = tx.send(result);
+            });
+            assert_eq!(
+                park.wait_reached(),
+                tool_id,
+                "repair must reach the landing-lease wait after Phase-1a screening"
+            );
+            store::plant_installed_record(
+                tool_id,
+                store::BundleSource::Upload("upload-swap.zip".to_string()),
+            );
+            drop(guard);
+            drop(lease);
+            park.release();
+            let errors = rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("repair must finish after the lease releases")
+                .expect("skipping a swapped provenance must not return Err");
+            worker.join().unwrap();
+            assert!(
+                errors.is_empty(),
+                "swapped Upload must be skipped cleanly: {errors:?}"
+            );
+            assert_eq!(
+                connectors::take_pending_pip_install_result_for_test(),
+                2,
+                "stale Preset preparation must not reach the legacy pip lane after an Upload swap"
+            );
+            assert_eq!(std::fs::read(paths::mcp_config_path()).unwrap(), mcp_before);
+            let record = store::BundleStore::new().get(tool_id).unwrap().unwrap();
+            assert!(matches!(record.source, store::BundleSource::Upload(_)));
+        });
+    }
+
+    /// P2 residual regression: a changed trusted manifest committed while
+    /// repair Phase 1b waits on the landing lease must skip preparation
+    /// (zero pip activity) rather than run the stale manifest snapshot.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn repair_skips_manifest_swap_while_waiting_for_landing_lease() {
+        if crate::platform::capabilities::is_windows() {
+            return;
+        }
+        with_temp_home(|| {
+            let _park_serial = LEASE_PARK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (python, version) = test_python();
+            let tool_id = "repair-lease-manifest-swap";
+            write_pip_fallback_python_tool(tool_id, &version);
+            write_legacy_python_state(tool_id);
+            let mcp_before = std::fs::read(paths::mcp_config_path()).unwrap();
+            let lease_key =
+                landing_lease_key(tool_id).expect("fixture tool id must have a valid lease key");
+            let mut lease =
+                plugin_import::open_landing_lease(&lease_key).expect("open fixture landing lease");
+            let guard = lease.write().expect("test holds the landing lease");
+            connectors::set_next_pip_install_result_for_test(2);
+            let park = LandingLeasePark::arm(tool_id);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repair_python = python.clone();
+            let worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .repair_installed_python_tools_with_python(&repair_python);
+                let _ = tx.send(result);
+            });
+            assert_eq!(
+                park.wait_reached(),
+                tool_id,
+                "repair must reach the landing-lease wait after Phase-1a screening"
+            );
+            let mut changed = MarketplaceManager::<MemoryCredentialStore>::with_store(
+                MemoryCredentialStore::default(),
+            )
+            .load_manifest(tool_id)
+            .expect("fixture manifest must load");
+            changed.version = "9.9.9-changed".to_string();
+            MarketplaceManager::<MemoryCredentialStore>::trust_dependency_manifest_for_test(
+                changed,
+            );
+            drop(guard);
+            drop(lease);
+            park.release();
+            let errors = rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("repair must finish after the lease releases")
+                .expect("skipping a changed manifest must not return Err");
+            worker.join().unwrap();
+            assert!(
+                errors.is_empty(),
+                "changed manifest must be skipped cleanly: {errors:?}"
+            );
+            assert_eq!(
+                connectors::take_pending_pip_install_result_for_test(),
+                2,
+                "stale manifest preparation must not reach the legacy pip lane"
+            );
+            assert_eq!(std::fs::read(paths::mcp_config_path()).unwrap(), mcp_before);
         });
     }
 
@@ -8450,17 +8711,17 @@ pub(crate) mod tests {
             for tool_id in [invalid_tool, valid_tool] {
                 store::plant_installed_record(tool_id, store::BundleSource::Preset);
             }
-            std::fs::write(paths::mcp_config_path(), br#"{"servers":[]}"#).unwrap();
-            python_dependencies::fail_next_download_for_test();
+            let corrupt_mcp = br#"{"servers":[]}"#;
+            std::fs::write(paths::mcp_config_path(), corrupt_mcp).unwrap();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
 
             let errors = manager
                 .repair_installed_python_tools_with_python(&_python)
                 .unwrap();
             assert!(
-                errors
-                    .iter()
-                    .any(|error| error.contains(invalid_tool) && error.contains("downgrade")),
-                "invalid-lock tool must still reach its downgrade outcome: {errors:?}"
+                errors.iter().any(|error| error.contains(invalid_tool)
+                    && error.contains("downgrade failed and was rolled back")),
+                "invalid-lock tool must still reach its attempted downgrade and report the rollback: {errors:?}"
             );
             assert!(
                 errors.iter().any(|error| error.contains(valid_tool)
@@ -8476,6 +8737,17 @@ pub(crate) mod tests {
                 .map(|entries| entries.flatten().count())
                 .unwrap_or(0);
             assert_eq!(env_dirs, 0, "no prepared environment may exist");
+            let installed_after = manager.installed_ids();
+            assert!(
+                installed_after.contains(&invalid_tool.to_string())
+                    && installed_after.contains(&valid_tool.to_string()),
+                "failed downgrade rollback must preserve the registry: {installed_after:?}"
+            );
+            assert_eq!(
+                std::fs::read(paths::mcp_config_path()).unwrap(),
+                corrupt_mcp,
+                "failed downgrade rollback must preserve the corrupt mcp.json bytes"
+            );
         });
     }
 

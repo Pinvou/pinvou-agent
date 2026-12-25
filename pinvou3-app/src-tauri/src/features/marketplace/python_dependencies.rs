@@ -273,8 +273,8 @@ static FAIL_NEXT_DOWNLOAD: std::sync::atomic::AtomicBool =
 static FAIL_NEXT_PRUNE_REMOVAL: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[cfg(test)]
-pub(crate) fn fail_next_download_for_test() {
-    FAIL_NEXT_DOWNLOAD.store(true, std::sync::atomic::Ordering::SeqCst);
+pub(crate) fn fail_next_download_for_test() -> super::FailpointResetGuard {
+    super::arm_failpoint(&FAIL_NEXT_DOWNLOAD)
 }
 
 #[cfg(test)]
@@ -2145,7 +2145,7 @@ mod tests {
                 .unwrap_or(0);
             write_repair_cooldown(&[(environment_key.clone(), now)].into_iter().collect());
 
-            fail_next_download_for_test();
+            let _fail_next_download = fail_next_download_for_test();
             let deferred = ensure_installed(&lock, "python3", true).unwrap_err();
             assert!(deferred.contains("cooldown"));
             assert!(
