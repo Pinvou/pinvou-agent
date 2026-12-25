@@ -79,7 +79,9 @@ struct ChildRecoveryReceipts {
     /// Last non-tombstoning (`cancelled`/`stopped`) anonymous terminal per
     /// `(agent, turn)` so a genuine same-operation reopen reuses its card
     /// identity instead of minting a new synthetic id and leaving the closed
-    /// card visible forever. Bounded FIFO; entries are consumed on reuse.
+    /// card visible forever. Bounded at `MAX_REOPENABLE_ANONYMOUS` (256)
+    /// entries; overflow evicts the smallest `(agent, turn)` key (not FIFO),
+    /// and entries are consumed on reuse.
     reopenable_anonymous: BTreeMap<(String, Option<String>), (ChildRecoveryKey, u32)>,
     tombstones: BTreeMap<u64, ChildRecoveryKey>,
     tombstone_keys: HashSet<ChildRecoveryKey>,
@@ -4189,7 +4191,74 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_worker_settlement_does_not_consume_named_tombstones() {
+    fn anonymous_cancelled_or_stopped_reopen_requires_strictly_higher_attempt() {
+        for state in ["cancelled", "stopped"] {
+            let mut observations = super::ChildRecoveryReceipts::new();
+            let mut first = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+            first.attempt = 2;
+            let first_id = observations
+                .insert_waiting(first)
+                .receipt
+                .and_then(|r| r.operation_id)
+                .expect("initial anonymous waiting");
+            let mut end = recovery_receipt(Some("child-a"), None, Some("turn-1"), state);
+            end.attempt = 3;
+            let settled = observations
+                .settle_operation(end)
+                .expect("anonymous reopenable terminal is publishable");
+            assert_eq!(settled.operation_id.as_deref(), Some(first_id.as_str()));
+            assert_eq!(observations.pending_len(), 0);
+
+            // Reopen reuse is gated on `receipt.attempt > last_attempt`; the
+            // SAME attempt N must therefore mint a fresh identity instead of
+            // resurrecting the closed card.
+            let mut same = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+            same.attempt = 2;
+            let same_id = observations
+                .insert_waiting(same)
+                .receipt
+                .and_then(|r| r.operation_id)
+                .expect("same-attempt waiting still admitted");
+            assert_ne!(
+                same_id, first_id,
+                "{state} same-attempt waiting must mint a fresh identity, not reuse the closed card"
+            );
+            assert_eq!(observations.pending_len(), 1);
+
+            // Close the fresh slot without re-arming the reopen entry
+            // (`recovered` is not a reopenable terminal) so the LOWER attempt
+            // below still sees the remembered attempt N.
+            let mut recovered =
+                recovery_receipt(Some("child-a"), None, Some("turn-1"), "recovered");
+            recovered.attempt = 3;
+            assert_eq!(
+                observations
+                    .settle_operation(recovered)
+                    .and_then(|r| r.operation_id)
+                    .as_deref(),
+                Some(same_id.as_str())
+            );
+            assert_eq!(observations.pending_len(), 0);
+
+            // A LOWER attempt (N-1) is stale relative to the remembered
+            // terminal and must also mint a fresh identity.
+            let mut lower = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+            lower.attempt = 1;
+            let lower_id = observations
+                .insert_waiting(lower)
+                .receipt
+                .and_then(|r| r.operation_id)
+                .expect("lower-attempt waiting still admitted");
+            assert_ne!(
+                lower_id, first_id,
+                "{state} lower-attempt waiting must mint a fresh identity, not reuse the closed card"
+            );
+            assert_eq!(observations.pending_len(), 1);
+        }
+    }
+
+    #[test]
+    fn anonymous_worker_settlement_does_not_create_anonymous_tombstones() {
         let mut observations = super::ChildRecoveryReceipts::new();
         let mut waiting = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
         waiting.attempt = 1;
@@ -4208,7 +4277,7 @@ mod tests {
         assert!(
             observations.tombstone_keys.len() == 1
                 && !observations.is_operation_settled("child-a", "pinvou-anonymous-1"),
-            "worker-terminal anonymous settlement must not consume FIFO tombstones"
+            "worker-terminal anonymous settlement must not create an anonymous tombstone"
         );
     }
 

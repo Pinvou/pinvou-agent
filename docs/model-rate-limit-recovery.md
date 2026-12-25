@@ -124,7 +124,10 @@ re-minted (equal-attempt initial waits intentionally coalesce into one card).
 Anonymous `cancelled`/`stopped` terminals remember their synthetic identity for
 the same `(agent, turn_id)`; the next `waiting` with a strictly higher attempt
 reuses that card identity (a new episode resetting to an earlier/equal attempt
-still mints a fresh id). Because anonymous receipts carry no operation id,
+still mints a fresh id). The remembered-identity map is bounded at 256 entries
+like the pending map, and overflow evicts the smallest `(agent, turn)` key
+rather than the oldest entry; entries are consumed on reuse. Because anonymous
+receipts carry no operation id,
 same-attempt coalescing and per-attempt selection are deterministic best-effort:
 two concurrent same-turn anonymous operations share the attempt namespace, so
 divergent terminals can close the shared/other slot and suppress a later
