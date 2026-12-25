@@ -1,11 +1,23 @@
 //! 代码模式「改动随对话回退」的对话侧：把 transcript 截断到第 N 个用户 turn 末尾。
 //!
 //! 设计文档 `docs/code-mode-改动随对话回退-设计.md` §4：
-//! - 定位口径与 `code_checkpoints::count_user_turns`、底座 `EditLastTurn` 同源，
-//!   都读底座 era 列表 [`deepseek_tui::user_turn_prompt_indices`]（该列表的
-//!   Editable 分类曾以单消息谓词 [`deepseek_tui::is_user_turn_prompt`] 表述，
-//!   现以 era 列表为准）：tool_result 与运行时内部信封同样以
-//!   `role = "user"` 落盘，按 role 定位会切在工具往返中间。
+//! - 定位口径与 `code_checkpoints::count_user_turns` 同源，都读底座 era 列表
+//!   [`deepseek_tui::user_turn_prompt_indices`]（该列表的 Editable 分类曾以
+//!   单消息谓词 [`deepseek_tui::is_user_turn_prompt`] 表述，现以 era 列表为
+//!   准）：tool_result 与运行时内部信封同样以 `role = "user"` 落盘，按 role
+//!   定位会切在工具往返中间。
+//!   r52-M7 caliber disclosure: the "same-source" claim with the
+//!   foundation's `EditLastTurn` no longer fully holds - this repo
+//!   additionally excludes step-budget notices
+//!   (`user_turn_prompt_cut_indices`; the two ExternalUser-provenance
+//!   notices are not conversation boundaries), while the foundation's edit
+//!   selector still targets notices as Editable (engine.rs admits it "can
+//!   also target ... step-budget notice"). Consequence and mitigation: the
+//!   timeline hides notices, so after one an edit/resend click can cut at
+//!   the invisible notice (a duplicate turn plus a desynced timeline); the
+//!   root fix (a cut-aware edit selector) is a CodeWhale upstream change,
+//!   filed on the upstream follow-up list. This header's earlier
+//!   "same-source" wording is corrected accordingly.
 //! - 被截段落写入 sidecar `_rewound_turns.json`（纯数据备份，UI 不暴露 redo）。
 //! - 本方法是 [`super::transcript::looks_like_truncating_overwrite`] 守卫的显式
 //!   放行路径：守卫只拦 `update_messages` 这一通用入口，回退走这里的专用方法、
@@ -232,6 +244,19 @@ pub struct TruncateToTurnOutcome {
     pub had_compaction: bool,
 }
 
+/// `restore_rewound_turns_detailed` 的返回：恢复的消息条数 + 回退保留轮数 +
+/// 恢复出的轮数（r42 M4：编排层据此登记「仅对话」哨兵，哨兵 turn =
+/// kept_turns + restored_turns = 恢复后的全量轮数）。
+#[derive(Debug, Clone)]
+pub struct RestoredRewindTurns {
+    /// 追加回 transcript 的消息条数。
+    pub messages: usize,
+    /// 回退时保留的轮数（= 恢复前 transcript 的轮数，已复核相等）。
+    pub kept_turns: u32,
+    /// 本次恢复出的用户轮数。
+    pub restored_turns: u32,
+}
+
 fn rewound_turns_path() -> PathBuf {
     crate::platform::paths::sessions_root().join(REWOUND_TURNS_FILE)
 }
@@ -281,9 +306,30 @@ fn load_rewound_turns_map_with(
         Err(parse_error) => {
             // 损坏的 sidecar 不得全局锁死 rewind/undo：改名隔离（保留现场供人工
             // 恢复）后按空 map 继续——代价是存量备份记录对该会话不再可见（undo
-            // 入口消失），胜过整个功能报错卡死。
+            // 入口消失），胜过整个功能报错卡死。隔离名用平台原语（纳秒后缀）——
+            // 秒级时间戳 + POSIX rename-over 在一秒内二次损坏时会覆盖首份证据
+            // 副本（quarantine_corrupt_file 为此加纳秒后缀）。
+            // r43 MAJOR-4：隔离必须发生在「取锁 + 锁下重读」判定之后——r42
+            // minor 7 把 eager rename 提到了 match 之前，三处破坏：CallerHoldsLock
+            // 腿 quarantine_and_continue 二次 rename ENOENT、落进 r41-minor-6
+            // fail-closed 恒硬错（拒绝理由还是假的「文件仍在场」）；TryLockAndRecheck
+            // 锁下重读 NotFound、并发重建恢复臂死亡；持锁对端在重读前刚重建的
+            // 新鲜 map 会被本次 eager rename 改名进 .corrupt-*（记录丢失到对端
+            // 下次 persist）。
             match mode {
-                RewindLoadMode::CallerHoldsLock => quarantine_and_continue(&path, parse_error),
+                RewindLoadMode::CallerHoldsLock => {
+                    // 调用方已持 mutation 锁：无并发写者，立即隔离（恰好一次 rename）。
+                    let quarantine = crate::platform::filesystem::quarantine_corrupt_file(&path)
+                        .map_err(|error| {
+                            anyhow::Error::new(error)
+                                .context(format!("隔离损坏的回退备份失败: {}", path.display()))
+                        })?;
+                    eprintln!(
+                        "[sessions] 回退备份损坏，隔离为 {} 后按空继续: {parse_error:#}",
+                        quarantine.display()
+                    );
+                    Ok(HashMap::new())
+                }
                 RewindLoadMode::TryLockAndRecheck => {
                     match try_lock_rewound_turns_file() {
                         Some(_lock) => {
@@ -304,7 +350,36 @@ fn load_rewound_turns_map_with(
                                     );
                                     Ok(fresh_map)
                                 }
-                                Err(_still_corrupt) => quarantine_and_continue(&path, parse_error),
+                                Err(error)
+                                    if error.downcast_ref::<std::io::Error>().is_some_and(
+                                        |io_error| io_error.kind() == ErrorKind::NotFound,
+                                    ) =>
+                                {
+                                    // 锁下重读 NotFound：entry-read 与取锁之间文件
+                                    // 已被对端隔离/替换（我们此刻持锁，对端 persist
+                                    // 无法再动它）——按空继续，对端的下一次 persist
+                                    // 负责重建。不得再 rename（文件已不在场）。
+                                    eprintln!(
+                                        "[sessions] 回退备份在读取后被并发写方移除，按空继续（对端负责重建）"
+                                    );
+                                    Ok(HashMap::new())
+                                }
+                                Err(_still_corrupt) => {
+                                    // 仍在场且仍损坏：锁内隔离（恰好一次 rename）+ 按空继续。
+                                    let quarantine =
+                                        crate::platform::filesystem::quarantine_corrupt_file(&path)
+                                            .map_err(|error| {
+                                                anyhow::Error::new(error).context(format!(
+                                                    "隔离损坏的回退备份失败: {}",
+                                                    path.display()
+                                                ))
+                                            })?;
+                                    eprintln!(
+                                        "[sessions] 回退备份损坏（锁下复核仍损坏），隔离为 {} 后按空继续: {parse_error:#}",
+                                        quarantine.display()
+                                    );
+                                    Ok(HashMap::new())
+                                }
                             }
                         }
                         None => {
@@ -333,29 +408,6 @@ fn load_rewound_turns_map_with(
 /// answer an empty map. Both messages are part of the observable behavior
 /// and are pinned verbatim here; see the mode enum for who holds the
 /// cross-process flock during the rename.
-fn quarantine_and_continue(
-    path: &std::path::Path,
-    parse_error: serde_json::Error,
-) -> Result<HashMap<String, Vec<RewoundTurnsRecord>>> {
-    // platform's nanosecond unique-name quarantine primitive
-    // (`stem.corrupt-<timestamp>.<nanos>`): a same-second second corruption
-    // would overwrite the first forensic copy (rename silently replaces the
-    // existing target) — same shape as code_checkpoints' corruption
-    // isolation.
-    match crate::platform::filesystem::quarantine_corrupt_file(path) {
-        Ok(quarantine) => {
-            eprintln!(
-                "[sessions] corrupt rewind backup quarantined as {}; continuing empty: {parse_error:#}",
-                quarantine.display()
-            );
-        }
-        Err(error) => {
-            eprintln!("[sessions] failed to quarantine the corrupt rewind backup: {error:#}");
-        }
-    }
-    Ok(HashMap::new())
-}
-
 fn persist_rewound_turns_map(map: &HashMap<String, Vec<RewoundTurnsRecord>>) -> Result<()> {
     let path = rewound_turns_path();
     if map.values().all(|records| records.is_empty()) {
@@ -627,13 +679,15 @@ impl SessionStore {
             .load_session_snapshot(id)
             .with_context(|| format!("load_session({id}) for turn rewind"))?;
 
-        // 与 code_checkpoints::count_user_turns 同一口径（其内部同为底座 era
-        // 形 user_turn_prompt_indices），保证「第 N 轮」在快照、截断、UI 三处
-        // 口径一致。era 口径比单消息 is_user_turn_prompt 多计入 post-provenance
-        // 历史里粘贴的压缩摘要头 turn——底座文档明确 host turn 编号应统一读
-        // 这一个列表（fork 分叉同一口径）。
+        // 与 code_checkpoints::count_user_turns 同一口径（底座 era 形
+        // user_turn_prompt_indices 剔除步数预算通知），保证「第 N 轮」在快照、
+        // 截断、UI 三处口径一致。era 口径比单消息 is_user_turn_prompt 多计入
+        // post-provenance 历史里粘贴的压缩摘要头 turn——底座文档明确 host
+        // turn 编号应统一读这一个列表（fork 分叉同一口径）。
         let turn_prompt_indices: Vec<usize> =
-            deepseek_tui::user_turn_prompt_indices(&session.messages);
+            crate::features::code_checkpoints::turns::user_turn_prompt_cut_indices(
+                &session.messages,
+            );
         let total_turns = turn_prompt_indices.len() as u32;
         if keep_turns >= total_turns {
             bail!("会话当前只有 {total_turns} 轮，无法回退到第 {keep_turns} 轮末尾（无可截内容）");
@@ -650,8 +704,14 @@ impl SessionStore {
 
         // 先备份后落盘：备份失败时磁盘上的 transcript 尚未被修改。sidecar 的
         // read-modify-write 经 REWIND_BACKUP_LOCK 与 purge/restore 串行（评审 M8）。
+        // r45 MAJOR-2：识别标记在推入时刻于锁内钉死为写入值本身——绝不通过
+        // 重读 records.last() 反推。重读版本有两处跨进程破坏：推入与捕获之间
+        // 对端截断持久化时，标记会变成**对端**的 rewound_at，回滚误删对端的
+        // 唯一 undo 备份而自己的幻影幸存；且捕获块只持进程内锁、缺跨进程
+        // flock，违反模块头「REWIND_BACKUP_LOCK 持有期间必持文件锁」的纪律。
+        let rewound_marker = Utc::now().to_rfc3339();
         let record = RewoundTurnsRecord {
-            rewound_at: Utc::now().to_rfc3339(),
+            rewound_at: rewound_marker.clone(),
             original_revision,
             kept_turns: keep_turns,
             pre_restore_checkpoint_id,
@@ -706,7 +766,36 @@ impl SessionStore {
         // 显式放行路径：直接持久化截断结果，不走 update_messages，
         // 因此不触发 looks_like_truncating_overwrite；
         // 该守卫对其它调用方的保护保持不变。
-        self.persist_then_reconcile(&session, "turn rewind truncation")?;
+        if let Err(error) = self.persist_then_reconcile(&session, "turn rewind truncation") {
+            // r44 minor 10：sidecar 记录已落盘而 transcript 持久化失败——
+            // 不回吐则幻影记录经 records.last() 永久卡死 undo（「回退后已
+            // 产生新轮次」条件恒不满足）并污染下一次回退的陈旧快照作废。
+            // best-effort 回吐；只弹标记精确匹配的自己那条。r45 MAJOR-2：
+            // 回吐块需要跨进程 flock（与推入同款锁纪律）——进程内锁盖不住
+            // CLI×GUI 的推入竞争，缺 flock 的 load→pop→persist 会对对端的
+            // 并发推入做 last-writer-wins。limits-audit review P2 起本变体由
+            // 调用方持有同一把准入 flock（贯穿预检→恢复→截断），跨进程纪律
+            // 已由 `admission` 保证：此处再取必然与同进程已持描述符冲突（自我
+            // 10s 超时），故不再自取。
+            {
+                let _backup_guard = REWIND_BACKUP_LOCK.lock();
+                if let Ok(mut backups) = load_rewound_turns_map() {
+                    let pop = backups.get_mut(id).is_some_and(|records| {
+                        records
+                            .last()
+                            .is_some_and(|record| record.rewound_at == rewound_marker)
+                    });
+                    if pop
+                        && backups
+                            .get_mut(id)
+                            .is_some_and(|records| records.pop().is_some())
+                    {
+                        let _ = persist_rewound_turns_map(&backups);
+                    }
+                }
+            }
+            return Err(error);
+        }
         Ok(TruncateToTurnOutcome {
             rewound_turns: total_turns - keep_turns,
             had_compaction,
@@ -733,7 +822,8 @@ impl SessionStore {
     }
 
     /// 回退反悔：把最新备份记录的被截消息追加回 transcript 尾部并持久化，随后从
-    /// sidecar 删除该条记录，返回恢复的消息条数。
+    /// sidecar 删除该条记录。r42 M4 起返回详细结果（消息数 + 轮数拆分），供
+    /// 编排层登记「仅对话」哨兵。
     ///
     /// 与 `truncate_to_user_turn` 同级的显式专用路径：不经过 update_messages 的
     /// `looks_like_truncating_overwrite` 守卫入口，
@@ -746,9 +836,12 @@ impl SessionStore {
     /// 内重新校验；不满足则如实报错、不动磁盘。调用方（编排命令）应在动代码
     /// （restore checkpoint）之前先用 `resolve_rewind_undo_state` 完成同样的预检
     /// （含 revision 与绑定快照核实），把「代码已反悔、对话未反悔」的窗口压到最小。
+    /// r42 M4：undo 的详细返回——恢复的消息数之外，再带回「回退保留轮数」
+    /// 与「恢复出的轮数」，供编排层在恢复后登记「仅对话」哨兵（把账本计数
+    /// 立即对齐到恢复后全量口径，调和门不再隐藏全部入口）。
     ///
     /// 公开路径自取跨进程 flock 作为操作级准入令牌（limits-audit review P2）
-    /// 后委托 [`Self::restore_rewound_turns_locked`]；编排命令（桌面
+    /// 后委托 [`Self::restore_rewound_turns_detailed_locked`]；编排命令（桌面
     /// `undo_last_rewind` / CLI `code checkpoints undo`）必须在恢复工作区
     /// **之前**自取同一把准入锁（与 forward rewind 同序），再直调 locked
     /// 变体传入 guard——「先改文件、后在 restore_rewound_turns 里排队等锁」
@@ -756,22 +849,42 @@ impl SessionStore {
     /// （10s 有界等待超时），留下树已反悔、对话未反悔的部分状态。锁序：
     /// flock → `scheduled_mutation` → `REWIND_BACKUP_LOCK`，与
     /// [`Self::truncate_to_user_turn`] 的准入→RMW 完全一致，两方向无倒置。
+    pub fn restore_rewound_turns_detailed(&self, id: &str) -> Result<RestoredRewindTurns> {
+        let admission = lock_rewound_turns_file()?;
+        self.restore_rewound_turns_detailed_locked(id, &admission)
+    }
+
+    /// 消息数兼容包装：自取准入 flock 后委托
+    /// [`Self::restore_rewound_turns_locked`]（既有调用方与测试只关心恢复条数）。
     pub fn restore_rewound_turns(&self, id: &str) -> Result<usize> {
         let admission = lock_rewound_turns_file()?;
         self.restore_rewound_turns_locked(id, &admission)
     }
 
-    /// [`Self::restore_rewound_turns`] 的共享主体：`admission` 是调用方已
-    /// 持有的操作级跨进程 flock（limits-audit review P2）。本方法内部不再
-    /// 重复取该 flock——同一进程第二个 open file description 的 flock 必
-    /// 冲突，重复取锁等于自我 10s 超时——两段 sidecar 访问仅保留进程内
-    /// `REWIND_BACKUP_LOCK`。反悔条件复核与消费语义与公开路径逐字相同；
-    /// 持准入锁期间无写方能改写 sidecar，两段之间的重读因此保持正确。
+    /// [`Self::restore_rewound_turns`] 的消息数兼容包装：`admission` 是调用方
+    /// 已持有的操作级跨进程 flock（limits-audit review P2），共享主体见
+    /// [`Self::restore_rewound_turns_detailed_locked`]。
     pub fn restore_rewound_turns_locked(
         &self,
         id: &str,
         _admission: &std::fs::File,
     ) -> Result<usize> {
+        Ok(self
+            .restore_rewound_turns_detailed_locked(id, _admission)?
+            .messages)
+    }
+
+    /// 共享主体：`admission` 是调用方已持有的操作级跨进程 flock（limits-audit
+    /// review P2）。本方法内部不再重复取该 flock——同一进程第二个 open file
+    /// description 的 flock 必冲突，重复取锁等于自我 10s 超时——两段 sidecar
+    /// 访问仅保留进程内 `REWIND_BACKUP_LOCK`。反悔条件复核与消费语义与公开
+    /// 路径逐字相同；持准入锁期间无写方能改写 sidecar，两段之间的重读因此
+    /// 保持正确。
+    pub fn restore_rewound_turns_detailed_locked(
+        &self,
+        id: &str,
+        _admission: &std::fs::File,
+    ) -> Result<RestoredRewindTurns> {
         let _mutation = self.scheduled_mutation.lock();
         if self.is_scheduled_session(id)? {
             bail!("Cannot undo rewind for scheduled-run session '{id}'");
@@ -797,7 +910,10 @@ impl SessionStore {
             .manager
             .load_session_snapshot(id)
             .with_context(|| format!("load_session({id}) for rewind undo"))?;
-        let current_turns = deepseek_tui::user_turn_prompt_indices(&session.messages).len() as u32;
+        let current_turns = crate::features::code_checkpoints::turns::user_turn_prompt_cut_indices(
+            &session.messages,
+        )
+        .len() as u32;
         if current_turns != record.kept_turns {
             bail!(
                 "回退后已产生新轮次（当前 {current_turns} 轮，回退时为 {} 轮），不可反悔",
@@ -813,11 +929,17 @@ impl SessionStore {
                 bail!("回退后对话内容已被编辑，不可反悔");
             }
         }
+        let restored_turns = crate::features::code_checkpoints::turns::user_turn_prompt_cut_indices(
+            &record.removed_messages,
+        )
+        .len() as u32;
         let restored = record.removed_messages.len();
         session.messages.extend(record.removed_messages);
         session.metadata.message_count = session.messages.len();
         session.metadata.updated_at = Utc::now();
         // 先持久化 transcript 再删备份记录：本步失败时记录仍在，可重试。
+        // r46 MAJOR-4：此处的锁已释放——retention 清理若在 persist 期间删除
+        // 会话并再次 lock 备份互斥量，不会再撞上本函数持有的同线程锁。
         self.persist_then_reconcile(&session, "rewind undo restore")?;
         // 第二段（r11 review M5）：重新取锁消费记录。map 必须重读而非复用
         // 第一段的副本——两段之间 retention 清理可能已移除本会话，跨进程 CLI
@@ -864,7 +986,11 @@ impl SessionStore {
                 );
             }
         }
-        Ok(restored)
+        Ok(RestoredRewindTurns {
+            messages: restored,
+            kept_turns: record.kept_turns,
+            restored_turns,
+        })
     }
 
     /// Purge a session's rewind backups when delete/retention removes the
@@ -1961,5 +2087,114 @@ mod tests {
             reclaim < enforce,
             "the precheck projection must reclaim confirmed orphans BEFORE its budget runs (otherwise the precheck is stricter than the self-healing authoritative landing)"
         );
+    }
+    /// r43 MAJOR-4 回归：损坏 sidecar 的两条隔离腿都「恰好一次 rename」——
+    /// r42-minor-7 的 eager-rename + 二次 rename ENOENT 会让 CallerHoldsLock
+    /// 硬错（fail-closed 臂的拒绝理由「文件仍在场」还是假的）、TryLockAndRecheck
+    /// 落进同一硬错。
+    #[test]
+    fn caller_holds_lock_quarantines_exactly_once() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-rewind-quarantine-test-{}",
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        // SAFETY: locked_env holds the test ENV_LOCK; writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{ not json").unwrap();
+
+        let map = load_rewound_turns_map_with(RewindLoadMode::CallerHoldsLock)
+            .expect("corrupt sidecar must quarantine-and-continue, not hard-error");
+        assert!(map.is_empty(), "quarantine continues on an empty map");
+        assert!(
+            !path.exists(),
+            "the corrupt file must be moved aside exactly once"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// r43 MAJOR-4 回归：TryLockAndRecheck 无对端竞争时同样「恰好一次
+    /// rename」+ 按空继续（锁下重读仍损坏 → 锁内隔离）。
+    #[test]
+    fn try_lock_and_recheck_quarantines_exactly_once_without_a_peer() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-rewind-quarantine-test-{}",
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        // SAFETY: locked_env holds the test ENV_LOCK; writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{ not json").unwrap();
+
+        let map = load_rewound_turns_map_with(RewindLoadMode::TryLockAndRecheck)
+            .expect("corrupt sidecar must quarantine-and-continue, not hard-error");
+        assert!(map.is_empty());
+        assert!(
+            !path.exists(),
+            "the corrupt file must be moved aside exactly once"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// r43 MAJOR-4 回归：锁被写方持有时不动文件、按空继续（file 未被本次
+    /// 隔离触碰——eager-rename 版会把它改名进 .corrupt-*，记录丢失到对端
+    /// 下次 persist）。
+    #[test]
+    fn try_lock_and_recheck_leaves_the_file_alone_while_a_peer_holds_the_lock() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-rewind-quarantine-test-{}",
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        // SAFETY: locked_env holds the test ENV_LOCK; writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{ not json").unwrap();
+
+        let peer_guard = lock_rewound_turns_file().expect("peer holds the lock");
+        let map = load_rewound_turns_map_with(RewindLoadMode::TryLockAndRecheck)
+            .expect("lock-held degrade answers an empty map");
+        assert!(map.is_empty());
+        assert!(
+            path.exists(),
+            "the corrupt file must be left untouched while a peer holds the lock"
+        );
+        std::fs::write(&path, b"{ not json").unwrap();
+        drop(peer_guard);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// r43 MAJOR-4 回归：有效 sidecar 永不被隔离——修复前 eager-rename 竞态
+    /// 可能把并发写方刚重建的好文件改名进 .corrupt-*（本测试钉住「解析成功
+    /// 的文件必须原样在场」这一不变量）。
+    #[test]
+    fn a_valid_sidecar_is_never_quarantined() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-rewind-quarantine-test-{}",
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        // SAFETY: locked_env holds the test ENV_LOCK; writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Wire 形状是 camelCase（serde rename_all），与生产 persist 一致。
+        let valid = r#"{"rebuiltSession":[{"rewoundAt":"2026-11-03T00:00:00Z","originalRevision":"","keptTurns":1,"preRestoreCheckpointId":null,"truncatedRevision":"","removedMessages":[]}]}"#;
+
+        std::fs::write(&path, valid).unwrap();
+
+        let map = load_rewound_turns_map_with(RewindLoadMode::TryLockAndRecheck)
+            .expect("a valid sidecar must parse and continue");
+        assert!(
+            map.contains_key("rebuiltSession"),
+            "锁下重读必须按在场内容继续（不得隔离对端的好文件）"
+        );
+        assert!(path.exists(), "a valid sidecar must never be quarantined");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
