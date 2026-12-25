@@ -420,8 +420,10 @@ function driveWrapper(fixture, env = {}) {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,
-      // Keep tests hermetic: ambient diagnostics/NODE_OPTIONS must not change flags.
+      // Keep tests hermetic: ambient diagnostics, perf logging, and
+      // NODE_OPTIONS must not change flags.
       PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '',
+      PINVOU3_BROWSER_PERF_LOG: '',
       NODE_OPTIONS: '',
       PINVOU3_BROWSER_SESSION_ID: SESSION_ID,
       PINVOU3_BROWSER_SESSION_TOKEN: SESSION_TOKEN,
