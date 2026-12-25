@@ -6,6 +6,14 @@
 //! foundation's `wire_model_for_provider_route` / `apply_provider_token_limit`
 //! so every auxiliary lane sends the same `model` and `max_tokens` /
 //! `max_completion_tokens` pair as the main chat engine on the same route.
+//!
+//! One route class needs explicit reclassification: the official OpenAI
+//! picker's Responses route (`pinvou_responses`) has no foundation
+//! `ApiProvider` identity, so the provider-string helpers reclassify it to
+//! `Openai` for reasoning-family models the same way review does
+//! (`features::review` `review_chat_wire_api`), keeping the
+//! `max_completion_tokens` + effort shaping on the identical route instead of
+//! silently degrading to `max_tokens`.
 
 use deepseek_tui::config::ApiProvider;
 use serde_json::{Value, json};
@@ -111,11 +119,36 @@ pub(crate) fn apply_exact_kimi_k3_or_k31_low_effort(
     false
 }
 
+/// The official OpenAI picker's Responses-route provider slug — the same
+/// string `features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER`
+/// stamps on resolved sessions (`[providers.pinvou_responses]`). Restated
+/// here because `core` must not depend on `features`; the memory-lane wire
+/// test pins the two spellings equal.
+pub(crate) const RESPONSES_ROUTE_PROVIDER: &str = "pinvou_responses";
+
 /// Parse a provider identity string the way the engine classifies it. Unknown
 /// or custom names fall back to `Custom` so callers preserve raw model ids and
 /// the plain token field instead of guessing foundation canonical tables.
-pub(crate) fn api_provider_for_provider_string(provider: &str) -> ApiProvider {
-    ApiProvider::parse(provider).unwrap_or(ApiProvider::Custom)
+///
+/// One deliberate exception mirrors review's chat-dialect reclassification
+/// (`features::review` `review_chat_wire_api`): the official OpenAI picker's
+/// route carries the Responses-route slug, which foundation
+/// `ApiProvider::parse` does not resolve, yet the one-shot Chat request there
+/// targets OpenAI itself and a gpt-5.x reasoning-family model swaps the token
+/// field to `max_completion_tokens` (`chat_token_limit_field`). Leaving the
+/// slug as `Custom` sent `max_tokens` and failed against OpenAI-style
+/// backends while review on the same record worked. Non-family models on the
+/// slug keep the `Custom` shape (raw model + `max_tokens`).
+pub(crate) fn api_provider_for_provider_string(provider: &str, model: &str) -> ApiProvider {
+    let api = ApiProvider::parse(provider).unwrap_or(ApiProvider::Custom);
+    if api == ApiProvider::Custom
+        && provider == RESPONSES_ROUTE_PROVIDER
+        && openai_reasoning_family_model(&model.trim().to_ascii_lowercase())
+    {
+        ApiProvider::Openai
+    } else {
+        api
+    }
 }
 
 /// Canonical wire model for a provider identity string.
@@ -124,7 +157,11 @@ pub(crate) fn canonical_wire_model_for_provider_string(
     base_url: &str,
     model: &str,
 ) -> String {
-    canonical_wire_model(api_provider_for_provider_string(provider), base_url, model)
+    canonical_wire_model(
+        api_provider_for_provider_string(provider, model),
+        base_url,
+        model,
+    )
 }
 
 /// Token-limit field for a provider identity string.
@@ -133,7 +170,11 @@ pub(crate) fn chat_token_limit_field_for_provider_string(
     base_url: &str,
     model: &str,
 ) -> &'static str {
-    chat_token_limit_field(api_provider_for_provider_string(provider), base_url, model)
+    chat_token_limit_field(
+        api_provider_for_provider_string(provider, model),
+        base_url,
+        model,
+    )
 }
 
 /// Infer a foundation provider identity from the route alone (used by the
@@ -594,7 +635,7 @@ pub(crate) fn apply_exact_kimi_low_effort_for_provider(
     base_url: &str,
     model: &str,
 ) -> bool {
-    if api_provider_for_provider_string(provider) != ApiProvider::Moonshot {
+    if api_provider_for_provider_string(provider, model) != ApiProvider::Moonshot {
         return false;
     }
     apply_exact_kimi_k3_or_k31_low_effort(body, base_url, model)
@@ -769,6 +810,66 @@ mod tests {
                 "kimi-for-coding"
             ),
             "max_tokens"
+        );
+    }
+
+    /// The official OpenAI picker's Responses route has no foundation provider
+    /// identity; the aux lanes reclassify it to `Openai` for reasoning-family
+    /// models exactly like review's `review_chat_wire_api`, so the token field
+    /// swaps to `max_completion_tokens` on the same route review shapes.
+    /// Non-family models on the slug keep the `Custom` shape (raw model +
+    /// `max_tokens`).
+    #[test]
+    fn responses_route_provider_reclassifies_like_review_for_family_models() {
+        assert_eq!(
+            ApiProvider::parse(RESPONSES_ROUTE_PROVIDER),
+            None,
+            "foundation parse must not resolve the app-level Responses-route slug"
+        );
+        assert_eq!(
+            api_provider_for_provider_string(RESPONSES_ROUTE_PROVIDER, "gpt-5.5"),
+            ApiProvider::Openai
+        );
+        assert_eq!(
+            chat_token_limit_field_for_provider_string(
+                RESPONSES_ROUTE_PROVIDER,
+                "https://api.openai.com/v1",
+                "gpt-5.5"
+            ),
+            "max_completion_tokens"
+        );
+        // Canonical naming is behavior-neutral here: neither Openai nor Custom
+        // has a canonical-table arm, so the stored id stays verbatim.
+        assert_eq!(
+            canonical_wire_model_for_provider_string(
+                RESPONSES_ROUTE_PROVIDER,
+                "https://api.openai.com/v1",
+                "gpt-5.5"
+            ),
+            "gpt-5.5"
+        );
+        // A non-family model on the slug keeps the Custom fallback shape.
+        assert_eq!(
+            api_provider_for_provider_string(RESPONSES_ROUTE_PROVIDER, "gpt-4.1-mini"),
+            ApiProvider::Custom
+        );
+        assert_eq!(
+            chat_token_limit_field_for_provider_string(
+                RESPONSES_ROUTE_PROVIDER,
+                "https://api.openai.com/v1",
+                "gpt-4.1-mini"
+            ),
+            "max_tokens"
+        );
+        // Other unknown slugs never reclassify, resolved identities are
+        // unaffected, and the condition mirrors review's exact triple.
+        assert_eq!(
+            api_provider_for_provider_string("my_custom_gateway", "gpt-5.5"),
+            ApiProvider::Custom
+        );
+        assert_eq!(
+            api_provider_for_provider_string("openai", "gpt-5.5"),
+            ApiProvider::Openai
         );
     }
 }
