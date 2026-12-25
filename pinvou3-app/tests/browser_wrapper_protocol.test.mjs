@@ -73,6 +73,28 @@ test('ordered writable queue preserves protocol order across backpressure', asyn
   assert.deepEqual(stream.chunks, ['first\n', 'second\n']);
 });
 
+test('ordered writable queue flush drains writes appended while awaiting', async () => {
+  class ControlledWritable extends EventEmitter {
+    chunks = [];
+
+    write(chunk) {
+      this.chunks.push(chunk);
+      return this.chunks.length !== 1;
+    }
+  }
+
+  const stream = new ControlledWritable();
+  const queue = createOrderedWritableQueue(stream);
+  const first = queue.write('first\n');
+  const flushing = queue.flush();
+  await new Promise((resolve) => setImmediate(resolve));
+  const second = queue.write('second\n');
+  stream.emit('drain');
+  await flushing;
+  await Promise.all([first, second]);
+  assert.deepEqual(stream.chunks, ['first\n', 'second\n']);
+});
+
 test('ordered writable queue reports stdout failure once and fails flush', async () => {
   class BlockedWritable extends EventEmitter {
     write() {
