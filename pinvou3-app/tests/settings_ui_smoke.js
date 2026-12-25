@@ -78,6 +78,22 @@ for (const source of saveModelBridgeSources) {
     /\n\s*readModelsReadGeneration,\n/,
     'each host settings facade must RETURN the read-generation wrapper in its feature export (round-36 review J P2 round four)',
   );
+  // Round-2 review (item 2): a settings_read_quarantined refusal moves the
+  // unparseable settings aside into fresh defaults while the in-memory list
+  // still shows the removed record. Both bridge lanes must recognize exactly
+  // that wire token and best-effort refresh models + settings before
+  // rethrowing the original rejection so the localized reopen/re-add copy
+  // actually works.
+  assert.match(
+    source,
+    /String\(\(saveError && saveError\.message\) \|\| saveError\)\.includes\("\[refusal:settings_read_quarantined\]"\)/,
+    'the save_model bridge must detect the settings_read_quarantined refusal token',
+  );
+  assert.match(
+    source,
+    /await loadModels\(\);\s*\n\s*await loadSettings\(\);\s*\n\s*\} catch \(reloadError\) \{[\s\S]{0,300}throw saveError;/,
+    'a quarantine refusal must refresh models and settings best-effort before rethrowing the original save error (a failed refresh must not mask the refusal)',
+  );
 }
 // Edit-intent migration pins (review P2): every saveModel caller that
 // mutates an existing record must pass editIntent explicitly — an omitted
@@ -388,8 +404,18 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /setEndpointAddResult\(\{ ok: false, text: settingsCopy\.imageCapabilitySaveFailed/,
-  'a failed row/batch save must record { ok: false, text } so the failure renders red',
+  /setEndpointAddResult\(\{ ok: false, text: saveFailureText\(settingsCopy, e\) \}\)/,
+  'a failed row/batch save must record { ok: false, text } through the shared transient localizer so classified refusals render once and empty rejections floor once (round-2 review item 4: no imageCapabilitySaveFailed(saveFailureBody(...)) double wrap)',
+);
+assert.doesNotMatch(
+  settingsViewSource,
+  /imageCapabilitySaveFailed\(\s*saveFailureBody/,
+  'endpoint-add failure notices must not wrap saveFailureBody in imageCapabilitySaveFailed again (round-2 review item 4)',
+);
+assert.match(
+  settingsViewSource,
+  /saveFailureBody\(settingsCopy, reloadFailure, settingsCopy\.modelsListRefreshDegraded\)/,
+  'the reload-only batch failure must localize through saveFailureBody with the refresh-degraded fallback so a raw token/prefix never leaks and an empty rejection does not render the model-save generic copy inside the refresh template (round-2 review item 5)',
 );
 assert.match(
   settingsViewSource,

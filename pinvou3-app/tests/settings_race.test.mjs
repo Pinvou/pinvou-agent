@@ -65,6 +65,46 @@ function loadSettingsFeature() {
   return loadFeature('settings.js', state, { listen() {} });
 }
 
+// Quarantine recovery (PR #1014 round-2): the localized quarantine copy tells
+// the user to reopen Settings and re-add from the model list, but the stale
+// in-memory list still shows the removed record. The bridge saveModel must
+// best-effort refresh models + settings on that exact refusal before
+// rethrowing the original error (and must not touch the list for other
+// refusals).
+test('saveModel refreshes models and settings after a quarantine refusal, then rethrows', async () => {
+  const rt = loadSettingsFeature();
+  const rejection = new Error('save_model: [refusal:settings_read_quarantined] settings file quarantined');
+  const dSave = rt.defer('save_model');
+  const pending = rt.api.saveModel({ id: 'm1', model: 'm1', base_url: 'http://127.0.0.1:8000/v1' });
+  dSave.reject(rejection);
+  await assert.rejects(pending, (error) => {
+    assert.equal(error, rejection, 'the original refusal must be rethrown unchanged');
+    return true;
+  });
+  assert.deepEqual(
+    [...rt.calls.invoke],
+    ['save_model', 'list_models', 'get_settings'],
+    'a settings_read_quarantined refusal must refresh the model list and settings before rethrowing so the copy reopen/re-add instructions actually work',
+  );
+});
+
+test('saveModel does not refresh the model list on a non-quarantine refusal', async () => {
+  const rt = loadSettingsFeature();
+  const rejection = new Error('[refusal:duplicate_identity] duplicate model identity');
+  const dSave = rt.defer('save_model');
+  const pending = rt.api.saveModel({ id: 'm1' });
+  dSave.reject(rejection);
+  await assert.rejects(pending, (error) => {
+    assert.equal(error, rejection, 'the original refusal must be rethrown unchanged');
+    return true;
+  });
+  assert.deepEqual(
+    [...rt.calls.invoke],
+    ['save_model'],
+    'only the quarantine refusal triggers the recovery refresh; other refusals leave the list alone',
+  );
+});
+
 test('loadModels 后发者胜（旧列表不得覆盖新列表）', async () => {
   const rt = loadSettingsFeature();
   const d1 = rt.defer('list_models');
@@ -858,6 +898,8 @@ function runBatch(mode) {
       models: {
         reloadSavedModels: async () => {
           if (mode === 'reloadOnlyFailure') throw new Error('reload boom');
+          if (mode === 'reloadOnlyClassified') throw new Error('save_model: [refusal:duplicate_identity] model identity already exists');
+          if (mode === 'reloadOnlyEmpty') throw new Error('');
           // Shipped-wrapper shape: loadModels resolves a degraded read as
           // { failed: true } (review P2 — previously discarded, the batch
           // reached the ordinary success notice with the rows missing from
@@ -917,6 +959,8 @@ this.result = {
   nullRejection: runBatch('failNull'),
   allOk: runBatch('allOk'),
   reloadOnlyFailure: runBatch('reloadOnlyFailure'),
+  reloadOnlyClassified: runBatch('reloadOnlyClassified'),
+  reloadOnlyEmpty: runBatch('reloadOnlyEmpty'),
   reloadOk: runBatch('reloadOk'),
   reloadDegraded: runBatch('reloadDegraded'),
   reloadStale: runBatch('reloadStale'),
@@ -991,6 +1035,24 @@ this.result = {
   assert.equal(reloadOnlyFailure.addResults[0].ok, false, 'the mixed outcome (rows landed, refresh failed) renders red like the partial path');
   assert.equal(reloadOnlyFailure.pickerCloses, 1, 'the picker closes: nothing is left to save (re-adds stay blocked by the committed book)');
   assert.equal(reloadOnlyFailure.floors, 0, 'no absence floor is granted when the closing reload failed (like the partial path)');
+  // Round-2 review (item 5): the reload-only failure goes through the shared
+  // localizer with the refresh-degraded fallback, so a trailing command
+  // prefix/refusal token never leaks into the refresh template, a classified
+  // refusal renders its localized copy without an extra "Save failed:"
+  // wrapper, and an empty/null rejection falls back to the refresh-degraded
+  // copy instead of the model-save generic copy.
+  const reloadOnlyClassified = await result.reloadOnlyClassified;
+  assert.equal(
+    reloadOnlyClassified.addResults[0].text,
+    'reloadfailed-4:该身份已存在',
+    'a classified reload refusal renders its localized copy once inside the refresh template',
+  );
+  const reloadOnlyEmpty = await result.reloadOnlyEmpty;
+  assert.equal(
+    reloadOnlyEmpty.addResults[0].text,
+    'reloadfailed-4:list-degraded',
+    'an empty reload rejection falls back to the refresh-degraded copy (not the model-save unknown copy)',
+  );
   // Control: a SUCCESSFUL closing reload on the same available-reload path
   // must keep the full-success result and grant the floor.
   const reloadOk = await result.reloadOk;
@@ -1537,6 +1599,19 @@ this.result = {
   knownThenPrefixParsed: parseSaveRefusal('save_model: [refusal:duplicate_identity] model identity already exists'),
   midStringTokenParsed: parseSaveRefusal('unrelated failure mentioning [refusal:duplicate_identity] token'),
   midStringTokenText: saveFailureText(copy, 'unrelated failure mentioning [refusal:duplicate_identity] token'),
+  emptyTokenParsed: parseSaveRefusal('[refusal:] detail after empty token'),
+  emptyTokenText: saveFailureText(copy, '[refusal:] detail after empty token'),
+  emptyTokenBody: saveFailureBody(copy, '[refusal:] detail after empty token'),
+  redactedTokenParsed: parseSaveRefusal('[refusal:[REDACTED]] detail after redacted token'),
+  redactedTokenText: saveFailureText(copy, '[refusal:[REDACTED]] detail after redacted token'),
+  redactedTokenBody: saveFailureBody(copy, '[refusal:[REDACTED]] detail after redacted token'),
+  malformedThenValidParsed: parseSaveRefusal('[refusal:[REDACTED]] [refusal:duplicate_identity] detail'),
+  malformedThenValidText: saveFailureText(copy, '[refusal:[REDACTED]] [refusal:duplicate_identity] detail'),
+  hyphenParsed: parseSaveRefusal('[refusal:dup-2] body after hyphen code'),
+  upperParsed: parseSaveRefusal('[refusal:Foo] body after mixed-case code'),
+  bodyFallbackEmpty: saveFailureBody(copy, new Error(''), 'refresh-degraded'),
+  bodyFallbackClassified: saveFailureBody(copy, '[refusal:duplicate_identity] raw detail', 'refresh-degraded'),
+  bodyFallbackRaw: saveFailureBody(copy, 'save_model: raw detail', 'refresh-degraded'),
 };
 `);
   assert.equal(result.classified, '已存在副本', 'a classified refusal must render the localized copy verbatim');
@@ -1581,6 +1656,27 @@ this.result = {
   assert.equal(result.midStringTokenParsed.code, null, 'a [refusal:...] token in the MIDDLE of unclassified prose must NOT be parsed as a refusal code');
   assert.equal(result.midStringTokenParsed.message, 'unrelated failure mentioning [refusal:duplicate_identity] token', 'a mid-string token mention must stay verbatim in the message');
   assert.equal(result.midStringTokenText, 'wrapped:unrelated failure mentioning [refusal:duplicate_identity] token', 'mid-string token prose renders as unclassified raw detail — never as localized duplicate copy and never with the token eaten out of the sentence');
+  // Round-2 review (item 3): malformed / redacted leading tokens must be
+  // stripped completely and never classified; only a non-empty strict
+  // [a-z0-9_]+ capture supplies the code.
+  assert.equal(result.emptyTokenParsed.code, null, 'an empty [refusal:] capture must not classify');
+  assert.equal(result.emptyTokenParsed.message, 'detail after empty token', 'an empty [refusal:] token must be stripped from message');
+  assert.equal(result.emptyTokenText, 'wrapped:detail after empty token', 'the banner renders the stripped raw detail for an empty token');
+  assert.equal(result.emptyTokenBody, 'detail after empty token', 'the body twin strips an empty token without residual brackets');
+  assert.equal(result.redactedTokenParsed.code, null, 'a nested [refusal:[REDACTED]] token must not classify (its capture fails the wire grammar)');
+  assert.equal(result.redactedTokenParsed.message, 'detail after redacted token', 'the full nested redacted token including both closing brackets is stripped');
+  assert.equal(result.redactedTokenText, 'wrapped:detail after redacted token', 'no residual ] or [REDACTED] junk reaches the banner');
+  assert.equal(result.redactedTokenBody, 'detail after redacted token', 'the body twin strips the nested redacted token completely');
+  assert.equal(result.malformedThenValidParsed.code, null, 'first-token-wins: a malformed first token pins code to null');
+  assert.equal(result.malformedThenValidParsed.message, 'detail', 'both leading tokens are stripped even when the first token is malformed');
+  assert.equal(result.malformedThenValidText, 'wrapped:detail', 'a malformed first token must not later classify as the second token');
+  assert.equal(result.hyphenParsed.code, null, 'a hyphenated token capture must not classify');
+  assert.equal(result.hyphenParsed.message, 'body after hyphen code', 'a hyphenated leading token must still strip cleanly');
+  assert.equal(result.upperParsed.code, null, 'an uppercase token capture must not classify');
+  assert.equal(result.upperParsed.message, 'body after mixed-case code', 'an uppercase leading token must still strip cleanly');
+  assert.equal(result.bodyFallbackEmpty, 'refresh-degraded', 'the body twin accepts a context-specific fallback for empty rejections');
+  assert.equal(result.bodyFallbackClassified, '已存在副本', 'a classified refusal outranks the body fallback');
+  assert.equal(result.bodyFallbackRaw, 'raw detail', 'raw detail still renders (prefix-stripped) ahead of the fallback');
 });
 
 test('empty/null rejections render one clean localized floor through the shipped setter normalization and banner renderer', () => {
@@ -2031,6 +2127,7 @@ test('handleEndpointModelPick: the re-entry guard, the registry belts and the fi
   const src = extractShipped('async function handleEndpointModelPick(row) {', '\n      }');
   const result = hostJson(await runWithPickerLogic(`
 ${REGISTRY_SRC}
+${REFUSAL_LOGIC_SRC}
 const envTarget = {
   pickInFlightRef: { current: false },
   savingModel: false, addingAllModels: false, addAllModelsConfirm: null,
@@ -2043,8 +2140,12 @@ const envTarget = {
   buildEndpointModelPayload: row => ({ id: 'new-id', model: row.id }),
   bookSaveOutcome: () => {},
   setEndpointAddResult: () => {},
-  settingsCopy: { addedCount: n => 'added ' + n, imageCapabilitySaveFailed: body => 'failed ' + body },
-  saveFailureBody: (copy, e) => String(e && e.message ? e.message : e),
+  settingsCopy: {
+    addedCount: n => 'added ' + n,
+    imageCapabilitySaveFailed: body => 'Save failed: ' + body,
+    saveModelUnknownError: 'save-unknown',
+    modelSaveRefusals: { duplicate_identity: 'dup-localized' },
+  },
   onInFlightRelease: () => {},
 };
 const __env = new Proxy(envTarget, ${ENV_PROXY});
@@ -2054,7 +2155,7 @@ ${src}
   const row = { id: 'demo', title: 'Demo' };
   const keys = modelDuplicationKeys(row.id, envTarget.baseUrl, draftEffectiveRoute('', 'local_vllm', row.id, envTarget.baseUrl, ''), 'local_vllm');
   const primary = [...keys][0];
-  const runCase = async (seed, fail) => {
+  const runCase = async (seed, failKind) => {
     const registry = makeRegistry();
     envTarget.inFlightModelCreates = registry;
     envTarget.inFlightHits = candidate => keysHit(candidate, registry);
@@ -2066,17 +2167,22 @@ ${src}
     let registeredDuringSave = -1;
     let latchDuringSave = null;
     const busyFlags = [];
+    const notices = [];
     envTarget.setPickSavingModel = value => busyFlags.push(value);
+    envTarget.setEndpointAddResult = value => notices.push(value);
     envTarget.onSave = async () => {
       saves += 1;
       registeredDuringSave = registry.size;
       latchDuringSave = envTarget.pickInFlightRef.current;
-      if (fail) throw new Error('pick failed');
+      if (failKind === 'plain' || failKind === true) throw new Error('pick failed');
+      if (failKind === 'null') throw null;
+      if (failKind === 'empty') throw new Error('');
+      if (failKind === 'classified') throw new Error('[refusal:duplicate_identity] raw detail');
       return { refresh: 'deferred' };
     };
     seed(registry);
     await handleEndpointModelPick(row);
-    return { saves, registeredDuringSave, latchDuringSave, busyFlags, latch: envTarget.pickInFlightRef.current, registrySize: registry.size };
+    return { saves, registeredDuringSave, latchDuringSave, busyFlags, notices, latch: envTarget.pickInFlightRef.current, registrySize: registry.size };
   };
   const raw = {
     clear: await runCase(() => {}),
@@ -2088,7 +2194,10 @@ ${src}
     committedExact: await runCase(r => { r.committedExact.add(primary); }),
     listedGenuine: await runCase(r => { r.listedGenuine.add(primary); }),
     inFlight: await runCase(r => { r.add(primary); }),
-    failure: await runCase(() => {}, true),
+    failure: await runCase(() => {}, 'plain'),
+    nullNotice: await runCase(() => {}, 'null'),
+    emptyNotice: await runCase(() => {}, 'empty'),
+    classifiedNotice: await runCase(() => {}, 'classified'),
   };
   return raw;
 }
@@ -2111,6 +2220,61 @@ ${src}
   assert.equal(result.failure.latch, false, 'the in-flight ref must clear on the failure path too (a retry must stay possible)');
   assert.deepEqual(result.failure.busyFlags, [true, false], 'the busy state must clear on the failure path too');
   assert.equal(result.failure.registrySize, 0, 'the registry must release the keys on the failure path too');
+  // Round-2 review (item 4): the endpoint-add single-row notice routes
+  // through the shared saveFailureText localizer — a raw failure wraps once,
+  // an empty/null rejection floors to saveModelUnknownError exactly once (no
+  // "Save failed: Failed to save the model..." double wrap), and a classified
+  // refusal renders its localized copy without an extra wrapper.
+  assert.deepEqual(result.clear.notices[0], { ok: true, text: 'added 1' }, 'positive control: success notice unchanged');
+  assert.equal(result.failure.notices[0].text, 'Save failed: pick failed', 'raw single-row failure wraps once');
+  assert.equal(result.nullNotice.notices[0].text, 'save-unknown', 'a null single-row rejection renders the generic floor once, not double-wrapped');
+  assert.equal(result.emptyNotice.notices[0].text, 'save-unknown', "an Error('') single-row rejection renders the generic floor once");
+  assert.equal(result.classifiedNotice.notices[0].text, 'dup-localized', 'a classified single-row refusal renders localized copy without an extra "Save failed:" wrapper');
+  assert.equal(result.classifiedNotice.notices[0].ok, false, 'the failure notice stays red');
+});
+
+test('endpoint-add batch catch notice localizes once and never double-wraps the floor', async () => {
+  // Extract the shipped batch catch block (the reload attempt + notice) and
+  // execute it in a vm realm so a revert to imageCapabilitySaveFailed(
+  // saveFailureBody(...)) fails here behaviorally, not just on a source pin.
+  const marker = '// 中途失败:已落库的前缀行保留';
+  const markerAt = settingsViewSource.indexOf(marker);
+  assert.ok(markerAt > 0, 'the batch catch notice marker must stay extractable');
+  const catchOpen = settingsViewSource.lastIndexOf('} catch (e) {', markerAt);
+  const catchClose = settingsViewSource.indexOf('        }\n        finally {', markerAt);
+  assert.ok(catchOpen > 0 && catchClose > catchOpen, 'the batch catch block must stay extractable');
+  const catchBody = settingsViewSource.slice(catchOpen + '} catch (e) {'.length, catchClose);
+  const result = hostJson(await runWithPickerLogic(`
+${REFUSAL_LOGIC_SRC}
+const catchBody = ${JSON.stringify(catchBody)};
+const copy = {
+  imageCapabilitySaveFailed: body => 'Save failed: ' + body,
+  saveModelUnknownError: 'save-unknown',
+  modelSaveRefusals: { duplicate_identity: 'dup-localized' },
+};
+async function runCase(e) {
+  const notices = [];
+  let reloads = 0;
+  const bridge = { models: { reloadSavedModels: async () => { reloads += 1; } } };
+  const fn = new Function(
+    'e', 'bridge', 'batchReloadAvailable', 'grantBatchClosingFloor', 'closing', 'settingsCopy', 'setEndpointAddResult',
+    'return (async () => {\\n' + catchBody + '\\n})();',
+  );
+  await fn(e, bridge, true, () => {}, { seq: 0 }, copy, value => notices.push(value));
+  return { notices, reloads };
+}
+this.result = (async () => ({
+  plain: await runCase(new Error('save_model: batch boom')),
+  nullRejection: await runCase(null),
+  emptyRejection: await runCase(new Error('')),
+  classified: await runCase(new Error('save_model: [refusal:duplicate_identity] raw detail')),
+}))();
+`));
+  assert.equal(result.plain.reloads, 1, 'the batch catch still performs its best-effort reload');
+  assert.equal(result.plain.notices[0].text, 'Save failed: batch boom', 'the batch catch strips the command prefix and wraps the raw detail once');
+  assert.equal(result.nullRejection.notices[0].text, 'save-unknown', 'a null batch-catch rejection renders the generic floor once, never double-wrapped');
+  assert.equal(result.emptyRejection.notices[0].text, 'save-unknown', "an Error('') batch-catch rejection renders the generic floor once");
+  assert.equal(result.classified.notices[0].text, 'dup-localized', 'a classified batch-catch refusal renders localized copy without an extra "Save failed:" wrapper');
 });
 
 test('applyProbedFacts: fills only EMPTY fields, read from the latest-values ref at resolve time', () => {

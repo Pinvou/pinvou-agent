@@ -7,7 +7,14 @@
 // tri-lingual UI must not print that English sentence, so a LEADING token
 // selects localized copy and is stripped from anything still shown raw; a
 // `[refusal:...]` mention inside prose stays verbatim and unclassified.
-const SAVE_REFUSAL_TOKEN = /^\[refusal:([^\]\s]+)\]\s*/;
+// Loose leading-token stripper: removes any complete leading `[refusal:...]`
+// bracket, including an empty code, a hyphen/uppercase spelling, or a nested
+// redacted form like `[refusal:[REDACTED]]` (the inner bracket pair is part
+// of the token, so the trailing outer `]` does not survive). Only the strict
+// code grammar below classifies; everything else strips with code null so the
+// raw detail still renders without residual `]`/`[REDACTED]` machine junk.
+const SAVE_REFUSAL_TOKEN = /^\[refusal:((?:[^\][\r\n]|\[[^\][\r\n]*\])*)\]\s*/;
+const SAVE_REFUSAL_CODE = /^[a-z0-9_]+$/;
 
 // Message extraction mirrors SettingsView's normalizeSaveError (round-11):
 // a plain string or a string `.message` is taken verbatim and trimmed,
@@ -21,12 +28,15 @@ const SAVE_REFUSAL_TOKEN = /^\[refusal:([^\]\s]+)\]\s*/;
 // UI: strip every LEADING occurrence (doubled prefixes included) before
 // parsing and again after each leading refusal token, so prefixes between
 // or after tokens never reach the banner (round-1014 review). Only LEADING
-// refusal tokens classify — the FIRST token supplies `code` (unknown codes
-// keep their stripped raw detail) — while all consecutive leading tokens
-// and interleaved prefixes are removed from `message` so no residual
-// machine token renders. Each loop pass removes a non-empty flat anchored
-// match, strictly shrinking the string (provably terminating) without
-// nested-quantifier backtracking (sonarjs/slow-regex).
+// refusal tokens classify — the FIRST token supplies `code` when its capture
+// is non-empty and matches the strict wire grammar (`/^[a-z0-9_]+$/`); an
+// unknown-but-valid code still classifies as its text (forward-compat raw
+// detail), while a hyphen/uppercase/empty/malformed token leaves `code` null
+// and is still stripped from `message` — while all consecutive leading tokens
+// and interleaved prefixes are removed from `message` so no residual machine
+// token renders. Each loop pass removes a non-empty flat anchored match,
+// strictly shrinking the string (provably terminating) without nested-quantifier
+// backtracking (sonarjs/slow-regex).
 const LEADING_SAVE_COMMAND_PREFIX = /^\s*save_model:\s*/;
 
 const stripLeadingCommandPrefixes = value => {
@@ -54,9 +64,15 @@ export const parseSaveRefusal = raw => {
     : (raw && typeof raw.message === 'string' ? raw.message : '')).trim();
   text = stripLeadingCommandPrefixes(text);
   let code = null;
+  let first = true;
   let match = text.match(SAVE_REFUSAL_TOKEN);
   while (match) {
-    if (code === null) code = match[1];
+    if (first) {
+      first = false;
+      // First-token-wins: a malformed first token pins code to null instead
+      // of letting a later token reclassify the failure.
+      code = SAVE_REFUSAL_CODE.test(match[1]) ? match[1] : null;
+    }
     text = stripLeadingCommandPrefixes(text.replace(SAVE_REFUSAL_TOKEN, ''));
     match = text.match(SAVE_REFUSAL_TOKEN);
   }
@@ -77,8 +93,8 @@ export const refusalCopyFor = (copy, code) => (code && copy && copy.modelSaveRef
 // Error(''), or a pre-trimmed blank), so no wrapper renders a dangling colon
 // or a blank suffix (round-4-4 review; the banner twin joined the floor at
 // the round-5 review).
-const failureDetail = (copy, message) => (message && message.trim() ? message
-  : (copy && copy.saveModelUnknownError) || '');
+const failureDetail = (copy, message, fallback = '') => (message && message.trim() ? message
+  : (fallback || (copy && copy.saveModelUnknownError) || ''));
 
 // Full localized text for a save failure banner: a classified refusal renders
 // its localized copy, anything else keeps the generic renderer with the
@@ -99,13 +115,15 @@ export const saveFailureText = (copy, raw) => {
     : detail;
 };
 
-// Body-only twin for the endpoint-add notices, whose renderer is pinned to
-// the generic wrapper by tests/settings_ui_smoke.js. The localized partial
-// template renders the reason after a trailing colon (addedCountPartial), so
-// an empty body would show a dangling colon (or a dangling ' · ' in the
-// batch's distinct-reason join) instead of a readable fallback — the same
-// floor as the banner twin.
-export const saveFailureBody = (copy, raw) => {
+// Body-only twin for the endpoint-add notices and the batch reason join. The
+// localized partial template renders the reason after a trailing colon
+// (addedCountPartial), so an empty body would show a dangling colon (or a
+// dangling ' · ' in the batch's distinct-reason join) instead of a readable
+// fallback — the same floor as the banner twin. A caller whose context has
+// its own fallback copy (e.g. the post-save list-refresh message) may pass it
+// as the third argument so an empty rejection never renders the model-save
+// generic copy inside an unrelated template.
+export const saveFailureBody = (copy, raw, fallback = '') => {
   const { code, message } = parseSaveRefusal(raw);
-  return refusalCopyFor(copy, code) || failureDetail(copy, message);
+  return refusalCopyFor(copy, code) || failureDetail(copy, message, fallback);
 };

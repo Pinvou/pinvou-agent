@@ -235,11 +235,15 @@ pub(crate) const CREDENTIAL_STORE_UNAVAILABLE_ERROR: &str =
 pub enum CredentialErrorKind {
     /// The OS keyring backend itself is unreachable or denied storage access.
     KeyringUnreachable,
-    /// The credential store backend is unavailable (e.g. unsupported platform
-    /// store); distinct from a transient per-item write error.
+    /// The credential store backend is unavailable: no default store has been
+    /// set, the platform store is unsupported, or the store was configured
+    /// read-only because its location could not be resolved
+    /// (`SecretsError::ReadOnly`, produced by `read_only_empty_store` when
+    /// `CODEWHALE_HOME`/home is unresolvable). Distinct from a transient
+    /// per-item write error.
     StoreUnavailable,
-    /// Any other failure: file I/O, permissions, read-only store, oversized or
-    /// malformed store data, or keyring size/format/attribute rejection.
+    /// Any other failure: file I/O, permissions, oversized or malformed store
+    /// data, or keyring size/format/attribute rejection.
     Other,
 }
 
@@ -314,8 +318,12 @@ fn secrets_error_kind(err: &SecretsError) -> CredentialErrorKind {
         SecretsError::Io(_)
         | SecretsError::Json { .. }
         | SecretsError::InsecurePermissions { .. }
-        | SecretsError::SecretsFileTooLarge { .. }
-        | SecretsError::ReadOnly => CredentialErrorKind::Other,
+        | SecretsError::SecretsFileTooLarge { .. } => CredentialErrorKind::Other,
+        // In this app `ReadOnly` is produced by `read_only_empty_store()`
+        // when `CODEWHALE_HOME`/home cannot be resolved (relative path or
+        // invalid home) — a store-config-unavailable condition, not a
+        // disk/permission write failure.
+        SecretsError::ReadOnly => CredentialErrorKind::StoreUnavailable,
         SecretsError::Keyring(message) => {
             let lower = message.to_ascii_lowercase();
             if lower.starts_with("couldn't access platform storage")
@@ -1278,7 +1286,6 @@ mod tests {
         for err in [
             SecretsError::Io(std::io::Error::from_raw_os_error(28)),
             SecretsError::Io(std::io::Error::from_raw_os_error(13)),
-            SecretsError::ReadOnly,
             SecretsError::InsecurePermissions {
                 path: std::path::PathBuf::from("/tmp/secrets.json"),
                 mode: 0o644,
@@ -1315,10 +1322,30 @@ mod tests {
             let mapped = secrets_error(SecretsError::Keyring(message.to_string()));
             assert_eq!(mapped.kind(), CredentialErrorKind::KeyringUnreachable);
         }
-        let unsupported = secrets_error(SecretsError::Keyring(
-            "system keyring backend is unsupported on this platform".to_string(),
-        ));
-        assert_eq!(unsupported.kind(), CredentialErrorKind::StoreUnavailable);
+
+        // Store-config-unavailable family: a read-only empty store (no
+        // resolvable home / explicit file path), keyring-core's real
+        // NoDefaultStore / NotSupportedByStore Display spellings, and the
+        // platform-unsupported backend message all land on StoreUnavailable,
+        // never Other (disk/permission) or KeyringUnreachable (transient).
+        for err in [
+            SecretsError::ReadOnly,
+            SecretsError::Keyring(
+                "No default store has been set, so cannot search or create entries".to_string(),
+            ),
+            SecretsError::Keyring("Unsupported: test issue".to_string()),
+            SecretsError::Keyring(
+                "system keyring backend is unsupported on this platform".to_string(),
+            ),
+        ] {
+            let mapped = secrets_error(err);
+            assert_eq!(
+                mapped.kind(),
+                CredentialErrorKind::StoreUnavailable,
+                "store-unavailable failure must classify as StoreUnavailable: {}",
+                mapped.user_message()
+            );
+        }
     }
 
     #[test]
@@ -1739,6 +1766,10 @@ mod tests {
 pub struct RecordingCredentialStore {
     ops: std::sync::Mutex<Vec<String>>,
     fail_set: std::sync::Mutex<Option<CredentialError>>,
+    /// Per-call `set` failures consumed in order before `fail_set`: lets a
+    /// multi-record migration test give successive writes different error
+    /// kinds (to pin "first error kind wins").
+    fail_set_queue: std::sync::Mutex<std::collections::VecDeque<CredentialError>>,
     fail_delete: std::sync::Mutex<bool>,
     fail_get: std::sync::Mutex<bool>,
     keyring_unreachable: std::sync::Mutex<bool>,
@@ -1767,6 +1798,7 @@ impl RecordingCredentialStore {
         Self {
             ops: std::sync::Mutex::new(Vec::new()),
             fail_set: std::sync::Mutex::new(None),
+            fail_set_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             fail_delete: std::sync::Mutex::new(false),
             fail_get: std::sync::Mutex::new(false),
             keyring_unreachable: std::sync::Mutex::new(false),
@@ -1843,6 +1875,14 @@ impl RecordingCredentialStore {
     /// file-store I/O error that must NOT classify as keyring unreachable).
     pub fn fail_set_with(&self, error: CredentialError) {
         *self.fail_set.lock().expect("recording fail lock") = Some(error);
+    }
+
+    /// Queues per-call `set` failures in order: each `set` consumes the next
+    /// queued error before falling back to `fail_set_with`'s persistent error.
+    /// Lets a multi-record migration test fail successive writes with
+    /// different kinds and pin which kind is recorded.
+    pub fn fail_set_queue(&self, errors: impl IntoIterator<Item = CredentialError>) {
+        *self.fail_set_queue.lock().expect("recording fail lock") = errors.into_iter().collect();
     }
 
     /// Injects a `get` read failure (the Replace arm's previous-secret
@@ -1935,6 +1975,14 @@ impl CredentialStore for RecordingCredentialStore {
             Self::label(reference),
             value
         ));
+        if let Some(error) = self
+            .fail_set_queue
+            .lock()
+            .expect("recording fail lock")
+            .pop_front()
+        {
+            return Err(error);
+        }
         if let Some(error) = self.fail_set.lock().expect("recording fail lock").clone() {
             return Err(error);
         }

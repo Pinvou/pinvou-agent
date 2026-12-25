@@ -3760,11 +3760,12 @@ fn settings_file_write_failure_carries_settings_write_failed_token() {
         std::fs::write(&path, "{}").unwrap();
         std::fs::File::create(path.with_file_name("settings.json.lock"))
             .expect("pre-create the settings lock file");
-        std::fs::set_permissions(
-            crate::platform::paths::pinvou3_home(),
-            std::fs::Permissions::from_mode(0o555),
-        )
-        .unwrap();
+        if !crate::platform::test_support::dir_read_only_or_skip(
+            &crate::platform::paths::pinvou3_home(),
+            "settings_file_write_failure_carries_settings_write_failed_token",
+        ) {
+            return;
+        }
 
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
         let model = model_deletion_test_model("m-disk-full", false);
@@ -4215,6 +4216,12 @@ fn commit_failure_guard_read_failure_is_surfaced_not_skipped() {
         .expect("restore PINVOU3_HOME permissions");
         let error = result.expect_err("the failing disk write must fail the save");
 
+        assert!(
+            error.starts_with("save_model: [refusal:credential_recovery_failed] "),
+            "a failed credential rollback must carry its own refusal code, not \
+             settings_write_failed: {error}"
+        );
+        assert_single_refusal_wrap(&error);
         assert!(error.contains("save settings failed"), "{error}");
         assert!(
             error.contains("credential recovery failed"),
@@ -4564,6 +4571,18 @@ fn keep_existing_fresh_key_captures_and_arms_restore() {
 
         assert!(error.contains("save settings failed"), "{error}");
         let ops = store.ops();
+        let capture = ops
+            .iter()
+            .position(|op| op == "get_authoritative")
+            .expect("the fresh-id KeepExisting write must capture authoritatively: {ops:?}");
+        let set = ops
+            .iter()
+            .position(|op| op.starts_with("set:"))
+            .expect("the typed key must reach store.set: {ops:?}");
+        assert!(
+            capture < set,
+            "the authoritative capture must precede the write: {ops:?}"
+        );
         assert!(
             ops.contains(&"set:pinvou3-model-api-key:model:m-fresh=sk-new".to_string()),
             "the key must have been written before the commit failed: {ops:?}"

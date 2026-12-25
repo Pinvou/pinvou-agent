@@ -1,7 +1,6 @@
 use super::prelude::*;
 use crate::platform::credential_store::{
-    CREDENTIAL_STORE_UNAVAILABLE_ERROR, CredentialError, CredentialErrorKind, CredentialReference,
-    CredentialStore,
+    CREDENTIAL_STORE_UNAVAILABLE_ERROR, CredentialReference, CredentialStore,
 };
 use crate::platform::prefs::{
     CredentialRestore, CredentialRestoreFailure, MODEL_API_KEY_ENV_OVERRIDE,
@@ -154,14 +153,6 @@ pub(super) fn apply_model_credential(
     apply_model_credential_with_refusal(model, old, store, &mut refusal)
 }
 
-fn credential_write_refusal(error: &CredentialError) -> SettingsRefusal {
-    match error.kind() {
-        CredentialErrorKind::KeyringUnreachable => SettingsRefusal::KeyringUnreachable,
-        CredentialErrorKind::StoreUnavailable => SettingsRefusal::CredentialStoreUnavailable,
-        CredentialErrorKind::Other => SettingsRefusal::CredentialWriteFailed,
-    }
-}
-
 /// The credential lanes, additionally reporting WHICH refusal stopped them.
 ///
 /// The message stays the same English sentence (the CLI mirrors this lane
@@ -194,7 +185,8 @@ pub(super) fn apply_model_credential_with_refusal(
     // inside the transaction would leave the model configured-but-secretless
     // when the save then fails — the same defect class `delete_model` fixed.
     let mut deferred_delete: Option<CredentialReference> = None;
-    // Captured when a Replace overwrites a live secret (review P2): if the
+    // Captured when a non-empty-key write (Replace, or fresh-id KeepExisting
+    // with a typed key) overwrites or materializes a slot (review P2): if the
     // preferences commit then fails, the caller restores this so the saved
     // model keeps its working credential instead of silently using the new
     // key the failed save wrote.
@@ -251,11 +243,15 @@ pub(super) fn apply_model_credential_with_refusal(
                 // only the stored validated pointer or this model id's
                 // deterministic slot may receive the write.
                 let reference = server_reference;
-                // Capture unconditionally from the authoritative backend —
-                // including fresh ids and KeepExisting-with-key (both write to
+                // Capture from the authoritative backend for every non-empty-key
+                // write arm reaching here — Replace (including fresh ids) and
+                // fresh-id KeepExisting with a typed key (both write the
                 // keyring below) — so an orphaned prior value at our canonical
-                // slot is restored rather than deleted on a failed commit. A
-                // read error refuses before any keyring effect.
+                // slot is restored rather than deleted on a failed commit.
+                // Existing-record KeepExisting (`old.is_some()`) took the
+                // earlier copy arm: it copies the stored state, does not
+                // capture or write, and ignores a typed key. A read error
+                // refuses before any keyring effect.
                 let previous = match store.get_authoritative(&reference) {
                     Ok(value) => value,
                     Err(e) => {
@@ -278,7 +274,7 @@ pub(super) fn apply_model_credential_with_refusal(
                     return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
                 }
                 store.set(&reference, &key).map_err(|error| {
-                    *refusal = Some(credential_write_refusal(&error));
+                    *refusal = Some(error.kind().into());
                     error.user_message()
                 })?;
                 // Crash window (tracked in #992): a crash between this set and
@@ -988,24 +984,28 @@ pub(super) fn save_model_inner(
         },
     );
     // The classified transaction: a refusal recorded by the closure wins over
-    // the transaction's own degraded-read refusal, and the code rides the
-    // command error as a `[refusal:<code>]` token the frontend maps to
-    // localized copy. The English sentence after it is unchanged (logs and
-    // the CLI-facing prefs paths never see the token — only this GUI command
-    // layer emits it). The two sources are currently MUTUALLY EXCLUSIVE —
-    // the degraded-read gate returns before the closure runs, and the
-    // closure runs exactly once — so the `.or()` below never actually
-    // arbitrates; if the wrapper ever grows a refusal on the mutate-error
-    // path, revisit which source must win instead of relying on this
-    // precedence (round-5 review).
+    // the transaction's own degraded-read refusal, EXCEPT that a failed
+    // credential rollback (`CredentialRecoveryFailed`) overrides any
+    // closure-side code (e.g. duplicate_identity) because the store may hold
+    // the failed save's value while the configuration was not updated — the
+    // localized copy must surface that warning. The code rides the command
+    // error as a `[refusal:<code>]` token the frontend maps to localized copy.
+    // The English sentence after it is unchanged (logs and the CLI-facing
+    // prefs paths never see the token — only this GUI command layer emits it).
+    // The degraded-read gate returns before the closure runs, so the closure
+    // cell and the gate code are normally mutually exclusive; the explicit
+    // recovery-failed priority is the one deliberate override.
     if let Err(error) = transaction {
-        let code = refusal.get().or(error.refusal);
+        let code = match error.refusal {
+            Some(SettingsRefusal::CredentialRecoveryFailed) => error.refusal,
+            _ => refusal.get().or(error.refusal),
+        };
         let sanitized = sanitize_command_error("save_model", with_refusal_tag(error.message, code));
-        // Round-6 review: the UI renders only the localized refusal copy for a
-        // classified code and drops the appended recovery clause, so a failed
-        // credential rollback would otherwise vanish everywhere. Log the
-        // sanitized failure (token + redacted English sentence) before it
-        // returns — logs stay the one place the rollback failure survives.
+        // Keep the full failure (token + redacted English sentence, including
+        // any appended `; credential recovery failed: ...` clause) in the log.
+        // The rollback failure is also surfaced through the dedicated
+        // CredentialRecoveryFailed refusal code above, so the UI can warn the
+        // user instead of claiming the saved configuration is unchanged.
         log::warn!("save_model failed: {sanitized}");
         return Err(sanitized);
     }
@@ -2655,6 +2655,10 @@ mod tests {
             (
                 SettingsRefusal::SettingsWriteFailed,
                 "settings_write_failed",
+            ),
+            (
+                SettingsRefusal::CredentialRecoveryFailed,
+                "credential_recovery_failed",
             ),
             (
                 SettingsRefusal::RecordRemovedDuringEdit,

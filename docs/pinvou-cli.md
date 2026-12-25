@@ -506,11 +506,14 @@ super-permission pkexec toggle.
   is REFUSED (exit 1, no new settings document written). Lanes using the
   persisting transaction load quarantine it to a timestamped
   `settings.json.corrupt-<timestamp>` (original bytes preserved verbatim), so
-  a new-model or general settings write recovers on rebuilt defaults (an
-  edit-intent save of a record still absent from rebuilt defaults is refused
-  with `record_removed_during_edit` — add it as a new model via `pinvou models
-  add` or the Settings model list instead; stock rebuilt `default` is
-  re-synthesized and editable). `models edit`'s read-only pre-check never
+  a new-model or general settings write recovers on rebuilt defaults (in the
+  Settings UI/GUI an edit-intent save of a record still absent from rebuilt
+  defaults is refused with the wire code `record_removed_during_edit` — add it
+  as a new model via the Settings model list instead; stock rebuilt `default`
+  is re-synthesized and editable). `record_removed_during_edit` is a Settings
+  UI/GUI wire code only: the CLI `models edit` reports its own pre-check
+  refusal / `model not found` and never prints `[refusal:...]` tokens.
+  `models edit`'s read-only pre-check never
   quarantines, so its corrupt file stays in place and an immediate retry keeps
   refusing until `settings.json` is repaired or removed (see the split below)
   (#982). The `scheduled create`/`scheduled update --model-id` model-resolution lanes

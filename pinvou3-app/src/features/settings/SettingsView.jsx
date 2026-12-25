@@ -1270,7 +1270,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(1) });
         } catch (e) {
           // 失败:picker 保持打开供重试,提示以 addNotice 就地透传(复审 M4)。
-          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(saveFailureBody(settingsCopy, e)) });
+          // Round-2 review: route through the shared banner localizer so a
+          // classified refusal renders once without an extra "Save failed:"
+          // wrapper and an empty rejection floors once (never double-wrapped).
+          setEndpointAddResult({ ok: false, text: saveFailureText(settingsCopy, e) });
         }
         finally {
           releaseInFlightKeys(pickKeys);
@@ -1546,7 +1549,8 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               ok: false,
               text: settingsCopy.addedCountReloadFailed(
                 added,
-                normalizeSaveError(reloadFailure, settingsCopy.saveModelUnknownError),
+                // shared localizer + refresh-degraded fallback
+                saveFailureBody(settingsCopy, reloadFailure, settingsCopy.modelsListRefreshDegraded),
               ),
             });
             setEndpointPickerOpen(false);
@@ -1563,7 +1567,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
           // 中途失败:已落库的前缀行保留,picker 保持打开并就地透传失败原因
           // (表单状态行在遮罩下方不可见,复审 M4)。
-          setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(saveFailureBody(settingsCopy, e)) });
+          // Round-2 review: shared localizer — classified refusal copy once,
+          // empty rejection floored once, raw detail wrapped once.
+          setEndpointAddResult({ ok: false, text: saveFailureText(settingsCopy, e) });
         }
         finally {
           for (const booking of batchBookings) releaseInFlightKeys(booking.keys);
