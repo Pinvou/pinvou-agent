@@ -1002,7 +1002,7 @@ def make_pptx(theme="business-blue", slides=None, filename="演示文稿"):
             return {"ok": False,
                     "error": "配置的会话产物目录是符号链接/junction 重定向，已拒绝写入。"}
         if isinstance(e, (_SessionArtifactsInvalidError, ValueError)):
-            return {"ok": False, "error": "已配置的会话产物目录路径无效（必须是绝对路径）。"}
+            return {"ok": False, "error": "已配置的会话产物目录路径无效（必须是绝对路径且不能是文件系统根目录）。"}
         return {"ok": False, "error": "无法创建已配置的 PPT 产物目录。"}
     try:
         # The remote inventory scans this directory as soon as the turn
