@@ -644,6 +644,62 @@ class GongwenPublishFallbackTest(_IsolatedTestCase):
             self.assertTrue(os.path.islink(link))
             self.assertFalse(os.path.exists(os.path.join(root, "missing-target.docx")))
 
+    def test_fallback_post_open_lstat_race_skips_swapped_candidate(self):
+        # 变异钉:lexists 预检通过后、os.open 持有 fd 期间,候选名被并发换成
+        # 悬空符号链接(Windows CREATE_NEW 会穿透创建链接目标,CPython
+        # #160446)。open 后的 lstat 复核必须认出非普通文件、关闭 fd 并取下一
+        # 个空位 —— 删掉该复核块,本测试必须变红(payload 写进被换掉的 inode,
+        # 发布名停在候选上)。
+        with tempfile.TemporaryDirectory() as root:
+            candidate = os.path.join(root, "result.docx")
+            link_target = os.path.join(root, "missing-target.docx")
+            pending = os.path.join(root, "pending.docx")
+            with open(pending, "wb") as handle:
+                handle.write(b"FULL PAYLOAD")
+
+            def open_fd_count():
+                return len(os.listdir("/proc/self/fd"))
+
+            captured = {}
+            real_open = os.open
+
+            def open_then_swap(path, flags, *args, **kwargs):
+                fd = real_open(path, flags, *args, **kwargs)
+                if os.path.abspath(str(path)) == os.path.abspath(candidate):
+                    captured["fd"] = fd
+                    # 返回前把新建文件换成悬空符号链接(模拟 open 前后竞态)。
+                    os.remove(path)
+                    os.symlink(link_target, path)
+                return fd
+
+            # lexists 一律 False:预检帮不上忙,必须靠 open 后的 lstat 复核兜底。
+            fds_before = open_fd_count()
+            with patch.object(os, "link", side_effect=OSError(ENOTSUP, "link-less FS")):
+                with patch.object(os.path, "lexists", return_value=False):
+                    with patch.object(os, "open", side_effect=open_then_swap):
+                        out = server._publish_claim(pending, root, "result")
+            # 被污染的候选被跳过,发布落到下一个空位。
+            self.assertEqual(os.path.basename(out), "result (2).docx", out)
+            # 悬空链接本体保持原样:未被写穿、目标也从未被创建。
+            self.assertTrue(os.path.islink(candidate), "候选处的悬空符号链接不得被替换")
+            self.assertFalse(os.path.exists(candidate))
+            self.assertFalse(os.path.exists(link_target), "不得通过悬空链接向目标写入")
+            # 发布的文件带完整 payload。
+            with open(out, "rb") as handle:
+                self.assertEqual(handle.read(), b"FULL PAYLOAD")
+            # fd 卫生:被放弃候选的 fd 必须已关闭(/proc/self/fd 计数复原;
+            # 无 /proc 的平台退回 EBADF 探测)。
+            self.assertIn("fd", captured, "spy 必须捕获到被污染候选的 fd")
+            if os.path.isdir("/proc/self/fd"):
+                self.assertEqual(open_fd_count(), fds_before, "放弃候选的 fd 泄漏")
+            else:
+                try:
+                    os.close(captured["fd"])
+                except OSError:
+                    pass
+                else:
+                    self.fail("放弃候选的 fd 必须已由 server 关闭")
+
     def test_partial_fallback_copy_removes_claimed_output(self):
         with tempfile.TemporaryDirectory() as root:
             pending = os.path.join(root, "pending.docx")
