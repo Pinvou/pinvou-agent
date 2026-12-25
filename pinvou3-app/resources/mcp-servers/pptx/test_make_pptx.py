@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -1221,11 +1222,10 @@ def test_publish_claim_real_permission_error_propagates():
         assert os.listdir(dest) == [], os.listdir(dest)
 
 
+@unittest.skipIf(os.name != "posix" or not hasattr(os, "symlink"),
+                 "posix symlink semantics required")
 @case("发布回退: O_EXCL 回退不穿透已有悬空符号链接")
 def test_publish_claim_dangling_symlink_on_linkless_fs():
-    if os.name != "posix" or not hasattr(os, "symlink"):
-        print("[SKIP] posix symlink required")
-        return
     with tempfile.TemporaryDirectory(dir=_TMP) as root:
         target = os.path.join(root, "missing-target")
         link = os.path.join(root, "result.pptx")
@@ -1649,11 +1649,18 @@ def test_case_decorator_rethrow_honesty():
 # ── 跑全部 ───────────────────────────────────────────────────────────────
 def _main():
     cases = [v for v in list(globals().values()) if callable(v) and getattr(v, "_is_case", False)]
+    skipped = 0
     for c in cases:
+        # unittest.skip* 的真实跳过:单独计数并打印 [SKIP],不冒充通过
+        # (skipIf 包装器被调用会抛 unittest.SkipTest,故先查标记再调用)。
+        if getattr(c, "__unittest_skip__", False):
+            print("[SKIP] %s -> %s" % (c.__name__, getattr(c, "__unittest_skip_why__", "")))
+            skipped += 1
+            continue
         c()
     passed = sum(1 for _, ok, _ in _RESULTS if ok)
     total = len(_RESULTS)
-    print("\n==== 结果: %d/%d 通过 ====" % (passed, total))
+    print("\n==== 结果: %d/%d 通过, %d 跳过 ====" % (passed, total, skipped))
     if passed != total:
         for name, ok, msg in _RESULTS:
             if not ok:
