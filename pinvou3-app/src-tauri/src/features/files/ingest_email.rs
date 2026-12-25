@@ -427,26 +427,16 @@ fn collapse_text(value: &str) -> String {
     out.trim().to_string()
 }
 
-/// 用 python 标准库 email 模块把 .eml 解析成可读文本（收发件人/主题/日期/正文/
-/// attachment names), returning `(markdown, body parse failure detail)`. The
-/// script takes the mail path from argv[1], the body output path from argv[2],
-/// the attachments section output path from argv[3], and the body error detail
-/// output path from argv[4]; body prefers plain text and falls back to HTML.
-/// The body is written to a separate file (it can grow to 50 MiB of input,
-/// beyond the 4 MiB capture cap); the attachments section also goes through a
-/// file rather than stdout so the Rust side can assemble in the original
-/// "headers → body → attachments" order — appending the body directly after
-/// stdout would put the attachment list before the body (Jensen P3 review).
-/// A body decode failure does not block returning headers and the attachment
-/// list, but the detail must be propagated explicitly via argv[4] so callers
-/// can mark warning and extraction_incomplete.
-fn parse_eml_via_python(path: &Path) -> Result<(String, Option<String>), String> {
-    const SCRIPT: &str = r#"
+/// Inline pure-parse script for `.eml` (python stdlib only; see
+/// [`parse_eml_via_python`] for the argv contract).
+const EML_PARSE_SCRIPT: &str = r#"
 import sys, email, base64
 from email import policy
 from email.errors import (
     StartBoundaryNotFoundDefect,
     MultipartInvariantViolationDefect,
+    CloseBoundaryNotFoundDefect,
+    FirstHeaderLineIsContinuationDefect,
 )
 def detail(exc):
     text = str(exc).strip()
@@ -461,6 +451,10 @@ def sanitize_text(value):
         if 0xD800 <= cp <= 0xDFFF:
             out.append('\ufffd')
         elif cp < 0x20 or 0x7F <= cp <= 0x9F:
+            out.append(' ')
+        elif (0x202A <= cp <= 0x202E or 0x200B <= cp <= 0x200F
+                or 0x2060 <= cp <= 0x206F
+                or cp in (0xFEFF, 0x061C, 0x180E)):
             out.append(' ')
         else:
             out.append(ch)
@@ -542,11 +536,14 @@ def decode_text_bytes(raw, part):
         try:
             return raw.decode('utf-8'), errors
         except UnicodeDecodeError:
-            try:
-                return raw.decode('gb18030'), errors
-            except UnicodeDecodeError as e:
-                errors.append('missing charset; invalid UTF-8/GB18030 bytes: ' + detail(e))
-                return raw.decode('utf-8', errors='replace'), errors
+            pass
+        try:
+            text = raw.decode('gb18030')
+        except UnicodeDecodeError as e:
+            errors.append('missing charset; invalid UTF-8/GB18030 bytes: ' + detail(e))
+            return raw.decode('utf-8', errors='replace'), errors
+        errors.append('正文未声明编码，已按 GB18030 猜测解码；若原编码并非 GB18030，内容可能有误')
+        return text, errors
     try:
         return raw.decode(charset, errors='strict'), errors
     except LookupError:
@@ -566,6 +563,9 @@ def decode_body_part(part):
         cte = str(cte_value).strip().lower() if cte_value else ''
     except Exception:
         cte = ''
+    cte_errors = []
+    if cte and cte not in ('7bit', '8bit', 'binary', 'base64', 'quoted-printable'):
+        cte_errors.append('未处理的传输编码 ' + cte + '，正文按原始负载展示')
     if cte == 'base64':
         raw = normalize_base64(part)
     else:
@@ -574,7 +574,8 @@ def decode_body_part(part):
             raw = b''
         elif isinstance(raw, str):
             raw = raw.encode('utf-8', 'replace')
-    return decode_text_bytes(raw, part)
+    text, errors = decode_text_bytes(raw, part)
+    return text, cte_errors + errors
 body_errors = []
 plain_part = None
 plain_text = None
@@ -624,7 +625,8 @@ def structural_defects():
     def add(part):
         try:
             for d in getattr(part, 'defects', []):
-                if isinstance(d, (StartBoundaryNotFoundDefect, MultipartInvariantViolationDefect)):
+                if isinstance(d, (StartBoundaryNotFoundDefect, MultipartInvariantViolationDefect,
+                                  CloseBoundaryNotFoundDefect, FirstHeaderLineIsContinuationDefect)):
                     name = type(d).__name__
                     if name not in names:
                         names.append(name)
@@ -647,10 +649,9 @@ def has_non_whitespace_payload(part):
     if isinstance(payload, (str, bytes)):
         return bool(payload.strip())
     return False
-if content is None:
-    defects = structural_defects()
-    if defects and has_non_whitespace_payload(msg):
-        body_errors.append('MIME multipart structure error: ' + ', '.join(defects))
+defects = structural_defects()
+if defects and (content is not None or has_non_whitespace_payload(msg)):
+    body_errors.append('MIME multipart structure error: ' + ', '.join(defects))
 if content is not None:
     try:
         with open(sys.argv[2], 'w', encoding='utf-8', errors='replace') as out:
@@ -688,24 +689,53 @@ if errors:
     except Exception:
         pass
 "#;
+
+/// 用 python 标准库 email 模块把 .eml 解析成可读文本（收发件人/主题/日期/正文/
+/// attachment names), returning `(markdown, body parse failure detail)`. The
+/// script takes the mail path from argv[1], the body output path from argv[2],
+/// the attachments section output path from argv[3], and the body error detail
+/// output path from argv[4]; body prefers plain text and falls back to HTML.
+/// The body is written to a separate file (it can grow to 50 MiB of input,
+/// beyond the 4 MiB capture cap); the attachments section also goes through a
+/// file rather than stdout so the Rust side can assemble in the original
+/// "headers → body → attachments" order — appending the body directly after
+/// stdout would put the attachment list before the body (Jensen P3 review).
+/// A body decode failure does not block returning headers and the attachment
+/// list, but the detail must be propagated explicitly via argv[4] so callers
+/// can mark warning and extraction_incomplete.
+fn parse_eml_via_python(path: &Path) -> Result<(String, Option<String>), String> {
+    let body_dir = tempfile::tempdir().map_err(|e| format!("创建临时目录失败: {e}"))?;
+    let body_path = body_dir.path().join("body.txt");
+    let tail_path = body_dir.path().join("tail.txt");
+    let body_error_path = body_dir.path().join("body_error.txt");
+    run_eml_script_with_output_paths(path, &body_path, &tail_path, &body_error_path)
+}
+
+/// Same invocation as [`parse_eml_via_python`] but with caller-provided
+/// argv[2..4] output paths: production wraps all three in one fresh tempdir,
+/// while the body-write-failure test points argv[2] into a read-only
+/// directory and keeps argv[3]/argv[4] writable to exercise the real OSError
+/// propagation through the argv[4] channel.
+fn run_eml_script_with_output_paths(
+    path: &Path,
+    body_path: &Path,
+    tail_path: &Path,
+    body_error_path: &Path,
+) -> Result<(String, Option<String>), String> {
     let program = crate::platform::paths::python_command();
     // 本地纯解析脚本，正常毫秒级返回；卡死（损坏的 .eml、杀软占用）按超时
     // kill-tree，避免上传永久转圈。
     // 正文可随输入涨到 50 MiB 上限量级，超出 4 MiB 捕获上限，单独落盘回读
     // （32 MiB 上限，同 pdftotext/pandoc），不走 stdout。
-    let body_dir = tempfile::tempdir().map_err(|e| format!("创建临时目录失败: {e}"))?;
-    let body_path = body_dir.path().join("body.txt");
-    let tail_path = body_dir.path().join("tail.txt");
-    let body_error_path = body_dir.path().join("body_error.txt");
     let mut command = crate::platform::process::HiddenCommand::new(&program);
     configure_python_utf8_env(&mut command);
     command
         .arg("-c")
-        .arg(SCRIPT)
+        .arg(EML_PARSE_SCRIPT)
         .arg(path)
-        .arg(&body_path)
-        .arg(&tail_path)
-        .arg(&body_error_path);
+        .arg(body_path)
+        .arg(tail_path)
+        .arg(body_error_path);
     let out = crate::platform::process::output_with_timeout_and_kill_tree(
         command,
         std::time::Duration::from_secs(60),
@@ -720,9 +750,9 @@ if errors:
     if out.status.success() {
         Ok(assemble_eml_output(
             &out.stdout,
-            &body_path,
-            &tail_path,
-            &body_error_path,
+            body_path,
+            tail_path,
+            body_error_path,
         ))
     } else {
         Err(format!(
@@ -814,7 +844,16 @@ fn assemble_eml_output_with(
                 details.push(if trimmed.is_empty() {
                     "未知解析错误".to_string()
                 } else {
-                    trimmed.chars().take(500).collect()
+                    // Python OSError details embed absolute temp paths (on
+                    // Windows %TEMP% discloses the username), and the charset
+                    // echo in `unknown encoding: {charset}` is attacker-
+                    // controlled via RFC2231 percent-decoding: redact paths
+                    // first, then fold control/invisible characters so no raw
+                    // newline/ESC/bidi sequence reaches model-facing warnings.
+                    sanitize_warning_detail(&redact_absolute_paths(trimmed))
+                        .chars()
+                        .take(500)
+                        .collect()
                 });
             }
             Err(e) => details.push(format!("错误详情读回失败: {e}")),
@@ -855,6 +894,42 @@ fn redact_absolute_paths(text: &str) -> String {
         out.push_str(&chunk[token_end..]);
     }
     out
+}
+
+/// Fold control and invisible-format characters in argv[4] warning details to
+/// spaces (mirrors the archive module's invisible-format filter; kept local —
+/// that helper belongs to a different module boundary). Newlines are folded
+/// too: details are joined into a single warning line and must not be able to
+/// open new prompt lines, so the C0 exception set is empty here.
+fn sanitize_warning_detail(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() || is_invisible_format_char(ch) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// Bidirectional/zero-width/variation/tag characters that change text
+/// rendering without a visible glyph; `char::is_control` already covers C0,
+/// DEL, and C1.
+fn is_invisible_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
 }
 
 fn redact_path_token(token: &str) -> String {
@@ -1307,7 +1382,7 @@ mod tests {
     }
 
     #[test]
-    fn eml_charsetless_utf8_and_gb18030_bodies_decode_complete() {
+    fn eml_charsetless_utf8_decodes_complete_and_gb18030_guess_is_flagged_incomplete() {
         if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
             eprintln!("skip: Python is not available");
             return;
@@ -1320,6 +1395,8 @@ mod tests {
         assert!(markdown.contains("无字符集 UTF-8 正文"), "{markdown}");
 
         // GB18030 bytes for "无字符集 GB18030 正文" (strict UTF-8 rejects them).
+        // Strict GB18030 success is only a guess: keep the decoded body but
+        // flag extraction_incomplete with the guessed-decode warning.
         let mut gbk = b"From: alice@example.com\r\nSubject: No Charset GB\r\nContent-Type: text/plain\r\n\r\n".to_vec();
         gbk.extend_from_slice(&[
             206, 222, 215, 214, 183, 251, 188, 175, 32, 71, 66, 49, 56, 48, 51, 48, 32, 213, 253,
@@ -1327,9 +1404,13 @@ mod tests {
         ]);
         gbk.extend_from_slice(b"\r\n");
         let result = ingest_eml_for_test(&gbk, "no-charset-gb.eml");
-        assert!(!result.extraction_incomplete, "{result:?}");
-        assert_eq!(result.warning, None, "{result:?}");
-        let markdown = result.markdown.expect("charsetless gb18030 body");
+        assert!(
+            result.extraction_incomplete,
+            "charsetless GB18030 guess must be marked incomplete: {result:?}"
+        );
+        let warning = result.warning.expect("guessed decode must warn");
+        assert!(warning.contains("已按 GB18030 猜测解码"), "{warning}");
+        let markdown = result.markdown.expect("charsetless gb18030 body kept");
         assert!(markdown.contains("无字符集 GB18030 正文"), "{markdown}");
     }
 
@@ -1453,5 +1534,186 @@ mod tests {
         let markdown = result.markdown.unwrap();
         assert!(markdown.contains("note.txt"), "{markdown}");
         assert!(!markdown.contains("正文:"), "{markdown}");
+    }
+
+    #[test]
+    fn eml_truncated_close_boundary_flags_incomplete_and_keeps_body() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        // Second part cut at EOF without the closing "--b--" marker: headers,
+        // the first part's body, and the attachment name must all survive
+        // while CloseBoundaryNotFoundDefect marks the extraction incomplete.
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Truncated Close Boundary\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n",
+            "--b\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "TRUNCATED_BODY_MARKER\r\n",
+            "--b\r\n",
+            "Content-Type: text/plain; name=\"note.txt\"\r\n",
+            "Content-Disposition: attachment; filename=\"note.txt\"\r\n\r\n",
+            "attachment\r\n",
+        );
+        let result = ingest_eml_for_test(raw.as_bytes(), "truncated-close.eml");
+        assert!(result.extraction_incomplete, "{result:?}");
+        let warning = result.warning.expect("truncated close boundary must warn");
+        assert!(warning.contains("邮件正文解析失败"), "{warning}");
+        assert!(
+            warning.contains("MIME multipart structure error"),
+            "{warning}"
+        );
+        assert!(warning.contains("CloseBoundaryNotFoundDefect"), "{warning}");
+        let markdown = result.markdown.expect("body must survive the truncation");
+        assert!(markdown.contains("Truncated Close Boundary"), "{markdown}");
+        assert!(markdown.contains("alice@example.com"), "{markdown}");
+        assert!(markdown.contains("note.txt"), "{markdown}");
+        assert!(markdown.contains("正文:"), "{markdown}");
+        assert!(markdown.contains("TRUNCATED_BODY_MARKER"), "{markdown}");
+    }
+
+    #[test]
+    fn eml_unknown_transfer_encoding_flags_incomplete_and_shows_raw_payload() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Unknown Transfer Encoding\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: uuencode-xx\r\n\r\n",
+            "RAW_PAYLOAD_UNDECODED_MARKER\r\n",
+        );
+        let result = ingest_eml_for_test(raw.as_bytes(), "unknown-cte.eml");
+        assert!(result.extraction_incomplete, "{result:?}");
+        let warning = result.warning.expect("unknown transfer encoding must warn");
+        assert!(warning.contains("邮件正文解析失败"), "{warning}");
+        assert!(warning.contains("未处理的传输编码"), "{warning}");
+        assert!(warning.contains("uuencode-xx"), "{warning}");
+        let markdown = result.markdown.expect("raw payload must be kept as body");
+        assert!(markdown.contains("正文:"), "{markdown}");
+        assert!(
+            markdown.contains("RAW_PAYLOAD_UNDECODED_MARKER"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn eml_warning_details_strip_control_and_invisible_chars() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        // RFC2231 percent-decoded charset echo: %0A → newline, %1B → ESC,
+        // %E2%80%AE → U+202E. The `unknown encoding` detail embeds the raw
+        // value; the model-facing warning must carry none of these chars.
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "Subject: RFC2231 Charset Injection\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/plain; charset*=''x%0A%1B[31mFORGED%E2%80%AE\r\n\r\n",
+            "RFC2231_BODY_MARKER\r\n",
+        );
+        let result = ingest_eml_for_test(raw.as_bytes(), "rfc2231-charset.eml");
+        assert!(result.extraction_incomplete, "{result:?}");
+        let warning = result.warning.expect("unknown charset must warn");
+        assert!(warning.contains("unknown encoding"), "{warning}");
+        assert!(
+            !warning.contains('\u{1b}'),
+            "ESC must be stripped from the warning: {warning:?}"
+        );
+        assert!(
+            !warning.contains('\n'),
+            "newline must be folded in the warning: {warning:?}"
+        );
+        assert!(
+            !warning.contains('\u{202e}'),
+            "bidi override must be stripped from the warning: {warning:?}"
+        );
+        let markdown = result.markdown.expect("body survives unknown charset");
+        assert!(markdown.contains("RFC2231_BODY_MARKER"), "{markdown}");
+    }
+
+    #[test]
+    fn eml_header_bidi_and_zero_width_chars_are_sanitized() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = "From: alice@example.com\r\nTo: bob@example.com\r\nSubject: bidi\u{202E}zesu\u{200B}zero\u{FEFF}end\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBIDI_HEADER_BODY\r\n";
+        let result = ingest_eml_for_test(raw.as_bytes(), "bidi-header.eml");
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.expect("body must survive header sanitize");
+        assert!(markdown.contains("BIDI_HEADER_BODY"), "{markdown}");
+        assert!(markdown.contains("bidi zesu zero end"), "{markdown}");
+        assert!(!markdown.contains('\u{202e}'), "{markdown}");
+        assert!(!markdown.contains('\u{200b}'), "{markdown}");
+        assert!(!markdown.contains('\u{feff}'), "{markdown}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn eml_body_error_details_are_path_redacted() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // argv[3]/argv[4] stay writable in `dir`; argv[2] points into a
+        // read-only subdirectory so the real body write fails with an OSError
+        // that embeds the absolute temp path (root probe per test_support).
+        let ro = dir.path().join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        if !crate::platform::test_support::dir_read_only_or_skip(
+            &ro,
+            "eml_body_error_details_are_path_redacted",
+        ) {
+            return;
+        }
+        let eml = dir.path().join("ro-body.eml");
+        std::fs::write(
+            &eml,
+            concat!(
+                "From: alice@example.com\r\n",
+                "Subject: Body Write Failure\r\n",
+                "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+                "BODY_WRITE_FAILURE_MARKER\r\n",
+            ),
+        )
+        .unwrap();
+        let parsed = run_eml_script_with_output_paths(
+            &eml,
+            &ro.join("body.txt"),
+            &dir.path().join("tail.txt"),
+            &dir.path().join("body_error.txt"),
+        );
+        // Restore write permission so the tempdir cleanup can remove `ro`.
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755));
+        }
+        let (markdown, body_error) = parsed.unwrap();
+        let warning = body_error.expect("body write failure must surface a warning");
+        assert!(warning.contains("body write failed"), "{warning}");
+        assert!(
+            !warning.contains(&*dir.path().to_string_lossy()),
+            "warning must not disclose the absolute temp path: {warning}"
+        );
+        assert!(
+            warning.contains("body.txt"),
+            "the basename must survive redaction: {warning}"
+        );
+        assert!(
+            markdown.contains("Body Write Failure"),
+            "headers survive a body write failure: {markdown}"
+        );
     }
 }

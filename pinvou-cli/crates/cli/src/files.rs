@@ -400,6 +400,10 @@ fn split_member_warning_line(line: &str) -> Option<(&str, String)> {
 /// Translates a known anchored `prefix: tail` diagnostic. Nested known
 /// prefixes in the tail are translated recursively while arbitrary OS/tool
 /// error detail stays verbatim (e.g. `压缩包内容读取失败: 7z 调用失败: spawn…`).
+/// A tail that is not itself a known prefix gets one structured-warning pass
+/// before giving up (e.g. `压缩包内容读取失败: 7z 列表超时：…` composes a known
+/// prefix with a known fixed copy that the exact-match tables own) — order
+/// stays known-prefix first, then structured, then verbatim.
 fn translate_known_prefix(warning: &str) -> Option<String> {
     for (prefix, english) in [
         ("文件不存在: ", "file does not exist: "),
@@ -449,7 +453,9 @@ fn translate_known_prefix(warning: &str) -> Option<String> {
         ("LibreOffice 转换失败: ", "LibreOffice conversion failed: "),
     ] {
         if let Some(rest) = warning.strip_prefix(prefix) {
-            let tail = translate_known_prefix(rest).unwrap_or_else(|| rest.to_owned());
+            let tail = translate_known_prefix(rest)
+                .or_else(|| translate_structured_warning(rest))
+                .unwrap_or_else(|| rest.to_owned());
             return Some(format!("{english}{tail}"));
         }
     }
@@ -524,6 +530,20 @@ fn translate_count_mismatch_warning(warning: &str) -> Option<String> {
     let rest = warning.strip_prefix("压缩包预检列出 ")?;
     let (listed, tail) = rest.split_once(" 个非目录成员，实际收集 ")?;
     let (collected, after) = tail.split_once(" 个文件")?;
+    // Structural validation, mirroring the sibling translators: the counts
+    // must be plain ASCII digits and the sentence must end right after the
+    // count (empty) or continue with a full-width-parenthesized reason.
+    // Anything else is a line that merely embeds the prefix shape — e.g. a
+    // member named `压缩包预检列出 3 个非目录成员，实际收集 1 个文件.txt` — and
+    // must pass through verbatim instead of a fabricated sentence.
+    if listed.is_empty()
+        || collected.is_empty()
+        || !listed.chars().all(|c| c.is_ascii_digit())
+        || !collected.chars().all(|c| c.is_ascii_digit())
+        || !(after.is_empty() || after.starts_with('（'))
+    {
+        return None;
+    }
     let mut translated = format!(
         "archive precheck listed {listed} non-directory members, but {collected} files were collected"
     );
@@ -651,9 +671,25 @@ fn translate_spreadsheet_reason(part: &str) -> Option<String> {
 
 fn translate_text_decode_warning(warning: &str) -> Option<String> {
     match warning {
-        "文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8" => {
+        // text_decode's GB18030 path is a GUESS (no charset is declared in a
+        // plain text file) and now ships as extraction-incomplete; the needle
+        // tracks the producer string exactly.
+        "文件非 UTF-8 编码，已按 GB18030/GBK 猜测转换为 UTF-8；源编码未声明，若原编码并非 GB18030/GBK，内容可能有误" =>
+        {
             return Some(
-                "the file is not UTF-8; it was decoded as GB18030/GBK and converted to UTF-8"
+                "File is not UTF-8; decoded as GB18030/GBK by guess; the source encoding was \
+                 undeclared, so content may be wrong if it was not GB18030/GBK"
+                    .to_owned(),
+            );
+        }
+        // ingest_email's body charset guess (reachable bare or composed behind
+        // the `邮件正文解析失败: ` known prefix — translate_known_prefix hands
+        // unmatched tails to translate_structured_warning).
+        "正文未声明编码，已按 GB18030 猜测解码；若原编码并非 GB18030，内容可能有误" =>
+        {
+            return Some(
+                "Body has no declared charset; decoded by guessing GB18030; content may be \
+                 wrong if the original encoding was not GB18030"
                     .to_owned(),
             );
         }
@@ -759,10 +795,10 @@ fn translate_fixed_copy_warning(warning: &str) -> Option<String> {
             "内置压缩包解析组件",
             "the bundled archive parser is missing or unusable; repair or reinstall Pinvou",
         ),
-        (
-            "已按 GB18030/GBK 转换为 UTF-8",
-            "the file is not UTF-8; it was decoded as GB18030/GBK and converted to UTF-8",
-        ),
+        // text_decode 的 GB18030/GBK 与邮件正文猜测字符串不再走通配针：两条
+        // 都是固定文案，由 translate_text_decode_warning 的精确匹配臂持有
+        // （含「猜测」语义的英文），避免通配针把新格式错译回旧的「已完整
+        // 转换」措辞。
         (
             "已尽力还原",
             "the file is not UTF-8; it was recovered as best as possible and some characters may \
@@ -908,13 +944,17 @@ mod tests {
 
     #[test]
     fn ingest_warning_translates_multiline_archive_members_individually() {
-        let warning = "gbk note.txt: 文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8\n\
+        let warning = "gbk note.txt: 文件非 UTF-8 编码，已按 GB18030/GBK 猜测转换为 UTF-8；源编码未声明，若原编码并非 GB18030/GBK，内容可能有误\n\
                        broken.bin: 不支持的文件类型(二进制)";
         let translated = translate_ingest_warning(warning);
         let lines: Vec<&str> = translated.lines().collect();
         assert_eq!(lines.len(), 2, "{translated}");
         assert!(lines[0].starts_with("gbk note.txt: "), "{translated}");
-        assert!(lines[0].contains("decoded as GB18030/GBK"), "{translated}");
+        assert!(
+            lines[0].contains("decoded as GB18030/GBK by guess"),
+            "{translated}"
+        );
+        assert!(lines[0].contains("may be wrong"), "{translated}");
         assert_eq!(
             lines[1], "broken.bin: unsupported file type (binary)",
             "{translated}"
@@ -966,13 +1006,16 @@ mod tests {
         assert!(!ocr.contains("needs tesseract"), "{ocr}");
 
         let colon_member = translate_ingest_warning(
-            "2026: Q1 report.txt: 文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8",
+            "2026: Q1 report.txt: 文件非 UTF-8 编码，已按 GB18030/GBK 猜测转换为 UTF-8；源编码未声明，若原编码并非 GB18030/GBK，内容可能有误",
         );
         assert!(
-            colon_member.starts_with("2026: Q1 report.txt: the file is not UTF-8"),
+            colon_member.starts_with("2026: Q1 report.txt: File is not UTF-8;"),
             "{colon_member}"
         );
-        assert!(colon_member.contains("GB18030/GBK"), "{colon_member}");
+        assert!(
+            colon_member.contains("GB18030/GBK by guess"),
+            "{colon_member}"
+        );
 
         let nested_member = translate_ingest_warning(
             "2026: Q1 report.zip: 压缩包内容读取失败: 7z 调用失败: spawn failed",
@@ -1083,6 +1126,111 @@ mod tests {
         assert_eq!(
             translate_ingest_warning("7z 列表超时：已终止列举进程，请重试"),
             "7z listing timed out; listing was stopped, please retry"
+        );
+    }
+
+    /// 组合形态（已知前缀 + 已知固定文案尾）：`压缩包内容读取失败: ` 后接三条
+    /// 列举失败文案。修复前 known-prefix 的尾串只递归自身，这三条都停在 CJK
+    /// 原文；修复后尾串在放弃前先过一次 structured-warning 表，整行译成英文。
+    #[test]
+    fn ingest_warning_translates_composed_listing_failures_into_english() {
+        for (upstream, tail) in [
+            (
+                "压缩包内容读取失败: 7z 列表格式无法识别：未找到成员记录",
+                "7z listing format could not be recognized: no member records found",
+            ),
+            (
+                "压缩包内容读取失败: 7z 列表输出超出捕获上限：条目过多，已终止列举进程",
+                "7z listing output exceeded the capture limit (too many entries); listing was \
+                 stopped",
+            ),
+            (
+                "压缩包内容读取失败: 7z 列表超时：已终止列举进程，请重试",
+                "7z listing timed out; listing was stopped, please retry",
+            ),
+        ] {
+            let translated = translate_ingest_warning(upstream);
+            assert_eq!(
+                translated,
+                format!("failed to read the archive contents: {tail}"),
+                "{upstream}"
+            );
+            assert!(
+                !translated
+                    .chars()
+                    .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch) || ch == '：' || ch == '，'),
+                "composed listing failure must be fully English: {translated}"
+            );
+        }
+
+        // 未知尾串保持逐字透传（只翻译已知前缀本身）。
+        assert_eq!(
+            translate_ingest_warning("压缩包内容读取失败: unrecognized tool detail"),
+            "failed to read the archive contents: unrecognized tool detail"
+        );
+    }
+
+    /// 计数失配臂的结构校验：恰好内嵌了该前缀形状的成员文件名（数字部分
+    /// 合法但句子没有在全角括号处收尾）不得被拼装成虚构的失配句子；非 ASCII
+    /// 数字的计数同样按原样透传。
+    #[test]
+    fn ingest_warning_does_not_fabricate_counts_from_member_filenames() {
+        let adversarial =
+            "压缩包预检列出 3 个非目录成员，实际收集 1 个文件.txt: something unexpected happened";
+        assert_eq!(
+            translate_ingest_warning(adversarial),
+            adversarial,
+            "a member filename embedding the prefix shape must pass through verbatim"
+        );
+        // 另一形变：全角括号前带尾巴（.txt（备注））同样不译。
+        let parenthesized_tail = "压缩包预检列出 3 个非目录成员，实际收集 1 个文件.txt（备注）";
+        assert_eq!(
+            translate_ingest_warning(parenthesized_tail),
+            parenthesized_tail
+        );
+
+        // 数字校验（对齐 siblings）：计数不是 ASCII 数字 → 原样透传。
+        let non_digit = "压缩包预检列出 三 个非目录成员，实际收集 1 个文件（部分成员未落盘）";
+        assert_eq!(translate_ingest_warning(non_digit), non_digit);
+
+        // 真实产出形状（ASCII 数字 + 全角括号原因）照常翻译。
+        assert_eq!(
+            translate_ingest_warning(
+                "压缩包预检列出 4 个非目录成员，实际收集 2 个文件（部分成员未落盘）"
+            ),
+            "archive precheck listed 4 non-directory members, but 2 files were collected \
+             (some members may not have been extracted)"
+        );
+    }
+
+    /// text_decode 新的 GB18030「猜测」文案与 ingest_email 的正文编码猜测
+    /// 文案：单独出现、挂在成员前缀后、组合在已知前缀尾部的三种到达路径。
+    #[test]
+    fn ingest_warning_translates_guessed_gb18030_and_email_body_charset_needles() {
+        let guessed = "文件非 UTF-8 编码，已按 GB18030/GBK 猜测转换为 UTF-8；源编码未声明，若原编码并非 GB18030/GBK，内容可能有误";
+        assert_eq!(
+            translate_ingest_warning(guessed),
+            "File is not UTF-8; decoded as GB18030/GBK by guess; the source encoding was \
+             undeclared, so content may be wrong if it was not GB18030/GBK"
+        );
+        assert_eq!(
+            translate_ingest_warning(format!("note.txt: {guessed}").as_str()),
+            "note.txt: File is not UTF-8; decoded as GB18030/GBK by guess; the source \
+             encoding was undeclared, so content may be wrong if it was not GB18030/GBK"
+        );
+
+        let body_charset =
+            "正文未声明编码，已按 GB18030 猜测解码；若原编码并非 GB18030，内容可能有误";
+        assert_eq!(
+            translate_ingest_warning(body_charset),
+            "Body has no declared charset; decoded by guessing GB18030; content may be wrong \
+             if the original encoding was not GB18030"
+        );
+        // 组合在 `邮件正文解析失败: ` 已知前缀尾部（ingest_email 的实际产出形态）。
+        assert_eq!(
+            translate_ingest_warning(format!("邮件正文解析失败: {body_charset}").as_str()),
+            "email body parsing failed: Body has no declared charset; decoded by guessing \
+             GB18030; content may be wrong if the original encoding was not GB18030"
         );
     }
 
