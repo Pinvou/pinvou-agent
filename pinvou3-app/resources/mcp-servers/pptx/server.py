@@ -620,10 +620,16 @@ import re
 # MCP 协议要求 UTF-8 stdio：Windows 默认 GBK，引擎透传的 C/legacy POSIX locale
 # 也会让中文 JSON 编解码失败。用 reconfigure 保留 stream 对象（直接替换
 # TextIOWrapper 会在 pytest capture 回收时抛 "I/O operation on closed file"）；
-# 捕获流不支持 reconfigure 时保持原样。
-for _stream in (sys.stdin, sys.stdout, sys.stderr):
+# 捕获流不支持 reconfigure 时保持原样。stdin/stdout 显式 errors="strict"
+# （与不传 errors 时的缺省一致，语义不变）；stderr 必须显式带上
+# errors="backslashreplace"——reconfigure 只传 encoding 会把 errors 重置为
+# "strict"，而异常信息常带 GBK 解不出的代理转义路径（ lone surrogate），render()
+# 的缩略图兜底 print 就会在 graceful degradation 里抛 UnicodeEncodeError，
+# 把一条可降级的诊断翻成 -32603 internal error。诊断输出必须降级，不能炸 handler。
+for _stream, _errors in ((sys.stdin, "strict"), (sys.stdout, "strict"),
+                         (sys.stderr, "backslashreplace")):
     try:
-        _stream.reconfigure(encoding="utf-8")
+        _stream.reconfigure(encoding="utf-8", errors=_errors)
     except (AttributeError, ValueError):
         pass
 

@@ -545,6 +545,28 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
             self.assertNotIn("/./", result["path"])
             self.assertNotIn("//", result["path"])
 
+    def test_stderr_keeps_backslashreplace_after_fresh_import(self):
+        # 变异钉:reconfigure(encoding="utf-8") 不带 errors 会把 stderr 的
+        # errors 重置为 "strict"(TextIOWrapper 缺省),异常信息里 GBK 解不出
+        # 的 lone surrogate 路径会把诊断输出炸成 UnicodeEncodeError → -32603
+        # internal error。删掉 server 顶部的 errors 参数,本测试以断言失败/
+        # 代理写抛错变红。前提不满足时诚实跳过(与套件 skip 口径一致)。
+        if not (hasattr(sys.stderr, "reconfigure")
+                and getattr(sys.stderr, "encoding", None) == "utf-8"):
+            self.skipTest("requires a reconfigurable utf-8 sys.stderr")
+        fresh_name = MODULE_NAME + "_stderr_pin"
+        spec = importlib.util.spec_from_file_location(fresh_name, SERVER_PATH)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[fresh_name] = module
+        try:
+            spec.loader.exec_module(module)
+            self.assertEqual(sys.stderr.errors, "backslashreplace")
+            # lone surrogate 诊断写 stderr 必须降级为转义文本,不得抛:
+            sys.stderr.write("缩略图 \udcff\n")
+            sys.stderr.flush()
+        finally:
+            sys.modules.pop(fresh_name, None)
+
     def test_utf8_stdio_is_enforced_cross_platform(self):
         # C/legacy POSIX locale + non-UTF-8 PYTHONIOENCODING must still serve
         # UTF-8 JSON-RPC (Chinese tools/list output and Chinese stdin input).

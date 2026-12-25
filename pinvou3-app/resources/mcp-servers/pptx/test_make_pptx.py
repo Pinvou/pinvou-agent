@@ -1660,6 +1660,35 @@ def test_startup_sweep_root_matches_publish_root():
         assert not os.path.exists(env_stale), "无旗标时启动清扫应回收 env 根的超龄 stage"
 
 
+def _stderr_pin_supported():
+    # honest-skip 前提(native runner 打 [SKIP];pytest 捕获流不满足时同样跳过,
+    # 计数保持诚实):需要可 reconfigure 的 utf-8 sys.stderr。
+    return hasattr(sys.stderr, "reconfigure") and getattr(sys.stderr, "encoding", None) == "utf-8"
+
+
+@unittest.skipIf(not _stderr_pin_supported(),
+                 "requires a reconfigurable utf-8 sys.stderr")
+@case("UTF-8 stdio: 重导入后 stderr 保持 backslashreplace,代理转义诊断不炸")
+def test_stderr_keeps_backslashreplace_after_fresh_import():
+    # 变异钉:reconfigure(encoding="utf-8") 不带 errors 会把 stderr 的 errors
+    # 重置为 "strict"(TextIOWrapper 缺省),异常信息里 GBK 解不出的 lone
+    # surrogate 路径会把 render() 的缩略图兜底 print 炸成 UnicodeEncodeError,
+    # graceful degradation 翻成 -32603。删掉 server 顶部的 errors 参数,本测试
+    # 以断言失败/代理写抛错变红。
+    fresh_name = _MODULE_NAME + "_stderr_pin"
+    spec = importlib.util.spec_from_file_location(fresh_name, _SERVER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[fresh_name] = module
+    try:
+        spec.loader.exec_module(module)
+        assert sys.stderr.errors == "backslashreplace", sys.stderr.errors
+        # lone surrogate 诊断写 stderr 必须降级为转义文本,不得抛:
+        sys.stderr.write("缩略图 \udcff\n")
+        sys.stderr.flush()
+    finally:
+        sys.modules.pop(fresh_name, None)
+
+
 @case("MCP stdio: 敌意 locale 下 UTF-8 强制生效,中文完整往返")
 def test_utf8_stdio_is_enforced_cross_platform():
     # 行为孪生(gongwen 同名钉):C locale + 非 UTF-8 的 PYTHONIOENCODING 之下,
