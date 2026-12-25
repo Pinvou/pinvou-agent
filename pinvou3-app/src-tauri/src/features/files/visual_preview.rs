@@ -588,6 +588,7 @@ pub fn ocr_image_for_kb(path: &Path) -> Option<String> {
 }
 
 const PDF_OCR_MAX_PAGES: u32 = 30;
+const PDF_OCR_DPI: u32 = 150;
 
 struct OcrPdfAssembly {
     content: String,
@@ -659,13 +660,19 @@ fn build_ocr_ingest_result(
 ) -> IngestResult {
     let assembly = assemble_ocr_pdf_content(page_results, truncated);
     if assembly.extracted_pages == 0 {
-        return IngestResult::warning(
-            "pdf",
-            basename,
-            result_path,
-            byte_size,
-            "扫描件 OCR 未识别到文字",
-        );
+        // No page produced text: keep the failure/truncation detail in the
+        // warning instead of collapsing every cause to "no text recognized".
+        let mut warning = "扫描件 OCR 未识别到文字".to_string();
+        if assembly.failed_pages > 0 {
+            warning.push_str(&format!(
+                "；有 {} 页 OCR 处理失败（可能超时）",
+                assembly.failed_pages
+            ));
+        }
+        if assembly.truncated {
+            warning.push_str(&format!("；页数较多，仅处理前 {PDF_OCR_MAX_PAGES} 页"));
+        }
+        return IngestResult::warning("pdf", basename, result_path, byte_size, warning);
     }
     let extraction_incomplete = assembly.extraction_incomplete();
     let tokens = super::estimate_tokens(&assembly.content);
@@ -679,6 +686,44 @@ fn build_ocr_ingest_result(
         warning: Some("扫描件 PDF，内容由 OCR 提取，可能有识别误差".into()),
         extraction_incomplete,
     }
+}
+
+/// Maps already-rendered page paths to an `IngestResult`: caps the visible
+/// window at `PDF_OCR_MAX_PAGES`, OCRs each visible page through `ocr_page`,
+/// and delegates result mapping/truncation propagation to
+/// [`build_ocr_ingest_result`]. Kept separate from [`ocr_pdf`] so tests can
+/// drive the page-window/truncation wiring without pdftoppm/tesseract.
+fn ocr_pdf_from_pages(
+    basename: &str,
+    result_path: &Path,
+    path_str: &str,
+    byte_size: u64,
+    pages: &[PathBuf],
+    ocr_page: impl Fn(&Path) -> Result<String, String>,
+) -> IngestResult {
+    if pages.is_empty() {
+        return IngestResult::warning(
+            "pdf",
+            basename,
+            result_path,
+            byte_size,
+            "PDF 无文字层，且 pdftoppm 未产出可识别页",
+        );
+    }
+    let (visible_count, truncated) = page_cap_window(pages.len(), PDF_OCR_MAX_PAGES);
+    let page_results: Vec<Result<String, String>> = pages
+        .iter()
+        .take(visible_count)
+        .map(|page| ocr_page(page))
+        .collect();
+    build_ocr_ingest_result(
+        basename,
+        result_path,
+        path_str,
+        byte_size,
+        &page_results,
+        truncated,
+    )
 }
 
 /// 扫描件 PDF OCR 兜底（被 [`super::ingest_pdf`] 在 pdftotext 空白时调用）。
@@ -719,36 +764,18 @@ pub(super) fn ocr_pdf(
     let rendered = render_pdf_pages(
         path,
         tmpdir.path(),
-        150,
+        PDF_OCR_DPI,
         PDF_OCR_MAX_PAGES.saturating_add(1),
     );
     match rendered {
-        Ok(pages) => {
-            if pages.is_empty() {
-                IngestResult::warning(
-                    "pdf",
-                    &basename,
-                    result_path,
-                    byte_size,
-                    "PDF 无文字层，且 pdftoppm 未产出可识别页",
-                )
-            } else {
-                let (visible_count, truncated) = page_cap_window(pages.len(), PDF_OCR_MAX_PAGES);
-                let page_results: Vec<Result<String, String>> = pages
-                    .iter()
-                    .take(visible_count)
-                    .map(|page| ocr_image(page))
-                    .collect();
-                build_ocr_ingest_result(
-                    &basename,
-                    result_path,
-                    &path_str,
-                    byte_size,
-                    &page_results,
-                    truncated,
-                )
-            }
-        }
+        Ok(pages) => ocr_pdf_from_pages(
+            &basename,
+            result_path,
+            &path_str,
+            byte_size,
+            &pages,
+            ocr_image,
+        ),
         Err(message) => IngestResult::warning("pdf", &basename, result_path, byte_size, message),
     }
 }
@@ -1068,26 +1095,85 @@ mod tests {
         assert_eq!(page_cap_window(0, 30), (0, false));
     }
 
+    /// Slice one production function out of this source file, stopping at its
+    /// top-level closing brace (`\n}\n`), so source pins match the real call
+    /// sites and never the doc comments, definitions, or tests.
+    fn production_fn<'a>(source: &'a str, name: &str) -> &'a str {
+        let prod_end = source.find("#[cfg(test)]").expect("tests module present");
+        let production = &source[..prod_end];
+        let signature = format!("fn {name}(");
+        let start = production
+            .find(&signature)
+            .unwrap_or_else(|| panic!("production fn {name} present"));
+        let end = production[start..]
+            .find("\n}\n")
+            .map(|offset| start + offset + 3)
+            .expect("function closing brace");
+        &production[start..end]
+    }
+
+    /// Remove all whitespace so call-site pins match regardless of rustfmt
+    /// line wrapping.
+    fn squash_ws(text: &str) -> String {
+        text.split_whitespace().collect::<String>()
+    }
+
     #[test]
     fn ocr_and_preview_render_one_extra_page_to_detect_truncation() {
         let source = include_str!("visual_preview.rs");
+        assert_eq!(PDF_OCR_DPI, 150, "OCR DPI value pin");
+        assert_eq!(PDF_OCR_MAX_PAGES, 30, "OCR page cap value pin");
+
+        let ocr_pdf = squash_ws(production_fn(source, "ocr_pdf"));
+        assert!(
+            ocr_pdf.contains(
+                "render_pdf_pages(path,tmpdir.path(),PDF_OCR_DPI,PDF_OCR_MAX_PAGES.saturating_add(1)"
+            ),
+            "ocr_pdf must render at PDF_OCR_DPI and one page past the cap: {ocr_pdf}"
+        );
+        assert!(
+            !ocr_pdf.contains("render_pdf_pages(path,tmpdir.path(),150"),
+            "OCR DPI must come from PDF_OCR_DPI, not a bare literal: {ocr_pdf}"
+        );
+        assert!(
+            ocr_pdf.contains(
+                "ocr_pdf_from_pages(&basename,result_path,&path_str,byte_size,&pages,ocr_image"
+            ),
+            "ocr_pdf must route rendered pages through the shared mapper: {ocr_pdf}"
+        );
+
+        let mapper = squash_ws(production_fn(source, "ocr_pdf_from_pages"));
+        assert!(
+            mapper.contains("page_cap_window(pages.len(),PDF_OCR_MAX_PAGES)"),
+            "mapper must window pages at the OCR cap: {mapper}"
+        );
+        assert!(
+            mapper.contains(".take(visible_count)"),
+            "mapper must OCR only visible_count pages: {mapper}"
+        );
+        assert!(
+            mapper.contains(
+                "build_ocr_ingest_result(basename,result_path,path_str,byte_size,&page_results,truncated"
+            ),
+            "mapper must pass the detected truncated flag into result mapping: {mapper}"
+        );
+        assert!(
+            !mapper.contains("&page_results,false"),
+            "truncated flag must not be hard-coded false: {mapper}"
+        );
+
+        let builder = squash_ws(production_fn(source, "build_ocr_ingest_result"));
+        assert!(
+            builder.contains("assemble_ocr_pdf_content(page_results,truncated"),
+            "build_ocr_ingest_result must forward truncated into assembly: {builder}"
+        );
+        assert!(
+            builder.contains("assembly.extraction_incomplete()"),
+            "build_ocr_ingest_result must propagate assembly incompleteness: {builder}"
+        );
+
         let prod_end = source.find("#[cfg(test)]").expect("tests module present");
         let production = &source[..prod_end];
-        assert!(
-            production.contains("PDF_OCR_MAX_PAGES.saturating_add(1)")
-                && production.contains("150"),
-            "OCR render must render one extra page beyond PDF_OCR_MAX_PAGES"
-        );
-        assert!(
-            production.contains("page_cap_window(pages.len(), PDF_OCR_MAX_PAGES)")
-                && production.contains(".take(visible_count)"),
-            "the OCR loop must window pages to visible_count so the extra rendered page detects truncation"
-        );
-        assert!(
-            production.contains("assemble_ocr_pdf_content(page_results, truncated)")
-                && production.contains("build_ocr_ingest_result("),
-            "OCR result mapping must receive and propagate the detected truncation flag"
-        );
         assert!(
             production.contains("render_pdf_pages(&pdf, tmpdir, 110, max_pages.saturating_add(1))")
         );
@@ -1095,6 +1181,102 @@ mod tests {
             production
                 .contains("render_pdf_pages(path, &tmpdir, 110, max_pages.saturating_add(1))")
         );
+    }
+
+    #[test]
+    fn ocr_pdf_from_pages_windows_pages_and_propagates_truncation() {
+        let pages: Vec<PathBuf> = (0..PDF_OCR_MAX_PAGES as usize + 1)
+            .map(|index| PathBuf::from(format!("/tmp/page-{index}.png")))
+            .collect();
+        let calls = std::cell::Cell::new(0usize);
+        let truncated = ocr_pdf_from_pages(
+            "scan.pdf",
+            Path::new("/tmp/scan.pdf"),
+            "/tmp/scan.pdf",
+            100,
+            &pages,
+            |page| {
+                calls.set(calls.get() + 1);
+                Ok(format!(
+                    "text {}",
+                    page.file_name().unwrap().to_string_lossy()
+                ))
+            },
+        );
+        assert_eq!(
+            calls.get(),
+            PDF_OCR_MAX_PAGES as usize,
+            "the extra rendered page must not be OCR'd"
+        );
+        assert!(
+            truncated.extraction_incomplete,
+            "more than {PDF_OCR_MAX_PAGES} pages must be incomplete: {truncated:?}"
+        );
+        let markdown = truncated
+            .markdown
+            .expect("visible pages still produce OCR text");
+        assert!(markdown.contains("仅处理前 30 页"), "{markdown}");
+        assert!(
+            !markdown.contains("page-30"),
+            "page beyond the cap must not appear: {markdown}"
+        );
+
+        let calls_at_cap = std::cell::Cell::new(0usize);
+        let at_cap = ocr_pdf_from_pages(
+            "scan.pdf",
+            Path::new("/tmp/scan.pdf"),
+            "/tmp/scan.pdf",
+            100,
+            &pages[..PDF_OCR_MAX_PAGES as usize],
+            |_| {
+                calls_at_cap.set(calls_at_cap.get() + 1);
+                Ok("text".to_string())
+            },
+        );
+        assert_eq!(calls_at_cap.get(), PDF_OCR_MAX_PAGES as usize);
+        assert!(
+            !at_cap.extraction_incomplete,
+            "exactly the cap is not truncated: {at_cap:?}"
+        );
+        assert!(
+            !at_cap
+                .markdown
+                .expect("at-cap pages produce text")
+                .contains("仅处理前")
+        );
+    }
+
+    #[test]
+    fn ocr_pdf_from_pages_zero_extracted_keeps_failure_and_truncation_detail() {
+        let pages: Vec<PathBuf> = (0..PDF_OCR_MAX_PAGES as usize + 1)
+            .map(|index| PathBuf::from(format!("/tmp/page-{index}.png")))
+            .collect();
+        let failed = ocr_pdf_from_pages(
+            "scan.pdf",
+            Path::new("/tmp/scan.pdf"),
+            "/tmp/scan.pdf",
+            100,
+            &pages,
+            |_| Err("tesseract timeout".to_string()),
+        );
+        assert!(failed.markdown.is_none());
+        assert!(failed.extraction_incomplete);
+        let warning = failed.warning.expect("all-failed OCR must warn");
+        assert!(warning.contains("扫描件 OCR 未识别到文字"), "{warning}");
+        assert!(warning.contains("有 30 页 OCR 处理失败"), "{warning}");
+        assert!(warning.contains("仅处理前 30 页"), "{warning}");
+
+        let blank = build_ocr_ingest_result(
+            "scan.pdf",
+            Path::new("/tmp/scan.pdf"),
+            "/tmp/scan.pdf",
+            100,
+            &[Ok(String::new()), Ok(" \n".into())],
+            false,
+        );
+        assert!(blank.markdown.is_none());
+        assert_eq!(blank.warning.as_deref(), Some("扫描件 OCR 未识别到文字"));
+        assert!(blank.extraction_incomplete);
     }
 
     #[test]
@@ -1156,7 +1338,9 @@ mod tests {
         );
         assert!(all_failed.extraction_incomplete);
         assert!(all_failed.markdown.is_none());
-        assert!(all_failed.warning.is_some());
+        let warning = all_failed.warning.expect("all-failed OCR must warn");
+        assert!(warning.contains("扫描件 OCR 未识别到文字"), "{warning}");
+        assert!(warning.contains("有 1 页 OCR 处理失败"), "{warning}");
     }
 
     #[test]

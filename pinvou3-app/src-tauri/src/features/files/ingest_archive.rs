@@ -103,18 +103,29 @@ pub(super) fn ingest_archive(
         Err(e) => return Ok(mk_err(format!("解析临时目录失败: {e}"))),
     };
     let mut files = Vec::new();
-    if collect_files(
+    let collection = match collect_files(
         &canonical_tmpdir,
         &canonical_tmpdir,
         &mut files,
         MAX_ARCHIVE_ENTRIES,
-    )
-    .is_err()
-    {
-        return Err(AttachmentLimitViolation::ArchiveUnsafeEntry {
-            archive_byte_size: byte_size,
-        });
-    }
+    ) {
+        Ok(collection) => collection,
+        Err(_) => {
+            return Err(AttachmentLimitViolation::ArchiveUnsafeEntry {
+                archive_byte_size: byte_size,
+            });
+        }
+    };
+
+    let mut sections = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut extraction_incomplete = false;
+    apply_archive_collection_limits(
+        collection,
+        files.len(),
+        &mut extraction_incomplete,
+        &mut warnings,
+    );
 
     // Well-known desktop metadata never carries user documents; skipping it
     // before `ingest` avoids spawning pandoc/LibreOffice on AppleDouble stubs.
@@ -128,15 +139,12 @@ pub(super) fn ingest_archive(
         })
         .collect();
 
-    let mut sections = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    let mut extraction_incomplete = false;
     for f in &files {
-        let rel = f
-            .strip_prefix(&canonical_tmpdir)
-            .unwrap_or(f)
-            .to_string_lossy()
-            .replace(['\n', '\r'], " ");
+        let rel = sanitize_archive_display_text(
+            &f.strip_prefix(&canonical_tmpdir)
+                .unwrap_or(f)
+                .to_string_lossy(),
+        );
         let ext = f
             .extension()
             .and_then(|e| e.to_str())
@@ -144,20 +152,13 @@ pub(super) fn ingest_archive(
             .unwrap_or_default();
         if classify(&ext) == "archive" {
             extraction_incomplete = true;
-            warnings.push(format!("{rel}: {NESTED_ARCHIVE_NOTE}"));
+            warnings.push(archive_member_warning_line(&rel, NESTED_ARCHIVE_NOTE));
             sections.push(format!("### {rel}\n({NESTED_ARCHIVE_NOTE})\n"));
             continue;
         }
         let r = ingest(f);
         if let Some(w) = &r.warning {
-            let compact: String = w
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(MAX_ARCHIVE_MEMBER_WARNING_CHARS)
-                .collect();
-            warnings.push(format!("{rel}: {compact}"));
+            warnings.push(archive_member_warning_line(&rel, w));
         }
         let (section, member_incomplete) = archive_member_section(&rel, &r);
         if member_incomplete {
@@ -204,34 +205,126 @@ pub(super) fn ingest_archive(
 const MAX_ARCHIVE_WARNING_CHARS: usize = 8_192;
 const MAX_ARCHIVE_MEMBER_WARNING_CHARS: usize = 1_000;
 
+/// Strip control and invisible formatting characters from text shown to the
+/// user (member names, warning lines) so terminal/prompt injection payloads
+/// (ESC sequences, bidi overrides, zero-width characters) cannot survive.
+/// Line-breaking whitespace becomes a regular space; other control characters
+/// are dropped.
+fn sanitize_archive_display_text(text: &str) -> String {
+    let mut sanitized = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}') {
+            sanitized.push(' ');
+        } else if ch.is_control() || is_invisible_format_char(ch) {
+            continue;
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    sanitized
+}
+
+fn is_invisible_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+fn truncate_archive_text(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn compact_archive_warning_message(message: &str) -> String {
+    sanitize_archive_display_text(message)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Build one `rel: message` warning line, capped to the full per-line budget
+/// (including the `rel` prefix) and sanitized for display.
+fn archive_member_warning_line(rel: &str, message: &str) -> String {
+    let rel = sanitize_archive_display_text(rel);
+    let message = compact_archive_warning_message(message);
+    truncate_archive_text(
+        &format!("{rel}: {message}"),
+        MAX_ARCHIVE_MEMBER_WARNING_CHARS,
+    )
+}
+
+fn archive_omission_suffix(omitted: usize) -> String {
+    format!("\n…（其余 {omitted} 条警告已省略）")
+}
+
+fn join_archive_warning_lines(lines: &[String], count: usize) -> String {
+    let mut joined = String::new();
+    for (index, line) in lines.iter().take(count).enumerate() {
+        if index > 0 {
+            joined.push('\n');
+        }
+        joined.push_str(line);
+    }
+    joined
+}
+
+fn joined_warning_length(lengths: &[usize], count: usize) -> usize {
+    lengths.iter().take(count).sum::<usize>() + count.saturating_sub(1)
+}
+
 /// Join member warnings one per line with a total character budget so the
-/// prompt's post-fence warning block cannot grow without bound. None is
-/// returned only when there are no warnings at all.
+/// prompt's post-fence warning block cannot grow without bound. The omission
+/// suffix is included in the 8,192-character budget. None is returned only
+/// when there are no warnings at all.
 fn format_archive_warnings(warnings: &[String]) -> Option<String> {
     if warnings.is_empty() {
         return None;
     }
-    let mut joined = String::new();
-    let mut total_chars = 0usize;
-    let mut omitted = 0usize;
-    for (index, warning) in warnings.iter().enumerate() {
-        let len = warning.chars().count();
-        let separator = usize::from(index > 0);
-        if total_chars + separator + len > MAX_ARCHIVE_WARNING_CHARS {
-            omitted = warnings.len() - index;
-            break;
-        }
-        if index > 0 {
-            joined.push('\n');
-            total_chars += 1;
-        }
-        joined.push_str(warning);
-        total_chars += len;
+    let lines: Vec<String> = warnings
+        .iter()
+        .map(|warning| sanitize_archive_display_text(warning))
+        .collect();
+    if lines.len() == 1 {
+        return Some(truncate_archive_text(&lines[0], MAX_ARCHIVE_WARNING_CHARS));
     }
-    if omitted > 0 {
-        joined.push_str(&format!("\n…（其余 {omitted} 条警告已省略）"));
+    let lengths: Vec<usize> = lines.iter().map(|line| line.chars().count()).collect();
+    if joined_warning_length(&lengths, lines.len()) <= MAX_ARCHIVE_WARNING_CHARS {
+        return Some(join_archive_warning_lines(&lines, lines.len()));
     }
-    Some(joined)
+
+    for kept in (1..lines.len()).rev() {
+        let omitted = lines.len() - kept;
+        let suffix = archive_omission_suffix(omitted);
+        if joined_warning_length(&lengths, kept) + suffix.chars().count()
+            <= MAX_ARCHIVE_WARNING_CHARS
+        {
+            let mut formatted = join_archive_warning_lines(&lines, kept);
+            formatted.push_str(&suffix);
+            return Some(formatted);
+        }
+    }
+
+    // Even the first line cannot coexist with the omission suffix. Truncate
+    // the first line to make room so the output starts with a warning (never
+    // a bare leading `\n…`); drop the suffix only if it cannot fit at all.
+    let omitted = lines.len() - 1;
+    let suffix = archive_omission_suffix(omitted);
+    let suffix_len = suffix.chars().count();
+    if suffix_len < MAX_ARCHIVE_WARNING_CHARS {
+        let mut formatted =
+            truncate_archive_text(&lines[0], MAX_ARCHIVE_WARNING_CHARS - suffix_len);
+        formatted.push_str(&suffix);
+        Some(formatted)
+    } else {
+        Some(truncate_archive_text(&lines[0], MAX_ARCHIVE_WARNING_CHARS))
+    }
 }
 
 fn archive_member_section(rel: &str, result: &IngestResult) -> (String, bool) {
@@ -273,26 +366,72 @@ fn apply_archive_count_cross_check(
     }
 }
 
+fn apply_archive_collection_limits(
+    collection: ArchiveCollection,
+    collected_files: usize,
+    extraction_incomplete: &mut bool,
+    warnings: &mut Vec<String>,
+) {
+    if collection.truncated {
+        *extraction_incomplete = true;
+        warnings.push(format!(
+            "压缩包成员数达到上限 {MAX_ARCHIVE_ENTRIES}，仅收集了前 {collected_files} 个文件"
+        ));
+    }
+    if collection.total_bytes > MAX_ARCHIVE_EXPANDED_BYTES {
+        *extraction_incomplete = true;
+        warnings.push(format!(
+            "压缩包解压后总大小 {} 字节超过上限 {MAX_ARCHIVE_EXPANDED_BYTES} 字节",
+            collection.total_bytes
+        ));
+    }
+}
+
 fn is_archive_metadata_path(path: &Path) -> bool {
     let text = path.to_string_lossy();
     is_archive_metadata_member_name(&text)
 }
 
 fn is_archive_metadata_member_name(path: &str) -> bool {
-    let parts: Vec<&str> = path
-        .split(['/', '\\'])
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.contains(&"__MACOSX") {
-        return true;
-    }
-    let Some(name) = parts.last() else {
-        return false;
-    };
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    is_archive_metadata_leaf_name(name)
+        || numeric_duplicate_original_names(name)
+            .any(|candidate| is_archive_metadata_leaf_name(&candidate))
+}
+
+fn is_archive_metadata_leaf_name(name: &str) -> bool {
     name.starts_with("._")
         || [".ds_store", "thumbs.db", "desktop.ini"]
             .iter()
             .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Derive the pre-`-aou` names for a member auto-renamed with a `_<digits>`
+/// suffix. `7z x -aou` renames a duplicate `Thumbs.db` to `Thumbs_1.db` and a
+/// duplicate dotfile `.DS_Store` to `.DS_Store_1`; recognize both shapes so
+/// listing metadata counts and post-extraction filtering stay consistent.
+fn numeric_duplicate_original_names(name: &str) -> impl Iterator<Item = String> {
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(stripped) = strip_numeric_duplicate_suffix(name) {
+        candidates.push(stripped.to_string());
+    }
+    let path = Path::new(name);
+    if let (Some(stem), Some(extension)) = (
+        path.file_stem().and_then(|stem| stem.to_str()),
+        path.extension().and_then(|extension| extension.to_str()),
+    ) && let Some(original_stem) = strip_numeric_duplicate_suffix(stem)
+    {
+        candidates.push(format!("{original_stem}.{extension}"));
+    }
+    candidates.into_iter()
+}
+
+fn strip_numeric_duplicate_suffix(name: &str) -> Option<&str> {
+    let (head, suffix) = name.rsplit_once('_')?;
+    if head.is_empty() || suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(head)
 }
 
 fn check_archive_limits(
@@ -330,12 +469,14 @@ struct ArchiveListStats {
     total_bytes: u64,
 }
 
-/// Entry statistics from `7z l -slt`, used for the pre-extraction bomb
+/// Entry statistics from `7z l -slt -ba`, used for the pre-extraction bomb
 /// precheck and the post-extraction file-count cross-check.
+/// `-ba` suppresses the archive header, comment block, and `----------`
+/// separator, so a ZIP comment can neither add nor hide member records.
 /// 带 kill-tree 超时兜底：列目录是短命令，卡死即按超时失败。
 fn archive_list_stats(path: &Path) -> Result<ArchiveListStats, String> {
     let mut command = archive_tool_command();
-    command.arg("l").arg("-slt").arg(path);
+    command.arg("l").arg("-slt").arg("-ba").arg(path);
     let out = crate::platform::process::output_with_timeout_and_kill_tree(
         command,
         std::time::Duration::from_secs(60),
@@ -378,17 +519,16 @@ fn map_archive_list_error(error: String) -> String {
 
 fn parse_archive_list_stats(text: &str) -> Result<ArchiveListStats, String> {
     let lines: Vec<&str> = text.lines().collect();
-    let Some(separator) = lines.iter().position(|line| line.trim() == "----------") else {
-        return Ok(ArchiveListStats {
-            entries: 0,
-            file_entries: 0,
-            metadata_file_entries: 0,
-            total_bytes: 0,
-        });
+    // `-ba` output is member blocks only (no header/comment/separator). If a
+    // legacy listing still carries a separator, ignore everything through the
+    // last one so a comment block containing `----------` cannot hide members.
+    let lines: &[&str] = match lines.iter().rposition(|line| line.trim() == "----------") {
+        Some(separator) => &lines[separator + 1..],
+        None => &lines,
     };
     let mut blocks: Vec<Vec<&str>> = Vec::new();
     let mut current = Vec::new();
-    for line in &lines[separator + 1..] {
+    for line in lines {
         if line.trim().is_empty() {
             if !current.is_empty() {
                 blocks.push(std::mem::take(&mut current));
@@ -406,6 +546,10 @@ fn parse_archive_list_stats(text: &str) -> Result<ArchiveListStats, String> {
     let mut metadata_file_entries = 0_usize;
     let mut total_bytes = 0_u64;
     for block in blocks {
+        // Only blocks starting with `Path = ` are member records. A comment
+        // or header block that happens to contain `Path = ` / `Size = ` lines
+        // is ignored, and spoofed fields inside a member block are ignored by
+        // taking the last `Size = ` (7z emits the real fields last).
         let Some(member_path) = block.first().and_then(|line| line.strip_prefix("Path = ")) else {
             continue;
         };
@@ -417,8 +561,6 @@ fn parse_archive_list_stats(text: &str) -> Result<ArchiveListStats, String> {
         if is_archive_metadata_member_name(member_path) {
             metadata_file_entries += 1;
         }
-        // A multiline member name can inject fake `Size = ` lines before the
-        // real fields; 7z emits the member's real `Size = ` last in its block.
         if let Some(value) = block
             .iter()
             .rev()
@@ -440,6 +582,12 @@ fn parse_archive_list_stats(text: &str) -> Result<ArchiveListStats, String> {
                 .checked_add(size)
                 .ok_or_else(|| ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string())?;
         }
+    }
+    // Truly empty output (including an empty archive under `-ba`) is valid
+    // zero stats. Any other output with zero recognized member blocks is an
+    // unexpected listing shape: fail closed rather than disabling the limits.
+    if entries == 0 && !text.trim().is_empty() {
+        return Err("7z 列表格式无法识别：未找到成员记录".into());
     }
     Ok(ArchiveListStats {
         entries,
@@ -477,6 +625,14 @@ fn archive_tool_missing_message() -> String {
 }
 
 /// 递归收集目录下的普通文件（不含目录本身），到达 `limit` 即停。
+/// 返回是否因上限截断，以及已收集文件的总字节数（用 metadata 的 len，
+/// 不读取文件内容）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ArchiveCollection {
+    truncated: bool,
+    total_bytes: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveCollectionError {
     UnsafeEntry,
@@ -487,14 +643,13 @@ fn collect_files(
     dir: &Path,
     out: &mut Vec<PathBuf>,
     limit: usize,
-) -> Result<(), ArchiveCollectionError> {
-    if out.len() >= limit {
-        return Ok(());
-    }
+) -> Result<ArchiveCollection, ArchiveCollectionError> {
+    let mut collection = ArchiveCollection::default();
     let rd = std::fs::read_dir(dir).map_err(|_| ArchiveCollectionError::UnsafeEntry)?;
     for entry in rd {
         if out.len() >= limit {
-            return Ok(());
+            collection.truncated = true;
+            break;
         }
         let entry = entry.map_err(|_| ArchiveCollectionError::UnsafeEntry)?;
         let p = entry.path();
@@ -509,12 +664,15 @@ fn collect_files(
             return Err(ArchiveCollectionError::UnsafeEntry);
         }
         if metadata.is_dir() {
-            collect_files(root, &canonical_path, out, limit)?;
+            let nested = collect_files(root, &canonical_path, out, limit)?;
+            collection.truncated |= nested.truncated;
+            collection.total_bytes = collection.total_bytes.saturating_add(nested.total_bytes);
         } else if metadata.is_file() {
+            collection.total_bytes = collection.total_bytes.saturating_add(metadata.len());
             out.push(canonical_path);
         }
     }
-    Ok(())
+    Ok(collection)
 }
 
 #[cfg(test)]
@@ -640,7 +798,7 @@ mod tests {
     #[test]
     fn archive_list_stats_rejects_expanded_size_overflow() {
         let listing = format!(
-            "Path = archive.zip\nSize = 0\n\n----------\nPath = first.bin\nSize = {}\n\nPath = second.bin\nSize = 1\n",
+            "Path = first.bin\nSize = {}\n\nPath = second.bin\nSize = 1\n",
             u64::MAX
         );
 
@@ -649,7 +807,7 @@ mod tests {
             Err(ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string())
         );
 
-        let unrepresentable_size = "Path = archive.zip\nSize = 0\n\n----------\nPath = huge.bin\nSize = 18446744073709551616\n";
+        let unrepresentable_size = "Path = huge.bin\nSize = 18446744073709551616\n";
         assert_eq!(
             parse_archive_list_stats(unrepresentable_size),
             Err(ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string())
@@ -659,8 +817,6 @@ mod tests {
     #[test]
     fn archive_list_stats_counts_non_directory_members() {
         let listing = concat!(
-            "Path = archive.zip\nType = zip\nSize = 99999999999\nComment = Path = fake\n\n",
-            "----------\n",
             "Path = subdir\nFolder = +\nSize = 0\nAttributes = D_ drwxr-xr-x\n\n",
             "Path = a.txt\nFolder = -\nSize = 5\nAttributes = _ -rw-r--r--\n\n",
             "Path = .DS_Store\nFolder = -\nSize = 99\n\n",
@@ -678,10 +834,40 @@ mod tests {
     }
 
     #[test]
+    fn archive_list_stats_parses_path_blocks_without_separator() {
+        let listing = concat!(
+            "Path = a.txt\nFolder = -\nSize = 5\n\n",
+            "Path = b.txt\nFolder = -\nSize = 7\n"
+        );
+        assert_eq!(
+            parse_archive_list_stats(listing).unwrap(),
+            ArchiveListStats {
+                entries: 2,
+                file_entries: 2,
+                metadata_file_entries: 0,
+                total_bytes: 12,
+            }
+        );
+
+        let empty = ArchiveListStats {
+            entries: 0,
+            file_entries: 0,
+            metadata_file_entries: 0,
+            total_bytes: 0,
+        };
+        assert_eq!(parse_archive_list_stats("").unwrap(), empty);
+        assert_eq!(parse_archive_list_stats("  \n\n").unwrap(), empty);
+
+        // A non-empty listing shape without any recognized member block must
+        // fail closed instead of silently zeroing the bomb precheck.
+        assert!(parse_archive_list_stats("garbage lines\nwithout member records\n").is_err());
+        assert!(parse_archive_list_stats("Pathless = x\nSize = 1\n").is_err());
+    }
+
+    #[test]
     fn archive_list_stats_ignores_comment_and_multiline_name_spoofing() {
         let listing = concat!(
-            "Path = archive.zip\nType = zip\nComment = note\nPath = fake_member.txt\nSize = 99999999999\n\n",
-            "----------\n",
+            "Comment = Path = fake_member.txt\nSize = 99999999999\n\n",
             "Path = dir\nPath = fake_dir\nFolder = +\nFolder = -\nSize = 1\nAttributes = _ -rw-r--r--\n\n",
             "Path = __MACOSX/._report.txt\nFolder = -\nSize = 2\n"
         );
@@ -693,6 +879,42 @@ mod tests {
     }
 
     #[test]
+    fn archive_list_stats_ignores_legacy_header_and_comment_separator() {
+        let listing = concat!(
+            "Path = archive.zip\nType = zip\nSize = 99999999999\n",
+            "Comment =\n{\nx\n----------\nPath = fake_member.txt\nSize = 99999999999\n}\n\n",
+            "----------\n",
+            "Path = first.txt\nFolder = -\nSize = 1000\n\n",
+            "Path = second.txt\nFolder = -\nSize = 5\n"
+        );
+        let stats = parse_archive_list_stats(listing).unwrap();
+        assert_eq!(stats.entries, 2, "{stats:?}");
+        assert_eq!(stats.file_entries, 2, "{stats:?}");
+        assert_eq!(stats.total_bytes, 1005, "{stats:?}");
+        assert!(
+            check_archive_limits(2048, stats.entries, stats.total_bytes).is_ok(),
+            "the full expanded bytes must be visible to the precheck"
+        );
+    }
+
+    #[test]
+    fn archive_list_stats_counts_duplicate_metadata_renames() {
+        let listing = concat!(
+            "Path = report.txt\nFolder = -\nSize = 10\n\n",
+            "Path = .DS_Store\nFolder = -\nSize = 2\n\n",
+            "Path = .DS_Store_1\nFolder = -\nSize = 2\n\n",
+            "Path = Thumbs_1.db\nFolder = -\nSize = 3\n\n",
+            "Path = desktop_2.ini\nFolder = -\nSize = 4\n\n",
+            "Path = __MACOSX/real.txt\nFolder = -\nSize = 5\n"
+        );
+        let stats = parse_archive_list_stats(listing).unwrap();
+        assert_eq!(stats.entries, 6, "{stats:?}");
+        assert_eq!(stats.file_entries, 6, "{stats:?}");
+        assert_eq!(stats.metadata_file_entries, 4, "{stats:?}");
+        assert_eq!(stats.total_bytes, 26, "{stats:?}");
+    }
+
+    #[test]
     fn archive_metadata_member_names_are_recognized() {
         for path in [
             ".DS_Store",
@@ -701,15 +923,27 @@ mod tests {
             "sub/._notes.txt",
             "Thumbs.db",
             "sub/DESKTOP.INI",
-            "__MACOSX",
+            ".DS_Store_1",
+            "sub/.DS_Store_2",
+            "Thumbs_1.db",
+            "sub/Thumbs_12.db",
+            "desktop_1.ini",
+            "sub/DESKTOP_2.INI",
+            "__MACOSX/._report_1.txt",
         ] {
             assert!(is_archive_metadata_member_name(path), "{path}");
         }
         for path in [
+            "__MACOSX",
+            "__MACOSX/real.txt",
+            "__MACOSX/notes/readme.md",
             "report.txt",
             "sub/.._notes.txt",
             "sub/doc.docx",
             ".DS_Store.txt",
+            "Thumbs_1.db.txt",
+            "desktop_1.txt",
+            "report_1.txt",
         ] {
             assert!(!is_archive_metadata_member_name(path), "{path}");
         }
@@ -740,7 +974,185 @@ mod tests {
         ];
         let formatted = format_archive_warnings(&big).unwrap();
         assert!(formatted.contains("2 条警告已省略"), "{formatted}");
-        assert!(formatted.chars().count() < MAX_ARCHIVE_WARNING_CHARS + 40);
+        assert_eq!(
+            formatted.chars().count(),
+            MAX_ARCHIVE_WARNING_CHARS,
+            "the fallback truncates the first line to make room for the suffix"
+        );
+    }
+
+    fn warning_line_of_length(prefix: &str, total: usize) -> String {
+        assert!(prefix.chars().count() <= total);
+        format!("{prefix}{}", "x".repeat(total - prefix.chars().count()))
+    }
+
+    #[test]
+    fn format_archive_warnings_honors_exact_total_budget() {
+        // Exactly 8,192 chars with no omission suffix.
+        let mut exact = vec![warning_line_of_length("m", 1_000); 8];
+        exact.push(warning_line_of_length("tail", 184));
+        let formatted = format_archive_warnings(&exact).unwrap();
+        assert_eq!(formatted.chars().count(), MAX_ARCHIVE_WARNING_CHARS);
+        assert!(formatted.contains("tail"), "{formatted}");
+        assert!(!formatted.contains("已省略"), "{formatted}");
+
+        // One char over: the last line is omitted and the suffix stays within
+        // the total budget.
+        let mut over = vec![warning_line_of_length("m", 1_000); 8];
+        over.push(warning_line_of_length("tail", 185));
+        let formatted = format_archive_warnings(&over).unwrap();
+        assert!(formatted.contains("其余 1 条警告已省略"), "{formatted}");
+        assert!(!formatted.contains("tail"), "{formatted}");
+        assert!(formatted.chars().count() <= MAX_ARCHIVE_WARNING_CHARS);
+
+        // Exact 8,192 budget including the omission suffix.
+        let suffix = "\n…（其余 1 条警告已省略）";
+        let suffix_len = suffix.chars().count();
+        let mut exact_with_suffix = vec![warning_line_of_length("m", 1_000); 8];
+        let joined_first_eight = 8 * 1_000 + 7;
+        let ninth_len = MAX_ARCHIVE_WARNING_CHARS - suffix_len - joined_first_eight - 1;
+        exact_with_suffix.push(warning_line_of_length("m", ninth_len));
+        exact_with_suffix.push("omitted-warning".to_string());
+        assert_eq!(
+            exact_with_suffix
+                .iter()
+                .map(|line| line.chars().count())
+                .sum::<usize>()
+                + exact_with_suffix.len()
+                - 1,
+            MAX_ARCHIVE_WARNING_CHARS + 1
+        );
+        let formatted = format_archive_warnings(&exact_with_suffix).unwrap();
+        assert_eq!(formatted.chars().count(), MAX_ARCHIVE_WARNING_CHARS);
+        assert!(formatted.ends_with(suffix), "{formatted}");
+        assert!(!formatted.contains("omitted-warning"), "{formatted}");
+        assert!(!formatted.starts_with('\n'), "{formatted}");
+    }
+
+    #[test]
+    fn format_archive_warnings_never_emits_bare_omission_prefix() {
+        let single =
+            format_archive_warnings(&[warning_line_of_length("m", MAX_ARCHIVE_WARNING_CHARS + 1)])
+                .unwrap();
+        assert_eq!(single.chars().count(), MAX_ARCHIVE_WARNING_CHARS);
+        assert!(single.starts_with('m'), "{single}");
+        assert!(!single.starts_with('\n'), "{single}");
+        assert!(!single.contains("已省略"), "{single}");
+
+        let with_second = format_archive_warnings(&[
+            warning_line_of_length("m", MAX_ARCHIVE_WARNING_CHARS + 50),
+            "second-warning".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(with_second.chars().count(), MAX_ARCHIVE_WARNING_CHARS);
+        assert!(with_second.starts_with('m'), "{with_second}");
+        assert!(!with_second.starts_with('\n'), "{with_second}");
+        assert!(with_second.contains("其余 1 条警告已省略"), "{with_second}");
+    }
+
+    #[test]
+    fn archive_member_warning_lines_cap_including_member_prefix() {
+        let rel = "m".repeat(900);
+        let line = archive_member_warning_line(&rel, &"x".repeat(500));
+        assert_eq!(line.chars().count(), MAX_ARCHIVE_MEMBER_WARNING_CHARS);
+        assert!(line.starts_with(&rel), "{line}");
+        assert!(line.contains(": "), "{line}");
+
+        let exact_rel = "d".repeat(500);
+        let exact_message = "x".repeat(MAX_ARCHIVE_MEMBER_WARNING_CHARS - 500 - 2);
+        let exact = archive_member_warning_line(&exact_rel, &exact_message);
+        assert_eq!(exact.chars().count(), MAX_ARCHIVE_MEMBER_WARNING_CHARS);
+        assert!(exact.ends_with(&exact_message), "{exact}");
+
+        let long_rel = "n".repeat(MAX_ARCHIVE_MEMBER_WARNING_CHARS);
+        let nested = archive_member_warning_line(&long_rel, NESTED_ARCHIVE_NOTE);
+        assert_eq!(nested.chars().count(), MAX_ARCHIVE_MEMBER_WARNING_CHARS);
+        assert!(!nested.contains(NESTED_ARCHIVE_NOTE), "{nested}");
+    }
+
+    #[test]
+    fn archive_warning_text_strips_control_and_invisible_characters() {
+        let raw = "evil\x1b[31m\u{202e}bidi\tzero\u{200b}width\u{2066}iso\nline";
+        let sanitized = sanitize_archive_display_text(raw);
+        assert!(
+            !sanitized.chars().any(|ch| ch.is_control()),
+            "{sanitized:?}"
+        );
+        for forbidden in ['\u{202e}', '\u{200b}', '\u{2066}', '\u{2028}'] {
+            assert!(
+                !sanitized.contains(forbidden),
+                "{forbidden:?}: {sanitized:?}"
+            );
+        }
+
+        let line = archive_member_warning_line(
+            "bad\x1bname\t\u{202e}",
+            &format!("msg\x1b {}", "x".repeat(1_500)),
+        );
+        assert_eq!(line.chars().count(), MAX_ARCHIVE_MEMBER_WARNING_CHARS);
+        assert!(!line.chars().any(|ch| ch.is_control()), "{line:?}");
+        assert!(!line.contains('\u{202e}'), "{line:?}");
+        assert!(!line.contains('\u{200b}'), "{line:?}");
+
+        let formatted = format_archive_warnings(&[raw.to_string()]).unwrap();
+        assert!(
+            !formatted.chars().any(|ch| ch.is_control()),
+            "{formatted:?}"
+        );
+        for forbidden in ['\u{202e}', '\u{200b}', '\u{2066}'] {
+            assert!(
+                !formatted.contains(forbidden),
+                "{forbidden:?}: {formatted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_collection_limits_are_flagged_incomplete() {
+        let mut incomplete = false;
+        let mut warnings = Vec::new();
+        apply_archive_collection_limits(
+            ArchiveCollection {
+                truncated: true,
+                total_bytes: 0,
+            },
+            MAX_ARCHIVE_ENTRIES,
+            &mut incomplete,
+            &mut warnings,
+        );
+        assert!(incomplete);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("上限"), "{warnings:?}");
+        assert!(warnings[0].contains("200"), "{warnings:?}");
+
+        let mut incomplete = false;
+        let mut warnings = Vec::new();
+        apply_archive_collection_limits(
+            ArchiveCollection {
+                truncated: false,
+                total_bytes: MAX_ARCHIVE_EXPANDED_BYTES,
+            },
+            1,
+            &mut incomplete,
+            &mut warnings,
+        );
+        assert!(!incomplete);
+        assert!(warnings.is_empty());
+
+        let mut incomplete = false;
+        let mut warnings = Vec::new();
+        apply_archive_collection_limits(
+            ArchiveCollection {
+                truncated: false,
+                total_bytes: MAX_ARCHIVE_EXPANDED_BYTES + 1,
+            },
+            1,
+            &mut incomplete,
+            &mut warnings,
+        );
+        assert!(incomplete);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("超过上限"), "{warnings:?}");
     }
 
     #[test]
@@ -804,6 +1216,50 @@ mod tests {
         assert!(
             files.len() <= 1,
             "the collector must reject before exposing external link targets"
+        );
+    }
+
+    #[test]
+    fn collect_files_reports_truncation_and_total_bytes() {
+        let sandbox = TestDirectory::create("archive-collect-limit-test");
+        let root = sandbox.0.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("one.txt"), b"a").unwrap();
+        std::fs::write(root.join("sub/two.txt"), b"bb").unwrap();
+        std::fs::write(root.join("sub/three.txt"), b"ccc").unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+
+        let mut files = Vec::new();
+        let collected = collect_files(&canonical_root, &canonical_root, &mut files, 2).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(
+            collected.truncated,
+            "a third file must be reported as truncated"
+        );
+        let collected_sum: u64 = files
+            .iter()
+            .map(|file| std::fs::metadata(file).unwrap().len())
+            .sum();
+        assert_eq!(collected.total_bytes, collected_sum);
+        assert!((3..=5).contains(&collected.total_bytes));
+
+        let mut files = Vec::new();
+        let collected = collect_files(&canonical_root, &canonical_root, &mut files, 3).unwrap();
+        assert_eq!(files.len(), 3);
+        assert!(!collected.truncated);
+        assert_eq!(collected.total_bytes, 6);
+
+        let empty = sandbox.0.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let canonical_empty = std::fs::canonicalize(&empty).unwrap();
+        let mut files = Vec::new();
+        let collected = collect_files(&canonical_empty, &canonical_empty, &mut files, 3).unwrap();
+        assert_eq!(
+            collected,
+            ArchiveCollection {
+                truncated: false,
+                total_bytes: 0,
+            }
         );
     }
 
@@ -1159,5 +1615,134 @@ mod tests {
         assert_eq!(stats.entries, 2, "{stats:?}");
         assert_eq!(stats.file_entries, 2, "{stats:?}");
         assert_eq!(stats.total_bytes, 10, "{stats:?}");
+    }
+
+    #[test]
+    fn archive_list_stats_parses_zip_comment_with_legacy_separator() {
+        if !system_tools().sevenzip {
+            return;
+        }
+        let python = crate::platform::paths::python_command();
+        if !crate::platform::os::command_exists(&python) {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-7z-comment-separator-test");
+        let zip = sandbox.0.join("comment.zip");
+        let script = concat!(
+            "import sys, zipfile\n",
+            "with zipfile.ZipFile(sys.argv[1], 'w') as z:\n",
+            "    z.comment = b'x\\n----------\\n'\n",
+            "    z.writestr('first.bin', b'A' * 1000)\n",
+            "    z.writestr('second.txt', b'B' * 5)\n"
+        );
+        let out = std::process::Command::new(&python)
+            .arg("-c")
+            .arg(script)
+            .arg(&zip)
+            .output()
+            .expect("start Python for comment separator zip");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let stats = archive_list_stats(&zip).unwrap();
+        assert_eq!(stats.entries, 2, "{stats:?}");
+        assert_eq!(stats.file_entries, 2, "{stats:?}");
+        assert_eq!(stats.total_bytes, 1005, "{stats:?}");
+        assert!(
+            check_archive_limits(2048, stats.entries, stats.total_bytes).is_ok(),
+            "the large first member must be visible to check_archive_limits"
+        );
+    }
+
+    #[test]
+    fn duplicate_metadata_members_are_skipped_consistently_end_to_end() {
+        if !system_tools().sevenzip {
+            return;
+        }
+        let python = crate::platform::paths::python_command();
+        if !crate::platform::os::command_exists(&python) {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-duplicate-metadata-test");
+        let zip = sandbox.0.join("dup-metadata.zip");
+        let script = concat!(
+            "import sys, zipfile\n",
+            "with zipfile.ZipFile(sys.argv[1], 'w') as z:\n",
+            "    z.writestr('report.txt', 'clean report body')\n",
+            "    z.writestr('.DS_Store', '\\x00d1')\n",
+            "    z.writestr('.DS_Store', '\\x00d2')\n",
+            "    z.writestr('Thumbs.db', '\\x00t1')\n",
+            "    z.writestr('Thumbs.db', '\\x00t2')\n",
+            "    z.writestr('desktop.ini', 'i1')\n",
+            "    z.writestr('desktop.ini', 'i2')\n",
+            "    z.writestr('__MACOSX/._report.txt', 'appledouble junk')\n"
+        );
+        let out = std::process::Command::new(&python)
+            .arg("-c")
+            .arg(script)
+            .arg(&zip)
+            .output()
+            .expect("start Python to create duplicate metadata zip");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let result = ingest_test_archive(&zip);
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains("clean report body"), "{markdown}");
+        assert!(markdown.contains("含 1 个文件"), "{markdown}");
+        for junk in ["appledouble junk", ".DS_Store", "Thumbs", "desktop"] {
+            assert!(
+                !markdown.contains(junk),
+                "metadata leaked: {junk}\n{markdown}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_file_under_macosx_is_ingested_and_reported_complete_end_to_end() {
+        if !system_tools().sevenzip {
+            return;
+        }
+        let python = crate::platform::paths::python_command();
+        if !crate::platform::os::command_exists(&python) {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-macosx-real-file-test");
+        let zip = sandbox.0.join("macosx-real.zip");
+        let script = concat!(
+            "import sys, zipfile\n",
+            "with zipfile.ZipFile(sys.argv[1], 'w') as z:\n",
+            "    z.writestr('report.txt', 'clean report body')\n",
+            "    z.writestr('__MACOSX/real.txt', 'real macosx body')\n",
+            "    z.writestr('__MACOSX/._report.txt', 'appledouble junk')\n"
+        );
+        let out = std::process::Command::new(&python)
+            .arg("-c")
+            .arg(script)
+            .arg(&zip)
+            .output()
+            .expect("start Python to create __MACOSX zip");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let result = ingest_test_archive(&zip);
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains("clean report body"), "{markdown}");
+        assert!(markdown.contains("real macosx body"), "{markdown}");
+        assert!(markdown.contains("含 2 个文件"), "{markdown}");
+        assert!(!markdown.contains("appledouble junk"), "{markdown}");
     }
 }

@@ -142,21 +142,25 @@ pub(super) fn ingest_spreadsheet(
     byte_size: u64,
     kind: &str,
 ) -> IngestResult {
-    // (markdown, warning)：calamine 取到「至少一个工作表的值」才算成功；
-    // 抽取只余诊断注记（全部工作表的值读取都失败）时必须保留回退资格
-    // ——诊断注记让 body 非空，却不含任何值，若按原样成功返回，回退
-    // 就永远不会发生，而附件消费者会把 Some(markdown) 渲染成「完整内
-    // 容」（round-20 review P2）。回退也失败时：注记照留（工作表级原
-    // 因是用户的证据），但如实带 warning——markdown 是诊断不是完整值。
-    // 「有值」≠「完整」：部分工作表读出值、其余工作表仅余值不可用注记
-    // 的混合工作簿同样按成功返回，warning 必须如实携带不完整（复审
-    // P2：另一 sheet 的注记可能落在附件预览窗口之外，结构化信号才能
-    // 同时抵达 inline 与落盘两个消费者）。
-    let (markdown, warning) = spreadsheet_ingest_result(spreadsheet_all_sheets_text(path), || {
+    // verdict（markdown / warning / extraction_incomplete）：calamine 取到
+    // 「至少一个工作表的值或公式注记」才算成功；抽取只余诊断注记（全部
+    // 工作表的值读取都失败）时必须保留回退资格——诊断注记让 body 非空，
+    // 却不含任何值，若按原样成功返回，回退就永远不会发生，而附件消费者会
+    // 把 Some(markdown) 渲染成「完整内容」（round-20 review P2）。回退也
+    // 失败时：注记照留（工作表级原因是用户的证据），但如实带 warning——
+    // markdown 是诊断不是完整值。「有值」≠「完整」：部分工作表读出值、其余
+    // 工作表仅余值不可用注记的混合工作簿同样按成功返回，warning 必须如实
+    // 携带不完整（复审 P2：另一 sheet 的注记可能落在附件预览窗口之外，
+    // 结构化信号才能同时抵达 inline 与落盘两个消费者）。完整性由 verdict
+    // 显式携带，不从 warning 是否存在反推。
+    let SpreadsheetExtractionVerdict {
+        markdown,
+        warning,
+        extraction_incomplete,
+    } = spreadsheet_ingest_result(spreadsheet_all_sheets_text(path), || {
         libreoffice_convert_text(path, "csv:Text - txt - csv (StarCalc)", "csv")
     });
     let token_estimate = markdown.as_deref().map(estimate_tokens).unwrap_or(0);
-    let extraction_incomplete = warning.is_some();
     IngestResult {
         kind: kind.into(),
         basename,
@@ -169,27 +173,42 @@ pub(super) fn ingest_spreadsheet(
     }
 }
 
-/// 电子表格抽取的 (markdown, warning) 裁决。纯函数：`calamine` 是全表
-/// 抽取结果 `(正文, 是否至少一个工作表读出值, 值不可用注记的工作表数)`，
-/// `csv_fallback` 惰性执行——只在 calamine 未给出值路径时才真正发起
+/// 电子表格抽取裁决：正文 + warning + 显式完整性标志。完整性由裁决分支
+/// 直接给出，不再从 `warning.is_some()` 反推，避免将来良性提示被误标为
+/// 不完整。纯函数：`calamine` 是全表抽取结果
+/// `(正文, 是否至少一个工作表读出内容, 值不可用注记的工作表数, 注记缺口数)`，
+/// `csv_fallback` 惰性执行——只在 calamine 未给出内容路径时才真正发起
 /// soffice 导出（成功路径绝不为它付出一次进程开销）。
 ///
 /// 裁决规则（round-20 P2 + 复审 workbook-completeness P2）：
-/// - 全部已宣布工作表都读出值 → 正文即完整内容，warning=None；
-/// - 混合工作簿（部分工作表仅余值不可用注记）→ 按成功返回（有值的
-///   工作表保留不触发回退），但 warning 必须声明正文不是完整内容——
-///   注记虽在正文中，附件预览窗口可能截掉它，结构化 warning 才能同时
-///   抵达 inline 与落盘两个附件消费者；
-/// - 无值路径 → 回退 CSV：产物是首个工作表的有损导出（多表文件必不
+/// - 全部已宣布工作表都读出值且无注记缺口 → 正文即完整内容，warning=None，
+///   extraction_incomplete=false；
+/// - 混合工作簿（部分工作表仅余值不可用注记，或公式/结构注记被跳过/截断）→
+///   按成功返回（有内容的工作表保留不触发回退），但 warning 必须声明正文
+///   不是完整内容——注记虽在正文中，附件预览窗口可能截掉它，结构化 warning
+///   才能同时抵达 inline 与落盘两个附件消费者；
+/// - 无内容路径 → 回退 CSV：产物是首个工作表的有损导出（多表文件必不
 ///   完整），同样携带 warning；回退也失败 → 诊断注记照留并带原始
 ///   warning（工作表级原因是用户的证据，markdown 是诊断不是完整值）。
+/// 回退路径与诊断路径均标记 extraction_incomplete=true。
+#[derive(Debug)]
+struct SpreadsheetExtractionVerdict {
+    markdown: Option<String>,
+    warning: Option<String>,
+    extraction_incomplete: bool,
+}
+
 fn spreadsheet_ingest_result(
     calamine: Result<(String, bool, usize, usize), String>,
     csv_fallback: impl FnOnce() -> Result<String, String>,
-) -> (Option<String>, Option<String>) {
+) -> SpreadsheetExtractionVerdict {
     match calamine {
-        Ok((body, true, 0, 0)) if !body.trim().is_empty() => (Some(body), None),
-        // Values succeeded: omit CSV fallback, but never certify omitted
+        Ok((body, true, 0, 0)) if !body.trim().is_empty() => SpreadsheetExtractionVerdict {
+            markdown: Some(body),
+            warning: None,
+            extraction_incomplete: false,
+        },
+        // Content succeeded: omit CSV fallback, but never certify omitted
         // formulas/structure annotations or partial value sheets as complete.
         Ok((body, true, unavailable, gaps)) if !body.trim().is_empty() => {
             let mut reasons = Vec::new();
@@ -201,29 +220,41 @@ fn spreadsheet_ingest_result(
             if gaps > 0 {
                 reasons.push(format!("部分公式或结构注记未提取（{gaps} 处）"));
             }
-            (
-                Some(body),
-                Some(format!("{}；正文不是文件完整内容", reasons.join("；"))),
-            )
+            SpreadsheetExtractionVerdict {
+                markdown: Some(body),
+                warning: Some(format!("{}；正文不是文件完整内容", reasons.join("；"))),
+                extraction_incomplete: true,
+            }
         }
         other => {
             // Clone the original error instead of consuming `other` — the
             // diagnostics arm below still needs the extraction body.
             let fb_err = other.as_ref().err().cloned();
             match csv_fallback() {
-                Ok(content) => (
-                    Some(format!(
+                Ok(content) => SpreadsheetExtractionVerdict {
+                    markdown: Some(format!(
                         "> 注：表格解析回退到 CSV，若原文件含多个工作表，此处仅含首个工作表。\n\n{content}"
                     )),
                     // 回退产物只是首个工作表的导出，未必含全部工作表——
                     // 正文里的注记不足以让附件消费者撤下「完整内容」宣称。
-                    Some("表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into()),
-                ),
+                    warning: Some(
+                        "表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into(),
+                    ),
+                    extraction_incomplete: true,
+                },
                 Err(e) => match other {
                     Ok((diagnostics, _, _, _)) if !diagnostics.trim().is_empty() => {
-                        (Some(diagnostics), Some(fb_err.unwrap_or(e)))
+                        SpreadsheetExtractionVerdict {
+                            markdown: Some(diagnostics),
+                            warning: Some(fb_err.unwrap_or(e)),
+                            extraction_incomplete: true,
+                        }
                     }
-                    _ => (None, Some(fb_err.unwrap_or(e))),
+                    _ => SpreadsheetExtractionVerdict {
+                        markdown: None,
+                        warning: Some(fb_err.unwrap_or(e)),
+                        extraction_incomplete: true,
+                    },
                 },
             }
         }
@@ -243,11 +274,12 @@ fn spreadsheet_all_sheets_text(path: &Path) -> Result<(String, bool, usize, usiz
 }
 
 /// 抽取核心（接收字节，便于单测喂 fixture）。见 [`spreadsheet_all_sheets_text`]。
-/// Returns `(body, has_values, unavailable_value_sheets, annotation_gaps)`:
-/// `has_values` gates CSV fallback eligibility (diagnostic notes alone do not
-/// count as values); `annotation_gaps` counts sheets whose formulas were
-/// skipped/failed/truncated plus structure-annotation failures so value-complete
-/// results can still be flagged incomplete without triggering CSV fallback.
+/// Returns `(body, has_content, unavailable_value_sheets, annotation_gaps)`:
+/// `has_content` gates CSV fallback eligibility (values, or formula annotations
+/// for formula-only sheets; diagnostic notes alone do not count as content);
+/// `annotation_gaps` counts sheets whose formulas were skipped/failed/truncated
+/// plus structure-annotation failures/truncation so value-complete results can
+/// still be flagged incomplete without triggering CSV fallback.
 fn spreadsheet_text_from_bytes(
     bytes: &[u8],
     preserve_xlsx_structure: bool,
@@ -260,8 +292,16 @@ fn spreadsheet_text_from_bytes(
 
     // calamine 对 XLSX 公式 Range 按公式格极值做稠密物化（见
     // spreadsheet_structure::MAX_FORMULA_SPAN_CELLS），必须先按内容预扫跨度；
-    // XLS/ODS 是打开时预构建、网格有界，返回 None 即无需守卫。
+    // XLS/ODS 是打开时预构建、网格有界，返回 None 即无需守卫。OOXML 工作簿
+    // 若守卫地图无法解析（rels 损坏等），或某表在图中缺键，一律 fail closed：
+    // 跳过 worksheet_formula 并记注记缺口，绝不放行无守卫的稠密物化。
+    let formula_guard_required = super::spreadsheet_structure::is_ooxml_package(bytes);
     let formula_span_limits = super::spreadsheet_structure::xlsx_formula_span_limits(bytes);
+    if formula_guard_required && formula_span_limits.is_none() {
+        log::warn!(
+            "spreadsheet formula span guard unavailable for OOXML workbook; skipping formula extraction"
+        );
+    }
 
     let cell = |c: &Data| -> String {
         if c.is_empty() {
@@ -300,30 +340,54 @@ fn spreadsheet_text_from_bytes(
                 continue;
             }
         };
-        if range.is_empty() {
-            continue;
-        }
-        // 空表（零行）不算「读出值」——它与全表失败一样只该保留回退资格。
-        values_sheets += 1;
-        out.push_str("## 工作表：");
-        out.push_str(&name);
-        out.push('\n');
-        for row in range.rows() {
-            let cells: Vec<String> = row.iter().map(&cell).collect();
-            let last = match cells.iter().rposition(|c| !c.is_empty()) {
-                Some(i) => i,
-                None => continue, // 整行空
-            };
-            out.push_str(&cells[..=last].join(" | "));
+        let has_values = !range.is_empty();
+        if has_values {
+            // 空表（零行）不算「读出值」——它与全表失败一样只该保留回退资格；
+            // 但公式注记本身是内容（见下方公式输出长度检查）。
+            values_sheets += 1;
+            out.push_str("## 工作表：");
+            out.push_str(&name);
+            out.push('\n');
+            for row in range.rows() {
+                let cells: Vec<String> = row.iter().map(&cell).collect();
+                let last = match cells.iter().rposition(|c| !c.is_empty()) {
+                    Some(i) => i,
+                    None => continue, // 整行空
+                };
+                out.push_str(&cells[..=last].join(" | "));
+                out.push('\n');
+            }
             out.push('\n');
         }
-        out.push('\n');
-        let formula_span = formula_span_limits
-            .as_ref()
-            .and_then(|limits| limits.get(&name));
-        if formula_span.is_none_or(|&(rows, cols)| {
-            rows.saturating_mul(cols) <= super::spreadsheet_structure::MAX_FORMULA_SPAN_CELLS
-        }) {
+        let formula_allowed = if formula_guard_required {
+            match formula_span_limits
+                .as_ref()
+                .and_then(|limits| limits.get(&name))
+            {
+                Some(&(rows, cols)) => {
+                    if rows.saturating_mul(cols)
+                        <= super::spreadsheet_structure::MAX_FORMULA_SPAN_CELLS
+                    {
+                        true
+                    } else {
+                        log::warn!(
+                            "spreadsheet formula extraction skipped for sheet {name}: formula cell span exceeds limit"
+                        );
+                        false
+                    }
+                }
+                None => {
+                    log::warn!(
+                        "spreadsheet formula extraction skipped for sheet {name}: formula span guard unavailable"
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if formula_allowed {
+            let before_len = out.len();
             match wb.worksheet_formula(&name) {
                 Ok(formulas) => {
                     if append_formula_annotations(&mut out, &name, &formulas) {
@@ -335,17 +399,27 @@ fn spreadsheet_text_from_bytes(
                     annotation_gaps += 1;
                 }
             }
+            // Formula-only sheets (no cached `<v>`, e.g. openpyxl output) have
+            // an empty value range yet real content: their formulas must be
+            // extracted and must count as readable content so they are neither
+            // skipped nor silently certified complete with formulas dropped.
+            if !has_values && out.len() > before_len {
+                values_sheets += 1;
+            }
         } else {
-            log::warn!(
-                "spreadsheet formula extraction skipped for sheet {name}: formula cell span exceeds limit"
-            );
             annotation_gaps += 1;
         }
     }
     if preserve_xlsx_structure {
         match super::spreadsheet_structure::xlsx_structure_annotations(bytes) {
-            Ok(Some(structure)) => out.push_str(&structure),
-            Ok(None) => {}
+            Ok(annotations) => {
+                if let Some(structure) = annotations.text {
+                    out.push_str(&structure);
+                }
+                if annotations.truncated {
+                    annotation_gaps += 1;
+                }
+            }
             Err(error) => {
                 log::warn!("XLSX structure extraction failed: {error}");
                 annotation_gaps += 1;
@@ -555,9 +629,9 @@ mod tests {
         // "never drop one silently"），绝不 panic——0.38 会尝试物化而
         // 守卫拦截公式路径后值路径仍可用，0.39 起整表跳过是既定语义。
         let bytes = super::super::spreadsheet_structure::overspec_row_fixture();
-        // 本分支的抽取器返回 (正文, 有值表存在, 不可用表数)：越规行号让
-        // calamine 0.39 整表拒读——标题与「值不可用」注记保留（never drop
-        // one silently），计数进 unavailable，但整表的真实值不得出现。
+        // 本分支的抽取器返回 (正文, 有内容表存在, 不可用表数, 注记缺口数)：
+        // 越规行号让 calamine 0.39 整表拒读——标题与「值不可用」注记保留
+        // （never drop one silently），计数进 unavailable，但整表的真实值不得出现。
         let (txt, values_sheets, unavailable, _gaps) =
             spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
         assert_eq!(unavailable, 1, "越规行表的值读取必须计数: {txt}");
@@ -591,15 +665,16 @@ mod tests {
 
         // 裁决层：混合工作簿按成功返回（保留值内容），但 warning 必须声明
         // 正文不是完整内容，且计数进入文案。
-        let (markdown, warning) =
+        let verdict =
             super::spreadsheet_ingest_result(Ok((txt.clone(), true, unavailable, 0)), || {
                 panic!("值路径成功时绝不允许发起 CSV 回退")
             });
-        assert_eq!(markdown.as_deref(), Some(txt.as_str()));
-        let warning = warning.expect("混合工作簿必须携带不完整 warning");
+        assert_eq!(verdict.markdown.as_deref(), Some(txt.as_str()));
+        let warning = verdict.warning.expect("混合工作簿必须携带不完整 warning");
         assert!(warning.contains("部分工作表的值读取失败"), "{warning}");
         assert!(warning.contains("1 个工作表仅余注记"), "{warning}");
         assert!(warning.contains("不是文件完整内容"), "{warning}");
+        assert!(verdict.extraction_incomplete);
     }
 
     #[test]
@@ -622,51 +697,187 @@ mod tests {
     }
 
     #[test]
-    fn spreadsheet_ingest_result_verdicts() {
-        // 全部工作表都有值：正文即完整内容，warning=None（原契约不变）。
-        let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok(("body".into(), true, 0, 0)), || {
-                panic!("完整成功路径不允许触发回退")
-            });
-        assert_eq!(markdown.as_deref(), Some("body"));
-        assert!(warning.is_none(), "完整内容不得误报 warning: {warning:?}");
+    fn structure_annotation_truncation_counts_as_gap_and_marks_incomplete() {
+        for (bytes, marker) in [
+            (
+                super::super::spreadsheet_structure::style_truncated_fixture(),
+                "填充单元格过多，以上列表已截断",
+            ),
+            (
+                super::super::spreadsheet_structure::merges_truncated_fixture(),
+                "合并区域过多，以上列表已截断",
+            ),
+        ] {
+            let (txt, has_values, unavailable, gaps) =
+                spreadsheet_text_from_bytes(&bytes, true).expect("ingest 应安全完成");
+            assert!(has_values, "值路径必须保留: {txt}");
+            assert_eq!(unavailable, 0);
+            assert_eq!(
+                gaps, 1,
+                "truncated structure annotations must count as a gap: {txt}"
+            );
+            assert!(txt.contains(marker), "{txt}");
 
-        let (markdown, warning) =
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("truncated.xlsx");
+            std::fs::write(&path, &bytes).unwrap();
+            let result = super::ingest_spreadsheet(
+                &path,
+                "truncated.xlsx".into(),
+                path.display().to_string(),
+                bytes.len() as u64,
+                "xlsx",
+            );
+            assert!(
+                result.extraction_incomplete,
+                "truncated structure must not be certified complete: {result:?}"
+            );
+            let warning = result.warning.expect("truncated structure must warn");
+            assert!(
+                warning.contains("部分公式或结构注记未提取（1 处）"),
+                "{warning}"
+            );
+            assert!(warning.contains("不是文件完整内容"), "{warning}");
+        }
+    }
+
+    #[test]
+    fn nonstandard_layout_workbook_annotations_are_not_gaps() {
+        let bytes = super::super::spreadsheet_structure::nonstandard_layout_fixture();
+        let (txt, has_values, unavailable, gaps) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("custom layout 应能解析");
+        assert!(has_values, "{txt}");
+        assert_eq!(unavailable, 0);
+        assert_eq!(gaps, 0, "有效自定义布局不得产生假缺口: {txt}");
+        assert!(txt.contains("### 工作表结构：Base"), "{txt}");
+        assert!(txt.contains("fill #00FF00: B1"), "{txt}");
+        assert!(txt.contains("合并区域: A1:B1"), "{txt}");
+        assert!(txt.contains("### 工作表公式：Base"), "{txt}");
+        assert!(txt.contains("B2: =SUM(1)"), "{txt}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.xlsx");
+        std::fs::write(&path, &bytes).unwrap();
+        let result = super::ingest_spreadsheet(
+            &path,
+            "custom.xlsx".into(),
+            path.display().to_string(),
+            bytes.len() as u64,
+            "xlsx",
+        );
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert!(result.warning.is_none(), "{:?}", result.warning);
+    }
+
+    #[test]
+    fn formula_only_sheet_formulas_are_extracted_with_companion_values() {
+        let bytes = super::super::spreadsheet_structure::formula_only_sheet_fixture();
+        let (txt, has_values, unavailable, gaps) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("formula-only fixture 应能解析");
+        assert!(has_values, "Data 表有值: {txt}");
+        assert_eq!(unavailable, 0);
+        assert_eq!(gaps, 0, "公式全部提取后不应有缺口: {txt}");
+        assert!(txt.contains("## 工作表：Data"), "{txt}");
+        assert!(txt.contains("host"), "{txt}");
+        assert!(
+            txt.contains("### 工作表公式：Formulas"),
+            "formula-only sheet must still emit formulas: {txt}"
+        );
+        assert!(txt.contains("A1: =SUM(1)"), "{txt}");
+        assert!(txt.contains("B1: =SUM(2)"), "{txt}");
+        assert!(
+            !txt.contains("## 工作表：Formulas"),
+            "空值表不得只输出裸标题: {txt}"
+        );
+    }
+
+    #[test]
+    fn formula_only_workbook_counts_formulas_as_content() {
+        let bytes = super::super::spreadsheet_structure::formula_only_workbook_fixture();
+        let (txt, has_values, unavailable, gaps) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("formula-only workbook 应能解析");
+        assert!(
+            has_values,
+            "formula annotations are readable content and must qualify for the success path: {txt}"
+        );
+        assert_eq!(unavailable, 0);
+        assert_eq!(gaps, 0, "{txt}");
+        assert!(txt.contains("### 工作表公式：Formulas"), "{txt}");
+        assert!(txt.contains("A1: =SUM(1)"), "{txt}");
+        assert!(!txt.contains("## 工作表：Formulas"), "{txt}");
+    }
+
+    #[test]
+    fn missing_formula_span_limit_fails_closed_for_ooxml() {
+        let bytes = super::super::spreadsheet_structure::missing_sheet_key_fixture();
+        let (txt, has_values, unavailable, gaps) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("fixture 应能解析");
+        assert!(has_values, "值路径仍可读取: {txt}");
+        assert_eq!(unavailable, 0);
+        assert!(txt.contains("host"), "{txt}");
+        assert!(
+            !txt.contains("### 工作表公式"),
+            "没有跨度预算时必须跳过 worksheet_formula: {txt}"
+        );
+        assert_eq!(gaps, 1, "未受守卫保护的公式提取必须计为缺口");
+    }
+
+    #[test]
+    fn spreadsheet_ingest_result_verdicts() {
+        // 全部工作表都有值且无注记缺口：正文即完整内容，warning=None，
+        // 显式完整性标志为 true（原契约不变）。
+        let verdict = super::spreadsheet_ingest_result(Ok(("body".into(), true, 0, 0)), || {
+            panic!("完整成功路径不允许触发回退")
+        });
+        assert_eq!(verdict.markdown.as_deref(), Some("body"));
+        assert!(
+            verdict.warning.is_none(),
+            "完整内容不得误报 warning: {:?}",
+            verdict.warning
+        );
+        assert!(!verdict.extraction_incomplete);
+
+        let verdict =
             super::spreadsheet_ingest_result(Ok(("partial body".into(), true, 0, 2)), || {
                 panic!("value-complete workbook with annotation gaps must not fall back to CSV")
             });
-        assert_eq!(markdown.as_deref(), Some("partial body"));
-        let gap_warning = warning.expect("formula/structure gaps must warn");
+        assert_eq!(verdict.markdown.as_deref(), Some("partial body"));
+        let gap_warning = verdict.warning.expect("formula/structure gaps must warn");
         assert!(gap_warning.contains("2 处"), "{gap_warning}");
         assert!(gap_warning.contains("不是文件完整内容"), "{gap_warning}");
+        assert!(verdict.extraction_incomplete);
 
         // calamine 无值路径 → CSV 回退成功：注记照留，warning 必须声明
         // 产物仅含首个工作表（复审 P2 的第二条路径）。
-        let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok((String::new(), false, 2, 0)), || {
-                Ok("host,temp\ncpu-a,83.6".into())
-            });
-        let markdown = markdown.expect("回退成功必须有产物");
+        let verdict = super::spreadsheet_ingest_result(Ok((String::new(), false, 2, 0)), || {
+            Ok("host,temp\ncpu-a,83.6".into())
+        });
+        let markdown = verdict.markdown.expect("回退成功必须有产物");
         assert!(markdown.contains("> 注：表格解析回退到 CSV"), "{markdown}");
-        let warning = warning.expect("CSV 回退产物必须携带不完整 warning");
+        let warning = verdict.warning.expect("CSV 回退产物必须携带不完整 warning");
         assert!(warning.contains("回退 CSV"), "{warning}");
         assert!(warning.contains("仅含首个工作表"), "{warning}");
+        assert!(verdict.extraction_incomplete);
 
         // 回退也失败：诊断注记照留并带原始错误（工作表级原因是用户的证据）。
-        let (markdown, warning) = super::spreadsheet_ingest_result(
+        let verdict = super::spreadsheet_ingest_result(
             Ok(("(values unavailable: boom)".into(), false, 1, 0)),
             || Err("soffice 不可用".into()),
         );
-        assert_eq!(markdown.as_deref(), Some("(values unavailable: boom)"));
-        assert_eq!(warning.as_deref(), Some("soffice 不可用"));
+        assert_eq!(
+            verdict.markdown.as_deref(),
+            Some("(values unavailable: boom)")
+        );
+        assert_eq!(verdict.warning.as_deref(), Some("soffice 不可用"));
+        assert!(verdict.extraction_incomplete);
 
         // 两者皆空：markdown=None，warning=原始错误。
-        let (markdown, warning) =
-            super::spreadsheet_ingest_result(Err("calamine 解析失败".into()), || {
-                Err("soffice 也不可用".into())
-            });
-        assert!(markdown.is_none());
-        assert_eq!(warning.as_deref(), Some("calamine 解析失败"));
+        let verdict = super::spreadsheet_ingest_result(Err("calamine 解析失败".into()), || {
+            Err("soffice 也不可用".into())
+        });
+        assert!(verdict.markdown.is_none());
+        assert_eq!(verdict.warning.as_deref(), Some("calamine 解析失败"));
+        assert!(verdict.extraction_incomplete);
     }
 
     #[test]

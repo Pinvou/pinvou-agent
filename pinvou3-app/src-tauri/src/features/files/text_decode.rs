@@ -144,6 +144,10 @@ enum Utf16Endian {
 /// 有 BOM 时是确定性判断；无 BOM 时只接受强信号：至少两个 code unit 的同一侧为 NUL、
 /// 覆盖至少一半采样对，且另一侧 NUL 数不到其四分之一。这能接住常见 ASCII/中文混合
 /// UTF-16，同时避免仅凭单个 NUL 把普通二进制误判成文本。
+///
+/// 采样长度按偶数对齐后计算 NUL 分布，但不要求整段字节为偶数长度：奇数长度的
+/// 强 UTF-16 信号也要先被识别出来，再由 [`decode_utf16`] 以「字节数不完整」拒绝，
+/// 而不是掉进 UTF-8 路径把 NUL 夹杂字节当作完整内容。
 fn detect_utf16(bytes: &[u8]) -> Option<(Utf16Endian, usize)> {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return Some((Utf16Endian::Little, 2));
@@ -151,7 +155,7 @@ fn detect_utf16(bytes: &[u8]) -> Option<(Utf16Endian, usize)> {
     if bytes.starts_with(&[0xFE, 0xFF]) {
         return Some((Utf16Endian::Big, 2));
     }
-    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
+    if bytes.len() < 4 {
         return None;
     }
 
@@ -219,6 +223,28 @@ fn decode_utf16(
     }
 }
 
+/// Whether a lossy UTF-8 reading looks like an otherwise-valid UTF-8 stream
+/// with one truncated/corrupted sequence, rather than genuine GBK bytes.
+///
+/// GB18030 accepts most even-length byte streams, so blindly decoding a
+/// truncated/corrupted UTF-8 CJK file as GB18030 yields complete-looking
+/// mojibake (e.g. UTF-8 "你好" cut to four bytes decodes as "浣犲"). When the
+/// lossy UTF-8 reading has at most one U+FFFD replacement and at least two
+/// decoded characters, prefer the lossy UTF-8 reading and mark it incomplete.
+/// Genuine GBK text (e.g. "中文测试"/"中文编码") yields many replacements and
+/// stays on the lossless GB18030 path.
+///
+/// Residual ambiguity (documented, accepted): genuine GB18030 bytes that
+/// happen to form near-valid UTF-8 — a lone 2-byte GBK character such as
+/// `B0 41`, or GBK pairs that are themselves valid UTF-8 and therefore pass
+/// the strict UTF-8 path — cannot be distinguished from corrupted UTF-8
+/// without external metadata. Near-valid cases conservatively report
+/// incomplete.
+fn looks_like_corrupt_utf8(lossy: &str) -> bool {
+    let replacements = lossy.chars().filter(|&c| c == '\u{fffd}').count();
+    replacements <= 1 && lossy.chars().count() >= 2
+}
+
 /// Decodes read bytes into text content, shared by `ingest_text` and
 /// `sniff_text_or_binary`.
 /// Returns `(content, warning, extraction_incomplete)`:
@@ -231,7 +257,10 @@ fn decode_utf16(
 ///   start is not polluted.
 /// - **strict UTF-8**: used directly, no warning.
 /// - **GB18030 / GBK**: strictly decoded to Unicode with a warning that the
-///   encoding was converted (lossless, benign warning, incomplete=false);
+///   encoding was converted (lossless, benign warning, incomplete=false),
+///   unless the lossy UTF-8 reading is near-valid (isolated truncated/corrupt
+///   sequence), in which case the lossy UTF-8 reading is kept and marked
+///   incomplete;
 /// - **other non-UTF-8**: last resort `from_utf8_lossy`, with an explicit note
 ///   that replacement characters may appear (characters lost, incomplete=true).
 pub(super) fn decode_text_bytes(bytes: &[u8]) -> (Option<String>, Option<String>, bool) {
@@ -244,16 +273,19 @@ pub(super) fn decode_text_bytes(bytes: &[u8]) -> (Option<String>, Option<String>
             (Some(s.to_string()), None, false)
         }
         Err(_) => {
-            if let Some(decoded) =
+            let lossy = String::from_utf8_lossy(bytes);
+            let decoded = if looks_like_corrupt_utf8(&lossy) {
+                None
+            } else {
                 encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(bytes)
-            {
+            };
+            if let Some(decoded) = decoded {
                 return (
                     Some(decoded.into_owned()),
                     Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into()),
                     false,
                 );
             }
-            let lossy = String::from_utf8_lossy(bytes);
             let s = lossy.strip_prefix('\u{feff}').unwrap_or(&lossy);
             // A replacement character means characters were genuinely lost:
             // mark incomplete. GBK/UTF-16 are complete lossless conversions
@@ -299,6 +331,87 @@ mod tests {
             assert!(markdown.is_none(), "{markdown:?}");
             assert!(warning.is_some(), "corrupt UTF-16 should explain failure");
             assert!(extraction_incomplete, "corrupt UTF-16 must be incomplete");
+        }
+    }
+
+    #[test]
+    fn no_bom_odd_utf16_is_detected_then_rejected_as_corrupt() {
+        // "hello" UTF-16LE/BE without BOM, missing the final byte. Detection
+        // must use the aligned NUL-distribution sample even though the total
+        // length is odd, then decode_utf16 rejects the truncated payload.
+        let little = [0x68, 0x00, 0x65, 0x00, 0x6c, 0x00, 0x6c, 0x00, 0x6f];
+        let big = [0x00, 0x68, 0x00, 0x65, 0x00, 0x6c, 0x00, 0x6c, 0x00];
+        assert_eq!(detect_utf16(&little), Some((Utf16Endian::Little, 0)));
+        assert_eq!(detect_utf16(&big), Some((Utf16Endian::Big, 0)));
+        for bytes in [little.as_slice(), big.as_slice()] {
+            let (markdown, warning, extraction_incomplete) = decode_text_bytes(bytes);
+            assert!(
+                markdown.is_none(),
+                "odd-length UTF-16 must yield no content: {markdown:?}"
+            );
+            let warning = warning.expect("corrupt UTF-16 should explain failure");
+            assert!(warning.contains("字节数不完整"), "{warning}");
+            assert!(extraction_incomplete);
+        }
+    }
+
+    #[test]
+    fn near_valid_utf8_is_incomplete_instead_of_complete_gb18030() {
+        // UTF-8 "你好" truncated after four bytes: E4 BD A0 E5. A blind
+        // GB18030 decode would report complete "浣犲"; prefer lossy UTF-8.
+        let truncated = [0xE4, 0xBD, 0xA0, 0xE5];
+        let (markdown, warning, extraction_incomplete) = decode_text_bytes(&truncated);
+        let markdown = markdown.expect("lossy UTF-8 still yields partial text");
+        assert_eq!(markdown, "你\u{fffd}");
+        assert!(
+            !markdown.contains('浣'),
+            "must not decode as GB18030 mojibake"
+        );
+        let warning = warning.expect("lossy decode must warn");
+        assert!(warning.contains("替换符"), "{warning}");
+        assert!(extraction_incomplete);
+
+        // UTF-8 "你好世界" with one corrupted byte replacing the final
+        // continuation: E4 BD A0 E5 A5 BD E4 B8 96 E7 95 41.
+        let corrupted = [
+            0xE4, 0xBD, 0xA0, 0xE5, 0xA5, 0xBD, 0xE4, 0xB8, 0x96, 0xE7, 0x95, 0x41,
+        ];
+        let (markdown, warning, extraction_incomplete) = decode_text_bytes(&corrupted);
+        let markdown = markdown.expect("lossy UTF-8 still yields partial text");
+        assert!(markdown.contains("你好世"), "{markdown}");
+        assert!(markdown.contains('\u{fffd}'), "{markdown}");
+        assert!(markdown.ends_with('A'), "{markdown}");
+        assert!(warning.expect("lossy decode must warn").contains("替换符"));
+        assert!(extraction_incomplete);
+
+        // UTF-16LE no-BOM "中文" (2D 4E 87 65) has no NULs, so the UTF-16
+        // signal misses it; a blind GB18030 decode would certify "-N噀"
+        // complete. The lossy UTF-8 reading has one replacement and is kept
+        // as incomplete partial text.
+        let utf16_cjk = [0x2D, 0x4E, 0x87, 0x65];
+        let (markdown, warning, extraction_incomplete) = decode_text_bytes(&utf16_cjk);
+        assert_eq!(markdown.as_deref(), Some("-N\u{fffd}e"));
+        assert!(warning.expect("lossy decode must warn").contains("替换符"));
+        assert!(extraction_incomplete);
+    }
+
+    #[test]
+    fn genuine_gbk_stays_lossless_and_complete() {
+        for (bytes, expected) in [
+            (
+                b"GBK-tail: \xD6\xD0\xCE\xC4\xB2\xE2\xCA\xD4".as_slice(),
+                "GBK-tail: 中文测试",
+            ),
+            (b"\xD6\xD0\xCE\xC4\xB1\xE0\xC2\xEB".as_slice(), "中文编码"),
+        ] {
+            let (markdown, warning, extraction_incomplete) = decode_text_bytes(bytes);
+            assert_eq!(markdown.as_deref(), Some(expected));
+            let warning = warning.expect("GB18030 conversion should warn");
+            assert!(warning.contains("GB18030/GBK"), "{warning}");
+            assert!(
+                !extraction_incomplete,
+                "lossless GB18030 conversion must stay complete"
+            );
         }
     }
 
