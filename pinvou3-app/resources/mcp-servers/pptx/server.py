@@ -615,7 +615,6 @@ def render(spec, out_path):
 #  MCP server 部分(make_pptx 工具 + JSON-RPC over stdio,骨架对齐 obsidian)
 #  上面是内联的渲染器(THEMES/版式/封面/render);下面是工具包装。
 # ════════════════════════════════════════════════════════════════
-import io
 import re
 
 # MCP 协议要求 UTF-8 stdio：Windows 默认 GBK，引擎透传的 C/legacy POSIX locale

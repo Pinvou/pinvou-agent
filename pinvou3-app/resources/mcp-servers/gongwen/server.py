@@ -8,7 +8,7 @@
 写作(文种/话术/序号)由 skill 指导模型产出进字段;此 server 只做确定性套版与校验,
 一个字不改写内容。渲染细节见同目录 gbt9704_styles.py。
 """
-import sys, os, io, json, re, shutil, stat, tempfile, time, argparse, difflib
+import sys, os, json, re, shutil, stat, tempfile, time, argparse, difflib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gbt9704_styles  # noqa: E402
