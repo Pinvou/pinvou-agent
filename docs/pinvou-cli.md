@@ -154,10 +154,19 @@ cargo build --manifest-path pinvou-cli/Cargo.toml --bin pinvou
   project directory cannot interleave working-tree restores. Before the workspace restore, `code checkpoints rewind` also runs the same backup-admission precheck as the desktop orchestrator (per-record 8 MiB cap + projected 32 MiB map budget, reserving the full 64-char checkpoint-id bound — stricter-than-authoritative by design): a refusal exits 1 with `backup precheck failed, aborting before any change` before ANY disk state moves, so both surfaces share one rejection semantics. `checkpoints undo` does NOT run that backup-admission precheck — on both surfaces it takes the operation-level rewind admission flock and then the undoability precheck only, using the caller-holds-lock sidecar readers while admission is held (so a corrupt or oversized sidecar is surfaced and quarantined under the held lock instead of self-conflicting in `TryLockAndRecheck`).
   On both desktop and CLI, checkpoint `rewind` and `undo` acquire that
   cross-process operation-level rewind admission flock (`lock_rewind_admission`
-  on `_rewound_turns.json.lock`) BEFORE the per-session/per-root locks or turn
-  reservation, stale-snapshot reconciliation, and precheck, holding it across
-  workspace restore and transcript truncate/restore; lock order is consistently
-  admission → root lock. `lock_rewind_admission` polls `try_lock` every 25 ms up
+  on `_rewound_turns.json.lock`) before the per-root lock, turn reservation,
+  stale-snapshot reconciliation, and precheck, holding it across workspace
+  restore and transcript truncate/restore; on both surfaces the order is
+  admission → root lock, so an admission waiter never holds a per-root lock
+  that would block rewind/undo of other sessions on that root. The
+  per-session lock sits on different sides of the flock per surface: the
+  desktop has no cross-process session lock (its guards are process-local),
+  while the CLI takes the per-session mutation lock FIRST and only then parks
+  on the admission flock — a CLI waiter therefore holds the session lock for
+  up to the 180 s admission budget, so concurrent same-session CLI commands
+  fail fast with `{action}_busy` (exit 1) instead of queueing behind the wait;
+  this is deadlock-free because the waiter holds no per-root lock.
+  `lock_rewind_admission` polls `try_lock` every 25 ms up
   to `REWIND_ADMISSION_LOCK_WAIT` (180 s) and fails closed with an explicit
   timeout error before any irreversible change. Two-tier lock budgets cover the
   two hold durations: the long 180 s admission lock for operation-level
@@ -199,7 +208,7 @@ cargo build --manifest-path pinvou-cli/Cargo.toml --bin pinvou
   builds the live set from that same parse, and aborts without deleting
   anything whenever the live set cannot be positively established
   (missing/corrupt/unreadable/over-cap index); only with a proven live set
-  does it reclaim leaked `refs/checkpoints/c<seq>-<nanos>` refs older than 60 s
+  does it reclaim leaked `refs/checkpoints/c<seq>-<nanos>` refs older than 300 s
   absent from it — never touching `refs/checkpoints/head`, nested or
   non-standard names, or younger refs, and deleting via compare-and-swap on
   the listed object sha.

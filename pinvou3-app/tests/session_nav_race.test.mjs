@@ -245,6 +245,30 @@ test('archiveSession（scheduled run）：归档失败且无导航 → active/co
   assert.deepEqual(rt.state.scheduledRunContext, { sessionId: 'sched-run-1' });
 });
 
+test('archiveSession（scheduled run）：归档 Err 无淘汰事件、runs 磁盘真值无此 id → 不拽回 ghost，不复活行', async () => {
+  // 半提交归档 Err 的形态：session:deleted 未送达，但 runs 回读（定时运行
+  // 会话的磁盘真值，refreshHistoryList 只管普通会话）里该 id 已消失——
+  // 与普通会话分支的 ghost 守卫同源：回滚不得把 ghost id 拽回
+  // active/scheduledRunContext，乐观回滚的 recentRuns 行也不得复活。
+  const rt = loadSessionsFeature({
+    loadScheduledTaskRecentRuns() {
+      rt.state.scheduledTaskRecentRuns = [];
+      return Promise.resolve([]);
+    },
+  });
+  rt.state.activeSessionId = 'sched-run-1';
+  rt.state.scheduledRunContext = { sessionId: 'sched-run-1' };
+  rt.state.scheduledTaskRecentRuns = [{ sessionId: 'sched-run-1', runId: 'run-1' }];
+  const set = rt.defer('set_session_archived');
+  const p = rt.api.archiveSession('sched-run-1');
+  await new Promise(r => { setTimeout(r, 0); });
+  set.reject(new Error('backend down'));
+  assert.equal(await p, false);
+  assert.equal(rt.state.activeSessionId, null, '磁盘真值已无此 id，回滚不得留下 ghost activeSessionId');
+  assert.equal(rt.state.scheduledRunContext, null, 'ghost id 的 scheduledRunContext 不得成对复活');
+  assert.deepEqual(rt.state.scheduledTaskRecentRuns, [], '已消失会话的 recentRuns 行不得复活');
+});
+
 // ── retention_evicted consumption and half-committed Err disk-truth refresh (PR #1025 review) ──
 
 test('toggleSessionPinned：unpin 返回 retention_evicted → 调用删除清理（列表/缓冲/监听器）', async () => {

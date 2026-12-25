@@ -717,13 +717,19 @@ const DELETE_GATE_WAIT: Duration = Duration::from_secs(2);
 /// (per [`DeleteGateRecheck`]), and a record that no longer matches is kept
 /// (`Ok(false)`, engine reclaimed, nothing deleted) instead of destroyed.
 ///
+/// The `forget` cleanup and the deleted-outcome `after_deleted` leg (e.g.
+/// late-sweep scheduling) run inside the detached delete task, so a
+/// cancellation of the awaiting future between spawn and join cannot skip
+/// them behind an already-committed on-disk delete.
+///
 /// `gate_wait` bounds the turn-gate acquisition for the headless one-shot
 /// lanes (round-49): `Some(DELETE_GATE_WAIT)` gives up on a gate still held
 /// past the budget — keep the session, touch nothing, report `Ok(false)` —
 /// instead of waiting out a live turn. `None` (the GUI chat delete and the
 /// aux reset) keeps the historical unbounded wait: an interactive caller
 /// chose to wait for the session to become deletable.
-async fn delete_chat_session_with_gate<F, Fut, G>(
+#[allow(clippy::too_many_arguments)]
+async fn delete_chat_session_with_gate<F, Fut, G, H>(
     turn_locks: &SessionTurnLocks,
     store: &SessionStore,
     session_id: &str,
@@ -731,11 +737,22 @@ async fn delete_chat_session_with_gate<F, Fut, G>(
     recheck: DeleteGateRecheck,
     evict_locked: F,
     forget: G,
+    after_deleted: H,
 ) -> Result<bool>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = ()>,
-    G: FnOnce(),
+    // `Send + 'static`: the forget half is owned by the DETACHED delete task
+    // below, so the cleanup survives the awaiting future's cancellation.
+    G: FnOnce() + Send + 'static,
+    // The deleted-outcome leg (`after_deleted`, e.g. the late-sweep
+    // scheduling) rides in the same detached task for the same reason: a
+    // cancelled awaiter can no longer schedule it, and the committed delete
+    // then loses its resurrection backstop. It fires only on a finished Ok
+    // delete: the keep-dispositions (gate timeout / recheck skip) return
+    // before the task is ever spawned, so `FnOnce()` carries the whole
+    // contract (the historical `deleted` bool was always true on this path).
+    H: FnOnce() + Send + 'static,
 {
     let turn_lock = turn_locks.for_session(session_id).await;
     let turn_guard = match gate_wait {
@@ -785,15 +802,25 @@ where
     // SessionStore::delete polls the cross-process rewind admission flock for
     // up to 180 s (std::thread::sleep loop): never run it directly on a Tokio
     // worker thread. The owned turn guard moves into a spawned task that owns
-    // the offloaded delete; if this outer future is cancelled while the delete
-    // is still in flight, the task keeps the per-session turn gate held until
-    // the blocking delete (and its join) completes; on the normal path the
-    // task returns the guard so it still spans `forget` and timing cleanup.
+    // the offloaded delete AND the post-delete cleanup: if this outer future
+    // is cancelled while the delete is still in flight, the task keeps the
+    // per-session turn gate held until the blocking delete (and its join)
+    // completes, and then still runs the success-path `forget` / timing
+    // cleanup / `after_deleted` leg itself — a cancelled awaiter can no
+    // longer run them, and skipping them behind a committed on-disk delete
+    // would leak the pool registries (watcher shields, turn lifecycles,
+    // shell tasks/managers, eval snapshots), the timing turn-queue keys, and
+    // the deleted directory's resurrection backstop. The cleanup keeps the
+    // historical success-path semantics: it runs exactly once, only when the
+    // delete attempt finished Ok (an Err still keeps the registries, as the
+    // pre-detach `delete_result?` ordering did), and the owned turn guard
+    // still spans it.
     // Headless lanes pass a bounded gate wait, so their cleanup delete uses
     // the matching bounded admission wait instead of the unbounded GUI
     // `delete`.
     let delete_store: SessionStore = SessionStore::clone(store);
     let delete_id = session_id.to_string();
+    let clear_id = session_id.to_string();
     let delete_admission_wait = gate_wait;
     let delete_task = tokio::spawn(async move {
         let delete_result = tokio::task::spawn_blocking(move || match delete_admission_wait {
@@ -803,21 +830,28 @@ where
         .await
         .map_err(|error| anyhow::anyhow!("session delete task join failed: {error}"))
         .and_then(|result| result);
+        if delete_result.is_ok() {
+            forget();
+            // timing is process-level state within the same feature, so keys
+            // can be cleared directly (no dependency inversion needed). This
+            // covers paths that bypass the app composition root where the
+            // SessionPurgedHook is not registered (eval teardown, tests):
+            // unpaired turn-queue keys pinned by session id would otherwise
+            // grow unbounded under create/delete cycles like GAIA. Idempotent
+            // overlap with the hook cleanup fired from store.delete; no
+            // duplicated side effects.
+            crate::features::assistant::timing::clear_session(&clear_id);
+            // The keep-dispositions (gate timeout / recheck skip) return
+            // before this task is ever spawned, so reaching here is the
+            // committed-delete outcome the caller's `deleted` leg observed.
+            after_deleted();
+        }
         (delete_result, turn_guard)
     });
     let (delete_result, _turn) = delete_task
         .await
         .map_err(|error| anyhow::anyhow!("session delete task join failed: {error}"))?;
     delete_result?;
-    forget();
-    // timing is process-level state within the same feature, so keys can
-    // be cleared directly (no dependency inversion needed). This covers
-    // paths that bypass the app composition root where the
-    // SessionPurgedHook is not registered (eval teardown, tests): unpaired
-    // turn-queue keys pinned by session id would otherwise grow unbounded
-    // under create/delete cycles like GAIA. Idempotent overlap with the
-    // hook cleanup fired from store.delete; no duplicated side effects.
-    crate::features::assistant::timing::clear_session(session_id);
     Ok(true)
 }
 
@@ -869,12 +903,13 @@ async fn reset_aux_session_delete_with_gate<F, Fut, G>(
 where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = ()>,
-    G: FnOnce(&str),
+    G: FnOnce(&str) + Send + 'static,
 {
     let Some(aux_id) = store.aux_session_id(main_id) else {
         return Ok(None);
     };
     let evict_id = aux_id.clone();
+    let forget_id = aux_id.clone();
     delete_chat_session_with_gate(
         turn_locks,
         store,
@@ -886,7 +921,11 @@ where
         // stays unconditional under the round-26 enum.
         DeleteGateRecheck::Unconditional,
         || evict_locked(evict_id),
-        || forget(aux_id.as_str()),
+        move || forget(forget_id.as_str()),
+        // Aux sessions skip the late sweep entirely (round-30 B8): their id
+        // is derived, so a reset (reopen-topic) recreate within the sweep
+        // delay window reuses the same directory the sweep would remove.
+        || {},
     )
     .await?;
     Ok(Some(aux_id))
@@ -3375,8 +3414,16 @@ impl EnginePool {
     /// reclaim the aux engine instead of orphaning it. Never substitute a bare
     /// `store.delete` for this method on a chat session.
     pub(crate) async fn delete_chat_session(&self, session_id: &str) -> Result<()> {
-        let deleted = delete_chat_session_with_aux_cascade(&self.store, session_id, |id| {
+        delete_chat_session_with_aux_cascade(&self.store, session_id, |id| {
             let id = id.to_string();
+            // The forget half and the deleted-outcome late sweep must be
+            // `'static` so they ride in the gated delete's DETACHED task
+            // (see `delete_chat_session_with_gate`): a caller cancelling the
+            // awaiting future after the disk delete committed must still get
+            // the registry cleanup and the sweep scheduling.
+            let forget_pool = self.clone();
+            let forget_id = id.clone();
+            let sweep_id = id.clone();
             async move {
                 delete_chat_session_with_gate(
                     &self.turn_locks,
@@ -3387,31 +3434,35 @@ impl EnginePool {
                     None,
                     DeleteGateRecheck::Unconditional,
                     || self.evict_locked(&id),
-                    || self.forget_session(&id),
+                    move || forget_pool.forget_session(&forget_id),
+                    move || {
+                        // The bare `agent` is available to **all** sessions (not only those
+                        // with the multi-agent toggle on), and the background ledger write
+                        // after the foundation cancels sub-agents (write_json_atomic recreates
+                        // the parent directory) can resurrect the just-deleted sessions/<id>/.
+                        // A missing directory is the common case and costs nothing; once
+                        // Shutdown is processed no new writes happen, so it always converges.
+                        // Aux sessions skip the sweep (round-30 B8): their id is derived
+                        // (`aux-{parent_id}`), so a reset (reopen-topic) recreate within the
+                        // 2s/6s delay window reuses the same directory the stale sweep would
+                        // remove — and the sweep's premise is structurally false for aux
+                        // anyway (a read-only scoped tool at most ⇒ no subagents, no shell, no
+                        // background ledger writer that could resurrect the directory).
+                        // Keep-dispositions (stub cleanup) never reach this leg: the
+                        // hook only fires on a committed delete (see the task in
+                        // `delete_chat_session_with_gate`).
+                        if !crate::features::sessions::is_aux_session_id(&sweep_id) {
+                            Self::schedule_late_sweep(
+                                crate::platform::paths::sessions_root().join(&sweep_id),
+                                "late sweep of deleted chat",
+                            );
+                        }
+                    },
                 )
                 .await
             }
         })
         .await?;
-        // The bare `agent` is available to **all** sessions (not only those
-        // with the multi-agent toggle on), and the background ledger write
-        // after the foundation cancels sub-agents (write_json_atomic recreates
-        // the parent directory) can resurrect the just-deleted sessions/<id>/.
-        // A missing directory is the common case and costs nothing; once
-        // Shutdown is processed no new writes happen, so it always converges.
-        // Aux sessions skip the sweep (round-30 B8): their id is derived
-        // (`aux-{parent_id}`), so a reset (reopen-topic) recreate within the
-        // 2s/6s delay window reuses the same directory the stale sweep would
-        // remove — and the sweep's premise is structurally false for aux
-        // anyway (a read-only scoped tool at most ⇒ no subagents, no shell, no
-        // background ledger writer that could resurrect the directory). The `deleted` leg
-        // (#504) also keeps a keep-disposition (stub cleanup) from sweeping.
-        if deleted && !crate::features::sessions::is_aux_session_id(session_id) {
-            Self::schedule_late_sweep(
-                crate::platform::paths::sessions_root().join(session_id),
-                "late sweep of deleted chat",
-            );
-        }
         Ok(())
     }
 
@@ -3477,7 +3528,12 @@ impl EnginePool {
             |aux_id| async move {
                 self.evict_locked(&aux_id).await;
             },
-            |aux_id| self.forget_session(aux_id),
+            {
+                // `'static` forget half: it rides in the gated delete's
+                // DETACHED task (see `delete_chat_session_with_gate`).
+                let forget_pool = self.clone();
+                move |aux_id| forget_pool.forget_session(aux_id)
+            },
         )
         .await?;
         // The create result rides next to `deleted_aux` instead of behind
@@ -3540,6 +3596,14 @@ impl EnginePool {
         deleted_label: &'static str,
         failed_label: &'static str,
     ) -> Result<()> {
+        // The forget half and the deleted-outcome late sweep must be
+        // `'static` so they ride in the gated delete's DETACHED task (see
+        // `delete_chat_session_with_gate`): a caller cancelling the awaiting
+        // future after the disk delete committed must still get the registry
+        // cleanup and the sweep scheduling.
+        let forget_pool = self.clone();
+        let forget_id = session_id.to_string();
+        let sweep_id = session_id.to_string();
         let deleted = delete_chat_session_with_gate(
             &self.turn_locks,
             &self.store,
@@ -3547,11 +3611,16 @@ impl EnginePool {
             Some(DELETE_GATE_WAIT),
             recheck,
             || self.evict_locked(session_id),
-            || self.forget_session(session_id),
+            move || forget_pool.forget_session(&forget_id),
+            move || {
+                Self::schedule_late_sweep(
+                    crate::platform::paths::sessions_root().join(&sweep_id),
+                    deleted_label,
+                );
+            },
         )
         .await;
-        let deleted = match deleted {
-            Ok(deleted) => deleted,
+        match deleted {
             // Same failed-delete backstop as `delete_eval_session`: the
             // in-memory entry must not linger on a failed delete, and the
             // late sweep retries the disk cleanup. The sweep is
@@ -3569,12 +3638,9 @@ impl EnginePool {
                 );
                 return Err(error);
             }
-        };
-        if deleted {
-            Self::schedule_late_sweep(
-                crate::platform::paths::sessions_root().join(session_id),
-                deleted_label,
-            );
+            // The deleted-outcome late sweep moved into the detached task's
+            // `after_deleted` leg.
+            Ok(_) => {}
         }
         Ok(())
     }
@@ -3665,12 +3731,26 @@ impl EnginePool {
         may_remove: impl FnOnce() -> bool,
         mut report: impl FnMut(String),
     ) -> bool {
-        let Some(_admission) = crate::features::sessions::try_lock_rewind_admission() else {
-            report(format!(
-                "[engine_pool] {label} {} skipped: rewind admission held",
-                dir.display()
-            ));
-            return false;
+        // Tri-state on purpose: a broken lock path (`Error`) logged as
+        // "admission held" would read as ordinary contention forever, hiding
+        // the real fault (the purge path's TryLockRewind::Error distinction
+        // exists for the same reason).
+        let _admission = match crate::features::sessions::try_lock_rewind_admission_tri_state() {
+            crate::features::sessions::TryLockRewind::Acquired(file) => Some(file),
+            crate::features::sessions::TryLockRewind::Contended => {
+                report(format!(
+                    "[engine_pool] {label} {} skipped: rewind admission held",
+                    dir.display()
+                ));
+                return false;
+            }
+            crate::features::sessions::TryLockRewind::Error(error) => {
+                report(format!(
+                    "[engine_pool] {label} {} skipped: rewind admission lock unavailable: {error}",
+                    dir.display()
+                ));
+                return false;
+            }
         };
         if !may_remove() {
             return false;
@@ -8281,7 +8361,8 @@ mod scheduled_model_tests {
                 || async move {
                     delete_engine.store(false, Ordering::Release);
                 },
-                || delete_forgotten.store(true, Ordering::Release),
+                move || delete_forgotten.store(true, Ordering::Release),
+                || {},
             )
             .await
         });
@@ -8477,6 +8558,7 @@ mod scheduled_model_tests {
                 }
             },
             move || forget_probe.store(true, Ordering::Release),
+            || {},
         )
         .await
         .expect("the gate timeout must not be an error");
@@ -8610,6 +8692,7 @@ mod scheduled_model_tests {
                     steps.lock().unwrap().push("evict-aux");
                 },
                 || {},
+                || {},
             )
             .await
             .expect("delete aux session");
@@ -8627,6 +8710,7 @@ mod scheduled_model_tests {
                     engine.store(false, Ordering::Release);
                     steps.lock().unwrap().push("evict-main");
                 },
+                || {},
                 || {},
             )
             .await
@@ -8702,6 +8786,7 @@ mod scheduled_model_tests {
             None,
             DeleteGateRecheck::Unconditional,
             || async {},
+            || {},
             || {},
         )
         .await
@@ -8780,6 +8865,7 @@ mod scheduled_model_tests {
             DeleteGateRecheck::StillAStub,
             || async {},
             || {},
+            || {},
         )
         .await
         .expect("guarded delete");
@@ -8805,6 +8891,7 @@ mod scheduled_model_tests {
             None,
             DeleteGateRecheck::StillAStub,
             || async {},
+            || {},
             || {},
         )
         .await
@@ -8854,6 +8941,7 @@ mod scheduled_model_tests {
             DeleteGateRecheck::StillFactoryTitled,
             || async {},
             || {},
+            || {},
         )
         .await
         .expect("guarded delete");
@@ -8879,6 +8967,7 @@ mod scheduled_model_tests {
             None,
             DeleteGateRecheck::StillFactoryTitled,
             || async {},
+            || {},
             || {},
         )
         .await
@@ -8906,6 +8995,7 @@ mod scheduled_model_tests {
             None,
             DeleteGateRecheck::StillAStub,
             || async {},
+            || {},
             || {},
         )
         .await
@@ -12824,6 +12914,7 @@ mod tests {
                             DeleteGateRecheck::Unconditional,
                             || async {},
                             || {},
+                            || {},
                         )
                         .await
                     }));
@@ -12940,7 +13031,10 @@ mod tests {
     /// Finding 5: cancelling the outer gated-delete future must not release
     /// the per-session turn gate while the offloaded durable delete is still
     /// blocked on the rewind admission flock. The spawned task owns the owned
-    /// turn guard until the blocking delete (and its join) finishes.
+    /// turn guard until the blocking delete (and its join) finishes — and the
+    /// success-path cleanup (forget half, timing turn-queue clear,
+    /// deleted-outcome leg) rides in the SAME detached task, so the aborted
+    /// awaiter cannot skip it behind the committed on-disk delete.
     #[tokio::test]
     async fn cancelled_gated_delete_keeps_turn_gate_while_delete_is_in_flight() {
         use crate::features::assistant::engine_pool::{
@@ -12948,6 +13042,7 @@ mod tests {
         };
         use crate::features::sessions::SessionStore;
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
         let (_env_lock, _env_restore) =
@@ -12974,6 +13069,20 @@ mod tests {
         let task_locks = Arc::clone(&locks);
         let task_store = SessionStore::clone(&store);
         let task_id = session_id.clone();
+        // The cleanup probes: the forget half (pool registries) and the
+        // deleted-outcome leg (late sweep) must run inside the DETACHED task
+        // even though the awaiting future is aborted below.
+        let forgotten = Arc::new(AtomicBool::new(false));
+        let swept = Arc::new(AtomicBool::new(false));
+        let task_forgotten = forgotten.clone();
+        let task_swept = swept.clone();
+        // Seed a turn-queue entry so the detached task's timing cleanup has
+        // something to clear (the eval-submit backstop scenario).
+        crate::features::assistant::timing::start_turn(&session_id);
+        assert!(
+            crate::features::assistant::timing::has_queued_active_turn(&session_id),
+            "precondition: turn already queued"
+        );
         let delete = tokio::spawn(async move {
             delete_chat_session_with_gate(
                 &task_locks,
@@ -12982,7 +13091,8 @@ mod tests {
                 None,
                 DeleteGateRecheck::Unconditional,
                 || async {},
-                || {},
+                move || task_forgotten.store(true, Ordering::Release),
+                move || task_swept.store(true, Ordering::Release),
             )
             .await
         });
@@ -13018,6 +13128,21 @@ mod tests {
         assert!(
             store.load(&session_id).is_err(),
             "the in-flight delete must have completed once the guard was released"
+        );
+        assert!(
+            forgotten.load(Ordering::Acquire),
+            "the detached task must still run the forget half (pool registries) \
+             after the outer future was aborted"
+        );
+        assert!(
+            swept.load(Ordering::Acquire),
+            "the detached task must still run the deleted-outcome leg (late sweep) \
+             after the outer future was aborted"
+        );
+        assert!(
+            !crate::features::assistant::timing::has_queued_active_turn(&session_id),
+            "the detached task must still clear the session's timing turn-queue \
+             after the outer future was aborted"
         );
 
         let _ = std::fs::remove_dir_all(&home);

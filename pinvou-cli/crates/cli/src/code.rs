@@ -5882,8 +5882,11 @@ fn checkpoints_rewind(
     ) {
         Ok(revision) => Some(revision),
         Err(error) => {
+            // 与 GUI 同语义（app/commands/checkpoints.rs 的「跳过重试回退绑定」）：
+            // current_revision = None 除了跳过陈旧快照对账，也让失败重试的
+            // PreRestore 重绑定（checkpoint_trees_match 同树证明）一并跳过。
             note!(
-                "[pinvou-cli] transcript revision failed (stale reconciliation skipped): {error:#}"
+                "[pinvou-cli] transcript revision failed (stale reconciliation skipped; retry PreRestore rebinding also skipped): {error:#}"
             );
             None
         }
