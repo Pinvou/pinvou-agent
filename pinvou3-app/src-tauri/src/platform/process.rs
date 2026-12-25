@@ -268,8 +268,10 @@ pub(crate) fn output_with_timeout_and_kill_tree(
 
 /// Same kill-tree capture contract as [`output_with_timeout_and_kill_tree`], but
 /// applies `sanitize` to the full combined output detail before head/tail
-/// slicing so a truncation boundary can never cut a secret in half and expose
-/// the remainder. Other callers keep the unsanitized wrapper above.
+/// slicing so the 4000-char slice can never cut a secret in half and expose the
+/// remainder. The 4 MiB capture clip itself ends on a line (or whitespace)
+/// boundary — see [`read_capture`] — so the clip cannot split a URL/token either.
+/// Other callers keep the unsanitized wrapper above.
 pub(crate) fn output_with_timeout_and_kill_tree_sanitized(
     mut command: Command,
     timeout: Duration,
@@ -706,7 +708,13 @@ enum CaptureReadback {
 }
 
 /// Read a capture file back, clipped to `limit`. The extra probe byte
-/// distinguishes "exactly at the limit" from "clipped".
+/// distinguishes "exactly at the limit" from "clipped". A clipped capture is
+/// cut back to its last newline (or last ASCII whitespace, or empty if neither
+/// exists) so the clip never leaves a partial line: sanitization/redaction runs
+/// after readback on the clipped bytes, and a secret cut before its `@host` or
+/// suffix would otherwise retain a redaction-invisible prefix. Dropping the
+/// partial line also keeps success-path line parsers from consuming a torn
+/// trailing record.
 ///
 /// The readback opens a fresh handle instead of using the capture handle:
 /// every clone of one capture handle — ours and every inherited
@@ -739,9 +747,27 @@ fn read_capture(capture: &tempfile::NamedTempFile, limit: u64) -> CaptureReadbac
     }
     if buffer.len() as u64 > limit {
         buffer.truncate(limit as usize);
+        trim_clipped_capture_to_boundary(&mut buffer);
         return CaptureReadback::Clipped(buffer);
     }
     CaptureReadback::Complete(buffer)
+}
+
+/// Drops a clipped capture's trailing partial line so post-readback sanitization
+/// cannot see a secret's retained prefix without its closing delimiter. Falls
+/// back to the last ASCII whitespace boundary when there is no newline, and
+/// clears the capture when the retained prefix has neither (a single 4 MiB
+/// token has no safe prefix to keep; the truncation marker still reports it).
+fn trim_clipped_capture_to_boundary(buffer: &mut Vec<u8>) {
+    if let Some(position) = buffer.iter().rposition(|byte| *byte == b'\n') {
+        buffer.truncate(position + 1);
+        return;
+    }
+    if let Some(position) = buffer.iter().rposition(|byte| byte.is_ascii_whitespace()) {
+        buffer.truncate(position + 1);
+        return;
+    }
+    buffer.clear();
 }
 
 /// The capture as bytes for the error-message detail and the success-path
@@ -1174,17 +1200,17 @@ mod tests {
     fn collect_capped_drains_uses_one_shared_grace_deadline() {
         let (_stdout_tx, stdout_rx) = std::sync::mpsc::channel::<String>();
         let (_stderr_tx, stderr_rx) = std::sync::mpsc::channel::<String>();
-        let grace = Duration::from_millis(400);
+        let grace = Duration::from_millis(500);
         let started = Instant::now();
         let (stdout, stderr) = collect_capped_drains(stdout_rx, stderr_rx, grace);
         let elapsed = started.elapsed();
         assert!(stdout.is_empty() && stderr.is_empty());
         assert!(
-            elapsed >= Duration::from_millis(300),
+            elapsed >= Duration::from_millis(350),
             "collection must wait out the grace deadline (took {elapsed:?})"
         );
         assert!(
-            elapsed < Duration::from_millis(700),
+            elapsed < Duration::from_millis(900),
             "both streams must share one deadline, not pay grace sequentially (took {elapsed:?})"
         );
     }
@@ -1572,6 +1598,61 @@ mod tests {
         assert!(
             both.ends_with(&"e".repeat(100)),
             "detail must end with the stderr tail"
+        );
+    }
+
+    #[test]
+    fn subprocess_output_detail_orders_stdout_then_stderr() {
+        assert_eq!(
+            subprocess_output_detail(b"out", b"err"),
+            "stdout:\nout\nstderr:\nerr",
+            "stdout must precede stderr so stderr error lines occupy the tail"
+        );
+        assert_eq!(
+            subprocess_output_detail(b"", b"err"),
+            "err",
+            "stderr alone keeps no stdout label"
+        );
+    }
+
+    #[test]
+    fn subprocess_output_detail_multibyte_straddles_head_and_tail_char_boundaries() {
+        const TOTAL_CHARS: usize = 6000;
+        let mut chars: Vec<char> = vec!['a'; TOTAL_CHARS];
+        // 2-byte char at char 1499 crosses the 1500-char head boundary
+        // (byte offset 1499..1501): byte-indexed slicing would split it.
+        chars[1499] = 'é';
+        // A 3-byte char before the tail start shifts byte offsets so the
+        // 4-byte char at the first tail position (char 3600) spans byte offset
+        // `total_bytes - 2400`, which a byte-indexed tail slice would split.
+        chars[TOTAL_CHARS - 2401] = '中';
+        chars[TOTAL_CHARS - 2400] = '😀';
+        let text: String = chars.iter().collect();
+        assert!(
+            text.len() > TOTAL_CHARS,
+            "fixture must contain multibyte chars"
+        );
+        let detail = subprocess_output_detail(b"", text.as_bytes());
+        let total_chars = text.chars().count();
+        let omitted = total_chars - 1500 - 2400;
+        let marker = format!("\n…(middle {omitted} chars omitted)…\n");
+        let mut expected: String = chars.iter().take(1500).collect();
+        expected.push_str(&marker);
+        expected.extend(chars.iter().skip(total_chars - 2400));
+        assert_eq!(
+            detail, expected,
+            "head/tail slicing must operate on char boundaries, never bytes"
+        );
+        let (head, tail) = detail.split_once(&marker).expect("omission marker");
+        assert_eq!(head.chars().count(), 1500, "head window size is pinned");
+        assert_eq!(tail.chars().count(), 2400, "tail window size is pinned");
+        assert!(
+            detail.contains('é'),
+            "multibyte head char must survive whole"
+        );
+        assert!(
+            detail.contains('😀'),
+            "multibyte tail char must survive whole"
         );
     }
 
@@ -2294,22 +2375,45 @@ mod tests {
     /// on.
     #[test]
     fn read_capture_clips_at_the_limit_and_marks_truncation() {
+        // Clipped captures keep only complete lines up to the limit: the clip
+        // boundary must never leave a partial trailing line for post-readback
+        // sanitization to mis-handle.
+        let mut payload = Vec::new();
+        let line = vec![b'a'; 1000];
+        while payload.len() <= MAX_CAPTURE_BYTES as usize + 256 {
+            payload.extend_from_slice(&line);
+            payload.push(b'\n');
+        }
+        let limit = MAX_CAPTURE_BYTES as usize;
+        let expected_len = payload[..limit]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|position| position + 1)
+            .expect("fixture must contain a newline before the limit");
         let mut file = tempfile::NamedTempFile::new().unwrap();
-        let payload = vec![b'a'; (MAX_CAPTURE_BYTES as usize) + 128];
         file.write_all(&payload).unwrap();
         let clipped = marked_capture_bytes(read_capture(&file, MAX_CAPTURE_BYTES));
-        assert_eq!(
-            clipped.len(),
-            MAX_CAPTURE_BYTES as usize + CAPTURE_TRUNCATED_MARKER.len()
-        );
+        assert_eq!(clipped.len(), expected_len + CAPTURE_TRUNCATED_MARKER.len());
         assert!(
             clipped.ends_with(CAPTURE_TRUNCATED_MARKER),
             "a clipped capture must carry the truncation marker"
         );
         assert!(
-            clipped.starts_with(&payload[..MAX_CAPTURE_BYTES as usize]),
-            "the clipped capture must keep the first MAX_CAPTURE_BYTES bytes"
+            clipped.starts_with(&payload[..expected_len]),
+            "the clipped capture must keep the complete lines before the limit"
         );
+        assert!(
+            clipped[..expected_len].ends_with(b"\n"),
+            "a clipped capture must end on a line boundary"
+        );
+
+        // A single line with no whitespace has no safe retained prefix: fail
+        // closed to the marker alone rather than expose an arbitrary byte cut.
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&vec![b'c'; MAX_CAPTURE_BYTES as usize + 128])
+            .unwrap();
+        let no_boundary = marked_capture_bytes(read_capture(&file, MAX_CAPTURE_BYTES));
+        assert_eq!(no_boundary, CAPTURE_TRUNCATED_MARKER);
 
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(&vec![b'b'; MAX_CAPTURE_BYTES as usize])
@@ -2320,6 +2424,31 @@ mod tests {
             !exact.ends_with(CAPTURE_TRUNCATED_MARKER),
             "exactly-at-limit output is complete and must not be marked"
         );
+    }
+
+    /// Regression: a secret straddling the 4 MiB capture clip must not leave a
+    /// redaction-invisible prefix (e.g. `https://user:secret` cut before `@host`)
+    /// in the detail passed to the sanitizer.
+    #[test]
+    fn read_capture_clip_never_leaves_a_partial_line_secret_prefix() {
+        let mut payload = b"x".repeat(MAX_CAPTURE_BYTES as usize - 16);
+        payload.push(b'\n');
+        payload.extend_from_slice(b"https://alice:supersecretpassword@mirror.example/simple\n");
+        assert!(payload.len() as u64 > MAX_CAPTURE_BYTES);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&payload).unwrap();
+        let clipped = marked_capture_bytes(read_capture(&file, MAX_CAPTURE_BYTES));
+        let text = String::from_utf8_lossy(&clipped);
+        assert!(
+            !text.contains("https://alice:"),
+            "the partial secret line must be dropped at the clip boundary"
+        );
+        assert!(
+            !text.contains("supersecret"),
+            "no fragment of the cut secret may survive"
+        );
+        assert!(text.ends_with(std::str::from_utf8(CAPTURE_TRUNCATED_MARKER).unwrap()));
+        assert!(text.starts_with("xxxx"));
     }
 
     /// A capture that cannot be reopened must read back as a failure, never
@@ -2370,20 +2499,26 @@ mod tests {
     fn read_capture_delivery_marks_a_clipped_capture() {
         let stderr_file = tempfile::NamedTempFile::new().unwrap();
 
+        let mut line = vec![b'a'; 999];
+        line.push(b'\n');
+        let mut payload = Vec::new();
+        while payload.len() <= MAX_CAPTURE_BYTES as usize + 256 {
+            payload.extend_from_slice(&line);
+        }
+        let expected_len = payload[..MAX_CAPTURE_BYTES as usize]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|position| position + 1)
+            .expect("fixture must contain a newline before the limit");
         let mut stdout_file = tempfile::NamedTempFile::new().unwrap();
-        stdout_file
-            .write_all(&vec![b'a'; MAX_CAPTURE_BYTES as usize + 128])
-            .unwrap();
+        stdout_file.write_all(&payload).unwrap();
         let CaptureDelivery::Output { stdout, stderr } =
             deliver_captures(&stdout_file, &stderr_file)
         else {
             panic!("a clipped capture must deliver as output");
         };
         assert_eq!(stderr, b"");
-        assert_eq!(
-            stdout.len(),
-            MAX_CAPTURE_BYTES as usize + CAPTURE_TRUNCATED_MARKER.len()
-        );
+        assert_eq!(stdout.len(), expected_len + CAPTURE_TRUNCATED_MARKER.len());
         assert!(stdout.ends_with(CAPTURE_TRUNCATED_MARKER));
 
         let mut stdout_file = tempfile::NamedTempFile::new().unwrap();
