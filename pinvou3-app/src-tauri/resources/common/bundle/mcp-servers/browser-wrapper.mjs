@@ -1201,8 +1201,13 @@ const MANAGED_UPSTREAM_SETTLEMENT_GRACE_MS = 5_000;
 // the protocol queue's 1MB backlog cap before its write chain drains once, so
 // a draining peer would lose every rejection. Yielding between batches lets
 // the chain advance and drain; a paused peer still trips the cap and fails
-// loudly through the existing onError shutdown path.
+// loudly through the existing onError shutdown path. Because a live peer can
+// still be scheduler-starved, keep yielding (bounded) until the queued
+// backlog falls under roughly one pipe high-water-mark, which only a peer
+// that never drains can sustain.
 const SHUTDOWN_REJECTION_YIELD_INTERVAL = 256;
+const SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES = 64 * 1024;
+const SHUTDOWN_REJECTION_MAX_EXTRA_YIELDS = 64;
 function lifecycleDiagnostic(phase, fields = {}) {
   if (!lifecycleDiagnostics) return;
   try {
@@ -2628,6 +2633,14 @@ function gracefulShutdown(
         // batch before the next one; a peer that never drains still trips the
         // backlog cap here and fails the pass via the existing barrier.
         await new Promise((resolve) => setImmediate(resolve));
+        for (
+          let extraYields = 0;
+          extraYields < SHUTDOWN_REJECTION_MAX_EXTRA_YIELDS
+            && protocolOutput.queuedBytes > SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES;
+          extraYields += 1
+        ) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
       }
     }
     queuedManagedProxyRequests.clear();
