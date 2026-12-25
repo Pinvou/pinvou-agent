@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 
+use crate::platform::download::ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT;
 use crate::platform::hashing::sha256_file;
 
 /// Per-wheel download cap. Integrity is guaranteed by the sha256 pin, so this
@@ -33,11 +34,238 @@ const MAX_WHEEL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ENVIRONMENT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_WHEEL_ENTRIES: usize = 50_000;
 const PYTHON_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Whole wheel-lane wall-clock budget (1800 s, matching the pip lane's
+/// `PIP_INSTALL_TOTAL_BUDGET`). Every wheel's `download_verified_blocking` call
+/// (connect, headers, body chunks and candidate retries) is clamped to the
+/// remaining lane budget via `wheel_download_budget`, and `lane_deadline` is
+/// re-checked before each wheel's local extraction starts. Extraction itself
+/// is local work bounded by the 4 GiB `MAX_ENVIRONMENT_BYTES` checked-add cap
+/// and is not interrupted mid-copy, and post-install Python verification is
+/// bounded by `PYTHON_PROBE_TIMEOUT`; the lane never multiplies the network
+/// timeout by wheel count times candidate count.
+const WHEEL_PREP_TOTAL_BUDGET: Duration = Duration::from_secs(1800);
+/// Smallest useful per-wheel download budget: a sub-second remainder would
+/// spawn a doomed candidate request that immediately times out and blames the
+/// source URLs; treat it as lane-budget exhaustion instead.
+const WHEEL_DOWNLOAD_MIN_BUDGET: Duration = Duration::from_secs(1);
 const COMPLETE_MARKER: &str = "environment.json";
 /// Automatic retry cooldown after a failed startup-repair download. Without it, offline
 /// or blocked machines replay the whole serial download timeout chain on the setup path at every startup, stalling engine pool init.
 const REPAIR_RETRY_COOLDOWN_SECS: u64 = 600;
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+/// Environment keys prepared by an install/repair that has not yet committed its
+/// registration. The old `InstalledPythonEnvironment` held [`INSTALL_LOCK`] until
+/// registration, which would invert the lock order once dependency resolution
+/// moved outside the marketplace write transaction (uninstall holds the write
+/// transaction and then takes `INSTALL_LOCK` in `prune_unused`). A pending key
+/// protects the environment from prune without holding any mutex across the
+/// marketplace lock acquisition.
+static PENDING_ENVIRONMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PENDING_MARKER_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Shared non-fatal error text when prune defers because another install or
+/// prune currently holds a serialization lock. Callers log and continue.
+const PRUNE_BUSY_ERROR: &str =
+    "Python environment lane lock busy; prune deferred to the next uninstall/repair";
+
+/// Guards one prepared-but-not-yet-registered environment against prune. Two
+/// layers protect it:
+/// - Process-local: an entry in `PENDING_ENVIRONMENTS`.
+/// - Cross-process: an on-disk `.pending-<key>-<pid>-<unique>` marker file in
+///   `environments_root()` written BEFORE `ensure_installed` releases the
+///   env-lane lock, so a peer process's `prune_unused` (in another GUI/CLI)
+///   also skips `<key>` until this process exits (or drops the reservation).
+///   Marker filenames are unique per reservation so dropping one reservation
+///   never removes a second reservation's marker for the same key.
+///
+/// `Drop` never acquires any lock other than the leaf `PENDING_ENVIRONMENTS`
+/// mutex, and releases that mutex before removing the marker file.
+#[derive(Debug)]
+struct PendingEnvironmentReservation {
+    environment_key: String,
+    marker_path: PathBuf,
+}
+
+impl PendingEnvironmentReservation {
+    /// Creates the process-local entry and the on-disk marker. Marker creation
+    /// failure is returned to the caller: without the cross-process marker a
+    /// peer process's `prune_unused` could reclaim the prepared environment
+    /// before registration, so preparation must refuse instead of releasing
+    /// the env-lane lock with only process-local protection.
+    fn new(environment_key: &str) -> Result<Self, String> {
+        let process_id = std::process::id();
+        let nanos = unique_suffix();
+        let sequence = PENDING_MARKER_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let marker_name =
+            format!(".pending-{environment_key}-{process_id}-{nanos:016x}{sequence:016x}");
+        let marker_path = environments_root().join(marker_name);
+        fs::create_dir_all(environments_root())
+            .and_then(|()| {
+                let mut file = File::create(&marker_path)?;
+                file.write_all(environment_key.as_bytes())
+            })
+            .map_err(|error| {
+                let _ = fs::remove_file(&marker_path);
+                let message = format!(
+                    "failed to write pending Python environment marker {}: {error}",
+                    marker_path.display()
+                );
+                log::warn!("[marketplace] {message}");
+                message
+            })?;
+        PENDING_ENVIRONMENTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(environment_key.to_string());
+        Ok(Self {
+            environment_key: environment_key.to_string(),
+            marker_path,
+        })
+    }
+}
+
+impl Drop for PendingEnvironmentReservation {
+    fn drop(&mut self) {
+        {
+            let mut pending = PENDING_ENVIRONMENTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(index) = pending.iter().position(|key| key == &self.environment_key) {
+                pending.remove(index);
+            }
+        }
+        // A failed unlink would leave an own-PID marker whose key is no longer
+        // in PENDING_ENVIRONMENTS; collect_live_pending_environment_keys treats
+        // that as stale and reclaims it, but retry briefly and log so a
+        // persistent failure is visible instead of silently pinning nothing.
+        for attempt in 0..3 {
+            match std::fs::remove_file(&self.marker_path) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) if attempt == 2 => log::warn!(
+                    "[marketplace] failed to remove pending Python environment marker {}: {error}",
+                    self.marker_path.display()
+                ),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+    }
+}
+
+/// Parses `.pending-<key>-<pid>-<unique>` into `(key, pid)`. Only exact
+/// 64-char lowercase sha256 keys and non-zero decimal PIDs are accepted.
+fn parse_pending_environment_marker(name: &str) -> Option<(&str, u32)> {
+    let rest = name.strip_prefix(".pending-")?;
+    let (key, tail) = rest.split_once('-')?;
+    if !is_sha256(key) {
+        return None;
+    }
+    let (pid_text, unique) = tail.split_once('-')?;
+    if unique.is_empty() || !unique.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let pid = pid_text.parse::<u32>().ok().filter(|pid| *pid != 0)?;
+    Some((key, pid))
+}
+
+/// Returns environment keys protected by on-disk pending markers whose owner
+/// PID is still alive. An own-PID marker counts as live only while its key is
+/// still registered in the local `PENDING_ENVIRONMENTS` set: a marker left by
+/// a failed unlink after its reservation dropped is stale and must not pin the
+/// environment for the rest of the process lifetime (PID reuse for a peer
+/// marker has the same transient false-positive window; the marker is removed
+/// once that PID dies). Stale marker files are removed best-effort so they
+/// never block GC permanently. Only regular files are considered; directories
+/// and symlinks with a marker-shaped name are never removed here.
+fn collect_live_pending_environment_keys(environment_root: &Path) -> HashSet<String> {
+    let own_pid = std::process::id();
+    let local_pending: HashSet<String> = PENDING_ENVIRONMENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .cloned()
+        .collect();
+    let mut keys = HashSet::new();
+    if let Ok(entries) = fs::read_dir(environment_root) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((key, pid)) = parse_pending_environment_marker(&name) else {
+                continue;
+            };
+            let live = if pid == own_pid {
+                local_pending.contains(key)
+            } else {
+                crate::platform::os::process_alive(pid)
+            };
+            if live {
+                keys.insert(key.to_string());
+            } else {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    keys
+}
+
+/// Lock file for cross-process serialization of Python environment staging,
+/// install finalization and prune. Lives OUTSIDE `environments_root()` so no
+/// prune/cleanup scan ever treats it as an environment artifact.
+fn python_envs_lane_lock_path() -> PathBuf {
+    crate::platform::paths::pinvou3_home()
+        .join("marketplace")
+        .join(".python-envs.lock")
+}
+
+fn is_env_lane_lock_contention(error: &io::Error) -> bool {
+    // Some(33) is Windows ERROR_LOCK_VIOLATION, which can surface from a
+    // non-blocking LockFileEx race instead of ErrorKind::WouldBlock.
+    error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33)
+}
+
+/// Blocking env-lane lock (in-process per-path mutex → OS flock), modeled on
+/// `file_lock::with_file_lock`. Closure form keeps the `fd_lock` guard and its
+/// backing file together on this stack.
+fn with_env_lane_lock_blocking<F, R>(f: F) -> Result<R, String>
+where
+    F: FnOnce() -> Result<R, String>,
+{
+    let lock_path = python_envs_lane_lock_path();
+    let process_mutex = super::file_lock::process_mutex_for(&lock_path);
+    let _process_guard = process_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let file = super::file_lock::open_lock_file(&lock_path)?;
+    let mut lock = fd_lock::RwLock::new(file);
+    let _os_guard = super::file_lock::lock_write_with_transient_retry!(&mut lock)
+        .map_err(|error| format!("lock {}: {error}", lock_path.display()))?;
+    f()
+}
+
+/// Non-blocking env-lane lock for `prune_unused`: returns `Ok(None)` without
+/// running `f` when either the in-process mutex or the OS file lock is held by
+/// another thread/process. Fail-closed on lock open/lock errors (`Err`), and
+/// never runs `f` unlocked.
+fn try_with_env_lane_lock<F, R>(f: F) -> Result<Option<R>, String>
+where
+    F: FnOnce() -> R,
+{
+    let lock_path = python_envs_lane_lock_path();
+    let process_mutex = super::file_lock::process_mutex_for(&lock_path);
+    let _process_guard = match process_mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    };
+    let file = super::file_lock::open_lock_file(&lock_path)?;
+    let mut lock = fd_lock::RwLock::new(file);
+    match lock.try_write() {
+        Ok(_os_guard) => Ok(Some(f())),
+        Err(error) if is_env_lane_lock_contention(&error) => Ok(None),
+        Err(error) => Err(format!("lock {}: {error}", lock_path.display())),
+    }
+}
 #[cfg(test)]
 static FAIL_NEXT_DOWNLOAD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -45,13 +273,18 @@ static FAIL_NEXT_DOWNLOAD: std::sync::atomic::AtomicBool =
 static FAIL_NEXT_PRUNE_REMOVAL: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[cfg(test)]
-pub(crate) fn fail_next_download_for_test() {
-    FAIL_NEXT_DOWNLOAD.store(true, std::sync::atomic::Ordering::SeqCst);
+pub(crate) fn fail_next_download_for_test() -> super::FailpointResetGuard {
+    super::arm_failpoint(&FAIL_NEXT_DOWNLOAD)
 }
 
 #[cfg(test)]
 pub(crate) fn take_pending_download_failure_for_test() -> bool {
     FAIL_NEXT_DOWNLOAD.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn pending_download_failure_for_test() -> bool {
+    FAIL_NEXT_DOWNLOAD.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(test)]
@@ -103,7 +336,7 @@ pub(super) struct InstalledPythonEnvironment {
     pub python_command: String,
     /// Held from environment readiness until Marketplace finishes the mcp.json and
     /// installed.json registration, so a concurrent uninstall cannot prune the not-yet-referenced environment.
-    _install_guard: std::sync::MutexGuard<'static, ()>,
+    _reservation: PendingEnvironmentReservation,
 }
 
 /// Installs and returns the isolated environment when the lock has a target for the current platform; returns `None` when it does not, and the caller
@@ -112,6 +345,15 @@ pub(super) struct InstalledPythonEnvironment {
 /// `respect_retry_cooldown`: startup repair passes `true` — after a download failure the
 /// environment enters a cooldown so offline or blocked machines do not replay download timeouts on every startup; explicit UI installs pass `false` and user
 /// retries stay unrestricted. Once the environment exists both paths take the marker fast path and the cooldown no longer applies.
+///
+/// Lock order (never reversed): env-lane lock (in-process mutex → OS flock) →
+/// `INSTALL_LOCK` → leaf `PENDING_ENVIRONMENTS`. This function NEVER acquires
+/// `MarketplaceWriteTxn` while holding the env-lane lock or `INSTALL_LOCK`; it
+/// holds the env-lane lock across staging, download, destination rename and
+/// `PendingEnvironmentReservation` marker creation, and releases it only after
+/// the on-disk pending marker exists. That makes concurrent `ensure_installed`
+/// calls (same or different processes) serialize on destination replacement
+/// and keeps `prune_unused` from racing cleanup/finalization.
 pub(super) fn ensure_installed(
     lock: &PythonDependencyLock,
     python_command: &str,
@@ -122,9 +364,19 @@ pub(super) fn ensure_installed(
         return Ok(None);
     };
 
-    let install_guard = INSTALL_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    with_env_lane_lock_blocking(|| {
+        let _install_guard = INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_installed_with_env_lane(target, python_command, respect_retry_cooldown)
+    })
+}
+
+fn ensure_installed_with_env_lane(
+    target: &PythonDependencyTarget,
+    python_command: &str,
+    respect_retry_cooldown: bool,
+) -> Result<Option<InstalledPythonEnvironment>, String> {
     let environment_key = environment_key(target)?;
     let environment_root = environments_root();
     if let Err(error) = cleanup_stale_install_artifacts(&environment_root, &wheel_cache_root()) {
@@ -139,7 +391,7 @@ pub(super) fn ensure_installed(
         return Ok(Some(InstalledPythonEnvironment {
             site_packages,
             python_command: python_command.to_string(),
-            _install_guard: install_guard,
+            _reservation: PendingEnvironmentReservation::new(&environment_key)?,
         }));
     }
 
@@ -168,20 +420,39 @@ pub(super) fn ensure_installed(
 
     let result: Result<(), String> = (|| {
         let mut extracted_bytes = 0_u64;
+        // All wheel downloads share one lane deadline. Before each wheel,
+        // `wheel_download_budget` re-checks the remaining budget (enforcing a
+        // 1 s minimum) and clamps that wheel's whole `download_verified_blocking`
+        // call (headers and body chunks across all candidates) to it. Local
+        // extraction is bounded by size caps and pre-checked against the lane
+        // deadline before it starts (it is not interrupted mid-copy). Budget
+        // exhaustion cleans staging and records the retry cooldown below.
+        let lane_deadline = std::time::Instant::now() + WHEEL_PREP_TOTAL_BUDGET;
         for wheel in &target.wheels {
+            let Some(download_budget) =
+                wheel_download_budget(lane_deadline, std::time::Instant::now())
+            else {
+                return Err(format!(
+                    "wheel lane budget of {}s exhausted",
+                    WHEEL_PREP_TOTAL_BUDGET.as_secs()
+                ));
+            };
             validate_wheel(wheel, target)?;
             let cached = cache_root.join(format!("{}.whl", wheel.sha256));
-            ensure_cached(wheel, &cached)?;
+            ensure_cached(wheel, &cached, download_budget)?;
+            if std::time::Instant::now() >= lane_deadline {
+                return Err(format!(
+                    "wheel lane budget of {}s exhausted before extracting {}",
+                    WHEEL_PREP_TOTAL_BUDGET.as_secs(),
+                    wheel.name
+                ));
+            }
             extract_wheel(&cached, &staging, &mut extracted_bytes)?;
         }
         verify_environment(python_command, target, &staging.join("site-packages"))?;
         write_marker(&staging, &environment_key, target)?;
 
-        if destination.exists() {
-            safe_remove_dir(&destination, &environment_root)?;
-        }
-        fs::rename(&staging, &destination)
-            .map_err(|e| format!("failed to finalize the MCP Python dependency install: {e}"))?;
+        replace_environment_directory(&staging, &destination, &environment_root)?;
         Ok(())
     })();
 
@@ -194,16 +465,49 @@ pub(super) fn ensure_installed(
     Ok(Some(InstalledPythonEnvironment {
         site_packages: destination.join("site-packages"),
         python_command: python_command.to_string(),
-        _install_guard: install_guard,
+        _reservation: PendingEnvironmentReservation::new(&environment_key)?,
     }))
 }
 
 /// Removes isolated environments and wheel caches no longer referenced by any installed MCP. When files are held by a running MCP,
 /// the caller logs the error and retries on the next uninstall.
+///
+/// Removes environments and wheel caches not referenced by `active_locks`,
+/// local pending reservations, or live cross-process pending markers.
+///
+/// Fully non-blocking and fail-closed on lock contention: prune typically runs
+/// inside a caller-held `MarketplaceWriteTxn`, while `ensure_installed` holds
+/// the env-lane lock and `INSTALL_LOCK` across the whole download lane.
+///
+/// Global lock order (acyclic):
+/// `MarketplaceWriteTxn` (callers only; never acquired here) → non-blocking
+/// env-lane try-lock (in-process mutex → OS flock) → non-blocking `INSTALL_LOCK`
+/// `try_lock` → `PENDING_ENVIRONMENTS` (leaf mutex only, never held across lock
+/// acquisitions or file I/O). Because prune NEVER blocks on either env-lane or
+/// `INSTALL_LOCK` — returning `"Python environment lane lock busy; prune
+/// deferred to the next uninstall/repair"` on contention before deleting
+/// anything — holding
+/// `MarketplaceWriteTxn` cannot form an ABBA cycle with `ensure_installed`,
+/// which never takes `MarketplaceWriteTxn` under env-lane/`INSTALL_LOCK`.
+/// Both call sites (`uninstall` tail and startup repair tail) log and continue
+/// on any prune `Err`, and the next uninstall/repair retries the prune.
 pub(super) fn prune_unused(active_locks: &[PythonDependencyLock]) -> Result<(), String> {
-    let _guard = INSTALL_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match try_with_env_lane_lock(|| prune_unused_with_env_lane(active_locks)) {
+        Ok(Some(result)) => result,
+        Ok(None) => Err(PRUNE_BUSY_ERROR.to_string()),
+        Err(error) => Err(error),
+    }
+}
+
+fn prune_unused_with_env_lane(active_locks: &[PythonDependencyLock]) -> Result<(), String> {
+    let _guard = match INSTALL_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(PRUNE_BUSY_ERROR.to_string());
+        }
+        // Match `.lock()` poison recovery semantics: take the inner data.
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    };
     let mut environment_keys = HashSet::new();
     let mut wheel_hashes = HashSet::new();
     for lock in active_locks {
@@ -215,7 +519,17 @@ pub(super) fn prune_unused(active_locks: &[PythonDependencyLock]) -> Result<(), 
         wheel_hashes.extend(target.wheels.iter().map(|wheel| wheel.sha256.clone()));
     }
 
+    // Leaf mutex: cloned and released immediately before filesystem scans.
+    let local_pending_environments = {
+        PENDING_ENVIRONMENTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    };
     let environment_root = environments_root();
+    let mut protected_environment_keys: HashSet<String> =
+        local_pending_environments.into_iter().collect();
+    protected_environment_keys.extend(collect_live_pending_environment_keys(&environment_root));
     let cache_root = wheel_cache_root();
     let mut cleanup_errors = Vec::new();
     if let Err(error) = cleanup_stale_install_artifacts(&environment_root, &cache_root) {
@@ -224,7 +538,13 @@ pub(super) fn prune_unused(active_locks: &[PythonDependencyLock]) -> Result<(), 
     if let Ok(entries) = fs::read_dir(&environment_root) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.path().is_dir() && is_sha256(&name) && !environment_keys.contains(&name) {
+            // Only sha256-named directories are candidates: `.pending-*` marker
+            // files and non-sha names are never removed here.
+            if entry.path().is_dir()
+                && is_sha256(&name)
+                && !environment_keys.contains(&name)
+                && !protected_environment_keys.contains(&name)
+            {
                 if let Err(error) = remove_prunable_dir(&entry.path(), &environment_root) {
                     cleanup_errors.push(error);
                 }
@@ -645,7 +965,34 @@ fn write_marker(
         .map_err(|e| format!("failed to write the Python environment marker: {e}"))
 }
 
-fn ensure_cached(wheel: &PythonWheel, destination: &Path) -> Result<(), String> {
+/// Budget for one wheel's `download_verified_blocking` call: the lane's
+/// remaining duration clamped to [`ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT`], or
+/// `None` when the lane deadline has passed or less than
+/// [`WHEEL_DOWNLOAD_MIN_BUDGET`] (1 s) remains (avoiding doomed sub-second
+/// candidate requests that blame healthy sources). Pure helper mirroring the
+/// pip lane's `pip_attempt_budget`; `download_verified_blocking` enforces the
+/// returned duration as an absolute deadline checked before every body chunk
+/// and candidate step. Each reqwest blocking header/read window is additionally
+/// capped by the shared 60 s idle ceiling, so after the cutoff at most one bounded
+/// idle window (<= 60 s) plus local write/sync tail can still run rather than a
+/// fresh full remaining budget per read. Local extract/verify after the download
+/// is bounded separately by size caps and `PYTHON_PROBE_TIMEOUT`.
+fn wheel_download_budget(
+    lane_deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> Option<Duration> {
+    let remaining = lane_deadline.saturating_duration_since(now);
+    if remaining < WHEEL_DOWNLOAD_MIN_BUDGET {
+        return None;
+    }
+    Some(remaining.min(ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT))
+}
+
+fn ensure_cached(
+    wheel: &PythonWheel,
+    destination: &Path,
+    download_budget: Duration,
+) -> Result<(), String> {
     #[cfg(test)]
     if FAIL_NEXT_DOWNLOAD.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return Err(format!(
@@ -675,29 +1022,36 @@ fn ensure_cached(wheel: &PythonWheel, destination: &Path) -> Result<(), String> 
         &wheel_download_urls(wheel),
         destination,
         &localize,
+        // Total deadline for this whole download call, clamped to the lane's
+        // remaining budget rather than multiplying 900 s by candidates/wheels.
+        download_budget,
     ) {
         Ok(_) => Ok(()),
         Err(crate::platform::download::BlockingDownloadError::ClientBuild(e)) => Err(format!(
             "failed to build the Python dependency download client: {e}"
         )),
-        Err(crate::platform::download::BlockingDownloadError::Exhausted(failures)) => {
-            // When every candidate fails, carry "how many sources were tried
-            // and each source's own failure reason" into the error (release
-            // builds have no logger, so the per-candidate log::warn! is
-            // invisible; the error itself must show that the mirror was tried
-            // and at which layer it failed). Every tried candidate pushes
-            // exactly one entry, so failures.len() equals the candidate count.
-            Err(match failures.as_slice() {
-                [] => format!("Python dependency {} has no download URL", wheel.name),
-                list => format!(
-                    "Python dependency {} download failed ({} candidate source(s) exhausted): {}",
-                    wheel.name,
-                    list.len(),
-                    list.join("; ")
-                ),
-            })
-        }
+        Err(crate::platform::download::BlockingDownloadError::Exhausted {
+            failures,
+            budget_reason,
+        }) => Err(wheel_download_exhausted_summary(
+            &wheel.name,
+            &failures,
+            budget_reason.as_deref(),
+        )),
     }
+}
+
+fn wheel_download_exhausted_summary(
+    wheel_name: &str,
+    failures: &[String],
+    budget_reason: Option<&str>,
+) -> String {
+    crate::platform::download::blocked_download_exhausted_summary(
+        &format!("Python dependency {wheel_name}"),
+        &format!("Python dependency {wheel_name} has no download URL"),
+        failures,
+        budget_reason,
+    )
 }
 
 /// Redirect policy of the wheel lane (unchanged wording): refuse hops beyond
@@ -738,6 +1092,10 @@ fn localize_wheel_download_failure(
         ),
         F::CreatePart(e) => format!("failed to create the wheel staging file: {e}"),
         F::WritePart(e) => format!("failed to save the wheel: {e}"),
+        F::ReadBody(text) => format!(
+            "failed to download Python dependency {}: {text}",
+            wheel.name
+        ),
         F::SyncPart(e) => format!("failed to sync the wheel staging file: {e}"),
         F::HashRead(e) => format!("failed to read the wheel: {e}"),
         F::ShaMismatch { expected, actual } => format!(
@@ -779,6 +1137,7 @@ where
         MAX_WHEEL_BYTES,
         &part_extension,
         sync,
+        None,
     )
     .map_err(|failure| localize_wheel_download_failure(&failure, wheel))
 }
@@ -923,6 +1282,63 @@ fn utf8_tail(value: &str, max_bytes: usize) -> &str {
     &value[start..]
 }
 
+/// Allocates a fresh `.installing-<pid>-<digits>` backup path, adding an
+/// incrementing attempt counter to the suffix so a clock stuck at/before epoch
+/// (unique_suffix() == 0) cannot spin forever on the same colliding name.
+fn allocate_environment_backup_directory<F>(
+    root: &Path,
+    staging: &Path,
+    mut next_suffix: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut() -> u128,
+{
+    let mut attempt: u64 = 0;
+    loop {
+        let suffix = next_suffix().saturating_add(u128::from(attempt));
+        let candidate = root.join(format!(".installing-{}-{suffix}", std::process::id()));
+        if candidate != staging && !candidate.exists() {
+            return Ok(candidate);
+        }
+        attempt = attempt.checked_add(1).ok_or_else(|| {
+            "failed to allocate a backup path for the MCP Python environment".to_string()
+        })?;
+    }
+}
+
+fn replace_environment_directory(
+    staging: &Path,
+    destination: &Path,
+    root: &Path,
+) -> Result<(), String> {
+    let backup = allocate_environment_backup_directory(root, staging, unique_suffix)?;
+
+    let backed_up = destination.exists();
+    if backed_up {
+        fs::rename(destination, &backup)
+            .map_err(|e| format!("failed to back up existing MCP Python environment: {e}"))?;
+    }
+
+    if let Err(rename_error) = fs::rename(staging, destination) {
+        if backed_up {
+            if let Err(restore_error) = fs::rename(&backup, destination) {
+                return Err(format!(
+                    "failed to finalize the MCP Python dependency install: {rename_error}; restoring previous environment also failed: {restore_error} (backup kept at {})",
+                    backup.display()
+                ));
+            }
+        }
+        return Err(format!(
+            "failed to finalize the MCP Python dependency install: {rename_error}"
+        ));
+    }
+
+    if backed_up {
+        let _ = safe_remove_dir(&backup, root);
+    }
+    Ok(())
+}
+
 fn safe_remove_dir(path: &Path, root: &Path) -> Result<(), String> {
     if !path.starts_with(root) || path == root {
         return Err(format!(
@@ -937,6 +1353,14 @@ fn safe_remove_dir(path: &Path, root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Conservative stale-artifact cleanup, called only while holding BOTH the
+/// env-lane lock and `INSTALL_LOCK`. Defense in depth alongside that lock: a
+/// `.installing-<pid>-<suffix>` directory or `<sha>.part-<pid>` file is removed
+/// ONLY when its embedded `<pid>` parses to a u32 AND
+/// `process_alive(pid)` is false, so a peer process's live staging directory
+/// or in-flight download is never deleted out from under it. Names whose PID
+/// fails to parse (e.g. u32 overflow) are kept rather than guessed stale;
+/// `.pending-*` markers and other names never match these patterns.
 fn cleanup_stale_install_artifacts(
     environment_root: &Path,
     cache_root: &Path,
@@ -946,7 +1370,11 @@ fn cleanup_stale_install_artifacts(
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if is_directory && is_staging_environment_name(&name) {
+            if is_directory
+                && is_staging_environment_name(&name)
+                && staging_process_id(&name)
+                    .is_some_and(|pid| !crate::platform::os::process_alive(pid))
+            {
                 if let Err(error) = remove_prunable_dir(&entry.path(), environment_root) {
                     cleanup_errors.push(error);
                 }
@@ -957,7 +1385,11 @@ fn cleanup_stale_install_artifacts(
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
-            if is_file && is_partial_wheel_name(&name) {
+            if is_file
+                && is_partial_wheel_name(&name)
+                && partial_wheel_process_id(&name)
+                    .is_some_and(|pid| !crate::platform::os::process_alive(pid))
+            {
                 if let Err(error) = remove_prunable_file(&entry.path()) {
                     cleanup_errors.push(error);
                 }
@@ -991,6 +1423,18 @@ fn is_partial_wheel_name(name: &str) -> bool {
     is_sha256(hash)
         && !process_id.is_empty()
         && process_id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn staging_process_id(name: &str) -> Option<u32> {
+    name.strip_prefix(".installing-")?
+        .split_once('-')?
+        .0
+        .parse()
+        .ok()
+}
+
+fn partial_wheel_process_id(name: &str) -> Option<u32> {
+    name.split_once(".part-")?.1.parse().ok()
 }
 
 fn remove_prunable_dir(path: &Path, root: &Path) -> Result<(), String> {
@@ -1041,6 +1485,350 @@ mod tests {
     fn python_size_caps_match_the_register() {
         assert_eq!(MAX_WHEEL_BYTES, 2 * 1024 * 1024 * 1024);
         assert_eq!(MAX_ENVIRONMENT_BYTES, 4 * 1024 * 1024 * 1024);
+    }
+
+    /// A prepared-but-not-yet-registered environment is protected from prune
+    /// by its pending reservation without holding INSTALL_LOCK across the
+    /// marketplace lock acquisition; dropping the reservation re-enables prune.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn pending_environment_reservation_protects_from_prune_until_drop() {
+        crate::platform::test_support::with_temp_home("pinvou-python-cleanup-test", || {
+            let environment_key = "c".repeat(64);
+            let environment = environments_root().join(&environment_key);
+            fs::create_dir_all(&environment).unwrap();
+            let reservation =
+                PendingEnvironmentReservation::new(&environment_key).expect("reservation");
+            assert!(reservation.marker_path.is_file());
+            prune_unused(&[]).unwrap();
+            assert!(
+                environment.is_dir(),
+                "a pending reservation must keep the prepared environment from prune"
+            );
+            drop(reservation);
+            prune_unused(&[]).unwrap();
+            assert!(
+                !environment.exists(),
+                "dropping the reservation must let the next prune reclaim the environment"
+            );
+            assert_eq!(
+                fs::read_dir(environments_root())
+                    .map(|entries| entries
+                        .flatten()
+                        .filter(|entry| entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".pending-"))
+                        .count())
+                    .unwrap_or(0),
+                0,
+                "dropping the last reservation must remove its marker file"
+            );
+        });
+    }
+
+    /// Distinct reservations for the same key get distinct marker files, so
+    /// dropping one never deletes the other's protection.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn duplicate_key_reservations_have_independent_markers() {
+        crate::platform::test_support::with_temp_home("pinvou-python-marker-uniqueness", || {
+            let environment_key = "a".repeat(64);
+            let environment = environments_root().join(&environment_key);
+            fs::create_dir_all(&environment).unwrap();
+            let first =
+                PendingEnvironmentReservation::new(&environment_key).expect("first reservation");
+            let second =
+                PendingEnvironmentReservation::new(&environment_key).expect("second reservation");
+            assert_ne!(first.marker_path, second.marker_path);
+            drop(first);
+            prune_unused(&[]).unwrap();
+            assert!(
+                environment.is_dir(),
+                "second reservation still protects the env"
+            );
+            assert!(second.marker_path.is_file());
+            drop(second);
+            prune_unused(&[]).unwrap();
+            assert!(!environment.exists());
+        });
+    }
+
+    /// Marker creation failure must refuse the reservation instead of
+    /// silently falling back to process-local protection only.
+    #[test]
+    fn pending_environment_reservation_refuses_when_marker_cannot_be_written() {
+        crate::platform::test_support::with_temp_home("pinvou-python-marker-fail", || {
+            let environment_key = "e".repeat(64);
+            let root = environments_root();
+            fs::create_dir_all(root.parent().unwrap()).unwrap();
+            // A regular file where the environments directory must be makes
+            // create_dir_all/create fail deterministically.
+            fs::write(&root, b"not a directory").unwrap();
+            let result = PendingEnvironmentReservation::new(&environment_key);
+            assert!(
+                result.is_err(),
+                "marker failure must refuse the reservation"
+            );
+            assert!(
+                PENDING_ENVIRONMENTS.lock().unwrap().is_empty(),
+                "a refused reservation must not leave a process-local pending entry"
+            );
+            fs::remove_file(&root).unwrap();
+        });
+    }
+
+    /// Finds a PID that is definitely not alive right now (high enough to avoid
+    /// common low system daemons, verified via `process_alive`).
+    fn dead_pid_for_test() -> u32 {
+        let own_pid = std::process::id();
+        (own_pid.saturating_add(10_000)..own_pid.saturating_add(80_000))
+            .find(|pid| *pid != 0 && !crate::platform::os::process_alive(*pid))
+            .expect("an unused non-zero PID must exist in the test range")
+    }
+
+    fn spawn_live_peer_process() -> std::process::Child {
+        let mut command = if crate::platform::capabilities::is_windows() {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "ping", "-n", "30", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("30");
+            command
+        };
+        command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn live peer process")
+    }
+
+    /// Pending-marker liveness: a live peer process's marker protects an orphan
+    /// `<key>`; once that process dies the marker is cleaned and the orphan
+    /// reclaimed. An own-PID marker whose key is no longer in the local
+    /// `PENDING_ENVIRONMENTS` set (e.g. a failed unlink after drop) is stale
+    /// and must not pin the environment for the rest of this process's life.
+    /// Marker files themselves are never pruned as directories.
+    #[test]
+    fn cross_process_pending_marker_protects_env_only_while_owner_alive() {
+        crate::platform::test_support::with_temp_home("pinvou-python-peer-marker", || {
+            let environment_key = "d".repeat(64);
+            let environment = environments_root().join(&environment_key);
+            fs::create_dir_all(&environment).unwrap();
+            assert!(PENDING_ENVIRONMENTS.lock().unwrap().is_empty());
+
+            let mut live_child = spawn_live_peer_process();
+            let live_marker = environments_root().join(format!(
+                ".pending-{environment_key}-{}-peer1",
+                live_child.id()
+            ));
+            fs::write(&live_marker, b"peer").unwrap();
+            prune_unused(&[]).unwrap();
+            assert!(
+                environment.is_dir(),
+                "a live cross-process marker must protect a non-active key from prune"
+            );
+            assert!(live_marker.is_file());
+            live_child.kill().unwrap();
+            let _ = live_child.wait();
+
+            fs::remove_file(&live_marker).unwrap();
+            let dead_pid = dead_pid_for_test();
+            let stale_marker =
+                environments_root().join(format!(".pending-{environment_key}-{dead_pid}-peer2"));
+            fs::write(&stale_marker, b"dead peer").unwrap();
+
+            let own_key = "e".repeat(64);
+            let own_environment = environments_root().join(&own_key);
+            fs::create_dir_all(&own_environment).unwrap();
+            let own_stale_marker =
+                environments_root().join(format!(".pending-{own_key}-{}-own", std::process::id()));
+            fs::write(&own_stale_marker, b"own stale").unwrap();
+
+            prune_unused(&[]).unwrap();
+            assert!(
+                !stale_marker.exists(),
+                "a marker owned by a dead PID must be cleaned up"
+            );
+            assert!(
+                !own_stale_marker.exists(),
+                "an own-PID marker without a local live reservation must be cleaned up"
+            );
+            assert!(
+                !environment.exists(),
+                "once no live marker protects it, the orphan env is pruned"
+            );
+            assert!(
+                !own_environment.exists(),
+                "a stale own-PID marker must not pin its orphan environment"
+            );
+        });
+    }
+
+    #[test]
+    fn backup_directory_allocation_advances_past_collisions_even_with_frozen_suffix() {
+        let root = std::env::temp_dir().join(format!(
+            "pinvou-env-backup-alloc-test-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let pid = std::process::id();
+        let staging = root.join(format!(".installing-{pid}-0"));
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(root.join(format!(".installing-{pid}-1"))).unwrap();
+        let allocated = allocate_environment_backup_directory(&root, &staging, || 0).unwrap();
+        assert_eq!(allocated, root.join(format!(".installing-{pid}-2")));
+        assert!(is_staging_environment_name(
+            &allocated.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Live-PID `.installing-*` staging directories and `.part-<pid>` downloads
+    /// survive cleanup (both direct and under `prune_unused`); dead-PID ones
+    /// are reclaimed, and unparseable-overflow PIDs are left alone.
+    #[test]
+    fn cleanup_stale_artifacts_respects_owner_pid_liveness() {
+        crate::platform::test_support::with_temp_home("pinvou-python-staging-pid", || {
+            let live_pid = std::process::id();
+            assert!(crate::platform::os::process_alive(live_pid));
+            let dead_pid = dead_pid_for_test();
+            let environment_root = environments_root();
+            let cache_root = wheel_cache_root();
+            fs::create_dir_all(&environment_root).unwrap();
+            fs::create_dir_all(&cache_root).unwrap();
+
+            let live_staging = environment_root.join(format!(".installing-{live_pid}-11"));
+            let dead_staging = environment_root.join(format!(".installing-{dead_pid}-22"));
+            let overflow_staging = environment_root.join(".installing-99999999999999999999-33");
+            fs::create_dir_all(&live_staging).unwrap();
+            fs::create_dir_all(&dead_staging).unwrap();
+            fs::create_dir_all(&overflow_staging).unwrap();
+
+            let live_part = cache_root.join(format!("{}.part-{live_pid}", "a".repeat(64)));
+            let dead_part = cache_root.join(format!("{}.part-{dead_pid}", "b".repeat(64)));
+            fs::write(&live_part, b"live partial").unwrap();
+            fs::write(&dead_part, b"dead partial").unwrap();
+
+            cleanup_stale_install_artifacts(&environment_root, &cache_root).unwrap();
+            assert!(
+                live_staging.is_dir(),
+                "live staging dir must never be deleted"
+            );
+            assert!(
+                live_part.is_file(),
+                "live .part download must never be deleted"
+            );
+            assert!(!dead_staging.exists(), "dead staging dir must be cleaned");
+            assert!(!dead_part.exists(), "dead .part file must be cleaned");
+            assert!(
+                overflow_staging.is_dir(),
+                "unparseable PID staging names must be kept conservatively"
+            );
+
+            prune_unused(&[]).unwrap();
+            assert!(live_staging.is_dir());
+            assert!(live_part.is_file());
+        });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn replace_environment_directory_swaps_and_restores_on_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "pinvou-env-swap-test-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("target");
+        let staging = root.join("staging-new");
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join("version.txt"), b"old").unwrap();
+
+        // Missing staging fails the second rename and must roll back the backup.
+        let missing_staging = root.join("staging-missing");
+        let error = replace_environment_directory(&missing_staging, &destination, &root)
+            .expect_err("missing staging must fail promotion");
+        assert!(
+            error.contains("failed to finalize"),
+            "promotion error expected"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("version.txt")).unwrap(),
+            "old",
+            "failed promotion must restore previous destination"
+        );
+        assert!(is_staging_environment_name(".installing-12345-67890"));
+        let leftover_backups = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".installing-"))
+            .count();
+        assert_eq!(leftover_backups, 0, "rollback must not leave backup dirs");
+
+        // Success path and fresh-destination path.
+        fs::create_dir_all(staging.join("site-packages")).unwrap();
+        fs::write(staging.join("site-packages/new.txt"), b"new").unwrap();
+        replace_environment_directory(&staging, &destination, &root).unwrap();
+        assert!(!staging.exists());
+        assert!(destination.join("site-packages/new.txt").is_file());
+        assert!(!destination.join("version.txt").exists());
+
+        let fresh_staging = root.join("staging-fresh");
+        let fresh_destination = root.join("fresh-target");
+        fs::create_dir_all(&fresh_staging).unwrap();
+        fs::write(fresh_staging.join("ok.txt"), b"ok").unwrap();
+        replace_environment_directory(&fresh_staging, &fresh_destination, &root).unwrap();
+        assert!(fresh_destination.join("ok.txt").is_file());
+
+        let final_leftovers = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".installing-"))
+            .count();
+        assert_eq!(final_leftovers, 0, "successful swaps must clean backups");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wheel_budget_break_summary_reports_attempted_count_and_budget() {
+        let summary = wheel_download_exhausted_summary(
+            "pyfoo",
+            &["invalid or non-HTTPS Python wheel URL: http://bad".to_string()],
+            Some(
+                "failed to download Python dependency pyfoo: download timed out: total timeout budget exhausted",
+            ),
+        );
+        assert!(summary.contains("1 failed candidate(s)"));
+        assert!(summary.contains("budget timeout"));
+        assert!(summary.contains("timed out"));
+        assert!(!summary.contains("(1 candidate source(s)"));
+    }
+
+    /// Cross-process env-lane contention: when a foreign OS write lock is held
+    /// on `.python-envs.lock` (a peer GUI/CLI in `ensure_installed`), prune
+    /// must defer without deleting anything and succeed once released.
+    #[test]
+    fn prune_unused_defers_when_env_lane_lock_is_busy() {
+        crate::platform::test_support::with_temp_home("pinvou-python-env-lane-busy", || {
+            let orphan = environments_root().join("9".repeat(64));
+            fs::create_dir_all(&orphan).unwrap();
+            let lock_path = python_envs_lane_lock_path();
+            crate::features::marketplace::file_lock::with_foreign_write_lock(&lock_path, || {
+                assert_eq!(try_with_env_lane_lock(|| ()), Ok(None));
+                let error = prune_unused(&[]).unwrap_err();
+                assert!(
+                    error.contains("deferred to the next uninstall/repair"),
+                    "env-lane contention must produce a busy deferral: {error}"
+                );
+                assert!(orphan.is_dir());
+            });
+            prune_unused(&[]).unwrap();
+            assert!(!orphan.exists());
+        });
     }
 
     struct FailingReader;
@@ -1220,6 +2008,10 @@ mod tests {
             "failed to save the wheel: denied"
         );
         assert_eq!(
+            text(&F::ReadBody("download body read timed out: boom".into())),
+            "failed to download Python dependency pyfoo: download body read timed out: boom"
+        );
+        assert_eq!(
             text(&F::SyncPart("denied".into())),
             "failed to sync the wheel staging file: denied"
         );
@@ -1253,6 +2045,11 @@ mod tests {
     /// exactly one entry and never touches the destination.
     #[test]
     fn wheel_exhausted_aggregate_wording_is_pinned() {
+        // Serialize with tests that hold the process-global download-failure
+        // injection under ENV_LOCK (ensure_cached consumes it).
+        let _env_lock = crate::platform::paths::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let mut wheel = sample_lock().targets.remove(0).wheels.remove(0);
         wheel.name = "pyfoo".to_string();
         wheel.url = "http://insecure.example/x.whl".to_string();
@@ -1262,10 +2059,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let destination = root.join("x.whl");
-        let error = ensure_cached(&wheel, &destination).unwrap_err();
+        let error =
+            ensure_cached(&wheel, &destination, ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT).unwrap_err();
         assert_eq!(
             error,
-            "Python dependency pyfoo download failed (1 candidate source(s) exhausted): \
+            "Python dependency pyfoo download failed (1 failed candidate(s)): \
              invalid or non-HTTPS Python wheel URL: http://insecure.example/x.whl"
         );
         assert!(!destination.exists(), "no staging may materialize");
@@ -1347,16 +2145,35 @@ mod tests {
                 .unwrap_or(0);
             write_repair_cooldown(&[(environment_key.clone(), now)].into_iter().collect());
 
-            fail_next_download_for_test();
+            let _fail_next_download = fail_next_download_for_test();
             let deferred = ensure_installed(&lock, "python3", true).unwrap_err();
             assert!(deferred.contains("cooldown"));
             assert!(
-                take_pending_download_failure_for_test(),
-                "deferred repair must not reach the downloader"
+                pending_download_failure_for_test(),
+                "deferred repair must not consume or reach the downloader"
             );
 
-            let explicit = ensure_installed(&lock, "python3", false).unwrap_err();
+            // The explicit call consumes the injected failure; bound it with a
+            // watchdog so a regression that dials the real network fails fast
+            // instead of stalling the suite on connect/read timeouts.
+            let explicit_lock = lock.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let result = ensure_installed(&explicit_lock, "python3", false);
+                let _ = tx.send(result);
+            });
+            let explicit = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("explicit install must finish within the 10s watchdog")
+                .unwrap_err();
+            worker
+                .join()
+                .expect("explicit install worker must not panic");
             assert!(!explicit.contains("cooldown"));
+            assert!(
+                explicit.contains("test injection"),
+                "explicit install must consume the injected download failure: {explicit}"
+            );
             assert!(
                 !take_pending_download_failure_for_test(),
                 "explicit install consumed the injected download failure"
@@ -1444,7 +2261,10 @@ mod tests {
             let environment_root = environments_root();
             let cache_root = wheel_cache_root();
             fs::create_dir_all(environment_root.join(&active_key)).unwrap();
-            fs::create_dir_all(environment_root.join(".installing-123-456")).unwrap();
+            let dead_pid = dead_pid_for_test();
+            let dead_staging = format!(".installing-{dead_pid}-456");
+            let dead_part = format!("{}.part-{dead_pid}", "c".repeat(64));
+            fs::create_dir_all(environment_root.join(&dead_staging)).unwrap();
             fs::create_dir_all(environment_root.join(".installing-current")).unwrap();
             fs::create_dir_all(environment_root.join("notes")).unwrap();
             fs::create_dir_all(environment_root.join("b".repeat(64))).unwrap();
@@ -1454,11 +2274,7 @@ mod tests {
                 b"active",
             )
             .unwrap();
-            fs::write(
-                cache_root.join(format!("{}.part-789", "c".repeat(64))),
-                b"partial",
-            )
-            .unwrap();
+            fs::write(cache_root.join(&dead_part), b"partial").unwrap();
             fs::write(
                 cache_root.join(format!("{}.part-worker", "d".repeat(64))),
                 b"unrelated",
@@ -1469,16 +2285,12 @@ mod tests {
             prune_unused(&[active_lock]).unwrap();
 
             assert!(environment_root.join(&active_key).is_dir());
-            assert!(!environment_root.join(".installing-123-456").exists());
+            assert!(!environment_root.join(&dead_staging).exists());
             assert!(environment_root.join(".installing-current").is_dir());
             assert!(environment_root.join("notes").is_dir());
             assert!(!environment_root.join("b".repeat(64)).exists());
             assert!(cache_root.join(format!("{}.whl", "a".repeat(64))).is_file());
-            assert!(
-                !cache_root
-                    .join(format!("{}.part-789", "c".repeat(64)))
-                    .exists()
-            );
+            assert!(!cache_root.join(&dead_part).exists());
             assert!(
                 cache_root
                     .join(format!("{}.part-worker", "d".repeat(64)))
@@ -1486,6 +2298,233 @@ mod tests {
             );
             assert!(cache_root.join("README.txt").is_file());
         });
+    }
+
+    /// Round-2 review regression: prune runs inside the uninstall/repair
+    /// marketplace write transaction while first-time install holds
+    /// `INSTALL_LOCK` across the download lane, so prune must never block on
+    /// `INSTALL_LOCK`. While the lock is held on this thread, a spawned worker
+    /// calling `prune_unused` must return the busy error within 5 s without
+    /// touching targets. The lock guard is dropped BEFORE asserting on the
+    /// channel result and before joining the worker, so even a regression to
+    /// blocking `.lock()` fails via `recv_timeout` instead of hanging forever.
+    #[test]
+    fn prune_unused_defers_when_install_lock_is_busy() {
+        crate::platform::test_support::with_temp_home("pinvou-python-prune-busy", || {
+            let orphan = environments_root().join("e".repeat(64));
+            fs::create_dir_all(&orphan).unwrap();
+
+            let install_lane = INSTALL_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let result = prune_unused(&[]);
+                let _ = tx.send(result);
+            });
+
+            let received = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(install_lane);
+            let _ = worker.join();
+            let busy = received
+                .expect("prune must return within 5s while INSTALL_LOCK is held, not block")
+                .unwrap_err();
+            assert!(
+                busy.contains("Python environment lane lock busy"),
+                "the deferred outcome must be the distinct non-fatal busy error: {busy}"
+            );
+            assert!(
+                orphan.is_dir(),
+                "a deferred prune must not touch its targets"
+            );
+
+            prune_unused(&[]).unwrap();
+            assert!(
+                !orphan.exists(),
+                "once the lock is free, the next prune must reclaim the orphan"
+            );
+        });
+    }
+
+    /// The wheel lane must have a whole-lane budget (otherwise worst-case
+    /// network time is wheel count × candidate count × 900 s). The shipped
+    /// value matches pip's 1800 s; budget clamping/exhaustion is a pure
+    /// function pinned offline: above the per-download cap clamps to
+    /// `ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT`, below it (and at least 1 s) uses the
+    /// remainder, and less than 1 s (or past the deadline) returns `None` so
+    /// sub-second slivers do not spawn doomed candidate requests. Loop wiring
+    /// is pinned by `wheel_lane_wiring_pins_deadline_precheck_and_clamped_download_budget`.
+    #[test]
+    fn wheel_lane_budget_holds_shipped_value_and_clamps_downloads() {
+        assert_eq!(
+            WHEEL_PREP_TOTAL_BUDGET,
+            std::time::Duration::from_secs(1800)
+        );
+        let now = std::time::Instant::now();
+        assert_eq!(
+            wheel_download_budget(now + std::time::Duration::from_secs(3600), now),
+            Some(ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT),
+            "remaining lane budget above the per-download cap must clamp to the cap"
+        );
+        assert_eq!(
+            wheel_download_budget(now + std::time::Duration::from_secs(120), now),
+            Some(std::time::Duration::from_secs(120)),
+            "remaining lane budget below the per-download cap is used as-is"
+        );
+        assert_eq!(
+            wheel_download_budget(now + std::time::Duration::from_secs(1), now),
+            Some(std::time::Duration::from_secs(1)),
+            "exactly one second of remaining budget is still usable"
+        );
+        assert_eq!(
+            wheel_download_budget(now + std::time::Duration::from_millis(999), now),
+            None,
+            "sub-second remainders must be treated as lane budget exhaustion"
+        );
+        assert_eq!(
+            wheel_download_budget(now, now),
+            None,
+            "the lane deadline having just passed must read as budget exhausted"
+        );
+        assert_eq!(
+            wheel_download_budget(now, now + std::time::Duration::from_secs(1)),
+            None
+        );
+    }
+
+    /// Source wiring pin (same pattern as connectors.rs's
+    /// `pip_ladder_wiring_pins_budget_precheck_terminal_arm_and_attempt_timeout`,
+    /// whitespace-compacted to survive rustfmt wrapping): inside the wheel
+    /// loop the remaining-budget precheck must precede validate, download and
+    /// extract, and `ensure_cached` must receive the clamped `download_budget`.
+    /// The download skeleton slice of `download_verified_blocking` must build
+    /// per-candidate clients with the remaining-budget timeout and pass the
+    /// shared `deadline` into `download_one_verified`, and the body copy must
+    /// abort on `ErrorKind::TimedOut`. Pure budget unit tests stay green on
+    /// mutations here; only this pin catches them offline.
+    #[test]
+    fn wheel_lane_wiring_pins_deadline_precheck_and_clamped_download_budget() {
+        let source = include_str!("python_dependencies.rs").replace("\r\n", "\n");
+        let production = &source[..source
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("test module boundary must exist")];
+        let compact =
+            |text: &str| -> String { text.chars().filter(|ch| !ch.is_whitespace()).collect() };
+
+        let deadline_at = production
+            .find("let lane_deadline = std::time::Instant::now() + WHEEL_PREP_TOTAL_BUDGET;")
+            .expect("lane deadline declaration must exist");
+        let loop_start = production[deadline_at..]
+            .find("for wheel in &target.wheels {")
+            .map(|offset| deadline_at + offset)
+            .expect("the wheel loop must follow the lane deadline");
+        let loop_end = production[loop_start..]
+            .find(r#"verify_environment(python_command, target, &staging.join("site-packages"))?;"#)
+            .map(|offset| loop_start + offset)
+            .expect("the wheel loop must end at the environment verification");
+        let wheel_loop = compact(&production[loop_start..loop_end]);
+
+        let budget_at = wheel_loop
+            .find("wheel_download_budget(lane_deadline,std::time::Instant::now())")
+            .expect("each wheel must re-check the remaining lane budget");
+        let exhausted_offset = wheel_loop[budget_at..]
+            .find("wheellanebudgetof{}sexhausted")
+            .expect("the exhaustion branch must carry the lane-budget diagnostic");
+        let exhausted_at = budget_at + exhausted_offset;
+        let validate_at = wheel_loop
+            .find("validate_wheel(wheel,target)?")
+            .expect("each wheel must be validated inside the loop");
+        let ensure_at = wheel_loop
+            .find("ensure_cached(wheel,&cached,download_budget)?")
+            .expect("ensure_cached must receive the clamped download budget");
+        let post_ensure_deadline_at = wheel_loop
+            .find("ifstd::time::Instant::now()>=lane_deadline")
+            .expect("post-ensure_cached deadline check must exist before extraction");
+        let extract_at = wheel_loop
+            .find("extract_wheel(")
+            .expect("each wheel must be extracted inside the loop");
+        assert!(
+            budget_at < exhausted_at
+                && exhausted_at < validate_at
+                && validate_at < ensure_at
+                && ensure_at < post_ensure_deadline_at
+                && post_ensure_deadline_at < extract_at,
+            "the budget precheck must guard every wheel before validate/download/extract and the post-download deadline check must precede extraction"
+        );
+        assert!(
+            !wheel_loop.contains("ensure_cached(wheel,&cached)?"),
+            "an unclamped ensure_cached call must not remain"
+        );
+
+        // Pin only the `download_verified_blocking` function body, not the
+        // whole file (which also holds async downloaders and constants).
+        let dl_source = include_str!("../../platform/download.rs").replace("\r\n", "\n");
+        let dl_start = dl_source
+            .find("pub(crate) fn download_verified_blocking(")
+            .expect("download_verified_blocking must exist");
+        let dl_end = dl_source[dl_start..]
+            .find("fn download_one_verified(")
+            .map(|offset| dl_start + offset)
+            .expect("download_one_verified must follow download_verified_blocking");
+        let dl_fn_compact = compact(&dl_source[dl_start..dl_end]);
+        assert!(
+            dl_fn_compact.contains("total_timeout:std::time::Duration"),
+            "download_verified_blocking must take total_timeout as a parameter"
+        );
+        assert!(
+            dl_fn_compact.contains("checked_add(total_timeout)")
+                && dl_fn_compact.contains("deadline.saturating_duration_since"),
+            "download_verified_blocking must derive one absolute deadline from total_timeout"
+        );
+        assert!(
+            dl_fn_compact.contains("blocking_window_timeout_with_cap(remaining,idle_cap)")
+                && dl_fn_compact.contains(
+                    "download_one_verified(&client,&url,spec,destination,deadline,window_timeout)"
+                ),
+            "each candidate's capped window timeout must be passed to the request and body copy"
+        );
+        assert!(
+            !dl_fn_compact.contains(".timeout(ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT)")
+                && !dl_fn_compact.contains(".timeout(total_timeout)"),
+            "the candidate loop must not apply a fixed timeout unclamped by remaining budget"
+        );
+        assert!(
+            dl_fn_compact
+                .matches("reqwest::blocking::Client::builder()")
+                .count()
+                == 1,
+            "the candidate loop must build one blocking client, not one per candidate"
+        );
+        let one_start = dl_source
+            .find("fn download_one_verified(")
+            .expect("download_one_verified must exist");
+        let one_end = dl_source[one_start..]
+            .find("fn io_error_is_timeout(")
+            .map(|offset| one_start + offset)
+            .expect("io_error_is_timeout must follow download_one_verified");
+        let one_compact = compact(&dl_source[one_start..one_end]);
+        assert!(
+            one_compact.contains(".get(url.clone()).timeout(window_timeout)"),
+            "per-request timeout must apply the capped window timeout"
+        );
+
+        let copy_start = dl_source
+            .find("fn copy_with_deadline<")
+            .expect("bounded body copy helper must exist");
+        let copy_end = dl_source[copy_start..]
+            .find("pub(crate) fn persist_verified_download_with_sync<")
+            .map(|offset| copy_start + offset)
+            .expect("persist helper must follow copy_with_deadline");
+        let copy_compact = compact(&dl_source[copy_start..copy_end]);
+        let loop_check_at = copy_compact.find("check_deadline(deadline)");
+        let read_at = copy_compact.find("reader.read(");
+        assert!(
+            copy_compact.contains("io::ErrorKind::TimedOut")
+                && copy_compact.contains("writer.write_all(")
+                && copy_compact.contains("io::ErrorKind::Interrupted")
+                && loop_check_at.is_some_and(|check| read_at.is_some_and(|read| check < read)),
+            "body copy loop must check the deadline before each read and retry Interrupted"
+        );
     }
 
     #[test]

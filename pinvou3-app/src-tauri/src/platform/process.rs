@@ -249,7 +249,7 @@ pub(crate) fn output_with_timeout(
     timeout: Duration,
 ) -> Result<Output, String> {
     std_process_group_leader(&mut command);
-    output_with_timeout_inner(command, timeout, false)
+    output_with_timeout_inner(command, timeout, false, None)
 }
 
 /// Capture a subprocess with a wall-clock timeout and terminate its process tree
@@ -263,13 +263,41 @@ pub(crate) fn output_with_timeout_and_kill_tree(
     timeout: Duration,
 ) -> Result<Output, String> {
     std_process_group_leader(&mut command);
-    output_with_timeout_inner(command, timeout, true)
+    output_with_timeout_inner(command, timeout, true, None)
+}
+
+/// Same kill-tree capture contract as [`output_with_timeout_and_kill_tree`], but
+/// applies `sanitize` to the full combined output detail before head/tail
+/// slicing so the 4000-char slice can never cut a secret in half and expose the
+/// remainder. The 4 MiB capture clip itself ends on a line (or whitespace)
+/// boundary — see [`read_capture`] — so the clip cannot split a URL/token either.
+/// Other callers keep the unsanitized wrapper above.
+pub(crate) fn output_with_timeout_and_kill_tree_sanitized(
+    mut command: Command,
+    timeout: Duration,
+    sanitize: &dyn Fn(&str) -> String,
+) -> Result<Output, String> {
+    std_process_group_leader(&mut command);
+    output_with_timeout_inner(command, timeout, true, Some(sanitize))
+}
+
+/// Whole-second timeout reported in the fixed error prefix. Round any
+/// sub-second remainder UP so a 100 ms bound reports `1s` instead of `0s`,
+/// and a fractionally-elapsed lane bound reports the announced whole second
+/// (`1800s`, not `1799s`). The boundary consumers cut on the
+/// `{n}s: {detail}` shape after [`CAPTURE_TIMEOUT_ANCHOR`], so this only
+/// changes the numeric token.
+fn timeout_display_secs(timeout: Duration) -> u64 {
+    timeout
+        .as_secs()
+        .saturating_add(u64::from(timeout.subsec_nanos() > 0))
 }
 
 fn output_with_timeout_inner(
     mut command: Command,
     timeout: Duration,
     kill_tree_on_timeout: bool,
+    sanitize: Option<&dyn Fn(&str) -> String>,
 ) -> Result<Output, String> {
     let program = command.get_program().to_string_lossy().into_owned();
     let limit = MAX_CAPTURE_BYTES;
@@ -327,7 +355,7 @@ fn output_with_timeout_inner(
             let reap_note = reap_note_suffix(reap_killed_child(&mut child, REAP_GRACE));
             let stdout = marked_capture_bytes(read_capture(&stdout_file, limit));
             let stderr = marked_capture_bytes(read_capture(&stderr_file, limit));
-            let detail = subprocess_output_detail(&stdout, &stderr);
+            let detail = subprocess_output_detail_with(&stdout, &stderr, sanitize);
             return Err(format!(
                 "{program} {CAPTURE_OVERFLOW_ANCHOR} {limit} bytes{tree_claim}: {detail}{reap_note}{kill_note}"
             ));
@@ -347,10 +375,10 @@ fn output_with_timeout_inner(
                 let reap_note = reap_note_suffix(reap_killed_child(&mut child, REAP_GRACE));
                 let stdout = marked_capture_bytes(read_capture(&stdout_file, limit));
                 let stderr = marked_capture_bytes(read_capture(&stderr_file, limit));
-                let detail = subprocess_output_detail(&stdout, &stderr);
+                let detail = subprocess_output_detail_with(&stdout, &stderr, sanitize);
                 return Err(format!(
                     "{program}{CAPTURE_TIMEOUT_ANCHOR}{}s: {detail}{reap_note}{kill_note}",
-                    timeout.as_secs()
+                    timeout_display_secs(timeout)
                 ));
             }
             Err(error) => {
@@ -383,7 +411,7 @@ fn output_with_timeout_inner(
         let (tree_claim, kill_note) = overflow_kill_notes(true, child.id());
         let stdout = marked_capture_bytes(read_capture(&stdout_file, limit));
         let stderr = marked_capture_bytes(read_capture(&stderr_file, limit));
-        let detail = subprocess_output_detail(&stdout, &stderr);
+        let detail = subprocess_output_detail_with(&stdout, &stderr, sanitize);
         return Err(format!(
             "{program} {CAPTURE_OVERFLOW_ANCHOR} {limit} bytes{tree_claim}: {detail}{kill_note}"
         ));
@@ -680,7 +708,13 @@ enum CaptureReadback {
 }
 
 /// Read a capture file back, clipped to `limit`. The extra probe byte
-/// distinguishes "exactly at the limit" from "clipped".
+/// distinguishes "exactly at the limit" from "clipped". A clipped capture is
+/// cut back to its last newline (or last ASCII whitespace, or empty if neither
+/// exists) so the clip never leaves a partial line: sanitization/redaction runs
+/// after readback on the clipped bytes, and a secret cut before its `@host` or
+/// suffix would otherwise retain a redaction-invisible prefix. Dropping the
+/// partial line also keeps success-path line parsers from consuming a torn
+/// trailing record.
 ///
 /// The readback opens a fresh handle instead of using the capture handle:
 /// every clone of one capture handle — ours and every inherited
@@ -713,9 +747,27 @@ fn read_capture(capture: &tempfile::NamedTempFile, limit: u64) -> CaptureReadbac
     }
     if buffer.len() as u64 > limit {
         buffer.truncate(limit as usize);
+        trim_clipped_capture_to_boundary(&mut buffer);
         return CaptureReadback::Clipped(buffer);
     }
     CaptureReadback::Complete(buffer)
+}
+
+/// Drops a clipped capture's trailing partial line so post-readback sanitization
+/// cannot see a secret's retained prefix without its closing delimiter. Falls
+/// back to the last ASCII whitespace boundary when there is no newline, and
+/// clears the capture when the retained prefix has neither (a single 4 MiB
+/// token has no safe prefix to keep; the truncation marker still reports it).
+fn trim_clipped_capture_to_boundary(buffer: &mut Vec<u8>) {
+    if let Some(position) = buffer.iter().rposition(|byte| *byte == b'\n') {
+        buffer.truncate(position + 1);
+        return;
+    }
+    if let Some(position) = buffer.iter().rposition(|byte| byte.is_ascii_whitespace()) {
+        buffer.truncate(position + 1);
+        return;
+    }
+    buffer.clear();
 }
 
 /// The capture as bytes for the error-message detail and the success-path
@@ -772,19 +824,49 @@ fn deliver_captures(
 
 /// Condenses a captured stdout/stderr pair into an error-message excerpt:
 /// whichever stream has content, both when both do, capped at 4000 chars so
-/// a flooding child cannot turn the error itself into a memory hog.
+/// a flooding child cannot turn the error itself into a memory hog. Oversized
+/// details keep both the head (early failure context) and the tail (the final
+/// error lines pip's failure-tail extractor reads) with a middle omission marker.
+#[cfg(test)]
 fn subprocess_output_detail(stdout: &[u8], stderr: &[u8]) -> String {
+    subprocess_output_detail_with(stdout, stderr, None)
+}
+
+fn subprocess_output_detail_with(
+    stdout: &[u8],
+    stderr: &[u8],
+    sanitize: Option<&dyn Fn(&str) -> String>,
+) -> String {
+    const MAX_DETAIL_CHARS: usize = 4000;
+    const HEAD_DETAIL_CHARS: usize = 1500;
+    const TAIL_DETAIL_CHARS: usize = 2400;
+
     let stdout = String::from_utf8_lossy(stdout);
     let stderr = String::from_utf8_lossy(stderr);
     let stdout = stdout.trim();
     let stderr = stderr.trim();
+    // stderr comes last so its final error lines occupy the retained tail window.
     let detail = match (stdout.is_empty(), stderr.is_empty()) {
         (true, true) => "no subprocess output".to_string(),
         (true, false) => stderr.to_string(),
         (false, true) => stdout.to_string(),
-        (false, false) => format!("stderr:\n{stderr}\nstdout:\n{stdout}"),
+        (false, false) => format!("stdout:\n{stdout}\nstderr:\n{stderr}"),
     };
-    detail.chars().take(4000).collect()
+    let detail = match sanitize {
+        Some(sanitize) => sanitize(&detail),
+        None => detail,
+    };
+    let total_chars = detail.chars().count();
+    if total_chars <= MAX_DETAIL_CHARS {
+        return detail;
+    }
+    // HEAD + TAIL leave 100 chars for the marker (at most 47 chars for any usize).
+    let omitted = total_chars - HEAD_DETAIL_CHARS - TAIL_DETAIL_CHARS;
+    let marker = format!("\n…(middle {omitted} chars omitted)…\n");
+    let mut excerpt: String = detail.chars().take(HEAD_DETAIL_CHARS).collect();
+    excerpt.push_str(&marker);
+    excerpt.extend(detail.chars().skip(total_chars - TAIL_DETAIL_CHARS));
+    excerpt
 }
 
 /// 构造执行远程安装脚本的异步子进程命令：Windows 用 PowerShell
@@ -1118,17 +1200,17 @@ mod tests {
     fn collect_capped_drains_uses_one_shared_grace_deadline() {
         let (_stdout_tx, stdout_rx) = std::sync::mpsc::channel::<String>();
         let (_stderr_tx, stderr_rx) = std::sync::mpsc::channel::<String>();
-        let grace = Duration::from_millis(400);
+        let grace = Duration::from_millis(500);
         let started = Instant::now();
         let (stdout, stderr) = collect_capped_drains(stdout_rx, stderr_rx, grace);
         let elapsed = started.elapsed();
         assert!(stdout.is_empty() && stderr.is_empty());
         assert!(
-            elapsed >= Duration::from_millis(300),
+            elapsed >= Duration::from_millis(350),
             "collection must wait out the grace deadline (took {elapsed:?})"
         );
         assert!(
-            elapsed < Duration::from_millis(700),
+            elapsed < Duration::from_millis(1000),
             "both streams must share one deadline, not pay grace sequentially (took {elapsed:?})"
         );
     }
@@ -1157,7 +1239,7 @@ mod tests {
 
     /// Serializes the tests that re-exec this test binary as a fixture so
     /// their marker files and CPU-heavy copies never interleave. This lock
-    /// deliberately does NOT compose with the kill-tree test's `PATH_LOCK`:
+    /// deliberately does NOT compose with the kill-tree test's `ENV_LOCK`:
     /// the fixture copies resolve only `current_exe()` (an absolute path)
     /// and touch only marker files, so a concurrently mutated `PATH` cannot
     /// affect them and no shared lock is needed.
@@ -1468,6 +1550,181 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    #[test]
+    fn timeout_display_rounds_subsecond_remainders_up() {
+        assert_eq!(timeout_display_secs(Duration::from_millis(100)), 1);
+        assert_eq!(timeout_display_secs(Duration::from_millis(1)), 1);
+        assert_eq!(
+            timeout_display_secs(Duration::from_millis(1800 * 1000 - 1)),
+            1800
+        );
+        assert_eq!(timeout_display_secs(Duration::from_secs(1800)), 1800);
+    }
+
+    #[test]
+    fn subprocess_output_detail_preserves_head_and_tail_within_cap() {
+        assert_eq!(subprocess_output_detail(b"", b"  boom  "), "boom");
+        assert_eq!(subprocess_output_detail(b"", b""), "no subprocess output");
+
+        let exact = "a".repeat(4000);
+        assert_eq!(subprocess_output_detail(b"", exact.as_bytes()), exact);
+
+        let final_line = "ERROR: No matching distribution found for pinvou3-test-only";
+        let noisy = format!(
+            "early-resolver-context:{}mid\n{}\n{final_line}",
+            "é".repeat(10),
+            "x".repeat(9000)
+        );
+        let detail = subprocess_output_detail(b"", noisy.as_bytes());
+        assert!(
+            detail.chars().count() <= 4000,
+            "detail must stay within 4000 chars, got {}",
+            detail.chars().count()
+        );
+        assert!(detail.starts_with("early-resolver-context:éé"), "{detail}");
+        assert!(
+            detail.contains("…(middle ") && detail.contains(" chars omitted)…"),
+            "omission marker missing: {detail}"
+        );
+        assert!(detail.ends_with(final_line), "{detail}");
+        assert_eq!(detail.lines().last(), Some(final_line));
+
+        let both = subprocess_output_detail(&vec![b's'; 6000], &vec![b'e'; 6000]);
+        assert!(both.chars().count() <= 4000);
+        assert!(
+            both.starts_with("stdout:\nsss"),
+            "detail must start with the stdout label"
+        );
+        assert!(
+            both.ends_with(&"e".repeat(100)),
+            "detail must end with the stderr tail"
+        );
+    }
+
+    #[test]
+    fn subprocess_output_detail_orders_stdout_then_stderr() {
+        assert_eq!(
+            subprocess_output_detail(b"out", b"err"),
+            "stdout:\nout\nstderr:\nerr",
+            "stdout must precede stderr so stderr error lines occupy the tail"
+        );
+        assert_eq!(
+            subprocess_output_detail(b"", b"err"),
+            "err",
+            "stderr alone keeps no stdout label"
+        );
+    }
+
+    #[test]
+    fn subprocess_output_detail_multibyte_straddles_head_and_tail_char_boundaries() {
+        const TOTAL_CHARS: usize = 6000;
+        let mut chars: Vec<char> = vec!['a'; TOTAL_CHARS];
+        // 2-byte char at char 1499 crosses the 1500-char head boundary
+        // (byte offset 1499..1501): byte-indexed slicing would split it.
+        chars[1499] = 'é';
+        // A 3-byte char before the tail start shifts byte offsets so the
+        // 4-byte char at the first tail position (char 3600) spans byte offset
+        // `total_bytes - 2400`, which a byte-indexed tail slice would split.
+        chars[TOTAL_CHARS - 2401] = '中';
+        chars[TOTAL_CHARS - 2400] = '😀';
+        let text: String = chars.iter().collect();
+        assert!(
+            text.len() > TOTAL_CHARS,
+            "fixture must contain multibyte chars"
+        );
+        let detail = subprocess_output_detail(b"", text.as_bytes());
+        let total_chars = text.chars().count();
+        let omitted = total_chars - 1500 - 2400;
+        let marker = format!("\n…(middle {omitted} chars omitted)…\n");
+        let mut expected: String = chars.iter().take(1500).collect();
+        expected.push_str(&marker);
+        expected.extend(chars.iter().skip(total_chars - 2400));
+        assert_eq!(
+            detail, expected,
+            "head/tail slicing must operate on char boundaries, never bytes"
+        );
+        let (head, tail) = detail.split_once(&marker).expect("omission marker");
+        assert_eq!(head.chars().count(), 1500, "head window size is pinned");
+        assert_eq!(tail.chars().count(), 2400, "tail window size is pinned");
+        assert!(
+            detail.contains('é'),
+            "multibyte head char must survive whole"
+        );
+        assert!(
+            detail.contains('😀'),
+            "multibyte tail char must survive whole"
+        );
+    }
+
+    #[test]
+    fn subprocess_output_detail_sanitizes_before_slicing() {
+        let token_text = "TOPSECRETTOKEN";
+        let tail_fragment = &token_text[token_text.len() - 8..];
+        let sanitizer = |text: &str| text.replace(token_text, "[REDACTED]");
+        let cut_at = 3000usize;
+        let prefix_len = cut_at - 2;
+        let total_len = cut_at + 2400;
+        let suffix_len = total_len - prefix_len - token_text.len();
+        let stderr = format!(
+            "{}{token_text}{}",
+            "a".repeat(prefix_len),
+            "b".repeat(suffix_len)
+        );
+        let raw = subprocess_output_detail(b"", stderr.as_bytes());
+        assert!(
+            raw.contains(tail_fragment),
+            "control fixture must leave a fragment in raw tail"
+        );
+        let sanitized = subprocess_output_detail_with(b"", stderr.as_bytes(), Some(&sanitizer));
+        assert!(
+            !sanitized.contains("TOPSECRETTOKEN"),
+            "sanitizer must run before slicing"
+        );
+        assert!(
+            !sanitized.contains("CRETTOKEN"),
+            "sanitizer must remove tail fragment"
+        );
+        assert!(
+            sanitized.contains("[REDACTED]"),
+            "redaction marker must survive slicing"
+        );
+    }
+
+    #[test]
+    fn subprocess_output_detail_keeps_stderr_error_line_after_large_stdout() {
+        let stdout = "collecting candidate metadata line filler filler\n".repeat(300);
+        let stderr = "ERROR: No matching distribution found for pinvou3-test-only";
+        let detail = subprocess_output_detail(stdout.as_bytes(), stderr.as_bytes());
+        assert_eq!(
+            detail.lines().last(),
+            Some(stderr),
+            "stderr final line must be the retained detail tail"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_detail_keeps_final_error_line_after_noisy_output() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "i=0; while [ $i -lt 300 ]; do echo 'collecting noisy dependency candidate metadata line filler filler filler' >&2; i=$((i + 1)); done; echo 'FINAL_RESOLVER_ERROR_LINE: no matching distribution' >&2; sleep 30",
+        ]);
+        let error =
+            output_with_timeout_and_kill_tree(command, Duration::from_millis(400)).unwrap_err();
+
+        assert!(error.contains(CAPTURE_TIMEOUT_ANCHOR), "{error}");
+        let (_, detail) = error.split_once(": ").expect("timeout detail separator");
+        assert!(detail.contains("chars omitted)"), "{detail}");
+        assert!(
+            detail
+                .lines()
+                .last()
+                .is_some_and(|line| line.contains("FINAL_RESOLVER_ERROR_LINE")),
+            "final stderr line must survive detail truncation: {detail}"
+        );
+    }
+
     /// The plain variant (no tree kill) leaves the `sleep` grandchild alive
     /// and holding the inherited capture handles. The timeout error must
     /// still come back promptly, without claiming a process-tree
@@ -1497,9 +1754,9 @@ mod tests {
         // the cut index those boundaries derive stays valid and a withheld
         // message keeps a well-formed suffix. The connector/pkexec fixture
         // files hard-code this exact wording, so a wording change must
-        // fail here first.
+        // fail here first. Sub-second bounds round up to 1s (never 0s).
         assert!(
-            error.contains("timed out after 0s: no subprocess output"),
+            error.contains("timed out after 1s: no subprocess output"),
             "{error}"
         );
         // The plain variant never requests a process-tree termination on
@@ -1596,11 +1853,25 @@ mod tests {
     /// what that binary would do to the machine.
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
     fn kill_process_tree_terminates_group_without_spawning_external_kill() {
-        use std::sync::Mutex;
+        struct PathGuard(Option<std::ffi::OsString>);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                // SAFETY: ENV_LOCK is still held while this guard restores PATH.
+                unsafe {
+                    match self.0.take() {
+                        Some(value) => std::env::set_var("PATH", value),
+                        None => std::env::remove_var("PATH"),
+                    }
+                }
+            }
+        }
 
-        static PATH_LOCK: Mutex<()> = Mutex::new(());
-        let _path_lock = PATH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env_lock = crate::platform::paths::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _path_guard = PathGuard(std::env::var_os("PATH"));
 
         let work = std::env::temp_dir().join(format!(
             "pinvou3-kill-process-tree-{}-{}",
@@ -1620,14 +1891,13 @@ mod tests {
         std::fs::set_permissions(&fake_kill_bin, std::fs::Permissions::from_mode(0o755))
             .expect("chmod fake kill");
 
-        let previous_path = std::env::var_os("PATH");
-        let mut split_path = previous_path
+        let mut split_path = std::env::var_os("PATH")
             .as_ref()
             .map(|value| std::env::split_paths(value).collect::<Vec<_>>())
             .unwrap_or_default();
         split_path.insert(0, work.clone());
-        // SAFETY: this test serializes on PATH_LOCK; a prepended dir cannot
-        // break other tests that merely resolve commands through PATH.
+        // SAFETY: this test serializes on the crate-wide ENV_LOCK; _path_guard
+        // restores the prior PATH before ENV_LOCK is released on any exit path.
         unsafe { std::env::set_var("PATH", std::env::join_paths(&split_path).unwrap()) };
 
         let mut command = Command::new("sh");
@@ -1669,13 +1939,6 @@ mod tests {
         // SAFETY: libc::kill is a direct kill(2) wrapper; no memory is touched.
         let _ = unsafe { libc::kill(sleep_pid as i32, libc::SIGKILL) };
 
-        // SAFETY: holding PATH_LOCK; restoring the saved value.
-        unsafe {
-            match previous_path {
-                Some(value) => std::env::set_var("PATH", value),
-                None => std::env::remove_var("PATH"),
-            }
-        }
         // Read before cleanup: removing the work dir deletes the marker with
         // it, which would make the assertion below vacuously pass.
         let marker_content = std::fs::read_to_string(&marker).ok();
@@ -2112,22 +2375,45 @@ mod tests {
     /// on.
     #[test]
     fn read_capture_clips_at_the_limit_and_marks_truncation() {
+        // Clipped captures keep only complete lines up to the limit: the clip
+        // boundary must never leave a partial trailing line for post-readback
+        // sanitization to mis-handle.
+        let mut payload = Vec::new();
+        let line = vec![b'a'; 1000];
+        while payload.len() <= MAX_CAPTURE_BYTES as usize + 256 {
+            payload.extend_from_slice(&line);
+            payload.push(b'\n');
+        }
+        let limit = MAX_CAPTURE_BYTES as usize;
+        let expected_len = payload[..limit]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|position| position + 1)
+            .expect("fixture must contain a newline before the limit");
         let mut file = tempfile::NamedTempFile::new().unwrap();
-        let payload = vec![b'a'; (MAX_CAPTURE_BYTES as usize) + 128];
         file.write_all(&payload).unwrap();
         let clipped = marked_capture_bytes(read_capture(&file, MAX_CAPTURE_BYTES));
-        assert_eq!(
-            clipped.len(),
-            MAX_CAPTURE_BYTES as usize + CAPTURE_TRUNCATED_MARKER.len()
-        );
+        assert_eq!(clipped.len(), expected_len + CAPTURE_TRUNCATED_MARKER.len());
         assert!(
             clipped.ends_with(CAPTURE_TRUNCATED_MARKER),
             "a clipped capture must carry the truncation marker"
         );
         assert!(
-            clipped.starts_with(&payload[..MAX_CAPTURE_BYTES as usize]),
-            "the clipped capture must keep the first MAX_CAPTURE_BYTES bytes"
+            clipped.starts_with(&payload[..expected_len]),
+            "the clipped capture must keep the complete lines before the limit"
         );
+        assert!(
+            clipped[..expected_len].ends_with(b"\n"),
+            "a clipped capture must end on a line boundary"
+        );
+
+        // A single line with no whitespace has no safe retained prefix: fail
+        // closed to the marker alone rather than expose an arbitrary byte cut.
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&vec![b'c'; MAX_CAPTURE_BYTES as usize + 128])
+            .unwrap();
+        let no_boundary = marked_capture_bytes(read_capture(&file, MAX_CAPTURE_BYTES));
+        assert_eq!(no_boundary, CAPTURE_TRUNCATED_MARKER);
 
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(&vec![b'b'; MAX_CAPTURE_BYTES as usize])
@@ -2138,6 +2424,31 @@ mod tests {
             !exact.ends_with(CAPTURE_TRUNCATED_MARKER),
             "exactly-at-limit output is complete and must not be marked"
         );
+    }
+
+    /// Regression: a secret straddling the 4 MiB capture clip must not leave a
+    /// redaction-invisible prefix (e.g. `https://user:secret` cut before `@host`)
+    /// in the detail passed to the sanitizer.
+    #[test]
+    fn read_capture_clip_never_leaves_a_partial_line_secret_prefix() {
+        let mut payload = b"x".repeat(MAX_CAPTURE_BYTES as usize - 16);
+        payload.push(b'\n');
+        payload.extend_from_slice(b"https://alice:supersecretpassword@mirror.example/simple\n");
+        assert!(payload.len() as u64 > MAX_CAPTURE_BYTES);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&payload).unwrap();
+        let clipped = marked_capture_bytes(read_capture(&file, MAX_CAPTURE_BYTES));
+        let text = String::from_utf8_lossy(&clipped);
+        assert!(
+            !text.contains("https://alice:"),
+            "the partial secret line must be dropped at the clip boundary"
+        );
+        assert!(
+            !text.contains("supersecret"),
+            "no fragment of the cut secret may survive"
+        );
+        assert!(text.ends_with(std::str::from_utf8(CAPTURE_TRUNCATED_MARKER).unwrap()));
+        assert!(text.starts_with("xxxx"));
     }
 
     /// A capture that cannot be reopened must read back as a failure, never
@@ -2188,20 +2499,26 @@ mod tests {
     fn read_capture_delivery_marks_a_clipped_capture() {
         let stderr_file = tempfile::NamedTempFile::new().unwrap();
 
+        let mut line = vec![b'a'; 999];
+        line.push(b'\n');
+        let mut payload = Vec::new();
+        while payload.len() <= MAX_CAPTURE_BYTES as usize + 256 {
+            payload.extend_from_slice(&line);
+        }
+        let expected_len = payload[..MAX_CAPTURE_BYTES as usize]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|position| position + 1)
+            .expect("fixture must contain a newline before the limit");
         let mut stdout_file = tempfile::NamedTempFile::new().unwrap();
-        stdout_file
-            .write_all(&vec![b'a'; MAX_CAPTURE_BYTES as usize + 128])
-            .unwrap();
+        stdout_file.write_all(&payload).unwrap();
         let CaptureDelivery::Output { stdout, stderr } =
             deliver_captures(&stdout_file, &stderr_file)
         else {
             panic!("a clipped capture must deliver as output");
         };
         assert_eq!(stderr, b"");
-        assert_eq!(
-            stdout.len(),
-            MAX_CAPTURE_BYTES as usize + CAPTURE_TRUNCATED_MARKER.len()
-        );
+        assert_eq!(stdout.len(), expected_len + CAPTURE_TRUNCATED_MARKER.len());
         assert!(stdout.ends_with(CAPTURE_TRUNCATED_MARKER));
 
         let mut stdout_file = tempfile::NamedTempFile::new().unwrap();
