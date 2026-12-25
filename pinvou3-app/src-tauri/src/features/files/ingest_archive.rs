@@ -56,7 +56,13 @@ pub(super) fn ingest_archive(
                 max_bytes: MAX_ARCHIVE_EXPANDED_BYTES,
             });
         }
-        Err(e) => return Ok(mk_err(format!("压缩包内容读取失败: {e}"))),
+        Err(e) => {
+            // 7z 的 stderr / 平台错误会内嵌成员名等档案内容，透传前必须消毒。
+            return Ok(mk_err(format!(
+                "压缩包内容读取失败: {}",
+                sanitize_archive_error_detail(&e)
+            )));
+        }
     };
 
     // Atomically create a random unique temp directory cleaned up by RAII: a
@@ -94,7 +100,11 @@ pub(super) fn ingest_archive(
             Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
             Err(e) => e,
         };
-        return Ok(mk_err(format!("7z 解压失败: {detail}")));
+        // 7z 解压失败输出会内嵌成员名（CRC 错误按名报因），透传前必须消毒。
+        return Ok(mk_err(format!(
+            "7z 解压失败: {}",
+            sanitize_archive_error_detail(&detail)
+        )));
     }
 
     // 递归收集文件，对每个调主 ingest；嵌套压缩包不展开。
@@ -167,12 +177,16 @@ pub(super) fn ingest_archive(
         sections.push(section);
     }
 
-    if sections.is_empty() {
-        return Ok(mk_err("压缩包为空或无可识别文件".into()));
-    }
+    // 计数交叉核对先于空包判定：预检列出过非元数据成员而一个文件都没收集
+    // 到时，汇总必须如实携带「预检列出 X 个，实际收集 0 个」的失配 warning
+    // （extraction_incomplete），而不是把真实成员的存在覆盖成「压缩包为空」
+    // ——后者的语义只属于真空列表（条目为 0 或全部是目录/元数据成员）。
     let expected_files = list_stats
         .file_entries
         .saturating_sub(list_stats.metadata_file_entries);
+    if sections.is_empty() && expected_files == 0 {
+        return Ok(mk_err("压缩包为空或无可识别文件".into()));
+    }
     apply_archive_count_cross_check(
         expected_files,
         files.len(),
@@ -204,6 +218,9 @@ pub(super) fn ingest_archive(
 
 const MAX_ARCHIVE_WARNING_CHARS: usize = 8_192;
 const MAX_ARCHIVE_MEMBER_WARNING_CHARS: usize = 1_000;
+/// 7z stderr / 平台错误 detail 进入拒绝原因前的截断上限：detail 会内嵌成员名
+/// 等档案内容，消毒后仍可能很长；2 KiB 足够定位原因且保持 prompt 友好。
+const MAX_ARCHIVE_ERROR_DETAIL_CHARS: usize = 2_048;
 
 /// Strip control and invisible formatting characters from text shown to the
 /// user (member names, warning lines) so terminal/prompt injection payloads
@@ -233,8 +250,20 @@ fn is_invisible_format_char(ch: char) -> bool {
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// 7z 的 stderr / 平台错误 detail 会内嵌成员名等档案内容（CRC 错误按名报因、
+/// 路径回显），进入面向用户的拒绝原因前必须与成员名同等消毒（ESC/双向/
+/// 零宽/标签字符/变体选择符剥离），并截断到 [`MAX_ARCHIVE_ERROR_DETAIL_CHARS`]。
+fn sanitize_archive_error_detail(detail: &str) -> String {
+    truncate_archive_text(
+        &sanitize_archive_display_text(detail),
+        MAX_ARCHIVE_ERROR_DETAIL_CHARS,
     )
 }
 
@@ -707,6 +736,17 @@ mod tests {
         error.kind() == std::io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(1314)
     }
 
+    /// 静默 `return` 会让 7z 端到端断言在无 7z 的环境里无声跳过；缺工具时
+    /// 打一行 skip 提示（对齐 email lane 的 `skip: Python is not available`），
+    /// 返回 true 供调用方 `if skip_unless_sevenzip() { return; }`。
+    fn skip_unless_sevenzip() -> bool {
+        if !system_tools().sevenzip {
+            eprintln!("skip: 7z is not available; real-7z end-to-end assertions not exercised");
+            return true;
+        }
+        false
+    }
+
     /// 溢出错误必须映射成「条目过多」，且归因按锚点首次出现位置取先者：
     /// 超时 detail 里恰好含溢出锚点文本时仍按超时报因（两条路都拒绝，
     /// 错的只是拒绝原因）。platform 侧格式漂移由 connector/pkexec 同款
@@ -770,6 +810,48 @@ mod tests {
     fn archive_caps_hold_shipped_values() {
         assert_eq!(MAX_ARCHIVE_ENTRIES, 200);
         assert_eq!(MAX_ARCHIVE_EXPANDED_BYTES, 100 * 1024 * 1024);
+    }
+
+    /// 值钉（visual_preview 的 Take 钉同款，只扫生产区防自匹配）：解压 argv
+    /// 必须携带 `-aou`——同名/大小写/归一化冲突的成员靠它自动改名落盘，
+    /// 去掉它 `-y` 会静默覆盖同名成员（duplicate_archive_member_names 等
+    /// 端到端断言在无 7z 的宿主上会整体跳过，源码钉保证参数不会先被悄悄
+    /// 删掉）。
+    #[test]
+    fn archive_extraction_argv_pins_auto_rename_flag() {
+        let source = include_str!("ingest_archive.rs");
+        let prod_end = source.find("#[cfg(test)]").expect("tests module present");
+        assert!(
+            source[..prod_end].contains(".arg(\"-aou\")"),
+            "extraction must keep -aou: auto-renaming colliding members is what prevents \
+             silent overwrites under -y on tool-less hosts"
+        );
+    }
+
+    /// 空包判定与计数交叉核对的顺序钉（空收集重排的另一半）：「压缩包为空」
+    /// 早退必须以 `expected_files == 0` 为条件——回退成无条件早退会让
+    /// 「预检列出成员但收集到 0 个」的形状被覆盖成空包报因。行为侧由
+    /// directory_only_archive_stays_empty_error 钉住不被过度触发的保留面。
+    #[test]
+    fn archive_empty_verdict_runs_after_the_count_cross_check() {
+        let source = include_str!("ingest_archive.rs");
+        let prod_end = source.find("#[cfg(test)]").expect("tests module present");
+        let production = &source[..prod_end];
+        let guarded = production
+            .find("if sections.is_empty() && expected_files == 0 {")
+            .expect("empty-archive early return must be conditioned on the precheck count");
+        let empty_return = production
+            .find("return Ok(mk_err(\"压缩包为空或无可识别文件\".into()));")
+            .expect("empty-archive early return present");
+        assert!(
+            guarded < empty_return,
+            "the empty-archive early return must stay inside the expected_files == 0 guard"
+        );
+        assert!(
+            !production.contains("if sections.is_empty() {\n        return Ok(mk_err("),
+            "an unconditional empty-archive early return must not come back: the count \
+             cross-check (mismatch warning) must get a chance to run first"
+        );
     }
 
     #[test]
@@ -1072,13 +1154,21 @@ mod tests {
 
     #[test]
     fn archive_warning_text_strips_control_and_invisible_characters() {
-        let raw = "evil\x1b[31m\u{202e}bidi\tzero\u{200b}width\u{2066}iso\nline";
+        let raw =
+            "evil\x1b[31m\u{202e}bidi\tzero\u{200b}width\u{2066}iso\nline\u{fe0f}\u{e0041}tag";
         let sanitized = sanitize_archive_display_text(raw);
         assert!(
             !sanitized.chars().any(|ch| ch.is_control()),
             "{sanitized:?}"
         );
-        for forbidden in ['\u{202e}', '\u{200b}', '\u{2066}', '\u{2028}'] {
+        for forbidden in [
+            '\u{202e}',
+            '\u{200b}',
+            '\u{2066}',
+            '\u{2028}',
+            '\u{fe0f}',
+            '\u{e0041}',
+        ] {
             assert!(
                 !sanitized.contains(forbidden),
                 "{forbidden:?}: {sanitized:?}"
@@ -1093,17 +1183,105 @@ mod tests {
         assert!(!line.chars().any(|ch| ch.is_control()), "{line:?}");
         assert!(!line.contains('\u{202e}'), "{line:?}");
         assert!(!line.contains('\u{200b}'), "{line:?}");
+        assert!(!line.contains('\u{fe0f}'), "{line:?}");
+        assert!(!line.contains('\u{e0041}'), "{line:?}");
 
         let formatted = format_archive_warnings(&[raw.to_string()]).unwrap();
         assert!(
             !formatted.chars().any(|ch| ch.is_control()),
             "{formatted:?}"
         );
-        for forbidden in ['\u{202e}', '\u{200b}', '\u{2066}'] {
+        for forbidden in ['\u{202e}', '\u{200b}', '\u{2066}', '\u{fe0f}', '\u{e0041}'] {
             assert!(
                 !formatted.contains(forbidden),
                 "{forbidden:?}: {formatted:?}"
             );
+        }
+    }
+
+    /// 错误通道消毒：`mk_err` 的两个 detail 位点（列表失败、解压失败）把
+    /// 7z stderr / 平台错误透传前必须走与成员名同等的消毒 + 2 KiB 截断。
+    /// 同一 helper（[`sanitize_archive_error_detail`]）单测；真实 7z 错误
+    /// 通道由 corrupt_archive_error_detail_is_sanitized_end_to_end 钉住。
+    #[test]
+    fn archive_error_details_are_sanitized_and_capped() {
+        let raw = "CRC failed: evil\x1b[31m\u{202e}bidi\u{e0041}tag\u{fe0f}name\tline\u{200b}zero";
+        let sanitized = sanitize_archive_error_detail(raw);
+        assert!(
+            !sanitized.chars().any(|ch| ch.is_control()),
+            "{sanitized:?}"
+        );
+        for forbidden in ['\u{202e}', '\u{e0041}', '\u{fe0f}', '\u{200b}', '\u{1b}'] {
+            assert!(
+                !sanitized.contains(forbidden),
+                "{forbidden:?}: {sanitized:?}"
+            );
+        }
+        // 正文保留（\t 折成空格），不是整段丢弃。
+        assert!(sanitized.contains("CRC failed: "), "{sanitized:?}");
+        assert!(sanitized.contains("bidi"), "{sanitized:?}");
+        assert!(sanitized.contains("name line"), "{sanitized:?}");
+
+        // 截断到 2 KiB：更长的 7z stderr 不得原样进拒绝原因。
+        let long = format!("boom {}", "x".repeat(4_000));
+        let capped = sanitize_archive_error_detail(&long);
+        assert_eq!(capped.chars().count(), MAX_ARCHIVE_ERROR_DETAIL_CHARS);
+        assert!(capped.starts_with("boom "), "{capped:?}");
+    }
+
+    /// 真实 7z 端到端：成员名携带 ESC/双向/标签字符的 zip 数据流被破坏
+    /// （中央目录完好 → 列表成功），7z 解压退出码非 0 且 stderr 内嵌成员名
+    /// ——最终拒绝原因必须不含任何控制/不可见字符（消毒位点 = mk_err 的
+    /// 两个 detail）。无密码、确定性失败。
+    #[test]
+    fn corrupt_archive_error_detail_is_sanitized_end_to_end() {
+        if skip_unless_sevenzip() {
+            return;
+        }
+        let python = crate::platform::paths::python_command();
+        if !crate::platform::os::command_exists(&python) {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-corrupt-detail-test");
+        let zip = sandbox.0.join("corrupt.zip");
+        let script = concat!(
+            "import sys, zipfile, os\n",
+            "with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n",
+            "    z.writestr('bad\\x1b[31m\\u202ename\\u2190.txt', os.urandom(8192))\n"
+        );
+        let out = std::process::Command::new(&python)
+            .arg("-c")
+            .arg(script)
+            .arg(&zip)
+            .output()
+            .expect("start Python to create the corrupt-detail zip");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // 破坏压缩数据流中段：列表（中央目录）仍成功，解压必失败。
+        let mut bytes = std::fs::read(&zip).unwrap();
+        let mid = bytes.len() / 2;
+        for byte in &mut bytes[mid..mid + 64] {
+            *byte = 0x00;
+        }
+        std::fs::write(&zip, &bytes).unwrap();
+
+        let result = ingest_test_archive(&zip);
+        assert!(result.markdown.is_none(), "{result:?}");
+        let warning = result.warning.expect("损坏压缩包必须报错");
+        assert!(
+            warning.contains("7z 解压失败") || warning.contains("压缩包内容读取失败"),
+            "{warning}"
+        );
+        assert!(
+            !warning.chars().any(|ch| ch.is_control()),
+            "no control characters may survive into the error: {warning:?}"
+        );
+        for forbidden in ['\u{202e}', '\u{fe0f}', '\u{e0041}', '\u{200b}'] {
+            assert!(!warning.contains(forbidden), "{forbidden:?}: {warning:?}");
         }
     }
 
@@ -1348,14 +1526,16 @@ mod tests {
 
     #[test]
     fn benign_inner_warning_keeps_archive_complete() {
+        // 生产侧良性（incomplete=false）警告的现存形态：UTF-16 BOM 检出。
+        // GB18030 解码已改为「猜测」语义（不完整），不再充当良性样例。
         let benign = inner_ingest_result(
-            Some("GB18030 decoded"),
-            Some("已按 GB18030/GBK 转换"),
+            Some("UTF-16 decoded"),
+            Some("检测到 UTF-16 LE 编码,已转换为 UTF-8"),
             false,
         );
         let (section, incomplete) = archive_member_section("note.txt", &benign);
         assert!(!incomplete);
-        assert!(section.contains("GB18030 decoded"));
+        assert!(section.contains("UTF-16 decoded"));
         assert!(!section.contains("⚠️"));
     }
 
@@ -1371,7 +1551,7 @@ mod tests {
 
     #[test]
     fn nested_archive_alone_is_flagged_incomplete_end_to_end() {
-        if !system_tools().sevenzip {
+        if skip_unless_sevenzip() {
             return;
         }
         let sandbox = TestDirectory::create("archive-nested-only-test");
@@ -1406,7 +1586,7 @@ mod tests {
 
     #[test]
     fn image_and_clean_text_archive_is_complete_without_warning_end_to_end() {
-        if !system_tools().sevenzip {
+        if skip_unless_sevenzip() {
             return;
         }
         let sandbox = TestDirectory::create("archive-image-only-test");
@@ -1426,8 +1606,11 @@ mod tests {
     }
 
     #[test]
-    fn benign_gbk_member_warning_keeps_archive_complete_end_to_end() {
-        if !system_tools().sevenzip {
+    fn guessed_gbk_member_warning_marks_archive_incomplete_end_to_end() {
+        // 纯文本文件没有编码声明：GB18030/GBK 解码是「猜测」，正文可能整体
+        // 误解码。成员级 warning 必须如实携带不完整（附件消费者据此撤下
+        // 「完整内容」宣称），内容本身照常交付。
+        if skip_unless_sevenzip() {
             return;
         }
         let sandbox = TestDirectory::create("archive-gbk-test");
@@ -1442,8 +1625,11 @@ mod tests {
         create_zip_from_files(&zip, &src, &["gbk_note.txt"]);
 
         let result = ingest_test_archive(&zip);
-        assert!(!result.extraction_incomplete, "{result:?}");
-        let warning = result.warning.expect("GBK 转码应保留良性提示");
+        assert!(
+            result.extraction_incomplete,
+            "GB18030 猜测解码必须标记不完整: {result:?}"
+        );
+        let warning = result.warning.expect("GBK 猜测解码应携带 warning");
         assert!(warning.contains("gbk_note.txt:"), "{warning}");
         assert!(warning.contains("GB18030/GBK"), "{warning}");
         assert!(result.markdown.unwrap().contains("中文编码"));
@@ -1451,7 +1637,7 @@ mod tests {
 
     #[test]
     fn multiple_inner_warnings_and_incomplete_member_all_propagate_end_to_end() {
-        if !system_tools().sevenzip {
+        if skip_unless_sevenzip() {
             return;
         }
         let sandbox = TestDirectory::create("archive-multi-warning-test");
@@ -1481,7 +1667,7 @@ mod tests {
 
     #[test]
     fn duplicate_archive_member_names_preserve_both_contents_end_to_end() {
-        if !system_tools().sevenzip {
+        if skip_unless_sevenzip() {
             return;
         }
         let python = crate::platform::paths::python_command();
@@ -1520,7 +1706,7 @@ mod tests {
 
     #[test]
     fn explicit_directory_entries_do_not_trigger_count_mismatch_end_to_end() {
-        if !system_tools().sevenzip {
+        if skip_unless_sevenzip() {
             return;
         }
         let sandbox = TestDirectory::create("archive-dir-entry-test");
@@ -1540,9 +1726,62 @@ mod tests {
         assert!(markdown.contains("inside subdir text"), "{markdown}");
         assert!(markdown.contains("含 1 个文件"), "{markdown}");
     }
+
+    #[test]
+    fn directory_only_archive_stays_empty_error_end_to_end() {
+        // 空收集重排的保留面：列表有条目但全部是目录（expected_files == 0、
+        // 实际收集 0）→ 仍按「压缩包为空」报因；重排不得让目录项误触发
+        // 「预检列出 X 个，实际收集 0 个」的失配 warning。
+        if skip_unless_sevenzip() {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-dirs-only-test");
+        let src = sandbox.0.join("src");
+        std::fs::create_dir_all(src.join("empty_dir")).unwrap();
+        let zip = sandbox.0.join("dirs_only.zip");
+        create_zip_from_files(&zip, &src, &["empty_dir"]);
+
+        let result = ingest_test_archive(&zip);
+        assert!(result.markdown.is_none(), "{result:?}");
+        assert_eq!(
+            result.warning.as_deref(),
+            Some("压缩包为空或无可识别文件"),
+            "{result:?}"
+        );
+        assert!(result.extraction_incomplete, "{result:?}");
+    }
+
+    /// 近似合法 UTF-8 悬崖的 ≥2 替换符一侧（text_decode 的 near_valid 测试
+    /// 钉住 ≤1 侧）：重度损坏的 UTF-8 字节流若恰好是合法 GB18030，解码器会
+    /// 走 GB18030 猜测路径——但猜测意味着源编码未声明，绝不能认证完整。
+    /// 放在本模块是因为 text_decode.rs 由并行 fixwave 代理所有，钉随修复走。
+    #[test]
+    fn heavily_corrupt_utf8_does_not_certify_gb18030_guess_complete() {
+        // UTF-8 "你好"（E4 BD A0 E5 A5 BD）的后三个字节全部写成 E5：lossy
+        // UTF-8 读出 3 个替换符（≥2，近似合法门不让路）→ GB18030 严格解码
+        // 逐对合法（E4BD/A0E5/E5E5）→ 走 GB18030 猜测路径且无损。
+        let bytes = [0xE4, 0xBD, 0xA0, 0xE5, 0xE5, 0xE5];
+        let (markdown, warning, extraction_incomplete) =
+            super::super::text_decode::decode_text_bytes(&bytes);
+        let decoded = markdown.expect("GB18030-valid bytes must decode to content");
+        assert!(
+            !decoded.contains('\u{fffd}'),
+            "GB18030 decode is lossless for these bytes: {decoded:?}"
+        );
+        assert!(
+            !decoded.contains('你'),
+            "the lossy UTF-8 reading must not win the ≥2-replacement cliff: {decoded:?}"
+        );
+        let warning = warning.expect("GB18030 guess must warn");
+        assert!(warning.contains("GB18030/GBK"), "{warning}");
+        assert!(
+            extraction_incomplete,
+            "an undeclared-encoding guess must never be certified complete: {warning}"
+        );
+    }
     #[test]
     fn finder_metadata_members_are_skipped_without_false_incomplete_end_to_end() {
-        if !system_tools().sevenzip {
+        if skip_unless_sevenzip() {
             return;
         }
         let python = crate::platform::paths::python_command();
@@ -1587,7 +1826,7 @@ mod tests {
 
     #[test]
     fn archive_list_stats_handles_real_7z_comment_and_newline_member() {
-        if !system_tools().sevenzip {
+        if skip_unless_sevenzip() {
             return;
         }
         let python = crate::platform::paths::python_command();
@@ -1619,7 +1858,7 @@ mod tests {
 
     #[test]
     fn archive_list_stats_parses_zip_comment_with_legacy_separator() {
-        if !system_tools().sevenzip {
+        if skip_unless_sevenzip() {
             return;
         }
         let python = crate::platform::paths::python_command();
@@ -1659,7 +1898,7 @@ mod tests {
 
     #[test]
     fn duplicate_metadata_members_are_skipped_consistently_end_to_end() {
-        if !system_tools().sevenzip {
+        if skip_unless_sevenzip() {
             return;
         }
         let python = crate::platform::paths::python_command();
@@ -1708,7 +1947,7 @@ mod tests {
 
     #[test]
     fn real_file_under_macosx_is_ingested_and_reported_complete_end_to_end() {
-        if !system_tools().sevenzip {
+        if skip_unless_sevenzip() {
             return;
         }
         let python = crate::platform::paths::python_command();

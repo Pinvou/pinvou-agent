@@ -256,14 +256,19 @@ fn looks_like_corrupt_utf8(lossy: &str) -> bool {
 ///   `ingest_office_text`'s `s.trim_start_matches('\u{feff}')`, so the body
 ///   start is not polluted.
 /// - **strict UTF-8**: used directly, no warning.
-/// - **GB18030 / GBK**: strictly decoded to Unicode with a warning that the
-///   encoding was converted (lossless, benign warning, incomplete=false),
-///   unless the lossy UTF-8 reading is near-valid (isolated truncated/corrupt
-///   sequence), in which case the lossy UTF-8 reading is kept and marked
-///   incomplete;
+/// - **GB18030 / GBK**: strictly decoded to Unicode, keeping the content but
+///   marked incomplete with an explicit guess warning — a merely-valid
+///   GB18030 stream does not prove the source encoding when no charset was
+///   declared — unless the lossy UTF-8 reading is near-valid (isolated
+///   truncated/corrupt sequence), in which case the lossy UTF-8 reading is
+///   kept and marked incomplete;
 /// - **other non-UTF-8**: last resort `from_utf8_lossy`, with an explicit note
 ///   that replacement characters may appear (characters lost, incomplete=true).
 pub(super) fn decode_text_bytes(bytes: &[u8]) -> (Option<String>, Option<String>, bool) {
+    // UTF-16 detection (BOM or strong NUL-parity evidence) stays a complete,
+    // benign conversion: the parity evidence is conclusive, unlike a
+    // mere-valid GB18030 decode which is a guess (see below). The residual —
+    // BOM-less NUL-less UTF-16 CJK — is documented in `detect_utf16`.
     if let Some((endian, bom_len)) = detect_utf16(bytes) {
         return decode_utf16(bytes, endian, bom_len);
     }
@@ -282,14 +287,20 @@ pub(super) fn decode_text_bytes(bytes: &[u8]) -> (Option<String>, Option<String>
             if let Some(decoded) = decoded {
                 return (
                     Some(decoded.into_owned()),
-                    Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into()),
-                    false,
+                    Some(
+                        "文件非 UTF-8 编码，已按 GB18030/GBK 猜测转换为 UTF-8；源编码未声明，若原编码并非 GB18030/GBK，内容可能有误"
+                            .into(),
+                    ),
+                    true,
                 );
             }
             let s = lossy.strip_prefix('\u{feff}').unwrap_or(&lossy);
             // A replacement character means characters were genuinely lost:
-            // mark incomplete. GBK/UTF-16 are complete lossless conversions
-            // and keep extraction_incomplete=false (benign encoding warning).
+            // mark incomplete. The GB18030 branch above is likewise a guess
+            // (strict GB18030 validity over un-declared-charset bytes proves
+            // nothing about the true encoding) and is marked incomplete too;
+            // UTF-16 stays complete because its NUL-parity evidence is
+            // conclusive (see the comment at the top of this function).
             (
                 Some(s.to_string()),
                 Some("文件非 UTF-8 编码,已尽力还原(部分字符可能为替换符)".into()),
@@ -396,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn genuine_gbk_stays_lossless_and_complete() {
+    fn genuine_gbk_guess_keeps_content_but_is_marked_incomplete() {
         for (bytes, expected) in [
             (
                 b"GBK-tail: \xD6\xD0\xCE\xC4\xB2\xE2\xCA\xD4".as_slice(),
@@ -405,12 +416,20 @@ mod tests {
             (b"\xD6\xD0\xCE\xC4\xB1\xE0\xC2\xEB".as_slice(), "中文编码"),
         ] {
             let (markdown, warning, extraction_incomplete) = decode_text_bytes(bytes);
-            assert_eq!(markdown.as_deref(), Some(expected));
-            let warning = warning.expect("GB18030 conversion should warn");
+            assert_eq!(
+                markdown.as_deref(),
+                Some(expected),
+                "the guessed GB18030 decode must keep the content"
+            );
+            let warning = warning.expect("GB18030 guess should warn");
             assert!(warning.contains("GB18030/GBK"), "{warning}");
             assert!(
-                !extraction_incomplete,
-                "lossless GB18030 conversion must stay complete"
+                warning.contains("猜测"),
+                "the warning must say the decode is a guess: {warning}"
+            );
+            assert!(
+                extraction_incomplete,
+                "GB18030 validity without a declared charset is a guess; must be incomplete"
             );
         }
     }

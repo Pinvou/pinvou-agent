@@ -849,8 +849,13 @@ mod tests {
                 r.warning
             );
             assert!(
-                !r.extraction_incomplete,
-                "{name} 的 GBK 无损转码是良性告警,不得标记不完整"
+                r.warning.as_deref().unwrap_or("").contains("猜测"),
+                "{name} 应说明 GB18030 为猜测解码,实际={:?}",
+                r.warning
+            );
+            assert!(
+                r.extraction_incomplete,
+                "{name} 的 GB18030 解码是猜测(源编码未声明),必须标记不完整"
             );
         }
     }

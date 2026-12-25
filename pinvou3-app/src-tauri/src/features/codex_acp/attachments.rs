@@ -166,9 +166,17 @@ fn disclosure_token_estimate(text: &str) -> u32 {
 /// never mixed into `TextResourceContents.text`, so the body and its declared
 /// MIME type (e.g. `application/json`, `text/csv`) stay unpolluted while
 /// incomplete extraction and warnings are disclosed truthfully.
+///
+/// The degraded banner (with its "re-read the original file" sentence) is only
+/// emitted when the attachment actually CARRIES content (`markdown.is_some()`):
+/// for a markdown-None attachment the banner is vacuous — nothing follows it —
+/// and worse, the re-read sentence actively instructs the agent to bypass a
+/// content refusal (secret placeholder) through the adjacent file://
+/// ResourceLink. Markdown-None attachments disclose only the ⚠️ warning line
+/// plus the identity header.
 fn embedded_disclosure_text(attachment: &IngestResult) -> String {
     let mut lines: Vec<String> = Vec::new();
-    if attachment.extraction_incomplete {
+    if attachment.extraction_incomplete && attachment.markdown.is_some() {
         lines.push(
             "**注意:以下内容不是该文件的完整内容(抽取出现问题),仅供参考;\
              完整内容请用原始文件读取工具重新读取。**"
@@ -376,19 +384,21 @@ mod tests {
 
     #[test]
     fn benign_warning_keeps_json_resource_body_and_mime_intact() {
+        // 良性样例用现存的 UTF-16 BOM 检出警告（完整转换、incomplete=false）：
+        // GB18030 解码已改为「猜测」语义并携带不完整，不再充当良性样例。
         let dir = TestDir::new("benign-json");
         let path = dir.path().join("data.json");
         fs::write(&path, b"{}").unwrap();
         let markdown = "{\n  \"name\": \"示例\"\n}";
         let mut attachment = attachment(&path, "text", Some(markdown), 10);
-        attachment.warning = Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into());
+        attachment.warning = Some("检测到 UTF-16 LE 编码,已转换为 UTF-8".into());
         let capabilities = PromptCapabilities::new().embedded_context(true);
         let prepared = prepare_codex_prompt("", &[attachment], &[], &capabilities).unwrap();
 
         assert_eq!(prepared.blocks.len(), 2, "{:?}", prepared.blocks);
         match &prepared.blocks[0] {
             ContentBlock::Text(text) => {
-                assert!(text.text.contains("GB18030"), "{}", text.text);
+                assert!(text.text.contains("UTF-16"), "{}", text.text);
                 assert!(!text.text.contains("不是该文件的完整内容"), "{}", text.text);
             }
             other => panic!("expected preceding warning text block, got {other:?}"),
@@ -406,13 +416,13 @@ mod tests {
         fs::write(&path, b"a,b").unwrap();
         let markdown = "a,b\n1,2\n";
         let mut attachment = attachment(&path, "text", Some(markdown), 10);
-        attachment.warning = Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into());
+        attachment.warning = Some("检测到 UTF-16 LE 编码,已转换为 UTF-8".into());
         let capabilities = PromptCapabilities::new().embedded_context(true);
         let prepared = prepare_codex_prompt("", &[attachment], &[], &capabilities).unwrap();
 
         assert_eq!(prepared.blocks.len(), 2, "{:?}", prepared.blocks);
         match &prepared.blocks[0] {
-            ContentBlock::Text(text) => assert!(text.text.contains("GB18030"), "{}", text.text),
+            ContentBlock::Text(text) => assert!(text.text.contains("UTF-16"), "{}", text.text),
             other => panic!("expected preceding warning text block, got {other:?}"),
         }
         let resource = embedded_text_resource(&prepared.blocks[1]);
@@ -483,6 +493,9 @@ mod tests {
 
     #[test]
     fn markdown_less_degraded_attachment_discloses_warning_before_resource_link() {
+        // markdown=None 的附件（密钥拒读占位、二进制占位）没有内容可「重读」：
+        // 降级横幅是空话，而「请用读取工具重新读取」会指示代理绕过读取拒绝
+        // （旁边就是 file:// ResourceLink）。只披露 ⚠️ warning 行 + 身份头。
         let dir = TestDir::new("no-markdown-disclosure");
         let path = dir.path().join("keys.pem");
         fs::write(&path, b"secret").unwrap();
@@ -495,8 +508,19 @@ mod tests {
         assert_eq!(prepared.blocks.len(), 2, "{:?}", prepared.blocks);
         match &prepared.blocks[0] {
             ContentBlock::Text(text) => {
-                assert!(text.text.contains("不是该文件的完整内容"), "{}", text.text);
                 assert!(text.text.contains("密钥/私钥文件"), "{}", text.text);
+                assert!(text.text.contains('⚠'), "{}", text.text);
+                assert!(
+                    !text.text.contains("重新读取"),
+                    "markdown-None 不得指示代理绕过读取拒绝: {}",
+                    text.text
+                );
+                assert!(
+                    !text.text.contains("不是该文件的完整内容"),
+                    "banner 后面什么都没有，是空话: {}",
+                    text.text
+                );
+                assert!(text.text.starts_with("附件 keys.pem："), "{}", text.text);
             }
             other => panic!("expected disclosure text before ResourceLink, got {other:?}"),
         }
@@ -511,8 +535,9 @@ mod tests {
         assert_eq!(prepared.blocks.len(), 2, "{:?}", prepared.blocks);
         match &prepared.blocks[0] {
             ContentBlock::Text(text) => {
-                assert!(text.text.contains("不是该文件的完整内容"), "{}", text.text);
                 assert!(text.text.contains("不支持的文件类型"), "{}", text.text);
+                assert!(!text.text.contains("重新读取"), "{}", text.text);
+                assert!(!text.text.contains("不是该文件的完整内容"), "{}", text.text);
             }
             other => panic!("expected disclosure text before ResourceLink, got {other:?}"),
         }

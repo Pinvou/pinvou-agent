@@ -676,6 +676,21 @@ fn build_ocr_ingest_result(
     }
     let extraction_incomplete = assembly.extraction_incomplete();
     let tokens = super::estimate_tokens(&assembly.content);
+    // Partial path (content delivered but truncated pages or failed pages):
+    // the detail also rides in the structured `warning`, not only as body
+    // annotations — the all-failed path above already does this, and the
+    // annotation can fall outside an attachment preview window while the
+    // structured warning reaches both inline and on-disk consumers.
+    let mut warning = "扫描件 PDF，内容由 OCR 提取，可能有识别误差".to_string();
+    if assembly.truncated {
+        warning.push_str(&format!("；页数较多，仅处理前 {PDF_OCR_MAX_PAGES} 页"));
+    }
+    if assembly.failed_pages > 0 {
+        warning.push_str(&format!(
+            "；有 {} 页 OCR 处理失败（可能超时）",
+            assembly.failed_pages
+        ));
+    }
     IngestResult {
         kind: "pdf".into(),
         basename: basename.to_string(),
@@ -683,7 +698,7 @@ fn build_ocr_ingest_result(
         markdown: Some(assembly.content),
         token_estimate: tokens,
         byte_size,
-        warning: Some("扫描件 PDF，内容由 OCR 提取，可能有识别误差".into()),
+        warning: Some(warning),
         extraction_incomplete,
     }
 }
@@ -1310,6 +1325,12 @@ mod tests {
                 .unwrap_or_default()
                 .contains("仅处理前 30 页")
         );
+        // 截断细节也要进结构化 warning（正文注记可能落在附件预览窗口外）。
+        let truncated_warning = truncated.warning.expect("truncated OCR must warn");
+        assert!(
+            truncated_warning.contains("仅处理前 30 页"),
+            "{truncated_warning}"
+        );
 
         let partial_failed = build_ocr_ingest_result(
             "scan.pdf",
@@ -1326,6 +1347,16 @@ mod tests {
                 .as_deref()
                 .unwrap_or_default()
                 .contains("1 页 OCR 处理失败")
+        );
+        // 失败页数同样进结构化 warning。
+        let partial_warning = partial_failed.warning.expect("partial OCR must warn");
+        assert!(
+            partial_warning.contains("有 1 页 OCR 处理失败"),
+            "{partial_warning}"
+        );
+        assert!(
+            partial_warning.contains("内容由 OCR 提取"),
+            "the benign tolerance copy stays as the warning head: {partial_warning}"
         );
 
         let all_failed = build_ocr_ingest_result(

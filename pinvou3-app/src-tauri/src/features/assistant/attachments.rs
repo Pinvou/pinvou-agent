@@ -920,7 +920,7 @@ mod read_only_prompt_tests {
     fn benign_warning_keeps_complete_content_copy_and_read_only_directive() {
         let workspace = tempfile::tempdir().unwrap();
         let mut benign = attachment("A | B\n1 | 2".into(), 10);
-        benign.warning = Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into());
+        benign.warning = Some("检测到 UTF-16 LE 编码,已转换为 UTF-8".into());
         let read_only = build_read_only_message_with_attachments(
             "inspect".into(),
             vec![benign],
@@ -931,9 +931,9 @@ mod read_only_prompt_tests {
         assert!(!read_only.contains("不是该文件的完整内容"));
         assert!(read_only.contains("当前会话只有只读工具"));
         assert!(read_only.contains("重新读取。**\n当前会话只有只读工具"));
-        assert!(read_only.contains("GB18030"));
+        assert!(read_only.contains("UTF-16"));
         let fence_end = read_only.rfind("```").expect("closing fence present");
-        let warning_pos = read_only.find("GB18030").expect("warning present");
+        let warning_pos = read_only.find("UTF-16").expect("warning present");
         assert!(
             warning_pos > fence_end,
             "良性警告必须在代码块闭合围栏之后:\n{read_only}"
@@ -945,14 +945,14 @@ mod read_only_prompt_tests {
             workspace.path(),
         );
         let with_tools_fence_end = with_tools.rfind("```").expect("closing fence present");
-        let with_tools_warning_pos = with_tools.find("GB18030").expect("warning present");
+        let with_tools_warning_pos = with_tools.find("UTF-16").expect("warning present");
         assert!(with_tools.contains("以下代码块是文件完整内容"));
         assert!(with_tools_warning_pos > with_tools_fence_end);
     }
 
     fn benign_with_warning() -> IngestResult {
         let mut benign = attachment("A | B\n1 | 2".into(), 10);
-        benign.warning = Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into());
+        benign.warning = Some("检测到 UTF-16 LE 编码,已转换为 UTF-8".into());
         benign
     }
 
@@ -960,7 +960,7 @@ mod read_only_prompt_tests {
     fn large_benign_warning_uses_complete_path_guidance_in_both_tool_modes() {
         let workspace = tempfile::tempdir().unwrap();
         let mut benign = attachment("row\n".repeat(20_000), 50_000);
-        benign.warning = Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into());
+        benign.warning = Some("检测到 UTF-16 LE 编码,已转换为 UTF-8".into());
         benign.extraction_incomplete = false;
 
         let read_only = build_read_only_message_with_attachments(
@@ -975,7 +975,7 @@ mod read_only_prompt_tests {
         assert!(read_only.contains("当前会话只有只读工具"), "{read_only}");
         assert!(!read_only.contains("bash(command="), "{read_only}");
         let read_only_staged = read_only.find("完整内容已是纯文本").unwrap();
-        let read_only_warning = read_only.rfind("GB18030").expect("warning present");
+        let read_only_warning = read_only.rfind("UTF-16").expect("warning present");
         assert!(read_only_warning > read_only_staged);
 
         let mut benign_text = benign.clone();
@@ -1028,7 +1028,7 @@ mod read_only_prompt_tests {
         assert!(with_tools.contains("read(path=..., offset=..., limit=...)"));
         assert!(!with_tools.contains("当前会话只有只读工具"), "{with_tools}");
         let with_tools_staged = with_tools.find("完整内容已是纯文本").unwrap();
-        let with_tools_warning = with_tools.rfind("GB18030").expect("warning present");
+        let with_tools_warning = with_tools.rfind("UTF-16").expect("warning present");
         assert!(with_tools_warning > with_tools_staged);
     }
 

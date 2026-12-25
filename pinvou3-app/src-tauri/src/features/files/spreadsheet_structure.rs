@@ -20,6 +20,25 @@ const MAX_XML_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 /// 调用前按内容预扫跨度。
 pub(super) const MAX_FORMULA_SPAN_CELLS: u64 = 4 * 1024 * 1024;
 
+/// 上限单个工作表值格张成面积（携带值的最小外接矩形，不只是公式格）。
+/// calamine 的 `worksheet_range` 按**非空**值格 `r` 属性极值把 `Range<Data>`
+/// 物化成稠密网格（Empty 格在 `from_sparse` 前被丢弃）：两个携带值/内联字符串
+/// 的对角值格即可触发远超需求的一次性分配。4 MiB 格 ≈ Data 枚举 24-32 字节
+/// × 4M ≈ 96-128 MiB 的稠密 Range 内存上界，与 MAX_FORMULA_SPAN_CELLS 同阶；
+/// calamine 自带的 MAX_CELLS(1e8) 上界 ≈ 2.4-3.2 GiB，先行预扫把窗口收紧到
+/// 与公式守卫同阶。残余：XLS/ODS 在 calamine 打开时即构建稠密网格（且 ODS
+/// 去重进 BTreeMap），预扫触不到它们，只能依赖 calamine 自带的打开期上限。
+pub(super) const MAX_VALUE_SPAN_CELLS: u64 = 4 * 1024 * 1024;
+
+/// 单个工作表预扫出的两套跨度 `(rows, cols)`：`formula` 是公式格张成（守卫
+/// `worksheet_formula` 的稠密物化），`cells` 是携带值单元格的张成（守卫
+/// `worksheet_range` 的稠密物化）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SheetSpans {
+    pub(super) formula: (u64, u64),
+    pub(super) cells: (u64, u64),
+}
+
 #[derive(Debug, Default)]
 struct Fill {
     pattern: Option<String>,
@@ -129,15 +148,20 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<XlsxStructureAn
     })
 }
 
-/// Each sheet's formula-cell span `(rows, cols)` keyed by the RAW sheet name
+/// Each sheet's prescanned spans ([`SheetSpans`]) keyed by the RAW sheet name
 /// calamine reports (`sheet_names()`). `None` means the bytes are not an OOXML
-/// workbook: calamine's formula ranges for XLS/ODS are prebuilt and bounded on
-/// open, so no guard is needed. Sheet paths mirror calamine's own resolution
-/// (base folder from the root `_rels/.rels` officeDocument Target), so a
-/// non-`xl/` layout cannot bypass the guard. Keys are deliberately not
-/// whitespace-folded: `worksheet_formula(&name)` looks up the raw name, and a
-/// folded key would miss sheets whose names contain newlines/tabs/CR.
-pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> Option<HashMap<String, (u64, u64)>> {
+/// workbook: calamine's ranges for XLS/ODS are prebuilt and bounded on open,
+/// so no guard is needed. Sheet paths mirror calamine's own resolution (base
+/// folder from the root `_rels/.rels` officeDocument Target), so a non-`xl/`
+/// layout cannot bypass the guard. Keys are deliberately not whitespace-folded:
+/// `worksheet_formula(&name)` / `worksheet_range(&name)` look up the raw name,
+/// and a folded key would miss sheets whose names contain newlines/tabs/CR.
+///
+/// calamine resolves duplicate XLSX sheet names FIRST-match against its
+/// `sheets` Vec while a plain map insert is last-wins — keep the FIRST
+/// occurrence's span so the one occurrence the extractor actually reads is
+/// also the one whose span is validated.
+pub(super) fn xlsx_sheet_span_limits(bytes: &[u8]) -> Option<HashMap<String, SheetSpans>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
     let base = workbook_base_folder(&mut archive).ok()?;
     let workbook = read_zip_text(&mut archive, &format!("{base}workbook.xml")).ok()??;
@@ -146,6 +170,9 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> Option<HashMap<String, (
     let relationship_targets = parse_relationship_targets(&relationships).ok()?;
     let mut limits = HashMap::new();
     for (sheet_name, relationship_id) in parse_sheets(&workbook).ok()? {
+        if limits.contains_key(&sheet_name) {
+            continue;
+        }
         let Some(target) = relationship_targets.get(&relationship_id) else {
             continue;
         };
@@ -155,8 +182,8 @@ pub(super) fn xlsx_formula_span_limits(bytes: &[u8]) -> Option<HashMap<String, (
         let Ok(Some(xml)) = read_zip_text(&mut archive, &path) else {
             continue;
         };
-        let (rows, cols) = formula_cell_span(&xml);
-        limits.insert(sheet_name, (rows, cols));
+        let (formula, cells) = cell_spans(&xml);
+        limits.insert(sheet_name, SheetSpans { formula, cells });
     }
     Some(limits)
 }
@@ -204,15 +231,23 @@ fn workbook_base_folder<R: Read + Seek>(
     Ok(directory.unwrap_or("").to_string())
 }
 
-/// 工作表内公式格的跨度 `(rows, cols)`，取自带 `r` 属性且含 `<f>` 子元素的
-/// 单元格极值。无 `r` 属性的单元格在 calamine 中按顺序递推定位，跨度受 XML
+/// 工作表内两套单元格跨度：`(公式格跨度, 值格跨度)`，均为 `(rows, cols)`。
+/// 公式格跨度取自带 `r` 属性且含 `<f>` 子元素的单元格极值；值格跨度取所有
+/// **携带值**（`<v>` 缓存值或 `<is>` 内联字符串）单元格的极值——与 calamine
+/// 值路径的稠密物化张成同源：`worksheet_range` 在 `from_sparse` 前丢弃
+/// `DataRef::Empty` 单元格（自闭合纯样式格 `<c r="C2" s="1"/>`、只有公式
+/// 没有缓存值的格），它们不参与张成，预扫也必须同样排除，否则合法的宽表
+/// 会被误拦。无 `r` 属性的单元格在 calamine 中按顺序递推定位，跨度受 XML
 /// 条目体积约束，无需纳入守卫。
-fn formula_cell_span(xml: &str) -> (u64, u64) {
+fn cell_spans(xml: &str) -> ((u64, u64), (u64, u64)) {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
-    let mut max_row = 0u64;
-    let mut max_col = 0u64;
+    let mut formula_max_row = 0u64;
+    let mut formula_max_col = 0u64;
+    let mut cell_max_row = 0u64;
+    let mut cell_max_col = 0u64;
     let mut current_cell: Option<(u64, u64)> = None;
+    let mut current_cell_has_value = false;
     let mut formula_cell: Option<(u64, u64)> = None;
     loop {
         match reader.read_event() {
@@ -220,17 +255,25 @@ fn formula_cell_span(xml: &str) -> (u64, u64) {
                 "c" => {
                     current_cell =
                         attr(&element, "r").and_then(|reference| parse_cell_reference(&reference));
+                    current_cell_has_value = false;
                 }
                 "f" => formula_cell = current_cell,
+                "v" | "is" => current_cell_has_value = true,
                 _ => {}
             },
-            Ok(Event::Empty(element)) if element.local_name().as_ref() == "f" => {
-                formula_cell = current_cell;
-            }
+            Ok(Event::Empty(element)) => match element.local_name().as_ref() {
+                "f" => formula_cell = current_cell,
+                "v" | "is" => current_cell_has_value = true,
+                _ => {}
+            },
             Ok(Event::End(element)) if element.local_name().as_ref() == "c" => {
+                if current_cell_has_value && let Some((row, col)) = current_cell {
+                    cell_max_row = cell_max_row.max(row);
+                    cell_max_col = cell_max_col.max(col);
+                }
                 if let Some((row, col)) = formula_cell.take() {
-                    max_row = max_row.max(row);
-                    max_col = max_col.max(col);
+                    formula_max_row = formula_max_row.max(row);
+                    formula_max_col = formula_max_col.max(col);
                 }
                 current_cell = None;
             }
@@ -239,7 +282,16 @@ fn formula_cell_span(xml: &str) -> (u64, u64) {
             _ => {}
         }
     }
-    (max_row.saturating_add(1), max_col.saturating_add(1))
+    (
+        (
+            formula_max_row.saturating_add(1),
+            formula_max_col.saturating_add(1),
+        ),
+        (
+            cell_max_row.saturating_add(1),
+            cell_max_col.saturating_add(1),
+        ),
+    )
 }
 
 /// A1 风格引用 → 零基 `(row, col)`；畸形输入返回 `None`。
@@ -873,6 +925,106 @@ pub(super) fn missing_sheet_key_fixture() -> Vec<u8> {
     ])
 }
 
+/// 两个同名 `Data` 工作表、两个不同的 sheet XML：第一张只有 A1 值格，
+/// 第二张有 B2 公式格。供 first-wins 跨度映射与抽取器的重名跳过共用。
+#[cfg(test)]
+pub(super) fn duplicate_sheet_names_fixture() -> Vec<u8> {
+    xlsx_fixture(&[
+        ("[Content_Types].xml", TEST_CONTENT_TYPES),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Data" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>first-data-cell</t></is></c></row></sheetData></worksheet>"#,
+        ),
+        (
+            "xl/worksheets/sheet2.xml",
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>second-data-cell</t></is></c></row><row r="2"><c r="B2"><f>SUM(1)</f></c></row></sheetData></worksheet>"#,
+        ),
+    ])
+}
+
+/// 两颗值格张成 `(rows, cols)` 外接矩形的合成工作表（A1 + 远端角格），
+/// 供值跨度帽边界测试在预扫层与抽取层共用。
+#[cfg(test)]
+pub(super) fn value_span_fixture(rows: u64, cols: u64) -> Vec<u8> {
+    let corner = a1_style_reference(rows - 1, cols - 1);
+    let sheet = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>host</t></is></c></row><row r="{rows}"><c r="{corner}" t="inlineStr"><is><t>tail</t></is></c></row></sheetData></worksheet>"#
+    );
+    xlsx_fixture(&[
+        ("[Content_Types].xml", TEST_CONTENT_TYPES),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Wide" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        ),
+        ("xl/worksheets/sheet1.xml", sheet.as_str()),
+    ])
+}
+
+/// 测试夹具用的 A1 风格引用生成（与 ingest_office::a1_cell 同规则）。
+#[cfg(test)]
+fn a1_style_reference(row: u64, column: u64) -> String {
+    let mut remaining = column + 1;
+    let mut letters = Vec::new();
+    while remaining > 0 {
+        let digit = ((remaining - 1) % 26) as u8;
+        letters.push(char::from(b'A' + digit));
+        remaining = (remaining - 1) / 26;
+    }
+    letters.reverse();
+    let column_name: String = letters.into_iter().collect();
+    format!("{column_name}{}", row + 1)
+}
+
+/// 混合工作簿：健康值表 `Data` + 值跨度超限的 `Wide` 表（1_048_576 行 ×
+/// 5 列外接矩形）。供 oversized_value_span 测试做端到端裁决（值路径成功、
+/// 不触发 CSV 回退）。
+#[cfg(test)]
+pub(super) fn mixed_healthy_and_oversized_value_span_fixture() -> Vec<u8> {
+    let sheet = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>host</t></is></c></row><row r="1048576"><c r="E1048576" t="inlineStr"><is><t>tail</t></is></c></row></sheetData></worksheet>"#
+    );
+    xlsx_fixture(&[
+        ("[Content_Types].xml", TEST_CONTENT_TYPES),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Wide" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>cpu-a</t></is></c><c r="B1"><v>83.6</v></c></row></sheetData></worksheet>"#,
+        ),
+        ("xl/worksheets/sheet2.xml", sheet.as_str()),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,15 +1086,28 @@ mod tests {
 
     #[test]
     fn formula_span_limits_track_formula_cells_only() {
-        let limits = xlsx_formula_span_limits(&synthetic_xlsx_fixture()).unwrap();
-        // 只有 D3/D4 带公式；值格 A1/C2 不参与张成。
-        assert_eq!(limits.get("Map"), Some(&(4, 4)));
+        let limits = xlsx_sheet_span_limits(&synthetic_xlsx_fixture()).unwrap();
+        // 只有 D3/D4 带公式；值格 A1/C2 不参与公式张成。
+        assert_eq!(
+            limits.get("Map"),
+            Some(&SheetSpans {
+                formula: (4, 4),
+                // 全部单元格（含自闭合的 C2）的最小外接矩形。
+                cells: (4, 4),
+            })
+        );
     }
 
     #[test]
     fn formula_span_limits_key_by_raw_sheet_name() {
-        let limits = xlsx_formula_span_limits(&folded_formula_fixture()).unwrap();
-        assert_eq!(limits.get("Fold\nX"), Some(&(1, 1)));
+        let limits = xlsx_sheet_span_limits(&folded_formula_fixture()).unwrap();
+        assert_eq!(
+            limits.get("Fold\nX"),
+            Some(&SheetSpans {
+                formula: (1, 1),
+                cells: (1, 1),
+            })
+        );
         assert!(
             !limits.contains_key("Fold X"),
             "whitespace-folded keys would miss worksheet_formula(&raw_name)"
@@ -963,8 +1128,14 @@ mod tests {
 
     #[test]
     fn nonstandard_layout_formula_span_is_resolved() {
-        let limits = xlsx_formula_span_limits(&nonstandard_layout_fixture()).unwrap();
-        assert_eq!(limits.get("Base"), Some(&(2, 2)));
+        let limits = xlsx_sheet_span_limits(&nonstandard_layout_fixture()).unwrap();
+        assert_eq!(
+            limits.get("Base"),
+            Some(&SheetSpans {
+                formula: (2, 2),
+                cells: (2, 2),
+            })
+        );
     }
 
     #[test]
@@ -1011,14 +1182,14 @@ mod tests {
 
     #[test]
     fn non_ooxml_bytes_have_no_formula_span_limits() {
-        assert!(xlsx_formula_span_limits(b"not a zip").is_none());
+        assert!(xlsx_sheet_span_limits(b"not a zip").is_none());
         assert!(!is_ooxml_package(b"not a zip"));
         assert!(is_ooxml_package(&synthetic_xlsx_fixture()));
     }
 
     #[test]
     fn missing_sheet_key_leaves_guard_map_without_entry() {
-        let limits = xlsx_formula_span_limits(&missing_sheet_key_fixture()).unwrap();
+        let limits = xlsx_sheet_span_limits(&missing_sheet_key_fixture()).unwrap();
         assert!(!limits.contains_key("Data"));
     }
 
@@ -1026,20 +1197,22 @@ mod tests {
     fn distant_formula_cells_exceed_span_limit() {
         // fixture 钉在 XLSX 规范上限（row 1048576 × XFD）：跨度 1.7e10 格
         // 远超 4 MiB 帽，守卫算术必须触发。
-        let limits = xlsx_formula_span_limits(&distant_formula_fixture()).unwrap();
-        let &(rows, cols) = limits.get("Map").expect("恶意 fixture 应解析出 Map");
-        assert_eq!((rows, cols), (1_048_576, 16_384));
-        assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
+        let limits = xlsx_sheet_span_limits(&distant_formula_fixture()).unwrap();
+        let spans = limits.get("Map").expect("恶意 fixture 应解析出 Map");
+        assert_eq!(spans.formula, (1_048_576, 16_384));
+        // 值全部聚在 A1：全部单元格张成远小于公式张成。
+        assert_eq!(spans.cells, (1, 1));
+        assert!(spans.formula.0.saturating_mul(spans.formula.1) > MAX_FORMULA_SPAN_CELLS);
     }
 
     #[test]
     fn overspec_rows_are_detected_by_the_prescan_too() {
         // 越规行号（2^32-1）的表同样进预扫描：守卫探测不依赖行号合法，
         // calamine 0.39 读取层面的 fail-closed 是第二道防线。
-        let limits = xlsx_formula_span_limits(&overspec_row_fixture()).unwrap();
-        let &(rows, cols) = limits.get("Map").expect("越规 fixture 应解析出 Map");
-        assert_eq!((rows, cols), (4_294_967_295, 16_384));
-        assert!(rows.saturating_mul(cols) > MAX_FORMULA_SPAN_CELLS);
+        let limits = xlsx_sheet_span_limits(&overspec_row_fixture()).unwrap();
+        let spans = limits.get("Map").expect("越规 fixture 应解析出 Map");
+        assert_eq!(spans.formula, (4_294_967_295, 16_384));
+        assert!(spans.formula.0.saturating_mul(spans.formula.1) > MAX_FORMULA_SPAN_CELLS);
     }
 
     #[test]
@@ -1063,8 +1236,83 @@ mod tests {
                 r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="B2"><f>A1</f></c></row></sheetData></worksheet>"#,
             ),
         ]);
-        let limits = xlsx_formula_span_limits(&bytes).unwrap();
-        assert_eq!(limits.get("Base"), Some(&(2, 2)));
+        let limits = xlsx_sheet_span_limits(&bytes).unwrap();
+        assert_eq!(
+            limits.get("Base"),
+            Some(&SheetSpans {
+                formula: (2, 2),
+                // B2 只有公式没有缓存值：值路径张成只剩占位 (1,1)。
+                cells: (1, 1),
+            })
+        );
+    }
+
+    /// 值路径守卫的预扫输入与 calamine 值路径的稠密物化张成同源：携带值
+    /// （`<v>`/`<is>`）的格计入，自闭合纯样式格（`<c r=… s=…/>`，Empty，
+    /// `worksheet_range` 会丢弃）不计入——否则合法的宽幅样式表会被误拦。
+    #[test]
+    fn value_span_limits_track_value_cells_not_styled_empties() {
+        let bytes = xlsx_fixture(&[
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Styled" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="B1" s="0"/><c r="A1" t="inlineStr"><is><t>host</t></is></c></row><row r="100"><c r="D100" t="inlineStr"><is><t>tail</t></is></c></row><row r="9000000"><c r="Z9000000" s="0"/></row></sheetData></worksheet>"#,
+            ),
+        ]);
+        let limits = xlsx_sheet_span_limits(&bytes).unwrap();
+        let spans = limits.get("Styled").expect("Styled sheet resolved");
+        assert_eq!(
+            spans.cells,
+            (100, 4),
+            "value cells shape the span; the distant styled empty must not"
+        );
+        assert_eq!(spans.formula, (1, 1), "no formula cells in this sheet");
+        assert!(spans.cells.0.saturating_mul(spans.cells.1) <= MAX_VALUE_SPAN_CELLS);
+    }
+
+    /// 值跨度帽的边界语义（镜像 style_cell_truncation_is_reported_only_past_the_cap
+    /// 的 at-cap / over-cap 模式）：恰好等于帽不触发，一格之差触发。
+    #[test]
+    fn value_span_cap_boundary_is_inclusive() {
+        let at_cap = value_span_fixture(1_048_576, 4);
+        let limits = xlsx_sheet_span_limits(&at_cap).unwrap();
+        let spans = limits.get("Wide").expect("at-cap sheet resolved");
+        assert_eq!(spans.cells, (1_048_576, 4));
+        assert_eq!(
+            spans.cells.0.saturating_mul(spans.cells.1),
+            MAX_VALUE_SPAN_CELLS,
+            "exactly the cap must stay inside the guard"
+        );
+
+        let over_cap = value_span_fixture(1_048_576, 5);
+        let limits = xlsx_sheet_span_limits(&over_cap).unwrap();
+        let spans = limits.get("Wide").expect("over-cap sheet resolved");
+        assert!(spans.cells.0.saturating_mul(spans.cells.1) > MAX_VALUE_SPAN_CELLS);
+    }
+
+    /// 重复工作表名：calamine 对 `worksheet_range/worksheet_formula` 按名字
+    /// first-match 解析，跨度映射如果 last-wins 就会用第二张表的张成校验
+    /// 第一张表——必须保留首次出现的跨度。
+    #[test]
+    fn duplicate_sheet_names_keep_the_first_occurrence_span() {
+        let bytes = duplicate_sheet_names_fixture();
+        let limits = xlsx_sheet_span_limits(&bytes).unwrap();
+        let spans = limits.get("Data").expect("Data key present");
+        // 第一张 Data 只有 A1；第二张 Data 有远端 B2 公式——first-wins 取前者。
+        assert_eq!(spans.formula, (1, 1), "{spans:?}");
+        assert_eq!(spans.cells, (1, 1), "{spans:?}");
     }
 
     #[test]
