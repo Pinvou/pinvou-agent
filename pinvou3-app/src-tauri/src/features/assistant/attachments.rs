@@ -290,6 +290,21 @@ pub(crate) fn stage_remote_attachment_source(
 /// `read` 分页 / `bash` 聚合（底座 `read` 原生支持 offset/limit）。
 pub(crate) const ATTACH_INLINE_MAX_TOKENS: u32 = 8_000;
 const ATTACH_TOTAL_BUDGET_TOKENS: u32 = 16_000;
+
+/// Rough token estimate for prompt text outside `IngestResult::token_estimate`
+/// (warning lines): `chars / 4`. A producer warning can be up to thousands of
+/// chars, so treating it as free lets many warned attachments overflow the
+/// inline budget even though each body looks small.
+fn text_token_estimate(text: &str) -> u32 {
+    (text.chars().count() as u32).div_ceil(4)
+}
+
+/// Effective prompt cost of one attachment: the markdown body estimate plus
+/// its warning (which `push_text_attachment_section` also emits).
+fn attachment_token_budget(a: &crate::features::files::file_ingest::IngestResult) -> u32 {
+    a.token_estimate
+        .saturating_add(a.warning.as_deref().map(text_token_estimate).unwrap_or(0))
+}
 /// 路径模式的开头预览:行数与字符双上限,先到为准。
 const ATTACH_PREVIEW_LINES: usize = 20;
 const ATTACH_PREVIEW_MAX_CHARS: usize = 1_500;
@@ -511,10 +526,11 @@ fn push_text_attachment_section(
 ) {
     push_attachment_header(out, a);
     if let Some(md) = &a.markdown {
-        let fits = a.token_estimate <= ATTACH_INLINE_MAX_TOKENS
-            && inline_spent.saturating_add(a.token_estimate) <= ATTACH_TOTAL_BUDGET_TOKENS;
+        let budgeted_tokens = attachment_token_budget(a);
+        let fits = budgeted_tokens <= ATTACH_INLINE_MAX_TOKENS
+            && inline_spent.saturating_add(budgeted_tokens) <= ATTACH_TOTAL_BUDGET_TOKENS;
         if fits {
-            *inline_spent = inline_spent.saturating_add(a.token_estimate);
+            *inline_spent = inline_spent.saturating_add(budgeted_tokens);
             if a.extraction_incomplete {
                 // Degraded extraction (partial content / diagnostics only): the
                 // code block is not the full content and must not claim
@@ -882,6 +898,10 @@ mod read_only_prompt_tests {
         assert!(with_tools.contains("不是文件完整内容"));
         assert!(with_tools.contains("不得当作数据集使用"));
         assert!(!with_tools.contains("bash(command="));
+        assert!(
+            !with_tools.contains("write"),
+            "degraded large attachment must not suggest the write tool:\n{with_tools}"
+        );
         assert!(read_only.contains("read(path=..., offset=..., limit=...)"));
         assert!(with_tools.contains("read(path=..., offset=..., limit=...)"));
 
@@ -900,7 +920,7 @@ mod read_only_prompt_tests {
     fn benign_warning_keeps_complete_content_copy_and_read_only_directive() {
         let workspace = tempfile::tempdir().unwrap();
         let mut benign = attachment("A | B\n1 | 2".into(), 10);
-        benign.warning = Some("非 UTF-8 文本，已按 GB18030 解码（可能有损）".into());
+        benign.warning = Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into());
         let read_only = build_read_only_message_with_attachments(
             "inspect".into(),
             vec![benign],
@@ -921,7 +941,7 @@ mod read_only_prompt_tests {
 
         let with_tools = build_message_with_attachments(
             "inspect".into(),
-            vec![benign_with_warning("GB18030")],
+            vec![benign_with_warning()],
             workspace.path(),
         );
         let with_tools_fence_end = with_tools.rfind("```").expect("closing fence present");
@@ -930,9 +950,9 @@ mod read_only_prompt_tests {
         assert!(with_tools_warning_pos > with_tools_fence_end);
     }
 
-    fn benign_with_warning(marker: &str) -> IngestResult {
+    fn benign_with_warning() -> IngestResult {
         let mut benign = attachment("A | B\n1 | 2".into(), 10);
-        benign.warning = Some(format!("非 UTF-8 文本，已按 {marker} 解码"));
+        benign.warning = Some("文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8".into());
         benign
     }
 
@@ -1094,6 +1114,53 @@ mod read_only_prompt_tests {
         assert!(!prompt.contains("write` 以相对路径"));
         assert!(prompt.contains("部分工作表的值读取失败"), "{prompt}");
         assert_eq!(prompt.matches("⚠️").count(), 1, "{prompt}");
+    }
+
+    #[test]
+    fn warning_tokens_count_toward_attachment_budgets() {
+        let workspace = tempfile::tempdir().unwrap();
+        let warned = |basename: &str| {
+            let mut a = attachment("row\nrow\n".into(), 5_000);
+            a.basename = basename.into();
+            a.warning = Some("w".repeat(2_800)); // 700 tokens at chars / 4
+            a
+        };
+        // Without warning accounting 3 * 5,000 = 15,000 fits the 16,000 total;
+        // with the warning cost (5,700 each) the third becomes a large one.
+        let prompt = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![warned("a.xlsx"), warned("b.xlsx"), warned("c.xlsx")],
+            workspace.path(),
+            true,
+        );
+        assert_eq!(
+            prompt.matches("以下代码块是文件完整内容").count(),
+            2,
+            "{prompt}"
+        );
+        assert!(prompt.contains("过大"), "{prompt}");
+        assert!(prompt.contains("attachments/c.csv"), "{prompt}");
+
+        // A body under the per-file cap becomes a large attachment once its
+        // warning cost pushes the effective total over ATTACH_INLINE_MAX_TOKENS.
+        let mut per_file = attachment("x".into(), 7_900);
+        per_file.warning = Some("w".repeat(1_000)); // 250 tokens
+        let large = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![per_file],
+            workspace.path(),
+            true,
+        );
+        assert!(large.contains("过大"), "{large}");
+        assert!(!large.contains("以下代码块是文件完整内容"), "{large}");
+
+        let clean = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![attachment("x".into(), 7_900)],
+            workspace.path(),
+            true,
+        );
+        assert!(clean.contains("以下代码块是文件完整内容"), "{clean}");
     }
 
     #[test]

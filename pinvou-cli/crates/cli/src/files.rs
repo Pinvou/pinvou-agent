@@ -33,7 +33,9 @@
 
 use std::path::PathBuf;
 
-use crate::support::{collapse_control_characters, render, success};
+use crate::support::{
+    collapse_block_control_characters, collapse_control_characters, render, success,
+};
 use crate::{CliError, CliOutcome, OutputMode};
 use pinvou3_lib::features::files::file_ingest::{self, IngestResult};
 
@@ -232,7 +234,14 @@ fn summary_lines(result: &IngestResult) -> Vec<String> {
         format!("Bytes: {}", result.byte_size),
     ];
     if let Some(warning) = &result.warning {
-        lines.push(format!("Warning: {}", translate_ingest_warning(warning)));
+        // Warnings may span multiple lines and can carry control characters
+        // from member names or tool stderr; the block sanitizer keeps newlines
+        // and tabs while collapsing ESC/CR/C0 noise (JSON stays verbatim and
+        // escapes controls through serde_json).
+        lines.push(format!(
+            "Warning: {}",
+            collapse_block_control_characters(&translate_ingest_warning(warning))
+        ));
     }
     lines
 }
@@ -339,33 +348,65 @@ fn translate_ingest_warning(warning: &str) -> String {
         .join("\n")
 }
 
+/// Translates one warning line. A line is either a top-level diagnostic
+/// (`prefix: …` or fixed copy) or an archive member line (`member: inner`).
+///
+/// Known top-level prefixes are matched on the full line FIRST; only lines
+/// that are not a known prefix are split into `member: inner`. The last-resort
+/// needle table runs only on the inner warning, never on the member prefix —
+/// otherwise a member named `budget_7z.xlsx` or `scan_OCR.xlsx` would produce a
+/// tool-install hint.
 fn translate_ingest_warning_line(line: &str) -> String {
-    if let Some((member, inner)) = line.split_once(": ") {
-        let translated_inner = translate_ingest_warning_single(inner);
-        if translated_inner != inner {
-            return format!("{member}: {translated_inner}");
-        }
+    if let Some(translated) = translate_structured_warning(line) {
+        return translated;
     }
-    translate_ingest_warning_single(line)
+    if let Some((member, translated_inner)) = split_member_warning_line(line) {
+        return format!("{member}: {translated_inner}");
+    }
+    if line.contains(": ") {
+        // Member-like line whose inner warning is unknown: keep it verbatim
+        // instead of running the needle table over the member prefix.
+        return line.to_owned();
+    }
+    translate_fixed_copy_warning(line).unwrap_or_else(|| line.to_owned())
 }
 
-fn translate_ingest_warning_single(warning: &str) -> String {
-    if let Some(rest) = warning.strip_prefix("压缩包预检列出 ")
-        && let Some((listed, tail)) = rest.split_once(" 个非目录成员，实际收集 ")
-        && let Some((collected, _)) = tail.split_once(" 个文件")
-    {
-        return format!(
-            "archive precheck listed {listed} non-directory members, but {collected} files were \
-             collected; some members may not have been extracted"
-        );
+/// Splits a `member: inner` archive warning and translates only the inner
+/// warning, leaving the member prefix untouched. Structured inner warnings
+/// (anchored prefixes, count mismatch, spreadsheet gaps, omission markers) pick
+/// the leftmost matching split so a nested `member: outer: inner` keeps its
+/// outer prefix inside the translated tail; the fixed-copy needle table then
+/// scans from the right so a member name containing `": "` stays intact.
+fn split_member_warning_line(line: &str) -> Option<(&str, String)> {
+    let positions: Vec<usize> = line.match_indices(": ").map(|(index, _)| index).collect();
+    if positions.is_empty() {
+        return None;
     }
-    // Prefixed diagnostics run FIRST. Their tail is the underlying OS/tool
-    // error (already English, or a path) and is kept verbatim; matching them
-    // before the tool-name table below also stops `pdftotext 失败: …` from
-    // being mistaken for the "pdftotext is not installed" copy.
+    for &index in &positions {
+        let inner = &line[index + 2..];
+        if let Some(translated) = translate_structured_warning(inner) {
+            return Some((&line[..index], translated));
+        }
+    }
+    for &index in positions.iter().rev() {
+        let inner = &line[index + 2..];
+        if let Some(translated) = translate_fixed_copy_warning(inner) {
+            return Some((&line[..index], translated));
+        }
+    }
+    None
+}
+
+/// Translates a known anchored `prefix: tail` diagnostic. Nested known
+/// prefixes in the tail are translated recursively while arbitrary OS/tool
+/// error detail stays verbatim (e.g. `压缩包内容读取失败: 7z 调用失败: spawn…`).
+fn translate_known_prefix(warning: &str) -> Option<String> {
     for (prefix, english) in [
         ("文件不存在: ", "file does not exist: "),
         ("邮件正文解析失败: ", "email body parsing failed: "),
+        ("邮件解析失败: ", "email parsing failed: "),
+        (".msg 解析失败: ", ".msg parsing failed: "),
+        ("msgconvert 转换失败: ", "msgconvert conversion failed: "),
         (
             "读取失败(可能不是文本): ",
             "read failed (may not be text): ",
@@ -394,18 +435,266 @@ fn translate_ingest_warning_single(warning: &str) -> String {
         ("7z 调用失败: ", "7z could not be started: "),
         ("7z 解压失败: ", "7z extraction failed: "),
         (
+            "calamine 解析失败: ",
+            "calamine failed to parse the workbook: ",
+        ),
+        (
+            "打开 XLSX 结构失败: ",
+            "failed to open the XLSX structure: ",
+        ),
+        (
             "LibreOffice 转换后读取失败: ",
             "the LibreOffice output could not be read: ",
         ),
         ("LibreOffice 转换失败: ", "LibreOffice conversion failed: "),
     ] {
         if let Some(rest) = warning.strip_prefix(prefix) {
-            return format!("{english}{rest}");
+            let tail = translate_known_prefix(rest).unwrap_or_else(|| rest.to_owned());
+            return Some(format!("{english}{tail}"));
         }
     }
-    // Fixed copy, most specific first: several of the missing-tool strings
-    // mention more than one tool, and the first arm that matches is the one
-    // that names the action the user actually has to take.
+    None
+}
+
+/// Translates known parameterized/fixed warning shapes without using the
+/// generic tool-name needles (so they can safely choose a member split point).
+fn translate_structured_warning(warning: &str) -> Option<String> {
+    if let Some(translated) = translate_known_prefix(warning) {
+        return Some(translated);
+    }
+    if let Some(translated) = translate_count_mismatch_warning(warning) {
+        return Some(translated);
+    }
+    if let Some(translated) = translate_omitted_warnings(warning) {
+        return Some(translated);
+    }
+    if let Some(translated) = translate_archive_collection_warning(warning) {
+        return Some(translated);
+    }
+    if let Some(translated) = translate_spreadsheet_warning(warning) {
+        return Some(translated);
+    }
+    if let Some(translated) = translate_text_decode_warning(warning) {
+        return Some(translated);
+    }
+    translate_anchored_fixed_copy_warning(warning)
+}
+
+/// Distinctive opening phrases of fixed-copy warnings that may themselves
+/// contain `": "` (for example Linux missing-tool copy with
+/// `"请运行: sudo apt install …"`). Matching them anchored at the start keeps
+/// the whole sentence intact, while a member line prefixed by its filename
+/// still reaches the member splitter.
+fn translate_anchored_fixed_copy_warning(warning: &str) -> Option<String> {
+    const ANCHORED: &[&str] = &[
+        "文档解析需要 ",
+        "Office 文档预览需要 ",
+        "PDF 解析需要 ",
+        "PDF 预览需要 ",
+        "PDF 无文字层",
+        "PDF 解析组件缺失",
+        "PDF 渲染组件缺失",
+        "扫描件 PDF OCR 需要 ",
+        "演示文稿解析需要 ",
+        "文档解析组件缺失",
+        "当前平台缺少可用的",
+        "缺少 ",
+        "邮件解析需要可用的 Python 运行时",
+        ".msg 解析需要",
+        "libemail-outlook-message-perl",
+        "压缩包解析需要 ",
+        "压缩包为空或无可识别文件",
+        "嵌套压缩包未展开",
+        "内置压缩包解析组件",
+        "检测到密钥/私钥文件",
+        "检测到音视频文件",
+        "不支持的文件类型",
+        "演示文稿未提取到文字",
+        "内容由 OCR 提取",
+        "扫描件 OCR 未识别到文字",
+        "pdftoppm 未产出可识别页",
+    ];
+    if ANCHORED.iter().any(|prefix| warning.starts_with(*prefix)) {
+        return translate_fixed_copy_warning(warning);
+    }
+    None
+}
+
+fn translate_count_mismatch_warning(warning: &str) -> Option<String> {
+    let rest = warning.strip_prefix("压缩包预检列出 ")?;
+    let (listed, tail) = rest.split_once(" 个非目录成员，实际收集 ")?;
+    let (collected, after) = tail.split_once(" 个文件")?;
+    let mut translated = format!(
+        "archive precheck listed {listed} non-directory members, but {collected} files were collected"
+    );
+    let after = after.trim();
+    if !after.is_empty() {
+        let reason = after
+            .strip_prefix('（')
+            .and_then(|value| value.strip_suffix('）'))
+            .unwrap_or(after);
+        let english = match reason {
+            "部分成员未落盘、名称冲突或预检统计不一致" => {
+                "some members may not have been extracted, member names collided, or precheck \
+                 counts disagreed"
+            }
+            "部分成员未落盘" => "some members may not have been extracted",
+            "名称冲突" => "member names collided",
+            "预检统计不一致" => "precheck counts disagreed",
+            _ => reason,
+        };
+        translated.push_str(&format!(" ({english})"));
+    }
+    Some(translated)
+}
+
+fn translate_omitted_warnings(warning: &str) -> Option<String> {
+    let rest = warning.strip_prefix("…（其余 ")?;
+    let (count, tail) = rest.split_once(" 条警告已省略）")?;
+    if tail.is_empty() && !count.is_empty() && count.chars().all(|c| c.is_ascii_digit()) {
+        Some(format!("… ({count} more warnings omitted)"))
+    } else {
+        None
+    }
+}
+
+fn translate_archive_collection_warning(warning: &str) -> Option<String> {
+    if warning == "7z 列表格式无法识别：未找到成员记录" {
+        return Some(
+            "7z listing format could not be recognized: no member records found".to_owned(),
+        );
+    }
+    if warning == "7z 列表输出超出捕获上限：条目过多，已终止列举进程" {
+        return Some(
+            "7z listing output exceeded the capture limit (too many entries); listing was stopped"
+                .to_owned(),
+        );
+    }
+    if warning == "7z 列表超时：已终止列举进程，请重试" {
+        return Some("7z listing timed out; listing was stopped, please retry".to_owned());
+    }
+    if let Some(rest) = warning.strip_prefix("压缩包成员数达到上限 ") {
+        if let Some((limit, tail)) = rest.split_once("，仅收集了前 ")
+            && let Some(collected) = tail.strip_suffix(" 个文件")
+            && !limit.is_empty()
+            && !collected.is_empty()
+            && limit.chars().all(|c| c.is_ascii_digit())
+            && collected.chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(format!(
+                "archive member count reached the limit of {limit}; only the first {collected} files were collected"
+            ));
+        }
+    }
+    if let Some(rest) = warning.strip_prefix("压缩包解压后总大小 ")
+        && let Some((bytes, tail)) = rest.split_once(" 字节超过上限 ")
+        && let Some(limit) = tail.strip_suffix(" 字节")
+        && !bytes.is_empty()
+        && !limit.is_empty()
+        && bytes.chars().all(|c| c.is_ascii_digit())
+        && limit.chars().all(|c| c.is_ascii_digit())
+    {
+        return Some(format!(
+            "the total extracted size of {bytes} bytes exceeds the limit of {limit} bytes"
+        ));
+    }
+    None
+}
+
+fn translate_spreadsheet_warning(warning: &str) -> Option<String> {
+    if warning == "部分工作表的值读取失败" {
+        return Some("failed to read values in some worksheets".to_owned());
+    }
+    if warning == "表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容"
+    {
+        return Some(
+            "spreadsheet parsing failed and fell back to CSV; the export contains only the first \
+             worksheet and is not the complete file content"
+                .to_owned(),
+        );
+    }
+    let rest = warning.strip_suffix("；正文不是文件完整内容")?;
+    let mut reasons = Vec::new();
+    for part in rest.split('；') {
+        reasons.push(translate_spreadsheet_reason(part)?);
+    }
+    if reasons.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}; the body is not the complete file content",
+        reasons.join("; ")
+    ))
+}
+
+fn translate_spreadsheet_reason(part: &str) -> Option<String> {
+    if let Some(rest) = part.strip_prefix("部分工作表的值读取失败，")
+        && let Some(count) = rest.strip_suffix(" 个工作表仅余注记")
+        && !count.is_empty()
+        && count.chars().all(|c| c.is_ascii_digit())
+    {
+        return Some(format!(
+            "failed to read values in some worksheets; {count} worksheet(s) contain only notes"
+        ));
+    }
+    if let Some(rest) = part.strip_prefix("部分公式或结构注记未提取（")
+        && let Some(count) = rest.strip_suffix(" 处）")
+        && !count.is_empty()
+        && count.chars().all(|c| c.is_ascii_digit())
+    {
+        return Some(format!(
+            "{count} formula or structure annotation(s) were not extracted"
+        ));
+    }
+    None
+}
+
+fn translate_text_decode_warning(warning: &str) -> Option<String> {
+    match warning {
+        "文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8" => {
+            return Some(
+                "the file is not UTF-8; it was decoded as GB18030/GBK and converted to UTF-8"
+                    .to_owned(),
+            );
+        }
+        "文件非 UTF-8 编码,已尽力还原(部分字符可能为替换符)" => {
+            return Some(
+                "the file is not UTF-8; it was recovered as best as possible and some characters \
+                 may be replacement markers"
+                    .to_owned(),
+            );
+        }
+        _ => {}
+    }
+    let rest = warning.strip_prefix("检测到 ")?;
+    if let Some(label) = rest.strip_suffix(" 编码,但文件字节数不完整,未读取内容") {
+        return Some(format!(
+            "a {label} encoding was detected but the byte count is incomplete; the content was not \
+             read"
+        ));
+    }
+    if let Some(label) = rest.strip_suffix(" 编码,但内容损坏,未读取内容") {
+        return Some(format!(
+            "a {label} encoding was detected but the content is corrupt; it was not read"
+        ));
+    }
+    if let Some(label) = rest.strip_suffix(" 编码,已转换为 UTF-8") {
+        let (bom, label) = match label.strip_prefix("无 BOM ") {
+            Some(label) => ("BOM-less ", label),
+            None => ("", label),
+        };
+        return Some(format!(
+            "a {bom}{label} encoding was detected; the content was converted to UTF-8"
+        ));
+    }
+    None
+}
+
+/// Fixed copy, most specific first: several of the missing-tool strings
+/// mention more than one tool, and the first arm that matches is the one that
+/// names the action the user actually has to take. Only ever applied to the
+/// warning body (never to a member filename prefix).
+fn translate_fixed_copy_warning(warning: &str) -> Option<String> {
     for (needle, english) in [
         (
             "检测到密钥/私钥文件",
@@ -528,6 +817,10 @@ fn translate_ingest_warning_single(warning: &str) -> String {
             "rendering this PDF needs pdftoppm (poppler); install it and retry",
         ),
         (
+            "PDF 预览",
+            "rendering this PDF needs pdftoppm (poppler); install it and retry",
+        ),
+        (
             "Poppler",
             "this step needs poppler (pdftotext/pdftoppm); install it and retry",
         ),
@@ -539,10 +832,10 @@ fn translate_ingest_warning_single(warning: &str) -> String {
         ),
     ] {
         if warning.contains(needle) {
-            return english.to_owned();
+            return Some(english.to_owned());
         }
     }
-    warning.to_owned()
+    None
 }
 
 #[cfg(test)]
@@ -643,6 +936,186 @@ mod tests {
         );
         assert!(count.contains("4 non-directory members"), "{count}");
         assert!(count.contains("2 files"), "{count}");
+        assert_eq!(
+            translate_ingest_warning(
+                "压缩包预检列出 4 个非目录成员，实际收集 2 个文件（部分成员未落盘、名称冲突或预检统计不一致）"
+            ),
+            "archive precheck listed 4 non-directory members, but 2 files were collected (some \
+             members may not have been extracted, member names collided, or precheck counts \
+             disagreed)"
+        );
+    }
+
+    #[test]
+    fn ingest_warning_translation_keeps_member_prefixes_intact() {
+        let formula = translate_ingest_warning(
+            "budget_7z.xlsx: 部分公式或结构注记未提取（2 处）；正文不是文件完整内容",
+        );
+        assert_eq!(
+            formula,
+            "budget_7z.xlsx: 2 formula or structure annotation(s) were not extracted; the body \
+             is not the complete file content"
+        );
+        assert!(!formula.contains("needs 7z"), "{formula}");
+
+        let ocr = translate_ingest_warning(
+            "scan_OCR.xlsx: 部分工作表的值读取失败，3 个工作表仅余注记；正文不是文件完整内容",
+        );
+        assert!(ocr.starts_with("scan_OCR.xlsx: "), "{ocr}");
+        assert!(ocr.contains("3 worksheet(s) contain only notes"), "{ocr}");
+        assert!(!ocr.contains("needs tesseract"), "{ocr}");
+
+        let colon_member = translate_ingest_warning(
+            "2026: Q1 report.txt: 文件非 UTF-8 编码,已按 GB18030/GBK 转换为 UTF-8",
+        );
+        assert!(
+            colon_member.starts_with("2026: Q1 report.txt: the file is not UTF-8"),
+            "{colon_member}"
+        );
+        assert!(colon_member.contains("GB18030/GBK"), "{colon_member}");
+
+        let nested_member = translate_ingest_warning(
+            "2026: Q1 report.zip: 压缩包内容读取失败: 7z 调用失败: spawn failed",
+        );
+        assert!(
+            nested_member.starts_with("2026: Q1 report.zip: failed to read the archive contents: "),
+            "{nested_member}"
+        );
+        assert!(
+            nested_member.contains("7z could not be started: spawn failed"),
+            "{nested_member}"
+        );
+
+        // A colon-bearing member with an unknown inner warning must stay
+        // untouched, not be attributed to the filename's tool-like token.
+        for unknown_line in [
+            "notes_7z.txt: something unexpected happened",
+            "scan_OCR.txt: something unexpected happened",
+            "pandoc_notes.txt: something unexpected happened",
+        ] {
+            assert_eq!(
+                translate_ingest_warning(unknown_line),
+                unknown_line,
+                "member prefix must not trigger a tool hint"
+            );
+        }
+    }
+
+    #[test]
+    fn ingest_warning_translates_nested_top_level_prefixes() {
+        assert_eq!(
+            translate_ingest_warning(
+                "压缩包内容读取失败: 7z 调用失败: spawn 7z failed: program not found"
+            ),
+            "failed to read the archive contents: 7z could not be started: spawn 7z failed: \
+             program not found"
+        );
+    }
+
+    #[test]
+    fn ingest_warning_keeps_platform_install_hints_intact() {
+        assert_eq!(
+            translate_ingest_warning("文档解析需要 pandoc，请运行: sudo apt install pandoc"),
+            "converting this document needs pandoc; install it and retry"
+        );
+        assert_eq!(
+            translate_ingest_warning(
+                "doc.docx: 文档解析需要 pandoc，请运行: sudo apt install pandoc"
+            ),
+            "doc.docx: converting this document needs pandoc; install it and retry"
+        );
+        assert_eq!(
+            translate_ingest_warning("PDF 预览需要 poppler-utils: sudo apt install poppler-utils"),
+            "rendering this PDF needs pdftoppm (poppler); install it and retry"
+        );
+    }
+
+    #[test]
+    fn ingest_warning_translates_spreadsheet_gaps_fallback_and_omissions() {
+        assert_eq!(
+            translate_ingest_warning("部分公式或结构注记未提取（2 处）；正文不是文件完整内容"),
+            "2 formula or structure annotation(s) were not extracted; the body is not the \
+             complete file content"
+        );
+        assert_eq!(
+            translate_ingest_warning(
+                "部分工作表的值读取失败，2 个工作表仅余注记；部分公式或结构注记未提取（3 处）；正文不是文件完整内容"
+            ),
+            "failed to read values in some worksheets; 2 worksheet(s) contain only notes; \
+             3 formula or structure annotation(s) were not extracted; the body is not the \
+             complete file content"
+        );
+        assert_eq!(
+            translate_ingest_warning(
+                "表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容"
+            ),
+            "spreadsheet parsing failed and fell back to CSV; the export contains only the \
+             first worksheet and is not the complete file content"
+        );
+        assert_eq!(
+            translate_ingest_warning("…（其余 5 条警告已省略）"),
+            "… (5 more warnings omitted)"
+        );
+        assert!(
+            translate_ingest_warning("a.txt: 嵌套压缩包未展开（防套娃）\n…（其余 4 条警告已省略）")
+                .ends_with("… (4 more warnings omitted)")
+        );
+    }
+
+    #[test]
+    fn ingest_warning_translates_archive_collection_and_listing_limits() {
+        assert_eq!(
+            translate_ingest_warning("压缩包成员数达到上限 200，仅收集了前 200 个文件"),
+            "archive member count reached the limit of 200; only the first 200 files were collected"
+        );
+        assert_eq!(
+            translate_ingest_warning("压缩包解压后总大小 104857601 字节超过上限 104857600 字节"),
+            "the total extracted size of 104857601 bytes exceeds the limit of 104857600 bytes"
+        );
+        assert_eq!(
+            translate_ingest_warning("7z 列表格式无法识别：未找到成员记录"),
+            "7z listing format could not be recognized: no member records found"
+        );
+        assert_eq!(
+            translate_ingest_warning("7z 列表输出超出捕获上限：条目过多，已终止列举进程"),
+            "7z listing output exceeded the capture limit (too many entries); listing was stopped"
+        );
+        assert_eq!(
+            translate_ingest_warning("7z 列表超时：已终止列举进程，请重试"),
+            "7z listing timed out; listing was stopped, please retry"
+        );
+    }
+
+    #[test]
+    fn warning_human_output_collapses_block_control_characters() {
+        let result = IngestResult {
+            kind: "xlsx".into(),
+            basename: "book.xlsx".into(),
+            path: "/home/u/book.xlsx".into(),
+            markdown: Some("body".into()),
+            token_estimate: 1,
+            byte_size: 10,
+            warning: Some(
+                "部分工作表的值读取失败，1 个工作表仅余注记；正文不是文件完整内容\n\x1b[31mred\x07"
+                    .into(),
+            ),
+            extraction_incomplete: true,
+        };
+        let lines = summary_lines(&result);
+        let warning = lines
+            .iter()
+            .find(|line| line.starts_with("Warning: "))
+            .expect("warning line present");
+        assert!(
+            warning.contains("failed to read values in some worksheets"),
+            "{warning}"
+        );
+        assert!(
+            !warning
+                .chars()
+                .any(|ch| ch.is_control() && ch != '\n' && ch != '\t'),
+            "control characters must be collapsed: {warning:?}"
+        );
     }
 
     #[test]
