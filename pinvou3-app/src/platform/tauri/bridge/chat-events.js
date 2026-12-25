@@ -1459,9 +1459,11 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
     const recoveryReceipt = e.payload?.model_recovery;
     const recoveryApi = window.PinvouModelRecovery
       || (typeof globalThis === "undefined" ? null : globalThis.PinvouModelRecovery);
-    const childRecovery = Boolean(recoveryReceipt && (typeof recoveryApi?.recoveryAgentId === "function"
-      ? recoveryApi.recoveryAgentId(recoveryReceipt) !== null
-      : recoveryReceipt.agent_id != null && recoveryReceipt.agent_id !== ""));
+    // Foreground/child split resolves through the shared recoveryAgentId
+    // predicate directly (agent_id 0 is a real child id; null/undefined/''
+    // are foreground) — no inline duplicate to drift from it.
+    const childRecovery = Boolean(recoveryReceipt && typeof recoveryApi?.recoveryAgentId === "function"
+      && recoveryApi.recoveryAgentId(recoveryReceipt) !== null);
     onSessionEvent(e, function () {
       if (!childRecovery && e.payload?.session_id) turnUsageDirty[e.payload.session_id] = true; // 重试轮 usage 含重发请求
       const error = e.payload && e.payload.error;

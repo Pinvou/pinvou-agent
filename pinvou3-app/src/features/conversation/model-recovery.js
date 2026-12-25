@@ -281,7 +281,7 @@ export function analyzeRecoveryTimeline(events = []) {
       // turn that itself has not finished (recovered/interrupted are episode
       // final, matching forwarder tombstones); model_recovery_terminal closes
       // one observation so a fresh child waiting observation may open after it
-      // only on a strictly newer attempt when the attempt is known.
+      // only on an equal or newer attempt when the attempt is known.
       const terminalAttempt = entry.closedAttempt == null ? null : entry.closedAttempt;
       // A new child waiting observation after model_recovery_terminal may open
       // at the same attempt (new observation of the same agent), but never at a
@@ -929,12 +929,13 @@ export function settleRecoveryEvent(payload = {}, state = {}) {
 }
 
 // Classic desktop/web bridges share this feature with the React native lane.
+// isActiveRecoveryNotice stays a module export (internal + tests use it) but is
+// not on this global surface: no bridge or listener resolves it via the global.
 globalThis.PinvouModelRecovery = {
   recoveryNotice,
   upsertRecoveryNotice,
   settleRecoveryNotices,
   settleRecoveryEvent,
-  isActiveRecoveryNotice,
   isActiveChildRecoveryNotice,
   restoreChildRecoveryNotices,
   recoveryAgentId,
