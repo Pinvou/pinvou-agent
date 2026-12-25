@@ -756,6 +756,10 @@ let hostCorePrepared = false;
 let hostCoreQueue = Promise.resolve();
 let shuttingDown = false;
 let shutdownPromise = null;
+// Ids that were already queued when the current shutdown pass started. The
+// rejection pass answers (or abandons) these itself, so post-shutdown stdin
+// arrivals reusing one of them must not receive an extra immediate rejection.
+let queuedIdsAtShutdownStart = new Set();
 const WRAPPER_SHUTTING_DOWN_ERROR =
   'browser/wrapper-shutting-down: browser wrapper is shutting down';
 
@@ -1066,7 +1070,12 @@ function handleLine(line) {
     return;
   }
   if (shuttingDown) {
-    if (msg?.id != null) respondError(msg.id, WRAPPER_SHUTTING_DOWN_ERROR);
+    // An id that was queued when the shutdown pass started is answered exactly
+    // once by that pass (or stays abandoned in cancel flavor); responding here
+    // too would double-answer peers that reuse ids mid-shutdown.
+    if (msg?.id != null && !queuedIdsAtShutdownStart.has(msg.id)) {
+      respondError(msg.id, WRAPPER_SHUTTING_DOWN_ERROR);
+    }
     return;
   }
   try {
@@ -1199,15 +1208,21 @@ const externalToInternalRequestIds = new Map();
 const MANAGED_UPSTREAM_SETTLEMENT_GRACE_MS = 5_000;
 // Enqueuing thousands of queued rejections in one synchronous tick can exceed
 // the protocol queue's 1MB backlog cap before its write chain drains once, so
-// a draining peer would lose every rejection. Yielding between batches lets
-// the chain advance and drain; a paused peer still trips the cap and fails
-// loudly through the existing onError shutdown path. Because a live peer can
-// still be scheduler-starved, keep yielding (bounded) until the queued
-// backlog falls under roughly one pipe high-water-mark, which only a peer
-// that never drains can sustain.
+// a draining peer would lose every rejection. The pass yields every 256
+// rejections and then waits for the queued backlog to fall under one pipe
+// high-water-mark before enqueueing the next batch. That makes delivery
+// deterministic for any peer that makes drain progress, however slow: the
+// backlog never approaches the cap between batches. Only a peer that stops
+// draining entirely (no progress for SHUTDOWN_REJECTION_DRAIN_QUIET_MS) is
+// given up on: the pass abandons the unvisited queued work without responding
+// and the wrapper fails loudly with exit 1 instead of hanging or silently
+// dropping rejections for a live peer.
 const SHUTDOWN_REJECTION_YIELD_INTERVAL = 256;
-const SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES = 64 * 1024;
-const SHUTDOWN_REJECTION_MAX_EXTRA_YIELDS = 64;
+const PIPE_HIGH_WATER_MARK_BYTES = process.stdout?.writableHighWaterMark > 0
+  ? process.stdout.writableHighWaterMark
+  : 64 * 1024;
+const SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES = PIPE_HIGH_WATER_MARK_BYTES;
+const SHUTDOWN_REJECTION_DRAIN_QUIET_MS = 200;
 function lifecycleDiagnostic(phase, fields = {}) {
   if (!lifecycleDiagnostics) return;
   try {
@@ -2594,6 +2609,11 @@ function gracefulShutdown(
     finishShutdown = resolve;
     failShutdown = reject;
   });
+  // Re-entry callers (`void gracefulShutdown(...)` in the stdout/stdin failure
+  // paths) never attach handlers, and the body's own handler below logs the
+  // real failure before rejecting. Absorb the rejection here so a failed pass
+  // cannot also surface as a spurious unhandledRejection.
+  shutdownPromise.catch(() => {});
   void (async () => {
     // Per-pass witness: logged exactly when a shutdown body starts executing.
     // `shutdown-entered` sits behind the barrier guard above, so a re-entry
@@ -2619,29 +2639,84 @@ function gracefulShutdown(
         cancelManagedUpstreamRequest(requestId, reason);
       }
     }
+    const respondedRejectionIds = new Set();
+    const visitedQueuedRequests = new Set();
+    const visitedQueuedIds = [];
     let rejectedQueuedRequests = 0;
+    let drainGiveUp = null;
+    // Post-shutdown stdin arrivals reusing one of these ids are answered by
+    // this pass (or stay abandoned in cancel flavor), never twice.
+    queuedIdsAtShutdownStart = new Set(
+      [...queuedManagedProxyRequests].map((queuedRequest) => queuedRequest.id),
+    );
+    rejectionLoop:
     for (const queuedRequest of queuedManagedProxyRequests) {
       queuedRequest.rejected = true;
-      if (!cancelledProxyRequestIds.has(queuedRequest.id)) {
+      if (
+        !cancelledProxyRequestIds.has(queuedRequest.id)
+        && !respondedRejectionIds.has(queuedRequest.id)
+      ) {
         respondError(queuedRequest.id, WRAPPER_SHUTTING_DOWN_ERROR);
+        respondedRejectionIds.add(queuedRequest.id);
       }
-      managedToolRequestIds.delete(queuedRequest.id);
-      cancelledProxyRequestIds.delete(queuedRequest.id);
+      visitedQueuedRequests.add(queuedRequest);
+      visitedQueuedIds.push(queuedRequest.id);
       rejectedQueuedRequests += 1;
       if (rejectedQueuedRequests % SHUTDOWN_REJECTION_YIELD_INTERVAL === 0) {
         // Re-enter the event loop so the protocol write chain can drain the
-        // batch before the next one; a peer that never drains still trips the
-        // backlog cap here and fails the pass via the existing barrier.
+        // batch before the next one.
         await new Promise((resolve) => setImmediate(resolve));
-        for (
-          let extraYields = 0;
-          extraYields < SHUTDOWN_REJECTION_MAX_EXTRA_YIELDS
-            && protocolOutput.queuedBytes > SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES;
-          extraYields += 1
-        ) {
+        // Keep yielding while the peer drains the backlog towards the floor,
+        // no matter how slowly, as long as it keeps making progress. If the
+        // backlog freezes for a full quiet window the peer has stopped
+        // reading: continuing would trip the backlog cap and fail every
+        // response instead of just the abandoned tail, so give up on the
+        // remaining queued work and let the bounded exit report it.
+        let lastQueuedBytes = protocolOutput.queuedBytes;
+        let lastProgressAt = performance.now();
+        while (protocolOutput.queuedBytes > SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES) {
           await new Promise((resolve) => setImmediate(resolve));
+          const nowQueuedBytes = protocolOutput.queuedBytes;
+          const now = performance.now();
+          if (nowQueuedBytes < lastQueuedBytes) {
+            lastQueuedBytes = nowQueuedBytes;
+            lastProgressAt = now;
+            continue;
+          }
+          if (now - lastProgressAt >= SHUTDOWN_REJECTION_DRAIN_QUIET_MS) {
+            drainGiveUp = {
+              count: queuedManagedProxyRequests.size - rejectedQueuedRequests,
+            };
+            break rejectionLoop;
+          }
         }
       }
+    }
+    if (drainGiveUp) {
+      // Mark every unvisited queued request rejected WITHOUT responding, so
+      // racing continuations short-circuit instead of emitting responses a
+      // stopped peer would never read, and keep the pass bookkeeping
+      // consistent for the abandonment report below.
+      let abandonedCount = 0;
+      for (const queuedRequest of queuedManagedProxyRequests) {
+        if (visitedQueuedRequests.has(queuedRequest)) continue;
+        queuedRequest.rejected = true;
+        abandonedCount += 1;
+      }
+      rejectedQueuedRequests += abandonedCount;
+      console.error(
+        '[browser-wrapper] protocol stdout stopped draining during shutdown rejection pass; '
+        + `abandoning ${drainGiveUp.count} queued rejection(s)`,
+      );
+    }
+    // Sweep set membership only after the whole pass: cancel-flavor
+    // continuations re-read cancelledProxyRequestIds during the yield gaps and
+    // must keep suppressing, and duplicate queued ids share one membership
+    // entry, so deleting per iteration could unsuppress a not-yet-visited
+    // duplicate.
+    for (const id of visitedQueuedIds) {
+      managedToolRequestIds.delete(id);
+      cancelledProxyRequestIds.delete(id);
     }
     queuedManagedProxyRequests.clear();
     lifecycleDiagnostic('queued-work-rejected');
@@ -2663,7 +2738,9 @@ function gracefulShutdown(
     } catch (error) {
       console.error('[browser-wrapper] failed to flush protocol stdout:', error);
     }
-    process.exit(protocolOutput.failure ? 1 : exitCode);
+    // An abandoned rejection pass proves the peer is not draining, so exit 1
+    // even when the queue itself never observed a failure.
+    process.exit(drainGiveUp || protocolOutput.failure ? 1 : exitCode);
   })().then(finishShutdown, (error) => {
     // Never strand the wrapper (and its MCP child) if the shutdown body throws.
     console.error('[browser-wrapper] shutdown pass failed:', error);
