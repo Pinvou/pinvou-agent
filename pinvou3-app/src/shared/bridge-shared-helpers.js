@@ -6892,6 +6892,61 @@
     return record;
   }
 
+  // Shared by web+tauriSessions: cached-live vs persisted-reconstruction
+  // recovery-notice dedupe for the cold-reopen/cached-restore path. ONE body
+  // in the shared base prevents the drift that let attempt progression render
+  // the same op-less foreground wait twice (cached "1/5" + persisted "2/5"):
+  // retry attempts 1..N collapse into one open analyzer entry, so the stale
+  // cached attempt-N card and the freshly reconstructed attempt-N+1 row share
+  // no operation_id and live in different turn-id namespaces (ui_* vs turn_*).
+  // helper is globalThis.PinvouModelRecovery (sameRecoveryReceiptIdentity).
+  function dedupeCachedAndPersistedRecoveryNotices(cachedNotices, persistedNotices, helper) {
+    const combined = Array.isArray(cachedNotices) ? [...cachedNotices] : [];
+    const incoming = Array.isArray(persistedNotices) ? persistedNotices : [];
+    for (const item of incoming) {
+      const right = item && item.modelRecovery;
+      let duplicateAt = -1;
+      let keepPersisted = false;
+      for (let index = 0; index < combined.length; index += 1) {
+        const existing = combined[index];
+        const left = existing && existing.modelRecovery;
+        if (!existing || !left || !right) continue;
+        if (helper && typeof helper.sameRecoveryReceiptIdentity === "function"
+            && helper.sameRecoveryReceiptIdentity(left, right)) {
+          duplicateAt = index;
+          break;
+        }
+        if (existing.recoveryTurnId && item.recoveryTurnId
+            && existing.recoveryTurnId === item.recoveryTurnId) {
+          duplicateAt = index;
+          break;
+        }
+        if (left.operation_id && right.operation_id && left.operation_id === right.operation_id) {
+          duplicateAt = index;
+          break;
+        }
+        // Op-less foreground (agent_id null/undefined/'' — 0 is a real child
+        // id, matching recoveryAgentId) with the same max_attempts ceiling:
+        // an equal-or-older cached attempt is the same wait at an earlier
+        // retry. Keep the persisted copy: it is the newer-attempt
+        // reconstruction from the authoritative timeline, and its
+        // recoveryTurnId (backend namespace) must survive so later closure
+        // checks keep matching the timeline.
+        if ((left.agent_id == null || left.agent_id === '')
+            && (right.agent_id == null || right.agent_id === '')
+            && String(left.max_attempts ?? '') === String(right.max_attempts ?? '')
+            && (Number(left.attempt) || 0) <= (Number(right.attempt) || 0)) {
+          duplicateAt = index;
+          keepPersisted = true;
+          break;
+        }
+      }
+      if (duplicateAt < 0) combined.push(item);
+      else if (keepPersisted) combined[duplicateAt] = item;
+    }
+    return combined;
+  }
+
   root.PinvouBridgeShared = Object.freeze({
     create: function (cluster, deps) {
       const factory = CLUSTERS[cluster];
@@ -6909,6 +6964,8 @@
     // Timeline recorder on the same static surface: foreground model_recovery (no deps).
     recordModelRecoveryTimeline,
     foregroundRecoveryTurnId,
+    // Cold-reopen/cached-restore notice dedupe (web + tauriSessions; pure, no deps).
+    dedupeCachedAndPersistedRecoveryNotices,
   });
 // eslint-disable-next-line unicorn/no-this-outside-of-class -- UMD root reference
 })(typeof window === "undefined" ? this : window);

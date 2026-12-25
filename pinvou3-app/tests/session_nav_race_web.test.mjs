@@ -453,6 +453,35 @@ test('Web recovery slow disk hydration drops stale cached foreground waiting clo
     'stale cached foreground waiting must not survive when disk timeline already closed it');
 });
 
+test('Web cold reopen dedupe keeps the newer persisted attempt of an op-less wait', async () => {
+  // Attempt progression mirror of the tauri sessions fixture: the cached
+  // attempt-1 card and the persisted attempt-2 reconstruction share no
+  // operation_id and live in different turn-id namespaces; the shared
+  // dedupe must keep exactly the newer persisted copy.
+  const rt = bootWebBridge();
+  const t0 = Date.now() - 60_000;
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'turn-web-progress', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn-web-progress', event: 'model_recovery', timestamp: t0 + 10,
+      model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 } },
+  ]);
+  await rt.sessions.switchToSession('scheduled-web-progress');
+  rt.emit('chat:transient_error', {
+    session_id: 'scheduled-web-progress',
+    error: 'Rate limit exceeded: fixture',
+    model_recovery: { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: t0 + 120_000 },
+  });
+  await rt.sessions.switchToSession('other');
+  assert.equal(await rt.flat.openScheduledRunChat({
+    sessionId: 'scheduled-web-progress', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const waits = rt.view().chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(waits.length, 1, 'cached attempt-1 + persisted attempt-2 of the same op-less wait render once');
+  assert.equal(waits[0].modelRecovery.attempt, 2, 'the newer persisted attempt wins');
+  assert.ok(String(waits[0].text || '').includes('2/5'), 'attempt-2 text rendered');
+});
+
 test('Web editLastTurn accepted edit drops old foreground waiting and rejected edit restores it', async () => {
   const fgReceipt = {
     state: 'waiting', operation_id: 'web-fg-edit-op', attempt: 1, max_attempts: 20,
