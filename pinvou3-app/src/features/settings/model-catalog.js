@@ -2192,7 +2192,10 @@ const REASONING_EFFORT_TIERS = {
 // 日期快照 / gpt-5.3-codex 等模型时底座仍会注入多档 reasoning_effort，前端若
 // 返回 null 会隐藏切换，造成「后端注入、前端不可控」的不一致。
 function isOpenaiReasoningFamilyModel(model) {
-  const lower = String((model && model.model) || '').trim().toLowerCase();
+  // Rust-trim + ASCII-only fold: the Rust-side predicate folds with
+  // `to_ascii_lowercase` after `str::trim()`, so BOM-prefixed or Unicode
+  // lookalike hand-typed ids must behave identically here.
+  const lower = foldAsciiLower(trimRustWhitespace(String((model && model.model) || '')));
   return isOpenaiGpt55ApiModel(lower)
     || isOpenaiGpt56ApiModel(lower)
     || isOpenaiCodexModel(lower);
@@ -2209,7 +2212,10 @@ function isOpenaiReasoningFamilyModel(model) {
 // non-official record may show the Responses tier ladder while the engine
 // keeps the Chat wire. A mechanical test pins the two prefix sets equal.
 function isOpenaiResponsesWireModel(model) {
-  const lower = String((model && model.model) || '').trim().toLowerCase();
+  // Same Rust-trim + ASCII-only fold as the reasoning-family predicate above:
+  // bridge.rs `openai_responses_wire_model` folds ASCII-only, so a full
+  // Unicode `toLowerCase()` would diverge on lookalike ids (Kelvin sign etc.).
+  const lower = foldAsciiLower(trimRustWhitespace(String((model && model.model) || '')));
   return lower.startsWith('gpt-6')
     || lower.startsWith('gpt-5.6')
     || lower.startsWith('gpt-5.5')

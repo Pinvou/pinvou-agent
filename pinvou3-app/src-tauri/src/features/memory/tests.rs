@@ -2184,19 +2184,20 @@ fn memory_review_wire_body_matches_engine_on_official_routes() {
 /// slug keep `max_tokens`.
 #[test]
 fn memory_review_wire_body_reclassifies_the_responses_route_like_review() {
-    assert_eq!(
-        crate::core::model_wire::RESPONSES_ROUTE_PROVIDER,
-        crate::features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER,
-        "model_wire restates the bridge Responses-route slug; keep them equal"
-    );
+    // Restates bridge's RESPONSES_ROUTE_PROVIDER slug ("pinvou_responses").
+    // This feature must not import the assistant feature (architecture
+    // guard), so the literal is restated here and the cross-module equality
+    // pin lives in the review lane (features/review), which already
+    // legitimately names bridge's const.
+    const RESPONSES_ROUTE_PROVIDER: &str = "pinvou_responses";
     let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
-        crate::features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER,
+        RESPONSES_ROUTE_PROVIDER,
         "https://api.openai.com/v1",
         "gpt-5.5",
     );
     assert_eq!(wire_model, "gpt-5.5");
     let token_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
-        crate::features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER,
+        RESPONSES_ROUTE_PROVIDER,
         "https://api.openai.com/v1",
         &wire_model,
     );
@@ -2205,12 +2206,12 @@ fn memory_review_wire_body_reclassifies_the_responses_route_like_review() {
     apply_memory_review_reasoning_controls(
         &mut body,
         ModelPreset::OpenaiResponses,
-        crate::features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER,
+        RESPONSES_ROUTE_PROVIDER,
         "https://api.openai.com/v1",
         &wire_model,
     );
     crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
-        crate::features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER,
+        RESPONSES_ROUTE_PROVIDER,
         &mut body,
         "https://api.openai.com/v1",
         &wire_model,
@@ -2223,7 +2224,7 @@ fn memory_review_wire_body_reclassifies_the_responses_route_like_review() {
 
     // A non-family model on the same slug keeps the Custom shape.
     let plain_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
-        crate::features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER,
+        RESPONSES_ROUTE_PROVIDER,
         "https://api.openai.com/v1",
         "gpt-4.1-mini",
     );

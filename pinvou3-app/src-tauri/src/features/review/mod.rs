@@ -2014,6 +2014,14 @@ mod tests {
 
     #[test]
     fn review_chat_wire_api_reclassifies_the_responses_route_for_chat_controls() {
+        // The aux lanes restate the Responses-route slug in core::model_wire
+        // (core must not import features): keep the two spellings equal so a
+        // bridge rename cannot silently orphan the aux reclassification.
+        assert_eq!(
+            crate::core::model_wire::RESPONSES_ROUTE_PROVIDER,
+            RESPONSES_ROUTE_PROVIDER,
+            "model_wire restates the bridge Responses-route slug; keep them equal"
+        );
         // The official picker route: route identity is the named Responses
         // provider whose api_provider() is Custom, but the one-shot chat
         // request targets OpenAI itself and gpt-5.x is the reasoning
