@@ -16,9 +16,9 @@ async-trait.workspace = true
 benchmark-core = { path = "../benchmark-core" }
 # The Hub round-trips (bounded paths-info preflight + streamed resolve download)
 # are issued directly through reqwest; no hf-hub client layer is used here.
-# hf-hub 0.4.x still enters the workspace graph transitively via fastembed 4.9.1.
-# `rustls` verifies against the OS trust store (rustls-platform-verifier), where
-# the removed hf-hub/ureq layer used bundled webpki-roots; `system-proxy` keeps
+# hf-hub is not in this lock graph: pinvou-knowledge disables fastembed's default
+# `hf-hub-native-tls` feature.
+# `rustls` verifies against the OS trust store (rustls-platform-verifier); `system-proxy` keeps
 # OS-level proxy settings in play, matching the other workspace consumers.
 parquet = { workspace = true, features = ["snap", "flate2-rust_backend", "zstd"] }
 rand.workspace = true

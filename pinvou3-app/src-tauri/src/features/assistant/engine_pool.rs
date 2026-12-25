@@ -12625,7 +12625,11 @@ mod tests {
             // revert of the clause must not self-satisfy the pin (the
             // same mutation class its three sibling pins defend against).
             .split('\n')
-            .map(|line| line.split("//").next().expect("split always yields one item"))
+            .map(|line| {
+                line.split("//")
+                    .next()
+                    .expect("split always yields one item")
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
