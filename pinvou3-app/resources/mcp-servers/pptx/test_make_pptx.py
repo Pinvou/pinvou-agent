@@ -1571,6 +1571,40 @@ def test_startup_sweep_root_matches_publish_root():
         assert not os.path.exists(env_stale), "无旗标时启动清扫应回收 env 根的超龄 stage"
 
 
+@case("MCP stdio: 敌意 locale 下 UTF-8 强制生效,中文完整往返")
+def test_utf8_stdio_is_enforced_cross_platform():
+    # 行为孪生(gongwen 同名钉):C locale + 非 UTF-8 的 PYTHONIOENCODING 之下,
+    # MCP stdio 必须仍是 UTF-8 JSON-RPC。删掉 server 顶部的 reconfigure 块,
+    # 本测试必须以 UnicodeDecodeError/乱码变红。注:该环境下文件系统编码退化为
+    # ASCII,故产物文件名保持 ASCII,中文只走 JSON-RPC 与幻灯片正文。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        env = {
+            **os.environ,
+            "PINVOU3_SESSION_ARTIFACTS": root,
+            "PYTHONIOENCODING": "gbk",
+            "LC_ALL": "C",
+            "PYTHONUTF8": "0",
+            "PYTHONCOERCECLOCALE": "0",
+        }
+        rc, resp, stderr = _run_mcp_stdio(
+            [],
+            {"filename": "utf8-roundtrip",
+             "slides": [{"layout": "cover", "title": "中文往返测试"}]},
+            env=env,
+        )
+        assert rc == 0, stderr
+        tools = resp[2]["result"]["tools"]
+        assert any(t.get("name") == "make_pptx" for t in tools), resp
+        assert any("演示文稿" in json.dumps(t, ensure_ascii=False) for t in tools), \
+            "tools/list 的中文描述必须在敌意 locale 下原样往返"
+        payload = json.loads(resp[3]["result"]["content"][0]["text"])
+        assert payload.get("ok") is True, payload
+        assert len(Presentation(payload["path"]).slides) == 1
+        # stdin 里的中文标题经解码→渲染→落盘→读回后必须原样存活。
+        assert "中文往返测试" in _pptx_text(payload["path"]), \
+            "中文标题必须在敌意 locale 下完整落盘: %r" % _pptx_text(payload["path"])
+
+
 @case("测试框架: @case 在 pytest 环境重抛失败、自带 runner 记录失败")
 def test_case_decorator_rethrow_honesty():
     @case("synthetic failure self-check")
