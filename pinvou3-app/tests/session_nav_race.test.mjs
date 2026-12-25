@@ -211,6 +211,41 @@ test('desktop cold reopen materializes unclosed persisted foreground waiting row
   assert.equal(waits[0].recoveryTurnId, 'turn_tauri_cold');
 });
 
+test('desktop cold reopen dedupe keeps the newer persisted attempt of an op-less wait', async () => {
+  // Attempt progression: retry attempts 1..N collapse into ONE open analyzer
+  // entry, so a cached attempt-1 card and the persisted attempt-2
+  // reconstruction share no operation_id and live in different turn-id
+  // namespaces (ui_* vs turn_*). The identity predicates match nothing; the
+  // op-less attempt/max_attempts rule must dedupe them to the NEWER copy,
+  // otherwise both render side by side ("1/5" + "2/5").
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  rt.state.activeSessionId = 'other';
+  rt.sessionStates['cold-attempt-progress'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{
+      id: 210, type: 'system', text: 'Model service rate limited, 1/5 attempts.', turnErrorNotice: true,
+      modelRecovery: { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: t0 + 120_000 },
+      recoveryTurnId: 'ui_local_cold',
+    }],
+  };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn_cold_progress', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_cold_progress', event: 'model_recovery', timestamp: t0 + 10,
+      model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 } },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'cold-attempt-progress' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'cold-attempt-progress', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const waits = rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(waits.length, 1, 'cached attempt-1 + persisted attempt-2 of the same op-less wait render once');
+  assert.equal(waits[0].modelRecovery.attempt, 2, 'the newer persisted attempt wins');
+  assert.equal(waits[0].recoveryTurnId, 'turn_cold_progress', 'surviving item keeps its backend recoveryTurnId');
+  assert.ok(String(waits[0].text || '').includes('2/5'), 'attempt-2 text rendered');
+});
+
 test('desktop recovery slow disk hydration drops stale cached foreground waiting closed on disk', async () => {
   const rt = loadSessionsFeature({ rerenderFromMessages() {} });
   const t0 = Date.now() - 60_000;
