@@ -1643,6 +1643,141 @@ test('V-P1-2 repeated user text during load never lets local start steal fetched
   assert.equal(turns[1].userText, 'continue', 'repeated optimistic prompt stays a separate trailing turn');
 });
 
+test('P2-1 send_error ghost row never disables the repeated-prompt gate', async () => {
+  const t0 = Date.now() - 60_000;
+  // One send_error ghost turn (backend persists its user_start for the rejected
+  // send) used to deflate fetchedUserStartsAligned, silently switching the gate
+  // OFF so the repeat merged into the old Interrupted turn (1 user / 1 turn).
+  const ghostHarness = await pendingHydrationLane({
+    saved: [userMsg('continue')],
+    timeline: [
+      { turn_id: 'T1', event: 'user_start', timestamp: t0 },
+      { turn_id: 'T1', event: 'assistant_done', timestamp: t0 + 1000, status: 'Interrupted', error: 'Rate limit exceeded: old' },
+      { turn_id: 'T_ghost', event: 'user_start', timestamp: t0 + 2000 },
+      { turn_id: 'T_ghost', event: 'assistant_done', timestamp: t0 + 2001, status: 'send_error' },
+    ],
+  });
+  appendLocalUserMessage(ghostHarness.lane, 'continue');
+  applyNativeChatEvent(ghostHarness.lane, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+  ghostHarness.resolvePending({ busy: false, pending: [] });
+  const ghostResult = await ghostHarness.run;
+  {
+    const users = ghostResult.lane.items.filter(item => item.type === 'user');
+    assert.equal(users.length, 2, 'ghost row must not disable the gate: repeat stays its own user item');
+    const turns = projectNativeLane(ghostResult.lane, 'V1', { language: 'en' }).turns;
+    assert.equal(turns.length, 2, '2 turns: the old Interrupted turn and the trailing repeat');
+    assert.equal(turns[0].status, 'Interrupted', 'old turn keeps its terminal status');
+    assert.ok(String(turns[0].error || '').includes('Rate limit exceeded: old'));
+    assert.equal(turns[1].userText, 'continue', 'repeat is its own trailing turn');
+    assert.equal(turns[1].status, 'Completed', 'repeat terminal recorded on its own local start');
+  }
+  // No-ghost control: the same shape without the ghost row is unchanged.
+  const noGhostHarness = await pendingHydrationLane({
+    saved: [userMsg('continue')],
+    timeline: [
+      { turn_id: 'T1', event: 'user_start', timestamp: t0 },
+      { turn_id: 'T1', event: 'assistant_done', timestamp: t0 + 1000, status: 'Interrupted', error: 'Rate limit exceeded: old' },
+    ],
+  });
+  appendLocalUserMessage(noGhostHarness.lane, 'continue');
+  applyNativeChatEvent(noGhostHarness.lane, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+  noGhostHarness.resolvePending({ busy: false, pending: [] });
+  const noGhostResult = await noGhostHarness.run;
+  {
+    const turns = projectNativeLane(noGhostResult.lane, 'V1', { language: 'en' }).turns;
+    assert.equal(turns.length, 2, 'control: no-ghost shape keeps the repeat trailing');
+    assert.equal(turns[0].status, 'Interrupted');
+    assert.equal(turns[1].userText, 'continue');
+    assert.equal(turns[1].status, 'Completed');
+  }
+});
+
+test('P2-2 unanchored server-ahead skew keeps the repeat trailing and records its terminal', async () => {
+  // probeB1/B2 shape: old turn done 11s before the repeat in client time,
+  // server clock +60s ahead, no exact/op anchor. The uncalibrated gate compared
+  // server-stamped terminals against client echo timestamps and absorbed the
+  // repeat into the old turn; the skewed pairing guard then consumed the
+  // in-flight local start so chat:done recorded NO assistant_done at all.
+  const now = Date.now();
+  const skew = 60_000;
+  const harness = await pendingHydrationLane({
+    saved: [userMsg('continue')],
+    timeline: [
+      { turn_id: 'T1', event: 'user_start', timestamp: now - 16_000 + skew },
+      { turn_id: 'T1', event: 'assistant_done', timestamp: now - 11_000 + skew, status: 'Interrupted', error: 'Rate limit exceeded: old' },
+    ],
+  });
+  appendLocalUserMessage(harness.lane, 'continue');
+  harness.resolvePending({ busy: true, pending: [] });
+  const result = await harness.run;
+  const userTexts = result.lane.items.filter(item => item.type === 'user').map(item => item.text);
+  assert.equal(userTexts.length, 2, 'skew: repeat stays its own trailing user, never merged into the old turn');
+  const startIds = result.lane.timeline.filter(event => event.event === 'user_start').map(event => String(event.turn_id));
+  assert.ok(startIds.some(id => id.startsWith('ui_native_')),
+    'skew: in-flight local start must not be consumed as a pairing duplicate of the done-bearing old turn');
+  applyNativeChatEvent(result.lane, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+  const dones = result.lane.timeline.filter(event => event.event === 'assistant_done');
+  assert.equal(dones.filter(event => event.turn_id !== 'T1').length, 1,
+    'skew: the new turn terminal IS recorded on the surviving local start (silent swallow gone)');
+  assert.equal(dones.some(event => event.turn_id === 'T1' && event.status === 'Interrupted'), true,
+    'old turn keeps its Interrupted terminal record');
+  assert.equal(dones.some(event => String(event.turn_id).startsWith('ui_native_') && event.status === 'Completed'), true,
+    'new turn carries its own Completed terminal');
+  // Note: projection-level turn ordering stays stamp-order sensitive under
+  // unanchored skew (the ui_turn_index positional recompute is a separate
+  // cross-clock pass, unchanged here); these pins cover the gate/pairing/
+  // terminal-recording fixes themselves.
+});
+
+test('P2-2 anchored skew calibrates gate and pairing via a nonzero offset', () => {
+  // An exact turn_id match elsewhere in the timeline anchors the offset
+  // (+60s): the calibrated gate comparison and calibrated pairing done-guard
+  // both refuse to absorb the repeat, proving the calibration path (not just
+  // the unanchored refusal) keeps the trailing turn.
+  const now = Date.now();
+  const skew = 60_000;
+  const lane = createNativeLane();
+  lane.items.push({ id: 1, type: 'user', text: 'anchor prompt', localEchoTs: now - 60_000 });
+  lane.timeline.push(
+    { turn_id: 'turn_anchor', event: 'user_start', timestamp: now - 60_000 },
+    { turn_id: 'turn_anchor', event: 'assistant_done', timestamp: now - 59_000, status: 'Completed' },
+  );
+  appendLocalUserMessage(lane, 'continue'); // in-flight repeat echo at ~now (client clock)
+  hydrateNativeLane(lane, { messages: [userMsg('anchor prompt'), userMsg('continue')] }, [
+    { turn_id: 'turn_anchor', event: 'user_start', timestamp: now - 60_000 + skew },
+    { turn_id: 'turn_anchor', event: 'assistant_done', timestamp: now - 59_000 + skew, status: 'Completed' },
+    { turn_id: 'T_old', event: 'user_start', timestamp: now - 16_000 + skew },
+    { turn_id: 'T_old', event: 'assistant_done', timestamp: now - 11_000 + skew, status: 'Interrupted', error: 'old' },
+  ], { language: 'en', busy: true });
+  // 2 hydrated users (anchor + continue from the saved transcript) + the
+  // trailing repeat; the anchor itself absorbs into its exact-mapped row.
+  const userTexts = lane.items.filter(item => item.type === 'user').map(item => item.text);
+  assert.equal(userTexts.length, 3, 'anchored calibration keeps the repeat as its own trailing user');
+  const startIds = lane.timeline.filter(event => event.event === 'user_start').map(event => String(event.turn_id));
+  assert.ok(startIds.includes('turn_anchor') && startIds.includes('T_old'), 'anchor maps exactly; old turn keeps its own row');
+  assert.ok(startIds.some(id => id.startsWith('ui_native_')), 'calibrated pairing refuses to consume the in-flight local start');
+  applyNativeChatEvent(lane, 'chat:done', { session_id: 'anch', status: 'Completed' }, { language: 'en' });
+  const dones = lane.timeline.filter(event => event.event === 'assistant_done');
+  assert.equal(dones.filter(event => String(event.turn_id).startsWith('ui_native_')).length, 1,
+    'anchored skew: the repeat terminal is recorded on the surviving local start');
+  assert.equal(dones.some(event => event.turn_id === 'T_old' && event.status === 'Interrupted'), true,
+    'old turn keeps its Interrupted terminal');
+});
+
+test('P2-2 control: running fetched turn (no done) still absorbs the optimistic echo', () => {
+  // terminalTs == null keeps current merge behavior: the hydrated row IS the
+  // echo's own in-flight turn, so the optimistic bubble folds into it.
+  const lane = createNativeLane();
+  appendLocalUserMessage(lane, 'go');
+  const t0 = Date.now() - 2_000;
+  hydrateNativeLane(lane, { messages: [userMsg('go')] }, [
+    { turn_id: 'T_run', event: 'user_start', timestamp: t0 },
+  ], { language: 'en', busy: true });
+  const users = lane.items.filter(item => item.type === 'user');
+  assert.equal(users.length, 1, 'terminal-free fetched turn still absorbs the optimistic echo (unchanged)');
+  assert.equal(lane.timeline.filter(event => event.event === 'user_start').length, 1, 'one turn record, no duplicates');
+});
+
 test('V-P1-3 namespace fallback prefers open compatible lineage and fails open on ambiguous open', () => {
   const oldWait = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline };
   const timeline = [
