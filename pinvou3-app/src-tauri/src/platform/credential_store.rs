@@ -204,6 +204,11 @@ pub struct CredentialMigrationResult {
     /// delete merely orphans the credential (the benign direction).
     #[serde(default)]
     pub deferred_search_deletes: Vec<CredentialReference>,
+    /// Kind of the first `store.set` failure recorded by the migration (in-memory
+    /// only; skipped on serde wire) so save refusal codes preserve write-failure
+    /// vs keyring-unavailable vs store-unavailable families.
+    #[serde(skip)]
+    pub first_error_kind: Option<CredentialErrorKind>,
 }
 
 impl CredentialMigrationResult {
@@ -224,16 +229,44 @@ impl CredentialMigrationResult {
 pub(crate) const CREDENTIAL_STORE_UNAVAILABLE_ERROR: &str =
     "credential store unavailable; please reconfigure API Key";
 
+/// Typed failure family preserved from `SecretsError` before flattening to a
+/// display string, so callers do not have to guess a keyring outage from prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialErrorKind {
+    /// The OS keyring backend itself is unreachable or denied storage access.
+    KeyringUnreachable,
+    /// The credential store backend is unavailable: no default store has been
+    /// set, the platform store is unsupported, or the store was configured
+    /// read-only because its location could not be resolved
+    /// (`SecretsError::ReadOnly`, produced by `read_only_empty_store` when
+    /// `CODEWHALE_HOME`/home is unresolvable). Distinct from a transient
+    /// per-item write error.
+    StoreUnavailable,
+    /// Any other failure: file I/O, permissions, oversized or malformed store
+    /// data, or keyring size/format/attribute rejection.
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialError {
     message: String,
+    kind: CredentialErrorKind,
 }
 
 impl CredentialError {
     pub fn new(message: impl Into<String>) -> Self {
+        Self::with_kind(message, CredentialErrorKind::Other)
+    }
+
+    pub fn with_kind(message: impl Into<String>, kind: CredentialErrorKind) -> Self {
         Self {
             message: redact_secret(&message.into()),
+            kind,
         }
+    }
+
+    pub fn kind(&self) -> CredentialErrorKind {
+        self.kind
     }
 
     pub fn user_message(&self) -> String {
@@ -280,10 +313,44 @@ pub trait CredentialStore {
     }
 }
 
+fn secrets_error_kind(err: &SecretsError) -> CredentialErrorKind {
+    match err {
+        SecretsError::Io(_)
+        | SecretsError::Json { .. }
+        | SecretsError::InsecurePermissions { .. }
+        | SecretsError::SecretsFileTooLarge { .. } => CredentialErrorKind::Other,
+        // In this app `ReadOnly` is produced by `read_only_empty_store()`
+        // when `CODEWHALE_HOME`/home cannot be resolved (relative path or
+        // invalid home) — a store-config-unavailable condition, not a
+        // disk/permission write failure.
+        SecretsError::ReadOnly => CredentialErrorKind::StoreUnavailable,
+        SecretsError::Keyring(message) => {
+            let lower = message.to_ascii_lowercase();
+            if lower.starts_with("couldn't access platform storage")
+                || lower.starts_with("no storage access")
+                || lower.starts_with("platform failure:")
+            {
+                CredentialErrorKind::KeyringUnreachable
+            } else if lower.starts_with("no default store has been set")
+                || lower.starts_with("unsupported:")
+                || lower.contains("keyring backend is unsupported")
+            {
+                CredentialErrorKind::StoreUnavailable
+            } else {
+                CredentialErrorKind::Other
+            }
+        }
+    }
+}
+
 fn secrets_error(err: SecretsError) -> CredentialError {
-    CredentialError::new(format!(
-        "credential store access failed; please reconfigure API Key or repair system credential access: {err}"
-    ))
+    let kind = secrets_error_kind(&err);
+    CredentialError::with_kind(
+        format!(
+            "credential store access failed; please reconfigure API Key or repair system credential access: {err}"
+        ),
+        kind,
+    )
 }
 
 /// 复用底座 codewhale-secrets,但**按 `reference.service` 选 keyring 命名空间**:
@@ -1211,6 +1278,74 @@ mod tests {
         let err = CredentialError::new("write failed for sk-test-secret-1234567890");
         assert!(!err.user_message().contains("sk-test-secret"));
         assert!(err.user_message().contains("[REDACTED]"));
+        assert_eq!(err.kind(), CredentialErrorKind::Other);
+    }
+
+    #[test]
+    fn secrets_error_classifies_file_and_format_failures_separately_from_keyring_outages() {
+        for err in [
+            SecretsError::Io(std::io::Error::from_raw_os_error(28)),
+            SecretsError::Io(std::io::Error::from_raw_os_error(13)),
+            SecretsError::InsecurePermissions {
+                path: std::path::PathBuf::from("/tmp/secrets.json"),
+                mode: 0o644,
+            },
+            SecretsError::SecretsFileTooLarge {
+                path: std::path::PathBuf::from("/tmp/secrets.json"),
+                size: 20 * 1024 * 1024,
+                limit: 16 * 1024 * 1024,
+            },
+            SecretsError::Json {
+                category: "syntax",
+                line: 1,
+                column: 1,
+            },
+            SecretsError::Keyring(
+                "Value of 'password' is longer than the platform limit of 128 chars".to_string(),
+            ),
+            SecretsError::Keyring("Value of 'account' is invalid: empty".to_string()),
+        ] {
+            let mapped = secrets_error(err);
+            assert_eq!(
+                mapped.kind(),
+                CredentialErrorKind::Other,
+                "non-outage failure must not classify as keyring unreachable: {}",
+                mapped.user_message()
+            );
+        }
+
+        for message in [
+            "Couldn't access platform storage: keyring is locked",
+            "no storage access: DBus secret service unavailable",
+            "Platform failure: OS keychain daemon unavailable",
+        ] {
+            let mapped = secrets_error(SecretsError::Keyring(message.to_string()));
+            assert_eq!(mapped.kind(), CredentialErrorKind::KeyringUnreachable);
+        }
+
+        // Store-config-unavailable family: a read-only empty store (no
+        // resolvable home / explicit file path), keyring-core's real
+        // NoDefaultStore / NotSupportedByStore Display spellings, and the
+        // platform-unsupported backend message all land on StoreUnavailable,
+        // never Other (disk/permission) or KeyringUnreachable (transient).
+        for err in [
+            SecretsError::ReadOnly,
+            SecretsError::Keyring(
+                "No default store has been set, so cannot search or create entries".to_string(),
+            ),
+            SecretsError::Keyring("Unsupported: test issue".to_string()),
+            SecretsError::Keyring(
+                "system keyring backend is unsupported on this platform".to_string(),
+            ),
+        ] {
+            let mapped = secrets_error(err);
+            assert_eq!(
+                mapped.kind(),
+                CredentialErrorKind::StoreUnavailable,
+                "store-unavailable failure must classify as StoreUnavailable: {}",
+                mapped.user_message()
+            );
+        }
     }
 
     #[test]
@@ -1630,7 +1765,11 @@ mod tests {
 #[cfg(test)]
 pub struct RecordingCredentialStore {
     ops: std::sync::Mutex<Vec<String>>,
-    fail_set: std::sync::Mutex<bool>,
+    fail_set: std::sync::Mutex<Option<CredentialError>>,
+    /// Per-call `set` failures consumed in order before `fail_set`: lets a
+    /// multi-record migration test give successive writes different error
+    /// kinds (to pin "first error kind wins").
+    fail_set_queue: std::sync::Mutex<std::collections::VecDeque<CredentialError>>,
     fail_delete: std::sync::Mutex<bool>,
     fail_get: std::sync::Mutex<bool>,
     keyring_unreachable: std::sync::Mutex<bool>,
@@ -1658,7 +1797,8 @@ impl RecordingCredentialStore {
     pub fn new() -> Self {
         Self {
             ops: std::sync::Mutex::new(Vec::new()),
-            fail_set: std::sync::Mutex::new(false),
+            fail_set: std::sync::Mutex::new(None),
+            fail_set_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             fail_delete: std::sync::Mutex::new(false),
             fail_get: std::sync::Mutex::new(false),
             keyring_unreachable: std::sync::Mutex::new(false),
@@ -1722,11 +1862,27 @@ impl RecordingCredentialStore {
             .map(|(_, value)| value.clone())
     }
 
-    /// Makes every `set` fail, so tests can force a mid-transaction failure
-    /// after a delete has been deferred (a sibling provider whose keyring
-    /// write fails the whole prefs save).
+    /// Makes every `set` fail with an unreachable-keyring error, so tests can
+    /// force a mid-transaction failure after a delete has been deferred.
     pub fn fail_set(&self) {
-        *self.fail_set.lock().expect("recording fail lock") = true;
+        self.fail_set_with(CredentialError::with_kind(
+            "injected set failure",
+            CredentialErrorKind::KeyringUnreachable,
+        ));
+    }
+
+    /// Makes every `set` fail with a specific `CredentialError` (e.g. a
+    /// file-store I/O error that must NOT classify as keyring unreachable).
+    pub fn fail_set_with(&self, error: CredentialError) {
+        *self.fail_set.lock().expect("recording fail lock") = Some(error);
+    }
+
+    /// Queues per-call `set` failures in order: each `set` consumes the next
+    /// queued error before falling back to `fail_set_with`'s persistent error.
+    /// Lets a multi-record migration test fail successive writes with
+    /// different kinds and pin which kind is recorded.
+    pub fn fail_set_queue(&self, errors: impl IntoIterator<Item = CredentialError>) {
+        *self.fail_set_queue.lock().expect("recording fail lock") = errors.into_iter().collect();
     }
 
     /// Injects a `get` read failure (the Replace arm's previous-secret
@@ -1819,8 +1975,16 @@ impl CredentialStore for RecordingCredentialStore {
             Self::label(reference),
             value
         ));
-        if *self.fail_set.lock().expect("recording fail lock") {
-            return Err(CredentialError::new("injected set failure"));
+        if let Some(error) = self
+            .fail_set_queue
+            .lock()
+            .expect("recording fail lock")
+            .pop_front()
+        {
+            return Err(error);
+        }
+        if let Some(error) = self.fail_set.lock().expect("recording fail lock").clone() {
+            return Err(error);
         }
         let label = Self::label(reference);
         self.write_backend(&label, Some(value));

@@ -24,6 +24,7 @@ import {
   groupModelsForSelector, selectorMainLabel, selectorSubLabel,
   normalizeStoredReasoningEffort,
 } from './model-catalog.js';
+import { parseSaveRefusal, refusalCopyFor } from './save-refusal-logic.js';
 import { ReasoningTierPicker, useModelReasoningTierState } from './local-server-tiers.jsx';
 import { StatusChip } from './StatusChip.jsx';
 
@@ -161,21 +162,33 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         bridge.models.saveModel(next, { editIntent: true })
           .then(() => { setOpen(false); setEffortSaveError(''); })
           .catch((error) => {
-            // Normalize FIRST, null-safe like the SettingsView siblings
-            // (`String(e && e.message ? e.message : e)`, with the fallback
-            // arm kept floor-true): the Tauri lane rejects with a plain
-            // STRING (the Rust command returns Result<(), String>), so
-            // probing error.message saw undefined and the backend's real
-            // refusal text (e.g. the occupied-identity "already exists"
-            // message the edit-intent lane surfaces) could never render —
-            // only the generic floor did. A non-string `.message` is NOT
-            // stringified — non-string messages and object/absent rejections
-            // without a usable string message floor to the localized generic
-            // copy (stringifying them would render '[object Object]' /
-            // 'undefined' garbage).
-            const message = error && typeof error === 'object' ? error.message : error;
-            const raw = typeof message === 'string' ? message.trim() : '';
-            setEffortSaveError(raw || t.saveModelFailed);
+            // Normalize FIRST, null-safe like the SettingsView siblings:
+            // the shared parseSaveRefusal probes a string `.message` and
+            // degrades everything else to the empty string (never a
+            // '[object Object]'/'undefined' literal, kept floor-true). The
+            // Tauri lane rejects with a plain STRING (the Rust command
+            // returns Result<(), String>), so probing error.message saw
+            // undefined and the backend's real refusal text (e.g. the
+            // occupied-identity "already exists" message the edit-intent
+            // lane surfaces) could never render — only the generic floor
+            // did.
+            // The save_model command then prefixes classified refusals with
+            // a `[refusal:<code>]` token (see save-refusal-logic.js): a
+            // rejection carries at most that token plus English log prose,
+            // and Tauri's invoke rejects PLAIN strings (documented in the
+            // web bridge), so an unclassified failure string like
+            // "save_model: save settings failed: …" would surface the
+            // internal command prefix verbatim in the composer. Only a
+            // classified code (via the localized copy it selects) drives
+            // this path; every unclassified rejection falls back to the
+            // localized generic copy, and the raw detail stays in the log
+            // where it belongs.
+            const { code } = parseSaveRefusal(error);
+            // refusalCopyFor reads `.modelSaveRefusals` off its argument, so
+            // it takes the uiSettingsDetail CONTAINER, not the map itself
+            // (a bare map resolves nothing and silently renders English).
+            const refusalCopy = t.uiSettingsDetail;
+            setEffortSaveError(refusalCopyFor(refusalCopy, code) || t.saveModelFailed);
           });
       }
       if (!savedModels.length) return null;

@@ -4,8 +4,8 @@ use crate::platform::credential_store::{
 };
 use crate::platform::prefs::{
     CredentialRestore, CredentialRestoreFailure, MODEL_API_KEY_ENV_OVERRIDE,
-    PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE, PreviousCredential, capture_previous_credential,
-    restore_credential_after_failed_commit,
+    PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE, PreviousCredential, SettingsRefusal,
+    capture_previous_credential, restore_credential_after_failed_commit,
 };
 
 /// Round-51 review: the settings transaction holds the cross-process
@@ -17,7 +17,13 @@ use crate::platform::prefs::{
 /// a runtime worker that also drives the engine session pumps (the same
 /// rationale as round-50's codex.rs conversion). One helper for the join
 /// scaffolding shared by every converted command: run `body` on a blocking
-/// worker and map a failed join to `<label> 任务失败: {error}`.
+/// worker and map a failed join through the command-layer sanitizer
+/// (`<label>: <sanitized message>`) and the shared failure log. The current
+/// `JoinError` Display ("task N panicked") carries no panic payload, so
+/// today there is no secret-bearing prose on this path — the pass is
+/// defense-in-depth parity: this exit gets the same redaction and
+/// `log::warn!` treatment as every classified arm, so a std change that ever
+/// surfaces payload prose through a join error stays redacted too.
 pub(super) async fn join_blocking<T, F>(label: &str, body: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String> + Send + 'static,
@@ -25,7 +31,11 @@ where
 {
     tauri::async_runtime::spawn_blocking(body)
         .await
-        .map_err(|error| format!("{label} 任务失败: {error}"))?
+        .map_err(|error| {
+            let sanitized = sanitize_command_error(label, &error.to_string());
+            log::warn!("{sanitized}");
+            sanitized
+        })?
 }
 
 /// 从 disk 读最新 UserPrefs。
@@ -124,10 +134,39 @@ fn refresh_safe_prefs(mut prefs: UserPrefs) -> UserPrefs {
     prefs
 }
 
+/// Signature-stable entry point for the credential lanes that do not need the
+/// refusal classification: the existing callers (`app::commands::tests` and
+/// this module's own tests) keep the three-argument shape and the plain
+/// `String` error. Production saves go through
+/// `apply_model_credential_with_refusal` below, so this wrapper is test-only.
+#[cfg(test)]
 pub(super) fn apply_model_credential(
+    model: SavedModel,
+    old: Option<&SavedModel>,
+    store: &dyn CredentialStore,
+) -> Result<
+    (
+        SavedModel,
+        Option<CredentialReference>,
+        Option<CredentialRestore>,
+    ),
+    String,
+> {
+    let mut refusal = None;
+    apply_model_credential_with_refusal(model, old, store, &mut refusal)
+}
+
+/// The credential lanes, additionally reporting WHICH refusal stopped them.
+///
+/// The message stays the same English sentence (the CLI mirrors this lane
+/// and prints its own copy of it); `refusal` is the machine-readable twin
+/// `save_model_inner` needs to give the tri-lingual UI localized copy
+/// instead of that sentence.
+pub(super) fn apply_model_credential_with_refusal(
     mut model: SavedModel,
     old: Option<&SavedModel>,
     store: &dyn CredentialStore,
+    refusal: &mut Option<SettingsRefusal>,
 ) -> Result<
     (
         SavedModel,
@@ -149,7 +188,8 @@ pub(super) fn apply_model_credential(
     // inside the transaction would leave the model configured-but-secretless
     // when the save then fails — the same defect class `delete_model` fixed.
     let mut deferred_delete: Option<CredentialReference> = None;
-    // Captured when a Replace overwrites a live secret (review P2): if the
+    // Captured when a non-empty-key write (Replace, or fresh-id KeepExisting
+    // with a typed key) overwrites or materializes a slot (review P2): if the
     // preferences commit then fails, the caller restores this so the saved
     // model keeps its working credential instead of silently using the new
     // key the failed save wrote.
@@ -194,9 +234,10 @@ pub(super) fn apply_model_credential(
                         .is_some_and(|_| old.has_secret);
                 }
             }
-            CredentialEditAction::KeepExisting | CredentialEditAction::Replace
-                if key.is_empty() =>
-            {
+            CredentialEditAction::KeepExisting if key.is_empty() => {
+                model.mark_missing();
+            }
+            CredentialEditAction::Replace if key.is_empty() => {
                 model.mark_missing();
             }
             CredentialEditAction::KeepExisting | CredentialEditAction::Replace => {
@@ -205,13 +246,19 @@ pub(super) fn apply_model_credential(
                 // only the stored validated pointer or this model id's
                 // deterministic slot may receive the write.
                 let reference = server_reference;
-                // Capture unconditionally from the authoritative backend —
-                // including fresh ids and KeepExisting-with-key — so an
-                // orphaned prior value at our canonical slot is restored too.
-                // A read error refuses before any keyring effect.
+                // Capture from the authoritative backend for every non-empty-key
+                // write arm reaching here — Replace (including fresh ids) and
+                // fresh-id KeepExisting with a typed key (both write the
+                // keyring below) — so an orphaned prior value at our canonical
+                // slot is restored rather than deleted on a failed commit.
+                // Existing-record KeepExisting (`old.is_some()`) took the
+                // earlier copy arm: it copies the stored state, does not
+                // capture or write, and ignores a typed key. A read error
+                // refuses before any keyring effect.
                 let previous = match store.get_authoritative(&reference) {
                     Ok(value) => value,
                     Err(e) => {
+                        *refusal = Some(SettingsRefusal::CredentialReadFailed);
                         return Err(format!(
                             "the previous credential could not be read from the keyring ({}); \
                              refusing to replace it — the saved configuration is left unchanged",
@@ -226,24 +273,22 @@ pub(super) fn apply_model_credential(
                 if store.os_keyring_unreachable(&reference)
                     && (previous.is_some() || old.is_some_and(|m| m.credential_ref.is_some()))
                 {
+                    *refusal = Some(SettingsRefusal::KeyringUnreachable);
                     return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
                 }
-                store.set(&reference, &key).map_err(|e| e.user_message())?;
+                store.set(&reference, &key).map_err(|error| {
+                    *refusal = Some(error.kind().into());
+                    error.user_message()
+                })?;
                 // Crash window (tracked in #992): a crash between this set and
                 // the prefs commit can still leave the new secret live — the
                 // disclosed unconfirmed-write window. Non-crash failures roll
                 // back via `credential_restore`.
-                credential_restore = Some(match previous {
-                    Some(previous) => CredentialRestore::Previous {
-                        reference: reference.clone(),
-                        previous,
-                        written: key.clone(),
-                    },
-                    None => CredentialRestore::Absent {
-                        reference: reference.clone(),
-                        written: key.clone(),
-                    },
-                });
+                credential_restore = Some(CredentialRestore::for_write(
+                    reference.clone(),
+                    previous,
+                    key.clone(),
+                ));
                 model.mark_configured(reference);
             }
             CredentialEditAction::Delete => {
@@ -676,6 +721,26 @@ pub async fn save_model(
     Ok(())
 }
 
+/// Prefix the machine-readable refusal token onto a command-layer error
+/// message: `[refusal:<code>] <message>`.
+///
+/// The English sentence stays verbatim after the token, modulo the
+/// command-layer redaction that runs over the whole assembled string
+/// (round-5 review scope note): the quarantined arm's evidence path
+/// (`settings.json.corrupt-<timestamp>`) is itself secret-shaped and
+/// blank-caps to `[REDACTED]` — acceptable, since the GUI renders
+/// localized copy for that code and the path is recoverable from the
+/// quarantine directory. Logs and any consumer that only reads the
+/// message keep working for every other arm. The frontend strips the
+/// token and renders localized copy for the code. Only the GUI command
+/// layer emits it — the prefs entry points the CLI uses return the bare
+/// message.
+fn with_refusal_tag(message: String, refusal: Option<SettingsRefusal>) -> String {
+    match refusal {
+        Some(code) => format!("[refusal:{}] {message}", code.as_str()),
+        None => message,
+    }
+}
 /// Testable core of [`save_model`]: the engine-pool notification stays with
 /// the command, mirroring [`delete_model_inner`].
 pub(super) fn save_model_inner(
@@ -685,15 +750,15 @@ pub(super) fn save_model_inner(
 ) -> Result<String, String> {
     let model_id = model.id.clone();
     // Same ordering contract as `delete_model`: the destructive keyring
-    // delete returned by `apply_model_credential` runs in the post-commit
-    // hook, still inside the prefs-lock critical section — after the prefs
+    // delete returned by `apply_model_credential_with_refusal` runs in the
+    // post-commit hook, still inside the prefs-lock critical section — after the prefs
     // save has committed (a failed delete then only leaves an orphaned
     // credential, the benign direction) and serialized against a concurrent
     // replacement of the same model credential, whose keyring write also
     // runs under the prefs lock.
     let deferred_delete = std::cell::RefCell::new(None);
     // A captured working secret for the commit-failure restore (review P2):
-    // see apply_model_credential's Replace arm.
+    // see apply_model_credential_with_refusal's Replace arm.
     let credential_restore = std::cell::RefCell::new(None);
     // Identity resolution BEFORE credential processing (review P2): the
     // upsert may reconcile a freshly allocated id onto an existing record
@@ -710,7 +775,12 @@ pub(super) fn save_model_inner(
     // converts the stock row — the stock id is PRESERVED and active carries
     // forward when the stock row was the active model.
     let retired_stock_active = std::cell::Cell::new(false);
-    UserPrefs::update_transaction_with_recovery(
+    // Which refusal stopped this save, for the command-layer token below.
+    // Same side-channel shape as the RefCells above: the transaction's
+    // closure error type is the plain String prefs (and the CLI) already
+    // contract on, so the classification cannot ride the error itself.
+    let refusal = std::cell::Cell::new(None::<SettingsRefusal>);
+    let transaction = UserPrefs::update_transaction_with_recovery_classified(
         |prefs| {
             prefs.normalize_model_record(&mut model);
             // An explicitly selected existing id takes precedence over the
@@ -744,9 +814,11 @@ pub(super) fn save_model_inner(
                 // Both collision shapes are refused here rather than applying
                 // an implicit idempotent add.
                 // REVIEW round-7: bare message — the transaction's single
-                // outer map_err below adds the `save_model: ` prefix and the
+                // classified wrap below adds the `save_model: ` prefix and the
                 // redaction exactly once (the former inner wrap doubled the
-                // prefix on every surfaced refusal).
+                // prefix on every surfaced refusal), and attaches this arm's
+                // `[refusal:<code>] ` token from the Cell.
+                refusal.set(Some(SettingsRefusal::RecordRemovedDuringEdit));
                 return Err(String::from(
                     "the selected model was removed while this editor was open; reopen the model list and edit the current record",
                 ));
@@ -780,8 +852,9 @@ pub(super) fn save_model_inner(
                     // side-effect-free). Same normalization for a vision
                     // fallback the retained id turns into a self-reference.
                     if prefs.identity_occupied(&model.id, &model) {
-                        // REVIEW round-7: bare message; the single outer
-                        // map_err adds the prefix + redaction once.
+                        // REVIEW round-7: bare message; the single classified
+                        // wrap adds the prefix + redaction + token once.
+                        refusal.set(Some(SettingsRefusal::ConvertedStockIdentityOccupied));
                         return Err(String::from(
                             "another model already exists at the converted stock identity after normalization; pick a distinct endpoint or model name",
                         ));
@@ -792,16 +865,17 @@ pub(super) fn save_model_inner(
                     (hit.clone(), None)
                 } else {
                     // BOTH shapes of an Add onto an occupied identity are
-                    // refusals, surfaced through the same sanitize_command_error
-                    // path. A keyless Add used to report the retained id and
+                    // refusals, surfaced through the same classified wrap at
+                    // the transaction exit. A keyless Add used to report the retained id and
                     // return Ok(()) while persisting NOTHING: save_model returns
                     // (), so the UI closed with success and the whole form
                     // payload (name, limits, vision model, ...) was silently
                     // discarded. A success-shaped no-op is not an option — the
                     // user must be told a record already owns that identity.
-                    // REVIEW round-7: bare message; the single outer
-                    // map_err adds the prefix + redaction once (the inner
-                    // wrap used to surface "save_model: save_model: …").
+                    // REVIEW round-7: bare message; the single classified
+                    // wrap adds the prefix + redaction + token once (the
+                    // inner wrap used to surface "save_model: save_model: …").
+                    refusal.set(Some(SettingsRefusal::DuplicateModelIdentity));
                     return Err(format!(
                         "a model with the same name and endpoint already exists (id {hit}); edit that record to change its configuration or replace its credential"
                     ));
@@ -823,6 +897,7 @@ pub(super) fn save_model_inner(
                 // record's own legacy identity are exempt (the twin-edit
                 // case above).
                 if prefs.destination_conflicts(&target_id, old_ref, &model) {
+                    refusal.set(Some(SettingsRefusal::DestinationIdentityOccupied));
                     return Err(String::from(
                         "another model already exists at the target identity after normalization; pick a distinct endpoint or model name",
                     ));
@@ -831,9 +906,25 @@ pub(super) fn save_model_inner(
                 // stable; the rest of the record is the caller's new data.
                 model.id = target_id.clone();
             }
-            // REVIEW round-7: no inner prefix — the single outer map_err
-            // wraps once (the inner wrap doubled the prefix).
-            let (model, deferred, restore) = apply_model_credential(model, old.as_ref(), store)?;
+            // REVIEW round-7: no inner prefix — the single classified wrap
+            // below sanitizes once (the inner wrap doubled the prefix); this
+            // call only surfaces the credential arm's refusal code.
+            let mut credential_refusal = None;
+            let applied = apply_model_credential_with_refusal(
+                model,
+                old.as_ref(),
+                store,
+                &mut credential_refusal,
+            );
+            let (model, deferred, restore) = match applied {
+                Ok(applied) => applied,
+                Err(e) => {
+                    if let Some(code) = credential_refusal {
+                        refusal.set(Some(code));
+                    }
+                    return Err(e);
+                }
+            };
             *deferred_delete.borrow_mut() = deferred;
             *credential_restore.borrow_mut() = restore;
             // Conflict propagation (review P2): an Add reaching an occupied
@@ -841,7 +932,15 @@ pub(super) fn save_model_inner(
             // first line; this locked check is the last) — the caller then
             // reports "already exists" instead of silently replacing a
             // record the user did not select.
-            let persisted_id = prefs.upsert_model(model)?;
+            // `upsert_model` refuses only on the occupied-identity conflict
+            // (its sole error arm), so any error here classifies as one.
+            let persisted_id = match prefs.upsert_model(model) {
+                Ok(id) => id,
+                Err(e) => {
+                    refusal.set(Some(SettingsRefusal::DuplicateModelIdentity));
+                    return Err(e);
+                }
+            };
             if retired_stock_active.get() {
                 prefs.advanced.active_model_id = Some(persisted_id.clone());
             }
@@ -886,8 +985,33 @@ pub(super) fn save_model_inner(
                 }
             }
         },
-    )
-    .map_err(|error| sanitize_command_error("save_model", error))?;
+    );
+    // The classified transaction: a refusal recorded by the closure wins over
+    // the transaction's own degraded-read refusal, EXCEPT that a failed
+    // credential rollback (`CredentialRecoveryFailed`) overrides any
+    // closure-side code (e.g. duplicate_identity) because the store may hold
+    // the failed save's value while the configuration was not updated — the
+    // localized copy must surface that warning. The code rides the command
+    // error as a `[refusal:<code>]` token the frontend maps to localized copy.
+    // The English sentence after it is unchanged (logs and the CLI-facing
+    // prefs paths never see the token — only this GUI command layer emits it).
+    // The degraded-read gate returns before the closure runs, so the closure
+    // cell and the gate code are normally mutually exclusive; the explicit
+    // recovery-failed priority is the one deliberate override.
+    if let Err(error) = transaction {
+        let code = match error.refusal {
+            Some(SettingsRefusal::CredentialRecoveryFailed) => error.refusal,
+            _ => refusal.get().or(error.refusal),
+        };
+        let sanitized = sanitize_command_error("save_model", with_refusal_tag(error.message, code));
+        // Keep the full failure (token + redacted English sentence, including
+        // any appended `; credential recovery failed: ...` clause) in the log.
+        // The rollback failure is also surfaced through the dedicated
+        // CredentialRecoveryFailed refusal code above, so the UI can warn the
+        // user instead of claiming the saved configuration is unchanged.
+        log::warn!("save_model failed: {sanitized}");
+        return Err(sanitized);
+    }
     // The ACTUAL persisted id (review P2): identity reconciliation can keep
     // an existing record, and the pool notification must bump THAT record —
     // a key replacement updates its credential reference without changing
@@ -2495,6 +2619,84 @@ mod tests {
     use crate::platform::paths::tests::ENV_LOCK;
     // SearchProvider 已从 commands prelude 收窄（lib 侧仅测试仍引用）。
     use crate::platform::prefs::{SearchCredential, SearchProvider};
+
+    /// The refusal token is the frontend's only handle on the classification
+    /// (src/shared/i18n/{zh,en,ja}.js key on these exact spellings), so pin
+    /// every wire code and the token shape itself.
+    #[test]
+    fn refusal_token_carries_the_stable_code() {
+        assert_eq!(
+            with_refusal_tag("plain failure".to_string(), None),
+            "plain failure"
+        );
+        for (code, wire) in [
+            (
+                SettingsRefusal::SettingsReadDegraded,
+                "settings_read_degraded",
+            ),
+            (
+                SettingsRefusal::SettingsReadQuarantined,
+                "settings_read_quarantined",
+            ),
+            (
+                SettingsRefusal::DuplicateModelIdentity,
+                "duplicate_identity",
+            ),
+            (
+                SettingsRefusal::CredentialReadFailed,
+                "credential_read_failed",
+            ),
+            (SettingsRefusal::KeyringUnreachable, "keyring_unreachable"),
+            (
+                SettingsRefusal::CredentialStoreUnavailable,
+                "credential_store_unavailable",
+            ),
+            (
+                SettingsRefusal::CredentialWriteFailed,
+                "credential_write_failed",
+            ),
+            (
+                SettingsRefusal::SettingsWriteFailed,
+                "settings_write_failed",
+            ),
+            (
+                SettingsRefusal::CredentialRecoveryFailed,
+                "credential_recovery_failed",
+            ),
+            (
+                SettingsRefusal::RecordRemovedDuringEdit,
+                "record_removed_during_edit",
+            ),
+            (
+                SettingsRefusal::ConvertedStockIdentityOccupied,
+                "converted_stock_identity_occupied",
+            ),
+            (
+                SettingsRefusal::DestinationIdentityOccupied,
+                "destination_identity_occupied",
+            ),
+        ] {
+            assert_eq!(code.as_str(), wire);
+            assert_eq!(
+                with_refusal_tag("message".to_string(), Some(code)),
+                format!("[refusal:{wire}] message")
+            );
+            // The token must survive credential redaction: redact_secret
+            // blank-caps long tokens containing a digit, so a future
+            // digit-bearing wire code would render as
+            // `[refusal:[REDACTED]]` and silently lose localization. The
+            // spellings contract is therefore digit-free — keep it so.
+            let sanitized = sanitize_command_error(
+                "save_model",
+                with_refusal_tag("message".to_string(), Some(code)),
+            );
+            assert_eq!(
+                sanitized,
+                format!("save_model: [refusal:{wire}] message"),
+                "the single-wrap command shape (one save_model prefix, one refusal token, the verbatim message after it) must hold for every wire code: {sanitized}"
+            );
+        }
+    }
 
     #[test]
     fn model_connection_http_result_maps_actionable_categories() {

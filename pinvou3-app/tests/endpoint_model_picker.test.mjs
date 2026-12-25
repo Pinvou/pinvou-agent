@@ -165,7 +165,7 @@ test('modelDuplicationKey folds the MiniMax legacy origin exactly like the Rust 
     modelDuplicationKey('glm-5', 'https://api.minimax.chat'),
     modelDuplicationKey('glm-5', 'https://api.minimaxi.com'),
   );
-  // 大小写无关地命中迁移(Rust 是 ASCII 小写比较)。
+  // Migration matches case-insensitively (Rust compares in ASCII lowercase).
   assert.equal(
     modelDuplicationKey('glm-5', 'HTTPS://API.MINIMAX.CHAT/v1'),
     modelDuplicationKey('glm-5', 'https://api.minimaxi.com/v1'),
@@ -175,10 +175,11 @@ test('modelDuplicationKey folds the MiniMax legacy origin exactly like the Rust 
     modelDuplicationKey('glm-5', 'https://api.minimax.chat.example.com/v1'),
     modelDuplicationKey('glm-5', 'https://api.minimaxi.com/v1'),
   );
-  // 其他域名不受影响。
+  // Other hosts are unaffected: their keys keep the exact endpoint verbatim and skip migration folds.
   assert.equal(
     modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
-    modelDuplicationKey('glm-5', 'https://api.example.com/v1'),
+    'glm-5\nhttps://api.example.com/v1\n',
+    'an unrelated host keeps its own canonical key — the migration must not rewrite it',
   );
 });
 

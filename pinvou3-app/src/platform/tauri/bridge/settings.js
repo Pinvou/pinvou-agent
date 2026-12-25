@@ -112,7 +112,26 @@ function readModelsReadGeneration() { return pinvouSharedtauriSettings().readMod
    // camelCase spelling (the same convention probe_local_server_kind's
    // baseUrl/modelId/noAuth payload uses); a snake_case key decodes as
    // absent and the native guard would never fire.
-   await invoke("save_model", { model, editIntent: !!(options && options.editIntent) });
+   try {
+     await invoke("save_model", { model, editIntent: !!(options && options.editIntent) });
+   } catch (saveError) {
+     // Quarantine recovery (PR #1014 round-2): the localized quarantine copy
+     // tells the user to reopen Settings and re-add from the model list, but
+     // the native writer moved the unparseable settings aside into fresh
+     // defaults while the stale in-memory list still shows the removed
+     // record. Best-effort refresh the model list and settings before
+     // rethrowing so the recovery instructions actually work; a failed
+     // refresh must never mask the original save refusal.
+     if (String((saveError && saveError.message) || saveError).includes("[refusal:settings_read_quarantined]")) {
+       try {
+         await loadModels();
+         await loadSettings();
+       } catch (reloadError) {
+         console.warn("[settings] model list refresh after quarantine refusal failed", reloadError);
+       }
+     }
+     throw saveError;
+   }
    if (options && options.deferRefresh) return { refresh: 'deferred' };
    // Chain-end verdict (review P2, late compound-save completion): loadModels
    // starts AFTER the upsert resolves, so an ACCEPTED response is a confirmed

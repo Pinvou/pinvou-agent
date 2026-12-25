@@ -503,10 +503,20 @@ super-permission pkexec toggle.
   desktop's error strings redact these shapes too).
 - A `models`/`settings` write over a corrupt `settings.json` (syntax
   errors, non-object JSON values such as `null`/`42`/`[]`, invalid UTF-8)
-  is REFUSED (exit 1, no new settings document written) — and the load that
-  observes the corruption QUARANTINES the file to a timestamped
-  `settings.json.corrupt-<timestamp>` (original bytes preserved verbatim),
-  for lanes that use the persisting transaction load — see the `models edit` read-only pre-check split below for the non-quarantining lanes whose immediate retry keeps refusing until `settings.json` is repaired or removed (#982). The `scheduled create`/`scheduled update --model-id` model-resolution lanes
+  is REFUSED (exit 1, no new settings document written). Lanes using the
+  persisting transaction load quarantine it to a timestamped
+  `settings.json.corrupt-<timestamp>` (original bytes preserved verbatim), so
+  a new-model or general settings write recovers on rebuilt defaults (in the
+  Settings UI/GUI an edit-intent save of a record still absent from rebuilt
+  defaults is refused with the wire code `record_removed_during_edit` — add it
+  as a new model via the Settings model list instead; stock rebuilt `default`
+  is re-synthesized and editable). `record_removed_during_edit` is a Settings
+  UI/GUI wire code only: the CLI `models edit` reports its own pre-check
+  refusal / `model not found` and never prints `[refusal:...]` tokens.
+  `models edit`'s read-only pre-check never
+  quarantines, so its corrupt file stays in place and an immediate retry keeps
+  refusing until `settings.json` is repaired or removed (see the split below)
+  (#982). The `scheduled create`/`scheduled update --model-id` model-resolution lanes
   and the CLI `scheduled run` memory-organize lane apply the same read-only
   degraded-refusal contract (no quarantine on those gates), and the GUI
   scheduled create/fire gates refuse a degraded store similarly. Those
