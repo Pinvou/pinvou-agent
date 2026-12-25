@@ -73,6 +73,33 @@ test('ordered writable queue preserves protocol order across backpressure', asyn
   assert.deepEqual(stream.chunks, ['first\n', 'second\n']);
 });
 
+test('ordered writable queue flush drains writes appended while awaiting', async () => {
+  // Recording a chunk only when its drain fires defers emission a full
+  // macrotask past write(): a flush that resolves on the tail observed at call
+  // time returns on the first chunk's drain, before the later append is
+  // recorded, so this ordering pins the re-observing flush loop.
+  class DrainEmittedWritable extends EventEmitter {
+    chunks = [];
+
+    write(chunk) {
+      setImmediate(() => {
+        this.chunks.push(chunk);
+        this.emit('drain');
+      });
+      return false;
+    }
+  }
+
+  const stream = new DrainEmittedWritable();
+  const queue = createOrderedWritableQueue(stream);
+  const first = queue.write('first\n');
+  const flushing = queue.flush();
+  const second = queue.write('second\n');
+  await flushing;
+  assert.deepEqual(stream.chunks, ['first\n', 'second\n']);
+  await Promise.all([first, second]);
+});
+
 test('ordered writable queue reports stdout failure once and fails flush', async () => {
   class BlockedWritable extends EventEmitter {
     write() {

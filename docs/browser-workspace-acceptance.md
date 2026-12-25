@@ -99,6 +99,7 @@ This table is a future product target, not a statement of what the current PR ex
 - Windows hardware acceptance collects at least `30` warm samples per metric. Fewer samples may be displayed but must not be marked as passing.
 - In frontend DevTools, `window.__PINVOU_BROWSER_PERF__.snapshot()` returns counts, P50, P95, and maximum values for Dock native-surface commit, restoration status query, and tab switching. Call `reset()` to start an independent sample run.
 - Set `PINVOU3_BROWSER_PERF_LOG=1` before launching the application. The wrapper writes Agent target-alignment samples as `[browser-perf]` JSONL on stderr. Run `node pinvou3-app/scripts/browser-performance-report.mjs <log-file> --min-samples=30` to aggregate the samples, apply these thresholds, and return an appropriate exit code.
+- Set `PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS=1` to trace wrapper lifecycle phases (shutdown, cancellation, settlement) as `[browser-wrapper] lifecycle-diagnostic` JSONL on stderr. Diagnostics are opt-in, stderr-only, and log only phase names, monotonic timestamps, and size/boolean counters.
 - Node and static contract tests verify sampling, deduplication, and threshold calculations only. They do not replace Windows WebView2 hardware measurements for P95 latency, input-frame latency, or DPI behavior.
 
 A fixed memory budget must be based on measurements from real hardware on all three platforms. Until then, record the incremental working set for each task and tab, idle reclamation, and abnormal peaks; do not turn an estimated number of megabytes into a pass condition.

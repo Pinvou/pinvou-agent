@@ -4169,6 +4169,7 @@ df() { :; }
             windows_codex_filter,
         )
         self.assertIn("browser_wrapper_lazy.test.mjs", windows_codex_filter)
+        self.assertIn("browser_wrapper_shutdown.test.mjs", windows_codex_filter)
 
         windows_job = self.pr_workflow.split(
             "\n  windows-codex-runtime-test:", maxsplit=1
@@ -4182,6 +4183,11 @@ df() { :; }
         )
         self.assertIn(
             "node pinvou3-app/tests/browser_wrapper_lazy.test.mjs",
+            windows_job,
+        )
+        self.assertIn("Windows browser wrapper shutdown regression", windows_job)
+        self.assertIn(
+            "node --test pinvou3-app/tests/browser_wrapper_shutdown.test.mjs",
             windows_job,
         )
         self.assertIn('PINVOU3_TEST_BROWSER_NO_HOST: "1"', windows_job)
