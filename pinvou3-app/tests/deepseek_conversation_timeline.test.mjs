@@ -84,6 +84,34 @@ try {
   assert.equal(recoveryWithMalformedRow.modelRecovery, interruptedRecovery);
   assert.equal(recoveryWithMalformedRow.userError.recoveryOperationId, interruptedRecovery.operation_id);
 
+  // Late-sorted or equal-timestamp-after model_recovery rows (writer timestamp taken
+  // before the mutation lock) must still decorate the terminal userError.
+  const lateRecoveryRecord = pairDeepSeekTimeline([
+    { event: 'user_start', turn_id: 'late-recovery', timestamp: 1000 },
+    { ...recoveryEvents[2], turn_id: 'late-recovery' },
+    {
+      event: 'model_recovery', turn_id: 'late-recovery', timestamp: 1003,
+      model_recovery: { ...interruptedRecovery, operation_id: 'late-operation' },
+    },
+  ], { language: 'en' })[0];
+  assert.equal(lateRecoveryRecord.status, 'Interrupted');
+  assert.equal(lateRecoveryRecord.userError.kind, 'rate_limit');
+  assert.equal(lateRecoveryRecord.userError.recoveryOperationId, 'late-operation');
+  assert.equal(lateRecoveryRecord.userError.message, historicalRecovery[0].userError.message);
+
+  const tieRecoveryRecord = pairDeepSeekTimeline([
+    { event: 'user_start', turn_id: 'tie-recovery', timestamp: 1000 },
+    { ...recoveryEvents[2], turn_id: 'tie-recovery' },
+    {
+      event: 'model_recovery', turn_id: 'tie-recovery', timestamp: 1002,
+      model_recovery: { ...interruptedRecovery, operation_id: 'tie-operation' },
+    },
+  ], { language: 'en' })[0];
+  assert.equal(tieRecoveryRecord.status, 'Interrupted');
+  assert.equal(tieRecoveryRecord.userError.kind, 'rate_limit');
+  assert.equal(tieRecoveryRecord.userError.recoveryOperationId, 'tie-operation');
+  assert.equal(tieRecoveryRecord.userError.message, historicalRecovery[0].userError.message);
+
   const recoveryItems = [
     { id: 101, type: 'user', text: 'Request' },
     { id: 102, type: 'system', text: 'Foreground recovery', modelRecovery: interruptedRecovery },
