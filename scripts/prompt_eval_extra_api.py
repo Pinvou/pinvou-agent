@@ -150,16 +150,16 @@ def _contained_regular(source, root):
 def check(source, function, root=None):
     """Check original parameter kinds/names/defaults and keyword-call behavior.
 
-    Expected outputs never enter the verifier process: the child only receives
-    per-run randomized raw call arguments and reports the observed signature
-    plus each call's actual result; the parent reconciles against reference
-    values it computes itself (round-2 review P2). A module that exits early
-    or forges verdict markers cannot mark checks as passed — an incomplete
-    report fails both flags, and a complete report needs every call's actual
-    to equal the expected value the child was never told. The runtime
-    signature claim is additionally cross-checked against the source AST,
-    which the module process cannot rewrite. Per-key verdicts survive a
-    complete but failing report so diagnostics keep their old granularity."""
+    The randomized raw call arguments ride the child argv, so a hostile module
+    can in principle derive the expected results in-process and forge a report
+    with the right shape — this module's boundary is that it never REPLACES
+    the score with such a report (the frozen primary record stays untouched)
+    and that the parent still reconciles every reported actual against its own
+    reference values. A module that exits early or omits calls fails both
+    flags regardless. The runtime signature claim is additionally
+    cross-checked against the source AST, which the module process cannot
+    rewrite. Per-key verdicts survive a complete but failing report so
+    diagnostics keep their old granularity."""
     if function not in CONTRACTS:
         raise ValueError("unknown evaluation API contract")
     failed = {"signature_preserved": False, "keyword_calls_correct": False}

@@ -481,8 +481,11 @@ def workspace_mounts(request, root):
 
 def command(binary, request_file, root, home, program=None, proxy_socket=None, xvfb=None):
     args = base_args()
-    # 请求文件由驱动以 ensure_ascii=False 写入中文提示词：读取端与回执/
-    # manifest 读取端同族钉 UTF-8，不再随 locale 漂移（round-h 评审 P3）。
+    # The drivers now write request files with ensure_ascii=True (lone
+    # surrogates are escaped, never raw), so the bytes are always valid
+    # UTF-8. The read side stays pinned to UTF-8 for the same reason as the
+    # receipt/manifest readers: it must not drift with the ambient locale
+    # (round-h review P3).
     request = json.loads(request_file.read_text(encoding="utf-8"))
     for path, visible in workspace_mounts(request, root):
         args += ["--bind", str(path), visible]

@@ -442,7 +442,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     with receipt.open("a", encoding="utf-8") as sink:
                         sink.write(json.dumps(row, ensure_ascii=True) + "\n")
                     done.add(key)
-                    print(json.dumps({k: row[k] for k in ["variant", "model_id", "repetition", "scenario", "turn", "passed", "elapsed_secs"]}), flush=True)
+                    print(json.dumps({k: row[k] for k in ["variant", "model_id", "repetition", "scenario", "turn", "passed", "elapsed_secs"]}, ensure_ascii=True), flush=True)
                     if report.get("session_id"):
                         request["session_id"] = report["session_id"]
     # resume 的后续进程此前整文件覆盖 wire-shapes，丢失先前进程记录的请求

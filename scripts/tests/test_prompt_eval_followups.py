@@ -296,7 +296,13 @@ class RequestMetricsAndSnapshotTests(unittest.TestCase):
             (trial / "case.json").write_text(json.dumps({"prompts": ["hi"]}), encoding="utf-8")
             row = dict(variant="candidate", model="fixture-model", elapsed_secs=1.0, return_code=0,
                        model_id="m1", repetition=0, scenario="consult", turn=0, passed=False,
-                       tool_calls=0, failed_tools=0, tool_names=[], checks={"completed": True}, usage=None,
+                       tool_calls=0, failed_tools=0, tool_names=[],
+                       # Full grader check set with completed=False: the trial
+                       # writes no response-0.json, and audit recomputes
+                       # completed from the missing report (False).
+                       checks={"completed": False, "turn_trace_available": False,
+                               "no_tools": True, "answered": False, "no_files": True},
+                       usage=None,
                        model_requests=[{"input_tokens": 1e308, "ttft_ms": 5},
                                        {"input_tokens": 1e308, "ttft_ms": huge_in}, "not-a-dict"])
             (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
@@ -476,11 +482,30 @@ class CommunityLiveLoopContainmentTests(unittest.TestCase):
             self.assertEqual(row["model_requests"][0]["input_tokens"], 6)
 
     def test_deep_report_sanitize_recursion_writes_host_error_receipts(self):
+        # Python 3.15's iterative JSON scanner parses 1500 nested brackets
+        # without RecursionError, so the bracket payload alone no longer
+        # guarantees the host_error path; fault-inject json.loads
+        # RecursionError on the model stdout parse so the driver's fallback
+        # is exercised deterministically on every version (same pattern as
+        # test_grade_deep_assistant_text_recursion_fails_closed).
         raw_report = (
             '{"status":"completed","session_id":"s1","assistant_text":"ok",'
-            '"tool_events":[],"extra":' + "[" * 1500 + "]" * 1500 + "}"
+            '"tool_events":[],"marker":"audit-deep-report-recursion",'
+            '"extra":' + "[" * 1500 + "]" * 1500 + "}"
         )
-        rows, _text, _args = self._run_driver(raw_report)
+        original_loads = community_driver.json.loads
+
+        def loads(text, *args, **kwargs):
+            # load_receipts re-reads the receipt as bytes under the same
+            # patch; match the marker in either encoding.
+            marker = b"audit-deep-report-recursion" if isinstance(text, bytes) \
+                else "audit-deep-report-recursion"
+            if marker in text:
+                raise RecursionError("deep report")
+            return original_loads(text, *args, **kwargs)
+
+        with patch.object(community_driver.json, "loads", side_effect=loads):
+            rows, _text, _args = self._run_driver(raw_report)
         self.assertEqual(len(rows), 2)
         for row in rows:
             self.assertEqual(row["status"], "host_error")
@@ -799,6 +824,25 @@ class UnreadableWorkspaceContainmentTests(_ModeZeroMixin, unittest.TestCase):
             self.assertIs(sandbox.safe_is_symlink(primary / ".git"), False)
             self.assertIsNone(sandbox.trial_file_text(root, Path("primary/notes.txt")))
 
+    def test_recover_session_id_degrades_under_unreadable_sessions_dir(self):
+        # An unreadable (mode 000) sessions directory must degrade to "no
+        # session recovered" instead of raising: safe_glob_names returns None
+        # on the OSError and the resume path treats it as no match (round-2
+        # review coverage gap).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            (home / "sessions").mkdir(parents=True)
+            (home / "sessions" / "s0.json").write_text(
+                json.dumps({"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "p0"}]}]}), encoding="utf-8")
+            self.assertEqual(community_driver.recover_session_id(root, home, "p0"), "s0")
+            self.make_unreadable(home / "sessions")
+            try:
+                self.assertEqual(community_driver.recover_session_id(root, home, "p0"), None)
+            finally:
+                os.chmod(home / "sessions", 0o700)
+
     def test_suite_checks_for_unreadable_and_removed_primary_fail_closed(self):
         report = {"status": "completed", "assistant_text": "", "tool_events": []}
         for mode in ("chmod", "removed"):
@@ -954,6 +998,32 @@ class MetricOverflowFinitenessTests(unittest.TestCase):
         self.assertIsNone(audit._sum_finite_metric(
             [{"input_tokens": 1e308}, {"input_tokens": 1e308}], "input_tokens"))
 
+    def test_metric_admission_boundary_is_exactly_two_pow_53(self):
+        # Exact admission bound: 2**53 is the largest integer every value can
+        # still round-trip through float, so it is admitted; 2**53+1 is
+        # rejected by the suite's request_metrics and audit's normalize_usage
+        # alike (round-2 review coverage gap).
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            sid = "sess-boundary"
+            timing_dir = home / "sessions" / sid
+            timing_dir.mkdir(parents=True)
+            lines = [
+                json.dumps({"event": "user_start"}),
+                json.dumps({"event": "model_request_metric", "input_tokens": 2 ** 53,
+                            "output_tokens": 1, "ttft_ms": 1}),
+                json.dumps({"event": "model_request_metric", "input_tokens": 2 ** 53 + 1,
+                            "output_tokens": 1, "ttft_ms": 1}),
+            ]
+            (timing_dir / "timing_events.jsonl").write_text("\n".join(lines) + "\n",
+                                                            encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                metrics = suite.request_metrics(home, sid)
+            self.assertEqual([metric["input_tokens"] for metric in metrics], [2 ** 53])
+        self.assertEqual(audit.normalize_usage({"input_tokens": 2 ** 53}),
+                         {"input_tokens": 2 ** 53})
+        self.assertIsNone(audit.normalize_usage({"input_tokens": 2 ** 53 + 1}))
+
     def test_summarize_eval_overflow_and_malformed_values_are_strict_json(self):
         sum_eval = load_module("overflow_sum_eval", "summarize-prompt-eval.py")
         for tokens in (10 ** 308, 1e308):
@@ -1012,7 +1082,11 @@ class MetricOverflowFinitenessTests(unittest.TestCase):
                         variant="candidate", model="fixture",
                         model_id="m1", repetition=0, scenario="consult", turn=0,
                         passed=False, tool_calls=0, failed_tools=0, tool_names=[],
-                        checks={"completed": True}, usage=usage,
+                        # completed must agree with the absent response report
+                        # (False) under audit's recomputation guard.
+                        checks={"completed": False, "turn_trace_available": False,
+                                "no_tools": True, "answered": False, "no_files": True},
+                        usage=usage,
                         observed_usage=usage,
                         model_requests=[{"input_tokens": usage["input_tokens"],
                                          "ttft_ms": 10 ** 308},
@@ -1049,7 +1123,11 @@ class MetricOverflowFinitenessTests(unittest.TestCase):
                 row = dict(
                     model_id="m1", repetition=0, scenario="consult", turn=0,
                     passed=False, tool_calls=0, failed_tools=0, tool_names=[],
-                    checks={"completed": True}, usage=malformed,
+                    # completed must agree with the absent response report
+                    # (False) under audit's recomputation guard.
+                    checks={"completed": False, "turn_trace_available": False,
+                            "no_tools": True, "answered": False, "no_files": True},
+                    usage=malformed,
                     model_requests=[{"input_tokens": 7, "output_tokens": 3,
                                      "cache_hit_tokens": 1, "cache_miss_tokens": 2}])
                 (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
@@ -1575,9 +1653,19 @@ class AdditionalHardeningPins(unittest.TestCase):
             for bad_turn in (-1, True, "0"):
                 (root / "results.jsonl").write_text(
                     json.dumps(dict(base, turn=bad_turn)) + "\n", encoding="utf-8")
-                with self.subTest(turn=bad_turn), self.assertRaisesRegex(
-                        ValueError, r"case\.json: unreadable trial case"):
-                    audit.audit(root)
+                if bad_turn == -1:
+                    # A plain int keeps reaching turn_blocks, which names the
+                    # case file for an out-of-range turn.
+                    with self.subTest(turn=bad_turn), self.assertRaisesRegex(
+                            ValueError, r"case\.json: unreadable trial case"):
+                        audit.audit(root)
+                else:
+                    # bool/str turns are rejected before the trial path is
+                    # constructed (round-2 review P2-3 traversal guard).
+                    with self.subTest(turn=bad_turn), self.assertRaisesRegex(
+                            ValueError,
+                            r"results\.jsonl:1: receipt row repetition/turn/scenario invalid"):
+                        audit.audit(root)
 
     def test_load_receipts_and_audit_wrap_recursion_errors(self):
         with tempfile.TemporaryDirectory() as directory:

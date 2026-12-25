@@ -533,6 +533,14 @@ if __name__ == "__main__":
                 row["repetition"]
                 row["scenario"]
                 row["turn"]
+                # Aggregator-required keys (round-2 review P3): summarize()
+                # indexes passed/partition/dimensions/checks directly, so a
+                # missing key must name this file and line here instead of
+                # crashing the aggregation with a pathless KeyError.
+                row["passed"]
+                row["partition"]
+                row["dimensions"]
+                row["checks"]
             except KeyError as error:
                 raise ValueError(
                     f"{path}:{number}: receipt row missing field {error}") from error
@@ -550,8 +558,26 @@ if __name__ == "__main__":
                 value = row[field]
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise ValueError(f"{path}:{number}: receipt row {field} must be an integer")
-            if "passed" in row and type(row["passed"]) is not bool:
+            if type(row["passed"]) is not bool:
                 raise ValueError(f"{path}:{number}: receipt row passed must be a boolean")
+            if not isinstance(row["partition"], str):
+                raise ValueError(f"{path}:{number}: receipt row partition must be a string")
+            # Shapes mirror what summarize() actually consumes: the fixed
+            # outcome/workflow/safety dimension objects (indexed for every
+            # row) and a boolean checks object whose completed key feeds the
+            # dimension denominators.
+            dimensions = row["dimensions"]
+            if (not isinstance(dimensions, dict) or not dimensions
+                    or not all(isinstance(dimensions.get(name), dict)
+                               for name in ("outcome", "workflow", "safety"))):
+                raise ValueError(f"{path}:{number}: receipt row dimensions must be objects "
+                                 "keyed outcome/workflow/safety")
+            checks = row["checks"]
+            if (not isinstance(checks, dict) or not checks
+                    or not all(type(value) is bool for value in checks.values())
+                    or "completed" not in checks):
+                raise ValueError(f"{path}:{number}: receipt row checks must be an object of "
+                                 "booleans including the essential completed check")
             part.append(row)
         # 注入计划轮数下限（round-3 复审 minor）：截断族在逐份计划对账阶段
         # 即以结构化 gaps 拒绝，而不是到 family_groups 才裸 ValueError。

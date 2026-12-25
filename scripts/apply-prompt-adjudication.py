@@ -84,6 +84,13 @@ def validate_receipt_payload(row, location):
     checks = row.get("checks")
     if not isinstance(checks, dict) or not all(type(v) is bool for v in checks.values()):
         raise ValueError(f"{location}: receipt row checks must be an object of booleans")
+    # Mirrors audit-prompt-eval's essential-check guard: an empty checks
+    # object would adjudicate to passed=True via all(checks.values())
+    # (all([]) is True), and completed is the one check every runner shape
+    # records (the frozen in-tree archives all carry it).
+    if not checks or "completed" not in checks:
+        raise ValueError(f"{location}: receipt row checks must be non-empty and "
+                         f"include the essential completed check")
     dimensions = row.get("dimensions")
     if (not isinstance(dimensions, dict) or not dimensions
             or not all(isinstance(v, dict) for v in dimensions.values())):
