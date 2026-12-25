@@ -910,6 +910,12 @@ def _sweep_stale_stage_dirs(artifacts_root, now=None):
     root = os.path.normpath(artifacts_root)
     if not os.path.isabs(root):
         return
+    if os.path.dirname(root) == root:
+        # Same filesystem-root rejection as the publish guard: the sweep must
+        # not scan (let alone delete stage directories at) "/", "C:\\", or a
+        # UNC root — publishing rejects such a root, so sweeping it would be
+        # asymmetric.
+        return
     for path in (os.path.dirname(root), root):
         try:
             metadata = os.lstat(path)

@@ -362,6 +362,10 @@ def _sweep_stale_stage_dirs(artifacts_root, now=None):
     root = os.path.normpath(artifacts_root)
     if not os.path.isabs(root):
         return
+    if os.path.dirname(root) == root:
+        # 与发布守卫同口径拒绝文件系统根("/"、「C:\」、UNC 根):发布侧已把根
+        # 判为无效会话目录,清扫侧若仍扫描根目录就不对称了 —— 整体跳过。
+        return
     for path in (os.path.dirname(root), root):
         try:
             metadata = os.lstat(path)
