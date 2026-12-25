@@ -1331,6 +1331,9 @@ def test_parse_session_artifacts_arg_forms():
     assert parse(["--session-artifacts-dir=/abs/path"]) == "/abs/path"
     assert parse(["--session-artifacts-dir", "/abs/path"]) == "/abs/path"
     assert parse(["--foo", "bar", "--session-artifacts-dir=/abs/path", "--baz=1"]) == "/abs/path"
+    # 短截断截止线(短于 4 字符不算近似拼写):--s/--se/--ses 静默透传,
+    # 宿主的超短旗标不受影响(与 --foo/--baz 透传同口径)。
+    assert parse(["--s=/x", "--se=/x", "--ses=/x", "--session-artifacts-dir=/abs/path"]) == "/abs/path"
     assert parse(["--session-artifacts-dir", "/tmp/dir with spaces"]) == "/tmp/dir with spaces"
     assert parse(["--session-artifacts-dir=-leading-dash"]) == "-leading-dash"
     # add_help=False: --help 不劫持、直接透传。
@@ -1369,6 +1372,13 @@ def test_parse_session_artifacts_arg_rejects_abbrev_and_typo():
         ["-session-artifacts-dir=/abs/path"],
         ["--SESSION-ARTIFACTS-DIR=/abs/path"],
         ["--sesion-artifacts-dir=/abs/path"],
+        # 短截断(--sess/--sessio)此前两条旧规则都拦不住,会被静默吞进
+        # env/默认根;≥4 字符的规范名前缀一律拒绝(--session/--session-arti
+        # 由前缀列表兜住,一并列出防回归)。
+        ["--sess=/x"],
+        ["--sessio=/x"],
+        ["--session"],
+        ["--session-arti=x"],
     ):
         try:
             server._parse_session_artifacts_arg(argv)
@@ -1381,10 +1391,11 @@ def test_parse_session_artifacts_arg_rejects_abbrev_and_typo():
     assert server._parse_session_artifacts_arg(["--session-artifacts-dir", "/abs/path"]) == "/abs/path"
 
 
-def _assert_startup_rejected(extra_args):
+def _assert_startup_rejected(extra_args, env=None):
     proc = subprocess.Popen(
         [sys.executable, "-B", _SERVER_PATH, *extra_args],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env,
     )
     try:
         # stdin 管道保持不关闭:若 server 进入 MCP stdin 读取循环会挂住超时,
@@ -1427,6 +1438,24 @@ def test_startup_fail_fast_on_invalid_session_artifacts_dir():
             assert target not in stderr, "启动错误不得泄露配置路径: %r" % stderr
             assert link_artifacts not in stderr, "启动错误不得泄露配置路径: %r" % stderr
         assert os.listdir(target) == [], "重定向守卫不得在目标目录建产物目录"
+
+
+@case("启动校验: 短截断旗标 --sess 在读 stdin 前快速拒绝且不在值处建目录")
+def test_startup_rejects_short_truncation_flag_without_creating_dir():
+    # 短截断启动钉:--sess/--sessio 一类截断此前会静默吞进 env 根 —— 现在
+    # ≥4 字符的规范名前缀一律 fail-fast(rc=2),stderr 只报旗标名、不回显值,
+    # 且值处与 env 回退根都不得落盘。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        env_root = os.path.join(root, "env", "artifacts")
+        os.makedirs(env_root)
+        sess_value = os.path.join(root, "sess-value")
+        env = {**os.environ, "PINVOU3_SESSION_ARTIFACTS": env_root}
+        for argv in ([f"--sess={sess_value}"], [f"--sessio={sess_value}"]):
+            stderr = _assert_startup_rejected(argv, env=env)
+            assert "Unknown flag: %s" % argv[0].split("=", 1)[0] in stderr, stderr
+            assert sess_value not in stderr, "启动错误不得回显配置路径: %r" % stderr
+            assert not os.path.lexists(sess_value), "被拒绝旗标的值处不得建目录"
+        assert os.listdir(env_root) == [], "被拒绝旗标不得静默落进 env 根"
 
 
 @case("启动解析: 带空格路径两种旗标形式均可创建目录并正常提供 MCP 服务")

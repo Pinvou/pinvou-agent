@@ -723,6 +723,12 @@ class GongwenFlagParsingAndStartupTest(_IsolatedTestCase):
         )
         self.assertEqual(parse(["--session-artifacts-dir", "/tmp/dir with spaces"]), "/tmp/dir with spaces")
         self.assertEqual(parse(["--session-artifacts-dir=-leading-dash"]), "-leading-dash")
+        # Short-truncation cutoff (shorter than 4 chars is not a near-miss):
+        # --s/--se/--ses pass through silently, same as the --foo/--baz lane.
+        self.assertEqual(
+            parse(["--s=/x", "--se=/x", "--ses=/x", "--session-artifacts-dir=/abs/path"]),
+            "/abs/path",
+        )
         # add_help=False: --help passes through without printing help or exiting.
         self.assertIsNone(parse(["--help"]))
 
@@ -755,6 +761,14 @@ class GongwenFlagParsingAndStartupTest(_IsolatedTestCase):
             ["-session-artifacts-dir=/abs/path"],
             ["--SESSION-ARTIFACTS-DIR=/abs/path"],
             ["--sesion-artifacts-dir=/abs/path"],
+            # Short truncations slipped past both earlier rules and were
+            # silently swallowed into the env/default root; any canonical-name
+            # prefix of >= 4 chars is now rejected (--session/--session-arti
+            # are covered by the prefix list, pinned here against regression).
+            ["--sess=/x"],
+            ["--sessio=/x"],
+            ["--session"],
+            ["--session-arti=x"],
         ):
             with self.subTest(argv=argv):
                 with self.assertRaises(SystemExit) as ctx:
@@ -770,12 +784,13 @@ class GongwenFlagParsingAndStartupTest(_IsolatedTestCase):
             "/abs/path",
         )
 
-    def _assert_startup_rejected(self, args):
+    def _assert_startup_rejected(self, args, env=None):
         proc = subprocess.Popen(
             [sys.executable, "-B", str(SERVER_PATH), *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=env,
         )
         try:
             # stdin pipe stays open: a server that reads stdin would block instead
@@ -819,6 +834,23 @@ class GongwenFlagParsingAndStartupTest(_IsolatedTestCase):
                     self.assertNotIn(target, stderr, "启动错误不得泄露配置路径")
                     self.assertNotIn(link_artifacts, stderr, "启动错误不得泄露配置路径")
             self.assertEqual(os.listdir(target), [])
+
+    def test_startup_rejects_short_truncation_flag_without_creating_dir(self):
+        # 短截断启动钉:--sess/--sessio 一类截断此前会静默吞进 env 根 —— 现在
+        # ≥4 字符的规范名前缀一律 fail-fast(rc=2),stderr 只报旗标名、不回显
+        # 值,且值处与 env 回退根都不得落盘。
+        with tempfile.TemporaryDirectory() as root:
+            env_root = os.path.join(root, "env", "artifacts")
+            os.makedirs(env_root)
+            sess_value = os.path.join(root, "sess-value")
+            env = {**os.environ, "PINVOU3_SESSION_ARTIFACTS": env_root}
+            for args in ([f"--sess={sess_value}"], [f"--sessio={sess_value}"]):
+                with self.subTest(args=args):
+                    stderr = self._assert_startup_rejected(args, env=env)
+                    self.assertIn("Unknown flag: %s" % args[0].split("=", 1)[0], stderr, stderr)
+                    self.assertNotIn(sess_value, stderr, "启动错误不得回显配置路径")
+                    self.assertFalse(os.path.lexists(sess_value), "被拒绝旗标的值处不得建目录")
+            self.assertEqual(os.listdir(env_root), [], "被拒绝旗标不得静默落进 env 根")
 
     def test_startup_space_form_path_with_spaces_creates_and_serves(self):
         with tempfile.TemporaryDirectory() as root:
