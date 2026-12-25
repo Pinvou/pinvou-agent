@@ -2348,10 +2348,10 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     state.scheduledTaskPendingGuide = null;
     state.activeSessionId = saved.metadata.id;
     const cachedBuffer = sessionStates[id];
-    // Preserve only cached waiting notices still open in the freshly loaded
-    // timing log (closed on disk stays dropped). Cold reopen never reconstructs
-    // persisted classic foreground rows from the timing log alone. Computed
-    // lazily via getCachedRecoveryNotices so live-presentation merges never analyze.
+    // Preserve cached waiting notices still open in the freshly loaded timing
+    // log and reconstruct unclosed persisted foreground waiting rows on cold
+    // reopen (closed rows stay dropped; dedupe by identity). Computed lazily
+    // via getCachedRecoveryNotices so live-presentation merges never analyze.
     let cachedRecoveryNoticesMemo = null;
     const getCachedRecoveryNotices = () => {
       if (!cachedRecoveryNoticesMemo) {
