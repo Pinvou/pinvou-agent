@@ -408,6 +408,17 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
             self.assertIn("重定向", result["error"], result)
             self.assertEqual(os.listdir(target), [], "尾随分隔符不得绕过会话目录守卫")
 
+    def test_filesystem_root_artifacts_dir_is_invalid_in_process(self):
+        # 发布守卫钉:文件系统根("/",posix 上词法归一后仍保留的 "//")必须被
+        # 判 _SessionArtifactsInvalidError —— 守卫在 makedirs 之前词法拒绝
+        # (session == directory)。删除该守卫的变异下,原 40/40 全绿(缺口),
+        # 本测试变红。
+        for root in ("/", "//"):
+            with self.subTest(root=root):
+                with self.assertRaises(server._SessionArtifactsInvalidError) as ctx:
+                    server._prepare_session_artifacts_dir(root)
+                self.assertIn("Invalid session output directory", str(ctx.exception))
+
     def test_publish_claim_takes_next_free_name(self):
         with tempfile.TemporaryDirectory() as root:
             existing = os.path.join(root, "result.docx")
@@ -608,7 +619,11 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
 
     def test_utf8_stdio_is_enforced_cross_platform(self):
         # C/legacy POSIX locale + non-UTF-8 PYTHONIOENCODING must still serve
-        # UTF-8 JSON-RPC (Chinese tools/list output and Chinese stdin input).
+        # UTF-8 JSON-RPC (Chinese tools/list output and Chinese stdin input) —
+        # and a full make_gongwen call must render a real .docx whose Chinese
+        # title/body survive the hostile locale end to end (read back with
+        # python-docx: it is a hard server dependency, so it is importable
+        # whenever this suite runs at all).
         with tempfile.TemporaryDirectory() as root:
             artifacts = os.path.join(root, "sessions", "controlled", "artifacts")
             env = {
@@ -619,10 +634,23 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
                 "PYTHONUTF8": "0",
                 "PYTHONCOERCECLOCALE": "0",
             }
+            # Filename stays ASCII: the hostile locale also degrades the
+            # filesystem encoding; Chinese only travels via JSON-RPC and the
+            # document body.
             requests = [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                  "params": {"clientInfo": {"name": "测试客户端", "version": "1"}}},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "make_gongwen", "arguments": {
+                     "filename": "utf8-roundtrip",
+                     "文种": "通知",
+                     "标题": "关于敌意locale中文往返的通知",
+                     "主送机关": "测试组：",
+                     "正文": "现将有关事项通知如下。\n一、中文正文第一段。\n（一）二级正文。\n",
+                     "成文日期": "2026年11月26日",
+                     "发文机关": "测试办公室",
+                 }}},
             ]
             proc, messages = _mcp_subprocess(
                 [f"--session-artifacts-dir={artifacts}"], requests, env=env
@@ -632,6 +660,15 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
             self.assertTrue(tools, messages)
             self.assertEqual(tools[0]["name"], "make_gongwen")
             self.assertIn("公文", tools[0]["description"])
+            payload = json.loads(messages[3]["result"]["content"][0]["text"])
+            self.assertTrue(payload.get("ok"), payload)
+            published = payload["path"]
+            self.assertTrue(os.path.isfile(published), payload)
+            from docx import Document  # noqa: E402 — server 硬依赖,能跑本套件即已可用
+            document = Document(published)
+            text = "\n".join(p.text for p in document.paragraphs)
+            self.assertIn("中文正文第一段", text, "中文正文必须在敌意 locale 下完整落盘")
+            self.assertIn("关于敌意locale中文往返的通知", text, "中文标题必须在敌意 locale 下完整落盘")
 
 
 class GongwenPublishFallbackTest(_IsolatedTestCase):
@@ -824,6 +861,58 @@ class GongwenPublishFallbackTest(_IsolatedTestCase):
                 else:
                     self.fail("放弃候选的 fd 必须已由 server 关闭")
 
+    def test_fallback_post_open_lstat_failure_abandons_candidate_and_closes_fd(self):
+        # 变异钉:fd_owned 标志初始化若被改坏(如 fd_owned = False),lstat 抛错
+        # 的放弃路径不再走 except BaseException 里的 os.close → fd 泄漏。原套件
+        # 在该变异下全绿(缺口)。镜像 post-open-lstat-race 测试的 os.open spy +
+        # /proc/self/fd 记账(无 /proc 平台退回 EBADF 探测),但强制 os.lstat 对
+        # 候选抛错一次:候选必须被放弃、fd 关闭、无可见残留,发布以注入错误优雅失败。
+        with tempfile.TemporaryDirectory() as root:
+            candidate = os.path.join(root, "result.docx")
+            pending = os.path.join(root, "pending.docx")
+            Path(pending).write_bytes(b"PAYLOAD")
+
+            def open_fd_count():
+                return len(os.listdir("/proc/self/fd"))
+
+            captured = {}
+            real_open = os.open
+            real_lstat = os.lstat
+
+            def spy_open(path, flags, *args, **kwargs):
+                fd = real_open(path, flags, *args, **kwargs)
+                if os.path.abspath(str(path)) == os.path.abspath(candidate):
+                    captured["fd"] = fd
+                return fd
+
+            def lstat_raises_for_candidate(path, *args, **kwargs):
+                if os.path.abspath(str(path)) == os.path.abspath(candidate):
+                    raise OSError(errno.EIO, "fixture lstat failure")
+                return real_lstat(path, *args, **kwargs)
+
+            fds_before = open_fd_count()
+            # lexists 一律 False:预检短路,唯一在飞的 lstat 就是 open 后的复核。
+            with patch.object(os, "link", side_effect=OSError(ENOTSUP, "link-less FS")):
+                with patch.object(os.path, "lexists", return_value=False):
+                    with patch.object(os, "open", side_effect=spy_open):
+                        with patch.object(os, "lstat",
+                                          side_effect=lstat_raises_for_candidate):
+                            with self.assertRaises(OSError) as ctx:
+                                server._publish_claim(pending, root, "result")
+            self.assertIn("fixture lstat failure", str(ctx.exception))
+            self.assertFalse(os.path.lexists(candidate), "放弃的候选不得留下可见残留")
+            self.assertEqual(os.listdir(root), ["pending.docx"], os.listdir(root))
+            self.assertIn("fd", captured, "spy 必须捕获到候选的 fd")
+            if os.path.isdir("/proc/self/fd"):
+                self.assertEqual(open_fd_count(), fds_before, "lstat 失败路径的 fd 泄漏")
+            else:
+                try:
+                    os.close(captured["fd"])
+                except OSError:
+                    pass
+                else:
+                    self.fail("候选的 fd 必须已由 server 关闭")
+
     def test_partial_fallback_copy_removes_claimed_output(self):
         with tempfile.TemporaryDirectory() as root:
             pending = os.path.join(root, "pending.docx")
@@ -949,6 +1038,15 @@ class GongwenFlagParsingAndStartupTest(_IsolatedTestCase):
             ["--sessio=/x"],
             ["--session"],
             ["--session-arti=x"],
+            # Rule-isolating vectors (difflib-measured): --sessions hits rule ①
+            # only (ratio ≈ 0.55 < 0.6, not a canonical prefix);
+            # --artifacts-dir / --sesssion-artifacts-dir hit rule ③ only
+            # (ratios ≈ 0.76 / 0.98 ≥ 0.6, no session* prefix, no canonical
+            # prefix). Removing a rule must turn exactly its vectors red while
+            # the others stay green.
+            ["--sessions=/x"],
+            ["--artifacts-dir=/x"],
+            ["--sesssion-artifacts-dir=/x"],
         ):
             with self.subTest(argv=argv):
                 with self.assertRaises(SystemExit) as ctx:
@@ -963,6 +1061,21 @@ class GongwenFlagParsingAndStartupTest(_IsolatedTestCase):
             server._parse_session_artifacts_arg(["--session-artifacts-dir", "/abs/path"]),
             "/abs/path",
         )
+        # The rejection message names the flag only; the configured value must
+        # never be echoed back (it may be a private path).
+        import contextlib
+        import io
+
+        for token in ("--sessions=/secret/quiet-value", "--artifacts-dir=/secret/quiet-value"):
+            name = token.split("=", 1)[0]
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    server._parse_session_artifacts_arg([token])
+            self.assertEqual(ctx.exception.code, 2)
+            text = buf.getvalue()
+            self.assertIn("Unknown flag: %s" % name, text)
+            self.assertNotIn("quiet-value", text, "拒绝消息不得回显配置值: %r" % text)
 
     def _assert_startup_rejected(self, args, env=None):
         proc = subprocess.Popen(
@@ -996,24 +1109,61 @@ class GongwenFlagParsingAndStartupTest(_IsolatedTestCase):
             link_artifacts = os.path.join(root, "sessions", "linked", "artifacts")
             os.makedirs(os.path.dirname(link_artifacts))
             _directory_redirect(link_artifacts, target)
+            # rc=2 之外还钉住精确类别文本(#940 生产者按 stderr 类别分派):
+            # invalid/空值 → "invalid or relative path",重定向 → "redirected path"。
             cases = [
-                ["--session-artifacts-dir=relative/bad"],
-                ["--session-artifacts-dir", "relative/bad"],
-                ["--session-artifacts-dir="],
-                ["--session-artifacts-dir=   "],
-                [f"--session-artifacts-dir={link_artifacts}"],
-                # Abbreviated / typo'd flags fail fast too (the value itself is
-                # a valid directory; rejection is solely the misspelled flag).
+                (["--session-artifacts-dir=relative/bad"], "invalid or relative path"),
+                (["--session-artifacts-dir", "relative/bad"], "invalid or relative path"),
+                (["--session-artifacts-dir="], "invalid or relative path"),
+                (["--session-artifacts-dir=   "], "invalid or relative path"),
+                ([f"--session-artifacts-dir={link_artifacts}"], "redirected path"),
+            ]
+            for args, category in cases:
+                with self.subTest(args=args):
+                    stderr = self._assert_startup_rejected(args)
+                    self.assertIn(category, stderr, stderr)
+                    self.assertNotIn(target, stderr, "启动错误不得泄露配置路径")
+                    self.assertNotIn(link_artifacts, stderr, "启动错误不得泄露配置路径")
+            # Abbreviated / typo'd flags fail fast too (the value itself is
+            # a valid directory; rejection is solely the misspelled flag, so
+            # stderr carries the "Unknown flag" line, not a path category).
+            for args in (
                 [f"--session-artif={target}"],
                 [f"--session-artifact-dir={target}"],
                 [f"--session_artifacts_dir={target}"],
-            ]
-            for args in cases:
+            ):
                 with self.subTest(args=args):
                     stderr = self._assert_startup_rejected(args)
                     self.assertNotIn(target, stderr, "启动错误不得泄露配置路径")
-                    self.assertNotIn(link_artifacts, stderr, "启动错误不得泄露配置路径")
             self.assertEqual(os.listdir(target), [])
+
+    def test_startup_rejects_filesystem_root_artifacts_dir(self):
+        # 启动级对称钉(与 in-process fs-root 钉配套):--session-artifacts-dir=/
+        # 必须 rc=2 + 精确类别文本 "invalid or relative path",且守卫在 makedirs
+        # 之前词法拒绝 —— 根目录不得新增任何条目。删除 session == directory 守卫
+        # 的变异下,server 会正常起服务并等 stdin,本测试以超时变红。
+        before = set(os.listdir("/"))
+        stderr = self._assert_startup_rejected(["--session-artifacts-dir=/"])
+        self.assertIn("invalid or relative path", stderr)
+        self.assertEqual(set(os.listdir("/")), before, "启动守卫不得改动文件系统根目录")
+
+    def test_startup_rejects_flag_rule_isolated_vectors(self):
+        # 规则隔离启动钉:--sessions(仅规则①:session* 前缀命中;ratio<0.6、
+        # 非规范名前缀)与 --artifacts-dir(仅规则③:ratio≥0.6)都必须 rc=2,
+        # stderr 只报旗标名,值处与 env 回退根都不得落盘。删除对应规则的变异下,
+        # 对应向量会被静默吞进 env/默认根 → 本测试变红。
+        with tempfile.TemporaryDirectory() as root:
+            env_root = os.path.join(root, "env", "artifacts")
+            os.makedirs(env_root)
+            value = os.path.join(root, "rule-vector-value")
+            env = {**os.environ, "PINVOU3_SESSION_ARTIFACTS": env_root}
+            for args in ([f"--sessions={value}"], [f"--artifacts-dir={value}"]):
+                with self.subTest(args=args):
+                    stderr = self._assert_startup_rejected(args, env=env)
+                    self.assertIn("Unknown flag: %s" % args[0].split("=", 1)[0], stderr)
+                    self.assertNotIn(value, stderr, "启动错误不得回显配置路径")
+                    self.assertFalse(os.path.lexists(value), "被拒绝旗标的值处不得建目录")
+            self.assertEqual(os.listdir(env_root), [], "被拒绝旗标不得静默落进 env 根")
 
     def test_startup_rejects_short_truncation_flag_without_creating_dir(self):
         # 短截断启动钉:--sess/--sessio 一类截断此前会静默吞进 env 根 —— 现在

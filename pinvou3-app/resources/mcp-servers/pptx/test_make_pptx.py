@@ -458,6 +458,23 @@ def test_trailing_separator_session_directory_is_rejected():
         assert os.listdir(target) == [], "尾随分隔符不得绕过会话目录守卫"
 
 
+@case("会话模式: 文件系统根目录被判无效(in-process 类别钉)")
+def test_filesystem_root_session_dir_is_invalid_in_process():
+    # 发布守卫钉:文件系统根("/",posix 上词法归一后仍保留的 "//")必须被判
+    # _SessionArtifactsInvalidError —— 守卫在 makedirs 之前词法拒绝(session ==
+    # directory)。删除该守卫的变异下,原 56/56 全绿(缺口),本测试变红。
+    for root in ("/", "//"):
+        try:
+            server._prepare_session_artifacts_dir(root)
+        except server._SessionArtifactsInvalidError as exc:
+            # 类别 + 消息文案都要钉住:折叠成 Redirect/笼统创建失败都算回归。
+            assert "Invalid session output directory" in str(exc), (root, str(exc))
+        else:
+            raise AssertionError(
+                "expected _SessionArtifactsInvalidError for filesystem root %r" % root
+            )
+
+
 @case("启动清扫: 跳过符号链接或相对路径根")
 def test_sweep_does_not_follow_symlinked_root():
     # 启动清扫必须在根验证之后:符号链接的产物根会让扫描落进本会话并不拥有
@@ -1429,6 +1446,66 @@ def test_fallback_post_open_lstat_race_skips_swapped_candidate():
                 raise AssertionError("放弃候选的 fd 必须已由 server 关闭")
 
 
+@case("发布回退: open 后 lstat 失败时放弃候选、关闭 fd、优雅失败")
+def test_fallback_post_open_lstat_failure_abandons_candidate_and_closes_fd():
+    # 变异钉:fd_owned 标志初始化若被改坏(如 fd_owned = False),lstat 抛错的
+    # 放弃路径不再走 except BaseException 里的 os.close → fd 泄漏。原套件在该
+    # 变异下全绿(缺口)。镜像 post-open-lstat-race 测试的 os.open spy +
+    # /proc/self/fd 记账(无 /proc 平台退回 EBADF 探测),但强制 os.lstat 对
+    # 候选抛错一次:候选必须被放弃、fd 关闭、无可见残留,发布以注入错误优雅失败。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        candidate = os.path.join(root, "result.pptx")
+        pending = os.path.join(root, "pending.pptx")
+        with open(pending, "wb") as f:
+            f.write(b"PAYLOAD")
+
+        def open_fd_count():
+            return len(os.listdir("/proc/self/fd"))
+
+        captured = {}
+        real_open = os.open
+        real_lstat = os.lstat
+
+        def spy_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if os.path.abspath(str(path)) == os.path.abspath(candidate):
+                captured["fd"] = fd
+            return fd
+
+        def lstat_raises_for_candidate(path, *args, **kwargs):
+            if os.path.abspath(str(path)) == os.path.abspath(candidate):
+                raise OSError(errno.EIO, "fixture lstat failure")
+            return real_lstat(path, *args, **kwargs)
+
+        fds_before = open_fd_count()
+        raised = None
+        # lexists 一律 False:预检短路,唯一在飞的 lstat 就是 open 后的复核。
+        with patch.object(os, "link", side_effect=OSError(ENOTSUP, "link-less FS")):
+            with patch.object(os.path, "lexists", return_value=False):
+                with patch.object(os, "open", side_effect=spy_open):
+                    with patch.object(os, "lstat", side_effect=lstat_raises_for_candidate):
+                        try:
+                            server._publish_claim(pending, root, "result", ".pptx")
+                        except OSError as exc:
+                            raised = exc
+        assert raised is not None, "lstat 失败必须让发布以 OSError 优雅失败"
+        assert "fixture lstat failure" in str(raised), raised
+        # 候选被放弃清理:不留下已占用的可见名,pending 保持原样(stage 兜底)。
+        assert not os.path.lexists(candidate), "放弃的候选不得留下可见残留"
+        assert os.listdir(root) == ["pending.pptx"], os.listdir(root)
+        # fd 卫生(与 race 测试同口径):fd 必须已关闭。
+        assert "fd" in captured, "spy 必须捕获到候选的 fd"
+        if os.path.isdir("/proc/self/fd"):
+            assert open_fd_count() == fds_before, "lstat 失败路径的 fd 泄漏"
+        else:
+            try:
+                os.close(captured["fd"])
+            except OSError:
+                pass
+            else:
+                raise AssertionError("候选的 fd 必须已由 server 关闭")
+
+
 @case("发布回退: 拷贝中途失败清理已占用文件名并抛错")
 def test_publish_claim_partial_copy_cleans_claimed_output():
     with tempfile.TemporaryDirectory(dir=_TMP) as root:
@@ -1551,6 +1628,13 @@ def test_parse_session_artifacts_arg_rejects_abbrev_and_typo():
         ["--sessio=/x"],
         ["--session"],
         ["--session-arti=x"],
+        # 规则隔离向量:difflib 实测(--sessions: ratio≈0.55<0.6、非规范名前缀;
+        # --artifacts-dir/--sesssion-artifacts-dir: ratio≈0.76/0.98≥0.6、不以
+        # session* 开头、非规范名前缀)—— 三者各只被一条规则拦截,删掉该规则
+        # 时对应向量必须变红、其余向量保持绿。
+        ["--sessions=/x"],
+        ["--artifacts-dir=/x"],
+        ["--sesssion-artifacts-dir=/x"],
     ):
         try:
             server._parse_session_artifacts_arg(argv)
@@ -1561,6 +1645,23 @@ def test_parse_session_artifacts_arg_rejects_abbrev_and_typo():
     # 正确拼写不受影响(= 与空格两种形式仍然都收)。
     assert server._parse_session_artifacts_arg(["--session-artifacts-dir=/abs/path"]) == "/abs/path"
     assert server._parse_session_artifacts_arg(["--session-artifacts-dir", "/abs/path"]) == "/abs/path"
+    # 拒绝消息只回显旗标名,不回显值(值可能是用户私有路径)。
+    import contextlib
+    import io
+
+    for token in ("--sessions=/secret/quiet-value", "--artifacts-dir=/secret/quiet-value"):
+        name = token.split("=", 1)[0]
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            try:
+                server._parse_session_artifacts_arg([token])
+            except SystemExit as exc:
+                assert exc.code == 2, (token, exc.code)
+            else:
+                raise AssertionError("flag %r must be rejected" % token)
+        text = buf.getvalue()
+        assert "Unknown flag: %s" % name in text, text
+        assert "quiet-value" not in text, "拒绝消息不得回显配置值: %r" % text
 
 
 def _assert_startup_rejected(extra_args, env=None):
@@ -1595,21 +1696,60 @@ def test_startup_fail_fast_on_invalid_session_artifacts_dir():
         link_artifacts = os.path.join(root, "sessions", "linked", "artifacts")
         os.makedirs(os.path.dirname(link_artifacts))
         _directory_redirect(link_artifacts, target)
+        # rc=2 之外还钉住精确类别文本(#940 生产者按 stderr 类别分派):
+        # invalid/空值 → "invalid or relative path",重定向 → "redirected path"。
+        for args, category in (
+            (["--session-artifacts-dir=relative/bad"], "invalid or relative path"),
+            (["--session-artifacts-dir", "relative/bad"], "invalid or relative path"),
+            (["--session-artifacts-dir="], "invalid or relative path"),
+            (["--session-artifacts-dir=   "], "invalid or relative path"),
+            ([f"--session-artifacts-dir={link_artifacts}"], "redirected path"),
+        ):
+            stderr = _assert_startup_rejected(args)
+            assert category in stderr, (args, category, stderr)
+            assert target not in stderr, "启动错误不得泄露配置路径: %r" % stderr
+            assert link_artifacts not in stderr, "启动错误不得泄露配置路径: %r" % stderr
+        # 缩写/误写旗标同样 fail-fast(值本身合法,拒绝只因为旗标拼错;类别是
+        # "Unknown flag" 一行,不属于 invalid/redirected 路径类别)。
         for args in (
-            ["--session-artifacts-dir=relative/bad"],
-            ["--session-artifacts-dir", "relative/bad"],
-            ["--session-artifacts-dir="],
-            ["--session-artifacts-dir=   "],
-            [f"--session-artifacts-dir={link_artifacts}"],
-            # 缩写/误写旗标同样 fail-fast(值本身合法,拒绝只因为旗标拼错)。
             [f"--session-artif={target}"],
             [f"--session-artifact-dir={target}"],
             [f"--session_artifacts_dir={target}"],
         ):
             stderr = _assert_startup_rejected(args)
             assert target not in stderr, "启动错误不得泄露配置路径: %r" % stderr
-            assert link_artifacts not in stderr, "启动错误不得泄露配置路径: %r" % stderr
         assert os.listdir(target) == [], "重定向守卫不得在目标目录建产物目录"
+
+
+@case("启动校验: 文件系统根目录旗标以 invalid 类别拒绝且根目录无新建条目")
+def test_startup_rejects_filesystem_root_artifacts_dir():
+    # 启动级对称钉(与 in-process fs-root 钉配套):--session-artifacts-dir=/
+    # 必须 rc=2 + 精确类别文本 "invalid or relative path",且守卫在 makedirs
+    # 之前词法拒绝 —— 根目录不得新增任何条目。删除 session == directory 守卫
+    # 的变异下,server 会正常起服务并等 stdin,本测试以超时变红。
+    before = set(os.listdir("/"))
+    stderr = _assert_startup_rejected(["--session-artifacts-dir=/"])
+    assert "invalid or relative path" in stderr, stderr
+    assert set(os.listdir("/")) == before, "启动守卫不得改动文件系统根目录"
+
+
+@case("启动校验: 规则①/③独占误写旗标快速拒绝且不在值处建目录")
+def test_startup_rejects_flag_rule_isolated_vectors():
+    # 规则隔离启动钉:--sessions(仅规则①:session* 前缀命中;ratio<0.6、
+    # 非规范名前缀)与 --artifacts-dir(仅规则③:ratio≥0.6)都必须 rc=2,
+    # stderr 只报旗标名,值处与 env 回退根都不得落盘。删除对应规则的变异下,
+    # 对应向量会被静默吞进 env/默认根 → 本测试变红。
+    with tempfile.TemporaryDirectory(dir=_TMP) as root:
+        env_root = os.path.join(root, "env", "artifacts")
+        os.makedirs(env_root)
+        value = os.path.join(root, "rule-vector-value")
+        env = {**os.environ, "PINVOU3_SESSION_ARTIFACTS": env_root}
+        for argv in ([f"--sessions={value}"], [f"--artifacts-dir={value}"]):
+            stderr = _assert_startup_rejected(argv, env=env)
+            assert "Unknown flag: %s" % argv[0].split("=", 1)[0] in stderr, stderr
+            assert value not in stderr, "启动错误不得回显配置路径: %r" % stderr
+            assert not os.path.lexists(value), "被拒绝旗标的值处不得建目录"
+        assert os.listdir(env_root) == [], "被拒绝旗标不得静默落进 env 根"
 
 
 @case("启动校验: 短截断旗标 --sess 在读 stdin 前快速拒绝且不在值处建目录")
