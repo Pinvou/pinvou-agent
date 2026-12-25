@@ -1197,6 +1197,12 @@ const queuedManagedProxyRequests = new Set();
 const cancelledProxyRequestIds = new Set();
 const externalToInternalRequestIds = new Map();
 const MANAGED_UPSTREAM_SETTLEMENT_GRACE_MS = 5_000;
+// Enqueuing thousands of queued rejections in one synchronous tick can exceed
+// the protocol queue's 1MB backlog cap before its write chain drains once, so
+// a draining peer would lose every rejection. Yielding between batches lets
+// the chain advance and drain; a paused peer still trips the cap and fails
+// loudly through the existing onError shutdown path.
+const SHUTDOWN_REJECTION_YIELD_INTERVAL = 256;
 function lifecycleDiagnostic(phase, fields = {}) {
   if (!lifecycleDiagnostics) return;
   try {
@@ -2608,6 +2614,7 @@ function gracefulShutdown(
         cancelManagedUpstreamRequest(requestId, reason);
       }
     }
+    let rejectedQueuedRequests = 0;
     for (const queuedRequest of queuedManagedProxyRequests) {
       queuedRequest.rejected = true;
       if (!cancelledProxyRequestIds.has(queuedRequest.id)) {
@@ -2615,6 +2622,13 @@ function gracefulShutdown(
       }
       managedToolRequestIds.delete(queuedRequest.id);
       cancelledProxyRequestIds.delete(queuedRequest.id);
+      rejectedQueuedRequests += 1;
+      if (rejectedQueuedRequests % SHUTDOWN_REJECTION_YIELD_INTERVAL === 0) {
+        // Re-enter the event loop so the protocol write chain can drain the
+        // batch before the next one; a peer that never drains still trips the
+        // backlog cap here and fails the pass via the existing barrier.
+        await new Promise((resolve) => setImmediate(resolve));
+      }
     }
     queuedManagedProxyRequests.clear();
     lifecycleDiagnostic('queued-work-rejected');
