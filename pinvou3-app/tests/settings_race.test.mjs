@@ -1977,6 +1977,17 @@ ${bookSrc}
       envTarget.bridge = { models: { readModelsReadGeneration: () => null } };
       for (const key of keys) registry.requestGenByKey.set(key, 77);
     }),
+    // Legacy-bridge shape: the getter is ABSENT entirely (the guard must fall
+    // to the null arm, not crash). Bookkeeping must match the getter-present
+    // cases exactly — tombstones invalidated and the pre-seeded 77 cleared —
+    // so deleting the typeof guard (an unconditional getter call) goes red.
+    noGetter: runCase({ refresh: 'ok', models: [record], requestedSeq: 11 }, (registry) => {
+      envTarget.bridge = { models: {} };
+      for (const key of keys) {
+        registry.acceptedAbsence.add(key);
+        registry.requestGenByKey.set(key, 77);
+      }
+    }),
   };
   this.result = raw;
 }
@@ -2023,6 +2034,17 @@ ${bookSrc}
   assert.deepEqual(result.legacy.requestSeqByKey, [], 'a booking without a seq must CLEAR any previous seq for that key');
   assert.deepEqual(result.nullAckGen.booked, result.keys, 'a null ack-generation still books every identity key (non-vacuous case setup)');
   assert.deepEqual(result.nullAckGen.requestGenByKey, [], 'a null ack generation must DELETE pre-seeded requestGenByKey entries, never leave or overwrite them');
+  // Non-vacuous since round-39: tombstones AND stale gen entries were seeded,
+  // so a deleted typeof guard (unconditional getter call on the getter-less
+  // bridge) throws inside markSaveCommitted and every assertion below goes
+  // red instead of passing against an untouched registry.
+  assert.deepEqual(result.noGetter.booked, result.keys, 'a bridge whose models object lacks the getter entirely still books every identity key');
+  assert.deepEqual(result.noGetter.tombstone, [], 'the getter-less bridge invalidates pre-seeded tombstones exactly like the getter-present success case');
+  assert.deepEqual(result.noGetter.committed, result.keys, 'the getter-less bridge still commits every identity key');
+  assert.deepEqual(result.noGetter.absentRetirable, result.keys, 'the ok verdict still grants the absence floor without the getter');
+  assert.deepEqual(result.noGetter.requestSeqByKey.map(entry => entry[1]), [11, 11, 11], 'the ok verdict forwards its requestedSeq without the getter');
+  assert.deepEqual(result.noGetter.requestGenByKey, [], 'a missing getter falls to the null arm: pre-seeded requestGenByKey entries are cleared, never left or overwritten');
+  assert.equal(result.noGetter.justSavedBumps, 3, 'the getter-less booking bumps the just-saved version exactly once per key');
   // The present-only registry sets, asserted directly: the floors arrays
   // above only observe the CALLBACK opts — deleting the set write in
   // markSaveCommitted left those green while the registry itself degraded.

@@ -3576,6 +3576,69 @@ fn keep_existing_fresh_key_captures_on_an_unreachable_keyring() {
 }
 
 #[test]
+fn unreachable_orphan_prior_refuses_the_fresh_keep_existing_write() {
+    crate::platform::test_support::with_temp_home("save-keep-existing-unreachable-orphan", || {
+        // KeepExisting-lane twin of `unreachable_previous_credential_refuses_the_replace`:
+        // the fresh-id carve-out only covers a VERIFIED-absent slot. A seeded
+        // orphan prior at the deterministic reference (the leftover of a
+        // removed record's credential_ref) is an unverified prior even for a
+        // fresh id, so the KeepExisting write arm must refuse with zero
+        // keyring writes — the authoritative capture read answers Some, and
+        // overwriting it under an unreachable OS keyring would land in the
+        // file store and get shadowed by the healed keyring.
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.set_keyring_unreachable();
+        // Defense in depth: if the unverified-prior gate is ever bypassed, the
+        // write must not silently succeed — the injected failure both fails the
+        // bypassed set and leaves its recorded `set:` op for the zero-writes
+        // assertion below.
+        store.fail_set_with(
+            crate::platform::credential_store::CredentialError::with_kind(
+                "injected unreachable write",
+                crate::platform::credential_store::CredentialErrorKind::KeyringUnreachable,
+            ),
+        );
+        let reference =
+            crate::platform::credential_store::CredentialReference::for_model("m-keep2");
+        store.seed(
+            &format!("{}:{}", reference.service, reference.account),
+            "sk-orphan-prior",
+        );
+        let mut model = model_deletion_test_model("m-keep2", false);
+        model.api_key = "sk-new".to_string();
+        model.credential_action = Some(CredentialEditAction::KeepExisting);
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("an unverified orphan prior must refuse the keep-existing write");
+
+        assert!(
+            error.starts_with("save_model: [refusal:keyring_unreachable] "),
+            "the unreachable-keyring classification must ride the command error: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(error.contains("OS keyring is unreachable"), "{error}");
+        assert!(
+            store.ops().iter().all(|op| !op.starts_with("set:")),
+            "the refusal must precede the keyring overwrite: {:?}",
+            store.ops()
+        );
+        assert_eq!(
+            crate::platform::credential_store::CredentialStore::get_authoritative(
+                &store, &reference
+            )
+            .expect("authoritative read after the refusal")
+            .as_deref(),
+            Some("sk-orphan-prior"),
+            "the orphan prior is left untouched"
+        );
+        assert!(
+            UserPrefs::load().model_by_id("m-keep2").is_none(),
+            "the refused add must not persist the record"
+        );
+    });
+}
+
+#[test]
 fn keep_existing_fresh_key_refuses_failed_capture_with_read_failed_code() {
     crate::platform::test_support::with_temp_home("save-keep-existing-read-error", || {
         let store = crate::platform::credential_store::RecordingCredentialStore::new();
@@ -3652,6 +3715,157 @@ fn credential_store_unavailable_kind_maps_to_store_unavailable_token() {
             "StoreUnavailable write failure must carry credential_store_unavailable: {error}"
         );
         assert_single_refusal_wrap(&error);
+    });
+}
+
+/// Seeds a legacy plaintext `api_key` straight into settings.json (the raw
+/// write bypasses the transaction sanitize — the same seeding shape the prefs
+/// migration fixtures use) and returns the file bytes for the byte-identity
+/// assertion.
+fn seed_legacy_plaintext_settings(id: &str, key: &str) -> Vec<u8> {
+    let mut prefs = UserPrefs::default();
+    let mut model = model_deletion_test_model(id, false);
+    model.api_key = key.to_string();
+    prefs.advanced.saved_models.push(model);
+    prefs.advanced.active_model_id = Some(id.to_string());
+    let mut doc = serde_json::to_value(&prefs).expect("serialize fixture prefs");
+    doc["advanced"]["saved_models"][0]["api_key"] = serde_json::json!(key);
+    let path = crate::platform::paths::settings_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let bytes = serde_json::to_vec_pretty(&doc).expect("serialize fixture doc");
+    std::fs::write(&path, &bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn failed_migration_carries_its_kind_token_through_save_model() {
+    use crate::platform::credential_store::{CredentialError, CredentialErrorKind};
+    // Command-layer e2e for the migration refusal classification: a legacy
+    // plaintext api_key in settings.json is migrated at the transaction's
+    // load by the REAL SystemCredentialStore, so the injected store below can
+    // only fail a migration that a mutant reroutes through it — the gate
+    // itself must refuse from the real backend's error kind. Both rounds
+    // assert the `[refusal:<code>]` token assembled by `save_model_inner`
+    // (migration first_error_kind -> migration_failure_refusal ->
+    // with_refusal_tag), the unchanged gate sentence, zero operations on the
+    // command store, and a byte-identical settings.json: the pre-write gate
+    // refuses before any file write, so the legacy plaintext key survives on
+    // disk as its only durable copy while the store is broken (round-41
+    // contract), and the incoming typed key never reaches the file either.
+
+    // Round 1: a corrupt file-store blob fails the migration with kind Other,
+    // which maps to `credential_write_failed`. This arm is the one that kills
+    // the first_error_kind-deletion mutant: kind None collapses to the same
+    // fallback as StoreUnavailable, so only a kind that maps DIFFERENTLY from
+    // `credential_store_unavailable` can pin the recording wiring.
+    crate::platform::test_support::with_temp_home("save-migration-token-other", || {
+        let _restore = crate::platform::test_support::EnvRestore::capture(&[
+            "CODEWHALE_SECRET_BACKEND",
+            "DEEPSEEK_SECRET_BACKEND",
+            "CODEWHALE_HOME",
+            "DEEPSEEK_API_KEY",
+        ]);
+        // SAFETY: with_temp_home holds ENV_LOCK; env writes are serialized in-process.
+        unsafe {
+            std::env::set_var("CODEWHALE_SECRET_BACKEND", "file");
+            std::env::remove_var("DEEPSEEK_SECRET_BACKEND");
+            std::env::remove_var("DEEPSEEK_API_KEY");
+        }
+        let codewhale_home = std::path::PathBuf::from(
+            std::env::var_os("CODEWHALE_HOME").expect("with_temp_home sets CODEWHALE_HOME"),
+        );
+        let secrets_path = codewhale_home.join("secrets").join("secrets.json");
+        std::fs::create_dir_all(secrets_path.parent().unwrap()).unwrap();
+        std::fs::write(&secrets_path, "{ definitely not json").unwrap();
+        let before = seed_legacy_plaintext_settings("m-legacy", "sk-legacy-plaintext-m-legacy");
+
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.fail_set_with(CredentialError::with_kind(
+            "platform credential store unavailable",
+            CredentialErrorKind::StoreUnavailable,
+        ));
+        let mut model = model_deletion_test_model("m-new", false);
+        model.api_key = "sk-new".to_string();
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("the failed load-time migration must abort the save");
+
+        assert!(
+            error.starts_with("save_model: [refusal:credential_write_failed] "),
+            "a real file-store migration failure (kind Other) must carry \
+             credential_write_failed through the command token: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
+            error.contains(crate::platform::credential_store::CREDENTIAL_STORE_UNAVAILABLE_ERROR),
+            "the generic migration refusal sentence stays unchanged: {error}"
+        );
+        assert!(
+            store.ops().is_empty(),
+            "the pre-write gate must refuse before the command store is consulted: {:?}",
+            store.ops()
+        );
+        let after = std::fs::read(crate::platform::paths::settings_path()).unwrap();
+        assert_eq!(
+            after, before,
+            "the pre-write gate leaves settings.json byte-identical (the legacy \
+             plaintext key survives on disk as its only durable copy)"
+        );
+        assert!(
+            !String::from_utf8_lossy(&after).contains("sk-new"),
+            "the refused save must never persist the incoming typed key as plaintext"
+        );
+    });
+
+    // Round 2: a relative CODEWHALE_HOME resolves the file backend to the
+    // write-refusing store (ReadOnly -> StoreUnavailable) and must surface
+    // the `credential_store_unavailable` token through the same command join.
+    crate::platform::test_support::with_temp_home("save-migration-token-store-unavailable", || {
+        let _restore = crate::platform::test_support::EnvRestore::capture(&[
+            "CODEWHALE_SECRET_BACKEND",
+            "DEEPSEEK_SECRET_BACKEND",
+            "CODEWHALE_HOME",
+            "DEEPSEEK_API_KEY",
+        ]);
+        // SAFETY: with_temp_home holds ENV_LOCK; env writes are serialized in-process.
+        unsafe {
+            std::env::set_var("CODEWHALE_SECRET_BACKEND", "file");
+            std::env::remove_var("DEEPSEEK_SECRET_BACKEND");
+            std::env::remove_var("DEEPSEEK_API_KEY");
+            // The secrets crate refuses relative credential paths without
+            // touching the filesystem: the backend becomes write-refusing.
+            std::env::set_var("CODEWHALE_HOME", "pinvou3-broken-relative-codewhale-home");
+        }
+        let before = seed_legacy_plaintext_settings("m-legacy", "sk-legacy-plaintext-m-legacy");
+
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        store.fail_set_with(CredentialError::with_kind(
+            "platform credential store unavailable",
+            CredentialErrorKind::StoreUnavailable,
+        ));
+        let mut model = model_deletion_test_model("m-new", false);
+        model.api_key = "sk-new".to_string();
+
+        let error = super::settings::save_model_inner(model, None, &store)
+            .expect_err("the write-refusing real backend must abort the save");
+
+        assert!(
+            error.starts_with("save_model: [refusal:credential_store_unavailable] "),
+            "a real ReadOnly backend (StoreUnavailable) must carry \
+             credential_store_unavailable through the command token: {error}"
+        );
+        assert_single_refusal_wrap(&error);
+        assert!(
+            store.ops().is_empty(),
+            "the pre-write gate must refuse before the command store is consulted: {:?}",
+            store.ops()
+        );
+        let after = std::fs::read(crate::platform::paths::settings_path()).unwrap();
+        assert_eq!(
+            after, before,
+            "the pre-write gate leaves settings.json byte-identical (the legacy \
+             plaintext key survives on disk as its only durable copy)"
+        );
     });
 }
 

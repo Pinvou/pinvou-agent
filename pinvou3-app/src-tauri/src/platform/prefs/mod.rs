@@ -8091,6 +8091,112 @@ mod tests {
         );
     }
 
+    /// Partial-migration state pin (round-3 review note): one record's
+    /// `store.set` fails and the migration CONTINUES, so a later record still
+    /// migrates — the composition the in-transaction gate exists for. The
+    /// closure below mirrors the production in-transaction shape
+    /// (`prepare_prefs_for_save`: migrate with the caller's store, refuse the
+    /// whole save on any failure — the load-time gate at the classified
+    /// transaction head enforces the same contract for the disk-loaded
+    /// records). The plaintext records enter inside the closure because the
+    /// transaction's own load-time migration (real `SystemCredentialStore`)
+    /// would otherwise consume them before the injected store can fault.
+    #[test]
+    fn partial_migration_strands_an_orphan_and_refuses_the_file_write() {
+        use crate::platform::credential_store::{
+            CredentialError, CredentialErrorKind as K, RecordingCredentialStore,
+        };
+
+        with_temp_home("prefs-partial-migration-orphan", || {
+            // Minimal settings.json whose bytes must survive the aborted
+            // transaction untouched.
+            let settings_file = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(settings_file.parent().unwrap()).unwrap();
+            std::fs::write(&settings_file, b"{}\n").unwrap();
+            let before = std::fs::read(&settings_file).unwrap();
+
+            let store = RecordingCredentialStore::new();
+            // The queued list makes the FIRST model's set fail; the migration
+            // keeps going and the SECOND model still migrates — exactly the
+            // partial state a whole-file save would destroy.
+            store.fail_set_queue([CredentialError::with_kind(
+                "injected first-model migration failure",
+                K::Other,
+            )]);
+            let migrated = std::cell::RefCell::new(None::<CredentialMigrationResult>);
+
+            let error = UserPrefs::update_transaction_with_recovery_classified(
+                |current| {
+                    current.advanced.saved_models =
+                        legacy_plaintext_models_prefs(&["m-first", "m-second"])
+                            .advanced
+                            .saved_models;
+                    let migration = current.migrate_plaintext_api_keys_with_store(&store);
+                    let refused = migration.has_failures();
+                    *migrated.borrow_mut() = Some(migration);
+                    if refused {
+                        return Err(CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string());
+                    }
+                    Ok(())
+                },
+                || {},
+                || Ok(()),
+            )
+            .expect_err("a partial migration must abort the whole transaction");
+
+            assert_eq!(
+                error.message, CREDENTIAL_STORE_UNAVAILABLE_ERROR,
+                "the gate refuses the whole save, not just the failed record: {}",
+                error.message
+            );
+
+            let migration = migrated
+                .borrow()
+                .clone()
+                .expect("the closure must report its migration result");
+            assert_eq!(
+                migration.failed_model_ids,
+                vec!["m-first".to_string()],
+                "only the failing model is recorded as failed: {migration:?}"
+            );
+            assert!(migration.has_failures());
+            assert_eq!(
+                migration.first_error_kind,
+                Some(K::Other),
+                "first_error_kind must equal the failed model's store kind"
+            );
+
+            // The post-failure migration stranded an orphan: m-second's secret
+            // reached the store, but the refused transaction never persisted a
+            // record pointing at it.
+            assert_eq!(
+                CredentialStore::get_authoritative(
+                    &store,
+                    &CredentialReference::for_model("m-second")
+                )
+                .expect("authoritative read after the refusal")
+                .as_deref(),
+                Some("sk-legacy-plaintext-m-second"),
+                "the already-migrated secret remains in the store as an orphan"
+            );
+            assert_eq!(
+                CredentialStore::get_authoritative(
+                    &store,
+                    &CredentialReference::for_model("m-first")
+                )
+                .expect("authoritative read for the failed record"),
+                None,
+                "the failed model's secret never reached the store"
+            );
+
+            assert_eq!(
+                std::fs::read(&settings_file).unwrap(),
+                before,
+                "the gate aborts before any file write: settings.json stays byte-identical"
+            );
+        });
+    }
+
     /// End-to-end classified-transaction pin through the REAL
     /// `SystemCredentialStore`: a temp `CODEWHALE_HOME` with an explicit file
     /// backend and a corrupt `secrets/secrets.json` makes migration fail with

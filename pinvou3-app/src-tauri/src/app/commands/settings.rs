@@ -18,9 +18,12 @@ use crate::platform::prefs::{
 /// rationale as round-50's codex.rs conversion). One helper for the join
 /// scaffolding shared by every converted command: run `body` on a blocking
 /// worker and map a failed join through the command-layer sanitizer
-/// (`<label>: <secret-redacted panic message>`) and the shared failure log —
-/// a panicked body's Display can embed secret-bearing state, so this exit
-/// gets the same redaction and `log::warn!` pass as every classified arm.
+/// (`<label>: <sanitized message>`) and the shared failure log. The current
+/// `JoinError` Display ("task N panicked") carries no panic payload, so
+/// today there is no secret-bearing prose on this path — the pass is
+/// defense-in-depth parity: this exit gets the same redaction and
+/// `log::warn!` treatment as every classified arm, so a std change that ever
+/// surfaces payload prose through a join error stays redacted too.
 pub(super) async fn join_blocking<T, F>(label: &str, body: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String> + Send + 'static,
