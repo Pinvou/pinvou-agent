@@ -169,6 +169,17 @@ pub(crate) fn redact_url_credentials(url_text: &str) -> String {
 }
 
 fn percent_decode_query_key(key: &str) -> String {
+    normalize_query_key(key, false)
+}
+
+/// Same normalization with an extra camelCase fold (`accessKey` →
+/// `access_key`, `accessKeyId` → `access_key_id`): a `_` is inserted at each
+/// lowercase→uppercase boundary before lowercasing and dash-folding.
+fn percent_decode_query_key_fold_camel(key: &str) -> String {
+    normalize_query_key(key, true)
+}
+
+fn normalize_query_key(key: &str, fold_camel_case: bool) -> String {
     fn hex_value(byte: u8) -> Option<u8> {
         match byte {
             b'0'..=b'9' => Some(byte - b'0'),
@@ -194,25 +205,49 @@ fn percent_decode_query_key(key: &str) -> String {
             index += 1;
         }
     }
-    String::from_utf8_lossy(&decoded)
-        .to_ascii_lowercase()
-        .replace('-', "_")
+    let decoded = String::from_utf8_lossy(&decoded);
+    if !fold_camel_case {
+        return decoded.to_ascii_lowercase().replace('-', "_");
+    }
+    let mut folded = String::with_capacity(decoded.len() + 8);
+    let mut chars = decoded.chars().peekable();
+    while let Some(ch) = chars.next() {
+        folded.push(ch);
+        if ch.is_ascii_lowercase() && chars.peek().is_some_and(|next| next.is_ascii_uppercase()) {
+            folded.push('_');
+        }
+    }
+    folded.to_ascii_lowercase().replace('-', "_")
 }
 
 /// Shared sensitive query/fragment parameter name policy for URL redaction
 /// (pip logs and candidate-download diagnostics): normalized (percent-decoded,
 /// lowercased, `-` folded to `_`) exact names plus compound suffixes covering
-/// cloud presigned URLs, OAuth fields and `*_api_key`/`*_key` shapes.
+/// cloud presigned URLs, OAuth fields and `*_api_key`/`*_key` shapes. Both the
+/// plain normalization and the camelCase-folded one (`accessKey` →
+/// `access_key`, `accessKeyId` → `access_key_id`) are checked, so squashed
+/// spellings (`AWSAccessKeyId` → `awsaccesskeyid`) keep matching while
+/// camelCase variants redact like their snake_case policy names.
 pub(crate) fn is_sensitive_query_key(key: &str) -> bool {
-    let normalized = percent_decode_query_key(key.trim_start_matches(['?', '#']));
+    let trimmed = key.trim_start_matches(['?', '#']);
+    let normalized = percent_decode_query_key(trimmed);
+    let camel_normalized = percent_decode_query_key_fold_camel(trimmed);
+    is_sensitive_normalized_query_key(&normalized)
+        || is_sensitive_normalized_query_key(&camel_normalized)
+}
+
+fn is_sensitive_normalized_query_key(normalized: &str) -> bool {
     let exact = matches!(
-        normalized.as_str(),
+        normalized,
         "token"
             | "api_key"
             | "apikey"
             | "key"
             | "password"
             | "passwd"
+            | "pass"
+            | "pwd"
+            | "hmac"
             | "secret"
             | "auth"
             | "sig"
@@ -237,6 +272,7 @@ pub(crate) fn is_sensitive_query_key(key: &str) -> bool {
             "_credential",
             "_api_key",
             "_key",
+            "_key_id",
             "_authorization",
         ]
         .iter()
@@ -270,14 +306,33 @@ pub(crate) fn redact_query_pairs(pairs_text: &str) -> String {
     let mut out = String::with_capacity(pairs_text.len());
     let mut start = 0;
     let mut index = 0;
+    // Byte offset of the first `=` at or after `start`, plus whether that
+    // first pair's key is sensitive. The sensitivity of the whole current
+    // window depends only on that first pair (`pair_is_sensitive` splits on
+    // the first `=`), so it is evaluated once when the `=` is walked instead
+    // of rescanning the window from `start` at every `;`. On a semicolon-dense
+    // whitespace-free token with no `=` the window never closes (`start` never
+    // advances), and the old per-`;` rescan made the walk quadratic — enough
+    // to stall the sanitize thread on a 4 MiB single-line pip capture.
+    let mut first_equals: Option<usize> = None;
+    let mut first_key_is_sensitive = false;
     while index < pairs_text.len() {
         let Some(ch) = pairs_text[index..].chars().next() else {
             break;
         };
+        if ch == '=' && first_equals.is_none() {
+            first_equals = Some(index);
+            first_key_is_sensitive = is_sensitive_query_key(&pairs_text[start..index]);
+        }
         let split = if ch == '&' {
             true
         } else if ch == ';' {
-            if pair_is_sensitive(&pairs_text[start..index]) {
+            // Same value `pair_is_sensitive` would return for the window:
+            // no `=` yet, or the value after the first `=` is empty, both
+            // mean "not a sensitive pair".
+            let window_sensitive =
+                first_equals.is_some_and(|equals| equals + 1 < index && first_key_is_sensitive);
+            if window_sensitive {
                 false
             } else {
                 let after = &pairs_text[index + 1..];
@@ -291,6 +346,8 @@ pub(crate) fn redact_query_pairs(pairs_text: &str) -> String {
             push_redacted_pair(&pairs_text[start..index], &mut out);
             out.push(ch);
             start = index + ch.len_utf8();
+            first_equals = None;
+            first_key_is_sensitive = false;
         }
         index += ch.len_utf8();
     }
@@ -1894,6 +1951,58 @@ mod tests {
         assert!(
             redacted.contains("X-Amz-Credential=[REDACTED]"),
             "{redacted}"
+        );
+    }
+
+    /// camelCase query keys fold to their snake_case policy names (both
+    /// spellings are checked so squashed AWS forms keep matching), and the
+    /// short credential names `pass`/`pwd`/`hmac` are exact keys. Benign keys
+    /// without a sensitive name or suffix must pass through unchanged.
+    #[test]
+    fn query_redaction_folds_camel_case_keys_and_short_credential_names() {
+        let cases = [
+            ("accessKey", "akvalue"),
+            ("secretKey", "skvalue"),
+            ("privateKey", "pkvalue"),
+            ("accessKeyId", "akidvalue"),
+            ("pass", "pvalue"),
+            ("pwd", "pwdvalue"),
+            ("hmac", "hmacvalue"),
+        ];
+        for (key, value) in cases {
+            let url = format!("https://h/x?{key}={value}");
+            let redacted = redact_url_credentials_in_text(&url);
+            assert_eq!(
+                redacted,
+                format!("https://h/x?{key}=[REDACTED]"),
+                "{key} must redact as a camelCase/short credential key"
+            );
+        }
+        let benign = redact_url_credentials_in_text("https://h/x?tags=foo&part=1");
+        assert_eq!(
+            benign, "https://h/x?tags=foo&part=1",
+            "benign keys must survive untouched"
+        );
+    }
+
+    /// A semicolon-dense whitespace-free token with no `=` never closes a
+    /// pair window, so the `;` handling must stay linear (a per-`;` rescan of
+    /// the never-advancing window used to make this quadratic and could stall
+    /// the sanitize thread on a large single-line capture).
+    #[test]
+    fn redact_query_pairs_stays_linear_on_semicolon_dense_tokens_without_pairs() {
+        let dense = "a;".repeat(150_000);
+        let dense_url = format!("https://mirror.example/x?{dense}");
+        let started = std::time::Instant::now();
+        let redacted = redact_url_credentials_in_text(&dense_url);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            redacted, dense_url,
+            "a token without any = pair must pass through unchanged"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1000),
+            "semicolon-dense token must redact quickly (took {elapsed:?})"
         );
     }
 
