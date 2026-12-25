@@ -421,26 +421,12 @@ fn connector_download_exhausted_summary(
     failures: &[String],
     budget_reason: Option<&str>,
 ) -> String {
-    match (failures, budget_reason) {
-        ([], None) => "no download URLs available".to_string(),
-        ([], Some(reason)) => format!(
-            "{artifact_name} archive download failed (0 candidate sources attempted; stopped on total budget timeout): {reason}"
-        ),
-        (list, None) => format!(
-            "{artifact_name} archive download failed (all {} candidate download sources exhausted): {}",
-            list.len(),
-            list.join("; ")
-        ),
-        (list, Some(reason)) => {
-            let mut reasons = list.to_vec();
-            reasons.push(reason.to_string());
-            format!(
-                "{artifact_name} archive download failed ({} candidate source(s) attempted before budget timeout; remaining candidates not tried): {}",
-                list.len(),
-                reasons.join("; ")
-            )
-        }
-    }
+    crate::platform::download::blocked_download_exhausted_summary(
+        &format!("{artifact_name} archive"),
+        "no download URLs available",
+        failures,
+        budget_reason,
+    )
 }
 
 /// Redirect policy of the connector lane (unchanged wording): refuse hops
@@ -857,7 +843,7 @@ mod tests {
         let error = download_verified(&artifact, &destination).unwrap_err();
         assert_eq!(
             error,
-            "wecom-cli archive download failed (all 1 candidate download sources exhausted): \
+            "wecom-cli archive download failed (1 failed candidate(s)): \
              download URL is invalid or not HTTPS: http://insecure.example/a.zip"
         );
         assert!(!destination.exists(), "no staging may materialize");
@@ -872,7 +858,7 @@ mod tests {
             Some("download timed out: total timeout budget exhausted"),
         );
         assert!(
-            summary.contains("1 candidate source(s) attempted"),
+            summary.contains("1 failed candidate(s)"),
             "summary must state attempted count"
         );
         assert!(
