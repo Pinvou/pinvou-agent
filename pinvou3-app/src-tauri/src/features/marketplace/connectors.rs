@@ -193,16 +193,36 @@ fn cap_failure_line(line: &str) -> String {
     format!("{prefix}{PIP_FAILURE_TAIL_LINE_MARKER}")
 }
 
+/// Applies [`cap_failure_line`] to every line while preserving the original
+/// line endings (LF or CRLF) and trailing-newline shape. Used by the short
+/// branch so a single 4 MiB line is capped just like a line inside the tail
+/// window.
+fn cap_failure_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(PIP_FAILURE_TAIL_LINE_CHARS * 4));
+    for line in text.split_inclusive('\n') {
+        let (content, ending) = match line.strip_suffix('\n') {
+            Some(rest) => (
+                rest.strip_suffix('\r').unwrap_or(rest),
+                if rest.ends_with('\r') { "\r\n" } else { "\n" },
+            ),
+            None => (line, ""),
+        };
+        out.push_str(&cap_failure_line(content));
+        out.push_str(ending);
+    }
+    out
+}
+
 /// Keep the last [`PIP_FAILURE_TAIL_LINES`] lines of a pip failure text,
 /// prefixing an omission marker when earlier lines were dropped. Scans lines
 /// from the end instead of collecting every line of the (up to 4 MiB) capture
-/// and caps each retained line.
+/// and caps each retained line (including the short ≤20-line branch).
 fn pip_failure_tail(text: &str) -> String {
     let redacted = redact_pip_failure_secrets(text);
     let trimmed = redacted.trim();
     let total_lines = trimmed.lines().count();
     if total_lines <= PIP_FAILURE_TAIL_LINES {
-        return trimmed.to_string();
+        return cap_failure_lines(trimmed);
     }
     let mut kept: Vec<&str> = trimmed.lines().rev().take(PIP_FAILURE_TAIL_LINES).collect();
     kept.reverse();
@@ -2375,6 +2395,10 @@ mod pip_rounds_tests {
             "Collecting python-docx>=1.1.0",
             "Looking in indexes: https://pypi.org/simple",
             "Requirement already satisfied: numpy>=1.26.0 in /home/alice/.venv/lib/python3.12/site-packages (1.26.4)",
+            "Collecting pypi-attestations==1.0.0",
+            "npm_config_registry=https://registry.npmjs.org",
+            "hf_hub_offline=1",
+            "eyJexample-1.0.0-py3-none-any.whl",
         ]
         .into_iter()
         .enumerate()
@@ -2502,6 +2526,65 @@ mod pip_rounds_tests {
             )
             .contains("https://host/simple,[REDACTED]")
         );
+    }
+
+    #[test]
+    fn pip_failure_tail_redacts_glued_token_prefixes_and_separator_boundaries() {
+        let ghp = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let hf = "hf_abcdefghijklmnopqrstuvwxyz0123456789";
+        let google = "AIzaSyA1234567890abcdefghijklmnopqrstuv";
+        let pypi = "pypi-AgEIcHlwaS5vcmc1234567890abcdef";
+        let npm = "npm_abcdefghijklmnopqrstuvwxyz0123456789";
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        for (case_index, (input, forbidden)) in [
+            (format!("foo={ghp}"), ghp),
+            (format!("path:{ghp}"), ghp),
+            (
+                "Authorization:Bearer tokenvalue123".to_string(),
+                "tokenvalue123",
+            ),
+            (format!("a/{ghp}"), ghp),
+            (format!("x?{ghp}"), ghp),
+            (format!("a&{ghp}"), ghp),
+            (format!("a|{ghp}"), ghp),
+            (format!("a.{ghp}"), ghp),
+            (format!("foo={hf}"), hf),
+            (format!("foo={google}"), google),
+            (format!("foo={pypi}"), pypi),
+            (format!("foo={npm}"), npm),
+            (format!("foo={jwt}"), jwt),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tail = pip_failure_tail(&input);
+            assert!(
+                !tail.contains(forbidden),
+                "pip redaction leaked a glued token in case {case_index}"
+            );
+            assert!(
+                tail.contains("[REDACTED]"),
+                "case {case_index} must emit the redaction marker"
+            );
+            assert_eq!(
+                pip_failure_tail(&tail),
+                tail,
+                "pip tail redaction must be idempotent in case {case_index}"
+            );
+        }
+    }
+
+    #[test]
+    fn pip_failure_tail_caps_a_single_long_line_in_the_short_branch() {
+        let text = format!("{}FINAL", "z".repeat(10_000));
+        assert_eq!(text.lines().count(), 1);
+        let tail = pip_failure_tail(&text);
+        assert_eq!(
+            tail.chars().count(),
+            PIP_FAILURE_TAIL_LINE_CHARS + PIP_FAILURE_TAIL_LINE_MARKER.chars().count()
+        );
+        assert!(tail.ends_with(PIP_FAILURE_TAIL_LINE_MARKER));
+        assert!(!tail.contains("FINAL"));
     }
 
     #[test]
