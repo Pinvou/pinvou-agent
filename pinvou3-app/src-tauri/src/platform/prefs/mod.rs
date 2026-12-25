@@ -522,68 +522,63 @@ pub(crate) fn legacy_official_deepseek_base_url(base_url: &str) -> bool {
     normalized == "https://api.deepseek.com"
 }
 
-/// K3.1 family spellings on the official Kimi routes (moonshot platform
-/// `https://api.moonshot.ai|cn/v1` and Kimi Code
-/// `https://api.kimi.com/coding/v1`), case-insensitive on the model string
-/// and bracket-tolerant on the documented `[1m]` 1M declaration suffix
-/// (2026-11-04 review round 4). The contract attaches when the record
-/// carries a kimi/moonshot vendor
-/// stamp (the catalog rows stamp "kimi"; test/loopback fixtures ride the
-/// same stamp) OR the base URL resolves to the vendor's own official route
-/// (legacy migrated records may carry an empty vendor or the `moonshot`
-/// alias on those endpoints — 2026-11-04 review round 3). Records with no
-/// stamp on a non-official base are custom relay endpoints and keep their
-/// existing contract (effort passthrough). Also consumed by the bridge's
-/// effort resolution (the send-path default arm must resolve K3.1 to None —
-/// see `request_reasoning_effort_for_provider`) and mirrored by the
-/// frontend `isMoonshotK31ModelName` + `moonshotK31ContractAttaches`.
-pub(crate) fn is_moonshot_k31_route(vendor: &Option<String>, base_url: &str, model: &str) -> bool {
-    let vendor_stamped = vendor.as_deref().is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "kimi" | "moonshot"
-        )
-    });
-    if !vendor_stamped && !is_official_kimi_route_base_url(base_url) {
+/// K3.1 effort-ladder attachment: only when the record resolves to the
+/// Moonshot provider identity AND sits on the foundation's exact paired
+/// K3.1 route+model (membership `api.kimi.com|ai/coding/v1` x
+/// `k3.1-pro[-highspeed]`; direct `api.moonshot.ai|cn` bare or `/v1` ×
+/// `kimi-k3.1-pro[-highspeed]`). Vendor-stamped relays, cross-paired ids, and
+/// `[1m]` declaration spellings stay outside the ladder because foundation's
+/// K3.1 route shapers do not run there.
+///
+/// Foundation K3.1 route shapers support `low`/`high`/`max` on exact paired
+/// routes (direct `reasoning_effort`; membership nested `thinking.effort`) and
+/// map `off` to `low`. Stored `low`/`high`/`max` are preserved; legacy `off`
+/// is canonicalized to `low` on load. Mirrored by the frontend
+/// `isMoonshotK31ModelName` + `moonshotK31ContractAttaches`.
+pub(crate) fn is_moonshot_k31_route(
+    vendor: &Option<String>,
+    preset: ModelPreset,
+    base_url: &str,
+    model: &str,
+) -> bool {
+    let vendor_lower = vendor
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let resolved_provider = vendor_lower
+        .as_deref()
+        .and_then(vendor_provider)
+        .or_else(|| match preset {
+            ModelPreset::Kimi => Some("moonshot"),
+            _ => None,
+        });
+    if resolved_provider != Some("moonshot") {
         return false;
     }
-    // The `[1m]` declaration forms (k3.1-pro[1m] is the documented Kimi Code
-    // Claude Code declaration and the ACP catalog's Kimi Code models1m
-    // suggestion; kimi-k3.1-pro[1m] is its prefixed-platform composite — no
-    // platform page declares that spelling, re-verified 2026-11-05) are the
-    // same K3.1 models — strip the suffix before the exact match so the
-    // contract covers them too (2026-11-04 review round 4: the bare-only
-    // match let a stored "off" on a bracket spelling wire the
-    // vendor-rejected disable shape). Only the 1M declaration suffix is
-    // tolerated; anything else
-    // (versions, quantization tags) stays outside the exact-match contract.
-    // Bracket forms of NON-K3.1 ids (k3[1m] / kimi-k3[1m]) strip to non-K3.1
-    // spellings and keep their own contracts, as before.
-    let normalized = model.trim().to_ascii_lowercase();
-    let bare = normalized
-        .strip_suffix("[1m]")
-        .unwrap_or(normalized.as_str());
-    matches!(
-        bare,
-        "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" | "k3.1-pro" | "k3.1-pro-highspeed"
-    )
+    crate::core::model_wire::is_exact_kimi_k31_route(base_url, model)
 }
 
-/// The vendor's own K3-family endpoints (mirrors the frontend
-/// `isExactMoonshotPlatformBaseUrl` / `isExactKimiCodeBaseUrl` and the
-/// foundation's exact-route gates). The normalization here is deliberately
-/// looser than the frontend mirror (all trailing slashes stripped and the
-/// whole URL lowercased, vs the frontend's single-slash strip and
-/// scheme/authority-only case folding), so the Rust attach set is a
-/// superset of the FE one: the FE can only hide the tier control for a
-/// record this side also treats, never the reverse — and the wire arm keys
-/// off this same predicate, so no illegal shape can slip through either
-/// way.
+/// The vendor's own K3-family endpoints. Delegates directly to the
+/// foundation's public exact-route predicates (no hand-written parser):
+/// - `is_exact_moonshot_platform_route`: `/v1` or bare authority on
+///   `api.moonshot.ai` / `api.moonshot.cn`
+/// - `is_exact_kimi_code_route`: `api.kimi.com` / `api.kimi.ai` with path
+///   `coding/v1`
+///
+/// Both predicates fold scheme/authority ASCII case-insensitively, keep the
+/// path case-sensitive, and ignore all trailing slashes (the transport trims
+/// them before dialing). The frontend mirror (`isExactMoonshotPlatformBaseUrl`
+/// / `isExactKimiCodeBaseUrl`) pins the same fixture set, so the Rust and FE
+/// attachment sets agree on every listed spelling and negative boundary.
+#[cfg(test)]
 fn is_official_kimi_route_base_url(base_url: &str) -> bool {
-    let normalized = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
-    normalized == "https://api.moonshot.ai/v1"
-        || normalized == "https://api.moonshot.cn/v1"
-        || normalized == "https://api.kimi.com/coding/v1"
+    codewhale_config::provider::is_exact_moonshot_platform_route(
+        codewhale_config::ProviderKind::Moonshot,
+        base_url,
+    ) || codewhale_config::provider::is_exact_kimi_code_route(
+        codewhale_config::ProviderKind::Moonshot,
+        base_url,
+    )
 }
 
 pub(crate) fn legacy_local_route_base_url(base_url: &str) -> bool {
@@ -831,32 +826,17 @@ impl SavedModel {
                 _ => None,
             };
         }
-        // Kimi K3.1 spellings (kimi-k3.1-pro[-highspeed] / k3.1-pro[-highspeed]):
-        // the vendor contract is always-reasoning — depth via top-level
-        // reasoning_effort low/high/max, and `thinking:{type:"disabled"}` is
-        // rejected with an error (models-overview: "参数约束也与 kimi-k3 完全
-        // 一致"). The base's exact-K3 route shapers only learn bare k3
-        // spellings, so ANY stored effort for these models — notably an
-        // "off" saved through the generic off/high switch the catalog used
-        // to offer — reaches the generic Moonshot arm and wires an illegal
-        // disable shape. Drop the field: the documented omission is valid
-        // and resolves to the vendor default (endpoint-specific — the Kimi
-        // Code models table documents omitted K3.1 effort as `high` on the
-        // coding-plan lane; the models-overview `max` wording is the
-        // platform-API surface). Downgrade note: this drop is one-way —
-        // configs saved by this build no longer carry K3.1 effort, and an
-        // older build reading them sees the field absent and re-applies
-        // its own ladder/default; the previously chosen tier is not
-        // recoverable (nothing corrupts). The contract attaches
-        // via the kimi/moonshot vendor stamp or the vendor's own official
-        // route (legacy migrated records may carry an empty vendor or the
-        // moonshot alias there); unstamped custom relay endpoints keep
-        // their existing contract. Mirrors the frontend tiers exit
-        // (isMoonshotK31ModelName) added in the same pass.
-        if self.reasoning_effort.is_some()
-            && is_moonshot_k31_route(&self.vendor, &self.base_url, &self.model)
-        {
-            self.reasoning_effort = None;
+        // Foundation K3.1 shapers accept low/high/max on exact routes and map
+        // off->low and medium->high. Keep stored low/high/max verbatim and
+        // canonicalize legacy off/medium to the same canonical stored values
+        // the frontend ladder saves. Never drop the field to None: omission on
+        // direct Moonshot defaults to vendor max, losing a saved low.
+        if is_moonshot_k31_route(&self.vendor, self.preset, &self.base_url, &self.model) {
+            match self.reasoning_effort.as_deref() {
+                Some("off") => self.reasoning_effort = Some("low".to_string()),
+                Some("medium") => self.reasoning_effort = Some("high".to_string()),
+                _ => {}
+            }
         }
     }
 
@@ -1526,17 +1506,12 @@ impl UserPrefs {
         let local_output_sentinel_changed = prefs.advanced.saved_models.iter().any(|model| {
             model.preset == ModelPreset::LocalVllm && model.max_output_tokens == Some(24_576)
         });
-        // The K3.1 stored-effort drop (`normalize_route_limits` nulls the
-        // field on any kimi/moonshot-stamped or official-route K3.1 record)
-        // is the same class as the sentinel above — but the flag cannot be
-        // detected from RAW metadata before migrate/normalize run: a
-        // vendorless record on a recognized overseas coding URL or a full
-        // `/chat/completions` URL only acquires its Kimi identity during
-        // `normalize_saved_model_metadata` (2026-11-05 review 5783266663 /
-        // 5783312297), so a raw pre-check misses it and the dropped effort
-        // stays on disk forever for sessions that only ever load. Snapshot
-        // the records before the rewrite pass and detect the actual change
-        // across the normalized result instead.
+        // K3.1 stored-effort canonicalization in `normalize_route_limits` is
+        // the same class as the sentinel above — a raw pre-check can miss a
+        // vendorless record on a full `/chat/completions` URL whose Kimi route
+        // identity is only established during normalization. Snapshot the
+        // records before the rewrite pass and detect the actual change across
+        // the normalized result so canonicalized tiers persist on load.
         let pre_normalize_saved_models = prefs.advanced.saved_models.clone();
         // The #622 machine-written-local-off migration must persist its
         // marker even when no record matched: "migration ran" is what keeps
@@ -1553,9 +1528,8 @@ impl UserPrefs {
         // file, where not deleting is the benign orphan direction.
         let migration = prefs.migrate_plaintext_api_keys_with_store(&SystemCredentialStore::new());
         let memory_policy_changed = prefs.enforce_memory_locale_policy();
-        // Any saved_models drift across the rewrite pass — including a
-        // K3.1 record whose stored effort the drop arm cleared only after
-        // its vendor identity was stamped by the normalizers — counts as a
+        // Any saved_models drift across the rewrite pass — including K3.1
+        // stored off/medium canonicalized after URL normalization — counts as a
         // normalization change (Snapshot comparison; see the comment above
         // `pre_normalize_saved_models`).
         let saved_models_changed = prefs.advanced.saved_models != pre_normalize_saved_models;
@@ -4248,17 +4222,11 @@ mod tests {
         });
     }
 
-    /// Kimi K3.1 spellings are always-reasoning on the vendor wire (depth
-    /// via top-level reasoning_effort; `thinking:{type:"disabled"}` is
-    /// rejected) and the base's exact-K3 shapers only learn bare k3, so any
-    /// stored effort — notably an "off" saved through the generic off/high
-    /// switch the catalog used to offer — would wire an illegal shape. The
-    /// load-path normalization drops the field (documented omission resolves
-    /// to the endpoint-specific vendor default — `high` on the Kimi Code
-    /// coding lane, `max` on the platform-API surface); non-K3.1 records are
-    /// untouched.
+    /// Foundation K3.1 shapers support low/high/max and map off->low and
+    /// medium->high. Stored low/high/max survive normalization and legacy
+    /// off/medium canonicalize to low/high instead of being dropped to None.
     #[test]
-    fn normalize_drops_stored_effort_for_kimi_k31_models() {
+    fn normalize_preserves_and_canonicalizes_kimi_k31_effort() {
         let base = SavedModel {
             auth_mode: None,
             id: "m1".into(),
@@ -4283,105 +4251,229 @@ mod tests {
             first_run_synthesized: false,
         };
 
-        for spelling in [
-            "kimi-k3.1-pro",
-            "kimi-k3.1-pro-highspeed",
-            "k3.1-pro",
-            "k3.1-pro-highspeed",
-            "KIMI-K3.1-PRO",
-            // The `[1m]` declaration forms are the same K3.1 models
-            // (k3.1-pro[1m] is the documented Kimi Code declaration and the
-            // ACP Kimi Code datalist entry; kimi-k3.1-pro[1m] its prefixed
-            // composite) — the stored-effort drop must cover them too, or a
-            // stored "off" picked through the generic ladder would wire the
-            // vendor-rejected disable shape (2026-11-04 review round 4).
-            "k3.1-pro[1m]",
-            "kimi-k3.1-pro[1m]",
-            "K3.1-PRO[1M]",
-            // The highspeed [1m] composites (round-9 review: the loop
-            // previously covered only the two non-highspeed composites;
-            // the matcher handles them via the same single-suffix strip).
-            "k3.1-pro-highspeed[1m]",
-            "kimi-k3.1-pro-highspeed[1m]",
+        for (base_url, spellings) in [
+            (
+                "https://api.moonshot.cn/v1",
+                &["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "KIMI-K3.1-PRO"][..],
+            ),
+            (
+                "https://api.kimi.com/coding/v1",
+                &["k3.1-pro", "k3.1-pro-highspeed", "K3.1-PRO"][..],
+            ),
+            (
+                "https://api.kimi.ai/coding/v1",
+                &["k3.1-pro", "k3.1-pro-highspeed"][..],
+            ),
+        ] {
+            for spelling in spellings {
+                for (stored, expected) in [
+                    ("off", "low"),
+                    ("low", "low"),
+                    ("medium", "high"),
+                    ("high", "high"),
+                    ("max", "max"),
+                ] {
+                    let mut record = base.clone();
+                    record.base_url = base_url.into();
+                    record.model = (*spelling).into();
+                    record.reasoning_effort = Some(stored.into());
+                    record.normalize_route_limits();
+                    assert_eq!(
+                        record.reasoning_effort.as_deref(),
+                        Some(expected),
+                        "K3.1 spelling {spelling} @ {base_url} stored {stored} must canonicalize to {expected}"
+                    );
+                }
+            }
+        }
+
+        // Membership/direct spelling ids are paired with their own route only;
+        // cross-pairs, `[1m]` declaration spellings, and vendor-stamped relays
+        // stay outside the foundation's exact paired shapers.
+        for (base_url, spelling) in [
+            ("https://api.moonshot.cn/v1", "k3.1-pro"),
+            ("https://api.moonshot.cn/v1", "kimi-k3.1-pro[1m]"),
+            ("https://api.kimi.com/coding/v1", "kimi-k3.1-pro"),
+            ("https://api.kimi.com/coding/v1", "k3.1-pro[1m]"),
+            ("https://relay.example/v1", "kimi-k3.1-pro"),
+            ("https://relay.example/v1", "k3.1-pro"),
+        ] {
+            for stored in ["off", "medium"] {
+                let mut record = base.clone();
+                record.base_url = base_url.into();
+                record.model = spelling.into();
+                record.reasoning_effort = Some(stored.into());
+                record.normalize_route_limits();
+                assert_eq!(
+                    record.reasoning_effort.as_deref(),
+                    Some(stored),
+                    "non-exact/cross-paired K3.1 {spelling} @ {base_url} must not rewrite stored {stored}"
+                );
+            }
+        }
+
+        for (vendor, preset) in [
+            (None, ModelPreset::Kimi),
+            (Some("moonshot".to_string()), ModelPreset::OpenaiCompatible),
+            (Some("Kimi".to_string()), ModelPreset::OpenaiCompatible),
         ] {
             let mut record = base.clone();
-            record.model = spelling.into();
+            record.vendor = vendor;
+            record.preset = preset;
+            record.reasoning_effort = Some("off".into());
+            record.normalize_route_limits();
+            assert_eq!(record.reasoning_effort.as_deref(), Some("low"));
+        }
+
+        // A non-Moonshot provider identity on the official host wins (vendor
+        // identity beats route URL in the engine): no K3.1 rewrite.
+        for vendor in ["openrouter", "deepseek", "openai"] {
+            let mut record = base.clone();
+            record.vendor = Some(vendor.into());
+            record.reasoning_effort = Some("off".into());
             record.normalize_route_limits();
             assert_eq!(
-                record.reasoning_effort, None,
-                "stored effort is dropped for K3.1 spelling {spelling}"
+                record.reasoning_effort.as_deref(),
+                Some("off"),
+                "vendor {vendor} must not get Moonshot K3.1 rewrites"
             );
         }
 
-        // Legacy migrated records may carry an EMPTY vendor on the official
-        // endpoint: the resolved route plus the model spelling is the
-        // contract, so the drop applies there too (2026-11-04 review
-        // round 3 — the vendor stamp alone missed these).
-        let mut legacy = base.clone();
-        legacy.vendor = None;
-        legacy.normalize_route_limits();
-        assert_eq!(
-            legacy.reasoning_effort, None,
-            "an empty-vendor record on the official moonshot endpoint is still K3.1"
-        );
-        let mut aliased = base.clone();
-        aliased.vendor = Some("moonshot".into());
-        aliased.normalize_route_limits();
-        assert_eq!(
-            aliased.reasoning_effort, None,
-            "the moonshot vendor alias on the official endpoint is still K3.1"
-        );
-
-        // The `[1m]` suffix is only tolerated for K3.1 ids: bracket forms of
-        // NON-K3.1 spellings (k3[1m] / kimi-k3[1m]) strip to non-K3.1 models
-        // and keep their own contract — a stored value survives (2026-11-04
-        // review round 4).
         for spelling in ["k3[1m]", "kimi-k3[1m]"] {
             let mut record = base.clone();
             record.model = spelling.into();
             record.normalize_route_limits();
-            assert_eq!(
-                record.reasoning_effort,
-                Some("off".into()),
-                "non-K3.1 bracket spelling {spelling} keeps its stored effort"
-            );
+            assert_eq!(record.reasoning_effort.as_deref(), Some("off"));
         }
 
-        // A custom relay endpoint with NO kimi vendor stamp keeps its
-        // existing contract (effort passthrough) — only the vendor's own
-        // routes (or a stamped record) carry the K3.1 thinking rejection.
         let mut relay = base.clone();
         relay.vendor = None;
         relay.base_url = "https://relay.example/v1".into();
         relay.normalize_route_limits();
-        assert_eq!(
-            relay.reasoning_effort,
-            Some("off".into()),
-            "an unstamped relay endpoint keeps the stored effort (its own contract)"
-        );
+        assert_eq!(relay.reasoning_effort.as_deref(), Some("off"));
 
-        // The vendor STAMP arm alone (non-official base) also carries the
-        // contract — the main loop above exercises stamp+route combined, so
-        // pin the stamp arm in isolation, including the case/whitespace
-        // folding of the stamp value (2026-11-05 review).
         for vendor_stamp in ["kimi", "Kimi", "MOONSHOT", " moonshot "] {
             let mut stamped_relay = base.clone();
             stamped_relay.vendor = Some(vendor_stamp.into());
             stamped_relay.base_url = "https://relay.example/v1".into();
             stamped_relay.normalize_route_limits();
             assert_eq!(
-                stamped_relay.reasoning_effort, None,
-                "a kimi-stamped relay record drops the stored K3.1 effort (stamp arm alone; vendor {vendor_stamp:?})"
+                stamped_relay.reasoning_effort.as_deref(),
+                Some("off"),
+                "vendor-stamped relay must not attach the K3.1 ladder"
             );
         }
 
-        // A non-K3.1 kimi record (K3 rides the exact tiered route with its
-        // own off→low equivalence) keeps its stored effort.
         let mut k3 = base.clone();
         k3.model = "kimi-k3".into();
         k3.reasoning_effort = Some("off".into());
         k3.normalize_route_limits();
-        assert_eq!(k3.reasoning_effort, Some("off".into()));
+        assert_eq!(k3.reasoning_effort.as_deref(), Some("off"));
+
+        // Stored low survives full saved-model metadata normalization on bare
+        // Moonshot authorities and the overseas Kimi Code endpoint.
+        let mut prefs = UserPrefs::default();
+        for (id, model, base_url, stored) in [
+            ("bare-ai", "kimi-k3.1-pro", "https://api.moonshot.ai", "off"),
+            ("bare-cn", "kimi-k3.1-pro", "https://api.moonshot.cn", "low"),
+            (
+                "kimi-ai",
+                "k3.1-pro",
+                "https://api.kimi.ai/coding/v1",
+                "off",
+            ),
+        ] {
+            let mut record = base.clone();
+            record.id = id.into();
+            record.name = id.into();
+            record.model = model.into();
+            record.base_url = base_url.into();
+            record.vendor = None;
+            record.preset = ModelPreset::Kimi;
+            record.reasoning_effort = Some(stored.into());
+            prefs.advanced.saved_models.push(record);
+        }
+        prefs.normalize_saved_model_metadata();
+        assert_eq!(prefs.advanced.saved_models.len(), 3);
+        for (record, expected) in prefs
+            .advanced
+            .saved_models
+            .iter()
+            .zip(["low", "low", "low"])
+        {
+            assert_eq!(
+                record.reasoning_effort.as_deref(),
+                Some(expected),
+                "stored K3.1 effort must canonicalize/survive normalize_saved_model_metadata on {}",
+                record.base_url
+            );
+        }
+    }
+
+    #[test]
+    fn official_kimi_route_predicate_mirrors_foundation_exact_routes() {
+        for base in [
+            "https://api.moonshot.ai/v1",
+            "https://api.moonshot.cn/v1",
+            "https://api.moonshot.ai",
+            "https://api.moonshot.ai/",
+            "https://api.moonshot.ai///",
+            "https://api.moonshot.cn/",
+            "HTTPS://API.MOONSHOT.AI",
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.com/coding/v1/",
+            "https://api.kimi.ai/coding/v1",
+            "https://api.kimi.ai/coding/v1//",
+            "https://api.moonshot.ai/v1//",
+            "HTTPS://API.KIMI.AI/coding/v1/",
+        ] {
+            assert!(
+                is_official_kimi_route_base_url(base),
+                "expected official route: {base}"
+            );
+        }
+        for base in [
+            // Bare authorities (no path) stay fail-closed for Kimi Code routes:
+            // base is_exact_kimi_code_route requires the /coding/v1 path and
+            // grants no bare-host exemption like the direct platform route (the
+            // bare api.moonshot.ai in positives above is deliberately allowed).
+            // Paired with the frontend isExactKimiCodeBaseUrl negative fixtures.
+            "https://api.kimi.com",
+            "https://api.kimi.ai",
+            // Path case is significant.
+            "https://api.kimi.ai/CODING/v1",
+            "https://api.kimi.ai/coding/V1",
+            "https://api.moonshot.ai/V1",
+            "https://api.kimi.ai/coding",
+            // Scheme, port, query, fragment, userinfo, and lookalike hosts
+            // stay fail-closed (same negative boundaries as the foundation
+            // and frontend fixture sets).
+            "http://api.kimi.ai/coding/v1",
+            "https://api.kimi.ai:443/coding/v1",
+            "https://api.kimi.ai/coding/v1?preview=1",
+            "https://api.kimi.ai/coding/v1#fragment",
+            "https://user@api.kimi.ai/coding/v1",
+            "https://api.moonshot.ai/other",
+            "https://api.moonshot.ai/v2",
+            "https://api.moonshot.ai/v1?preview=1",
+            "https://api.moonshot.ai/v1#fragment",
+            "https://api.moonshot.ai:443/v1",
+            "https://api.moonshot.ai:443",
+            "https://api.moonshot.ai?preview=1",
+            "https://user@api.moonshot.ai",
+            "http://api.moonshot.ai",
+            "https://api.moonshot.ai/v1/chat/completions",
+            "https://api.kimi.ai.evil.example/coding/v1",
+            "https://api.kimi.ai@evil.example/coding/v1",
+            "https://api.kimi.com.example/coding/v1",
+            "https://api.moonshot.ai.example/v1",
+            "https://api.moonshot.cn.evil.com/v1",
+        ] {
+            assert!(
+                !is_official_kimi_route_base_url(base),
+                "custom/non-exact route must not attach K3.1: {base}"
+            );
+        }
     }
 
     /// LocalVllm no longer forces a 24K output (stays None when not
@@ -5325,33 +5417,21 @@ mod tests {
         });
     }
 
-    /// The K3.1 stored-effort drop must persist through a load-only session,
-    /// not just the next explicit save: the drop flag feeds the
-    /// `normalization_changed` gate like every other load-path rewrite
-    /// (2026-11-05 review M1). One official-route K3.1 record (empty vendor —
-    /// the migrated-record shape) must lose the effort on disk; one unstamped
-    /// relay record carrying the same model id must keep its effort verbatim.
+    /// Load-only sessions must persist K3.1 canonicalization while keeping
+    /// stored low tiers intact on disk (never rewriting them to null).
     #[test]
-    fn load_persists_k31_effort_drop() {
-        with_temp_home("pinvou3-prefs-k31-effort-drop", || {
+    fn load_persists_k31_effort_canonicalization_without_dropping_low() {
+        with_temp_home("pinvou3-prefs-k31-effort-keep", || {
             let mut prefs = UserPrefs::default();
-            // Already-migrated fixture (review 5783312297): the unrelated
-            // #622 migration independently triggers a save, which would let
-            // the disk assertion pass even without the K3.1 drop flag.
-            // Settling it here isolates this regression to the
-            // saved-models drift detection.
             prefs.local_thinking_default_migrated = true;
-            prefs.advanced.saved_models.push(SavedModel {
+            let base = SavedModel {
                 auth_mode: None,
-                id: "k31-official".into(),
-                name: "K3.1 Official".into(),
+                id: String::new(),
+                name: String::new(),
                 alias: None,
                 preset: ModelPreset::Kimi,
                 context_window_tokens: None,
                 max_output_tokens: None,
-                // A stored tier the older builds could write: the vendor
-                // rejects the shape for K3.1, so the drop must clear it and
-                // the load lane must persist the cleared value.
                 reasoning_effort: Some("off".into()),
                 model: "kimi-k3.1-pro".into(),
                 base_url: "https://api.moonshot.cn/v1".into(),
@@ -5366,62 +5446,63 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: false,
-            });
-            prefs.advanced.saved_models.push(SavedModel {
-                auth_mode: None,
-                id: "k31-relay".into(),
-                name: "K3.1 Relay".into(),
-                alias: None,
-                preset: ModelPreset::OpenaiCompatible,
-                context_window_tokens: None,
-                max_output_tokens: None,
-                // The unstamped-relay passthrough negative: same model id on
-                // a custom endpoint keeps the contract it was saved with.
-                reasoning_effort: Some("high".into()),
-                model: "kimi-k3.1-pro".into(),
-                base_url: "https://relay.example.com/v1".into(),
-                provider_kind: Some(MODEL_PROVIDER_KIND_CUSTOM.into()),
-                vendor: None,
-                endpoint_mode: None,
-                image_capability_override: ImageCapabilityOverride::default(),
-                vision_model_id: None,
-                api_key: String::new(),
-                credential_ref: None,
-                credential_state: CredentialState::Missing,
-                has_secret: false,
-                credential_action: None,
-                first_run_synthesized: false,
-            });
-            prefs.advanced.saved_models.push(SavedModel {
-                auth_mode: None,
-                id: "k31-suffixed".into(),
-                name: "K3.1 Suffixed Route".into(),
-                alias: None,
-                preset: ModelPreset::OpenaiCompatible,
-                context_window_tokens: None,
-                max_output_tokens: None,
-                // The raw URL carries the full endpoint path users paste;
-                // the drop arm only matches after provider-metadata
-                // normalization strips the suffix, so this shape is the one
-                // the removed raw pre-check missed (round-8 review) — the
-                // snapshot-diff detection must keep covering it, and this
-                // pins the strip_chat_completions_suffix integration into
-                // normalize_provider_metadata (previously untested).
-                reasoning_effort: Some("off".into()),
-                model: "kimi-k3.1-pro".into(),
-                base_url: "https://api.moonshot.cn/v1/chat/completions".into(),
-                provider_kind: None,
-                vendor: None,
-                endpoint_mode: None,
-                image_capability_override: ImageCapabilityOverride::default(),
-                vision_model_id: None,
-                api_key: String::new(),
-                credential_ref: None,
-                credential_state: CredentialState::Missing,
-                has_secret: false,
-                credential_action: None,
-                first_run_synthesized: false,
-            });
+            };
+            for (id, effort, model, base_url, preset) in [
+                (
+                    "k31-official",
+                    "off",
+                    "kimi-k3.1-pro",
+                    "https://api.moonshot.cn/v1",
+                    ModelPreset::Kimi,
+                ),
+                (
+                    "k31-bare-low",
+                    "low",
+                    "kimi-k3.1-pro",
+                    "https://api.moonshot.ai",
+                    ModelPreset::Kimi,
+                ),
+                (
+                    "k31-cn-bare-low",
+                    "low",
+                    "kimi-k3.1-pro",
+                    "https://api.moonshot.cn",
+                    ModelPreset::Kimi,
+                ),
+                (
+                    "k31-ai-code-low",
+                    "low",
+                    "k3.1-pro",
+                    "https://api.kimi.ai/coding/v1",
+                    ModelPreset::OpenaiCompatible,
+                ),
+                (
+                    "k31-relay",
+                    "high",
+                    "kimi-k3.1-pro",
+                    "https://relay.example.com/v1",
+                    ModelPreset::OpenaiCompatible,
+                ),
+                (
+                    "k31-suffixed",
+                    "off",
+                    "kimi-k3.1-pro",
+                    "https://api.moonshot.cn/v1/chat/completions",
+                    ModelPreset::Kimi,
+                ),
+            ] {
+                let mut record = base.clone();
+                record.id = id.into();
+                record.name = id.into();
+                record.reasoning_effort = Some(effort.into());
+                record.model = model.into();
+                record.base_url = base_url.into();
+                record.preset = preset;
+                if id == "k31-relay" {
+                    record.provider_kind = Some(MODEL_PROVIDER_KIND_CUSTOM.into());
+                }
+                prefs.advanced.saved_models.push(record);
+            }
             prefs.advanced.active_model_id = Some("k31-official".into());
             let path = super::super::paths::settings_path();
             std::fs::write(
@@ -5431,64 +5512,44 @@ mod tests {
             .expect("write k31 prefs");
 
             let loaded = UserPrefs::load();
-            let official = loaded
-                .model_by_id("k31-official")
-                .expect("official k31 model");
-            assert_eq!(
-                official.reasoning_effort, None,
-                "the in-memory stored K3.1 effort must already be dropped"
-            );
-            let relay = loaded.model_by_id("k31-relay").expect("relay k31 model");
-            assert_eq!(
-                relay.reasoning_effort,
-                Some("high".into()),
-                "the unstamped relay record must keep its effort passthrough"
-            );
-            let suffixed = loaded
-                .model_by_id("k31-suffixed")
-                .expect("suffixed k31 model");
-            assert_eq!(
-                suffixed.reasoning_effort, None,
-                "the suffixed official-route record must drop in memory"
-            );
-            assert_eq!(
-                suffixed.base_url, "https://api.moonshot.cn/v1",
-                "the suffix must be stripped by provider-metadata normalization"
-            );
+            for (id, expected, expected_url) in [
+                ("k31-official", "low", "https://api.moonshot.cn/v1"),
+                ("k31-bare-low", "low", "https://api.moonshot.ai"),
+                ("k31-cn-bare-low", "low", "https://api.moonshot.cn"),
+                ("k31-ai-code-low", "low", "https://api.kimi.ai/coding/v1"),
+                ("k31-relay", "high", "https://relay.example.com/v1"),
+                ("k31-suffixed", "low", "https://api.moonshot.cn/v1"),
+            ] {
+                let record = loaded.model_by_id(id).expect("loaded model");
+                assert_eq!(
+                    record.reasoning_effort.as_deref(),
+                    Some(expected),
+                    "{id} in-memory effort"
+                );
+                assert_eq!(record.base_url, expected_url, "{id} base_url");
+            }
 
-            // Key assertion: the drop was written back to disk (not just
-            // changed in memory) by the load-only session.
-            let persisted: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).expect("read migrated prefs"))
-                    .expect("parse migrated prefs");
+            let persisted: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&path).expect("read persisted prefs"),
+            )
+            .expect("parse persisted prefs");
             let models = persisted["advanced"]["saved_models"]
                 .as_array()
                 .expect("saved_models array");
-            let official_on_disk = models
-                .iter()
-                .find(|model| model["id"] == "k31-official")
-                .expect("official k31 on disk");
-            assert!(
-                official_on_disk["reasoning_effort"].is_null(),
-                "the on-disk stored K3.1 effort must be cleared by the load-only session, got {}",
-                official_on_disk["reasoning_effort"]
-            );
-            let relay_on_disk = models
-                .iter()
-                .find(|model| model["id"] == "k31-relay")
-                .expect("relay k31 on disk");
-            assert_eq!(relay_on_disk["reasoning_effort"], "high");
-            let suffixed_on_disk = models
-                .iter()
-                .find(|model| model["id"] == "k31-suffixed")
-                .expect("suffixed k31 on disk");
-            assert!(
-                suffixed_on_disk["reasoning_effort"].is_null(),
-                "the on-disk suffixed-record effort must be cleared by the load-only session"
-            );
-            // PINVOU3_HOME restoration and temporary home reclamation are
-            // handled by `with_temp_home`'s Drop (also on assertion/panic
-            // paths); no hand-written restore block here.
+            for (id, expected) in [
+                ("k31-official", "low"),
+                ("k31-bare-low", "low"),
+                ("k31-cn-bare-low", "low"),
+                ("k31-ai-code-low", "low"),
+                ("k31-relay", "high"),
+                ("k31-suffixed", "low"),
+            ] {
+                let row = models
+                    .iter()
+                    .find(|model| model["id"] == id)
+                    .expect("model on disk");
+                assert_eq!(row["reasoning_effort"], expected, "{id} on disk");
+            }
         });
     }
 

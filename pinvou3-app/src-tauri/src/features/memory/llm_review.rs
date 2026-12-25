@@ -573,7 +573,7 @@ pub(super) async fn send_memory_llm_request(
         .build()
         .with_context(|| format!("build memory {label} client"))?;
     let base_url = bridge.memory_base_url();
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let url = crate::core::model_endpoint::chat_completions_url(&base_url);
     let provider = bridge.memory_provider();
     let preset = bridge.memory_model_preset();
     let model_name = if provider == "vllm" || provider == "tachyon" {
@@ -614,8 +614,30 @@ pub(super) async fn send_memory_llm_request(
         }
         return Ok(completion.text);
     }
-    let mut body = memory_review_request_body(&model_name, prompt, user_content, max_tokens);
-    apply_memory_review_reasoning_controls(&mut body, preset, &provider, &base_url, &model_name);
+    let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+        &provider,
+        &base_url,
+        &model_name,
+    );
+    let max_tokens_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+        &provider,
+        &base_url,
+        &wire_model,
+    );
+    let mut body = memory_review_request_body(
+        &wire_model,
+        prompt,
+        user_content,
+        max_tokens,
+        max_tokens_field,
+    );
+    apply_memory_review_reasoning_controls(&mut body, preset, &provider, &base_url, &wire_model);
+    crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+        &provider,
+        &mut body,
+        &base_url,
+        &wire_model,
+    );
     // A keyless-declared endpoint receives no Authorization header at all —
     // an empty `Bearer ` would contradict the toggle's "no credentials are
     // sent" contract (keyed records keep the bearer; undeclared empty-key
@@ -797,7 +819,7 @@ async fn request_llm_memory_review(
 }
 
 /// One-shot Chat Completions body for memory review/consolidation. Field set
-/// mirrors the main-session engine wire (`model`/`messages`/`max_tokens`/
+/// mirrors the main-session engine wire (`model`/`messages`/token-limit field/
 /// `stream`, and — pinned by foundation tests — **no `temperature`**): a
 /// hard-coded 0 400s on gateways that pin sampling server-side (Kimi Coding
 /// Plan, live-probed 2026-09-30: "invalid temperature: only 1 is allowed for
@@ -809,17 +831,19 @@ pub(super) fn memory_review_request_body(
     prompt: &str,
     user_content: &str,
     max_tokens: u32,
+    max_tokens_field: &str,
 ) -> Value {
-    json!({
+    let mut body = json!({
         "model": model,
         "messages": [
             { "role": "system", "content": prompt },
             { "role": "user", "content": user_content }
         ],
-        "max_tokens": max_tokens,
         "stream": false,
         "response_format": { "type": "json_object" }
-    })
+    });
+    body[max_tokens_field] = json!(max_tokens);
+    body
 }
 
 /// Apply a parsed review result. `explicit_remember` means this turn hit an explicit
@@ -1103,49 +1127,49 @@ fn memory_review_reasoning_dialect(
     model: &str,
 ) -> crate::core::reasoning_dialect::ReasoningDialect {
     use crate::core::reasoning_dialect::{
-        ReasoningDialect, kimi_supports_disabled_thinking, reasoning_dialect_from_base_url,
+        AuxProviderIdentity as Id, ReasoningDialect, aux_provider_identity,
+        aux_provider_is_generic, kimi_supports_disabled_thinking_on_route,
+        reasoning_dialect_from_url_or_model,
     };
-    if provider == "vllm" || provider == "tachyon" || preset == ModelPreset::LocalVllm {
+    let identity = aux_provider_identity(provider);
+    if identity == Some(Id::Local) || (identity.is_none() && preset == ModelPreset::LocalVllm) {
         return ReasoningDialect::VllmChatTemplate;
     }
-    if provider == "deepseek" || preset == ModelPreset::Deepseek {
+    if identity == Some(Id::Deepseek) || (identity.is_none() && preset == ModelPreset::Deepseek) {
         return ReasoningDialect::ThinkingDisabled;
     }
+    let kimi_dialect = || {
+        if kimi_supports_disabled_thinking_on_route(base_url, model) {
+            ReasoningDialect::ThinkingDisabled
+        } else {
+            ReasoningDialect::None
+        }
+    };
+    match identity {
+        // Provider identity wins over the preset (mirrors JS/prefs resolver
+        // order): a stamped openrouter record on a Kimi preset row must not
+        // receive Moonshot controls.
+        Some(Id::Moonshot) => return kimi_dialect(),
+        Some(Id::Qwen) => return ReasoningDialect::QwenEnableThinking,
+        Some(Id::Volcengine | Id::Zai | Id::XiaomiMimo) => {
+            return ReasoningDialect::ThinkingDisabled;
+        }
+        Some(Id::Minimax) => return ReasoningDialect::Minimax,
+        Some(Id::Other) => return reasoning_dialect_from_url_or_model(base_url, model),
+        Some(Id::Local | Id::Deepseek) | None => {}
+    }
     match preset {
+        ModelPreset::Kimi if aux_provider_is_generic(provider) => kimi_dialect(),
+        // A concrete non-Moonshot identity such as `openai` wins over the
+        // preset and falls through to URL/model sniffing instead.
+        ModelPreset::Kimi => reasoning_dialect_from_url_or_model(base_url, model),
         ModelPreset::Qwen => ReasoningDialect::QwenEnableThinking,
         ModelPreset::Doubao | ModelPreset::Glm | ModelPreset::Mimo => {
             ReasoningDialect::ThinkingDisabled
         }
         ModelPreset::Minimax => ReasoningDialect::Minimax,
-        ModelPreset::Kimi => {
-            // Wave 3 统一：使用共享的 kimi_supports_disabled_thinking（memory/voice
-            // 共用；review 自 2026-11-06 起改走永不关闭的
-            // features/review::apply_review_thinking_controls，不再经本模块）。
-            // 原 memory 用 model.contains("k2.6")||model.contains("kimi-k2") 门控更宽，
-            // 统一后 kimi-k2.5 也被正确识别，k2.7/thinking 变体被正确排除。
-            if kimi_supports_disabled_thinking(model) {
-                ReasoningDialect::ThinkingDisabled
-            } else {
-                ReasoningDialect::None
-            }
-        }
         // LocalVllm / Deepseek never reach this fallback (both presets are
-        // intercepted by the preceding `provider`/`preset` ifs), so the
-        // remaining presets share the URL-sniff fallback below.
-        _ => {
-            // 先取共享的 URL sniff 结果;若 URL 无法识别厂商,回退到 model 名匹配
-            // (保留原 memory 的 model.contains 回退,覆盖自定义 OpenAI 兼容端点)。
-            let d = reasoning_dialect_from_base_url(base_url, model);
-            if matches!(d, ReasoningDialect::None) {
-                let lower = model.to_ascii_lowercase();
-                if lower.contains("qwen") {
-                    return ReasoningDialect::QwenEnableThinking;
-                }
-                if lower.contains("deepseek") {
-                    return ReasoningDialect::ThinkingDisabled;
-                }
-            }
-            d
-        }
+        // intercepted by the preceding provider/preset checks).
+        _ => reasoning_dialect_from_url_or_model(base_url, model),
     }
 }

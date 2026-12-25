@@ -35,8 +35,9 @@ pub mod automation_foundation {
     };
 }
 
-/// Facade for the OpenCode gateway session-affinity helpers, consumed by the
-/// `models` family of pinvou-cli: `models test` mirrors the GUI's
+/// Facade for shared model-endpoint probe/URL helpers consumed by pinvou-cli's
+/// `models` and `voice` families (including OpenCode session-affinity helpers:
+/// `models test` mirrors the GUI's
 /// `probe_model_connection`, which must attach `x-opencode-session` itself
 /// when the base URL is an OpenCode gateway endpoint (the Go gateway
 /// rejects hand-rolled auxiliary clients without it since 2026-09; see
@@ -45,10 +46,47 @@ pub mod automation_foundation {
 /// the GUI keeps calling `crate::core::model_endpoint` directly.
 pub mod model_probe {
     pub use crate::core::model_endpoint::{
-        error_chain_looks_like_tls, is_anthropic_api_url, is_opencode_gateway_base_url,
-        model_probe_http_code, model_probe_transport_code, models_probe_url,
-        opencode_session_id_for, strip_v1_suffix,
+        chat_completions_url, error_chain_looks_like_tls, is_anthropic_api_url,
+        is_opencode_gateway_base_url, model_probe_http_code, model_probe_transport_code,
+        models_probe_url, opencode_session_id_for, strip_v1_suffix,
     };
+}
+
+/// Facade for the shared neutral model-wire helpers (canonical wire model,
+/// token-limit field, exact-route K3/K3.1 low-tier shaping), consumed by
+/// pinvou-cli's `voice` family so its one-shot body matches the GUI and engine
+/// on the same route. Same narrow-facade precedent as `model_probe`.
+pub mod model_wire {
+    use serde_json::Value;
+
+    pub fn canonical_wire_model_for_provider(
+        provider: &str,
+        base_url: &str,
+        model: &str,
+    ) -> String {
+        crate::core::model_wire::canonical_wire_model_for_provider_string(provider, base_url, model)
+    }
+
+    pub fn chat_token_limit_field_for_provider(
+        provider: &str,
+        base_url: &str,
+        model: &str,
+    ) -> &'static str {
+        crate::core::model_wire::chat_token_limit_field_for_provider_string(
+            provider, base_url, model,
+        )
+    }
+
+    pub fn apply_exact_kimi_low_effort_for_provider(
+        provider: &str,
+        body: &mut Value,
+        base_url: &str,
+        model: &str,
+    ) -> bool {
+        crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+            provider, body, base_url, model,
+        )
+    }
 }
 
 use crate::app::commands;

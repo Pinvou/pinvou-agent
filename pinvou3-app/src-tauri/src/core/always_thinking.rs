@@ -32,11 +32,15 @@ pub enum AlwaysThinkingSpec {
 }
 
 /// Look up the knowledge table by model id. Matching rules: trim the id,
-/// lowercase it, collapse runs of `_`/whitespace into a single `-`, then do a
-/// substring match (covers common spellings such as `vendor/Model_Name`, tags,
-/// and quantization suffixes). Aligned with the frontend normalization rules of
-/// `model-catalog.js alwaysThinkingSpecForModel`
-/// (`trim().toLowerCase().replaceAll(/[\s_]+/g, '-')`).
+/// lowercase it (ASCII-only fold), collapse runs of `_`/whitespace into a
+/// single `-`, then do a substring match (covers common spellings such as
+/// `vendor/Model_Name`, tags, and quantization suffixes). Aligned with the
+/// frontend normalization in `model-catalog.js alwaysThinkingSpecForModel`:
+/// `foldAsciiLower(trimRustWhitespace(...))` followed by a separator-run
+/// collapse (a `_`/Rust-whitespace run emits a single `-`). One deliberate
+/// nuance: the JS collapse keeps a leading `-` when the id starts with a
+/// separator run while this side drops it; lookups still agree because the
+/// match is substring-based and no table entry starts with `-`.
 ///
 /// Accepted risk: substring matching also covers future names (e.g. a future
 /// `kimi-k3.5` matches the `kimi-k3` entry); entries are re-reviewed as new

@@ -621,13 +621,18 @@ assert.doesNotMatch(
 // Voice's reasoning dialect delegates to core like review/memory; no more hand-copied fourth version.
 assert.match(
   rustVoiceSource,
-  /crate::core::reasoning_dialect::reasoning_dialect_from_base_url\(base_url, model\)/,
+  /reasoning_dialect_from_url_or_model\(base_url, model\)/,
   "voice reasoning dialect must delegate to core/reasoning_dialect.rs",
 );
 assert.doesNotMatch(
   rustVoiceSource,
   /fn voice_reasoning_dialect_from_base_url|fn voice_kimi_supports_disabled_thinking/,
   "voice must not keep its own copy of the shared reasoning dialect sniffing",
+);
+assert.match(
+  rustVoiceSource,
+  /chat_completions_url\(&base_url\)/,
+  "voice postprocess must build its chat/completions URL through the shared helper (bare Moonshot authority /v1 parity)",
 );
 assert.doesNotMatch(
   voiceControlsSource,

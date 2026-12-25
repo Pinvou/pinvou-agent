@@ -1988,7 +1988,7 @@ fn llm_review_prompt_matches_supported_actions() {
 /// 2026-09-30: only 1 is allowed for this model).
 #[test]
 fn memory_review_request_body_mirrors_engine_wire_no_temperature() {
-    let body = memory_review_request_body("k3", "sys prompt", "user content", 900);
+    let body = memory_review_request_body("k3", "sys prompt", "user content", 900, "max_tokens");
     assert!(
         body.get("temperature").is_none(),
         "aux memory body must mirror the engine wire (no temperature)"
@@ -2028,6 +2028,207 @@ fn send_memory_llm_request_call_site_builds_body_through_builder() {
         !region.contains("\"temperature\""),
         "the memory request region must not re-inline a temperature field"
     );
+    assert!(
+        region.contains("chat_completions_url(&base_url)"),
+        "send_memory_llm_request must build its POST URL via \
+         chat_completions_url(&base_url) so bare official Moonshot authorities \
+         dial /v1/chat/completions instead of 404ing"
+    );
+    assert!(
+        region.contains("canonical_wire_model_for_provider_string(")
+            && region.contains("chat_token_limit_field_for_provider_string(")
+            && region.contains("apply_exact_kimi_low_effort_for_provider("),
+        "send_memory_llm_request must canonicalize the wire model, pick the \
+         token-limit field, and apply exact-route K3/K3.1 shaping like review"
+    );
+}
+
+#[tokio::test]
+async fn send_memory_llm_request_posts_to_expected_chat_completions_paths() {
+    use crate::core::model_endpoint::models_mock;
+
+    let body = r#"{"choices":[{"message":{"content":"{}"}}]}"#.to_string();
+    for (suffix, expected_path) in [
+        ("", "/v1/chat/completions"),
+        ("/v1", "/v1/chat/completions"),
+        ("/custom", "/custom/v1/chat/completions"),
+        ("/v2", "/v2/chat/completions"),
+        ("/custom/v1/", "/custom/v1/chat/completions"),
+    ] {
+        let mock = models_mock::spawn(&[(expected_path, 200, body.clone())]);
+        let bridge = FakeMemoryReviewModel {
+            base_url: format!("{}{}", mock.base_url, suffix),
+        };
+        let content = send_memory_llm_request(
+            &bridge,
+            "review",
+            "prompt",
+            "user",
+            100,
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .expect("memory review request succeeds");
+        assert_eq!(content, "{}");
+        assert_eq!(
+            mock.hits_for(expected_path),
+            1,
+            "suffix {suffix:?}: expected one POST to {expected_path}"
+        );
+    }
+}
+
+/// Wire-body parity for the memory lane: the shared helpers canonicalize the
+/// model, swap the token field on the engine's routes, and apply the exact
+/// paired K3/K3.1 low-tier shape.
+#[test]
+fn memory_review_wire_body_matches_engine_on_official_routes() {
+    // Direct Moonshot: canonical model + max_completion_tokens + top-level low
+    // effort on the exact paired K3.1 route.
+    let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+        "moonshot",
+        "https://api.moonshot.ai",
+        "kimi-k3.1-pro",
+    );
+    assert_eq!(wire_model, "kimi-k3.1-pro");
+    let token_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+        "moonshot",
+        "https://api.moonshot.ai",
+        &wire_model,
+    );
+    assert_eq!(token_field, "max_completion_tokens");
+    let mut body = memory_review_request_body(&wire_model, "sys", "user", 900, token_field);
+    apply_memory_review_reasoning_controls(
+        &mut body,
+        ModelPreset::Kimi,
+        "moonshot",
+        "https://api.moonshot.ai",
+        &wire_model,
+    );
+    crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+        "moonshot",
+        &mut body,
+        "https://api.moonshot.ai",
+        &wire_model,
+    );
+    assert_eq!(body["model"], "kimi-k3.1-pro");
+    assert_eq!(body["reasoning_effort"], "low");
+    assert_eq!(body["max_completion_tokens"], 900);
+    assert!(body.get("max_tokens").is_none());
+    assert!(body.get("thinking").is_none());
+
+    // Direct K2.6 canonicalization: raw alias would 404 on the official route.
+    let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+        "moonshot",
+        "https://api.moonshot.cn/v1",
+        "kimi-k2-6",
+    );
+    assert_eq!(wire_model, "kimi-k2.6");
+    let token_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+        "moonshot",
+        "https://api.moonshot.cn/v1",
+        &wire_model,
+    );
+    assert_eq!(token_field, "max_completion_tokens");
+
+    // MiniMax-M3 official route swaps the token field; custom route keeps the
+    // raw selector and max_tokens.
+    let official_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+        "minimax",
+        "https://api.minimax.io/v1",
+        "minimax-m-3",
+    );
+    let official = memory_review_request_body(
+        &official_model,
+        "sys",
+        "user",
+        900,
+        crate::core::model_wire::chat_token_limit_field_for_provider_string(
+            "minimax",
+            "https://api.minimax.io/v1",
+            &official_model,
+        ),
+    );
+    assert_eq!(official["model"], "MiniMax-M3");
+    assert_eq!(official["max_completion_tokens"], 900);
+    assert!(official.get("max_tokens").is_none());
+
+    let custom_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+        "minimax",
+        "https://gateway.example/v1",
+        "minimax-m-3",
+    );
+    let custom = memory_review_request_body(
+        &custom_model,
+        "sys",
+        "user",
+        900,
+        crate::core::model_wire::chat_token_limit_field_for_provider_string(
+            "minimax",
+            "https://gateway.example/v1",
+            &custom_model,
+        ),
+    );
+    assert_eq!(custom["model"], "minimax-m-3");
+    assert_eq!(custom["max_tokens"], 900);
+    assert!(custom.get("max_completion_tokens").is_none());
+}
+
+/// The official OpenAI picker's Responses route (`pinvou_responses`) has no
+/// foundation provider identity, so the aux lanes must reclassify it the way
+/// review does (`features::review` `review_chat_wire_api`): an
+/// `openai_responses` record × a gpt-5.x reasoning-family model swaps the
+/// token field to `max_completion_tokens` on the wire body — the plain
+/// `Custom` fallback would send `max_tokens` and 400 against OpenAI-style
+/// backends while review on the same record works. Non-family models on the
+/// slug keep `max_tokens`.
+#[test]
+fn memory_review_wire_body_reclassifies_the_responses_route_like_review() {
+    // Restates bridge's RESPONSES_ROUTE_PROVIDER slug ("pinvou_responses").
+    // This feature must not import the assistant feature (architecture
+    // guard), so the literal is restated here and the cross-module equality
+    // pin lives in the review lane (features/review), which already
+    // legitimately names bridge's const.
+    const RESPONSES_ROUTE_PROVIDER: &str = "pinvou_responses";
+    let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+        RESPONSES_ROUTE_PROVIDER,
+        "https://api.openai.com/v1",
+        "gpt-5.5",
+    );
+    assert_eq!(wire_model, "gpt-5.5");
+    let token_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+        RESPONSES_ROUTE_PROVIDER,
+        "https://api.openai.com/v1",
+        &wire_model,
+    );
+    assert_eq!(token_field, "max_completion_tokens");
+    let mut body = memory_review_request_body(&wire_model, "sys", "user", 900, token_field);
+    apply_memory_review_reasoning_controls(
+        &mut body,
+        ModelPreset::OpenaiResponses,
+        RESPONSES_ROUTE_PROVIDER,
+        "https://api.openai.com/v1",
+        &wire_model,
+    );
+    crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+        RESPONSES_ROUTE_PROVIDER,
+        &mut body,
+        "https://api.openai.com/v1",
+        &wire_model,
+    );
+    assert_eq!(body["model"], "gpt-5.5");
+    assert_eq!(body["max_completion_tokens"], 900);
+    assert!(body.get("max_tokens").is_none());
+    assert!(body.get("thinking").is_none());
+    assert!(body.get("reasoning_effort").is_none());
+
+    // A non-family model on the same slug keeps the Custom shape.
+    let plain_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+        RESPONSES_ROUTE_PROVIDER,
+        "https://api.openai.com/v1",
+        "gpt-4.1-mini",
+    );
+    assert_eq!(plain_field, "max_tokens");
 }
 
 /// The memory review prompt body carries no language constraint of its own; the
@@ -2596,7 +2797,7 @@ fn memory_review_reasoning_controls_inject_for_newly_covered_vendors() {
             "doubao-seed-1-6",
             "thinking",
         ),
-        ("https://api.minimax.chat/v1", "abab6.5s-chat", "thinking"),
+        ("https://api.minimax.io/v1", "abab6.5s-chat", "thinking"),
         (
             "https://open.bigmodel.cn/api/paas/v4",
             "glm-4.5",
@@ -2626,10 +2827,20 @@ fn memory_review_reasoning_controls_inject_for_newly_covered_vendors() {
         &mut minimax,
         ModelPreset::OpenaiCompatible,
         "openai_compatible",
-        "https://api.minimax.chat/v1",
+        "https://api.minimax.io/v1",
         "abab6.5s-chat",
     );
     assert_eq!(minimax["reasoning_split"], json!(true));
+    // Deprecated minimax.chat host is no longer part of the official sniff set.
+    let mut deprecated = json!({});
+    apply_memory_review_reasoning_controls(
+        &mut deprecated,
+        ModelPreset::OpenaiCompatible,
+        "openai_compatible",
+        "https://api.minimax.chat/v1",
+        "abab6.5s-chat",
+    );
+    assert!(deprecated.get("thinking").is_none());
 }
 
 #[test]
@@ -2672,33 +2883,191 @@ fn memory_review_reasoning_controls_prefer_url_over_model_fallback() {
 
 #[test]
 fn memory_review_reasoning_controls_keep_kimi_gate_on_url_path() {
-    // After the Kimi gate was unified: when the URL hits the moonshot family,
-    // k2.5/k2.6 get the injection while k2.7 and thinking variants do not (k2.7 is an
-    // always-thinking model; stopping the injection is a fix, not a regression).
-    let mut k26 = json!({});
-    apply_memory_review_reasoning_controls(
-        &mut k26,
-        ModelPreset::OpenaiCompatible,
-        "openai_compatible",
-        "https://api.moonshot.cn/v1",
-        "kimi-k2.6-0908",
-    );
-    assert_eq!(k26["thinking"], json!({ "type": "disabled" }));
-
-    for model in ["kimi-k2.7", "kimi-k2.7-code", "kimi-k2.6-thinking"] {
+    // After the Kimi gate was unified: when the URL host hits the moonshot/kimi
+    // family, direct k2.5/k2.6 and the Kimi Code membership aliases on the
+    // exact Kimi Code route get the injection while k2.7, thinking variants,
+    // and always-thinking K3/K3.1 do not (k2.7 is an always-thinking model;
+    // stopping the injection is a fix, not a regression). The URL fallback is
+    // route-gated like the preset-driven lanes: membership aliases only
+    // disable on the exact membership route, never on a neighboring
+    // Kimi-hosted path or a direct Moonshot authority.
+    for (base_url, model) in [
+        ("https://api.moonshot.cn/v1", "kimi-k2.6-0908"),
+        ("https://api.moonshot.ai", "kimi-k2.5"),
+        ("https://api.kimi.com/coding/v1", "kimi-for-coding"),
+        ("https://api.kimi.ai/coding/v1", "kimi-for-coding-highspeed"),
+    ] {
         let mut body = json!({});
         apply_memory_review_reasoning_controls(
             &mut body,
             ModelPreset::OpenaiCompatible,
             "openai_compatible",
-            "https://api.moonshot.cn/v1",
+            base_url,
+            model,
+        );
+        assert_eq!(
+            body["thinking"],
+            json!({ "type": "disabled" }),
+            "{model} @ {base_url} must inject thinking disable"
+        );
+    }
+
+    for (base_url, model) in [
+        ("https://api.moonshot.cn/v1", "kimi-k2.7"),
+        ("https://api.moonshot.cn/v1", "kimi-k2.7-code"),
+        ("https://api.moonshot.cn/v1", "kimi-k2.6-thinking"),
+        ("https://api.kimi.com/coding/v1", "kimi-for-coding-thinking"),
+        ("https://api.kimi.ai/coding/v1", "k3"),
+        ("https://api.kimi.ai/coding/v1", "k3.1-pro"),
+        // Route-gated URL fallback: a neighboring Kimi-hosted path is not the
+        // exact membership route, so the membership alias must not inherit the
+        // disabled-thinking contract there.
+        (
+            "https://api.kimi.ai/coding/v1/chat/completions",
+            "KIMI-FOR-CODING",
+        ),
+        // Structural host matching: lookalikes/userinfo/path fragments must
+        // not inherit official Kimi-family shaping.
+        (
+            "https://api.kimi.ai.evil.example/coding/v1",
+            "kimi-for-coding",
+        ),
+        (
+            "https://api.kimi.ai@evil.example/coding/v1",
+            "kimi-for-coding",
+        ),
+        (
+            "https://evil.example/api.kimi.ai/coding/v1",
+            "kimi-for-coding",
+        ),
+        ("https://api.moonshot.ai.evil.example/v1", "kimi-k2.6"),
+    ] {
+        let mut body = json!({});
+        apply_memory_review_reasoning_controls(
+            &mut body,
+            ModelPreset::OpenaiCompatible,
+            "openai_compatible",
+            base_url,
             model,
         );
         assert!(
             body.get("thinking").is_none(),
-            "{model} 不应注入 thinking disable"
+            "{model} @ {base_url} must not inject thinking disable"
         );
     }
+
+    // ModelPreset::Kimi: direct k2.6 keeps its model-only disable contract,
+    // while membership aliases only disable on the exact Kimi Code route
+    // (never on direct Moonshot, an arbitrary relay, or a lookalike).
+    let mut k26_relay = json!({});
+    apply_memory_review_reasoning_controls(
+        &mut k26_relay,
+        ModelPreset::Kimi,
+        "kimi",
+        "https://relay.example/v1",
+        "kimi-k2.6",
+    );
+    assert_eq!(
+        k26_relay["thinking"],
+        json!({ "type": "disabled" }),
+        "Kimi preset direct k2.6 must disable thinking"
+    );
+    for (base_url, model) in [
+        ("https://api.kimi.com/coding/v1", "kimi-for-coding"),
+        ("https://api.kimi.ai/coding/v1", "kimi-for-coding-highspeed"),
+    ] {
+        let mut body = json!({});
+        apply_memory_review_reasoning_controls(
+            &mut body,
+            ModelPreset::Kimi,
+            "kimi",
+            base_url,
+            model,
+        );
+        assert_eq!(
+            body["thinking"],
+            json!({ "type": "disabled" }),
+            "Kimi preset {model} on exact route {base_url} must disable thinking"
+        );
+    }
+    for (base_url, model) in [
+        ("https://relay.example/v1", "kimi-for-coding"),
+        ("https://relay.example/v1", "kimi-for-coding-highspeed"),
+        (
+            "https://api.kimi.ai.evil.example/coding/v1",
+            "kimi-for-coding",
+        ),
+        // Direct Moonshot platform routes reject membership aliases.
+        ("https://api.moonshot.ai/v1", "kimi-for-coding"),
+        ("https://api.moonshot.ai", "kimi-for-coding-highspeed"),
+    ] {
+        let mut body = json!({});
+        apply_memory_review_reasoning_controls(
+            &mut body,
+            ModelPreset::Kimi,
+            "kimi",
+            base_url,
+            model,
+        );
+        assert!(
+            body.get("thinking").is_none(),
+            "Kimi preset {model} on non-official relay {base_url} must not disable thinking"
+        );
+    }
+    for model in ["k3", "k3.1-pro", "kimi-k2.7"] {
+        let mut body = json!({});
+        apply_memory_review_reasoning_controls(
+            &mut body,
+            ModelPreset::Kimi,
+            "kimi",
+            "https://relay.example/v1",
+            model,
+        );
+        assert!(
+            body.get("thinking").is_none(),
+            "Kimi preset {model} must stay always-thinking"
+        );
+    }
+    // Provider identity wins over a conflicting preset: an openrouter record
+    // on a Kimi preset row must not receive Moonshot controls, while a Moonshot
+    // provider identity wins even under an OpenaiCompatible preset.
+    let mut openrouter_kimi = json!({});
+    apply_memory_review_reasoning_controls(
+        &mut openrouter_kimi,
+        ModelPreset::Kimi,
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+        "kimi-k2.6",
+    );
+    assert!(
+        openrouter_kimi.as_object().expect("body object").is_empty(),
+        "openrouter provider on a Kimi preset must not get Moonshot controls: {openrouter_kimi}"
+    );
+    let mut openai_kimi = json!({});
+    apply_memory_review_reasoning_controls(
+        &mut openai_kimi,
+        ModelPreset::Kimi,
+        "openai",
+        "https://relay.example/v1",
+        "kimi-k2.6",
+    );
+    assert!(
+        openai_kimi.as_object().expect("body object").is_empty(),
+        "concrete openai provider identity must beat the Kimi preset: {openai_kimi}"
+    );
+    let mut moonshot_wins = json!({});
+    apply_memory_review_reasoning_controls(
+        &mut moonshot_wins,
+        ModelPreset::OpenaiCompatible,
+        "moonshot",
+        "https://relay.example/v1",
+        "kimi-k2.6",
+    );
+    assert_eq!(
+        moonshot_wins["thinking"],
+        json!({ "type": "disabled" }),
+        "Moonshot provider identity must win over a generic preset: {moonshot_wins}"
+    );
 }
 
 // ---- Explicit remember-signal reliability and memory organize tests ----
@@ -5701,7 +6070,7 @@ async fn send_memory_llm_request_bounds_response_bodies() {
     use crate::core::model_endpoint::{BOUNDED_JSON_BODY_CAP_BYTES, models_mock};
 
     let ok = models_mock::spawn(&[(
-        "/chat/completions",
+        "/v1/chat/completions",
         200,
         r#"{"choices":[{"message":{"content":"{}"}}]}"#.into(),
     )]);
@@ -5721,7 +6090,7 @@ async fn send_memory_llm_request_bounds_response_bodies() {
     assert_eq!(content, "{}");
 
     let oversized = BOUNDED_JSON_BODY_CAP_BYTES + 1;
-    let over = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
+    let over = models_mock::spawn_truncated("/v1/chat/completions", 200, "", oversized);
     let bridge = FakeMemoryReviewModel {
         base_url: over.base_url,
     };
@@ -5741,7 +6110,7 @@ async fn send_memory_llm_request_bounds_response_bodies() {
         "unexpected error: {err:#}"
     );
 
-    let truncated = models_mock::spawn_truncated("/chat/completions", 200, "{\"choices\":", 512);
+    let truncated = models_mock::spawn_truncated("/v1/chat/completions", 200, "{\"choices\":", 512);
     let bridge = FakeMemoryReviewModel {
         base_url: truncated.base_url,
     };

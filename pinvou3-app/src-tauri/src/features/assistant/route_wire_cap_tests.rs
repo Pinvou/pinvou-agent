@@ -507,47 +507,36 @@ async fn engine_self_started_edit_resend_keeps_declared_output_on_the_wire_body(
     let _ = std::fs::remove_dir_all(&env.root);
 }
 
-/// K3.1 wire omission (round-3 review 5763106970 P2): the K3.1 spellings are
-/// always-reasoning per the vendor contract — depth rides the top-level
-/// `reasoning_effort` (low/high/max, omission documented-valid and resolved
-/// to the vendor default) and the `thinking` parameter is NOT supported for
-/// K3.1. The prefs load path drops stored effort and the catalog UI offers
-/// no tier control for these rows, so the bridge must not re-inject a tier
-/// either: the `_ => Some("high")` default used to re-introduce the field,
-/// which the pinned foundation's generic Moonshot arm translated into
-/// `thinking:{type:enabled}` on the wire (the exact-K3 shapers only learn
-/// bare k3 spellings, so nothing stripped it). Drives the real normal-chat
-/// path (bridge → engine → foundation wire shaping → HTTP) against the local
-/// mock endpoint and asserts the FINAL request body: no `thinking` and no
-/// `reasoning_effort` key, for both the platform and Kimi Code K3.1
-/// spellings.
+/// K3.1 effort pass-through through the full normal-chat engine path against
+/// a local mock relay (non-exact route): the bridge no longer suppresses K3.1
+/// effort to None, so foundation's generic Moonshot arm receives `low` or the
+/// default `high` and writes `thinking:{type:"enabled"}` on the wire (never
+/// omission, never `disabled`). Exact-route K3.1 shaper bodies are pinned in
+/// foundation chat.rs tests and review/prefs unit tests.
 #[test]
-fn k31_normal_chat_wire_body_omits_thinking_and_reasoning_effort() {
+fn k31_normal_chat_wire_body_passes_through_effort() {
     crate::platform::test_support::run_engine_test(
-        k31_normal_chat_wire_body_omits_thinking_and_reasoning_effort_body,
+        k31_normal_chat_wire_body_passes_through_effort_body,
     );
 }
 
 #[allow(clippy::await_holding_lock)]
-async fn k31_normal_chat_wire_body_omits_thinking_and_reasoning_effort_body() {
+async fn k31_normal_chat_wire_body_passes_through_effort_body() {
     let env = lock_wire_cap_env();
     let project = env.root.join("user-project");
 
     // Route-level output declaration per spelling, post-2026-11-24 sync
-    // (CodeWhale#137): the dash spellings are base-resolved now, so the
-    // host yields and the engine config carries no declared output (the
-    // engine's own catalog row is the documented ceiling); the `[1m]`
-    // composite still rides the host's bracket row — the route carries
-    // 1,048,576 minus the 1,024 context reservation
-    // (`route_limits_for_model` clamps output to context − 1_024 when the
-    // documented output equals the context window).
-    for (label, model, expected_declared_output) in [
-        ("k31-platform", "kimi-k3.1-pro", None),
-        ("k31-kimi-code", "k3.1-pro-highspeed", None),
-        // The documented `[1m]` declaration form (ACP Kimi Code models1m
-        // datalist entry) rides the same omission contract — pin the wire
-        // body, not just the effort resolution (2026-11-04 review round 4).
-        ("k31-kimi-code-1m", "k3.1-pro[1m]", Some(1_047_552)),
+    // (CodeWhale#137): dash spellings are base-resolved (None), while the
+    // bracket [1m] row keeps the host's context-window-derived output cap.
+    for (label, model, expected_declared_output, stored_effort) in [
+        ("k31-platform", "kimi-k3.1-pro", None, None),
+        ("k31-kimi-code", "k3.1-pro-highspeed", None, Some("low")),
+        (
+            "k31-kimi-code-1m",
+            "k3.1-pro[1m]",
+            Some(1_047_552),
+            Some("low"),
+        ),
     ] {
         let (base_url, probe, server_task) = start_wire_cap_probe().await;
         let engine = boot_wire_cap_engine(
@@ -558,17 +547,15 @@ async fn k31_normal_chat_wire_body_omits_thinking_and_reasoning_effort_body() {
             &project,
             expected_declared_output,
             |saved| {
-                // Catalog rows stamp the vendor; the bridge routes by it
-                // (vendor "kimi" → moonshot) and recognizes the K3.1 family
-                // through the same case-folded predicate as prefs.
                 saved.vendor = Some("kimi".to_string());
+                saved.reasoning_effort = stored_effort.map(str::to_string);
             },
         )
         .await;
         assert_eq!(
             engine.provider_kind,
             deepseek_tui::config::ApiProvider::Moonshot,
-            "{label}: the turn must ride the moonshot wire for the omission to be meaningful"
+            "{label}: the turn must ride the moonshot wire"
         );
         let op = engine
             .bridge
@@ -602,13 +589,14 @@ async fn k31_normal_chat_wire_body_omits_thinking_and_reasoning_effort_body() {
                 Some(model),
                 "{label} request {index}: the wire model id must be preserved"
             );
-            assert!(
-                value.get("thinking").is_none(),
-                "{label} request {index}: K3.1 does not support the thinking parameter, got {body}"
+            assert_eq!(
+                value.get("thinking"),
+                Some(&serde_json::json!({ "type": "enabled" })),
+                "{label} request {index}: passed-through K3.1 effort must wire thinking enabled on generic Moonshot relay, got {body}"
             );
             assert!(
                 value.get("reasoning_effort").is_none(),
-                "{label} request {index}: omitted effort resolves to the documented vendor default, got {body}"
+                "{label} request {index}: generic Moonshot arm strips top-level effort, got {body}"
             );
         }
     }

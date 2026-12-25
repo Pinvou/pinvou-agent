@@ -479,9 +479,9 @@ impl ModelPreset {
     /// Checked against the official docs on 2026-10-13 (previous full check
     /// 2026-09-28; the 2026-11-03 catalog refresh re-verified every value
     /// and kept them all — including kimi, which deliberately stays
-    /// kimi-k3: the K3.1 rows carry no tier control, so the historical
-    /// ladder/400 blocker no longer applies and the default flip was a
-    /// deliberate product decision deferred to a re-verified change; the
+    /// kimi-k3 (K3.1 rows now expose low/high/max tiers via foundation's K3.1
+    /// shapers; keeping the preset default is a product decision deferred to a
+    /// re-verified change; the
     /// base has since flipped its Moonshot default and aliases to kimi-k3
     /// (CodeWhale #188, 2026-12-15 pin), matching this preset row; synced
     /// in the same batch as the frontend model-catalog.js

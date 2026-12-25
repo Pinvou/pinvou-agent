@@ -99,12 +99,13 @@ use std::time::{Duration, Instant};
 use crate::support::{family_lock, file_is_sha256, render, success};
 use crate::{CliError, CliOutcome, OutputMode};
 use pinvou3_lib::features::voice::contract::{
-    VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES, VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS,
-    VOICE_NATIVE_ASR_TIMEOUT_SECS, asr_dir, asr_download_max_bytes, current_model_spec,
-    engine_binary_name, kimi_supports_disabled_thinking, sanitize_voice_postprocess_output,
-    truncate_voice_postprocess_input, voice_postprocess_input_clipped,
-    voice_postprocess_max_tokens, voice_postprocess_prompt, voice_postprocess_retry_prompt,
-    voice_postprocess_timeout, voice_postprocess_user_content,
+    AuxProviderIdentity, VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES,
+    VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS, VOICE_NATIVE_ASR_TIMEOUT_SECS, asr_dir,
+    asr_download_max_bytes, aux_provider_identity, aux_provider_is_generic, current_model_spec,
+    engine_binary_name, kimi_supports_disabled_thinking_on_route,
+    sanitize_voice_postprocess_output, truncate_voice_postprocess_input,
+    voice_postprocess_input_clipped, voice_postprocess_max_tokens, voice_postprocess_prompt,
+    voice_postprocess_retry_prompt, voice_postprocess_timeout, voice_postprocess_user_content,
 };
 use pinvou3_lib::platform::{DRAIN_GRACE, collect_capped_drains, spawn_capped_drains};
 
@@ -1814,16 +1815,18 @@ fn postprocess_chat_body(
     system: &str,
     user: &str,
     max_tokens: u32,
+    max_tokens_field: &str,
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
         "messages": [
             { "role": "system", "content": system },
             { "role": "user", "content": user }
         ],
-        "max_tokens": max_tokens,
         "stream": false
-    })
+    });
+    body[max_tokens_field] = serde_json::json!(max_tokens);
+    body
 }
 
 /// Only the error class survives a reqwest failure: its Display carries the
@@ -2137,8 +2140,9 @@ fn postprocess(
 /// dedicated OS thread with no runtime context. Same endpoints, same body
 /// (system+user messages, **no `temperature`** — a hard-coded 0 400s on
 /// gateways that pin sampling server-side, the live-probed reason the GUI's
-/// `voice_postprocess_request_body` omits it — plus max_tokens and the
-/// per-provider thinking controls for the deterministic vendor set: vllm,
+/// `voice_postprocess_request_body` omits it — plus the route's token-limit
+/// field (`max_tokens` / `max_completion_tokens`) and the per-provider
+/// thinking controls for the deterministic vendor set: vllm,
 /// deepseek, kimi (model-gated), qwen, doubao, glm, mimo, minimax — the same
 /// presets the GUI's `voice_reasoning_dialect` decides without URL
 /// sniffing). OpenCode gateway routes carry the mandatory
@@ -2196,6 +2200,13 @@ fn call_postprocess_model(
             "model endpoint request failed: postprocess exchange timed out",
         )),
     }
+}
+
+fn postprocess_chat_request_builder(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+) -> reqwest::blocking::RequestBuilder {
+    client.post(pinvou3_lib::model_probe::chat_completions_url(base_url))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2307,12 +2318,31 @@ fn postprocess_http_exchange(
         return Ok((sanitize_voice_postprocess_output(&text), truncated));
     }
 
-    let mut body = postprocess_chat_body(&model_name, system, &user, max_tokens);
-    apply_postprocess_reasoning_controls(&mut body, preset, provider.as_str(), &model_name);
-    let mut request = client.post(format!(
-        "{}/chat/completions",
-        base_url.trim_end_matches('/')
-    ));
+    let wire_model = pinvou3_lib::model_wire::canonical_wire_model_for_provider(
+        provider.as_str(),
+        &base_url,
+        &model_name,
+    );
+    let max_tokens_field = pinvou3_lib::model_wire::chat_token_limit_field_for_provider(
+        provider.as_str(),
+        &base_url,
+        &wire_model,
+    );
+    let mut body = postprocess_chat_body(&wire_model, system, &user, max_tokens, max_tokens_field);
+    apply_postprocess_reasoning_controls(
+        &mut body,
+        preset,
+        provider.as_str(),
+        &base_url,
+        &wire_model,
+    );
+    pinvou3_lib::model_wire::apply_exact_kimi_low_effort_for_provider(
+        provider.as_str(),
+        &mut body,
+        &base_url,
+        &wire_model,
+    );
+    let mut request = postprocess_chat_request_builder(&client, &base_url);
     // Same conditional gateway header as the Anthropic lane above.
     request = with_opencode_session(request);
     // Keyless parity (round-5 review): a keyless-declared endpoint receives
@@ -2393,47 +2423,81 @@ fn apply_postprocess_reasoning_controls(
     body: &mut serde_json::Value,
     preset: pinvou3_lib::platform::prefs::ModelPreset,
     provider: &str,
+    base_url: &str,
     model: &str,
 ) {
-    if provider == "vllm" || preset == pinvou3_lib::platform::prefs::ModelPreset::LocalVllm {
+    use pinvou3_lib::platform::prefs::ModelPreset;
+    let identity = aux_provider_identity(provider);
+    let write_kimi_disable = |body: &mut serde_json::Value| {
+        if kimi_supports_disabled_thinking_on_route(base_url, model) {
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+        }
+    };
+    if identity == Some(AuxProviderIdentity::Local)
+        || (identity.is_none() && preset == ModelPreset::LocalVllm)
+    {
         body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
         return;
     }
-    if provider == "deepseek" || preset == pinvou3_lib::platform::prefs::ModelPreset::Deepseek {
+    if identity == Some(AuxProviderIdentity::Deepseek)
+        || (identity.is_none() && preset == ModelPreset::Deepseek)
+    {
         body["thinking"] = serde_json::json!({ "type": "disabled" });
         return;
     }
-    if preset == pinvou3_lib::platform::prefs::ModelPreset::Kimi {
-        // Same model gate as the GUI (`kimi_supports_disabled_thinking`):
-        // only kimi-k2.5/k2.6 accept the disable body; the thinking variants
-        // and k2.7 get no reasoning control at all.
-        if kimi_supports_disabled_thinking(model) {
-            body["thinking"] = serde_json::json!({ "type": "disabled" });
+    match identity {
+        // Provider identity wins over the preset (mirrors the GUI/memory
+        // dispatch and the JS/prefs resolver order): an openrouter record on a
+        // Kimi preset row must not receive Moonshot controls.
+        Some(AuxProviderIdentity::Moonshot) => {
+            write_kimi_disable(body);
+            return;
         }
-        return;
+        Some(AuxProviderIdentity::Qwen) => {
+            body["enable_thinking"] = serde_json::json!(false);
+            return;
+        }
+        Some(AuxProviderIdentity::Volcengine)
+        | Some(AuxProviderIdentity::Zai)
+        | Some(AuxProviderIdentity::XiaomiMimo) => {
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+            return;
+        }
+        Some(AuxProviderIdentity::Minimax) => {
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+            body["reasoning_split"] = serde_json::json!(true);
+            return;
+        }
+        Some(AuxProviderIdentity::Other) => {}
+        Some(AuxProviderIdentity::Local | AuxProviderIdentity::Deepseek) | None => {}
     }
-    if matches!(
-        preset,
-        pinvou3_lib::platform::prefs::ModelPreset::Doubao
-            | pinvou3_lib::platform::prefs::ModelPreset::Glm
-            | pinvou3_lib::platform::prefs::ModelPreset::Mimo
-    ) {
-        body["thinking"] = serde_json::json!({ "type": "disabled" });
-        return;
-    }
-    if preset == pinvou3_lib::platform::prefs::ModelPreset::Minimax {
-        // Same pair of fields as the GUI's `ReasoningDialect::Minimax`: the
-        // disable body plus the split marker that keeps reasoning out of
-        // `content`.
-        body["thinking"] = serde_json::json!({ "type": "disabled" });
-        body["reasoning_split"] = serde_json::json!(true);
-        return;
+    if identity.is_none() {
+        match preset {
+            ModelPreset::Kimi if aux_provider_is_generic(provider) => {
+                write_kimi_disable(body);
+                return;
+            }
+            // Concrete non-Moonshot identity (e.g. openai) wins over the
+            // preset and falls through to the model-name fallback.
+            ModelPreset::Kimi => {}
+            ModelPreset::Qwen => {
+                body["enable_thinking"] = serde_json::json!(false);
+                return;
+            }
+            ModelPreset::Doubao | ModelPreset::Glm | ModelPreset::Mimo => {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+                return;
+            }
+            ModelPreset::Minimax => {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+                body["reasoning_split"] = serde_json::json!(true);
+                return;
+            }
+            _ => {}
+        }
     }
     let lower = model.to_ascii_lowercase();
-    if provider == "qwen"
-        || preset == pinvou3_lib::platform::prefs::ModelPreset::Qwen
-        || lower.contains("qwen")
-    {
+    if provider == "qwen" || lower.contains("qwen") {
         body["enable_thinking"] = serde_json::json!(false);
         return;
     }
@@ -2808,8 +2872,8 @@ mod tests {
         anthropic_stop_reason_says_truncated, apply_postprocess_reasoning_controls,
         asr_download_max_bytes, asr_preflight, asr_timeout_secs, download_to, execute,
         native_engine_timeout_secs, postprocess_anthropic_body, postprocess_chat_body,
-        postprocess_http_exchange, transcribe_with, voice_postprocess_input_clipped,
-        voice_postprocess_max_tokens, voice_postprocess_prompt,
+        postprocess_chat_request_builder, postprocess_http_exchange, transcribe_with,
+        voice_postprocess_input_clipped, voice_postprocess_max_tokens, voice_postprocess_prompt,
     };
 
     /// Serves `body` exactly once on a loopback `std::net::TcpListener` (no
@@ -3158,6 +3222,80 @@ content-length: {}\r\n\r\n{}",
         // Messages route with the version header, not the chat/completions one.
     }
 
+    #[test]
+    fn postprocess_chat_request_builder_uses_expected_wire_urls() {
+        let client = reqwest::blocking::Client::new();
+        for (base, expected) in [
+            (
+                "https://api.moonshot.ai",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn//",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn/v1/",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://gateway.example/v1",
+                "https://gateway.example/v1/chat/completions",
+            ),
+        ] {
+            let request = postprocess_chat_request_builder(&client, base)
+                .build()
+                .expect("request builds");
+            assert_eq!(request.url().as_str(), expected, "{base}");
+            assert_eq!(request.method(), reqwest::Method::POST, "{base}");
+        }
+
+        // Versioned URL assembly mirrors the engine: explicit :443 still gets
+        // /v1 on the wire (semantic exact-route predicates remain fail-closed
+        // elsewhere).
+        let request = postprocess_chat_request_builder(&client, "https://api.moonshot.ai:443")
+            .build()
+            .expect("request builds");
+        assert_eq!(
+            request.url().path(),
+            "/v1/chat/completions",
+            "explicit :443 must dial /v1"
+        );
+        assert_eq!(request.method(), reqwest::Method::POST);
+
+        let source = include_str!("voice.rs");
+        let start = source
+            .find("fn postprocess_http_exchange(")
+            .expect("postprocess_http_exchange definition");
+        let body = &source[start..];
+        let end = body
+            .find("\n}\n")
+            .map(|offset| offset + 3)
+            .expect("postprocess_http_exchange end");
+        let region = &body[..end];
+        assert!(
+            region.contains("postprocess_chat_request_builder(&client, &base_url)"),
+            "postprocess_http_exchange must build its chat POST through the shared builder"
+        );
+        assert_eq!(
+            region.matches("chat_completions_url(").count(),
+            0,
+            "postprocess_http_exchange must not bypass the helper with a second chat URL builder"
+        );
+    }
+
     /// The postprocess lane must suppress thinking for the same deterministic
     /// vendor presets the GUI does
     /// (`app/commands/voice.rs::voice_reasoning_dialect`). Before this only
@@ -3169,10 +3307,17 @@ content-length: {}\r\n\r\n{}",
     fn reasoning_controls_cover_the_deterministic_vendor_presets() {
         use pinvou3_lib::platform::prefs::ModelPreset;
         let disabled = serde_json::json!({ "type": "disabled" });
+        let relay = "https://relay.example/v1";
         // Doubao, GLM, and MiMo all get the plain thinking-disable body.
         for preset in [ModelPreset::Doubao, ModelPreset::Glm, ModelPreset::Mimo] {
             let mut body = serde_json::json!({ "model": "m" });
-            apply_postprocess_reasoning_controls(&mut body, preset, "openai_compatible", "m");
+            apply_postprocess_reasoning_controls(
+                &mut body,
+                preset,
+                "openai_compatible",
+                relay,
+                "m",
+            );
             assert_eq!(
                 body["thinking"], disabled,
                 "{preset:?} must disable thinking"
@@ -3191,28 +3336,78 @@ content-length: {}\r\n\r\n{}",
             &mut body,
             ModelPreset::Minimax,
             "openai_compatible",
+            relay,
             "m",
         );
         assert_eq!(body["thinking"], disabled);
         assert_eq!(body["reasoning_split"], serde_json::json!(true));
-        // Kimi is model-gated like the GUI (`kimi_supports_disabled_thinking`):
-        // k2.5/k2.6 disable, thinking variants and k2.7 get no control.
+        // Kimi direct k2.5/k2.6 disable anywhere; membership aliases disable
+        // only on the exact Kimi Code route.
         for model in ["kimi-k2.6", "kimi-k2.5"] {
             let mut body = serde_json::json!({ "model": model });
             apply_postprocess_reasoning_controls(
                 &mut body,
                 ModelPreset::Kimi,
                 "openai_compatible",
+                relay,
                 model,
             );
             assert_eq!(body["thinking"], disabled, "{model} must disable thinking");
         }
-        for model in ["kimi-k2.6-thinking", "kimi-k2.7", "moonshot-v1-8k"] {
+        for (base_url, model) in [
+            ("https://api.kimi.com/coding/v1", "kimi-for-coding"),
+            ("https://api.kimi.ai/coding/v1", "kimi-for-coding-highspeed"),
+        ] {
+            let mut body = serde_json::json!({ "model": model });
+            apply_postprocess_reasoning_controls(
+                &mut body,
+                ModelPreset::Kimi,
+                "kimi",
+                base_url,
+                model,
+            );
+            assert_eq!(
+                body["thinking"], disabled,
+                "{model} on exact {base_url} must disable thinking"
+            );
+        }
+        for (base_url, model) in [
+            (relay, "kimi-for-coding"),
+            (relay, "kimi-for-coding-highspeed"),
+            (
+                "https://api.kimi.ai.evil.example/coding/v1",
+                "kimi-for-coding",
+            ),
+            ("https://api.moonshot.ai/v1", "kimi-for-coding"),
+            ("https://api.moonshot.ai", "kimi-for-coding-highspeed"),
+        ] {
+            let mut body = serde_json::json!({ "model": model });
+            apply_postprocess_reasoning_controls(
+                &mut body,
+                ModelPreset::Kimi,
+                "kimi",
+                base_url,
+                model,
+            );
+            assert!(
+                body.get("thinking").is_none(),
+                "membership alias {model} on relay {base_url} must not disable thinking"
+            );
+        }
+        for model in [
+            "kimi-k2.6-thinking",
+            "kimi-k2.7",
+            "kimi-for-coding-thinking",
+            "k3",
+            "k3.1-pro",
+            "moonshot-v1-8k",
+        ] {
             let mut body = serde_json::json!({ "model": model });
             apply_postprocess_reasoning_controls(
                 &mut body,
                 ModelPreset::Kimi,
                 "openai_compatible",
+                relay,
                 model,
             );
             assert!(
@@ -3227,6 +3422,7 @@ content-length: {}\r\n\r\n{}",
             &mut body,
             ModelPreset::Doubao,
             "openai_compatible",
+            relay,
             "doubao-qwen-tuned",
         );
         assert_eq!(
@@ -3241,6 +3437,7 @@ content-length: {}\r\n\r\n{}",
             &mut body,
             ModelPreset::OpenaiCompatible,
             "openai_compatible",
+            relay,
             "qwen3-32b",
         );
         assert_eq!(body["enable_thinking"], serde_json::json!(false));
@@ -3252,6 +3449,7 @@ content-length: {}\r\n\r\n{}",
             &mut body,
             ModelPreset::OpenaiCompatible,
             "openai_compatible",
+            relay,
             "deepseek-v5",
         );
         assert_eq!(
@@ -3259,6 +3457,151 @@ content-length: {}\r\n\r\n{}",
             "a deepseek model name must disable thinking: {body}"
         );
         assert!(body.get("enable_thinking").is_none());
+
+        // Provider identity wins over a conflicting preset.
+        let mut openrouter_kimi = serde_json::json!({ "model": "kimi-k2.6" });
+        apply_postprocess_reasoning_controls(
+            &mut openrouter_kimi,
+            ModelPreset::Kimi,
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "kimi-k2.6",
+        );
+        assert!(
+            openrouter_kimi.get("thinking").is_none(),
+            "openrouter provider on a Kimi preset must not get Moonshot controls: {openrouter_kimi}"
+        );
+        let mut openai_kimi = serde_json::json!({ "model": "kimi-k2.6" });
+        apply_postprocess_reasoning_controls(
+            &mut openai_kimi,
+            ModelPreset::Kimi,
+            "openai",
+            relay,
+            "kimi-k2.6",
+        );
+        assert!(
+            openai_kimi.get("thinking").is_none(),
+            "concrete openai provider identity must beat the Kimi preset: {openai_kimi}"
+        );
+        let mut moonshot_wins = serde_json::json!({ "model": "kimi-k2.6" });
+        apply_postprocess_reasoning_controls(
+            &mut moonshot_wins,
+            ModelPreset::OpenaiCompatible,
+            "moonshot",
+            relay,
+            "kimi-k2.6",
+        );
+        assert_eq!(
+            moonshot_wins["thinking"], disabled,
+            "Moonshot provider identity must win over a generic preset: {moonshot_wins}"
+        );
+    }
+
+    #[test]
+    fn postprocess_wire_body_matches_engine_on_official_routes() {
+        // Direct K3.1: canonical model + max_completion_tokens + low effort.
+        let wire_model = pinvou3_lib::model_wire::canonical_wire_model_for_provider(
+            "moonshot",
+            "https://api.moonshot.ai",
+            "kimi-k3.1-pro",
+        );
+        let field = pinvou3_lib::model_wire::chat_token_limit_field_for_provider(
+            "moonshot",
+            "https://api.moonshot.ai",
+            &wire_model,
+        );
+        assert_eq!(field, "max_completion_tokens");
+        let mut body = postprocess_chat_body(&wire_model, "sys", "user", 512, field);
+        apply_postprocess_reasoning_controls(
+            &mut body,
+            pinvou3_lib::platform::prefs::ModelPreset::Kimi,
+            "moonshot",
+            "https://api.moonshot.ai",
+            &wire_model,
+        );
+        pinvou3_lib::model_wire::apply_exact_kimi_low_effort_for_provider(
+            "moonshot",
+            &mut body,
+            "https://api.moonshot.ai",
+            &wire_model,
+        );
+        assert_eq!(body["model"], "kimi-k3.1-pro");
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["max_completion_tokens"], 512);
+        assert!(body.get("max_tokens").is_none());
+
+        // Membership K3.1: nested thinking.effort low, membership max_tokens.
+        let wire_model = pinvou3_lib::model_wire::canonical_wire_model_for_provider(
+            "moonshot",
+            "https://api.kimi.com/coding/v1",
+            "k3.1-pro",
+        );
+        let field = pinvou3_lib::model_wire::chat_token_limit_field_for_provider(
+            "moonshot",
+            "https://api.kimi.com/coding/v1",
+            &wire_model,
+        );
+        assert_eq!(field, "max_tokens");
+        let mut body = postprocess_chat_body(&wire_model, "sys", "user", 512, field);
+        pinvou3_lib::model_wire::apply_exact_kimi_low_effort_for_provider(
+            "moonshot",
+            &mut body,
+            "https://api.kimi.com/coding/v1",
+            &wire_model,
+        );
+        assert_eq!(
+            body["thinking"],
+            serde_json::json!({ "type": "enabled", "effort": "low" })
+        );
+        assert_eq!(body["max_tokens"], 512);
+
+        // MiniMax official route canonicalizes aliases and swaps the field.
+        let wire_model = pinvou3_lib::model_wire::canonical_wire_model_for_provider(
+            "minimax",
+            "https://api.minimax.io/v1",
+            "minimax-m-3",
+        );
+        let field = pinvou3_lib::model_wire::chat_token_limit_field_for_provider(
+            "minimax",
+            "https://api.minimax.io/v1",
+            &wire_model,
+        );
+        assert_eq!(wire_model, "MiniMax-M3");
+        assert_eq!(field, "max_completion_tokens");
+    }
+
+    /// Pin the call-site wiring, not just the helpers: the wire-body test
+    /// above composes the `pinvou3_lib::model_wire` facade manually, so
+    /// deleting the wiring inside `postprocess_http_exchange` would leave it
+    /// green (the memory/GUI lanes carry the same source pin —
+    /// `features/memory/tests.rs` and `app/commands/voice.rs`). The request
+    /// region must canonicalize the wire model and pick the token-limit field
+    /// through the shared facade and must run the exact-route K3/K3.1
+    /// low-tier shaping, so the CLI one-shot body keeps matching the GUI and
+    /// engine on the same route.
+    #[test]
+    fn postprocess_http_exchange_call_site_builds_wire_through_shared_helpers() {
+        let source = include_str!("voice.rs");
+        let start = source
+            .find("fn postprocess_http_exchange(")
+            .expect("postprocess_http_exchange definition present");
+        let region = &source[start
+            ..source[start..]
+                .find("fn anthropic_stop_reason_says_truncated(")
+                .expect("anthropic_stop_reason_says_truncated definition present")
+                + start];
+        assert!(
+            region.contains("canonical_wire_model_for_provider(")
+                && region.contains("chat_token_limit_field_for_provider("),
+            "postprocess_http_exchange must canonicalize the wire model and \
+             pick the token-limit field through the shared \
+             pinvou3_lib::model_wire facade"
+        );
+        assert!(
+            region.contains("apply_exact_kimi_low_effort_for_provider("),
+            "postprocess_http_exchange must apply the exact-route K3/K3.1 \
+             low-tier shaping like the GUI and memory lanes"
+        );
     }
 
     /// The postprocess request bodies must omit `temperature`, like the
@@ -3270,7 +3613,7 @@ content-length: {}\r\n\r\n{}",
     #[test]
     fn postprocess_bodies_omit_temperature_like_the_gui_wire() {
         for body in [
-            postprocess_chat_body("m", "sys", "user", 768),
+            postprocess_chat_body("m", "sys", "user", 768, "max_tokens"),
             postprocess_anthropic_body("m", "sys", "user", 2048),
         ] {
             assert!(
@@ -3278,7 +3621,7 @@ content-length: {}\r\n\r\n{}",
                 "no temperature on the postprocess wire: {body}"
             );
         }
-        let chat = postprocess_chat_body("m", "sys", "user", 768);
+        let chat = postprocess_chat_body("m", "sys", "user", 768, "max_tokens");
         assert_eq!(chat["model"], "m");
         assert_eq!(chat["max_tokens"], 768);
         assert_eq!(chat["stream"], serde_json::json!(false));
