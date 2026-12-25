@@ -30,10 +30,12 @@ function recoveryMaxAttempts(receipt) {
     : null;
 }
 
-function recoveryAttemptSignature(receipt) {
-  const attempt = recoveryAttempt(receipt);
-  if (!attempt) return null;
-  return [recoveryAgentId(receipt) || '', attempt, recoveryMaxAttempts(receipt) || ''].join('\u0000');
+// Adoption pools group open waiting entries by lineage (agent + max_attempts)
+// plus outer turn filtering at lookup; attempt monotonicity is checked against
+// the incoming receipt so an attempt N open wait can adopt an attempt N+1
+// opposite-form terminal/heartbeat of the same lineage.
+function recoveryAdoptionSignature(receipt) {
+  return [recoveryAgentId(receipt) || '', recoveryMaxAttempts(receipt) || ''].join('\u0000');
 }
 
 function numericAttempt(receipt) {
@@ -58,22 +60,26 @@ function isReopenableTerminalState(state) {
   return state === 'cancelled' || state === 'stopped';
 }
 
-function selectUniqueBest(items, predicate, scoreOf) {
+function selectBestMatch(items, predicate, scoreOf) {
   let best = null;
   let bestScore = -1;
-  let tied = false;
+  let tiedEntries = [];
   for (const item of items) {
     if (!predicate(item)) continue;
     const score = scoreOf(item);
     if (score > bestScore) {
       best = item;
       bestScore = score;
-      tied = false;
+      tiedEntries = [item];
     } else if (score === bestScore) {
-      tied = true;
+      tiedEntries.push(item);
     }
   }
-  return tied ? null : best;
+  if (!best) return { entry: null, tiedEntries: [] };
+  return {
+    entry: tiedEntries.length > 1 ? null : best,
+    tiedEntries: tiedEntries.length > 1 ? tiedEntries : [],
+  };
 }
 
 function receiptFallbackScore(entry, innerTurn, expectedAttempt, useInnerTurn) {
@@ -133,6 +139,7 @@ export function analyzeRecoveryTimeline(events = []) {
   const entriesByAgent = new Map();
   const terminalTurnIds = new Set();
   const supersededStartTurnIds = new Set();
+  const knownTurnIds = new Set();
   let lastSeenStartTurnId = null;
   const closedAgents = new Set();
   // Open waiting entries only, indexed so turn/agent/adoption lookups never scan
@@ -163,8 +170,7 @@ export function analyzeRecoveryTimeline(events = []) {
     const agentId = recoveryAgentId(entry.receipt);
     if (agentId) addToBucket(openChildByAgent, agentId, entry);
     else addToBucket(openForegroundByTurn, String(entry.turnId || ''), entry);
-    const signature = recoveryAttemptSignature(entry.receipt);
-    if (!signature) return;
+    const signature = recoveryAdoptionSignature(entry.receipt);
     const targetMap = recoveryOperationId(entry.receipt) ? openOpAdoptBySignature : openNoOpAdoptBySignature;
     addToBucket(targetMap, signature, entry);
   }
@@ -173,8 +179,7 @@ export function analyzeRecoveryTimeline(events = []) {
     const agentId = recoveryAgentId(entry.receipt);
     if (agentId) removeFromBucket(openChildByAgent, agentId, entry);
     else removeFromBucket(openForegroundByTurn, String(entry.turnId || ''), entry);
-    const signature = recoveryAttemptSignature(entry.receipt);
-    if (!signature) return;
+    const signature = recoveryAdoptionSignature(entry.receipt);
     const targetMap = recoveryOperationId(entry.receipt) ? openOpAdoptBySignature : openNoOpAdoptBySignature;
     removeFromBucket(targetMap, signature, entry);
   }
@@ -225,6 +230,7 @@ export function analyzeRecoveryTimeline(events = []) {
   function updateEntryTurn(entry, turnId) {
     if (!turnId) return;
     const nextTurn = String(turnId);
+    knownTurnIds.add(nextTurn);
     if (entry.turnId === nextTurn) return;
     const agentId = recoveryAgentId(entry.receipt);
     if (!agentId) {
@@ -247,15 +253,23 @@ export function analyzeRecoveryTimeline(events = []) {
     const nextAttempt = numericAttempt(receipt);
     const currentAttempt = numericAttempt(entry.receipt);
     if (!isWaiting) {
-      // A lower-attempt stopped/interrupted terminal is stale: never overwrite
-      // or close a lineage that already observed a higher attempt. `recovered`
-      // confirms the operation succeeded and always settles the open notice.
-      if (receipt.state !== 'recovered'
-          && currentAttempt != null && nextAttempt != null && nextAttempt < currentAttempt) return;
+      // `recovered` confirms the operation succeeded and always settles the open
+      // notice. `interrupted`/`recovered` are episode-final: an equal/lower-
+      // attempt stopped/cancelled row must not overwrite that finality, re-show
+      // a hidden card, or unlock a later reopen. A lower-attempt terminal is
+      // stale against a higher attempt.
+      if (receipt.state !== 'recovered') {
+        const existingFinal = entry.closed
+          && (entry.closedState === 'recovered' || entry.closedState === 'interrupted');
+        if (existingFinal && (currentAttempt == null || nextAttempt == null || nextAttempt <= currentAttempt)) {
+          return false;
+        }
+        if (currentAttempt != null && nextAttempt != null && nextAttempt < currentAttempt) return false;
+      }
       entry.receipt = receipt;
       closeEntryState(entry, receipt.state, false);
       updateEntryTurn(entry, turnId);
-      return;
+      return true;
     }
     const sameOuterTurn = !entry.turnId || !turnId || String(entry.turnId) === String(turnId);
     const turnBlocked = Boolean(
@@ -266,30 +280,45 @@ export function analyzeRecoveryTimeline(events = []) {
       // Only cancelled/stopped cycles reopen on a strictly newer attempt of a
       // turn that itself has not finished (recovered/interrupted are episode
       // final, matching forwarder tombstones); model_recovery_terminal closes
-      // one observation so a fresh child waiting observation may open after it.
-      const reopenable = entry.closedState === 'agent_terminal'
+      // one observation so a fresh child waiting observation may open after it
+      // only on a strictly newer attempt when the attempt is known.
+      const terminalAttempt = entry.closedAttempt == null ? null : entry.closedAttempt;
+      // A new child waiting observation after model_recovery_terminal may open
+      // at the same attempt (new observation of the same agent), but never at a
+      // stale lower attempt that would regress the closed lineage.
+      const advancesTerminal = terminalAttempt == null || nextAttempt == null || nextAttempt >= terminalAttempt;
+      const reopenable = (entry.closedState === 'agent_terminal' && advancesTerminal)
         || (isReopenableTerminalState(entry.closedState)
-          && nextAttempt != null && entry.closedAttempt != null && nextAttempt > entry.closedAttempt);
-      if (turnBlocked || !reopenable) return;
+          && nextAttempt != null && terminalAttempt != null && nextAttempt > terminalAttempt);
+      if (turnBlocked || !reopenable) return false;
     } else if (turnBlocked) {
       closeEntryState(entry, 'turn_closed', true);
-      return;
+      return false;
     } else {
-      if (currentAttempt != null && nextAttempt != null && nextAttempt < currentAttempt) return;
+      if (currentAttempt != null && nextAttempt != null && nextAttempt < currentAttempt) return false;
       if (currentAttempt != null && nextAttempt === currentAttempt
-          && hasRegressiveDeadline(entry.receipt, receipt)) return;
+          && hasRegressiveDeadline(entry.receipt, receipt)) return false;
     }
     entry.receipt = receipt;
     entry.closed = false;
     entry.closedState = null;
     entry.turnClosed = false;
     updateEntryTurn(entry, turnId);
+    return true;
   }
 
   function applyReceiptToEntry(entry, receipt, turnId) {
     unindexEntry(entry);
-    applyReceiptState(entry, receipt, turnId);
+    const accepted = applyReceiptState(entry, receipt, turnId);
+    // Clear the child agent terminal tombstone only after a waiting observation
+    // is actually accepted into an entry; a stale rejected wait must not flip
+    // unmatched closed queries back to open.
+    if (accepted && receipt.state === 'waiting') {
+      const agentId = recoveryAgentId(receipt);
+      if (agentId) closedAgents.delete(agentId);
+    }
     if (!entry.closed && entry.receipt && entry.receipt.state === 'waiting') indexEntry(entry);
+    return accepted;
   }
 
   function openEntriesOnOuterTurn(agentId, turnId) {
@@ -319,16 +348,20 @@ export function analyzeRecoveryTimeline(events = []) {
     const isWaiting = receipt.state === 'waiting';
     if (operationId && isWaiting) return false;
     if (!operationId && !isWaiting) return false;
-    const signature = recoveryAttemptSignature(receipt);
-    if (!signature) return false;
+    const incomingAttempt = numericAttempt(receipt);
+    if (incomingAttempt == null) return false;
+    const signature = recoveryAdoptionSignature(receipt);
     const pool = (operationId ? openNoOpAdoptBySignature : openOpAdoptBySignature).get(signature);
     if (!pool || pool.size === 0) return false;
     const agentId = recoveryAgentId(receipt);
     const candidates = [];
     for (const candidateEntry of pool) {
-      if (candidateEntry.turnId != null && String(candidateEntry.turnId) === String(turnId)) {
-        candidates.push(candidateEntry);
-      }
+      if (candidateEntry.turnId == null || String(candidateEntry.turnId) !== String(turnId)) continue;
+      // Monotonic lineage adoption: candidate attempt N may be adopted by an
+      // attempt N or higher opposite-form receipt, never by a stale lower one.
+      const candidateAttempt = numericAttempt(candidateEntry.receipt);
+      if (candidateAttempt == null || candidateAttempt > incomingAttempt) continue;
+      candidates.push(candidateEntry);
     }
     if (candidates.length !== 1) return false;
     const candidate = candidates[0];
@@ -352,7 +385,6 @@ export function analyzeRecoveryTimeline(events = []) {
 
   function applyRecoveryReceipt(receipt, turnId) {
     const agentId = recoveryAgentId(receipt);
-    if (receipt.state === 'waiting' && agentId) closedAgents.delete(agentId);
     const key = recoveryReceiptKey(receipt, turnId);
     const entry = key ? byKey.get(key) : null;
     if (entry) {
@@ -384,6 +416,7 @@ export function analyzeRecoveryTimeline(events = []) {
   function applyEvent(event) {
     if (!event) return;
     const turnId = event.turn_id ? String(event.turn_id) : null;
+    if (turnId) knownTurnIds.add(turnId);
     if (event.event === 'user_start' && turnId) {
       applyUserStart(turnId);
       return;
@@ -417,8 +450,8 @@ export function analyzeRecoveryTimeline(events = []) {
   // - An op-less receipt matches by exact no-op outer-turn key, else a fallback
   //   scored by inner turn_id / attempt / openness; ties across distinct
   //   lineages return null instead of guessing an unrelated entry.
-  function matchEntry(receipt, turnId = null) {
-    if (!receipt) return null;
+  function resolveMatch(receipt, turnId = null) {
+    if (!receipt) return { entry: null, tiedEntries: [] };
     const turnFilter = nonEmptyStringOrNull(turnId);
     const agentId = recoveryAgentId(receipt);
     const operationId = recoveryOperationId(receipt);
@@ -427,26 +460,50 @@ export function analyzeRecoveryTimeline(events = []) {
       || (entry.turnId != null && String(entry.turnId) === turnFilter);
     if (operationId) {
       const direct = byKey.get(`op\u0000${agentKey}\u0000${operationId}`);
-      if (direct) return direct;
+      if (direct) return { entry: direct, tiedEntries: [] };
     } else if (turnFilter) {
       const direct = byKey.get(`turn\u0000${agentKey}\u0000${turnFilter}`);
-      if (direct) return direct;
+      if (direct) return { entry: direct, tiedEntries: [] };
     }
     const pool = entriesByAgent.get(agentKey) || [];
     const innerTurn = nonEmptyStringOrNull(receipt.turn_id);
     const expectedAttempt = recoveryAttempt(receipt);
     if (operationId) {
-      return selectUniqueBest(
+      return selectBestMatch(
         pool,
         entry => recoveryOperationId(entry.receipt) === operationId && matchesTurn(entry),
         entry => receiptFallbackScore(entry, innerTurn, expectedAttempt, false),
       );
     }
-    return selectUniqueBest(
+    if (turnFilter) {
+      const strict = selectBestMatch(
+        pool,
+        matchesTurn,
+        entry => receiptFallbackScore(entry, innerTurn, expectedAttempt, true),
+      );
+      if (strict.entry || strict.tiedEntries.length) return strict;
+      // Classic bridges stamp cached notices with local ui_* turn ids while the
+      // disk timeline uses backend turn_* ids. When the filter turn id is not a
+      // turn known to this analysis, retry namespace-independent on any real
+      // outer turn entry with compatible inner identity (unique match or tie).
+      if (knownTurnIds.has(turnFilter)) return { entry: null, tiedEntries: [] };
+      return selectBestMatch(
+        pool,
+        entry => entry.turnId != null
+          && String(entry.turnId) !== turnFilter
+          && (!innerTurn || !recoveryTurnId(entry.receipt) || recoveryTurnId(entry.receipt) === innerTurn),
+        entry => receiptFallbackScore(entry, innerTurn, expectedAttempt, true),
+      );
+    }
+    return selectBestMatch(
       pool,
-      matchesTurn,
+      () => true,
       entry => receiptFallbackScore(entry, innerTurn, expectedAttempt, true),
     );
+  }
+
+  function matchEntry(receipt, turnId = null) {
+    return resolveMatch(receipt, turnId).entry;
   }
 
   function isTurnTerminated(turnId) {
@@ -460,8 +517,17 @@ export function analyzeRecoveryTimeline(events = []) {
     isReceiptClosed(receipt, turnId = null) {
       if (!receipt) return false;
       const turnFilter = nonEmptyStringOrNull(turnId);
-      const entry = matchEntry(receipt, turnFilter);
+      const resolution = resolveMatch(receipt, turnFilter);
+      const entry = resolution.entry;
       const agentId = recoveryAgentId(receipt);
+      if (!entry && resolution.tiedEntries.length) {
+        // Ambiguous untagged fallback: fail closed only when every tied
+        // candidate is already closed; any open candidate stays fail-open.
+        return resolution.tiedEntries.every(candidate => (
+          candidate.closed || candidate.receipt.state !== 'waiting'
+            || (!agentId && isTurnTerminated(candidate.turnId || turnFilter))
+        ));
+      }
       if (entry) {
         if (entry.closed || entry.receipt.state !== 'waiting') return true;
         if (!agentId && isTurnTerminated(entry.turnId || turnFilter)) return true;
@@ -486,12 +552,24 @@ export function analyzeRecoveryTimeline(events = []) {
   };
 }
 
-// Deprecated one-shot wrapper (zero in-repo callers): use
-// analyzeRecoveryTimeline(events).waitingForegroundReceipts() directly. The
-// export is kept because it is listed on the shared globalThis.PinvouModelRecovery
-// contract consumed by the classic bridges; do not add new callers.
-export function waitingRecoveryReceiptsFromTimeline(events = []) {
-  return analyzeRecoveryTimeline(events).waitingForegroundReceipts();
+// Build display items for unclosed persisted foreground waiting rows so classic
+// bridges can reconstruct them on a cold reopen (no cached live buffer). Closed
+// rows and child groups never materialize as foreground items.
+export function persistedForegroundRecoveryItems(timelineOrAnalysis, language) {
+  const analysis = Array.isArray(timelineOrAnalysis)
+    ? analyzeRecoveryTimeline(timelineOrAnalysis)
+    : timelineOrAnalysis;
+  if (!analysis || typeof analysis.waitingForegroundEntries !== 'function') return [];
+  const items = [];
+  for (const entry of analysis.waitingForegroundEntries()) {
+    const receipt = entry.receipt;
+    const text = recoveryNotice(receipt, language);
+    if (!text) continue;
+    const item = { type: 'system', text, modelRecovery: receipt, turnErrorNotice: true };
+    if (entry.turnId) item.recoveryTurnId = String(entry.turnId);
+    items.push(item);
+  }
+  return items;
 }
 
 // isReceiptClosed handles foreground (assistant_done / next user_start / terminal
@@ -551,7 +629,12 @@ function crossFormRecoveryItemMatch(left, right) {
   const leftReceipt = left.modelRecovery;
   const rightReceipt = right.modelRecovery;
   if (recoveryAgentId(leftReceipt) !== recoveryAgentId(rightReceipt)) return false;
-  if (recoveryOperationId(leftReceipt) === recoveryOperationId(rightReceipt)) return false;
+  const leftOp = recoveryOperationId(leftReceipt);
+  const rightOp = recoveryOperationId(rightReceipt);
+  // Cross-form means exactly one side carries an operation_id. Two distinct
+  // operation ids are different lineages and two op-less receipts are not
+  // cross-form (strict matching handles them).
+  if (Boolean(leftOp) === Boolean(rightOp)) return false;
   const leftOuter = recoveryItemOuterTurn(left);
   const rightOuter = recoveryItemOuterTurn(right);
   if (leftOuter || rightOuter) {
@@ -560,8 +643,11 @@ function crossFormRecoveryItemMatch(left, right) {
     return false;
   }
   if (recoveryMaxAttempts(leftReceipt) !== recoveryMaxAttempts(rightReceipt)) return false;
-  const leftAttempt = recoveryAttempt(leftReceipt);
-  return leftAttempt != null && leftAttempt === recoveryAttempt(rightReceipt);
+  const leftAttempt = numericAttempt(leftReceipt);
+  const rightAttempt = numericAttempt(rightReceipt);
+  // Same cross-form lineage across retry attempts (attempt N -> N+1) matches
+  // so rollback dedupe/merge never duplicates one lineage's two wire forms.
+  return leftAttempt != null && rightAttempt != null;
 }
 
 function matchRestoredNotice(item, currList, used) {
@@ -599,7 +685,8 @@ export function restoreChildRecoveryNotices(previous, current) {
   currList.forEach((item, index) => {
     if (used.has(index) || !isActiveChildRecoveryNotice(item)) return;
     const duplicate = [...restored, ...appended].some(existing => (
-      Boolean(existing?.modelRecovery) && strictRecoveryItemMatch(existing, item)
+      Boolean(existing?.modelRecovery)
+        && (strictRecoveryItemMatch(existing, item) || crossFormRecoveryItemMatch(existing, item))
     ));
     if (!duplicate) appended.push(item);
   });
@@ -695,9 +782,9 @@ function findClosureFallbackIndex(list, context) {
     const itemOp = recoveryOperationId(item.modelRecovery);
     if (itemOp) openOpIds.add(itemOp);
     if (operationId && itemOp && itemOp !== operationId) continue;
-    // Op-less child terminals are unmatched anonymous passthroughs; they must
-    // never close an op-bearing child card.
-    if (!operationId && itemOp && agentId) continue;
+    // Op-less terminals are unmatched anonymous passthroughs (foreground or
+    // child); they must never close an op-bearing card/lineage.
+    if (!operationId && itemOp) continue;
     if (innerTurn && recoveryTurnId(item.modelRecovery)
         && innerTurn !== recoveryTurnId(item.modelRecovery)) continue;
     candidates.push(index);
@@ -718,6 +805,10 @@ function shouldSkipExistingUpsert(existing, receipt) {
   const incomingAttempt = numericAttempt(receipt);
   if (receipt.state !== 'waiting') {
     if (receipt.state === 'recovered') return false;
+    const existingFinal = lastReceipt.state === 'recovered' || lastReceipt.state === 'interrupted';
+    if (existingFinal && (lastAttempt == null || incomingAttempt == null || incomingAttempt <= lastAttempt)) {
+      return true;
+    }
     return lastAttempt != null && incomingAttempt != null && incomingAttempt < lastAttempt;
   }
   if (lastReceipt.state !== 'waiting') {
@@ -808,9 +899,7 @@ globalThis.PinvouModelRecovery = {
   recoveryAgentId,
   sameRecoveryReceiptIdentity,
   analyzeRecoveryTimeline,
-  // Deprecated (no in-repo callers) — kept only for the classic-bridge global
-  // contract; see the comment on the function itself.
-  waitingRecoveryReceiptsFromTimeline,
   isRecoveryNoticeClosedInTimeline,
   filterUnclosedRecoveryItems,
+  persistedForegroundRecoveryItems,
 };
