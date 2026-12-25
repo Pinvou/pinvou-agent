@@ -168,14 +168,22 @@ pub struct IngestResult {
     pub token_estimate: u32,
     /// 原始字节数
     pub byte_size: u64,
-    /// 警告或错误消息：超大、缺工具、不支持视觉等。前端 chip 上 ⚠️ 显示。
+    /// Warning or error detail for degraded extraction (surfaced to model
+    /// prompts and ACP disclosure blocks; serialized to web summaries).
     pub warning: Option<String>,
+    /// Whether extraction was incomplete/degraded or failed (`markdown` partial
+    /// or `None` with a warning). Benign warnings (lossless encoding conversion,
+    /// OCR tolerance) leave this false so consumers do not mislabel complete text.
+    #[serde(default)]
+    pub extraction_incomplete: bool,
 }
 
 impl IngestResult {
     /// 缺工具/不支持时的占位结果（warning 文案，无 markdown）。
     ///
-    /// 字段默认与既有字面量逐字段一致：`markdown: None`、`token_estimate: 0`、
+    /// `markdown: None` means no extracted body is available, so
+    /// `extraction_incomplete` is true (inner failures must propagate the
+    /// completeness signal upward); `token_estimate: 0`,
     /// `warning: Some(warning)`，`path` 由 `path.to_string_lossy()` 还原（与各
     /// ingest 函数顶部预计算的 `path_str` 等价）。
     pub fn warning(
@@ -193,6 +201,7 @@ impl IngestResult {
             token_estimate: 0,
             byte_size,
             warning: Some(warning.into()),
+            extraction_incomplete: true,
         }
     }
 
@@ -217,6 +226,7 @@ impl IngestResult {
             token_estimate,
             byte_size,
             warning: None,
+            extraction_incomplete: false,
         }
     }
 
@@ -231,6 +241,7 @@ impl IngestResult {
             token_estimate: 0,
             byte_size,
             warning: None,
+            extraction_incomplete: false,
         }
     }
 }
@@ -618,6 +629,7 @@ mod tests {
             token_estimate: 0,
             byte_size: 5,
             warning: Some("缺工具".into()),
+            extraction_incomplete: true,
         };
         assert_eq!(via_ctor.kind, literal.kind);
         assert_eq!(via_ctor.basename, literal.basename);
@@ -629,6 +641,11 @@ mod tests {
         assert_eq!(via_ctor.token_estimate, literal.token_estimate);
         assert_eq!(via_ctor.byte_size, literal.byte_size);
         assert_eq!(via_ctor.warning, literal.warning);
+        assert_eq!(
+            via_ctor.extraction_incomplete,
+            literal.extraction_incomplete
+        );
+        assert!(via_ctor.extraction_incomplete);
 
         // with_markdown()：markdown Some、token_estimate=estimate_tokens、warning None。
         let md = "# 标题\n正文内容".to_string();
@@ -641,6 +658,7 @@ mod tests {
             token_estimate: estimate_tokens(&md),
             byte_size: 5,
             warning: None,
+            extraction_incomplete: false,
         };
         assert_eq!(via_ctor.kind, literal.kind);
         assert_eq!(via_ctor.path, literal.path);
@@ -648,6 +666,10 @@ mod tests {
         assert_eq!(via_ctor.token_estimate, literal.token_estimate);
         assert_eq!(via_ctor.byte_size, literal.byte_size);
         assert_eq!(via_ctor.warning, literal.warning);
+        assert_eq!(
+            via_ctor.extraction_incomplete,
+            literal.extraction_incomplete
+        );
 
         // placeholder()：markdown None、token_estimate 0、warning None。
         let via_ctor = IngestResult::placeholder("image", &basename, &tmp, 5);
@@ -658,8 +680,18 @@ mod tests {
         assert_eq!(via_ctor.token_estimate, 0);
         assert_eq!(via_ctor.byte_size, 5);
         assert!(via_ctor.warning.is_none());
+        assert!(!via_ctor.extraction_incomplete);
 
         std::fs::remove_file(&tmp).ok();
+    }
+
+    #[test]
+    fn ingest_result_deserializes_without_extraction_incomplete_field() {
+        let legacy = r#"{"kind":"text","basename":"a.txt","path":"/tmp/a.txt","markdown":"hi","token_estimate":2,"byte_size":2,"warning":null}"#;
+        let result: IngestResult =
+            serde_json::from_str(legacy).expect("旧缓存的 JSON 必须可反序列化");
+        assert!(!result.extraction_incomplete);
+        assert_eq!(result.markdown.as_deref(), Some("hi"));
     }
 
     #[test]
@@ -816,6 +848,40 @@ mod tests {
                 "{name} 应标编码转换 warning,实际={:?}",
                 r.warning
             );
+            assert!(
+                r.warning.as_deref().unwrap_or("").contains("猜测"),
+                "{name} 应说明 GB18030 为猜测解码,实际={:?}",
+                r.warning
+            );
+            assert!(
+                r.extraction_incomplete,
+                "{name} 的 GB18030 解码是猜测(源编码未声明),必须标记不完整"
+            );
+        }
+    }
+
+    #[test]
+    fn ingest_lossy_decode_fallback_is_marked_incomplete() {
+        // 0xFF is neither valid UTF-8 nor a valid GB18030 sequence: the
+        // from_utf8_lossy fallback leaves replacement characters in the body
+        // and must mark extraction_incomplete=true.
+        let bytes = b"lossy-\xff-body";
+        for name in ["lossy_notes.txt", "lossy_notes.custom"] {
+            let p = write_tmp(name, bytes);
+            let r = ingest(&p);
+            std::fs::remove_file(&p).ok();
+            assert_eq!(r.kind, "text", "{name} 应嗅探为 text");
+            let md = r.markdown.expect("lossy 兜底仍应产出正文");
+            assert!(md.contains('\u{fffd}'), "{name} lossy 正文应含替换符");
+            assert!(
+                r.warning.as_deref().unwrap_or("").contains("替换符"),
+                "{name} 应标 lossy warning,实际={:?}",
+                r.warning
+            );
+            assert!(
+                r.extraction_incomplete,
+                "{name} 有损解码必须标记 extraction_incomplete"
+            );
         }
     }
 
@@ -909,6 +975,10 @@ mod tests {
             "应明确提示发生 UTF-16 转换,实际={:?}",
             r.warning
         );
+        assert!(
+            !r.extraction_incomplete,
+            "UTF-16 无损转码是良性告警,不得标记不完整"
+        );
     }
 
     #[test]
@@ -938,6 +1008,10 @@ mod tests {
                 r.warning.as_deref().unwrap_or("").contains("无 BOM UTF-16"),
                 "{name} 应提示无 BOM UTF-16 转换,实际={:?}",
                 r.warning
+            );
+            assert!(
+                !r.extraction_incomplete,
+                "{name} 无 BOM UTF-16 无损转码不得标记不完整"
             );
         }
     }
@@ -991,7 +1065,8 @@ mod tests {
         // 全 NUL 稀疏 .txt:set_len 直接补出 20 MiB + 1 的稀疏体量;.txt 走
         // classify 直进文本摄入(不经过嗅探),NUL 内容不影响判定——本钉只证明
         // 尺寸门放行 + 全管线完成。
-        let tmp = std::env::temp_dir().join("pinvou3-ingest-legacy-cap-test.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("pinvou3-ingest-legacy-cap-test.txt");
         std::fs::File::create(&tmp)
             .unwrap()
             .set_len(20 * 1024 * 1024 + 1)
@@ -1002,7 +1077,6 @@ mod tests {
         );
         let r = ingest(&tmp);
         assert_eq!(r.kind, "text", "该体积必须走完文本摄入管线");
-        std::fs::remove_file(&tmp).ok();
     }
 
     #[test]
