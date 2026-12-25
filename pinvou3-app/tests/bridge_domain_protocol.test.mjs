@@ -293,7 +293,11 @@ const expectedProtocolHashes = {
   // chat:transient_error listen(...) callback (agent_id 0 stays
   // presentation-only). Hydration/merge and cached-restore/edit predicates sit
   // outside the hashed invoke/listen spans.
-  chat: 'f081e1185178fbab1ce905b0105070fb61351b793c8341846b6710d80a8253ec',
+  // Recomputed for the PR #1037 follow-up wave: the chat:transient_error
+  // listener now calls the shared recoveryAgentId predicate directly instead
+  // of an inline agent_id fallback (same foreground/child routing, no new
+  // event or payload surface — only the captured listener body text moves).
+  chat: '6c65dec6ce750f3cd5d432429cfc248c3e87a35383f525420a57a6dbab7a946b',
 
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
@@ -514,7 +518,13 @@ const expectedProtocolHashes = {
   // routing inside the chat:transient_error listen(...) callback. Cached
   // restore, authority reconcile, and editLastTurn predicate changes sit
   // outside the hashed invoke/listen call spans.
-  webWireSurface: '034e14b85fea712cd32db63a9888d7f7ad8283fbe95ff2b83f07043479cf4ec3',
+  // Recomputed for the PR #1037 follow-up wave: the web chat:transient_error
+  // listener now calls the shared recoveryAgentId predicate directly instead
+  // of an inline agent_id fallback (same foreground/child routing), and the
+  // cached-restore dedupe moved to the shared
+  // PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices body outside
+  // the hashed spans. No new command or event surface.
+  webWireSurface: '92d0776f6502042c16d14534e42f64625c473a18ca45d0078eea363425c44654',
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {

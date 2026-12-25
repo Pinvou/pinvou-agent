@@ -1151,7 +1151,6 @@ test('P1-6 stale local ui_turn_index never overwrites hydrated turn error and 30
   assert.equal(turns[1].status, 'Completed', 'unpaired local turn maps to its own user bubble');
 
   // 30s client clock skew: local start still maps to backend turn without duplication.
-  const skewT0 = Date.now() - 30_000;
   const skewLane = createNativeLane();
   appendLocalUserMessage(skewLane, 'skew turn');
   const localStart = skewLane.timeline.find(event => event.event === 'user_start');
@@ -1166,7 +1165,9 @@ test('P1-6 stale local ui_turn_index never overwrites hydrated turn error and 30
     ['turn_skew'], '30s skew local start pairs onto backend start');
   assert.ok(skewLane.timeline.filter(event => event.event === 'model_recovery')
     .every(event => event.turn_id === 'turn_skew'), 'recovery row stays on mapped backend turn');
-  assert.ok(skewT0);
+  const pairedSkewStart = skewLane.timeline.find(event => event.event === 'user_start' && event.turn_id === 'turn_skew');
+  assert.equal(pairedSkewStart.timestamp - localStart.timestamp, 30_000,
+    'precondition: the paired fixture timestamps really carry the +30s server-ahead skew');
 
   // Multi-turn op-less skew with an exact anchor calibrating clock offset:
   // local clock runs 30s ahead of backend timestamps; the second op-less turn

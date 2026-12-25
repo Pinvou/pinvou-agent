@@ -1382,6 +1382,10 @@ try {
   assert.equal(timedLane.items.filter(item => item.modelRecovery?.operation_id === 'fg-wait-1').length, 1, 'repeated hydration must not duplicate a persisted wait');
 
   const closedLane = createNativeLane();
+  // busy:true makes the closure assertion discriminating: a live turn reload
+  // would fail-open keep an open waiting row, so only timeline closure (not
+  // idle liveness) can explain the dropped row here (mirrors the busy matrix
+  // fixtures below).
   hydrateNativeLane(closedLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'closed' }] }] }, [
     { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundWaiting },
@@ -1541,8 +1545,9 @@ try {
       { turn_id: 'turn-2', event: 'user_start', timestamp: 2000 },
       { turn_id: 'turn-2', event: 'model_recovery', timestamp: 2001, model_recovery: sameReceipt },
     ], { language: 'en', busy: true });
-    // Prior live timeline carries a ui_native_* row for the second turn that
-    // maps to turn-2; the merge must keep both turns' receipts.
+    // The first hydration's fetched timeline already carries the turn-2
+    // recovery row; the second (partial) hydrate must keep both turns'
+    // receipts instead of collapsing equal-content rows across turns.
     const priorRow = multiTurn.timeline.find(event => event.event === 'model_recovery' && event.turn_id === 'turn-2');
     assert.ok(priorRow, 'precondition: turn-2 recovery row exists');
     hydrateNativeLane(multiTurn, persistedUser, [
