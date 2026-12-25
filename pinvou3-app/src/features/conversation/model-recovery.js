@@ -335,7 +335,8 @@ export function analyzeRecoveryTimeline(events = []) {
   // lineage on the same non-null outer turn, and only while that candidate is
   // the single open lineage on that (agent_id, outerTurnId):
   // - An op-bearing non-waiting terminal settles a unique open no-op waiting
-  //   entry with the same attempt signature (cold-remount mixed-form terminal).
+  //   entry with the same lineage (agent + max_attempts) and monotonic attempt
+  //   (cold-remount mixed-form terminal).
   // - An op-less waiting heartbeat may mirror a unique open op-keyed waiting
   //   entry when retry deadlines are within 5s (preserving its operation_id).
   // Op-bearing waiting receipts never adopt into a no-op entry, and op-less
@@ -392,11 +393,20 @@ export function analyzeRecoveryTimeline(events = []) {
       return;
     }
     if (adoptReceiptEntry(receipt, turnId, key)) return;
-    if (receipt.state !== 'waiting' && agentId && !recoveryOperationId(receipt)) {
-      // Unmatched op-less child terminal: no positive lineage target, so record
-      // nothing (mirrors live upsertRecoveryNotice ignoring it) and leave all
-      // open lineages untouched.
-      return;
+    if (receipt.state !== 'waiting' && !recoveryOperationId(receipt)) {
+      if (agentId) {
+        // Unmatched op-less child terminal: no positive lineage target, so record
+        // nothing (mirrors live upsertRecoveryNotice ignoring it) and leave all
+        // open lineages untouched.
+        return;
+      }
+      // Anonymous op-less foreground terminal with no turn-keyed target: when
+      // an op-bearing foreground wait is still open on this turn it is an
+      // unmatched passthrough, not a new visible interrupted lineage (mirrors
+      // live upsert suppression and keeps hydrate parity).
+      const openOpForeground = openEntriesOnOuterTurn(null, turnId)
+        .some(entry => !entry.closed && entry.receipt.state === 'waiting' && recoveryOperationId(entry.receipt));
+      if (openOpForeground) return;
     }
     const created = {
       receipt,
@@ -465,7 +475,7 @@ export function analyzeRecoveryTimeline(events = []) {
       const direct = byKey.get(`turn\u0000${agentKey}\u0000${turnFilter}`);
       if (direct) return { entry: direct, tiedEntries: [] };
     }
-    const pool = entriesByAgent.get(agentKey) || [];
+    const pool = [...(entriesByAgent.get(agentKey) || [])];
     const innerTurn = nonEmptyStringOrNull(receipt.turn_id);
     const expectedAttempt = recoveryAttempt(receipt);
     if (operationId) {
@@ -487,11 +497,22 @@ export function analyzeRecoveryTimeline(events = []) {
       // turn known to this analysis, retry namespace-independent on any real
       // outer turn entry with compatible inner identity (unique match or tie).
       if (knownTurnIds.has(turnFilter)) return { entry: null, tiedEntries: [] };
-      return selectBestMatch(
-        pool,
-        entry => entry.turnId != null
+      const expectedMaxAttempts = recoveryMaxAttempts(receipt);
+      const compatible = pool.filter(entry => (
+        entry.turnId != null
           && String(entry.turnId) !== turnFilter
-          && (!innerTurn || !recoveryTurnId(entry.receipt) || recoveryTurnId(entry.receipt) === innerTurn),
+          && (!innerTurn || !recoveryTurnId(entry.receipt) || recoveryTurnId(entry.receipt) === innerTurn)
+          && (expectedMaxAttempts == null || recoveryMaxAttempts(entry.receipt) == null
+            || recoveryMaxAttempts(entry.receipt) === expectedMaxAttempts)
+      ));
+      // Prefer open waiting candidates: a closed older attempt must not hide a
+      // currently open retry lineage. Ambiguous ties among open candidates fail
+      // open via isReceiptClosed's all-closed tie rule.
+      const openCandidates = compatible.filter(entry => !entry.closed && entry.receipt.state === 'waiting');
+      const fallbackPool = openCandidates.length ? openCandidates : compatible;
+      return selectBestMatch(
+        fallbackPool,
+        () => true,
         entry => receiptFallbackScore(entry, innerTurn, expectedAttempt, true),
       );
     }
@@ -639,15 +660,22 @@ function crossFormRecoveryItemMatch(left, right) {
   const rightOuter = recoveryItemOuterTurn(right);
   if (leftOuter || rightOuter) {
     if (!leftOuter || !rightOuter || leftOuter !== rightOuter) return false;
-  } else if (recoveryTurnId(leftReceipt) !== recoveryTurnId(rightReceipt)) {
-    return false;
+  } else {
+    // Without an owning outer turn, require an explicit matching inner turn so
+    // concurrent child lineages on the same agent are never conflated.
+    const leftInner = recoveryTurnId(leftReceipt);
+    const rightInner = recoveryTurnId(rightReceipt);
+    if (!leftInner || !rightInner || leftInner !== rightInner) return false;
   }
   if (recoveryMaxAttempts(leftReceipt) !== recoveryMaxAttempts(rightReceipt)) return false;
   const leftAttempt = numericAttempt(leftReceipt);
   const rightAttempt = numericAttempt(rightReceipt);
+  if (leftAttempt == null || rightAttempt == null) return false;
   // Same cross-form lineage across retry attempts (attempt N -> N+1) matches
-  // so rollback dedupe/merge never duplicates one lineage's two wire forms.
-  return leftAttempt != null && rightAttempt != null;
+  // so rollback dedupe/merge never duplicates one lineage's two wire forms,
+  // but never in a regressive direction (concurrent/older attempts must not
+  // steal a newer lineage when outer turn scoping is absent).
+  return leftAttempt <= rightAttempt;
 }
 
 function matchRestoredNotice(item, currList, used) {
@@ -843,6 +871,19 @@ export function upsertRecoveryNotice(receipt, items, addItem, language, owningTu
     // single-lineage closure target): ignore consistently with the analyzer so
     // no phantom stopped/interrupted bubble appears beside open op waits.
     return true;
+  }
+  if (!existing && receipt.state !== 'waiting' && !agentId && !operationId) {
+    // Anonymous op-less foreground terminal: when an op-bearing foreground wait
+    // is open in scope, this is an unmatched passthrough (not a second visible
+    // interrupted card); ignore it consistently with hydration/analyzer.
+    const innerTurn = recoveryTurnId(receipt);
+    const hasOpenOpCard = list.some((item, index) => (
+      isActiveRecoveryNotice(item)
+        && recoveryAgentId(item.modelRecovery) === null
+        && Boolean(recoveryOperationId(item.modelRecovery))
+        && inClosureFallbackScope(index, nonEmptyStringOrNull(item.recoveryTurnId), agentId, scopeTurn, lastUserIndex + 1, innerTurn)
+    ));
+    if (hasOpenOpCard) return true;
   }
   if (!text) {
     if (existing) {

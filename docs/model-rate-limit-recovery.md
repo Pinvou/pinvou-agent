@@ -121,11 +121,16 @@ Notice identity and closure share one operation/lineage model: receipts with an
 single-lineage cross-form transitions during wire identity changes, including
 attempt N to N+1, and an op-less terminal never closes an op-bearing wait or
 creates a phantom terminal bubble beside it). Cached notice closure resolves
-local `ui_*` turn ids against backend `turn_*` timeline ids by unique lineage
-when the filter turn is unknown to the timeline. Disk timeline rows can lag
-live receipts, so unrecorded `operation_id` child waits stay open on fail-open
-checks, while foreground waits close once their owning turn finishes even if
-the receipt row itself was not persisted. `recovered` and `interrupted` are
+local `ui_*` turn ids against backend `turn_*` timeline ids by compatible
+lineage (same agent/max-attempts and inner turn when present) when the filter
+turn is unknown to the timeline; open waiting candidates are preferred and
+ambiguous open candidates fail open instead of hiding an active wait, while a
+unique closed candidate (or an all-closed tie) stays closed. Disk timeline rows
+can lag live receipts, so unrecorded `operation_id` child waits stay open on
+fail-open checks, while foreground waits close once their owning turn finishes
+even if the receipt row itself was not persisted. An anonymous op-less
+foreground terminal arriving beside a still-open op-bearing wait is ignored on
+both live and hydrated lanes instead of rendering a second interrupted bubble. `recovered` and `interrupted` are
 episode-final: an equal/lower-attempt `stopped` or `cancelled` row neither
 replaces them nor unlocks a later reopen. `cancelled` and `stopped`
 observations reopen on a strictly newer attempt; after
