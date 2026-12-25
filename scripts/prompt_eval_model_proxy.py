@@ -30,12 +30,44 @@ MAX_WIRE_SHAPES_BYTES = 1024 * 1024
 MAX_PROXY_CONCURRENCY = 16
 HANDLER_TIMEOUT_SECONDS = 3
 BODY_READ_DEADLINE_SECONDS = 15
+OVERLOAD_RESPONSE = (b"HTTP/1.1 503 Service Unavailable\r\n"
+                     b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+MAX_OVERLOAD_DRAIN_WORKERS = 4
+HEADER_READ_DEADLINE_SECONDS = 15
+IDLE_KEEPALIVE_TIMEOUT_SECONDS = 120
 PUBLIC_PARAMETERS = frozenset({
     "model", "stream", "temperature", "top_p", "top_k", "max_tokens",
     "max_completion_tokens", "reasoning_effort", "thinking", "enable_thinking",
     "chat_template_kwargs", "presence_penalty", "frequency_penalty", "seed",
     "tool_choice", "parallel_tool_calls",
 })
+
+
+def drain_socket_bounded(sock, budget):
+    """Drain arriving bytes before close so the peer sees a clean FIN, not RST.
+
+    Closing a socket with unread bytes in the kernel receive queue emits TCP
+    RST, which can discard a queued rejection response before the peer reads it.
+    """
+    try:
+        sock.setblocking(False)
+        deadline = time.monotonic() + budget
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            ready, _, _ = select.select([sock], [], [], min(0.05, deadline - now))
+            if not ready:
+                break
+            if not sock.recv(65536):
+                break
+    except OSError:
+        pass
+    finally:
+        try:
+            sock.setblocking(True)
+        except OSError:
+            pass
 
 
 class BoundedThreadingMixIn:
@@ -47,36 +79,49 @@ class BoundedThreadingMixIn:
 
     def __init__(self, *args, **kwargs):
         self._handler_slots = threading.BoundedSemaphore(MAX_PROXY_CONCURRENCY)
+        self._overload_drainers = threading.BoundedSemaphore(MAX_OVERLOAD_DRAIN_WORKERS)
         super().__init__(*args, **kwargs)
+
+    def _close_overloaded_request(self, request):
+        try:
+            try:
+                request.sendall(OVERLOAD_RESPONSE)
+            except OSError:
+                pass
+            drain_socket_bounded(request, budget=0.5)
+        finally:
+            try:
+                self.shutdown_request(request)
+            finally:
+                self._overload_drainers.release()
 
     def process_request(self, request, client_address):
         if not self._handler_slots.acquire(blocking=False):
+            # Never run a multi-hundred-ms drain on the single accept loop:
+            # many rejected tricklers would serialize accept() for all clients.
+            # Offload drain to a small bounded set of worker threads instead.
+            if not self._overload_drainers.acquire(blocking=False):
+                try:
+                    request.sendall(OVERLOAD_RESPONSE)
+                except OSError:
+                    pass
+                drain_socket_bounded(request, budget=0.02)
+                self.shutdown_request(request)
+                return
             try:
-                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
-                                b"Content-Length: 0\r\nConnection: close\r\n\r\n")
-            except OSError:
-                pass
-            # close() with unread request bytes queued makes TCP send RST,
-            # which can discard the 503 before the client reads it. Drain
-            # already-arriving bytes non-blockingly within a short budget so
-            # shutdown_request closes with a clean FIN.
-            try:
-                request.setblocking(False)
-                deadline = time.monotonic() + 0.5
-                while True:
-                    now = time.monotonic()
-                    if now >= deadline:
-                        break
-                    ready, _, _ = select.select(
-                        [request], [], [], min(0.05, deadline - now))
-                    if not ready:
-                        break
-                    chunk = request.recv(65536)
-                    if not chunk:
-                        break
-            except OSError:
-                pass
-            self.shutdown_request(request)
+                threading.Thread(target=self._close_overloaded_request,
+                                 args=(request,), daemon=True).start()
+            except Exception:
+                self._overload_drainers.release()
+                try:
+                    request.sendall(OVERLOAD_RESPONSE)
+                except OSError:
+                    pass
+                drain_socket_bounded(request, budget=0.02)
+                self.shutdown_request(request)
+            except BaseException:
+                self._overload_drainers.release()
+                raise
             return
         thread = threading.Thread(target=self._process_bounded_request,
                                   args=(request, client_address))
@@ -87,6 +132,12 @@ class BoundedThreadingMixIn:
             self._handler_slots.release()
             self.shutdown_request(request)
             raise
+
+    def handle_error(self, request, client_address):
+        # Never dump raw tracebacks to stderr: upstream/header-building errors
+        # can embed secret header values, and routine client disconnects are
+        # expected during cancelled trials.
+        pass
 
     def _process_bounded_request(self, request, client_address):
         try:
@@ -100,6 +151,92 @@ class BoundedThreadingMixIn:
             self._handler_slots.release()
 
 
+class _HeaderDeadlineStream:
+    """File-like wrapper enforcing a wall-clock deadline across header reads.
+
+    Every refill performs at most one underlying read1() call and re-checks the
+    monotonic deadline on each chunk, so a client dribbling bytes faster than
+    the per-recv socket timeout cannot hold a handler slot past the header
+    budget. Bytes read past a line end are buffered for subsequent reads so a
+    request body arriving with the headers is never lost.
+    """
+
+    def __init__(self, connection, raw):
+        self._connection = connection
+        self._raw = raw
+        self._buffer = bytearray()
+        self._deadline = None
+
+    def has_buffered_data(self):
+        return bool(self._buffer)
+
+    def begin_headers(self, budget_seconds):
+        self._deadline = time.monotonic() + budget_seconds
+
+    def end_headers(self):
+        self._deadline = None
+        try:
+            self._connection.settimeout(IDLE_KEEPALIVE_TIMEOUT_SECONDS)
+        except OSError:
+            pass
+
+    def _apply_read_timeout(self):
+        if self._deadline is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("request header read deadline exceeded")
+            self._connection.settimeout(min(remaining, IDLE_KEEPALIVE_TIMEOUT_SECONDS))
+        else:
+            self._connection.settimeout(IDLE_KEEPALIVE_TIMEOUT_SECONDS)
+
+    def readline(self, size=-1):
+        size = -1 if size is None else size
+        while True:
+            search_end = len(self._buffer) if size < 0 else min(size, len(self._buffer))
+            newline = self._buffer.find(b"\n", 0, search_end)
+            if newline != -1:
+                end = newline + 1
+                break
+            if 0 <= size <= len(self._buffer):
+                end = size
+                break
+            self._apply_read_timeout()
+            chunk = self._raw.read1(65536)
+            if not chunk:
+                end = len(self._buffer)
+                break
+            self._buffer.extend(chunk)
+        data = bytes(self._buffer[:end])
+        del self._buffer[:end]
+        return data
+
+    def read1(self, size=-1):
+        if self._buffer:
+            end = len(self._buffer) if size is None or size < 0 else min(size, len(self._buffer))
+            data = bytes(self._buffer[:end])
+            del self._buffer[:end]
+            return data
+        return self._raw.read1(size)
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            data = self.read1()
+            rest = self._raw.read()
+            return data + (rest or b"")
+        chunks = []
+        remaining = size
+        while remaining > 0:
+            chunk = self.read1(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
 class UnixHTTPServer(BoundedThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
@@ -111,6 +248,21 @@ class LocalHTTPServer(BoundedThreadingMixIn, ThreadingHTTPServer):
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def validate_upstream_key(key):
+    """Return a stripped, HTTP-header-safe upstream API key or fail with a
+    static (credential-free) configuration error before serving."""
+    if not isinstance(key, str):
+        raise ValueError("configured model credential must be a string")
+    stripped = key.strip(" \t\r\n")
+    if not stripped or any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in stripped):
+        raise ValueError("configured model credential is empty or contains invalid characters")
+    try:
+        stripped.encode("latin-1")
+    except UnicodeEncodeError:
+        raise ValueError("configured model credential is not latin-1 encodable") from None
+    return stripped
 
 
 def resolve_key(cli, home_template, model_id):
@@ -163,7 +315,7 @@ class ModelProxy:
             "endpoint_mode": profile.get("endpoint_mode"),
             "credential_ref": profile.get("credential_ref"),
         }
-        self._key = resolve_key(cli, home_template, model_id)
+        self._key = validate_upstream_key(resolve_key(cli, home_template, model_id))
         self._capability = secrets.token_urlsafe(32)
         base_url = profile["base_url"].rstrip("/")
         if urlsplit(base_url).scheme not in {"http", "https"}:
@@ -177,7 +329,61 @@ class ModelProxy:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
-            timeout = HANDLER_TIMEOUT_SECONDS
+            timeout = IDLE_KEEPALIVE_TIMEOUT_SECONDS
+            body_chunk_timeout = HANDLER_TIMEOUT_SECONDS
+
+            def setup(self):
+                super().setup()
+                self._served_requests = 0
+                self._fresh_connection_started = time.monotonic()
+                self._header_stream = _HeaderDeadlineStream(self.connection, self.rfile)
+                self.rfile = self._header_stream
+
+            def handle_one_request(self):
+                # Established keep-alive idle waits use IDLE_KEEPALIVE_TIMEOUT_SECONDS;
+                # a brand-new connection that never sends byte one still gets only
+                # HEADER_READ_DEADLINE_SECONDS. The fresh-connection wait and the
+                # header-read budget share one wall-clock deadline so a first byte
+                # arriving near the select deadline cannot earn a second full budget.
+                if not self._header_stream.has_buffered_data():
+                    if self._served_requests:
+                        idle_budget = IDLE_KEEPALIVE_TIMEOUT_SECONDS
+                        header_budget = HEADER_READ_DEADLINE_SECONDS
+                    else:
+                        remaining = (HEADER_READ_DEADLINE_SECONDS
+                                     - (time.monotonic() - self._fresh_connection_started))
+                        if remaining <= 0:
+                            self.close_connection = True
+                            return
+                        idle_budget = remaining
+                        header_budget = remaining
+                    try:
+                        self.connection.settimeout(idle_budget)
+                        ready, _, _ = select.select([self.connection], [], [], idle_budget)
+                    except OSError:
+                        self.close_connection = True
+                        return
+                    if not ready:
+                        self.close_connection = True
+                        return
+                    if not self._served_requests:
+                        header_budget = (HEADER_READ_DEADLINE_SECONDS
+                                         - (time.monotonic() - self._fresh_connection_started))
+                        if header_budget <= 0:
+                            self.close_connection = True
+                            return
+                else:
+                    header_budget = HEADER_READ_DEADLINE_SECONDS
+                self._header_stream.begin_headers(header_budget)
+                try:
+                    super().handle_one_request()
+                    self._served_requests += 1
+                finally:
+                    self._header_stream.end_headers()
+                    try:
+                        self.connection.settimeout(IDLE_KEEPALIVE_TIMEOUT_SECONDS)
+                    except OSError:
+                        pass
 
             def log_message(self, *_args):
                 pass
@@ -188,16 +394,35 @@ class ModelProxy:
             def do_POST(self):
                 self.forward()
 
-            def reject(self, code):
-                self.close_connection = True
+            def send_error(self, code, message=None, explain=None):
+                stream = getattr(self, "_header_stream", None)
+                if stream is not None:
+                    # Error responses are written after header parsing ends;
+                    # do not inherit the leftover header-read deadline.
+                    stream.end_headers()
                 try:
-                    self.send_error(code)
+                    super().send_error(code, message, explain)
+                finally:
+                    if self.close_connection:
+                        self._drain_reject_body(0.1 if code == 408 else 0.3)
+
+            def _drain_reject_body(self, budget):
+                if getattr(self, "_reject_drained", False):
+                    return
+                self._reject_drained = True
+                try:
+                    self.wfile.flush()
                 except OSError:
                     pass
+                # Runs on a handler thread (never the accept loop): drain unread
+                # request bytes so clients receive the HTTP status before FIN.
+                drain_socket_bounded(self.connection, budget=budget)
+
+            def reject(self, code, message=None):
+                self.close_connection = True
+                self.send_error(code, message)
 
             def content_length(self):
-                if self.headers.get_all("Transfer-Encoding"):
-                    return None, 400
                 values = self.headers.get_all("Content-Length")
                 if values is None or len(values) != 1:
                     return None, 400
@@ -213,17 +438,25 @@ class ModelProxy:
                 return length, 200
 
             def forward(self):
+                # Header parsing is complete; restore the idle/response write
+                # timeout before any GET (or Content-Length: 0 POST) response
+                # streaming inherits the leftover header-read deadline.
+                self._header_stream.end_headers()
                 # compare_digest 的 str 形态要求两侧均为纯 ASCII：http.client
                 # 允许 latin-1 可编码的头部值，非 ASCII 直接 TypeError 会让
                 # 处理线程裸崩、连接硬断而非干净 403（round-h 评审 P3）。
                 auth = self.headers.get("Authorization", "")
                 if not hmac.compare_digest(auth.encode("utf-8", "surrogatepass"),
                                            ("Bearer " + owner._capability).encode()):
-                    self.send_error(403)
+                    self.reject(403)
                     return
-                path = urlsplit(self.path).path
+                try:
+                    path = urlsplit(self.path).path
+                except ValueError:
+                    self.reject(400)
+                    return
                 if path not in {"/v1/chat/completions", "/v1/models", "/v1/responses"}:
-                    self.send_error(404)
+                    self.reject(404)
                     return
                 if self.headers.get_all("Transfer-Encoding"):
                     self.reject(400)
@@ -235,7 +468,7 @@ class ModelProxy:
                         self.reject(status)
                         return
                     deadline = time.monotonic() + BODY_READ_DEADLINE_SECONDS
-                    handler_timeout = self.timeout if self.timeout is not None else HANDLER_TIMEOUT_SECONDS
+                    handler_timeout = self.body_chunk_timeout
                     chunks = []
                     remaining = length
                     try:
@@ -260,9 +493,17 @@ class ModelProxy:
                         return
                     finally:
                         try:
-                            self.connection.settimeout(handler_timeout)
+                            self.connection.settimeout(IDLE_KEEPALIVE_TIMEOUT_SECONDS)
                         except OSError:
                             pass
+                elif self.headers.get_all("Content-Length") is not None:
+                    # GET bodies are not part of the forwarded contract. Reject
+                    # non-empty bodies and close so unread bytes are never
+                    # parsed as the next request on a pooled connection.
+                    length, status = self.content_length()
+                    if length is None or length != 0:
+                        self.reject(status if length is None else 400)
+                        return
                 if body:
                     try:
                         payload = json.loads(body)
@@ -333,17 +574,10 @@ class ModelProxy:
                         response = build_opener(NoRedirect(), ForwardHTTP(), ForwardHTTPS()).open(request, timeout=240)
                     except HTTPError as error:
                         response = error
-                    except (OSError, URLError, http.client.HTTPException):
-                        # 上游在响应开始前失败（连接拒绝/重置/RemoteDisconnected）：
-                        # 客户端还连着、头部尚未发出，可交付干净的 502。若落到
-                        # 外层 ConnectionResetError 裸 return，沙箱内 agent 会挂
-                        # 到自身超时（评审 P2：RemoteDisconnected 兼具
-                        # ConnectionResetError 与 HTTPException 双重身份）。
-                        self.close_connection = True
-                        try:
-                            self.send_error(502, "configured model transport unavailable")
-                        except OSError:
-                            pass
+                    except (OSError, URLError, http.client.HTTPException, ValueError):
+                        # Upstream failed (or header ValueError) before any response
+                        # bytes: client is still connected, so send a sanitized 502.
+                        self.reject(502, "configured model transport unavailable")
                         return
                     responses.append(response)
                     with response:
@@ -363,11 +597,7 @@ class ModelProxy:
                                 # socketserver.handle_error 打印堆栈且无任何交代。
                                 # 块状体内补写的 502 行客户端解析为畸形块、回合
                                 # 响亮失败——好过静默挂到自身超时。
-                                self.close_connection = True
-                                try:
-                                    self.send_error(502, "configured model transport unavailable")
-                                except OSError:
-                                    pass
+                                self.reject(502, "configured model transport unavailable")
                                 return
                             if not chunk:
                                 break
@@ -376,13 +606,10 @@ class ModelProxy:
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
-                    return  # 客户端写侧断开：无处可回 502
-                except (OSError, URLError, http.client.HTTPException):
                     self.close_connection = True
-                    try:
-                        self.send_error(502, "configured model transport unavailable")
-                    except OSError:
-                        pass
+                    return  # 客户端写侧断开：无处可回 502
+                except (OSError, URLError, http.client.HTTPException, ValueError):
+                    self.reject(502, "configured model transport unavailable")
                 finally:
                     finished.set()
 

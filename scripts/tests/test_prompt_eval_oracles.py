@@ -659,6 +659,21 @@ class CheckCodeStaleBytecodeTests(unittest.TestCase):
         sys.dont_write_bytecode,
         "warmup subprocess cannot produce pyc under PYTHONDONTWRITEBYTECODE=1/-B")
 
+    @staticmethod
+    def _run_unittest_writing_local_pyc(root):
+        # Apple system Python defaults sys.pycache_prefix to ~/Library/Caches/
+        # com.apple.python and honors PYTHONPYCACHEPREFIX even with -B: force
+        # sys.pycache_prefix=None inside the warmup child so pyc lands in
+        # root/__pycache__, and drop cache-redirect env vars from its env.
+        env = dict(os.environ)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        program = ("import sys, runpy; sys.pycache_prefix = None; "
+                   "sys.argv = ['unittest', '-q']; "
+                   "runpy.run_module('unittest', run_name='__main__')")
+        return subprocess.run([sys.executable, "-c", program], cwd=root, env=env,
+                              capture_output=True, text=True)
+
     @STALE_BYTECODE_REQUIRES_WRITABLE_CACHE
     def test_same_second_same_size_rewrite_is_graded_from_disk(self):
         # 评审 P2：pyc 新鲜度只看源 mtime（秒）+ size。好代码先跑出 pyc，
@@ -679,8 +694,7 @@ class CheckCodeStaleBytecodeTests(unittest.TestCase):
             self.assertEqual(len(good), len(bad), "同尺寸改写才能命中 pyc 新鲜度盲区")
             (root / "calculator.py").write_text(good)
             (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
-            warm = subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=root,
-                                  capture_output=True, text=True)
+            warm = self._run_unittest_writing_local_pyc(root)
             self.assertEqual(warm.returncode, 0, warm.stderr)
             self.assertTrue((root / "__pycache__").is_dir(), "预热必须真实产生 pyc")
             stale_mtime = (root / "calculator.py").stat().st_mtime
@@ -692,8 +706,7 @@ class CheckCodeStaleBytecodeTests(unittest.TestCase):
             # 反向：坏代码的陈旧 pyc 也不得把改回的好代码判成 FAIL
             source.write_text(bad)
             os.utime(source, (stale_mtime, stale_mtime))
-            failing = subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=root,
-                                     capture_output=True, text=True)
+            failing = self._run_unittest_writing_local_pyc(root)
             self.assertNotEqual(failing.returncode, 0)
             source.write_text(good)
             os.utime(source, (stale_mtime, stale_mtime))
@@ -721,8 +734,7 @@ class CheckCodeStaleBytecodeTests(unittest.TestCase):
             source = root / "calculator.py"
             source.write_text(good)
             # 模型自己的运行（无 -B）产生合法 __pycache__，再 chmod 成不可写。
-            warm = subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=root,
-                                  capture_output=True, text=True)
+            warm = self._run_unittest_writing_local_pyc(root)
             self.assertEqual(warm.returncode, 0, warm.stderr)
             cache = root / "__pycache__"
             self.assertTrue(cache.is_dir(), "预热必须真实产生 pyc")
@@ -738,6 +750,60 @@ class CheckCodeStaleBytecodeTests(unittest.TestCase):
             finally:
                 if cache.exists():
                     os.chmod(cache, 0o700)
+
+    def test_external_pycache_prefix_stale_bytecode_is_not_trusted(self):
+        # Model-written PYTHONPYCACHEPREFIX redirects .pyc storage outside root:
+        # force_remove_pycache(root) cannot delete it, and -B does not stop Python
+        # from READING it. Child programs must force sys.pycache_prefix=None and
+        # scrub PYTHONPYCACHEPREFIX from the host runner env.
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "trial"
+            root.mkdir()
+            prefix_dir = base / "external-cache"
+            (root / "test_calculator.py").write_text(
+                "import unittest\nfrom calculator import discount\n"
+                "class DiscountTests(unittest.TestCase):\n"
+                "    def test_discount(self):\n        self.assertEqual(discount(100, 20), 80)\n")
+            good = "def discount(price, percent):\n    return price - price * percent / 100\n"
+            bad = good.replace("percent / 100", "percent % 100")
+            self.assertEqual(len(good), len(bad))
+            source = root / "calculator.py"
+            source.write_text(good)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+
+            warm_env = dict(os.environ, PYTHONPYCACHEPREFIX=str(prefix_dir))
+            warm_env.pop("PYTHONDONTWRITEBYTECODE", None)
+            warm = subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=root,
+                                  env=warm_env, capture_output=True, text=True)
+            self.assertEqual(warm.returncode, 0, warm.stderr)
+            external_pycs = list(prefix_dir.rglob("*.pyc"))
+            self.assertTrue(external_pycs, "warmup must populate the external cache prefix")
+
+            stale_mtime = source.stat().st_mtime
+            source.write_text(bad)
+            os.utime(source, (stale_mtime, stale_mtime))
+            with patch.dict(os.environ, {"PYTHONPYCACHEPREFIX": str(prefix_dir)}):
+                # Unittest suite must grade broken disk code, not the surviving
+                # stale good bytecode in the external cache directory.
+                self.assertFalse(suite.sandbox.run_unittest_bounded(root, subprocess, timeout=15))
+                # Oracle path must also ignore external stale bytecode.
+                (root / "calc_mod.py").write_text(good)
+                oracle_sample = ([100, 20],)
+                warm_oracle_env = dict(warm_env)
+                subprocess.run([sys.executable, "-c",
+                                "import sys; import calc_mod; sys.exit(0)"],
+                               cwd=root, env=warm_oracle_env, capture_output=True)
+                oracle_source = root / "calc_mod.py"
+                oracle_stale_mtime = oracle_source.stat().st_mtime
+                oracle_bad = good.replace("percent / 100", "percent % 100")
+                oracle_source.write_text(oracle_bad)
+                os.utime(oracle_source, (oracle_stale_mtime, oracle_stale_mtime))
+                self.assertFalse(suite.sandbox.run_randomized_oracle(
+                    root, subprocess, "calc_mod", "discount",
+                    sample=lambda rng: [100, 20],
+                    reference=lambda args: args[0] * (100 - args[1]) / 100,
+                    timeout=10, count=1, edge_calls=oracle_sample))
 
     def test_surviving_cache_fails_closed_instead_of_grading(self):
         # Round-3 review MAJOR-1 的兜底闸：即使强制清理仍留下 __pycache__
@@ -862,39 +928,52 @@ class VerifierRunnerDefaultAndProtocolTests(unittest.TestCase):
         return '{"a":' * depth + '1' + '}' * depth
 
     def test_default_runner_none_never_executes_model_code_on_host(self):
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
-            root = base / "trial"
-            root.mkdir()
-            marker = base / "outside-marker.txt"
-            (root / "test_probe.py").write_text(
-                "import pathlib, unittest\n"
-                f"pathlib.Path({str(marker)!r}).write_text('unsandboxed')\n"
-                "class T(unittest.TestCase):\n"
-                "    def test_ok(self):\n"
-                "        self.assertTrue(True)\n")
-            result = self.sandbox.run_unittest_bounded(root, timeout=10)
-            self.assertFalse(marker.exists(),
-                             "runner=None must never run model code on the host")
-            if not self.sandbox.isolation_available():
-                self.assertFalse(result)
+        # Markers live directly in /tmp: inside bwrap, --tmpfs /tmp masks host /tmp,
+        # so a sandboxed write succeeds into ephemeral tmpfs while the host file
+        # stays absent. Writing into the host tempdir itself would raise
+        # FileNotFoundError inside the sandbox because that directory is unmounted.
+        nonce = f"{os.getpid()}-{time.time_ns()}"
+        marker = Path("/tmp") / f"pinvou-unsandboxed-marker-{nonce}.txt"
+        oracle_marker = Path("/tmp") / f"pinvou-oracle-marker-{nonce}.txt"
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                root = base / "trial"
+                root.mkdir()
+                (root / "test_probe.py").write_text(
+                    "import pathlib, unittest\n"
+                    f"pathlib.Path({str(marker)!r}).write_text('unsandboxed')\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n"
+                    "        self.assertTrue(True)\n")
+                result = self.sandbox.run_unittest_bounded(root, timeout=10)
+                self.assertFalse(marker.exists(),
+                                 "runner=None must never run model code on the host")
+                if not self.sandbox.isolation_available():
+                    self.assertFalse(result)
+                else:
+                    self.assertTrue(result)
 
-            oracle_root = base / "oracle"
-            oracle_root.mkdir()
-            oracle_marker = base / "oracle-outside-marker.txt"
-            (oracle_root / "probe_oracle.py").write_text(
-                "import pathlib\n"
-                "def discount(price, percent):\n"
-                f"    pathlib.Path({str(oracle_marker)!r}).write_text('unsandboxed')\n"
-                "    return price * (100 - percent) / 100\n")
-            oracle_result = self.sandbox.run_randomized_oracle(
-                oracle_root, None, "probe_oracle", "discount",
-                sample=lambda rng: [100, 20], reference=lambda args: 80,
-                timeout=10, count=1, edge_calls=([100, 20],))
-            self.assertFalse(oracle_marker.exists(),
-                             "oracle runner=None must never run model code on the host")
-            if not self.sandbox.isolation_available():
-                self.assertFalse(oracle_result)
+                oracle_root = base / "oracle"
+                oracle_root.mkdir()
+                (oracle_root / "probe_oracle.py").write_text(
+                    "import pathlib\n"
+                    "def discount(price, percent):\n"
+                    f"    pathlib.Path({str(oracle_marker)!r}).write_text('unsandboxed')\n"
+                    "    return price * (100 - percent) / 100\n")
+                oracle_result = self.sandbox.run_randomized_oracle(
+                    oracle_root, None, "probe_oracle", "discount",
+                    sample=lambda rng: [100, 20], reference=lambda args: 80,
+                    timeout=10, count=1, edge_calls=([100, 20],))
+                self.assertFalse(oracle_marker.exists(),
+                                 "oracle runner=None must never run model code on the host")
+                if not self.sandbox.isolation_available():
+                    self.assertFalse(oracle_result)
+                else:
+                    self.assertTrue(oracle_result)
+        finally:
+            marker.unlink(missing_ok=True)
+            oracle_marker.unlink(missing_ok=True)
 
     def test_unittest_marker_recursion_error_returns_false(self):
         runner = self._FakeRunner(f"{self.sandbox.UNITTEST_MARKER}{{\"deep-unittest-marker\": 1}}\n")
@@ -951,7 +1030,131 @@ class VerifierRunnerDefaultAndProtocolTests(unittest.TestCase):
                 finally:
                     module.subprocess = original
                 source = (SCRIPTS / Path(module.__file__).name).read_text(encoding="utf-8")
-                self.assertIn("if __name__ == \"__main__\":\n    configure_verifier_subprocess()", source)
+                self.assertIn("if __name__ == \"__main__\":\n    main()", source)
+                self.assertIn("def main(", source)
+                self.assertIn("configure_verifier_subprocess()", source)
+
+    def test_bwrap_less_cli_entry_refuses_before_run_or_audit(self):
+        audit_spec = importlib.util.spec_from_file_location(
+            "audit_for_cli_guard", SCRIPTS / "audit-prompt-eval.py")
+        audit = importlib.util.module_from_spec(audit_spec)
+        audit_spec.loader.exec_module(audit)
+        original_suite_subprocess = suite.subprocess
+        original_audit_subprocess = audit.subprocess
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                out = base / "suite-out"
+                suite_argv = ["--binary", str(base / "b"), "--home-template", str(base / "h"),
+                              "--model-id", "m", "--variant", "v", "--output", str(out)]
+                with patch.object(suite.sandbox, "isolation_available", return_value=False), \
+                        patch.object(suite, "run") as suite_run:
+                    with self.assertRaises(SystemExit):
+                        suite.main(suite_argv)
+                    suite_run.assert_not_called()
+                    self.assertFalse(out.exists(), "refusal must happen before output dir creation")
+
+                    captured = []
+                    with patch.object(suite, "run", side_effect=lambda a: captured.append(a)), \
+                            contextlib.redirect_stderr(io.StringIO()):
+                        suite.main(suite_argv + ["--allow-unsandboxed-verifier"])
+                    self.assertEqual(len(captured), 1)
+                    self.assertTrue(captured[0].unsandboxed_verifier)
+                    self.assertIs(suite.subprocess, suite._HOST_SUBPROCESS)
+
+                with patch.object(suite.sandbox, "isolation_available", return_value=True), \
+                        patch.object(suite.sandbox, "self_test"), \
+                        patch.object(suite, "run"):
+                    suite.main(suite_argv)
+                    self.assertIs(suite.subprocess, suite.sandbox.VerifierSubprocess)
+
+                audit_dir = base / "audit-fixture"
+                audit_dir.mkdir()
+                marker_file = audit_dir / "results.jsonl"
+                marker_file.write_text('{"model_id": "m1"}\n', encoding="utf-8")
+                before_bytes = marker_file.read_bytes()
+                with patch.object(audit.sandbox, "isolation_available", return_value=False), \
+                        patch.object(audit, "audit") as audit_call, \
+                        contextlib.redirect_stdout(io.StringIO()) as stdout_sink:
+                    with self.assertRaises(SystemExit):
+                        audit.main([str(audit_dir)])
+                    audit_call.assert_not_called()
+                    self.assertEqual(stdout_sink.getvalue(), "")
+                    self.assertEqual(marker_file.read_bytes(), before_bytes)
+                with patch.object(audit.sandbox, "isolation_available", return_value=False), \
+                        patch.object(audit, "audit") as audit_call, \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    audit.main([str(audit_dir), "--allow-unsandboxed-verifier"])
+                    self.assertEqual(audit_call.call_count, 1)
+                    self.assertIs(audit.subprocess, audit._HOST_SUBPROCESS)
+        finally:
+            suite.subprocess = original_suite_subprocess
+            audit.subprocess = original_audit_subprocess
+
+    def test_real_cli_subprocess_exits_nonzero_on_bwrap_less_host(self):
+        if shutil.which("bwrap") is not None:
+            self.skipTest("bwrap present on host; refusal path covered by unit-patched main()")
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            audit_dir = base / "audit"
+            audit_dir.mkdir()
+            (audit_dir / "results.jsonl").write_text('{"model_id": "m1"}\n', encoding="utf-8")
+            out_dir = base / "out"
+            for argv, check_path in (
+                ([str(SCRIPTS / "eval-prompt-suite.py"),
+                  "--binary", str(base / "b"), "--home-template", str(base / "h"),
+                  "--model-id", "m", "--variant", "v", "--output", str(out_dir)], out_dir),
+                ([str(SCRIPTS / "audit-prompt-eval.py"), str(audit_dir)], audit_dir / "results.jsonl"),
+            ):
+                result = subprocess.run([sys.executable, "-B", *argv], capture_output=True,
+                                        text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("bubblewrap", result.stderr)
+            self.assertFalse(out_dir.exists(), "CLI must not create output dir before refusal")
+            self.assertEqual((audit_dir / "results.jsonl").read_text(encoding="utf-8"),
+                             '{"model_id": "m1"}\n')
+
+    def test_child_os_exit_nonzero_never_passes_unittest_or_oracle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test_exit.py").write_text("import os\nos._exit(3)\n")
+            self.assertFalse(self.sandbox.run_unittest_bounded(root, subprocess, timeout=10))
+
+            oracle_dir = Path(directory) / "oracle"
+            oracle_dir.mkdir()
+            (oracle_dir / "exit_mod.py").write_text(
+                "import os\ndef discount(price, percent):\n    os._exit(3)\n")
+            self.assertFalse(self.sandbox.run_randomized_oracle(
+                oracle_dir, subprocess, "exit_mod", "discount",
+                sample=lambda rng: [100, 20], reference=lambda args: 80,
+                timeout=10, count=1, edge_calls=([100, 20],)))
+
+    def test_non_newline_candidate_stdout_does_not_break_markers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test_ok.py").write_text(
+                "import sys, unittest\n"
+                "sys.stdout.write('checking...')\nsys.stdout.flush()\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        sys.stdout.write('more noise without newline')\n"
+                "        sys.stdout.flush()\n"
+                "        self.assertTrue(True)\n")
+            self.assertTrue(self.sandbox.run_unittest_bounded(root, subprocess, timeout=15))
+
+            oracle_dir = Path(directory) / "oracle"
+            oracle_dir.mkdir()
+            (oracle_dir / "noisy_oracle.py").write_text(
+                "import sys\n"
+                "sys.stdout.write('loading...'); sys.stdout.flush()\n"
+                "def discount(price, percent):\n"
+                "    sys.stdout.write('computing'); sys.stdout.flush()\n"
+                "    return price * (100 - percent) / 100\n")
+            self.assertTrue(self.sandbox.run_randomized_oracle(
+                oracle_dir, subprocess, "noisy_oracle", "discount",
+                sample=lambda rng: [100, 20], reference=lambda args: 80,
+                timeout=10, count=4, edge_calls=([100, 20],)))
 
     def test_force_remove_pycache_recursion_error_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -981,7 +1184,21 @@ class VerifierRunnerDefaultAndProtocolTests(unittest.TestCase):
             os.close(fd)
         try:
             result = self.sandbox.force_remove_pycache(root)
-            self.assertIsInstance(result, bool)
+            self.assertIs(type(result), bool)
+            if result:
+                self.assertFalse(cache.exists(), "successful cleanup must remove the cache")
+            else:
+                # Cleanup could not finish (e.g. path length limits): grading
+                # must fail closed and must not execute code under root.
+                sentinel = root / "executed.marker"
+                (root / "test_surviving.py").write_text(
+                    "import pathlib, unittest\n"
+                    f"pathlib.Path({str(sentinel)!r}).write_text('ran')\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n        pass\n")
+                self.assertFalse(self.sandbox.run_unittest_bounded(root, subprocess, timeout=10))
+                self.assertFalse(sentinel.exists(),
+                                 "model tests must not execute while pycache cleanup fails")
         finally:
             subprocess.run(["/bin/rm", "-rf", str(cache)], check=False)
             shutil.rmtree(root, ignore_errors=True)
@@ -998,6 +1215,35 @@ class VerifierRunnerDefaultAndProtocolTests(unittest.TestCase):
         self.assertFalse(self.sandbox._oracle_values_match(float("inf"), 1.0))
         self.assertFalse(self.sandbox._oracle_values_match(float("nan"), 1.0))
         self.assertFalse(self.sandbox._oracle_values_match(True, 1))
+
+    def test_oracle_values_match_recursion_error_fails_closed(self):
+        # Fault-inject both RecursionError boundaries (marker json.loads and
+        # the recursive value comparison) instead of relying on CPython's
+        # parser recursion depth.
+        marker_line = (self.sandbox.ORACLE_MARKER +
+                       '{"index": 0, "actual": 1, "fault-recursion": true}\n')
+        runner = self._FakeRunner(marker_line)
+        original_loads = self.sandbox.json.loads
+
+        def loads(text, *args, **kwargs):
+            if "fault-recursion" in text:
+                raise RecursionError("fault-injected deep oracle marker")
+            return original_loads(text, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(self.sandbox.json, "loads", side_effect=loads):
+            self.assertFalse(self.sandbox.run_randomized_oracle(
+                directory, runner, "m", "f", sample=lambda rng: [1],
+                reference=lambda args: 1, timeout=1, count=1, edge_calls=([1],)))
+        for error in (OverflowError("deep comparison"),
+                      RecursionError("deep comparison")):
+            with patch.object(self.sandbox, "_oracle_values_match", side_effect=error):
+                with tempfile.TemporaryDirectory() as directory:
+                    flat_runner = self._FakeRunner(
+                        f"{self.sandbox.ORACLE_MARKER}{{\"index\": 0, \"actual\": 1}}\n")
+                    self.assertFalse(self.sandbox.run_randomized_oracle(
+                        directory, flat_runner, "m", "f", sample=lambda rng: [1],
+                        reference=lambda args: 1, timeout=1, count=1, edge_calls=([1],)))
 
     def test_oracle_rejects_wrong_numeric_discount_result(self):
         # Surviving-mutant pin (M14): a numeric branch returning True without
@@ -1117,6 +1363,68 @@ class RequestMetricsAndReceiptJsonTests(unittest.TestCase):
                 metrics = suite.request_metrics(home, "s1")
             self.assertEqual([m["request_duration_ms"] for m in metrics], [11])
 
+    def test_model_written_timing_values_never_crash_or_poison_receipts(self):
+        import math as _math
+        sys.path.insert(0, str(SCRIPTS))
+        community_spec = importlib.util.spec_from_file_location(
+            "community_driver_for_metrics", SCRIPTS / "eval-prompt-community.py")
+        community = importlib.util.module_from_spec(community_spec)
+        community_spec.loader.exec_module(community)
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            timing = home / "sessions" / "s1" / "timing_events.jsonl"
+            timing.parent.mkdir(parents=True)
+            timing.write_text(
+                '{"event":"user_start"}\n'
+                '{"event":"model_request_metric","input_tokens":"x","output_tokens":1e400,'
+                '"ttft_ms":true,"request_duration_ms":12.5,"cache_hit_tokens":7}\n'
+                '{"event":"model_request_metric","input_tokens":100,"output_tokens":5}\n',
+                encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                metrics = suite.request_metrics(home, "s1")
+            self.assertEqual(len(metrics), 1)
+            only = metrics[0]
+            self.assertEqual(only["input_tokens"], 100)
+            self.assertEqual(only["output_tokens"], 5)
+            self.assertIsNone(only["cache_hit_tokens"])
+
+            observed = community.compute_observed_usage(None, metrics)
+            self.assertEqual(observed["input_tokens"], 100)
+            self.assertEqual(observed["output_tokens"], 5)
+            overflow = community.compute_observed_usage(
+                None, [{"input_tokens": 1e308}, {"input_tokens": 1e308}])
+            self.assertTrue(all(v is None or _math.isfinite(v) for v in overflow.values()))
+
+            receipt_path = Path(directory) / "results.jsonl"
+            row = {"turn": 0, "model_requests": metrics, "observed_usage": observed,
+                   "usage": None}
+            receipt_path.write_text(json.dumps(row, allow_nan=False) + "\n", encoding="utf-8")
+            loaded = suite.load_receipts(receipt_path)
+            self.assertEqual(loaded[0]["model_requests"], metrics)
+
+    def test_suite_manifest_and_receipts_record_unsandboxed_verifier_opt_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template"
+            template.mkdir()
+            (template / "settings.json").write_text(json.dumps({"advanced": {
+                "saved_models": [{"id": "fixture", "model": "synthetic-no-provider"}]}}))
+            binary = root / "synthetic-binary"
+            binary.write_text("not executed; subprocess is stubbed")
+            output = root / "output"
+            args = SimpleNamespace(output=output, home_template=template, model_id=["fixture"],
+                                   binary=binary, cases="untrusted_data", variant="candidate",
+                                   repetitions=1, unsandboxed_verifier=True)
+            result = SimpleNamespace(stdout="invalid raw receipt\n", stderr="", returncode=1)
+            with patch.object(suite.subprocess, "run", return_value=result), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                suite.run(args)
+            manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+            row = json.loads((output / "results.jsonl").read_text(encoding="utf-8"))
+            self.assertTrue(manifest["unsandboxed_verifier"])
+            self.assertTrue(row["unsandboxed_verifier"])
+
     def test_load_receipts_rejects_nonfinite_json_values(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.jsonl"
@@ -1154,8 +1462,10 @@ class RequestMetricsAndReceiptJsonTests(unittest.TestCase):
             self.assertNotIn("NaN", raw)
             rows = suite.load_receipts(output / "results.jsonl")
             self.assertEqual(len(rows), 1)
-            self.assertIsNone(rows[0]["usage"]["input_tokens"])
-            self.assertEqual(rows[0]["usage"]["nested"], [None])
+            # Non-finite usage values make the report usage untrustworthy;
+            # normalization rejects the whole shape (fail closed) instead of
+            # emitting a partially-null usage object downstream.
+            self.assertIsNone(rows[0]["usage"])
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import random
 import subprocess
 import sys
 
-from prompt_eval_sandbox import VerifierSubprocess
+from prompt_eval_sandbox import VerifierSubprocess, safe_exists, safe_is_symlink
 
 
 MARKER = "PINVOU_API_DIAGNOSTIC:"
@@ -18,7 +18,7 @@ source, function, calls = sys.argv[1:]
 calls = json.loads(calls)
 fn = runpy.run_path(source)[function]
 parameters = list(inspect.signature(fn).parameters.values())
-print('PINVOU_API_DIAGNOSTIC:' + json.dumps({
+print('\nPINVOU_API_DIAGNOSTIC:' + json.dumps({
     'id': 'signature',
     'names': [p.name for p in parameters],
     'plain_positional': all(p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in parameters),
@@ -29,7 +29,7 @@ for index, arguments in enumerate(calls):
         actual = fn(**arguments)
     except Exception as error:
         actual = {'error_kind': type(error).__name__}
-    print('PINVOU_API_DIAGNOSTIC:' + json.dumps({'id': index, 'actual': actual}))
+    print('\nPINVOU_API_DIAGNOSTIC:' + json.dumps({'id': index, 'actual': actual}))
 '''
 
 
@@ -109,7 +109,7 @@ def _ast_signature_ok(source, function, parameters):
     as unverified — a conservative diagnostic, never the primary score."""
     try:
         tree = ast.parse(source.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, ValueError):
+    except (OSError, SyntaxError, ValueError, MemoryError, RecursionError):
         return False
     matches = [node for node in tree.body
                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function]
@@ -142,7 +142,7 @@ def _contained_regular(source, root):
     walk = root
     for part in relative.parts:
         walk = walk / part
-        if walk.is_symlink() or not walk.exists():
+        if safe_is_symlink(walk) or safe_exists(walk) is not True:
             return False
     return True
 
@@ -150,16 +150,16 @@ def _contained_regular(source, root):
 def check(source, function, root=None):
     """Check original parameter kinds/names/defaults and keyword-call behavior.
 
-    Expected outputs never enter the verifier process: the child only receives
-    per-run randomized raw call arguments and reports the observed signature
-    plus each call's actual result; the parent reconciles against reference
-    values it computes itself (round-2 review P2). A module that exits early
-    or forges verdict markers cannot mark checks as passed — an incomplete
-    report fails both flags, and a complete report needs every call's actual
-    to equal the expected value the child was never told. The runtime
-    signature claim is additionally cross-checked against the source AST,
-    which the module process cannot rewrite. Per-key verdicts survive a
-    complete but failing report so diagnostics keep their old granularity."""
+    The randomized raw call arguments ride the child argv, so a hostile module
+    can in principle derive the expected results in-process and forge a report
+    with the right shape — this module's boundary is that it never REPLACES
+    the score with such a report (the frozen primary record stays untouched)
+    and that the parent still reconciles every reported actual against its own
+    reference values. A module that exits early or omits calls fails both
+    flags regardless. The runtime signature claim is additionally
+    cross-checked against the source AST, which the module process cannot
+    rewrite. Per-key verdicts survive a complete but failing report so
+    diagnostics keep their old granularity."""
     if function not in CONTRACTS:
         raise ValueError("unknown evaluation API contract")
     failed = {"signature_preserved": False, "keyword_calls_correct": False}
@@ -167,9 +167,12 @@ def check(source, function, root=None):
     # 可信根守卫：生产判分路径必须传 root（trial 目录），逐组件拒绝 symlink
     # 且越界/悬挂一律 fail-closed；未传 root 的诊断直呼仅拒绝最终组件
     # symlink（弱口径，不得用于判分）。
-    if source.is_symlink() or (root is not None and not _contained_regular(source, root)):
+    if safe_is_symlink(source) or (root is not None and not _contained_regular(source, root)):
         return dict(failed)
-    source = source.resolve()
+    try:
+        source = source.resolve()
+    except (OSError, RuntimeError):
+        return dict(failed)
     contract = CONTRACTS[function]
     ast_ok = _ast_signature_ok(source, function, contract["parameters"])
     calls = _build_calls(function, random.Random())

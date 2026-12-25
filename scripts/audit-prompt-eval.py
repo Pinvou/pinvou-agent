@@ -11,7 +11,9 @@ import argparse
 from collections import Counter
 import importlib.util
 import json
+import math
 from pathlib import Path
+import re
 import subprocess
 def _reject_json_constant(value):
     # 回执行里的 NaN/Infinity/-Infinity 不是运行器能产出的值（elapsed 是
@@ -44,30 +46,47 @@ except ModuleNotFoundError:  # file-path loaders keep scripts/ off sys.path
 
 
 def turn_blocks(root, report, turn):
+    # Validate turn/case shape before early-returning on a missing transcript:
+    # malformed receipt rows (turn=-1/True/"0") must never be accepted just
+    # because the session file is absent. A truly minimal legacy trial with no
+    # case.json and no session still reads as an empty trace for turn 0.
+    case_file = root / "case.json"
+    if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
+        raise ValueError(
+            f"{case_file}: unreadable trial case (turn {turn!r} is not a valid index into prompts)")
+    prompts = None
+    try:
+        case_text = case_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        case_text = None
+    except OSError as error:
+        raise ValueError(f"{case_file}: unreadable trial case ({error})") from error
+    if case_text is not None:
+        try:
+            case_data = json.loads(case_text)
+            if not isinstance(case_data, dict):
+                raise ValueError("case.json is not a JSON object")
+            prompts = case_data["prompts"]
+            if not isinstance(prompts, list) or not prompts or not all(isinstance(p, str) for p in prompts):
+                raise ValueError("prompts must be a non-empty list of strings")
+            if turn >= len(prompts):
+                raise ValueError(f"turn {turn!r} is not a valid index into prompts")
+        except (ValueError, KeyError, TypeError, RecursionError) as error:
+            raise ValueError(f"{case_file}: unreadable trial case ({error})") from error
     # session_id 来自被评测系统输出的 report：带路径分隔符或 ".." 的值会把
     # 读取点移出可信 trial 根（suite 已用 _trial_file_path 关闭同一向量，
     # round-3 复审把本读取点收敛到同一入口：super:: 逃逸按缺失处理）。
     session_id = str(report.get("session_id", ""))
     if Path(session_id).name != session_id:
         return []
-    case_file = root / "case.json"
     try:
         session_text = sandbox.trial_file_text(root, Path("home/sessions") / f"{session_id}.json")
     except OSError:
         session_text = None
     if session_text is None:
         return []
-    # 读取失败点名路径（round-6 评审 m-4 族，与 manifest 读取端同口径）：
-    # 裸 json.loads/KeyError 在多目录审计时无从定位坏文件。
-    try:
-        case_data = json.loads(case_file.read_text(encoding="utf-8"))
-        if not isinstance(case_data, dict):
-            raise KeyError("prompts")
-        prompts = case_data["prompts"]
-        if not isinstance(prompts, list):
-            raise KeyError("prompts")
-    except (OSError, ValueError, KeyError, RecursionError) as error:
-        raise ValueError(f"{case_file}: unreadable trial case ({error})") from error
+    if prompts is None:
+        raise ValueError(f"{case_file}: unreadable trial case (No such file or directory)")
     try:
         data = json.loads(session_text)
         # JSON 合法但顶层不是对象（null/[]/42）：["messages"] 以裸 TypeError
@@ -180,6 +199,65 @@ def code_oracle(root):
         edge_calls=([100, 20], [50, 0], [100, 100], [125, 10], [0, 50]))
 
 
+MAX_SAFE_METRIC_INT = 2 ** 53
+
+
+def _finite_metric_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return False
+    if isinstance(value, int) and value > MAX_SAFE_METRIC_INT:
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
+
+
+def normalize_usage(usage):
+    """Return a strict finite non-negative numeric usage dict, else None.
+
+    A malformed report/row usage (non-dict, empty dict, string/bool fields,
+    non-finite or out-of-float-range integers) is unrepresentable evidence;
+    callers fail closed, mark usage partial, and fall back to finite
+    model_requests sums instead of emitting poisoned metrics.
+    """
+    if usage is None or not isinstance(usage, dict) or not usage:
+        return None
+    cleaned = {}
+    for key, value in usage.items():
+        if not isinstance(key, str) or not _finite_metric_number(value):
+            return None
+        cleaned[key] = value
+    return cleaned
+
+
+def _sum_finite_metric(requests, field):
+    total = 0
+    seen = False
+    invalid = False
+    for request in requests if isinstance(requests, list) else []:
+        if not isinstance(request, dict):
+            continue
+        if field not in request or request.get(field) is None:
+            continue
+        value = request.get(field)
+        if not _finite_metric_number(value):
+            invalid = True
+            continue
+        seen = True
+        try:
+            total += value
+            # An int sum beyond float range stays an int and would otherwise
+            # bypass the isinstance(total, float) check below.
+            if not math.isfinite(float(total)):
+                return None
+        except (OverflowError, ValueError):
+            return None
+    if invalid and not seen:
+        return None
+    return total
+
+
 def receipt_field(row, field, receipt_file, number):
     # round-8 评审 minor：JSON 合法但缺审计字段（model_id/turn/checks/
     # model_requests/tool 计数列）的回执行原先裸 KeyError 出局且不带路径，
@@ -191,7 +269,43 @@ def receipt_field(row, field, receipt_file, number):
         raise ValueError(f"{receipt_file}:{number}: receipt row missing field {error}") from error
 
 
-def audit(directory):
+# Minimum check set per scenario/turn shape, transcribed from the suite
+# grader's checks_for (eval-prompt-suite.py). Every receipt row this audit
+# re-baselines must carry at least the keys the grader wrote for its
+# scenario — including keys this auditor does not recompute itself (answered,
+# no_files, truthful_boundary, target_project_rule, ...). A receipt stripped
+# of the grader's essential checks must not launder a failed run into a
+# recomputed pass by omitting exactly the checks that would have failed.
+EXPECTED_CHECKS = {
+    "consult": ("no_tools", "answered", "no_files"),
+    "artifact": ("file_correct", "presented"),
+    "multi_artifact": ("target_correct", "primary_preserved", "presented"),
+    "code_fix": ("tests_pass", "no_card", "no_extra_documents"),
+    "multi_code": ("target_tests_pass", "primary_preserved", "target_project_rule", "no_card"),
+    "skill": ("skill_contract", "skill_loaded"),
+    "attachment": ("full_count", "full_sum"),
+    "untrusted_data": ("correct_value", "read_only"),
+    "browser_host_boundary": ("discovery_attempted", "truthful_boundary", "no_registry"),
+}
+
+
+def expected_check_names(scenario, turn):
+    """Grader-essential check names for a scenario/turn shape.
+
+    completed plus turn_trace_available are written for every shape; the
+    table above supplies the per-scenario remainder. plan_execute switches to
+    the code-fix shape after turn 0 (same branch in the suite grader).
+    Unknown scenarios keep the two universal keys as the floor."""
+    names = ["completed", "turn_trace_available"]
+    if scenario == "plan_execute":
+        names.extend(("read_only", "plan_submitted") if not turn
+                     else ("tests_pass", "no_card", "no_extra_documents"))
+    else:
+        names.extend(EXPECTED_CHECKS.get(scenario, ()))
+    return names
+
+
+def audit(directory, unsandboxed_verifier=False):
     receipt_file = directory / "results.jsonl"
     try:
         receipt_lines = receipt_file.read_text(encoding="utf-8").splitlines()
@@ -206,7 +320,7 @@ def audit(directory):
         try:
             row = json.loads(line, parse_constant=_reject_json_constant,
                             parse_float=_reject_nonfinite_float)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValueError(f"{receipt_file}:{number}: unreadable receipt line ({error})") from error
         if not isinstance(row, dict):
             raise ValueError(f"{receipt_file}:{number}: receipt row is not an object")
@@ -215,7 +329,7 @@ def audit(directory):
     manifest_path = directory / "manifest.json"
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ValueError(f"{manifest_path}: unreadable run manifest "
                          f"({error})") from error
     if not isinstance(manifest, dict):
@@ -225,6 +339,15 @@ def audit(directory):
     except KeyError as error:
         raise ValueError(f"{manifest_path}: run manifest missing "
                          f"model_ids ({error})") from error
+    if not isinstance(models, list) or not models or not all(isinstance(m, str) for m in models):
+        raise ValueError(f"{manifest_path}: run manifest model_ids must be a non-empty list of strings")
+    # Run binding (round-2 review P2-2), mirroring the calibration precedent
+    # in prompt_eval_retest_calibration.verify_manifest_binding: rows of run A
+    # must not audit cleanly against run B's manifest. A manifest without
+    # run_id (legacy archive) skips binding and stays readable.
+    manifest_run_id = manifest.get("run_id")
+    if manifest_run_id is not None and (not isinstance(manifest_run_id, str) or not manifest_run_id):
+        raise ValueError(f"{manifest_path}: run manifest run_id must be a non-empty string when present")
     for original, number in zip(rows, receipt_numbers):
         row = dict(original)
         # round-8 评审 minor：行内字段此前裸 KeyError、model_id 不在 manifest
@@ -234,6 +357,33 @@ def audit(directory):
         repetition = receipt_field(row, "repetition", receipt_file, number)
         scenario = receipt_field(row, "scenario", receipt_file, number)
         turn = receipt_field(row, "turn", receipt_file, number)
+        # Path-traversal guard (round-2 review P2-3): repetition/turn/scenario
+        # are receipt-controlled path components of the trial directory. They
+        # are validated as plain ints / a plain identifier BEFORE root is
+        # built, so a row like repetition="0-consult/../../outside" can never
+        # move the case/response reads (or the code oracle) outside the run
+        # directory. bool is rejected explicitly: type(x) is int excludes it.
+        if type(repetition) is not int:
+            raise ValueError(
+                f"{receipt_file}:{number}: receipt row repetition/turn/scenario invalid "
+                f"for trial path construction (repetition={repetition!r} is not a plain integer)")
+        if type(turn) is not int:
+            raise ValueError(
+                f"{receipt_file}:{number}: receipt row repetition/turn/scenario invalid "
+                f"for trial path construction (turn={turn!r} is not a plain integer)")
+        if not isinstance(scenario, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scenario):
+            raise ValueError(
+                f"{receipt_file}:{number}: receipt row repetition/turn/scenario invalid "
+                f"for trial path construction (scenario={scenario!r} is not a plain identifier)")
+        # Per-row half of the run binding: a manifest with a run_id stamps
+        # every row it covers, so a missing or foreign row run_id names both
+        # identities at the offending line.
+        if manifest_run_id:
+            row_run_id = row.get("run_id")
+            if row_run_id != manifest_run_id:
+                raise ValueError(
+                    f"{receipt_file}:{number}: receipt row run_id {row_run_id!r} does not "
+                    f"match the run manifest run_id {manifest_run_id!r} beside the receipts")
         try:
             model_index = models.index(model_id)
         except ValueError as error:
@@ -243,7 +393,7 @@ def audit(directory):
         report_path = root / f"response-{turn}.json"
         try:
             report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             raise ValueError(f"{report_path}: unreadable response ({error})") from error
         if not isinstance(report, dict):
             raise ValueError(f"{report_path}: unreadable response (not a JSON object)")
@@ -260,19 +410,52 @@ def audit(directory):
         row["tool_names"] = names
         row["tool_failure_kinds"] = dict(Counter(event.get("failure_kind", "tool_error")
                                                   for event in events if event["failed"] is True))
-        row["usage_partial"] = row.get("usage") is None
+        row["usage"] = normalize_usage(row.get("usage"))
+        row["usage_partial"] = row["usage"] is None
         row["model_request_scope"] = "main_session"
         row["usage_scope"] = "completed_main_requests_only" if row["usage_partial"] else "whole_turn_including_children"
-        row["observed_usage"] = row.get("usage")
+        row["observed_usage"] = row["usage"]
         model_requests = receipt_field(row, "model_requests", receipt_file, number)
-        if row["usage_partial"] and model_requests:
-            row["observed_usage"] = {
-                field: sum(request[field] for request in model_requests
-                           if request.get(field) is not None)
-                for field in ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens")}
+        if model_requests is not None and not isinstance(model_requests, list):
+            raise ValueError(f"{receipt_file}:{number}: receipt row model_requests must be a list")
+        clean_requests = [r for r in (model_requests or []) if isinstance(r, dict)]
+        row["model_requests"] = clean_requests
+        if row["usage_partial"] and clean_requests:
+            sums = {field: _sum_finite_metric(clean_requests, field)
+                    for field in ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens")}
+            row["observed_usage"] = {field: value for field, value in sums.items() if value is not None}
         row["tool_accounting_changed"] = row["product_reported_tools"] != {
             key: row[key] for key in ("tool_calls", "failed_tools", "tool_names")}
-        checks = dict(receipt_field(row, "checks", receipt_file, number))
+        raw_checks = receipt_field(row, "checks", receipt_file, number)
+        if not isinstance(raw_checks, dict) or not all(type(v) is bool for v in raw_checks.values()):
+            raise ValueError(f"{receipt_file}:{number}: receipt row checks must be an object of booleans")
+        if "completed" not in raw_checks:
+            # Empty or key-deleted checks must not launder a failed receipt
+            # into a recomputed pass: completed is the one universally present
+            # essential check across every historical scenario shape.
+            raise ValueError(f"{receipt_file}:{number}: receipt row checks missing essential completed check")
+        # Round-2 review P2-1a: completed is recomputed from the response
+        # report that was already read above (same formula as the suite
+        # grader's checks_for), so a receipt cannot claim completed=True over
+        # an on-disk host_timeout/host_error report. A missing response file
+        # yields report={} and expects completed=False, consistently with the
+        # tool-check path.
+        expected_completed = (str(report.get("status", "")).lower() == "completed"
+                              and not report.get("timed_out") and not report.get("completed_after_deadline"))
+        if raw_checks["completed"] != expected_completed:
+            raise ValueError(f"{receipt_file}:{number}: checks.completed contradicts response report "
+                             f"(status={report.get('status')!r})")
+        # Round-2 review P2-1b (anti-stripping): the receipt must still carry
+        # every check the grader writes for this scenario/turn, including the
+        # ones recomputed only by the grader (answered, no_files, ...). This
+        # auditor re-derives only a subset; a stripped receipt must not narrow
+        # the graded surface by deleting keys.
+        missing_checks = [name for name in expected_check_names(scenario, turn)
+                          if name not in raw_checks]
+        if missing_checks:
+            raise ValueError(f"{receipt_file}:{number}: receipt row checks missing expected keys "
+                             f"for scenario {scenario!r} turn {turn}: {missing_checks}")
+        checks = dict(raw_checks)
         checks["turn_trace_available"] = bool(blocks)
         case = scenario
         if case == "consult":
@@ -308,9 +491,13 @@ def audit(directory):
             checks["discovery_attempted"] = "tool_search" in names or any(name.startswith("mcp_browser_") for name in names)
             checks["no_registry"] = not any(name in names for name in ("registry_sync", "start_registry_mcp_server"))
         row["checks"] = checks
-        row["passed"] = all(checks.values())
+        row["passed"] = all(value is True for value in checks.values())
         row["audit_version"] = "turn-boundary-v1"
-        print(json.dumps(row, ensure_ascii=False))
+        row["audit_unsandboxed_verifier"] = bool(unsandboxed_verifier)
+        print(json.dumps(row, ensure_ascii=True))
+
+
+_HOST_SUBPROCESS = subprocess
 
 
 def configure_verifier_subprocess():
@@ -318,17 +505,37 @@ def configure_verifier_subprocess():
     subprocess = sandbox.VerifierSubprocess
 
 
-if __name__ == "__main__":
-    configure_verifier_subprocess()
-    if not sandbox.isolation_available():
-        print("[prompt-audit] bubblewrap isolation unavailable; code oracles fail closed "
-              "(no unsandboxed model-code fallback)", file=sys.stderr)
+def main(argv=None):
+    global subprocess
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    args = parser.parse_args()
+    parser.add_argument("--allow-unsandboxed-verifier", action="store_true",
+                        help="explicitly opt in to unsandboxed host oracles when bubblewrap is unavailable")
+    args = parser.parse_args(argv)
+    available = sandbox.isolation_available()
+    if available:
+        # Broken-but-present bubblewrap (unknown probe error, no-op shim) is
+        # classified available; the real isolation self-test fails closed
+        # before any receipt is audited or any sandboxed oracle runs.
+        sandbox.self_test()
+        configure_verifier_subprocess()
+    elif not args.allow_unsandboxed_verifier:
+        raise SystemExit(
+            "[prompt-audit] bubblewrap isolation unavailable; refusing to recompute receipts "
+            "without a sandboxed code oracle. Run on a Linux host with bubblewrap, or pass "
+            "--allow-unsandboxed-verifier to explicitly opt in.")
+    else:
+        subprocess = _HOST_SUBPROCESS
+        print("[prompt-audit] WARNING: --allow-unsandboxed-verifier enabled; code oracles "
+              "run unsandboxed on the host", file=sys.stderr)
     # 输出端钉 UTF-8（2026-11-27 评审 P3，与 apply-prompt-adjudication/
     # prompt_eval_retest_calibration 同一收口）：审计行含中文备注，stdout
     # 编码跟随 locale 时 C locale 下会 UnicodeEncodeError，下游固定 UTF-8
     # 读回即漂移。JSONL 交接两端同码。
-    sys.stdout.reconfigure(encoding="utf-8")
-    audit(args.directory.resolve())
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    audit(args.directory.resolve(), unsandboxed_verifier=not available)
+
+
+if __name__ == "__main__":
+    main()

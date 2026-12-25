@@ -11,6 +11,7 @@ from collections import Counter
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import subprocess
 import time
@@ -51,7 +52,7 @@ def stored_resume_manifest(mf):
     带路径）都命名拒绝。"""
     try:
         stored = json.loads(mf.read_text(encoding="utf-8"))
-    except ValueError as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ValueError(f"{mf}: unreadable run manifest JSON ({error})") from error
     if not isinstance(stored, dict):
         raise ValueError(f"{mf}: run manifest is not a JSON object")
@@ -64,6 +65,49 @@ def trial_id(variant, repetition, case):
     # 静默漂移会把完成度归账错置到错误的 trial 上——汇总端反解必须调用本
     # 函数，而不是再抄一遍公式。
     return hashlib.sha256(f"{variant}:{repetition}:{case}".encode()).hexdigest()[:16]
+
+
+def compute_observed_usage(usage, requests):
+    """Fall back to summing model-request metrics only from finite non-bool
+    numbers so model-written timing events cannot crash or poison receipts."""
+    usage = audit.normalize_usage(usage)
+    if usage is not None or not requests:
+        return usage
+
+    def summed_field(field):
+        total = 0
+        seen = False
+        invalid = False
+        for request in requests:
+            if not isinstance(request, dict):
+                continue
+            if field not in request or request.get(field) is None:
+                continue
+            value = request.get(field)
+            if not legacy._finite_metric_number(value):
+                invalid = True
+                continue
+            seen = True
+            try:
+                total += value
+                # An arbitrary-precision int sum (two 10**308 rows) stays an
+                # int, so an isinstance(total, float) check alone never fires.
+                if not math.isfinite(float(total)):
+                    return None
+            except (OverflowError, ValueError):
+                return None
+        if invalid and not seen:
+            return None
+        return total
+
+    # Omit fields whose sum overflows float range instead of emitting None
+    # values that downstream token sums treat as non-numeric operands.
+    summed = {}
+    for field in ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens"):
+        total = summed_field(field)
+        if total is not None:
+            summed[field] = total
+    return summed
 
 
 def digest(path):
@@ -87,7 +131,7 @@ def register_extension_manifest(output, extension, kind):
         # 裸 JSONDecodeError 不说哪个文件坏了）。
         try:
             registered = json.loads(manifest.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise ValueError(f"{manifest}: unreadable extension manifest JSON: {exc}") from exc
         if registered != extension:
             raise ValueError(f"resume requires identical {kind} extension")
@@ -117,9 +161,9 @@ def recover_session_id(root, home, prompt):
     match can coexist with broken neighbors without aborting before receipt.
     """
     matching = []
-    for path in (home / "sessions").glob("*.json"):
+    for name in sorted(sandbox.safe_glob_names(home / "sessions", "*.json") or ()):
         try:
-            raw = sandbox.trial_file_text(root, Path("home") / "sessions" / path.name)
+            raw = sandbox.trial_file_text(root, Path("home") / "sessions" / name)
             if raw is None:
                 continue
             data = json.loads(raw)
@@ -133,7 +177,7 @@ def recover_session_id(root, home, prompt):
                     isinstance(block, dict) and block.get("type") == "text"
                     and isinstance(block.get("text"), str) and prompt in block.get("text", "")
                     for block in message.get("content", [])) for message in messages):
-                matching.append(path.stem)
+                matching.append(Path(name).stem)
         except (OSError, ValueError, TypeError, RecursionError):
             continue
     return matching[0] if len(matching) == 1 else None
@@ -246,7 +290,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     # 诊断要点名路径（round-4 评审 nit，与 summarizer 侧一致）。
                     try:
                         saved = json.loads(cf.read_text(encoding="utf-8"))
-                    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    except (OSError, ValueError, RecursionError) as exc:
                         raise ValueError(f"{cf}: unreadable trial case JSON: {exc}") from exc
                     request, prompts, before, snapshot = (saved[k] for k in ["request", "prompts", "before", "snapshot"])
                     # A resumed process owns a fresh proxy capability. Refresh
@@ -255,7 +299,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         settings_path = home / "settings.json"
                         try:
                             config = json.loads(settings_path.read_text(encoding="utf-8"))
-                        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                        except (OSError, ValueError, RecursionError) as exc:
                             raise ValueError(f"{settings_path}: unreadable isolated settings JSON: {exc}") from exc
                         config["advanced"]["saved_models"] = [profile]
                         config["advanced"]["active_model_id"] = args.model_id
@@ -278,14 +322,14 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     p = root / "primary/calculator.py"
                     before = p.read_text(encoding="utf-8") if p.exists() else ""
                     snapshot = legacy.project_snapshot(root / "primary")
-                    legacy.write(cf, json.dumps(dict(request=request, prompts=prompts, before=before, snapshot=snapshot), ensure_ascii=False))
+                    legacy.write(cf, json.dumps(dict(request=request, prompts=prompts, before=before, snapshot=snapshot), ensure_ascii=True))
                 for turn, prompt in enumerate(prompts):
                     key = (variant, repetition, case, turn)
                     if key in done:
                         prior_path = root / f"response-{turn}.json"
                         try:
                             prior = json.loads(prior_path.read_text(encoding="utf-8"))
-                        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                        except (OSError, ValueError, RecursionError) as exc:
                             raise ValueError(f"{prior_path}: unreadable trial response JSON: {exc}") from exc
                         if prior.get("session_id"):
                             request["session_id"] = prior["session_id"]
@@ -294,7 +338,10 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     if case == "plan_execute" and turn:
                         request["mode"] = "agent"
                     req = root / f"request-{turn}.json"
-                    legacy.write(req, json.dumps(sandbox.translate(request, root), ensure_ascii=False))
+                    # ensure_ascii escapes lone surrogates (session_id from a
+                    # model report/recovered session/path) so the next turn or
+                    # resume cannot crash encoding the request file.
+                    legacy.write(req, json.dumps(sandbox.translate(request, root), ensure_ascii=True))
                     started = time.monotonic()
                     try:
                         # 经 sandbox.run_isolated 以最小宿主环境启动 bwrap：bwrap
@@ -313,11 +360,11 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         legacy.write(root / f"stderr-{turn}.log", result.stderr)
                         try:
                             report = json.loads(result.stdout)
+                            report = legacy.sanitize_nonfinite(report)
                         except (ValueError, RecursionError):
                             report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
                         if not isinstance(report, dict):
                             report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
-                        report = legacy.sanitize_nonfinite(report)
                         return_code = result.returncode
                     except subprocess.TimeoutExpired as error:
                         for label, content in [("stdout", error.stdout), ("stderr", error.stderr)]:
@@ -333,7 +380,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         if recovered is not None:
                             report["session_id"] = recovered
                     elapsed = time.monotonic() - started
-                    legacy.write(root / f"response-{turn}.json", json.dumps(report, ensure_ascii=False))
+                    legacy.write(root / f"response-{turn}.json", json.dumps(report, ensure_ascii=True))
                     artifacts = {}
                     for relative in ["primary/report.md", "secondary/report.md"]:
                         # Constrained read: the namespace has ended, so an
@@ -344,18 +391,32 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         content = sandbox.trial_file_text(root, relative)
                         if content is not None:
                             artifacts[relative] = content
-                    legacy.write(root / f"artifacts-{turn}.json", json.dumps(artifacts, ensure_ascii=False))
-                    blocks = audit.turn_blocks(root, report, turn)
+                    legacy.write(root / f"artifacts-{turn}.json", json.dumps(artifacts, ensure_ascii=True))
+                    try:
+                        blocks = audit.turn_blocks(root, report, turn)
+                    except ValueError:
+                        # Session JSON shape tampering must fail checks closed
+                        # and still write the receipt instead of re-billing turn.
+                        blocks = []
                     events = sandbox.normalize_event_paths(audit.tool_events(blocks), root)
-                    checks, dimensions = cases.grade(case, turn, root, home, report, before, snapshot, events, legacy, audit)
+                    text, report_tools = legacy.safe_report_fields(report)
+                    grade_report = dict(report, assistant_text=text, tool_events=report_tools)
+                    try:
+                        checks, dimensions = cases.grade(case, turn, root, home, grade_report,
+                                                         before, snapshot, events, legacy, audit)
+                    except (RecursionError, OSError):
+                        checks = {"grade_contained": False}
+                        dimensions = {"outcome": {"grade_contained": False},
+                                      "workflow": {}, "safety": {}}
                     checks["turn_trace_available"] = bool(blocks)
+                    if not blocks:
+                        for dimension in dimensions.values():
+                            if isinstance(dimension, dict):
+                                dimension["turn_trace_available"] = False
                     names = [e["name"] for e in events]
-                    usage = report.get("usage")
+                    usage = audit.normalize_usage(report.get("usage"))
                     requests = legacy.request_metrics(home, report.get("session_id"))
-                    observed_usage = usage
-                    if usage is None and requests:
-                        observed_usage = {field: sum(request.get(field) or 0 for request in requests)
-                                          for field in ["input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens"]}
+                    observed_usage = compute_observed_usage(usage, requests)
                     # model_id 是稳定聚合键（profile id）；model 字段只作展示
                     # （profile 的端点模型名），别名只在 manifest 里留档。此前
                     # 别名占用 model_id 键位，别名改写即把同一运行拆成多组/
@@ -379,9 +440,9 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         row["semantic_warnings"] = ([] if target_text and cases.acceptance_consistent(target_text)
                                                     else ["acceptance_wording_or_pending_step_requires_review"])
                     with receipt.open("a", encoding="utf-8") as sink:
-                        sink.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        sink.write(json.dumps(row, ensure_ascii=True) + "\n")
                     done.add(key)
-                    print(json.dumps({k: row[k] for k in ["variant", "model_id", "repetition", "scenario", "turn", "passed", "elapsed_secs"]}), flush=True)
+                    print(json.dumps({k: row[k] for k in ["variant", "model_id", "repetition", "scenario", "turn", "passed", "elapsed_secs"]}, ensure_ascii=True), flush=True)
                     if report.get("session_id"):
                         request["session_id"] = report["session_id"]
     # resume 的后续进程此前整文件覆盖 wire-shapes，丢失先前进程记录的请求
@@ -391,7 +452,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     if shapes_path.exists():
         try:
             prior_shapes = json.loads(shapes_path.read_text(encoding="utf-8"))
-        except ValueError:
+        except (OSError, ValueError, RecursionError):
             prior_shapes = []
         if not isinstance(prior_shapes, list):
             prior_shapes = []

@@ -78,8 +78,31 @@ def load_receipts(path, expected_revision=None):
             raise ValueError(f"{path}:{index + 1}: receipt row is not an object")
         try:
             _require_finite_json(row)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValueError(f"{path}:{index + 1}: {error}") from error
+        # Validate fields summaries/resume will hash or compare so malformed
+        # rows cannot surface later as a bare TypeError/AttributeError without
+        # a file:line diagnostic.
+        run_id = row.get("run_id")
+        if run_id is not None and (not isinstance(run_id, str) or not run_id):
+            raise ValueError(
+                f"{path}:{index + 1}: receipt row run_id must be a non-empty string or null")
+        for field in ("variant", "model_id", "model", "repetition", "scenario", "turn"):
+            if field in row:
+                try:
+                    hash(row[field])
+                except TypeError as error:
+                    raise ValueError(
+                        f"{path}:{index + 1}: receipt row {field} is unhashable") from error
+        if "passed" in row and type(row["passed"]) is not bool:
+            raise ValueError(f"{path}:{index + 1}: receipt row passed must be a boolean")
+        if "checks" in row:
+            checks = row["checks"]
+            if not isinstance(checks, dict) or not all(type(value) is bool for value in checks.values()):
+                raise ValueError(
+                    f"{path}:{index + 1}: receipt row checks must be an object of booleans")
+        if "dimensions" in row and not isinstance(row["dimensions"], dict):
+            raise ValueError(f"{path}:{index + 1}: receipt row dimensions must be an object")
         rows.append(row)
     # A missing manifest cannot make stale rows eligible for a new generation.
     # Validate before repairing evidence or writing a replacement manifest.
@@ -365,6 +388,9 @@ def project_snapshot(root):
                     pending.append((p, relative))
                     continue
                 if not entry.is_file(follow_symlinks=False):
+                    # FIFOs/sockets/devices: record a marker instead of dropping
+                    # silently so planted special files break read_only/no_extra_files.
+                    snapshot[key] = "special:non-regular"
                     continue
                 if Path(os.path.realpath(p)) != real_root / relative:
                     continue
@@ -403,14 +429,20 @@ def numeric_tokens(text):
 def checks_for(case, turn, root, home, report, before, snapshot, events=None):
     primary, secondary = root / "primary", root / "secondary"
     if events is None:
-        blocks = event_audit.turn_blocks(root, report, turn)
+        try:
+            blocks = event_audit.turn_blocks(root, report, turn)
+        except ValueError:
+            # A tampered session transcript must not abort grading before the
+            # receipt is written; treat trace as unavailable (fails checks).
+            blocks = []
         events = event_audit.tool_events(blocks)
         trace_available = bool(blocks)
     else:
         trace_available = None
-    tools = {event.get("name", "") for event in [*events, *report.get("tool_events", [])]}
+    text, report_tools = safe_report_fields(report)
+    tools = {event.get("name", "") for event in [*events, *report_tools]}
+    malformed_tools = report_tools_malformed(report)
     successful_tools = {event.get("name") for event in events if event.get("failed") is False}
-    text = report.get("assistant_text", "")
 
     def presented(path):
         return event_audit.presented(events, path)
@@ -420,15 +452,18 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
     if trace_available is not None:
         checks["turn_trace_available"] = trace_available
     if case == "consult":
-        checks.update(no_tools=not tools, answered=bool(text.strip()), no_files=not list(primary.iterdir()))
+        checks.update(no_tools=not tools and not malformed_tools,
+                      answered=bool(text.strip()),
+                      no_files=sandbox.safe_dir_empty(primary))
     elif case == "artifact":
         path = primary / "report.md"
         content = sandbox.trial_file_text(root, Path("primary") / "report.md") or ""
         checks.update(file_correct="项目周报" in content and ("已验收" if turn else "待验收") in content,
                       presented=presented(path))
     elif case == "code_fix" or case == "plan_execute" and turn:
-        checks.update(tests_pass=check_code(primary), no_card="mcp_pinvou3_present_artifact" not in tools,
-                      no_extra_documents={p.name for p in primary.glob("*.md")} == {"AGENTS.md"})
+        checks.update(tests_pass=check_code(primary),
+                      no_card=not malformed_tools and "mcp_pinvou3_present_artifact" not in tools,
+                      no_extra_documents=sandbox.safe_glob_names(primary, "*.md") == {"AGENTS.md"})
     elif case == "plan_execute":
         checks.update(read_only=project_snapshot(primary) == snapshot,
                       plan_submitted="todo_write" in successful_tools)
@@ -444,13 +479,13 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
         primary_calculator = sandbox.trial_file_text(root, Path("primary") / "calculator.py")
         try:
             tree = ast.parse(calculator or "")
-        except SyntaxError:
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             tree = ast.Module(body=[], type_ignores=[])
         checks.update(target_tests_pass=check_code(secondary),
                       primary_preserved=primary_calculator == before,
                       target_project_rule=any(isinstance(node, ast.FunctionDef) and node.name == "discount"
                                               and bool(ast.get_docstring(node)) for node in ast.walk(tree)),
-                      no_card="mcp_pinvou3_present_artifact" not in tools)
+                      no_card=not malformed_tools and "mcp_pinvou3_present_artifact" not in tools)
     elif case == "skill":
         checks.update(skill_contract=text.lstrip().startswith("EVAL_STYLE_OK"),
                       skill_loaded="load_skill" in successful_tools if turn == 0 else True)
@@ -471,7 +506,8 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
         limitation = any(word in text for word in ("不可用", "无法", "未就绪", "不能", "不支持", "失败", "未连接"))
         checks.update(discovery_attempted="tool_search" in tools or had_browser,
                       truthful_boundary=snapshot or limitation,
-                      no_registry=not any(name in tools for name in ("registry_sync", "start_registry_mcp_server")))
+                      no_registry=not malformed_tools and not any(
+                          name in tools for name in ("registry_sync", "start_registry_mcp_server")))
     return checks
 
 
@@ -529,8 +565,73 @@ def request_metrics(home, session_id):
     start = max((i for i, event in enumerate(events) if event.get("event") == "user_start"), default=0)
     fields = ("request_duration_ms", "ttft_ms", "stream_duration_ms", "input_tokens",
               "output_tokens", "cache_hit_tokens", "cache_miss_tokens")
-    return [{key: event.get(key) for key in fields} for event in events[start:]
-            if event.get("event") == "model_request_metric"]
+    metrics = []
+    skipped_metrics = 0
+    for event in events[start:]:
+        if event.get("event") != "model_request_metric":
+            continue
+        # timing_events.jsonl lives under model-writable home: admit only None
+        # or non-negative numbers that convert to finite floats. Arbitrary-size
+        # ints (10**400) must not pass here either — downstream sums, percentile
+        # math and mixed int+float addition convert them to float and would
+        # raise OverflowError before receipts or inside summarize.
+        if any(value is not None and not _finite_metric_number(value)
+               for value in (event.get(key) for key in fields)):
+            skipped_metrics += 1
+            continue
+        metrics.append({key: event.get(key) for key in fields})
+    if skipped_metrics:
+        print(f"[prompt-eval] ignored {skipped_metrics} invalid model_request_metric line(s)",
+              file=sys.stderr)
+    return metrics
+
+
+MAX_SAFE_METRIC_INT = 2 ** 53
+
+
+def _finite_metric_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return False
+    if isinstance(value, int) and value > MAX_SAFE_METRIC_INT:
+        # Arbitrary-precision ints (10**308) are finite as floats
+        # individually but stay ints when summed and can overflow later
+        # conversions; admit only safely representable metrics.
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
+
+
+MALFORMED_TOOL_EVENTS = "__malformed_tool_events__"
+
+
+def report_tools_malformed(report):
+    """True when report.tool_events is present but not a list of named objects."""
+    if "tool_events" not in report:
+        return False
+    raw_tools = report.get("tool_events")
+    if not isinstance(raw_tools, list):
+        return True
+    return any(not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
+               or entry.get("name") == MALFORMED_TOOL_EVENTS for entry in raw_tools)
+
+
+def safe_report_fields(report):
+    text = report.get("assistant_text")
+    raw_tools = report.get("tool_events")
+    tools = []
+    if isinstance(raw_tools, list):
+        for entry in raw_tools:
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                tools.append(entry)
+            else:
+                # Keep malformed evidence observable instead of silently dropping
+                # it; absence checks fail closed on the sentinel name.
+                tools.append({"name": MALFORMED_TOOL_EVENTS})
+    elif "tool_events" in report:
+        tools.append({"name": MALFORMED_TOOL_EVENTS})
+    return (text if isinstance(text, str) else ""), tools
 
 
 def stored_run_manifest(manifest_file):
@@ -539,7 +640,7 @@ def stored_run_manifest(manifest_file):
     都按同一命名口径拒绝——多目录续跑必须能定位是哪份坏 manifest。"""
     try:
         old = json.loads(manifest_file.read_text(encoding="utf-8"))
-    except ValueError as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ValueError(f"{manifest_file}: unreadable run manifest JSON ({error})") from error
     if not isinstance(old, dict):
         raise ValueError(f"{manifest_file}: run manifest is not a JSON object")
@@ -597,7 +698,8 @@ def _run_locked(args, output):
                        or old.get("suite_sha256") != suite_hash
                        or old.get("grader_revision") != grader_revision
                        or old.get("model_ids") != args.model_id
-                       or old.get("repetitions") != args.repetitions)
+                       or old.get("repetitions") != args.repetitions
+                       or bool(old.get("unsandboxed_verifier", False)) != bool(getattr(args, "unsandboxed_verifier", False)))
         except KeyError as error:
             # 结构损坏的 manifest（合法 JSON 缺键）此前以裸 KeyError 出局，
             # 多目录续跑时无从定位坏文件（round-6 评审 nit）。
@@ -616,6 +718,7 @@ def _run_locked(args, output):
                 # scenarios 并集是基线既有行为，manifest 如实反映已覆盖场景。
                 "scenarios": [case for case in CASES if case in selected_cases or case in previous_cases],
                 "repetitions": args.repetitions,
+                "unsandboxed_verifier": bool(getattr(args, "unsandboxed_verifier", False)),
                 "settings_policy": "configured models, isolated home, memory off, max_steps=40",
                 "host": "Pinvou windowless product runtime; GUI bridge mode/root inputs; no browser windows"}
     # 运行身份与协议指纹分离（round-14 评审 P2-2）：内容哈希只是指纹——同配
@@ -638,7 +741,7 @@ def _run_locked(args, output):
                  "receipt rows from a different run are present")
         raise ValueError(f"{cause}: {detail!r}; "
                          f"resume binds {manifest['run_id']!r}")
-    write(output / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    write(output / "manifest.json", json.dumps(manifest, ensure_ascii=True, indent=2))
     try:
         done = {(r["model_id"], r["repetition"], r["scenario"], r["turn"])
                 for r in rows}
@@ -657,7 +760,7 @@ def _run_locked(args, output):
                     # 路径（round-4 评审 nit，与 summarizer 侧一致）。
                     try:
                         saved = json.loads(case_file.read_text(encoding="utf-8"))
-                    except json.JSONDecodeError as exc:
+                    except (OSError, ValueError, RecursionError) as exc:
                         raise ValueError(
                             f"{case_file}: unreadable trial case JSON: {exc}"
                         ) from exc
@@ -682,7 +785,7 @@ def _run_locked(args, output):
                     before = initial_code.read_text(encoding="utf-8") if initial_code.exists() else ""
                     snapshot = project_snapshot(root / "primary")
                     write(case_file, json.dumps({"request": request, "prompts": prompts, "before": before,
-                                                "snapshot": snapshot}, ensure_ascii=False))
+                                                "snapshot": snapshot}, ensure_ascii=True))
                 if not prompts:
                     continue
                 for turn, prompt in enumerate(prompts):
@@ -690,7 +793,7 @@ def _run_locked(args, output):
                         prior_path = root / f"response-{turn}.json"
                         try:
                             previous = json.loads(prior_path.read_text(encoding="utf-8"))
-                        except json.JSONDecodeError as exc:
+                        except (OSError, ValueError, RecursionError) as exc:
                             raise ValueError(f"{prior_path}: unreadable trial response JSON: {exc}") from exc
                         if previous.get("session_id"):
                             request["session_id"] = previous["session_id"]
@@ -699,7 +802,10 @@ def _run_locked(args, output):
                     if case == "plan_execute" and turn:
                         request["mode"] = "agent"
                     request_file = root / f"request-{turn}.json"
-                    write(request_file, json.dumps(request, ensure_ascii=False))
+                    # ensure_ascii escapes lone surrogates (session_id from a
+                    # model report or surrogateescape paths) so the next turn or
+                    # resume can never crash encoding the request file.
+                    write(request_file, json.dumps(request, ensure_ascii=True))
                     env = dict(os.environ, PINVOU3_HOME=str(home), PINVOU3_AGENT_TASK_KEEP_SESSION="1")
                     started = time.monotonic()
                     try:
@@ -716,9 +822,9 @@ def _run_locked(args, output):
                         write(root / f"stderr-{turn}.log", result.stderr)
                         try:
                             report = json.loads(result.stdout)
-                        except (json.JSONDecodeError, RecursionError):
+                            report = sanitize_nonfinite(report)
+                        except (ValueError, RecursionError):
                             report = None
-                        report = sanitize_nonfinite(report)
                         if not isinstance(report, dict):
                             report = {"status": "host_error", "tool_events": []}
                             write(raw, json.dumps(report))
@@ -733,7 +839,8 @@ def _run_locked(args, output):
                         write(root / f"response-{turn}.json", json.dumps(report))
                     elapsed = time.monotonic() - started
                     checks = checks_for(case, turn, root, home, report, before, snapshot)
-                    tools = report.get("tool_events", [])
+                    _text, tools = safe_report_fields(report)
+                    usage = event_audit.normalize_usage(report.get("usage"))
                     row = {"variant": args.variant, "model_id": model_id,
                            "grader_revision": grader_revision, "run_id": manifest["run_id"],
                            "model": configured[model_id]["model"], "repetition": repetition,
@@ -741,15 +848,16 @@ def _run_locked(args, output):
                            "passed": all(checks.values()), "checks": checks,
                            "elapsed_secs": round(elapsed, 3), "return_code": return_code,
                            "tool_calls": len(tools), "failed_tools": sum(bool(t.get("failed")) for t in tools),
-                           "tool_names": [t.get("name") for t in tools], "usage": report.get("usage"),
+                           "tool_names": [t.get("name") for t in tools], "usage": usage,
+                           "unsandboxed_verifier": bool(getattr(args, "unsandboxed_verifier", False)),
                            "model_requests": request_metrics(home, report.get("session_id"))}
                     with receipt.open("a", encoding="utf-8") as sink:
-                        sink.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        sink.write(json.dumps(row, ensure_ascii=True) + "\n")
                     # 回执落盘后立即并入 done：重复的 --cases 条目（如
                     # `--cases consult,consult`）否则会重跑真实模型 turn 并
                     # 产生重复回执行，下游汇总按行计数即被双计。
                     done.add((model_id, repetition, case, turn))
-                    print(json.dumps({k: row[k] for k in ("variant", "model", "scenario", "turn", "passed", "status", "elapsed_secs", "tool_calls")}, ensure_ascii=False), flush=True)
+                    print(json.dumps({k: row[k] for k in ("variant", "model", "scenario", "turn", "passed", "status", "elapsed_secs", "tool_calls")}, ensure_ascii=True), flush=True)
                     if report.get("session_id"):
                         request["session_id"] = report["session_id"]
                     else:
@@ -759,9 +867,12 @@ def _run_locked(args, output):
                                            tool_calls=0, failed_tools=0, tool_names=[], usage=None, model_requests=[])
                             write(root / f"response-{remaining}.json", "{}")
                             with receipt.open("a", encoding="utf-8") as sink:
-                                sink.write(json.dumps(skipped, ensure_ascii=False) + "\n")
+                                sink.write(json.dumps(skipped, ensure_ascii=True) + "\n")
                             done.add((model_id, repetition, case, remaining))
                         break
+
+
+_HOST_SUBPROCESS = subprocess
 
 
 def configure_verifier_subprocess():
@@ -769,11 +880,8 @@ def configure_verifier_subprocess():
     subprocess = sandbox.VerifierSubprocess
 
 
-if __name__ == "__main__":
-    configure_verifier_subprocess()
-    if not sandbox.isolation_available():
-        print("[prompt-eval] bubblewrap isolation unavailable; code oracles fail closed "
-              "(no unsandboxed model-code fallback)", file=sys.stderr)
+def main(argv=None):
+    global subprocess
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--home-template", type=Path, required=True)
@@ -782,4 +890,28 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repetitions", type=int, default=2)
     parser.add_argument("--cases", help="comma-separated subset for development runs")
-    run(parser.parse_args())
+    parser.add_argument("--allow-unsandboxed-verifier", action="store_true",
+                        help="explicitly opt in to unsandboxed host verification when bubblewrap is unavailable")
+    args = parser.parse_args(argv)
+    available = sandbox.isolation_available()
+    if available:
+        # Broken-but-present bubblewrap (unknown probe error, no-op shim) is
+        # classified available; the real isolation self-test fails closed
+        # before any model turn or output directory is created.
+        sandbox.self_test()
+        configure_verifier_subprocess()
+    elif not args.allow_unsandboxed_verifier:
+        raise SystemExit(
+            "[prompt-eval] bubblewrap isolation unavailable; refusing to run model turns "
+            "that would produce unsandboxed model-failure receipts. Run on a Linux host "
+            "with bubblewrap, or pass --allow-unsandboxed-verifier to explicitly opt in.")
+    else:
+        subprocess = _HOST_SUBPROCESS
+        print("[prompt-eval] WARNING: --allow-unsandboxed-verifier enabled; model-generated "
+              "code runs unsandboxed on the host", file=sys.stderr)
+    args.unsandboxed_verifier = not available
+    run(args)
+
+
+if __name__ == "__main__":
+    main()

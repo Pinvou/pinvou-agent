@@ -2,8 +2,8 @@
 
 import json
 import atexit
+import fnmatch
 from functools import lru_cache
-import io
 import math
 import os
 from pathlib import Path
@@ -68,18 +68,68 @@ def normalize_event_paths(events, root):
 
 
 def _trial_file_path(root, relative):
-    path = Path(root) / relative
-    if Path(relative).is_absolute() or ".." in Path(relative).parts:
-        # 显式拒绝绝对路径与 .. 组件：绝对 relative 会让「realpath(root)/relative」
-        # 的词法拼接自洽地指向沙箱外（如 /etc/hostname），仅靠字符串等值检查
-        # 挡不住。拒绝语义与符号链接一致：按缺失文件处理（None）。
+    try:
+        relative_path = Path(relative)
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            # 显式拒绝绝对路径与 .. 组件：绝对 relative 会让「realpath(root)/relative」
+            # 的词法拼接自洽地指向沙箱外（如 /etc/hostname），仅靠字符串等值检查
+            # 挡不住。拒绝语义与符号链接一致：按缺失文件处理（None）。
+            return None
+        path = Path(root) / relative_path
+        if not path.is_file():
+            return None
+        real = Path(os.path.realpath(path))
+        if real != Path(os.path.realpath(root)) / relative_path:
+            return None
+        return path
+    except (OSError, ValueError):
+        # is_file()/realpath() may raise PermissionError, FileNotFoundError,
+        # ENAMETOOLONG or similar for an unreadable model-writable workspace.
+        # The trusted-root contract is fail-closed: any such path reads as
+        # absent (None) instead of crashing grading before a receipt exists.
         return None
-    if not path.is_file():
+
+
+def safe_dir_empty(path):
+    """True only for a readable directory with no entries; OSError is non-empty."""
+    try:
+        with os.scandir(path) as entries:
+            return next(entries, None) is None
+    except OSError:
+        return False
+
+
+def safe_exists(path):
+    """Existence check that never raises; None means the check itself failed.
+
+    Callers that need a fail-closed answer must require ``is False`` rather
+    than merely treating a truthy outcome as proof of absence.
+    """
+    try:
+        os.lstat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):
         return None
-    real = Path(os.path.realpath(path))
-    if real != Path(os.path.realpath(root)) / Path(relative):
+
+
+def safe_is_symlink(path):
+    """Symlink check that fails closed (returns True) when stat fails."""
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def safe_glob_names(path, pattern):
+    """Matching entry names, or None when the directory cannot be scanned."""
+    try:
+        return {name for name in os.listdir(path) if fnmatch.fnmatchcase(name, pattern)}
+    except (OSError, ValueError):
         return None
-    return path
 
 
 def _read_trial_file(path, limit):
@@ -117,7 +167,7 @@ def trial_file_text(root, relative, limit=None):
     # P2-1）：locale 严格解码会让混入非 UTF-8 字节的工件在回执追加前
     # 抛 UnicodeDecodeError 崩掉整个评测，resume 重耗模型调用。坏字节
     # 以 U+FFFD 原地保留，判负语义不随 locale 漂移。
-    return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace").read()
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def trial_file_bytes(root, relative, limit=None):
@@ -187,10 +237,25 @@ def force_remove_pycache(root):
 
 def _spawn_failed(runner, exception):
     timeout_type = getattr(runner, "TimeoutExpired", subprocess.TimeoutExpired)
-    return isinstance(exception, (OSError, RuntimeError, PermissionError, timeout_type))
+    return isinstance(exception, (OSError, RuntimeError, PermissionError,
+                                  timeout_type, subprocess.SubprocessError))
 
 
-_UNITTEST_PROGRAM = r'''import io, json, sys, unittest
+def _clean_child_env():
+    """Host subprocess environment without external bytecode-cache overrides.
+
+    PYTHONPYCACHEPREFIX redirects .pyc reads/writes outside force_remove_pycache's
+    reach. (Sandboxed bwrap runs replace env via run_isolated/--clearenv anyway.)
+    """
+    env = dict(os.environ)
+    env.pop("PYTHONPYCACHEPREFIX", None)
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    return env
+
+
+_UNITTEST_PROGRAM = r'''import sys
+sys.pycache_prefix = None
+import io, json, unittest
 _dumps = json.dumps
 _loads = json.loads
 _stdout = sys.stdout
@@ -199,8 +264,9 @@ _runner = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0)
 _run = _runner.run
 _discover = unittest.defaultTestLoader.discover
 _result = _run(_discover("."))
-_stdout.write("PINVOU_UNITTEST:" + _dumps({
-    "salt": _salt, "ran": _result.testsRun,
+_stdout.write("\nPINVOU_UNITTEST:" + _dumps({
+    "salt": _salt, "ran": _result.testsRun - len(_result.skipped),
+    "unexpected_successes": len(_result.unexpectedSuccesses),
     "failed": len(_result.failures), "errors": len(_result.errors)}) + "\n")
 _stdout.flush()
 '''
@@ -214,7 +280,8 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     runner now drives unittest in-process and receives the per-run salt over
     stdin (not argv or /proc/self/cmdline), then emits exactly one salt-bound
     stdout report; the parent requires that line, returncode 0, and at least
-    one genuinely executed test. An import-time os._exit(0)/sys.exit(0)
+    one genuinely executed (non-skipped) test, zero unexpected successes, and
+    zero failures/errors. An import-time os._exit(0)/sys.exit(0)
     produces no report and fails. Same-interpreter code can still introspect
     the running frame (the irreducible trust boundary already documented for
     visible_tests_pass); independent functional oracles stay parent-reconciled.
@@ -230,7 +297,7 @@ def run_unittest_bounded(root, runner=None, timeout=15):
         result = runner.run([sys.executable, "-B", "-c", _UNITTEST_PROGRAM], cwd=root,
                             input=json.dumps({"salt": salt}) + "\n",
                             capture_output=True, text=True, errors="replace",
-                            timeout=timeout)
+                            timeout=timeout, env=_clean_child_env())
     except BaseException as error:
         if _spawn_failed(runner, error):
             return False
@@ -248,10 +315,12 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     if not isinstance(summary, dict) or summary.get("salt") != salt:
         return False
     ran = summary.get("ran")
+    unexpected_successes = summary.get("unexpected_successes", 0)
     failed = summary.get("failed")
     errors = summary.get("errors")
     return (isinstance(ran, int) and not isinstance(ran, bool) and ran >= 1
-            and failed == 0 and errors == 0)
+            and isinstance(unexpected_successes, int) and not isinstance(unexpected_successes, bool)
+            and unexpected_successes == 0 and failed == 0 and errors == 0)
 
 
 def _oracle_values_match(actual, expected):
@@ -293,7 +362,9 @@ def run_randomized_oracle(root, runner, module, function, sample, reference,
     calls = [list(arguments) for arguments in edge_calls]
     calls.extend(list(sample(rng)) for _ in range(max(0, count - len(calls))))
     expected = [reference(arguments) for arguments in calls]
-    program = r'''import importlib, json, sys
+    program = r'''import sys
+sys.pycache_prefix = None
+import importlib, json
 _dumps = json.dumps
 _loads = json.loads
 _stdout = sys.stdout
@@ -305,15 +376,16 @@ for index, arguments in enumerate(calls):
         actual = fn(*arguments)
     except Exception as error:
         actual = {"__prompt_eval_oracle_error__": type(error).__name__}
-        _stdout.write("PINVOU_ORACLE:" + _dumps({"index": index, "error": actual}) + "\n")
+        _stdout.write("\nPINVOU_ORACLE:" + _dumps({"index": index, "error": actual}) + "\n")
         continue
-    _stdout.write("PINVOU_ORACLE:" + _dumps({"index": index, "actual": actual}) + "\n")
+    _stdout.write("\nPINVOU_ORACLE:" + _dumps({"index": index, "actual": actual}) + "\n")
 _stdout.flush()
 '''
     try:
         result = runner.run(
             [sys.executable, "-B", "-c", program, module, function, json.dumps(calls)],
-            cwd=root, capture_output=True, text=True, errors="replace", timeout=timeout)
+            cwd=root, capture_output=True, text=True, errors="replace", timeout=timeout,
+            env=_clean_child_env())
     except BaseException as error:
         if _spawn_failed(runner, error):
             return False
@@ -331,7 +403,13 @@ _stdout.flush()
             return False
         if not isinstance(entry, dict) or entry.get("index") != index or "error" in entry:
             return False
-        if "actual" not in entry or not _oracle_values_match(entry["actual"], want):
+        if "actual" not in entry:
+            return False
+        try:
+            matched = _oracle_values_match(entry["actual"], want)
+        except (ValueError, RecursionError, OverflowError):
+            return False
+        if not matched:
             return False
     return True
 
@@ -403,8 +481,11 @@ def workspace_mounts(request, root):
 
 def command(binary, request_file, root, home, program=None, proxy_socket=None, xvfb=None):
     args = base_args()
-    # 请求文件由驱动以 ensure_ascii=False 写入中文提示词：读取端与回执/
-    # manifest 读取端同族钉 UTF-8，不再随 locale 漂移（round-h 评审 P3）。
+    # The drivers now write request files with ensure_ascii=True (lone
+    # surrogates are escaped, never raw), so the bytes are always valid
+    # UTF-8. The read side stays pinned to UTF-8 for the same reason as the
+    # receipt/manifest readers: it must not drift with the ambient locale
+    # (round-h review P3).
     request = json.loads(request_file.read_text(encoding="utf-8"))
     for path, visible in workspace_mounts(request, root):
         args += ["--bind", str(path), visible]

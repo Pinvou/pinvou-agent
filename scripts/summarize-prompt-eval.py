@@ -31,8 +31,8 @@ import argparse
 from collections import defaultdict
 import json
 import importlib.util
+import math
 from pathlib import Path
-import statistics
 import sys
 
 
@@ -69,13 +69,34 @@ _community_driver_spec.loader.exec_module(community_driver)
 
 
 def percentile(values, fraction):
-    values = sorted(values)
+    values = sorted(value for value in values if family_stats.finite_number(value))
     if not values:
         return None
     index = (len(values) - 1) * fraction
     low = int(index)
     high = min(low + 1, len(values) - 1)
-    return round(values[low] + (values[high] - values[low]) * (index - low), 3)
+    try:
+        result = values[low] + (values[high] - values[low]) * (index - low)
+        if not math.isfinite(float(result)):
+            return None
+        return round(result, 3)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _observed_tokens_per_family(tokens, success):
+    if not success:
+        return None
+    if "input_tokens" not in tokens or "output_tokens" not in tokens:
+        return None
+    total = family_stats.safe_sum([tokens["input_tokens"], tokens["output_tokens"]])
+    if total is None:
+        return None
+    try:
+        result = round(total / success, 1)
+    except (OverflowError, ZeroDivisionError, ValueError):
+        return None
+    return result if family_stats.finite_number(result) else None
 
 
 def summarize(rows, require_complete_families=True):
@@ -88,34 +109,53 @@ def summarize(rows, require_complete_families=True):
         scenarios[row["scenario"]].append(row)
     success = sum(all(row["passed"] for row in task) for task in families.values())
     usages = [row.get("observed_usage", row.get("usage")) for row in rows]
-    usages = [usage for usage in usages if usage is not None]
-    tokens = {field: sum(usage.get(field, 0) for usage in usages)
-              for field in ("input_tokens", "output_tokens", "cache_hit_tokens",
-                            "cache_miss_tokens", "cache_write_tokens", "reasoning_tokens")}
-    requests = [request for row in rows for request in row["model_requests"]]
-    ttft = [request["ttft_ms"] for request in requests if request.get("ttft_ms") is not None]
+    usages = [usage for usage in usages if isinstance(usage, dict)]
+
+    tokens = {}
+    for field in ("input_tokens", "output_tokens", "cache_hit_tokens",
+                  "cache_miss_tokens", "cache_write_tokens", "reasoning_tokens"):
+        total = family_stats.safe_sum(usage.get(field) for usage in usages)
+        if total is not None:
+            tokens[field] = total
+    requests = []
+    for row in rows:
+        raw_requests = row.get("model_requests")
+        if isinstance(raw_requests, list):
+            requests.extend(request for request in raw_requests if isinstance(request, dict))
+    ttft = [request.get("ttft_ms") for request in requests
+            if family_stats.finite_nonnegative(request.get("ttft_ms"))]
+    elapsed_values = [row.get("elapsed_secs") for row in rows
+                      if family_stats.finite_nonnegative(row.get("elapsed_secs"))]
+    elapsed_total = family_stats.safe_sum(row.get("elapsed_secs") for row in rows)
+    family_latencies = []
+    for task in families.values():
+        elapsed = [row.get("elapsed_secs") for row in task]
+        if elapsed and all(family_stats.finite_nonnegative(value) for value in elapsed):
+            total = family_stats.safe_sum(elapsed)
+            if total is not None:
+                family_latencies.append(total)
     return {
         "turns": len(rows), "passed_turns": sum(row["passed"] for row in rows),
         "families": len(families), "passed_families": success,
-        "elapsed_total_secs": round(sum(row["elapsed_secs"] for row in rows), 3),
-        "turn_median_secs": round(statistics.median(row["elapsed_secs"] for row in rows), 3),
-        "turn_p90_secs": percentile([row["elapsed_secs"] for row in rows], 0.9),
-        "family_median_secs": round(statistics.median(sum(row["elapsed_secs"] for row in task)
-                                                    for task in families.values()), 3),
+        "elapsed_total_secs": round(elapsed_total, 3) if elapsed_total is not None else None,
+        "turn_median_secs": family_stats.safe_median(elapsed_values, 3),
+        "turn_p90_secs": percentile(elapsed_values, 0.9),
+        "family_median_secs": family_stats.safe_median(family_latencies, 3),
         "request_count": len(requests), "ttft_samples": len(ttft),
         "request_ttft_median_ms": percentile(ttft, 0.5),
         "request_ttft_p90_ms": percentile(ttft, 0.9),
-        "tool_calls": sum(row["tool_calls"] for row in rows),
-        "failed_tools": sum(row["failed_tools"] for row in rows),
-        "unsettled_tools": sum(row.get("unsettled_tools", 0) for row in rows),
-        "tool_accounting_corrections": sum(row.get("tool_accounting_changed", False) for row in rows),
-        "partial_usage_turns": sum(row.get("usage_partial", row.get("usage") is None) for row in rows),
+        "tool_calls": sum(family_stats._safe_count(row.get("tool_calls")) for row in rows),
+        "failed_tools": sum(family_stats._safe_count(row.get("failed_tools")) for row in rows),
+        "unsettled_tools": sum(family_stats._safe_count(row.get("unsettled_tools", 0)) for row in rows),
+        "tool_accounting_corrections": sum(row.get("tool_accounting_changed") is True for row in rows),
+        "partial_usage_turns": sum(row.get("usage_partial", row.get("usage") is None) is True for row in rows),
         "turns_missing_usage": len(rows) - len(usages), "usage": tokens,
-        "observed_tokens_per_successful_family":
-            round((tokens["input_tokens"] + tokens["output_tokens"]) / success, 1) if success else None,
+        "observed_tokens_per_successful_family": _observed_tokens_per_family(tokens, success),
         "scenarios": {name: {
             "passed_turns": sum(row["passed"] for row in task), "turns": len(task),
-            "median_secs": round(statistics.median(row["elapsed_secs"] for row in task), 3),
+            "median_secs": family_stats.safe_median(
+                [row.get("elapsed_secs") for row in task
+                 if family_stats.finite_nonnegative(row.get("elapsed_secs"))], 3),
             "failed_checks": [key for row in task for key, passed in row["checks"].items() if not passed],
         } for name, task in sorted(scenarios.items())},
     }
@@ -166,7 +206,7 @@ def planned_turn_counts(directory, manifest, manifest_path=None):
                     continue
                 try:
                     data = json.loads(fixture.read_text(encoding="utf-8"))
-                except (ValueError, OSError):
+                except (ValueError, OSError, RecursionError):
                     degraded.append(key)
                     continue
                 # JSON 合法但顶层不是对象（null/[]/42）：.get 会以裸
@@ -246,7 +286,7 @@ def community_trial_counts(directory, manifest, manifest_path=None):
             continue
         try:
             data = json.loads(fixture.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
+        except (ValueError, OSError, RecursionError):
             degraded.append(key)
             continue
         # JSON 合法但顶层不是对象（null/[]/42）：与 suite 布局同口径，
@@ -363,7 +403,7 @@ def main():
             try:
                 row = json.loads(line, parse_constant=_reject_json_constant,
                             parse_float=_reject_nonfinite_float)
-            except ValueError as error:
+            except (ValueError, RecursionError) as error:
                 raise ValueError(f"{path}:{number}: unreadable receipt line ({error})") from error
             if not isinstance(row, dict):
                 raise ValueError(f"{path}:{number}: receipt row is not an object")
@@ -381,10 +421,28 @@ def main():
                 # 缺键同样在读取端点名文件与行号，而不是在聚合深处抛无路径
                 # 的 KeyError。
                 row["passed"]
+                # failed_checks iterates row["checks"] for every scenario
+                # block (round-2 review P3): a missing checks object must
+                # name this file and line here, not crash the aggregation.
+                row["checks"]
             except KeyError as error:
                 raise ValueError(
                     f"{path}:{number}: receipt row missing field {error}") from error
+            run_id = row.get("run_id")
+            if run_id is not None and not isinstance(run_id, str):
+                raise ValueError(f"{path}:{number}: receipt row run_id must be a string or null")
             key = (variant, model, repetition, scenario, turn)
+            try:
+                hash(key)
+                hash(run_id)
+            except TypeError as error:
+                raise ValueError(
+                    f"{path}:{number}: receipt row has unhashable key/run_id field") from error
+            if type(row["passed"]) is not bool:
+                raise ValueError(f"{path}:{number}: receipt row passed must be a boolean")
+            checks = row["checks"]
+            if not isinstance(checks, dict) or not all(type(value) is bool for value in checks.values()):
+                raise ValueError(f"{path}:{number}: receipt row checks must be an object of booleans")
             if key in keys:
                 raise ValueError(f"duplicate receipt: {key}")
             keys.add(key)
@@ -522,8 +580,8 @@ def main():
     if args.strict and any(not gaps["complete"] for _, _, gaps, _ in plans):
         raise SystemExit("--strict: some input carries plan gaps for models with no "
                          "receipt rows at all; refusing to summarize an incomplete report")
-    sys.stdout.reconfigure(encoding="utf-8")
-    print(json.dumps(summarized, ensure_ascii=False, indent=2))
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    print(json.dumps(summarized, ensure_ascii=False, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

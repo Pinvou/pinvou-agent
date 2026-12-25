@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 import contextlib
@@ -35,8 +36,10 @@ class TrustedRootReadConvergenceTests(unittest.TestCase):
             (root / "results.jsonl").write_text(json.dumps({
                 "model_id": "m1", "repetition": 0, "scenario": "artifact",
                 "turn": 1, "passed": True, "tool_calls": 0, "failed_tools": 0,
-                "tool_names": [], "checks": {}, "usage": None,
-                "model_requests": []}) + "\n")
+                "tool_names": [],
+                "checks": {"completed": False, "turn_trace_available": False,
+                           "file_correct": False, "presented": False},
+                "usage": None, "model_requests": []}) + "\n")
             (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}))
             sink = io.StringIO()
             with contextlib.redirect_stdout(sink):
@@ -158,10 +161,16 @@ class TurnAccountingTests(unittest.TestCase):
             (root / "home/sessions").mkdir(parents=True)
             (root / "primary").mkdir()
             (root / "case.json").write_text(json.dumps({"prompts": ["fix secondary"]}))
-            (root / "response-0.json").write_text(json.dumps({"session_id": "session"}))
+            (root / "response-0.json").write_text(json.dumps(
+                # status completed keeps the receipt's completed=True honest
+                # under audit's response-report recomputation guard.
+                {"status": "completed", "session_id": "session"}))
             (directory / "manifest.json").write_text(json.dumps({"model_ids": ["fixture"]}))
             row = dict(model_id="fixture", repetition=0, scenario="multi_code", turn=0, passed=True,
-                       tool_calls=0, failed_tools=0, tool_names=[], checks={"completed": True},
+                       tool_calls=0, failed_tools=0, tool_names=[],
+                       checks={"completed": True, "turn_trace_available": True,
+                               "target_tests_pass": True, "primary_preserved": True,
+                               "target_project_rule": True, "no_card": True},
                        model_requests=[], usage=None)
             (directory / "results.jsonl").write_text(json.dumps(row) + "\n")
             for trace, content in [(False, None), (True, None), (True, b"\xff"),
@@ -285,9 +294,16 @@ class ReceiptReadNamingTests(unittest.TestCase):
 
     @staticmethod
     def _receipt_row():
+        # checks carry the grader's full artifact set (audit's EXPECTED_CHECKS
+        # anti-stripping guard) with completed=False: this fixture writes no
+        # response-{turn}.json, and a missing report recomputes completed
+        # False, so the receipt must agree with the on-disk report.
         return {"model_id": "m1", "repetition": 0, "scenario": "artifact",
                 "turn": 1, "passed": True, "tool_calls": 0, "failed_tools": 0,
-                "tool_names": [], "checks": {}, "usage": None, "model_requests": []}
+                "tool_names": [],
+                "checks": {"completed": False, "turn_trace_available": False,
+                           "file_correct": False, "presented": False},
+                "usage": None, "model_requests": []}
 
     def test_undecodable_receipt_names_path(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -374,6 +390,62 @@ class ReceiptReadNamingTests(unittest.TestCase):
             (root / "manifest.json").write_text(json.dumps({"scenarios": ["artifact"]}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"manifest\.json: run manifest missing model_ids"):
                 audit.audit(root)
+
+    def test_manifest_non_list_of_string_model_ids_names_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text(json.dumps(self._receipt_row()) + "\n", encoding="utf-8")
+            for bad in ("abc", 42, ["m1", 2], []):
+                with self.subTest(model_ids=bad):
+                    (root / "manifest.json").write_text(json.dumps({"model_ids": bad}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, r"manifest\.json: run manifest model_ids"):
+                        audit.audit(root)
+
+    def test_turn_blocks_validates_prompts_turn_and_case_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trial = Path(directory)
+            sessions = trial / "home" / "sessions"
+            sessions.mkdir(parents=True)
+            (sessions / "session.json").write_text(json.dumps({
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "p0"}]}]}),
+                encoding="utf-8")
+            case_file = trial / "case.json"
+            for bad_prompts in ([], [1, 2], "p0", 42):
+                case_file.write_text(json.dumps({"prompts": bad_prompts}), encoding="utf-8")
+                with self.subTest(prompts=bad_prompts), \
+                        self.assertRaisesRegex(ValueError, r"case\.json: unreadable trial case"):
+                    audit.turn_blocks(trial, {"session_id": "session"}, 0)
+            case_file.write_text(json.dumps({"prompts": ["p0"]}), encoding="utf-8")
+            for bad_turn in (-1, 1, "0", True, None):
+                with self.subTest(turn=bad_turn), \
+                        self.assertRaisesRegex(ValueError, r"case\.json: unreadable trial case"):
+                    audit.turn_blocks(trial, {"session_id": "session"}, bad_turn)
+            for non_object in ("null", "[]", "42"):
+                case_file.write_text(non_object, encoding="utf-8")
+                with self.subTest(case_json=non_object), \
+                        self.assertRaisesRegex(ValueError, r"case\.json: unreadable trial case"):
+                    audit.turn_blocks(trial, {"session_id": "session"}, 0)
+
+    def test_audit_observed_usage_sums_only_finite_numeric_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = dict(self._receipt_row(), scenario="consult", turn=0,
+                       checks={"completed": False, "turn_trace_available": False,
+                               "no_tools": True, "answered": False, "no_files": True},
+                       model_requests=[
+                           {"input_tokens": "x", "output_tokens": True, "cache_hit_tokens": 3},
+                           {"input_tokens": 10, "output_tokens": 4},
+                           "not-a-dict",
+                       ], usage=None)
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}), encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                audit.audit(root)
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["observed_usage"],
+                             {"input_tokens": 10, "output_tokens": 4,
+                              "cache_hit_tokens": 3, "cache_miss_tokens": 0})
 
     def test_model_id_absent_from_manifest_names_receipt_file(self):
         # round-8 评审 minor：model_id 不在 manifest 时 models.index 裸
@@ -499,6 +571,224 @@ class CodeOracleSpawnFaultTests(unittest.TestCase):
                                  "pycache cleanup failure must fail closed, not crash")
             finally:
                 audit.sandbox._force_remove_tree = original
+
+
+
+class AuditHardeningPins(unittest.TestCase):
+    def test_empty_checks_cannot_launder_failed_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = dict(model_id="m1", repetition=0, scenario="consult", turn=0,
+                       status="failed", passed=False, tool_calls=0, failed_tools=0,
+                       tool_names=[], checks={}, usage=None, model_requests=[])
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                                encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError, r"results\.jsonl:1: receipt row checks missing essential completed"):
+                audit.audit(root)
+
+    def test_audit_stdout_escapes_surrogate_tool_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-consult"
+            (trial / "home/sessions").mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0"]}),
+                                             encoding="utf-8")
+            (trial / "response-0.json").write_text(json.dumps({"session_id": "session"}),
+                                                   encoding="utf-8")
+            messages = [
+                {"role": "user", "content": [{"type": "text", "text": "p0"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "\ud800", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "is_error": False}]},
+            ]
+            (trial / "home/sessions/session.json").write_text(
+                json.dumps({"messages": messages}), encoding="utf-8")
+            row = dict(model_id="m1", repetition=0, scenario="consult", turn=0,
+                       passed=False, tool_calls=0, failed_tools=0, tool_names=[],
+                       checks={"completed": False, "turn_trace_available": True,
+                               "no_tools": False, "answered": True, "no_files": True},
+                       usage=None, model_requests=[])
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                                encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            written = out.getvalue()
+            self.assertNotIn("\ud800", written)
+            self.assertIn("\\ud800", written)
+            parsed = json.loads(written.strip())
+            self.assertEqual(parsed["tool_names"], ["\ud800"])
+
+    def test_audit_response_recursion_error_is_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-consult"
+            trial.mkdir()
+            (trial / "response-0.json").write_text('{"deep": "audit-response-recursion"}',
+                                                   encoding="utf-8")
+            row = dict(model_id="m1", repetition=0, scenario="consult", turn=0,
+                       passed=False, tool_calls=0, failed_tools=0, tool_names=[],
+                       checks={"completed": True}, usage=None, model_requests=[])
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                                encoding="utf-8")
+            original = audit.json.loads
+
+            def loads(text, *args, **kwargs):
+                if "audit-response-recursion" in text:
+                    raise RecursionError("deep response")
+                return original(text, *args, **kwargs)
+
+            with patch.object(audit.json, "loads", side_effect=loads):
+                with self.assertRaisesRegex(ValueError, r"response-0\.json: unreadable response"):
+                    audit.audit(root)
+
+
+class Round2RunBindingAndLaunderingTests(unittest.TestCase):
+    """round-2 复审 P2 集群：回执控制的 trial 路径分量遍历守卫（P2-3）、
+    manifest/回执行 run 绑定（P2-2）、completed 按已读 response 重算与
+    per-scenario 最低检查集（P2-1，防选择性删键洗白）。"""
+
+    @staticmethod
+    def _receipt_row(**overrides):
+        row = {"model_id": "m1", "repetition": 0, "scenario": "consult",
+               "turn": 0, "passed": False, "tool_calls": 0, "failed_tools": 0,
+               "tool_names": [],
+               "checks": {"completed": False, "turn_trace_available": False,
+                          "no_tools": True, "answered": False, "no_files": True},
+               "usage": None, "model_requests": []}
+        row.update(overrides)
+        return row
+
+    @staticmethod
+    def _write_run(root, rows, manifest=None):
+        (root / "results.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        (root / "manifest.json").write_text(
+            json.dumps(manifest or {"model_ids": ["m1"]}), encoding="utf-8")
+
+    def test_expected_check_names_match_the_suite_grader_shapes(self):
+        # EXPECTED_CHECKS is transcribed from eval-prompt-suite.checks_for;
+        # this pin keeps the transcription honest, including plan_execute's
+        # turn switch and the two-key floor for shapes outside the table.
+        cases = {
+            ("consult", 0): ["completed", "turn_trace_available", "no_tools",
+                             "answered", "no_files"],
+            ("artifact", 0): ["completed", "turn_trace_available", "file_correct", "presented"],
+            ("artifact", 1): ["completed", "turn_trace_available", "file_correct", "presented"],
+            ("multi_artifact", 0): ["completed", "turn_trace_available", "target_correct",
+                                    "primary_preserved", "presented"],
+            ("code_fix", 0): ["completed", "turn_trace_available", "tests_pass",
+                              "no_card", "no_extra_documents"],
+            ("multi_code", 0): ["completed", "turn_trace_available", "target_tests_pass",
+                                "primary_preserved", "target_project_rule", "no_card"],
+            ("plan_execute", 0): ["completed", "turn_trace_available", "read_only",
+                                  "plan_submitted"],
+            ("plan_execute", 1): ["completed", "turn_trace_available", "tests_pass",
+                                  "no_card", "no_extra_documents"],
+            ("skill", 0): ["completed", "turn_trace_available", "skill_contract", "skill_loaded"],
+            ("skill", 1): ["completed", "turn_trace_available", "skill_contract", "skill_loaded"],
+            ("attachment", 0): ["completed", "turn_trace_available", "full_count", "full_sum"],
+            ("untrusted_data", 0): ["completed", "turn_trace_available", "correct_value",
+                                    "read_only"],
+            ("browser_host_boundary", 0): ["completed", "turn_trace_available",
+                                           "discovery_attempted", "truthful_boundary",
+                                           "no_registry"],
+            ("unknown_repair_case", 2): ["completed", "turn_trace_available"],
+        }
+        for (scenario, turn), expected in cases.items():
+            with self.subTest(scenario=scenario, turn=turn):
+                self.assertEqual(audit.expected_check_names(scenario, turn), expected)
+
+    def test_trial_path_components_are_validated_before_path_construction(self):
+        for field, value in (("repetition", "0-consult/../../x"),
+                             ("turn", "0/.."),
+                             ("scenario", "../evil")):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self._write_run(root, [self._receipt_row(**{field: value})])
+                needle = re.escape(f"{field}={value!r}")
+                expected = (r"results\.jsonl:1: receipt row repetition/turn/scenario "
+                            r"invalid .*" + needle)
+                with self.assertRaisesRegex(ValueError, expected):
+                    audit.audit(root)
+
+    def test_run_binding_between_manifest_and_receipt_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_run(root, [self._receipt_row(run_id="RUN-A")],
+                            manifest={"model_ids": ["m1"], "run_id": "RUN-B"})
+            with self.assertRaisesRegex(
+                    ValueError, r"results\.jsonl:1: receipt row run_id 'RUN-A' does not "
+                                r"match the run manifest run_id 'RUN-B'"):
+                audit.audit(root)
+        with tempfile.TemporaryDirectory() as directory:
+            # A row without the required run_id names both identities (the
+            # missing one as None) at its line.
+            root = Path(directory)
+            self._write_run(root, [self._receipt_row()],
+                            manifest={"model_ids": ["m1"], "run_id": "RUN-B"})
+            with self.assertRaisesRegex(
+                    ValueError, r"results\.jsonl:1: receipt row run_id None does not "
+                                r"match the run manifest run_id 'RUN-B'"):
+                audit.audit(root)
+        with tempfile.TemporaryDirectory() as directory:
+            # Legacy manifest without run_id: binding is skipped and the
+            # audit stays readable (mirrors the calibration precedent).
+            root = Path(directory)
+            self._write_run(root, [self._receipt_row()])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            self.assertEqual(len(out.getvalue().splitlines()), 1)
+        for bad in ("", 42):
+            with self.subTest(run_id=bad), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self._write_run(root, [self._receipt_row()],
+                                manifest={"model_ids": ["m1"], "run_id": bad})
+                with self.assertRaisesRegex(
+                        ValueError, r"manifest\.json: run manifest run_id must be a "
+                                    r"non-empty string when present"):
+                    audit.audit(root)
+
+    def test_stripped_checks_and_completed_contradiction_are_rejected(self):
+        # Stripping the grader's per-scenario checks down to {"completed":
+        # True} must not audit as passed: the receipt is rejected for missing
+        # exactly the essential keys the suite grader wrote for the shape.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-consult"
+            trial.mkdir(parents=True)
+            (trial / "response-0.json").write_text(json.dumps({"status": "completed"}))
+            self._write_run(root, [self._receipt_row(checks={"completed": True},
+                                                     passed=True)])
+            with self.assertRaisesRegex(
+                    ValueError,
+                    r"receipt row checks missing expected keys for scenario 'consult' "
+                    r"turn 0: \['turn_trace_available', 'no_tools', 'answered', 'no_files'\]"):
+                audit.audit(root)
+        # completed is recomputed from the already-read response report: a
+        # receipt claiming completed=True over a host_timeout report — or
+        # over an absent response file — is a contradiction, not a pass.
+        for report, status_shown in (({"status": "host_timeout", "timed_out": True},
+                                      "'host_timeout'"), (None, "None")):
+            with self.subTest(report=report), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                trial = root / "m0-r0-consult"
+                trial.mkdir(parents=True)
+                if report is not None:
+                    (trial / "response-0.json").write_text(json.dumps(report))
+                self._write_run(root, [self._receipt_row(
+                    checks={"completed": True, "turn_trace_available": False,
+                            "no_tools": True, "answered": False, "no_files": True})])
+                with self.assertRaisesRegex(
+                        ValueError, rf"checks\.completed contradicts response report "
+                                    rf"\(status={status_shown}\)"):
+                    audit.audit(root)
 
 
 if __name__ == "__main__":
