@@ -42,14 +42,88 @@ _spec.loader.exec_module(provenance)
 PAIRED_VARIANTS = ("baseline", "candidate")
 
 
+MAX_SAFE_METRIC_INT = 2 ** 53
+
+
+def finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int) and abs(value) > MAX_SAFE_METRIC_INT:
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
+
+
+def finite_nonnegative(value):
+    return finite_number(value) and value >= 0
+
+
+def safe_sum(values, nonnegative=True):
+    """Sum finite numbers, returning None if the sum leaves float range.
+
+    Arbitrary-precision ints (for example two 10**308 token fields) stay ints
+    after addition, so checking isinstance(total, float) is insufficient;
+    convert/check after every addition and omit the field on overflow. A
+    field whose every supplied value was invalid (no valid samples) is also
+    omitted rather than reported as a misleading zero; genuinely missing
+    fields (None) still sum to zero to preserve the existing schema.
+    """
+    total = 0
+    seen = False
+    invalid = False
+    for value in values:
+        if value is None:
+            continue
+        valid = finite_nonnegative(value) if nonnegative else finite_number(value)
+        if not valid:
+            invalid = True
+            continue
+        seen = True
+        try:
+            total += value
+            if not math.isfinite(float(total)):
+                return None
+        except (OverflowError, ValueError):
+            return None
+    if invalid and not seen:
+        return None
+    return total
+
+
+def safe_median(values, digits=3):
+    numbers = sorted(value for value in values if finite_number(value))
+    if not numbers:
+        return None
+    middle = len(numbers) // 2
+    try:
+        if len(numbers) % 2:
+            result = numbers[middle]
+        else:
+            # Divide before adding so two 1e308 values do not overflow to inf.
+            result = float(numbers[middle - 1]) / 2 + float(numbers[middle]) / 2
+        if not math.isfinite(float(result)):
+            return None
+        return round(result, digits)
+    except (OverflowError, ValueError):
+        return None
+
+
 def percentile(values, q):
-    values = sorted(values)
+    values = sorted(value for value in values if finite_number(value))
     if not values:
         return None
     index = (len(values) - 1) * q
     low = int(index)
     high = min(low + 1, len(values) - 1)
-    return round(values[low] + (values[high] - values[low]) * (index - low), 4)
+    try:
+        result = values[low] + (values[high] - values[low]) * (index - low)
+        if not math.isfinite(float(result)):
+            return None
+        return round(result, 4)
+    except (OverflowError, ValueError):
+        return None
 
 
 def pass_power(successes, attempts, k):
@@ -87,11 +161,30 @@ def family_turn_floors(rows):
     return floors
 
 
+def validate_row_identity(row):
+    """Reject row identity fields that would make grouping/run binding raise
+    a bare TypeError (unhashable values, non-string run IDs). Legacy rows may
+    omit run_id (null)."""
+    run_id = row.get("run_id")
+    if run_id is not None and not isinstance(run_id, str):
+        raise ValueError("receipt row run_id must be a string or null")
+    for field in ("variant", "model_id", "model", "scenario"):
+        if field in row and row[field] is not None:
+            if not isinstance(row[field], str):
+                raise ValueError(f"receipt row {field} must be a string")
+    for field in ("repetition", "turn"):
+        if field in row:
+            value = row[field]
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"receipt row {field} must be an integer")
+
+
 def family_groups(rows, repetitions=None, require_complete_families=True):
     provenance.validate_revisions(rows)
     groups = defaultdict(list)
     keys = set()
     for row in rows:
+        validate_row_identity(row)
         key = (row["variant"], model_key(row), row["repetition"], row["scenario"], row["turn"])
         if key in keys:
             raise ValueError("duplicate user-turn receipt")
@@ -122,7 +215,7 @@ def manifest_of(path):
         parsed = json.loads(manifest.read_text(encoding="utf-8"))
     except OSError as error:
         raise ValueError(f"{manifest}: unreadable run manifest ({error})") from error
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         # r2 评审 minor：损坏 manifest 的报错必须带路径——裸 JSONDecodeError
         # 让用户在多目录汇总时无从定位坏文件。
         raise ValueError(f"{manifest}: unreadable run manifest JSON ({error})") from error
@@ -221,7 +314,7 @@ def cross_check_manifest_repetitions(receipts, repetitions):
             continue
         try:
             parsed = json.loads(manifest.read_text(encoding="utf-8"))
-        except ValueError as error:
+        except (OSError, ValueError, RecursionError) as error:
             raise ValueError(f"{manifest}: unreadable run manifest JSON ({error})") from error
         if not isinstance(parsed, dict):
             # r3 复审 minor：非对象 manifest 与损坏 manifest 同一输入类，
@@ -231,6 +324,27 @@ def cross_check_manifest_repetitions(receipts, repetitions):
         if observed != repetitions:
             raise SystemExit(f"run manifest {manifest} declares repetitions={observed!r}; "
                              f"refusing to summarize with --repetitions {repetitions}")
+
+
+def _safe_count(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _observed_tokens_per_task(usage, successes):
+    if not successes:
+        return None
+    if "input_tokens" not in usage or "output_tokens" not in usage:
+        return None
+    total = safe_sum([usage["input_tokens"], usage["output_tokens"]])
+    if total is None:
+        return None
+    try:
+        result = total / successes
+    except (OverflowError, ZeroDivisionError, ValueError):
+        return None
+    return result if finite_number(result) else None
 
 
 def summarize(rows, repetitions=5):
@@ -253,7 +367,13 @@ def summarize(rows, repetitions=5):
             partition["passed_task_trials"] += passed
             task_success[(model, variant, case, repetition)] = int(passed)
             for dimension, counts in dimensions.items():
-                checks = [v for row in turns for v in row["dimensions"][dimension].values()]
+                # turn_trace_available is a meta marker stamped into every
+                # dimension when the transcript is empty; counting it as an
+                # ordinary check inflates denominators and fails trace-
+                # independent dimensions.
+                checks = [value for row in turns
+                          for name, value in row["dimensions"][dimension].items()
+                          if name != "turn_trace_available"]
                 if checks:
                     counts[1] += 1
                     counts[0] += all(checks) and all(row["checks"]["completed"] for row in turns)
@@ -265,12 +385,26 @@ def summarize(rows, repetitions=5):
             # 配对聚合绑定单次运行：混入另一运行（run_id 不同或缺失）的行
             # 会让 delta/bootstrap 建立在不属于同一协议的对比上。
             raise ValueError("mixed or missing run_id receipts; paired aggregation binds to exactly one run")
-        usages = [r.get("observed_usage", r.get("usage")) for r in subset]
-        usages = [u for u in usages if u is not None]
-        usage = {key: sum(u.get(key, 0) or 0 for u in usages) for key in
-                 ["input_tokens", "output_tokens", "reasoning_tokens", "cache_hit_tokens", "cache_miss_tokens"]}
-        requests = [request for row in subset for request in row["model_requests"]]
-        latencies = [sum(r["elapsed_secs"] for r in turns) for _, _, turns in tasks]
+        raw_usages = [r.get("observed_usage", r.get("usage")) for r in subset]
+        usages = [u for u in raw_usages if isinstance(u, dict)]
+        usage = {}
+        for key in ["input_tokens", "output_tokens", "reasoning_tokens",
+                    "cache_hit_tokens", "cache_miss_tokens"]:
+            total = safe_sum(u.get(key) for u in usages)
+            if total is not None:
+                usage[key] = total
+        requests = []
+        for row in subset:
+            raw_requests = row.get("model_requests")
+            if isinstance(raw_requests, list):
+                requests.extend(request for request in raw_requests if isinstance(request, dict))
+        latencies = []
+        for _, _, turns in tasks:
+            elapsed = [r.get("elapsed_secs") for r in turns]
+            if elapsed and all(finite_nonnegative(value) for value in elapsed):
+                total = safe_sum(elapsed)
+                if total is not None:
+                    latencies.append(total)
         successes = sum(sum(values) for values in by_case.values())
         errors = Counter()
         for row in subset:
@@ -292,12 +426,16 @@ def summarize(rows, repetitions=5):
                               all_five_cases=(sum(all(v) for v in by_case.values()) if observed_reps >= 5 else None),
                               observed_repetitions=observed_reps, cases=len(by_case),
                               task_latency_median_secs=percentile(latencies, .5), task_latency_p90_secs=percentile(latencies, .9),
-                              main_request_ttft_median_ms=percentile([r["ttft_ms"] for r in requests if r.get("ttft_ms") is not None], .5),
-                              tool_calls=sum(r["tool_calls"] for r in subset), failed_tools=sum(r["failed_tools"] for r in subset),
-                              unsettled_tools=sum(r["unsettled_tools"] for r in subset), tool_failure_kinds=dict(errors),
+                              main_request_ttft_median_ms=percentile(
+                                  [r.get("ttft_ms") for r in requests
+                                   if finite_nonnegative(r.get("ttft_ms"))], .5),
+                              tool_calls=sum(_safe_count(r.get("tool_calls")) for r in subset),
+                              failed_tools=sum(_safe_count(r.get("failed_tools")) for r in subset),
+                              unsettled_tools=sum(_safe_count(r.get("unsettled_tools")) for r in subset),
+                              tool_failure_kinds=dict(errors),
                               usage=usage, turns_missing_any_observed_usage=len(subset)-len(usages),
                               turns_missing_full_usage=sum(r.get("usage") is None for r in subset),
-                              observed_tokens_per_passing_task=(usage["input_tokens"]+usage["output_tokens"])/successes if successes else None,
+                              observed_tokens_per_passing_task=_observed_tokens_per_task(usage, successes),
                               semantic_warning_turns=sum(bool(r.get("semantic_warnings")) for r in subset)))
     # 配对两侧必须同一运行（round-14 评审 P2-4）：组内单运行在上方已核对，
     # 但 baseline/candidate 两组各自单运行时，跨运行的配对差值仍会静默生成。
@@ -381,7 +519,7 @@ if __name__ == "__main__":
             try:
                 row = json.loads(line, parse_constant=_reject_json_constant,
                             parse_float=_reject_nonfinite_float)
-            except ValueError as error:
+            except (ValueError, RecursionError) as error:
                 raise ValueError(f"{path}:{number}: unreadable receipt line ({error})") from error
             if not isinstance(row, dict):
                 raise ValueError(f"{path}:{number}: receipt row is not an object")
@@ -398,6 +536,22 @@ if __name__ == "__main__":
             except KeyError as error:
                 raise ValueError(
                     f"{path}:{number}: receipt row missing field {error}") from error
+            run_id = row.get("run_id")
+            if run_id is not None and not isinstance(run_id, str):
+                raise ValueError(
+                    f"{path}:{number}: receipt row run_id must be a string or null")
+            try:
+                hash((row.get("model_id"), row.get("model"), row["variant"],
+                      row["repetition"], row["scenario"], row["turn"], run_id))
+            except TypeError as error:
+                raise ValueError(
+                    f"{path}:{number}: receipt row has unhashable key/run_id field") from error
+            for field in ("repetition", "turn"):
+                value = row[field]
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError(f"{path}:{number}: receipt row {field} must be an integer")
+            if "passed" in row and type(row["passed"]) is not bool:
+                raise ValueError(f"{path}:{number}: receipt row passed must be a boolean")
             part.append(row)
         # 注入计划轮数下限（round-3 复审 minor）：截断族在逐份计划对账阶段
         # 即以结构化 gaps 拒绝，而不是到 family_groups 才裸 ValueError。
@@ -407,5 +561,6 @@ if __name__ == "__main__":
                              f"refusing to summarize an incomplete report: "
                              f"{json.dumps(gaps, ensure_ascii=False)}")
         rows.extend(part)
-    sys.stdout.reconfigure(encoding="utf-8")
-    print(json.dumps(summarize(rows, args.repetitions), ensure_ascii=False, indent=2))
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    print(json.dumps(summarize(rows, args.repetitions), ensure_ascii=False, indent=2,
+                     allow_nan=False))

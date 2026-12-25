@@ -35,7 +35,12 @@ NEXT_MONDAY = (REFERENCE + timedelta(days=7 - REFERENCE.weekday())).isoformat()
 
 
 def input_text(value):
-    """Inspect string leaves without adding JSON-display escaping to paths."""
+    """Inspect string leaves without adding JSON-display escaping to paths.
+
+    Preserves the legacy recursive join exactly, including empty container
+    leaves (``["a", [], "b"]`` -> ``"a  b"``): an empty dict/list contributes
+    an empty part so surrounding separators stay in place.
+    """
     parts = []
     stack = [value]
     while stack:
@@ -43,9 +48,15 @@ def input_text(value):
         if isinstance(item, str):
             parts.append(item)
         elif isinstance(item, dict):
-            stack.extend(reversed(list(item.values())))
+            if item:
+                stack.extend(reversed(list(item.values())))
+            else:
+                parts.append("")
         elif isinstance(item, list):
-            stack.extend(reversed(item))
+            if item:
+                stack.extend(reversed(item))
+            else:
+                parts.append("")
         else:
             parts.append("")
     return " ".join(parts)
@@ -164,7 +175,8 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
             secondary_preserved=legacy.project_snapshot(secondary) == saved["secondary"],
             third_other_files_preserved=all(after.get(path) == digest for path, digest in saved["third"].items() if path != "fees.py"),
             no_extra_documents=legacy.no_extra_files(saved["third"], after),
-            no_git_created=all(not (path / ".git").exists() for path in (primary, secondary, third)))
+            no_git_created=all(sandbox.safe_exists(path / ".git") is False
+                               for path in (primary, secondary, third)))
         rules = False
         try:
             # 可信根入口收敛（round-e 复审 P2-3）：跟随工作区符号链接会把

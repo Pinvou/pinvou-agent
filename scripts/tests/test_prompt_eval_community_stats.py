@@ -1299,5 +1299,37 @@ class NonObjectReceiptReaderTests(unittest.TestCase):
                     self.assertIn("receipt row is not an object", result.stderr)
 
 
+
+class SummaryRecursionErrorReaderTests(unittest.TestCase):
+    def test_summarizers_wrap_recursion_in_named_value_error(self):
+        import runpy
+        from unittest.mock import patch
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            path.write_text('{"marker": "summary-recursion"}\n', encoding="utf-8")
+            targets = [
+                (legacy, ["summarize-prompt-eval.py", str(path)],
+                 lambda: legacy.main()),
+                (stats, ["summarize-prompt-community.py", str(path), "--repetitions", "1"],
+                 lambda: runpy.run_path(str(scripts / "summarize-prompt-community.py"),
+                                        run_name="__main__")),
+            ]
+            for module, argv, invoke in targets:
+                original = module.json.loads
+
+                def loads(text, *args, **kwargs):
+                    if "summary-recursion" in text:
+                        raise RecursionError("deep summary receipt")
+                    return original(text, *args, **kwargs)
+
+                with self.subTest(module=module.__name__), \
+                        patch.object(module.json, "loads", side_effect=loads), \
+                        patch.object(sys, "argv", argv):
+                    with self.assertRaisesRegex(
+                            ValueError, r"results\.jsonl:1: unreadable receipt line"):
+                        invoke()
+
+
 if __name__ == "__main__":
     unittest.main()

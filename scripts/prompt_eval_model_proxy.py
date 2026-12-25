@@ -111,7 +111,7 @@ class BoundedThreadingMixIn:
             try:
                 threading.Thread(target=self._close_overloaded_request,
                                  args=(request,), daemon=True).start()
-            except BaseException:
+            except Exception:
                 self._overload_drainers.release()
                 try:
                     request.sendall(OVERLOAD_RESPONSE)
@@ -119,6 +119,9 @@ class BoundedThreadingMixIn:
                     pass
                 drain_socket_bounded(request, budget=0.02)
                 self.shutdown_request(request)
+            except BaseException:
+                self._overload_drainers.release()
+                raise
             return
         thread = threading.Thread(target=self._process_bounded_request,
                                   args=(request, client_address))
@@ -172,7 +175,10 @@ class _HeaderDeadlineStream:
 
     def end_headers(self):
         self._deadline = None
-        self._connection.settimeout(IDLE_KEEPALIVE_TIMEOUT_SECONDS)
+        try:
+            self._connection.settimeout(IDLE_KEEPALIVE_TIMEOUT_SECONDS)
+        except OSError:
+            pass
 
     def _apply_read_timeout(self):
         if self._deadline is not None:
@@ -213,13 +219,19 @@ class _HeaderDeadlineStream:
         return self._raw.read1(size)
 
     def read(self, size=-1):
-        if not self._buffer:
-            return self._raw.read(size)
-        data = self.read1(size)
         if size is None or size < 0:
-            rest = self._raw.read(size)
+            data = self.read1()
+            rest = self._raw.read()
             return data + (rest or b"")
-        return data
+        chunks = []
+        remaining = size
+        while remaining > 0:
+            chunk = self.read1(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
 
     def __getattr__(self, name):
         return getattr(self._raw, name)
@@ -263,7 +275,7 @@ def resolve_key(cli, home_template, model_id):
     key = result.get("api_key")
     if not key:
         raise RuntimeError("configured model credential is unavailable")
-    return validate_upstream_key(key)
+    return key
 
 
 def scrub(value):
@@ -323,16 +335,28 @@ class ModelProxy:
             def setup(self):
                 super().setup()
                 self._served_requests = 0
+                self._fresh_connection_started = time.monotonic()
                 self._header_stream = _HeaderDeadlineStream(self.connection, self.rfile)
                 self.rfile = self._header_stream
 
             def handle_one_request(self):
                 # Established keep-alive idle waits use IDLE_KEEPALIVE_TIMEOUT_SECONDS;
                 # a brand-new connection that never sends byte one still gets only
-                # HEADER_READ_DEADLINE_SECONDS so idle fresh sockets cannot hold slots.
+                # HEADER_READ_DEADLINE_SECONDS. The fresh-connection wait and the
+                # header-read budget share one wall-clock deadline so a first byte
+                # arriving near the select deadline cannot earn a second full budget.
                 if not self._header_stream.has_buffered_data():
-                    idle_budget = (IDLE_KEEPALIVE_TIMEOUT_SECONDS if self._served_requests
-                                   else HEADER_READ_DEADLINE_SECONDS)
+                    if self._served_requests:
+                        idle_budget = IDLE_KEEPALIVE_TIMEOUT_SECONDS
+                        header_budget = HEADER_READ_DEADLINE_SECONDS
+                    else:
+                        remaining = (HEADER_READ_DEADLINE_SECONDS
+                                     - (time.monotonic() - self._fresh_connection_started))
+                        if remaining <= 0:
+                            self.close_connection = True
+                            return
+                        idle_budget = remaining
+                        header_budget = remaining
                     try:
                         self.connection.settimeout(idle_budget)
                         ready, _, _ = select.select([self.connection], [], [], idle_budget)
@@ -342,7 +366,15 @@ class ModelProxy:
                     if not ready:
                         self.close_connection = True
                         return
-                self._header_stream.begin_headers(HEADER_READ_DEADLINE_SECONDS)
+                    if not self._served_requests:
+                        header_budget = (HEADER_READ_DEADLINE_SECONDS
+                                         - (time.monotonic() - self._fresh_connection_started))
+                        if header_budget <= 0:
+                            self.close_connection = True
+                            return
+                else:
+                    header_budget = HEADER_READ_DEADLINE_SECONDS
+                self._header_stream.begin_headers(header_budget)
                 try:
                     super().handle_one_request()
                     self._served_requests += 1
@@ -363,6 +395,11 @@ class ModelProxy:
                 self.forward()
 
             def send_error(self, code, message=None, explain=None):
+                stream = getattr(self, "_header_stream", None)
+                if stream is not None:
+                    # Error responses are written after header parsing ends;
+                    # do not inherit the leftover header-read deadline.
+                    stream.end_headers()
                 try:
                     super().send_error(code, message, explain)
                 finally:
@@ -401,6 +438,10 @@ class ModelProxy:
                 return length, 200
 
             def forward(self):
+                # Header parsing is complete; restore the idle/response write
+                # timeout before any GET (or Content-Length: 0 POST) response
+                # streaming inherits the leftover header-read deadline.
+                self._header_stream.end_headers()
                 # compare_digest 的 str 形态要求两侧均为纯 ASCII：http.client
                 # 允许 latin-1 可编码的头部值，非 ASCII 直接 TypeError 会让
                 # 处理线程裸崩、连接硬断而非干净 403（round-h 评审 P3）。
@@ -409,7 +450,11 @@ class ModelProxy:
                                            ("Bearer " + owner._capability).encode()):
                     self.reject(403)
                     return
-                path = urlsplit(self.path).path
+                try:
+                    path = urlsplit(self.path).path
+                except ValueError:
+                    self.reject(400)
+                    return
                 if path not in {"/v1/chat/completions", "/v1/models", "/v1/responses"}:
                     self.reject(404)
                     return

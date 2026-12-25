@@ -2,6 +2,7 @@
 
 import json
 import atexit
+import fnmatch
 from functools import lru_cache
 import math
 import os
@@ -67,18 +68,68 @@ def normalize_event_paths(events, root):
 
 
 def _trial_file_path(root, relative):
-    path = Path(root) / relative
-    if Path(relative).is_absolute() or ".." in Path(relative).parts:
-        # 显式拒绝绝对路径与 .. 组件：绝对 relative 会让「realpath(root)/relative」
-        # 的词法拼接自洽地指向沙箱外（如 /etc/hostname），仅靠字符串等值检查
-        # 挡不住。拒绝语义与符号链接一致：按缺失文件处理（None）。
+    try:
+        relative_path = Path(relative)
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            # 显式拒绝绝对路径与 .. 组件：绝对 relative 会让「realpath(root)/relative」
+            # 的词法拼接自洽地指向沙箱外（如 /etc/hostname），仅靠字符串等值检查
+            # 挡不住。拒绝语义与符号链接一致：按缺失文件处理（None）。
+            return None
+        path = Path(root) / relative_path
+        if not path.is_file():
+            return None
+        real = Path(os.path.realpath(path))
+        if real != Path(os.path.realpath(root)) / relative_path:
+            return None
+        return path
+    except (OSError, ValueError):
+        # is_file()/realpath() may raise PermissionError, FileNotFoundError,
+        # ENAMETOOLONG or similar for an unreadable model-writable workspace.
+        # The trusted-root contract is fail-closed: any such path reads as
+        # absent (None) instead of crashing grading before a receipt exists.
         return None
-    if not path.is_file():
+
+
+def safe_dir_empty(path):
+    """True only for a readable directory with no entries; OSError is non-empty."""
+    try:
+        with os.scandir(path) as entries:
+            return next(entries, None) is None
+    except OSError:
+        return False
+
+
+def safe_exists(path):
+    """Existence check that never raises; None means the check itself failed.
+
+    Callers that need a fail-closed answer must require ``is False`` rather
+    than merely treating a truthy outcome as proof of absence.
+    """
+    try:
+        os.lstat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):
         return None
-    real = Path(os.path.realpath(path))
-    if real != Path(os.path.realpath(root)) / Path(relative):
+
+
+def safe_is_symlink(path):
+    """Symlink check that fails closed (returns True) when stat fails."""
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def safe_glob_names(path, pattern):
+    """Matching entry names, or None when the directory cannot be scanned."""
+    try:
+        return {name for name in os.listdir(path) if fnmatch.fnmatchcase(name, pattern)}
+    except (OSError, ValueError):
         return None
-    return path
 
 
 def _read_trial_file(path, limit):

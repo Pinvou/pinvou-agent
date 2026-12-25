@@ -1063,6 +1063,7 @@ class VerifierRunnerDefaultAndProtocolTests(unittest.TestCase):
                     self.assertIs(suite.subprocess, suite._HOST_SUBPROCESS)
 
                 with patch.object(suite.sandbox, "isolation_available", return_value=True), \
+                        patch.object(suite.sandbox, "self_test"), \
                         patch.object(suite, "run"):
                     suite.main(suite_argv)
                     self.assertIs(suite.subprocess, suite.sandbox.VerifierSubprocess)
@@ -1216,22 +1217,33 @@ class VerifierRunnerDefaultAndProtocolTests(unittest.TestCase):
         self.assertFalse(self.sandbox._oracle_values_match(True, 1))
 
     def test_oracle_values_match_recursion_error_fails_closed(self):
-        deep_actual = "[" * 1500 + "1" + "]" * 1500
+        # Fault-inject both RecursionError boundaries (marker json.loads and
+        # the recursive value comparison) instead of relying on CPython's
+        # parser recursion depth.
         marker_line = (self.sandbox.ORACLE_MARKER +
-                       '{"index": 0, "actual": ' + deep_actual + "}\n")
+                       '{"index": 0, "actual": 1, "fault-recursion": true}\n')
         runner = self._FakeRunner(marker_line)
-        with tempfile.TemporaryDirectory() as directory:
+        original_loads = self.sandbox.json.loads
+
+        def loads(text, *args, **kwargs):
+            if "fault-recursion" in text:
+                raise RecursionError("fault-injected deep oracle marker")
+            return original_loads(text, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(self.sandbox.json, "loads", side_effect=loads):
             self.assertFalse(self.sandbox.run_randomized_oracle(
                 directory, runner, "m", "f", sample=lambda rng: [1],
                 reference=lambda args: 1, timeout=1, count=1, edge_calls=([1],)))
-        with patch.object(self.sandbox, "_oracle_values_match",
-                          side_effect=OverflowError("deep comparison")):
-            with tempfile.TemporaryDirectory() as directory:
-                flat_runner = self._FakeRunner(
-                    f"{self.sandbox.ORACLE_MARKER}{{\"index\": 0, \"actual\": 1}}\n")
-                self.assertFalse(self.sandbox.run_randomized_oracle(
-                    directory, flat_runner, "m", "f", sample=lambda rng: [1],
-                    reference=lambda args: 1, timeout=1, count=1, edge_calls=([1],)))
+        for error in (OverflowError("deep comparison"),
+                      RecursionError("deep comparison")):
+            with patch.object(self.sandbox, "_oracle_values_match", side_effect=error):
+                with tempfile.TemporaryDirectory() as directory:
+                    flat_runner = self._FakeRunner(
+                        f"{self.sandbox.ORACLE_MARKER}{{\"index\": 0, \"actual\": 1}}\n")
+                    self.assertFalse(self.sandbox.run_randomized_oracle(
+                        directory, flat_runner, "m", "f", sample=lambda rng: [1],
+                        reference=lambda args: 1, timeout=1, count=1, edge_calls=([1],)))
 
     def test_oracle_rejects_wrong_numeric_discount_result(self):
         # Surviving-mutant pin (M14): a numeric branch returning True without
@@ -1450,8 +1462,10 @@ class RequestMetricsAndReceiptJsonTests(unittest.TestCase):
             self.assertNotIn("NaN", raw)
             rows = suite.load_receipts(output / "results.jsonl")
             self.assertEqual(len(rows), 1)
-            self.assertIsNone(rows[0]["usage"]["input_tokens"])
-            self.assertEqual(rows[0]["usage"]["nested"], [None])
+            # Non-finite usage values make the report usage untrustworthy;
+            # normalization rejects the whole shape (fail closed) instead of
+            # emitting a partially-null usage object downstream.
+            self.assertIsNone(rows[0]["usage"])
 
 
 if __name__ == "__main__":

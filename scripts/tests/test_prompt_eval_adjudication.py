@@ -200,7 +200,7 @@ class ReceiptReadNamingTests(unittest.TestCase):
     def test_corrupt_line_names_file_and_line(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.jsonl"
-            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "passed": false, "checks": {"completed": true}, "dimensions": {"outcome": {}}}'
             path.write_text(good + "\n{oops\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: unreadable line"):
                 adjudication.read_jsonl_named(path)
@@ -210,7 +210,7 @@ class ReceiptReadNamingTests(unittest.TestCase):
         # 文件与行号，而不是把 NaN 带进标注绑定与再输出。
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.jsonl"
-            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "passed": false, "checks": {"completed": true}, "dimensions": {"outcome": {}}}'
             path.write_text(good + '\n{"elapsed_secs": NaN}\n', encoding="utf-8")
             with self.assertRaisesRegex(
                 ValueError, r"results\.jsonl:2: unreadable line.*non-finite JSON constant NaN"):
@@ -221,7 +221,7 @@ class ReceiptReadNamingTests(unittest.TestCase):
         # 文件与行号，而不是把 1e400 带进标注绑定与再输出。
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.jsonl"
-            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "passed": false, "checks": {"completed": true}, "dimensions": {"outcome": {}}}'
             path.write_text(good + '\n{"elapsed_secs": 1e400}\n', encoding="utf-8")
             with self.assertRaisesRegex(
                 ValueError, r"results\.jsonl:2: unreadable line.*non-finite JSON number 1e400"):
@@ -251,7 +251,7 @@ class ReceiptReadNamingTests(unittest.TestCase):
         # 同收口）。
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.jsonl"
-            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "passed": false, "checks": {"completed": true}, "dimensions": {"outcome": {}}}'
             bad = '{"model_id": "m", "variant": "v", "scenario": "s", "turn": 0}'
             path.write_text(good + "\n" + bad + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: receipt row missing field 'repetition'"):
@@ -261,7 +261,9 @@ class ReceiptReadNamingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.jsonl"
             base = {"model_id": "m", "variant": "v", "repetition": 0,
-                    "scenario": "s", "turn": 0, "run_id": "r1"}
+                    "scenario": "s", "turn": 0, "run_id": "r1",
+                    "passed": False, "checks": {"completed": True},
+                    "dimensions": {"outcome": {}}}
             for field, value in (("model_id", ["m"]), ("repetition", [0]),
                                  ("run_id", ["r1"])):
                 with self.subTest(field=field):
@@ -270,6 +272,71 @@ class ReceiptReadNamingTests(unittest.TestCase):
                                     encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: .*unhashable"):
                         adjudication.read_jsonl_named(path)
+
+
+
+class StrictReceiptAndAnnotationTests(unittest.TestCase):
+    @staticmethod
+    def _row_and_note():
+        row, annotation = TranscriptAdjudicationTests().fixture()
+        row.update(tool_names=["\ud800"])
+        return row, annotation
+
+    def test_receipt_payload_shapes_are_rejected_with_path_and_line(self):
+        row, note = self._row_and_note()
+        cases = [
+            lambda r: r.pop("passed"),
+            lambda r: r.__setitem__("passed", "true"),
+            lambda r: r.__setitem__("checks", {"completed": "false"}),
+            lambda r: r.__setitem__("checks", []),
+            lambda r: r.__setitem__("dimensions", {}),
+            lambda r: r.__setitem__("dimensions", {"outcome": "bad"}),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            for mutate in cases:
+                payload = json.loads(json.dumps(row))
+                mutate(payload)
+                path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, r"results\.jsonl:1: receipt row"):
+                    adjudication.read_jsonl_named(path)
+                with self.assertRaisesRegex(ValueError, r"receipt row"):
+                    adjudication.apply([payload], [note])
+
+    def test_archive_binding_empty_rejected_and_null_annotation_run_id_falls_back(self):
+        row, note = self._row_and_note()
+        legacy_row = {key: value for key, value in row.items() if key != "run_id"}
+        legacy_note = {key: value for key, value in note.items() if key != "run_id"}
+        with self.assertRaisesRegex(ValueError, "archive-run-id must be a non-empty string"):
+            adjudication.apply([legacy_row], [legacy_note], archive_run_id="")
+        explicit_null = dict(legacy_note, run_id=None)
+        corrected = adjudication.apply([legacy_row], [explicit_null],
+                                       archive_run_id="archive-2026-11")[0]
+        self.assertEqual(corrected["adjudication"]["run_id"], "archive-2026-11")
+        self.assertEqual(corrected["run_id"], "archive-2026-11")
+
+    def test_annotation_fields_and_provenance_are_named_rejections(self):
+        _row, note = self._row_and_note()
+        note.pop("run_id")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "annotations.jsonl"
+            for drop, expected in (
+                ("factual_fidelity", r"phrase|boolean|missing field"),
+                ("asserted_total_correct", r"missing field asserted_total_correct"),
+                ("note", r"provenance fields"),
+            ):
+                payload = dict(note)
+                payload.pop(drop, None)
+                path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+                with self.subTest(drop=drop), self.assertRaisesRegex(
+                        ValueError, rf"annotations\.jsonl:1: .*{expected}"):
+                    adjudication.read_jsonl_named(path, kind="annotation")
+        # Direct apply also raises a clean ValueError (never raw KeyError).
+        row, full_note = self._row_and_note()
+        missing = dict(full_note)
+        missing.pop("factual_fidelity")
+        with self.assertRaisesRegex(ValueError, "boolean factual_fidelity"):
+            adjudication.apply([row], [missing])
 
 
 if __name__ == "__main__":
