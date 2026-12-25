@@ -21,6 +21,14 @@ legacy_spec = importlib.util.spec_from_file_location(
 legacy = importlib.util.module_from_spec(legacy_spec)
 legacy_spec.loader.exec_module(legacy)
 
+# A line-1 receipt that passes both summarizer readers (round-2 review P3
+# added the aggregator-required passed/partition/dimensions/checks keys), so
+# read-path naming tests can keep pointing at the malformed line 2.
+GOOD_RECEIPT_LINE = ('{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", '
+                     '"turn": 0, "passed": true, "partition": "regression", '
+                     '"dimensions": {"outcome": {}, "workflow": {}, "safety": {}}, '
+                     '"checks": {"completed": true}}')
+
 
 class CommunityStatisticsTests(unittest.TestCase):
     def test_all_five_successes_are_required_for_pass_power_five(self):
@@ -1047,7 +1055,7 @@ class SummaryReadPathNamingTests(unittest.TestCase):
         scripts = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "passed": true}'
+            good = GOOD_RECEIPT_LINE
             (root / "results.jsonl").write_text(good + "\n{oops\n", encoding="utf-8")
             result = subprocess.run(
                 [sys.executable, str(scripts / "summarize-prompt-eval.py"), str(root / "results.jsonl")],
@@ -1065,7 +1073,7 @@ class SummaryReadPathNamingTests(unittest.TestCase):
                                ("summarize-prompt-community.py", "receipts")):
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "passed": true}'
+                good = GOOD_RECEIPT_LINE
                 nan_row = good[:-1] + ', "elapsed_secs": NaN}'
                 (root / "results.jsonl").write_text(good + "\n" + nan_row + "\n", encoding="utf-8")
                 result = subprocess.run(
@@ -1084,7 +1092,7 @@ class SummaryReadPathNamingTests(unittest.TestCase):
         for script in ("summarize-prompt-eval.py", "summarize-prompt-community.py"):
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "passed": true}'
+                good = GOOD_RECEIPT_LINE
                 overflow_row = good[:-1] + ', "elapsed_secs": 1e400}'
                 (root / "results.jsonl").write_text(good + "\n" + overflow_row + "\n", encoding="utf-8")
                 result = subprocess.run(
@@ -1139,7 +1147,7 @@ class SummaryReadPathNamingTests(unittest.TestCase):
         scripts = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0, "passed": true}'
+            good = GOOD_RECEIPT_LINE
             bad = '{"model_id": "m", "variant": "v", "scenario": "s", "turn": 0}'
             (root / "results.jsonl").write_text(good + "\n" + bad + "\n", encoding="utf-8")
             result = subprocess.run(
@@ -1169,7 +1177,7 @@ class SummaryReadPathNamingTests(unittest.TestCase):
         scripts = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            good = GOOD_RECEIPT_LINE
             (root / "results.jsonl").write_text(good + "\n{oops\n", encoding="utf-8")
             result = subprocess.run(
                 [sys.executable, str(scripts / "summarize-prompt-community.py"),
@@ -1199,7 +1207,7 @@ class SummaryReadPathNamingTests(unittest.TestCase):
         scripts = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            good = '{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", "turn": 0}'
+            good = GOOD_RECEIPT_LINE
             bad = '{"model_id": "m", "repetition": 0, "scenario": "s", "turn": 0}'
             (root / "results.jsonl").write_text(good + "\n" + bad + "\n", encoding="utf-8")
             result = subprocess.run(
@@ -1329,6 +1337,70 @@ class SummaryRecursionErrorReaderTests(unittest.TestCase):
                     with self.assertRaisesRegex(
                             ValueError, r"results\.jsonl:1: unreadable receipt line"):
                         invoke()
+
+
+class AggregatorKeyReaderTests(PlanFixturesMixin, unittest.TestCase):
+    """round-2 复审 P3：聚合器直接索引的聚合键（passed/partition/dimensions/
+    checks）在读取端点名文件与行号，而不是在聚合深处以无路径 KeyError 出局。
+    各汇总器只要求它实际消费的键：suite 汇总索引 passed/checks；community
+    汇总额外索引 partition 与 dimensions 的 outcome/workflow/safety 维度。"""
+
+    def test_missing_aggregator_keys_are_named_at_read_time(self):
+        for script, extra, maker, drops in (
+                ("summarize-prompt-eval.py", [], PlanFixturesMixin.suite_row,
+                 ("passed", "checks")),
+                ("summarize-prompt-community.py", ["--repetitions", "1"],
+                 PlanFixturesMixin.community_row,
+                 ("passed", "partition", "dimensions", "checks"))):
+            for drop in drops:
+                with self.subTest(script=script, drop=drop), \
+                        tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    rows = [maker(variant="baseline", scenario="consult"),
+                            maker(variant="candidate", scenario="consult")]
+                    for row in rows:
+                        row.pop(drop)
+                    self.write_run(root, self.community_manifest(["consult"]), rows)
+                    result = self.run_cli(script, [root / "results.jsonl"], *extra)
+                    self.assertNotEqual(result.returncode, 0)
+                    stderr = result.stderr.decode("utf-8", "replace")
+                    self.assertIn("results.jsonl:1:", stderr)
+                    self.assertIn(f"receipt row missing field '{drop}'", stderr)
+
+    def test_community_checks_shape_is_validated_at_read_time(self):
+        # The community aggregator indexes checks["completed"] for every row;
+        # a non-boolean or completed-less checks object is rejected with the
+        # named reader error instead of crashing the aggregation.
+        for checks in ({}, {"no_tools": True}, {"completed": "true"},
+                       {"completed": True, "answered": "yes"}):
+            with self.subTest(checks=checks), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                rows = [PlanFixturesMixin.community_row(variant=variant, scenario="consult",
+                                                        checks=checks)
+                        for variant in ("baseline", "candidate")]
+                self.write_run(root, self.community_manifest(["consult"]), rows)
+                result = self.run_cli("summarize-prompt-community.py",
+                                      [root / "results.jsonl"], "--repetitions", "1")
+                self.assertNotEqual(result.returncode, 0)
+                stderr = result.stderr.decode("utf-8", "replace")
+                self.assertIn("results.jsonl:1:", stderr)
+                self.assertIn("receipt row checks", stderr)
+
+    def test_eval_checks_shape_is_validated_at_read_time(self):
+        # failed_checks iterates row["checks"].items() for every scenario
+        # block; a non-dict checks object is named at read time.
+        for checks in ("oops", [{"completed": True}], {"completed": "true"}):
+            with self.subTest(checks=checks), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                rows = [PlanFixturesMixin.suite_row(scenario="consult", repetition=rep,
+                                                    checks=checks)
+                        for rep in range(2)]
+                self.write_run(root, self.suite_manifest(["consult"]), rows)
+                result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+                self.assertNotEqual(result.returncode, 0)
+                stderr = result.stderr.decode("utf-8", "replace")
+                self.assertIn("results.jsonl:1:", stderr)
+                self.assertIn("receipt row checks must be an object of booleans", stderr)
 
 
 if __name__ == "__main__":

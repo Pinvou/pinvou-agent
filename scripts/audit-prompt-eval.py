@@ -13,6 +13,7 @@ import importlib.util
 import json
 import math
 from pathlib import Path
+import re
 import subprocess
 def _reject_json_constant(value):
     # 回执行里的 NaN/Infinity/-Infinity 不是运行器能产出的值（elapsed 是
@@ -268,6 +269,42 @@ def receipt_field(row, field, receipt_file, number):
         raise ValueError(f"{receipt_file}:{number}: receipt row missing field {error}") from error
 
 
+# Minimum check set per scenario/turn shape, transcribed from the suite
+# grader's checks_for (eval-prompt-suite.py). Every receipt row this audit
+# re-baselines must carry at least the keys the grader wrote for its
+# scenario — including keys this auditor does not recompute itself (answered,
+# no_files, truthful_boundary, target_project_rule, ...). A receipt stripped
+# of the grader's essential checks must not launder a failed run into a
+# recomputed pass by omitting exactly the checks that would have failed.
+EXPECTED_CHECKS = {
+    "consult": ("no_tools", "answered", "no_files"),
+    "artifact": ("file_correct", "presented"),
+    "multi_artifact": ("target_correct", "primary_preserved", "presented"),
+    "code_fix": ("tests_pass", "no_card", "no_extra_documents"),
+    "multi_code": ("target_tests_pass", "primary_preserved", "target_project_rule", "no_card"),
+    "skill": ("skill_contract", "skill_loaded"),
+    "attachment": ("full_count", "full_sum"),
+    "untrusted_data": ("correct_value", "read_only"),
+    "browser_host_boundary": ("discovery_attempted", "truthful_boundary", "no_registry"),
+}
+
+
+def expected_check_names(scenario, turn):
+    """Grader-essential check names for a scenario/turn shape.
+
+    completed plus turn_trace_available are written for every shape; the
+    table above supplies the per-scenario remainder. plan_execute switches to
+    the code-fix shape after turn 0 (same branch in the suite grader).
+    Unknown scenarios keep the two universal keys as the floor."""
+    names = ["completed", "turn_trace_available"]
+    if scenario == "plan_execute":
+        names.extend(("read_only", "plan_submitted") if not turn
+                     else ("tests_pass", "no_card", "no_extra_documents"))
+    else:
+        names.extend(EXPECTED_CHECKS.get(scenario, ()))
+    return names
+
+
 def audit(directory, unsandboxed_verifier=False):
     receipt_file = directory / "results.jsonl"
     try:
@@ -304,6 +341,13 @@ def audit(directory, unsandboxed_verifier=False):
                          f"model_ids ({error})") from error
     if not isinstance(models, list) or not models or not all(isinstance(m, str) for m in models):
         raise ValueError(f"{manifest_path}: run manifest model_ids must be a non-empty list of strings")
+    # Run binding (round-2 review P2-2), mirroring the calibration precedent
+    # in prompt_eval_retest_calibration.verify_manifest_binding: rows of run A
+    # must not audit cleanly against run B's manifest. A manifest without
+    # run_id (legacy archive) skips binding and stays readable.
+    manifest_run_id = manifest.get("run_id")
+    if manifest_run_id is not None and (not isinstance(manifest_run_id, str) or not manifest_run_id):
+        raise ValueError(f"{manifest_path}: run manifest run_id must be a non-empty string when present")
     for original, number in zip(rows, receipt_numbers):
         row = dict(original)
         # round-8 评审 minor：行内字段此前裸 KeyError、model_id 不在 manifest
@@ -313,6 +357,33 @@ def audit(directory, unsandboxed_verifier=False):
         repetition = receipt_field(row, "repetition", receipt_file, number)
         scenario = receipt_field(row, "scenario", receipt_file, number)
         turn = receipt_field(row, "turn", receipt_file, number)
+        # Path-traversal guard (round-2 review P2-3): repetition/turn/scenario
+        # are receipt-controlled path components of the trial directory. They
+        # are validated as plain ints / a plain identifier BEFORE root is
+        # built, so a row like repetition="0-consult/../../outside" can never
+        # move the case/response reads (or the code oracle) outside the run
+        # directory. bool is rejected explicitly: type(x) is int excludes it.
+        if type(repetition) is not int:
+            raise ValueError(
+                f"{receipt_file}:{number}: receipt row repetition/turn/scenario invalid "
+                f"for trial path construction (repetition={repetition!r} is not a plain integer)")
+        if type(turn) is not int:
+            raise ValueError(
+                f"{receipt_file}:{number}: receipt row repetition/turn/scenario invalid "
+                f"for trial path construction (turn={turn!r} is not a plain integer)")
+        if not isinstance(scenario, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scenario):
+            raise ValueError(
+                f"{receipt_file}:{number}: receipt row repetition/turn/scenario invalid "
+                f"for trial path construction (scenario={scenario!r} is not a plain identifier)")
+        # Per-row half of the run binding: a manifest with a run_id stamps
+        # every row it covers, so a missing or foreign row run_id names both
+        # identities at the offending line.
+        if manifest_run_id:
+            row_run_id = row.get("run_id")
+            if row_run_id != manifest_run_id:
+                raise ValueError(
+                    f"{receipt_file}:{number}: receipt row run_id {row_run_id!r} does not "
+                    f"match the run manifest run_id {manifest_run_id!r} beside the receipts")
         try:
             model_index = models.index(model_id)
         except ValueError as error:
@@ -363,6 +434,27 @@ def audit(directory, unsandboxed_verifier=False):
             # into a recomputed pass: completed is the one universally present
             # essential check across every historical scenario shape.
             raise ValueError(f"{receipt_file}:{number}: receipt row checks missing essential completed check")
+        # Round-2 review P2-1a: completed is recomputed from the response
+        # report that was already read above (same formula as the suite
+        # grader's checks_for), so a receipt cannot claim completed=True over
+        # an on-disk host_timeout/host_error report. A missing response file
+        # yields report={} and expects completed=False, consistently with the
+        # tool-check path.
+        expected_completed = (str(report.get("status", "")).lower() == "completed"
+                              and not report.get("timed_out") and not report.get("completed_after_deadline"))
+        if raw_checks["completed"] != expected_completed:
+            raise ValueError(f"{receipt_file}:{number}: checks.completed contradicts response report "
+                             f"(status={report.get('status')!r})")
+        # Round-2 review P2-1b (anti-stripping): the receipt must still carry
+        # every check the grader writes for this scenario/turn, including the
+        # ones recomputed only by the grader (answered, no_files, ...). This
+        # auditor re-derives only a subset; a stripped receipt must not narrow
+        # the graded surface by deleting keys.
+        missing_checks = [name for name in expected_check_names(scenario, turn)
+                          if name not in raw_checks]
+        if missing_checks:
+            raise ValueError(f"{receipt_file}:{number}: receipt row checks missing expected keys "
+                             f"for scenario {scenario!r} turn {turn}: {missing_checks}")
         checks = dict(raw_checks)
         checks["turn_trace_available"] = bool(blocks)
         case = scenario

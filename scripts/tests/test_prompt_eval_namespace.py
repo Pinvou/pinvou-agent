@@ -939,13 +939,22 @@ class ProxyBoundsTests(unittest.TestCase):
             for sock in socks:
                 sock.close()
             socks = []
+            # Handler threads release their slot in a finally block that can
+            # land just after the client sockets close; poll briefly instead
+            # of racing the teardown (observed ~2.4% flake under load).
+            deadline = time.monotonic() + 2.0
             acquired = 0
-            try:
-                while proxy.server._handler_slots.acquire(blocking=False):
-                    acquired += 1
-            finally:
-                for _ in range(acquired):
-                    proxy.server._handler_slots.release()
+            while time.monotonic() < deadline:
+                acquired = 0
+                try:
+                    while proxy.server._handler_slots.acquire(blocking=False):
+                        acquired += 1
+                finally:
+                    for _ in range(acquired):
+                        proxy.server._handler_slots.release()
+                if acquired == 4:
+                    break
+                time.sleep(0.02)
             self.assertEqual(acquired, 4, "all handler slots must be freed after header deadline")
             # A fresh legitimate request gets a clean response, never 503.
             response = self._raw_exchange(proxy, "Content-Length: 0", timeout=3)

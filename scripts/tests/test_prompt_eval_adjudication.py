@@ -289,6 +289,8 @@ class StrictReceiptAndAnnotationTests(unittest.TestCase):
             lambda r: r.__setitem__("passed", "true"),
             lambda r: r.__setitem__("checks", {"completed": "false"}),
             lambda r: r.__setitem__("checks", []),
+            lambda r: r.__setitem__("checks", {}),
+            lambda r: r.__setitem__("checks", {"no_tools": True}),
             lambda r: r.__setitem__("dimensions", {}),
             lambda r: r.__setitem__("dimensions", {"outcome": "bad"}),
         ]
@@ -302,6 +304,22 @@ class StrictReceiptAndAnnotationTests(unittest.TestCase):
                     adjudication.read_jsonl_named(path)
                 with self.assertRaisesRegex(ValueError, r"receipt row"):
                     adjudication.apply([payload], [note])
+
+    def test_empty_or_completed_less_checks_cannot_adjudicate_to_passed(self):
+        # Mirrors audit's essential-check guard (round-2 review P2-4): an
+        # empty checks object would flow into row["passed"] =
+        # all(checks.values()) and all([]) is True. apply's rule is only
+        # non-empty checks that include completed, so a receipt stripped to
+        # {"completed": True} passes THIS validator (audit holds the stricter
+        # per-scenario minimum) — but {} and completed-less checks raise.
+        row, _note = self._row_and_note()
+        row["checks"] = {"completed": True}
+        adjudication.validate_receipt_payload(row, "receipt")
+        for checks in ({}, {"no_tools": True}, {"answered": True, "no_files": True}):
+            with self.subTest(checks=checks), self.assertRaisesRegex(
+                    ValueError,
+                    r"receipt row checks must be non-empty and include the essential completed check"):
+                adjudication.validate_receipt_payload(dict(row, checks=checks), "receipt")
 
     def test_archive_binding_empty_rejected_and_null_annotation_run_id_falls_back(self):
         row, note = self._row_and_note()

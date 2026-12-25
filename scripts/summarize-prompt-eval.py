@@ -421,6 +421,10 @@ def main():
                 # 缺键同样在读取端点名文件与行号，而不是在聚合深处抛无路径
                 # 的 KeyError。
                 row["passed"]
+                # failed_checks iterates row["checks"] for every scenario
+                # block (round-2 review P3): a missing checks object must
+                # name this file and line here, not crash the aggregation.
+                row["checks"]
             except KeyError as error:
                 raise ValueError(
                     f"{path}:{number}: receipt row missing field {error}") from error
@@ -436,6 +440,9 @@ def main():
                     f"{path}:{number}: receipt row has unhashable key/run_id field") from error
             if type(row["passed"]) is not bool:
                 raise ValueError(f"{path}:{number}: receipt row passed must be a boolean")
+            checks = row["checks"]
+            if not isinstance(checks, dict) or not all(type(value) is bool for value in checks.values()):
+                raise ValueError(f"{path}:{number}: receipt row checks must be an object of booleans")
             if key in keys:
                 raise ValueError(f"duplicate receipt: {key}")
             keys.add(key)
