@@ -1994,6 +1994,7 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     const appendToolIndices = new Set();
     const appendInputIndices = new Set();
     const appendApprovalIndices = new Set();
+    const appendPlanIndices = new Set();
     const preservedToolIds = new Set();
     // Running tool cards and active question/approval cards: replace matching
     // hydrated/placeholder rows in place, otherwise queue them in prior order.
@@ -2014,6 +2015,18 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
         if (lane.items.every(candidate => !(candidate && candidate.type === 'approval' && candidate.approvalId === item.approvalId))) {
           appendApprovalIndices.add(priorIndex);
         }
+      } else if (item.type === 'plan_card' && item.cardState === 'active' && !item.resolved) {
+        // Pre-baseline active plan cards survive hydration like unresolved
+        // approvals: the changed-since-baseline arm below only covers items
+        // the live baseline captured, so a card created before the usual
+        // switch-away-and-back used to be wiped with lane.items. Hydrated
+        // historical cards always carry planId:null — match by planId when
+        // truthy, otherwise queue for append.
+        const existingIndex = item.planId
+          ? lane.items.findIndex(candidate => candidate && candidate.type === 'plan_card' && candidate.planId === item.planId)
+          : -1;
+        if (existingIndex >= 0) lane.items[existingIndex] = { ...item };
+        else appendPlanIndices.add(priorIndex);
       }
     }
     for (const toolId of preservedToolIds) {
@@ -2151,7 +2164,8 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
         if (item.type === 'user') continue;
         if (!liveItemChangedSinceBaseline(item, liveBaseline)) continue;
         const alreadyAppend = appendToolIndices.has(priorIndex) || appendInputIndices.has(priorIndex)
-          || appendApprovalIndices.has(priorIndex) || appendUserIndices.has(priorIndex)
+          || appendApprovalIndices.has(priorIndex) || appendPlanIndices.has(priorIndex)
+          || appendUserIndices.has(priorIndex)
           || appendReasoningIndices.has(priorIndex);
         if (item.type === 'tool') {
           if (alreadyAppend) continue;
@@ -2178,6 +2192,7 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
           continue;
         }
         if (item.type === 'plan_card') {
+          if (alreadyAppend) continue; // active card already preserved unconditionally above
           const existing = item.planId
             ? lane.items.find(candidate => candidate && candidate.type === 'plan_card' && candidate.planId === item.planId)
             : null;
@@ -2222,7 +2237,8 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       const item = priorItems[priorIndex];
       if (!item) continue;
       if (appendToolIndices.has(priorIndex) || appendInputIndices.has(priorIndex)
-          || appendApprovalIndices.has(priorIndex) || appendUserIndices.has(priorIndex)
+          || appendApprovalIndices.has(priorIndex) || appendPlanIndices.has(priorIndex)
+          || appendUserIndices.has(priorIndex)
           || appendReasoningIndices.has(priorIndex) || appendChangedIndices.has(priorIndex)) {
         lane.items.push({ ...item });
         continue;
@@ -2240,6 +2256,20 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       lane.items.push(preserved);
       lane.streamId = preserved.id;
       lane.streamText = priorStreamText;
+    }
+    // A live active plan card that survived hydration supersedes the same
+    // plan's disk-restored frozen historical card. Hydrated historical cards
+    // always carry planId:null, so match by composed plan content (the same
+    // composeNativePlanMarkdown over the same snapshots on both sides); this
+    // also collapses the await-race window where the snapshot landed between
+    // the live card and the persisted tool_result.
+    const preservedActivePlanMarkdowns = new Set(lane.items
+      .filter(item => item && item.type === 'plan_card' && item.cardState === 'active' && !item.resolved)
+      .map(item => String(item.planMarkdown || '')));
+    if (preservedActivePlanMarkdowns.size > 0) {
+      lane.items = lane.items.filter(item => !(item && item.type === 'plan_card'
+        && item.cardState === 'frozen' && item.resolved
+        && preservedActivePlanMarkdowns.has(String(item.planMarkdown || ''))));
     }
   }
   // 合并事件（上方 recoveryMerge，含 loadSession await 期间追加的本地

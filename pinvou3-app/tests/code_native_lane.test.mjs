@@ -889,6 +889,46 @@ try {
   );
   assert.match(historical.planMarkdown, /\*\*方案：\*\*/);
   assert.deepEqual(lane9.planSnapshot, { plan: null, todos: null }, 'hydration 清空 live 快照');
+
+  // ── hydration：live active 方案卡（如切走前的待审批卡）必须无条件存活 ──
+  // 对照 P2-3：此前 plan_card 只在 changed-since-baseline 通道被保留，
+  // captureNativeLaneLiveBaseline 之前就存在的 active 卡会被 lane.items=[ ] 清掉。
+  const preservedPlanSnap = { explanation: '先改配置再跑测试', items: [{ step: '改配置', status: 'pending' }] };
+  const planPreserveLane = createNativeLane();
+  planPreserveLane.items.push({ id: 1, type: 'user', text: 'plan turn' });
+  applyNativeChatEvent(planPreserveLane, 'chat:plan_ready', {
+    session_id: 'plan-preserve', plan_id: 'plan-live-1', plan_snapshot: preservedPlanSnap, todos_snapshot: null,
+  }, { language: 'en' });
+  assert.equal(planPreserveLane.items.filter(item => item.type === 'plan_card' && item.planId === 'plan-live-1').length, 1,
+    'precondition: live active plan card exists before hydration');
+  hydrateNativeLane(planPreserveLane, { messages: [
+    { role: 'user', content: [{ type: 'text', text: 'plan turn' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-nr', name: 'update_plan', input: {} }] },
+  ] }, [], { language: 'en', busy: true });
+  const preservedCards = planPreserveLane.items.filter(item => item.type === 'plan_card');
+  assert.equal(preservedCards.length, 1, 'pre-baseline active card survives hydration (no persisted tool_result)');
+  assert.equal(preservedCards[0].planId, 'plan-live-1');
+  assert.equal(preservedCards[0].cardState, 'active');
+  assert.equal(preservedCards[0].resolved, false, 'buttons fields intact: renderer requires cardState active && !resolved && planId');
+
+  // 磁盘同时有冻结历史卡（tool_result 已落）→ 只剩 active 一张（frozen 被抑制）。
+  const planSuppressLane = createNativeLane();
+  planSuppressLane.items.push({ id: 1, type: 'user', text: 'plan turn' });
+  applyNativeChatEvent(planSuppressLane, 'chat:plan_ready', {
+    session_id: 'plan-suppress', plan_id: 'plan-live-2', plan_snapshot: preservedPlanSnap, todos_snapshot: null,
+  }, { language: 'en' });
+  hydrateNativeLane(planSuppressLane, { messages: [
+    { role: 'user', content: [{ type: 'text', text: 'plan turn' }] },
+    { role: 'assistant', content: [
+      { type: 'tool_use', id: 'tu-fr', name: 'update_plan', input: {} },
+      { type: 'tool_result', tool_use_id: 'tu-fr', content: `Plan updated:\n${JSON.stringify(preservedPlanSnap)}` },
+    ] },
+  ] }, [], { language: 'en', busy: true });
+  const suppressedCards = planSuppressLane.items.filter(item => item.type === 'plan_card');
+  assert.equal(suppressedCards.length, 1, 'exactly one plan card: the surviving active one');
+  assert.equal(suppressedCards[0].cardState, 'active', 'the frozen historical duplicate is suppressed');
+  assert.equal(suppressedCards[0].planId, 'plan-live-2');
+
   // parseNativePlanSnapshot 边界：无换行 / 坏 JSON / blocks 数组。
   assert.equal(parseNativePlanSnapshot('no-newline'), null);
   assert.equal(parseNativePlanSnapshot('bad\n{json'), null);
@@ -1346,7 +1386,7 @@ try {
     { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundWaiting },
     { turn_id: 'turn-1', event: 'assistant_done', timestamp: 1002, status: 'Completed', error: null },
-  ], { language: 'en' });
+  ], { language: 'en', busy: true });
   assert.equal(closedLane.items.some(item => item.modelRecovery?.operation_id === 'fg-wait-1'), false, 'a closed turn must not resurrect its waiting row');
 
   // Interrupted recovery terminal must project one error surface (the
