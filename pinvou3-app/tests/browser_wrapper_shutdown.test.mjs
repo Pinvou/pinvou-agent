@@ -501,6 +501,10 @@ function driveWrapper(fixture, env = {}) {
       ...env,
     },
   });
+  // Register the child on the fixture immediately: a test body that throws
+  // between this spawn and assigning its own wrapper handle must still leave
+  // the child reachable for cleanupFixture, or the orphan hangs the suite.
+  fixture.wrapperChild = child;
 
   let lineBuffer = '';
   let stderr = '';
@@ -650,6 +654,19 @@ async function cleanupFixture(fixture, host, ...wrappers) {
       }
     }
   } finally {
+    // The fixture-registered wrapper child is killed even when the test body
+    // threw before assigning its own wrapper handle (startup failures): an
+    // unkillled child would hold the suite open until the runner timeout.
+    const orphanedChild = fixture.wrapperChild;
+    fixture.wrapperChild = null;
+    if (orphanedChild && orphanedChild.exitCode == null && orphanedChild.signalCode == null) {
+      try { orphanedChild.kill('SIGKILL'); } catch { /* already exited */ }
+      await withTimeout(
+        new Promise((resolve) => { orphanedChild.once('close', resolve); }),
+        2_000,
+        'orphaned wrapper child did not close after SIGKILL',
+      ).catch(() => {});
+    }
     await new Promise((resolve) => { fixture.cdp.close(resolve); });
     try {
       host.close();
@@ -1774,4 +1791,152 @@ test('slow-draining peer receives every queued rejection exactly once and exits 
       return cleanupFixture(fixture, host, wrapper);
     }, bodyError);
   }
+});
+
+test('duplicate queued ids are answered exactly once or abandoned zero times', async () => {
+  // Part 1: upstream-exit (non-cancel) flavor — two queued lines sharing one
+  // id must receive exactly one shutdown rejection in total.
+  {
+    const fixture = await makeFixture();
+    const host = createFakeHost(fixture);
+    let wrapper = null;
+    let bodyError = null;
+    try {
+      wrapper = await startHostedProxy(fixture, host, 'dup-id-exit-test');
+      host.state.deferBeginOperation = true;
+      wrapper.request('dup-exit-blocker', 'tools/call', {
+        name: 'click',
+        arguments: { uid: 'dup-exit-blocker' },
+      });
+      await waitUntil(
+        () => host.state.deferredBegins.length === 1,
+        () => `dup-exit blocker did not block; stderr: ${wrapper.stderrText()}`,
+        5_000,
+      );
+      wrapper.sendBatch([
+        { jsonrpc: '2.0', id: 'dup-exit', method: 'tools/call', params: { name: 'click', arguments: { uid: 'first' } } },
+        { jsonrpc: '2.0', id: 'dup-exit', method: 'tools/call', params: { name: 'click', arguments: { uid: 'second' } } },
+      ]);
+      await sleep(100);
+
+      triggerUpstreamExit(fixture, 7);
+      host.releaseDeferredBegins();
+      const outcome = await wrapper.waitForClose(10_000);
+      assert.equal(outcome.code, 7);
+      assertCleanNdjsonStdout(wrapper);
+      assert.equal(
+        wrapper.responsesFor('dup-exit').length,
+        1,
+        `a duplicated queued id must be rejected exactly once; got ${wrapper.responsesFor('dup-exit').length}`,
+      );
+      assert.deepEqual(
+        wrapper.responsesFor('dup-exit')[0].error,
+        { code: -32000, message: SHUTTING_DOWN_ERROR },
+      );
+    } catch (error) {
+      bodyError = error;
+      throw error;
+    } finally {
+      await safeCleanup(() => {
+        host.releaseDeferredBegins();
+        return cleanupFixture(fixture, host, wrapper);
+      }, bodyError);
+    }
+  }
+
+  // Part 2: stdin-end (cancel) flavor — two queued lines sharing one id are
+  // abandoned callers, so they must receive zero responses. Deleting the
+  // shared id from the cancel set mid-pass would let the second duplicate
+  // through as a response.
+  {
+    const fixture = await makeFixture();
+    const host = createFakeHost(fixture);
+    let wrapper = null;
+    let bodyError = null;
+    try {
+      wrapper = await startHostedProxy(fixture, host, 'dup-id-cancel-test');
+      host.state.deferBeginOperation = true;
+      wrapper.request('dup-cancel-blocker', 'tools/call', {
+        name: 'click',
+        arguments: { uid: 'dup-cancel-blocker' },
+      });
+      await waitUntil(
+        () => host.state.deferredBegins.length === 1,
+        () => `dup-cancel blocker did not block; stderr: ${wrapper.stderrText()}`,
+        5_000,
+      );
+      wrapper.sendBatch([
+        { jsonrpc: '2.0', id: 'dup-cancel', method: 'tools/call', params: { name: 'click', arguments: { uid: 'first' } } },
+        { jsonrpc: '2.0', id: 'dup-cancel', method: 'tools/call', params: { name: 'click', arguments: { uid: 'second' } } },
+      ]);
+      await sleep(100);
+
+      wrapper.child.stdin.end();
+      await sleep(200);
+      host.releaseDeferredBegins();
+      const outcome = await wrapper.waitForClose(10_000);
+      assert.equal(outcome.code, 0);
+      assertCleanNdjsonStdout(wrapper);
+      assert.equal(
+        wrapper.responsesFor('dup-cancel').length,
+        0,
+        `cancelled duplicate ids must be abandoned without any response; got ${wrapper.responsesFor('dup-cancel').length}`,
+      );
+    } catch (error) {
+      bodyError = error;
+      throw error;
+    } finally {
+      await safeCleanup(() => {
+        host.releaseDeferredBegins();
+        return cleanupFixture(fixture, host, wrapper);
+      }, bodyError);
+    }
+  }
+});
+
+test('fixture cleanup kills the wrapper child even when startup fails before the handle is assigned', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  const startedAt = Date.now();
+  let orphan;
+  let bodyError = null;
+
+  try {
+    // Point the CDP port at a closed endpoint so the hosted startup path fails
+    // fast: the fake host answers `prepare`, but the CDP probe cannot connect.
+    await new Promise((resolve) => { fixture.cdp.close(resolve); });
+    atomicWriteJson(fixture.portPath, { port: 1, owner: 'app' });
+
+    let startupError = null;
+    try {
+      // startHostedProxy throws on the warmup assertion; the caller's wrapper
+      // handle is never assigned. driveWrapper must already have registered
+      // the child on the fixture so cleanup can still reach it.
+      await startHostedProxy(fixture, host, 'orphan-startup-test');
+    } catch (error) {
+      startupError = error;
+    }
+    assert.ok(startupError, 'startup against a dead CDP endpoint must fail the hosted warmup');
+    orphan = fixture.wrapperChild;
+    assert.ok(orphan, 'driveWrapper must register the child on the fixture immediately after spawn');
+    assert.equal(orphan.exitCode, null, 'failed startup leaves the wrapper process alive');
+    assert.equal(orphan.signalCode, null, 'failed startup leaves the wrapper process alive');
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    // Cleanup runs with NO wrapper handle: only the fixture registration can
+    // stop the orphan. safeCleanup preserves the original test failure here;
+    // with a clean body a broken fixture still fails the test.
+    await safeCleanup(() => cleanupFixture(fixture, host), bodyError);
+  }
+  assert.equal(
+    orphan.signalCode,
+    'SIGKILL',
+    `fixture cleanup must SIGKILL the orphaned wrapper child; got exit ${orphan.exitCode}/${orphan.signalCode}`,
+  );
+  assert.ok(
+    Date.now() - startedAt < 3_000,
+    `orphan cleanup must stay fast; took ${Date.now() - startedAt}ms`,
+  );
 });
