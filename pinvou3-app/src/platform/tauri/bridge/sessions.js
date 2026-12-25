@@ -1116,10 +1116,36 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     let cachedRecoveryNoticesMemo = null;
     const getCachedRecoveryNotices = () => {
       if (!cachedRecoveryNoticesMemo) {
-        cachedRecoveryNoticesMemo = globalThis.PinvouModelRecovery?.filterUnclosedRecoveryItems?.(
+        const helper = globalThis.PinvouModelRecovery;
+        const cachedNotices = globalThis.PinvouModelRecovery?.filterUnclosedRecoveryItems?.(
           cachedBuffer?.chatItems,
           turnTimeline,
         ) || [];
+        // Cold reopen (no cached live buffer, or an idle cached restore) also
+        // materializes unclosed persisted foreground waiting rows from the
+        // freshly loaded timing log. Dedupe against cached live notices by
+        // identity so the same wait never renders twice.
+        const persistedNotices = helper?.persistedForegroundRecoveryItems?.(
+          turnTimeline,
+          state.settings && state.settings.language,
+        ) || [];
+        const combined = [...cachedNotices];
+        for (const item of persistedNotices) {
+          const duplicate = combined.some(existing => {
+            const left = existing.modelRecovery;
+            const right = item.modelRecovery;
+            if (helper?.sameRecoveryReceiptIdentity?.(left, right)) return true;
+            if (existing.recoveryTurnId && item.recoveryTurnId
+                && existing.recoveryTurnId === item.recoveryTurnId) return true;
+            if (left?.operation_id && right?.operation_id) return left.operation_id === right.operation_id;
+            return Boolean(left && right
+              && left.agent_id == null && right.agent_id == null
+              && String(left.attempt ?? '') === String(right.attempt ?? '')
+              && String(left.max_attempts ?? '') === String(right.max_attempts ?? ''));
+          });
+          if (!duplicate) combined.push(item);
+        }
+        cachedRecoveryNoticesMemo = combined;
       }
       return cachedRecoveryNoticesMemo;
     };

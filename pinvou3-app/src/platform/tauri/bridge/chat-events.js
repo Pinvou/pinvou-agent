@@ -1456,7 +1456,12 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
   // 可恢复的瞬态错误（SSE idle timeout / 瞬态工具失败）：turn 没结束，引擎会 retry，
   // 绝不 setBusy(false)，只飘一条 ⚠️ 提示。
   listen("chat:transient_error", function (e) {
-    const childRecovery = !!e.payload?.model_recovery?.agent_id;
+    const recoveryReceipt = e.payload?.model_recovery;
+    const recoveryApi = window.PinvouModelRecovery
+      || (typeof globalThis === "undefined" ? null : globalThis.PinvouModelRecovery);
+    const childRecovery = Boolean(recoveryReceipt && (typeof recoveryApi?.recoveryAgentId === "function"
+      ? recoveryApi.recoveryAgentId(recoveryReceipt) !== null
+      : recoveryReceipt.agent_id != null && recoveryReceipt.agent_id !== ""));
     onSessionEvent(e, function () {
       if (!childRecovery && e.payload?.session_id) turnUsageDirty[e.payload.session_id] = true; // 重试轮 usage 含重发请求
       const error = e.payload && e.payload.error;
