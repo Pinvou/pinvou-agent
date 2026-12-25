@@ -974,7 +974,7 @@ fn versioned_api_url(base_url: &str, endpoint: &str) -> String {
         None => (authority_and_path, ""),
     };
     let path = path_and_query.trim_end_matches('/');
-    let google_openai_compat = path == "/v1beta/openai";
+    let google_openai_compat = path.eq_ignore_ascii_case("/v1beta/openai");
     let segments: Vec<&str> = path
         .split('/')
         .filter(|segment| !segment.is_empty())
@@ -3078,6 +3078,10 @@ pub(crate) mod tests {
             models_probe_url("https://generativelanguage.googleapis.com/v1beta/openai/"),
             "https://generativelanguage.googleapis.com/v1beta/openai/models"
         );
+        assert_eq!(
+            models_probe_url("https://generativelanguage.googleapis.com/V1BETA/OpenAI"),
+            "https://generativelanguage.googleapis.com/V1BETA/OpenAI/models"
+        );
         // Version-less hosts dial /v1/models like the engine's api_url(models).
         assert_eq!(
             models_probe_url("http://127.0.0.1:8000"),
@@ -3319,6 +3323,10 @@ pub(crate) mod tests {
             (
                 "https://generativelanguage.googleapis.com/v1beta/openai",
                 "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/V1BETA/OpenAI",
+                "https://generativelanguage.googleapis.com/V1BETA/OpenAI/chat/completions",
             ),
             (
                 "https://api.moonshot.ai:443",

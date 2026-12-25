@@ -1127,52 +1127,49 @@ fn memory_review_reasoning_dialect(
     model: &str,
 ) -> crate::core::reasoning_dialect::ReasoningDialect {
     use crate::core::reasoning_dialect::{
-        ReasoningDialect, kimi_supports_disabled_thinking_on_route, reasoning_dialect_from_base_url,
+        AuxProviderIdentity as Id, ReasoningDialect, aux_provider_identity,
+        aux_provider_is_generic, kimi_supports_disabled_thinking_on_route,
+        reasoning_dialect_from_url_or_model,
     };
-    if provider == "vllm" || provider == "tachyon" || preset == ModelPreset::LocalVllm {
+    let identity = aux_provider_identity(provider);
+    if identity == Some(Id::Local) || (identity.is_none() && preset == ModelPreset::LocalVllm) {
         return ReasoningDialect::VllmChatTemplate;
     }
-    if provider == "deepseek" || preset == ModelPreset::Deepseek {
+    if identity == Some(Id::Deepseek) || (identity.is_none() && preset == ModelPreset::Deepseek) {
         return ReasoningDialect::ThinkingDisabled;
     }
+    let kimi_dialect = || {
+        if kimi_supports_disabled_thinking_on_route(base_url, model) {
+            ReasoningDialect::ThinkingDisabled
+        } else {
+            ReasoningDialect::None
+        }
+    };
+    match identity {
+        // Provider identity wins over the preset (mirrors JS/prefs resolver
+        // order): a stamped openrouter record on a Kimi preset row must not
+        // receive Moonshot controls.
+        Some(Id::Moonshot) => return kimi_dialect(),
+        Some(Id::Qwen) => return ReasoningDialect::QwenEnableThinking,
+        Some(Id::Volcengine | Id::Zai | Id::XiaomiMimo) => {
+            return ReasoningDialect::ThinkingDisabled;
+        }
+        Some(Id::Minimax) => return ReasoningDialect::Minimax,
+        Some(Id::Other) => return reasoning_dialect_from_url_or_model(base_url, model),
+        Some(Id::Local | Id::Deepseek) | None => {}
+    }
     match preset {
+        ModelPreset::Kimi if aux_provider_is_generic(provider) => kimi_dialect(),
+        // A concrete non-Moonshot identity such as `openai` wins over the
+        // preset and falls through to URL/model sniffing instead.
+        ModelPreset::Kimi => reasoning_dialect_from_url_or_model(base_url, model),
         ModelPreset::Qwen => ReasoningDialect::QwenEnableThinking,
         ModelPreset::Doubao | ModelPreset::Glm | ModelPreset::Mimo => {
             ReasoningDialect::ThinkingDisabled
         }
         ModelPreset::Minimax => ReasoningDialect::Minimax,
-        ModelPreset::Kimi => {
-            // Wave 3 统一：使用共享的 kimi_supports_disabled_thinking（memory/voice
-            // 共用；review 自 2026-11-06 起改走永不关闭的
-            // features/review::apply_review_thinking_controls，不再经本模块）。
-            // 原 memory 用 model.contains("k2.6")||model.contains("kimi-k2") 门控更宽，
-            // After unification, direct kimi-k2.5/k2.6 and the Kimi Code
-            // membership aliases (kimi-for-coding / kimi-for-coding-highspeed)
-            // are also recognized, while k2.7/thinking variants and the
-            // always-thinking K3/K3.1 families are correctly excluded.
-            if kimi_supports_disabled_thinking_on_route(base_url, model) {
-                ReasoningDialect::ThinkingDisabled
-            } else {
-                ReasoningDialect::None
-            }
-        }
         // LocalVllm / Deepseek never reach this fallback (both presets are
-        // intercepted by the preceding `provider`/`preset` ifs), so the
-        // remaining presets share the URL-sniff fallback below.
-        _ => {
-            // 先取共享的 URL sniff 结果;若 URL 无法识别厂商,回退到 model 名匹配
-            // (保留原 memory 的 model.contains 回退,覆盖自定义 OpenAI 兼容端点)。
-            let d = reasoning_dialect_from_base_url(base_url, model);
-            if matches!(d, ReasoningDialect::None) {
-                let lower = model.to_ascii_lowercase();
-                if lower.contains("qwen") {
-                    return ReasoningDialect::QwenEnableThinking;
-                }
-                if lower.contains("deepseek") {
-                    return ReasoningDialect::ThinkingDisabled;
-                }
-            }
-            d
-        }
+        // intercepted by the preceding provider/preset checks).
+        _ => reasoning_dialect_from_url_or_model(base_url, model),
     }
 }

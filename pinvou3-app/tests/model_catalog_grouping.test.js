@@ -2064,20 +2064,19 @@ test('model catalog folds model names with Rust trim and ASCII lowercase only', 
 
 test('stored reasoning token canonicalization uses Rust trim + ASCII fold parity', () => {
   const model = { preset: 'kimi', vendor: 'kimi', model: 'kimi-k3', base_url: 'https://api.moonshot.ai/v1' };
-  // Rust trim keeps U+FEFF, so a BOM-prefixed token is not the canonical key
-  // and falls back to the model default instead of matching "low".
+  // Rust trim keeps U+FEFF on both ends. A BOM-prefixed or BOM-suffixed token
+  // therefore misses REASONING_EFFORT_CANONICAL and falls back to the default
+  // high; JS String.trim() (the old code) would have matched "low" instead.
   assert.strictEqual(normalizeStoredReasoningEffort(model, '\uFEFFlow'), 'high');
+  assert.strictEqual(normalizeStoredReasoningEffort(model, 'low\uFEFF'), 'high');
   assert.strictEqual(normalizeStoredReasoningEffort(model, 'LOW'), 'low');
   assert.strictEqual(normalizeStoredReasoningEffort(model, '  low\u00A0'), 'low');
-  assert.strictEqual(normalizeStoredReasoningEffort(model, '\u212Aigh'), 'high');
   // Knowledge-table lookup keeps Rust-whitespace/underscore collapse and
-  // ASCII-only folding (Kelvin sign must not fold to ASCII k).
+  // ASCII-only folding. Full Unicode toLowerCase() (the old code) would fold
+  // the Kelvin sign U+212A and BOM-as-whitespace into matching "kimi-k3".
   assert.strictEqual(alwaysThinkingSpecForModel('  KIMI-K3  ').tiers.join(','), 'low,high');
-  assert.strictEqual(alwaysThinkingSpecForModel('kimi\u212A3'), null);
-  assert.strictEqual(
-    alwaysThinkingSpecForModel('\uFEFFkimi-k3-x').tiers.join(','),
-    alwaysThinkingSpecForModel('kimi-k3-x').tiers.join(','),
-  );
+  assert.strictEqual(alwaysThinkingSpecForModel('\u212Aimi-k3'), null);
+  assert.strictEqual(alwaysThinkingSpecForModel('kimi\uFEFFk3'), null);
 });
 
 test('normalizeOpenAiBaseUrl strips repeated and whitespace-padded chat/completions suffixes like Rust', () => {
