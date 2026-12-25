@@ -824,13 +824,29 @@ def _session_artifacts_root():
 
 
 def _looks_like_session_artifacts_flag(token):
-    """True for abbreviations/near-miss spellings of --session-artifacts-dir."""
+    """True for abbreviations/near-miss spellings of --session-artifacts-dir.
+
+    Exact rule, applied to the option name (text before "=", lowercased,
+    leading dashes stripped, "_" normalized to "-"):
+      1. a prefix of any of {"session", "sessions", "sesion"}; or
+      2. a prefix of the canonical "session-artifacts-dir" at least 4
+         characters long — shorter than 4 ("--s", "--se", "--ses") is the
+         documented cutoff and is NOT treated as a near-miss; or
+      3. otherwise a difflib similarity ratio >= 0.6 against the canonical
+         name.
+    """
     if not token.startswith("-") or token in ("-", "--"):
         return False
     name = token.split("=", 1)[0].lstrip("-").lower().replace("_", "-")
     if not name:
         return False
     if name.startswith(("session", "sessions", "sesion")):
+        return True
+    if len(name) >= 4 and "session-artifacts-dir".startswith(name):
+        # Short truncations (--sess, --sessio, --session-arti) slip past the
+        # prefix list and the similarity ratio and would be silently swallowed
+        # into the env/default root; the canonical-prefix rule catches them
+        # (mid-string prefixes included) while leaving sub-4-char tokens alone.
         return True
     return difflib.SequenceMatcher(None, name, "session-artifacts-dir").ratio() >= 0.6
 
@@ -842,8 +858,9 @@ def _parse_session_artifacts_arg(argv):
     are accepted. Prefer the `=` form when a value could start with `-` (argparse
     treats a leading `-` token in space form as an option). Unknown arguments
     pass through so host/MCP flags are unaffected — except abbreviations and
-    near-miss spellings of this flag (e.g. `--session-artif=...` or the typo
-    `--session-artifact-dir=...`), which fail fast on stderr with SystemExit(2)
+    near-miss spellings of this flag (see `_looks_like_session_artifacts_flag`
+    for the exact rule: session*/sesion prefixes, canonical-name prefixes of 4+
+    characters, similarity >= 0.6), which fail fast on stderr with SystemExit(2)
     instead of being silently swallowed into a publish into the env/default
     root. Empty/whitespace values raise ValueError; a bare
     `--session-artifacts-dir` without a value raises SystemExit(2).

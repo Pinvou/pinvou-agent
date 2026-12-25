@@ -288,13 +288,24 @@ def _artifacts_dir():
 
 
 def _looks_like_session_artifacts_flag(token):
-    """True for abbreviations/near-miss spellings of --session-artifacts-dir."""
+    """判定是否为本旗标的缩写/近似拼写(应 fail-fast 拒绝)。
+
+    精确规则,作用于旗标名(`=` 前文本,小写、去前导连字符、`_` 归一为 `-`):
+      ① 以 session/sessions/sesion 之一为前缀;或
+      ② 是规范名 session-artifacts-dir 的前缀且长度 ≥ 4 —— 短于 4
+         (--s/--se/--ses)是文档化截止线,不算近似拼写、静默放行;或
+      ③ 与规范名的 difflib 相似度 ≥ 0.6。
+    """
     if not token.startswith("-") or token in ("-", "--"):
         return False
     name = token.split("=", 1)[0].lstrip("-").lower().replace("_", "-")
     if not name:
         return False
     if name.startswith(("session", "sessions", "sesion")):
+        return True
+    if len(name) >= 4 and "session-artifacts-dir".startswith(name):
+        # 短截断(--sess/--sessio/--session-arti 一类)此前两条规则都拦不住,
+        # 会被静默吞进 env/默认根;规范名前缀规则把它们(含中段前缀)一并拦下。
         return True
     return difflib.SequenceMatcher(None, name, "session-artifacts-dir").ratio() >= 0.6
 
@@ -304,11 +315,12 @@ def _parse_session_artifacts_arg(argv):
 
     同时接受 `--session-artifacts-dir=/abs/dir` 与 `--session-artifacts-dir /abs/dir`;
     值以 `-` 开头时须用 `=` 形式(argparse 在空格形式会把 `-` 开头的值当选项)。
-    parse_known_args 放行未知参数,但本旗标的缩写与近似拼写(如 `--session-artif=...`
-    或误写 `--session-artifact-dir=...`)必须 fail-fast(stderr 一行 + SystemExit(2)),
-    而不是被静默吞掉后把产物写进 env/默认根:allow_abbrev 已关闭,残余参数里任何
-    `--session-artif` 前缀的 token 都拒绝。空串/纯空白值抛 ValueError,缺值由
-    argparse 以 SystemExit(2) 退出;add_help=False 保证不劫持宿主 --help。
+    parse_known_args 放行未知参数,但本旗标的缩写与近似拼写必须 fail-fast(stderr
+    一行 + SystemExit(2)),而不是被静默吞掉后把产物写进 env/默认根:allow_abbrev
+    已关闭,残余参数里的 token 命中 _looks_like_session_artifacts_flag(session*/
+    sesion 前缀、规范名 ≥4 字符前缀、相似度 ≥0.6)即拒绝。空串/纯空白值抛
+    ValueError,缺值由 argparse 以 SystemExit(2) 退出;add_help=False 保证不劫持
+    宿主 --help。
     """
     parser = argparse.ArgumentParser(prog="pinvou3-gongwen", add_help=False,
                                      allow_abbrev=False)
