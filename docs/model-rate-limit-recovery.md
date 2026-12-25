@@ -114,15 +114,24 @@ can continue a turn from a checkpoint once the Engine has actually saved it.
 Off-turn/background child observations persist in an independent `agent:<id>`
 group with their operation identity. Anonymous `waiting` receipts (missing
 `operation_id`) continue one existing same-`turn_id` anonymous pending candidate
-with `entry.attempt <= receipt.attempt`, picked deterministically (unique exact
-attempt, else highest qualifying attempt then lowest sequence number), and only
-mint a fresh per-agent `pinvou-anonymous-N` id when no continuation candidate
-exists; minting skips ids already present in live pending entries or tombstones,
-and per-agent counters are never reset within a forwarder's lifetime so closed
-card ids are never re-minted (equal-attempt initial waits intentionally coalesce
-into one card). Anonymous terminals match only same-`turn_id` anonymous entries
-whose `attempt <= receipt.attempt` via the same selector: they stamp the chosen
-entry's synthetic `operation_id` and remove only that entry. A behind-attempt
+with `entry.attempt <= receipt.attempt`, picked deterministically (highest
+qualifying attempt then lowest sequence number), and only mint a fresh per-agent
+`pinvou-anonymous-N` id when no continuation candidate exists and no
+`cancelled`/`stopped` anonymous reopen identity applies; minting skips ids
+already present in live pending entries or tombstones, and per-agent counters
+are never reset within a forwarder's lifetime so closed card ids are never
+re-minted (equal-attempt initial waits intentionally coalesce into one card).
+Anonymous `cancelled`/`stopped` terminals remember their synthetic identity for
+the same `(agent, turn_id)`; the next `waiting` with a strictly higher attempt
+reuses that card identity (a new episode resetting to an earlier/equal attempt
+still mints a fresh id). Because anonymous receipts carry no operation id,
+same-attempt coalescing and per-attempt selection are deterministic best-effort:
+two concurrent same-turn anonymous operations share the attempt namespace, so
+divergent terminals can close the shared/other slot and suppress a later
+terminal of the other operation. Anonymous terminals match only same-`turn_id`
+anonymous entries whose `attempt <= receipt.attempt` via the same selector: they
+stamp the chosen entry's synthetic `operation_id` and remove only that entry. A
+behind-attempt
 terminal with only ahead candidates and any unmatched anonymous terminal are
 suppressed — neither published live nor written to the timeline — because
 `upsertRecoveryNotice` matches cards strictly by `(agent_id, operation_id)`
@@ -132,13 +141,15 @@ unstamped `recovered` would still append an orphan timeline row). Named
 terminals always pass through with their `operation_id`. Concurrent operations
 on one child are tracked separately; `turn_id: None` receipts only match other
 `turn_id: None` entries, so producers omitting `turn_id` share that scope.
-Tombstones are bounded and operation-scoped, and apply to `recovered` and
-`interrupted` receipts and worker-terminal settlement. `interrupted` is
+Tombstones are bounded and operation-scoped, and apply to named `recovered` and
+`interrupted` receipts and named worker-terminal settlement (anonymous
+synthetic ids are never tombstoned). `interrupted` is
 round-final in pinned CodeWhale: on non-429 budget exhaustion the cached
 `OperationRecovery` budget (`started`/`attempts`) is monotonic and immediately
 re-exhausts on the outer subagent retry with `QuotaWindow` before any new HTTP
-attempt or `waiting` (`llm_client/mod.rs:1215-1245`, `client.rs:5135-5167`),
-and the other `interrupted` sites carry `RateLimited`/`QuotaWindow` errors the
+attempt or `waiting` (`llm_client/mod.rs:1212-1244`, `client.rs:5221-5253`,
+`client.rs:5526-5535`), and the other `interrupted` sites carry
+`RateLimited`/`QuotaWindow` errors the
 outer loop aborts on. `cancelled` and `stopped` remove the live entry without
 tombstoning it because active-timeout and transport-stop paths can genuinely
 reopen the same `operation_id` with remaining budget, and anonymous terminals
