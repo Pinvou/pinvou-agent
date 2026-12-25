@@ -114,6 +114,18 @@ bridge_runtime_valid() {
   [ -x "$node" ] && [ -s "$npm_cli" ] && [ -s "$entry" ] && [ -s "$package_json" ] \
     && [ -s "$claude_entry" ] && [ -s "$claude_package_json" ] || return 1
 
+  # Compare all four pinned versions from the manifest on every path. Checking
+  # them only on the cross-build fast path let a native build accept a stale
+  # cached Node or Claude SDK as "already ready" when only those constants moved.
+  [ "$(manifest_field "$root/manifest.json" node_version)" = "$NODE_VERSION" ] \
+    || return 1
+  [ "$(manifest_field "$root/manifest.json" codex_acp_version)" = "$CODEX_ACP_VERSION" ] \
+    || return 1
+  [ "$(manifest_field "$root/manifest.json" claude_acp_version)" = "$CLAUDE_ACP_VERSION" ] \
+    || return 1
+  [ "$(manifest_field "$root/manifest.json" claude_sdk_version)" = "$CLAUDE_SDK_VERSION" ] \
+    || return 1
+
   # The two checks below run plain JavaScript (the ACP package's --version and
   # reading package.json), so any interpreter works, but it must execute on
   # this machine:
@@ -133,33 +145,14 @@ bridge_runtime_valid() {
   fi
 
   if [ -z "$runner" ]; then
-    # Cross-build fast path: compare the versions recorded in the manifest with
-    # the script constants instead of executing anything. Previously this fell
-    # back to the target-architecture node, `--version` failed with ENOEXEC,
-    # and "already ready" was dead code for cross builds, so every repeated
-    # local cross build paid for two tarballs, sha256 checks and `npm ci`.
-    #
-    # This cannot mistake a broken runtime for a ready one: manifest.json is
-    # written last - after `npm ci` and pruning, then a full executing
-    # validation, then node / acp / manifest are moved into OUT_DIR, with the
-    # manifest as the last of the three moves. A manifest with matching
+    # Cross-build fast path: the target-architecture node cannot execute here
+    # (ENOEXEC), so rely on the manifest version comparisons above instead.
+    # manifest.json is written last - after `npm ci` and pruning, then a full
+    # executing validation, then node / acp / manifest are moved into OUT_DIR,
+    # with the manifest as the last of the three moves. A manifest with matching
     # versions in OUT_DIR therefore proves that the runtime passed the
-    # executing validation and that all three moves completed.
-    #
-    # All four pinned versions (Node, both ACP packages and the Claude SDK the
-    # bridge lock resolves) are compared, so bumping any single one invalidates
-    # the old staging. The proof only covers the
-    # build sequence: files changed in OUT_DIR between two builds (corrupt but
-    # still non-empty) are not detected; the executing validation runs fully
-    # only right after preparation.
-    [ "$(manifest_field "$root/manifest.json" node_version)" = "$NODE_VERSION" ] \
-      || return 1
-    [ "$(manifest_field "$root/manifest.json" codex_acp_version)" = "$CODEX_ACP_VERSION" ] \
-      || return 1
-    [ "$(manifest_field "$root/manifest.json" claude_acp_version)" = "$CLAUDE_ACP_VERSION" ] \
-      || return 1
-    [ "$(manifest_field "$root/manifest.json" claude_sdk_version)" = "$CLAUDE_SDK_VERSION" ] \
-      || return 1
+    # executing validation and that all three moves completed. Files changed in
+    # OUT_DIR between two builds (corrupt but still non-empty) are not detected.
     return 0
   fi
 
@@ -396,6 +389,10 @@ npm_ci_for_target() {
     --no-audit
     --no-fund
     --omit=dev
+    # Every optional entry in the bridge lockfile is a Codex or Claude native
+    # platform package that is removed below and never shipped. Skip fetching
+    # them; the removal and residual checks below stay as defense in depth.
+    --omit=optional
     # Portable hang bound (same rationale as scripts/ci/npm-ci-bounded.sh):
     # the `timeout` prefix below is absent on macOS images, and a wedged
     # registry connection or metadata request must fail this step rather
