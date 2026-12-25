@@ -773,7 +773,18 @@ function writeRawOut(value) {
 }
 
 function writeOut(msg) {
-  writeRawOut(JSON.stringify(msg) + '\n');
+  let serialized;
+  try {
+    serialized = JSON.stringify(msg);
+  } catch (error) {
+    log('Failed to serialize protocol message:', error?.message || error);
+    return;
+  }
+  writeRawOut(serialized + '\n');
+}
+
+function isValidJsonRpcId(id) {
+  return id == null || typeof id === 'string' || typeof id === 'number';
 }
 
 function respondError(id, message) {
@@ -1050,6 +1061,10 @@ function handleLine(line) {
   } catch {
     /* Drop malformed engine input; this should not occur in normal operation. */
   }
+  if (msg && !isValidJsonRpcId(msg.id)) {
+    log('Dropping request with non-primitive JSON-RPC id');
+    return;
+  }
   if (shuttingDown) {
     if (msg?.id != null) respondError(msg.id, WRAPPER_SHUTTING_DOWN_ERROR);
     return;
@@ -1183,9 +1198,14 @@ const cancelledProxyRequestIds = new Set();
 const externalToInternalRequestIds = new Map();
 const MANAGED_UPSTREAM_SETTLEMENT_GRACE_MS = 5_000;
 function lifecycleDiagnostic(phase, fields = {}) {
-  if (lifecycleDiagnostics) log('lifecycle-diagnostic', JSON.stringify({
-    phase, monotonic_ms: Math.round(performance.now()), ...fields,
-  }));
+  if (!lifecycleDiagnostics) return;
+  try {
+    log('lifecycle-diagnostic', JSON.stringify({
+      phase, monotonic_ms: Math.round(performance.now()), ...fields,
+    }));
+  } catch {
+    // Diagnostics are observational and must never affect shutdown control flow.
+  }
 }
 const pageIdToTabToken = new Map();
 const tabTokenToPageId = new Map();
@@ -1299,6 +1319,10 @@ function queueProxyLine(line) {
     msg = JSON.parse(line);
   } catch {
     writeChildRaw(line);
+    return;
+  }
+  if (msg && !isValidJsonRpcId(msg.id)) {
+    log('Dropping request with non-primitive JSON-RPC id');
     return;
   }
   // Catalog refresh after connection must use the same adapted catalog;
@@ -2613,7 +2637,24 @@ function gracefulShutdown(
       console.error('[browser-wrapper] failed to flush protocol stdout:', error);
     }
     process.exit(protocolOutput.failure ? 1 : exitCode);
-  })().then(finishShutdown, failShutdown);
+  })().then(finishShutdown, (error) => {
+    // Never strand the wrapper (and its MCP child) if the shutdown body throws.
+    console.error('[browser-wrapper] shutdown pass failed:', error);
+    failShutdown(error);
+    if (HOST_CORE_MODE || upstreamAlreadyStopped) {
+      process.exit(1);
+      return;
+    }
+    const hardExit = setTimeout(() => process.exit(1), 5_000);
+    hardExit.unref?.();
+    void Promise.resolve()
+      .then(cleanup)
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(hardExit);
+        process.exit(1);
+      });
+  });
   return shutdownPromise;
 }
 

@@ -325,7 +325,13 @@ export function createOrderedWritableQueue(
       return tail;
     },
     async flush() {
-      await tail;
+      // Writes appended while awaiting the previous tail must also drain;
+      // otherwise process.exit can drop a response enqueued during flush.
+      while (true) {
+        const observed = tail;
+        await observed;
+        if (observed === tail) break;
+      }
       if (failure) throw failure;
     },
     get failure() {

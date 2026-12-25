@@ -420,6 +420,9 @@ function driveWrapper(fixture, env = {}) {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,
+      // Keep tests hermetic: ambient diagnostics/NODE_OPTIONS must not change flags.
+      PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '',
+      NODE_OPTIONS: '',
       PINVOU3_BROWSER_SESSION_ID: SESSION_ID,
       PINVOU3_BROWSER_SESSION_TOKEN: SESSION_TOKEN,
       FAKE_BROWSER_WORKSPACE: fixture.workspacePath,
@@ -510,8 +513,8 @@ function driveWrapper(fixture, env = {}) {
   };
 }
 
-async function startHostedProxy(fixture, host, clientName) {
-  const wrapper = driveWrapper(fixture);
+async function startHostedProxy(fixture, host, clientName, env = {}) {
+  const wrapper = driveWrapper(fixture, env);
   await wrapper.requestOnce(1, 'initialize', {
     protocolVersion: '2024-11-05',
     capabilities: {},
@@ -551,19 +554,22 @@ function assertCleanNdjsonStdout(wrapper) {
 }
 
 async function cleanupFixture(fixture, host, ...wrappers) {
-  for (const wrapper of wrappers.filter(Boolean)) {
-    await wrapper.stop();
-  }
-  for (const entry of readAudit(fixture.auditPath, { tolerateTruncatedTail: true })) {
-    if (entry.kind === 'start' && typeof entry.pid === 'number' && entry.pid !== process.pid) {
-      try { process.kill(entry.pid, 'SIGKILL'); } catch { /* already exited */ }
-    }
-  }
-  await new Promise((resolve) => { fixture.cdp.close(resolve); });
   try {
-    host.close();
+    for (const wrapper of wrappers.filter(Boolean)) {
+      await wrapper.stop();
+    }
+    for (const entry of readAudit(fixture.auditPath, { tolerateTruncatedTail: true })) {
+      if (entry.kind === 'start' && typeof entry.pid === 'number' && entry.pid !== process.pid) {
+        try { process.kill(entry.pid, 'SIGKILL'); } catch { /* already exited */ }
+      }
+    }
   } finally {
-    rmSync(fixture.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await new Promise((resolve) => { fixture.cdp.close(resolve); });
+    try {
+      host.close();
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   }
 }
 
@@ -728,7 +734,9 @@ test('concurrent upstream exit, SIGTERM and stdin close run one clean shutdown w
   let bodyError = null;
 
   try {
-    wrapper = await startHostedProxy(fixture, host, 'reentrant-shutdown-test');
+    wrapper = await startHostedProxy(fixture, host, 'reentrant-shutdown-test', {
+      PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1',
+    });
     host.state.deferBeginOperation = true;
 
     wrapper.request('race-active', 'tools/call', {
@@ -777,7 +785,69 @@ test('concurrent upstream exit, SIGTERM and stdin close run one clean shutdown w
       seen.add(key);
     }
     assert.equal(wrapper.responsesFor('race-active').length <= 1, true);
-    assertNoLifecycleDiagnostics(wrapper);
+    const racePassLines = wrapper.stderrText().split(/\r?\n/).filter((line) =>
+      line.includes('"phase":"shutdown-pass-started"')
+    );
+    assert.equal(
+      racePassLines.length,
+      1,
+      `concurrent triggers must run exactly one shutdown pass; got ${racePassLines.length}: ${racePassLines.join(' | ')}`,
+    );
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    await safeCleanup(() => {
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
+  }
+});
+
+test('deep non-primitive request ids cannot abort shutdown', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+  let bodyError = null;
+
+  try {
+    wrapper = await startHostedProxy(fixture, host, 'malformed-id-shutdown-test');
+    host.state.deferBeginOperation = true;
+
+    wrapper.request('malformed-active', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'malformed-blocker' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `active click did not block; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    // A ~12KB deeply nested array id parses in JSON.parse but makes
+    // JSON.stringify throw RangeError; it must never enter the queued rejection
+    // pass or abort the shutdown body before cleanup/exit.
+    const deepId = '['.repeat(6000) + '0' + ']'.repeat(6000);
+    wrapper.child.stdin.write(
+      `{"jsonrpc":"2.0","id":${deepId},"method":"tools/call",`
+      + '"params":{"name":"click","arguments":{"uid":"deep-id"}}}\n',
+    );
+    await sleep(100);
+
+    triggerUpstreamExit(fixture, 7);
+    host.releaseDeferredBegins();
+    const outcome = await wrapper.waitForClose(10_000);
+    assert.equal(outcome.code, 7);
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /Failed to serialize protocol message|shutdown pass failed|unhandled rejection|UnhandledPromiseRejection/i,
+    );
+    assertCleanNdjsonStdout(wrapper);
+    const clicks = readAudit(fixture.auditPath)
+      .filter((entry) => entry.kind === 'tool' && entry.name === 'click')
+      .map((entry) => entry.args?.uid);
+    assert.equal(clicks.includes('deep-id'), false, 'malformed id request must not reach upstream');
   } catch (error) {
     bodyError = error;
     throw error;
@@ -920,13 +990,14 @@ test('queued rejection flooding a full stdout still runs exactly one shutdown pa
       5_000,
     );
 
-    // Each queued rejection line is roughly 120 bytes. The OS pipe holds ~64KB
-    // and protocolOutput's queued backlog limit is 1MB, so ~12000 queued
-    // rejections push the backlog past maxPendingBytes mid-pass. On the first
-    // tripped write, recordFailure -> onError re-enters gracefulShutdown
-    // synchronously while the rejection pass is still iterating; the barrier
-    // published before the pass must absorb that re-entry so exactly one
-    // shutdown body ever executes.
+    // Each queued rejection line is ~136 bytes and the rejection pass enqueues
+    // them synchronously before the first write drains, so ~12000 queued
+    // rejections exceed protocolOutput's 1MB queued backlog limit driven by
+    // synchronous queue growth (not pipe fullness; pausing stdout models the
+    // backpressured peer). On the first tripped write, recordFailure -> onError
+    // re-enters gracefulShutdown synchronously while the rejection pass is
+    // still iterating; the barrier published before the pass must absorb that
+    // re-entry so exactly one shutdown body ever executes.
     const FLOOD_SIZE = 12_000;
     const floodBatch = [];
     for (let i = 0; i < FLOOD_SIZE; i += 1) {
@@ -951,6 +1022,14 @@ test('queued rejection flooding a full stdout still runs exactly one shutdown pa
     wrapper.child.stdout.pause();
 
     triggerUpstreamExit(fixture, 7);
+    // Wait until the shutdown body actually starts before releasing the blocked
+    // begin: releasing earlier can race the child-exit poll and deadlock the
+    // deferred begin behind shutdown.
+    await waitUntil(
+      () => wrapper.stderrText().includes('"phase":"shutdown-pass-started"'),
+      () => `shutdown pass did not start; stderr: ${wrapper.stderrText().slice(-1000)}`,
+      5_000,
+    );
     host.releaseDeferredBegins();
 
     const outcome = await wrapper.waitForClose(20_000);
@@ -964,6 +1043,7 @@ test('queued rejection flooding a full stdout still runs exactly one shutdown pa
       wrapper.stderrText(),
       /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i,
     );
+    assert.match(wrapper.stderrText(), /protocol stdout failed|queued backlog limit/);
 
     // The single-pass discriminator: shutdown-pass-started logs once per
     // shutdown body execution, ahead of the barrier guard's fast path. A
