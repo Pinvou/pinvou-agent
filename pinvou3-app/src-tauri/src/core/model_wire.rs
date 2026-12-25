@@ -132,8 +132,10 @@ pub(crate) fn apply_exact_kimi_k3_or_k31_low_effort(
 /// The official OpenAI picker's Responses-route provider slug — the same
 /// string `features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER`
 /// stamps on resolved sessions (`[providers.pinvou_responses]`). Restated
-/// here because `core` must not depend on `features`; the memory-lane wire
-/// test pins the two spellings equal.
+/// here because `core` must not depend on `features`; the review-lane test
+/// (`review_chat_wire_api_reclassifies_the_responses_route_for_chat_controls`,
+/// the one feature that already legitimately names bridge's const) pins the
+/// two spellings equal.
 pub(crate) const RESPONSES_ROUTE_PROVIDER: &str = "pinvou_responses";
 
 /// Parse a provider identity string the way the engine classifies it. Unknown
@@ -637,19 +639,27 @@ pub(crate) fn openai_reasoning_family_model(model_lower: &str) -> bool {
 /// All four official MiniMax spellings (`api.minimax.io` / `api.minimaxi.com`,
 /// bare or `/v1`) are the official family: aliases canonicalize to `MiniMax-M3`
 /// there and swap.
+/// The direct Moonshot ids the engine's token-limit field swap covers
+/// (foundation `is_exact_direct_moonshot_supported_route` chains the
+/// `pub(crate)` `MOONSHOT_DIRECT_PLATFORM_MODELS` roster with the public
+/// `MOONSHOT_KIMI_K31_MODELS`). Hoisted to module level so the
+/// foundation-parity test can pin it element-wise against the public
+/// per-id constants; the JS cross-language guard reads the K3.1 literals
+/// from this file.
+const DIRECT_MOONSHOT_SUPPORTED_MODELS: [&str; 6] = [
+    "kimi-k3",
+    "kimi-k2.6",
+    "kimi-k2.7-code",
+    "kimi-k2.7-code-highspeed",
+    "kimi-k3.1-pro",
+    "kimi-k3.1-pro-highspeed",
+];
+
 pub(crate) fn chat_token_limit_field(
     api: ApiProvider,
     base_url: &str,
     model: &str,
 ) -> &'static str {
-    const DIRECT_MOONSHOT_SUPPORTED_MODELS: [&str; 6] = [
-        "kimi-k3",
-        "kimi-k2.6",
-        "kimi-k2.7-code",
-        "kimi-k2.7-code-highspeed",
-        "kimi-k3.1-pro",
-        "kimi-k3.1-pro-highspeed",
-    ];
     let model_lower = model.trim().to_ascii_lowercase();
     let direct_moonshot_supported = api == ApiProvider::Moonshot
         && is_exact_moonshot_platform_route(base_url)
@@ -924,6 +934,38 @@ mod tests {
         assert_eq!(
             api_provider_for_provider_string("openai", "gpt-5.5"),
             ApiProvider::Openai
+        );
+    }
+
+    /// Element-wise parity pin against the foundation's public constants
+    /// (CodeWhale crates/tui/src/config/models.rs, glob-re-exported at
+    /// crates/tui/src/config.rs:41). The JS cross-language guard reads these
+    /// literals from this file, so drift between the mirror rosters and the
+    /// foundation constants must fail here first. The foundation's
+    /// `MOONSHOT_DIRECT_PLATFORM_MODELS` roster is `pub(crate)`
+    /// (crates/tui/src/config.rs:10918) and unreachable, so the direct
+    /// Moonshot swap roster is pinned against the public per-id constants
+    /// instead (the two K3.1 spellings via the pub K31 constants).
+    #[test]
+    fn k31_and_direct_moonshot_rosters_equal_foundation_constants() {
+        assert_eq!(
+            KIMI_CODE_K31_MODELS,
+            deepseek_tui::config::KIMI_CODE_K31_MODELS
+        );
+        assert_eq!(
+            MOONSHOT_K31_MODELS,
+            deepseek_tui::config::MOONSHOT_KIMI_K31_MODELS
+        );
+        assert_eq!(
+            DIRECT_MOONSHOT_SUPPORTED_MODELS,
+            [
+                deepseek_tui::config::MOONSHOT_KIMI_K3_MODEL,
+                deepseek_tui::config::MOONSHOT_KIMI_K2_6_MODEL,
+                deepseek_tui::config::MOONSHOT_KIMI_K2_7_CODE_MODEL,
+                deepseek_tui::config::MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
+                deepseek_tui::config::MOONSHOT_KIMI_K31_PRO_MODEL,
+                deepseek_tui::config::MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL,
+            ]
         );
     }
 }

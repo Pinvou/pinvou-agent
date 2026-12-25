@@ -3570,6 +3570,40 @@ content-length: {}\r\n\r\n{}",
         assert_eq!(field, "max_completion_tokens");
     }
 
+    /// Pin the call-site wiring, not just the helpers: the wire-body test
+    /// above composes the `pinvou3_lib::model_wire` facade manually, so
+    /// deleting the wiring inside `postprocess_http_exchange` would leave it
+    /// green (the memory/GUI lanes carry the same source pin —
+    /// `features/memory/tests.rs` and `app/commands/voice.rs`). The request
+    /// region must canonicalize the wire model and pick the token-limit field
+    /// through the shared facade and must run the exact-route K3/K3.1
+    /// low-tier shaping, so the CLI one-shot body keeps matching the GUI and
+    /// engine on the same route.
+    #[test]
+    fn postprocess_http_exchange_call_site_builds_wire_through_shared_helpers() {
+        let source = include_str!("voice.rs");
+        let start = source
+            .find("fn postprocess_http_exchange(")
+            .expect("postprocess_http_exchange definition present");
+        let region = &source[start
+            ..source[start..]
+                .find("fn anthropic_stop_reason_says_truncated(")
+                .expect("anthropic_stop_reason_says_truncated definition present")
+                + start];
+        assert!(
+            region.contains("canonical_wire_model_for_provider(")
+                && region.contains("chat_token_limit_field_for_provider("),
+            "postprocess_http_exchange must canonicalize the wire model and \
+             pick the token-limit field through the shared \
+             pinvou3_lib::model_wire facade"
+        );
+        assert!(
+            region.contains("apply_exact_kimi_low_effort_for_provider("),
+            "postprocess_http_exchange must apply the exact-route K3/K3.1 \
+             low-tier shaping like the GUI and memory lanes"
+        );
+    }
+
     /// The postprocess request bodies must omit `temperature`, like the
     /// GUI's `voice_postprocess_request_body` and the foundation's
     /// `anthropic_messages_request` (pinned there as
