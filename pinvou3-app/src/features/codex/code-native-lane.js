@@ -1164,13 +1164,26 @@ function estimateClockOffsetMs(localToFetchedTurnId, prior, fetchedUserStarts) {
     const fetchedTs = fetchedTsById.get(String(mapped));
     if (Number.isFinite(localTs) && Number.isFinite(fetchedTs)) deltas.push(fetchedTs - localTs);
   }
-  if (!deltas.length) return 0;
+  // offset = server − client。anchored=false 表示没有任何 exact/op 锚点命中：
+  // 此时 offset 未知（而非 0），调用方不得跨时钟域比较。
+  if (!deltas.length) return { offsetMs: 0, anchored: false };
   deltas.sort((left, right) => left - right);
-  return deltas[Math.floor(deltas.length / 2)];
+  return { offsetMs: deltas[Math.floor(deltas.length / 2)], anchored: true };
+}
+
+/// done-bearing fetched 候选是否可配本地 start。锚定时走校准比较（offset =
+/// server − client）；无锚点时 offset 未知（≠0），server 侧 done 与客户端时钟
+/// 不可比 —— 仅本地已终态的 start（纯去重配对，等时钟良性场景）按原比较放行，
+/// in-flight start（无本地终态）一律拒绝：server-ahead 偏移曾把旧 turn 的 done
+/// 配走 in-flight start，使其后自己的 chat:done 找不到 open start、终态记录被
+/// 静默吞掉。
+function doneCandidateAllowed(doneTs, localTs, localTerminated, clockOffsetMs, hasClockAnchors) {
+  if (!hasClockAnchors && !localTerminated) return false;
+  return doneTs - clockOffsetMs >= localTs - LOCAL_START_DONE_GRACE_MS;
 }
 
 function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context) {
-  const { usedFetchedIds, localToFetchedTurnId, replacedLocalStartIds, clockOffsetMs = 0 } = context;
+  const { usedFetchedIds, localToFetchedTurnId, replacedLocalStartIds, clockOffsetMs = 0, hasClockAnchors = false } = context;
   const localStarts = [];
   const seenLocalIds = new Set();
   for (const event of prior) {
@@ -1180,6 +1193,11 @@ function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, done
     seenLocalIds.add(localId);
     localStarts.push({ localId, timestamp: Number(event.timestamp) || 0 });
   }
+  // 已在本地终态闭合的 start（本地 assistant_done 同 turn_id）：把它吸收进
+  // 对应 fetched 行是纯去重，client 时钟域内的本地 done/echo 都可比。
+  const localDoneTurnIds = new Set(prior
+    .filter(event => event && event.event === 'assistant_done' && event.turn_id)
+    .map(event => String(event.turn_id)));
   const orderedFetchedStarts = [...fetchedUserStarts]
     .filter(row => !ghostTurnIds.has(String(row.turn_id)))
     .sort((left, right) => (Number(left.timestamp) || 0) - (Number(right.timestamp) || 0));
@@ -1195,7 +1213,7 @@ function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, done
       const delta = Math.abs(adjustedFetchedTs - local.timestamp);
       if (delta > MAX_LOCAL_START_PAIR_DELTA_MS) continue;
       const doneTs = doneTimesByTurn.get(fetchedId);
-      if (doneTs != null && doneTs - clockOffsetMs < local.timestamp - LOCAL_START_DONE_GRACE_MS) continue;
+      if (doneTs != null && !doneCandidateAllowed(doneTs, local.timestamp, localDoneTurnIds.has(local.localId), clockOffsetMs, hasClockAnchors)) continue;
       pairs.push({ localId: local.localId, fetchedId, delta, localTs: local.timestamp, fetchedTs });
     }
   }
@@ -1227,11 +1245,15 @@ function mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior) {
     replacedLocalStartIds: new Set(),
   };
   mapExactAndOperationLocalStarts(merged, prior, fetchedStartIds, ghostTurnIds, context);
-  context.clockOffsetMs = estimateClockOffsetMs(context.localToFetchedTurnId, prior, fetchedUserStarts);
+  const clock = estimateClockOffsetMs(context.localToFetchedTurnId, prior, fetchedUserStarts);
+  context.clockOffsetMs = clock.offsetMs;
+  context.hasClockAnchors = clock.anchored;
   mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context);
   return {
     localToFetchedTurnId: context.localToFetchedTurnId,
     replacedLocalStartIds: context.replacedLocalStartIds,
+    clockOffsetMs: clock.offsetMs,
+    hasClockAnchors: clock.anchored,
   };
 }
 
@@ -1302,10 +1324,10 @@ function rebindForegroundRecoveryTurnIds(combined, localToFetchedTurnId) {
 function mergeRecoveryTimeline(fetched, live) {
   const merged = (Array.isArray(fetched) ? fetched : []).filter(Boolean).map(event => ({ ...event }));
   const prior = (Array.isArray(live) ? live : []).filter(Boolean);
-  if (!prior.length) return { timeline: merged, localToFetchedTurnId: new Map() };
+  if (!prior.length) return { timeline: merged, localToFetchedTurnId: new Map(), clockOffsetMs: 0, hasClockAnchors: false };
 
   const fetchedUserStarts = merged.filter(event => event.event === 'user_start' && event.turn_id);
-  const { localToFetchedTurnId, replacedLocalStartIds } = mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior);
+  const { localToFetchedTurnId, replacedLocalStartIds, clockOffsetMs, hasClockAnchors } = mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior);
   const extra = collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replacedLocalStartIds);
   // Local lane events carry a ui_turn_index relative to the lane's local item
   // list; once merged into a hydrated timeline that index is stale. Strip it
@@ -1340,7 +1362,7 @@ function mergeRecoveryTimeline(fetched, live) {
     seen.add(key);
     return true;
   });
-  return { timeline, localToFetchedTurnId };
+  return { timeline, localToFetchedTurnId, clockOffsetMs, hasClockAnchors };
 }
 
 function preferNewerRecoveryReceipt(left, right) {
@@ -1780,9 +1802,15 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       && (item.toolGateDecision || item.guardrailDenied || item.durabilityNotice))
     .map(item => ({ ...item }));
   const priorItems = lane.items;
-  const priorTimeline = authoritative ? [] : (Array.isArray(lane.timeline) ? [...lane.timeline] : []);
+  // 单个三目避免嵌套 ternary（unicorn/no-unnecessary-nested-ternary）。
+  const priorTimeline = (!authoritative && Array.isArray(lane.timeline)) ? [...lane.timeline] : [];
   const placementsPriorItems = authoritative ? [] : priorItems;
   const fetchedTimeline = Array.isArray(timelineEvents) ? timelineEvents : [];
+  // Merge fetched + live timeline（含 local↔fetched turn 配对与时钟 offset 估计）
+  // 提前到 live 保留块之前：重复 prompt 匹配门（下方 localEchoTs 比较）需要同一份
+  // 锚定 offset 与锚点存在性。函数对其入参只读（fetched/prior 行均克隆），提前调用
+  // 不改变任何可见行为；合并结果在下方原位置写回 lane.timeline。
+  const recoveryMerge = mergeRecoveryTimeline(fetchedTimeline, priorTimeline);
   // Live non-recovery state (streaming text, running tools, active question and
   // approval cards, optimistic user bubbles) must survive a hydration that
   // raced live events. Authoritative reloads (rewind/undo) intentionally drop
@@ -2004,7 +2032,13 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     let hydratedCursor = 0;
     let lastMatchedPriorIndex = -1;
     const matchedPriorUser = Array.from({ length: priorItems.length }, () => false);
-    const fetchedUserStarts = fetchedTimeline.filter(event => event && event.event === 'user_start' && event.turn_id);
+    // send_error ghost turn（被拒发送会持久化 user_start，但不会有 hydrated
+    // user item）不得计入对齐门：计数差一档就会把整扇门关掉，重复 prompt 会
+    // 并回旧 turn。只比较 admitted 行 —— 与下方 ui_turn_index 重算通道对
+    // lane.timeline 的 ghost 排除保持同一口径。
+    const fetchedSendErrorTurnIds = sendErrorTurnIds(fetchedTimeline);
+    const fetchedUserStarts = fetchedTimeline.filter(event => event && event.event === 'user_start'
+      && event.turn_id && !fetchedSendErrorTurnIds.has(String(event.turn_id)));
     const fetchedUserTurnTerminalTs = fetchedUserStarts.map(start => {
       const turnId = String(start.turn_id);
       let latest = null;
@@ -2022,6 +2056,14 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       return latest;
     });
     const fetchedUserStartsAligned = fetchedUserStarts.length === hydratedUserIndices.length;
+    // 已带本地终态的旧气泡（prior timeline 存在 timestamp 晚于该 echo 的
+    // assistant_done，客户端时钟域内可比）吸收进同文本 hydrated 行是纯去重；
+    // 只有仍在跑的 in-flight echo（无任何更晚的本地终态）才需要无锚点保守
+    // 拒绝 —— 否则 server-ahead 偏移会把已闭合的旧 turn 复制成重复行。
+    const priorDoneTsList = priorTimeline
+      .filter(event => event && event.event === 'assistant_done')
+      .map(event => Number(event.timestamp) || 0);
+    const locallyTerminatedEcho = echoTs => priorDoneTsList.some(doneTs => doneTs >= echoTs);
     for (let priorIndex = 0; priorIndex < priorItems.length; priorIndex += 1) {
       const priorUser = priorItems[priorIndex];
       if (!priorUser || priorUser.type !== 'user') continue;
@@ -2034,7 +2076,15 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
         // it into the closed saved turn (which would lose the old turn's error).
         if (priorUser.localEchoTs != null && fetchedUserStartsAligned) {
           const terminalTs = fetchedUserTurnTerminalTs[cursor];
-          if (terminalTs != null && terminalTs < priorUser.localEchoTs - 1000) continue;
+          if (terminalTs != null) {
+            // offset = server − client：终态比较式统一换算到客户端时钟域。
+            // 锚定：校准比较，行为不变。无锚点 + in-flight echo（本地无终态）：
+            // server 终态与客户端 echo 属于不可比时钟域，保守拒绝吸收 —— 重复
+            // prompt 保持独立 trailing turn。无锚点但本地已终态：原年龄比较
+            //（offset 为 0，同修复前行为），纯去重吸收不受影响。
+            if (!recoveryMerge.hasClockAnchors && !locallyTerminatedEcho(priorUser.localEchoTs)) continue;
+            if (terminalTs - recoveryMerge.clockOffsetMs < priorUser.localEchoTs - 1000) continue;
+          }
         }
         matchedHydratedUsers.add(cursor);
         hydratedCursor = cursor + 1;
@@ -2192,13 +2242,13 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       lane.streamText = priorStreamText;
     }
   }
-  // Merge events appended to the live lane while loadSession was awaiting the
-  // disk snapshot (notably local model_recovery events), so the later terminal
-  // can still adopt recoveryOperationId. Closure and persisted open foreground
-  // waiting rows are then computed once on the merged timeline. Persisted child
-  // rows stay off foreground items; live child waits follow their own closure.
-  const { timeline: mergedTimeline, localToFetchedTurnId } = mergeRecoveryTimeline(fetchedTimeline, priorTimeline);
-  lane.timeline = mergedTimeline;
+  // 合并事件（上方 recoveryMerge，含 loadSession await 期间追加的本地
+  // model_recovery），后续 terminal 仍可 adopt recoveryOperationId。Closure 与
+  // persisted open foreground waiting rows 在合并后的 timeline 上一次性计算。
+  // Persisted child rows stay off foreground items; live child waits follow
+  // their own closure.
+  lane.timeline = recoveryMerge.timeline;
+  const { localToFetchedTurnId } = recoveryMerge;
   const recoveryTimeline = analyzeRecoveryTimeline(lane.timeline);
   const pendingUnavailable = Boolean(options && options.pendingUnavailable);
   const persistedOpenWait = recoveryTimeline.waitingForegroundEntries().length > 0;
@@ -2225,9 +2275,8 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     .filter(event => event && event.event === 'user_start' && event.turn_id)
     .map(event => String(event.turn_id)));
   const mergedUserStarts = lane.timeline.filter(event => event && event.event === 'user_start' && event.turn_id);
-  const sendErrorIds = sendErrorTurnIds(lane.timeline).size
-    ? sendErrorTurnIds(lane.timeline)
-    : new Set();
+  // sendErrorTurnIds 本就返回 Set（空集同为假值安全），单次扫描即可。
+  const sendErrorIds = sendErrorTurnIds(lane.timeline);
   const visibleMergedStarts = mergedUserStarts.filter(event => !sendErrorIds.has(String(event.turn_id)));
   const hydratedUserTexts = lane.items.filter(item => item && item.type === 'user').map(item => item.text);
   const hydratedUserCount = hydratedUserTexts.length;
